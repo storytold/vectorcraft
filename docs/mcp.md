@@ -21343,7 +21343,7 @@ access ([plugins.md](plugins.md#javascript-filters)). `plugin.run {id, params, i
 When `ids` is omitted, an API 7 filter uses its declared `inputScope`. The `activeLayer` and `document` scopes can include
 unselected artwork. Pass explicit `ids` to limit the run to specific objects.
 With `params` present and `ids` omitted, set `useSelection: true` to run on the current selection.
-Saved steps with `ids: null` use the current selection.
+Older saved steps without target IDs and saved steps with `ids: null` use the current selection. A newly recorded broad run keeps its scope.
 Every scope excludes artwork on locked artboards. A selection run, including one with explicit IDs, can include newly drawn artwork
 while it remains selected on a locked artboard. The default scope is the selection. A run is one
 undo step. It may change, delete or add objects, and the result is selected. A run that changes no object and no kept
@@ -21589,8 +21589,8 @@ be top-level keys) → `{plugin, command, ids, notice?, pluginName?}`, with `not
 returns them: the parameters are checked before the plug-in runs, a run is one undo step named after the
 command, and a run that traps or runs out of its instruction budget returns an error that starts with the plug-in's
 name and the command's label and leaves the document and the undo history as they were. For `plugin.run` and plug-in
-commands, omit `ids` to use the declared scope. Direct calls require an array when `ids` is present. Saved steps with
-`ids: null` use the current selection.
+commands, omit `ids` to use the declared scope in a direct call. Direct calls require an array when `ids` is present.
+Older saved steps without target IDs and saved steps with `ids: null` use the current selection.
 For a selection-scoped plug-in command, `ui.paramDialog` and `ui.menu.invoke` also accept `ids: null` when opening its dialog.
 
 Safe Mode starts VectorCraft without plug-ins: `vectorcraft --safe-mode`, `vectorcraft-cli --safe-mode <subcommand>`, or

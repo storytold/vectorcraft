@@ -1250,8 +1250,8 @@ with an explicit `doc.read` permission. The default is `"selection"`. Scoped fil
 selection and receive eligible objects in paint order. The active layer scope includes its groups and
 sublayers. Both scopes respect isolation and exclude hidden, locked, template, guide, and clipping
 artwork. A command can override the manifest's scope, including by choosing `"selection"`. Explicit
-`ids` take precedence, including an empty array. Replaying a scoped run without explicit IDs evaluates
-the scope again against the current document. Switching documents closes an open scoped filter dialog.
+`ids` take precedence, including an empty array. Replaying a newly recorded scoped run evaluates the scope again
+against the current document. Switching documents closes an open scoped filter dialog.
 
 An **exporter** gets something else: the native `.vectorcraft` document JSON without indentation, optional preview/PDF
 renditions or save-preference metadata (the format is documented in

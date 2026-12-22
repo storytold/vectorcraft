@@ -183,6 +183,7 @@ pub fn describe(p: &Plugin) -> Value {
 
 /// The selection IDs of a completed background filter in the replay journal.
 pub const RESOLVED_SELECTION_IDS: &str = "_resolvedSelectionIds";
+const RECORDED_DECLARED_SCOPE: &str = "_pluginDeclaredInputScope";
 
 /// The plug-in's own parameters from command params: `params` if given, else the top-level keys
 /// minus the ones the command itself uses.
@@ -318,15 +319,15 @@ impl FilterRun {
         let mut params = Value::Object(resolved.map_err(|e| bad(c, e.to_string()))?);
         let may = m.permissions();
         let st = s.doc()?;
-        let ids = ids_param(p, "ids", c)?;
+        let saved_null_ids = s.replaying() && p.get("ids").is_some_and(Value::is_null);
+        let ids = if saved_null_ids { None } else { ids_param(p, "ids", c)? };
         let declared = command.as_ref().and_then(|cmd| cmd.input_scope).unwrap_or(m.input_scope);
         let use_selection = match p.get("useSelection").filter(|_| command.is_none()) {
             Some(value) if p.get("params").is_some() => value.as_bool().ok_or_else(|| bad(c, "useSelection must be a boolean"))?,
             Some(_) if !m.params.iter().any(|(name, _)| name == "useSelection") => return Err(bad(c, "useSelection requires params")),
             _ => false,
         };
-        // Older saved filter steps used the selection when their target IDs were null.
-        let saved_selection = super::SAVED_STEP.get() && p.get("ids").is_some_and(Value::is_null);
+        let saved_selection = s.replaying() && (saved_null_ids || p.get(RECORDED_DECLARED_SCOPE).and_then(Value::as_bool) != Some(true));
         let scope = if ids.is_some() || use_selection || saved_selection { InputScope::Selection } else { declared };
         let kinds = m.input_kinds();
         let inputs = if scope.is_selection() {
@@ -675,6 +676,9 @@ impl FilterRun {
                 sel.set(selectable(doc));
                 Ok(())
             })?;
+        }
+        if !self.scope.is_selection() {
+            s.note_journal(RECORDED_DECLARED_SCOPE, json!(true));
         }
         let mut out = json!({"plugin": m.id, "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()});
         if let Some(cmd) = &self.command {

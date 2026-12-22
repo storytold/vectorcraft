@@ -8738,7 +8738,14 @@ fn recorded_filter_selection_uses_current_ids() {
     assert_eq!(s.replay("plugin.run", &json!({"id": id, "ids": null})).unwrap()["ids"], json!([scene.on_layer[0]]));
     let command = cmd::plugin::command_id(id, "filter");
     assert_eq!(s.replay(&command, &json!({"ids": null})).unwrap()["ids"], json!([scene.on_layer[0]]));
+    assert_eq!(s.replay(&command, &json!({})).unwrap()["ids"], json!([scene.on_layer[0]]));
     assert_eq!(s.replay("plugin.run", &action).unwrap()["ids"], json!([scene.on_layer[0]]));
+
+    let start = s.journal.len();
+    let broad = run(&mut s, "plugin.run", json!({"id": id}));
+    let (_, recorded) = s.journal_for_action(start).into_iter().find(|(command, _)| command == "plugin.run").unwrap();
+    run(&mut s, "select.none", json!({}));
+    assert_eq!(s.replay("plugin.run", &recorded).unwrap()["ids"], broad["ids"]);
 
     let mut flat = json!({"id": id, "_resolvedSelectionIds": [scene.selected]});
     crate::command_sets::strip_replay_only("plugin.run", &mut flat);
