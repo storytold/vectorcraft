@@ -30,6 +30,7 @@ use crate::output::ColorOut;
 use crate::surface::Surface;
 use crate::{Compatibility, ExportReport, PdfError, PdfOptions, Standard};
 
+mod clip;
 mod entry;
 mod exporter;
 mod images;
@@ -136,6 +137,8 @@ pub(crate) struct Exporter<'a> {
     /// The paper of the page being drawn, in its drawing space: the box of each layer's form
     /// covers it ([`crate::forms::layer_form`]).
     paper: Rect,
+    /// The size in points of a unit of the page being drawn ([`writer::Sheet::unit`]).
+    page_unit: f64,
     /// Overprinting fills and strokes are drawn as forms marked to overprint.
     pub overprint: bool,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate

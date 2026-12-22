@@ -455,29 +455,37 @@ impl Exporter<'_> {
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
         let Some((clip, rest)) = children.split_first() else { return };
-        let Some(stroke) = self.open_clip(s, clip, page) else { return };
-        self.children(s, rest, page);
-        s.pop();
+        let Some((open, stroke)) = self.open_clip(s, clip, rest, page) else { return };
+        if open {
+            self.children(s, rest, page);
+            s.pop();
+        }
         if let Some(stroke) = stroke {
             self.node(s, &stroke, page, false);
         }
     }
 
     /// Paint what clipping object `clip` paints behind the artwork and clip what is drawn next to
-    /// it. Returns the strokes to paint over the artwork, or `None`, with nothing clipped, when the
-    /// object has no outline.
+    /// it. Returns whether that clip is open, and the strokes to paint over the artwork: it is not
+    /// when the artwork `rest` was drawn here, in the parts of a long clipping path
+    /// ([`Self::clipped_in_parts`]). `None`, with nothing clipped, when the object has no outline.
     #[inline(never)]
-    fn open_clip(&mut self, s: &mut Surface, clip: &Node, page: Rect) -> Option<Option<Box<Node>>> {
+    fn open_clip(&mut self, s: &mut Surface, clip: &Node, rest: &[std::sync::Arc<Node>], page: Rect) -> Option<(bool, Option<Box<Node>>)> {
         let paint = clip.clip_paint();
         if let Some(background) = &paint.background {
             self.node(s, background, page, false);
         }
-        let (p, r) = vectorcraft_effects::clip_outline(clip).and_then(|(bp, r)| to_path(s, &bp).map(|p| (p, r)))?;
+        let (bp, r) = vectorcraft_effects::clip_outline(clip)?;
+        let stroke = paint.stroke.map(Box::new);
+        let p = to_path(s, &bp)?;
+        if paint.fill.is_none() && self.clipped_in_parts(s, (&bp, rule(r)), rest, page) {
+            return Some((false, stroke));
+        }
         s.push_clip_path(&p, &rule(r));
         if let Some(fill) = &paint.fill {
             self.node(s, fill, page, false);
         }
-        Some(paint.stroke.map(Box::new))
+        Some((true, stroke))
     }
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
