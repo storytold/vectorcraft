@@ -1,0 +1,1 @@
+Flattener Preview leaves the art of template layers and template sublayers out of its counts, highlights and region bounds when it reports on the whole document. `flattener.preview` with one `id` reports on that object, as `ids` does.

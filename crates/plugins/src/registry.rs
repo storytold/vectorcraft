@@ -377,10 +377,25 @@ fn read_js_package_with(
     opened: Option<&OpenedCheck>,
     opening: impl FnOnce(),
 ) -> Result<Vec<u8>> {
-    use serde_json::Value;
     let manifest_limits = Limits { max_module_bytes: crate::manifest::MAX_MANIFEST_BYTES, ..Limits::default() };
     let bytes = read_module(path, &manifest_limits, || {}, opened)?;
-    let map: serde_json::Map<String, Value> = serde_json::from_slice(&bytes).map_err(|e| Error::Manifest(format!("{}: {e}", path.display())))?;
+    js_package_bundle(&bytes, &path.display().to_string(), |name| {
+        let file = path.parent().unwrap_or(std::path::Path::new("")).join(name);
+        allow(&file).map_err(Error::Io)?;
+        let script_limits = Limits { max_module_bytes: crate::js::MAX_SCRIPT_BYTES, ..Limits::default() };
+        read_module(&file, &script_limits, opening, opened)
+    })
+}
+
+/// The JavaScript plug-in whose manifest file holds `bytes` (`shown` names that file in errors), as
+/// the one JSON object [`Plugin::load`] reads: the manifest, with the text of the script its
+/// `script` names in `source`. The manifest must give `"runtime": "js"` and `script`, and no
+/// `source`. `script` is given the checked script name and returns the script's bytes, which must be
+/// UTF-8; it is not called when the manifest is refused. [`read_js_package`] reads the script beside
+/// the manifest file, and an install from a `.zip` archive reads it beside the manifest entry.
+pub fn js_package_bundle(bytes: &[u8], shown: &str, script: impl FnOnce(&str) -> Result<Vec<u8>>) -> Result<Vec<u8>> {
+    use serde_json::Value;
+    let map: serde_json::Map<String, Value> = serde_json::from_slice(bytes).map_err(|e| Error::Manifest(format!("{shown}: {e}")))?;
     if !crate::js::is_js(&map) {
         return Err(Error::Manifest(crate::js::NOT_JS.into()));
     }
@@ -388,15 +403,12 @@ fn read_js_package_with(
         return Err(Error::Manifest(crate::js::SOURCE_RULE.into()));
     }
     let name = crate::js::script_name(map.get("script").ok_or_else(crate::js::no_script)?)?;
-    let file = path.parent().unwrap_or(std::path::Path::new("")).join(&name);
-    allow(&file).map_err(Error::Io)?;
-    let script_limits = Limits { max_module_bytes: crate::js::MAX_SCRIPT_BYTES, ..Limits::default() };
-    let source = read_module(&file, &script_limits, opening, opened)?;
+    let source = script(&name)?;
     let source = String::from_utf8(source).map_err(|_| Error::Module("the script is not UTF-8 text".into()))?;
     // `source` is added to the manifest's own text, so its keys keep their order. The text parsed as
     // an object that has `runtime`, so its last character other than white space is its closing `}`.
     let end = bytes.iter().rposition(|b| !b.is_ascii_whitespace()).filter(|&i| bytes[i] == b'}');
-    let end = end.ok_or_else(|| Error::Manifest(format!("{}: not a JSON object", path.display())))?;
+    let end = end.ok_or_else(|| Error::Manifest(format!("{shown}: not a JSON object")))?;
     let source = serde_json::to_vec(&Value::String(source)).map_err(|e| Error::Manifest(e.to_string()))?;
     let mut out = Vec::with_capacity(bytes.len() + source.len() + 12);
     out.extend_from_slice(&bytes[..end]);
@@ -460,6 +472,19 @@ fn check_opened_result(
         Ok(None) => Ok(()),
         Err(e) => check(None).map_err(|why| format!("{why} ({}: {e})", path.display())),
     }
+}
+
+/// The bytes of the file at `path`, refused when it is not a regular file or is larger than `max`
+/// bytes, read as [`read_module`] reads a module (without waiting on a named pipe), and only when
+/// `opened` accepts the open file's real path: a plug-in module, or a `.zip` archive a plug-in is
+/// installed from. A file that grew past `max` after its size was checked is refused too.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_regular_file(path: &std::path::Path, max: usize, opened: &OpenedCheck) -> Result<Vec<u8>> {
+    let bytes = read_module(path, &Limits { max_module_bytes: max, ..Limits::default() }, || {}, Some(opened))?;
+    if bytes.len() > max {
+        return Err(Error::Module(format!("{} is larger than {max} bytes", path.display())));
+    }
+    Ok(bytes)
 }
 
 /// The bytes of the module file at `path`. A path that doesn't name a regular file is refused

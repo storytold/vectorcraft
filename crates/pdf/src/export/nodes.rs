@@ -99,12 +99,12 @@ std::thread_local! {
 }
 
 #[cfg(test)]
-fn generation_limit() -> usize {
+pub(super) fn generation_limit() -> usize {
     GENERATION_LIMIT.get()
 }
 
 #[cfg(not(test))]
-fn generation_limit() -> usize {
+pub(super) fn generation_limit() -> usize {
     vectorcraft_doc::live::MAX_GENERATED
 }
 
@@ -446,6 +446,11 @@ impl Exporter<'_> {
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
         Measured { bounds: brushed(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(n)), members }
+    }
+
+    /// The box `n` paints in, as the walk measures it.
+    pub(super) fn painted_box(&self, n: &Node) -> Option<Rect> {
+        self.measure(n).bounds
     }
 
     pub(super) fn node(&mut self, s: &mut Surface, n: &Node, page: Rect, force: bool) {

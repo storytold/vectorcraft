@@ -106,12 +106,12 @@ fn indic_hyphenation_reaches_both_composers_without_splitting_marks() {
         );
         assert_eq!((end, hyphen), (4, true), "{tag}");
         let params = Params { justify_last: false, ragged: true, tolerance: 1.0, uniform_from: 0, hyphen_limit: 0, balance: false };
-        let lines = compose(&glyphs, &|_| 4.5, &|_| 0.0, &|_| 0.0, &cands, &[], &params).expect("every-line composition");
+        let lines = compose(&glyphs, &|_| 4.5, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params).expect("every-line composition");
         assert!(lines.iter().any(|(_, hyphen)| *hyphen), "{tag}");
         assert!(!lines.is_empty());
         assert!(lines.iter().all(|(end, _)| end % 2 == 0), "{tag}: {lines:?}");
         let limited = Params { hyphen_limit: 1, ..params };
-        if let Some(lines) = compose(&glyphs, &|_| 4.5, &|_| 0.0, &|_| 0.0, &cands, &[], &limited) {
+        if let Some(lines) = compose(&glyphs, &|_| 4.5, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &limited) {
             assert!(lines.len() > 1);
             assert!(lines.windows(2).all(|pair| !pair[0].1 || !pair[1].1), "{tag}: {lines:?}");
         }
@@ -1277,8 +1277,9 @@ fn composition_counts_the_narrower_line_end() {
     let glyphs = full_width(text);
     let cands = candidates(text, &glyphs, None, Kinsoku::Hard);
     let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
-    let lines =
-        |width: f64, end_credit: &dyn Fn(usize) -> f64, cands: &[Breakpoint]| compose(&glyphs, &|_| width, &|_| 0.0, end_credit, cands, &[], &params);
+    let lines = |width: f64, end_credit: &dyn Fn(usize) -> f64, cands: &[Breakpoint]| {
+        compose(&glyphs, &|_| width, &|_| 0.0, end_credit, cands, (&[], &[]), &params)
+    };
     let half = |t: usize| if t == 4 { 5.0 } else { 0.0 };
     assert_eq!(lines(35.0, &half, &cands), Some(vec![(4, false), (7, false)]));
     let solid = lines(35.0, &|_| 0.0, &cands).expect("composed");
@@ -1326,9 +1327,9 @@ fn composition_with_a_measure_from_the_lines_above() {
     let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let with = |calls: usize, full_after: usize| {
         let mut measure = Measured { width: 50.0, calls, full_after };
-        crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params)
+        crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params)
     };
-    let fixed = compose(&glyphs, &|_| 50.0, &|_| 0.0, &|_| 0.0, &cands, &[], &params);
+    let fixed = compose(&glyphs, &|_| 50.0, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params);
     assert_eq!(fixed, Some(vec![(4, false), (7, false)]));
     assert_eq!(with(usize::MAX, usize::MAX), fixed);
     assert_eq!(with(usize::MAX, 0), None, "no room for a second line");
@@ -1366,7 +1367,7 @@ fn composition_tries_a_longer_line_that_gets_more_room() {
     let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     // "가나다" is 30 wide and does not fit 25; the whole paragraph reaches past glyph 4 and fits 100.
     let mut measure = Widening { narrow: 25.0, wide: 100.0, from: 4 };
-    let lines = crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params);
+    let lines = crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params);
     assert_eq!(lines, Some(vec![(7, false)]));
 }
 
@@ -1401,7 +1402,7 @@ fn composition_tries_a_longer_line_after_one_that_cannot_be_set() {
     let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     // "가나다" finds no room; the whole paragraph reaches past glyph 4 and fits 100.
     let mut measure = Unplaced { wide: 100.0, from: 4 };
-    let lines = crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params);
+    let lines = crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params);
     assert_eq!(lines, Some(vec![(7, false)]));
 }
 
@@ -1565,7 +1566,7 @@ fn shaped_composition_searches_share_the_frame_budget() {
     };
     let compose = |pen: &breaking::Pen<'_>| {
         let mut measure = Shaped::new(&glyphs, &[], &para, &|_| 0.0, false, false, pen);
-        crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, &[], &params)
+        crate::composer::compose_with(&glyphs, &mut measure, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params)
     };
     // One paragraph's search, with room to spare.
     let one = pen(Rc::new(Budget::default()));
@@ -1667,7 +1668,7 @@ fn korean_words_break_at_spaces_unless_line_break_anywhere() {
     let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let off = korean(text, false);
     let cands = candidates(text, &off, None, Kinsoku::Hard);
-    assert_eq!(compose(&off, &|_| 50.0, &|_| 0.0, &|_| 0.0, &cands, &[], &params), Some(vec![(4, false), (7, false)]));
+    assert_eq!(compose(&off, &|_| 50.0, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params), Some(vec![(4, false), (7, false)]));
     // The first word is measured whole, as the line loop measures it.
     assert_eq!(breaking::word_width(&off, 0, &[], Kinsoku::Hard, Burasagari::None), 30.0);
     assert_eq!(breaking::word_width(&korean(text, true), 0, &[], Kinsoku::Hard, Burasagari::None), 10.0);
@@ -1800,7 +1801,7 @@ fn bunri_kinshi_keeps_jlreq_pairs_in_both_composers() {
     let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
     let on = pairs("あい——う", true);
     let cands = candidates("あい——う", &on, None, Kinsoku::Hard);
-    assert_eq!(compose(&on, &|_| 35.0, &|_| 0.0, &|_| 0.0, &cands, &[], &params), Some(vec![(2, false), (5, false)]));
+    assert_eq!(compose(&on, &|_| 35.0, &|_| 0.0, &|_| 0.0, &cands, (&[], &[]), &params), Some(vec![(2, false), (5, false)]));
 }
 
 /// Bunri-Kinshi: a pair wider than the line stays whole on it and the next line starts after it;
@@ -2181,4 +2182,229 @@ fn implicit_tabs_keep_line_break_bounds_finite() {
     // At the largest finite position there is no later finite stop to emit.
     let (advance, _) = tab_advance(&[], 36.0, 0.0, f64::MAX, std::iter::empty());
     assert_eq!(advance, 0.0);
+}
+
+#[test]
+fn custom_mojikumi_signed_boundary_spacing_changes_breaks() {
+    let text = "一二三四";
+    let glyphs = full_width(text);
+    let cands = candidates(text, &glyphs, None, Kinsoku::None);
+    let params = Params { justify_last: false, ragged: true, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
+    let credits = [0.0, -8.0, 0.0, 0.0];
+    let end = |width, credits: &[f64]| {
+        break_line(
+            text,
+            &glyphs,
+            0,
+            width,
+            &[],
+            36.0,
+            0.0,
+            None,
+            Burasagari::None,
+            Kinsoku::None,
+            KinsokuShoriType::PushOutOnly,
+            false,
+            false,
+            credits,
+            None,
+        )
+        .0
+    };
+    assert_eq!(end(20.0, &credits), 1);
+    assert_eq!(end(30.0, &credits), 3);
+    let credit = |t: usize| t.checked_sub(1).map_or(0.0, |j| credits[j]);
+    let lines = compose(&glyphs, &|_| 30.0, &|_| 0.0, &credit, &cands, (&[], &[]), &params).unwrap();
+    assert!(!lines.iter().any(|&(end, _)| end == 2));
+    let start = |i| if i == 0 { -8.0 } else { 0.0 };
+    let lines = compose(&glyphs, &|_| 20.0, &start, &|_| 0.0, &cands, (&[], &[]), &params).unwrap();
+    assert_eq!(lines[0].0, 1);
+}
+
+/// A break after a space is measured without the space, which is not drawn at the end of its line,
+/// and with the spacing the last character drawn has there. A break which that spacing makes too
+/// wide is not taken.
+#[test]
+fn a_break_after_a_space_is_measured_without_the_space() {
+    use KinsokuShoriType::PushOutOnly;
+    let end = |text: &str, glyphs: &[SGlyph], width: f64, credits: &[f64]| {
+        break_line(text, glyphs, 0, width, &[], 36.0, 0.0, None, Burasagari::None, Kinsoku::None, PushOutOnly, false, false, credits, None).0
+    };
+    let words = synthetic_glyphs(&[(0, 1, 10.0, 'A'), (1, 1, 5.0, ' '), (2, 1, 10.0, 'B'), (3, 1, 5.0, ' '), (4, 1, 10.0, 'C')]);
+    assert_eq!(end("A B C", &words, 25.0, &[]), 4);
+    assert_eq!(end("A B C", &words, 24.0, &[]), 2);
+    let mut marked = words;
+    marked[2].no_break = true;
+    marked[3].no_break = true;
+    assert_eq!(end("A B C", &marked, 25.0, &[]), 4, "a No Break run that ends in a space");
+
+    let text = "一二 三";
+    let mut glyphs = full_width(text);
+    glyphs[2].adv = 5.0;
+    let credits = [-10.0, -10.0, 0.0, -10.0];
+    assert_eq!(end(text, &glyphs, 30.0, &credits), 3);
+    assert_eq!(end(text, &glyphs, 25.0, &credits), 1);
+    assert_eq!(end(text, &glyphs, 15.0, &credits), 1);
+    // 一 with its own spacing is too wide, so the line ends inside the word after it, which fits.
+    assert_eq!(end("一ABC", &full_width("一ABC"), 25.0, &[-20.0, 0.0, 0.0, 0.0]), 2);
+    // 」 starts no line, so the only break after A is inside the run of spaces, where A has its spacing.
+    let text = "一A  」";
+    let (glyphs, credits, none) = (full_width(text), [0.0, -10.0], Burasagari::None);
+    let ended = break_line(text, &glyphs, 0, 25.0, &[], 36.0, 0.0, None, none, Kinsoku::Hard, PushOutOnly, false, false, &credits, None);
+    assert_eq!(ended.0, 1);
+}
+
+/// A word is still hyphenated when the break before it is too wide with the spacing there.
+#[test]
+fn a_word_after_a_break_that_does_not_fit_is_still_hyphenated() {
+    use super::breaking::{CustomGap, break_line_with_mojikumi};
+
+    let opts = HyphenationOptions::default();
+    let mut glyphs = full_width("A happen");
+    for glyph in &mut glyphs {
+        glyph.hyphen_language = crate::hyphen::Language::from_tag(None);
+    }
+    let credits = [-100.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let hyphenate = Some((&opts, 0.0));
+    let push_out = KinsokuShoriType::PushOutOnly;
+    let ended =
+        break_line("A happen", &glyphs, 0, 60.0, &[], 36.0, 0.0, hyphenate, Burasagari::None, Kinsoku::None, push_out, false, false, &credits, None);
+    assert_eq!(ended, (5, true));
+
+    // The hyphen takes the place of the whole gap after the first p, past its 2 pt advance.
+    let mut glyphs = full_width("happen");
+    for glyph in &mut glyphs {
+        glyph.hyphen_language = crate::hyphen::Language::from_tag(None);
+    }
+    glyphs[2].adv = 2.0;
+    let width = 17.5 + crate::shape::hyphen_glyph(&glyphs[2]).adv;
+    let mut gaps = [None; 6];
+    gaps[2] = Some(CustomGap { change: 5.0, shrink: 0.0 });
+    let hanging = Burasagari::None;
+    let ended = break_line_with_mojikumi(
+        "happen",
+        &glyphs,
+        0,
+        width,
+        &[],
+        36.0,
+        0.0,
+        hyphenate,
+        hanging,
+        Kinsoku::None,
+        push_out,
+        false,
+        false,
+        &[],
+        None,
+        &gaps,
+    );
+    assert_eq!(ended, (3, true));
+
+    // The hyphenation zone is what the line leaves free as it is drawn. A's 30 pt gap goes at the
+    // line's end, so the break after it leaves 80 pt, more than the 60 pt zone, and the word breaks.
+    let mut glyphs = full_width("A happen");
+    for glyph in &mut glyphs {
+        glyph.hyphen_language = crate::hyphen::Language::from_tag(None);
+    }
+    glyphs[0].adv = 40.0;
+    let ended = break_line_with_mojikumi(
+        "A happen",
+        &glyphs,
+        0,
+        90.0,
+        &[],
+        36.0,
+        0.0,
+        Some((&opts, 60.0)),
+        hanging,
+        Kinsoku::None,
+        push_out,
+        false,
+        false,
+        &[30.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        None,
+        &[None; 8],
+    );
+    assert_eq!(ended, (5, true));
+}
+
+/// The single-line composer reads a run of spaces once, not again from each of them, with and
+/// without spacing at the line's end.
+#[test]
+fn a_run_of_spaces_is_read_in_proportion_to_its_length() {
+    let work = |spaces: usize, credit: f64| {
+        let text = format!("A{}B", " ".repeat(spaces));
+        let glyphs = full_width(&text);
+        let credits = vec![credit; glyphs.len()];
+        let before = crate::layout::layout_work();
+        let (end, _) = break_line(
+            &text,
+            &glyphs,
+            0,
+            25.0,
+            &[],
+            36.0,
+            0.0,
+            None,
+            Burasagari::None,
+            Kinsoku::None,
+            KinsokuShoriType::PushOutOnly,
+            false,
+            false,
+            &credits,
+            None,
+        );
+        assert_eq!(end, spaces + 1);
+        crate::layout::layout_work() - before
+    };
+    for credit in [0.0, -1.0, 1.0] {
+        let (short, long) = (work(100, credit), work(1000, credit));
+        assert!(long <= short * 11, "{credit}: {short} steps, then {long} for ten times the spaces");
+    }
+}
+
+#[test]
+fn custom_mojikumi_fixed_pairs_do_not_supply_push_in_squeeze() {
+    use super::breaking::{CustomGap, break_line_with_mojikumi};
+    let text = "あい、う";
+    let glyphs = full_width(text);
+    let end = |shrink: &[Option<f64>]| {
+        let gaps: Vec<_> = shrink.iter().map(|gap| gap.map(|shrink| CustomGap { change: 0.0, shrink })).collect();
+        break_line_with_mojikumi(
+            text,
+            &glyphs,
+            0,
+            28.5,
+            &[],
+            36.0,
+            0.0,
+            None,
+            Burasagari::None,
+            Kinsoku::Hard,
+            KinsokuShoriType::PushInFirst,
+            false,
+            false,
+            &[],
+            None,
+            &gaps,
+        )
+        .0
+    };
+    assert_eq!(end(&[]), 3);
+    assert_eq!(end(&[Some(0.0), Some(0.0), None, None]), 1);
+    assert_eq!(end(&[Some(1.0), Some(1.0), None, None]), 3);
+}
+
+#[test]
+fn custom_mojikumi_composer_uses_controlled_word_space_capacity() {
+    use crate::composer::CustomSpacing;
+    let glyphs = synthetic_glyphs(&[(0, 1, 10.0, 'A'), (1, 1, 5.0, ' '), (2, 1, 10.0, 'A')]);
+    let cands = candidates("A A", &glyphs, None, Kinsoku::None);
+    let flex = [Flex::default(), Flex { word: (2.0, 1.0), ..Flex::default() }, Flex::default()];
+    let custom = [CustomSpacing::default(), CustomSpacing { pair: Some((0.0, 0.0)), ..CustomSpacing::default() }, CustomSpacing::default()];
+    let params = Params { justify_last: true, ragged: false, tolerance: f64::INFINITY, uniform_from: 0, hyphen_limit: 0, balance: false };
+    let lines = |custom: &[CustomSpacing]| compose(&glyphs, &|_| 24.5, &|_| 0.0, &|_| 0.0, &cands, (&flex, custom), &params);
+    assert_eq!(lines(&[]), Some(vec![(3, false)]));
+    assert_ne!(lines(&custom), Some(vec![(3, false)]));
 }

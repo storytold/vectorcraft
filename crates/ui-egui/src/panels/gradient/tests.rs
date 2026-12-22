@@ -4668,6 +4668,17 @@ fn gradient_fill_and_stroke() -> VectorcraftApp {
     app
 }
 
+/// The Presets picker's list only picks: a secondary click on a preset opens no menu.
+#[test]
+fn a_preset_of_the_presets_list_has_no_rename_or_delete() {
+    let mut panel = crate::tests::panel_harness::Panel::new(app(json!({"gradient": {}})), show);
+    panel.click("Presets");
+    panel.frame();
+    panel.secondary_click("Soft Spectrum");
+    assert!(panel.shows("Soft Spectrum"), "the picker is still open");
+    assert!(!panel.shows("Rename…") && !panel.shows("Delete"), "no menu opens");
+}
+
 /// With appearance row `active` active and the Fill (`front_fill`) or Stroke proxy in front,
 /// chooses Soft Spectrum from the Presets picker and checks that row `target` takes the preset
 /// while every other row keeps its paint.

@@ -9,6 +9,7 @@
 pub mod appearance;
 pub mod arrow;
 mod art_bounds;
+pub mod stroke_geometry;
 pub use art_bounds::KeptArtBounds;
 #[cfg(any(test, feature = "visual-box-count"))]
 #[doc(hidden)]
@@ -169,7 +170,9 @@ pub use text::{
     ParaStyle, PathAlign, PathEffect, RubyAlign, RubyPosition, RubySpan, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextFlow, TextKind,
     TextObject, TextRun, TextStyleDef, TextWrap, TypeFragment, VerticalAlign, WrapShape,
 };
-pub use text::{CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet};
+pub use text::{
+    CharClass, CompositeClass, CompositeFont, CompositePart, CompositeParts, CustomCharSet, KinsokuSet, MojikumiClass, MojikumiSet, MojikumiSpacing,
+};
 pub use trace::{TraceMade, TraceView};
 pub use variables::{DataSet, DataValue, Variable, VariableKind, Variables};
 pub use vectorcraft_color as color;
@@ -350,6 +353,9 @@ pub struct Document {
     /// name. A paragraph using one holds a copy of it ([`ParaStyle::kinsoku_set`]).
     #[serde(default, skip_serializing_if = "skip::is_empty_vec", deserialize_with = "text::read_kinsoku_sets")]
     pub kinsoku_sets: Shared<Vec<KinsokuSet>>,
+    /// Named Mojikumi sets defined in this document, including sets with no current paragraph.
+    #[serde(default, skip_serializing_if = "skip::is_empty_vec")]
+    pub mojikumi_sets: Shared<Vec<MojikumiSet>>,
     /// Threaded text: area-type frames one story flows through, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_threads: Vec<Vec<NodeId>>,

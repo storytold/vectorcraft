@@ -207,6 +207,7 @@ impl VectorcraftApp {
                 value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
+                font_comparison: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
@@ -293,6 +294,8 @@ impl VectorcraftApp {
             retype_runs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            font_downloads: Default::default(),
             autosave: Default::default(),
             recovery: Default::default(),
             closing: None,

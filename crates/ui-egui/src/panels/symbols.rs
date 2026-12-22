@@ -1,10 +1,11 @@
 //! Symbols panel: the document's symbols as rendered thumbnails or in a small or large list. Click
-//! selects a symbol (it becomes the Symbol Sprayer's current symbol); double-click opens it in symbol editing mode. Symbol
+//! selects a symbol (it becomes the Symbol Sprayer's current symbol); double-click opens it in symbol editing mode. F2
+//! renames a symbol in its row in the lists, and opens its Symbol Options in Thumbnail View. Symbol
 //! libraries open in library panels ([`SymbolLibraries`]).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
@@ -36,6 +37,7 @@ use vectorcraft_engine::cmd::symbollib::{self, SymbolLibrary};
 
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::memo::Memo;
+use super::rename_key::renamed_preset;
 use crate::VectorcraftApp;
 use crate::caches::SymbolInstances;
 use crate::menus::{Sep, c, cp, sub};
@@ -538,7 +540,8 @@ struct SymbolSource<'a> {
 }
 
 /// The panel's presets: a row per symbol of the document, in its order, each with its thumbnail.
-fn symbol_source(inputs: SymbolSource<'_>) -> PresetSource<'_, SymbolKey> {
+/// `in_place` says whether a symbol is renamed in its row.
+fn symbol_source(inputs: SymbolSource<'_>, in_place: bool) -> PresetSource<'_, SymbolKey> {
     let fns = PresetFns::<SymbolSource<'_>, SymbolKey>::new(|s, _| {
         s.doc
             .symbols
@@ -547,6 +550,7 @@ fn symbol_source(inputs: SymbolSource<'_>) -> PresetSource<'_, SymbolKey> {
             .collect()
     })
     .thumb(|s, cx, rect, info| paint_symbol(cx, rect, s.doc, s.keys, &info.key.name));
+    let fns = if in_place { fns.can_rename(|_, _| true) } else { fns.can_rename(|_, _| false) };
     PresetSource::new(inputs, fns)
 }
 
@@ -574,12 +578,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let keys = document_symbols(&doc, revision);
-    let sel = current(app);
-    let marked = marked(app);
+    let mut sel = current(app);
+    let mut marked = marked(app);
     let inst = has_instances_selected(app);
     let linked = linked_symbols(app);
     let key = |name: &str| SymbolKey { doc: uid, reverts, name: name.to_string() };
-    let source = symbol_source(SymbolSource { uid, reverts, revision, doc: &doc, keys: &keys });
+    let (view, zoom) = app.ui.symbols_view.preset();
+    // A tile shows no name, so only the lists rename in place. Thumbnail View and the lists keep their own browser
+    // state, so a rename open in a row does not move into a tile.
+    let in_place = view == PresetView::List;
+    let source = symbol_source(SymbolSource { uid, reverts, revision, doc: &doc, keys: &keys }, in_place);
     // The symbols drawn selected: the ones Select All Unused picked, which further picks change,
     // else the current one.
     let (mut selection, select) = if marked.is_empty() {
@@ -587,8 +595,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else {
         (Selection::new(marked.iter().map(|name| key(name)).collect(), None, None), SelectMode::Multi)
     };
-    let (view, zoom) = app.ui.symbols_view.preset();
-    let browser_id = ui.make_persistent_id("symbols-browser");
+    let browser_id = ui.make_persistent_id(("symbols-browser", in_place));
     let list = PresetBrowser::<SymbolKey>::list_id(browser_id);
     // A symbol dragged from this panel's list, of the contents of the document it shows.
     let ours = move |drag: &ListDrag<SymbolKey>| drag.list == list && (drag.grabbed.doc, drag.grabbed.reverts) == (uid, reverts);
@@ -642,6 +649,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let dropped = list.output.dropped.take().map(|drag| (drag, list.output.mods));
         (dropped, list.inner.take().flatten().map(|out| out.events).unwrap_or_default())
     });
+    let renamed = if in_place { None } else { renamed_preset(ui, browser_id, &source) };
     let footer = footer.into_inner();
     if let Some(opener) = footer.as_ref().and_then(|out| out.responses.get(AT_LIBRARY)) {
         Menu::new(tl!(SymbolLibraries::MENU))
@@ -691,10 +699,25 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         run_reported(app, "symbol.update", params);
                     }
                 }
+                // A rename begun in another document, or before File › Revert, is not one of this list's symbols.
+                PresetEvent::Rename { key, text, .. } if (key.doc, key.reverts) == (uid, reverts) => {
+                    if let Some(name) = rename(app, &key.name, &text) {
+                        // The click elsewhere that ended the rename may press a footer button or change the selection.
+                        for target in marked.iter_mut().chain(&mut sel).filter(|target| **target == key.name) {
+                            target.clone_from(&name);
+                        }
+                        for held in selection.items.iter_mut().chain(&mut selection.lead).chain(&mut selection.anchor).filter(|held| **held == key) {
+                            held.name.clone_from(&name);
+                        }
+                    }
+                }
                 PresetEvent::Menu { target, command, .. } => item_command(app, &target.name, &command),
                 _ => {}
             }
         }
+    }
+    if let Some(key) = renamed {
+        run_reported(app, "ui.symbolOptions", json!({ "edit": true, "name": key.name }));
     }
     let Some(out) = footer else { return };
     match &out.dropped {
@@ -765,6 +788,32 @@ fn pick(app: &mut VectorcraftApp, name: &str) {
     set_picks(app, vec![]);
     if current(app).as_deref() != Some(name) {
         run_reported(app, "symbol.setCurrent", json!({ "name": name }));
+    }
+}
+
+/// Renames the symbol `from` to `to` and gives the name it has then; a symbol Select All Unused picked stays picked.
+fn rename(app: &mut VectorcraftApp, from: &str, to: &str) -> Option<String> {
+    let name = match app.run("symbol.options", json!({ "name": from, "newName": to })) {
+        Ok(out) => out["name"].as_str()?.to_string(),
+        Err(e) => {
+            app.status(e);
+            return None;
+        }
+    };
+    renamed(app, from, &name);
+    Some(name)
+}
+
+/// Keeps the symbol `from` of the active document among its picked symbols by its new name `to`, once it has been
+/// renamed.
+pub(crate) fn renamed(app: &mut VectorcraftApp, from: &str, to: &str) {
+    let uid = app.session.active().map(|st| st.uid);
+    let (of, picks) = &mut app.ui.symbol_picks;
+    // Picks of another document stay as they are.
+    if Some(*of) == uid {
+        for picked in picks.iter_mut().filter(|picked| *picked == from) {
+            *picked = to.to_string();
+        }
     }
 }
 
@@ -939,7 +988,19 @@ fn marked(app: &VectorcraftApp) -> Vec<String> {
     if *of != st.uid {
         return vec![];
     }
-    picks.iter().filter(|m| st.doc.symbols.iter().any(|s| s.name == **m)).cloned().collect()
+    // A few names are often found near the start of the list, without allocating an index.
+    if picks.len() <= 8 {
+        return picks.iter().filter(|m| st.doc.symbols.iter().any(|s| s.name == **m)).cloned().collect();
+    }
+    // Index the picks rather than the document, and stop as soon as every picked name is found.
+    let mut missing: HashSet<&str> = picks.iter().map(String::as_str).collect();
+    for symbol in &st.doc.symbols {
+        missing.remove(symbol.name.as_str());
+        if missing.is_empty() {
+            return picks.clone();
+        }
+    }
+    picks.iter().filter(|name| !missing.contains(name.as_str())).cloned().collect()
 }
 
 /// Picks the symbols `names` of the active document, as Select All Unused does; none clears the

@@ -3500,6 +3500,97 @@ fn a_pattern_whose_art_reaches_past_its_tile_is_written_as_its_tiles() {
     assert!(!program(&doc).contains("%AI3_BeginPattern"));
 }
 
+/// A symbol instance in a pattern's tile is measured by its symbol's art: the pattern is written as
+/// a definition when that art is within the tile, and as its tiles when it reaches past it or when
+/// the instance adds a stroke that does.
+#[test]
+fn a_pattern_with_an_instance_is_defined_only_when_the_symbols_art_fits_the_tile() {
+    let fits = Rect::new(0.0, 0.0, 25.0, 25.0);
+    for (art, stroked, defined) in [(fits, false, true), (Rect::new(-10.0, -10.0, 40.0, 10.0), false, false), (fits, true, false)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let leaf = square(&mut doc, art, Color::rgb(1.0, 0.0, 0.0));
+        doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(leaf), dynamic: true });
+        let mut placed = instance(&mut doc, "Leaf", Affine::translate((15.0, 15.0)));
+        if stroked {
+            let stroke = Some(solid(Color::rgb(0.0, 0.0, 1.0)));
+            placed.extras_mut().symbol_overrides = vec![vectorcraft_doc::SymbolOverride { stroke, ..Default::default() }];
+        }
+        let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(placed)]);
+        tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        doc.patterns.push(tile);
+        let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+        put(&mut doc, n);
+        assert_eq!(program(&doc).contains("%AI3_BeginPattern"), defined, "{art:?} {stroked}");
+        if !defined {
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{art:?} {stroked}: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{art:?} {stroked}: {:?}", out.warnings);
+            let red = paint(&solid(Color::rgb(1.0, 0.0, 0.0)));
+            let mut found = false;
+            read_back(&doc).walk(|n| found |= n.appearance.items.iter().any(|i| paint(i.paint()) == red));
+            assert!(found, "{art:?} {stroked}: the tiles' red art is missing");
+        }
+    }
+}
+
+/// A brushed stroke in a pattern's tile, drawn there or in a symbol's art, is measured by its
+/// brush's art: the pattern is written as a definition when that art is within the tile, and as its
+/// tiles when it reaches past it, even when the brushed stroke is a hidden group member.
+#[test]
+fn a_pattern_with_a_brushed_stroke_is_defined_only_when_the_brushs_art_fits_the_tile() {
+    for (size, in_symbol, hidden) in [(10.0, false, false), (60.0, false, false), (10.0, true, false), (60.0, true, false), (60.0, false, true)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let art = square(&mut doc, Rect::new(0.0, 0.0, size, size), LEAF);
+        let scatter = vectorcraft_brush::Scatter {
+            art,
+            size: (100.0, 100.0),
+            spacing: (50.0, 50.0),
+            scatter: (0.0, 0.0),
+            rotation: (0.0, 0.0),
+            colorization: vectorcraft_brush::Colorization::None,
+            ..Default::default()
+        };
+        let brush = vectorcraft_brush::Brush { name: "Scattered".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) };
+        vectorcraft_brush::store(&mut doc, &[brush]);
+        let look = Appearance::basic(Paint::None, solid(Color::BLACK), 1.0);
+        let mut drawn = Node::path(doc.alloc_id(), shapes::line((10.0, 20.0).into(), (30.0, 20.0).into()), look);
+        drawn.appearance.stroke_mut().unwrap().brush = Some("Scattered".into());
+        if in_symbol {
+            doc.symbols.push(Symbol { name: "Leaf".into(), art: Arc::new(drawn), dynamic: false });
+            drawn = instance(&mut doc, "Leaf", Affine::IDENTITY);
+        }
+        if hidden {
+            drawn.visible = false;
+            drawn = Node::group(doc.alloc_id(), vec![Arc::new(drawn)]);
+        }
+        let mut tile = vectorcraft_doc::PatternDef::new("Leaves", vec![Arc::new(drawn)]);
+        tile.tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+        doc.patterns.push(tile);
+        let fill = FillLayer::new(Paint::Pattern { pattern: "Leaves".into(), xf: Affine::IDENTITY });
+        let n = painted(&mut doc, shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), vec![AppearanceItem::Fill(fill)]);
+        put(&mut doc, n);
+        assert_eq!(program(&doc).contains("%AI3_BeginPattern"), size == 10.0, "{size} {in_symbol} {hidden}");
+        if size != 10.0 {
+            let out = export_ai_editing(&doc, &opts()).unwrap();
+            assert!(out.warnings.iter().any(|w| w == writer::PATTERNS), "{size} {in_symbol} {hidden}: {:?}", out.warnings);
+            assert!(!out.warnings.iter().any(|w| w == writer::PATTERN_TILES), "{size} {in_symbol} {hidden}: {:?}", out.warnings);
+            let back = read_back(&doc);
+            let art = back.layers[0].children().unwrap();
+            assert!(
+                matches!(art.as_slice(), [n] if matches!(&n.kind, NodeKind::Group { children, .. } if children.len() > 1)),
+                "{size} {in_symbol} {hidden}: {art:?}"
+            );
+            if !hidden {
+                let leaf = paint(&solid(LEAF));
+                let mut found = false;
+                back.walk(|n| found |= n.appearance.items.iter().any(|i| paint(i.paint()) == leaf));
+                assert!(found, "{size} {in_symbol}: the tiles' brush art is missing");
+            }
+        }
+    }
+}
+
 /// An image in a pattern's tile reads back where it was: the tile's images are written about the
 /// canvas point of art space's origin, and the header marks them so the reader takes them that way.
 #[test]
@@ -5926,6 +6017,58 @@ fn insert_aki_comes_back() {
         t.runs[0].style.underline = true;
     }
     assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+}
+
+/// Type with its kerning at 0 or optical comes back with it: such a run writes key 11 as 0 or 2, a
+/// run with the font's own kerning writes none, and nothing is reported. Any other kerning value is
+/// reported, and the run writes no key 11. A run with both a value of 0 and Optical is written as 0
+/// and reported.
+#[test]
+fn kerning_turned_off_or_optical_comes_back() {
+    use vectorcraft_doc::{CharStyle, TextObject, TextRun};
+    let plain = style(40.0, Color::BLACK);
+    let off = CharStyle { kerning: Some(0.0), ..plain.clone() };
+    let optical = CharStyle { optical_kerning: true, ..plain.clone() };
+    let mut doc = Document::new(400.0, 200.0);
+    let layer = doc.layers[0].id;
+    for (y, runs) in [(50.0, vec![("AV", &off), ("AV", &plain)]), (120.0, vec![("AVA", &optical)])] {
+        let mut t = TextObject::point(craft_geom::Point::new(20.0, y), "", plain.clone());
+        t.runs = runs.into_iter().map(|(text, st)| TextRun::new(text, st.clone())).collect();
+        let n = text_node(&mut doc, t);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    same_lines(&type_lines(&back), &type_lines(&doc));
+    let texts = |d: &Document| -> Vec<TextObject> {
+        d.layers[0].children().unwrap().iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some((**t).clone()) } else { None }).collect()
+    };
+    let kernings: Vec<Vec<_>> =
+        texts(&back).iter().map(|t| t.runs.iter().map(|r| (r.text.clone(), r.style.kerning, r.style.optical_kerning)).collect()).collect();
+    let run = |text: &str, kerning: Option<f64>, optical: bool| (text.to_string(), kerning, optical);
+    assert_eq!(kernings, [vec![run("AV", Some(0.0), false), run("AV", None, false)], vec![run("AVA", None, true)]]);
+    let origins = |t: &TextObject| {
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().map(|g| (r3(g.origin.x), r3(g.origin.y))).collect::<Vec<_>>()
+    };
+    for (written, read) in texts(&doc).iter().zip(&texts(&back)) {
+        assert_eq!(origins(read), origins(written), "{:?}", written.plain_text());
+    }
+    let decoded = text_document(&program(&doc));
+    assert_eq!((decoded.matches("/11 0 ").count(), decoded.matches("/11 2 ").count()), (1, 1), "{decoded}");
+    // A value other than 0 is left out, with Optical under it, and a 0 takes the place of Optical;
+    // each is reported.
+    for (kerning, optical, read) in [(-80.0, false, None), (-80.0, true, None), (0.0, true, Some(0.0))] {
+        let mut lossy = doc.clone();
+        let id = lossy.layers[0].children().unwrap()[0].id;
+        if let Some(NodeKind::Text(t)) = lossy.node_mut(id).map(|n| &mut n.kind) {
+            t.runs[0].style.kerning = Some(kerning);
+            t.runs[0].style.optical_kerning = optical;
+        }
+        assert_eq!(export_ai_editing(&lossy, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES], "{kerning} {optical}");
+        let first = texts(&read_back(&lossy))[0].runs[0].style.clone();
+        assert_eq!((first.kerning, first.optical_kerning), (read, false), "{kerning} {optical}");
+    }
 }
 
 /// Character Rotation comes back on each run, either way, and a run without it stays upright, with
@@ -14042,6 +14185,126 @@ fn a_large_canvas_path_keeps_its_stroke_weight_and_dashes_read_alone() {
     assert!((dash.offset - 3.0).abs() < 1e-6, "{dash:?}");
 }
 
+/// An ordinary mask's link flag does not change its artwork's original size.
+#[test]
+fn opacity_masks_keep_their_size_when_large_canvas_editing_data_is_read_alone() {
+    let bounds = Rect::new(12.0, 16.0, 40.0, 36.0);
+    for large in [false, true] {
+        for linked in [true, false] {
+            let mut doc = Document::new(200.0, 100.0);
+            if large {
+                doc = on_large_canvas(doc);
+            }
+            let mut owner = square(&mut doc, Rect::new(0.0, 0.0, 100.0, 80.0), Color::BLACK);
+            let mask = rect_mask(doc.alloc_id().0, bounds, solid(Color::WHITE), true, false, linked);
+            owner.extras_mut().mask = Some(Box::new(mask));
+            put(&mut doc, owner);
+
+            let back = read_back(&doc);
+            let object = &back.layers[0].children().unwrap()[0];
+            let mask = object.extras().mask.as_deref().unwrap();
+            let got = mask.art.visual_bounds().unwrap();
+            assert_eq!(mask.linked, linked);
+            assert!(
+                [got.x0 - bounds.x0, got.y0 - bounds.y0, got.x1 - bounds.x1, got.y1 - bounds.y1].into_iter().all(|d| d.abs() < 1e-4),
+                "large canvas: {large}, linked: {linked}, mask bounds: {got:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn large_canvas_masks_keep_shifted_placement_in_expanded_art_and_beside_the_page() {
+    let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+    let origin = craft_geom::Vec2::new(40.0, 10.0);
+    doc.artboards[0].rect = doc.artboards[0].rect + origin;
+    let shape = Rect::new(0.0, 0.0, 100.0, 80.0);
+    let ordinary = Rect::new(12.0, 16.0, 40.0, 36.0);
+    let symbol_mask = Rect::new(57.0, 16.0, 85.0, 36.0);
+    let mut owner = square(&mut doc, shape + origin, Color::BLACK);
+    owner.name = Some("Ordinary masked art".into());
+    let mask = rect_mask(doc.alloc_id().0, ordinary + origin, solid(Color::WHITE), true, false, false);
+    owner.extras_mut().mask = Some(Box::new(mask));
+    put(&mut doc, owner);
+
+    let mut member = square(&mut doc, shape, Color::BLACK);
+    let mask = rect_mask(doc.alloc_id().0, symbol_mask + origin, solid(Color::WHITE), true, false, false);
+    member.extras_mut().mask = Some(Box::new(mask));
+    doc.symbols.push(Symbol { name: "Masked symbol".into(), art: Arc::new(member), dynamic: false });
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Masked symbol".into(), xf: Affine::translate(origin) });
+    put(&mut doc, instance);
+
+    let (private, _) = private_data(&doc, &opts()).unwrap();
+    let standalone = crate::ai_alone(&private.data).unwrap().0;
+    // The PDF presents the two clipped black areas at the artboard's origin.
+    let mut page = Document::new(20_000.5, 100.0);
+    for bounds in [ordinary, symbol_mask] {
+        let painted = square(&mut page, bounds, Color::BLACK);
+        put(&mut page, painted);
+    }
+    let (reconciled, notes, layered) = crate::layered_ai(&private.data, page, vec![], false, false, 1.0).unwrap();
+    assert!(layered, "{notes:?}");
+
+    // EPS printing approximates opacity masks. Explicitly request the editing copy so its
+    // placement can be checked even when it differs from the ordinary printing program.
+    let region = doc.artboards[0].rect;
+    let (editing, _) = crate::eps_editing_data(&doc, &opts(), region).unwrap();
+    let eps_options = crate::EpsOptions {
+        region,
+        origin: craft_geom::Point::new(region.x0, region.y1),
+        preview: crate::Preview::None,
+        editing: Some(editing),
+        ..crate::EpsOptions::default()
+    };
+    let eps = crate::export(&doc, &eps_options, None, None).unwrap();
+    assert!(crate::native(&eps.bytes).is_none());
+    let imported = crate::import_trusting(&eps.bytes, true, true).unwrap();
+    assert!(!imported.preview);
+
+    for (route, document) in [("editing data", standalone), ("PDF reconciliation", reconciled), ("editable EPS", imported.document)] {
+        let mut boxes = vec![];
+        document.layers[0].walk(&mut |node| {
+            assert!(!node.extras().compact_unlinked_mask);
+            if let Some(mask) = node.extras().mask.as_ref() {
+                assert!(!mask.linked);
+                assert!(!mask.art.extras().compact_unlinked_mask);
+                boxes.push(mask.art.geometric_bounds().unwrap());
+            }
+        });
+        assert_eq!(boxes.len(), 2, "{route}");
+        for (got, expected) in boxes.into_iter().zip([ordinary, symbol_mask]) {
+            assert!(
+                got.contains_rect(expected.inflate(-0.001, -0.001)) && expected.inflate(0.001, 0.001).contains_rect(got),
+                "{route}: {got:?} vs {expected:?}"
+            );
+        }
+        assert_eq!(document.symbols[0].art.extras().mask.as_ref().unwrap().art.geometric_bounds(), Some(symbol_mask + origin), "{route}");
+    }
+}
+
+/// Fallback tiles already map their masks from pattern space to layer space.
+#[test]
+fn large_canvas_fallback_pattern_masks_keep_their_relative_size() {
+    let mut doc = on_large_canvas(Document::new(200.0, 100.0));
+    let mut tile = square(&mut doc, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    tile.extras_mut().mask = Some(Box::new(rect_mask(doc.alloc_id().0, Rect::new(2.0, 2.0, 8.0, 8.0), solid(Color::WHITE), true, false, false)));
+    let mut pattern = vectorcraft_doc::PatternDef::new("Brick", vec![Arc::new(tile)]);
+    pattern.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    doc.patterns.push(pattern);
+    let mut painted = square(&mut doc, Rect::new(0.0, 0.0, 30.0, 30.0), Color::BLACK);
+    painted.appearance = Appearance::basic(Paint::Pattern { pattern: "Brick".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+    put(&mut doc, painted);
+    let back = read_back(&doc);
+    let mut widths = vec![];
+    back.layers[0].walk(&mut |n| {
+        if let Some(mask) = n.extras().mask.as_ref() {
+            widths.push(mask.art.geometric_bounds().unwrap().width());
+        }
+    });
+    assert!(!widths.is_empty());
+    assert!(widths.iter().all(|w| (*w - 6.0).abs() < 1e-4), "{widths:?}");
+}
+
 /// On a large canvas, the unlinked opacity mask of a graph design's copy and the unlinked mask in
 /// that mask's art come back on the copy at their size, for a graph on a layer and one in the art
 /// of a linked opacity mask.
@@ -16460,8 +16723,8 @@ fn blends_write_the_same_bytes_again() {
 
 /// Blends the reader wouldn't read back as they are are written as their steps with a warning, as
 /// many as the PDF part draws, each where it draws it. Each is changed from a blend that comes back
-/// live by one thing: easing, a color shift, start points, a kept contour start other than the one
-/// the keys match best (a kept start that is the best one comes back live), an opacity mask, an
+/// live by one thing: easing, a color shift, Fill to Stroke as Rings, start points, a kept contour
+/// start other than the one the keys match best (a kept start that is the best one comes back live), an opacity mask, an
 /// effect or a fill of its own; more objects than the reader lays out for one blend (5,006); a key that is type; a key
 /// with a width profile, two fills, a hidden stroke or a gradient stroke, a drop shadow, a Lab
 /// color, an opacity mask, a fill at half opacity or in Multiply, or a stroke under its fill (which
@@ -16519,6 +16782,7 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
         ("live", Box::new(live)),
         ("easing", Box::new(with_spec(|s| s.ease = BlendEase { kind: BlendEaseType::InOut, ramp: 0.5 }))),
         ("color shift", Box::new(with_spec(|s| s.color_shift = 30.0))),
+        ("Fill to Stroke as Rings", Box::new(with_spec(|s| s.rings = true))),
         ("start points", Box::new(with_spec(|s| s.starts = vec![Some(1), None]))),
         ("a kept contour start other than the best one", Box::new(with_spec(|s| s.matches = stored_start(1)))),
         ("live", Box::new(with_spec(|s| s.matches = stored_start(0)))),
