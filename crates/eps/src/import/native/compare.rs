@@ -13,16 +13,23 @@ fn as_printed(doc: &Document) -> Option<Box<Document>> {
     without_undrawn(doc, false)
 }
 
-/// `doc` with the layers its page doesn't draw hidden, when it has any: the template layers, and the
-/// other layers that don't print unless the page draws those (`non_printing`). On the heap: drawing
-/// the layers can read the files placed in them, which are drawn and compared in turn.
+/// Does the page draw `n` as far as its layer settings go? It draws no template layer, and the other
+/// layers that don't print only where `non_printing` ([`Frame::non_printing`]).
+pub(super) fn on_page(n: &Node, non_printing: bool) -> bool {
+    match n.kind {
+        NodeKind::Layer { template, printable, .. } => !template && (printable || non_printing),
+        _ => true,
+    }
+}
+
+/// `doc` with the layers its page doesn't draw ([`on_page`]) hidden, when it has any. On the heap:
+/// drawing the layers can read the files placed in them, which are drawn and compared in turn.
 #[inline(never)]
 fn without_undrawn(doc: &Document, non_printing: bool) -> Option<Box<Document>> {
     fn hide(nodes: &mut [Arc<Node>], non_printing: bool) -> bool {
         let mut any = false;
-        for n in nodes {
-            let NodeKind::Layer { template, printable, .. } = n.kind else { continue };
-            if n.visible && (template || !(printable || non_printing)) {
+        for n in nodes.iter_mut().filter(|n| matches!(n.kind, NodeKind::Layer { .. })) {
+            if n.visible && !on_page(n, non_printing) {
                 Arc::make_mut(n).visible = false;
                 any = true;
             } else if let Some(c) = Arc::make_mut(n).children_mut() {
@@ -479,7 +486,8 @@ pub(super) struct PageView {
     samples: u32,
     layers: vectorcraft_render::Renderer,
     flowed_paths: FlowedPaths,
-    include_non_printing: bool,
+    /// As the frame's.
+    non_printing: bool,
     /// The drawings of the last [`KEPT_DOCUMENTS`] documents weighed, the last one weighed last (the
     /// import weighs two readings of a file back and forth).
     drawn: Vec<Drawn>,
@@ -533,7 +541,7 @@ impl PageView {
             samples,
             layers: vectorcraft_render::Renderer::new(),
             flowed_paths: FlowedPaths::default(),
-            include_non_printing: false,
+            non_printing: frame.non_printing,
             drawn: vec![],
             without: vec![],
             draws: 0,
@@ -545,18 +553,9 @@ impl PageView {
         self
     }
 
-    pub(super) fn with_non_printing(mut self, include: bool) -> Self {
-        self.include_non_printing = include;
-        self
-    }
-
-    pub(super) fn includes_non_printing(&self) -> bool {
-        self.include_non_printing
-    }
-
     /// `doc` with only the layers the page was written with showing, when others show.
     fn page_layers(&self, doc: &Document) -> Option<Box<Document>> {
-        without_undrawn(doc, self.include_non_printing)
+        without_undrawn(doc, self.non_printing)
     }
 
     /// The areas in the layers' document that the pages are compared on: `rb` for the first page,
@@ -1440,7 +1439,8 @@ mod tests {
     /// A frame of `page`'s `areas`, each its own artboard.
     fn frame_of<'a>(page: &'a Document, areas: &[Rect]) -> Frame<'a> {
         let first = areas[0];
-        Frame { page, page_rect: first, rect: first, whole: false, pages: vec![], more: areas[1..].iter().map(|r| (*r, *r)).collect() }
+        let more = areas[1..].iter().map(|r| (*r, *r)).collect();
+        Frame { page, page_rect: first, rect: first, whole: false, pages: vec![], more, non_printing: false }
     }
 
     /// Type on a template layer, or at 0% opacity by the layer around it, isn't on the page: a
@@ -1468,8 +1468,8 @@ mod tests {
         let area = Rect::new(0.0, 0.0, 100.0, 100.0);
         for (layers, what) in [(&as_template, "template"), (&clear, "clear")] {
             for non_printing in [false, true] {
-                let frame = frame_of(&page, &[area]);
-                let mut view = PageView::new(&frame).with_non_printing(non_printing);
+                let frame = Frame { non_printing, ..frame_of(&page, &[area]) };
+                let mut view = PageView::new(&frame);
                 let diff = view.difference_on_every_page(layers, area, false);
                 assert!(diff.solid > MAX_SOLID_DIFFERENCE, "{what} layer: the square isn't on the page: {}", diff.solid);
             }

@@ -1,6 +1,6 @@
 use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
-    comparison_samples, pixels_compared,
+    comparison_samples, on_page, pixels_compared,
 };
 use super::plan::{
     FlowedPathMatches, StoryReads, made_only, make_slots, only_empty_points_missing, plan, readable_all, same_page_characters, spelling,
@@ -75,6 +75,16 @@ pub(super) struct Frame<'a> {
     /// artboard (as many as [`MAX_PIXELS_COMPARED`] allows): the layers are compared with them as
     /// with the first.
     pub(super) more: Vec<(Rect, Rect)>,
+    /// The page draws the layers that show and don't print ([`Page::ExportedArt`]).
+    pub(super) non_printing: bool,
+}
+
+#[cfg(test)]
+impl<'a> Frame<'a> {
+    /// The one page of `page` on `rect`, in the same place in the layers' document.
+    pub(super) fn alone(page: &'a Document, rect: Rect) -> Self {
+        Self { page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![], non_printing: false }
+    }
 }
 
 /// The document of the editing copy `data`, with the text (and strokes round it) of `visible`, the
@@ -598,7 +608,7 @@ pub(super) fn build_weighing(
             }
             drop_guides_off_boards(&mut doc);
         }
-        frame = Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, more });
+        frame = Some(Frame { page: visible, page_rect, rect, whole, pages: page_moves, more, non_printing: page.includes_non_printing() });
     }
     let mut infos = vec![];
     collect_slots(&doc.layers, true, &mut infos);
@@ -733,7 +743,7 @@ pub(super) fn build_weighing(
     }
     match frame {
         Some(frame) => {
-            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_non_printing(page.includes_non_printing());
+            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths);
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
@@ -1160,13 +1170,17 @@ fn page_for(bounds: Rect, pages: &[Rect]) -> usize {
     best.0
 }
 
-fn collect_live(node: &Node, unread: &BTreeSet<NodeId>, live: &mut Vec<Rect>) {
-    if !node.visible || unread.contains(&node.id) {
+/// The bounds of what the page draws of `node`, the objects in `unread` left out. Art the page
+/// doesn't draw (hidden, at 0% opacity, on a layer it leaves out ([`on_page`]), or a guide) has no
+/// copy in the page's art. `non_printing` as in [`Frame`].
+fn collect_live(node: &Node, unread: &BTreeSet<NodeId>, non_printing: bool, live: &mut Vec<Rect>) {
+    let undrawn = !node.visible || node.opacity <= 0.0 || !on_page(node, non_printing) || matches!(node.kind, NodeKind::Path { guide: true, .. });
+    if undrawn || unread.contains(&node.id) {
         return;
     }
     if let Some(children) = node.children() {
         for child in children {
-            collect_live(child, unread, live);
+            collect_live(child, unread, non_printing, live);
         }
     } else if let Some(bounds) = node.visual_bounds() {
         live.push(bounds);
@@ -1389,7 +1403,7 @@ fn replace_unread(
     let unread_ids: BTreeSet<NodeId> = unread.iter().map(|(id, _)| *id).collect();
     let mut live = Vec::new();
     for layer in &doc.layers {
-        collect_live(layer, &unread_ids, &mut live);
+        collect_live(layer, &unread_ids, frame.non_printing, &mut live);
     }
     live.sort_by(|a, b| a.x0.total_cmp(&b.x0));
 
@@ -1552,17 +1566,15 @@ fn keep_differing(
     shown: &[Vec<Arc<Node>>],
     reflow: bool,
 ) -> Option<(Document, Vec<String>)> {
-    /// The top-level objects that show and print (the outermost objects under a layer or
+    /// The top-level objects that the page draws (the outermost objects under a layer or
     /// sublayer), none at 0% opacity or in a layer at 0% opacity, with the name of that layer or
-    /// sublayer as the Layers panel shows it and their bounds.
-    fn top_level(nodes: &[Arc<Node>], layer: &str, include_non_printing: bool, out: &mut Vec<(String, NodeId, Rect)>) {
-        for n in nodes.iter().filter(|n| n.visible && n.opacity > 0.0) {
+    /// sublayer as the Layers panel shows it and their bounds. `non_printing` as in [`Frame`].
+    fn top_level(nodes: &[Arc<Node>], layer: &str, non_printing: bool, out: &mut Vec<(String, NodeId, Rect)>) {
+        for n in nodes.iter().filter(|n| n.visible && n.opacity > 0.0 && on_page(n, non_printing)) {
             match &n.kind {
-                NodeKind::Layer { template: true, .. } if include_non_printing => {}
-                NodeKind::Layer { printable: false, .. } if !include_non_printing => {}
                 NodeKind::Layer { .. } => {
                     let name = Some(n.display_name()).filter(|name| !name.is_empty()).unwrap_or_else(|| format!("<{}>", n.kind_label()));
-                    top_level(n.children().map_or(&[], Vec::as_slice), &name, include_non_printing, out);
+                    top_level(n.children().map_or(&[], Vec::as_slice), &name, non_printing, out);
                 }
                 NodeKind::Path { guide: true, .. } => {}
                 _ => {
@@ -1581,7 +1593,7 @@ fn keep_differing(
         return None;
     }
     let mut objects = vec![];
-    top_level(&doc.layers, "", view.includes_non_printing(), &mut objects);
+    top_level(&doc.layers, "", frame.non_printing, &mut objects);
     let pages = view.regions(frame.rect);
     objects.retain(|(_, _, b)| pages.iter().any(|page| !b.intersect(*page).is_zero_area()));
     if regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS {
@@ -2541,13 +2553,13 @@ const PAGE_TYPE_AS_OUTLINES: &str = "text objects of the page are outlines on th
 /// How much more of the page (0 to 1) the layers may differ without a text object and still look no worse.
 const UNSEEN_MARGIN: f64 = 5e-5;
 
-/// Clear the marks in `nodes` and say which marked objects show and print, by id. An `exported` page
-/// is one VectorCraft wrote ([`Page::ExportedArt`]), which has neither template layers nor what is at
-/// 0% opacity, itself or by an object or layer around it.
+/// Clear the marks in `nodes` and say which marked objects show and print, by id: none on a template
+/// layer, which no page draws. An `exported` page is one VectorCraft wrote ([`Page::ExportedArt`]),
+/// which doesn't have what is at 0% opacity, itself or by an object or layer around it.
 fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, exported: bool, found: &mut Vec<(NodeId, Option<Rect>)>) {
     for n in nodes {
-        let shown = shown && n.visible && !(exported && (n.is_template() || n.opacity <= 0.0));
-        let prints = prints && !matches!(n.kind, NodeKind::Layer { printable: false, .. });
+        let shown = shown && n.visible && !(exported && n.opacity <= 0.0);
+        let prints = prints && on_page(n, false);
         if let Some(name) = n.name.as_deref().and_then(|m| m.strip_prefix(MADE)) {
             if shown && prints {
                 found.push((n.id, n.visual_bounds()));
@@ -3113,7 +3125,7 @@ fn spelled_by_page(n: &Node, page: &[(Rect, String)], used: &mut [bool]) -> bool
 /// document (see [`compare`]).
 pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Document, reflow: bool) -> usize {
     let mut found = vec![];
-    unmark(&mut doc.layers, true, true, view.includes_non_printing(), &mut found);
+    unmark(&mut doc.layers, true, true, frame.non_printing, &mut found);
     if found.is_empty() || found.len() > MAX_WEIGHED {
         return 0;
     }
@@ -3685,7 +3697,7 @@ mod candidate_tests {
         page.insert(Some(page.layers[0].id), 0, image).unwrap();
 
         let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let frame = Frame::alone(&page, rect);
         let kinds = replace_unread(
             &mut doc,
             &frame,
@@ -3730,6 +3742,7 @@ mod candidate_tests {
             whole: false,
             pages: vec![(first, Affine::IDENTITY), (second, Affine::IDENTITY)],
             more: vec![],
+            non_printing: false,
         };
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object lies on more than one artboard");
@@ -3751,7 +3764,7 @@ mod candidate_tests {
         );
         page.insert(Some(page.layers[0].id), 0, art).unwrap();
         let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let frame = Frame::alone(&page, rect);
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object lies on an artboard that has no page");
 
@@ -3782,7 +3795,7 @@ mod candidate_tests {
         );
         page.insert(Some(page.layers[0].id), 0, art).unwrap();
         let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let frame = Frame::alone(&page, rect);
         let result = replace_unread(
             &mut doc,
             &frame,
@@ -3820,7 +3833,7 @@ mod candidate_tests {
             page.insert(Some(page.layers[0].id), page.layers[0].children().unwrap().len(), art).unwrap();
         }
         let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let frame = Frame::alone(&page, rect);
         let kinds = replace_unread(
             &mut doc,
             &frame,
@@ -3861,7 +3874,7 @@ mod candidate_tests {
             page.insert(Some(page.layers[0].id), page.layers[0].children().unwrap().len(), art).unwrap();
         }
         let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let frame = Frame::alone(&page, rect);
         let result = replace_unread(&mut doc, &frame, &[(id, vec!["placed files".into()])], &[], &BTreeSet::new(), &mut BTreeSet::new());
         assert_eq!(result.unwrap_err(), "an unread object's appearance is not identifiable in the page art");
     }
@@ -3891,7 +3904,7 @@ mod candidate_tests {
             page.insert(Some(page.layers[0].id), page.layers[0].children().unwrap().len(), art).unwrap();
         }
         let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let frame = Frame::alone(&page, rect);
         let unread = [(first, vec!["placed files".into()]), (second, vec!["placed files".into()])];
         let mut one_box_doc = doc.clone();
         let kinds = replace_unread(&mut doc, &frame, &unread, &[(second, Rect::new(50.0, 50.0, 60.0, 60.0))], &BTreeSet::new(), &mut BTreeSet::new())
@@ -3931,7 +3944,7 @@ mod candidate_tests {
             page.insert(Some(page.layers[0].id), page.layers[0].children().unwrap().len(), art).unwrap();
         }
         let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let frame = Frame::alone(&page, rect);
         let unread = [(id, vec!["placed files".into()])];
         let mut shown: Vec<Vec<Arc<Node>>> = nodes.iter().map(|n| vec![Arc::clone(n)]).collect();
         let taken = take_unread_type(&doc, Some(&frame), &unread, &[(id, Rect::new(50.0, 50.0, 60.0, 60.0))], &mut shown);
@@ -4034,7 +4047,7 @@ mod candidate_tests {
             &[Rect::new(10.0, 10.0, 30.0, 30.0), Rect::new(66.0, 10.0, 86.0, 30.0), Rect::new(60.0, 60.0, 80.0, 80.0)],
             &[Rect::new(10.0, 10.0, 30.0, 30.0), Rect::new(60.0, 10.0, 80.0, 30.0), Rect::new(60.0, 60.0, 80.0, 80.0)],
         );
-        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let frame = Frame::alone(&page, rect);
         let mut view = PageView::new(&frame);
         assert!(compare(&frame, &mut view, &doc, false).is_err());
         assert_eq!(held_back(&frame, &mut view, &doc, &drawn, false), BTreeSet::from([drawn[1].0, drawn[2].0]));
@@ -4063,7 +4076,7 @@ mod candidate_tests {
             page.insert(Some(layer), halves.len() + i, n).unwrap();
         }
         let (doc, drawn) = stand_ins(&halves, &halves);
-        let frame = Frame { page: &page, page_rect: rect, rect, whole: false, pages: vec![(rect, Affine::IDENTITY)], more: vec![] };
+        let frame = Frame::alone(&page, rect);
         let mut view = PageView::new(&frame);
         assert_eq!(held_back(&frame, &mut view, &doc, &drawn, false), BTreeSet::from([drawn[1].0]));
         assert!(held_back(&frame, &mut view, &doc, &drawn[1..], false).is_empty());
@@ -4084,7 +4097,7 @@ mod candidate_tests {
     /// The frame of `page`, its 100-point square (`whole`: the page holds all the art that prints).
     fn frame_of(page: &Document, whole: bool) -> Frame<'_> {
         let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
-        Frame { page, page_rect: rect, rect, whole, pages: vec![(rect, Affine::IDENTITY)], more: vec![] }
+        Frame { whole, ..Frame::alone(page, rect) }
     }
 
     /// An envelope of type is held back where the layers with it differ from the page in more of
@@ -4271,10 +4284,10 @@ mod candidate_tests {
         assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY)), "{notes:?}");
     }
 
-    /// An object in a layer at 0% opacity draws nothing: a difference in its box is the visible
-    /// object's around it, which comes in as the page's art.
-    #[test]
-    fn objects_in_a_zero_opacity_layer_are_not_replaced_by_the_page_art() {
+    /// A page that draws a dot in the gap between two rectangles, and layers that have the two
+    /// rectangles in a group and, on a layer "Over" of its own, a larger square at the dot. With the
+    /// ids of that layer and that square.
+    fn page_with_a_dot_under_a_square() -> (Document, Document, NodeId, NodeId) {
         let black = vectorcraft_color::Color::BLACK;
         let (a, b, dot, other) = (
             Rect::new(10.0, 10.0, 20.0, 20.0),
@@ -4282,7 +4295,6 @@ mod candidate_tests {
             Rect::new(27.0, 12.0, 33.0, 18.0),
             Rect::new(70.0, 70.0, 90.0, 90.0),
         );
-        // The page draws a dot in the gap between the two rectangles of the group.
         let page = black_page(&[a, b, dot, other]);
         let mut doc = Document::new(100.0, 100.0);
         let layer = doc.layers[0].id;
@@ -4291,11 +4303,19 @@ mod candidate_tests {
         let children = vec![Arc::new(filled_rect(&mut doc, a, black)), Arc::new(filled_rect(&mut doc, b, black))];
         let group = Node::group(doc.alloc_id(), children);
         doc.insert(Some(layer), 0, group).unwrap();
-        let mut clear = Node::layer(doc.alloc_id(), "Clear", vectorcraft_doc::LayerColor::Preset(0));
-        clear.opacity = 0.0;
-        let clear = doc.insert(None, usize::MAX, clear).unwrap();
-        let unseen = filled_rect(&mut doc, dot.inflate(3.0, 3.0), black);
-        let unseen = doc.insert(Some(clear), 0, unseen).unwrap();
+        let over = Node::layer(doc.alloc_id(), "Over", vectorcraft_doc::LayerColor::Preset(0));
+        let over = doc.insert(None, usize::MAX, over).unwrap();
+        let square = filled_rect(&mut doc, dot.inflate(3.0, 3.0), black);
+        let square = doc.insert(Some(over), 0, square).unwrap();
+        (page, doc, over, square)
+    }
+
+    /// An object in a layer at 0% opacity draws nothing: a difference in its box is the visible
+    /// object's around it, which comes in as the page's art.
+    #[test]
+    fn objects_in_a_zero_opacity_layer_are_not_replaced_by_the_page_art() {
+        let (page, mut doc, clear, unseen) = page_with_a_dot_under_a_square();
+        doc.node_mut(clear).unwrap().opacity = 0.0;
 
         let frame = frame_of(&page, false);
         let mut view = PageView::new(&frame);
@@ -4303,8 +4323,57 @@ mod candidate_tests {
         let Some((kept, notes)) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false) else {
             panic!("the group comes in as the page's art");
         };
-        assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && !n.contains("Clear")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && !n.contains("Over")), "{notes:?}");
         assert_eq!(kept.node(unseen), doc.node(unseen), "the object that draws nothing stays as it was");
+    }
+
+    /// The same for an object the page leaves out for another reason: hidden, at 0% opacity itself,
+    /// a guide, or on a hidden layer, a template layer (its Print setting on too) or, unless the page
+    /// draws those, another layer that doesn't print. On a page that draws the layers that don't
+    /// print, the object on one is the one that differs.
+    #[test]
+    fn objects_the_page_leaves_out_are_not_replaced_by_its_art() {
+        fn set_layer(doc: &mut Document, layer: NodeId, as_template: bool, prints: bool) {
+            let NodeKind::Layer { template, printable, .. } = &mut doc.node_mut(layer).unwrap().kind else { panic!("the fixture must be a layer") };
+            (*template, *printable) = (as_template, prints);
+        }
+        fn set_guide(doc: &mut Document, object: NodeId) {
+            let NodeKind::Path { guide, .. } = &mut doc.node_mut(object).unwrap().kind else { panic!("the fixture must be a path") };
+            *guide = true;
+        }
+        type Change = fn(&mut Document, NodeId, NodeId);
+        let left_out: [(&str, Change, &[bool]); 7] = [
+            ("hidden object", |doc, _, object| doc.node_mut(object).unwrap().visible = false, &[false, true]),
+            ("clear object", |doc, _, object| doc.node_mut(object).unwrap().opacity = 0.0, &[false, true]),
+            ("guide", |doc, _, object| set_guide(doc, object), &[false, true]),
+            ("hidden layer", |doc, layer, _| doc.node_mut(layer).unwrap().visible = false, &[false, true]),
+            ("template layer", |doc, layer, _| set_layer(doc, layer, true, false), &[false, true]),
+            ("template layer set to print", |doc, layer, _| set_layer(doc, layer, true, true), &[false, true]),
+            ("layer that doesn't print", |doc, layer, _| set_layer(doc, layer, false, false), &[false]),
+        ];
+        for (what, change, pages) in left_out {
+            for non_printing in pages.iter().copied() {
+                let (page, mut doc, layer, object) = page_with_a_dot_under_a_square();
+                change(&mut doc, layer, object);
+                let frame = Frame { non_printing, ..frame_of(&page, false) };
+                let mut view = PageView::new(&frame);
+                let Some((kept, notes)) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false) else {
+                    panic!("{what} ({non_printing}): the group comes in as the page's art");
+                };
+                assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && !n.contains("Over")), "{what} ({non_printing}): {notes:?}");
+                assert_eq!(kept.node(object), doc.node(object), "{what} ({non_printing}): the object stays as it was");
+            }
+        }
+
+        let (page, mut doc, layer, object) = page_with_a_dot_under_a_square();
+        set_layer(&mut doc, layer, false, false);
+        let frame = Frame { non_printing: true, ..frame_of(&page, false) };
+        let mut view = PageView::new(&frame);
+        let Some((kept, notes)) = keep_differing(&doc, &frame, &mut view, &BTreeSet::new(), &[], false) else {
+            panic!("the object on the layer that doesn't print comes in as the page's art");
+        };
+        assert!(notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY) && n.ends_with(": Over (1)")), "{notes:?}");
+        assert_ne!(kept.node(object), doc.node(object));
     }
 
     /// The placed files' other placement is weighed on its own: an envelope of type that the layers

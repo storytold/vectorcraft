@@ -2942,7 +2942,11 @@ lies over that copy's other art into the copy's group, unless the file is past t
 A text object on a layer that shows and doesn't print keeps the type the text document makes for it, on that
 layer, even where the page doesn't draw it. The layers are compared with the page as it was written: an EPS
 exported by VectorCraft with `editableEps` draws the visible layers, those that don't print too, and leaves out template
-layers, which come back as template layers; the page of any other EPS is compared with the layers that print. A file whose editing data can't be decompressed or has symbols,
+layers. They come back as template layers when the editing data's header has the comment
+`%%VectorCraftTemplateLayers: Flagged`. In an editable EPS from an earlier version, without that comment, they come back as
+dimmed layers that don't print: when a layer that shows is dimmed and doesn't print, the page is compared with the layers
+that print, otherwise with the visible layers. Such a file opens as its printed page when that comparison fails, for example
+because it also has another visible layer that doesn't print, whose art is on the page. The page of any other EPS is compared with the layers that print. A file whose editing data can't be decompressed or has symbols,
 pattern fills, placed files or anything else the reader doesn't read on a layer that shows, or whose layers look
 different from its page, opens as before: an EPS as its printed page, a `.ai` file from its PDF content (where plain
 groups open ungrouped), with a warning saying why. Layers look different when they draw an object the page doesn't (or
