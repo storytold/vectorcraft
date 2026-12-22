@@ -244,7 +244,8 @@ fn a_raster_moved_with_its_object_charges_its_symbols_once() {
 
 /// A 9-slice instance whose placed art is kept from an earlier frame needs the same room as one
 /// placed for the first time, though its art holds fewer objects than placing it allows for: a
-/// frame draws the same with a renderer that kept the art as with a new one.
+/// frame draws the same with a renderer that kept the art as with a new one. So does a blurred
+/// raster, whether it was made while the art was placed or from the kept art.
 #[test]
 fn a_kept_nine_slice_instance_needs_the_room_of_a_new_one() {
     let mut base = doc();
@@ -259,7 +260,13 @@ fn a_kept_nine_slice_instance_needs_the_room_of_a_new_one() {
     let map = base.symbol_slice_map("Bar", xf).unwrap();
     let (most, count) = (map.most_placed(&art, &base), map.place(&art, &base).count_with_masks() as u64);
     assert!(count < most, "placing makes {count} objects of at most {most}");
-    for effects in [vec![], vec![blur()]] {
+    // One renderer draws every document: the first places the art, and the others draw the art
+    // kept from it. The plain frames use no raster, so the last document's is made from kept art.
+    let mut r = Renderer::new();
+    let kept =
+        |r: &Renderer| -> Vec<Arc<Node>> { r.placed_arts.used_in(r.stamp).filter(|e| e.slice.is_some()).filter_map(|e| e.placed.clone()).collect() };
+    let mut placed: Option<Arc<Node>> = None;
+    for effects in [vec![blur()], vec![], vec![blur()]] {
         let mut d = base.clone();
         let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Bar".into(), xf });
         if !effects.is_empty() {
@@ -268,10 +275,13 @@ fn a_kept_nine_slice_instance_needs_the_room_of_a_new_one() {
         }
         let layer = Some(d.layers[0].id);
         d.insert(layer, usize::MAX, n).unwrap();
-        let mut r = Renderer::new();
         let first = draw(&mut r, &d, most, &plain());
         assert!(first.pixels.iter().any(|&v| v != 0), "{effects:?}: the instance fits");
         let charged = r.symbol_nodes;
+        let art = kept(&r);
+        assert_eq!(art.len(), 1, "{effects:?}: the frame draws art that is kept");
+        assert!(placed.is_none_or(|p| Arc::ptr_eq(&p, &art[0])), "{effects:?}: placed for the first document");
+        placed = Some(art[0].clone());
         let again = draw(&mut r, &d, most, &plain());
         assert!(again.pixels == first.pixels, "{effects:?}: the kept art fits the same room");
         assert_eq!(r.symbol_nodes, charged, "{effects:?}: and charges the same objects");
