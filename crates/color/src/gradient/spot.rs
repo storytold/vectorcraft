@@ -1,6 +1,8 @@
 //! Gradients between two spot inks: the stops that show the inks printed over each other.
 
-use super::{Gradient, GradientKind, GradientStop, PERCEPTUAL_TOLERANCE, curve_mixes, curve_offset};
+use std::collections::HashMap;
+
+use super::{Gradient, GradientKind, GradientStop, PERCEPTUAL_TOLERANCE, apart_from_ends, curve_mixes, curve_offset};
 use crate::Color;
 
 /// Most times each half of a segment between two spot inks (either side of its midpoint) is halved
@@ -126,7 +128,7 @@ impl Gradient {
     /// The gradient with stops added between neighboring stops linked to two different spot inks,
     /// which show the first ink at its falling tint printed over by the second at its rising tint,
     /// as a DeviceN shading of the two prints them. `spot_ink` gives the color of the spot ink a
-    /// swatch's name is, in full, and `None` for any other swatch.
+    /// swatch's name is, in full, and `None` for any other swatch; it is called at most once for each name.
     ///
     /// In each channel, the light both let through is the product of what each lets through: for
     /// amounts `a` and `b` of one process ink in the two spot colors,
@@ -147,15 +149,18 @@ impl Gradient {
         if !self.links_two_inks() {
             return None;
         }
-        let ink = |s: &GradientStop| s.swatch.as_deref().and_then(&spot_ink);
+        // Looking a name up can search all the document's swatches, and stops share names.
+        let mut inks: HashMap<&str, Option<Color>> = HashMap::new();
         let mut stops = Vec::with_capacity(self.stops.len());
         for (i, a) in self.stops.iter().enumerate() {
-            let added = self
-                .stops
-                .get(i + 1)
-                .filter(|b| two_links(a, b))
-                .and_then(|b| Some(between_inks((a, ink(a)?), (b, ink(b)?), mix)))
-                .unwrap_or_default();
+            let mut added = Vec::new();
+            if let Some(b) = self.stops.get(i + 1).filter(|b| two_links(a, b))
+                && let [Some(ink_a), Some(ink_b)] =
+                    [a, b].map(|s| s.swatch.as_deref().and_then(|name| *inks.entry(name).or_insert_with(|| spot_ink(name))))
+            {
+                added = between_inks((a, ink_a), (b, ink_b), mix);
+                added.retain(|s| apart_from_ends(a, b, s.offset));
+            }
             let mut a = a.clone();
             if !added.is_empty() {
                 // The added stops are placed through the midpoint.

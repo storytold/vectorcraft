@@ -15,10 +15,12 @@ const OVERPRINT: [u8; 3] = [128, 83, 64];
 /// The even mix of orange and black.
 const EVEN: [u8; 3] = [128, 38, 0];
 
-/// A 100 × 100 document with the spot swatches "Orange" and "Ink", which `colors` are.
+/// A 100 × 100 document with the spot swatches "Warm" and "Ink", which `colors` are. Neither is the
+/// name of a default swatch, which a link to it would find first.
 fn document(colors: [Color; 2]) -> Document {
     let mut d = Document::new(100.0, 100.0);
-    for (name, color) in ["Orange", "Ink"].into_iter().zip(colors) {
+    for (name, color) in ["Warm", "Ink"].into_iter().zip(colors) {
+        assert!(d.swatch(name).is_none(), "{name} is a default swatch");
         d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
     }
     d
@@ -29,10 +31,10 @@ fn set_spot(d: &mut Document, spot: bool) {
     d.swatches.iter_mut().filter(|w| w.name == "Ink").for_each(|w| w.spot = spot);
 }
 
-/// The gradient from "Orange" to "Ink", which is halfway at (50, 50).
+/// The gradient from "Warm" to "Ink", which is halfway at (50, 50).
 fn gradient(kind: GradientKind, colors: [Color; 2]) -> GradientPaint {
     let stop = |color, name: &str, at| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) };
-    let mut g = GradientPaint::new(Gradient::new(kind, vec![stop(colors[0], "Orange", 0.0), stop(colors[1], "Ink", 1.0)]));
+    let mut g = GradientPaint::new(Gradient::new(kind, vec![stop(colors[0], "Warm", 0.0), stop(colors[1], "Ink", 1.0)]));
     g.geom = Some(GradientGeom { start: Point::new(0.0, 50.0), end: Point::new(100.0, 50.0), aspect: 1.0, focal: None });
     if kind == GradientKind::Conic {
         // Halfway around, on the far side of the center.
@@ -135,7 +137,7 @@ fn separations_preview_overlaps_the_visible_spot_plates() {
         }
         let n = page(&mut d, Paint::Gradient(Box::new(g)));
         add(&mut d, n);
-        let proof = proof::ProofSetup { separations: Some(vec!["Orange".into(), "Ink".into()]), ..Default::default() };
+        let proof = proof::ProofSetup { separations: Some(vec!["Warm".into(), "Ink".into()]), ..Default::default() };
         let got = middle(&mut Renderer::new(), &d, Some(proof));
         assert!(near(got, OVERPRINT), "process plates {plates:?}: {got:?}");
     }
