@@ -389,6 +389,53 @@ fn creating_outlines_of_type_with_an_effect_that_clips_keeps_its_region_and_pain
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+#[test]
+fn outlining_clipping_type_keeps_the_look_of_seeded_opacity_masks() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, FillLayer, OpacityMask};
+
+    let _fonts = adding_fonts();
+    for perspective in [false, true] {
+        let (mut s, clip) = type_clip(painted, true, None, perspective);
+        let label = if perspective { "projected mask" } else { "flat mask" };
+        let text = the_type(&s.doc().unwrap().doc);
+        s.edit("Seeded opacity mask", |d, _| {
+            let effect = || Effect { id: "distort.transform".into(), params: json!({"moveH": 95.0, "random": true}), visible: true };
+            let mut mask = |r: Rect| {
+                let path = craft_geom::shapes::rectangle(r);
+                let appearance = Appearance::basic(Paint::solid(Color::from_hex("#ffffff").unwrap()), Paint::None, 0.0);
+                let mut shape = Node::path(d.alloc_id(), path, appearance);
+                shape.appearance.effects.push(effect());
+                OpacityMask::new(shape, true)
+            };
+            let mut main = mask(Rect::new(395.0, 230.0, 515.0, 520.0));
+            // The available Transform still bakes when another row cannot paint.
+            let mut hidden = FillLayer::new(Paint::solid(Color::BLACK));
+            hidden.visible = false;
+            hidden.effects.push(Effect { id: "plugin.test.engine.expandabsent".into(), params: json!({}), visible: true });
+            Arc::make_mut(&mut main.art).appearance.items.push(AppearanceItem::Fill(hidden));
+            let mut disabled = mask(Rect::new(400.0, 230.0, 720.0, 520.0));
+            disabled.disabled = true;
+            Arc::make_mut(&mut main.art).extras_mut().mask = Some(Box::new(disabled));
+            d.node_mut(text).unwrap().extras_mut().mask = Some(Box::new(main));
+            Ok(())
+        })
+        .unwrap();
+        let before = picture(&s.doc().unwrap().doc);
+        create_outlines(&mut s, clip, label);
+        let doc = &s.doc().unwrap().doc;
+        same_look(label, &before, &picture(doc)).unwrap();
+        let mut kept = false;
+        vectorcraft_doc::swatches::walk_with_masks(doc.node(clip).unwrap(), &mut |node| {
+            if let Some(mask) = &node.extras().mask
+                && mask.disabled
+            {
+                kept |= mask.art.appearance.effects.iter().any(|effect| effect.id == "distort.transform");
+            }
+        });
+        assert!(kept, "{label}: the disabled nested mask stays editable");
+    }
+}
+
 /// Painted clipping type on a plane with a random Transform and a missing effect is refused, and
 /// the document, selection and history stay as they were.
 #[test]
