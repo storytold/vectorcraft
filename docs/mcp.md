@@ -1187,10 +1187,10 @@ the suite) keep the agent to the folders you give it:
   outside the read roots, also those the person or an earlier request put there. In `plugin.list`, the plug-in
   folder last loaded is `null` in `folder.folder`, and a failed file in `folder.failed` and in `failed` and a plug-in's
   `source` (also in `plugin.info`) are named by their file name, in the errors too. `plugin.retry {file}` takes that
-  name when no other failed file has it, and names the file and its folder by their names in its errors. On
-  Linux, Android, Apple platforms and Windows it also checks a file by its real path once open: the reply says why a
-  file was refused, and `plugin.list` lists a refused file of the plug-in store with a reason that names no path. On
-  other systems, such as FreeBSD, it checks only the file's path, before opening it. A plug-in
+  name when no other failed file has it, and names the file and its folder by their names in its errors. It
+  also checks a file by its real path once open: the reply says why a file was refused, and `plugin.list` lists a
+  refused file of the plug-in store with a reason that names no path. On FreeBSD the path is looked up again once the
+  file is open and must lead to the open file, or the file is refused. A plug-in
   turned off for the next launch (`disabled`, and `pendingItem` and `pendingItems` in `plugin.safeMode`) has a file
   outside the read roots named by its file name. `plugin.setEnabled {file}` takes that name, a plug-in's `source` name
   and a `failed` file's name, when no other listed file has it. In `file.recovery.list` and `file.recovery.restore`, a
@@ -1252,7 +1252,7 @@ The checks hold for every thread of the server process. A path is checked, then 
 that swaps a link in between can still win that race, so the roots keep an agent to the files it was
 given rather than guarding against other software on the computer. `text.findFontFiles` and
 `text.addFontFiles` open each font file once, refuse a link or named pipe put at its path, and read the
-open file. On Linux, macOS and Windows they first check that file's real path against the read roots.
+open file. They first check that file's real path against the read roots.
 
 ## Protocol
 
@@ -3222,8 +3222,18 @@ of `range` (default all; `{name}-{artboard}.ai` when several, listed in the resu
 or a colorize color (except a colorized image of black and white pixels, which is written as a 1-bit image mask in
 its color with its white pixels clear),
 `hiddenObjects: "layer"` (default: a hidden layer of each layer's hidden objects), `"omit"` or `"visible"`, and
-`outlineText: true` to write type as outlines instead of text objects. Type with rotated characters (Character
-Rotation) is always written as outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
+`outlineText: true` to write type as outlines instead of text objects. Horizontal Japanese type stays text: it is
+written in the `83pv-RKSJ-H` encoding, under the font's PostScript name with `-83pv-RKSJ-H` after it, and a character
+that only Windows-1252 has (é, €) is set in the font's plain name inside it. An installed font must have kana and the
+type's Japanese characters; a font that isn't installed counts as Japanese when the text object has kana, ideographs
+or full-width characters in that family (Greek or Cyrillic alone becomes outlines). A missing font has the PostScript
+name of the file its type was opened from when its family and style don't give that name back, else a name made of its
+family and style, or the name of the face it is drawn in if its family name is non-ASCII. A character that neither
+encoding has (髙, ～) makes its text object outlines, and vertical type and type with ruby, warichu (except on a
+path), inline graphics or gradient or pattern fills are always outlines; `warnings` says so, and also
+names the Japanese settings left out of the text (mojikumi, kinsoku, burasagari, Proportional Metrics). Type with
+rotated characters (Character Rotation) is always written as
+outlines, which keep the rotation; without `outlineText: true` this gives the warning "type with rotated characters is
 written as outlines, which keep the rotation, and is no longer editable text (legacy .ai text can't rotate
 characters)". An image that can't be decoded is left out of
 the file and does not show in art that is flattened or whose raster effects are expanded; `warnings` carries "an image
@@ -11228,8 +11238,11 @@ the status bar.
 Release, Options… and Expand are dimmed when the panel shows no Repeater. A dimmed button's tooltip gives the reason.
 During an interaction with something selected, the panel skips the check, so Make keeps its last result for the active document
 or is dimmed with "Finish the active edit first." if there is no result.
+The panel lists the same options for every setting of the chosen geometry. A dimmed option's tooltip says what turns it
+on.
 The Repeater panel's Options button and a double-click on repeated artwork open Repeater Style.
-Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
+Its Replace, Remove, Move Earlier, Move Later, Randomize Sources and Minimum Separation controls are always shown and are
+dimmed while they cannot act. Its source list shows artwork thumbnails. `object.repeater.sources` reads the list in placement order.
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
 Pass the Repeater's `id` to target it explicitly. Each edit that changes the list records one undo step. Replacing
 a source with the symbol it already shows, or moving it to the position it already has, records none.
@@ -11687,7 +11700,8 @@ becomes art beside it, with its raster effects, the fill under the clipped art a
 that paints nothing, as after Make Clipping Mask, loses its raster effects, which draw nothing; type keeps clipping as type unless a geometry effect reshapes it. A plain path
 that is the clipping path itself keeps its effects; a path in a group or compound path that clips has its own geometry
 effects baked into the region. Effects on a compound path member's fills and strokes are dropped because they do not
-shape the region. Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
+shape the region. A Pathfinder effect on the group or layer that is the clipping path, or on a group inside it, is baked into the region too, as the shapes the operation leaves (images, symbol instances and the painted frames of area type and type on a path take no part in it, and type takes part by its glyphs alone unless a geometry effect is on the type, on a group that holds it inside the one with the Pathfinder effect, on the clip group, or on a group around the clip group);
+Crop Marks, Vector Halftone, 3D effects and Trap leave the region as it is (VectorCraft's own rule). Expanding a clipping path on its own leaves the art it clips as it is. A symbol instance whose topmost
 fill or topmost stroke is visible, has an opacity above 0 and has a geometry or raster effect becomes a group of its art: that fill's effects reshape the filled shapes of the
 art and that stroke's effects reshape its stroked shapes, which keep their colors, as the canvas draws them
 (VectorCraft's own rule); the instance's other fills and strokes are dropped. A raster effect on that fill or stroke
@@ -14935,7 +14949,10 @@ control channel's `ui.drag` scrubs), `wholeInkPercents` (off by default: CMYK an
 up to two decimals; on, they show and take whole percents, and a color the Color panel's CMYK sliders convert to CMYK,
 such as a spectrum pick or a hex value, stores whole percents; colors already in the document keep their values), `showHomeScreen` (on by default: the Home screen while no document is open;
 off, an empty window, and the Home button or `app.home` still shows the screen), `autoCollapseIconPanels` (off by
-default: on, a click away from a panel popped out of the icon column puts it away), `swatchGroupFolders` (off by
+default: on, a click away from a panel popped out of the icon column puts it away), `hideStatusBarSnapping` (off by
+default: on, the status bar leaves out its Smart Guides, Snap to Point and Snap to Grid buttons and its Snapping menu),
+`hidePropertiesSnapOptions` (off by default: on, the Properties panel leaves out the Snap Options section it shows with
+nothing selected; neither setting changes snapping, the View menu, the shortcuts or the Control bar's Snapping menu), `swatchGroupFolders` (off by
 default: the Swatches panel and the Fill and Stroke Swatches popovers list every color group's swatches under its
 folder row, all groups at once (those the find field and Show Swatch Kinds leave in view), and a click on a folder row
 selects the group; on, each color group is a folder that a
@@ -18536,10 +18553,11 @@ Without `path` the files come back as `{name, dataBase64}`. As in the raster exp
 couldn't be decoded and is missing from the image; the files are written all the same.
 
 With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
-`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog has no checkbox for
-the key and keeps the remembered value (`webExport.settings`) when a preset is picked. `ui.inspect` lists the value in
-the dialog's fields, and `ui.dialog.set` refuses to change it: cancel the dialog, set the value with
-`webExport.settings` and open the dialog again.
+`document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog's
+Include Artboard Fill checkbox, under Clip to Artboard, is the same setting: it opens on the remembered value
+(`webExport.settings`), `ui.dialog.set` changes it as `includeArtboardFill`, and it is disabled while Clip to Artboard
+is off. Picking a preset sets the preset's own value, as it sets the preset's transparency dither; a preset saved
+without the key includes the fill.
 
 Pure CMYK black is drawn as the `blackOutput` preference says (Appearance of Black › Printing / Exporting), in the
 dialog's panes and Preview in Browser too. `richBlack: true` or `false` overrides the preference for one call of
@@ -21830,7 +21848,10 @@ neither, so pattern tiles follow `transformPatternTiles`, and the menu checks Tr
 Transform Object Only while it is off. With `objects` false and `patterns` true, a transform command moves the tiles
 of the pattern fills and strokes of type's characters too, and so does `pattern.transform`. Both also move the tiles
 in the art of the opacity masks that move with an object, and generated art keeps the move when
-`plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects in that mask art. With
+`plugin.editGenerated` draws it again; the `count` of `pattern.transform` includes the objects with a pattern in that
+mask art. When neither the objects, the objects inside them nor that mask art has a pattern, or with the identity
+matrix, `pattern.transform` changes nothing and records no undo step; generated art without a pattern still keeps the
+move for the art it draws next, as one undo step when that changes the transform it keeps. With
 `objects` true, the tiles on characters move with the type whether `patterns` is on or off. Use Registration Point for
 Symbol is the `useRegistrationPointForSymbol` preference: with it on and one symbol instance selected, those panels show and set X
 and Y at the symbol's registration point (`symbol.options` `registration`) where the instance's transform puts it
@@ -24674,7 +24695,11 @@ Swatch choice lists the document's global and spot swatches.
 Window › SVG Source shows the active document as SVG. Edits to an object's `id`, `class`, `opacity`, or the `d` attribute of
 an ordinary path that shows its native geometry update the canvas after a brief pause. Opacity is the transparency
 of the whole object or group. Enter a number from 0 to 1 or a percentage from 0% to 100%, or remove the
-attribute to restore full opacity. The marked element must show the object's native opacity. Restoring the draft to
+attribute to restore full opacity. The element that holds it must show the object's native opacity. By default it is the
+object's own element, marked `data-vc-source-node` with the object's node ID. When shadows, glows, blurs, feathers or an
+SVG filter applied to the object itself are written as filters, it is the outermost of those filters' groups, marked
+`data-vc-source-opacity` with the object's node ID. Effects applied to a single fill or stroke do not move the opacity.
+Restoring the draft to
 the original source cancels its pending edit and clears its error. Saving applies a pending valid draft first.
 If the draft cannot be applied, the save warns that it used the last valid artwork.
 During Actions recording, if applying the draft leaves too little room to record the save, `document.save` returns

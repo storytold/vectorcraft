@@ -287,9 +287,13 @@ private editing data. VectorCraft:
   `transparentImages: "flatten"|"omit"`). Type is written as editable text objects (point type, area type and type
   on a path, with their fonts' PostScript names, sizes, colours, alignment, indents, leading, tracking and
   scaling, and the Standard Vertical Roman Alignment and Tate-chu-yoko marks as `Tv` and `TY`), which the reading
-  app sets in those fonts; characters outside Windows-1252, vertical type, ruby, inline
-  graphics and gradient or pattern fills make that type outlines, and so do rotated characters (Character Rotation,
-  which a version 7 text object can't hold: the outlines keep the rotation, and the type is no longer editable text
+  app sets in those fonts. Horizontal Japanese type is text too, in the font's `83pv-RKSJ-H` form (specification
+  §15.4.12), without its mojikumi, kinsoku and burasagari settings; an installed font must have kana and the type's
+  Japanese characters; a font that isn't installed counts as Japanese when the text object has kana, ideographs
+  or full-width characters in that family (Greek or Cyrillic alone becomes outlines). Characters outside
+  Windows-1252 and that encoding, vertical type, ruby, warichu (except on a path), inline graphics and gradient or pattern fills make that
+  type outlines, and so do rotated characters (Character Rotation, which a version 7 text object can't hold:
+  the outlines keep the rotation, and the type is no longer editable text
   in the file), and Text: Outlines (`outlineText: true`) writes
   all type as outlines. The format can hide only layers: hidden objects go to a hidden layer of their own above
   their layer, are omitted, or are made visible (Hidden Objects, `hiddenObjects: "layer"|"omit"|"visible"`).
@@ -378,6 +382,13 @@ private editing data. VectorCraft:
   the ink (black at 100 %) colorized by the ink (its spot swatch, or a process plate's CMYK color), its alpha channel
   as its opacity mask (#6350). Its samples are read as the ink's tints (255 at 100 %), or as gray levels (0 at 100 %)
   when the number in ImageMask's place is 2.
+  The editing data VectorCraft saves holds a black-and-white image colorized with a process or global color as such
+  an image mask (`ImageMask` 1, which the published format specification, version 7.0, section 8.1,
+  names transparent and colorized), so it stays see-through and colorized (#13934). Clear pixels count
+  as white. A colorized image with grays or partly transparent dark pixels is saved there as an image of the color with an alpha channel, no longer colorized or overprinting, with a warning. One
+  whose white pixels are opaque is saved in opaque tints of the color, black-and-white ones too, with the same warning.
+  One colorized with a spot color stays in its ink, opaque or not: an entry of VectorCraft's own marks the opaque ones,
+  which other apps leave out. An image whose alpha channel becomes its opacity mask also keeps the opacity mask written after it.
 - Estimate: **~65%** for real exchange with Illustrator users (open: ~75%; save: PDF-compatible with an editing copy of the art (`editingData`, on by default), or legacy
   version 7 with layers and groups; not yet tested by users who hand files back).
   Closing the open-side issues: 10–20 h with users' files.

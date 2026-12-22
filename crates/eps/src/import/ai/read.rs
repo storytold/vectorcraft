@@ -600,11 +600,13 @@ struct Reader<'a> {
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
-    /// `N`) came since: its name and opacity mask still follow.
+    /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
     image_tail: bool,
     /// The image of [`Self::image_tail`] is a 1-bit image mask, colorized with the fill in effect
     /// until the operator after its `%AI5_EndRaster` says otherwise: `N` leaves it black.
     mask_tail: bool,
+    /// The images whose alpha channel became their opacity mask.
+    alpha_masked: HashSet<NodeId>,
     nodes: usize,
     /// What layers that show have that this reader doesn't read (errors).
     unsupported: BTreeSet<String>,
@@ -658,7 +660,8 @@ struct Reader<'a> {
     /// The objects read as their drawn look in the art of the patterns kept, by the name the document
     /// has the pattern by: a pattern defined again counts only its last definition.
     pattern_looks: HashMap<String, usize>,
-    /// Nodes read from `%_` lines.
+    /// Nodes read from `%_` lines, but for the objects that came in in place of their drawn look and
+    /// what those hold, apart from its text slots ([`Self::kept_type`]).
     hidden_ids: HashSet<NodeId>,
     /// The blend part each object's dictionary names (`ShapeBlendPathType`, `ShapeBlendPathID`).
     blend_roles: super::blend::Roles,
@@ -722,6 +725,10 @@ struct Reader<'a> {
     /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
     /// with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
+    /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
+    /// drawn look (see [`Self::style_marker`]): the look of an object around them keeps them. They
+    /// stay in `hidden_ids`, by which a story also written plainly loses its copy on `%_` lines.
+    kept_type: HashSet<NodeId>,
     /// Objects followed by samples of the pen (`(…) Xt n XD`), which aren't read: such an object
     /// whose style has a Calligraphic brush that varies with the pen keeps its drawn look (see
     /// [`Self::style_marker`]).
@@ -961,6 +968,7 @@ impl<'a> Reader<'a> {
             after_object: false,
             image_tail: false,
             mask_tail: false,
+            alpha_masked: HashSet::new(),
             nodes: 0,
             unsupported: BTreeSet::new(),
             unknown: BTreeSet::new(),
@@ -1009,6 +1017,7 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
+            kept_type: HashSet::new(),
             pen_samples: HashSet::new(),
             group_ended: false,
             mesh_ended: false,

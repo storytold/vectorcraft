@@ -3754,6 +3754,19 @@ fn an_image_mask_ending_with_f_takes_the_fill_an_earlier_path_left() {
     assert!(matches!(image_colorize(&doc), Some(Paint::Solid { swatch: Some(s), .. }) if s == "White"), "{:?}", image_colorize(&doc));
 }
 
+/// The name written after an image mask's `F` is the image's, as one after another image's `N` is,
+/// and a later `N` that paints no path leaves the mask its color.
+#[test]
+fn an_image_mask_ending_with_f_takes_the_name_after_it() {
+    // GUARDS: the `F` ended the image, so the name after it was lost.
+    let text = String::from_utf8(masked_gray("0 0 0 0 (White) 0 x\n", 1, 1, 4, b"60")).unwrap();
+    let name = "%AI5_EndRaster\r\nF\r\n%_/ArtDictionary :\r\n%_/XMLUID : (Texture) ; (AI10_ArtUID) ,\r\n%_;\r\nN\r\n";
+    let text = text.replacen("%AI5_EndRaster\r\nF\r\n", name, 1);
+    let doc = read(text.as_bytes()).unwrap().doc;
+    assert_eq!(art(&doc)[0].name.as_deref(), Some("Texture"));
+    assert!(matches!(image_colorize(&doc), Some(Paint::Solid { swatch: Some(s), .. }) if s == "White"), "{:?}", image_colorize(&doc));
+}
+
 /// An image mask that ends with `N` is one Illustrator didn't colorize: its pixels paint black,
 /// whatever fill an earlier path left, and it stays an image mask a fill can colorize.
 #[test]
@@ -6423,6 +6436,9 @@ fn legacy_manual_pair_kerning_is_kept() {
     // Inside a run, the character before it takes the value alone.
     let runs = legacy_kerning(&point_type("(WAVE) Tx\n0 50 Tk", "S"));
     assert_eq!(runs, [(s("WAV"), None, 0.0), (s("E"), Some(50.0), 0.0), (s("S"), None, 0.0)]);
+    // A kanji and its variation selector take the kerning together.
+    let art = point_type("(\\223\\372\\214\\256) Tx\n0 50 Tk", "A").replace("/_Helvetica", "/Test-W3-83pv-RKSJ-H");
+    assert_eq!(legacy_kerning(&art), [(s("日"), None, 0.0), (s("鍵\u{e0100}"), Some(50.0), 0.0), (s("A"), None, 0.0)]);
     // `autoKern` 1 gives the pair the automatic kerning, whatever its value.
     let runs = legacy_kerning(&point_type("0 TA\n(AV) Tx\n1 -50 Tk", "A"));
     assert_eq!(runs, [(s("A"), Some(0.0), 0.0), (s("V"), None, 0.0), (s("A"), Some(0.0), 0.0)]);
@@ -10474,6 +10490,21 @@ fn a_styled_object_inside_a_drawn_look_survives_it() {
     assert_eq!(fill(&inner[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
     let shadow = &inner[0].appearance.effects[0];
     assert_eq!((shadow.id.as_str(), shadow.params["x"].as_f64(), shadow.params["y"].as_f64()), ("stylize.dropShadow", Some(3.0), Some(4.0)));
+}
+
+#[test]
+fn a_styled_compound_path_inside_a_drawn_look_keeps_its_subpaths() {
+    // GUARDS: the compound path survived the enclosing look's strip, but its subpaths, also read on
+    // `%_` lines, were removed.
+    let ring = format!("*u\n{}f\n{}f\n*U\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(3.0, 3.0, 7.0, 7.0));
+    let hidden_ring = ring.trim_end().replace('\n', "\n%_");
+    let art_ = format!("0 Ae\nu\n0 Ae\nu\n{RED}{ring}U\n%_{hidden_ring}\n1 (Blue) XW\nU\n%_0 Ae\n%_u\n%_{hidden_ring}\n%_U\n1 (Outer) XW\n");
+    let r = read_ok(&format!("{ART_STYLES}{}", layer(&art_)));
+    let a = art(&r.doc);
+    let [look] = a.as_slice() else { panic!("one drawn look: {a:#?}") };
+    let [object] = look.children().unwrap().as_slice() else { panic!("the styled object alone: {look:#?}") };
+    assert!(matches!(&object.kind, NodeKind::Compound { children, .. } if children.len() == 2), "{object:#?}");
+    assert_eq!(fill(object).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
 }
 
 /// An object whose style's Drop Shadow has Darkness (`csrc` 1, `dark` 50) comes in as itself with
