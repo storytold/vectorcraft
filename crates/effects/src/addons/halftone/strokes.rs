@@ -80,7 +80,7 @@ fn without_white_strokes_bounded(doc: &Document, nodes: Vec<Node>, rules: &Rules
     let below = rules.below && nodes.iter().all(|n| plain_symbol_depth(doc, n, false, DEEPEST, &mut depths).is_some());
     let rules = Rules { below, fills_clips: rules.fills_clips && below, ..*rules };
     let mut leaves = HashMap::new();
-    let only_drawn_leaf = nodes.iter().map(|n| drawn_leaves(doc, n, &mut leaves)).sum::<usize>() == 1;
+    let only_drawn_leaf = nodes.iter().map(|n| drawn_leaves(doc, n, MAX_DRAWN_DEPTH, &mut leaves)).sum::<usize>() == 1;
     let walked = |seen, clip_elements_left, evaluated_left, painted| {
         let mut walk = Walk {
             doc,
@@ -244,11 +244,13 @@ fn any_reaches(list: &[Rect], bounds: Option<Rect>, reach: f64) -> bool {
 }
 
 /// How many leaf objects `n` draws, counted up to two, with the counts of the symbols met so far.
-/// An instance with changes of its own can show objects that its symbol does not: it counts as two.
-fn drawn_leaves<'a>(doc: &'a Document, n: &'a Node, symbols: &mut HashMap<&'a str, usize>) -> usize {
+/// An instance with changes of its own can show objects that its symbol does not: it counts as two,
+/// and so does art nested more than `left` levels deep.
+fn drawn_leaves<'a>(doc: &'a Document, n: &'a Node, left: usize, symbols: &mut HashMap<&'a str, usize>) -> usize {
     if not_drawn(n, false) || n.opacity <= 0.0 {
         return 0;
     }
+    let Some(left) = left.checked_sub(1) else { return 2 };
     // Each copy of a Transform effect is an object of its own, and so is each fill or stroke of a
     // container.
     let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::SymbolInstance { .. });
@@ -259,7 +261,7 @@ fn drawn_leaves<'a>(doc: &'a Document, n: &'a Node, symbols: &mut HashMap<&'a st
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             let mut leaves = 0;
             for c in children.iter().skip(usize::from(n.clips() && !paints_clip(n))) {
-                leaves += drawn_leaves(doc, c, symbols);
+                leaves += drawn_leaves(doc, c, left, symbols);
                 if leaves > 1 {
                     break;
                 }
@@ -273,7 +275,7 @@ fn drawn_leaves<'a>(doc: &'a Document, n: &'a Node, symbols: &mut HashMap<&'a st
             }
             // A symbol inside its own art is not followed.
             symbols.insert(symbol, 2);
-            let leaves = doc.symbols.iter().find(|s| s.name == *symbol).map_or(0, |s| drawn_leaves(doc, &s.art, symbols));
+            let leaves = doc.symbols.iter().find(|s| s.name == *symbol).map_or(0, |s| drawn_leaves(doc, &s.art, left, symbols));
             symbols.insert(symbol, leaves);
             leaves
         }
