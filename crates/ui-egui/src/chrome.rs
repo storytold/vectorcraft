@@ -287,13 +287,16 @@ mod slot_tests {
     }
 
     /// The ArtCraft mark is drawn square, unrotated and untinted inside its button, from a texture with one texel for
-    /// each pixel it covers, at each density the window can have.
+    /// each pixel it covers. A new density and a new theme each give it a new texture: the blue mark on the dark bar,
+    /// the black one on the light gray bar.
     #[test]
-    fn the_artcraft_mark_paints_its_own_pixels_at_each_density() {
+    fn the_artcraft_mark_follows_the_density_and_the_theme() {
         let mut panel = Panel::new(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()), draw);
         panel.room(egui::vec2(1600.0, 500.0));
+        panel.app().session.prefs.ui_brightness = "dark".into();
         panel.frame();
-        for per_point in [1.0_f32, 2.0] {
+        for (brightness, per_point, blue) in [("dark", 2.0_f32, true), ("mediumLight", 2.0, false), ("mediumLight", 1.0, false)] {
+            panel.app().session.prefs.ui_brightness = brightness.into();
             let (shapes, uploads) = panel.paint_at(per_point);
             let button = panel.rect("About VectorCraft");
             let mesh = shapes
@@ -308,11 +311,13 @@ mod slot_tests {
             assert!(mesh.vertices.iter().all(|v| v.color == egui::Color32::WHITE), "the mark is tinted");
             let place = mesh.calc_bounds();
             assert!((place.width() - place.height()).abs() < 0.01, "the mark is stretched: {place:?}");
-            // The first frame at density 1 may have uploaded the texture already; density 2 always needs a new one.
-            if per_point > 1.0 {
-                let (_, delta) = uploads.iter().find(|(id, _)| *id == mesh.texture_id).expect("the new density uploads its own texture");
-                assert_eq!(delta.image.width(), (place.width() * per_point).round() as usize, "one texel for each pixel");
-            }
+            let upright = |v: &egui::epaint::Vertex| (v.pos - place.min - v.uv.to_vec2() * place.size()).length() < 0.01;
+            assert!(mesh.vertices.iter().all(upright), "the mark is turned or cropped: {:?}", mesh.vertices);
+            let (_, delta) = uploads.iter().find(|(id, _)| *id == mesh.texture_id).expect("the change uploads a new texture");
+            let egui::ImageData::Color(image) = &delta.image;
+            assert_eq!(image.width(), (place.width() * per_point).round() as usize, "one texel for each pixel");
+            let solid = image.pixels.iter().find(|p| p.a() == 255).expect("the mark has solid pixels");
+            assert_eq!(solid.b() > 128, blue, "the {brightness} bar shows the mark in {solid:?}");
         }
     }
 

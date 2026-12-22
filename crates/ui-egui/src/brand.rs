@@ -68,7 +68,7 @@ pub(crate) fn image() -> Arc<ColorImage> {
     IMAGE.get_or_init(|| Arc::new(decode(ICON_PNG))).clone()
 }
 
-/// The square `image` scaled to `side` pixels a side, each pixel the average of the area it covers.
+/// The square `image` scaled to `side` pixels a side, each pixel a weighted average of the area around it.
 fn scaled(image: &ColorImage, side: u32) -> ColorImage {
     let [w, h] = image.size;
     let Some(source) = image::RgbaImage::from_raw(w as u32, h as u32, image.as_raw().to_vec()) else { return image.clone() };

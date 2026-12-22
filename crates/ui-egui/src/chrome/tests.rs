@@ -710,7 +710,7 @@ fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
     }
 }
 
-/// A click on the ArtCraft mark opens the About dialog, and so does Enter once Tab has reached the mark.
+/// A click on the ArtCraft mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
 #[test]
 fn the_artcraft_mark_opens_about_from_the_pointer_and_the_keyboard() {
     use craft::host::target::WindowChrome;
@@ -721,16 +721,18 @@ fn the_artcraft_mark_opens_about_from_the_pointer_and_the_keyboard() {
     clicked.click_on(&mark).settle();
     assert!(clicked.find(link).is_some(), "a click opens About");
 
-    let mut keyed = app_bar_in(WindowChrome::Integrated);
-    let mark = keyed.app_bar_control("About VectorCraft").expect("the mark shows");
-    // A round of Tab passes every stop of the bar.
-    let reached = (0..16).any(|_| {
-        keyed.key(egui::Key::Tab).settle();
-        keyed.tree().focused_key() == mark.node
-    });
-    assert!(reached, "Tab reaches the mark");
-    keyed.key(egui::Key::Enter).settle();
-    assert!(keyed.find(link).is_some(), "Enter opens About");
+    for activate in [egui::Key::Enter, egui::Key::Space] {
+        let mut keyed = app_bar_in(WindowChrome::Integrated);
+        let mark = keyed.app_bar_control("About VectorCraft").expect("the mark shows");
+        // A round of Tab passes every stop of the bar.
+        let reached = (0..16).any(|_| {
+            keyed.key(egui::Key::Tab).settle();
+            keyed.tree().focused_key() == mark.node
+        });
+        assert!(reached, "Tab reaches the mark");
+        keyed.key(activate).settle();
+        assert!(keyed.find(link).is_some(), "{activate:?} opens About");
+    }
 }
 
 /// The app bar's Home is a small control (`size.control.sm` high), and each menu title keeps `space.pad.control`
