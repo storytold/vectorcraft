@@ -184,7 +184,7 @@ struct Search<'s, 'a> {
     mounted_origin: Vec2,
     pattern_depth: u32,
     /// Answers for source art, keyed by address, inline depth, pattern depth, brush context,
-    /// `At::placed` and whether a pattern is written as tile instances.
+    /// whether the mounted origin rebases it and whether a pattern is written as tile instances.
     seen: HashMap<(usize, u32, u32, bool, bool, bool), Answer>,
     /// Recursive uses skipped so far, which can make a negative answer incomplete.
     recursive_uses: usize,
@@ -520,11 +520,12 @@ impl<'s, 'a> Search<'s, 'a> {
         !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() || stain(n).is_some() || scales_art_strokes(n)
     }
 
-    /// Search named art once at the same inline and pattern depths, brush context and paint
-    /// transform status (`at.placed`). A pattern is searched separately where it is written as
-    /// tile instances (`expanded`).
+    /// Search named art once at the same inline and pattern depths and brush context. Art drawn
+    /// under a mounted origin is searched separately, because symbols and brushes in it can be
+    /// rebased, and so is a pattern written as tile instances (`expanded`).
     fn named(&mut self, address: usize, at: At, expanded: bool, search: impl FnOnce(&mut Self) -> bool) -> bool {
-        let key = (address, at.inline_depth, self.pattern_depth, at.in_brush, at.placed, expanded);
+        let rebased = self.mounted_origin != Vec2::ZERO;
+        let key = (address, at.inline_depth, self.pattern_depth, at.in_brush, rebased, expanded);
         match self.seen.get(&key) {
             Some(Answer::Searching) => {
                 self.recursive_uses += 1;
@@ -753,21 +754,20 @@ impl<'s, 'a> Search<'s, 'a> {
         let Paint::Pattern { pattern, xf } = p else { return false };
         let Some(def) = self.ex.doc.pattern(pattern) else { return false };
         // No tile covers the painted area under a transform without an inverse.
-        if at.placed && !xf.inverse().is_finite() {
+        if !xf.inverse().is_finite() {
             return false;
         }
-        // Rebasing source art to a mounted origin can change the paint transform. In that case,
-        // only the depth and period can rule out a non-isolated tiling pattern.
-        let placed = if at.placed { *xf } else { Affine::IDENTITY };
-        let tiling = writes_tiling(def, placed, self.pattern_depth);
+        // Source art may use either its current paint transform or one rebased to the mounted origin.
+        let tiling = writes_tiling(def, *xf, self.pattern_depth);
+        let rebased_tiling = if at.placed { tiling } else { writes_tiling(def, Affine::translate(-self.mounted_origin) * *xf, self.pattern_depth) };
         let at = At { in_brush: false, ..at };
-        if tiling && self.tiles(def, false, at) {
+        if (tiling || rebased_tiling) && self.tiles(def, false, at) {
             return true;
         }
         let blending = self.sought == Sought::Blending;
-        // Rebasing can also turn a tiling into tile instances, whose nested patterns are one level
-        // higher. The level only decides which of their blending is isolated.
-        let expanded = !tiling || (!at.placed && blending);
+        // Search tile instances if neither transform writes a tiling pattern, or if only one does
+        // and blending is sought, since the nesting depth affects which blending is isolated.
+        let expanded = (!tiling && !rebased_tiling) || (blending && tiling != rebased_tiling);
         expanded && !(blending && opacity < 1.0) && self.tiles(def, true, at)
     }
 
@@ -819,6 +819,85 @@ mod tests {
     use super::super::Document;
     use super::*;
 
+    /// Mounts a placed file that shows the 40 by 20 `frame` of `art` and adds it to `d` at the origin.
+    fn place(d: &mut Document, key: String, source: Document, art: Node, frame: Rect) {
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/placed.vectorcraft"),
+            key,
+            bounding: false,
+            page_box: vectorcraft_doc::placed_document::PageBox::Crop,
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![]);
+        vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), (source, art, frame));
+        d.images.insert(placed.key.clone(), blob);
+        d.mount_placed_resources([placed.clone()]);
+        let id = d.alloc_id();
+        d.insert(d.default_layer(), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+    }
+
+    /// An instance of a symbol "Art" added to `d`, a square painted with the first of five nested
+    /// patterns, placed by `xf`. The innermost paint is at 50% and its tile multiplies. That paint
+    /// is a tiling pattern, which does not isolate its blending, only where the first pattern is
+    /// written as tile instances.
+    fn nested_patterns(d: &mut Document, xf: Affine) -> Node {
+        let square =
+            |paint: Paint| Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 0.0, 50.0, 20.0)), Appearance::basic(paint, Paint::None, 0.0));
+        let patterned = |level: u32, xf: Affine| square(Paint::Pattern { pattern: format!("Level {level}"), xf });
+        let mut multiplied = square(Paint::solid(Color::BLACK));
+        multiplied.blend = BlendMode::Multiply;
+        d.patterns.push(PatternDef::new("Level 5", vec![Arc::new(multiplied)]));
+        for level in 1..5 {
+            let mut inner = patterned(level + 1, Affine::IDENTITY);
+            inner.appearance.fill_mut().unwrap().opacity = if level == 4 { 0.5 } else { 1.0 };
+            d.patterns.push(PatternDef::new(&format!("Level {level}"), vec![Arc::new(inner)]));
+        }
+        d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(patterned(1, xf)) });
+        Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })
+    }
+
+    /// Moving a placed file's art to its own origin can take a pattern paint in a symbol past the
+    /// PDF number limits, which writes the pattern as tile instances.
+    #[test]
+    fn a_placed_files_origin_counts_for_the_pattern_paints_in_its_symbols() {
+        for (x, blends) in [(-1e9, true), (0.0, false)] {
+            let mut source = Document::new(60.0, 20.0);
+            let instance = nested_patterns(&mut source, Affine::translate((x, 0.0)));
+            let mut d = Document::new(200.0, 200.0);
+            let art = Node::group(NodeId(0), vec![Arc::new(instance)]);
+            place(&mut d, format!("placed-origin-{x}"), source, art, Rect::new(10.0, 0.0, 50.0, 20.0));
+            let set = crate::PdfSettings::default();
+            let ex = Exporter::new(&d, &set);
+            let page = Rect::new(0.0, 0.0, 40.0, 20.0);
+            assert_eq!(ex.blends_with_paper(page, vectorcraft_doc::MAX_SYMBOL_NODES), blends, "pattern paint moved by {x}");
+        }
+    }
+
+    /// A mounted origin can change whether a pattern in a symbol or tile instance is written as
+    /// tile instances when its transform crosses the PDF number limits.
+    #[test]
+    fn art_under_a_mounted_origin_is_searched_apart() {
+        for (x, moved) in [(-1e9, true), (0.0, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let instance = nested_patterns(&mut d, Affine::translate((x, 0.0)));
+            d.patterns.push(PatternDef::new("Tiles", vec![Arc::new(instance)]));
+            // A transform past the PDF number limits writes the pattern as tile instances.
+            let tiles = Paint::Pattern { pattern: "Tiles".into(), xf: Affine::translate((2e9, 0.0)) };
+            let set = crate::PdfSettings::default();
+            let ex = Exporter::new(&d, &set);
+            let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
+            let placed = At { placed: true, ..At::default() };
+            assert!(!search.symbol("Art", None, At::default()), "symbol at {x}");
+            assert!(!search.paint(&tiles, 1.0, placed), "tile instances at {x}");
+            let origin = Vec2::new(10.0, 0.0);
+            assert_eq!(search.with_origin(origin, |search| search.symbol("Art", None, At::default())), moved, "symbol at {x} under a mounted origin");
+            assert_eq!(search.with_origin(origin, |search| search.paint(&tiles, 1.0, placed)), moved, "tile instances at {x} under a mounted origin");
+        }
+    }
+
     /// A placed file is drawn as the art read from it, whose transparency and blending count.
     #[test]
     fn a_placed_files_art_counts() {
@@ -828,24 +907,9 @@ mod tests {
             let page = Rect::new(0.0, 0.0, 40.0, 20.0);
             let mut square = Node::path(NodeId(0), shapes::rectangle(page), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
             (square.opacity, square.blend) = (opacity, blend);
-            let placed = vectorcraft_doc::PlacedDocument {
-                link: vectorcraft_doc::LinkInfo::new("/art/placed.vectorcraft"),
-                key: format!("placed-{blend:?}-{opacity}"),
-                bounding: false,
-                page_box: vectorcraft_doc::placed_document::PageBox::Crop,
-                width: 40.0,
-                height: 20.0,
-                xf: Affine::IDENTITY,
-                placement: Default::default(),
-            };
-            let blob = ImageBlob::new("application/json", vec![]);
             let art = Node::group(NodeId(0), vec![Arc::new(square)]);
-            vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), (Document::new(40.0, 20.0), art, page));
             let mut d = Document::new(200.0, 200.0);
-            d.images.insert(placed.key.clone(), blob);
-            d.mount_placed_resources([placed.clone()]);
-            let id = d.alloc_id();
-            d.insert(d.default_layer(), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+            place(&mut d, format!("placed-{blend:?}-{opacity}"), Document::new(40.0, 20.0), art, page);
             let set = crate::PdfSettings::default();
             let mut ex = Exporter::new(&d, &set);
             let room = vectorcraft_doc::MAX_SYMBOL_NODES;
