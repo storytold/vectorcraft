@@ -5,15 +5,15 @@
 //! to a command shows the command's label and a click here reaches the app as it does in production.
 
 use std::{
-    cell::{Cell, RefCell, RefMut},
+    cell::{RefCell, RefMut},
     collections::HashMap,
     rc::Rc,
 };
 
 use craft::behavior::PartRef;
-use craft::ui::contract::{Role, ShowContainer as _};
-use craft::ui::layout_components::Stack;
-use craft::ui::runtime::frame::take_output;
+use craft::ui::contract::Role;
+use craft::ui::layout::measure_slot;
+use craft::ui::runtime::{frame::take_output, measure};
 use craft::ui::testing::pointer::part_rect_of_node;
 use craft::ui::testing::{Fixture, Target};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Ui, Vec2, pos2, vec2};
@@ -94,19 +94,20 @@ impl Panel {
         Self::with_paint(app, draw, false)
     }
 
-    /// [`Panel::new`] in a container that runs `draw` once to measure it before each run that shows it, as the dock
-    /// does.
+    /// [`Panel::new`] with a measuring run of `draw` before every run that shows it, as the dock makes one when a
+    /// panel's content changes. A container keeps a measure over frames that change nothing it knows of, so this
+    /// measures the panel itself.
     pub(crate) fn measured(app: VectorcraftApp, draw: fn(&mut VectorcraftApp, &mut Ui)) -> Self {
-        let measured = Rc::new(Cell::new(false));
-        let ran = Rc::clone(&measured);
-        let panel = Self::showing(app, move |app, ui| {
-            Stack::new().fill().show(ui, |ui, _| {
-                ran.set(ran.get() || crate::panels::measuring(ui));
-                draw(app, ui);
+        Self::showing(app, move |app, ui| {
+            let (ctx, room) = (ui.ctx().clone(), ui.available_size());
+            measure::run(&ctx, || {
+                measure_slot(ui, room.x, |unseen| {
+                    unseen.set_max_height(room.y);
+                    draw(app, unseen);
+                })
             });
-        });
-        assert!(measured.get(), "the container measures the panel");
-        panel
+            draw(app, ui);
+        })
     }
 
     /// A panel whose frames, including its initial texture uploads, are kept for a renderer.

@@ -2411,18 +2411,19 @@ fn a_measured_panel_scrolls_to_the_arts_swatch() {
     let mut panel = Panel::measured(app, show);
     panel.exact_window(vec2(280.0, 400.0));
     panel.frame();
-    assert!(!panel.shows("Last Ink") || !panel.in_view("Last Ink"), "the swatch starts outside the tiles' view");
+    let tile = "Last Ink, #123456";
+    assert!(!panel.shows(tile) || !panel.in_view(tile), "the swatch starts outside the tiles' view");
     panel.app().run("select.set", json!({"ids": [id]})).unwrap();
     for _ in 0..4 {
         panel.frame();
     }
-    assert!(panel.shows("Last Ink") && panel.in_view("Last Ink"), "the tiles scroll to the art's swatch");
-    let swatch = panel.rect("Last Ink").center();
+    assert!(panel.shows(tile) && panel.in_view(tile), "the tiles scroll to the art's swatch");
+    let swatch = panel.rect(tile).center();
     panel.scroll_at(swatch, 2000.0);
     for _ in 0..4 {
         panel.frame();
     }
-    assert!(!panel.shows("Last Ink") || !panel.in_view("Last Ink"), "scrolling away is kept while the selection stays");
+    assert!(!panel.shows(tile) || !panel.in_view(tile), "scrolling away is kept while the selection stays");
 }
 
 #[test]
