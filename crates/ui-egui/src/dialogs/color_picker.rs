@@ -996,7 +996,15 @@ fn finish(
         (Some(DialogResult::Ok(r)), Target::Script { color: given, cmyk, profiles }) => {
             let untouched = r.picked.color == open.start && r.picked.model == Some(model_values(given));
             let swatch = r.swatch.and_then(|picked| open.view.get(picked.library)?.1.get(picked.index)?.paint.color());
-            let picked = swatch.unwrap_or_else(|| if untouched { *given } else { script_pick(&r.picked, *cmyk, profiles) });
+            let picked = match swatch {
+                Some(color @ Color::Rgb { .. }) if *cmyk => {
+                    let own = cms::for_document(profiles.0.as_deref(), profiles.1.as_deref());
+                    cms::with_active(own, || in_model(true, color))
+                }
+                Some(color) => color,
+                None if untouched => *given,
+                None => script_pick(&r.picked, *cmyk, profiles),
+            };
             app.session.script_answer(DialogAnswer::ColorPicker(Some(picked)));
         }
         (_, Target::Script { .. }) => {
