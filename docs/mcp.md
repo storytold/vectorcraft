@@ -10896,10 +10896,10 @@ an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
 and repeats make too many objects". The art that the opacity masks of a placed file show counts toward it as well. The
-mask of an object at 0% opacity does not count. In EPS, PDF and print output that flattens transparency, only the masks of objects
-in the exported area count. When that art does not fit, the command fails without changes: "Flatten Transparency: the
-opacity masks in a placed file make too many objects", or with the first message for a mask on art in a blend, envelope
-or repeat.
+mask of an object at 0% opacity does not count. In EPS, PDF and print output that flattens transparency, only the masks
+of objects in the exported area count. When that art does not fit, the command fails without changes: "Flatten
+Transparency: the opacity masks in a placed file make too many objects", or with the first message for a mask on art in
+a blend, envelope or repeat.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".

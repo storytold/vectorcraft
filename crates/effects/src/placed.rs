@@ -260,8 +260,7 @@ fn masks_change(n: &Node, knockout: Option<bool>) -> bool {
     let inside = member_knockout(n, knockout);
     let clips = knockout.is_some() && n.clips();
     let member_changes = |(i, c): (usize, &Arc<Node>)| masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c));
-    draws(n, knockout)
-        && (own_mask_changes(n, knockout) || n.children().into_iter().flatten().enumerate().any(member_changes))
+    draws(n, knockout) && (own_mask_changes(n, knockout) || n.children().into_iter().flatten().enumerate().any(member_changes))
 }
 
 /// [`masks_change`] for the opacity mask of `n` alone.
