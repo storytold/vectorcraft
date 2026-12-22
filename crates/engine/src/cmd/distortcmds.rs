@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Puppet Warp",
             [],
             None,
-            "{id?|ids? (default: selection), pins: [[x,y]…] (current pin positions), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt, rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each must be on its mesh, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is)",
+            "{id?|ids? (default: selection; an object listed twice is warped once), pins: [[x,y]…] (current pin positions), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt, rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each must be on its mesh, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is)",
             has_doc,
             puppet_warp
         ),
@@ -493,6 +493,7 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
         let runs_round = runs_round(d, owner);
         let st = weighted_stroke(d, id)?;
         let before = st.profile.clone();
+        let activates_brush_profile = st.brush.is_some() && !st.brush_uses_width_profile;
         let half = st.width / 2.0;
         let fresh = st.profile.is_none();
         if fresh {
@@ -599,8 +600,10 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
         if prof.points.iter().any(|p| !p.1.is_finite() || !p.2.is_finite()) {
             return Err(bad(C, "width factors must be finite"));
         }
+        let changed = !same_points(Some(&prof), before.as_ref());
         st.profile = Some(prof);
-        Ok(usize::from(!same_points(st.profile.as_ref(), before.as_ref())))
+        st.brush_uses_width_profile = true;
+        Ok(usize::from(changed || activates_brush_profile))
     })?;
     Ok(json!({ "index": pos }))
 }
@@ -630,7 +633,11 @@ fn width_point_copy(s: &mut Session, p: &Value) -> Result<Value> {
             WidthProfile::snap_seam(&mut prof.points);
         }
         st.profile = Some(prof);
-        Ok(usize::from(st.profile != before))
+        let changed = st.profile != before;
+        if changed {
+            st.brush_uses_width_profile = true;
+        }
+        Ok(usize::from(changed))
     })?;
     Ok(json!({ "index": pos }))
 }
@@ -690,10 +697,13 @@ fn width_point_remove(s: &mut Session, p: &Value) -> Result<Value> {
             prof.points.clear();
         }
         if prof.points.is_empty() {
-            st.profile = None;
-            st.profile_start = 0.0;
+            st.set_width_profile(None);
         }
-        Ok(usize::from(st.profile != before))
+        let changed = st.profile != before;
+        if changed && st.profile.is_some() {
+            st.brush_uses_width_profile = true;
+        }
+        Ok(usize::from(changed))
     })?;
     ok()
 }
@@ -727,10 +737,7 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
         let index = super::typepath::item(s, p, &type_paths, false, C)?;
         super::typepath::edit(s, &type_paths, "Width Profile", |ap, _, _| {
             if let Some(st) = ap.stroke_at_mut(index) {
-                st.profile = profile.clone();
-                if st.profile.is_none() {
-                    st.profile_start = 0.0;
-                }
+                st.set_width_profile(profile.clone());
             }
             Ok(())
         })?;
@@ -740,12 +747,16 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
     let mut ids: Vec<NodeId> = targets(s, p)?.into_iter().map(|id| stroke_owner(doc, id)).collect();
     ids.sort_unstable();
     ids.dedup();
-    // When every stroke has the profile already (and uniform strokes already have zero offset), or
-    // there is no stroke, the document and its undo history stay as they are.
-    if ids.iter().all(|id| {
-        doc.node(*id)
-            .is_some_and(|n| n.appearance.stroke().is_none_or(|st| st.profile == profile && (profile.is_some() || st.profile_start_norm() == 0.0)))
-    }) {
+    let changes_profile = |st: &vectorcraft_doc::StrokeLayer| {
+        st.profile != profile
+            || if profile.is_some() {
+                st.brush.is_some() && !st.brush_uses_width_profile
+            } else {
+                st.brush_uses_width_profile || st.profile_start != 0.0
+            }
+    };
+    // When every stroke already has the requested profile and size source, there is no edit.
+    if ids.iter().all(|id| doc.node(*id).is_some_and(|n| n.appearance.stroke().is_none_or(|st| !changes_profile(st)))) {
         return ok();
     }
     s.edit("Width Profile", |d, sel| {
@@ -753,13 +764,9 @@ fn width_profile_set(s: &mut Session, p: &Value) -> Result<Value> {
         for id in &ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
             if let Some(st) = n.appearance.stroke_mut()
-                && (st.profile != profile || (profile.is_none() && st.profile_start_norm() != 0.0))
+                && changes_profile(st)
             {
-                let had_profile = st.profile.is_some();
-                st.profile = profile.clone();
-                if !had_profile || st.profile.is_none() {
-                    st.profile_start = 0.0;
-                }
+                st.set_width_profile(profile.clone());
                 changed.push(*id);
             }
         }
@@ -789,10 +796,11 @@ fn width_profile_set_start(s: &mut Session, p: &Value) -> Result<Value> {
         if st.profile.is_none() {
             return Err(bad(C, "stroke has no width profile"));
         }
-        if st.profile_start_norm() == start {
+        if st.profile_start_norm() == start && (st.brush.is_none() || st.brush_uses_width_profile) {
             return Ok(0);
         }
         st.profile_start = start;
+        st.brush_uses_width_profile = true;
         Ok(1)
     })?;
     Ok(json!({ "start": start }))
@@ -1062,10 +1070,12 @@ fn liquify(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- puppet warp ----------
 
-/// The objects a Puppet Warp command works on: `id`/`ids`, else `default`.
+/// The objects a Puppet Warp command works on: `id`/`ids`, each once in the order first listed, else
+/// `default`.
 fn puppet_ids(p: &Value, default: impl FnOnce() -> Result<Vec<NodeId>>) -> Result<Vec<NodeId>> {
-    let ids = match named_ids(p)? {
-        Some(v) => v,
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<NodeId> = match named_ids(p)? {
+        Some(v) => v.into_iter().filter(|id| seen.insert(*id)).collect(),
         None => default()?,
     };
     if ids.is_empty() {

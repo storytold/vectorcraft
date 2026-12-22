@@ -27,6 +27,7 @@ use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
+use crate::fx::BandPixels;
 use crate::ink::Ink;
 use crate::lru::{self, FrameCache};
 use crate::renderer::FramePixels;
@@ -39,7 +40,8 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
 /// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
 /// Rasterize banding, coverage opacity, overprint preview settings, original mask source, document raster effects PPI, plate tables,
-/// neutral mark reference and visibility probe.
+/// neutral mark reference and visibility probe. A tile whose Rasterize images depended on the frame's band work also has
+/// the number of transparent Bitmap passes that hold it, so it never replaces a tile with all its bands.
 type TileKey = (
     String,
     u64,
@@ -49,24 +51,27 @@ type TileKey = (
     Option<u64>,
     (bool, u8),
     Option<(u8, bool)>,
+    Option<u8>,
 );
 
-/// A tile hit includes the pixmap and its x and y scales, the decode failure, contour fallback and Rasterize band
-/// fallback counts, and whether its Rasterize images depended on the frame's band work. Its flags indicate whether
-/// an image was left out, whether Low-quality 3D can change the tile, whether it holds editor marks, and whether it
-/// fell back from the round lobe inside tight curves.
-type TileHit = (Arc<Pixmap>, f64, f64, (u64, usize, u64, bool), bool, bool, bool, bool);
+/// A tile hit includes the pixmap and its x and y scales, the decode failures, the contour fallback and Rasterize band
+/// fallback counts, whether its Rasterize images depended on the frame's band work, and the band pixels it charges.
+/// Its flags indicate whether an image was left out, whether Low-quality 3D can change the tile, whether it holds
+/// editor marks, and whether it fell back from the round lobe inside tight curves.
+type TileHit = (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, usize, u64, bool, BandPixels), bool, bool, bool, bool);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
-/// document's other data (which holds its brushes), and the fonts and hyphenation exceptions
-/// ([`vectorcraft_text::layout_inputs`]). Editing a symbol leaves the art
+/// document's swatches (which name the spot inks a gradient mixes) and other data (which holds its
+/// brushes), and the fonts and hyphenation exceptions ([`vectorcraft_text::layout_inputs`]). Editing a symbol leaves the art
 /// of a pattern that shows it as it was, so the art alone kept the tile from before (#1723). Held
 /// weakly: a weak reference keeps the allocation, so no other value gets one of these addresses
 /// while the tile is kept.
 struct Deps {
     art: Vec<Weak<Node>>,
     pixels: Vec<Weak<Vec<u8>>>,
+    swatches: Weak<Vec<vectorcraft_color::Swatch>>,
+    swatch_groups: Weak<Vec<vectorcraft_color::SwatchGroup>>,
     /// shortcut: any change to the document's other data draws the tile again, not only a brush
     /// edit; compare the brush library alone if that ever costs a frame.
     unknown: Weak<vectorcraft_brush::serde_json::Map<String, vectorcraft_brush::serde_json::Value>>,
@@ -86,6 +91,8 @@ impl Deps {
         Self {
             art: Self::art(doc).map(Arc::downgrade).collect(),
             pixels: Self::pixels(doc).map(Arc::downgrade).collect(),
+            swatches: vectorcraft_doc::Shared::downgrade(&doc.swatches),
+            swatch_groups: vectorcraft_doc::Shared::downgrade(&doc.swatch_groups),
             unknown: vectorcraft_doc::Shared::downgrade(&doc.unknown),
             fonts: vectorcraft_text::layout_inputs(),
         }
@@ -94,6 +101,8 @@ impl Deps {
     /// Does `doc` hold what the tile was drawn from?
     fn current(&self, doc: &Document) -> bool {
         self.fonts == vectorcraft_text::layout_inputs()
+            && std::ptr::eq(self.swatches.as_ptr(), &*doc.swatches)
+            && std::ptr::eq(self.swatch_groups.as_ptr(), &*doc.swatch_groups)
             && std::ptr::eq(self.unknown.as_ptr(), &*doc.unknown)
             && self.art.iter().map(Weak::as_ptr).eq(Self::art(doc).map(Arc::as_ptr))
             && self.pixels.iter().map(Weak::as_ptr).eq(Self::pixels(doc).map(Arc::as_ptr))
@@ -111,14 +120,18 @@ struct TileEntry {
     sx: f64,
     sy: f64,
     pixmap: Arc<Pixmap>,
-    /// How many images in the art failed to decode while the tile was drawn
-    /// ([`crate::paint::decode_failures`]): each frame that draws from the tile counts them
-    /// again ([`crate::paint::add_decode_failures`]).
-    failed: u64,
+    /// The images in the art that failed to decode while the tile was drawn: each frame that draws
+    /// from the tile counts them again ([`crate::paint::DecodeFailures::count_again`]). The tile is
+    /// drawn again when there is more room for them ([`crate::paint::DecodeFailures::has_more_room`]).
+    failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing the tile.
     lobe_fallback: bool,
     rasterize_band_fallbacks: u64,
+    /// Whether the tile's Rasterize images depended on the frame's band work. Such a tile is reused
+    /// only in a pass that holds its charge.
     band_work_fallback: bool,
+    /// Pixels planned for Rasterize bands in this tile and in the tiles its art shows.
+    band_pixels: BandPixels,
     contour_fallbacks: usize,
     /// Whether an image in the art failed to draw while the tile was drawn: each frame that draws
     /// from the tile counts it again ([`images_left_out`]).
@@ -247,7 +260,7 @@ fn draft_can_change_in(doc: &Document, art: &[Arc<Node>], depth: u32, seen: &mut
     use vectorcraft_color::Paint;
     use vectorcraft_doc::{AppearanceItem, NodeKind};
     let pattern_can = |name: &str, seen: &mut std::collections::HashMap<(String, u32), bool>| {
-        if depth >= 3 {
+        if depth >= MAX_TILE_DEPTH {
             return true;
         }
         if let Some(&can) = seen.get(&(name.to_string(), depth)) {
@@ -310,7 +323,9 @@ pub(crate) fn raster_scale(s: f64, period: (f64, f64)) -> f64 {
 }
 
 /// Rasterize `region` (pattern space) of the infinite tiling into a `w`×`h` pixmap, colours as
-/// `ink` paints them.
+/// `ink` paints them. When it draws Rasterize images in bands, `band_pixels` is what the enclosing
+/// pass has charged for bands. Returns the pixmap, whether an image was left out, whether the tile
+/// holds editor marks, its contour fallbacks and the band pixels it plans.
 fn rasterize(
     r: &mut Renderer,
     f: &Frame,
@@ -318,8 +333,8 @@ fn rasterize(
     region: Rect,
     size: (u16, u16),
     images: (bool, bool, bool, bool),
-    rasterize_bands: bool,
-) -> (Pixmap, bool, bool, usize) {
+    band_pixels: Option<BandPixels>,
+) -> (Pixmap, bool, bool, usize, BandPixels) {
     let marks = std::cell::Cell::new(false);
     let tile = TileDraw {
         ink: f.ink,
@@ -334,19 +349,19 @@ fn rasterize(
         editor_probe: f.editor_probe,
         blending_editor_marks: f.blending_editor_marks,
         editor_marks: f.plates.and_then(crate::proof::PlateLut::separation_proof).map(|_| &marks),
-        rasterize_bands,
+        band_pixels,
         coverage_opacity: f.opts.coverage_opacity,
     };
     #[cfg(test)]
     let before = crate::rasterize_band_fallbacks();
-    let (image, left_out) = rasterize_as(r, f.doc, def, (region, size, true), tile, images, |r, ctx| r.finish(ctx, r.raster));
+    let (image, left_out, band_pixels) = rasterize_as(r, f.doc, def, (region, size, true), tile, images, |r, ctx| r.finish(ctx, r.raster));
     #[cfg(test)]
     LAST_DRAW_FALLBACKS.set(crate::rasterize_band_fallbacks().wrapping_sub(before));
     #[cfg(test)]
     if tests::REPORT_LOBE_FALLBACK.take() {
         note_lobe_fallback();
     }
-    (image, left_out, marks.get(), r.stats.contour_fallbacks)
+    (image, left_out, marks.get(), r.stats.contour_fallbacks, band_pixels)
 }
 
 #[derive(Default)]
@@ -363,13 +378,14 @@ struct TileDraw<'a> {
     editor_probe: Option<u8>,
     blending_editor_marks: bool,
     editor_marks: Option<&'a std::cell::Cell<bool>>,
-    rasterize_bands: bool,
+    /// What the enclosing pass has charged for Rasterize bands, when the tile draws in bands.
+    band_pixels: Option<BandPixels>,
     /// Draw positive art opacity at full strength.
     coverage_opacity: bool,
 }
 
 /// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
-/// `finish`.
+/// `finish`. Returns them, whether an image was left out and the band pixels the tile plans.
 fn rasterize_as<T>(
     r: &mut Renderer,
     doc: &Document,
@@ -378,7 +394,7 @@ fn rasterize_as<T>(
     tile: TileDraw<'_>,
     (mark_undecoded_images, smooth_images, hard_image_masks, three_d_draft): (bool, bool, bool, bool),
     finish: impl FnOnce(&mut Renderer, &mut RenderContext) -> T,
-) -> (T, bool) {
+) -> (T, bool, BandPixels) {
     #[cfg(test)]
     DRAWN.with(|n| n.set(n.get() + 1));
     let (w, h) = (size.0.max(1), size.1.max(1));
@@ -391,7 +407,7 @@ fn rasterize_as<T>(
         smooth_images,
         hard_image_masks,
         three_d_draft,
-        rasterize_bands: tile.rasterize_bands,
+        rasterize_bands: tile.band_pixels.is_some(),
         coverage_opacity: tile.coverage_opacity,
         overprint_preview: tile.overprint_preview,
         proof: proof.cloned(),
@@ -404,9 +420,11 @@ fn rasterize_as<T>(
     r.check_plugins(doc);
     r.check_symbols(doc);
     let symbols = doc.symbol_boxes().quick();
-    // Each tile pass gets a fresh work allowance, including both planes of a swatch.
+    // Each tile pass gets fresh symbol and image-stack allowances, including both planes of a
+    // swatch. Its bands share the enclosing pass's band pixels.
     r.stats.contour_fallbacks = 0;
     r.begin_frame();
+    r.band_pixels = tile.band_pixels.unwrap_or_default();
     let px_rect = Rect::new(0.0, 0.0, w as f64, h as f64);
     // A tile drawn for a proof that preserves the colors' numbers shows its images through that
     // proof too.
@@ -415,39 +433,51 @@ fn rasterize_as<T>(
     let hidden_inputs = Frame::hidden_inputs(&opts);
     // Tile instances keep their source IDs. Reuse one lookup across all offsets of the tile.
     let source = tile.unseparated.and_then(|symbols| symbols.document().pattern(&def.name)).map(|p| crate::frame::SourceArt::members(&p.art));
-    for o in def.offsets_covering(region) {
-        let v = view * def.instance_xf(o);
-        let frame = Frame {
-            mt: false,
-            exact_pans,
-            patch: None,
-            neutral_editor_marks: tile.neutral_marks,
-            editor_reference: tile.editor_reference,
-            unseparated_art: source.as_ref().map(|source| source as &dyn crate::frame::SourceNodes),
-            editor_marks: tile.editor_marks,
-            unseparated: tile.unseparated,
-            bitmap_source: tile.bitmap_source,
-            mask_source: tile.mask_source,
-            brush_plate: tile.brush_plate,
-            blended_editor_marks: None,
-            editor_probe: tile.editor_probe,
-            blending_editor_marks: tile.blending_editor_marks,
-            doc,
-            symbols: &symbols,
-            view: v,
-            visible: v.inverse().transform_rect_bbox(px_rect),
-            px: 1.0 / v.determinant().abs().sqrt().max(1e-12),
-            opts: &opts,
-            hidden_inputs,
-            ink: tile.ink,
-            output: v,
-            plates,
-        };
-        for a in &def.art {
-            r.draw_arc(&mut ctx, &frame, a);
+    let ((), band_pixels) = r.record_band_pixels(|r| {
+        for o in def.offsets_covering(region) {
+            let v = view * def.instance_xf(o);
+            let frame = Frame {
+                mt: false,
+                exact_pans,
+                patch: None,
+                neutral_editor_marks: tile.neutral_marks,
+                editor_reference: tile.editor_reference,
+                unseparated_art: source.as_ref().map(|source| source as &dyn crate::frame::SourceNodes),
+                editor_marks: tile.editor_marks,
+                unseparated: tile.unseparated,
+                bitmap_source: tile.bitmap_source,
+                mask_source: tile.mask_source,
+                brush_plate: tile.brush_plate,
+                blended_editor_marks: None,
+                editor_probe: tile.editor_probe,
+                blending_editor_marks: tile.blending_editor_marks,
+                doc,
+                symbols: &symbols,
+                view: v,
+                visible: v.inverse().transform_rect_bbox(px_rect),
+                px: 1.0 / v.determinant().abs().sqrt().max(1e-12),
+                opts: &opts,
+                hidden_inputs,
+                ink: tile.ink,
+                output: v,
+                plates,
+            };
+            for a in &def.art {
+                r.draw_arc(&mut ctx, &frame, a);
+            }
         }
-    }
-    (finish(r, &mut ctx), r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out)
+    });
+    let pixels = finish(r, &mut ctx);
+    (pixels, r.image_left_out.take().unwrap_or(false) || images_left_out() > pattern_images_left_out, band_pixels)
+}
+
+/// The most pattern tiles drawn one inside another. A pattern inside that many tiles paints a gray
+/// placeholder.
+pub(crate) const MAX_TILE_DEPTH: u32 = 3;
+
+/// How many pattern tiles this thread is drawing, one inside another.
+pub(crate) fn tile_depth() -> u32 {
+    CACHE.with(|c| c.borrow().depth)
 }
 
 /// Run `f` with the shared off-screen renderer (None when nested too deep: a pattern whose art
@@ -456,7 +486,7 @@ fn with_tile_renderer<T>(f: impl FnOnce(&mut Renderer) -> T) -> Option<T> {
     let keep = !vectorcraft_effects::requires_complete_outlines();
     let r = CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.depth >= 3 {
+        if c.depth >= MAX_TILE_DEPTH {
             return None;
         }
         c.depth += 1;
@@ -518,8 +548,9 @@ impl Drop for TileFrame {
 }
 
 /// Set a pattern paint on `ctx` (its current transform maps the paint's user space to pixels), as
-/// frame `f` paints it.
-pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame, contour_fallbacks: &mut usize) -> bool {
+/// frame `f` paints it. `r`, which paints with it, is charged for the tile's contour fallbacks and
+/// band pixels.
+pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine, f: &Frame, r: &mut Renderer) -> bool {
     let (doc, ink) = (f.doc, f.ink);
     let missing = || f.editor_paint([128, 128, 128, 255]);
     let Some(def) = doc.pattern(name) else {
@@ -536,7 +567,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let params = (def.tile, def.tile_type, def.overlap);
     let plate_generation = f.plates.map(|plates| plates.generation);
     let rasterize_bands = crate::fx::draws_in_bands(f.opts);
-    let key_for = |draft: bool| {
+    let key_for = |draft: bool, bitmap_depth: Option<u8>| {
         (
             name.to_string(),
             scale.to_bits(),
@@ -556,11 +587,13 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             plate_generation,
             (f.neutral_editor_marks, f.editor_reference),
             f.editor_probe.map(|value| (value, f.blending_editor_marks)),
+            bitmap_depth,
         )
     };
     let cms = vectorcraft_color::cms::active();
     // A normal tile can hide an outline failure, and a strict tile can omit partial outlines.
     let keep = !vectorcraft_effects::requires_complete_outlines();
+    let charged = &r.band_pixels;
     let lookup = |key: &TileKey| {
         if !keep {
             return None;
@@ -577,14 +610,16 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         && e.params == params
                         && same_art(&e.art, &def.art)
                         && std::ptr::eq(e.cms.as_ptr(), Arc::as_ptr(&cms))
+                        && if e.band_work_fallback { charged.holds(&e.band_pixels) } else { charged.admits(&e.band_pixels) }
                         && e.deps.as_ref().is_none_or(|d| d.current(doc))
+                        && !e.failed.has_more_room()
                 })
                 .map(|e| {
                     (
                         e.pixmap.clone(),
                         e.sx,
                         e.sy,
-                        (e.failed, e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback),
+                        (e.failed.clone(), e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback, e.band_pixels.clone()),
                         e.image_left_out,
                         e.draft_sensitive,
                         e.editor_marks,
@@ -593,10 +628,14 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 })
         })
     };
+    // The tile with all its bands when they fit, else the one this pass has drawn without some.
+    let bitmap_depth = charged.bitmap_depth();
+    let find =
+        |draft: bool| lookup(&key_for(draft, None)).or_else(|| if rasterize_bands { lookup(&key_for(draft, Some(bitmap_depth))) } else { None });
     // A tile drawn at stored quality that Low-quality 3D cannot change is shown in draft frames too;
     // only the others are drawn and kept apart for them.
-    let still = lookup(&key_for(false));
-    let hit = if f.opts.three_d_draft && still.as_ref().is_none_or(|h| h.5) { lookup(&key_for(true)) } else { still.clone() };
+    let still = find(false);
+    let hit = if f.opts.three_d_draft && still.as_ref().is_none_or(|h| h.5) { find(true) } else { still.clone() };
     let keep_marks = |editor_marks| {
         // The tile can contain blend groups of its own, even in a Normal outer frame.
         if editor_marks && let Some(marks) = f.blended_editor_marks {
@@ -606,38 +645,39 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             marks.set(true);
         }
     };
-    let mut kept =
-        |(pm, sx, sy, (failed, fallbacks, band_fallbacks, band_work_fallback), image_left_out, _, editor_marks, lobe_fallback): TileHit| {
-            #[cfg(test)]
-            HITS.set(HITS.get() + 1);
-            *contour_fallbacks += fallbacks;
-            keep_marks(editor_marks);
-            crate::paint::add_decode_failures(failed);
-            if lobe_fallback {
-                note_lobe_fallback();
-            }
-            crate::fx::add_rasterize_band_fallbacks(band_fallbacks);
-            crate::fx::note_band_work_fallback(band_work_fallback);
-            if image_left_out {
-                IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
-            }
-            (pm, sx, sy)
-        };
+    let kept = |r: &mut Renderer, (pm, sx, sy, work, image_left_out, _, editor_marks, lobe_fallback): TileHit| {
+        #[cfg(test)]
+        HITS.set(HITS.get() + 1);
+        let (failed, fallbacks, band_fallbacks, band_work_fallback, band_pixels) = work;
+        r.stats.contour_fallbacks += fallbacks;
+        r.replay_band_pixels(&band_pixels);
+        keep_marks(editor_marks);
+        failed.count_again();
+        if lobe_fallback {
+            note_lobe_fallback();
+        }
+        crate::fx::add_rasterize_band_fallbacks(band_fallbacks);
+        crate::fx::note_band_work_fallback(band_work_fallback);
+        if image_left_out {
+            IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
+        }
+        (pm, sx, sy)
+    };
     let (pm, sx, sy) = match hit {
-        Some(hit) => kept(hit),
+        Some(hit) => kept(r, hit),
         None => {
             let draft_sensitive = draft_can_change(doc, &def.art);
             let images = (f.opts.mark_undecoded_images, f.opts.smooth_images, f.opts.hard_image_masks, f.opts.three_d_draft && draft_sensitive);
-            let key = key_for(images.3);
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
-            let before = crate::paint::decode_failures();
+            let (before, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let still_in_draft = STILL_IN_DRAFT.with(std::cell::Cell::get);
             let work_fallbacks = crate::fx::band_work_fallbacks();
+            let charged = rasterize_bands.then(|| r.band_pixels.clone());
             let (tile, lobe_fallback) =
-                with_lobe_fallback(|| with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images, rasterize_bands)));
-            let Some((pm, image_left_out, editor_marks, fallbacks)) = tile else {
+                with_lobe_fallback(|| with_tile_renderer(|r| rasterize(r, f, def, Rect::new(0.0, 0.0, pw, ph), (w, h), images, charged)));
+            let Some((pm, image_left_out, editor_marks, fallbacks, band_pixels)) = tile else {
                 // Nested too deep to draw a tile: a draft shows the tile kept at stored quality.
                 let Some(still) = still else {
                     // The tiles around this grey are not kept for later drafts, which draw them
@@ -650,13 +690,16 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     return true;
                 };
                 STILL_IN_DRAFT.with(|n| n.set(n.get().wrapping_add(1)));
-                let (pm, sx, sy) = kept(still);
+                let (pm, sx, sy) = kept(r, still);
                 set_tile_paint(ctx, pm, xf, (sx, sy), f.opts.smooth_images);
                 return true;
             };
             keep_marks(editor_marks);
-            *contour_fallbacks += fallbacks;
-            let failed = crate::paint::decode_failures() - before;
+            r.stats.contour_fallbacks += fallbacks;
+            let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
+            let key = key_for(images.3, band_work_fallback.then_some(bitmap_depth));
+            let band_pixels = r.charge_shared_draw(band_pixels, band_work_fallback);
+            let failed = crate::paint::DecodeFailures::since(before).in_raster(raster_room);
             if image_left_out {
                 IMAGES_LEFT_OUT.with(|n| n.set(n.get().saturating_add(1)));
             }
@@ -668,7 +711,6 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             // tile whose Rasterize images depended on the band work left in the frame is kept only
             // until this render ends.
             let showed_still = STILL_IN_DRAFT.with(std::cell::Cell::get) != still_in_draft;
-            let band_work_fallback = crate::fx::band_work_fallbacks() != work_fallbacks;
             CACHE.with(|c| {
                 if !keep || vectorcraft_doc::cancel::is_cancelled() || showed_still {
                     return;
@@ -693,6 +735,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     lobe_fallback,
                     rasterize_band_fallbacks: crate::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_work_fallback,
+                    band_pixels,
                     contour_fallbacks: fallbacks,
                     image_left_out,
                     draft_sensitive,
@@ -745,8 +788,8 @@ fn pattern_swatch<P: FramePixels>(doc: &Document, name: &str, size: u32) -> Opti
     // swatches through them too, so a swatch has the colors its pattern has on the page.
     let pixels = if Renderer::blends_in_cmyk(doc, &opts) {
         let (cmy, k) = with_tile_renderer(|r| {
-            let (cmy, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::Cmy, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
-            let (k, _) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::K, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
+            let (cmy, ..) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::Cmy, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
+            let (k, ..) = rasterize_as(r, doc, def, at, TileDraw { ink: Ink::K, ..tile() }, images, <Vec<u8> as FramePixels>::finish);
             (cmy, k)
         })?;
         crate::ink::compose_as(&cmy, &k, &[], &opts, 0).0

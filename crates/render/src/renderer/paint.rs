@@ -99,7 +99,7 @@ impl Renderer {
                 }) && crate::node_checks::device_bounds(f.view.transform_rect_bbox(clipped.control_box()))
                 {
                     ctx.set_transform(f.view);
-                    if paint::set_fill_paint(ctx, &fill.paint, Rect::ZERO, f, &mut self.stats.contour_fallbacks) {
+                    if paint::set_fill_paint(ctx, &fill.paint, Rect::ZERO, f, self) {
                         self.fold_alpha(ctx, f.ink, &fill.paint);
                         ctx.set_fill_rule(fill_rule(rule));
                         ctx.fill_path(&clipped);
@@ -157,10 +157,12 @@ impl Renderer {
                     if !fl.visible || fl.opacity <= 0.0 || fl.paint.is_none() {
                         continue;
                     }
-                    let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
+                    let (frame, blend) = f.paint_blend(&fl.paint, fl.blend);
+                    let f = &*frame;
+                    let layered = fl.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal;
                     if layered {
                         ctx.set_transform(Affine::IDENTITY);
-                        ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
+                        ctx.push_layer(None, Some(blend_mode(blend)), Some(fl.opacity), None, None);
                     }
                     ctx.set_transform(f.view);
                     if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
@@ -239,7 +241,7 @@ impl Renderer {
             ctx.set_paint(f.ink.color(color, self.alpha));
             return true;
         }
-        if paint::set_fill_paint(ctx, fill, bounds, f, &mut self.stats.contour_fallbacks) {
+        if paint::set_fill_paint(ctx, fill, bounds, f, self) {
             self.fold_alpha(ctx, f.ink, fill);
             true
         } else {
@@ -338,10 +340,12 @@ impl Renderer {
         // each folding it into its paint.
         let folded = if pieces.heads.is_empty() { 1.0 } else { std::mem::replace(&mut self.alpha, 1.0) };
         let opacity = st.opacity * folded;
-        let layered = opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal || st.align == StrokeAlign::Outside;
+        let (frame, blend) = f.paint_blend(&st.paint, st.blend);
+        let f = &*frame;
+        let layered = opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || st.align == StrokeAlign::Outside;
         if layered {
             ctx.set_transform(Affine::IDENTITY);
-            ctx.push_layer(None, Some(blend_mode(st.blend)), Some(opacity), None, None);
+            ctx.push_layer(None, Some(blend_mode(blend)), Some(opacity), None, None);
         }
         ctx.set_transform(f.view * xf);
         let closed = effects::stroke::is_closed(bp);
@@ -382,7 +386,7 @@ impl Renderer {
                     .map(|o| o.bounding_box())
                     .fold(paint_bounds, |r, b| r.union(b))
             };
-            if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, &mut self.stats.contour_fallbacks) {
+            if paint::set_stroke_paint(ctx, &st.paint, paint_bounds, reach, f, self) {
                 self.fold_alpha(ctx, f.ink, &st.paint);
                 ctx.set_fill_rule(peniko::Fill::NonZero);
                 ctx.fill_path(&self.banded(&line));
@@ -515,18 +519,24 @@ impl Renderer {
         g: &vectorcraft_color::Gradient,
     ) {
         let level = (f.px * 0.25).log2().floor() as i32;
+        // The cache keys include a hash of the mixed stops and of how they are cut, because the
+        // frame and swatch kinds can change the colors of the slices.
+        let mixed = f.spot_mixes(g);
+        let in_inks = mixed.is_some() && f.ink.is_plane();
+        let mixes = mixed.as_ref().map_or(0, |g| stops_key(g, in_inks));
         let make = || -> Slices {
             #[cfg(test)]
             SLICES_MADE.with(|n| n.set(n.get() + 1));
             let tol = 2f64.powi(level);
             // Reach a pixel past the stroke, so its antialiased edge has colour under it.
             let slices = effects::stroke::gradient_slices(bp, rule, st, tol, f.px + tol, f.px);
-            let unrolled = g.unrolled();
+            let unrolled = mixed.as_ref().unwrap_or(g).unrolled();
             Arc::new(
                 slices
                     .into_iter()
                     .map(|s| {
-                        let (b, paint) = (s.shape.bounding_box(), s.paint(&unrolled));
+                        let b = s.shape.bounding_box();
+                        let paint = if in_inks { s.paint_in_inks(&unrolled) } else { s.paint(&unrolled) };
                         (s.shape, paint, b)
                     })
                     .collect(),
@@ -534,7 +544,7 @@ impl Renderer {
         };
         let (slices, by) = match self.cur.clone().filter(|n| owns_stroke(n, st)) {
             Some(node) => {
-                let key = (self.stroke_owner(Arc::as_ptr(&node) as usize), st as *const StrokeLayer as usize, level);
+                let key = (self.stroke_owner(Arc::as_ptr(&node) as usize), st as *const StrokeLayer as usize, level, mixes);
                 match self.stroke_slices.get_mut(&key) {
                     Some(e) if Arc::ptr_eq(&e.node, &node) => {
                         e.stamp = self.stamp;
@@ -545,7 +555,7 @@ impl Renderer {
                         // of the stroke's latest slices is kept, except for art made again in every
                         // frame.
                         let place = node.appearance.items.iter().position(|i| matches!(i, AppearanceItem::Stroke(s) if std::ptr::eq(s, st)));
-                        let moved = place.filter(|_| !self.made_again).map(|place| (node.id.0, place, level));
+                        let moved = place.filter(|_| !self.made_again).map(|place| (node.id.0, place, level, mixes));
                         let kept = moved.and_then(|mk| self.moved_slices(mk, &node, st, rule, bp));
                         let (made, slices, by, own) = match kept {
                             Some((made, slices, by)) => (made, slices, by, true),
@@ -584,10 +594,10 @@ impl Renderer {
                     continue;
                 }
                 if by == kurbo::Vec2::ZERO {
-                    if paint::set_paint(ctx, paint, b, f, &mut self.stats.contour_fallbacks) {
+                    if paint::set_paint(ctx, paint, b, f, self) {
                         ctx.fill_path(&self.banded(shape));
                     }
-                } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, &mut self.stats.contour_fallbacks) {
+                } else if paint::set_paint(ctx, &moved_paint(paint, by), b, f, self) {
                     let mut shape = shape.clone();
                     shape.apply_affine(Affine::translate(by));
                     ctx.fill_path(&self.banded(&shape));
@@ -800,6 +810,17 @@ impl Renderer {
     fn stroke_owner(&self, address: usize) -> usize {
         if self.made_again { 0 } else { address }
     }
+}
+
+/// The stops of `g`, cut into slices as inks (`in_inks`) or in display colors, as a cache key.
+fn stops_key(g: &vectorcraft_color::Gradient, in_inks: bool) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    in_inks.hash(&mut h);
+    for s in &g.stops {
+        (s.offset.to_bits(), s.opacity.to_bits(), s.midpoint.to_bits(), s.color.key()).hash(&mut h);
+    }
+    h.finish()
 }
 
 /// The stroke lines with more path elements than this are outlined in and around the view only

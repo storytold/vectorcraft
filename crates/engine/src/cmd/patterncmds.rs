@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::pattern::{self, Overlap, PATTERN_EDIT_LAYER, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType, pattern_paint};
@@ -20,7 +20,8 @@ use vectorcraft_doc::swatches::{PaintFn, graph_paints, node_paints, override_pai
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::brushsym::frame_marker;
-use super::edit::{outermost, selected_roots};
+use super::edit::{outermost, outermost_once, selected_roots};
+use super::object::transform_character_tiles;
 use super::pathops::Beside;
 use super::{
     CommandSpec, EngineError, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, finite_numbers, has_doc, has_selection, ids_param,
@@ -117,7 +118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Patterns",
             [],
             None,
-            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints (Transform Patterns)",
+            "{ids?|id?, matrix: [a,b,c,d,e,f]} transform only the pattern placement of the objects' pattern paints, those of type's characters and of the art of the opacity masks that move with the objects included, by the matrix in document coordinates (Transform Patterns); generated art drawn again keeps it; one undo step, none when nothing changes (the identity matrix, or no pattern paint and no generated art in the objects, inside them or in that mask art) → {count: objects with a pattern paint, those inside the objects and in that mask art included, also when nothing moves}",
             has_selection_or_ids,
             pattern_transform
         ),
@@ -969,23 +970,25 @@ fn pattern_transform(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad(C, "nothing selected"));
     }
-    let n = s.edit("Transform Patterns", |d, _| {
-        let mut all = vec![];
-        for id in &ids {
-            if let Some(n) = d.node(*id) {
-                n.walk(&mut |c| {
-                    if pattern::uses_pattern(c, None) {
-                        all.push(c.id);
-                    }
-                });
+    // When every object comes out as it was, the document and its undo history stay as they are.
+    let n = super::colorcmds::edit_if_changed(s, "Transform Patterns", |before, d| {
+        // An object given twice, or with a group that holds it, moves its tiles once.
+        let moves: Vec<(NodeId, Affine)> = outermost_once(d, ids).into_iter().map(|id| (id, m)).collect();
+        let paths = d.index_paths(moves.iter().map(|(id, _)| *id));
+        let count: usize = paths.values().filter_map(|p| before.node_at(p)).map(pattern::count_patterned_with_linked_masks).sum();
+        // On type with a transform of its own, the identity would still move tiles by a rounding error.
+        if m == Affine::IDENTITY {
+            return Ok((count, false));
+        }
+        for path in paths.values() {
+            if let Some(n) = d.node_mut_at(path) {
+                pattern::transform_patterns_only(n, m);
             }
         }
-        for id in &all {
-            if let Some(n) = d.node_mut(*id) {
-                pattern::transform_pattern_paints(n, m);
-            }
-        }
-        Ok(all.len())
+        transform_character_tiles(d, &moves);
+        // Generated art without a pattern keeps the transform for the art it draws next.
+        let changed = paths.values().any(|p| before.node_at(p) != d.node_at(p));
+        Ok((count, changed))
     })?;
     Ok(json!({ "count": n }))
 }
@@ -1089,6 +1092,8 @@ fn selects_shapes_only(s: &mut Session, p: &Value) -> Result<bool> {
 fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
     let shapes_only = selects_shapes_only(s, p)?;
     let reps = repeat_targets(s, p, "object.repeat.release")?;
+    // The last Repeater released, with its settings as they are before the edit takes it apart.
+    let remembered = super::repeater::last::of(s, &reps);
     let ids = s.edit("Release Repeat", |d, sel| {
         let mut out = vec![];
         let mut selected = vec![];
@@ -1109,6 +1114,7 @@ fn repeat_release(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set(selected);
         Ok(out)
     })?;
+    super::repeater::last::remember(s, remembered);
     Ok(ids_json(&ids))
 }
 
