@@ -46,7 +46,7 @@ impl EffectCx {
             editing,
             aspect: f64::from(free_distort::aspect(app)),
             swatches,
-            profiles: OwnerProfiles::default(),
+            profiles: OwnerProfiles::of_active(app),
         }
     }
 }

@@ -2066,7 +2066,7 @@ impl RecolorDialog {
             picked_swatch: None,
             picked_row: None,
             theme_tool: edit_tab::ThemePickTool::default(),
-            profiles: OwnerProfiles::default(),
+            profiles: OwnerProfiles::of_active(app),
         }
     }
 

@@ -5,44 +5,39 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use vectorcraft_color::cms;
 
-/// The profiles a dialog bound to a drawing shows that drawing's colors through while another drawing is in front.
-/// The dialog's rows and the app hold clones of one handle: the app sets it as the front drawing or the owner's
-/// profiles change ([`super::color_picker`]), and the rows draw inside [`OwnerProfiles::scoped`].
+/// The profiles a dialog bound to a drawing shows that drawing's colors through, whichever drawing is in front.
+/// The dialog's rows and the app hold clones of one handle: the app sets it as the owner's profiles change
+/// ([`super::color_picker`]), and the rows draw inside [`OwnerProfiles::scoped`].
 #[derive(Clone, Default)]
-pub(crate) struct OwnerProfiles(Arc<RwLock<Followed>>);
-
-/// The profiles of the drawing a dialog opened on, as of its last change.
-#[derive(Clone, Default)]
-struct Followed {
-    profiles: Option<Arc<cms::Cms>>,
-    /// Whether that drawing is in front, where the active profiles are its own.
-    in_front: bool,
-}
+pub(crate) struct OwnerProfiles(Arc<RwLock<Option<Arc<cms::Cms>>>>);
 
 impl OwnerProfiles {
-    /// Takes the profiles of `owner`, which is in front with `in_front`. A closed owner (`None`) leaves the profiles it
-    /// had.
-    pub(super) fn follow(&self, owner: Option<&vectorcraft_doc::Document>, in_front: bool) {
-        let mut followed = self.0.write().unwrap_or_else(PoisonError::into_inner);
+    /// The profiles of the active drawing, for a dialog that opens on it.
+    pub(super) fn of_active(app: &crate::VectorcraftApp) -> Self {
+        let profiles = Self::default();
+        profiles.follow(app.session.active().map(|st| st.doc.as_ref()));
+        profiles
+    }
+
+    /// Takes the profiles of `owner`. A closed owner (`None`) leaves the profiles it had.
+    pub(super) fn follow(&self, owner: Option<&vectorcraft_doc::Document>) {
         if let Some(owner) = owner {
-            followed.profiles = Some(vectorcraft_engine::cmd::colormgmt::doc_cms(owner));
+            *self.0.write().unwrap_or_else(PoisonError::into_inner) = Some(vectorcraft_engine::cmd::colormgmt::doc_cms(owner));
         }
-        followed.in_front = in_front;
     }
 
     /// Runs `f` with the owner's profiles as the active ones, so [`crate::panels::srgba`], [`vectorcraft_color::Color::to_hex`]
     /// and the display conversions in it read the owner's colors.
     pub(super) fn scoped<R>(&self, f: impl FnOnce() -> R) -> R {
-        let followed = self.0.read().unwrap_or_else(PoisonError::into_inner).clone();
-        match followed.profiles {
-            Some(profiles) if !followed.in_front => cms::with_active(profiles, f),
-            _ => f(),
+        match self.last_known() {
+            Some(profiles) => cms::with_active(profiles, f),
+            None => f(),
         }
     }
 
-    /// The owner's profiles as of its last change, also once it has closed. `None` before they are known.
+    /// The owner's profiles as of its last change, also once it has closed. `None`: the dialog opened with no drawing.
     pub(super) fn last_known(&self) -> Option<Arc<cms::Cms>> {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).profiles.clone()
+        self.0.read().unwrap_or_else(PoisonError::into_inner).clone()
     }
 }
 
@@ -73,8 +68,8 @@ impl ColorContext {
 mod tests {
     use super::*;
 
-    /// A dialog shows its colors through the active profiles while its drawing is in front, and through that drawing's
-    /// own while another one is, also once its drawing has closed.
+    /// A dialog shows its colors through its own drawing's profiles while another drawing's are active, also once its
+    /// drawing has closed, and through the active ones when it has no drawing.
     #[test]
     fn owner_profiles_outlive_the_drawing() {
         let mut doc = vectorcraft_doc::Document::new(100.0, 100.0);
@@ -88,13 +83,11 @@ mod tests {
             assert_ne!(own, active, "the two profiles show the color differently");
             let profiles = OwnerProfiles::default();
             let shown = || profiles.scoped(|| color.to_hex());
-            assert_eq!(shown(), active, "before its drawing's profiles are known");
-            profiles.follow(Some(&doc), true);
-            assert_eq!(shown(), active, "in front");
-            profiles.follow(None, false);
-            assert_eq!(shown(), own, "closed while it was in front");
-            profiles.follow(Some(&doc), false);
-            assert_eq!(shown(), own, "behind another drawing");
+            assert_eq!(shown(), active, "with no drawing");
+            profiles.follow(Some(&doc));
+            assert_eq!(shown(), own, "another drawing's profiles are active");
+            profiles.follow(None);
+            assert_eq!(shown(), own, "its drawing has closed");
         });
     }
 

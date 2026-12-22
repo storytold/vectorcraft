@@ -170,7 +170,7 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
     let ty = f.get("__type").and_then(Value::as_str).unwrap_or_default();
     let object = object_keys.is_some();
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
-    let profiles = OwnerProfiles::default();
+    let profiles = OwnerProfiles::of_active(app);
     // Modal: no edit changes the document while the dialog is open, so the previews read this snapshot.
     let rows = rows(ty, object, Some(source.doc.clone()), &profiles, crate::canvas::rulers::unit_kind(app.session.general_unit()));
     let title = Label::from(title(ty, object));

@@ -96,7 +96,7 @@ impl Adjust {
             old.preview.cancel(app);
         }
         let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
-        let profiles = OwnerProfiles::default();
+        let profiles = OwnerProfiles::of_active(app);
         let shown_through = profiles.clone();
         let dialog = HostedParamDialog::new(&ctx, self.kind, (self.initial)(), move |fields| {
             let dialog = ParamDialog::new(self.kind, self.label, (self.rows)(&shown_through)).values(Bind::bound(fields)).previews(true);

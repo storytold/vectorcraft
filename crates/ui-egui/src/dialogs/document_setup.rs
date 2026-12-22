@@ -80,7 +80,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let Value::Object(map) = fields else { return Err("document.setup reported no settings".into()) };
     let presets: Vec<String> = app.session.flattener_presets().into_iter().map(|p| p.name).collect();
     let display = app.display_profile.transform(app.session.prefs.monitor_profile_display);
-    let profiles = OwnerProfiles::default();
+    let profiles = OwnerProfiles::of_active(app);
     let grid = GridView { display, profiles: profiles.clone() };
     // The tabs are built again when the interface language changes while the dialog is open.
     let built = Mutex::new((crate::i18n::current(), tabs(mode, setup.clone(), presets.clone(), grid.clone())));
@@ -927,6 +927,14 @@ mod tests {
 
     /// The Transparency tab of a Display P3 document whose first grid color is `first`, drawn in the panel harness.
     fn wide_space_grid(first: &str) -> Panel {
+        let mut panel = undrawn_wide_space_grid(first);
+        panel.frame();
+        panel.frame();
+        panel
+    }
+
+    /// [`wide_space_grid`] before the dialog's first pass.
+    fn undrawn_wide_space_grid(first: &str) -> Panel {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"})).unwrap();
         app.run("swatch.new", json!({"name": "Setup blue", "color": "#336699"})).unwrap();
@@ -936,8 +944,6 @@ mod tests {
         panel.room(vec2(1280.0, 1100.0));
         panel.app().run("file.documentSetup", json!({})).unwrap();
         set(&panel.app(), panel.ctx(), "tab", json!("Transparency"));
-        panel.frame();
-        panel.frame();
         panel
     }
 
@@ -969,8 +975,8 @@ mod tests {
         assert!(panel.shows("Setup blue"), "the picker lists the swatches of the drawing the dialog opened on");
     }
 
-    /// Once the drawing the dialog opened on has closed, a picker opened from a grid color reads that color's RGB
-    /// numbers through the closed drawing's profile, as the dialog's swatch does.
+    /// When the drawing the dialog opened on closes, even before the dialog's first pass, the grid color keeps showing
+    /// through that drawing's profile, and a picker opened from it reads its RGB numbers through the same profile.
     #[test]
     fn a_grid_colors_picker_keeps_the_closed_drawings_profile() {
         use crate::tests::panel_harness::{behind_an_srgb_drawing, shows_hex};
@@ -978,7 +984,7 @@ mod tests {
         if !crate::testing::in_own_process("dialogs::document_setup::tests::a_grid_colors_picker_keeps_the_closed_drawings_profile") {
             return;
         }
-        let mut panel = wide_space_grid("#608090");
+        let mut panel = undrawn_wide_space_grid("#608090");
         let [own, _] = behind_an_srgb_drawing(&mut panel.app(), hex("#608090"));
         panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
         assert_eq!(panel.app().session.documents().len(), 1, "only the front drawing is left");

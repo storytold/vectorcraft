@@ -895,15 +895,14 @@ fn dialog_owners(app: &VectorcraftApp, dialogs: &craft::ui::shell::WindowDialogs
 }
 
 /// Gives the effect dialog and the [`ColorDialogs::bind`] ones the profiles of the drawing they opened on.
-/// It runs just before the window shows its dialogs, so a color typed in the pass in which another drawing came in front
-/// is read through the dialog's own drawing, and in [`pump`].
+/// It runs just before the window shows its dialogs, so they draw through a profile the drawing was assigned since the
+/// last pass, and in [`pump`].
 pub(crate) fn follow_owners(app: &VectorcraftApp) {
-    let front = app.session.active().map(|st| st.uid);
     let effect = app.effect_dialogs.effect.as_ref().and_then(|open| Some((open.owner()?.1, &open.cx.profiles)));
     let bound = app.color_dialogs.bound.iter().map(|bound| (bound.owner, &bound.profiles));
     for (uid, profiles) in effect.into_iter().chain(bound) {
         let owner = app.session.documents().iter().find(|st| st.uid == uid);
-        profiles.follow(owner.map(|st| st.doc.as_ref()), front == Some(uid));
+        profiles.follow(owner.map(|st| st.doc.as_ref()));
     }
 }
 
