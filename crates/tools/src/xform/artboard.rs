@@ -190,8 +190,9 @@ impl ArtboardTool {
             .map(|(i, _)| i)
             .collect();
         let sel = self.selected(cx);
-        let added: Vec<usize> = touched.iter().copied().filter(|i| !sel.contains(i)).collect();
-        let kept: Vec<usize> = sel.into_iter().filter(|i| !touched.contains(i)).chain(added.iter().copied()).collect();
+        // Both input lists are in ascending artboard order.
+        let added: Vec<usize> = touched.iter().copied().filter(|i| sel.binary_search(i).is_err()).collect();
+        let kept: Vec<usize> = sel.into_iter().filter(|i| touched.binary_search(i).is_err()).chain(added.iter().copied()).collect();
         let Some(&first) = kept.first() else { return };
         self.active = match added.last() {
             Some(i) => *i,
@@ -504,6 +505,9 @@ impl Tool for ArtboardTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        // Artboards go to the grid whenever it is on: snap targets take priority only for artwork
+        // and ruler guides.
+        let cx = &ToolContext { prefer_snap_targets_over_grid: false, ..*cx };
         let p = ev.pos;
         let m = ev.mods;
         // Set by the canvas on the second click of a double-click, and only for the release that
