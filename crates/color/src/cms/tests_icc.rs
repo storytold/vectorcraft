@@ -700,3 +700,23 @@ fn dark_grays_separate_to_distinct_inks() {
         .collect();
     assert_eq!(inks.len(), 49, "sRGB grays 0 to 48 share inks");
 }
+
+/// Inks carried with a built-in press's profile stay as they are when another version of the app
+/// wrote the file: the same tables under different bytes. K alone must not become four inks.
+#[test]
+fn inks_of_a_builtin_press_written_by_another_version_are_kept() {
+    let black = [0.0, 0.0, 0.0, 1.0];
+    for name in BUILTIN_CMYK {
+        let mut written = icc_bytes(name).unwrap().to_vec();
+        // The creator signature, in the header.
+        written[80] ^= 1;
+        let dest = Cms::new(&ColorSettings { cmyk: name.into(), ..ColorSettings::default() }).unwrap();
+        let kept = dest.tagged_cmyk(&Arc::new(IccProfile::from_bytes(None, &written).unwrap()), black);
+        assert_eq!(kept, Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)), "{name}");
+    }
+    // Another press under the same name converts.
+    let mut renamed = parse(&icc_bytes(FOGRA51_CMYK).unwrap());
+    renamed.description = GENERIC_CMYK.into();
+    let renamed = IccProfile::from_bytes(None, &icc::encode(&renamed.with_encoded_bytes())).unwrap();
+    assert_ne!(Cms::default().tagged_cmyk(&Arc::new(renamed), black), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+}

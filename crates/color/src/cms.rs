@@ -909,9 +909,7 @@ impl Cms {
         let source = Self { cmyk: CmykSpace::Icc(Arc::clone(profile)), ..self.clone() };
         let matches_destination = match &self.cmyk {
             CmykSpace::Icc(_) => source.same_source_profile(self, ProfileKind::Cmyk),
-            CmykSpace::Device | CmykSpace::Generic(_) => {
-                builtin_icc_bytes(&self.settings.cmyk).is_ok_and(|destination| profile.matches_source_bytes(&destination))
-            }
+            CmykSpace::Device | CmykSpace::Generic(_) => profile.is_builtin_cmyk(&self.settings.cmyk),
         };
         if matches_destination {
             let [c, m, y, k] = values;

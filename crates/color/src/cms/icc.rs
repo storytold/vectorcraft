@@ -4,6 +4,8 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use craft_cms::pipeline::Stage;
+use craft_cms::profile::Lut;
 use craft_cms::{Builtin, ColorSpace, Curve, Intent as CmsIntent, Profile, ProfileClass, Transform, TransformOptions, synth};
 use sha2::{Digest, Sha256};
 
@@ -94,7 +96,7 @@ pub struct IccProfile {
     /// The file it was loaded from (empty for profiles made in code).
     source: Vec<u8>,
     identity: OnceLock<String>,
-    /// Whether the original file matches a generated CMYK profile byte for byte.
+    /// Whether this holds the paper and tables of the built-in CMYK space it is named after.
     generated_cmyk: OnceLock<bool>,
     /// The source black in linear ProPhoto, measured with each intent's transform.
     source_black: [OnceLock<Option<f32>>; 4],
@@ -137,6 +139,20 @@ impl std::fmt::Debug for IccProfile {
 /// The profile's description, if it has one.
 fn description(p: &Profile) -> Option<String> {
     Some(p.description.trim_matches(char::from(0)).trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Whether two profiles have the same media white and convert through the same tables. Curves that
+/// change nothing don't count.
+fn same_tables(a: &Profile, b: &Profile) -> bool {
+    let same = |a: &Option<Lut>, b: &Option<Lut>| match (a, b) {
+        (Some(a), Some(b)) => {
+            let working = |s: &&Stage| !matches!(s, Stage::Curves(curves) if curves.iter().all(Curve::is_identity));
+            a.kind == b.kind && a.stages.iter().filter(working).eq(b.stages.iter().filter(working))
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    a.white_point == b.white_point && a.a2b.iter().zip(&b.a2b).chain(a.b2a.iter().zip(&b.b2a)).all(|(a, b)| same(a, b))
 }
 
 impl IccProfile {
@@ -197,10 +213,6 @@ impl IccProfile {
         Ok(if self.source.is_empty() { encode(&self.profile) } else { self.source.clone() })
     }
 
-    pub(super) fn matches_source_bytes(&self, bytes: &[u8]) -> bool {
-        if self.source.is_empty() { self.bytes().is_ok_and(|encoded| encoded == bytes) } else { self.source == bytes }
-    }
-
     pub(super) fn identity(&self) -> &str {
         self.identity.get_or_init(|| {
             let digest = if self.source.is_empty() { Sha256::digest(encode(&self.profile)) } else { Sha256::digest(&self.source) };
@@ -208,16 +220,26 @@ impl IccProfile {
         })
     }
 
-    /// The generated perceptual and saturation tables already map zero to press black.
-    fn has_generated_cmyk_tables(&self) -> bool {
+    /// Whether this is the profile generated for the built-in CMYK space `name`: its description,
+    /// paper and tables. Not its bytes: files of earlier versions pack the same tables differently.
+    pub(super) fn is_builtin_cmyk(&self, name: &str) -> bool {
+        description(&self.profile).is_some_and(|d| d == name) && self.is_generated_cmyk()
+    }
+
+    fn is_generated_cmyk(&self) -> bool {
         *self.generated_cmyk.get_or_init(|| {
             self.kind == ProfileKind::Cmyk
-                && !self.source.is_empty()
-                && description(&self.profile).is_some_and(|name| {
-                    super::BUILTIN_CMYK.contains(&name.as_str())
-                        && super::builtin_icc_bytes(&name).is_ok_and(|generated| generated.as_ref() == self.source.as_slice())
-                })
+                && description(&self.profile)
+                    .filter(|name| super::BUILTIN_CMYK.contains(&name.as_str()))
+                    .and_then(|name| super::builtin_icc_bytes(&name).ok())
+                    .and_then(|bytes| Profile::parse(&bytes).ok())
+                    .is_some_and(|generated| same_tables(&self.profile, &generated))
         })
+    }
+
+    /// The generated perceptual and saturation tables already map zero to press black.
+    fn has_generated_cmyk_tables(&self) -> bool {
+        !self.source.is_empty() && self.is_generated_cmyk()
     }
 
     fn channels(&self) -> usize {
