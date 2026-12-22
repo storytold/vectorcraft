@@ -29,6 +29,35 @@ pub(crate) enum EditValidation<'a> {
 struct EditChecks<U, V> {
     unselected: U,
     validate: V,
+    keep_peer_profiles: bool,
+}
+
+/// Restore each Global Edit peer's own stroke `profile` and `profile_start` from `before`
+/// when a geometry-dependent cut rewrote the selected path's profile.
+fn restore_peer_profiles(before: &Document, doc: &mut Document, edited: &[NodeId]) {
+    use vectorcraft_doc::AppearanceItem;
+    for &id in edited {
+        let (Some(orig), Some(node)) = (before.node(id), doc.node_mut(id)) else { continue };
+        let strokes: Vec<(Option<vectorcraft_doc::WidthProfile>, f64)> = orig
+            .appearance
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                AppearanceItem::Stroke(st) => Some((st.profile.clone(), st.profile_start)),
+                _ => None,
+            })
+            .collect();
+        let mut s_idx = 0;
+        for it in &mut node.appearance.items {
+            if let AppearanceItem::Stroke(st) = it
+                && let Some((profile, profile_start)) = strokes.get(s_idx)
+            {
+                st.profile = profile.clone();
+                st.profile_start = *profile_start;
+                s_idx += 1;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -511,7 +540,7 @@ impl Session {
                 None,
                 MeshEffect::None,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, _)| value)
@@ -523,6 +552,22 @@ impl Session {
         self.edit_validated(label, f, |_| Ok(()))
     }
 
+    /// Like [`Self::edit`], except Global Edit keeps each matching peer's own stroke width profile
+    /// and start offset (for geometry-dependent profile cuts such as `path.split`).
+    pub(crate) fn edit_keeping_peer_profiles<T>(&mut self, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+        self.revealing(|s| {
+            s.edit_unwatched(
+                label,
+                None,
+                None,
+                MeshEffect::None,
+                |d, sel, _| f(d, sel),
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: true },
+            )
+        })
+        .map(|(value, _, _)| value)
+    }
+
     /// Like [`Self::edit`], with checks during Global Edit and before entering history.
     pub(crate) fn edit_validated<T>(
         &mut self,
@@ -531,7 +576,14 @@ impl Session {
         validate: impl Fn(EditValidation<'_>) -> Result<()>,
     ) -> Result<T> {
         self.revealing(|s| {
-            s.edit_unwatched(label, None, None, MeshEffect::None, |d, sel, _| f(d, sel), EditChecks { unselected: |_: &T| None, validate })
+            s.edit_unwatched(
+                label,
+                None,
+                None,
+                MeshEffect::None,
+                |d, sel, _| f(d, sel),
+                EditChecks { unselected: |_: &T| None, validate, keep_peer_profiles: false },
+            )
         })
         .map(|(value, _, _)| value)
     }
@@ -549,7 +601,7 @@ impl Session {
                 None,
                 MeshEffect::None,
                 f,
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, _)| value)
@@ -570,7 +622,7 @@ impl Session {
                 None,
                 MeshEffect::None,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, _)| value)
@@ -590,7 +642,7 @@ impl Session {
                 None,
                 effect,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, snapped)| (value, snapped))
@@ -611,7 +663,7 @@ impl Session {
                 None,
                 MeshEffect::Create { settings, requested },
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, spread, _)| (value, spread))
@@ -669,7 +721,7 @@ impl Session {
                 Some(check_ids),
                 MeshEffect::None,
                 |d, sel, _| f(d, sel),
-                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()) },
+                EditChecks { unselected: |_: &T| None, validate: |_: EditValidation<'_>| Ok(()), keep_peer_profiles: false },
             )
         })
         .map(|(value, _, _)| value)
@@ -699,7 +751,10 @@ impl Session {
         trimmed: Option<&[NodeId]>,
         mesh_effect: MeshEffect<'_>,
         f: impl FnOnce(&mut Document, &mut Selection, &mut HashSet<NodeId>) -> Result<T>,
-        EditChecks { unselected, validate }: EditChecks<impl FnOnce(&T) -> Option<NodeId>, impl Fn(EditValidation<'_>) -> Result<()>>,
+        EditChecks { unselected, validate, keep_peer_profiles }: EditChecks<
+            impl FnOnce(&T) -> Option<NodeId>,
+            impl Fn(EditValidation<'_>) -> Result<()>,
+        >,
     ) -> Result<(T, Propagation, bool)> {
         if self.script_running() {
             return Err(EngineError::Busy);
@@ -748,6 +803,9 @@ impl Session {
                 spread = cmd::globaledit::propagate(&before, doc, ge, selected, mesh_effect, &|peer, replacement| {
                     validate(EditValidation::GlobalEditOutline { peer, replacement })
                 })?;
+                if keep_peer_profiles {
+                    restore_peer_profiles(&before, doc, &spread.edited);
+                }
             }
             // The whole key moves, with the objects in it that the edit did not name. A clipping
             // group measures as its mask, so each object inside the key is checked on its own.
