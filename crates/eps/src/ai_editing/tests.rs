@@ -4319,14 +4319,30 @@ fn colorized_image_doc(paint: Paint, overprint: bool) -> Document {
     let mut doc = Document::new(200.0, 100.0);
     doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(Color::rgb(0.835, 0.0, 0.078)), global: true, spot: true });
     doc.swatches.push(Swatch { name: "Navy".into(), paint: solid(Color::cmyk(1.0, 0.8, 0.0, 0.3)), global: true, spot: true });
-    let gray = image::GrayAlphaImage::from_raw(3, 1, vec![0, 255, 128, 255, 255, 128]).unwrap();
-    let png = png_of(image::DynamicImage::ImageLumaA8(gray));
+    let im = colorized_image(&mut doc, &[(0, 255), (128, 255), (255, 128)], 3, paint, overprint);
     let layer = doc.layers[0].id;
-    let mut im = image_node(&mut doc, ImageBlob::png(png), (3, 1), Affine::translate((10.0, 10.0)) * Affine::scale(10.0), None);
-    im.extras_mut().colorize = Some(Box::new(paint));
-    im.extras_mut().colorize_overprint = overprint;
     doc.insert(Some(layer), usize::MAX, im).unwrap();
     doc
+}
+
+/// A grayscale image of `pixels` (each a gray level and its alpha), `width` a row, 10 points a pixel
+/// at (10, 10), colorized with `paint`, its color overprinting with `overprint`.
+fn colorized_image(doc: &mut Document, pixels: &[(u8, u8)], width: u32, paint: Paint, overprint: bool) -> Node {
+    let height = pixels.len() as u32 / width;
+    let gray = image::GrayAlphaImage::from_raw(width, height, pixels.iter().flat_map(|(g, a)| [*g, *a]).collect()).unwrap();
+    let png = png_of(image::DynamicImage::ImageLumaA8(gray));
+    let mut im = image_node(doc, ImageBlob::png(png), (width, height), Affine::translate((10.0, 10.0)) * Affine::scale(10.0), None);
+    im.extras_mut().colorize = Some(Box::new(paint));
+    im.extras_mut().colorize_overprint = overprint;
+    im
+}
+
+/// The gray levels of a black-and-white image of 10 × 2 pixels, wider than a byte of 1-bit samples.
+const LINES: [u8; 20] = [0, 255, 0, 0, 255, 255, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 0, 255, 0, 255];
+
+/// [`LINES`] as opaque pixels.
+fn lines_pixels() -> Vec<(u8, u8)> {
+    LINES.iter().map(|g| (*g, 255)).collect()
 }
 
 /// The program written from `doc`, its binary samples read as text with replacement characters.
@@ -4387,16 +4403,244 @@ fn a_colorized_image_keeps_its_spot_ink() {
     assert_eq!((s.as_str(), pixels), (vectorcraft_color::swatch::REGISTRATION, vec![0, 128, 255]));
 }
 
-/// An image colorized with a process color is written in its own gray levels, as before, with a
-/// warning: the data has no form for it that the reader colorizes again.
+/// A black-and-white image colorized with a process or global color is written as an image mask with
+/// that color as the fill before it: 1 bit a pixel, 0 where the color paints, each row padded to a
+/// whole byte. It reads back colorized with the same pixels, its overprint, name and opacity mask
+/// kept, and the art under it shows between its lines.
 #[test]
-fn a_process_colorized_image_is_written_gray_with_a_warning() {
-    let doc = colorized_image_doc(solid(Color::cmyk(0.0, 1.0, 1.0, 0.0)), false);
+fn a_black_and_white_image_keeps_its_process_color() {
+    // GUARDS: it was written as an opaque gray image, a white box over the art under it (#13934).
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    for (paint, overprint, fill) in [(solid(blue), false, " 0 0 1 Xa\n0 O\n"), (linked("Brand", blue, 0.5), true, " 0 0 1 (Brand) 0.5 1 Xk\n1 O\n")] {
+        let mut doc = Document::new(200.0, 100.0);
+        doc.swatches.push(Swatch { name: "Brand".into(), paint: solid(blue), global: true, spot: false });
+        let layer = doc.layers[0].id;
+        let mut im = named(colorized_image(&mut doc, &lines_pixels(), 10, paint.clone(), overprint), "Lines");
+        let cover = square(&mut doc, Rect::new(0.0, 0.0, 60.0, 100.0), Color::rgb(1.0, 1.0, 1.0));
+        im.extras_mut().mask = Some(Box::new(OpacityMask::new(cover, false)));
+        doc.insert(Some(layer), usize::MAX, im).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.is_empty(), "{fill}: {:?}", out.warnings);
+        let text = image_program(&doc);
+        assert!(text.contains(&format!("{fill}%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n")), "{text}");
+        assert!(text.contains(" 0 0 10 2 10 2 1 1 0 0 1 1 4 4 0 0\n%%BeginData: 8\n"), "{text}");
+        assert!(text.contains("%%EndData\nXH\n%AI5_EndRaster\nF\n"), "{text}");
+        let samples = [0b0100_1110, 0b1000_0000, 0b1011_0001, 0b0100_0000];
+        let marked = [b"XI\r\n".as_slice(), &samples, b"%%EndData"].concat();
+        assert!(out.program.windows(marked.len()).any(|w| w == marked), "{text}");
+
+        let back = read_back(&doc);
+        let n = &back.layers[0].children().unwrap()[0];
+        let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+        let pixels: Vec<u8> = back.images[&im.key].rgba().unwrap().2.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(pixels, LINES);
+        assert_eq!(n.name.as_deref(), Some("Lines"));
+        assert!(n.extras().mask.is_some(), "{fill}: the opacity mask is lost");
+        assert_eq!(n.extras().colorize_overprint, overprint);
+        let Some(Paint::Solid { color, swatch, tint }) = n.extras().colorize.as_deref() else { panic!("{:?}", n.extras().colorize) };
+        let Paint::Solid { color: want, swatch: want_swatch, tint: want_tint } = &paint else { panic!("{paint:?}") };
+        assert_eq!((color.to_rgba8(1.0), swatch, tint), (want.to_rgba8(1.0), want_swatch, want_tint));
+    }
+
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let under = square(&mut doc, Rect::new(0.0, 0.0, 120.0, 40.0), Color::rgb(1.0, 1.0, 0.0));
+    doc.insert(Some(layer), usize::MAX, under).unwrap();
+    let im = colorized_image(&mut doc, &lines_pixels(), 10, solid(blue), false);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert_eq!(pixels_apart(&doc, &read_back(&doc)), 0);
+}
+
+/// Pixels that are clear stay clear in an image mask, whatever their gray level.
+#[test]
+fn a_black_and_white_images_clear_pixels_stay_clear() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let im = colorized_image(&mut doc, &[(0, 255), (0, 0), (255, 0), (255, 255)], 4, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let (n, pixels, mask) = colorized_read_back(&doc);
+    assert!(n.extras().colorize.is_some() && mask.is_none(), "{:?}", n.extras());
+    assert_eq!(pixels, [0, 255, 255, 255]);
+}
+
+/// A second copy of a black-and-white image, cut to a small clipping path, is written as an image
+/// mask of the part the path shows.
+#[test]
+fn a_part_of_a_black_and_white_image_is_an_image_mask() {
+    let pixels: Vec<_> = (0..64u32 * 64).map(|i| (if (i / 64 + i % 64 * 3) % 5 < 2 { 0 } else { 255 }, 255)).collect();
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut whole = colorized_image(&mut doc, &pixels, 64, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let NodeKind::Image(im) = &mut whole.kind else { panic!("{:?}", whole.kind) };
+    im.xf = Affine::translate((10.0, 10.0));
+    let mut part = whole.clone();
+    part.id = doc.alloc_id();
+    let NodeKind::Image(im) = &mut part.kind else { panic!("{:?}", part.kind) };
+    im.xf = Affine::translate((100.0, 10.0));
+    let edge = clipping(&mut doc, shapes::rectangle(Rect::new(120.0, 30.0, 129.0, 39.0)));
+    let cut = group(&mut doc, vec![edge, part], true);
+    for n in [whole, cut] {
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    // The part is the 9 × 9 pixels the path shows and 2 more on each side: 13 pixels, 2 bytes a row.
+    assert_eq!(sample_sizes(&doc), [64 * 8 + 4, 13 * 2 + 4]);
+    let back = read_back(&doc);
+    let st = vectorcraft_testkit::raster::perceptual_diff(
+        &vectorcraft_testkit::raster::render_artboard(&doc),
+        &vectorcraft_testkit::raster::render_artboard(&back),
+        8.0,
+    );
+    assert!((st.bad_pixels as f64) < 0.002 * st.pixels as f64, "{} of {} pixels differ", st.bad_pixels, st.pixels);
+    let mut colorized = 0;
+    back.walk(|n| colorized += usize::from(n.extras().colorize.is_some()));
+    assert_eq!(colorized, 2);
+}
+
+/// Black-and-white images colorized with a process color in a symbol's art and a pattern's tile read
+/// back colorized there.
+#[test]
+fn black_and_white_images_in_symbols_and_tiles_keep_their_color() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let blue = solid(Color::rgb(0.0, 0.0, 1.0));
+    let picture = colorized_image(&mut doc, &lines_pixels(), 10, blue.clone(), false);
+    doc.symbols.push(Symbol { dynamic: false, name: "Picture".into(), art: Arc::new(picture) });
+    let one = instance(&mut doc, "Picture", Affine::translate((50.0, 10.0)));
+    doc.insert(Some(layer), usize::MAX, one).unwrap();
+    let art = colorized_image(&mut doc, &lines_pixels(), 10, blue, false);
+    let mut pattern = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(art)]);
+    pattern.tile = Rect::new(0.0, 0.0, 120.0, 40.0);
+    doc.patterns.push(pattern);
+    let filled = Node::path(
+        doc.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 50.0, 200.0, 100.0)),
+        Appearance::basic(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+    );
+    doc.insert(Some(layer), usize::MAX, filled).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+
+    fn images<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            out.push(n);
+        }
+        for c in n.children().into_iter().flatten() {
+            images(c, out);
+        }
+    }
+    let back = read_back(&doc);
+    let tile = back.pattern("Pic").expect("the pattern is defined");
+    for (place, art) in [("symbol", vec![&back.symbols[0].art]), ("tile", tile.art.iter().collect())] {
+        let mut found = vec![];
+        for n in art {
+            images(n, &mut found);
+        }
+        let [n] = found[..] else { panic!("{place}: {found:#?}") };
+        let NodeKind::Image(im) = &n.kind else { panic!("{place}: {:?}", n.kind) };
+        let color = n.extras().colorize.as_deref().and_then(Paint::color).map(|c| c.to_rgba8(1.0));
+        assert_eq!(color, Some(Color::rgb(0.0, 0.0, 1.0).to_rgba8(1.0)), "{place}");
+        let pixels: Vec<u8> = back.images[&im.key].rgba().unwrap().2.chunks(4).map(|p| p[0]).collect();
+        assert_eq!(pixels, LINES, "{place}");
+    }
+}
+
+/// A grayscale image colorized with a process color, which the data has no form for that the reader
+/// colorizes again, is written in that color, with a warning. How much of the color each pixel shows
+/// is its alpha channel, so the art under it still shows.
+#[test]
+fn a_process_colorized_gray_image_is_written_in_its_color_with_a_warning() {
+    let doc = colorized_image_doc(solid(Color::rgb(0.0, 0.0, 1.0)), false);
     assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED]);
-    assert!(image_program(&doc).contains("/DeviceGray XN\n"));
+    let text = image_program(&doc);
+    assert!(text.contains("/DeviceRGB XN\n") && text.contains(" 0 0 3 1 3 1 8 3 1 17 1 0 4 4 0 0\n"), "{text}");
+    let back = read_back(&doc);
+    let n = &back.layers[0].children().unwrap()[0];
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    assert!(n.extras().colorize.is_none());
+    let NodeKind::Image(from) = &doc.layers[0].children().unwrap()[0].kind else { panic!("not an image") };
+    let cover = doc.images[&from.key].coverage().unwrap().2;
+    assert_eq!(cover, [255, 127, 0]);
+    let want: Vec<u8> = cover.iter().flat_map(|a| [0, 0, 255, *a]).collect();
+    assert_eq!(back.images[&im.key].rgba().unwrap().2, want);
+
+    let overprinting = colorized_image_doc(solid(Color::rgb(0.0, 0.0, 1.0)), true);
+    assert_eq!(export_ai_editing(&overprinting, &opts()).unwrap().warnings, [writer::COLORIZED, writer::COLORIZED_OVERPRINT]);
+
+    // A CMYK color keeps its inks, a gray one its level.
+    for (color, space, operands, pixel) in [
+        (Color::cmyk(0.0, 1.0, 1.0, 0.0), "/DeviceCMYK XN\n", " 8 4 1 18 1 0 4 4 0 0\n", vec![0u8, 255, 255, 0]),
+        (Color::gray(0.6), "/DeviceGray XN\n", " 8 1 1 16 1 0 4 4 0 0\n", vec![102]),
+    ] {
+        let doc = colorized_image_doc(solid(color), false);
+        let text = image_program(&doc);
+        assert!(text.contains(space) && text.contains(operands), "{text}");
+        let program = export_ai_editing(&doc, &opts()).unwrap().program;
+        let samples = [b"XI\r\n".to_vec(), pixel.repeat(3), cover.clone(), b"%%EndData".to_vec()].concat();
+        assert!(program.windows(samples.len()).any(|w| w == samples), "{text}");
+    }
+}
+
+/// An opaque colorized image, whose white pixels knock out, is written as opaque pixels of its color
+/// tinted to each pixel's darkness, also when they are all black or white.
+#[test]
+fn an_opaque_colorized_image_stays_opaque() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut im = colorized_image(&mut doc, &[(0, 255), (255, 255)], 2, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    im.extras_mut().colorize_opaque = true;
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED]);
+    let back = read_back(&doc);
+    let n = &back.layers[0].children().unwrap()[0];
+    let NodeKind::Image(im) = &n.kind else { panic!("{:?}", n.kind) };
+    assert!(n.extras().colorize.is_none());
+    assert_eq!(back.images[&im.key].rgba().unwrap().2, [0, 0, 255, 255, 255, 255, 255, 255]);
+}
+
+/// A CMYK image colorized with a color, as a colorized image relinked to a CMYK file is, shows the
+/// color where it is dark: its pixels with no ink are clear.
+#[test]
+fn a_colorized_cmyk_image_is_clear_where_it_has_no_ink() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let inks = vectorcraft_doc::cmyk::Inks::new(2, 1, vec![0, 0, 0, 0, 255, 0, 0, 0]).unwrap();
+    let mut im = image_node(&mut doc, ImageBlob::cmyk_tiff(&inks).unwrap(), (2, 1), Affine::translate((10.0, 10.0)) * Affine::scale(10.0), None);
+    im.extras_mut().colorize = Some(Box::new(solid(Color::rgb(0.0, 0.0, 1.0))));
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED]);
+    let back = read_back(&doc);
+    let NodeKind::Image(im) = &back.layers[0].children().unwrap()[0].kind else { panic!("not an image") };
+    let pixels = back.images[&im.key].rgba().unwrap().2;
+    assert_eq!(pixels[..4], [0, 0, 255, 0], "{pixels:?}");
+    assert!(pixels[4..7] == [0, 0, 255] && pixels[7] > 0, "{pixels:?}");
+
+    // A spot ink stays the image's ink, as it does for a grayscale image.
+    let red = Color::rgb(0.8, 0.0, 0.2);
+    doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+    let mut im = doc.layers[0].children().unwrap()[0].as_ref().clone();
+    im.extras_mut().colorize = Some(Box::new(linked("Red Ink", red, 1.0)));
+    doc.remove(im.id).unwrap();
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert!(export_ai_editing(&doc, &opts()).unwrap().warnings.is_empty());
+    let (n, pixels, _) = colorized_read_back(&doc);
+    assert!(matches!(n.extras().colorize.as_deref(), Some(Paint::Solid { swatch: Some(s), .. }) if s == "Red Ink"), "{:?}", n.extras().colorize);
+    assert!(pixels[0] == 255 && pixels[1] < 255, "{pixels:?}");
+}
+
+/// A linked colorized image stays a placed file in its own gray, with a warning that says so.
+#[test]
+fn a_linked_colorized_image_is_written_gray_with_a_warning() {
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut im = colorized_image(&mut doc, &lines_pixels(), 10, solid(Color::rgb(0.0, 0.0, 1.0)), false);
+    let NodeKind::Image(image) = &mut im.kind else { panic!("{:?}", im.kind) };
+    image.link = Some(vectorcraft_doc::LinkInfo::new("/tmp/lines.png"));
+    doc.insert(Some(layer), usize::MAX, im).unwrap();
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::COLORIZED_LINKS]);
+    assert!(image_program(&doc).contains("%AI5_BeginPlace\n"));
     let (n, pixels, _) = colorized_read_back(&doc);
     assert!(n.extras().colorize.is_none());
-    assert_eq!(pixels, [0, 128, 255]);
+    assert_eq!(pixels, LINES);
 }
 
 /// A 200 × 100 document of images: on a layer `Pictures`, an RGB image `Photo` turned, scaled and

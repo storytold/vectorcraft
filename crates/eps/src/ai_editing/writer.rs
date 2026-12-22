@@ -45,7 +45,10 @@ pub(super) use texts::wraps_held;
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
 pub(super) use images::PAYLOAD;
 #[cfg(test)]
-pub(super) use images::{COLORIZED, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS, SAMPLES_KEPT};
+pub(super) use images::{
+    COLORIZED, COLORIZED_LINKS, COLORIZED_OVERPRINT, IMAGE_DEPTH, IMAGES, LAST_SAMPLES_ONLY, LINKS_EMBEDDED, SAMPLE_LIMITS, SAMPLE_READS,
+    SAMPLES_KEPT,
+};
 #[cfg(test)]
 pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, MAX_NAME, SCANNED_DEFINITIONS, STOP_LINKS,
@@ -364,9 +367,9 @@ pub(super) struct Writer<'a> {
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
     read_samples: images::SampleCache,
-    /// The pixels read last that were written as an ink's tints, the ink's `XC` operands and tint,
-    /// and the tints ([`Self::inked`]).
-    last_inked: Option<(images::Read, (String, u32), images::Read)>,
+    /// The pixels read last that were written colorized, what colorized them, and the pixels
+    /// written ([`Self::colorized`]).
+    last_colorized: Option<(images::Read, images::Colorize, images::Read)>,
     /// The images written whole so far, by the address of their data (which each entry keeps), each
     /// with the index of its samples in [`Self::payloads`].
     whole_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
@@ -488,7 +491,7 @@ impl<'a> Writer<'a> {
             definition_symbol_nodes: 0,
             max_objects: crate::import::MAX_EDITING_OBJECTS,
             read_samples: images::SampleCache::default(),
-            last_inked: None,
+            last_colorized: None,
             whole_images: HashMap::new(),
             shown: vec![],
             windowed: None,

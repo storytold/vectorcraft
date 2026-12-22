@@ -585,7 +585,7 @@ struct Reader<'a> {
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
-    /// `N`) came since: its name and opacity mask still follow.
+    /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
     image_tail: bool,
     /// The image of [`Self::image_tail`] is a 1-bit image mask, colorized with the fill in effect
     /// until the operator after its `%AI5_EndRaster` says otherwise: `N` leaves it black.

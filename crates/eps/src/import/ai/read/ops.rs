@@ -321,6 +321,11 @@ impl<'a> Reader<'a> {
                 self.uncolorized_mask();
                 self.paint(w, hidden, false)?
             }
+            // Ends an image mask that keeps the fill color.
+            "F" if self.mask_tail => {
+                self.mask_tail = false;
+                self.paint(w, hidden, false)?
+            }
             "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" => self.paint(w, hidden, false)?,
             "*" => {
                 let op = vals.iter().rev().find_map(V::text).unwrap_or_else(|| "N".into());
@@ -640,9 +645,10 @@ impl<'a> Reader<'a> {
     /// `LB`, and can have the stroke style between its `Xy` and `Xd`: that keeps the layer's state,
     /// and what a mesh or blend before it had (`mesh_undo`).
     /// After an image, the operators that end its raster (`XH`, `Xr` and the `N` after
-    /// `%AI5_EndRaster`) keep it the object its name and opacity mask go to.
+    /// `%AI5_EndRaster`, or the `F` after an image mask's) keep it the object its name and opacity
+    /// mask go to.
     fn state_block_continues(&mut self, w: &str) {
-        if self.image_tail && matches!(w, "XH" | "XT" | "Xr" | "N") {
+        if self.image_tail && (matches!(w, "XH" | "XT" | "Xr" | "N") || (w == "F" && self.mask_tail)) {
             return;
         }
         self.image_tail = false;
