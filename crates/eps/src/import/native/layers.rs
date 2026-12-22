@@ -32,13 +32,14 @@ pub(in super::super) fn layered(
     visible: Imported,
     page_space: Affine,
     trust: bool,
-    illustrator: bool,
+    dsc: &super::super::Dsc,
     ai_file: bool,
     names: ai::NameEncoding,
 ) -> Result<Imported, String> {
     let program_page = if ai_file { Page::Program } else { Page::Art };
     let Some(data) = editing_copy(ps) else {
-        let read = illustrator
+        let read = dsc
+            .illustrator
             .then(|| one_layer(ps))
             .flatten()
             .and_then(|p| build(&p, Some(&visible.document), program_page, false, trust, 1.0, names).ok())
@@ -59,10 +60,16 @@ pub(in super::super) fn layered(
         (false, _) => ai::read_over_page(d, true, names),
     };
     // Private data is an EPS's editing copy, whatever the file is named.
-    let page = if private { Page::Art } else { program_page };
     let (tree, result) = match data.as_deref() {
         Ok(d) => match read(d) {
-            Ok(s) => (layer_tree(&s.doc.layers), build_from(s, d, Some(&visible.document), page, false, trust, 1.0)),
+            Ok(s) => {
+                let page = match (private, dsc.own_eps && s.symbols_own_size) {
+                    (true, true) => Page::ExportedArt,
+                    (true, false) => Page::Art,
+                    (false, _) => program_page,
+                };
+                (layer_tree(&s.doc.layers), build_from(s, d, Some(&visible.document), page, false, trust, 1.0))
+            }
             Err(why) => (vec![], Err(why)),
         },
         Err(why) => (vec![], Err(why.clone())),

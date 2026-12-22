@@ -24,6 +24,8 @@ use vectorcraft_doc::{ImageBlob, PlacedDocument, Symbol};
 pub(super) enum Page {
     /// An EPS's page is its art's bounding box.
     Art,
+    /// Our exported EPS carries visible artwork, including layers with Print turned off.
+    ExportedArt,
     /// A `.ai` is read on its saved artboards.
     Artboard,
     /// An explicit PDF Crop Box allows native artboards that match the pages they preview.
@@ -36,7 +38,11 @@ pub(super) enum Page {
 impl Page {
     /// Is the page the art's bounding box?
     fn of_art(self) -> bool {
-        matches!(self, Page::Art | Page::Program)
+        matches!(self, Page::Art | Page::ExportedArt | Page::Program)
+    }
+
+    fn includes_non_printing(self) -> bool {
+        matches!(self, Page::ExportedArt)
     }
 }
 
@@ -487,7 +493,9 @@ pub(super) fn build_weighing(
     let mut frame = None;
     if let Some(visible) = visible {
         let art_box = match page {
-            Page::Art | Page::Program => bbox.map(|[a, b, c, d]| Rect::new(a, b, c, d)).ok_or("its editing data doesn't say where its art is")?,
+            Page::Art | Page::ExportedArt | Page::Program => {
+                bbox.map(|[a, b, c, d]| Rect::new(a, b, c, d)).ok_or("its editing data doesn't say where its art is")?
+            }
             Page::Artboard | Page::CropBox => artboard.ok_or("its editing data doesn't say where its artboard is")?,
         };
         let page_rect = visible.artboards.first().map(|a| a.rect).ok_or("it has no page")?;
@@ -579,7 +587,7 @@ pub(super) fn build_weighing(
             artboard.is_some_and(|a| [a.x0 - art_box.x0, a.y0 - art_box.y0, a.x1 - art_box.x1, a.y1 - art_box.y1].iter().all(|d| d.abs() <= 1.0));
         let whole = page.of_art() && !artboard_page;
         // A `.ai` keeps the artboard its editing copy gives, with the art outside it.
-        if whole && matches!(page, Page::Art) {
+        if whole && matches!(page, Page::Art | Page::ExportedArt) {
             // Its page is the file's own (its bounding box), as when it comes in as its page: art
             // reaching past the editing data's artboard stays on it (#1102).
             doc.artboards.truncate(1);
@@ -724,7 +732,7 @@ pub(super) fn build_weighing(
     }
     match frame {
         Some(frame) => {
-            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths);
+            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_non_printing(page.includes_non_printing());
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a
@@ -786,7 +794,7 @@ pub(super) fn build_weighing(
                 },
             }
         }
-        None => unmark(&mut doc.layers, true, true, &mut vec![]),
+        None => unmark(&mut doc.layers, true, true, false, &mut vec![]),
     }
     doc.limit_depth_noting(&mut notes);
     bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
@@ -1546,13 +1554,13 @@ fn keep_differing(
     /// The top-level objects that show and print (the outermost objects under a layer or
     /// sublayer), with the name of that layer or sublayer as the Layers panel shows it and their
     /// bounds.
-    fn top_level(nodes: &[Arc<Node>], layer: &str, out: &mut Vec<(String, NodeId, Rect)>) {
+    fn top_level(nodes: &[Arc<Node>], layer: &str, include_non_printing: bool, out: &mut Vec<(String, NodeId, Rect)>) {
         for n in nodes.iter().filter(|n| n.visible) {
             match &n.kind {
-                NodeKind::Layer { printable: false, .. } => {}
+                NodeKind::Layer { printable: false, .. } if !include_non_printing => {}
                 NodeKind::Layer { .. } => {
                     let name = Some(n.display_name()).filter(|name| !name.is_empty()).unwrap_or_else(|| format!("<{}>", n.kind_label()));
-                    top_level(n.children().map_or(&[], Vec::as_slice), &name, out);
+                    top_level(n.children().map_or(&[], Vec::as_slice), &name, include_non_printing, out);
                 }
                 NodeKind::Path { guide: true, .. } => {}
                 _ => {
@@ -1571,7 +1579,7 @@ fn keep_differing(
         return None;
     }
     let mut objects = vec![];
-    top_level(&doc.layers, "", &mut objects);
+    top_level(&doc.layers, "", view.includes_non_printing(), &mut objects);
     let pages = view.regions(frame.rect);
     objects.retain(|(_, _, b)| pages.iter().any(|page| !b.intersect(*page).is_zero_area()));
     if regions.len().saturating_mul(objects.len()) > MAX_PATCH_PAIRS {
@@ -2061,7 +2069,7 @@ fn type_drawn(doc: &mut Document, drawn: &[(NodeId, Vec<Node>, &str)], held: &BT
     }
     // The type put back is still marked as made from the text document, which the rest no longer
     // is once the page has weighed it ([`prune_unseen`]).
-    unmark(&mut doc.layers, true, true, &mut vec![]);
+    unmark(&mut doc.layers, true, true, false, &mut vec![]);
     true
 }
 
@@ -2531,10 +2539,10 @@ const PAGE_TYPE_AS_OUTLINES: &str = "text objects of the page are outlines on th
 const UNSEEN_MARGIN: f64 = 5e-5;
 
 /// Clear the marks in `nodes` and say which marked objects show and print, by id.
-fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, found: &mut Vec<(NodeId, Option<Rect>)>) {
+fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, include_non_printing: bool, found: &mut Vec<(NodeId, Option<Rect>)>) {
     for n in nodes {
         let shown = shown && n.visible;
-        let prints = prints && !matches!(n.kind, NodeKind::Layer { printable: false, .. });
+        let prints = prints && (include_non_printing || !matches!(n.kind, NodeKind::Layer { printable: false, .. }));
         if let Some(name) = n.name.as_deref().and_then(|m| m.strip_prefix(MADE)) {
             if shown && prints {
                 found.push((n.id, n.visual_bounds()));
@@ -2544,7 +2552,7 @@ fn unmark(nodes: &mut [Arc<Node>], shown: bool, prints: bool, found: &mut Vec<(N
         } else if !matches!(n.kind, NodeKind::Compound { .. })
             && let Some(c) = Arc::make_mut(n).children_mut()
         {
-            unmark(c, shown, prints, found);
+            unmark(c, shown, prints, include_non_printing, found);
         }
     }
 }
@@ -3100,7 +3108,7 @@ fn spelled_by_page(n: &Node, page: &[(Rect, String)], used: &mut [bool]) -> bool
 /// document (see [`compare`]).
 pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Document, reflow: bool) -> usize {
     let mut found = vec![];
-    unmark(&mut doc.layers, true, true, &mut found);
+    unmark(&mut doc.layers, true, true, view.includes_non_printing(), &mut found);
     if found.is_empty() || found.len() > MAX_WEIGHED {
         return 0;
     }

@@ -472,6 +472,7 @@ pub(super) struct PageView {
     samples: u32,
     layers: vectorcraft_render::Renderer,
     flowed_paths: FlowedPaths,
+    include_non_printing: bool,
     /// The drawings of the last [`KEPT_DOCUMENTS`] documents weighed, the last one weighed last (the
     /// import weighs two readings of a file back and forth).
     drawn: Vec<Drawn>,
@@ -525,6 +526,7 @@ impl PageView {
             samples,
             layers: vectorcraft_render::Renderer::new(),
             flowed_paths: FlowedPaths::default(),
+            include_non_printing: false,
             drawn: vec![],
             without: vec![],
             draws: 0,
@@ -534,6 +536,20 @@ impl PageView {
     pub(super) fn with_flowed_paths(mut self, paths: FlowedPaths) -> Self {
         self.flowed_paths = paths;
         self
+    }
+
+    pub(super) fn with_non_printing(mut self, include: bool) -> Self {
+        self.include_non_printing = include;
+        self
+    }
+
+    pub(super) fn includes_non_printing(&self) -> bool {
+        self.include_non_printing
+    }
+
+    /// The layers visible in the document the page represents.
+    fn page_layers(&self, doc: &Document) -> Option<Document> {
+        if self.include_non_printing { None } else { as_printed(doc) }
     }
 
     /// The areas in the layers' document that the pages are compared on: `rb` for the first page,
@@ -612,8 +628,8 @@ impl PageView {
         if missing.is_empty() {
             return;
         }
-        // The page doesn't print what isn't printed.
-        let printed = as_printed(b);
+        // Use the layers the page was written with.
+        let printed = self.page_layers(b);
         for (i, pixels) in self.draw(printed.as_ref().unwrap_or(b), &missing) {
             if let Some(slot) = self.drawn.last_mut().and_then(|d| d.pages.get_mut(i)) {
                 *slot = Some(Layered { pixels, laid: None, reflowed: None, colour: None });
@@ -626,7 +642,7 @@ impl PageView {
     pub(super) fn differences(&mut self, b: &Document, rb: Rect, reflow: bool) -> Vec<Difference> {
         let all: Vec<usize> = (0..self.pages.len()).collect();
         self.layered(b, &all);
-        let printed = as_printed(b);
+        let printed = self.page_layers(b);
         let printed = printed.as_ref().unwrap_or(b);
         let flowed = self.flowed_paths.regions(printed, reflow);
         let mut out = vec![];
@@ -682,7 +698,7 @@ impl PageView {
     pub(super) fn solid_regions_on_every_page(&mut self, b: &Document, reflow: bool) -> Option<(Difference, Vec<Rect>)> {
         let all: Vec<usize> = (0..self.pages.len()).collect();
         self.layered(b, &all);
-        let printed = as_printed(b);
+        let printed = self.page_layers(b);
         let b = printed.as_ref().unwrap_or(b);
         let flowed = self.flowed_paths.regions(b, reflow);
         let (mut diff, mut regions) = (Difference { any: 0.0, art: 0.0, solid: 0.0, typed: 0.0 }, vec![]);
@@ -708,7 +724,7 @@ impl PageView {
     /// for [`Self::adopt`].
     pub(super) fn weigh_without(&mut self, doc: &Document, without: &Document, on: &[usize]) -> Vec<(usize, f64, f64)> {
         self.layered(doc, on);
-        let printed = as_printed(without);
+        let printed = self.page_layers(without);
         let drawn = self.draw(printed.as_ref().unwrap_or(without), on);
         let mut shares = vec![];
         self.without.clear();
@@ -754,7 +770,7 @@ impl PageView {
     /// page's size.
     pub(super) fn differing_in(&mut self, b: &Document, i: usize, marks: &[bool], reflow: bool) -> Option<(usize, usize)> {
         self.layered(b, &[i]);
-        let printed = as_printed(b);
+        let printed = self.page_layers(b);
         let b = printed.as_ref().unwrap_or(b);
         let flowed = self.flowed_paths.regions(b, reflow);
         let page = self.pages.get(i)?;
@@ -855,9 +871,7 @@ fn colour_share(x: &vectorcraft_render::Rendered, y: &vectorcraft_render::Render
 
 /// How `a` on `ra` and `b` on `rb` (rectangles of the same size) draw differently ([`compared`]),
 /// for a region other than the page's ([`PageView`] draws that one once).
-pub(super) fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Difference {
-    let printed = as_printed(b);
-    let b = printed.as_ref().unwrap_or(b);
+fn difference(a: &Document, ra: Rect, b: &Document, rb: Rect) -> Difference {
     let scale = compare_scale(ra);
     // A renderer each: the two documents' images can share their keys and not their pixels.
     let samples = comparison_samples(a);
@@ -1201,14 +1215,16 @@ pub(super) const PAST_THE_PAGE: f64 = 1.0;
 /// type does, and the type's share is a note of its own.
 pub(super) fn compare(frame: &Frame<'_>, view: &mut PageView, layered: &Document, type_reflow: bool) -> Result<Vec<String>, String> {
     let mut diff = view.difference_on_every_page(layered, frame.rect, type_reflow);
+    let page_layers = frame.whole.then(|| view.page_layers(layered)).flatten();
+    let page_layers = page_layers.as_ref().unwrap_or(layered);
     if frame.whole
-        && let Some(art) = vectorcraft_render::encode::art_bounds(as_printed(layered).as_ref().unwrap_or(layered))
-            .filter(|a| !frame.rect.inflate(PAST_THE_PAGE, PAST_THE_PAGE).contains_rect(*a))
+        && let Some(art) =
+            vectorcraft_render::encode::art_bounds(page_layers).filter(|a| !frame.rect.inflate(PAST_THE_PAGE, PAST_THE_PAGE).contains_rect(*a))
     {
         // The page and the art the layers print beyond it, each in its own document's place.
         let all = frame.rect.union(art);
         let (dx, dy) = (frame.page_rect.x0 - frame.rect.x0, frame.page_rect.y0 - frame.rect.y0);
-        diff = diff.max(difference(frame.page, Rect::new(all.x0 + dx, all.y0 + dy, all.x1 + dx, all.y1 + dy), layered, all));
+        diff = diff.max(difference(frame.page, Rect::new(all.x0 + dx, all.y0 + dy, all.x1 + dx, all.y1 + dy), page_layers, all));
     }
     if diff.weighed(type_reflow) > MAX_DIFFERENCE || diff.solid > MAX_SOLID_DIFFERENCE {
         return Err(format!("the art on them differs from the page's in {:.1}% of it", diff.weighed(type_reflow) * 100.0));
@@ -1273,7 +1289,8 @@ mod tests {
         let (layers, boards, _) = squares(3, 20.3, Some(1));
         let mut comparison = PageComparison::new(&visible, page[0], &layers);
         for board in [boards[0], boards[1], boards[2], boards[0]] {
-            let fresh = difference(&visible, page[0], &layers, board).any;
+            let printed = as_printed(&layers);
+            let fresh = difference(&visible, page[0], printed.as_ref().unwrap_or(&layers), board).any;
             let reused = comparison.difference(board);
             assert_eq!(reused, fresh, "candidate at {board:?} ranks as with a fresh renderer");
         }

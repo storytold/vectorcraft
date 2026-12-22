@@ -148,6 +148,8 @@ struct Dsc {
     /// Its prolog is the one VectorCraft's legacy `.ai` writer includes
     /// ([`crate::legacy_ai::PROCSET`] in `%%DocumentSuppliedResources`).
     own_legacy: bool,
+    /// The page header identifies our EPS writer. The editing program has its own creator.
+    own_eps: bool,
 }
 
 /// The four numbers of a bounding box comment's value, when it has them and they make a box
@@ -166,7 +168,7 @@ impl Dsc {
     fn read(ps: &[u8]) -> Self {
         let shared = craft_eps::Comments::read_with_header_limit(ps, craft_eps::MAX_EXTENDED_HEADER);
         let head = &ps[..ps.len().min(craft_eps::MAX_EXTENDED_HEADER)];
-        let (mut bbox, mut hires, mut atend, mut own_legacy) = (None, None, false, false);
+        let (mut bbox, mut hires, mut atend, mut own_legacy, mut own_eps) = (None, None, false, false, false);
         for raw in head.split(|b| matches!(b, b'\n' | b'\r')).filter(|l| !l.is_empty()) {
             let line = String::from_utf8_lossy(raw);
             let line = line.trim_end();
@@ -177,6 +179,7 @@ impl Dsc {
             if value("%%DocumentSuppliedResources:").is_some_and(|v| v.strip_prefix("procset ") == Some(crate::legacy_ai::PROCSET)) {
                 own_legacy = true;
             }
+            own_eps |= value("%%Creator:").is_some_and(|creator| creator.starts_with("VectorCraft "));
             if let Some(v) = value("%%HiResBoundingBox:") {
                 if v.starts_with("(atend)") {
                     atend = true;
@@ -206,7 +209,7 @@ impl Dsc {
                 }
             }
         }
-        Self { bbox: hires.or(bbox), pages: shared.pages, illustrator: shared.illustrator, own_legacy }
+        Self { bbox: hires.or(bbox), pages: shared.pages, illustrator: shared.illustrator, own_legacy, own_eps }
     }
 }
 
@@ -362,7 +365,7 @@ fn read_names(bytes: &[u8], editing_data: bool, trust: bool, names: NameEncoding
     }
     let drew = !out.drawn.is_empty();
     let why = match (&result, drew) {
-        (Ok(()), true) if editing_data => return native::layered(ps, finish(out), page, trust, dsc.illustrator, ai_file, names),
+        (Ok(()), true) if editing_data => return native::layered(ps, finish(out), page, trust, &dsc, ai_file, names),
         (Ok(()), true) => return Ok(finish(out)),
         (Ok(()), false) => "it draws nothing VectorCraft's PostScript reader can show".to_string(),
         (Err(e), _) => reason(e, fault.as_ref()),

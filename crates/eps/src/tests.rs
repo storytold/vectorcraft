@@ -69,6 +69,62 @@ fn editable_eps_aligns_a_fractional_print_page_with_large_canvas_art() {
     editable_area_roundtrip(board, page, Point::new(-40.25, 190.75));
 }
 
+#[test]
+fn editable_eps_matches_visible_or_print_only_pages_by_their_writer() {
+    let mut doc = doc_with(|d| vec![red_rect(d)]);
+    for (parent, name, bounds) in [
+        (None, "Nonprinting layer", Rect::new(10.0, 110.0, 90.0, 190.0)),
+        (Some(doc.layers[0].id), "Nonprinting sublayer", Rect::new(110.0, 110.0, 190.0, 190.0)),
+    ] {
+        let mut layer = Node::layer(doc.alloc_id(), name, vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { printable, .. } = &mut layer.kind else { unreachable!() };
+        *printable = false;
+        let layer = doc.insert(parent, usize::MAX, layer).unwrap();
+        let art = path(&mut doc, shapes::rectangle(bounds), Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+        doc.insert(Some(layer), usize::MAX, art).unwrap();
+    }
+    let layer = |doc: &Document, name: &str| {
+        let mut found = None;
+        doc.walk(|node| {
+            if node.name.as_deref() == Some(name) {
+                found = Some((node.id, node.visible, node.children().map_or(0, Vec::len)));
+            }
+        });
+        found.unwrap()
+    };
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+
+    let visible = export(&doc, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    assert!(native(&visible.bytes).is_none());
+    let page = import_with(&visible.bytes, false).unwrap();
+    let mut drawn_paths = 0;
+    page.document.walk(|node| drawn_paths += usize::from(matches!(node.kind, NodeKind::Path { clipping: false, .. })));
+    assert_eq!(drawn_paths, 3);
+    let read = import_with(&visible.bytes, true).unwrap();
+    for name in ["Nonprinting layer", "Nonprinting sublayer"] {
+        let (id, shown, children) = layer(&read.document, name);
+        assert!(shown && children == 1, "{name}: {:?}", read.warnings);
+        assert!(matches!(read.document.node(id).unwrap().kind, NodeKind::Layer { printable: false, .. }));
+    }
+
+    let mut printed = doc.clone();
+    for name in ["Nonprinting layer", "Nonprinting sublayer"] {
+        let (id, _, _) = layer(&printed, name);
+        printed.node_mut(id).unwrap().visible = false;
+    }
+    let options = opts(&doc);
+    let (editing, _) = eps_editing_data(&doc, &AiEditingOptions::default(), options.region).unwrap();
+    let printed = export(&printed, &EpsOptions { editing: Some(editing), ..options }, None, None).unwrap();
+    let third_party = text(&printed).replacen(concat!("%%Creator: VectorCraft ", env!("CARGO_PKG_VERSION")), "%%Creator: Print-to-file fixture", 1);
+    let read = import_with(third_party.as_bytes(), true).unwrap();
+    for name in ["Nonprinting layer", "Nonprinting sublayer"] {
+        let (id, shown, children) = layer(&read.document, name);
+        assert!(shown && children == 1, "{name}: {:?}", read.warnings);
+        assert!(matches!(read.document.node(id).unwrap().kind, NodeKind::Layer { printable: false, .. }));
+    }
+}
+
 fn editable_area_roundtrip(board: Rect, page: Rect, origin: Point) {
     use craft_geom::SubPath;
     use vectorcraft_doc::{CharStyle, TextKind, TextObject};
