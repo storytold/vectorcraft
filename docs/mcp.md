@@ -7985,7 +7985,10 @@ already walks Image Trace. Short agent entry points:
   locked, and the result's `id` is null; a `keepArt` other than true or false is an error; the Symbols panel sends
   `keepArt: true` when its New Symbol button, with or without Alt, or its New Symbol… menu item is used with Shift
   held, through Symbol Options' OK (`ui.symbolOptions {keepArt: true}`), and when art dragged off the canvas is
-  released on the panel with Shift held),
+  released on the panel with Shift held. The objects keep their stacking order in the symbol, whatever order `ids`
+  lists them in, each is taken once, and the instance takes the frontmost one's place. A path in a compound path
+  stands for the outermost compound path it is in. An id that names no object is an error, and so is a clipping path
+  without its clip group, unless `keepArt` is `true`),
   `symbol.duplicateLinked {ids?, id?, dx?, dy?}` (Object › Duplicate Linked: turn the selected ordinary artwork
   into a shared static symbol and place a second linked instance, selecting the copy. If a single symbol instance
   is selected, duplicate that instance with its existing definition. The selected objects keep their order in the
@@ -8027,7 +8030,8 @@ already walks Image Trace. Short agent entry points:
   of the symbols it holds instances of, is refused and nothing changes; the Symbols panel menu's Redefine Symbol sends `keepArt: true` when it
   is chosen with Shift held, and the panel sends `symbol.update` with the dragged art's `ids` when art dragged
   off the canvas is released on a symbol's tile or row with Alt (Option on macOS) held, with `keepArt: true` when Shift
-  is held too),
+  is held too; the objects are taken as `symbol.new` takes them: in stacking order, each once, and with the same
+  errors),
   `symbol.edit {id?, ids?, name?, x?, y?, artboard?, viewCenter?}` (symbol editing mode: the symbol's art on a temporary
   isolated layer, where the instance `id` shows it or centered on (x, y), by default on the center of artboard
   `artboard`, the active one the app passes, or in a document without artboards on `viewCenter`, the view's center the
@@ -9318,7 +9322,9 @@ one step. A brush deleted while its dialog is open still gives an error on appro
 
 `brush.selectionArt {ids?|id?}` (a query) replies `{art}`: the object that `brush.new` given the same `ids` or `id`,
 or the same selection, takes as a new scatter or art brush's art and as a new pattern brush's side tile. Several
-objects become one group, and `art` is `null` when nothing is selected or `ids` name no object. In the app, the
+objects become one group, each taken once and in their stacking order whatever order `ids` lists them in, and a path in
+a compound path stands for the outermost compound path it is in. `art` is `null` when nothing is selected or `ids` is
+empty; an id that names no object is an error. In the app, the
 Brushes panel's New Brush button, its menu's New Brush… and art dropped on the panel open New Brush
 (`ui.newBrush {ids?}`, dialog `newBrush`, field `type`). Scatter, art and pattern need art. OK opens that type's
 Brush Options for the new brush; for a scatter, art or pattern brush they preview the art from `brush.selectionArt`.
@@ -9335,7 +9341,8 @@ the frame. A symbol instance in the art is measured by its symbol's art. A calli
 with "`<name>` has no art (only scatter, art and pattern brushes do)".
 
 `brush.replaceArt {name, ids?|id?, applyToStrokes?}` makes the selected art the brush's art and keeps its other
-options; several objects become one group, as in `brush.new`. A pattern brush takes a group named for a tile, or a
+options; several objects become one group in their stacking order, as in `brush.new`, and an id that names no object is
+an error. A pattern brush takes a group named for a tile, or a
 group of such groups, tile by tile: an unpainted rectangle at the back of a tile group becomes that tile's repeat frame,
 a tile group's art goes back without that group, and the tiles that are not given stay as they are. Of two groups named
 for the same tile, the frontmost one counts. Other art becomes the side tile. When strokes use the brush and
@@ -9782,7 +9789,8 @@ checked as that effect's. It is one undo step. Any other `threeDType` value, or 
 ## 3D graphics
 
 `threeD.addGraphic {name?, ids?|id?}` keeps the selected art as a new document symbol (default name `Graphic`, made
-unique) and leaves the art as it is: the 3D and Materials panel's Add as Single Graphic. It returns `{name}`. A
+unique) and leaves the art as it is: the 3D and Materials panel's Add as Single Graphic. It returns `{name}`. Several
+objects are taken as `symbol.new` takes them, in stacking order and each once. An id that names no object, a
 `name` that is not a string or is empty, or any other key, is refused.
 
 `threeD.mapGraphic {symbol, face?, x?, y?, scale?, rotation?, index?, item?, ids?|id?}` adds a graphic to the 3D
@@ -10483,6 +10491,8 @@ A document's graph designs come with it: the reply's `graphDesigns` counts them,
 Defined copy made with `swatch.library.copyToUser` holds the swatches alone, so the designs stay under the loaded id).
 `graph.column {design, library}` and `graph.marker {design, library}` copy a design the document lacks into it, with the
 swatches, patterns, symbols, styles, brushes and images its art uses, in the same undo step as the graph change.
+`graph.design {new: name | true, ids?|id?}` makes a design of the selection or of the objects given, in their stacking
+order whatever order `ids` lists them in; an id that names no object is an error.
 `graph.design {library, add: name | [names]}` copies designs without applying them and returns `{added, existing}`, and
 `graph.design {library}` lists the library's designs. A design the document already has under the same name stays as it
 is. `graph.column` and `graph.marker` with no `design`, and `graph.design {}`, list the loaded libraries that hold

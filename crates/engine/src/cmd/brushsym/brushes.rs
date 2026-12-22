@@ -1,7 +1,7 @@
 use super::{
     AppearanceItem, Arc, BTreeSet, Bristle, Brush, BrushKind, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, Result, Session, Value,
-    anchor, appearance_owner, bad, brush, check_numbers, find_command, ids_json, json, name_param, names_param, ok, owns_members_appearance, roots,
-    selection_art, set_unknown, str_param, switch_or,
+    anchor, appearance_owner, bad, brush, check_numbers, find_command, given_objects, ids_json, json, name_param, names_param, ok,
+    owns_members_appearance, roots, selection_art, set_unknown, str_param, switch_or,
 };
 
 // ---------- brushes ----------
@@ -57,7 +57,7 @@ pub(super) fn brush_get(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The art `brush.new` takes from `ids` or `id`, else from the selection ([`selection_art`]).
 pub(super) fn brush_selection_art(s: &mut Session, p: &Value) -> Result<Value> {
-    let art = selection_art(s, p)?;
+    let art = selection_art(s, p, "brush.selectionArt")?;
     Ok(json!({ "art": art.map(|n| serde_json::to_value(&n).unwrap_or_default()) }))
 }
 
@@ -281,6 +281,8 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
         "pattern" => Some("side"),
         o => return Err(bad(C, format!("unknown brush type `{o}`"))),
     };
+    // Checked for a brush that takes no art from the document too.
+    given_objects(s, p, C)?;
     let mut lib = brush::library(&s.doc()?.doc);
     let given = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty());
     let base_name = given.map_or_else(|| format!("New {} Brush", ty[..1].to_uppercase() + &ty[1..]), str::to_string);
@@ -297,7 +299,7 @@ pub(super) fn brush_new(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(k) = art_key
         && v.get(k).is_none()
     {
-        let art = selection_art(s, p)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
+        let art = selection_art(s, p, C)?.ok_or_else(|| bad(C, format!("{ty} brushes need selected art (or params.{k})")))?;
         if !has_width(&art, &s.doc()?.doc.symbol_boxes()) {
             return Err(bad(C, "the selected art has no width"));
         }
@@ -921,7 +923,7 @@ pub(super) fn brush_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     if lib[i].art().is_empty() {
         return Err(bad(C, no_art(&name)));
     }
-    let art = selection_art(s, p)?.ok_or_else(|| bad(C, "nothing selected"))?;
+    let art = selection_art(s, p, C)?.ok_or_else(|| bad(C, "nothing selected"))?;
     let d = &s.doc()?.doc;
     let symbols = d.symbol_boxes();
     let check = |n: &Node| if has_width(n, &symbols) { Ok(()) } else { Err(bad(C, "the selected art has no width")) };
