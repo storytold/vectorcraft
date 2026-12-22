@@ -2428,8 +2428,8 @@ fn names_see_through_brush(doc: &Document, o: &FlattenOptions) -> bool {
 }
 
 /// Whether `brush` of `doc` can paint art with transparency that `o` flattens. Symbols, patterns and
-/// brushes that its art names count without a look at what they draw. The paint of the stroke is
-/// not considered.
+/// brushes that its art names, and documents placed in its art, count without a look at what they
+/// draw. The paint of the stroke is not considered.
 fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> bool {
     match &brush.kind {
         BrushKind::Calligraphic(_) => false,
@@ -2438,7 +2438,7 @@ fn can_paint_see_through(doc: &Document, o: &FlattenOptions, brush: &Brush) -> b
         BrushKind::Scatter(_) | BrushKind::Art(_) | BrushKind::Pattern(_) => brush.art().into_iter().any(|art| {
             let mut named = false;
             art.walk(&mut |n| {
-                named |= matches!(n.kind, NodeKind::SymbolInstance { .. })
+                named |= matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
                     || n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
                     || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()))
                     || vectorcraft_doc::swatches::node_paints(n).any(|p| matches!(p, Paint::Pattern { .. }));

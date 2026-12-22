@@ -5057,18 +5057,44 @@ fn see_through_brushes_of_the_document_flatten_in_files_without_transparency() {
 }
 
 /// The see-through brush of a clipping path's stroke is flattened in files without transparency, all
-/// of its art included, for a clip group and a clipping layer: the art it clips stays clipped.
+/// of its art included, for a clip group and a clipping layer: the art it clips stays clipped. The
+/// clipping path can be the pieces of its strokes, and the brush's art a placed document.
 #[test]
 fn see_through_brushes_of_clipping_paths_flatten_in_files_without_transparency() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
-    for layer in [false, true] {
+    let dir = Folder::new("flatten-clip-brush");
+    let kinds = [(false, "path"), (true, "path"), (true, "pieces"), (false, "placed art"), (true, "placed art")];
+    for (layer, kind) in kinds {
         for pale in [true, false] {
-            let case = format!("clipping layer {layer}, see-through {pale}");
+            let case = format!("{kind}, clipping layer {layer}, see-through {pale}");
+            let opacity = if pale { 0.5 } else { 1.0 };
             let mut s = session();
+            let tip = (kind == "placed art").then(|| {
+                let src = dir.file(&format!("tip-{pale}.vectorcraft"));
+                let mut file = Document::new(40.0, 40.0);
+                let mut art = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), look(RED));
+                art.opacity = opacity;
+                file.insert(Some(file.layers[0].id), 0, art).unwrap();
+                write(&src, &vectorcraft_format::save_file(&file));
+                let id = place(&mut s, &src);
+                s.doc().unwrap().doc.node(id).unwrap().clone()
+            });
             let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-            // The brush paints a band of 25 pt on each side of the path.
-            let mut clip = pale_brushed(d, if pale { 0.5 } else { 1.0 }, shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)));
-            clip.set_clipping_path(true);
+            // The brush paints a band of 25 pt on each side of the path (20 pt with the placed art).
+            let mut clip = pale_brushed(d, opacity, shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)));
+            if let Some(art) = tip {
+                let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+                vectorcraft_brush::store(
+                    d,
+                    &[vectorcraft_brush::Brush { name: "Pale".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) }],
+                );
+            }
+            if kind == "pieces" {
+                clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+                clip.extras_mut().clip_pieces = true;
+            } else {
+                clip.set_clipping_path(true);
+            }
             let id = clip.id;
             let clipped = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
             let mut children = vec![Arc::new(clip), Arc::new(clipped)];
@@ -5079,7 +5105,8 @@ fn see_through_brushes_of_clipping_paths_flatten_in_files_without_transparency()
             let l = Arc::make_mut(&mut d.layers[0]);
             *l.children_mut().unwrap() = children;
             l.set_clips(layer);
-            assert_eq!(cmd::flatten::brush_art_shows_transparency(d, &Default::default()), pale, "{case}");
+            let shows = if kind == "placed art" { cmd::flatten::placed_art_shows_transparency } else { cmd::flatten::brush_art_shows_transparency };
+            assert_eq!(shows(d, &Default::default()), pale, "{case}");
             let before = picture(&s);
             let v = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false})).unwrap();
             assert_eq!(warns_flattened(&v), pale, "{case}: {:?}", v["warnings"]);
@@ -5100,7 +5127,7 @@ fn see_through_brushes_of_clipping_paths_flatten_in_files_without_transparency()
             }
             let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             d.node_mut(id).unwrap().visible = false;
-            assert!(!cmd::flatten::brush_art_shows_transparency(d, &Default::default()), "{case}: a hidden clipping path paints nothing");
+            assert!(!shows(d, &Default::default()), "{case}: a hidden clipping path paints nothing");
         }
     }
 }
