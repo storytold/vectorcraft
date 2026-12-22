@@ -350,7 +350,8 @@ fn swatch_view_of(app: &VectorcraftApp, before_preview: bool) -> (PickerSwatches
 /// `dialog` with the Color Swatches view of [`swatch_view`], drawn as [`drawn_in_print`] says.
 pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
     let (swatches, listed) = swatch_view_of(app, false);
-    drawn_in_print(dialog.swatch_view(swatches), &listed, cmyk, inks)
+    let profiles = app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
+    drawn_in_print(dialog.swatch_view(swatches), &listed, cmyk, inks.or(profiles.as_ref()))
 }
 
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document.
@@ -732,6 +733,10 @@ fn is_screen_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, 
         match kind {
             Some(
                 super::save_for_web::KIND
+                | "pngOptions"
+                | "gifOptions"
+                | "png8Options"
+                | "webpOptions"
                 | super::slices::OPTIONS
                 | super::navigator_panel_options::KEY
                 | super::layer_options::KEY
@@ -742,6 +747,9 @@ fn is_screen_color(dialogs: &craft::ui::shell::WindowDialogs, parent: DialogId, 
                 | super::shape_builder_options::KIND
                 | super::tile_edge_color::KIND,
             ) => true,
+            Some("jpgOptions" | "tiffOptions" | "psdOptions" | "bmpOptions" | "tgaOptions") => h
+                .get_by_id::<craft::ui::patterns::form_dialogs::HostedParamDialog>(parent)
+                .is_some_and(|dialog| dialog.fields().text("colorModel") != Some("cmyk")),
             Some(super::artboard_options::KIND) => key == super::artboard_options::GUIDE_LABEL,
             _ => false,
         }
@@ -774,7 +782,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             .gamut(gamut(app))
             .working_rgb(WorkingRgb)
             .swatch_view(swatches);
-        child = drawn_in_print(child, &listed, printed, None);
+        let profiles = app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
+        child = drawn_in_print(child, &listed, printed, profiles.as_ref());
         let view = if over_recolor { listed } else { Vec::new() };
         // A row picked from a swatch has that swatch marked again, while the row's colour is its colour.
         let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)
