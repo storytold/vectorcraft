@@ -138,6 +138,10 @@ impl SampleCache {
     }
 }
 
+/// Images written, by the address of their data: the data and the indices of their copies in
+/// [`Writer::payloads`].
+pub(super) type Written = HashMap<usize, (Arc<Vec<u8>>, Vec<usize>)>;
+
 /// A copy of an image written as the part of it that its regions show ([`Writer::image`]).
 pub(super) struct Windowed {
     /// Where its raster is in the body.
@@ -361,7 +365,7 @@ impl Writer<'_> {
                 if let Some(d) = data {
                     // `placed_file` adds the preview as the next payload.
                     let next = self.payloads.len();
-                    self.placed_images.entry(Arc::as_ptr(d) as usize).or_insert_with(|| (d.clone(), next));
+                    self.placed_images.entry(Arc::as_ptr(d) as usize).or_insert_with(|| (d.clone(), vec![])).1.push(next);
                 }
                 self.placed_file(link, samples, (im.width.max(1), im.height.max(1)), im.xf);
             }
@@ -378,10 +382,9 @@ impl Writer<'_> {
                     }
                     _ => {
                         if let Some(d) = data {
-                            // `raster` adds the samples as the next payload. A copy written whole on
-                            // `%_` lines after an earlier whole copy keeps the earlier one's entry.
+                            // `raster` adds the samples as the next payload.
                             let next = self.payloads.len();
-                            self.whole_images.entry(Arc::as_ptr(d) as usize).or_insert_with(|| (d.clone(), next));
+                            self.whole_images.entry(Arc::as_ptr(d) as usize).or_insert_with(|| (d.clone(), vec![])).1.push(next);
                         }
                         self.raster(samples, im.xf * fit);
                     }

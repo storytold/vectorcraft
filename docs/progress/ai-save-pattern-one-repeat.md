@@ -7,7 +7,8 @@ fill in another pattern's tile, and a pattern whose repeat holds more than 20,00
 still written as their tiles cut to the shape.
 
 Copies of images that would bring the image data of the editing copy past 512 MB (VectorCraft's own limit) are left out
-with a warning. The first copy of each image is always written. An image with a live Warp is written whole or left out,
+with a warning. The first copy of each image is always written, and so is the first use of an image with a live Warp, with
+its drawn pieces and its own pixels. A later image with a live Warp is written whole or left out,
 and a pattern definition is not written with some of its images missing: its fills are mid gray.
 
 Tests: `ai_editing::tests::a_pattern_with_images_past_its_tile_is_defined_once`,

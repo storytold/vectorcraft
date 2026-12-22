@@ -385,11 +385,11 @@ pub(super) struct Writer<'a> {
     /// and the tints ([`Self::inked`]).
     last_inked: Option<(images::Read, (String, u32), images::Read)>,
     /// The images written whole so far, by the address of their data (which each entry keeps), each
-    /// with the index of its samples in [`Self::payloads`].
-    whole_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
-    /// The images written as placed files so far, in the same way, each with the index of its
-    /// preview.
-    placed_images: HashMap<usize, (Arc<Vec<u8>>, usize)>,
+    /// with the indices of its copies' samples in [`Self::payloads`].
+    whole_images: images::Written,
+    /// The images written as placed files so far, in the same way, each with the indices of its
+    /// previews.
+    placed_images: images::Written,
     /// The outlines of the clipping groups the art being written is in, in the document (empty in
     /// a definition, an opacity mask's art and a brush's art, which are written apart from them).
     shown: Vec<craft_geom::BezPath>,
@@ -608,8 +608,9 @@ impl<'a> Writer<'a> {
     /// the objects counted as written with their graphic style, are given back, except those of the
     /// definitions written since, and the images `lines` marks
     /// are emptied (the others keep their indices) and no longer count in [`Self::payload_bytes`].
-    /// An image whose whole copy is among them is no longer written whole ([`Self::whole_images`]),
-    /// nor one whose preview is as a placed file ([`Self::placed_images`]). The warning of [`Self::note_undistorted`] goes
+    /// An image whose whole copies are all among them is no longer written whole
+    /// ([`Self::whole_images`]), nor one whose previews are as a placed file
+    /// ([`Self::placed_images`]). The warning of [`Self::note_undistorted`] goes
     /// when no Repeater it is about is left.
     fn give_back(&mut self, c: Charges, lines: &str) {
         self.objects = c.objects + (self.definition_objects - c.kept_objects);
@@ -628,8 +629,12 @@ impl<'a> Writer<'a> {
             }
         }
         if !emptied.is_empty() {
-            self.whole_images.retain(|_, (_, i)| !emptied.contains(i));
-            self.placed_images.retain(|_, (_, i)| !emptied.contains(i));
+            for written in [&mut self.whole_images, &mut self.placed_images] {
+                written.retain(|_, (_, copies)| {
+                    copies.retain(|i| !emptied.contains(i));
+                    !copies.is_empty()
+                });
+            }
         }
     }
 

@@ -3661,6 +3661,39 @@ fn a_definition_given_up_returns_its_image_data() {
     assert_eq!(text.matches("%AI5_BeginRaster").count(), 3);
 }
 
+/// An image kept in a pattern definition stays written when the opacity mask that also held it is
+/// given up: a later copy of it counts against the limit.
+#[test]
+fn an_image_in_a_kept_definition_is_a_copy_after_its_mask_is_given_up() {
+    let mut doc = Document::new(400.0, 200.0);
+    let blobs = [1, 2, 3].map(|seed| ImageBlob::png(seeded_png(seed, (4, 4))));
+    let at = |doc: &mut Document, i: usize, x: f64| image_node(doc, blobs[i].clone(), (4, 4), Affine::translate((x, 10.0)), None);
+    let tile = at(&mut doc, 0, 0.0);
+    let mut def = vectorcraft_doc::PatternDef::new("Kept", vec![Arc::new(tile)]);
+    def.tile = Rect::new(0.0, 5.0, 20.0, 25.0);
+    doc.patterns.push(def);
+    // The mask holds the first image, the pattern with it, and the second image twice: 200 bytes.
+    let fill = FillLayer::new(Paint::Pattern { pattern: "Kept".into(), xf: Affine::IDENTITY });
+    let filled = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), vec![AppearanceItem::Fill(fill)]);
+    let members = vec![at(&mut doc, 0, 10.0), filled, at(&mut doc, 1, 20.0), at(&mut doc, 1, 30.0)];
+    let art = group(&mut doc, members, false);
+    let mut masked = square(&mut doc, Rect::new(0.0, 0.0, 80.0, 80.0), Color::BLACK);
+    masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+    put(&mut doc, masked);
+    // The definition's image and two of the third reach the limit.
+    for (i, x) in [(2, 100.0), (2, 110.0), (0, 120.0)] {
+        let n = at(&mut doc, i, x);
+        put(&mut doc, n);
+    }
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(150));
+    let out = export_ai_editing(&doc, &opts());
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    let text = String::from_utf8_lossy(&out.unwrap().program).into_owned();
+    assert!(text.contains("%AI3_BeginPattern: (Kept)"));
+    assert!(!text.contains("(AI9_Mask)"));
+    assert_eq!(text.matches("%AI5_BeginRaster").count(), 3);
+}
+
 /// The objects one repeat may hold are counted with the art of symbols in symbols.
 #[test]
 fn a_repeat_counts_the_art_of_nested_symbols() {
