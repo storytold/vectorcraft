@@ -1130,7 +1130,7 @@ fn refit_drawn_box(
         let (x, y) = (change(0), change(1));
         // The step from a half-scale sample can land where nothing is drawn.
         let probes = [x.and_then(|(_, p)| p).map(|(k, p)| (k, sy, p)), y.and_then(|(_, p)| p).map(|(k, p)| (sx, k, p))];
-        best = nearer_sample(best, probes, &met, &miss);
+        best = nearer_sample(best, probes, met, miss);
         let (Some((a, _)), Some((c, _))) = (x, y) else { break };
         if met(best.2) {
             break;
