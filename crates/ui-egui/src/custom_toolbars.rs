@@ -294,10 +294,12 @@ pub(crate) fn delete(app: &mut VectorcraftApp, name: &str) -> Result<(), String>
 /// at most [`MAX_COMMANDS`] command buttons, each command once and none for a tool, and each with an
 /// id of its own: one saved without an id or repeating an earlier toolbar's gets the lowest id nobody
 /// holds (a hand-edited preferences file or workspace). A command that is not known now stays: it may
-/// be an uninstalled plug-in's. A button's own label loses the spaces at its ends, and stays only while
-/// the toolbar holds its command and [`check_label`] takes it and it is not empty. The saved
-/// preferences and a workspace switched to read their toolbars back through here, and the command
-/// icon set is registered when a kept toolbar holds one of its commands ([`icons::register_for`]).
+/// be an uninstalled plug-in's. An export or a save that writes no file without a path becomes the
+/// button that opens its dialog ([`items::loaded_id`]). A button's own label loses the spaces at its
+/// ends, and stays only while the toolbar holds its command and [`check_label`] takes it and it is
+/// not empty. The saved preferences and a workspace switched to read their toolbars back through
+/// here, and the command icon set is registered when a kept toolbar holds one of its commands
+/// ([`icons::register_for`]).
 pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
     let mut names = BTreeSet::new();
     bars.retain_mut(|b| {
@@ -307,8 +309,14 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
             s.retain(|id| tool_info(id).is_some() && seen.insert(id.clone()));
         }
         b.slots.retain(|s| !s.is_empty());
+        // Before the ids change, so that a label no button can use does not keep out a moved one.
+        let held = &b.commands;
+        b.labels.retain(|id, label| {
+            *label = label.trim().to_string();
+            held.contains(id) && !label.is_empty() && check_label(label).is_ok()
+        });
         for id in &mut b.commands {
-            let now = items::current_id(id);
+            let now = items::loaded_id(id);
             if now != *id {
                 if let Some(label) = b.labels.remove(id) {
                     b.labels.entry(now.clone()).or_insert(label);
@@ -320,10 +328,7 @@ pub(crate) fn sanitize(bars: &mut Vec<CustomToolbar>) {
         b.commands.retain(|id| !id.trim().is_empty() && !id.starts_with("tool:") && commands.insert(id.clone()));
         b.commands.truncate(MAX_COMMANDS);
         let held = &b.commands;
-        b.labels.retain(|id, label| {
-            *label = label.trim().to_string();
-            held.contains(id) && !label.is_empty() && check_label(label).is_ok()
-        });
+        b.labels.retain(|id, _| held.contains(id));
         let old = std::mem::take(&mut b.last_used);
         for (first, slot) in b.slots.iter().filter_map(|s| Some((s.first()?, s))) {
             let at = crate::toolbar::slot_id(first);

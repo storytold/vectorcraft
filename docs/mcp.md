@@ -7553,8 +7553,11 @@ command whose item ends in … opens its dialog, and the button is dimmed while 
 longer installed, such as an uninstalled plug-in's, keeps its button, dimmed and labeled with its id, until it is
 installed again or removed. Buttons for unavailable commands and items that are not built yet show why they are dimmed
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
-with the workspace, and toolbars saved before command buttons existed load without any. Command buttons are VectorCraft's
-own.
+with the workspace, and toolbars saved before command buttons existed load without any. A button saved for `cut.export`,
+`document.exportForScreens`, `swatch.library.save`, `graphicStyle.saveLibrary`, `brush.saveLibrary` or
+`symbol.saveLibrary`, which write no file without a path, loads as the button that opens that command's dialog
+(`ui.cutDialog`, `file.exportForScreens`, `ui.saveSwatchLibrary`, `ui.saveGraphicStyleLibrary`, `ui.saveBrushLibrary` or
+`ui.saveSymbolLibrary`), and `window.toolbar.list` reports it by that id. Command buttons are VectorCraft's own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
 label of its own, and `toolbar.addCommand` takes the same optional `label`. Spaces at the ends of the label are

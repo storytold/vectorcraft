@@ -189,6 +189,26 @@ pub(crate) fn current_id(id: &str) -> String {
     found.unwrap_or_else(|| id.to_string())
 }
 
+/// The engine commands a toolbar saved by an earlier version can hold that write no file when a
+/// click runs them without a path, each with the command that opens its dialog.
+const SAVED_WITHOUT_A_PATH: [(&str, &str); 6] = [
+    ("cut.export", "ui.cutDialog"),
+    ("document.exportForScreens", "file.exportForScreens"),
+    ("swatch.library.save", "ui.saveSwatchLibrary"),
+    ("graphicStyle.saveLibrary", "ui.saveGraphicStyleLibrary"),
+    ("brush.saveLibrary", "ui.saveBrushLibrary"),
+    ("symbol.saveLibrary", "ui.saveSymbolLibrary"),
+];
+
+/// The id a button saved as `id` loads with: that of its dialog's command for an export or a save of
+/// [`SAVED_WITHOUT_A_PATH`], and [`current_id`] for any other.
+pub(super) fn loaded_id(id: &str) -> String {
+    match SAVED_WITHOUT_A_PATH.iter().find(|(saved, _)| *saved == id) {
+        Some((_, dialog)) => (*dialog).to_string(),
+        None => current_id(id),
+    }
+}
+
 /// The shortcut the menu bar's row of the button `id` shows, or the one of a command with no row.
 pub(crate) fn shortcut(app: &VectorcraftApp, id: &str) -> Option<Chord> {
     match menu_bar_items().find(id) {
