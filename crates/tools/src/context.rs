@@ -424,6 +424,8 @@ pub struct ToolContext<'a> {
     pub anchor_path_labels: bool,
     /// Smart Guides → Measurement Labels: the size and offset readouts while drawing and moving.
     pub measurement_labels: bool,
+    pub measure_curve_normals: bool,
+    pub measure_curve_normal_divisions: u32,
     /// Smart Guides → Transform Tools: the readouts while scaling, rotating and shearing.
     pub transform_tools_guides: bool,
     /// Smart Guides → Spacing Guides: a moved selection snaps to spacing equal to the gap between

@@ -207,6 +207,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                 ],
             ),
             section("Highlights and Labels", &["smartGuideColor", "objectHighlighting", "anchorPathLabels", "measurementLabels"]),
+            section("Measure & Inspect", &["measureCurveNormals", "measureCurveNormalDivisions"]),
             section(
                 "Snapping",
                 &[

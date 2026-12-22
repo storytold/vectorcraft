@@ -989,6 +989,8 @@ pub(crate) mod testutil {
             alignment_guides: true,
             anchor_path_labels: true,
             measurement_labels: true,
+            measure_curve_normals: false,
+            measure_curve_normal_divisions: 20,
             transform_tools_guides: true,
             spacing_guides: true,
             drawing_spacing_guides: false,
