@@ -78,12 +78,14 @@ pub(crate) struct StrokeEntry {
 pub(crate) type Slices = Arc<Vec<(BezPath, vectorcraft_color::Paint, Rect)>>;
 
 /// The key of cached [`Slices`]: ([`Renderer::stroke_owner`] of the stroke's object, stroke layer
-/// address, tolerance level).
-pub(crate) type SliceKey = (usize, usize, i32);
+/// address, tolerance level, hash of the stops with two spot inks printed over each other
+/// ([`Frame::spot_mixes`]) and of whether they are cut as inks, or 0 without them).
+pub(crate) type SliceKey = (usize, usize, i32, u64);
 
 /// What the [`SliceKey`] of the latest slices of an object's stroke is found under once the object
-/// has changed: (the object's id, the stroke's place in its appearance items, tolerance level).
-pub(crate) type MovedSliceKey = (u64, usize, i32);
+/// has changed: (the object's id, the stroke's place in its appearance items, tolerance level, the
+/// key's hash).
+pub(crate) type MovedSliceKey = (u64, usize, i32, u64);
 
 /// [`Slices`] cached for a stroke: (owning node, the node whose path and stroke the slices were
 /// made from, either the owning node or an earlier copy of it that the owning node is moved from,

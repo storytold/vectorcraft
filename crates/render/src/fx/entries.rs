@@ -353,6 +353,10 @@ pub(crate) struct Reads {
     /// ([`crate::RenderOptions::three_d_draft`]). Symbol, pattern, brush and placed document art
     /// can hold them too.
     pub(super) three_d: bool,
+    /// Gradients with neighboring stops linked to two swatches
+    /// ([`vectorcraft_color::Gradient::links_two_inks`]): which swatches are spot inks. Symbol,
+    /// pattern and brush art can hold them too.
+    pub(super) spots: bool,
 }
 
 impl Reads {
@@ -380,6 +384,7 @@ impl Reads {
                 text: true,
                 plugins: reads.plugins,
                 three_d: true,
+                spots: true,
             };
         }
         reads
@@ -406,7 +411,7 @@ impl Reads {
     /// brushes and type that art can hold, with progressive bitmap readiness, placed documents and
     /// the plug-ins as `self` reads them.
     pub(super) fn with_definitions(self) -> Self {
-        Self { patterns: true, symbols: true, images: true, brushes: true, text: true, ..self }
+        Self { patterns: true, symbols: true, images: true, brushes: true, text: true, spots: true, ..self }
     }
 
     /// Adds what `n` and its descendants read. `drawn` is whether `n` draws: a hidden child does
@@ -432,7 +437,9 @@ impl Reads {
                                 && effects::classic_shading(&e.params).surface.id() != "wireframe"
                                 && !effects::surface_maps(&e.params).is_empty()))
                 });
+        let two_inks = |p: &vectorcraft_color::Paint| matches!(p, vectorcraft_color::Paint::Gradient(g) if g.gradient.links_two_inks());
         for item in &n.appearance.items {
+            self.spots |= two_inks(item.paint());
             self.patterns |= pattern(item.paint());
             self.brushes |= matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
         }
@@ -456,6 +463,7 @@ impl Reads {
                 self.text = true;
                 self.symbols |= t.runs.iter().any(|r| r.inline.is_some());
                 self.patterns |= t.runs.iter().any(|r| pattern(&r.style.fill) || pattern(&r.style.stroke));
+                self.spots |= t.runs.iter().any(|r| two_inks(&r.style.fill) || two_inks(&r.style.stroke));
             }
             _ => {}
         }
