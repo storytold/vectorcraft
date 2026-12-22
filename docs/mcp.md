@@ -19435,7 +19435,9 @@ and it has no bullet or number. In a frame that is no longer threaded (after `te
 `text.thread.remove`), in a copy of a frame and in point type converted from one, the first paragraph has its first-line
 indent and bullet or number again. When every frame of a thread is copied or cut together, a paste command links the
 pasted frames to each other in the same order, one thread for each place they are pasted, and a continued paragraph
-stays continued. Frames copied without the rest of their thread paste unlinked, with the text they hold.
+stays continued. Frames copied without the rest of their thread paste unlinked, with the text they hold. The
+`application/x-craft-objects-v1` clipboard format holds a thread that has a gradient fitted to its type as separate
+frames, so a paste that reads only that format leaves them unlinked.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.thread.add","params":{"from":42,"at":[300,120]}}}
