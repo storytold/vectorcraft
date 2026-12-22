@@ -1,9 +1,9 @@
 use super::build::answers_style;
 use super::names::norm;
 #[cfg(not(target_arch = "wasm32"))]
-use super::scan::{file_face_names_within, is_font_file};
+use super::scan::{file_face_names_within, is_font_file, opened_face_names};
 use super::traits::FaceStyle;
-use super::{HashMap, Path};
+use super::{HashMap, OpenedFont, Path};
 
 /// A font a document names that isn't available, to look for in font files ([`WantedFonts`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +73,23 @@ impl WantedFonts {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = path;
+            Vec::new()
+        }
+    }
+
+    /// [`Self::provided_by`] for an open file. It moves the file's read position, so only one thread
+    /// at a time may read `font`.
+    pub fn provided_by_opened(&self, font: &OpenedFont) -> Vec<usize> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !is_font_file(&font.path) && font.fork.is_none() {
+                return Vec::new();
+            }
+            self.provided_by_faces(&opened_face_names(font, Self::SEARCH_FACES, Self::SEARCH_READ))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = font;
             Vec::new()
         }
     }
