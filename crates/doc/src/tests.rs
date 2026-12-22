@@ -1098,6 +1098,80 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 2, 2));
 }
 
+/// Template layers in the objects of a blend, envelope, repeat or Intertwine object are emptied like
+/// those in groups. [`Document::without_template_layers`] leaves them in a blend, envelope or repeat
+/// that holds other art, which their boxes help to place. The boundary of a Repeater stays as it is.
+#[test]
+fn template_layers_in_live_objects_are_emptied() {
+    for other_art in [false, true] {
+        for holder in ["blend", "envelope", "repeat", "repeater", "intertwine"] {
+            let mut d = Document::new(100.0, 100.0);
+            let square = |d: &mut Document| {
+                let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+            };
+            let notes = |d: &mut Document| {
+                let mut layer = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+                    *template = true;
+                    children.push(square(d));
+                }
+                let id = layer.id;
+                (id, Arc::new(Node::group(d.alloc_id(), vec![Arc::new(layer)])))
+            };
+            let (inner, group) = notes(&mut d);
+            let mut children = vec![group];
+            if other_art {
+                children.push(square(&mut d));
+            }
+            let mut boundary = None;
+            let kind = match holder {
+                "blend" => NodeKind::Blend { children, spec: Box::default() },
+                "envelope" => NodeKind::Envelope {
+                    content: children,
+                    kind: Box::new(EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), corners: None }),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: live::EnvelopeOptions::default(),
+                    frame: Box::default(),
+                },
+                "repeat" => {
+                    let kind = RepeatKind::Radial {
+                        instances: 3,
+                        radius: 40.0,
+                        center: Point::new(100.0, 100.0),
+                        reverse_overlap: false,
+                        start_angle: 0.0,
+                        end_angle: 360.0,
+                    };
+                    NodeKind::Repeat(RepeatSpec { kind, source: children })
+                }
+                "repeater" => {
+                    let (id, group) = notes(&mut d);
+                    boundary = Some(id);
+                    children.push(group);
+                    let grid = repeater::RepeaterGrid::for_source(Rect::new(0.0, 0.0, 10.0, 10.0));
+                    NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid)), source: children })
+                }
+                _ => NodeKind::Intertwine { children },
+            };
+            let live = Node::new(d.alloc_id(), kind);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, live).unwrap();
+            let held = |d: &Document, id| d.node(id).unwrap().children().unwrap().len();
+            assert_eq!(held(&d.without_template_sublayers(), inner), 1, "{holder}: no appearance reads the template");
+            let stays = other_art && holder != "intertwine";
+            assert_eq!(held(&d.without_template_layers(), inner), usize::from(stays), "{holder}, other art: {other_art}");
+            let effect = Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
+            d.node_mut(layer).unwrap().appearance.effects.push(effect);
+            for out in [d.without_template_sublayers(), d.without_template_layers()] {
+                assert_eq!(held(&out, inner), 0, "{holder}, other art: {other_art}: the layer's effect reads the template");
+                assert_eq!(boundary.map(|id| held(&out, id)), boundary.map(|_| 1), "{holder}: the boundary");
+            }
+        }
+    }
+}
+
 /// The art's bounds without template layers leave out the art of template layers and the instances of
 /// symbols that hold only template art, also inside other symbols, wherever their origins are.
 #[test]
@@ -1132,6 +1206,79 @@ fn art_bounds_without_template_layers_leave_out_what_draws_nothing() {
             assert_eq!(bounds, Rect::new(20.0, 0.0, 30.0, 10.0), "only the square in the outer symbol draws");
         } else {
             assert_eq!(Some(bounds), d.art_bounds());
+        }
+    }
+}
+
+/// Instances of a symbol that holds only template art are left out of those bounds in groups and
+/// Intertwine objects as in layers, whether or not the template layer is hidden and empty already.
+/// The steps of a blend, the copies of a repeat and the cells of a symbol with 9-slice guides are
+/// placed by the boxes of the instances in them, so these are measured as the picture places them.
+#[test]
+fn art_bounds_without_template_layers_leave_out_artless_instances_at_any_depth() {
+    for emptied in [false, true] {
+        for holder in ["layer", "group", "shaper group", "intertwine", "group in intertwine", "blend", "repeat", "9-slice symbol"] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut path = |at: f64| {
+                let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+            };
+            let (square, template_art) = (path(0.0), path(500.0));
+            let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+            notes.visible = !emptied;
+            if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+                *template = true;
+                children.extend((!emptied).then_some(template_art));
+            }
+            let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(notes)]));
+            d.symbols.push(Symbol { name: "Notes".into(), art, dynamic: false });
+            let xf = Affine::translate((700.0, 0.0));
+            let instance = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Notes".into(), xf }));
+            let members = vec![instance, square];
+            let shown = match holder {
+                "layer" => members,
+                "group" => vec![Arc::new(Node::group(d.alloc_id(), members))],
+                "shaper group" => {
+                    // A Shaper group's first child is not measured, whatever it is.
+                    let mut group = Node::group(d.alloc_id(), members);
+                    group.extras_mut().shaper = Some(Box::default());
+                    vec![Arc::new(group)]
+                }
+                "intertwine" => vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children: members }))],
+                "group in intertwine" => {
+                    let children = vec![Arc::new(Node::group(d.alloc_id(), members))];
+                    vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children }))]
+                }
+                "blend" => vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: members, spec: Box::default() }))],
+                "repeat" => {
+                    let kind = RepeatKind::Radial {
+                        instances: 3,
+                        radius: 40.0,
+                        center: Point::new(100.0, 100.0),
+                        reverse_overlap: false,
+                        start_angle: 0.0,
+                        end_angle: 360.0,
+                    };
+                    vec![Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: members })))]
+                }
+                _ => {
+                    let art = Arc::new(Node::group(d.alloc_id(), members));
+                    d.symbols.push(Symbol { name: "Sliced".into(), art, dynamic: false });
+                    d.set_symbol_nine_slice("Sliced", Some(SymbolNineSlice::default()));
+                    let xf = Affine::scale_non_uniform(2.0, 1.0);
+                    vec![Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf }))]
+                }
+            };
+            let layer = d.layers[0].id;
+            for n in shown {
+                d.insert(Some(layer), usize::MAX, Node::clone(&n)).unwrap();
+            }
+            let bounds = d.art_bounds_without_template_layers();
+            if matches!(holder, "blend" | "repeat" | "9-slice symbol") {
+                assert_eq!(bounds, d.without_template_sublayers().art_bounds(), "{holder}, template layer emptied: {emptied}");
+            } else {
+                assert_eq!(bounds, Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "{holder}, template layer emptied: {emptied}");
+            }
         }
     }
 }
