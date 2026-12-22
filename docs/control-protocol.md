@@ -502,7 +502,8 @@ space and the 5 pt window edges move and resize the window. Preferences › User
 Interface › System Title Bar (`systemTitleBar`, read when the app starts) gives the window its OS decorations back
 instead: the OS title then shows the active document (`*name — VectorCraft` with unsaved changes) and the app bar
 drops its brand mark. On Linux the app bar also drops its brand mark whenever the desktop draws the window's frame, with
-System Title Bar on or off. On macOS the window buttons are centred on the app bar; the web build is unchanged.
+System Title Bar on or off. The ArtCraft mark left of Home stays in every frame; a click on it opens About
+VectorCraft (`help.about`). On macOS the window buttons are centred on the app bar; the web build is unchanged.
 
 On Linux and the BSDs, Preferences › User Interface › VectorCraft Title Bar on Every Desktop (`appTitleBar`, read
 when the app starts, off by default) turns off the desktop's frame and uses the app bar as the title bar in the
