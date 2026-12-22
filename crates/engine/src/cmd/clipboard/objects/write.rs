@@ -220,9 +220,6 @@ impl<'a> Writer<'a> {
             (NodeKind::Image(img), CoKind::Image(asset)) => node.transform = Some(img.xf * asset_scale(img, asset)),
             (NodeKind::Text(t), CoKind::Text(text)) => {
                 node.transform = Some(t.xf);
-                if !self.clip.text_threads.is_empty() {
-                    self.text_frames.insert(n.id, (node.id, text.story));
-                }
                 if let Some(story) = self.payload.stories.get_mut(text.story.0 as usize) {
                     story.frames.push(node.id);
                 }
@@ -241,6 +238,12 @@ impl<'a> Writer<'a> {
         own.sort_unstable();
         own.dedup();
         let text = matches!(node.kind, CoKind::Text(_));
+        // A reader may fall back an entire story if any frame needs an unsupported feature.
+        if matches!(mode, Mode::Full) && own.is_empty() && !self.clip.text_threads.is_empty()
+            && let CoKind::Text(text) = &node.kind
+        {
+            self.text_frames.insert(n.id, (node.id, text.story));
+        }
         match mode {
             Mode::Core => lost.extend(own),
             Mode::Full if self.clipping && !own.is_empty() => {
