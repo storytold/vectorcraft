@@ -5461,17 +5461,21 @@ pub fn blend_step_count(a: &Node, b: &Node, spacing: BlendSpacing, len: f64) -> 
             let d = d.max(0.01);
             ((len / d).round() as i64 - 1).clamp(0, 1000) as usize
         }
-        BlendSpacing::SmoothColor => {
-            let bounds = counted_bounds(a).zip(counted_bounds(b));
-            match (color_distance(a, b), bounds) {
-                // Color or opacity differences below a thousandth of a step count as zero.
-                (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => color_steps(d, ba, bb),
-                (Some(d), None) if d * 255.0 > 1e-3 => level_steps(d) as usize,
-                // Same colors and opacities, gradients and patterns: the distance between the objects.
-                (_, Some((ba, bb))) => spatial_steps(ba, bb),
-                (_, None) => 1,
-            }
-        }
+        BlendSpacing::SmoothColor => smooth_steps(a, b, color_distance(a, b)),
+    }
+}
+
+/// Smooth Color's steps between two keys whose colors or opacities differ by `distance`
+/// ([`color_distance`]).
+fn smooth_steps(a: &Node, b: &Node, distance: Option<f64>) -> usize {
+    let bounds = counted_bounds(a).zip(counted_bounds(b));
+    match (distance, bounds) {
+        // Color or opacity differences below a thousandth of a step count as zero.
+        (Some(d), Some((ba, bb))) if d * 255.0 > 1e-3 => color_steps(d, ba, bb),
+        (Some(d), None) if d * 255.0 > 1e-3 => level_steps(d) as usize,
+        // Same colors and opacities, gradients and patterns: the distance between the objects.
+        (_, Some((ba, bb))) => spatial_steps(ba, bb),
+        (_, None) => 1,
     }
 }
 
@@ -5769,6 +5773,42 @@ pub fn pin_spine(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<(PathData, Vec<
     Some((path, anchors?))
 }
 
+/// Where an original displayed anchor sits after pinning inserts new anchors.
+pub fn pinned_anchor(mut index: usize, splits: &[(usize, f64, bool)]) -> usize {
+    for &(inserted, _, _) in splits {
+        if index >= inserted {
+            index = index.saturating_add(1);
+        }
+    }
+    index
+}
+
+/// A pinned spine and the index changes from the displayed outline.
+pub struct EditableSpine {
+    pub path: PathData,
+    pub anchors: Vec<usize>,
+    /// Inserted anchor index, parameter on the current segment and whether it was a line, in insertion order.
+    pub splits: Vec<(usize, f64, bool)>,
+    pub anchor_count: usize,
+    pub segment_count: usize,
+}
+
+/// The spine used by an edit, with ordered splits of the displayed segments. A blend whose
+/// displayed spine is already pinned has no splits, even if its saved spine differs.
+pub fn pin_spine_for_edit(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<EditableSpine> {
+    let (displayed, pinned) = blend_spine(keys, spec)?;
+    let original = displayed.subpaths.first()?;
+    let (anchor_count, segment_count) = (original.anchors.len(), original.segment_count());
+    let Some(pinned) = pinned else {
+        let mut path = displayed;
+        let mut splits = Vec::new();
+        let mut anchors = spread_anchors_recording(&mut path, keys.len(), |_| {}, &mut |i, t, line| splits.push((i, t, line)))?;
+        open_at_start(path.subpaths.first_mut()?, &mut anchors);
+        return Some(EditableSpine { path, anchors, splits, anchor_count, segment_count });
+    };
+    Some(EditableSpine { path: displayed, anchors: pinned, splits: Vec::new(), anchor_count, segment_count })
+}
+
 /// Do `keys` sit where a spine from Replace Spine spreads them: evenly along `spine` by arc length
 /// (within a hundredth of a point, as [`SpreadLengths::anchor_at_length`] matches anchors)?
 fn keys_spread_along(keys: &[Arc<Node>], spine: &Spine) -> bool {
@@ -5803,13 +5843,22 @@ fn spread_anchors(path: &mut PathData, k: usize) -> Option<Vec<usize>> {
 }
 
 /// [`spread_anchors`], calling `work` for each step of work it does.
-fn spread_anchors_with(path: &mut PathData, k: usize, mut work: impl FnMut(SpreadWork)) -> Option<Vec<usize>> {
+fn spread_anchors_with(path: &mut PathData, k: usize, work: impl FnMut(SpreadWork)) -> Option<Vec<usize>> {
+    spread_anchors_recording(path, k, work, &mut |_, _, _| {})
+}
+
+fn spread_anchors_recording(
+    path: &mut PathData,
+    k: usize,
+    mut work: impl FnMut(SpreadWork),
+    split_at: &mut impl FnMut(usize, f64, bool),
+) -> Option<Vec<usize>> {
     let sp = path.subpaths.first_mut()?;
     let lengths = SpreadLengths::new(sp, &mut work);
     let total = lengths.total().filter(|t| t.is_finite())?;
     let targets = (1..k.saturating_sub(1)).map(|i| total * i as f64 / (k - 1) as f64);
     let mut out = vec![0usize];
-    out.extend(anchors_at_lengths(sp, lengths, targets, &mut work)?);
+    out.extend(anchors_at_lengths(sp, lengths, targets, &mut work, split_at)?);
     out.push(if sp.closed { 0 } else { sp.anchors.len().saturating_sub(1) });
     Some(out)
 }
@@ -5822,11 +5871,12 @@ fn anchors_at_lengths(
     mut lengths: SpreadLengths,
     targets: impl IntoIterator<Item = f64>,
     work: &mut impl FnMut(SpreadWork),
+    split_at: &mut impl FnMut(usize, f64, bool),
 ) -> Option<Vec<usize>> {
     let mut split = sp.clone();
     let mut out = Vec::new();
     for s in targets {
-        out.push(lengths.anchor_at_length(&mut split, s, work)?);
+        out.push(lengths.anchor_at_length(&mut split, s, work, split_at)?);
     }
     *sp = split;
     Some(out)
@@ -5951,7 +6001,13 @@ impl SpreadLengths {
     /// (the first one when none does), found by a binary search. `None`, leaving `sp` as it was,
     /// when `s` or the arc length at the end of the segment is not finite, or when `sp` flattens
     /// to fewer than two points.
-    fn anchor_at_length(&mut self, sp: &mut SubPath, s: f64, work: &mut impl FnMut(SpreadWork)) -> Option<usize> {
+    fn anchor_at_length(
+        &mut self,
+        sp: &mut SubPath,
+        s: f64,
+        work: &mut impl FnMut(SpreadWork),
+        split_at: &mut impl FnMut(usize, f64, bool),
+    ) -> Option<usize> {
         if !s.is_finite() {
             return None;
         }
@@ -5985,7 +6041,9 @@ impl SpreadLengths {
         if !t.is_finite() {
             return None;
         }
+        let line = sp.segment_is_line(seg);
         let at = sp.insert_anchor(seg, t);
+        split_at(at, t, line);
         work(SpreadWork::Segment);
         work(SpreadWork::Segment);
         let halves = [self.flatten(sp, seg), self.flatten(sp, seg + 1)];
@@ -6311,22 +6369,37 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) ->
     keys.windows(2)
         .enumerate()
         .map(|(i, w)| match w {
-            [a, b] => blend_step_count(a, b, spec.spacing, rail.map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i))),
+            [a, b] => match spec.plate_color_distances.get(i) {
+                Some(distance) if matches!(spec.spacing, BlendSpacing::SmoothColor) => {
+                    let (source_a, source_b) = spec.plate_source_keys.get(i).zip(spec.plate_source_keys.get(i + 1)).unwrap_or((a, b));
+                    smooth_steps(source_a, source_b, *distance)
+                }
+                _ => blend_step_count(a, b, spec.spacing, rail.map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i))),
+            },
             _ => 0,
         })
         .collect()
+}
+
+/// Retain the composite keys and Smooth Color's color or opacity differences before turning the keys into plate grays.
+pub fn retain_plate_sources(keys: &[Arc<Node>], spec: &mut BlendSpec) {
+    if matches!(spec.spacing, BlendSpacing::SmoothColor) {
+        spec.plate_color_distances = keys.iter().zip(keys.iter().skip(1)).map(|(a, b)| color_distance(a, b)).collect();
+        spec.plate_source_keys = keys.to_vec();
+    }
 }
 
 /// Most steps `spacing` makes between keys `a` and `b`, whatever their size and distance
 /// ([`blend_step_count`]'s clamps). A copy of a blend keeps its colors and opacities
 /// ([`Shape::Other`]), so when Smooth Color counts by color or opacity, it makes no more steps
 /// than that difference asks for at any scale or rotation. A copy turned by Align to Path can
-/// measure its edges differently, so it counts as up to 1000.
-fn most_steps(a: &Node, b: &Node, spacing: BlendSpacing) -> usize {
+/// measure its edges differently, so it counts as up to 1000. `retained` is the composite
+/// difference a separation plate kept ([`retain_plate_sources`]).
+fn most_steps(a: &Node, b: &Node, spacing: BlendSpacing, retained: Option<Option<f64>>) -> usize {
     match spacing {
         BlendSpacing::Steps(n) => n.clamp(1, 1000) as usize,
         BlendSpacing::Distance(_) => 1000,
-        BlendSpacing::SmoothColor => match color_distance(a, b) {
+        BlendSpacing::SmoothColor => match retained.unwrap_or_else(|| color_distance(a, b)) {
             Some(d) if d * 255.0 > 1e-3 => level_steps(d) as usize,
             _ => 1000,
         },
@@ -6774,7 +6847,8 @@ impl StepCount {
         let pairs = keys.windows(2).enumerate().map(|(i, w)| match w {
             [a, b] => {
                 let cut = can_start_elsewhere(a, b, (spec.start(i), spec.start(i + 1)), stored(i));
-                self.step(a, b, StepStrokes::Scaled(cut)).saturating_mul(most_steps(a, b, spec.spacing))
+                let count = most_steps(a, b, spec.spacing, spec.plate_color_distances.get(i).copied());
+                self.step(a, b, StepStrokes::Scaled(cut)).saturating_mul(count)
             }
             _ => 0,
         });
@@ -11534,12 +11608,12 @@ mod tests {
         for bad in [f64::NAN, f64::INFINITY] {
             let mut split = sp.clone();
             let lengths = SpreadLengths::new(&split, &mut |_| {});
-            assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0, bad], &mut |_| {}), None);
+            assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0, bad], &mut |_| {}, &mut |_, _, _| {}), None);
             assert_eq!(split, sp);
         }
         let mut split = sp.clone();
         let lengths = SpreadLengths::new(&split, &mut |_| {});
-        assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0], &mut |_| {}), Some(vec![1, 2]));
+        assert_eq!(anchors_at_lengths(&mut split, lengths, [25.0, 50.0], &mut |_| {}, &mut |_, _, _| {}), Some(vec![1, 2]));
         assert_eq!(split.anchors.len(), 4);
     }
 
@@ -14659,7 +14733,7 @@ mod tests {
         let mut faded_stroke = key(250.0);
         faded_stroke.appearance.stroke_mut().unwrap().opacity = 0.0;
         assert_eq!(steps(&key(50.0), &faded_stroke), 254, "stroke opacity");
-        assert_eq!(most_steps(&key(50.0), &faded_stroke, BlendSpacing::SmoothColor), 254, "a copy counts the opacity change too");
+        assert_eq!(most_steps(&key(50.0), &faded_stroke, BlendSpacing::SmoothColor, None), 254, "a copy counts the opacity change too");
         faded_stroke.appearance.stroke_mut().unwrap().width = 0.0;
         assert_eq!(steps(&key(50.0), &faded_stroke), 254, "stroke opacity with weight on one key");
         let mut unpainted_stroke = smooth_key((250.0, 150.0), (20.0, 20.0), Paint::solid(red), Paint::None, 1.0);
@@ -14982,6 +15056,42 @@ mod tests {
         let outer = blend_of(inner(0.0), inner(500.0), BlendSpacing::Steps(200));
         let (keys, spec) = blend_parts(&outer).unwrap();
         assert_eq!(blend_steps(keys, spec), vec![99]);
+    }
+
+    #[test]
+    fn separated_nested_blends_use_the_placed_size_and_composite_budget() {
+        let cyan = Color::rgb8(0, 255, 255);
+        let key = |x: f64, size: f64, color: Color| smooth_key((x, 150.0), (size, size), Paint::solid(color), Paint::None, 0.0);
+        let inner = |x: f64, size: f64, end: Color| blend_of(key(x, size, cyan), key(x + size * 2.0, size, end), BlendSpacing::SmoothColor);
+        let separated = |mut inner: Node| {
+            let NodeKind::Blend { children, spec } = &mut inner.kind else { panic!("expected a nested blend to separate") };
+            retain_plate_sources(children, spec);
+            for child in children {
+                Arc::make_mut(child).appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            }
+            inner
+        };
+        let small = inner(0.0, 1.0, Color::WHITE);
+        let large = inner(500.0, 100.0, Color::WHITE);
+        let composite = blend_of(small.clone(), large.clone(), BlendSpacing::Steps(3));
+        let plate = blend_of(separated(small), separated(large), BlendSpacing::Steps(3));
+        let requested = |node: &Node| {
+            let (keys, spec) = blend_parts(node).unwrap();
+            blend_expand(keys, spec).iter().filter_map(|node| blend_parts(node)).map(|(keys, spec)| blend_steps(keys, spec)).collect::<Vec<_>>()
+        };
+        let expected = requested(&composite);
+        assert!(expected.iter().any(|steps| steps == &[254]));
+        assert_eq!(requested(&plate), expected);
+
+        let left = inner(0.0, 20.0, cyan);
+        let right = inner(500.0, 20.0, cyan);
+        let plate = blend_of(separated(left.clone()), separated(right.clone()), BlendSpacing::Steps(200));
+        let composite = blend_of(left, right, BlendSpacing::Steps(200));
+        let (keys, spec) = blend_parts(&composite).unwrap();
+        let expected = blend_steps(keys, spec);
+        assert!(expected[0] < 200);
+        let (keys, spec) = blend_parts(&plate).unwrap();
+        assert_eq!(blend_steps(keys, spec), expected);
     }
 
     /// A count is settled when moving the lengths by 0.01 pt and the colors by 0.001 can't change

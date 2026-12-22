@@ -62,9 +62,7 @@ pub(super) fn encode_flattening(
             super::export::HiddenArtwork::Omitted,
             || flatten(doc),
             |_| None,
-            |art| {
-                let _ = crate::flatten_raster_effects(art);
-            },
+            crate::flatten_raster_effects,
         );
         band = warning;
         vectorcraft_metafile::export_regions(flat.as_ref().unwrap_or(doc), &rects, kind)
