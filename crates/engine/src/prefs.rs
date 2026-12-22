@@ -367,6 +367,8 @@ pub struct Prefs {
     pub snap_to_last_location: bool,
     pub snap_active_artboard_only: bool,
     pub snap_isolated_group_only: bool,
+    /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
+    pub snap_keyboard_nudges_to_grid: bool,
     pub force_snap_to_grid: bool,
     /// Prefer nearby artwork and Smart Guide targets when grid snapping is enabled.
     pub prefer_snap_targets_over_grid: bool,
@@ -974,6 +976,7 @@ impl Default for Prefs {
             snap_to_last_location: false,
             snap_active_artboard_only: false,
             snap_isolated_group_only: false,
+            snap_keyboard_nudges_to_grid: false,
             allow_snapping: true,
             snap_to_size_reference: false,
             force_snap_to_grid: true,
