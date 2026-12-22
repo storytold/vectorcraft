@@ -940,13 +940,27 @@ fn type_layer(c: &Node, symbols: &HashSet<String>, hidden: bool) -> bool {
     (c.visible || hidden) && (psd_type::editable(c).is_some() || holds_type(c, symbols, hidden))
 }
 
+/// Does `n` have a shape that the fills and strokes of a layer or group paint, its own or those of
+/// one it is in ([`crate::effects::member_shapes`])? Images, symbol instances and guides have none,
+/// nor do layers and groups of those alone. A clipping path gives its outline, hidden or not, and
+/// compound shapes, live objects and effects (Pathfinder, Outline Object) can make shapes of any art.
+fn has_shape(n: &Node) -> bool {
+    match &n.kind {
+        _ if n.is_guide() => false,
+        _ if n.clips() || n.is_compound_shape() || n.appearance.effects.iter().any(|e| e.visible) => true,
+        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => false,
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| c.visible && has_shape(c)),
+        _ => true,
+    }
+}
+
 /// [`Node::blends_through`], also with the fills and strokes that a layer or group has of its own,
-/// and through the art of a symbol instance: `symbols` names the symbols
-/// whose art blends with what is below an instance; an instance can also give its art a blend mode.
-/// An instance that takes its symbol's blend modes away still counts.
+/// and through the art of a symbol instance: `symbols` names the symbols whose art blends with what
+/// is below an instance; an instance can also give its art a blend mode. An instance that takes its
+/// symbol's blend modes away still counts.
 fn blends_through(n: &Node, symbols: &HashSet<String>) -> bool {
     matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.contains(symbol))
-        || n.appearance.items.iter().any(|i| crate::effects::paints(i) && i.blend() != BlendMode::Normal)
+        || n.appearance.items.iter().any(|i| crate::effects::paints(i) && i.blend() != BlendMode::Normal) && has_shape(n)
         || n.extras().symbol_overrides.iter().any(|o| o.blend.is_some_and(|b| b != BlendMode::Normal))
         || n.blends_through_with(&mut |c| blends_through(c, symbols))
 }

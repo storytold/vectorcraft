@@ -328,7 +328,9 @@ fn a_background_colour_is_the_bottom_layer() {
     assert_eq!((p.channels, p.count), (3, 8), "opaque: no merged alpha");
     assert_eq!((p.records[0].name.as_str(), p.records[0].rect), ("Background", [0, 0, 60, 100]));
     let psd = craft_psd::PsdFile::from_bytes(&file).unwrap();
-    assert!(psd.iter_layers().find(|l| l.name() == "Background").unwrap().rgba8().unwrap().data.chunks(4).all(|p| p == [0, 0, 255, 255]));
+    let background = psd.iter_layers().find(|l| l.name() == "Background").unwrap().rgba8().unwrap().data;
+    assert_eq!(background.len(), 100 * 60 * 4);
+    assert!(background.chunks(4).all(|p| p == [0, 0, 255, 255]));
     assert_eq!(pixel(&merged(&file), 100, 5, 50), [0, 0, 255, 255]);
 }
 
@@ -921,6 +923,30 @@ fn blending_that_cant_be_split_out_is_reported() {
         *item.paint_mut() = vectorcraft_color::Paint::None;
     }
     assert!(export_lost(&unpainted, PsdOptions::default()).1.is_empty(), "a fill of None blends nothing");
+    // The layer's fill paints the shapes of its members, and a symbol instance gives it none.
+    let mut shapeless = layer_fill.clone();
+    let member = &mut Arc::make_mut(&mut shapeless.layers[1]).children_mut().unwrap()[0];
+    let kind = vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Plain".into(), xf: craft_geom::Affine::IDENTITY };
+    let square = std::mem::replace(member, Arc::new(Node::new(vectorcraft_doc::NodeId(901), kind)));
+    let art = Arc::new(Node::group(vectorcraft_doc::NodeId(900), vec![square.clone()]));
+    shapeless.symbols.push(vectorcraft_doc::Symbol { name: "Plain".into(), art, dynamic: false });
+    assert!(export_lost(&shapeless, PsdOptions::default()).1.is_empty(), "a fill with no shape to paint blends nothing");
+    // Pathfinder makes shapes of the instances, which the fill then paints.
+    let mut added = shapeless.clone();
+    let add = Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true };
+    Arc::make_mut(&mut added.layers[1]).appearance.effects.push(add);
+    assert_eq!(export_lost(&added, PsdOptions::default()).1, ["Shading"], "a Pathfinder effect over an instance");
+    // A clipping layer's fill paints the outline of its clipping path, a hidden one too.
+    if let vectorcraft_doc::NodeKind::Layer { clip, children, .. } = &mut Arc::make_mut(&mut shapeless.layers[1]).kind {
+        *clip = true;
+        let mut outline = Node::clone(&square);
+        outline.visible = false;
+        if let vectorcraft_doc::NodeKind::Path { clipping, .. } = &mut outline.kind {
+            *clipping = true;
+        }
+        children.insert(0, Arc::new(outline));
+    }
+    assert_eq!(export_lost(&shapeless, PsdOptions::default()).1, ["Shading"], "a hidden clipping path");
     let mut clip_layer = shaded(|b| {
         let clip = b.rect_node(Rect::new(0.0, 0.0, 20.0, 60.0), Color::rgb8(255, 255, 255));
         b.add(clip);
