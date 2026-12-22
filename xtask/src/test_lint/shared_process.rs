@@ -21,18 +21,21 @@
 //! passed over, and a condition whose value there the rule cannot work out does not count.
 //!
 //! Two tests that hold the lock of one mutex from before they name the folder, and two that never
-//! build for the same target, may share a folder. When the file declares two mutexes of one name, the
-//! rule follows the modules and the `use` declarations of the file from the test to the one that the
-//! test names. If they do not lead to one, a path with a module in it (`a::TURN`) counts as one
-//! mutex, and a bare `TURN` as two. A `cfg` on a `use` is not read. Changed-lines mode checks every
-//! line of the test, and of the function that makes its folder.
+//! build for the same target, may share a folder. The rule follows the modules and the `use`
+//! declarations of the file, those in the blocks of a test included, from the test to the mutex that
+//! it names. If they do not lead to one, the path stands for the mutex as it is written, and a bare
+//! `TURN` in a file with two of that name counts as two, unless a `*` can bring it in. The rule does
+//! not read a `cfg` on a `use`, an item that a macro writes, what a `*` brings in from another file,
+//! or a `*` of a module that another `*` brings in. Changed-lines mode checks every line of the
+//! test, and of the function that makes its folder.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, block_close, cfg_spans_of, cfg_value, cfgs_at, enclosing_open, find, in_regions,
-    inline_module_blocks, inline_modules, is_ident, item_at, let_binding, let_pattern_end, matching, norm, norm_words, skip_ws, split_args,
-    statement_end, unescape, words,
+    inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, norm, norm_words, skip_ws, split_args, statement_end, unescape,
+    words,
 };
 
 type Span = (usize, usize);
@@ -317,8 +320,8 @@ fn enclosing_brace(m: &[u8], mut at: usize) -> Option<usize> {
 
 /// The paths of the `static` mutexes (`GLOBAL`, `tests::TURN`) locked in `t` before `to`, which
 /// names a folder, whose guard has a name and lasts to the last mention of that folder. A mutex in
-/// a local name can be another one in each test.
-fn locks(file: &File, t: &TestFn, to: usize) -> BTreeSet<String> {
+/// a local name can be another one in each test. `scope` keeps the [`Scope`] of the file.
+fn locks(file: &File, scope: &OnceCell<Scope>, t: &TestFn, to: usize) -> BTreeSet<String> {
     let (m, from) = (&file.m[..], t.open);
     let last = bound_to(m, to).and_then(|folder| words(m, folder.as_bytes(), to, t.close).pop()).unwrap_or(to);
     let name = |at: usize| {
@@ -365,72 +368,46 @@ fn locks(file: &File, t: &TestFn, to: usize) -> BTreeSet<String> {
         }
         let path = norm(&owner[owner.len() - len..]);
         let name = path.rsplit("::").next()?;
-        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase())).then(|| one_static(file, &path, from, at)).flatten()
+        (!name.is_empty() && !name.contains(|c: char| c.is_ascii_lowercase())).then(|| one_static(file, scope, &path, at)).flatten()
     };
     words(m, b"lock", from, to).into_iter().filter_map(name).collect()
 }
 
-/// The name of the mutex that `path` names at `at`, in a test that opens at `open`. A path that can
-/// name one of two statics of the file is followed through the modules and imports of the file to
-/// the one it names, whose own path stands for it. When that does not lead to one static, a path
-/// with a module in it (`a::TURN`) counts as one mutex, and a bare `TURN` as `None`.
-fn one_static(file: &File, path: &str, open: usize, at: usize) -> Option<String> {
-    let m = &file.m;
+/// The path of the mutex that `path` names at `at`, from the crate, or `path` as it is written when
+/// the modules and imports of the file do not lead to one. A bare `TURN` is then `None` in a file
+/// that has two, unless a `*` around it can bring it in.
+fn one_static(file: &File, scope: &OnceCell<Scope>, path: &str, at: usize) -> Option<String> {
     let parts: Vec<String> = path.split("::").map(str::to_owned).collect();
-    let (name, modules) = parts.split_last()?;
-    let statics = statics_named(m, name);
-    let plain = Some(path.to_owned());
-    let first = parts[0].as_str();
-    let bare = modules.is_empty() || matches!(first, "self" | "super");
-    let in_module = |&at: &usize| at_module_level(m, at);
-    if bare {
-        // A `static` inside a function is that function's own.
-        if statics.len() < 2 || !statics.iter().all(in_module) {
-            return plain.filter(|_| statics.len() < 2);
-        }
-    } else if first == "crate" {
-        if statics.is_empty() {
-            return plain;
-        }
-    } else {
-        let named: BTreeSet<Vec<String>> =
-            statics.iter().filter(|at| in_module(at)).map(|&at| inline_modules(m, at)).filter(|declared| declared.ends_with(modules)).collect();
-        if named.len() < 2 {
-            return plain;
-        }
-    }
-    let scope = Scope::of(file);
-    let here = inline_modules(m, at);
-    let mut seen = BTreeSet::new();
-    // The imports in the blocks of the test around `at`, the innermost block first, come before those
-    // of its module.
-    let mut blocks: BTreeMap<usize, Vec<&Import>> = BTreeMap::new();
-    if !matches!(first, "crate" | "self" | "super") {
-        for import in scope.imports.iter().filter(|i| i.module.is_none() && open < i.at) {
-            if let Some(block) = enclosing_brace(m, import.at).filter(|&block| block < at && matching(m, block).is_some_and(|close| close > at)) {
-                blocks.entry(block).or_default().push(import);
-            }
-        }
-    }
-    let own = blocks.values().rev().find_map(|imports| scope.imported(imports, &here, &parts, &mut seen));
-    match own.or_else(|| scope.follow(&here, &parts, &mut seen)) {
-        Some(found) => Some(format!("static {}", found.join("::"))),
-        // As an import of the same path from outside the file is named.
-        None if first == "crate" => Some(format!("static {path}")),
-        None => plain.filter(|_| !bare),
-    }
+    let here = scope_at(&file.m, at);
+    let scope = scope.get_or_init(|| Scope::of(file));
+    let named = scope.follow(&here, &parts, true, &mut Seen::new()).unwrap_or_else(|| {
+        let brought_in = scope.imports.iter().any(|i| i.name == "*" && here.starts_with(&i.scope));
+        let several = scope.statics.iter().filter(|path| path.ends_with(&parts) && !in_block(&path[..path.len() - 1])).count() > 1;
+        if parts.len() == 1 && several && !brought_in { vec![] } else { scope.absolute(&here, &parts) }
+    });
+    (!named.is_empty()).then(|| named.join("::"))
 }
 
-/// Whether the item at `at` belongs to a module of the file, not to a function in one.
-fn at_module_level(m: &[u8], at: usize) -> bool {
-    enclosing_brace(m, at) == inline_module_blocks(m, at).last().map(|&(open, _)| open)
+/// The inline modules and the blocks around `at`, the outermost first: a module by its name, and a
+/// block as a `{` with its offset.
+fn scope_at(m: &[u8], at: usize) -> Vec<String> {
+    let around = std::iter::successors(enclosing_brace(m, at), |&open| enclosing_brace(m, open));
+    let mut scope: Vec<String> = around
+        .map(|open| inline_module_name(&m[..open]).map_or_else(|| format!("{{{open}"), |name| String::from_utf8_lossy(name).into_owned()))
+        .collect();
+    scope.reverse();
+    scope
+}
+
+/// Whether the innermost part of a scope is a block, not a module.
+fn in_block(scope: &[String]) -> bool {
+    scope.last().is_some_and(|last| last.starts_with('{'))
 }
 
 /// One name that a `use` brings in, or `*`.
 struct Import {
-    at: usize,
-    /// The inline modules around it, or `None` for a `use` in a function.
-    module: Option<Vec<String>>,
+    /// Where it is written, as [`scope_at`] gives it.
+    scope: Vec<String>,
     name: String,
     /// The path it stands for; for `*`, the path of the module.
     path: Vec<String>,
@@ -460,10 +437,16 @@ fn use_tree(m: &[u8], (from, to): Span, prefix: &[String], out: &mut Vec<(String
     }
 }
 
+/// What each path that has been looked up names, by the arguments of [`Scope::find`]. A path that is
+/// still being looked up is `None`: two modules can import everything from each other.
+type Seen = BTreeMap<(Vec<String>, Vec<String>, bool), Option<Vec<String>>>;
+
 /// The statics and imports of a file, to work out which static a path names.
 struct Scope {
-    /// The path of each `static` of a module, from the top of the file.
+    /// The path of each `static`, from the top of the file: its scope and its name.
     statics: BTreeSet<Vec<String>>,
+    /// The path of each `mod name;`, from the top of the file. What it holds is in another file.
+    files: BTreeSet<Vec<String>>,
     imports: Vec<Import>,
     /// The path of the file's own module from the crate.
     file: Vec<String>,
@@ -472,14 +455,22 @@ struct Scope {
 impl Scope {
     fn of(file: &File) -> Scope {
         let m = &file.m;
-        let module = |at: usize| at_module_level(m, at).then(|| inline_modules(m, at));
         let statics = words(m, b"static", 0, m.len())
             .into_iter()
             .filter(|&at| !m[..at].ends_with(b"'"))
             .filter_map(|at| {
                 let declared = norm_words(&m[at + "static".len()..statement_end(m, at)]);
                 let name = declared.split(':').next()?.trim_start_matches("mut ").to_owned();
-                module(at).map(|path| [path, vec![name]].concat())
+                Some([scope_at(m, at), vec![name]].concat())
+            })
+            .collect();
+        let files = words(m, b"mod", 0, m.len())
+            .into_iter()
+            .filter_map(|at| {
+                let from = skip_ws(m, at + "mod".len());
+                let to = from + m[from..].iter().take_while(|&&c| is_ident(c)).count();
+                let name = String::from_utf8_lossy(&m[from..to]).into_owned();
+                (m.get(skip_ws(m, to)) == Some(&b';')).then(|| [scope_at(m, at), vec![name]].concat())
             })
             .collect();
         let mut imports = vec![];
@@ -491,95 +482,112 @@ impl Scope {
             }
             let mut names = vec![];
             use_tree(m, (from, statement_end(m, from)), &[], &mut names);
-            let module = module(at);
-            imports.extend(names.into_iter().map(|(name, path)| Import { at, module: module.clone(), name, path }));
+            let scope = scope_at(m, at);
+            imports.extend(names.into_iter().map(|(name, path)| Import { scope: scope.clone(), name, path }));
         }
-        let path = file.path.split_once("src/").map_or("", |(_, path)| path).trim_end_matches(".rs");
+        // `tests/it/sub.rs` is the module `sub` of the crate that `tests/it/main.rs` starts.
+        let beside = || file.path.split_once("tests/").and_then(|(_, path)| path.split_once('/'));
+        let path = file.path.split_once("src/").or_else(beside).map_or("", |(_, path)| path).trim_end_matches(".rs");
         let mut parts: Vec<String> = path.split('/').filter(|part| !part.is_empty()).map(str::to_owned).collect();
         if parts.last().is_some_and(|last| matches!(last.as_str(), "lib" | "main" | "mod")) {
             parts.pop();
         }
-        Scope { statics, imports, file: parts }
+        Scope { statics, files, imports, file: parts }
     }
 
-    /// The static that `path` names in the module `here`: declared there or in a module of it, or
-    /// imported.
-    fn find(&self, here: &[String], path: &[String], seen: &mut BTreeSet<[Vec<String>; 2]>) -> Option<Vec<String>> {
-        // Two modules can import everything from each other, and two imports can each start with the
-        // name of the other (`use a::b; use b::a;`), which makes the path longer each time.
-        if seen.len() >= 64 || !seen.insert([here.to_vec(), path.to_vec()]) {
+    /// The path from the crate of the static that `path` names in the scope `here`: declared there or
+    /// in a module of it, or imported there or, for a block, in a scope around it. The `*` imports of
+    /// `here` count with `globs`: the path of one is not looked up through itself.
+    fn find(&self, here: &[String], path: &[String], globs: bool, seen: &mut Seen) -> Option<Vec<String>> {
+        let key = (here.to_vec(), path.to_vec(), globs);
+        if let Some(known) = seen.get(&key) {
+            return known.clone();
+        }
+        // Two imports can each start with the name of the other (`use a::b; use b::a;`), which makes
+        // the path longer each time.
+        if seen.len() >= 64 {
             return None;
         }
+        seen.insert(key.clone(), None);
+        let found = self.look_up(here, path, globs, seen);
+        seen.insert(key, found.clone());
+        found
+    }
+
+    fn look_up(&self, here: &[String], path: &[String], globs: bool, seen: &mut Seen) -> Option<Vec<String>> {
         let (first, rest) = path.split_first()?;
         let child = [here, std::slice::from_ref(first)].concat();
         if rest.is_empty() && self.statics.contains(&child) {
-            return Some(child);
+            return Some(self.crate_path(&child));
         }
-        let declared = self.statics.iter().any(|path| path.len() > child.len() && path.starts_with(&child))
-            || self.imports.iter().any(|i| i.module.as_ref().is_some_and(|module| module.starts_with(&child)));
+        let declared = self.statics.iter().chain(&self.files).any(|path| path.len() > child.len() && path.starts_with(&child))
+            || self.imports.iter().any(|i| i.scope.starts_with(&child));
         if !rest.is_empty() && declared {
-            return self.find(&child, rest, seen);
+            return self.find(&child, rest, true, seen);
         }
-        let imports: Vec<&Import> = self.imports.iter().filter(|i| i.module.as_deref() == Some(here)).collect();
-        self.imported(&imports, here, path, seen)
+        if !rest.is_empty() && self.files.contains(&child) {
+            return Some([&self.crate_path(&child), rest].concat());
+        }
+        let imported = self.imported(here, path, globs, seen);
+        if imported.is_none() && in_block(here) { self.find(&here[..here.len() - 1], path, true, seen) } else { imported }
     }
 
-    /// The one static that `path` names through `imports`, which are written in the module `here`.
-    /// An import that names it comes before a `*`, and one from outside the file stands for itself.
-    fn imported(&self, imports: &[&Import], here: &[String], path: &[String], seen: &mut BTreeSet<[Vec<String>; 2]>) -> Option<Vec<String>> {
+    /// The one static that `path` names through the imports written in `here`. An import that names
+    /// it comes before a `*`, and one from outside the file stands for itself.
+    fn imported(&self, here: &[String], path: &[String], globs: bool, seen: &mut Seen) -> Option<Vec<String>> {
         let (first, rest) = path.split_first()?;
+        let imports = || self.imports.iter().filter(|i| i.scope == here);
         let mut found = BTreeSet::new();
-        for import in imports.iter().filter(|i| i.name == *first) {
+        for import in imports().filter(|i| i.name == *first) {
             let target = [&import.path, rest].concat();
             // The first `a` of `use a::a` is a crate, not the name that the import brings in.
-            let inside = (import.path.first() != Some(first)).then(|| self.follow(here, &target, seen)).flatten();
-            found.insert(inside.unwrap_or_else(|| absolute(here, &target)));
+            let inside = (import.path.first() != Some(first)).then(|| self.follow(here, &target, true, seen)).flatten();
+            found.insert(inside.unwrap_or_else(|| self.absolute(here, &target)));
         }
-        if found.is_empty() {
-            for import in imports.iter().filter(|i| i.name == "*") {
-                found.extend(self.follow(here, &[&import.path, path].concat(), seen));
+        if found.is_empty() && globs {
+            for import in imports().filter(|i| i.name == "*") {
+                // Another file may not have the name at all. No item has an empty name, so the module
+                // leads to one only when it is not in this file.
+                let mut inside = |path: &[String]| self.follow(here, &[&import.path, path].concat(), false, seen);
+                if inside(&[String::new()]).is_none() {
+                    found.extend(inside(path));
+                }
             }
         }
         found.pop_first().filter(|_| found.is_empty())
     }
 
     /// [`Scope::find`] for a path that can start with `crate`, `self` or `super`.
-    fn follow(&self, here: &[String], path: &[String], seen: &mut BTreeSet<[Vec<String>; 2]>) -> Option<Vec<String>> {
-        match path.first()?.as_str() {
-            "crate" => self.find(&[], path[1..].strip_prefix(self.file.as_slice())?, seen),
-            "self" | "super" => self.find(&[], &absolute(here, path), seen),
-            _ => self.find(here, path, seen),
+    fn follow(&self, here: &[String], path: &[String], globs: bool, seen: &mut Seen) -> Option<Vec<String>> {
+        let full = self.absolute(here, path);
+        match full.first()?.as_str() {
+            "crate" => self.find(&[], full[1..].strip_prefix(self.file.as_slice())?, globs, seen),
+            _ => self.find(here, path, globs, seen),
         }
     }
-}
 
-/// `path`, written in the module `here`, from the top of the file when it starts with `self` or
-/// `super`. A `super` that leaves the file stays.
-fn absolute(here: &[String], path: &[String]) -> Vec<String> {
-    let ups = path.iter().take_while(|part| matches!(part.as_str(), "self" | "super")).count();
-    let mut out = if ups > 0 { here.to_vec() } else { vec![] };
-    for _ in path[..ups].iter().filter(|part| *part == "super") {
-        if out.last().is_none_or(|last| last == "super") {
-            out.push("super".to_owned());
-        } else {
-            out.pop();
+    /// `path`, written in the scope `here`, from the crate when it starts with `self` or `super`.
+    fn absolute(&self, here: &[String], path: &[String]) -> Vec<String> {
+        let ups = path.iter().take_while(|part| matches!(part.as_str(), "self" | "super")).count();
+        if ups == 0 {
+            return path.to_vec();
         }
+        // The module that a scope is in: the scope without its blocks.
+        let module = |scope: &[String]| scope.iter().rposition(|part| !part.starts_with('{')).map_or(vec![], |last| scope[..=last].to_vec());
+        let mut out = module(&self.crate_path(here));
+        for _ in path[..ups].iter().filter(|part| *part == "super") {
+            if out.len() > 1 {
+                out = module(&out[..out.len() - 1]);
+            }
+        }
+        out.extend_from_slice(&path[ups..]);
+        out
     }
-    out.extend_from_slice(&path[ups..]);
-    out
-}
 
-/// The `static` items of the file called `name`: two modules can each have a `TURN`.
-fn statics_named(m: &[u8], name: &str) -> Vec<usize> {
-    let word = |at: usize, w: &[u8]| m[at..].starts_with(w) && !m.get(at + w.len()).is_some_and(|&c| is_ident(c));
-    words(m, b"static", 0, m.len())
-        .into_iter()
-        .filter(|&at| {
-            let next = skip_ws(m, at + "static".len());
-            let next = if word(next, b"mut") { skip_ws(m, next + "mut".len()) } else { next };
-            word(next, name.as_bytes())
-        })
-        .collect()
+    /// The path from the crate of what `path` names from the top of the file.
+    fn crate_path(&self, path: &[String]) -> Vec<String> {
+        [&["crate".to_owned()][..], &self.file, path].concat()
+    }
 }
 
 /// `hit` for a finding that a change of any line of `t` can make.
@@ -635,6 +643,7 @@ fn shared_folders(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     };
     let functions: Vec<(usize, &[u8], usize, usize)> =
         words(m, b"fn", 0, m.len()).into_iter().filter_map(|f| item_at(m, f).map(|(name, _, open, close)| (f, name, open, close))).collect();
+    let scope = OnceCell::new();
     let mut uses: Vec<Use> = vec![];
     for at in sites {
         let Some(&(f, name, open, close)) = functions.iter().filter(|&&(_, _, open, close)| open < at && at < close).max_by_key(|f| f.2) else {
@@ -647,7 +656,7 @@ fn shared_folders(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
         let start = at - m[..at].iter().rev().take_while(|&&c| is_ident(c) || c == b':').count();
         if let Some(test) = file.tests.iter().find(|t| t.open == open) {
             if let Some(name) = spelled(&folder.name, &[]) {
-                uses.push(Use { test, at: folder.at, name, removed, locks: locks(file, test, at), targets: runs(at), made: (f, close) });
+                uses.push(Use { test, at: folder.at, name, removed, locks: locks(file, &scope, test, at), targets: runs(at), made: (f, close) });
             }
             continue;
         }
@@ -676,7 +685,7 @@ fn shared_folders(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
                     .collect();
                 let Some(name) = spelled(&folder.name, &args) else { continue };
                 let removed = removed || gives_folder && bound_to(m, call).is_some_and(|bound| removes(m, &bound, test.open, test.close));
-                let locks = locks(file, test, call);
+                let locks = locks(file, &scope, test, call);
                 let targets = runs(at).iter().zip(runs(call)).map(|(a, b)| *a && b).collect();
                 uses.push(Use { test, at: call, name, removed, locks, targets, made: (f, close) });
             }
@@ -1039,6 +1048,29 @@ mod tests {
         assert_eq!((imported("x::a", "y::a"), imported("x::*", "y::*")), (2, 2), "each test imports an `a` of its own");
         assert_eq!(imported("std::io::Write", "std::io::Read"), 0, "imports of other names");
         assert_eq!((imported("x::a", "x::a"), imported("x::*", "x::a")), (0, 0), "each test imports the same `a`");
+        let chosen = |module: &str| format!("crate::tests::{module} as chosen;\n    use chosen::a");
+        assert_eq!(imported(&chosen("x"), &chosen("y")), 2, "an import through another import of the test");
+        assert_eq!((imported(&chosen("x"), &chosen("x")), imported(&chosen("x"), "x::a")), (0, 0), "the same `a` through one");
+        let spelled = format!("mod x {{\n{inner}}}\n{}}}\n#[test]{}", own(one, "x::a"), turn(two, "x::a::TURN"));
+        assert_eq!(folders(&spelled).len(), 0, "the only `TURN` of the file, by two paths");
+        let local = format!("{inner}{}}}\n#[test]{}", turn(one, "a::TURN"), turn(two, "self::a::TURN"));
+        let own_module = local.replacen("    let _turn", &format!("{inner}    let _turn"), 1);
+        assert_eq!((folders(&local).len(), folders(&own_module).len()), (0, 2), "a module that a test declares in its own block");
+        let beside_main = local.replace("self::a", "crate::a");
+        assert_eq!(found("crates/x/tests/it/sub.rs", &beside_main, "shared-folder").len(), 2, "the `a` of another file of the test crate");
+        assert_eq!(found("crates/x/tests/it.rs", &beside_main, "shared-folder").len(), 0, "the `a` of the only file");
+        let child_file = format!("mod a;\n{}}}\nmod x {{\nuse super::a;\n#[test]{}}}\n", turn(one, "a::TURN"), turn(two, "a::TURN"));
+        assert_eq!(folders(&child_file).len(), 0, "a module of this file that another file holds");
+        let wrapped = child_file.replace("mod a;", "mod z {\npub mod a;\n}\nuse z::a;").replace("use super::a;", "use super::z::a;");
+        assert_eq!(folders(&wrapped).len(), 0, "a module of an inline module that another file holds");
+        let starred = |a: &str, b: &str| {
+            let both = own(one, &format!("{a}::*;\n    use far::*")) + "}\n#[test]" + &own(two, &format!("{b}::*;\n    use far::*"));
+            folders(&format!("mod far;\nmod x {{\n{inner}}}\nmod y {{\n{inner}}}\n{both}")).len()
+        };
+        assert_eq!((starred("x", "y"), starred("x", "x")), (2, 0), "what a `*` of another file can hold does not count");
+        let two_statics = format!("mod x {{\n{inner}}}\nmod y {{\n{inner}}}\n{}", turn(&shared, "TURN"));
+        assert_eq!(folders(&two_statics).len(), 2, "a `TURN` that nothing brings in");
+        assert_eq!(folders(&format!("use super::*;\n{two_statics}")).len(), 0, "one `TURN` that another file can declare");
         let nested = |import: &str| {
             let block = |from: &str| format!("    {{\n    use {from};\n    let _turn");
             let test = own(one, "y::a").replacen("    let _turn", &block(import), 1) + "    }\n";
@@ -1080,6 +1112,15 @@ mod tests {
         }
         let far = ("use crate::far::a;", "a::TURN");
         assert_eq!((found(far, far), found(far, common)), (0, 2), "a module of another file");
+        let below = |import: &str| found((import, "a::TURN"), ("use crate::tests::far::a;", "a::TURN"));
+        assert_eq!((below("use super::far::a;"), below("use super::super::far::a;")), (0, 2), "a file below this one, then one beside it");
+        let renamed = ("use super::common::a as b;", "b::TURN");
+        assert_eq!((found(renamed, common), found(renamed, ("use super::other::a as b;", "b::TURN"))), (0, 2), "a name of the import's own");
+        let twice = |of: &str| {
+            format!("mod p {{\npub use crate::tests::{of}::a;\n}}\nmod q {{\npub use crate::tests::{of}::a;\n}}\nuse self::{{p::*, q::*}};")
+        };
+        assert_eq!(found((&twice("common"), "a::TURN"), (&twice("other"), "a::TURN")), 2, "two imports that lead to one `a`");
+        assert_eq!(found((&twice("common"), "a::TURN"), common), 0, "the same `a` by one import");
         for own in ["use a::a;", "use a::b;\nuse b::a;"] {
             assert_eq!(found((own, "a::TURN"), (own, "a::TURN")), 0, "{own} ends");
         }
