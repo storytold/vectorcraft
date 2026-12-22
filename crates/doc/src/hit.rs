@@ -14,7 +14,7 @@ use craft_geom::{BezPath, FillRule, PathData, PathSeg, Point, Rect};
 use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 mod drawn;
-pub use drawn::{HeldKeys, drawn_object, placed_within};
+pub use drawn::{HeldKeys, drawn_document, drawn_object, drawn_transforms, placed_within};
 use drawn::{lineage, places_keys};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1683,10 +1683,15 @@ fn placed_key_transform(blend: &Node, placement: &PlacedBlend, key: NodeId) -> O
 /// after blend key placement. Returns the identity for a missing object or one unaffected by
 /// blend placement. A nested blend places its keys from where the outer blend draws them.
 pub fn drawn_transform(doc: &Document, id: NodeId) -> craft_geom::Affine {
-    let Some(nodes) = lineage(doc, id).filter(|nodes| nodes.iter().any(|n| places_keys(n))) else {
+    lineage(doc, id).map_or(craft_geom::Affine::IDENTITY, |nodes| lineage_transform(&nodes))
+}
+
+/// [`drawn_transform`] of the last of `nodes`, an object and the containers that hold it.
+fn lineage_transform(nodes: &[&Node]) -> craft_geom::Affine {
+    if !nodes.iter().any(|n| places_keys(n)) {
         return craft_geom::Affine::IDENTITY;
-    };
-    chain_transform(&placed_chain(&nodes))
+    }
+    chain_transform(&placed_chain(nodes))
 }
 
 /// The transform from where the last object of a [`placed_chain`] is stored to where it is drawn.
@@ -2187,7 +2192,18 @@ impl AncestorClips {
 
 /// Whether the clipping ancestors of `id` permit a point in document coordinates.
 pub fn ancestor_clips_contain(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
-    AncestorClips::new(doc, id, opt).contains(p)
+    let Some(nodes) = lineage(doc, id) else { return true };
+    let Some((_, holders)) = nodes.split_last() else { return true };
+    if holders.iter().all(|n| !n.clips()) {
+        return true;
+    }
+    if holders.iter().any(|n| places_keys(n)) {
+        let placed = placed_chain(&nodes);
+        let shown: Vec<_> = placed.iter().map(|(node, _)| node.as_ref()).collect();
+        AncestorClips::of_lineage(&shown, opt).contains(p)
+    } else {
+        AncestorClips::of_lineage(&nodes, opt).contains(p)
+    }
 }
 
 /// The region of a clip group's clipping path as the canvas clips by it, with the live geometry

@@ -6,6 +6,7 @@
 //! dragged, the canvas draws a guide through the selected text where the stop would land.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use craft::behavior::{CancelReason, EditEvent, EditEvents, GestureId, PointerButton};
 use craft::keymap::CommandRef;
@@ -403,13 +404,13 @@ fn set_each_indent(app: &mut VectorcraftApp, label: &str, changes: Vec<IndentCha
 /// The text object, the stops of the active paragraph and the ruler span for panel tests.
 #[cfg(test)]
 fn current(app: &VectorcraftApp) -> Option<(Node, Vec<TabStop>, f64)> {
-    current_para(app).map(|(n, para, span)| (n, para.tabs, span))
+    current_para(app).map(|(n, para, span)| (n.as_ref().clone(), para.tabs, span))
 }
 
 /// The text object, paragraph attributes and ruler span. The left indent includes the list level's
 /// indent ([`ParaStyle::laid_out_left_indent`]). Without the Type tool editing text, the panel
 /// shows the first paragraph of the first selected text object, including text in a selected group.
-fn current_para(app: &VectorcraftApp) -> Option<(Node, ParaStyle, f64)> {
+fn current_para(app: &VectorcraftApp) -> Option<(Arc<Node>, ParaStyle, f64)> {
     let st = app.session.active()?;
     let (node, t, para) = stop_paragraph_in(&st.doc, &st.selection, super::character::text_editing_shown(app))?;
     let span = match &t.kind {
@@ -418,7 +419,9 @@ fn current_para(app: &VectorcraftApp) -> Option<(Node, ParaStyle, f64)> {
     };
     let para = t.para_at(para);
     let para = ParaStyle { left_indent: para.laid_out_left_indent(), ..para.clone() };
-    Some((node.clone(), para, span.max(72.0)))
+    // Keep the same selected node as a snapshot even in a document with duplicate ids.
+    let snapshot = st.doc.node_arc(node.id).filter(|arc| std::ptr::eq(arc.as_ref(), node)).cloned().unwrap_or_else(|| Arc::new(node.clone()));
+    Some((snapshot, para, span.max(72.0)))
 }
 
 /// The paragraph addressed by the Type range or object selection in `doc`.

@@ -3,7 +3,7 @@
 //!
 //! `translations` maps language codes (`de`, `pt-br`, `zh-hant`, compared without regard to case)
 //! to the text shown in that language: the plug-in's `name`, its commands' labels, its parameters'
-//! labels, help and choice labels, and its group headings. Every entry is optional; text a language
+//! labels, help and choice labels, and its group headings and tab titles. Every entry is optional; text a language
 //! leaves out comes from the language without its last part (`pt-br`, then `pt`) and then from the
 //! manifest's own text. The text is shown only: command ids, parameter names, the values a choice
 //! passes, `plugin.list` and the install approval keep the manifest's own text.
@@ -116,6 +116,9 @@ pub struct Catalog {
     /// Group headings, by the `group` the parameters give.
     #[serde(default, skip_serializing_if = "Entries::is_empty")]
     pub groups: Entries<String>,
+    /// Tab titles, by the original `tab` label.
+    #[serde(default, skip_serializing_if = "Entries::is_empty")]
+    pub tabs: Entries<String>,
     /// By command id.
     #[serde(default, skip_serializing_if = "Entries::is_empty")]
     pub commands: Entries<CommandText>,
@@ -238,6 +241,8 @@ impl Manifest {
         }
         let groups: HashSet<&str> =
             self.params.iter().chain(self.commands.iter().flat_map(|c| c.params.iter())).filter_map(|(_, p)| p.ui.group.as_deref()).collect();
+        let tabs: HashSet<&str> =
+            self.params.iter().chain(self.commands.iter().flat_map(|c| c.params.iter())).filter_map(|(_, p)| p.ui.tab.as_deref()).collect();
         for (i, (lang, c)) in langs.iter().enumerate() {
             let lang = lang.as_str();
             if !valid_language_code(lang) || langs.get(..i).is_some_and(|before| before.iter().any(|(b, _)| b.eq_ignore_ascii_case(lang))) {
@@ -254,6 +259,13 @@ impl Manifest {
                     return Err(undeclared(&[lang, "groups", g]));
                 }
                 check_text(heading, MAX_LABEL, false, &[lang, "groups", g])?;
+            }
+            for (tab, title) in &c.tabs.0 {
+                let tab = tab.as_str();
+                if !tabs.contains(tab) {
+                    return Err(undeclared(&[lang, "tabs", tab]));
+                }
+                check_text(title, MAX_LABEL, false, &[lang, "tabs", tab])?;
             }
             for (id, t) in &c.commands.0 {
                 let id = id.as_str();
@@ -305,6 +317,7 @@ impl Manifest {
                 name: own.and_then(|t| t.label.clone()),
                 params: own.map(|t| t.params.clone()).unwrap_or_default(),
                 groups: cat.groups.clone(),
+                tabs: Entries(cat.tabs.0.iter().filter(|(tab, _)| c.params.iter().any(|(_, p)| p.ui.tab.as_ref() == Some(tab))).cloned().collect()),
                 commands: Entries::default(),
             };
             (lang.clone(), catalog)
@@ -363,6 +376,10 @@ impl Manifest {
     /// The heading of group `group` in language `lang`: its translation, else `group`.
     pub fn group_in<'a>(&'a self, group: &'a str, lang: &str) -> &'a str {
         self.translations.find(lang, |c| c.groups.get(group).map(String::as_str)).unwrap_or(group)
+    }
+    /// The title of tab `tab` in language `lang`: its translation, else the original title.
+    pub fn tab_in<'a>(&'a self, tab: &'a str, lang: &str) -> &'a str {
+        self.translations.find(lang, |c| c.tabs.get(tab).map(String::as_str)).unwrap_or(tab)
     }
 }
 
@@ -447,6 +464,31 @@ mod tests {
         assert_eq!(m.shown_command_menu_label(low, "fr"), "Low Area (Ridge)");
         assert_eq!(m.shown_command_menu_label(low, "en"), low.menu_label(&m.name), "the manifest's own text as before");
         assert_eq!((m.shown_command_menu_label(stay, "de"), m.shown_command_menu_label(stay, "en")), ("Bleiben".into(), "Stay".into()));
+    }
+
+    #[test]
+    fn tab_titles_fall_back_and_follow_command_parameters() {
+        let parse = |translations: &str| {
+            Manifest::parse(
+                format!(
+                    r#"{{"id":"a","name":"x","kind":"filter","api":2,
+            "params":{{"a":{{"type":"bool","tab":"Main"}}}},
+            "commands":[{{"id":"adjust","label":"Adjust","params":{{"b":{{"type":"bool","tab":"Detail"}}}}}}],
+            "translations":{translations}}}"#
+                )
+                .as_bytes(),
+            )
+        };
+        let m = parse(r#"{"de":{"tabs":{"Main":"Haupt","Detail":"Einzelheiten"}},"de-AT":{"tabs":{"Main":"Allgemein"}}}"#).unwrap();
+        assert_eq!(m.tab_in("Main", "de-at"), "Allgemein");
+        assert_eq!(m.tab_in("Detail", "de-at"), "Einzelheiten");
+        let command = m.for_command(m.command("adjust").unwrap());
+        assert_eq!(command.tab_in("Detail", "de-at"), "Einzelheiten");
+        assert_eq!(command.tab_in("Detail", "fr"), "Detail");
+        assert_eq!(command.tab_in("Main", "de"), "Main");
+        for bad in [r#"{"de":{"tabs":{"Missing":"X"}}}"#, r#"{"de":{"tabs":{"Main":" "}}}"#, r#"{"de":{"tabs":{"Detail":"a\u202Eb"}}}"#] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

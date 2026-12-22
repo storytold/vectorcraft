@@ -259,6 +259,7 @@ fn marks_style() -> ToolMarksStyle {
         metrics: Metrics::new(),
         dark: StyleColor(Color32::BLACK),
         ink: StyleColor(Color32::WHITE),
+        caret: StyleColor(Color32::BLUE),
         accent: StyleColor(Color32::BLUE),
         pad: Vec2::ZERO,
         radius: CornerRadius::ZERO,
@@ -342,6 +343,61 @@ fn a_long_dashed_line_overlay_paints_only_its_dashes_on_the_canvas() {
     assert!(drawn.len() <= 40, "only the dashes near the canvas: {}", drawn.len());
     let near = view.rect.expand(32.0);
     assert!(drawn.iter().flatten().all(|p| near.contains(*p) && (p.y - 100.0).abs() < 1e-3), "{drawn:?}");
+}
+
+#[test]
+fn the_split_caret_uses_theme_ink_and_halo_for_each_mark() {
+    use craft::i18n::Direction;
+    use craft::theme::{Contrast, ControlSize, Mode, Variant};
+    use craft::ui::style::{Ink, rgba_color};
+    use craft::ui::testing::Frames;
+    use craft::ui::testing::style::{paint_frame, tokens, with_cx};
+    use serde_json::json;
+    use vectorcraft_engine::{Session, ViewInfo};
+
+    let mut session = Session::new();
+    session.execute("file.new", &json!({})).unwrap();
+    let text = "abc שלום";
+    let at = text.find('ש').unwrap();
+    let id = session.execute("text.create", &json!({"x": 20, "y": 100, "text": text, "size": 20})).unwrap()["id"].clone();
+    session.select_tool("type", ViewInfo::default()).unwrap();
+    session.set_tool_option("textSelection", &json!({"editing": id, "anchor": at, "caret": at}));
+    let marks: Vec<_> = session.overlays(ViewInfo::default()).into_iter().filter(|mark| matches!(mark, Overlay::TextCaret { .. })).collect();
+    assert_eq!(marks.len(), 3, "primary caret, alternate caret and direction tick");
+    assert_eq!(marks.iter().filter(|mark| matches!(mark, Overlay::TextCaret { dashed: true, .. })).count(), 1);
+
+    for (mode, contrast) in [(Mode::Light, Contrast::Standard), (Mode::Dark, Contrast::High)] {
+        let tokens = tokens(mode, contrast);
+        let ink = rgba_color(tokens.color.overlay.caret);
+        let halo = rgba_color(tokens.color.overlay.halo);
+        let mut frames = Frames::new();
+        let style = with_cx(&frames.ctx, &tokens, Variant::GHOST, ControlSize::Md, |cx| ToolMarks::style(cx, ToolMarksStyleKey));
+        let mut paint_marks = |marks: &[Overlay]| {
+            let (shapes, _) = paint_frame(&mut frames, &tokens, Direction::Ltr, Ink::OnPanel, |draw| {
+                paint(draw, &view(), marks, &PathOptionsSettings::default(), &style);
+            });
+            shapes
+                .iter()
+                .filter_map(|shape| match shape {
+                    egui::Shape::LineSegment { stroke, .. } => Some((stroke.color, stroke.width)),
+                    egui::Shape::Path(path) => match path.stroke.color {
+                        egui::epaint::ColorMode::Solid(color) => Some((color, path.stroke.width)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        for mark in &marks {
+            let strokes = paint_marks(std::slice::from_ref(mark));
+            let widest = |wanted| strokes.iter().filter(|(color, _)| *color == wanted).map(|(_, width)| *width).reduce(f32::max);
+            assert!(matches!((widest(halo), widest(ink)), (Some(outer), Some(inner)) if outer > inner), "the theme's halo and ink mark {mark:?}");
+        }
+        let strokes = paint_marks(&marks);
+        let ink_start = strokes.iter().position(|(color, _)| *color == ink).unwrap();
+        let halo_end = strokes.iter().rposition(|(color, _)| *color == halo).unwrap();
+        assert!(halo_end < ink_start, "the tick's halo stays behind the primary caret's ink");
+    }
 }
 
 /// A turned view clips the line to the canvas too, and a line off the canvas or with an end that is not finite draws
