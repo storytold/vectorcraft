@@ -235,6 +235,52 @@ fn sampled_colors_carry_over() {
     }
 }
 
+/// A symbol instance that has a stain of its own keeps it, and draws the sampled color over it.
+#[test]
+fn a_stained_source_keeps_its_stain_under_the_sampled_color() {
+    let mut s = session();
+    let boundary = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    s.execute("paint.setFill", &json!({"ids": [boundary.0], "color": "#ff0000"})).unwrap();
+    let dot = rect(&mut s, 0.0, 0.0, 10.0, 8.0);
+    s.execute("select.set", &json!({"ids": [dot.0]})).unwrap();
+    let source = id_of(&s.execute("symbol.new", &json!({"name": "Dot"})).unwrap());
+    s.execute("symbol.adjust", &json!({"tool": "stain", "color": "#0000ff", "points": [[5, 4]], "intensity": 10})).unwrap();
+    let stain = node(&s, source).appearance.fill().cloned();
+    assert!(stain.is_some(), "the source is stained");
+    s.execute("select.set", &json!({"ids": [boundary.0, source.0]})).unwrap();
+    s.execute("object.repeater.make", &json!({"clipped": false, "colorizer": "backdropContent"})).unwrap();
+    let drawn = pixels(&s);
+    let set = convert(&mut s);
+    assert!(draw_alike(&pixels(&s), &drawn));
+    for copy in node(&s, set).children().unwrap() {
+        assert_eq!(copy.appearance.fill().cloned(), stain);
+        assert!(copy.extras().repeater_color.is_some());
+    }
+}
+
+/// A shape without bounds makes no symbol and no instances.
+#[test]
+fn a_shape_without_bounds_is_left_out() {
+    let mut s = session();
+    let (id, ..) = repeater(&mut s, &json!({"clipped": false}));
+    s.edit("Empty Group", |d, _| {
+        let empty = Arc::new(Node::group(d.alloc_id(), vec![]));
+        let NodeKind::Repeat(spec) = &mut d.node_mut(id).unwrap().kind else { panic!("a Repeater") };
+        spec.source.insert(0, empty);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let copies = {
+        let doc = &s.doc().unwrap().doc;
+        let NodeKind::Repeat(spec) = &doc.node(id).unwrap().kind else { panic!("a Repeater") };
+        spec.transforms(Some(doc)).len()
+    };
+    let set = convert(&mut s);
+    assert_eq!(node(&s, set).children().unwrap().len(), copies, "one instance per copy");
+    assert_eq!(s.doc().unwrap().doc.symbols.len(), 1);
+}
+
 /// An unlinked opacity mask of a shape goes with each copy, as it does in the Repeater.
 #[test]
 fn unlinked_masks_go_with_the_copies() {
@@ -344,7 +390,8 @@ fn repeaters_in_one_group_are_converted_together() {
 }
 
 /// What the command cannot convert is an error that changes nothing: no target, a target that is no Repeater, a
-/// locked one, one in another, one that draws no copies, and the clipping path of a clip group.
+/// locked or hidden one, one in another, one that draws no copies, alone or after one that does, and the clipping path of a
+/// clip group.
 #[test]
 fn refusals_change_nothing() {
     let refuse = |s: &mut Session, params: Value, why: &str| {
@@ -356,7 +403,7 @@ fn refusals_change_nothing() {
     };
     let mut s = session();
     let (id, _, shape) = repeater(&mut s, &json!({"clipped": false}));
-    refuse(&mut s, json!({"ids": []}), "nothing selected");
+    refuse(&mut s, json!({"ids": []}), "select a Repeater");
     refuse(&mut s, json!({"ids": [shape.0]}), "is not a Repeater");
     refuse(&mut s, json!({"ids": "all"}), "must be an array");
 
@@ -368,19 +415,26 @@ fn refusals_change_nothing() {
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute("object.repeater.options", &json!({"geometry": "concentric", "radialOptions": {"innerRadius": 75}})).unwrap();
     refuse(&mut s, json!({"ids": [id.0]}), "draws no copies");
-    s.execute("edit.undo", &json!({})).unwrap();
+    // The Repeater before it in the list stays a Repeater, and its shape makes no symbol.
+    let (first, ..) = repeater(&mut s, &json!({}));
+    refuse(&mut s, json!({"ids": [first.0, id.0]}), "draws no copies");
 
-    let set_locked = |s: &mut Session, locked: bool| Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().locked = locked;
-    set_locked(&mut s, true);
-    refuse(&mut s, json!({"ids": [id.0]}), "must be editable");
-    set_locked(&mut s, false);
+    let set_state = |s: &mut Session, visible: bool, locked: bool| {
+        let n = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(first).unwrap();
+        (n.visible, n.locked) = (visible, locked);
+    };
+    for (visible, locked) in [(true, true), (false, false)] {
+        set_state(&mut s, visible, locked);
+        refuse(&mut s, json!({"ids": [first.0]}), "must be editable");
+    }
+    set_state(&mut s, true, false);
 
     let clipped = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
     s.edit("Clip", |d, _| {
         let group = d.alloc_id();
-        d.wrap(&[id, clipped], |children| Node::new(group, NodeKind::Group { children, clip: true }))?;
+        d.wrap(&[first, clipped], |children| Node::new(group, NodeKind::Group { children, clip: true }))?;
         Ok(())
     })
     .unwrap();
-    refuse(&mut s, json!({"ids": [id.0]}), "a clipping path can't become a symbol set");
+    refuse(&mut s, json!({"ids": [first.0]}), "a clipping path can't become a symbol set");
 }

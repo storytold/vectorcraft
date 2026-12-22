@@ -1354,6 +1354,27 @@ mod tests {
         assert_eq!(actual, ordinary[1..]);
     }
 
+    /// The nodes to draw go where the repeated art is placed, within the limit, and only one for each repeated source.
+    #[test]
+    fn a_repeat_draws_other_nodes_where_its_art_is_placed() {
+        let square =
+            |side| Arc::new(Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+        let doc = crate::Document::new(100.0, 100.0);
+        let repeat = Node::new(NodeId(3), NodeKind::Repeat(crate::RepeatSpec::grid(vec![square(10.0)], 2.0, 2.0)));
+        let drawing = |drawn, mut left| expanded_repeat_group_drawing(&repeat, &doc, drawn, &mut left);
+        let corners = |group: &Node| -> Vec<_> {
+            let copies = group.children().into_iter().flatten().flat_map(|copy| copy.children().into_iter().flatten());
+            copies.filter_map(|art| art.geometric_bounds()).map(|b| (b.x0, b.y0)).collect()
+        };
+        let (plain, _) = expanded_repeat_group_charged(&repeat, &doc, &mut MAX_GENERATED.clone()).unwrap();
+        let (drawn, used) = drawing(vec![square(4.0)], MAX_GENERATED).unwrap();
+        assert!(corners(&plain).len() > 1);
+        assert_eq!(corners(&drawn), corners(&plain), "a smaller square is not packed closer");
+        assert!(drawing(vec![square(4.0)], used - 2).is_none(), "past the limit");
+        assert!(drawing(vec![], MAX_GENERATED).is_none(), "no node for the source");
+        assert!(drawing(vec![square(4.0), square(4.0)], MAX_GENERATED).is_none(), "two nodes for one source");
+    }
+
     #[test]
     fn repeat_and_blend_charge_before_copying_and_stop_on_refusal() {
         let mut key = Node::path(NodeId(1), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
