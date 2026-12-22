@@ -42,11 +42,16 @@ pub(crate) fn scoped<T>(app: &mut VectorcraftApp, scope: Option<bool>, run: impl
     result.unwrap_or_else(|error| std::panic::resume_unwind(error))
 }
 
-/// Assign a sequence when a successful write finishes, including on the background writer.
-pub(crate) fn write_sequence() -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    NEXT.fetch_add(1, Ordering::Relaxed)
+/// Write and order Export As completions under one lock shared by the foreground and background paths.
+pub(crate) fn record_write<T, E>(scope: Option<bool>, write: impl FnOnce() -> Result<T, E>) -> Result<(T, Option<u64>), E> {
+    static SEQUENCE: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+    if scope.is_none() {
+        return write().map(|written| (written, None));
+    }
+    let mut sequence = SEQUENCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let written = write()?;
+    *sequence += 1;
+    Ok((written, Some(*sequence)))
 }
 
 pub(crate) fn remember(app: &mut VectorcraftApp, scope: Option<bool>, format: &str, written: u64) {

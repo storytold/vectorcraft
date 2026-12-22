@@ -245,8 +245,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             if !replaced.is_empty() {
                 return Ok(json!({ "replaces": replaced }));
             }
-            let files = write_encoded(write, &doc, &path, &enc)?;
-            let written = export_as_scope.map(|_| crate::dialogs::export_as::write_sequence());
+            let (files, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_encoded(write, &doc, &path, &enc))?;
             let mut warnings = enc.notes();
             for note in crop_lobe_fallback.then(|| STROKE_OUTLINE_LOBES.to_string()).into_iter().chain(noted) {
                 if !warnings.contains(&note) {
@@ -611,9 +610,9 @@ pub fn export_pdf(app: &mut VectorcraftApp, mut params: Value) -> Result<Value, 
     let export_as_scope = app.export_as_scope;
     let finish = move |app: &mut VectorcraftApp, path: String| {
         let step = written_step(app, recorded.as_ref(), &path)?;
-        write_reporting(app, &path, &bytes)?;
-        if export_as_scope.is_some() {
-            crate::dialogs::export_as::remember(app, export_as_scope, "pdf", crate::dialogs::export_as::write_sequence());
+        let (_, written) = crate::dialogs::export_as::record_write(export_as_scope, || write_reporting(app, &path, &bytes))?;
+        if let Some(written) = written {
+            crate::dialogs::export_as::remember(app, export_as_scope, "pdf", written);
         }
         if view {
             view_file(app, &path);
