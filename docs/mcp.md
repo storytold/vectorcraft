@@ -15407,8 +15407,9 @@ with neither `columns` nor `rows` set, Columns shows the columns `file.new` lays
 value outside that range is read as the nearer end), `previewMode` and `alignNewObjectsToPixelGrid` (see
 [Align New Objects to Pixel Grid](#align-new-objects-to-pixel-grid)).
 A new CMYK document uses a CMYK white fill and a 1 pt process black stroke for the shipped
-Default Graphic Style. Untouched paints adopt the new document's color mode. Explicit paint
-choices carry forward unless the new document starts with a customized Default Graphic Style.
+Default Graphic Style. `file.new` always resets new art to the new document's Default Graphic Style
+(white fill and a 1 pt black stroke in the document's color mode, or the profile's customized
+Default Graphic Style); previously chosen paints, styles, effects, and inherited appearances do not carry over.
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
