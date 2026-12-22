@@ -14,6 +14,9 @@
 //! Sizing choices also go to the other selected artboards; fitting changes only the active
 //! artboard around stationary artwork.
 //!
+//! The marks and the Global checkboxes are also in the Properties panel while the Artboard tool is in use
+//! ([`properties_marks`], [`properties_globals`]), drawn by the same rows.
+//!
 //! The dialog lives on the window's dialog host. OK files the value as a held answer; [`pump`] runs
 //! the artboard command and answers it, so a refused command keeps the dialog open with the reason.
 
@@ -26,7 +29,7 @@ use craft::ui::choice::Checkbox;
 use craft::ui::contract::{Bind, Gap, Politeness, Props as _, Show as _, ShowContainer as _, Sizing, announce};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, DrawnColors, FieldRefusal, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::Text;
-use craft::ui::form::Field;
+use craft::ui::form::{Field, FieldGroup};
 use craft::ui::layout_components::Stack;
 use craft::ui::patterns::form_dialogs::HostRequests; // PLAN: assumed re-export of the host requests the form output carries
 use craft::ui::patterns::form_dialogs::{FormCx, FormDialog, ResetFooter, ResetPick};
@@ -39,12 +42,12 @@ use craft_geom::{Point, Rect};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_color::Color;
-use vectorcraft_doc::{ColorMode, LAYER_COLORS, LayerColor, VIDEO_PIXEL_ASPECT_RANGE};
+use vectorcraft_doc::{Artboard, ColorMode, LAYER_COLORS, LayerColor, VIDEO_PIXEL_ASPECT_RANGE};
 use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::newdoc::DocSettings;
 
 use crate::VectorcraftApp;
-use crate::panels::artboards::{FILLS, fill_colors_for_mode};
+use crate::panels::artboards::{self, FILLS, fill_colors_for_mode};
 use crate::panels::color::gamut_of;
 // PLAN: op.A10 must derive `Debug, PartialEq` on `ArtboardSizeChoice` (the value is compared by the form).
 use crate::panels::properties::{ArtboardSizeChoice, artboard_presets, artboard_size_controls};
@@ -108,6 +111,25 @@ pub struct ArtboardOptionsValue {
 }
 
 impl ArtboardOptionsValue {
+    /// The fields of artboard `a` at `index`.
+    fn of(index: usize, a: &Artboard) -> Self {
+        ArtboardOptionsValue {
+            index,
+            name: a.name.clone(),
+            x: a.rect.x0,
+            y: a.rect.y0,
+            width: a.rect.width(),
+            height: a.rect.height(),
+            color: a.color.as_ref().map_or(Value::Null, crate::panels::color_json),
+            guide_label: a.guide_label.map(LayerColor::label_text),
+            show_center_mark: a.show_center_mark,
+            show_cross_hairs: a.show_cross_hairs,
+            show_video_safe_areas: a.show_video_safe_areas,
+            pixel_aspect: a.video_ruler_pixel_aspect_ratio,
+            ..Default::default()
+        }
+    }
+
     /// Where the fields put the artboard.
     fn placed(&self) -> Rect {
         Rect::new(self.x, self.y, self.x + self.width, self.y + self.height)
@@ -136,6 +158,19 @@ impl ArtboardOptionsValue {
             "showCenterMark": self.show_center_mark, "showCrossHairs": self.show_cross_hairs,
             "showVideoSafeAreas": self.show_video_safe_areas, PIXEL_ASPECT: self.pixel_aspect,
         })
+    }
+
+    /// The `artboard.setProps` fields of the marks and the Video Ruler Pixel Aspect Ratio that differ from `shown`'s.
+    fn mark_changes(&self, shown: &Self) -> serde_json::Map<String, Value> {
+        if self == shown {
+            return serde_json::Map::new();
+        }
+        let (now, was) = (self.params(), shown.params());
+        ["showCenterMark", "showCrossHairs", "showVideoSafeAreas", PIXEL_ASPECT]
+            .into_iter()
+            .filter(|key| now[*key] != was[*key])
+            .map(|key| (key.to_owned(), now[key].clone()))
+            .collect()
     }
 }
 
@@ -453,7 +488,7 @@ fn color_row(
 fn body(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsValue, s: &Setup) {
     Stack::new().gap(Gap::Section).fill_width().show(ui, |ui, _| {
         let (was, w0, h0) = (v.placed(), v.width, v.height);
-        let (choice, fit) = artboard_size_controls(ui, &s.presets, w0, h0, Some(s.fit_bounds.map(|b| b.is_some())));
+        let (choice, fit) = artboard_size_controls(ui, &s.presets, w0, h0, s.fit_bounds.map(|b| b.is_some()));
         let picked = choice.is_some();
         if let Some(choice) = choice {
             if let Some((w, h)) = choice.size_for(w0, h0) {
@@ -467,11 +502,10 @@ fn body(ui: &mut Ui, cx: &mut FormCx<'_, '_>, v: &mut ArtboardOptionsValue, s: &
             background_row(ui, cx, v, s);
             guide_label_row(ui, cx, v);
         });
-        Stack::new().fill_width().show(ui, |ui, _| mark_rows(ui, v));
+        Stack::new().fill_width().show(ui, |ui, _| mark_rows(ui, v, None));
         Stack::new().fill_width().show(ui, |ui, _| {
             Text::new(tl!("Global")).show(ui);
-            check(ui, tl!("Fade Region Outside Artboard"), FADE, &mut v.fade);
-            check(ui, tl!("Update While Dragging"), UPDATE_WHILE_DRAGGING, &mut v.update_while_dragging);
+            global_rows(ui, v);
         });
     });
 }
@@ -529,24 +563,28 @@ fn place_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, s: &Setup, (was, w0, h0
     }
 }
 
-/// The marks and the Video Ruler Pixel Aspect Ratio.
-fn mark_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue) {
+/// The Global checkboxes.
+fn global_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue) {
+    check(ui, tl!("Fade Region Outside Artboard"), FADE, &mut v.fade);
+    check(ui, tl!("Update While Dragging"), UPDATE_WHILE_DRAGGING, &mut v.update_while_dragging);
+}
+
+/// The marks and the Video Ruler Pixel Aspect Ratio. A ratio typed and not yet entered is dropped when `target`, what
+/// the rows edit, changes.
+fn mark_rows(ui: &mut Ui, v: &mut ArtboardOptionsValue, target: Option<egui::IdSalt>) {
     check(ui, tl!("Show Center Mark"), "showCenterMark", &mut v.show_center_mark);
     check(ui, tl!("Show Cross Hairs"), "showCrossHairs", &mut v.show_cross_hairs);
     check(ui, tl!("Show Video Safe Areas"), "showVideoSafeAreas", &mut v.show_video_safe_areas);
     let ratio = Label::from(tl!("Video Ruler Pixel Aspect Ratio:"));
     Field::new(ratio.clone()).id_salt(PIXEL_ASPECT).show(ui, |ui, _| {
-        let typed = NumberField::new(ratio.clone(), Bind::given(Some(v.pixel_aspect)))
+        let mut field = NumberField::new(ratio.clone(), Bind::given(Some(v.pixel_aspect)))
             .range(VIDEO_PIXEL_ASPECT_RANGE)
             .fixed_decimals(4)
-            .id_salt(PIXEL_ASPECT)
-            .show(ui)
-            .edit
-            .events
-            .committed()
-            .copied()
-            .flatten();
-        if let Some(n) = typed {
+            .id_salt(PIXEL_ASPECT);
+        if let Some(target) = target {
+            field = field.edit_target(target);
+        }
+        if let Some(n) = field.show(ui).edit.events.committed().copied().flatten() {
             v.pixel_aspect = n;
         }
     });
@@ -684,23 +722,49 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document")?;
     let a = st.doc.artboards.get(index).ok_or("no artboard")?;
     let artboard = a.id;
-    let r = a.rect;
-    let value = ArtboardOptionsValue {
-        index,
-        name: a.name.clone(),
-        x: r.x0,
-        y: r.y0,
-        width: r.width(),
-        height: r.height(),
-        color: a.color.as_ref().map_or(Value::Null, crate::panels::color_json),
-        guide_label: a.guide_label.map(LayerColor::label_text),
-        show_center_mark: a.show_center_mark,
-        show_cross_hairs: a.show_cross_hairs,
-        show_video_safe_areas: a.show_video_safe_areas,
-        pixel_aspect: a.video_ruler_pixel_aspect_ratio,
-        ..Default::default()
-    };
+    let value = ArtboardOptionsValue::of(index, a);
     present(app, value, Some(artboard))
+}
+
+/// The dialog's marks and Video Ruler Pixel Aspect Ratio in the Properties panel, for the active artboard `a` at
+/// `index`. A change goes to every selected artboard, in one undo step; an error goes to the status bar.
+pub(crate) fn properties_marks(app: &mut VectorcraftApp, ui: &mut Ui, index: usize, a: &Artboard) {
+    let shown = ArtboardOptionsValue::of(index, a);
+    let mut v = shown.clone();
+    let indices = artboards::renamed_with(app, index);
+    // A ratio typed for these artboards reaches no others: the draft is dropped when the active document, its reverts,
+    // the active artboard or the selected artboards change.
+    let target = egui::IdSalt::new(app.session.active().map(|st| {
+        let mut recipients: Vec<u32> = indices.iter().filter_map(|&i| st.doc.artboards.get(i).map(|a| a.id)).collect();
+        recipients.sort_unstable();
+        (st.uid, st.reverts, a.id, recipients)
+    }));
+    // A group of its own keeps the long ratio label out of the label column that Name, Fill and Guide Label share.
+    FieldGroup::new(tl!("Marks")).show(ui, |ui, _| mark_rows(ui, &mut v, Some(target)));
+    let changes = v.mark_changes(&shown);
+    if changes.is_empty() {
+        return;
+    }
+    let entry = |j: usize, _: Rect| {
+        let mut entry = changes.clone();
+        entry.insert("index".to_owned(), json!(j));
+        Some(Value::Object(entry))
+    };
+    if let Err(e) = artboards::set_props(app, &indices, json!({}), entry) {
+        app.status(e);
+    }
+}
+
+/// The dialog's Global checkboxes in the Properties panel. Each sets its application preference at once; an error goes
+/// to the status bar.
+pub(crate) fn properties_globals(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let [(_, fade), (_, update_while_dragging)] = global_fields(app);
+    let mut v = ArtboardOptionsValue { fade, update_while_dragging, ..Default::default() };
+    global_rows(ui, &mut v);
+    let changes = global_changes(app, &v);
+    if let Err(e) = set_globals(app, changes) {
+        app.status(e);
+    }
 }
 
 /// `ui.newArtboard` (Alt-click on the Artboards panel's New Artboard): Artboard Options for a new

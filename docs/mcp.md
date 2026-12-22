@@ -16182,6 +16182,12 @@ artboards would leave more than 4,096 separate rectangles in view, only the area
 artboards draws darker. Presentation Mode, exports and print do not change. The user guide describes both checkboxes under Artboard options
 (https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf).
 
+With the Artboard tool, the Properties panel has the same controls for these settings: Guide Label, the marks, Show Video
+Safe Areas and the Video Ruler Pixel Aspect Ratio change the active artboard and the other selected ones in one undo
+step, and the two Global checkboxes set the preferences. Its Preset menu, and the Control bar's, also has Fit to Artwork
+Bounds (`artboard.fitToArt` for the selected artboards, each fitted to the art on it) and Fit to Selected Art
+(`artboard.fitToSelection` for the active artboard).
+
 ```json
 {"name":"run_command","arguments":{"command":"artboard.copy","params":{"index":0}}}
 {"name":"run_command","arguments":{"command":"edit.paste","params":{}}}
