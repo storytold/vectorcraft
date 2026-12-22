@@ -2034,6 +2034,29 @@ fn solo_plate_visibility_reaches_guides_under_a_marked_pattern_with_white_art() 
     }
 }
 
+/// A blended stroke with a marked pattern is drawn several times in each visibility drawing, which
+/// outline it once and keep the outline.
+#[test]
+fn solo_plate_visibility_outlines_a_marked_pattern_stroke_once_per_drawing() {
+    use crate::renderer::{STROKES_OUTLINED, UNCACHED_DRAW_STROKES};
+    let mut doc = marked_pattern_with_white_art();
+    let layer = Some(doc.layers[0].id);
+    let below = multiplied_guide(&mut doc);
+    doc.insert(layer, 1, below).unwrap();
+    let mut stroked = Appearance::basic(Paint::None, vectorcraft_doc::pattern::pattern_paint("Marked"), 40.0);
+    let stroke = stroked.stroke_mut().unwrap();
+    (stroke.opacity, stroke.blend) = (0.5, vectorcraft_color::BlendMode::Multiply);
+    let line = shapes::line((20.0, 60.0).into(), (80.0, 60.0).into());
+    let stroked = Node::path(doc.alloc_id(), line, stroked);
+    doc.insert(layer, 2, stroked).unwrap();
+    let made = || (STROKES_OUTLINED.with(std::cell::Cell::get), UNCACHED_DRAW_STROKES.with(std::cell::Cell::get));
+    let before = made();
+    marked_cyan_plate(&doc);
+    let after = made();
+    assert_eq!(after.1 - before.1, 0, "every drawing of the stroke uses a kept outline");
+    assert_eq!(after.0 - before.0, 3, "the plate and each of the two visibility drawings outline the stroke once");
+}
+
 /// A marked pattern and the guide below it share the coverage of the fill's antialiased edge.
 #[test]
 fn solo_plate_visibility_reaches_guides_at_marked_pattern_edges() {

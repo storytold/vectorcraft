@@ -318,13 +318,33 @@ impl Renderer {
         geometry: Option<&Arc<BezPath>>,
     ) {
         if f.probes_paint(&st.paint, st.blend) {
-            let plain = StrokeLayer { opacity: 1.0, blend: vectorcraft_color::BlendMode::Normal, ..st.clone() };
             let reach = stroke_probe_reach(st, f.px, xf);
             let area = xf.transform_rect_bbox(bp.bounding_box().inflate(reach, reach));
             return self.paint_probe(ctx, f, (st.opacity, st.blend), area, &mut |r, ctx, f| {
-                r.draw_stroke_with_geometry(ctx, f, xf, bp, rule, &plain, chars, bounds, geometry);
+                let plain = (1.0, vectorcraft_color::BlendMode::Normal);
+                r.draw_composited_stroke(ctx, f, xf, bp, rule, st, plain, chars, bounds, geometry);
             });
         }
+        self.draw_composited_stroke(ctx, f, xf, bp, rule, st, (st.opacity, st.blend), chars, bounds, geometry);
+    }
+
+    /// Draw stroke `st` with `opacity` and `blend` in place of its own. `st` stays the document's
+    /// stroke, so its kept outline is used ([`Self::cached_stroke`]). A contour gradient takes the
+    /// stroke's own opacity and blend.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_composited_stroke(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        xf: Affine,
+        bp: &BezPath,
+        rule: FillRule,
+        st: &StrokeLayer,
+        (opacity, blend): (f32, vectorcraft_color::BlendMode),
+        chars: Option<(&Arc<TextGeom>, usize)>,
+        bounds: Rect,
+        geometry: Option<&Arc<BezPath>>,
+    ) {
         // A stroke drawn without its dashes is a copy, not the document's stroke: its outline is
         // made here and not kept with the document's outlines.
         let drawn = f.stroke(st);
@@ -339,13 +359,13 @@ impl Renderer {
         // The line and its heads overlap: they take the opacity once, in one layer, instead of
         // each folding it into its paint.
         let folded = if pieces.heads.is_empty() { 1.0 } else { std::mem::replace(&mut self.alpha, 1.0) };
-        let opacity = st.opacity * folded;
-        let frame = f.paint_frame(&st.paint, st.blend);
+        let opacity = opacity * folded;
+        let frame = f.paint_frame(&st.paint, blend);
         let f = &*frame;
-        let layered = opacity < 1.0 || st.blend != vectorcraft_color::BlendMode::Normal || st.align == StrokeAlign::Outside;
+        let layered = opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || st.align == StrokeAlign::Outside;
         if layered {
             ctx.set_transform(Affine::IDENTITY);
-            ctx.push_layer(None, Some(blend_mode(st.blend)), Some(opacity), None, None);
+            ctx.push_layer(None, Some(blend_mode(blend)), Some(opacity), None, None);
         }
         ctx.set_transform(f.view * xf);
         let closed = effects::stroke::is_closed(bp);
@@ -900,7 +920,7 @@ thread_local! {
     /// How many stroke outlines of nodes [`Renderer::cached_stroke`] has made on this thread.
     pub(crate) static STROKES_OUTLINED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many stroke outlines the draw path made without using a kept outline.
-    static UNCACHED_DRAW_STROKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static UNCACHED_DRAW_STROKES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many sets of gradient stroke slices [`Renderer::fill_path_gradient`] has made on this
     /// thread.
     pub(crate) static SLICES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
