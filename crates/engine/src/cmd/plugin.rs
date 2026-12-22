@@ -2754,8 +2754,8 @@ fn retry(s: &mut Session, p: &Value) -> Result<Value> {
 fn retry_stored(s: &mut Session, file: &str) -> std::result::Result<String, String> {
     let path = std::path::Path::new(file);
     // Under automation read roots, a file outside them is not read again, as a folder file isn't:
-    // its path is checked here, and the file is checked again once open, by its real path where the
-    // system names open files ([`stored_file_check`], [`registry::opened_path`]).
+    // its path is checked here, and the file is checked again once open, by its real path
+    // ([`stored_file_check`], [`registry::opened_path`]).
     crate::file_access::check_read(file)?;
     // The reply gives the check's refusal of the open file as the check gave it; the store keeps
     // [`RETRY_READ_REFUSED`].
@@ -3144,7 +3144,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Retry Plug-in",
             [],
             None,
-            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them, by its path or, on Linux, Android, Apple platforms and Windows, by its real path once open, is not read and reports why, and plugin.list lists a stored file refused once open with a reason that names no path; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
+            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them, by its path or by its real path once open, is not read and reports why, and plugin.list lists a stored file refused once open with a reason that names no path; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
             always,
             retry
         ),
