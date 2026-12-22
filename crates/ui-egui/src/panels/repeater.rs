@@ -754,12 +754,12 @@ fn actions_enabled(app: &mut VectorcraftApp, shown: bool) -> ([bool; 4], Option<
 #[cfg(test)]
 thread_local! { static MAKE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// The key [`make_eligible`] keeps its result for: document uid, revision, full selection and
-/// plug-in revision.
-pub(crate) type MakeKey = (u64, u64, vectorcraft_doc::Selection, u64);
+/// The key [`make_eligible`] keeps its result for: document uid, revision, full selection,
+/// plug-in revision and the settings the make starts from.
+pub(crate) type MakeKey = (u64, u64, vectorcraft_doc::Selection, u64, vectorcraft_engine::cmd::RepeaterStartKey);
 
 /// [`vectorcraft_engine::cmd::can_make_repeater`] for the active document's selection, kept for
-/// (document uid, revision, full selection, plug-in revision). During an interaction the check
+/// its [`MakeKey`]. During an interaction the check
 /// does not run and the result kept for the active document stands. `None` with no document open,
 /// or during an interaction with no result kept for the active document. The latter case leaves
 /// Make dimmed until the edit finishes.
@@ -768,7 +768,8 @@ fn make_eligible(app: &mut VectorcraftApp) -> Option<&Result<(), String>> {
     if app.session.in_interaction() {
         return app.canvas.repeater_make.as_ref().filter(|(cached, _)| cached.0 == st.uid).map(|(_, value)| value);
     }
-    let key: MakeKey = (st.uid, st.revision, st.selection.clone(), vectorcraft_render::effects::plugin_revision());
+    let start = vectorcraft_engine::cmd::repeater_start_key(&app.session);
+    let key: MakeKey = (st.uid, st.revision, st.selection.clone(), vectorcraft_render::effects::plugin_revision(), start);
     if app.canvas.repeater_make.as_ref().is_none_or(|(cached, _)| *cached != key) {
         #[cfg(test)]
         MAKE_READS.with(|n| n.set(n.get() + 1));
@@ -1586,6 +1587,43 @@ mod tests {
         assert!(!panel.enabled("Make"), "An interaction in the second document does not reuse the first document's result");
         assert!(make_eligible(&mut panel.app()).is_none(), "the active document has no cached Make result");
         assert!(tip(&mut panel, "Make").contains("Finish the active edit first."));
+    }
+
+    /// With Start New Repeaters From the Last Settings on, Make follows the settings the make would start from: a
+    /// change to the last Repeater in another document dims it, and turning the preference off enables it again.
+    #[test]
+    fn make_eligibility_cache_tracks_the_last_settings() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        for (boundary, side) in [(1000, 10), (50, 5)] {
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": boundary, "height": boundary})).unwrap();
+            app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": side, "height": side})).unwrap();
+            app.run("select.all", json!({})).unwrap();
+        }
+        app.run("object.repeater.make", json!({})).unwrap();
+        app.run("prefs.set", json!({"key": "repeaterLastSettings", "value": true})).unwrap();
+        assert!(app.session.set_active(0));
+        let mut panel = Panel::new(app, show);
+        assert!(panel.enabled("Make"), "the last Repeater's Grid settings fit the selection");
+
+        {
+            let mut app = panel.app();
+            assert!(app.session.set_active(1));
+            // 1 pt tiles fit the 50 pt boundary, and are over the tile limit in the 1000 pt one.
+            app.run("object.repeater.options", json!({"geometry": "recursion", "recursionOptions": {"minSize": 1}})).unwrap();
+            assert!(app.session.set_active(0));
+        }
+        panel.frame();
+        assert!(!panel.enabled("Make"), "the last Repeater's Recursion settings do not");
+        let reads = MAKE_READS.with(|n| n.get());
+        panel.frame();
+        MAKE_READS.with(|n| assert_eq!(n.get(), reads, "unchanged draws share one check"));
+        assert!(panel.app().run("object.repeater.make", json!({})).is_err(), "Make Repeater refuses the selection");
+
+        panel.app().run("prefs.set", json!({"key": "repeaterLastSettings", "value": false})).unwrap();
+        panel.frame();
+        assert!(panel.enabled("Make"), "the default settings fit the selection");
     }
 
     #[test]

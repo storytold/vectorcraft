@@ -59,7 +59,8 @@ impl RepeaterBackdrop {
         self.scaling == BackdropMode::BackdropContent || self.rotate_by_tone || self.colorizer == BackdropMode::BackdropContent
     }
 
-    pub(super) fn valid(&self) -> bool {
+    /// Whether the backdrop values and any stored sample are within the layout limits.
+    pub fn valid(&self) -> bool {
         self.tone_aspect.is_finite()
             && self.tone_aspect > 0.0
             && self.tone_aspect.recip().is_finite()
