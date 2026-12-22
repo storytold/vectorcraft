@@ -348,19 +348,22 @@ fn bound_node(doc: &Document, id: NodeId) -> Option<Arc<Node>> {
 }
 
 /// Save the matches worked out for keys changed since `before`, so that the edit enters history
-/// with them. Returns whether any blend's matches changed.
+/// with them, and keep keys on their points of the spine when others were added, removed or
+/// restacked ([`vectorcraft_doc::blend::rekeyed_spec`]). Returns whether any blend changed.
 fn refresh_blend_matches(before: &Document, doc: &mut Arc<Document>) -> bool {
-    fn collect(before: &[Arc<Node>], after: &[Arc<Node>], updates: &mut Vec<(NodeId, Vec<vectorcraft_doc::BlendPairMatches>)>) {
+    fn collect(before: &[Arc<Node>], after: &[Arc<Node>], updates: &mut Vec<(NodeId, vectorcraft_doc::live::BlendSpec)>) {
         for (_, node, old) in vectorcraft_doc::changed_nodes(before, after) {
             let Some(children) = node.children() else { continue };
             let old_children = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);
             collect(old_children, children, updates);
-            if let (NodeKind::Blend { spec, .. }, Some(NodeKind::Blend { .. })) = (&node.kind, old.map(|n| &n.kind))
+            if let (NodeKind::Blend { spec, .. }, Some(NodeKind::Blend { spec: old_spec, .. })) = (&node.kind, old.map(|n| &n.kind))
                 && (old_children.len() != children.len() || old_children.iter().zip(children).any(|(a, b)| !Arc::ptr_eq(a, b)))
             {
-                let matches = vectorcraft_doc::blend::blend_matches(children, spec);
-                if matches != spec.matches {
-                    updates.push((node.id, matches));
+                let rekeyed = vectorcraft_doc::blend::rekeyed_spec(old_children, old_spec, children, spec);
+                let matches = vectorcraft_doc::blend::blend_matches(children, rekeyed.as_ref().unwrap_or(spec));
+                if rekeyed.is_some() || matches != spec.matches {
+                    let spec = rekeyed.unwrap_or_else(|| (**spec).clone());
+                    updates.push((node.id, vectorcraft_doc::live::BlendSpec { matches, ..spec }));
                 }
             }
         }
@@ -372,9 +375,9 @@ fn refresh_blend_matches(before: &Document, doc: &mut Arc<Document>) -> bool {
         return false;
     }
     let doc = Arc::make_mut(doc);
-    for (id, matches) in updates {
+    for (id, updated) in updates {
         if let Some(NodeKind::Blend { spec, .. }) = doc.node_mut(id).map(|node| &mut node.kind) {
-            spec.matches = matches;
+            **spec = updated;
         }
     }
     true
@@ -1543,6 +1546,7 @@ impl Session {
         let began = std::mem::replace(&mut it.doc, st.doc.clone());
         it.swatch_edits.clear();
         it.delivered_swatch_edits.clear();
+        it.repeater_last = None;
         it.suppress_subject = false;
         it.gradient_marks = gradient_marks;
         it.appearance_item_baseline = baseline_item;
@@ -1856,6 +1860,7 @@ impl Session {
             isolation_changes: st.isolation_changes,
             perspective_again: None,
             plane_placed: None,
+            repeater_last: None,
             copies: None,
             move_box: std::sync::OnceLock::new(),
             keep_on_switch: false,
@@ -1961,6 +1966,7 @@ impl Session {
             it.color_mode_paints = None;
             it.deferred_color_mode = None;
             it.plane_placed = None;
+            it.repeater_last = None;
             // The effect, row remaps and subject suppression belong to this preview, not the discarded one.
             it.effect = None;
             it.suppress_subject = false;
@@ -2219,6 +2225,7 @@ impl Session {
         let uid = st.uid;
         let perspective_again = it.perspective_again.take();
         let plane_placed = it.plane_placed;
+        let repeater_last = it.repeater_last.take();
         let copy = preview.0 == "object.transform" && preview.1.get("copy").and_then(Value::as_bool).unwrap_or(false);
         // Alt pressed or released during a move drag turns it into a copy or back: name it for
         // what it did in the end.
@@ -2272,6 +2279,9 @@ impl Session {
         let repeat_preview_transform = preview.0 == "object.transform" && transform.is_some();
         if transform.is_some() || perspective_again.is_some() {
             crate::history::TransformAgain::record(st, changed, transform, perspective_again);
+        }
+        if changed && repeater_last.is_some() {
+            self.repeater_last = repeater_last;
         }
         self.deliver_swatch_changes(uid, &swatch_edits, Delivery::Commit);
         let (doc, journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());

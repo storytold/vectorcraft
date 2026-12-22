@@ -18,6 +18,7 @@ pub mod brush_delete;
 pub mod brush_options;
 pub mod brush_replace_art;
 pub mod bullets_numbering;
+mod centerline_preview;
 pub mod char_style_options;
 pub mod check_spelling;
 pub mod circle_options;
@@ -111,6 +112,8 @@ pub mod pixel_snap_options;
 pub mod place;
 pub mod placement_options;
 pub mod plugin;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod plugin_archive;
 mod png_options;
 pub(crate) mod preset_manager;
 pub(crate) mod preview;
