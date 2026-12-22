@@ -298,8 +298,9 @@ impl Scratch {
     /// the symbol instances in it, and with its options the strokes, effects and pattern tiles.
     /// Return the fresh ids of paths and compounds that could not be baked before bending,
     /// so the caller can keep their strokes and report the failure. In a clipping path only the
-    /// shapes count: strokes and symbol instances do not clip. The work counts toward the budget
-    /// that symbol instances share. `None` past it.
+    /// shapes count: strokes and symbol instances do not clip, and an envelope drops the opacity
+    /// masks of its contents. The work counts toward the budget that symbol instances share. `None`
+    /// past it.
     fn live_art(&mut self, n: &Node) -> Option<(Node, BTreeSet<NodeId>)> {
         use vectorcraft_doc::live::{Hooks, expanded_group_charged, generation_refusals};
 
@@ -311,8 +312,14 @@ impl Scratch {
         let doc = &self.doc;
         let mut left = usize::try_from(self.symbol_nodes_left).unwrap_or(usize::MAX);
         if self.clipping {
-            let hooks =
-                Hooks { outline: effects::text_outliner(), symbols: Some(doc), clipping: true, visible_appearance_only: true, ..Default::default() };
+            let hooks = Hooks {
+                outline: effects::text_outliner(),
+                symbols: Some(doc),
+                clipping: true,
+                visible_appearance_only: true,
+                without_masks: true,
+                ..Default::default()
+            };
             let art = expanded_group_charged(n, hooks, &mut left);
             self.symbol_nodes_left = left as u64;
             let (mut art, _) = art.filter(|_| generation_refusals() == before)?;
@@ -2668,6 +2675,35 @@ mod tests {
         let clip = &plain.children().unwrap()[0].children().unwrap()[1];
         assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }), "nor when an envelope is the clipping path");
         assert!(sc.outline_error.is_none() && !sc.live_refused);
+    }
+
+    /// The opacity masks in an envelope that clips do not change its region, so the live art in
+    /// them takes nothing from the shared budget.
+    #[test]
+    fn plain_clipping_envelopes_leave_out_the_opacity_masks_in_them() {
+        let results = [false, true].map(|masked| {
+            let mut d = Document::new(40.0, 40.0);
+            let mut square = black_square(&mut d, Rect::new(2.0, 2.0, 10.0, 10.0));
+            if masked {
+                let live = arched(&mut d, vec![square.clone()], Default::default());
+                square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(live, true)));
+            }
+            let clip = arched(&mut d, vec![square], Default::default());
+            let shown = black_square(&mut d, Rect::new(-20.0, -20.0, 20.0, 20.0));
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(shown)], clip: true });
+            let mut sc = Scratch::new(d, Default::default());
+            sc.symbol_nodes_left = 100;
+
+            let plain = sc.plain(&group);
+
+            assert!(sc.outline_error.is_none() && !sc.live_refused);
+            let clip = &plain.children().unwrap()[0];
+            clip.walk(&mut |n| assert!(n.extras().mask.is_none()));
+            (drawn_paths(clip), sc.symbol_nodes_left)
+        });
+        assert_eq!(results[0].0.len(), 2);
+        assert!(results[0].1 < 100, "evaluating the envelope spends the shared budget");
+        assert_eq!(results[0], results[1]);
     }
 
     #[test]
