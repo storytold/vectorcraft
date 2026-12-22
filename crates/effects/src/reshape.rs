@@ -1609,6 +1609,20 @@ fn separate_type_clip_with<E>(
     separate_clip_with(n, charge, visit)
 }
 
+/// `fill`, the fills of clipping path `clip`, with the path's stroke as a hidden stroke when an
+/// Outline Stroke effect on them takes its settings from that stroke ([`GeomContext::stroke`]).
+fn with_outlined_stroke(clip: &Node, mut fill: Node) -> Node {
+    let outlines = |effects: &[Effect]| effects.iter().any(|e| e.visible && e.id == "path.outlineStroke");
+    if matches!(fill.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && (outlines(&fill.appearance.effects) || fill.appearance.items.iter().any(|i| outlines(i.effects())))
+        && let Some(stroke) = clip.appearance.stroke()
+    {
+        let stroke = vectorcraft_doc::StrokeLayer { visible: false, effects: vec![], ..stroke.clone() };
+        fill.appearance.items.push(AppearanceItem::Stroke(stroke));
+    }
+    fill
+}
+
 fn separate_clip_with<E>(
     n: &Node,
     charge: Option<&dyn Fn(usize) -> Result<(), E>>,
@@ -1642,7 +1656,7 @@ fn separate_clip_with<E>(
         return Ok(Some(m));
     };
     let mut members = vec![Arc::new(clip)];
-    members.extend(paint.fill.map(Arc::new));
+    members.extend(paint.fill.map(|fill| Arc::new(with_outlined_stroke(first, fill))));
     members.extend(rest.iter().cloned());
     for content in &mut members[1..] {
         visit(content)?;

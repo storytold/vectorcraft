@@ -328,6 +328,27 @@ mod tests {
         assert_eq!(stroke.appearance.stroke().unwrap().brush.as_deref(), Some("Test brush"));
     }
 
+    /// An Outline Stroke effect on a clipping path or its fill outlines the path's own stroke, 8 pt
+    /// wide here, also when that stroke is taken out to bend.
+    #[test]
+    fn envelopes_outline_the_stroke_of_a_clipping_path_in_its_fill() {
+        let doc = Document::new(100.0, 100.0);
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let outline = vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true };
+        let plain = square(10, Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 8.0));
+        let mut on_fill = plain.clone();
+        on_fill.appearance.items[0].effects_mut().push(outline.clone());
+        let mut on_path = plain;
+        on_path.appearance.effects.push(outline);
+        for (what, clip) in [("the fill", on_fill), ("the path", on_path)] {
+            let art = bent(&doc, clipping(clip), options);
+            let [inner, _stroke] = art.children().unwrap().as_slice() else { panic!("{what}: the clip group and the stroke: {art:?}") };
+            let [region, fill, _shown] = inner.children().unwrap().as_slice() else { panic!("{what}: the region, the fill and the art: {inner:?}") };
+            let (region, fill) = (region.geometric_bounds().unwrap(), fill.geometric_bounds().unwrap());
+            assert!((region.width() - fill.width()).abs() < 1.0, "{what}: the fill reaches the edge of its region: {fill:?} {region:?}");
+        }
+    }
+
     /// An envelope around a clip group whose clipping path, `clip`, has an opacity mask that holds
     /// another such clip group, `depth` clip groups in all.
     fn nested_through_masks(clip: &Node, depth: usize) -> Node {

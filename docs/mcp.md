@@ -22526,7 +22526,8 @@ fills of a clipping path bend the same way: the path clips to its bent shape, it
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless
 Distort Pattern Fills bends a pattern fill of the path: Expand then gives the brushed stroke, still a stroke with its
-brush, as a path of its own over the clip group.
+brush, as a path of its own over the clip group. An Outline Stroke effect on a clipping path or on its fill outlines
+the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own.
 There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
 transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
 art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
