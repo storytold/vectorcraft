@@ -30,7 +30,7 @@ mod nodes;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
-pub(crate) use paint::{coverage_item, min_display_width, uncached_outline};
+pub(crate) use paint::{coverage_item, crop_reach, min_display_width, uncached_outline};
 mod text;
 
 #[cfg(test)]
@@ -173,6 +173,7 @@ impl Renderer {
             band_extra_stack_work: 0,
             banded_pixels: 0,
             twice_drawn: 0,
+            knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
             stroke_slices: PtrMap::default(),
             moved_slices: PtrMap::default(),
@@ -596,6 +597,7 @@ impl Renderer {
             self.band_extra_symbol_nodes = BAND_EXTRA_SYMBOL_START.get();
         }
         self.twice_drawn = 0;
+        self.knockout_passes = 0;
         self.placed_frame = None;
         self.stack_work = self.stack_spent;
     }

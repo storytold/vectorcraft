@@ -63,7 +63,7 @@ fn readable_eps(bytes: &[u8]) -> Option<Vec<String>> {
     #[cfg(any(test, feature = "work-count"))]
     crate::INCLUDED_EPS_READS.with(|n| n.set(n.get() + 1));
     let warnings = vectorcraft_doc::placed_document::with_previews(|| {
-        crate::import_names(bytes, true, false, crate::NameEncoding::default()).ok().map(|r| r.warnings)
+        crate::import::read_checked(bytes, true, false, crate::NameEncoding::default(), false).ok().map(|r| r.warnings)
     });
     EPS_CHECKS.with_borrow_mut(|c| {
         if c.len() >= MAX_EPS_CHECKS {
