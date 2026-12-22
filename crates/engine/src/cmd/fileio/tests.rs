@@ -1107,7 +1107,8 @@ fn an_eps_carries_its_template_sublayers_for_editing() {
     let (doc, _, blue) = dressed_layer("fill", Sublayer::Template);
     let bytes = super::encode::encode(&doc, "eps", &json!({})).unwrap();
     let carried = vectorcraft_format::load(&vectorcraft_eps::native(&bytes).unwrap()).unwrap();
-    assert!(carried.node(blue).is_some());
+    let square = carried.node(blue).and_then(|n| n.geometric_bounds());
+    assert_eq!(square, Some(craft_geom::Rect::new(60.0, 40.0, 80.0, 60.0)));
 }
 
 #[test]

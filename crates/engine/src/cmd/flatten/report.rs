@@ -323,7 +323,8 @@ impl Session {
         }
         let doc = &*self.doc()?.doc;
         // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
-        // document flattens as it prints: without template sublayers.
+        // document leaves out the template sublayers inside a layer or group with a fill, stroke or
+        // effect that is not hidden. The art of other template layers can still count.
         let (roots, art) = if p.get("ids").is_some() {
             (target_roots(self, p)?, std::borrow::Cow::Borrowed(doc))
         } else {
