@@ -321,13 +321,16 @@ impl Session {
             let ov = Overprints::parse(v).ok_or_else(|| bad(C, format!("unknown overprints `{v}` (preserve, simulate or discard)")))?;
             o.preserve_overprints = ov == Overprints::Preserve;
         }
-        let roots = if p.get("ids").is_some() {
-            target_roots(self, p)?
+        let doc = &*self.doc()?.doc;
+        // Objects given by id flatten as Object › Flatten Transparency flattens them. The whole
+        // document flattens as it prints: without template sublayers.
+        let (roots, art) = if p.get("ids").is_some() {
+            (target_roots(self, p)?, std::borrow::Cow::Borrowed(doc))
         } else {
-            let layers: Vec<u64> = self.doc()?.doc.layers.iter().map(|l| l.id.0).collect();
-            target_roots(self, &json!({ "ids": layers }))?
+            let layers: Vec<u64> = doc.layers.iter().map(|l| l.id.0).collect();
+            (target_roots(self, &json!({ "ids": layers }))?, doc.without_template_sublayers())
         };
-        let r = with_trim_inner_lobes(trim, || report(&self.doc()?.doc, &roots, &o))?;
+        let r = with_trim_inner_lobes(trim, || report(&art, &roots, &o))?;
         Ok((o, r))
     }
 }

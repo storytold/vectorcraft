@@ -341,6 +341,10 @@ impl<'a> Writer<'a> {
         if n.opacity.is_nan() || n.opacity <= 0.0 {
             return;
         }
+        // A hidden sublayer with nothing in it leaves nothing out and needs no hidden layer.
+        if !n.visible && n.is_layer() && n.children().is_none_or(|c| c.is_empty()) {
+            return;
+        }
         if !n.visible && !self.in_hidden {
             match self.hidden {
                 HiddenObjects::Omit => {

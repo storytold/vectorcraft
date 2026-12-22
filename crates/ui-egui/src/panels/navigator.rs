@@ -177,6 +177,7 @@ impl ThumbSource<NavKey> for NavThumbs {
         let scale = f64::from(request.side) / region.width().max(region.height()).max(f64::EPSILON);
         ThumbRender::Later(Box::new(move |_cancel| {
             let options = image_options(key);
+            let doc = doc.without_template_sublayers();
             let renderer = if key.solid_dashes { &SOLID_RENDERER } else { &NAV_RENDERER };
             let image = with_trim_inner_lobes(trim, || renderer.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options)));
             Ok(LoadedPicture::Image(crate::canvas::color_image_owned(image)))
@@ -297,6 +298,22 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The navigator's picture leaves template sublayers out of a layer's own fill, as an export does.
+    #[test]
+    fn the_navigator_picture_leaves_template_sublayers_out_of_a_layers_fill() {
+        let picture = |doc: vectorcraft_doc::Document| {
+            let doc = Arc::new(doc);
+            let source = NavThumbs::new(&doc, 1, DRect::new(0.0, 0.0, 100.0, 100.0));
+            let key = NavKey { uid: 1, artboard_only: false, solid_dashes: false };
+            let ThumbRender::Later(job) = source.render(&key, &ThumbRequest::for_cell(60.0, 1.0)) else { panic!("the picture is made on a lane") };
+            let Ok(LoadedPicture::Image(image)) = job(&craft::host::queue::Cancel::new()) else { panic!("the job draws the document") };
+            image.pixels.clone()
+        };
+        let blank = picture(vectorcraft_doc::Document::new(100.0, 100.0));
+        assert_eq!(picture(crate::testing::filled_layer_with_sublayer(true)), blank);
+        assert_ne!(picture(crate::testing::filled_layer_with_sublayer(false)), blank, "an ordinary sublayer is drawn");
+    }
 
     /// The navigator's picture, with and without solid dashes, holds the pixels it was rendered into.
     #[test]

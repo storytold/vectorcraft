@@ -3067,6 +3067,21 @@ fn with_hidden() -> Document {
     doc
 }
 
+/// A hidden sublayer with nothing in it adds no hidden layer and no warning.
+#[test]
+fn an_empty_hidden_sublayer_needs_no_hidden_layer() {
+    let mut doc = sample();
+    let mut sub = Node::layer(doc.alloc_id(), "Empty", vectorcraft_doc::LayerColor::Preset(2));
+    sub.visible = false;
+    let holder = doc.layers[0].id;
+    let layers = write(&doc);
+    doc.insert(Some(holder), usize::MAX, sub).unwrap();
+    let out = write(&doc);
+    assert_eq!(out.warnings, layers.warnings);
+    let count = |bytes: &[u8]| crate::import(bytes).unwrap().document.layers.len();
+    assert_eq!(count(&out.bytes), count(&layers.bytes));
+}
+
 #[test]
 fn hidden_objects_go_to_a_hidden_layer_above_their_own() {
     let out = write(&with_hidden());

@@ -290,7 +290,8 @@ fn render_state(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u
     let region = picture_region(doc);
     let scale = f64::from(side) / region.width().max(region.height()).max(f64::EPSILON);
     let options = vectorcraft_render::RenderOptions { skip_templates: true, image_mips: true, trim: true, ..Default::default() };
-    RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, &options))
+    let doc = doc.without_template_sublayers();
+    RENDERER.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options))
 }
 
 /// The store of the bookmarks' pictures, for every document: each is at most
@@ -1687,6 +1688,18 @@ mod tests {
         let changed = source.revision(&key, &request);
         assert_ne!(before, changed);
         assert_eq!(changed, source.revision(&key, &request));
+    }
+
+    /// A bookmark's picture leaves template sublayers out of a layer's own fill, as an export does.
+    #[test]
+    fn a_bookmarks_picture_leaves_template_sublayers_out_of_a_layers_fill() {
+        let ink = |template| {
+            let picture = render_state(&crate::testing::filled_layer_with_sublayer(template), 64);
+            picture.pixels.iter().filter(|p| **p >> 24 != 0).count()
+        };
+        let blank = render_state(&Document::new(100.0, 100.0), 64).pixels.iter().filter(|p| **p >> 24 != 0).count();
+        assert_eq!(ink(true), blank);
+        assert!(ink(false) > blank, "an ordinary sublayer is drawn");
     }
 
     /// A bookmark's picture is drawn from the state it marks, at the size asked, and changes with

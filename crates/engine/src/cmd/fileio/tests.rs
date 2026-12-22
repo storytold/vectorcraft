@@ -882,45 +882,165 @@ fn pictures_and_bounds_leave_template_sublayers_out_of_a_layers_appearance() {
         let crop = |doc: &vectorcraft_doc::Document| super::export::export_crop(doc, &[template.1]);
         assert_eq!(crop(&template.0), crop(&empty.0), "{look}: crop of a selection");
         assert_ne!(crop(&art.0), crop(&empty.0), "{look}: an ordinary sublayer counts");
-        // The exported objects are what the crop measures, in every format.
         let exported = |doc: &vectorcraft_doc::Document, id| super::isolated(doc, &[id], "Part").unwrap().0;
-        assert!(exported(&template.0, template.1).node(template.2).is_none(), "{look}: the layer without its template");
+        assert!(exported(&template.0, template.1).node(template.2).is_some(), "{look}: the layer keeps its template for editing");
         assert!(exported(&template.0, template.2).node(template.2).is_some(), "{look}: an object of the template, chosen itself");
-        // Fit to Artwork Bounds.
-        let fitted = |doc: &vectorcraft_doc::Document| {
-            let mut s = session(100.0, 80.0, 1);
-            s.edit("Art", |d, _| {
-                *d = doc.clone();
-                Ok(())
-            })
-            .unwrap();
-            s.execute("artboard.fitToArt", &json!({"index": 0})).unwrap();
-            s.doc().unwrap().doc.artboards[0].rect
-        };
-        assert_eq!(fitted(&template.0), fitted(&empty.0), "{look}: Fit to Artwork Bounds");
     }
 }
 
-/// An exported symbol instance and its crop leave template sublayers out of its symbol art's appearance.
+/// A session whose document is `doc`.
+fn session_of(doc: &vectorcraft_doc::Document) -> Session {
+    let mut s = session(100.0, 80.0, 1);
+    s.edit("Art", |d, _| {
+        *d = doc.clone();
+        Ok(())
+    })
+    .unwrap();
+    s
+}
+
+/// Fit to Artwork Bounds measures a layer's appearance without its template sublayers.
 #[test]
-fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
+fn fit_to_artwork_bounds_leaves_template_sublayers_out_of_a_layers_appearance() {
+    for look in LOOKS.into_iter().chain(["pathfinder.add"]) {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|sublayer| {
+            let mut s = session_of(&dressed_layer(look, sublayer).0);
+            s.execute("artboard.fitToArt", &json!({"index": 0})).unwrap();
+            s.doc().unwrap().doc.artboards[0].rect
+        });
+        assert_eq!(template, empty, "{look}: a template sublayer is left out");
+        assert_ne!(art, empty, "{look}: an ordinary sublayer counts");
+    }
+}
+
+/// A legacy version 7 `.ai` file writes the art of template layers, so its page of the art's bounds
+/// holds what the effects of the layers around them make of them.
+#[test]
+fn a_legacy_page_of_the_arts_bounds_holds_the_template_sublayers_it_draws() {
+    let doc = dressed_layer("distort.transform", Sublayer::Template).0;
+    let page = super::encode::art_page("document.export", &doc, &json!({"useArtboards": false}), |_| false).unwrap().unwrap().0;
+    let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
+    assert_eq!(page.artboards[0].rect, held);
+    assert_ne!(held, vectorcraft_render::encode::art_bounds(&doc).unwrap(), "the effect reads the template");
+}
+
+/// Full Document in Export for Screens writes the same legacy `.ai` art as Export does for the art's
+/// bounds, template sublayers included.
+#[test]
+fn legacy_full_document_screens_export_holds_the_template_sublayers_it_draws() {
+    let mut s = session_of(&dressed_layer("distort.transform", Sublayer::Template).0);
+    let direct = b64(&s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "useArtboards": false})).unwrap());
+    let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}]})).unwrap();
+    let screens = b64(&screens["files"][0]);
+    let operators = |bytes: &[u8]| bytes.split(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).map(<[u8]>::to_vec).collect::<Vec<_>>();
+    assert_eq!(operators(&screens), operators(&direct));
+    let imported = vectorcraft_eps::import(&screens).unwrap().document;
+    let mut has_visible_path = false;
+    imported.walk(|n| has_visible_path |= matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }) && imported.is_visible(n.id));
+    assert!(has_visible_path);
+}
+
+/// Full Document exports a document whose only art is in a template sublayer that a layer effect
+/// reads as a legacy `.ai` file, which draws it, and refuses it with a format that draws nothing.
+#[test]
+fn legacy_full_document_screens_export_with_only_template_art() {
+    let (mut doc, layer, _) = dressed_layer("distort.transform", Sublayer::Template);
+    doc.node_mut(layer).unwrap().children_mut().unwrap().remove(0);
+    let mut s = session_of(&doc);
+    let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}]})).unwrap();
+    assert!(!b64(&screens["files"][0]).is_empty());
+    let mixed = json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}, {"format": "pdf"}]});
+    let screens = s.execute("document.exportForScreens", &mixed).unwrap();
+    assert_eq!(screens["files"].as_array().unwrap().len(), 2);
+    let mixed = json!({"fullDocument": true, "formats": [{"format": "ai", "aiVersion": "7"}, {"format": "png"}]});
+    assert!(s.execute("document.exportForScreens", &mixed).is_err());
+}
+
+/// A document whose one object is an instance of a symbol with the art of [`dressed_layer`]. → the
+/// document, the instance and the blue square.
+fn dressed_instance(look: &str, sublayer: Sublayer) -> (vectorcraft_doc::Document, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId) {
     use vectorcraft_doc::{LayerColor, Node, Symbol};
 
+    let (mut doc, _, blue) = dressed_layer(look, sublayer);
+    let art = doc.layers.pop().unwrap();
+    doc.symbols.push(Symbol { name: "S".into(), art, dynamic: false });
+    let layer = Node::layer(doc.alloc_id(), "Instances", LayerColor::Preset(0));
+    let layer_id = layer.id;
+    doc.layers.push(std::sync::Arc::new(layer));
+    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+    let id = instance.id;
+    doc.insert(Some(layer_id), 0, instance).unwrap();
+    (doc, id, blue)
+}
+
+/// Whether the art of the first symbol of `doc` holds the object `id`.
+fn symbol_holds(doc: &vectorcraft_doc::Document, id: vectorcraft_doc::NodeId) -> bool {
+    let mut holds = false;
+    doc.symbols[0].art.walk(&mut |n| holds |= n.id == id);
+    holds
+}
+
+/// An exported selection, in Export Selection and in Export for Screens, draws a symbol without its
+/// template sublayers, and the document that the file carries for editing keeps their art. A legacy
+/// version 7 `.ai` file, which carries no such document, leaves the art out.
+#[test]
+fn an_exported_selection_keeps_template_sublayers_for_editing_only() {
+    for look in LOOKS {
+        let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(|s| dressed_instance(look, s));
+        let blue = template.2;
+        let export = |(doc, instance, _): &(vectorcraft_doc::Document, vectorcraft_doc::NodeId, vectorcraft_doc::NodeId), p: &Value| {
+            let mut s = session_of(doc);
+            s.execute("select.set", &json!({"ids": [instance.0]})).unwrap();
+            let one = b64(&s.execute("document.exportSelection", p).unwrap());
+            let screens = s.execute("document.exportForScreens", &json!({"selection": "one", "formats": [p]})).unwrap();
+            [one, b64(&screens["files"][0])]
+        };
+        let native = |bytes: &[u8], format: &str| match format {
+            "svg" => vectorcraft_format::base64_decode(&vectorcraft_svg::editing(std::str::from_utf8(bytes).unwrap()).unwrap().data).unwrap(),
+            "eps" => vectorcraft_eps::native(bytes).unwrap(),
+            _ => bytes.to_vec(),
+        };
+        for p in [json!({"format": "vectorcraft"}), json!({"format": "svg", "svg": {"preserveEditing": true}}), json!({"format": "eps"})] {
+            for bytes in export(&template, &p) {
+                let carried = vectorcraft_format::load(&native(&bytes, p["format"].as_str().unwrap())).unwrap();
+                assert!(symbol_holds(&carried, blue), "{look}: {p} carries the template");
+            }
+        }
+        let png = json!({"format": "png"});
+        assert_eq!(export(&template, &png), export(&empty, &png), "{look}: the picture");
+        // The operators of the file, without the comments, which hold the dates.
+        let legacy = |part| {
+            export(part, &json!({"format": "ai", "aiVersion": "7"}))
+                .map(|bytes| bytes.split(|b| *b == b'\n').filter(|l| !l.starts_with(b"%")).map(<[u8]>::to_vec).collect::<Vec<_>>())
+        };
+        assert_eq!(legacy(&template), legacy(&empty), "{look}: version 7");
+        assert_ne!(legacy(&art), legacy(&empty), "{look}: version 7 with an ordinary sublayer");
+    }
+}
+
+/// Full Document in Export for Screens keeps template sublayers for editing and measures the
+/// artboard without them.
+#[test]
+fn an_exported_full_document_keeps_template_sublayers_for_editing_only() {
+    let (doc, _, blue) = dressed_layer("distort.transform", Sublayer::Template);
+    let mut s = session_of(&doc);
+    let screens = s.execute("document.exportForScreens", &json!({"fullDocument": true, "formats": [{"format": "vectorcraft"}]})).unwrap();
+    let carried = vectorcraft_format::load(&b64(&screens["files"][0])).unwrap();
+    assert!(carried.node(blue).is_some());
+    let held = vectorcraft_render::encode::art_bounds_as_held(&doc).unwrap();
+    let page = carried.artboards[0].rect;
+    assert!(page.width() < held.width() && page.height() < held.height());
+}
+
+/// The crop of an exported symbol instance leaves template sublayers out of its symbol art's
+/// appearance, and the exported definition keeps them.
+#[test]
+fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
     for look in LOOKS {
         let crop = |sublayer| {
-            let (mut doc, _, blue) = dressed_layer(look, sublayer);
-            let art = doc.layers.pop().unwrap();
-            doc.symbols.push(Symbol { name: "S".into(), art, dynamic: false });
-            let layer = Node::layer(doc.alloc_id(), "Instances", LayerColor::Preset(0));
-            let layer_id = layer.id;
-            doc.layers.push(std::sync::Arc::new(layer));
-            let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
-            let id = instance.id;
-            doc.insert(Some(layer_id), 0, instance).unwrap();
+            let (doc, id, blue) = dressed_instance(look, sublayer);
             let (exported, _) = super::isolated(&doc, &[id], "Part").unwrap();
-            let mut holds_blue = false;
-            exported.symbols[0].art.walk(&mut |n| holds_blue |= n.id == blue);
-            assert_eq!(holds_blue, sublayer == Sublayer::Art, "{look}: the exported symbol art");
+            assert_eq!(symbol_holds(&exported, blue), sublayer != Sublayer::EmptyTemplate, "{look}: the exported symbol art");
             super::export::export_crop(&doc, &[id]).unwrap()
         };
         let [art, template, empty] = [Sublayer::Art, Sublayer::Template, Sublayer::EmptyTemplate].map(crop);
@@ -942,6 +1062,42 @@ fn a_pdf_of_the_arts_bounds_leaves_out_template_sublayers() {
         assert_eq!(super::encode::encode(&drawn, "png", &json!({})).unwrap(), super::encode::encode(&without, "png", &json!({})).unwrap(), "{look}");
         let notes = drawn.layers[0].children().unwrap()[1].clone();
         assert!(notes.is_template() && notes.children().unwrap().is_empty(), "{look}: the page holds no template art");
+    }
+}
+
+/// The pages of a PDF of the artboards draw a layer's own appearance, on the page and in symbol art,
+/// without its template sublayers.
+#[test]
+fn pdf_pages_leave_out_template_sublayers() {
+    for look in LOOKS {
+        for dressed in [dressed_layer, dressed_instance] {
+            let page = |sublayer| {
+                let pdf = super::encode::encode(&dressed(look, sublayer).0, "pdf", &json!({"preserveEditing": false})).unwrap();
+                let read = load::load_with("page.pdf", &pdf, &LoadOptions { native: false, ..Default::default() }).unwrap();
+                super::encode::encode(&read.doc, "png", &json!({})).unwrap()
+            };
+            let empty = page(Sublayer::EmptyTemplate);
+            assert_eq!(page(Sublayer::Template), empty, "{look}");
+            assert_ne!(page(Sublayer::Art), empty, "{look}: an ordinary sublayer is drawn");
+        }
+    }
+}
+
+/// The thumbnail that a PDF page carries draws a layer's own appearance, on the page and in symbol
+/// art, without its template sublayers.
+#[test]
+fn pdf_page_thumbnails_leave_out_template_sublayers() {
+    for look in LOOKS {
+        for dressed in [dressed_layer, dressed_instance] {
+            let picture = |sublayer| {
+                let doc = dressed(look, sublayer).0;
+                let opts = super::pdf::options("document.export", &doc, &json!({})).unwrap();
+                super::pdf::thumbnails(&doc, &opts).unwrap().remove(0).rgb
+            };
+            let empty = picture(Sublayer::EmptyTemplate);
+            assert_eq!(picture(Sublayer::Template), empty, "{look}");
+            assert_ne!(picture(Sublayer::Art), empty, "{look}: an ordinary sublayer is drawn");
+        }
     }
 }
 

@@ -11,7 +11,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 use crate::DocState;
 
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
-use super::encode::with_single_artboard;
+use super::encode::single_artboard;
 use super::{
     ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
     write_encoded, write_or_return,
@@ -588,9 +588,9 @@ fn source<'a>(s: &'a Session, f: &Format, p: &Value, cmd: &str) -> Result<(Cow<'
 }
 
 /// Returns the selected artwork in its original layers and groups (see [`isolated`]) with one
-/// artboard sized to its crop. The output excludes template layers. With `text`, the output holds
-/// the selected objects on one layer and omits enclosing clipping paths. `cmd` names the command
-/// in the error when the selection contains no exportable artwork.
+/// artboard sized to its crop. Objects on template layers are not selected artwork. With `text`, the
+/// output holds the selected objects on one layer and omits enclosing clipping paths. `cmd` names
+/// the command in the error when the selection contains no exportable artwork.
 pub fn selection_doc(st: &DocState, cmd: &str, text: bool) -> Result<(Document, craft_geom::Rect)> {
     let ids = artwork_of(st);
     let doc = &st.doc;
@@ -627,31 +627,46 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// apply (a clipping group or layer is measured by its clip) and without the template sublayers in
 /// them ([`Document::without_template_sublayers`]), `None` when they have none.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
-    isolated_art(doc, ids, &doc.without_template_sublayers()).1
+    isolated_art(doc, ids).1
 }
 
 /// The layers of [`isolated`] and their crop. A template layer that holds one of `ids` shows it, so
-/// template sublayers are emptied once the objects are in their layers. Symbol instances are
-/// measured with the definitions in `filtered`.
-fn isolated_art(doc: &Document, ids: &[NodeId], filtered: &Document) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
+/// the crop empties template sublayers once the objects are in their layers.
+fn isolated_art(doc: &Document, ids: &[NodeId]) -> (Vec<Arc<Node>>, Option<craft_geom::Rect>) {
     let keep: HashSet<NodeId> = ids.iter().copied().collect();
-    let mut layers = enclosed(doc, &keep, true);
-    Document::empty_template_sublayers(&mut layers);
+    let layers = enclosed(doc, &keep, true);
+    let mut drawn = layers.clone();
+    Document::empty_template_sublayers(&mut drawn);
+    let filtered = doc.without_template_sublayers();
     let symbols = filtered.symbol_boxes();
-    let bounds = layers.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
+    let bounds = drawn.iter().filter_map(|l| vectorcraft_render::effect_bounds(&symbols, l)).reduce(|a, b| a.union(b));
     (layers, bounds)
 }
 
 /// Objects `ids` of `doc` alone, each in the layers and groups that hold it ([`enclosed`], made
 /// visible), with one artboard named `name`: their [`export_crop`] (`None` when they have none).
-/// The template sublayers that the crop leaves out are empty here too, including in symbol definitions.
+/// The template sublayers that the crop leaves out keep their art here, for the editing data of the
+/// file: the writers leave them out of what they draw, except the legacy `.ai` one ([`for_format`]).
 pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
-    let filtered = doc.without_template_sublayers();
-    let (layers, bounds) = isolated_art(doc, ids, &filtered);
+    let (layers, bounds) = isolated_art(doc, ids);
     let bounds = bounds?;
-    let mut d = with_single_artboard(filtered.into_owned(), bounds, name);
+    let mut d = single_artboard(doc, bounds, name);
     d.layers = layers;
     Some((d, bounds))
+}
+
+/// `doc`, objects alone ([`isolated`]), without the template sublayers that the crop leaves out, when
+/// the file that command `cmd` writes in format `f` with options `p` is a legacy version 7 `.ai`
+/// file: it draws the art of template layers and has no editing data. `None` when `doc` is written as
+/// it is.
+pub fn for_format(cmd: &str, f: &Format, p: &Value, doc: &Document) -> Option<Document> {
+    if !super::save::legacy_file(cmd, f, p) {
+        return None;
+    }
+    match doc.without_template_sublayers() {
+        Cow::Owned(d) => Some(d),
+        Cow::Borrowed(_) => None,
+    }
 }
 
 /// File → Export Selection: the selected objects alone, cropped to the bounds the renderer
@@ -679,7 +694,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
     check_images_in(C, f.id, &d, crate::cmd::links::LinkBase::of(s.doc()?), &without_artboards(&p))?;
     // The encoder's warnings (options accepted but not applied, features approximated or left
     // out), as document.export reports them.
-    let (bytes, mut warnings) = encode_with_warnings(&d, f.id, &without_artboards(&p))?;
+    let (bytes, mut warnings) = encode_with_warnings(&for_format(C, f, &p, &d).unwrap_or(d), f.id, &without_artboards(&p))?;
     if fallback && !warnings.iter().any(|w| w == STROKE_OUTLINE_LOBES) {
         warnings.push(STROKE_OUTLINE_LOBES.into());
     }

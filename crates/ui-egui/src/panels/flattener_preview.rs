@@ -141,7 +141,12 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
         fit = fit.union(b);
     }
     let fit = fit.inflate(fit.width() * 0.03 + 4.0, fit.height() * 0.03 + 4.0);
-    let (doc, revision) = (st.doc.clone(), st.revision);
+    // The picture and the highlighted art are what prints: without template sublayers.
+    let doc = match st.doc.without_template_sublayers() {
+        std::borrow::Cow::Borrowed(_) => st.doc.clone(),
+        std::borrow::Cow::Owned(d) => Arc::new(d),
+    };
+    let revision = st.revision;
     let m = &mut app.flattener_preview;
     m.generation += 1;
     m.shot = Some(Shot { doc, doc_uid, revision, options, overprints, trim_inner_stroke_lobes, report, fit, generation: m.generation });
@@ -526,6 +531,30 @@ mod tests {
         assert!(Arc::ptr_eq(&shot.doc, &expected), "the preview snapshots the drawing now open");
         assert!(shot.generation > old_generation);
         assert!(!stale(&app));
+    }
+
+    /// The preview leaves template sublayers out of a layer's own fill, as the flattened files do.
+    #[test]
+    fn the_preview_leaves_template_sublayers_out_of_a_layers_fill() {
+        let picture = |template| {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.session
+                .edit("Art", |d, _| {
+                    *d = crate::testing::filled_layer_with_sublayer(template);
+                    Ok(())
+                })
+                .unwrap();
+            frame(&mut app);
+            let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
+            let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+            let page = DRect::new(0.0, 0.0, 100.0, 100.0);
+            render(r, shot.as_ref().unwrap(), page, [50, 50], Highlight::None, Overprints::Preserve, egui::Color32::RED).pixels
+        };
+        let template = picture(true);
+        assert_eq!(template.len(), 2500);
+        assert!(template.iter().all(|p| *p == egui::Color32::WHITE), "the template draws nothing");
+        assert!(picture(false).iter().any(|p| *p != egui::Color32::WHITE), "an ordinary sublayer is drawn");
     }
 
     #[test]

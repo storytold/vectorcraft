@@ -796,6 +796,8 @@ fn write_pages(
     p: &Value,
     regions: &[craft_geom::Rect],
 ) -> Result<(vectorcraft_pdf::ExportReport, Option<FlattenOptions>, OutputNotes, bool)> {
+    // The pages are drawn without template sublayers; the editing data keeps them.
+    let doc = &*doc.without_template_sublayers();
     // The transparency flattener can extend an opaque image and its clip past the source art.
     // Select the artwork for raster effects after those edges have been generated.
     let (flat, fallback) = with_lobe_fallback(|| flatten_for(cmd, doc, &opts.settings, p, regions));
@@ -868,6 +870,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
     let doc = shown.as_ref().unwrap_or(doc);
     let mut r = vectorcraft_render::Renderer::new();
     let render_opts = RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let doc = &*doc.without_template_sublayers();
     areas
         .into_iter()
         .map(|a| {
