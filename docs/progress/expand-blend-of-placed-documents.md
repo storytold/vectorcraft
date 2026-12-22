@@ -1,0 +1,1 @@
+Object › Expand turns a blend that holds placed documents into its steps before it expands the documents. The steps keep the number, size, turn and place that the canvas shows, and each one is an editable copy of the art of the placed document it shows. The file of a placed document is read once for all the copies made from it.

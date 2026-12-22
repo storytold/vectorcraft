@@ -16838,7 +16838,9 @@ and Package warns when one is copied under another name: the copy then shows the
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
 the document; so does `object.expand`. In a clipping path the copy is clipped to the placed document's frame, by which
-the path keeps clipping.
+the path keeps clipping. `object.expand` turns a blend that holds placed documents into its steps first, so each step
+is an editable copy placed as the canvas draws it. The objects of those copies count toward the generation limit that
+the blends share (see Expand).
 
 `links.info {metadataOnly: true}` returns a placed document's stored `id`, `fileName`, `format`,
 `document: true`, `pageWidth`, `pageHeight`, and optional `page`. It does not read or check the source file,
