@@ -8665,6 +8665,7 @@ fn install_scoped_echo(s: &mut Session, id: &str, scope: &str) {
     let manifest = json!({
         "id": id, "name": "Scoped Input Test", "kind": "filter", "api": vectorcraft_plugins::permissions::API_LEVEL,
         "permissions": ["doc.read", "doc.write"], "inputScope": scope,
+        "commands": [{"id": "filter", "label": "Filter"}],
     });
     let wasm = wat::parse_str(tpl::module(&manifest.to_string(), tpl::ECHO, "", 1)).unwrap();
     run(s, "plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": ["doc.read", "doc.write"], "replace": true}));
@@ -8732,6 +8733,8 @@ fn recorded_filter_selection_uses_current_ids() {
     crate::command_sets::strip_replay_only("plugin.run", &mut action);
     run(&mut s, "select.set", selected);
     assert_eq!(s.replay("plugin.run", &json!({"id": id, "ids": null})).unwrap()["ids"], json!([scene.on_layer[0]]));
+    let command = cmd::plugin::command_id(id, "filter");
+    assert_eq!(s.replay(&command, &json!({"ids": null})).unwrap()["ids"], json!([scene.on_layer[0]]));
     assert_eq!(s.replay("plugin.run", &action).unwrap()["ids"], json!([scene.on_layer[0]]));
 
     let mut flat = json!({"id": id, "_resolvedSelectionIds": [scene.selected]});

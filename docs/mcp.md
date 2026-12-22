@@ -21588,7 +21588,8 @@ be top-level keys) → `{plugin, command, ids, notice?, pluginName?}`, with `not
 returns them: the parameters are checked before the plug-in runs, a run is one undo step named after the
 command, and a run that traps or runs out of its instruction budget returns an error that starts with the plug-in's
 name and the command's label and leaves the document and the undo history as they were. For `plugin.run` and plug-in
-commands, `ids` left out or null means the selection, and an `ids` that is not a list of object ids is an error.
+commands, omit `ids` to use the declared scope. Direct calls require an array when `ids` is present. Saved steps with
+`ids: null` use the current selection.
 
 Safe Mode starts VectorCraft without plug-ins: `vectorcraft --safe-mode`, `vectorcraft-cli --safe-mode <subcommand>`, or
 the choice the desktop app offers when the last launch stopped while a plug-in was loading (Disable and Continue, Start

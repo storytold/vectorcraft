@@ -323,7 +323,8 @@ impl FilterRun {
             Some(_) if !m.params.iter().any(|(name, _)| name == "useSelection") => return Err(bad(c, "useSelection requires params")),
             _ => false,
         };
-        let saved_selection = command.is_none() && super::SAVED_STEP.get() && p.get("ids").is_some_and(Value::is_null);
+        // Older saved filter steps used the selection when their target IDs were null.
+        let saved_selection = super::SAVED_STEP.get() && p.get("ids").is_some_and(Value::is_null);
         let scope = if ids.is_some() || use_selection || saved_selection { InputScope::Selection } else { declared };
         let kinds = m.input_kinds();
         let inputs = if scope.is_selection() {
@@ -1273,7 +1274,9 @@ fn spec_of(p: &Plugin, c: &Command) -> &'static CommandSpec {
     let path: &[&str] = placed.unwrap_or(&submenu);
     let command = m.for_command(c);
     let scope = command.input_scope.name();
-    let mut fields = format!("ids?: [object id] (left out: {scope}), params?: {{…}} (its parameters; or give them as top-level keys)");
+    let mut fields = format!(
+        "ids?: [object id] (left out: {scope}; null in a saved step: current selection), params?: {{…}} (its parameters; or give them as top-level keys)"
+    );
     let doc = command.params_doc();
     if let Some(own) = doc.strip_prefix('{').and_then(|d| d.strip_suffix('}')).filter(|d| !d.is_empty()) {
         fields.push_str(", ");
