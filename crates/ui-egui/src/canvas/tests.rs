@@ -6658,16 +6658,24 @@ fn a_forward_delete_starts_the_text_carets_blink_over() {
     let id = start_typing(&mut app, &ctx);
     typing_frame(&mut app, &ctx, vec![egui::Event::Text("abc".into())]);
     typing_frame(&mut app, &ctx, tap(egui::Key::Home).to_vec());
+    let caret = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session
+            .overlays(view)
+            .into_iter()
+            .find_map(|o| match o {
+                Overlay::TextCaret { a, b, at, .. } => Some((a, b, at)),
+                _ => None,
+            })
+            .expect("the Type tool has a caret")
+    };
     // Whether the frame `after` seconds after the last one paints the caret.
     let caret_painted = |app: &mut VectorcraftApp, after: f64, events: Vec<egui::Event>| {
         let time = ctx.input(|i| i.time) + after;
         let out = typing_frame_at(app, &ctx, Some(time), events);
-        let (xf, view) = (app.canvas_view().unwrap(), app.view_info());
-        let caret = app.session.overlays(view).into_iter().find_map(|o| match o {
-            Overlay::TextCaret { a, b, .. } => Some([xf.to_screen(a), xf.to_screen(b)]),
-            _ => None,
-        });
-        let [a, b] = caret.expect("the Type tool has a caret");
+        let xf = app.canvas_view().unwrap();
+        let (a, b, _) = caret(app);
+        let (a, b) = (xf.to_screen(a), xf.to_screen(b));
         let along = |points: &[Pos2]| matches!(points, [p, q] if p.distance(a) < 1.5 && q.distance(b) < 1.5);
         flat_shapes(out.shapes).iter().any(|shape| match shape {
             Shape::LineSegment { points, .. } => along(points),
@@ -6677,8 +6685,10 @@ fn a_forward_delete_starts_the_text_carets_blink_over() {
     };
     assert!(caret_painted(&mut app, 0.01, vec![]), "on after a move");
     assert!((0..100).any(|_| !caret_painted(&mut app, 0.05, vec![])), "it turns off");
+    let before = caret(&mut app);
     caret_painted(&mut app, 0.01, tap(egui::Key::Delete).to_vec());
     assert_eq!(plain(&app, id), "bc");
+    assert_eq!(caret(&mut app), before, "Delete leaves the caret endpoints and text offset unchanged");
     assert!(caret_painted(&mut app, 0.01, vec![]), "on after the Delete");
 }
 

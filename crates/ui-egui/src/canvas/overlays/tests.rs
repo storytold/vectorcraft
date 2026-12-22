@@ -383,8 +383,8 @@ struct MarkFrames {
 }
 
 impl MarkFrames {
-    /// More than the frame by which egui wakes a pass early.
-    const LATE: f64 = 0.05;
+    /// How long after the time asked for a pass runs, in seconds, so that rounding does not put it before that time.
+    const LATE: f64 = 0.001;
 
     /// A canvas at rest that has shown no caret yet.
     fn new() -> Self {
@@ -459,6 +459,9 @@ fn the_text_caret_blinks_and_starts_over_when_it_moves() {
     let guide_alone = frames.show(std::slice::from_ref(&guide), 1);
     assert!(!guide_alone.is_empty());
     assert_eq!(frames.wait(std::slice::from_ref(&guide), 1), None, "nothing to blink");
+    for caret in &carets {
+        assert!(!frames.show(std::slice::from_ref(caret), 1).is_empty(), "each caret mark paints on its own");
+    }
 
     let marks = [carets.as_slice(), std::slice::from_ref(&guide)].concat();
     let shown = frames.show(&marks, 1);
@@ -510,14 +513,21 @@ fn the_text_caret_stays_on_without_the_keys_or_motion() {
         }
     };
     let mut frames = MarkFrames::new();
+    let full_wait = frames.wait(&marks, 1).expect("a pass when the new caret turns off");
+    let assert_full_wait = |frames: &mut MarkFrames, why: &str| {
+        let wait = frames.wait(&marks, 1).expect("a pass when the restarted caret turns off");
+        assert!((wait - full_wait).abs() <= 0.001, "full wait {why}: {wait} vs {full_wait}");
+    };
     frames.turn_off(&marks, 1);
     assert!(!frames.frame(0.0, vec![egui::Event::WindowFocused(false)], &marks, 1).is_empty(), "losing the window focus turns it on");
     steady(&mut frames, "without window focus");
     frames.frame(0.0, vec![egui::Event::WindowFocused(true)], &marks, 1);
+    assert_full_wait(&mut frames, "after the window regains focus");
     frames.turn_off(&marks, 1);
     frames.typing = false;
     steady(&mut frames, "while another control has the focus");
     frames.typing = true;
+    assert_full_wait(&mut frames, "after the editor regains focus");
     frames.turn_off(&marks, 1);
 
     let mut frames = MarkFrames::new();
@@ -525,25 +535,28 @@ fn the_text_caret_stays_on_without_the_keys_or_motion() {
     steady(&mut frames, "with motion off");
 }
 
-/// A fully clipped caret asks for no pass.
+/// A fully clipped caret or a caret with coincident ends asks for no pass.
 #[test]
 fn a_text_caret_off_the_canvas_asks_for_no_pass() {
     let caret = split_caret();
     let mut frames = MarkFrames::new();
     assert!(frames.wait(&caret, 1).is_some(), "setup: this caret blinks");
     assert_eq!(frames.wait(&moved(&caret, craft_geom::Vec2::new(0.0, 1000.0)), 1), None);
+    let point = Point::new(80.0, 80.0);
+    let collapsed = [Overlay::TextCaret { a: point, b: point, dashed: false, at: 0 }];
+    assert_eq!(frames.wait(&collapsed, 1), None, "a caret with coincident ends asks for no pass");
 
-    let caret_at = |x| [Overlay::TextCaret { a: Point::new(x, 80.0), b: Point::new(x, 120.0), dashed: false, at: 0 }];
-    let width = frames.show(&caret_at(80.0), 1).iter().map(|(_, width, _)| *width).reduce(f32::max).expect("a painted caret stroke");
+    let caret_at = |x, dashed| [Overlay::TextCaret { a: Point::new(x, 80.0), b: Point::new(x, 120.0), dashed, at: 0 }];
+    let width = frames.show(&caret_at(80.0, false), 1).iter().map(|(_, width, _)| *width).reduce(f32::max).expect("a painted caret stroke");
     let edge = view().rect.right();
-    let fringe = 1.0 / frames.frames.ctx.pixels_per_point();
     let x = f64::from(edge + width / 4.0);
-    assert!(frames.wait(&caret_at(x), 1).is_some(), "a caret with part of its stroke inside the canvas asks for a pass");
-    let x = f64::from(edge + width / 2.0 + fringe / 4.0);
-    assert!(frames.wait(&caret_at(x), 1).is_some(), "a caret within fringe reach asks for a pass");
-    // Half a point beyond the stroke and its fringe, the caret is fully clipped.
-    let x = f64::from(edge + width / 2.0 + fringe + 0.5);
-    assert_eq!(frames.wait(&caret_at(x), 1), None, "a fully clipped caret just past the edge asks for no pass");
+    assert!(frames.wait(&caret_at(x, false), 1).is_some(), "a caret with part of its stroke inside the canvas asks for a pass");
+    let x = f64::from(edge + width / 2.0 + 0.5);
+    assert_eq!(frames.wait(&caret_at(x, false), 1), None, "a fully clipped caret just past the edge asks for no pass");
+    let x = f64::from(edge + width * 0.75);
+    assert!(frames.wait(&caret_at(x, true), 1).is_some(), "a dashed caret within one stroke width of the edge asks for a pass");
+    let x = f64::from(edge + width + 0.5);
+    assert_eq!(frames.wait(&caret_at(x, true), 1), None, "a dashed caret beyond one stroke width of the edge asks for no pass");
 }
 
 #[test]

@@ -257,9 +257,13 @@ impl ToolMarks<'_> {
     }
 
     /// Whether a text caret is on the canvas, so that its blink shows.
-    fn caret_in(&self, view: &CanvasView, margin: f32) -> bool {
-        let clip = view.rect.expand(margin);
-        self.overlays.iter().any(|o| matches!(o, Overlay::TextCaret { a, b, .. } if visible_run(view, *a, *b, clip).is_some()))
+    fn caret_in(&self, view: &CanvasView, width: f32) -> bool {
+        self.overlays.iter().any(|o| {
+            let Overlay::TextCaret { a, b, dashed, .. } = o else { return false };
+            // egui pads line segments by the full stroke width and paths by half.
+            let margin = if *dashed { width } else { width / 2.0 };
+            a != b && visible_run(view, *a, *b, view.rect.expand(margin)).is_some()
+        })
     }
 }
 
@@ -305,11 +309,9 @@ impl Component for ToolMarks<'_> {
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
         let Some(space) = canvas_space(&cx.env) else { return };
         let _painter = ui.content_painter(cx);
-        // Half the stroke width plus one physical pixel for the antialiasing fringe.
-        let margin = ui.draw().width(StrokeWidth::Thick) / 2.0 + 1.0 / cx.ctx.pixels_per_point();
         // The carets blink as the framework's text fields do, which asks for a pass only when they turn on or off. They
         // stay on while the keys go elsewhere.
-        let blinks = self.takes_keys(&cx.ctx) && self.caret_in(&space.view, margin);
+        let blinks = self.takes_keys(&cx.ctx) && self.caret_in(&space.view, ui.draw().width(StrokeWidth::Thick));
         let carets = !blinks || cx.blink(cx.recall::<CaretBlink>().since);
         let shown = self.overlays.iter().filter(|o| carets || !matches!(o, Overlay::TextCaret { .. }));
         paint(&ui.draw(), &space.view, shown, &self.options, cx.style);
