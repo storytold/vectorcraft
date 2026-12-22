@@ -5326,6 +5326,209 @@ fn flattening_a_clip_group_includes_the_see_through_brush_of_its_clipping_path()
     }
 }
 
+/// Flatten Transparency and the Flattener Preview count what the clipping path of a clipping layer
+/// paints with transparency when the path and the art of the layer are all targets. The layer then
+/// becomes flat art that looks the same and stops clipping. Opaque paint and a locked object in the
+/// layer leave the clipping path as it is.
+#[test]
+fn flattening_a_clipping_layer_includes_the_see_through_paint_of_its_clipping_path() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let kinds = [
+        ("stroke", true),
+        ("brush", true),
+        ("opaque stroke", false),
+        ("opaque brush", false),
+        ("locked art", false),
+        ("locked art in a group", false),
+    ];
+    for ((kind, flattens), named) in kinds.into_iter().flat_map(|k| [(k, true), (k, false)]) {
+        let case = format!("{kind}, layer named {named}");
+        let mut s = session();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let opacity = if kind.starts_with("opaque") { 1.0 } else { 0.5 };
+        let rect = shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0));
+        let mut clip = if kind.ends_with("brush") {
+            pale_brushed(d, opacity, rect)
+        } else {
+            let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+            let mut path = Node::path(d.alloc_id(), rect, Appearance::basic(Paint::None, red, 20.0));
+            path.appearance.stroke_mut().unwrap().opacity = opacity;
+            path
+        };
+        clip.set_clipping_path(true);
+        let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+        art.locked = kind.starts_with("locked art");
+        if kind.ends_with("group") {
+            art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        }
+        let l = Arc::make_mut(&mut d.layers[0]);
+        let layer = l.id;
+        *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+        l.set_clips(true);
+        let source = d.clone();
+        let mut targets = json!({"ids": [layer.0]});
+        if !named {
+            s.execute("select.all", &json!({})).unwrap();
+            targets = json!({});
+        }
+        // The preview without ids is of the whole document.
+        let mut params = targets.clone();
+        params["highlight"] = json!("transparentObjects");
+        let preview = s.execute("flattener.preview", &params).unwrap();
+        assert_eq!(preview["counts"]["transparentObjects"], u64::from(flattens), "{case}: {preview}");
+        let ids: Vec<Option<u64>> = preview["regions"].as_array().unwrap().iter().map(|r| r["id"].as_u64()).collect();
+        assert_eq!(ids, if flattens { vec![Some(layer.0)] } else { vec![] }, "{case}: {preview}");
+        let before = picture(&s);
+        let r = s.execute("object.flattenTransparency", &targets);
+        if kind == "locked art" {
+            assert!(r.is_err(), "{case}: only locked art and a clipping path: {r:?}");
+        } else {
+            let r = r.unwrap();
+            assert_eq!(r["vector"].as_u64().unwrap() + r["rasterized"].as_u64().unwrap() > 0, flattens, "{case}: {r}");
+        }
+        let d = &s.doc().unwrap().doc;
+        if flattens {
+            vectorcraft_testkit::invariants::check_document(d).unwrap();
+            assert!(!d.node(layer).unwrap().clips(), "{case}");
+            assert!(!d.layers.iter().any(|l| l.shows_transparency()), "{case}");
+        } else {
+            assert!(**d == source, "{case}: the document changed");
+        }
+        let after = picture(&s);
+        // On the paint outside the path, in the clipped art and clear of both.
+        let painted = if opacity < 1.0 { RED.map(|c| c.midpoint(255)) } else { RED };
+        for image in [&before, &after] {
+            for ((x, y), expected) in [((200, 95), painted), ((200, 150), BLUE), ((20, 20), [255; 3])] {
+                let shown = picture_at(image, x, y);
+                assert!(near(shown, expected), "{case}: {shown:?} at {x}, {y}");
+            }
+        }
+    }
+}
+
+/// A clipping layer flattened with the paint of its clipping path keeps its ruler guides and its
+/// hidden objects, those of its sublayers and groups too. Shown again, the hidden objects are
+/// clipped as they were.
+#[test]
+fn flattening_a_clipping_layer_keeps_its_hidden_objects_and_guides() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let green = [0, 160, 64];
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(Paint::None, red, 20.0));
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let page = |d: &mut Document, color| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(color));
+    let guide = |d: &mut Document| Node::new(d.alloc_id(), NodeKind::RulerGuide { vertical: true, pos: 10.0, angle: 0.0, artboard: None });
+    let (art, mut grouped, mut inner, mut outer) = (page(d, BLUE), page(d, green), page(d, green), page(d, green));
+    (grouped.visible, inner.visible, outer.visible) = (false, false, false);
+    let hidden = [grouped.id, inner.id, outer.id];
+    let group = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(grouped)]);
+    let guides = [guide(d), guide(d)];
+    let guide_ids = guides.each_ref().map(|g| g.id);
+    let [inner_guide, outer_guide] = guides.map(Arc::new);
+    let mut sublayer = Node::layer(d.alloc_id(), "Art", vectorcraft_doc::LayerColor::Preset(1));
+    *sublayer.children_mut().unwrap() = vec![Arc::new(group), Arc::new(inner), inner_guide];
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let layer = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(sublayer), Arc::new(outer), outer_guide];
+    l.set_clips(true);
+    let before = picture(&s);
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    assert!(r["vector"].as_u64().unwrap() + r["rasterized"].as_u64().unwrap() > 0, "{r}");
+    let after = picture(&s);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    vectorcraft_testkit::invariants::check_document(d).unwrap();
+    assert!(!d.node(layer).unwrap().clips());
+    for id in guide_ids {
+        assert_eq!(d.parent_of(id), Some(layer), "a ruler guide stays in the layer");
+    }
+    for (x, y) in [(200, 95), (200, 150), (20, 20)] {
+        assert!(near(picture_at(&before, x, y), picture_at(&after, x, y)), "at {x}, {y}");
+    }
+    for id in hidden {
+        for h in hidden {
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let n = d.node_mut(h).expect("a hidden object stays");
+            n.visible = h == id;
+        }
+        let shown = picture(&s);
+        for ((x, y), expected) in [((200, 95), picture_at(&before, 200, 95)), ((200, 150), green), ((20, 20), [255; 3])] {
+            assert!(near(picture_at(&shown, x, y), expected), "{:?} at {x}, {y}", picture_at(&shown, x, y));
+        }
+    }
+}
+
+/// A clipping layer's own stroke is flattened with its clipped art and the paint of its clipping
+/// path. Its hidden objects keep an unpainted clip group of their own.
+#[test]
+fn flattening_a_clipping_layer_keeps_its_own_stroke_with_the_clipped_art() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(Paint::None, red, 20.0));
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 300.0)), look(BLUE));
+    let mut hidden = d.reid(&art);
+    hidden.visible = false;
+    let hidden_id = hidden.id;
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let layer = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art), Arc::new(hidden)];
+    l.set_clips(true);
+    l.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 40.0).into();
+    l.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.roundCorners".into(), params: json!({"radius": 10}), visible: true });
+    let effects = l.appearance.effects.clone();
+    let before = picture(&s);
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    assert!(r["vector"].as_u64().unwrap() + r["rasterized"].as_u64().unwrap() > 0, "{r}");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(layer).unwrap().appearance.items.is_empty());
+    let hidden_group = d.node(d.parent_of(hidden_id).unwrap()).unwrap();
+    assert!(hidden_group.clips());
+    assert!(hidden_group.appearance.items.is_empty());
+    assert_eq!(hidden_group.appearance.effects, effects);
+    let after = picture(&s);
+    // Inside the layer's stroke alone, in the clipped art, just outside the clipping path's
+    // stroke, and well outside all the paint.
+    for image in [&before, &after] {
+        for ((x, y), expected) in [((200, 115), [0; 3]), ((200, 150), BLUE), ((200, 85), [255; 3]), ((20, 20), [255; 3])] {
+            let shown = picture_at(image, x, y);
+            assert!(near(shown, expected), "{shown:?} at {x}, {y}");
+        }
+    }
+}
+
+/// A layer that Flatten Transparency or the Flattener Preview is given, or that the document holds,
+/// stands for the objects of its sublayers too.
+#[test]
+fn flattening_a_layer_includes_its_sublayers() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), look(RED));
+    art.opacity = 0.5;
+    let id = art.id;
+    let mut sublayer = Node::layer(d.alloc_id(), "Art", vectorcraft_doc::LayerColor::Preset(1));
+    let sub = sublayer.id;
+    *sublayer.children_mut().unwrap() = vec![Arc::new(art)];
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let layer = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(sublayer)];
+    for params in [json!({"highlight": "transparentObjects"}), json!({"highlight": "transparentObjects", "ids": [layer.0]})] {
+        let preview = s.execute("flattener.preview", &params).unwrap();
+        assert_eq!(preview["regions"][0]["id"], id.0, "{preview}");
+    }
+    let r = s.execute("object.flattenTransparency", &json!({"ids": [layer.0]})).unwrap();
+    assert!(r["vector"].as_u64().unwrap() > 0, "{r}");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.node(id).is_none(), "the art was flattened");
+    assert_eq!(d.node(sub).unwrap().children().unwrap().len(), 1, "the flat art takes its place in the sublayer");
+}
+
 /// A brush paints see-through art with bristles, or through a symbol or pattern that its art names.
 /// The short line holds one copy of the scatter brushes, the long line several.
 #[test]

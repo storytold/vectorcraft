@@ -1,6 +1,11 @@
+use std::collections::HashSet;
+
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
 
-use super::apply::{Plan, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources, stroked};
+use super::apply::{
+    Plan, group_clip_layers, needs_selected_repeat_placement, opaque, place_selected_repeat_sources, plan, plan_placed_sources,
+    see_through_clip_layers, stroked,
+};
 use super::options::FlattenOptions;
 use super::{
     Appearance, Color, Deserialize, Document, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Serialize, Session, Value, bad, isolated_doc,
@@ -8,15 +13,24 @@ use super::{
 };
 use crate::cmd::switch_or;
 
+/// What a flattening is asked to change.
+pub(super) struct Targets {
+    /// The objects, in paint order.
+    pub(super) roots: Vec<NodeId>,
+    /// The clipping layers whose clipping path and visible art are all targets: transparency of what
+    /// that path paints is flattened with the art ([`see_through_clip_layers`]).
+    pub(super) clip_layers: Vec<NodeId>,
+}
+
 /// The top-level objects among `ids` (or the selection), in paint order: layers stand for their
-/// contents; hidden and locked objects and clipping paths are left alone.
-pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
+/// contents, those of their sublayers too; hidden and locked objects and clipping paths are left alone.
+pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Targets> {
     let d = &s.doc()?.doc;
     let mut ids = vec![];
     for id in targets(s, p)? {
         match d.node(id) {
             // Ruler guides are not art: they stay where they are.
-            Some(n) if n.is_layer() => ids.extend(n.children().into_iter().flatten().filter(|c| !c.is_ruler_guide()).map(|c| c.id)),
+            Some(n) if n.is_layer() => ids.extend(n.layer_art(false)),
             Some(n) if n.is_ruler_guide() => {}
             Some(_) => ids.push(id),
             None => {}
@@ -26,12 +40,41 @@ pub(super) fn target_roots(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
     keyed.sort();
     keyed.dedup();
     let roots = roots_of(d, keyed.into_iter().map(|(_, id)| id).collect());
-    // A clipping path stays where it clips.
-    let clipping = |id: NodeId| {
-        d.parent_of(id).and_then(|p| d.node(p)).is_some_and(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id))
-    };
     let editable = d.editable();
-    Ok(roots.into_iter().filter(|id| d.is_visible(*id) && editable(*id) && !clipping(*id)).collect())
+    let targets: HashSet<NodeId> = roots.iter().copied().filter(|id| d.is_visible(*id) && editable(*id)).collect();
+    // A clipping path stays where it clips, unless what it paints is flattened with all of its layer.
+    let clipped_by =
+        |id: NodeId| d.parent_of(id).and_then(|p| d.node(p)).filter(|p| p.clips() && p.children().and_then(|c| c.first()).is_some_and(|c| c.id == id));
+    // Whether everything that shows in `n` is a target, on layers that print alike.
+    fn all_targets(n: &Node, prints: bool, targets: &HashSet<NodeId>) -> bool {
+        match &n.kind {
+            _ if n.is_ruler_guide() || !n.visible => true,
+            NodeKind::Layer { children, printable, template, .. } => {
+                !template && *printable == prints && children.iter().all(|c| all_targets(c, prints, targets))
+            }
+            _ => targets.contains(&n.id),
+        }
+    }
+    // Locked objects are left alone, hidden ones too, which would move out of their containers.
+    let holds_locked = |n: &Node| {
+        let mut locked = false;
+        n.walk(&mut |c| locked |= c.locked && !c.is_ruler_guide());
+        locked
+    };
+    let mut out = Targets { roots: vec![], clip_layers: vec![] };
+    for id in roots.into_iter().filter(|id| targets.contains(id)) {
+        let Some(holder) = clipped_by(id) else {
+            out.roots.push(id);
+            continue;
+        };
+        if let NodeKind::Layer { children, printable, .. } = &holder.kind
+            && children.iter().all(|c| all_targets(c, *printable, &targets))
+            && !holds_locked(holder)
+        {
+            out.clip_layers.push(holder.id);
+        }
+    }
+    Ok(out)
 }
 
 // ---------- preview ----------
@@ -143,8 +186,12 @@ impl Overprints {
 /// What flattening would do (Window → Flattener Preview, `flattener.preview`).
 #[derive(Clone, Debug, Default)]
 pub struct FlattenReport {
-    /// Scratch document with selected Repeat source copies placed, when needed.
+    /// Scratch document with selected Repeat source copies placed and the art of clipping layers in
+    /// the clip groups of `clip_groups`, when needed.
     prepared: Option<Document>,
+    /// The clip groups of the scratch document that hold the art of a clipping layer, each with that
+    /// layer ([`group_clip_layers`]).
+    clip_groups: Vec<(NodeId, NodeId)>,
     /// Top-level objects with transparency of their own.
     pub transparent: Vec<NodeId>,
     /// Top-level objects flattening changes: the overlapping groups with transparency, and those
@@ -211,7 +258,9 @@ impl FlattenReport {
         let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
         let objects = ids.iter().filter_map(|id| {
             let bounds = rect(art.node(*id)?.visual_bounds()?);
-            Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(id)) {
+            Some(if let Some((_, layer)) = self.clip_groups.iter().find(|(group, _)| group == id) {
+                json!({"id": layer.0, "bounds": bounds})
+            } else if live_paths.as_ref().is_none_or(|paths| paths.contains_key(id)) {
                 json!({"id": id.0, "bounds": bounds})
             } else {
                 json!({"bounds": bounds})
@@ -257,6 +306,20 @@ pub fn report(doc: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<Fl
         return Ok(result);
     }
     report_with_plan(doc, || plan(doc, roots, o, false, None))
+}
+
+/// What flattening `targets` of `doc` with `o` would do.
+fn report_targets(doc: &Document, targets: Targets, o: &FlattenOptions) -> Result<FlattenReport> {
+    let layers = see_through_clip_layers(doc, &targets.clip_layers, o)?;
+    if layers.is_empty() {
+        return report(doc, &targets.roots, o);
+    }
+    let mut prepared = doc.clone();
+    let (roots, clip_groups) = group_clip_layers(&mut prepared, targets.roots, &layers);
+    let mut r = report(&prepared, &roots, o)?;
+    r.prepared.get_or_insert(prepared);
+    r.clip_groups = clip_groups;
+    Ok(r)
 }
 
 /// Build the preview plan, collecting any stroke outline fallback for the report.
@@ -321,13 +384,13 @@ impl Session {
             let ov = Overprints::parse(v).ok_or_else(|| bad(C, format!("unknown overprints `{v}` (preserve, simulate or discard)")))?;
             o.preserve_overprints = ov == Overprints::Preserve;
         }
-        let roots = if p.get("ids").is_some() {
+        let targets = if p.get("ids").is_some() {
             target_roots(self, p)?
         } else {
             let layers: Vec<u64> = self.doc()?.doc.layers.iter().map(|l| l.id.0).collect();
             target_roots(self, &json!({ "ids": layers }))?
         };
-        let r = with_trim_inner_lobes(trim, || report(&self.doc()?.doc, &roots, &o))?;
+        let r = with_trim_inner_lobes(trim, || report_targets(&self.doc()?.doc, targets, &o))?;
         Ok((o, r))
     }
 }

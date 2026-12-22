@@ -6,9 +6,12 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
 use super::analysis::{draws_image, reach};
-use super::apply::{apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources};
+use super::apply::{
+    apply, apply_with_repeat_placement, group_clip_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
+    see_through_clip_layers,
+};
 use super::presets::{FlattenerPreset, saved_preset};
-use super::report::target_roots;
+use super::report::{Targets, target_roots};
 use super::{
     BTreeSet, Color, Deserialize, Document, EngineError, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Session, Value, bad, effects, json,
     str_param,
@@ -308,12 +311,9 @@ impl FlattenOptions {
 pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.flattenTransparency";
     let o = s.flatten_options(p).map_err(|m| bad(C, m))?;
-    let roots = target_roots(s, p)?;
-    if roots.is_empty() {
-        return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
-    }
+    let targets = target_roots(s, p)?;
     let revision = s.doc()?.revision;
-    let mut out = with_trim_param(s, p, C, |s| flatten_roots(s, roots, o))?;
+    let mut out = with_trim_param(s, p, C, |s| flatten_targets(s, targets, o))?;
     // Planning can encounter a fallback even when there is no edit to apply.
     if s.doc()?.revision == revision
         && let Some(fields) = out.as_object_mut()
@@ -325,8 +325,17 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Plan and apply the flattening using the current trimming setting.
-fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Result<Value> {
-    let src = s.doc()?.doc.clone();
+fn flatten_targets(s: &mut Session, Targets { roots: named, clip_layers }: Targets, o: FlattenOptions) -> Result<Value> {
+    let mut src = s.doc()?.doc.clone();
+    let clip_layers = see_through_clip_layers(&src, &clip_layers, &o)?;
+    let roots = if clip_layers.is_empty() {
+        named.clone()
+    } else {
+        group_clip_layers(std::sync::Arc::make_mut(&mut src), named.clone(), &clip_layers).0
+    };
+    if roots.is_empty() {
+        return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
+    }
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
@@ -341,10 +350,12 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
     let options = serde_json::to_value(&o).unwrap_or_default();
     if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
-        return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
+        return Ok(json!({ "ids": named.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
     }
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
         let threaded = crate::cmd::threads::frames(d);
+        // The same groups, with the same ids, as in `src`, which the plan is made of.
+        group_clip_layers(d, vec![], &clip_layers);
         let out = if let Some(planned) = planned {
             apply(d, sel, planned, &o, placed)?
         } else {
