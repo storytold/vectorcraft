@@ -6,7 +6,10 @@ use std::sync::Arc;
 use craft_geom::{Affine, Anchor, BezPath, PathData, Point, Rect, Shape, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef, StrokeLayer, Symbol};
+use vectorcraft_doc::repeater::BackdropMode;
+use vectorcraft_doc::{
+    Appearance, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+};
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
 use crate::pixel::{Light, StrokeDirection};
@@ -242,6 +245,33 @@ fn a_blend_draws_when_its_steps_do() {
     });
     assert!(!middle, "the middle step takes the unpainted key's paint");
     assert_ne!(behind, ahead, "the color shift moves the step to the patterned key one way only");
+}
+
+/// A Repeater whose copies take a color from its backdrop draws source art with only a clear
+/// gradient, but not art at 0% opacity or without paint. The boundary draws nothing itself.
+#[test]
+fn a_repeater_draws_the_color_its_copies_sample() {
+    let d = Document::new(100.0, 100.0);
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (what, paint, opacity, sampled) in [
+        ("clear gradient", gradient.clone(), 1.0, true),
+        ("clear gradient at 0% opacity", gradient, 0.0, false),
+        ("no paint", Paint::None, 1.0, false),
+    ] {
+        let mut source = square(1, vec![]);
+        *source.appearance = Appearance::basic(paint, Paint::None, 0.0);
+        source.opacity = opacity;
+        for samples in [false, true] {
+            let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], Arc::new(square(2, vec![])));
+            if samples && let RepeatKind::Repeater(grid) = &mut spec.kind {
+                grid.backdrop.colorizer = BackdropMode::BackdropContent;
+            }
+            let n = Node::new(NodeId(3), NodeKind::Repeat(spec));
+            let draws = art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None);
+            assert_eq!(draws, samples && sampled, "{what}, sampled colors {samples}");
+        }
+    }
 }
 
 /// The brushed strokes of an export share what is left to look at: once the pieces of one have used

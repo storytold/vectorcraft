@@ -121,13 +121,18 @@ impl<'a> Drawn<'a> {
                     doc.place_symbol_art_unclipped(symbol, &art, *xf).is_some_and(|placed| d.node(&placed, true))
                 })
             }
+            // One copy, in the color that the copies of a Repeater can take from its backdrop.
+            NodeKind::Repeat(r) => {
+                if !self.take(r.repeated().iter().map(|c| c.count_with_masks()).sum()) {
+                    return true;
+                }
+                let outer = std::mem::replace(&mut self.in_copies, true);
+                let draws = r.repeated_as_painted().iter().any(|c| self.node(c, false));
+                self.in_copies = outer;
+                draws
+            }
             // What live objects are made of, not their art, which can be much more.
-            NodeKind::Blend { .. }
-            | NodeKind::Envelope { .. }
-            | NodeKind::Mesh(_)
-            | NodeKind::Repeat(_)
-            | NodeKind::PlacedDocument(_)
-            | NodeKind::Intertwine { .. } => {
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
                 let outer = std::mem::replace(&mut self.in_copies, true);
                 let draws = n.children().is_none_or(|children| children.iter().any(|c| self.node(c, false)))
                     || matches!(&n.kind, NodeKind::Blend { children, spec } if self.steps_draw(children, spec));
