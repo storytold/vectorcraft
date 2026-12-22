@@ -125,9 +125,10 @@ pub fn clip_has_effects(clip: &Node) -> bool {
 /// `clip`, the clipping path of a clip group, as Expand Appearance leaves one that paints nothing:
 /// its geometry effects, and those of what it clips by, are in its shape, and its other effects,
 /// which do not change the region, are gone. [`clip_outline`] gives the same region for both. An
-/// object that a geometry effect reshapes becomes one path of its region, a group or layer keeps
-/// its members unless its own geometry effect reshapes their overlap, and an object with other
-/// effects only stays what it is. Pieces can share an id.
+/// object that a geometry effect reshapes becomes one path of its region. A compound shape, or a
+/// group or layer with a Pathfinder effect, holds the shapes the operation leaves in place of its
+/// members; any other group or layer keeps its members unless its own geometry effect reshapes
+/// their overlap. An object with other effects only stays what it is. Pieces can share an id.
 /// `None` when it has no effects ([`clip_has_effects`]).
 pub fn expanded_clip(clip: &Node) -> Option<Node> {
     if !clip_has_effects(clip) {
@@ -239,7 +240,9 @@ pub(crate) fn clip_draws_art(n: &Node) -> bool {
 
 /// `n`, a compound shape or a group or layer in a clipping path with a visible Pathfinder effect
 /// other than Trap ([`crate::group::cuts_members`]), with its members replaced by the shapes the
-/// operation leaves, which it clips to the union of. Its other effects, fills and strokes stay.
+/// operation leaves, which it clips to the union of. Its other effects, fills and strokes stay. A
+/// symbol instance takes no part in the operation, as it adds nothing to a region
+/// ([`Node::clip_shapes`]).
 /// `None` for any other object and when the operation passes its budget, as its members are then
 /// drawn, and clipped by, as they are.
 fn members_cut(n: &Node) -> Option<Node> {
@@ -293,9 +296,14 @@ pub(crate) fn clip_takes_geometry(n: &Node, items: bool) -> bool {
 fn clip_effects_applied(n: &Node, items: bool, take: fn() -> bool) -> Option<Node> {
     // A Pathfinder operation takes the members with their own effects, before the effects around them.
     // Each member, at every depth, is visited for it, and the shapes it leaves are then visited as members.
+    // The operation also takes the visible art that a nested clip group clips.
     if crate::group::cuts_members(n) {
         fn visited(n: &Node, take: fn() -> bool) -> bool {
-            clip_members(n).all(|(_, c)| take() && visited(c, take))
+            let clipped = match &n.kind {
+                NodeKind::Group { children, clip: true } => children.get(1..).unwrap_or_default(),
+                _ => &[],
+            };
+            clip_members(n).map(|(_, c)| c).chain(clipped.iter().filter(|c| c.visible)).all(|c| take() && visited(c, take))
         }
         if !visited(n, take) {
             crate::reshape::note_inline_art_left(|| true);

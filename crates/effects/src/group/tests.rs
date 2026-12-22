@@ -1229,6 +1229,23 @@ fn a_clipping_groups_pathfinder_effect_stays_live_past_the_member_limit() {
     }
 }
 
+/// The art that a nested clip group clips takes part in the Pathfinder effect of the clipping group
+/// around it, so it counts toward the member limit too: this effect takes four members.
+#[test]
+fn a_clipping_groups_pathfinder_effect_counts_the_art_of_a_nested_clip_group() {
+    let member = |id: u64, x: f64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 100.0, x + 100.0, 200.0)), black()));
+    for (room, cut) in [(8, true), (3, false)] {
+        let subtract = Effect { id: "pathfinder.subtract".into(), params: serde_json::json!({}), visible: true };
+        let nested = Node::new(NodeId(6), NodeKind::Group { children: vec![member(3, 150.0), member(4, 160.0)], clip: true });
+        let clipping = with_effect(Node::group(NodeId(20), vec![member(2, 100.0), Arc::new(nested)]), subtract);
+        let mut clipped = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(clipping), Arc::new(square_at_100())], clip: true });
+        let _outer = DrawnFrame::enter().unwrap();
+        DRAWN.with(|d| d.set((1, crate::SYMBOL_ART_MAX_NODES - room)));
+        members_as_drawn(None, &mut clipped);
+        assert_eq!(has_pathfinder(&clipped.children().unwrap()[0]), !cut, "room for {room} members");
+    }
+}
+
 /// A compound clipping path with an effect of its own takes that effect when the member limit is
 /// reached among its paths: with room for one more member, the first path (at 100 to 200) takes
 /// its Offset Path, the second (at 300 to 400) goes in as it is, and the compound path's Offset
