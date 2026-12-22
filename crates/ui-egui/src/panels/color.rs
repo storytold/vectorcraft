@@ -19,6 +19,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelAction, ColorPanelCommand, ColorPanelLayout, ColorPanelMenu, ColorPanelMode, ColorPanelOutput, ColorPanelShown,
@@ -28,7 +29,9 @@ use craft::color_ui::web_safe;
 use craft::keymap::CommandRef;
 use craft::theme::{Channel, ColorModel, DefaultOn, MAX_CHANNELS, ModelValues, RgbModel, Srgba};
 use craft::ui::contract::{Bind, CommandSet};
+use craft::ui::dialog::DrawnColors;
 use craft::ui::menu::PanelRow;
+use craft::ui::patterns::form_dialogs::ParamRows;
 use craft::ui::runtime::commands::CommandStates;
 use egui::Ui;
 use serde_json::{Map, Value, json};
@@ -131,6 +134,32 @@ impl ColorModel for WorkingRgb {
     }
     fn default_on(&self) -> DefaultOn {
         RgbModel.default_on()
+    }
+}
+
+pub(crate) struct DocumentRgb(pub Arc<cms::Cms>);
+
+impl ColorModel for DocumentRgb {
+    fn id(&self) -> &'static str {
+        WorkingRgb.id()
+    }
+    fn name(&self) -> &'static str {
+        WorkingRgb.name()
+    }
+    fn channels(&self) -> &[Channel] {
+        static RGB: RgbModel = RgbModel;
+        RGB.channels()
+    }
+    fn from_srgb(&self, c: Srgba) -> ModelValues {
+        let rgb = self.0.srgb_to_rgb([c.r, c.g, c.b]);
+        ModelValues::new("rgb", &rgb.map(|value| (value * 255.0).clamp(0.0, 255.0)))
+    }
+    fn to_srgb(&self, v: &[f32; MAX_CHANNELS]) -> Srgba {
+        let [r, g, b] = self.0.display_rgb(&Color::rgb(v[0] / 255.0, v[1] / 255.0, v[2] / 255.0));
+        Srgba::rgb(r, g, b)
+    }
+    fn default_on(&self) -> DefaultOn {
+        WorkingRgb.default_on()
     }
 }
 
@@ -261,8 +290,8 @@ thread_local! {
 
 #[cfg(test)]
 thread_local! {
-    /// How many colors [`map_to_gamut`] mapped on this thread.
-    static GAMUT_MAPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many swatch gamut mappings ran on this thread.
+    pub(crate) static GAMUT_MAPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// [`indicator_color`] for a painter without the app: `cmyk` is whether the document it shows the colour for is in CMYK
@@ -283,12 +312,46 @@ pub(crate) fn printable_color(cmyk: bool, c: Color) -> Color {
     })
 }
 
-/// The nearest reproduction of `c` in the active CMYK space as a display color, or `c` itself when it is in gamut.
-fn map_to_gamut(c: Color) -> Color {
+/// [`printable_color`] for a color that is already in display sRGB. It goes through as Lab, as a [`Color::Rgb`] would be
+/// read in the working RGB profile.
+pub(crate) fn printable_display(cmyk: bool, shown: Srgba) -> Srgba {
+    if !cmyk {
+        return shown;
+    }
+    let lab = cms::lab::srgb_to_lab([shown.r, shown.g, shown.b]);
+    let mut mapped = srgba(&printable_color(cmyk, Color::lab(lab.l, lab.a, lab.b)));
+    mapped.a = shown.a;
+    mapped
+}
+
+/// The drawn color of the color rows of a dialog or panel over a CMYK document: each row draws
+/// [`printable_display`] of its color and keeps its value.
+pub(crate) static PRINTED_ROWS: LazyLock<DrawnColors> = LazyLock::new(|| Arc::new(|shown| printable_display(true, shown)));
+
+/// `rows` drawing their colors as a CMYK document prints them when `cmyk` ([`PRINTED_ROWS`]).
+pub(crate) fn printed_rows(rows: ParamRows<'_>, cmyk: bool) -> ParamRows<'_> {
+    if cmyk { rows.drawn_colors(&PRINTED_ROWS) } else { rows }
+}
+
+/// The printable preview of a stored color in the supplied profiles.
+pub(crate) fn printable_native_display(profiles: &cms::Cms, color: &Color, shown: Srgba) -> Srgba {
     #[cfg(test)]
     GAMUT_MAPS.set(GAMUT_MAPS.get() + 1);
+    if !matches!(color, Color::Rgb { .. } | Color::Lab { .. }) || !profiles.out_of_gamut(color) {
+        return shown;
+    }
+    let ink = profiles.convert(color, cms::Model::Cmyk, profiles.settings().intent);
+    let [r, g, b] = profiles.display_rgb(&ink);
+    Srgba::new(r, g, b, shown.a)
+}
+
+/// The nearest reproduction of `c` in the active CMYK space as a display color, or `c` itself when it is in gamut.
+fn map_to_gamut(c: Color) -> Color {
     let display = srgba(&c);
-    let Some(mapped) = active_gamut().nearest(display) else { return c };
+    let mapped = printable_native_display(&cms::active(), &c, display);
+    if mapped == display {
+        return c;
+    }
     // Keep this as Lab so `to_rgb` shows the mapped sRGB directly: converting it into a working RGB
     // profile narrower than sRGB would clamp it before it reaches the indicator.
     let lab = cms::lab::srgb_to_lab([mapped.r, mapped.g, mapped.b]);
@@ -899,9 +962,10 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
     };
     let printable = gamut(app);
     let stored: Vec<Color> = app.session.recent_colors.to_vec();
-    // The panel marks the chip of the edited color by comparing the two, so a chip gives its stored color, not its
-    // printable one.
+    // The panel marks the chip of the edited color by comparing the two and sets a chip's color, so a chip gives its
+    // stored color and draws its printable one.
     let chips: Vec<Srgba> = stored.iter().map(srgba).collect();
+    let chips_drawn: Vec<Srgba> = stored.iter().map(|color| srgba(&indicator_color(app, *color))).collect();
     // A chip names its model, so the CMYK sliders don't turn an RGB recent color into inks (#11407) and a Lab color
     // outside sRGB isn't clipped; a gray chip sets its sRGB, so it keeps the RGB sliders.
     let recent_models: Vec<_> = stored.iter().map(|color| (!matches!(color, Color::Gray { .. })).then(|| model_values(color))).collect();
@@ -917,6 +981,7 @@ fn show_in(app: &mut VectorcraftApp, ui: &mut Ui, place: Place) {
         .edited(edited)
         .shown(rows)
         .recent(&chips)
+        .recent_drawn(&chips_drawn)
         .recent_models(&recent_models)
         .recent_labels(&recent_labels)
         .recent_room(vectorcraft_engine::Session::RECENT_MAX)

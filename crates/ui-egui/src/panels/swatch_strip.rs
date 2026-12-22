@@ -9,6 +9,10 @@
 //! sets the stroke (`paint.setStroke`).
 //! Neither changes which of the Fill and Stroke proxies is active.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+
 use craft::theme::Srgba;
 use craft::ui::choice::Swatch;
 use craft::ui::contract::overlay::offer_context_menu;
@@ -17,6 +21,7 @@ use craft::ui::layout_components::{Row, Stack};
 use egui::{Event, PointerButton, Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
+use vectorcraft_doc::Document;
 
 use super::color::indicator_color;
 use super::srgba;
@@ -57,18 +62,24 @@ fn apply(app: &mut VectorcraftApp, chip: &Chip, stroke: bool) {
     app.run(if stroke { "paint.setStroke" } else { "paint.setFill" }, params).ok();
 }
 
-/// The panel's body.
-pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
-    if app.session.active().is_none() {
-        super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
-        return;
-    }
+/// Chip presentation and the stable control keys can be reused while their inputs stay the same.
+struct StripDisplay {
+    chips: Vec<Chip>,
+    keys: Vec<String>,
+}
+
+struct HeldDisplay {
+    document: Weak<Document>,
+    stamp: (u64, u64, u64, crate::i18n::Lang),
+    display: Rc<StripDisplay>,
+}
+
+fn build_display(app: &VectorcraftApp, uid: u64) -> StripDisplay {
     let chips = chips(app);
     // Each chip is keyed by its document and the paint it sends, so a swatch that moves in the list between a press
     // and its release keeps its control, and a release in another document reaches none of this one's chips. Chips
     // that send the same paint (two swatches with one name, which an opened file can hold) are numbered in list order,
     // so each keeps a control of its own.
-    let uid = app.session.active().map_or(0, |st| st.uid);
     let mut seen = std::collections::HashMap::<String, usize>::new();
     let keys: Vec<String> = chips
         .iter()
@@ -80,6 +91,42 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             key
         })
         .collect();
+    StripDisplay { chips, keys }
+}
+
+fn display(app: &VectorcraftApp) -> Option<Rc<StripDisplay>> {
+    thread_local! {
+        static HELD: RefCell<Option<HeldDisplay>> = const { RefCell::new(None) };
+    }
+    let Some(st) = app.session.active() else {
+        HELD.with(|held| *held.borrow_mut() = None);
+        return None;
+    };
+    if app.session.in_interaction() || app.session.tool_busy() {
+        return Some(Rc::new(build_display(app, st.uid)));
+    }
+    let stamp = (st.uid, st.revision, super::color_key(), crate::i18n::current());
+    Some(HELD.with(|held| {
+        let mut held = held.borrow_mut();
+        if let Some(cached) = held.as_ref()
+            && cached.document.as_ptr() == Arc::as_ptr(&st.doc)
+            && cached.stamp == stamp
+        {
+            return Rc::clone(&cached.display);
+        }
+        let display = Rc::new(build_display(app, st.uid));
+        *held = Some(HeldDisplay { document: Arc::downgrade(&st.doc), stamp, display: Rc::clone(&display) });
+        display
+    }))
+}
+
+/// The panel's body.
+pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
+    let Some(display) = display(app) else {
+        super::empty_state(ui, "swatch-book", tl!("No document"), tl!("Open a document to see its swatches."));
+        return;
+    };
+    let StripDisplay { chips, keys } = display.as_ref();
     let mut picked = None;
     // A secondary-button release in this frame: the chips' context requests then come from the pointer, which the
     // press tracking below handles, rather than from Shift+F10, the Menu key or a screen reader.
@@ -90,7 +137,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut hits: Vec<Option<Rect>> = vec![None; chips.len()];
     Stack::new().id_salt(ID).fill().scroll(Scroll::vertical()).show(ui, |ui, _| {
         Row::new().fill_width().wrap(true).show(ui, |ui, _| {
-            for (at, (chip, key)) in chips.iter().zip(&keys).enumerate() {
+            for (at, (chip, key)) in chips.iter().zip(keys).enumerate() {
                 let swatch = match chip.color {
                     Some(color) => Swatch::new(chip.name.clone(), color),
                     None => Swatch::optional(chip.name.clone(), None::<Srgba>),
@@ -128,7 +175,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         for (pos, pressed) in secondary_events {
             // A chip under another layer (a popup, a floating panel) does not take the event.
             let on_layer = ui.ctx().layer_id_at(pos) == Some(ui.layer_id());
-            let key = if on_layer { hits.iter().zip(&keys).find_map(|(rect, key)| rect.filter(|r| r.contains(pos)).map(|_| key)) } else { None };
+            let key = if on_layer { hits.iter().zip(keys).find_map(|(rect, key)| rect.filter(|r| r.contains(pos)).map(|_| key)) } else { None };
             if pressed {
                 pressed_on = key.cloned();
             } else if let Some(k) = pressed_on.take()

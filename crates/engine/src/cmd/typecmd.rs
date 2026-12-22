@@ -1511,6 +1511,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 // Another font: none of the old one's versions or Variable Font settings.
                 if font.is_some() || style.is_some() {
                     st.font_version = None;
+                    st.font_postscript = None;
                     st.font_axes.clear();
                 }
                 if let Some(v) = size {
@@ -1591,6 +1592,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(f) = &font {
                     st.font_family = f.clone();
                     st.font_version = None;
+                    st.font_postscript = None;
                     st.font_axes.clear();
                     if style.is_none() {
                         super::textedit::fit_font_style(st);
@@ -1599,6 +1601,7 @@ fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(f) = &style {
                     st.font_style = f.clone();
                     st.font_version = None;
+                    st.font_postscript = None;
                     st.font_axes.clear();
                 }
                 if let Some(v) = size {
