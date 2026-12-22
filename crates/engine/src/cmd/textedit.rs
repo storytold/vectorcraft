@@ -775,6 +775,9 @@ pub(crate) fn change_features(features: &[String], changes: &[String]) -> Vec<St
     if changes.iter().any(|c| c == "liga" || c == "+liga") {
         made.push("liga".into());
     }
+    if features.iter().any(|tag| tag == vectorcraft_text::FILE_DISCRETIONARY_LIGATURE) && changes.iter().any(|tag| tag == "-dlig") {
+        made.push("-dlig".into());
+    }
     let mut kept: Vec<String> = features.iter().filter(|t| !named(t)).cloned().collect();
     if kept.len() + made.len() > vectorcraft_text::MAX_STYLE_FEATURES {
         let read = features.get(..vectorcraft_text::MAX_STYLE_FEATURES).unwrap_or(features);
@@ -1030,6 +1033,7 @@ impl CharChange {
         // Another font: none of the old one's versions or Variable Font settings.
         if self.font.is_some() || self.style.is_some() {
             st.font_version = None;
+            st.font_postscript = None;
             st.font_axes.clear();
         }
         if let Some(v) = &self.font_axes {
@@ -1213,8 +1217,10 @@ pub(crate) fn protect_missing_glyphs(before: &[TextRun], runs: &mut Vec<TextRun>
     };
     let text: Vec<_> = chars(before).zip(chars(runs)).map(|((at, c, old), (_, _, new))| (at, c, old, new)).collect();
     let mut rest = text.as_slice();
-    // Byte ranges that keep a font (family, style, version and Variable Font settings).
-    let font = |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), st.font_axes.clone());
+    // Byte ranges that keep a font (family, style, version, kept PostScript name and Variable Font
+    // settings).
+    let font =
+        |st: &CharStyle| (st.font_family.clone(), st.font_style.clone(), st.font_version.clone(), st.font_postscript.clone(), st.font_axes.clone());
     let mut keep: Vec<(usize, usize, &CharStyle)> = vec![];
     for (len, capitals) in vectorcraft_text::drawn_clusters(runs) {
         let (cluster, after) = rest.split_at(len.min(rest.len()));
@@ -1256,6 +1262,7 @@ pub(crate) fn protect_missing_glyphs(before: &[TextRun], runs: &mut Vec<TextRun>
             st.font_family.clone_from(&old.font_family);
             st.font_style.clone_from(&old.font_style);
             st.font_version.clone_from(&old.font_version);
+            st.font_postscript.clone_from(&old.font_postscript);
             st.font_axes.clone_from(&old.font_axes);
         });
     }
@@ -2007,13 +2014,19 @@ pub(crate) fn selected_range(s: &Session) -> Option<(NodeId, usize, usize)> {
     selection_scope(s).map(|(id, start, end, _)| (id, start, end))
 }
 
-/// The current character range, with the flag for Select All across a threaded story.
+/// The current character range, with the flag for Select All across a threaded story. None when an
+/// earlier step of a batch took the edited type out of the selection: the tool ends the edit when the
+/// batch ends. Type that is no longer in the document is still named, so a reader can report it.
 pub(crate) fn selection_scope(s: &Session) -> Option<(NodeId, usize, usize, bool)> {
     if !s.tool_has_text_selection() {
         return None;
     }
     let o = s.tool_options();
     let id = o.get("editing").and_then(Value::as_u64).map(NodeId)?;
+    let st = s.active()?;
+    if st.doc.node(id).is_some() && !std::iter::successors(Some(id), |id| st.doc.parent_of(*id)).any(|id| st.selection.contains(id)) {
+        return None;
+    }
     let at = |k: &str| byte_param(&o, k).unwrap_or(0);
     let story = o.get("story").and_then(Value::as_array).is_some_and(|ids| !ids.is_empty());
     Some((id, at("start"), at("end"), story))

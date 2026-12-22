@@ -155,8 +155,10 @@ impl GuideSnap {
         if cx.snaps_to_pixel(PixelOp::Moving) {
             return v.round();
         }
-        // The targets were gathered when the drag started; the grid may have been turned on since.
-        let targets = self.targets.as_ref().filter(|_| !cx.grid_overrides_snap_targets());
+        // The targets were gathered when the drag started; since then the grid may have been turned
+        // on, or Smart Guides and Snap to Point off.
+        let snaps = (cx.smart_guides || cx.snap_to_point) && !cx.grid_overrides_snap_targets();
+        let targets = self.targets.as_ref().filter(|_| snaps);
         if let Some((at, snapped)) = targets.and_then(|(targets, tol)| targets.of(cx).snap_guide_hit(vertical, v, cx.tol(*tol))) {
             self.snapped = snapped;
             return at;

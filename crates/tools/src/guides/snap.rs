@@ -182,6 +182,9 @@ impl PointSnap {
     /// The targets `cx` shows, and how near they pull: those gathered, less the ruler guides and
     /// guide objects while they are hidden (the ruler guides also while locked).
     fn shown(&self, cx: &ToolContext) -> Option<(&Targets, f64)> {
+        if !cx.smart_guides && !cx.snap_to_point {
+            return None;
+        }
         let (t, tol) = self.targets.as_ref()?;
         Some((t.of(cx), *tol))
     }
@@ -207,7 +210,8 @@ impl PointSnap {
         let mut snap = Self::scaling(cx, || Targets::for_scale(cx));
         if snap.targets.is_some() && cx.smart_guides && cx.preview_bounds {
             let geometric = vectorcraft_effects::preview::Measure { preview: false, ..cx.bounds_measure() };
-            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(cx.doc, &cx.selection.objects, geometric);
+            let shown = crate::drawn::shown_selection(cx.doc, cx.selection);
+            snap.edges = vectorcraft_effects::preview::oriented_bounds_with(&shown, &cx.selection.objects, geometric);
         }
         snap
     }

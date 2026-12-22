@@ -148,7 +148,11 @@ pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<
     }
     let collection = export_collection(session, format, documents.as_deref()).map_err(|e| bad(CMD, e))?;
     let styles: Vec<_> = collection.styles.iter().map(|style| style.label()).collect();
-    fileio::write_or_return(path, &collection.bytes, json!({"format":format,"documents":collection.documents,"styles":styles}))
+    let result = fileio::write_or_return(path, &collection.bytes, json!({"format":format,"documents":collection.documents,"styles":styles}))?;
+    if path.is_some() {
+        session.journal_query();
+    }
+    Ok(result)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -208,6 +212,30 @@ mod tests {
         assert_eq!(names, ["Poster Regular", "Poster Bold"]);
         assert_ne!(faces[0].1, 0);
         assert_eq!(faces[0].1, faces[1].1, "identical outlines share one glyf table");
+        Ok(())
+    }
+
+    #[test]
+    fn only_successful_collection_file_exports_are_recorded_as_actions() -> crate::Result<()> {
+        let mut session = crate::Session::new();
+        drawing(&mut session, "Poster", "regular")?;
+        drawing(&mut session, "Poster", "bold")?;
+        let folder = vectorcraft_testkit::TempDir::new("font-collection-journal");
+        let start = session.journal.len();
+        let mut params = json!({"format": "ttc", "documents": [0, 1]});
+
+        assert!(session.execute(CMD, &params)?["dataBase64"].is_string());
+        assert!(session.journal_for_action(start).is_empty());
+
+        params["path"] = json!(folder.join("missing").join("poster.ttc"));
+        assert!(session.execute(CMD, &params).is_err());
+        assert!(session.journal_for_action(start).is_empty());
+
+        let path = folder.join("poster.ttc");
+        params["path"] = json!(path);
+        session.execute(CMD, &params)?;
+        assert!(path.is_file());
+        assert_eq!(session.journal_for_action(start), [(CMD.to_owned(), params)]);
         Ok(())
     }
 
