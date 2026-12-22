@@ -379,6 +379,40 @@ command and output behavior. The weighted depth, interaction-fidelity and
 readiness estimates below retain their historical assessment date until the
 remaining workflows receive comparable coverage.
 
+### Release-candidate follow-up (0.28.0 RC21, 2026-12-22)
+
+[VectorCraft 0.28.0 RC21](https://github.com/blamejs/next.vectorcraft.cloud/releases/tag/v0.28.0-rc.21)
+exposes 1,773 built-in command entries, including the new Add Font Files command
+for a browser session. The following additional behavior has been verified.
+
+| Workflow | Observed behavior in RC21 |
+|---|---|
+| Drawing, Pathfinder, Join and paint | Polygon and Star edge lengths, a translated cubic path, Unite, joined paths, asymmetric width profiles and a three-stop linear gradient retain their geometry and paint through native save and reopen. The exported drawing geometry matches RC20. |
+| Repeat and Blend | Grid, radial and mirror repeats retain six, four and two copies respectively, their editable kinds and their bounds through native reopen. A blend with inside and centered strokes has a 280 × 94 pt visual marked extent that moves by the same (300, 100) pt translation as the blend. |
+| Type and Image Trace | Vertical Japanese type, Ruby, Kinsoku membership, spelling and raster tracing retain their representative RC20 results. Raster Retype ranks Source Sans 3 Bold first for a sample drawn in that font, without altering the selected image. |
+| Variable CFF2 font export | A two-master cubic weight family exports an OTF with a 400–900 weight axis and the drawn master extents. Reimport yields an editable closed cubic outline and reports that variable-axis and layout information is omitted in that outline import. |
+| Browser session fonts | Type › Add Font Files accepts a bundled Noto Sans Gujarati font and reports nine faces added for the session. Its variable family appears in the Character picker, applies to point text, and renders the Gujarati sample at 36 pt. |
+
+In two 50,000-path comparisons, the 400% zoom render takes 19.18–21.82 ms
+in RC21 against a 16 ms budget. Native document opening takes 322.82–336.43 ms
+against 300 ms. Fit and pan meet their 100 ms budgets at the lower measured
+load and exceed them at the higher load. RC20 also exceeds the zoom and open
+budgets in both comparisons. Further performance profiling remains necessary.
+
+For the same 50,000-path document, the RC21 median native save with default
+PDF and preview options is 1,174 ms, with reopen at 407 ms. Disabling both
+PDF and preview reduces save time to 130 ms, with reopen at 369 ms. Compressed
+native files also reopen above 300 ms. RC20 has the same native payload sizes
+for each option and also exceeds the open budget. The native save and open
+measurements were taken at different system loads across the two releases, so
+the differences require further measurement.
+
+The complete weighted depth and interaction-fidelity assessment still requires
+native gestures and view navigation, broader visual fidelity, accessibility,
+dialog behavior, and generative-provider workflows. Persistence of added browser
+fonts across browser reloads is also outstanding. The historical weighted
+assessment below retains its date.
+
 ### Other changes now on main
 
 - The object context menu includes Expand and Expand Appearance
