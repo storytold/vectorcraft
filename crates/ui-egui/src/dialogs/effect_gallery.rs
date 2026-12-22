@@ -231,7 +231,10 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &Context) {
     let shown = dialogs.with(|host| {
         host.get_mut_by_id::<EffectGalleryDialog>(id).filter(|dialog| Arc::ptr_eq(&open.opening, &dialog.opening)).map(|dialog| {
             let visible = dialog.entries(true);
-            let asked = dialog.asked.take().map(|layer| (Arc::clone(&dialog.opening), layer));
+            let asked = dialog.asked.take().filter(|asker| dialog.asker_at(asker).is_some()).map(|asker| {
+                dialog.texturing = Some(asker);
+                Arc::clone(&dialog.opening)
+            });
             (dialog.preview_on && !visible.is_empty(), stack_batch_params(&visible), asked)
         })
     });
@@ -245,13 +248,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _: &Context) {
         app.status(why);
     }
     app.effect_dialogs.gallery = Some(open);
-    if let Some((opening, layer)) = asked {
-        ask_texture(app, id, opening, layer);
+    if let Some(opening) = asked {
+        ask_texture(app, id, opening);
     }
 }
 
-/// Load Texture follows `layer` within its gallery opening and drops the reply when either is gone.
-fn ask_texture(app: &mut VectorcraftApp, id: DialogId, opening: Arc<()>, layer: LayerId) {
+/// Load Texture follows the layer within its gallery opening while it keeps the filter that asked.
+fn ask_texture(app: &mut VectorcraftApp, id: DialogId, opening: Arc<()>) {
     effect::pick_texture(app, Owner::Free, move |app, _, fields| {
         let live = app.effect_dialogs.gallery.as_ref().is_some_and(|open| {
             Arc::ptr_eq(&opening, &open.opening) && app.session.documents().iter().any(|doc| (doc.uid, doc.reverts) == open.source)
@@ -262,7 +265,7 @@ fn ask_texture(app: &mut VectorcraftApp, id: DialogId, opening: Arc<()>, layer: 
         let Some(dialogs) = app.dialogs() else { return };
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<EffectGalleryDialog>(id).filter(|dialog| Arc::ptr_eq(&opening, &dialog.opening)) {
-                dialog.answer_texture(layer, fields);
+                dialog.answer_texture(fields);
             }
         });
     });
@@ -353,8 +356,8 @@ fn entries_of(layers: &[EffectLayer], index: &FilterIndex, visible_only: bool) -
         .collect()
 }
 
-/// The layer and filter that asked for a color.
-type ColorTarget = (LayerId, String);
+/// The layer and filter that asked.
+type Asker = (LayerId, String);
 
 /// The Effect Gallery on the dialog host: the framework's filter tree, settings and effect-layer stack over one
 /// [`FilterGallerySession`], with a preview of the visible layers and OK held for [`commit`].
@@ -370,12 +373,14 @@ pub(crate) struct EffectGalleryDialog {
     preview_on: bool,
     /// The batch OK filed; the app commits it and answers.
     held: HeldAnswer<Value>,
-    /// A Browse press waiting for the app's file dialog, with the layer it belongs to.
-    asked: Option<LayerId>,
+    /// A Browse press waiting for the app's file dialog, with the layer and filter that asked.
+    asked: Option<Asker>,
+    /// The layer the open file dialog answers, and the filter whose texture it loads.
+    texturing: Option<Asker>,
     /// A color swatch press waiting for the app's color picker, with the layer and filter that asked.
-    color_request: Option<(ColorTarget, ColorRequest)>,
+    color_request: Option<(Asker, ColorRequest)>,
     /// The layer the open color picker answers, and the filter whose color it picks.
-    coloring: Option<ColorTarget>,
+    coloring: Option<Asker>,
     /// The canvas the gallery previews on (from [`preview_canvas`]): the wheel still moves its view under the modal
     /// layer.
     canvas: Option<egui::Id>,
@@ -400,6 +405,7 @@ impl EffectGalleryDialog {
             preview_on: true,
             held: HeldAnswer::new(),
             asked: None,
+            texturing: None,
             color_request: None,
             coloring: None,
             canvas: preview_canvas(app),
@@ -412,9 +418,10 @@ impl EffectGalleryDialog {
         entries_of(&self.session.effects, &self.index, visible_only)
     }
 
-    /// Writes the picked texture into the layer `layer`, wherever it is now. A deleted layer takes nothing.
-    fn answer_texture(&mut self, layer: LayerId, fields: [(&'static str, FieldValue); 2]) {
-        let Some(at) = self.session.position(layer) else { return };
+    /// Writes the picked texture into the layer that asked while it still has its filter.
+    fn answer_texture(&mut self, fields: [(&'static str, FieldValue); 2]) {
+        let Some(asker) = self.texturing.take() else { return };
+        let Some(at) = self.asker_at(&asker) else { return };
         let Some(mut values) = self.session.effects.get(at).map(|effect| effect.fields.clone()) else { return };
         for (key, value) in fields {
             values.set(key, value);
@@ -428,20 +435,19 @@ impl EffectGalleryDialog {
             self.held.clear_refusal();
         }
         // A filter picked again later starts from its defaults, so a layer that lost its filter stops waiting.
-        if self.coloring_at().is_none() {
-            self.coloring = None;
-        }
+        [self.coloring, self.texturing] =
+            [self.coloring.take(), self.texturing.take()].map(|asker| asker.filter(|asker| self.asker_at(asker).is_some()));
     }
 
-    /// The index of the layer while it still has the filter that asked for a color.
-    fn color_target_at(&self, (layer, filter): &ColorTarget) -> Option<usize> {
+    /// The index of the layer while it still has the filter that asked.
+    fn asker_at(&self, (layer, filter): &Asker) -> Option<usize> {
         let at = self.session.position(*layer)?;
         self.session.effects.get(at).is_some_and(|effect| effect.filter == *filter).then_some(at)
     }
 
     /// The index of the layer the open color picker answers, while its filter still matches.
     fn coloring_at(&self) -> Option<usize> {
-        self.color_target_at(self.coloring.as_ref()?)
+        self.asker_at(self.coloring.as_ref()?)
     }
 
     /// Whether the gallery still takes the color of the picker it opened last: not once the layer that asked was
@@ -491,7 +497,7 @@ impl StackDialog for EffectGalleryDialog {
 
     fn show(&mut self, ui: &mut Ui, _: &DialogStack) -> Option<DialogResult<Value>> {
         let words = Env::of(ui).words::<CommonWords>();
-        let EffectGalleryDialog { open, catalog, index, session, selected, preview_on, held, asked, color_request, canvas, drawn_colors, .. } = self;
+        let EffectGalleryDialog { open, index, session, selected, preview_on, held, asked, color_request, canvas, drawn_colors, .. } = self;
         let canvas = *canvas;
         // The app accepted the held OK: this pass closes the dialog with it. A measuring run closes nothing.
         let finish = held.is_accepted() && !craft::ui::runtime::measure::active(ui.ctx());
@@ -552,7 +558,7 @@ impl StackDialog for EffectGalleryDialog {
                         .show(ui);
                         changes.extend(params.change);
                         if params.path.is_some() {
-                            pressed = Some(layer.id);
+                            pressed = Some((layer.id, layer.filter.clone()));
                         }
                         picking = params.pick_color.map(|request| ((layer.id, layer.filter.clone()), request));
                         let stack = EffectStack::new(effects, current, index).show(ui);
@@ -570,10 +576,6 @@ impl StackDialog for EffectGalleryDialog {
         if let Some(at) = picked_layer {
             *selected = at;
         }
-        let changed = !changes.is_empty();
-        for change in changes {
-            session.apply(change, &*catalog, selected);
-        }
         if asked.is_none() {
             *asked = pressed;
         }
@@ -581,15 +583,19 @@ impl StackDialog for EffectGalleryDialog {
         if picking.is_some() {
             *color_request = picking;
         }
+        let changed = !changes.is_empty();
+        for change in changes {
+            self.apply(change);
+        }
         if changed {
-            held.clear_refusal();
+            self.held.clear_refusal();
         }
         // OK files the batch for the app, which commits it before the dialog closes.
-        if shown.output.picked == Some(0) && !held.is_waiting() {
-            held.file(stack_batch_params(&entries_of(&session.effects, index, false)));
+        if shown.output.picked == Some(0) && !self.held.is_waiting() {
+            self.held.file(stack_batch_params(&self.entries(false)));
         }
         if finish && shown.output.closed == Some(CloseReason::Activated) {
-            return Some(held.finish().map_or(DialogResult::Cancel, DialogResult::Ok));
+            return Some(self.held.finish().map_or(DialogResult::Cancel, DialogResult::Ok));
         }
         shown.output.closed.map(|_| DialogResult::Cancel)
     }
@@ -612,7 +618,7 @@ impl StackDialog for EffectGalleryDialog {
     /// Takes the swatch press if the layer that asked is still in the stack with the same filter.
     fn take_color_request(&mut self) -> Option<ColorRequest> {
         let (target, request) = self.color_request.take()?;
-        self.color_target_at(&target)?;
+        self.asker_at(&target)?;
         self.coloring = Some(target);
         Some(request)
     }
@@ -659,6 +665,7 @@ impl StackDialog for EffectGalleryDialog {
         let selected = self.selected;
         let preview_on = self.preview_on;
         let coloring = self.coloring.clone();
+        let texturing = self.texturing.clone();
         let held = self.held.clone();
         for (field, value) in fields {
             if let Err(refusal) = self.set_json_field(ctx, field, value.clone()) {
@@ -666,6 +673,7 @@ impl StackDialog for EffectGalleryDialog {
                 self.selected = selected;
                 self.preview_on = preview_on;
                 self.coloring = coloring;
+                self.texturing = texturing;
                 self.held = held;
                 return Err(refusal);
             }
@@ -1178,7 +1186,8 @@ mod tests {
         assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
     }
 
-    /// A delayed Load Texture… reply follows its layer when it moves and is dropped when the layer or its gallery closes.
+    /// A delayed Load Texture… reply follows its layer when it moves. Deleting the layer, changing its filter, or
+    /// closing the gallery drops the reply.
     #[test]
     fn settings_load_texture_answers_into_the_gallery() {
         use vectorcraft_effects::pixel::{TEXTURE_IMAGE, texture};
@@ -1213,7 +1222,8 @@ mod tests {
             // The Texture row's Browse press, as the dialog's pass records it.
             app.dialogs().unwrap().with(|host| {
                 let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
-                dialog.asked = Some(dialog.session.effects[dialog.selected].id);
+                let layer = &dialog.session.effects[dialog.selected];
+                dialog.asked = Some((layer.id, layer.filter.clone()));
             });
             frame(app, &ctx);
             meanwhile(app);
@@ -1224,6 +1234,19 @@ mod tests {
         assert_eq!(ask(&mut app, 1, &|_| {}), [false, true], "the selected layer asked");
         assert_eq!(ask(&mut app, 0, &|app| set(app, &ctx, "move", json!({"from": 0, "to": 1}))), [false, true], "the layer that asked moved");
         assert_eq!(ask(&mut app, 1, &|app| set(app, &ctx, "delete", json!(true))), [false], "the layer that asked was deleted");
+        assert_eq!(
+            ask(&mut app, 1, &|app| set(app, &ctx, "filter", json!("distort.glass"))),
+            [false, false],
+            "the layer that asked has another filter"
+        );
+        assert_eq!(
+            ask(&mut app, 1, &|app| {
+                set(app, &ctx, "filter", json!("distort.glass"));
+                set(app, &ctx, "filter", json!("artistic.roughPastels"));
+            }),
+            [false, false],
+            "the layer that asked returned to its original filter"
+        );
         let reopen = |app: &mut VectorcraftApp| {
             assert!(app.dialogs().unwrap().with(|host| host.cancel_by_id(&ctx, id())));
             frame(app, &ctx);
@@ -1359,10 +1382,29 @@ mod tests {
         let picker = press_swatch(&mut panel);
         let ctx = panel.ctx().clone();
         let dialogs = panel.app().dialogs().unwrap();
-        let fields = [("filter".to_owned(), json!("artistic.roughPastels")), ("unknown".to_owned(), json!(true))];
+        let before_preview = dialogs.with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            dialog.held.refuse("Refused".into(), json!({"answer": "before"}));
+            dialog.preview_on
+        });
+        let fields = [
+            ("filter".to_owned(), json!("artistic.roughPastels")),
+            ("select".to_owned(), json!(1)),
+            ("preview".to_owned(), json!(!before_preview)),
+            ("unknown".to_owned(), json!(true)),
+        ];
 
         let refusal = dialogs.with(|host| host.set_json_fields(&ctx, id(), &fields)).unwrap_err();
         assert_eq!(refusal, "unknown field `unknown`");
+        dialogs.with(|host| {
+            let dialog = host.get_mut_by_id::<EffectGalleryDialog>(id()).unwrap();
+            assert_eq!(dialog.selected, 0);
+            assert_eq!(dialog.preview_on, before_preview);
+            assert!(dialog.held.refusal_blocks());
+            let (reason, answer) = dialog.held.refusal().expect("the held refusal survives");
+            assert_eq!(reason, &super::Label::from("Refused"));
+            assert_eq!(answer, &json!({"answer": "before"}));
+        });
 
         pick(&mut panel, picker, "#204060");
         assert_eq!(layer_colors(&panel), [Some("#204060".to_owned()), before[1].clone()]);
@@ -1381,8 +1423,15 @@ mod tests {
             dialog.color_request = Some((target.clone(), request.clone()));
             assert_eq!(dialog.take_color_request(), Some(request.clone()));
 
-            dialog.color_request = Some((target, request));
+            dialog.color_request = Some((target, request.clone()));
             dialog.set_json_field(&ctx, "filter", json!("artistic.roughPastels")).unwrap();
+            assert!(dialog.take_color_request().is_none());
+
+            dialog.set_json_field(&ctx, "filter", json!("artistic.neonGlow")).unwrap();
+            dialog.set_json_field(&ctx, "add", json!(true)).unwrap();
+            let layer = &dialog.session.effects[dialog.selected];
+            dialog.color_request = Some(((layer.id, layer.filter.clone()), request));
+            dialog.set_json_field(&ctx, "delete", json!(true)).unwrap();
             assert!(dialog.take_color_request().is_none());
         });
     }
@@ -1392,35 +1441,52 @@ mod tests {
     #[test]
     fn a_picked_color_follows_the_layer_that_asked() {
         let picked = Some("#204060".to_owned());
-        // The layers' colors, the filter's own color and whether the pick was refused, after `edits` under the picker.
-        let answer = |edits: &[(&str, Value)]| {
+        // The layers' colors and the filter's own color after `edits` under the picker.
+        let answer = |edits: &[(&str, Value)], refuses: bool| {
             let (mut panel, _) = two_neon_glows();
             let default = layer_colors(&panel)[1].clone();
             let picker = press_swatch(&mut panel);
             for (field, value) in edits {
                 set_in(&mut panel, field, value.clone());
             }
-            let params = json!({"dialog": picker.value().to_string()});
-            let refused = {
-                let app = panel.app();
-                app.dialogs().unwrap().with(|host| crate::dialogs::color_picker::check_confirm(&app, host, &params))
-            };
-            pick(&mut panel, picker, "#204060");
             let changed = "effect layer changed";
-            assert_eq!(panel.app().ui.status.contains(changed), refused.is_err(), "{}", panel.app().ui.status);
-            assert!(refused.as_ref().err().is_none_or(|reason| reason.contains(changed)), "{refused:?}");
-            (layer_colors(&panel), default, refused.is_err())
+            if refuses {
+                let picker_color = |panel: &crate::tests::panel_harness::Panel| {
+                    crate::tests::picks::open_dialogs(&panel.app())
+                        .into_iter()
+                        .find(|dialog| dialog.id == picker)
+                        .expect("the color picker stays open")
+                        .fields
+                        .expect("the picker has fields")["color"]
+                        .clone()
+                };
+                let before = picker_color(&panel);
+                assert_ne!(before, "#204060");
+                let picker_id = picker.value().to_string();
+                for (method, params) in [
+                    ("ui.dialog.confirm", json!({"dialog": picker_id})),
+                    ("ui.dialog.set", json!({"dialog": picker_id, "action": "confirm", "color": "#204060"})),
+                ] {
+                    let reply = crate::testing::control_reply(&mut panel.app(), method, params);
+                    assert_eq!(reply["ok"], false, "{reply}");
+                    assert!(reply["error"].as_str().is_some_and(|error| error.contains(changed)), "{reply}");
+                    assert_eq!(picker_color(&panel), before);
+                }
+            }
+            pick(&mut panel, picker, "#204060");
+            assert_eq!(panel.app().ui.status.contains(changed), refuses, "{}", panel.app().ui.status);
+            (layer_colors(&panel), default)
         };
         let filter = |key: &str| ("filter", json!(key));
 
-        let (colors, default, refused) = answer(&[("move", json!({"from": 0, "to": 1}))]);
-        assert_eq!((colors, refused), (vec![default, picked], false), "the layer that asked moved");
-        let (colors, default, refused) = answer(&[("delete", json!(true))]);
-        assert_eq!((colors, refused), (vec![default], true), "the layer that asked was deleted");
-        let (colors, default, refused) = answer(&[filter("artistic.roughPastels")]);
-        assert_eq!((colors, refused), (vec![None, default], true), "the layer that asked has another filter");
-        let (colors, default, refused) = answer(&[filter("artistic.roughPastels"), filter("artistic.neonGlow")]);
-        assert_eq!((colors, refused), (vec![default.clone(), default], true), "the layer that asked was reset");
+        let (colors, default) = answer(&[("move", json!({"from": 0, "to": 1})), ("select", json!(0))], false);
+        assert_eq!(colors, [default, picked], "the layer that asked moved");
+        let (colors, default) = answer(&[("delete", json!(true))], true);
+        assert_eq!(colors, [default], "the layer that asked was deleted");
+        let (colors, default) = answer(&[filter("artistic.roughPastels")], true);
+        assert_eq!(colors, [None, default], "the layer that asked has another filter");
+        let (colors, default) = answer(&[filter("artistic.roughPastels"), filter("artistic.neonGlow")], true);
+        assert_eq!(colors, [default.clone(), default], "the layer that asked was reset");
     }
 
     fn ownership_stack(app: &VectorcraftApp, ctx: &egui::Context) {

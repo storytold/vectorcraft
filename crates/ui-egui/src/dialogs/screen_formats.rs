@@ -32,6 +32,7 @@ use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::runtime::requests::ColorRequest;
 use craft::ui::text::TextField;
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::{self, ScreenSize};
 
 use super::export_for_screens::{NAMING_KEYS, drop_unread_screen_settings, editable_row, folders};
@@ -551,7 +552,15 @@ pub(crate) fn settings(
     drawn: Option<&DrawnColors>,
 ) -> Option<(&'static str, ColorRequest)> {
     let id = shown_format(fields);
-    let mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
+    let mut mine = fields.get("settings").and_then(|all| all.get(id)).and_then(Value::as_object).cloned().unwrap_or_default();
+    // The export takes a color in other forms too, such as an RGB array; the color rows read `"#rrggbb"` text.
+    for key in ["background", "matte"] {
+        if let Some(value) = mine.get_mut(key).filter(|value| !value.is_string())
+            && let Some(color) = color_value(value)
+        {
+            *value = json!(color.to_hex());
+        }
+    }
     let tiny = mine.get("profile").and_then(Value::as_str) == Some("tiny12");
     let params = match id {
         "svg" => svg_options::svg_params(svg_options::Mode::Export, true, tiny),
@@ -638,7 +647,8 @@ pub(crate) fn settings_write_cmyk(fields: &Map<String, Value>) -> bool {
     if !matches!(id, "jpg" | "tiff") {
         return false;
     }
-    // A model that is there and is not text, such as null, stands over the shared one and exports as RGB.
+    // A row's null model overrides the shared model and exports as RGB. The preview shows the picked color for
+    // both null and models the export refuses.
     let is_cmyk = |options: &Value| {
         let model = options.get("colorModel")?;
         Some(model.as_str().is_some_and(|model| model.eq_ignore_ascii_case("cmyk")))
@@ -658,6 +668,7 @@ mod tests {
     use super::*;
     use crate::tests::panel_harness::Panel;
     use craft::ui::contract::Role;
+    use craft::ui::dialog::{DialogId, OpenDialog, dialog_id};
     use egui::{Key, Modifiers};
 
     fn export_panel() -> Panel {
@@ -692,30 +703,74 @@ mod tests {
         panel.frame();
     }
 
-    /// A press of the Background Color swatch in Format Settings opens the color picker, and its OK writes the color
-    /// into the format that asked, though another format shows by then. The other formats keep their background.
+    fn press_swatch(panel: &mut Panel, label: &str) -> OpenDialog {
+        let screens = dialog_id(super::super::export_for_screens::KIND);
+        panel.click_role(label, Role::COLOR_WELL);
+        panel.frame();
+        crate::tests::picks::open_dialogs(&panel.app())
+            .into_iter()
+            .find(|dialog| dialog.parent == Some(screens))
+            .expect("the swatch opens a color picker over the dialog")
+    }
+
+    fn answer_picker(panel: &mut Panel, picker: DialogId, color: Option<&str>, confirm: bool) {
+        let ctx = panel.ctx().clone();
+        let dialogs = panel.app().dialogs().unwrap();
+        dialogs.with(|host| {
+            if let Some(color) = color {
+                host.set_json_field(&ctx, picker, "color", json!(color)).unwrap();
+            }
+            if confirm {
+                assert!(host.confirm_by_id(&ctx, picker), "the picker takes OK");
+            } else {
+                assert!(host.cancel_by_id(&ctx, picker), "the picker takes Cancel");
+            }
+        });
+        panel.frame();
+    }
+
+    /// The background picker writes to the format that asked, even if another format shows by then.
+    /// The matte picker changes only the matte on OK and keeps both colors on Cancel.
     #[test]
     fn format_settings_color_swatch_opens_the_color_picker_and_takes_its_color() {
-        use craft::ui::dialog::dialog_id;
-
         let mut panel = export_panel();
         let ctx = panel.ctx().clone();
         show_settings(&mut panel, "png", &[("background", "#804020")]);
-        let screens = dialog_id(super::super::export_for_screens::KIND);
-        panel.click_role("Background Color:", Role::COLOR_WELL);
-        panel.frame();
-        let open = crate::tests::picks::open_dialogs(&panel.app());
-        let picker = open.iter().find(|dialog| dialog.parent == Some(screens)).expect("the swatch opens a color picker over the dialog").id;
+        let picker = press_swatch(&mut panel, "Background Color:").id;
 
+        let screens = dialog_id(super::super::export_for_screens::KIND);
         let dialogs = panel.app().dialogs().unwrap();
         let jpg = fields_of_screens(&panel)["settings"]["jpg"].clone();
         dialogs.with(|host| host.set_json_field(&ctx, screens, "__settings", json!("jpg"))).unwrap();
-        dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#204060"))).unwrap();
-        assert!(dialogs.with(|host| host.confirm_by_id(&ctx, picker)), "the picker takes OK");
-        panel.frame();
+        answer_picker(&mut panel, picker, Some("#204060"), true);
         let settings = fields_of_screens(&panel)["settings"].clone();
         assert_eq!(settings["png"]["background"], "#204060");
         assert_eq!(settings["jpg"], jpg, "the format that shows now keeps its settings");
+
+        show_settings(&mut panel, "gif", &[("background", "#804020"), ("matte", "#406080")]);
+        let mut expected = fields_of_screens(&panel)["settings"].clone();
+        let picker = press_swatch(&mut panel, "Matte:").id;
+        answer_picker(&mut panel, picker, Some("#204060"), false);
+        assert_eq!(fields_of_screens(&panel)["settings"], expected);
+
+        let picker = press_swatch(&mut panel, "Matte:").id;
+        answer_picker(&mut panel, picker, Some("#204060"), true);
+        expected["gif"]["matte"] = json!("#204060");
+        assert_eq!(fields_of_screens(&panel)["settings"], expected);
+    }
+
+    #[test]
+    fn png_background_saved_as_rgb_opens_the_picker_at_that_color() {
+        let mut panel = export_panel();
+        let background = json!([1, 0, 0]);
+        set(&panel, "settings", json!({"png": {"background": background}}));
+        show_settings(&mut panel, "png", &[]);
+
+        let picker = press_swatch(&mut panel, "Background Color:");
+        assert_eq!(picker.fields.unwrap()["color"], "#ff0000");
+        assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], background);
+        answer_picker(&mut panel, picker.id, None, true);
+        assert_eq!(fields_of_screens(&panel)["settings"]["png"]["background"], "#ff0000");
     }
 
     /// The fields of Export for Screens, under a color picker too.
@@ -730,16 +785,31 @@ mod tests {
     #[test]
     fn format_settings_draw_the_printed_background_of_a_cmyk_format_only() {
         use crate::tests::panel_harness::previews_of;
-        use vectorcraft_color::Color;
+        use vectorcraft_color::{Color, cms};
 
         const VIVID: &str = "#0307fa";
         let vivid = Color::from_hex(VIVID).unwrap();
+        let assert_printed = |panel: &mut Panel| {
+            let profiles = vectorcraft_engine::cmd::colormgmt::doc_cms(&panel.app().session.active().unwrap().doc);
+            let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
+            let ink = profiles.lab_to_cmyk(cms::lab::srgb_to_lab(picked), profiles.settings().intent);
+            let bytes = ink.map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8);
+            let [c, m, y, k] = bytes.map(|byte| f32::from(byte) / 255.0);
+            let [r, g, b] = profiles.display_rgb(&Color::cmyk(c, m, y, k));
+            assert!(panel.shows_role("Background Color:", Role::COLOR_WELL));
+            assert_eq!(previews_of(panel, vivid), 0, "CMYK cannot hold the picked color");
+            assert_eq!(previews_of(panel, Color::rgb(r, g, b)), 1, "the swatch shows the printed color");
+        };
         let mut panel = export_panel();
+        show_settings(&mut panel, "tiff", &[("background", VIVID), ("colorModel", "cmyk")]);
+        assert_printed(&mut panel);
+        assert_eq!(fields(&panel)["settings"]["tiff"]["background"], VIVID);
+
         panel.app().run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
         show_settings(&mut panel, "png", &[("background", VIVID)]);
         assert_eq!(previews_of(&mut panel, vivid), 1, "PNG writes the picked color");
         show_settings(&mut panel, "jpg", &[("background", VIVID), ("colorModel", "cmyk")]);
-        assert_eq!(previews_of(&mut panel, vivid), 0, "a CMYK JPEG cannot hold the picked color");
+        assert_printed(&mut panel);
         show_settings(&mut panel, "jpg", &[("colorModel", "rgb")]);
         assert_eq!(previews_of(&mut panel, vivid), 1, "an RGB JPEG writes the picked color");
         assert_eq!(fields(&panel)["settings"]["jpg"]["background"], VIVID);
@@ -758,7 +828,9 @@ mod tests {
         assert!(check(cmyk.clone(), json!([{"format": "jpeg"}])));
         assert!(check(rgb.clone(), json!([row("cmyk")])));
         assert!(!check(cmyk.clone(), json!([row("rgb")])));
-        assert!(!check(cmyk, json!([{"format": "jpeg", "colorModel": null}])), "a null model exports as RGB");
+        assert!(!check(cmyk.clone(), json!([{"format": "jpeg", "colorModel": null}])), "a null model exports as RGB");
+        assert!(!check(cmyk.clone(), json!([row("unknown")])), "an unknown model shows the picked color");
+        assert!(!check(cmyk, json!([{"format": "jpeg", "colorModel": 1}])), "a numeric model shows the picked color");
         let png = json!({"__settings": "png", "formats": [{"format": "png", "colorModel": "cmyk"}]});
         assert!(!settings_write_cmyk(png.as_object().unwrap()), "PNG writes RGB");
         assert!(!check(rgb, json!([row("cmyk"), {"format": "jpg"}])), "the rows differ");
