@@ -11,7 +11,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, Document, Effect, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
+    AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
@@ -805,8 +805,7 @@ impl<'a> Scene<'a> {
         if n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(TRANSPARENCY);
         }
-        let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
+        if vectorcraft_effects::raster_effects_draw(n, true) {
             self.warn(RASTER_FX);
         }
     }

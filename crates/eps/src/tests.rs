@@ -578,20 +578,22 @@ fn transparency_is_written_opaque_with_a_warning() {
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
 }
 
-/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
-/// without one.
+/// A fill's raster effect is left out with a warning, and that of a hidden fill or one at 0%
+/// opacity, which draw nothing, without one.
 #[test]
-fn a_hidden_fills_raster_effect_gives_no_warning() {
-    for visible in [true, false] {
+fn a_hidden_or_clear_fills_raster_effect_gives_no_warning() {
+    for (visible, opacity) in [(true, 1.0), (false, 1.0), (true, 0.0)] {
         let d = doc_with(|d| {
             let mut n = red_rect(d);
             let fill = n.appearance.fill_mut().unwrap();
             fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
             fill.visible = visible;
+            fill.opacity = opacity;
             vec![n]
         });
         let out = export(&d, &opts(&d), None, None).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+        let warned = out.warnings.iter().any(|w| w.contains("raster effects"));
+        assert_eq!(warned, visible && opacity > 0.0, "visible {visible}, opacity {opacity}: {:?}", out.warnings);
     }
 }
 

@@ -8,7 +8,7 @@ use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
 use crate::pixel::{Light, StrokeDirection};
-use crate::{Carry, GeomContext, PixelFx, RasterFx, apply_geometry_carrying, bake_document, expand_outlined, raster_effects};
+use crate::{Carry, GeomContext, PixelFx, RasterFx, apply_geometry_carrying, bake_document, expand_outlined, raster_effects, raster_effects_draw};
 
 fn fx(id: &str, params: Value) -> Effect {
     Effect { id: id.into(), params, visible: true }
@@ -43,6 +43,25 @@ fn square(id: u64, effects: Vec<Effect>) -> Node {
     );
     n.appearance.effects = effects;
     n
+}
+
+/// Where the art draws nothing, or the fill the effects are on is at 0% opacity, a white Rasterize
+/// background still draws, and a blur does not.
+#[test]
+fn raster_effects_draw_without_art_only_for_a_white_background() {
+    let blur = || fx("blur.gaussian", json!({}));
+    let white = || fx("rasterize", json!({"background": "white"}));
+    for (effect, alone) in [(blur(), false), (white(), true)] {
+        let on_object = square(1, vec![effect.clone()]);
+        assert!(raster_effects_draw(&on_object, true), "{}", effect.id);
+        assert_eq!(raster_effects_draw(&on_object, false), alone, "{}", effect.id);
+        let mut on_fill = square(2, vec![]);
+        on_fill.appearance.fill_mut().unwrap().effects = vec![effect.clone()];
+        assert!(raster_effects_draw(&on_fill, true), "{}", effect.id);
+        assert_eq!(raster_effects_draw(&on_fill, false), alone, "{}", effect.id);
+        on_fill.appearance.fill_mut().unwrap().opacity = 0.0;
+        assert_eq!(raster_effects_draw(&on_fill, true), alone, "{}, fill at 0% opacity", effect.id);
+    }
 }
 
 #[test]

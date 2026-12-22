@@ -1296,6 +1296,59 @@ fn a_gradient_with_only_clear_stops_is_left_out() {
     }
 }
 
+/// A blending mode, clipping mask or raster effect is reported only for art that was written. Fills
+/// and strokes at 0% opacity are written, with that opacity, only from 2004; a gradient with only
+/// clear stops never is.
+#[test]
+fn the_look_of_art_that_is_left_out_gives_no_warning() {
+    use vectorcraft_color::{BlendMode, Gradient, GradientKind, GradientPaint, GradientStop};
+    let square = |d: &mut Document, fill, stroke| path(d, shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), fill, stroke, 1.0);
+    // One object, and one in a clipping group, each blended.
+    let blended = |d: &mut Document, mut n: Node| {
+        n.blend = BlendMode::Multiply;
+        let (clip, mut inner) = (square(d, Paint::None, Paint::None), n.clone());
+        inner.id = d.alloc_id();
+        let mut group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(inner)], clip: true });
+        group.blend = BlendMode::Multiply;
+        vec![n, group]
+    };
+    let clear_items = doc_with(|d| {
+        let mut n = square(d, Paint::solid(Color::BLACK), Paint::solid(Color::BLACK));
+        n.appearance.fill_mut().unwrap().opacity = 0.0;
+        n.appearance.stroke_mut().unwrap().opacity = 0.0;
+        blended(d, n)
+    });
+    let clear_gradients = doc_with(|d| {
+        let stop = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+        let gradient = Gradient::new(GradientKind::Linear, vec![stop(0.0), stop(1.0)]);
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        let n = square(d, paint.clone(), paint);
+        blended(d, n)
+    });
+    let clear_blurred_fill = doc_with(|d| {
+        let mut n = square(d, Paint::solid(Color::BLACK), Paint::solid(Color::BLACK));
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        fill.opacity = 0.0;
+        vec![n]
+    });
+    for (version, items_written) in [(DxfVersion::R12, false), (DxfVersion::R2000, false), (DxfVersion::R2004, true)] {
+        for group_blocks in [false, true] {
+            let run = |d: &Document| export(d, &DxfOptions { version, group_blocks, ..opts(d) }).unwrap();
+            for (name, d, written) in [("items", &clear_items, items_written), ("gradients", &clear_gradients, false)] {
+                let what = format!("{name}, {version:?}, blocks {group_blocks}");
+                let out = run(d);
+                assert_eq!(entities(&out).is_empty(), !written, "{what}: {:?}", kinds(&out));
+                for loss in ["blending modes", "clipping masks"] {
+                    assert_eq!(out.warnings.iter().any(|w| w.contains(loss)), written, "{what}, {loss}: {:?}", out.warnings);
+                }
+            }
+            let out = run(&clear_blurred_fill);
+            assert!(!out.warnings.iter().any(|w| w.contains("raster effects")), "{version:?}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// A text entity takes the color of its stroke when its fill is a gradient with only clear stops.
 #[test]
 fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {

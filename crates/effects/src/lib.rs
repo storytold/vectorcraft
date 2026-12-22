@@ -100,8 +100,8 @@ pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace};
 pub use placed::{draw_mask_art, effect_reach, place_from_file};
 pub use placement::pinned_gradient_item;
 pub use raster::{
-    RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, item_effects_in, outset, raster_effects, rasterize_stage, stage_maps,
-    staged_effects, without_geometry,
+    RASTERIZE, RasterFx, Rasterize, blend_mode, color_param, follow_items, item_effects_in, outset, raster_effects, raster_effects_draw,
+    rasterize_stage, stage_maps, staged_effects, without_geometry,
 };
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, add_instance_row_effects, add_instance_row_effects_to_parts, clip_region_path,

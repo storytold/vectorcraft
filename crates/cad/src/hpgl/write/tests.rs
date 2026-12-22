@@ -498,20 +498,21 @@ fn a_pattern_takes_the_color_of_its_first_visible_fill() {
     assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255]]);
 }
 
-/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
-/// without one.
+/// A fill's raster effect is left out with a warning, and that of a hidden fill or one at 0%
+/// opacity, which draw nothing, without one.
 #[test]
-fn a_hidden_fills_raster_effect_gives_no_warning() {
-    for visible in [true, false] {
+fn a_hidden_or_clear_fills_raster_effect_gives_no_warning() {
+    for (visible, opacity) in [(true, 1.0), (false, 1.0), (true, 0.0)] {
         let d = doc_with(|d| {
             let mut n = filled(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
             let fill = n.appearance.fill_mut().unwrap();
             fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
             fill.visible = visible;
+            fill.opacity = opacity;
             vec![n, stroked(d, line((70.0, 20.0), (150.0, 80.0)), Color::BLACK)]
         });
         let warnings = plot(&d, &opts(&d)).warnings;
-        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), visible, "{warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), visible && opacity > 0.0, "visible {visible}, opacity {opacity}: {warnings:?}");
     }
 }
 

@@ -641,8 +641,7 @@ impl<'a> Walk<'a> {
         if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
         }
-        let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
+        if vectorcraft_effects::raster_effects_draw(n, true) {
             self.warn(RASTER_FX);
         }
         match &n.kind {

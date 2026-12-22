@@ -563,6 +563,8 @@ pub(crate) struct Scene<'a> {
     setting_notes: Vec<String>,
     brushes: Option<Vec<vectorcraft_brush::Brush>>,
     extents: Option<[f64; 4]>,
+    /// How many points the entities written so far have placed: art that adds none wrote no entity.
+    points: u64,
     /// The opacity of the containers around the current object.
     opacity: f32,
     /// Symbols and brush art being written inside one another.
@@ -601,6 +603,7 @@ impl<'a> Scene<'a> {
             setting_notes: vec![],
             brushes: None,
             extents: None,
+            points: 0,
             opacity: 1.0,
             nest: 0,
             #[cfg(test)]
@@ -668,8 +671,9 @@ impl<'a> Scene<'a> {
         h
     }
 
-    /// A document point in drawing units, counted in the extents.
+    /// A document point in drawing units, counted in the extents and in [`Self::points`].
     fn pt(&mut self, p: Point) -> Point {
+        self.points += 1;
         let q = self.to_dxf * p;
         let e = self.extents.get_or_insert([q.x, q.y, q.x, q.y]);
         *e = [e[0].min(q.x), e[1].min(q.y), e[2].max(q.x), e[3].max(q.y)];
@@ -706,8 +710,8 @@ impl<'a> Scene<'a> {
         }
         if !left_out {
             stroke::note_baked_lobe_fallback(n);
-            self.note_losses(n);
         }
+        let points = self.points;
         let opacity = self.opacity;
         self.opacity *= n.opacity.clamp(0.0, 1.0);
         match &n.kind {
@@ -789,18 +793,22 @@ impl<'a> Scene<'a> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. } => {
                 let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
-                if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
-                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
-                }
+                let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
                 let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
+                }
+                if undistorted && self.points > points {
+                    self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                 }
             }
             // Ruler guides draw on screen only.
             NodeKind::RulerGuide { .. } => {}
         }
         self.opacity = opacity;
+        if !left_out {
+            self.note_losses(n, self.points > points);
+        }
     }
 
     /// A container's children; a clipping container's first child is its clipping path, which
@@ -810,9 +818,7 @@ impl<'a> Scene<'a> {
             children.iter().for_each(|c| self.node(c, false));
             return;
         };
-        if !self.left_out(1.0) {
-            self.warn(CLIPPING);
-        }
+        let points = self.points;
         let paint = first.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
@@ -823,6 +829,9 @@ impl<'a> Scene<'a> {
         rest.iter().for_each(|c| self.node(c, false));
         if let Some(s) = &paint.stroke {
             self.node(s, false);
+        }
+        if self.points > points {
+            self.warn(CLIPPING);
         }
     }
 
@@ -847,16 +856,16 @@ impl<'a> Scene<'a> {
         self.blocks.push(Block { name, record, begin, end, entities });
     }
 
-    /// Warn about what DXF can't hold in `n`'s look.
-    fn note_losses(&mut self, n: &Node) {
-        if n.blend != vectorcraft_color::BlendMode::Normal {
+    /// Warn about what DXF can't hold in `n`'s look, `written` being whether its art wrote any
+    /// entity: a look changes nothing in the drawing without one.
+    fn note_losses(&mut self, n: &Node, written: bool) {
+        if written && n.blend != vectorcraft_color::BlendMode::Normal {
             self.warn("blending modes are left out");
         }
-        if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
+        if written && n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn("opacity masks are left out");
         }
-        let raster = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
+        if vectorcraft_effects::raster_effects_draw(n, written) {
             self.warn("raster effects (shadows, glows, blurs, feathering) are left out");
         }
     }

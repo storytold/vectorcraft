@@ -17762,10 +17762,11 @@ effects images rendered at the document's raster effects resolution. The header'
 WMF flattens curves into polygons in 16-bit units behind a placeable header (1440 units an inch, fewer for pictures
 over about 22 inches); it has no clipping, transparency or gradients, so clipped art is written whole, images over
 white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. Transparent paths are
-written opaque in both formats, with a warning; objects, fills and strokes at 0% opacity, and gradients written as one
-colour whose every stop is at 0% opacity, draw nothing and are left out without one. When the picture
-would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image couldn't be decoded
-and is missing from the picture" once for all such images.
+written opaque in both formats, with a warning; objects, fills and strokes at 0% opacity, and gradients whose every
+stop is at 0% opacity, draw nothing and are left out without one, whatever their blending mode, clipping, shadows or
+blurs. An SVG filter or a Rasterize with a white background, which paint without art, still give one.
+When the picture would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image
+couldn't be decoded and is missing from the picture" once for all such images.
 
 `document.open` and `file.place` read `.emf` and `.wmf` (placeable or not) into one artboard, the picture's frame, and
 one layer: paths with their fills and strokes (pens become strokes with caps, joins and dashes), clipping groups,
