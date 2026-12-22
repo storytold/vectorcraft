@@ -611,7 +611,10 @@ A successful desktop collection export to a file is recorded as an Actions step 
 `documents` array of zero-based open drawing indices in face order, `path` and
 `acknowledgeLoss`. Without `documents`, it uses the open drawings of the active
 drawing's family. It returns the drawing indices in `documents` and the style
-of each face in `styles`.
+of each face in `styles`. While an action records, a call that writes a file at
+`path` is a step of the action; a call without `path`, or one that fails, is
+not. The step leaves out `documents`, so it exports the family of the drawing
+that is active when it plays.
 
 ### Font metadata
 
@@ -1403,7 +1406,8 @@ while a long call runs (#2165, #2171, #2172):
   removes a queued request or asks a running call to stop. **The canceled request
   gets no reply.** A running export, flatten, bake or render notices at its next checkpoint (between pages
   and artboards, between flattened groups, while drawing objects), returns, and writes nothing: the
-  document is exactly as it was and the engine is free for the next call. An unknown, finished or
+  document is exactly as it was and the engine is free for the next call. `object.pushTogether` checks
+  while it follows and places outlines, and once more before it moves anything. An unknown, finished or
   malformed `requestId` is ignored, and so is a cancel of `initialize`. A call without checkpoints
   (every ordinary edit is over in milliseconds) runs to its end, but its reply is dropped all the
   same. A headless PDF import checks for cancellation between pages and before opening the
@@ -14223,12 +14227,12 @@ negative value no two objects overlap by more than that.
 
 Objects in each other's way keep the order of their left (top) edges. An object that leans over another one stops
 just after the other's edge (0.001 pt), even when the outlines do not touch yet. The key object (`select.key`) stays
-where it is, and the others come to it from both sides. Without one the first object stays. Each object stops at the
-first outline in its way, whichever object that is. An object with nothing in its way stays where it is. Objects that
-overlap are pushed apart. An object without an outline, such as a clip group whose clipping region is empty, stays put
-and stops nothing. A path without paint still counts. When nothing has to move, no undo step is recorded. An object
-aligned to the pixel grid snaps to it after the move, as with Align and Distribute, so it can end up to half a point
-from the meeting point.
+where it is, and the others come to it from both sides. Without one, or when it has no outline, the first object with
+an outline stays. Each object stops at the first outline in its way, whichever object that is. An object with nothing
+in its way stays where it is. Objects that overlap are pushed apart. An object without an outline, such as a clip group
+whose clipping region is empty, stays put and stops nothing. A path without paint still counts. When nothing has to
+move, no undo step is recorded. An object aligned to the pixel grid snaps to it after the move, as with Align and
+Distribute, so it can end up to half a point from the meeting point.
 
 `bounds` is `"preview"` or `"geometric"`, and the Use Preview Bounds preference decides without it. Preview takes in
 strokes and geometry effects, and not shadows, glows or blurs. Type counts by its glyphs, a clip group by its clipping
@@ -14237,10 +14241,11 @@ count by their box. 3D art and brushed strokes count by their box with preview b
 bounds. An envelope, a compound shape or, with preview bounds, an object with a geometry effect that holds one of
 these members also counts by its own box. A selected object whose outline takes too much work to
 follow counts by its box. So does each part of an object that is nested too deep, while the rest of that object still
-counts by its outline. In both cases the reply includes a `warning` string, even when nothing moves.
+counts by its outline. In both cases the reply includes a `warning` string, even when nothing moves. The work of
+following all the objects and placing them is limited too. A selection that needs more is an error, and nothing moves.
 
-The command needs two or more objects selected whole: it is an error with anchor points selected, and selected ruler
-guides stay where they are. The General preference `alignPushTogether` (Show Push Together Buttons, off by default)
+The command needs two or more objects selected whole, and at least two of them with an outline: it is an error with
+anchor points selected, and selected ruler guides stay where they are. The General preference `alignPushTogether` (Show Push Together Buttons, off by default)
 adds its two buttons to the Align panel's Distribute Spacing row. They send the Distribute Spacing value. The field
 accepts only nonnegative values for objects, but a negative value entered for artboards is retained and sent. They
 are also the UI commands `align.pushTogetherVertical` and `align.pushTogetherHorizontal`, which work whether or not
@@ -23639,6 +23644,13 @@ Commands:
 - `addon.pathtools.shape.convert {ids?}` makes the selected plain closed paths that are rectangles, ellipses or
   polygons with equal sides and corners (stretched along their own axes at most) parametric shapes with the same
   outline. → `{ids}` (those converted).
+- `addon.pathtools.shape.reverseSlice {ids?}` swaps `sliceStart` and `sliceEnd` of each selected parametric shape that
+  is cut as a slice, so it keeps the part the slice left out, as one undo step. Other objects are skipped; with no
+  sliced shape among them the command is refused. → `{ids}` (those reversed).
+- `addon.pathtools.shape.duplicateReverseSlice {ids?}` copies each selected parametric shape that is cut as a slice
+  directly above itself and swaps the copy's `sliceStart` and `sliceEnd`, so the shape and its copy make up the whole
+  shape. The copies are selected, as one undo step. Other objects are skipped; with no sliced shape among them the
+  command is refused. → `{ids}` (the copies).
 - `addon.pathtools.commonTangents {tangents?, centerline?, connect?, curved?, radius?, gap?, reach?, keepOriginals?, ids?}` adds the common tangent lines of two convex closed
   paths (`ids`, or the two selected objects) as separate open paths: lines that touch both paths without crossing into
   either. `tangents`: `external` (both paths on the same side of the line), `internal` (lines that run between them)
