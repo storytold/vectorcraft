@@ -887,20 +887,21 @@ fn mojikumi_roman_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// document's custom sets, then the dialog that edits them.
 fn kinsoku_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let builtin = [(tl!("None"), "None", "none"), (tl!("Hard"), "Hard", "hard"), (tl!("Soft"), "Soft", "soft")];
-    let custom: Vec<String> = app.session.active().map(|st| st.doc.kinsoku_sets.iter().map(|k| k.name.clone()).collect()).unwrap_or_default();
+    let custom_sets = app.session.active().map(|st| st.doc.kinsoku_sets.clone());
+    let custom = custom_sets.as_ref().map(|sets| sets.as_slice()).unwrap_or_default();
     let mut entries: Vec<Entry<u32>> = builtin.iter().enumerate().map(|(i, s)| Entry::new(i as u32, s.0)).collect();
-    entries.extend(custom.iter().enumerate().map(|(i, name)| Entry::new((builtin.len() + i) as u32, name.clone())));
+    entries.extend(custom.iter().enumerate().map(|(i, set)| Entry::new((builtin.len() + i) as u32, set.name.clone())));
     let settings = entries.len() as u32;
     // A step over the closed field skips the dialog's row: it sets no value.
     entries.push(Entry::new(settings, tl!("Kinsoku Shori Settings…")).stepped(false));
     let current = shared_kinsoku_name(app)
-        .and_then(|n| builtin.iter().position(|s| s.1 == n).or_else(|| custom.iter().position(|c| *c == n).map(|i| builtin.len() + i)))
+        .and_then(|n| builtin.iter().position(|s| s.1 == n).or_else(|| custom.iter().position(|set| set.name == n).map(|i| builtin.len() + i)))
         .map(|i| i as u32);
     let Some(i) = pick_row(ui, tl!("Kinsoku Set"), "pa-kinsoku", &entries, current) else { return };
     if let Some((_, _, key)) = builtin.get(i as usize) {
         format(app, json!({"kinsoku": key}));
-    } else if let Some(name) = (i as usize).checked_sub(builtin.len()).and_then(|k| custom.get(k)) {
-        format(app, json!({"kinsoku": name}));
+    } else if let Some(set) = (i as usize).checked_sub(builtin.len()).and_then(|k| custom.get(k)) {
+        format(app, json!({"kinsoku": &set.name}));
     } else if i == settings {
         crate::menus::invoke(app, crate::dialogs::kinsoku_sets::COMMAND, json!({}));
     }
