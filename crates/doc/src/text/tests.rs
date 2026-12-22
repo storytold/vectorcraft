@@ -911,6 +911,38 @@ fn area_anchors_move_in_document_space() {
     assert_eq!(t, before);
 }
 
+/// The bounds of area type and type on a path that their transform turns or slants are those of
+/// their frame or path on the document, not their own box turned or slanted.
+#[test]
+fn transformed_type_bounds_follow_its_frame_or_path() {
+    let mut t = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+    let diagonal = PathData::new(vec![craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 100.0)], false)]);
+    let triangle = PathData::new(vec![craft_geom::SubPath::polyline(&[Point::ZERO, Point::new(100.0, 0.0), Point::new(0.0, 100.0)], true)]);
+    // A curve, and a lone anchor off to its side.
+    let (start, end) = (Point::ZERO, Point::new(100.0, 100.0));
+    let curve =
+        [craft_geom::Anchor::with_handles(start, start, Point::new(100.0, 0.0)), craft_geom::Anchor::with_handles(end, Point::new(0.0, 100.0), end)];
+    let lone = craft_geom::SubPath::new(vec![craft_geom::Anchor::corner(Point::new(100.0, 0.0))], false);
+    let curve = PathData::new(vec![craft_geom::SubPath::new(curve.to_vec(), false), lone]);
+    let on_path = |path| TextKind::OnPath { path, start: 0.0, end: None };
+    let kinds = [on_path(diagonal), on_path(curve), TextKind::Area { frame: triangle }];
+    // Turned, and slanted along one axis or the other.
+    let turns =
+        [Affine::rotate(std::f64::consts::FRAC_PI_4), Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]), Affine::new([1.0, 0.5, 0.0, 1.0, 0.0, 0.0])];
+    for kind in kinds {
+        t.kind = kind;
+        for xf in turns {
+            t.xf = xf;
+            let (bounds, drawn) = (t.bounds().unwrap(), t.type_path_outline().unwrap().bounds().unwrap());
+            let off = [bounds.x0 - drawn.x0, bounds.y0 - drawn.y0, bounds.x1 - drawn.x1, bounds.y1 - drawn.y1];
+            assert!(off.iter().all(|v| v.abs() < 1e-9), "{xf:?}: {bounds:?}, not {drawn:?}");
+        }
+        // A move and a scale carry the box as it is.
+        t.xf = Affine::translate((10.0, 20.0)) * Affine::scale_non_uniform(2.0, 3.0);
+        assert_eq!(t.bounds(), Some(Rect::new(10.0, 20.0, 210.0, 320.0)));
+    }
+}
+
 /// Type on an open path may start before the path's start: the start is kept, saved and read back,
 /// while the start bracket stays at the path's start. On a closed path, and for a start that is not
 /// finite, the start is the start bracket as before.

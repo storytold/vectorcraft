@@ -29,6 +29,11 @@ impl PartialEq for KeptPatterns {
 }
 
 impl KeptPatterns {
+    /// Whether a paint or template has been chosen, even when it kept the same visible value.
+    pub fn has_choices(&self) -> bool {
+        self.fill.choices != 0 || self.stroke.choices != 0 || self.template.choices != 0
+    }
+
     /// The fill (`fill`) or stroke was chosen anew: no kept pattern replaces it. What is kept for the
     /// template stays, as a chosen fill or stroke never repaints the template's rows.
     fn chosen(&mut self, fill: bool) {

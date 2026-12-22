@@ -161,6 +161,7 @@ use vectorcraft_engine::cmd::color_value;
 use vectorcraft_engine::cmd::fileio::builtin_open_filters;
 use vectorcraft_engine::cmd::swatchlib;
 
+use super::color_context::OwnerProfiles;
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
@@ -383,8 +384,10 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     snap(app, &d, &mut rs);
     d.fields.insert("rows".into(), Value::Array(rs));
     let dialog = RecolorDialog::new(app, d);
+    let profiles = dialog.profiles.clone();
     let options = HeldOptions { cancel: Some(Box::new(cancelled)), ..HeldOptions::default() };
     let id = open_held_with(app, dialog, confirm, options).ok_or("no window to show Recolor Artwork in")?;
+    app.color_dialogs.bind(id, document, profiles);
     app.color_dialogs.recolor = Some(Open { id, document, reverts, preview: LivePreview::default(), preview_selection: None });
     Ok(Value::Null)
 }
@@ -1739,7 +1742,9 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             let group_action = d.fields.fields.remove(GROUP_ACTION).is_some();
             let save_group = d.fields.fields.remove(SAVE_GROUP).is_some();
             let library = std::mem::take(&mut d.filed.library).then(|| Arc::clone(&d.opening));
-            Some((library, group_action || save_group))
+            // A picker opened now could not give its color to the row, so its double-click is not kept for later either.
+            let picker = d.filed.picker.take().is_some();
+            Some((library, group_action || save_group || picker))
         });
         if let Some((library, action_refused)) = requests {
             if let Some(opening) = library {
@@ -2040,6 +2045,8 @@ pub(crate) struct RecolorDialog {
     /// The canvas of the window the dialog opened in, where the dialog previews: the wheel still moves its view under
     /// the modal layer.
     canvas: Option<egui::Id>,
+    /// The profiles the dialog shows the document's colors through.
+    profiles: OwnerProfiles,
 }
 
 impl RecolorDialog {
@@ -2061,6 +2068,7 @@ impl RecolorDialog {
             picked_swatch: None,
             picked_row: None,
             theme_tool: edit_tab::ThemePickTool::default(),
+            profiles: OwnerProfiles::of_active(app),
         }
     }
 
@@ -2192,7 +2200,7 @@ impl StackDialog for RecolorDialog {
 
     fn show(&mut self, ui: &mut Ui, stack: &DialogStack) -> Option<DialogResult<Fields>> {
         let covered = stack.has_child(self.id);
-        self.shown(ui, covered)
+        self.profiles.clone().scoped(|| self.shown(ui, covered))
     }
 
     /// OK as its button gives it: the fields are filed for the app, which answers none until it has
@@ -2514,9 +2522,11 @@ fn assign_tab(
                 }
             }
             RowEdit::Hex(i, c) => {
-                if let (Some(r), Some(new)) = (rows.get_mut(i), Color::from_hex(&c.to_hex())) {
+                if let Some(r) = rows.get_mut(i) {
+                    // The field shows and takes display colors, and the row keeps its color model.
+                    let Rgba([red, green, blue, _]) = c;
                     let to = to_color(r).unwrap_or_default();
-                    set_to(r, &keep_model(to, new));
+                    set_to(r, &to.showing([red, green, blue].map(|v| f32::from(v) / 255.0)));
                     changed = true;
                 }
             }
@@ -4895,6 +4905,40 @@ mod tests {
         rc.frame();
         let r = rc.rows()[0].clone();
         assert_eq!(r[SWATCH], json!({"name": "Ink", "library": "document"}), "an unchanged row takes the answer: {r}");
+    }
+
+    /// A row's Color Picker over a CMYK document draws an out-of-gamut swatch as its nearest CMYK color, and over an RGB
+    /// document as it is.
+    #[test]
+    fn a_rows_picker_draws_a_cmyk_documents_swatches_as_they_print() {
+        use craft::color_ui::ui::ColorPickerDialog;
+
+        if !crate::testing::in_own_process("dialogs::recolor::tests::a_rows_picker_draws_a_cmyk_documents_swatches_as_they_print") {
+            return;
+        }
+
+        for mode in ["cmyk", "rgb"] {
+            let mut app = app(100);
+            app.run("file.documentColorMode", json!({"mode": mode})).unwrap();
+            app.run("swatch.new", json!({"name": "Vivid", "color": "#0307fa", "keepModel": true})).unwrap();
+            square(&mut app, 10.0, "#808080");
+            app.run("select.all", json!({})).unwrap();
+            let mut rc = opened(app, json!({"colors": 1}));
+            rc.settled();
+            rc.with_dialog(|_, d| d.color_request = Some(ColorRequest::new("0", Srgba { r: 0.5, g: 0.5, b: 0.5, a: 1.0 }))).unwrap();
+            rc.frame().frame();
+            let id = rc.host(|host, _| host.get::<ColorPickerDialog>().map(StackDialog::id)).flatten().unwrap();
+            rc.host(|host, ctx| host.set_json_field(ctx, id, "swatches", json!(true))).unwrap().unwrap();
+            rc.settled();
+            let vivid = Color::rgb8(3, 7, 250);
+            let printable = crate::panels::color::printable_color(true, vivid);
+            let shapes = rc.frame_shapes();
+            let drawn = |color: &Color| {
+                let ink = crate::panels::c32(color);
+                shapes.iter().any(|s| matches!(s, egui::Shape::Rect(rect) if rect.fill == ink))
+            };
+            assert_eq!((drawn(&printable), drawn(&vivid)), (mode == "cmyk", mode == "rgb"), "{mode}");
+        }
     }
 
     /// A Color Picker reopened over a row picked from a spot swatch answers the color it opened with

@@ -77,6 +77,7 @@ pub(crate) fn graph_dialog(app: &mut VectorcraftApp, id: &str) -> Result<Value, 
 /// Runs a UI action, opening its dialog when it needs input. Menu, shortcut, and palette callers check availability
 /// before dispatch. A panel can edit a covered document and bring it back into view.
 pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
+    let id = if id == "file.recentFiles" { "app.home" } else { id };
     if waits_for_ime(app, id) {
         return;
     }
@@ -149,7 +150,7 @@ pub fn invoke(app: &mut VectorcraftApp, id: &str, p: Value) {
                 p["id"] = json!(text.0);
                 p["start"] = json!(a.min(b));
                 p["end"] = json!(a.max(b));
-                let before = app.session.active().map_or(0, |st| story_start(&st.doc, text));
+                let before = app.session.active().map_or(0, |st| story_start(crate::panels::character::command_text_doc(st), text));
                 case_selection = Some((text, a.min(b), before));
             }
             Ok(_) => {}
@@ -450,15 +451,15 @@ fn open_view_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
 fn open_repeat_dialog(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
     // Radial, Grid and Mirror with Preferences › General › Repeat › Open Repeat Options After Making
     // a Repeat: the repeat is made, then Repeat Options opens on it. Cancel undoes a standalone make.
-    // Params other than null and an empty object go to the command as they do with the preference off.
+    // The Nest Repeat menu also makes a repeat with defaults. Other explicit params go to the command as before.
     if matches!(id, "object.repeat.radial" | "object.repeat.grid" | "object.repeat.mirror")
         && app.session.prefs.repeat_options_on_make
-        && (p.is_null() || p.as_object().is_some_and(|o| o.is_empty()))
+        && (p.is_null() || p.as_object().is_some_and(|o| o.is_empty() || (o.len() == 1 && o.get("nest").and_then(Value::as_bool) == Some(true))))
     {
         crate::dialogs::command::cancel_open_preview(app);
         let before = crate::dialogs::command::standalone_undo_step(app);
         let journal_start = app.session.journal.len();
-        let made = match app.run(id, json!({})) {
+        let made = match app.run(id, if p.is_null() { json!({}) } else { p.clone() }) {
             Ok(result) => result["id"].as_u64(),
             Err(e) => {
                 app.status(e);
@@ -682,6 +683,27 @@ mod tests {
             assert_eq!(targets.len(), 1);
             assert_eq!(fields[field], value, "{command}");
         }
+    }
+
+    #[test]
+    fn nest_repeat_menu_wraps_the_existing_repeat_and_opens_options() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({})).unwrap();
+        let rect = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("select.set", json!({"ids": [rect["id"]]})).unwrap();
+        let nest = json!({"nest": true});
+        assert_eq!(crate::menus::shown_state(&app, "object.repeat.grid", &nest).map(|s| s.0), Some(false));
+        let radial = app.run("object.repeat.radial", json!({"instances": 3})).unwrap();
+        assert_eq!(crate::menus::shown_state(&app, "object.repeat.grid", &nest).map(|s| s.0), Some(true));
+        app.run("prefs.set", json!({"key": "repeatOptionsOnMake", "value": true})).unwrap();
+        crate::menus::invoke(&mut app, "object.repeat.grid", nest);
+        assert_eq!(app.command_dialog.label(), Some("Repeat Options"));
+        let targets = vectorcraft_engine::cmd::selected_repeats(&app.session);
+        assert_eq!(targets.len(), 1);
+        let node = app.session.active().unwrap().doc.node(targets[0]).unwrap();
+        let vectorcraft_doc::NodeKind::Repeat(spec) = &node.kind else { panic!("the outer repeat is live") };
+        assert!(matches!(spec.kind, vectorcraft_doc::RepeatKind::Grid { .. }));
+        assert_eq!(spec.source[0].id.0, radial["id"].as_u64().unwrap());
     }
 
     #[test]

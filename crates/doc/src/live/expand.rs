@@ -55,6 +55,9 @@ pub struct Hooks<'a> {
     /// A clip group whose clipping path is type, as its glyph clip with the type's paint as
     /// separate art, before an envelope maps it (`None` when it has no such clip).
     pub separate_clip: Outliner<'a>,
+    /// Mark the groups that hold the copies of distorted Repeaters
+    /// ([`crate::NodeExtras::repeater_copies`]).
+    pub mark_repeater_copies: bool,
 }
 
 impl Hooks<'_> {
@@ -95,7 +98,7 @@ pub fn affine_near(f: &dyn Fn(Point) -> Point, p: Point, eps: f64) -> Affine {
 
 /// How deep hooks may nest art inside art (symbols in symbols, envelopes in envelopes) before
 /// the rest is left as it is: a file can make a symbol contain itself.
-const MAX_HOOK_DEPTH: u32 = 16;
+pub const MAX_HOOK_DEPTH: u32 = 16;
 
 /// How an envelope pushes art through its point map.
 #[derive(Clone, Copy)]
@@ -679,6 +682,9 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
                 && let [group] = art.as_mut_slice()
             {
                 group.id = n.id;
+                if hooks.mark_repeater_copies {
+                    group.extras_mut().repeater_copies = true;
+                }
             }
             art
         }
@@ -908,6 +914,15 @@ std::thread_local! {
     /// What is left of [`MAX_GENERATED`] for the evaluation running on this thread; `None` outside
     /// one.
     static GENERATED_LEFT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// How often [`Generating::charge`] has refused objects on this thread.
+    static GENERATION_REFUSALS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How often live evaluation on this thread has left art out because it would make more objects
+/// than its budget takes. A caller compares the count before and after an evaluation to learn
+/// whether the art is complete.
+pub fn generation_refusals() -> u64 {
+    GENERATION_REFUSALS.get()
 }
 
 std::thread_local! {
@@ -997,20 +1012,21 @@ impl Generating {
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
-        if !PlacementBudget::reserve(n) {
-            return false;
-        }
-        match GENERATED_LEFT.get() {
-            None => true,
-            Some(left) => {
-                GENERATED_LEFT.set(Some(left.saturating_sub(n)));
-                if n > left {
-                    PlacementBudget::refuse();
-                    return false;
+        let fits = PlacementBudget::reserve(n)
+            && match GENERATED_LEFT.get() {
+                None => true,
+                Some(left) => {
+                    GENERATED_LEFT.set(Some(left.saturating_sub(n)));
+                    if n > left {
+                        PlacementBudget::refuse();
+                    }
+                    n <= left
                 }
-                true
-            }
+            };
+        if !fits {
+            GENERATION_REFUSALS.set(GENERATION_REFUSALS.get().wrapping_add(1));
         }
+        fits
     }
 }
 

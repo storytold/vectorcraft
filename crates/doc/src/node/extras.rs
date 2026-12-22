@@ -5,6 +5,44 @@ use super::opacity::OpacityMask;
 use super::{Node, NodeId, PathData};
 use craft_geom::{Affine, Point};
 
+/// The clipping child and separated paint excluded from its parent's geometry effects.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClipPaintBounds {
+    pub clip: NodeId,
+    #[serde(deserialize_with = "super::wire::counted_list")]
+    pub paint: Vec<NodeId>,
+}
+
+impl ClipPaintBounds {
+    /// Whether this child supplies paint without enlarging the clipping bounds.
+    pub fn excludes(&self, id: NodeId) -> bool {
+        id != self.clip && self.paint.contains(&id)
+    }
+
+    /// A plain group made solely of separated paint contributes no new reference geometry.
+    /// The original paint IDs remain the source of truth. If ordinary art enters the group,
+    /// it becomes a normal measured group, and ungrouping retains the original paint exclusions.
+    pub fn excludes_node(&self, node: &Node) -> bool {
+        if node.id == self.clip {
+            return false;
+        }
+        self.excludes(node.id)
+            || matches!(node.kind, NodeKind::Group { clip: false, .. })
+                && node.children().is_some_and(|children| !children.is_empty() && children.iter().all(|child| self.excludes_node(child)))
+    }
+
+    /// Match the clipping child and separated paint to their reassigned IDs.
+    pub fn rename(&mut self, renamed: &std::collections::HashMap<NodeId, NodeId>) {
+        let rename = |id: &mut NodeId| {
+            if let Some(new) = renamed.get(id) {
+                *id = *new;
+            }
+        };
+        rename(&mut self.clip);
+        self.paint.iter_mut().for_each(rename);
+    }
+}
+
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -44,6 +82,11 @@ pub struct NodeExtras {
     /// The group holds the glyph outlines of type. Geometry effects that reshape it move and scale
     /// the placed gradients in it with the outlines.
     pub type_outlines: bool,
+    /// The group holds the art of one inline graphic in a group of type's glyph outlines
+    /// ([`Self::type_outlines`]): effects on the type measure its letters without it, its placed
+    /// gradients follow its own paths, and Outline view draws it hollow. Documents do not save
+    /// this flag.
+    pub inline_art: bool,
     /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
     /// live type, as generated art can make it: Outline view draws it hollow while the glyph
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
@@ -167,6 +210,8 @@ pub struct NodeExtras {
     /// apart and put its members back where it was. Groups with settings of their own, or without
     /// this mark (such as imported ones), stay as plain groups after Release.
     pub clip_wrapper: bool,
+    /// The frame and strokes excluded from geometry bounds when clipping type becomes outlines.
+    pub clip_paint_bounds: Option<Box<ClipPaintBounds>>,
     /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
@@ -185,6 +230,10 @@ pub struct NodeExtras {
     /// path's effects draw (a path keeps it in its kind). Read and set with
     /// [`Node::is_clipping_path`] and [`Node::set_clipping_path`]. Files don't write it.
     pub clipping: bool,
+    /// The group holds the copies of a distorted Repeater and carries its boundary's effects. Only
+    /// art expanded with [`crate::live::Hooks::mark_repeater_copies`] has the mark; documents do not
+    /// save it.
+    pub repeater_copies: bool,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -202,6 +251,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     series_index: None,
     graph_design_art: false,
     type_outlines: false,
+    inline_art: false,
     converted_type: false,
     outlined_text_stroke: false,
     pixelated: false,
@@ -241,10 +291,12 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clip_pieces: false,
     clip_intersect: false,
     clip_wrapper: false,
+    clip_paint_bounds: None,
     image_quad: None,
     embedded_profile: false,
     generated: None,
     clipping: false,
+    repeater_copies: false,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

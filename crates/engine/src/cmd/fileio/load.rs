@@ -1015,6 +1015,27 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                     }),
                 }
             })?;
+            // An AI file may advertise editing data that was not restored. Apply the opt-in
+            // PDF default only after that restoration attempt, using the actual PDF glyphs.
+            let fallback_text = recovery_opts.text_as_for(format.id, false);
+            if format.id == "ai"
+                && editor_copy
+                && !editing_data
+                && !read.2
+                && fallback_text != text_as
+                && let Ok(o) = &opened
+            {
+                let fallback = LoadOptions { text_as: fallback_text, ..recovery_opts.clone() };
+                let imported = super::pdfimport::import(bytes, o, &fallback, true)?;
+                read.0 = imported.document;
+                read.1.retain(|warning| !vectorcraft_text::UnavailableFonts::is_note(warning));
+                for warning in imported.warnings {
+                    if !read.1.contains(&warning) {
+                        read.1.push(warning);
+                    }
+                }
+                text_as = fallback_text;
+            }
             // The type read from the editing copy names its own fonts, which can differ from those the
             // PDF part's import noted.
             if editing_data {
@@ -1377,7 +1398,7 @@ pub fn read_for_open_asking(
     } else {
         match super::importer::pick(name, bytes, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
-            Some(plugin) => (super::importer::load(name, bytes, &plugin, p)?, opts.color_mode),
+            Some(plugin) => (super::importer::load(name, bytes, path.as_deref(), &plugin, p)?, opts.color_mode),
             // The color mode `p` asks for converts the colors after the policies did, through the
             // profiles the document keeps.
             None => (text_or_load(name, bytes, p, &LoadOptions { color_mode: None, ..opts.clone() })?, opts.color_mode),

@@ -34,7 +34,14 @@ use crate::dialogs::three_d_materials as materials;
 pub(crate) mod handles;
 pub(crate) use handles::FrameKey;
 mod material_library;
+#[cfg(not(target_arch = "wasm32"))]
+mod material_source;
 pub(crate) mod raster;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn poll_material_source(app: &mut VectorcraftApp) {
+    material_source::poll(app);
+}
 
 /// The panel's id (`window.panel`).
 pub const ID: &str = "threeD";
@@ -448,7 +455,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         return;
     };
     let (params, fields) = rows(app, &t);
-    let out = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone())).show(ui);
+    let rows = ParamRows::new(tl!("3D and Materials"), &params, Bind::given(fields.clone()));
+    let out = crate::panels::color::printed_rows(rows, crate::panels::color::cmyk_document(app)).show(ui);
     apply(app, &params, &fields, &out.events);
     let mut edit_bevels = false;
     let mut action = None;

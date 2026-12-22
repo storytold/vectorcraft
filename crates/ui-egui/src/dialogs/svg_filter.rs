@@ -141,9 +141,7 @@ enum Kind {
 struct Rows(Vec<(String, Kind)>);
 
 impl Rows {
-    fn of(fields: &DialogFields) -> Rows {
-        let (entries, defaults) = listed_entries(fields);
-        let missing = text(fields, MISSING);
+    fn of(entries: Vec<(String, bool)>, defaults: usize, missing: String) -> Rows {
         let mut rows = Vec::new();
         if !missing.is_empty() {
             rows.push((missing, Kind::Missing));
@@ -183,9 +181,11 @@ fn pressed(ui: &mut egui::Ui, label: &'static str, enabled: bool) -> bool {
 
 /// The list and its buttons. A button sets `__action` for [`pump`], which has the app.
 fn list_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut craft::ui::patterns::form_dialogs::CustomContext) -> egui::Response {
-    let rows = Rows::of(fields);
-    let (entries, _) = listed_entries(fields);
+    let (entries, defaults) = listed_entries(fields);
     let selected = text(fields, SELECTED);
+    let chosen = entries.iter().find(|(name, _)| *name == selected).map(|(_, default)| *default);
+    let held = entries.iter().filter(|(_, default)| !default).count();
+    let rows = Rows::of(entries, defaults, text(fields, MISSING));
     let editing = text(fields, EDITING);
     let idle = editing.is_empty();
     let mut selection = if selected.is_empty() {
@@ -214,8 +214,6 @@ fn list_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut craft::ui::p
                 edit = Some(key);
             }
         }
-        let chosen = entries.iter().find(|(name, _)| *name == selected);
-        let held = entries.iter().filter(|(_, default)| !default).count();
         Row::new().show(ui, |ui, _| {
             if pressed(ui, tl!("New"), idle && held < SvgFilter::MAX) {
                 action = Some("new");
@@ -224,7 +222,7 @@ fn list_row(ui: &mut egui::Ui, fields: &mut DialogFields, _cx: &mut craft::ui::p
                 action = Some("edit");
             }
             // A default the document holds no copy of has nothing to delete.
-            if pressed(ui, tl!("Delete"), idle && chosen.is_some_and(|(_, default)| !default)) {
+            if pressed(ui, tl!("Delete"), idle && chosen == Some(false)) {
                 action = Some("delete");
             }
             if pressed(ui, tl!("Import…"), idle) {

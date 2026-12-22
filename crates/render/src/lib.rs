@@ -25,7 +25,11 @@ pub use renderer::RegionSample;
 mod live;
 mod lru;
 mod paint;
-pub use fx::{draws_transparent_bitmap, rasterize_band_fallbacks, without_rasterize_band_fallbacks};
+pub use fx::{
+    band_fallback_image_lost, band_fallbacks_given, draws_transparent_bitmap, give_band_fallbacks, holds_band_fallback,
+    leave_out_band_fallback_images, rasterize_band_fallbacks, tracks_band_fallback_images, with_band_fallback_images,
+    without_rasterize_band_fallbacks,
+};
 pub use paint::{decode_failures, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
@@ -47,7 +51,7 @@ use ink::Ink;
 use lru::FrameCache;
 
 pub use brush_fx::instance_art;
-pub use changed::{Changed, changed, placed_area, view_pixels};
+pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_area, view_pixels};
 pub use effects::stroke::width_outline;
 pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
@@ -211,6 +215,8 @@ pub struct Renderer {
     /// a byte budget, and swept by frame, so the outlines of type that changes in every frame go
     /// within a few frames.
     char_strokes: FrameCache<StrokeKey, (std::sync::Weak<TextGeom>, Arc<BezPath>)>,
+    /// Expanded strokes of kept live-effect geometry, with a weak reference to the exact path.
+    effect_strokes: FrameCache<frame::EffectStrokeKey, (std::sync::Weak<BezPath>, Arc<BezPath>)>,
     /// The node being drawn on the plain-path fast path, or the path of brush art being drawn
     /// ([`Self::draw_brush_pieces`]): the owner of cached stroke outlines.
     cur: Option<Arc<Node>>,
@@ -351,6 +357,9 @@ pub struct Renderer {
     offscreen_budget: u64,
     /// Objects the symbol instances drawn in this frame held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What the draws of the raster being made asked of the symbol and band allowances
+    /// ([`fx::WorkAsked`]).
+    work_asked: fx::WorkAsked,
     /// The status of a Rasterize band draw in progress.
     rasterize_band: Option<RasterizeBand>,
     /// The current band draws into a nested Rasterize image on its fixed grid.
@@ -363,6 +372,9 @@ pub struct Renderer {
     banded_pixels: u64,
     /// Groups drawn twice (blending with their backdrop) that hold what is being drawn.
     twice_drawn: u32,
+    /// Knockout elements drawn once per pass that hold what is being drawn (see
+    /// [`Self::draw_knockout`]).
+    knockout_passes: u32,
     /// What clipping paths paint, per clipping path (see [`Self::clip_paint_of`]).
     clip_paints: FrameCache<usize, ClipPaintEntry>,
     /// Gradients along or across strokes (see [`Self::fill_path_gradient`]), keyed by
@@ -437,6 +449,8 @@ pub struct Renderer {
     /// image by image ([`FrameStats::stacks_deferred`]) and made in the frames after.
     stack_work: u64,
     stack_budget: u64,
+    /// The [`Self::stack_work`] each frame starts with ([`Self::set_stack_spent`], 0 unless set).
+    stack_spent: u64,
     /// How many times the key of a stacked image's pixels was looked up ([`Self::stack_member_key`]).
     #[cfg(test)]
     stack_member_keys: usize,

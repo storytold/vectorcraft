@@ -102,6 +102,10 @@ fn dialog_width_share(ctx: &egui::Context) -> f32 {
 }
 
 impl Session {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        self.source.map(|(uid, _)| (self.id, uid))
+    }
+
     fn is_current_drawing(&self, app: &VectorcraftApp) -> bool {
         self.source == active_drawing(app)
     }

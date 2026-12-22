@@ -41,7 +41,7 @@ fn draw_two(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
 
 fn footer(app: &mut VectorcraftApp, ui: &mut egui::Ui, columns: usize) {
     if let Some(id) = app.ui.custom_toolbars.first().map(|bar| bar.id) {
-        crate::custom_toolbars::add_menu(app, ui, id, columns, false);
+        crate::custom_toolbars::add_menu(app, ui, id, columns, false, None);
     }
     crate::tests::picks::dialogs(app, ui);
 }
@@ -97,6 +97,38 @@ fn a_menu_item_with_params_of_its_own_is_added_from_the_menu_and_runs() {
     assert_eq!(lefts(&panel.app()), [10.0, 10.0], "the button ran the item");
 }
 
+/// With User Interface › Add Tool… Menu in Submenus off, Add Tool…'s menu lists the tools under their headings and has
+/// no Add Tool submenu. On, Remove Tool and Remove Command come first, the tools move into an Add Tool submenu above Add
+/// Command and Add Menu Item, and a click on a tool there adds it after the toolbar's tools.
+#[test]
+fn add_tool_submenus_moves_the_tools_into_a_submenu() {
+    let with_wand = |app: &mut VectorcraftApp| app.run("toolbar.addTool", json!({"tool": "magicWand", "toolbar": "Mine"})).map(|_| ());
+    let mut off = shown(&["object.group"], draw);
+    with_wand(&mut off.app()).unwrap();
+    off.frame();
+    off.click("Add Tool…");
+    assert!(off.shows("Select:"), "off, the menu lists the tools under their headings");
+    assert_eq!(off.count_named("Add Tool"), 0, "off, the menu has no Add Tool submenu");
+
+    let mut on = shown(&["object.group"], draw);
+    with_wand(&mut on.app()).unwrap();
+    on.app().run("prefs.set", json!({"key": "addToolSubmenus", "value": true})).unwrap();
+    on.frame();
+    on.click("Add Tool…");
+    assert!(!on.shows("Select:"), "on, the menu itself lists no tool headings");
+    let [tool, command, item] = ["Add Tool", "Add Command", "Add Menu Item"].map(|row| on.menu_item_center(row).y);
+    assert!(tool < command && command < item, "Add Tool, Add Command, Add Menu Item: {tool} {command} {item}");
+    let [tools, commands] = ["Remove Tool:", "Remove Command:"].map(|heading| on.rect(heading).center().y);
+    assert!(tools < commands && commands < tool, "Remove Tool, then Remove Command, then the submenus: {tools} {commands} {tool}");
+    on.click_menu_item("Add Tool");
+    on.frame();
+    assert!(on.shows("Select:"), "the submenu lists the tools under their headings");
+    on.click_menu_item("Lasso Tool");
+    on.frame();
+    let slots = on.app().ui.custom_toolbars[0].slots.clone();
+    assert_eq!(slots, [["magicWand"], ["lasso"]], "the click added the tool after the toolbar's tool");
+}
+
 /// Add Command's search finds the menu bar's items that are no results of the Command Palette too,
 /// by their labels and their menus.
 #[test]
@@ -123,6 +155,47 @@ fn a_button_shows_its_commands_icon() {
     panel.app().run("toolbar.renameCommand", json!({"command": "object.group", "toolbar": "Mine", "label": "Grp"})).unwrap();
     panel.frame();
     assert_eq!(panel.painted("Grp").len(), 1, "a label of its own shows");
+}
+
+#[test]
+fn the_recent_files_button_shows_home_and_keeps_the_document_open() {
+    let mut panel = shown(&["file.recentFiles"], draw);
+    let recent = std::env::temp_dir().join("vectorcraft-toolbar-recent").join("Drawing.svg").to_string_lossy().into_owned();
+    let uid = {
+        let mut app = panel.app();
+        app.ui.recent_files = vec![recent.clone()];
+        assert_eq!(app.run("file.recentFiles", json!({})).unwrap(), json!([recent]));
+        assert!(!menus::home_showing(&app));
+        app.session.active().unwrap().uid
+    };
+
+    panel.click("Recent Files");
+    let app = panel.app();
+    assert!(menus::home_showing(&app));
+    assert_eq!(app.session.active().unwrap().uid, uid);
+}
+
+/// Saved selection slots share one icon, so each button paints its slot number under it, on a line
+/// of its own, and a click on one recalls that slot's selection.
+#[test]
+fn a_numbered_commands_button_shows_its_slot_number() {
+    let mut panel = shown(&["select.recall1", "select.recall2", "object.group"], draw_two);
+    panel.app().run("select.all", json!({})).unwrap();
+    panel.app().run("select.save", json!({"name": "Both"})).unwrap();
+    let first = panel.app().session.active().unwrap().selection.objects.first().copied().unwrap();
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.app().run("select.add", json!({"ids": [first.0]})).unwrap();
+    panel.app().run("select.save", json!({"name": "One"})).unwrap();
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert_eq!(panel.painted("1").len(), 1, "Saved Selection 1 shows its number");
+    assert_eq!(panel.painted("2").len(), 1, "Saved Selection 2 shows its number");
+    let (one, two) = (panel.painted("1")[0], panel.painted("2")[0]);
+    assert!(two.top() >= one.bottom(), "each slot takes a line of its own in a rail of two columns");
+    assert!(panel.rect("Group").top() >= two.bottom(), "an icon after a slot does not share its line");
+    panel.click_at(two.center());
+    let picked = panel.app().session.active().unwrap().selection.objects.to_vec();
+    assert_eq!(picked, [first], "the second slot's button recalls the second saved selection");
 }
 
 /// In a rail of two columns two icons that follow each other share a line; in one column each has
@@ -227,7 +300,7 @@ fn unbuilt() -> MenuBarItems {
 /// The buttons of the [`unbuilt`] items, the second with an icon.
 fn draw_unbuilt(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     for (item, icon) in unbuilt().items.iter().zip([None, Some("lock")]) {
-        let look = crate::custom_toolbars::CommandLook { id: item.id.clone(), text: Some(item.text(Lang::EN)), own: None, icon };
+        let look = crate::custom_toolbars::CommandLook { id: item.id.clone(), text: Some(item.text(Lang::EN)), own: None, icon, slot: None };
         crate::custom_toolbars::command_button(app, ui, "Mine", &look, (0, 1), false);
     }
 }
@@ -422,9 +495,25 @@ fn rows_that_list_the_users_own_things_are_left_out() {
     assert!(!items.items.iter().any(|item| fonts(&item)), "Type › Font is not");
 }
 
+/// Every saved-selection slot a toolbar can hold shows the Saved Selection family's icon, from the
+/// command icon set; the bare prefix, slot 0, a slot past the last, a slot with a leading 0 and
+/// other suffixes show none.
+#[test]
+fn a_numbered_command_shows_its_familys_icon() {
+    for id in ["select.recall1", "select.recall25"] {
+        assert!(can_hold(id), "{id}");
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-recall-selection"), "{id}");
+        assert!(super::super::icons::uses_command_icon(id), "{id} does not register the command icon set");
+    }
+    for id in ["select.recall", "select.recall0", "select.recall26", "select.recall01", "select.recallAll", "select.recall1x"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
+        assert!(!super::super::icons::uses_command_icon(id), "{id}");
+    }
+}
+
 /// Each icon in the table is one the app has (the command icon set's are drawings it holds, which
 /// this test leaves unregistered), stands for a command a toolbar can hold, and is no other's in the
-/// table.
+/// table. Each numbered family's icon is a drawing of the set that no button in the table shows.
 #[test]
 fn the_icons_are_the_apps() {
     crate::icons::register();
@@ -439,13 +528,116 @@ fn the_icons_are_the_apps() {
         assert!(seen.insert(*name), "{name} is used twice");
         assert_eq!(icon(id, ToolIcons::Current), Some(*name));
     }
+    for (prefix, _, name) in super::super::icons::SLOT_ICONS {
+        let svg = lazy(name).unwrap_or_else(|| panic!("{prefix}: {name} is not in the command icon set"));
+        assert_eq!(craft::ui::primitives::check_icon_svg(&svg), Ok(()), "{prefix}: {name} does not draw");
+        assert!(seen.insert(*name), "{name} is used twice");
+    }
     assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("align-start-vertical"));
     assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
     assert_eq!(icon("panel:layers", ToolIcons::Current), crate::state::rail_panel("layers").map(|p| p.2));
     assert_eq!(icon("effect:stylize.dropShadow", ToolIcons::Current), None, "no placeholder");
+    for by in ["lines", "words", "glyphs", "paragraphs"] {
+        let id = format!(r#"addon.cleanup.breakText {{"by":"{by}"}}"#);
+        let drawing = format!("dc-break-text-{by}");
+        assert!(can_hold(&id), "{id}");
+        assert_eq!(icon(&id, ToolIcons::Current), Some(drawing.as_str()), "{id}");
+        assert!(super::super::icons::uses_command_icon(&id), "{id}");
+    }
     for item in &menu_bar_items().items {
         for tools in [ToolIcons::Current, ToolIcons::Classic] {
             assert_ne!(icon(&item.id, tools), Some("rect_dashed"), "{}: the icon of a tool with none", item.id);
         }
+    }
+}
+
+/// Every number of a numbered command shows its family's icon and counts as a button that registers
+/// the command icon set ([`super::super::icons::register_for`] asks `uses_command_icon`); the id
+/// without a number, a number past the last command, a leading zero, other characters after the
+/// number and params do not.
+#[test]
+fn numbered_commands_share_their_familys_icon() {
+    use super::super::icons::uses_command_icon;
+    for id in ["view.goto1", "view.goto12", "view.goto25"] {
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-go-to-saved-view"), "{id}");
+        assert!(uses_command_icon(id), "{id} counts toward registering the command icon set");
+    }
+    for id in ["view.goto", "view.goto26", "view.goto0", "view.goto07", "view.goto3x", r#"view.goto3 {"n":3}"#, "view.gotoNext"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
+        assert!(!uses_command_icon(id), "{id}");
+    }
+}
+
+#[test]
+fn user_library_slots_share_their_family_icons() {
+    for (prefix, name) in [
+        ("window.userSwatchLibrary", "dc-user-swatch-library"),
+        ("window.userGraphicStyleLibrary", "dc-user-style-library"),
+        ("window.userSymbolLibrary", "dc-user-symbol-library"),
+        ("window.userBrushLibrary", "dc-user-brush-library"),
+    ] {
+        let ids = [1, 10].map(|slot| format!("{prefix}{slot}"));
+        let panel = shown(&ids.each_ref().map(String::as_str), |app, ui| {
+            let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
+            ui.scope(|ui| {
+                ui.set_width(width);
+                draw(app, ui);
+            });
+        });
+        for label in ["1", "10"] {
+            assert!(panel.painted_runs(label).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "{prefix}{label}");
+        }
+        for id in &ids {
+            assert!(can_hold(id), "{id}");
+            assert_eq!(icon(id, ToolIcons::Current), Some(name), "{id}");
+        }
+        assert_eq!(icon(prefix, ToolIcons::Current), None, "{prefix}");
+        assert_eq!(icon(&format!("{prefix}11"), ToolIcons::Current), None, "{prefix}");
+    }
+}
+
+#[test]
+fn recent_file_slots_show_their_numbers_in_one_column() {
+    let panel = shown(&["file.openRecent1", "file.openRecent30"], |app, ui| {
+        let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
+        ui.scope(|ui| {
+            ui.set_width(width);
+            draw(app, ui);
+        });
+    });
+    for label in ["1", "30"] {
+        assert!(panel.painted_runs(label).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "{label}");
+    }
+    for id in ["file.openRecent1", "file.openRecent9", "file.openRecent30"] {
+        assert!(can_hold(id), "{id}");
+        assert_eq!(icon(id, ToolIcons::Current), Some("dc-open-recent"), "{id}");
+        assert!(super::super::icons::uses_command_icon(id), "{id}");
+    }
+    assert_eq!(icon("app.home", ToolIcons::Current), Some("home"));
+    assert!(!super::super::icons::uses_command_icon("app.home"));
+}
+
+/// Recent Font 1 to 15 share one icon, each with its number under it; the id without a number, 0, a
+/// number past the last and a leading zero have none.
+#[test]
+fn recent_font_slots_share_one_icon() {
+    let panel = shown(&["type.recentFont1", "type.recentFont15"], |app, ui| {
+        let width = craft::ui::style::StyleCx::with_root(ui.ctx(), |cx| craft::ui::rails::RailDensity::Regular.button(cx.tokens));
+        ui.scope(|ui| {
+            ui.set_width(width);
+            draw(app, ui);
+        });
+    });
+    for label in ["1", "15"] {
+        assert!(panel.painted_runs(label).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect)), "{label}");
+    }
+    for n in 1..=crate::MAX_RECENT_FONTS {
+        let id = format!("type.recentFont{n}");
+        assert!(can_hold(&id), "{id}");
+        assert_eq!(icon(&id, ToolIcons::Current), Some("dc-recent-font"), "{id}");
+        assert!(super::super::icons::uses_command_icon(&id), "{id}");
+    }
+    for id in ["type.recentFont", "type.recentFont0", "type.recentFont16", "type.recentFont01"] {
+        assert_eq!(icon(id, ToolIcons::Current), None, "{id}");
     }
 }

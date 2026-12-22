@@ -72,7 +72,7 @@ impl AppearanceInputs {
         let shown = (
             (n.id, n.opacity, panels::selection_target(app)),
             (effects, named, effects_editable(app)),
-            profile_shows(app).then(|| stroke::profile_select_inputs(app)),
+            profile_shows(app).then(|| stroke::profile_select_inputs(app, ctx)),
         );
         AppearanceInputs {
             rows: RowInputs::of(app, ctx),
@@ -288,14 +288,14 @@ fn rows(p: &mut RowProps<'_>, ui: &mut Ui) -> bool {
     let app = &mut *p.app;
     let weight = stroke::shown_weight(app, panels::current_stroke(app).as_ref(), &panels::stroke_mixed(app, ui.ctx()));
     Row::new().show(ui, |ui, _| {
-        panels::paint_chip(app, ui, false);
+        panels::properties_paint_chip(app, ui, false);
         Text::new(tl!("Fill")).show(ui);
     });
     let open = Row::new()
         .labels(LabelScheme::Inspector)
         .show(ui, |ui, _| {
-            panels::paint_chip(app, ui, true);
-            stroke::link_field(app, ui, tl!("Stroke"), weight)
+            panels::properties_paint_chip(app, ui, true);
+            stroke::properties_link_field(app, ui, tl!("Stroke"), weight)
         })
         .inner;
     // A row whose body did not run leaves the popover as it was.
@@ -306,19 +306,24 @@ fn rows(p: &mut RowProps<'_>, ui: &mut Ui) -> bool {
 /// Quick Actions as the help page places them
 /// (<https://helpx.adobe.com/illustrator/desktop/manage-objects/edit-objects/edit-similar-objects.html>).
 pub(super) fn global_edit_row(app: &mut VectorcraftApp, ui: &mut Ui) {
+    // A copy, so the popover's flag does not borrow `app` while its body runs commands.
+    let mut open = app.ui.properties_panel.global_edit_open;
+    global_edit_row_with_flag(app, ui, &mut open);
+    app.ui.properties_panel.global_edit_open = open;
+}
+
+/// A Global Edit row with the popover state owned by its enclosing panel.
+pub(super) fn global_edit_row_with_flag(app: &mut VectorcraftApp, ui: &mut Ui, open: &mut bool) {
     if !crate::menus::enabled(app, "select.globalEdit") {
         return;
     }
     let on = app.session.active().is_some_and(|d| d.global_edit.is_some());
-    // A copy, so the popover's flag does not borrow `app` while its body runs commands.
-    let mut open = app.ui.properties_panel.global_edit_open;
     Row::new().show(ui, |ui, _| {
         // The command's own state gives its title: Start or Stop Global Edit. It takes the row up to the options.
         Button::command("select.globalEdit").sizing(Sizing::FillWidth).show(ui);
         let options = IconButton::new(IconId::new("chevron-down")).label(tl!("Global Edit Options")).enabled(!on).show(ui);
-        global_edit_popover(app, ui, &options.response, &mut open);
+        global_edit_popover(app, ui, &options.response, open);
     });
-    app.ui.properties_panel.global_edit_open = open;
 }
 
 /// The Global Edit Options popover hanging from `opener`, a click on which toggles `open`. It is
@@ -558,6 +563,30 @@ mod tests {
         assert!(!panel.app().ui.properties_panel.stroke_popover_open, "a second click on the link closes the popover");
         let per_frame = runs_per_frame(&mut panel, 20);
         assert_eq!(per_frame[17..], [0; 3], "once the popover closes, idle frames replay the rows: {per_frame:?}");
+    }
+
+    #[test]
+    fn hiding_paint_rows_closes_the_properties_popovers() {
+        for stroke_link in [false, true] {
+            let mut panel = panel(app(true));
+            if stroke_link {
+                panel.click_role("Stroke", Role::LINK);
+                assert!(panel.app().ui.properties_panel.stroke_popover_open);
+            } else {
+                panel.click("Fill");
+                assert!(panel.app().ui.paint_popover.is_some());
+            }
+            panel.app().select_tool("artboard");
+            panel.frame();
+            assert!(!panel.app().ui.properties_panel.stroke_popover_open);
+            assert!(panel.app().ui.paint_popover.is_none());
+            panel.app().select_tool("selection");
+            panel.frame();
+            panel.frame();
+            assert!(weight(&panel).is_some());
+            assert!(!panel.app().ui.properties_panel.stroke_popover_open);
+            assert!(panel.app().ui.paint_popover.is_none());
+        }
     }
 
     /// While an edit is in progress (a tool's gesture, a scrubbed field), the rows run in every pass: a preview can

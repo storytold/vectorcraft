@@ -1270,6 +1270,16 @@ fn snap_to_point_lands_a_dragged_selection_on_anchors() {
         at
     };
     assert_eq!(drag(&mut s, v), (275.0, 75.0), "the centre lands on the anchor");
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(drag(&mut s, v), (276.5, 76.0), "Allow Snapping suppresses the enabled point snap");
+    set_pref(&mut s, "allowSnapping", json!(true));
+    assert_eq!(drag(&mut s, v), (275.0, 75.0), "the point mode resumes without changing the view");
+    gesture(&mut s, v, &[(Down, 125.0, 125.0), (Drag, 200.0, 110.0)]);
+    set_pref(&mut s, "allowSnapping", json!(false));
+    gesture(&mut s, v, &[(Drag, 301.5, 101.0), (Up, 301.5, 101.0)]);
+    assert_eq!(top_left(&s, a), (276.5, 76.0), "an active drag stops using its cached point targets");
+    s.execute("edit.undo", &json!({})).unwrap();
+    set_pref(&mut s, "allowSnapping", json!(true));
     set_pref(&mut s, "snapToPointTolerance", json!(1));
     assert_eq!(drag(&mut s, v), (276.5, 76.0), "1.8 px is beyond 1 px");
     set_pref(&mut s, "snapToPointTolerance", json!(2));
@@ -1373,6 +1383,23 @@ fn angle_ticks_while_rotating_reach_the_tools() {
     let refused = s.execute("prefs.set", &json!({"key": "rotationAngleTicks", "value": "yes"}));
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(s.execute("prefs.get", &json!({"key": "rotationAngleTicks"})).unwrap(), json!(true), "unchanged");
+}
+
+/// Smart Guides › Level Guides While Rotating (off by default, #13044) reaches the tools' context,
+/// which their rotation drags read. A value that is not a boolean is refused.
+#[test]
+fn level_guides_while_rotating_reach_the_tools() {
+    let mut s = new_doc();
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationLevelGuides"})).unwrap(), json!(false));
+    let level = |s: &mut Session| s.with_tool_context(v, |cx| cx.rotation_level_guides);
+    assert!(!level(&mut s), "off by default");
+    set_pref(&mut s, "rotationLevelGuides", json!(true));
+    assert!(level(&mut s));
+    let refused = s.execute("prefs.set", &json!({"key": "rotationLevelGuides", "value": 1}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "rotationLevelGuides"})).unwrap(), json!(true), "unchanged");
 }
 
 /// Preferences › Smart Guides (#394): Color, Alignment Guides, Anchor/Path Labels, Measurement
@@ -3429,6 +3456,19 @@ fn tool_icons_default_to_classic_and_current_survives_a_restart() {
     assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
     restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
     assert_eq!(restarted.prefs.ui_tool_icons, "classic");
+}
+
+/// Preferences saved with `addToolMenuBeside`, a setting there no longer is, load with their other settings, and the key
+/// is not saved again.
+#[test]
+fn saved_preferences_with_the_removed_add_tool_menu_setting_load() {
+    for beside in [true, false] {
+        let read: Prefs = serde_json::from_value(json!({"addToolMenuBeside": beside, "toolStripsInRow": true})).unwrap();
+        assert!(read.tool_strips_in_row, "the other settings are read");
+        assert!(read.to_json().get("addToolMenuBeside").is_none(), "the key is not saved again");
+    }
+    let mut s = Session::new();
+    assert!(s.execute("prefs.set", &json!({"key": "addToolMenuBeside", "value": true})).is_err(), "there is no such setting");
 }
 
 /// User Interface › Direction is Language by default and in preferences saved before it existed. Right to Left, once

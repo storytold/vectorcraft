@@ -1,6 +1,9 @@
 //! History panel bookmarks: a name and a note on a state of the undo history ([`crate::history::Bookmark`]).
 //! They are not undo steps, do not change the document and are not saved with it.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, index_opt, text_param, u64_req};
@@ -238,10 +241,31 @@ fn list_bookmarks(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
     let h = &st.history;
     let now = st.history_document();
+    let current = h.undo.len();
+    let mut rows: HashMap<_, Option<usize>> = h.bookmarks().iter().filter_map(|b| Some((Arc::as_ptr(&b.state()?), None))).collect();
+    let mut remaining = rows.len();
+    // Match History::bookmark_row's precedence: the current state first, then the earliest undo or redo row.
+    let states = std::iter::once((current, now))
+        .chain(h.undo.iter().enumerate().map(|(row, entry)| (row, &entry.doc)))
+        .chain(h.redo.iter().rev().enumerate().map(|(row, entry)| (current + row + 1, &entry.doc)));
+    for (row, state) in states {
+        if remaining == 0 {
+            break;
+        }
+        if let Some(found) = rows.get_mut(&Arc::as_ptr(state))
+            && found.is_none()
+        {
+            *found = Some(row);
+            remaining -= 1;
+        }
+    }
     let bookmarks: Vec<Value> = h
         .bookmarks()
         .iter()
-        .filter_map(|b| h.bookmark_row(now, b).map(|row| json!({ "id": b.id, "index": row, "name": b.name, "note": b.note })))
+        .filter_map(|b| {
+            let row = rows.get(&Arc::as_ptr(&b.state()?)).copied().flatten()?;
+            Some(json!({ "id": b.id, "index": row, "name": b.name, "note": b.note }))
+        })
         .collect();
-    Ok(json!({ "current": h.undo.len(), "bookmarks": bookmarks }))
+    Ok(json!({ "current": current, "bookmarks": bookmarks }))
 }

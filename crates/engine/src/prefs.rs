@@ -78,6 +78,11 @@ pub struct Prefs {
     /// in proportion to how far the slope is from 100, so each end leaves partly along the chord.
     /// Off (the default), each end leaves along its base axis.
     pub ease_arc_ends: bool,
+    /// General › Keep Ellipses with Other Anchor Counts Live: the default of the `live` param of
+    /// `shape.ellipse` (the Ellipse tool's drag and its dialog) for an anchor count other than 4.
+    /// On, such an ellipse is live, with its pie angles and pie widgets. Off (the default), it is a
+    /// plain path.
+    pub keep_ellipse_anchors_live: bool,
     /// General › Paintbrush Click Draws a Dot: on, a click with the Paintbrush that does not drag,
     /// with no named brush, draws a dot at the click with the current stroke. Off (the default),
     /// the click draws nothing.
@@ -105,6 +110,10 @@ pub struct Prefs {
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
+    /// General › New Document › Offer a Clipboard Preset Sized to Copied Art (off by default): New
+    /// Document lists a Clipboard card the size of the art on the internal clipboard, opens on it,
+    /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
+    pub new_document_clipboard_preset: bool,
     pub use_preview_bounds: bool,
     /// Align and Distribute use enclosed outlines and glyph ink for object centers.
     pub align_optical_centers: bool,
@@ -207,6 +216,11 @@ pub struct Prefs {
     /// its circle. A drag that moves the center takes one undo step (`object.repeat.options` with
     /// `center`), and the instance count and radius stay the same.
     pub radial_repeat_center_handle: bool,
+    /// General › Repeat › Select Only the Shapes When Releasing a Repeater (VectorCraft's own, off
+    /// by default): the default of `object.repeat.release`'s `selectShapesOnly` param. On, Release
+    /// selects each Repeater's shapes and leaves its boundary unselected. Off, it selects the
+    /// shapes and the boundary, or the group that keeps the Repeater's effects or transparency.
+    pub repeater_release_selects_shapes: bool,
     /// Offset for Paste / duplicate (Illustrator pastes to the view centre; we offset by this).
     pub paste_offset: f64,
     // Selection & Anchor Display
@@ -220,6 +234,10 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
+    /// When using the Scissors tool with Shift+Alt, split an open path's variable-width profile
+    /// between the two pieces or rotate a closed path's profile so widths stay in place (off by
+    /// default); off, Shift+Alt adds an anchor point like Alt.
+    pub scissors_cut_width_profile: bool,
     /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
     /// stays.
@@ -248,6 +266,10 @@ pub struct Prefs {
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
+    /// Selection & Anchor Display › Highlight Nearest Scissors Cut Point (off by default): while
+    /// hovering with the Scissors tool, the nearest point a click could cut is highlighted even
+    /// while the pointer is not on it.
+    pub highlight_nearest_scissors_cut: bool,
     pub show_handles_multiple_anchors: bool,
     pub hide_corner_widget_above: f64,
     pub pen_rubber_band: bool,
@@ -295,6 +317,7 @@ pub struct Prefs {
     /// Numbers Without Units Are Points: a number typed with no unit into a length field in picas
     /// is read in points (on by default; the reference app dims it unless a unit is Picas).
     pub numbers_without_units_are_points: bool,
+    pub dimension_options_per_document: bool,
     pub identify_objects_by: String,
     // Guides & Grid
     pub guide_color: String,
@@ -311,6 +334,8 @@ pub struct Prefs {
     pub grids_in_back: bool,
     pub show_pixel_grid: bool,
     // Smart Guides
+    /// Allow View snapping during tool gestures without changing individual modes.
+    pub allow_snapping: bool,
     pub smart_guide_color: String,
     pub alignment_guides: bool,
     pub object_highlighting: bool,
@@ -323,12 +348,17 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    pub measure_curve_normals: bool,
+    pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
     pub drawing_spacing_guides: bool,
     pub distance_guides: bool,
     pub rotation_angle_ticks: bool,
+    pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
     pub force_snap_to_grid: bool,
+    /// Prefer nearby artwork and Smart Guide targets when grid snapping is enabled.
+    pub prefer_snap_targets_over_grid: bool,
     pub snapping_tolerance: f64,
     pub snap_tangent: bool,
     pub snap_perpendicular: bool,
@@ -369,12 +399,19 @@ pub struct Prefs {
     pub auto_collapse_icon_panels: bool,
     /// User Interface › Panels and Tools: open the Contextual Task Bar's Fill and Stroke palette at the chip.
     pub task_bar_paint_popover: bool,
+    /// User Interface › Panels and Tools › Open Swatch Color Groups as Folders (off by default): the Swatches panel
+    /// and the Fill and Stroke Swatches popovers show each color group as a folder that a click or Enter opens, with
+    /// Back to return. Off, every color group shows its folder row followed by its swatches, all groups at once.
+    pub swatch_group_folders: bool,
     /// User Interface › Show Tool Group Labels: the toolbar's group names (Select, Shapes, Draw…);
     /// off (as it ships, #1736), the tools run on from group to group with nothing between them.
     pub tool_group_labels: bool,
     /// User Interface › Torn-Off Tool Groups in a Row: a tool group torn off a toolbar opens as one row of tools. Off by
     /// default, a strip opens as one column. A strip that is already open keeps its layout.
     pub tool_strips_in_row: bool,
+    /// User Interface › Add Tool… Menu in Submenus lists the tools in an Add Tool submenu beside Add Command and Add Menu Item.
+    /// The menu lists the tools directly by default.
+    pub add_tool_submenus: bool,
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
@@ -383,6 +420,8 @@ pub struct Prefs {
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
+    /// Use fixed labels with checkmarks for menu rows that toggle a state.
+    pub menu_toggle_checkmarks: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
@@ -475,11 +514,14 @@ pub struct Prefs {
     pub update_links: String,
     /// PDF Text: what the text of a PDF opened, or placed embedded, from the app becomes when the
     /// open or place does not say (`text`: editable type in the file's fonts; `outlines`: the glyph
-    /// outlines the file draws). The app sends it as `textAsDefault`, which does not apply to `.ai`
-    /// or `.ait` files, to a PDF saved with an editor's copy of its art or with Preserve Editing, or
+    /// outlines the file draws). The app sends it as `textAsDefault`, which applies to PDF pages
+    /// imported from `.ai` files only when `pdf_text_as_for_ai` is enabled, never to `.ait` files,
+    /// to a PDF saved with an editor's copy of its art or with Preserve Editing, or
     /// to a linked page. The Import PDF dialog starts from it for a PDF and keeps a choice the user
     /// picked there.
     pub pdf_text_as: String,
+    /// Apply the PDF text choice to .ai files when their artwork is imported from PDF pages.
+    pub pdf_text_as_for_ai: bool,
     // Clipboard Handling
     pub copy_as_svg: bool,
     /// On Copy: PDF: Copy and Cut also give other apps a PDF of the art (on by default). Saved
@@ -784,6 +826,7 @@ impl Default for Prefs {
             delete_keeps_paths_joined: false,
             double_click_adds_anchor_points: false,
             ease_arc_ends: false,
+            keep_ellipse_anchors_live: false,
             paintbrush_click_draws_dot: false,
             repeat_options_on_make: false,
             repeat_preview_radial_mirror: false,
@@ -796,6 +839,7 @@ impl Default for Prefs {
             show_contour_gradient: false,
             select_same_tint_percent: false,
             show_home_screen: true,
+            new_document_clipboard_preset: false,
             use_preview_bounds: false,
             align_optical_centers: false,
             align_outside_edges: false,
@@ -831,12 +875,14 @@ impl Default for Prefs {
             escape_deselects: false,
             bounding_box_while_moving_and_drawing: false,
             radial_repeat_center_handle: false,
+            repeater_release_selects_shapes: false,
             paste_offset: 10.0,
             selection_tolerance: 3.0,
             marquee_selection: "touching".into(),
             object_selection_by_path_only: false,
             select_inside_unfilled_shapes: false,
             select_newly_drawn_objects: true,
+            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_tool_start_arrow: false,
             highlight_similar_objects: true,
@@ -849,6 +895,7 @@ impl Default for Prefs {
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
+            highlight_nearest_scissors_cut: false,
             show_handles_multiple_anchors: true,
             hide_corner_widget_above: 177.0,
             pen_rubber_band: true,
@@ -878,6 +925,7 @@ impl Default for Prefs {
             units_type: s("points"),
             units_asian_type: s("points"),
             numbers_without_units_are_points: true,
+            dimension_options_per_document: false,
             identify_objects_by: s("objectName"),
             guide_color: s("#4affff"),
             guide_style: s("lines"),
@@ -898,12 +946,17 @@ impl Default for Prefs {
             type_path_angle_ticks: false,
             anchor_path_labels: true,
             measurement_labels: true,
+            measure_curve_normals: false,
+            measure_curve_normal_divisions: 20,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_level_guides: false,
             snap_to_last_location: false,
+            allow_snapping: true,
             force_snap_to_grid: true,
+            prefer_snap_targets_over_grid: false,
             snapping_tolerance: 4.0,
             snap_tangent: true,
             snap_perpendicular: true,
@@ -925,12 +978,15 @@ impl Default for Prefs {
             show_artboard_shadows: true,
             auto_collapse_icon_panels: false,
             task_bar_paint_popover: false,
+            swatch_group_folders: false,
             tool_group_labels: false,
             tool_strips_in_row: false,
+            add_tool_submenus: false,
             ui_tool_icons: s("classic"),
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,
+            menu_toggle_checkmarks: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
             interface_language: s("auto"),
@@ -964,6 +1020,7 @@ impl Default for Prefs {
             smooth_bitmaps: true,
             update_links: s("askWhenModified"),
             pdf_text_as: s("text"),
+            pdf_text_as_for_ai: false,
             copy_as_svg: true,
             copy_as_pdf: true,
             copy_aicb: false,

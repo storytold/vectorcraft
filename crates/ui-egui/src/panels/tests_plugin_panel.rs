@@ -541,6 +541,45 @@ fn draw_typing(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     plugin_panel::show(app, ui, &plugin_panel::panel_id(TYPING));
 }
 
+const THEME: &str = "test.ui.theme";
+
+fn draw_theme(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+    plugin_panel::show(app, ui, &plugin_panel::panel_id(THEME));
+}
+
+#[test]
+fn a_panel_receives_theme_changes_with_the_effective_light_dark_value() {
+    let mut app = app_with_rect();
+    app.run("prefs.set", json!({"key": "uiBrightness", "value": "dark"})).unwrap();
+    app.run("prefs.set", json!({"key": "uiContrast", "value": "standard"})).unwrap();
+    let manifest = tpl::panel(THEME, ALLOWLIST, r#"["theme"]"#);
+    put(
+        &mut app,
+        tpl::when_given_else(
+            &manifest,
+            tpl::Given::Input,
+            r#""event":{"dark":false,"type":"theme"}"#,
+            r#"{"panel":{"items":[{"type":"text","text":"Light theme event"}]}}"#,
+            r#"{"panel":{"items":[{"type":"text","text":"Initial panel"}]}}"#,
+        ),
+    );
+    app.run("window.pluginPanel", json!({"id": THEME})).unwrap();
+    let mut panel = Panel::new(app, draw_theme);
+    assert!(panel.shows("Initial panel"));
+    assert_eq!(events(&mut panel), 0, "opening supplies the initial theme baseline");
+    panel.app().run("prefs.set", json!({"key": "uiBrightness", "value": "light"})).unwrap();
+    assert_eq!(events(&mut panel), 1);
+    panel.frame();
+    assert!(panel.shows("Light theme event"));
+    panel.app().run("prefs.set", json!({"key": "uiContrast", "value": "high"})).unwrap();
+    assert_eq!(events(&mut panel), 0, "automatic refresh is throttled");
+    panel.advance(0.3);
+    assert_eq!(events(&mut panel), 1, "contrast changes also refresh the panel");
+    panel.advance(0.3);
+    assert_eq!(events(&mut panel), 0, "an unchanged theme sends no event");
+    panel.app().run("plugin.remove", json!({"id": THEME})).unwrap();
+}
+
 /// A selection event waits while a field is being typed in, and is sent once the edit ends.
 #[test]
 fn a_selection_event_waits_while_a_field_is_typed_in() {

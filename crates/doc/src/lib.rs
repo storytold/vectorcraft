@@ -142,7 +142,10 @@ pub use metadata::{CopyrightStatus, DocMetadata};
 pub use node::Knockout;
 pub use node::Scaling;
 pub use node::changed_nodes;
-pub use node::{Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask};
+pub use node::ellipse_arc_with_anchors;
+pub use node::{
+    ClipPaintBounds, Extras, ExtrasMut, ImageObject, LAYER_COLORS, LayerColor, LiveShape, Node, NodeExtras, NodeId, NodeKind, OpacityMask,
+};
 pub use node::{ForeignAttribute, ImageMap, MAX_SVG_SCRIPTS, MAX_TAG_TEXT, MAX_TAGS, ObjectAttributes, ObjectTag, SVG_EVENTS, attribute_copies};
 pub use orient::OrientedBox;
 pub use pattern::{Overlap, PatternDef, PatternEdit, RepeatKind, RepeatSpec, TileType};
@@ -294,6 +297,9 @@ pub struct Document {
     pub template: bool,
     #[serde(default)]
     pub units: Unit,
+    /// Optional measurement defaults for new dimensions in this document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_measurement: Option<dimension::DimensionMeasurement>,
     /// The rulers' zero point in document coordinates. Moving it changes measurements, never art.
     #[serde(default, skip_serializing_if = "skip::is_default")]
     pub ruler_origin: Point,
@@ -308,6 +314,10 @@ pub struct Document {
     pub artboard_ruler_origins: BTreeMap<u32, Vec2>,
     #[serde(default)]
     pub color_mode: ColorMode,
+    /// The implicit Normal character fill. An absent value is the original RGB black.
+    /// Keep the actual color across non-converting color-mode changes and convert it with the art.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_char_default_color: Option<vectorcraft_color::Color>,
     /// A standard canvas or an infinite one. Not written for a standard canvas, so its files are
     /// as before.
     #[serde(default, skip_serializing_if = "skip::is_default")]

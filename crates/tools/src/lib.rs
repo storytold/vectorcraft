@@ -23,7 +23,7 @@ pub mod dimension;
 pub mod direct;
 pub mod distort;
 pub mod draw2;
-mod drawn;
+pub mod drawn;
 pub mod extra;
 pub mod guides;
 pub mod intertwine;
@@ -113,6 +113,10 @@ pub enum Overlay {
     Outlines { paths: std::sync::Arc<[BezPath]>, color: [u8; 3], revision: u64 },
     /// A line segment (smart guide, handle line).
     Line { a: Point, b: Point, color: [u8; 3], dashed: bool },
+    /// An insertion caret or its direction tick, drawn in the canvas theme and blinked by the canvas.
+    /// `at` is the caret's byte offset in the text: carets among overflowing text that is not shown
+    /// share one place and differ only there.
+    TextCaret { a: Point, b: Point, dashed: bool, at: usize },
     /// An anchor square: filled = selected.
     Anchor { p: Point, color: [u8; 3], filled: bool, size: f32 },
     /// A Curvature tool point, drawn as a circle; filled = the last touched point.
@@ -197,6 +201,12 @@ pub trait Tool: Send {
     fn mesh_point_selection(&self) -> Option<&meshedit::MeshPointSelection> {
         None
     }
+    /// Mesh point picks held for use or transfer, including picks held without selecting points.
+    fn held_mesh_points(&self) -> Option<&meshedit::MeshPointSelection> {
+        self.mesh_point_selection()
+    }
+    /// Replace the picked mesh points after a command renumbered some, during a drag too.
+    fn keep_mesh_points(&mut self, _picked: meshedit::MeshPointSelection) {}
     /// Move the pending selection restoration along with a Type or Eyedropper text range.
     fn replace_text_reselection(&mut self, _before: Option<DrawingSelection>) -> Option<DrawingSelection> {
         None
@@ -579,6 +589,20 @@ pub(crate) mod testutil {
         (d, id)
     }
 
+    /// A closed triangle through (100, 100), (200, 130) and (140, 200), whose box is
+    /// [`doc_with_rect`]'s: its sides lie at 16.70°, 130.60° and 248.20° from the page's right
+    /// (y down), so a turn of -16.70°, -40.60° or -68.20° (or that plus a multiple of 90°) puts one
+    /// level.
+    pub fn doc_with_tilted_triangle() -> (Document, NodeId) {
+        let mut d = Document::new(500.0, 500.0);
+        let l = d.layers[0].id;
+        let id = d.alloc_id();
+        let corners = [Point::new(100.0, 100.0), Point::new(200.0, 130.0), Point::new(140.0, 200.0)];
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+        d.insert(Some(l), 0, Node::path(id, path, Appearance::default_art())).unwrap();
+        (d, id)
+    }
+
     /// Adds `path` to `d`'s first layer, on top, as a guide object (a path made into a guide).
     pub fn add_guide_object(d: &mut Document, path: craft_geom::PathData) -> NodeId {
         let (l, id) = (d.layers[0].id, d.alloc_id());
@@ -922,6 +946,7 @@ pub(crate) mod testutil {
             hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
+            prefer_snap_targets_over_grid: false,
             show_bbox: true,
             snap_to_pixel: false,
             pixel_snap: crate::PixelSnap::default(),
@@ -954,6 +979,7 @@ pub(crate) mod testutil {
             slices_locked: false,
             auto_add_delete: true,
             select_new_art: true,
+            scissors_cut_width_profile: false,
             select_width_edited_paths: false,
             width_start_arrow: false,
             selection_tolerance: 3.0,
@@ -968,6 +994,7 @@ pub(crate) mod testutil {
             select_behind: true,
             behind_armed: false,
             highlight_anchors: true,
+            highlight_nearest_scissors_cut: false,
             snap_tolerance: 2.0,
             handles_multiple: true,
             corner_widget_max_angle: 177.0,
@@ -980,11 +1007,14 @@ pub(crate) mod testutil {
             alignment_guides: true,
             anchor_path_labels: true,
             measurement_labels: true,
+            measure_curve_normals: false,
+            measure_curve_normal_divisions: 20,
             transform_tools_guides: true,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_level_guides: false,
             snap_to_last_location: false,
             snapping_tolerance: 4.0,
             construction_angles: guides::construction_angles(guides::DEFAULT_CONSTRUCTION_ANGLES),

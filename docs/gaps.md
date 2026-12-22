@@ -154,6 +154,51 @@ one agent, estimated unless marked; calibration in
 [target-app-parity.md](target-app-parity.md#calibration). **Beta** marks the gaps that must close before the beta
 stage ([ROADMAP.md](../ROADMAP.md)).
 
+## Current gap triage (2026-12-22)
+
+The [requested feature cohort](target-app-parity.md#requested-feature-cohort)
+has seven closed reports and two partial implementations. The entries below
+record remaining user-visible work and its existing issue or PR. The ranked
+table and estimates retain their earlier scoring basis.
+
+| Area | Current gap | Existing work |
+|---|---|---|
+| G1, G9 | Confirm the reported layer structure mismatch in real Illustrator import. The normal import of the reported artwork kept 14 top-level layers in the latest recorded retest; the reported 109-layer result was not reproduced. | [#951](https://github.com/storytold/vectorcraft/issues/951) remains open. |
+| G12 | Global transparency grid appearance exists. Its default visibility is separate from its appearance. | [#11977](https://github.com/storytold/vectorcraft/pull/11977) merged; [#10358](https://github.com/storytold/vectorcraft/pull/10358) open. |
+| G6, G12 | The SVG Source panel accepts selected attributes and ordinary path geometry. Full XML document editing remains open. | [#6410](https://github.com/storytold/vectorcraft/issues/6410), with merged partial features [#11963](https://github.com/storytold/vectorcraft/pull/11963) and [#12940](https://github.com/storytold/vectorcraft/pull/12940). |
+| G12 | Confirm remaining Paragraph panel docking and shortcut symptoms on the reporter's configuration. Empty numeric dropdowns were corrected in shared controls. | [#13406](https://github.com/storytold/vectorcraft/issues/13406); shared [#10346](https://github.com/storytold/craft-libs/pull/10346) and [#10357](https://github.com/storytold/craft-libs/pull/10357) merged and pinned. |
+| G1, G12 | Locate Object needs confirmation on the reporter's offscreen selection and panel layout. | [#13273](https://github.com/storytold/vectorcraft/issues/13273); merged interaction regression [#13466](https://github.com/storytold/vectorcraft/pull/13466) with fixture correction [#13492](https://github.com/storytold/vectorcraft/pull/13492). |
+| G6 | Direct spreadsheet workbook input and dedicated print-merge layout remain. CSV/TSV data sets and Actions Batch data set sources already support bulk personalization. | [#6029](https://github.com/storytold/vectorcraft/issues/6029); existing shared workbook integration is queued. |
+| G3 | The Materials menu opens its panel, with base material controls. An expanded material catalog remains in review. | [#13072](https://github.com/storytold/vectorcraft/pull/13072) open. |
+| G4 | Variable-font CFF2 export and additional font picker and Retype panel work are in review. | [#13020](https://github.com/storytold/vectorcraft/pull/13020), [#13443](https://github.com/storytold/vectorcraft/pull/13443), [#13449](https://github.com/storytold/vectorcraft/pull/13449), [#13462](https://github.com/storytold/vectorcraft/pull/13462) open. |
+| G12 | The profile default Fill and Stroke glyph remains in review. | [#13389](https://github.com/storytold/vectorcraft/issues/13389), [#13498](https://github.com/storytold/vectorcraft/pull/13498) open. |
+
+Individual follow-up work is tracked in the issue queue. The
+[open PR snapshot](roadmap.md#open-work-snapshot-2026-12-22-utc) separates
+implementation in review from features already on main. A fix merged to main
+may still require current-build or platform validation.
+
+### Current performance evidence (G15)
+
+- **Current candidate evidence (2026-12-22, 0.28.0 RC20):** the packaged `vectorcraft-cli perf`
+  run at 1,000 synthetic paths meets all ten listed budgets. Across three 50,000-path runs without
+  a busy-machine warning, warm render measurements are 103.69–104.28 ms for fit page (100 ms budget),
+  102.35–106.97 ms for background pan refresh (100 ms), and 20.36–22.36 ms at 400% zoom (16 ms).
+  In-memory native-format loading takes 332.57–361.70 ms (300 ms). Two paired 0.27.0 runs measure
+  99.89–100.60, 98.72–100.14, 21.52–22.26 and 337.33–345.39 ms respectively. The lower-load pair
+  reports about four busy cores out of sixteen for each release. Both releases exceed some
+  large-document budgets. A separate reversed pair reports a busy-machine warning, so its timings
+  are excluded. The listed measurements describe synthetic CPU rendering and format loading.
+  Native input and display timing, independent idle repeats and the cause of the budget misses
+  remain open.
+
+- **Canvas architecture (2026-12-22):** the native active canvas uses a newest-pending render
+  worker and reprojects the latest completed image as the view changes. Lightweight frame updates
+  and patches can still run synchronously. The browser retains its reproject-until-still fallback.
+  Native presentation cadence and tearing on high-refresh displays, the time spent applying patches
+  and uploading textures, and the affected Intel and discrete-GPU reports need independent
+  measurements. The feature depth estimates remain historical.
+
 ## Ranked
 
 | Rank | Gap | Hours | Beta | Doc |
@@ -755,7 +800,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
   as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
   Native floating panels become reachable after the first pen motion or button event over the main window.
-- **Missing:** tilt, bearing and barrel rotation on the web.
+- **Web:** the Pointer Events feed carries tilt and barrel rotation, including each coalesced move. The canvas derives bearing from the tilt axes. Verify these channels with a physical pen in a supported browser.
 - **Estimate:** 4–10 h; needs pen hardware to verify.
 
 ## G5 Brushes, symbols and libraries
@@ -803,8 +848,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   libraries ([public source](https://helpx.adobe.com/illustrator/desktop/paint-and-fill/apply-and-edit-strokes/create-new-brush-libraries.html),
   [import](https://helpx.adobe.com/illustrator/desktop/paint-and-fill/apply-and-edit-strokes/import-brushes-from-brush-libraries-or-other-files.html)):
   Window › Brush Libraries and the Brushes panel's Brush Libraries Menu open each library in a library panel of
-  its own (twenty original libraries generated in code: Art Ribbons, Ink and Wash, Calligraphic Nibs, Pressure Sensitive, Bristle Brushes (one
-  bristle brush for each tip shape), Paint, Pattern Borders, Decorative (Leaf Vine, Blossom Chain, Pennant Garland and Lantern String pattern brushes), Ornamental, Scatter Shapes, Stipple (Fine, Dense, Soft and Bold dot textures), Game Trails, Energy Beams, Dry Media (grainy chalk, pencil, crayon and charcoal art brushes), Tech Circuit (Circuit Trace, Bus Lines and Terminal Nodes), Engraving (Fine, Dense, Tapered and Broken Hatching), Arrows (Solid, Open, Double, Chevron and Dashed Arrow), Image Brush, Artistic Brushes and Vector Packs; User Defined; Other Library… reads the brushes of any document VectorCraft opens); a
+  its own (twenty-one original libraries generated in code: Art Ribbons, Ink and Wash, Calligraphic Nibs, Pressure Sensitive, Bristle Brushes (one
+  bristle brush for each tip shape), Paint, Pattern Borders, Decorative (Leaf Vine, Blossom Chain, Pennant Garland and Lantern String pattern brushes), Ornamental, Scatter Shapes, Stipple (Fine, Dense, Soft and Bold dot textures), Game Trails, Energy Beams, Dry Media (grainy chalk, pencil, crayon and charcoal art brushes), Impact Bursts (Star Burst, Ring Shock, Slash Arc, Spark Fan, Debris Spray and Crack Line), Tech Circuit (Circuit Trace, Bus Lines and Terminal Nodes), Engraving (Fine, Dense, Tapered and Broken Hatching), Arrows (Solid, Open, Double, Chevron and Dashed Arrow), Image Brush, Artistic Brushes and Vector Packs; User Defined; Other Library… reads the brushes of any document VectorCraft opens); a
   click adds a
   brush to the document's Brushes with the patterns, symbols and other resources its art uses, as one undo
   step (applied to the selected paths in the same step), dragging one onto a path adds and applies it and
@@ -827,7 +872,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   painted with the texture effects, and Paper Cutouts with six original layered-paper styles, two colored cut edges
   and crisp cast shadows; User Defined; Other Library…; `graphicStyle.libraries`,
   `graphicStyle.addFromLibrary`).
-- **Missing:** more built-in brush libraries beyond the fourteen shipped (and further graphic-style libraries beyond the twelve shipped, and further symbol libraries beyond the twenty-two shipped; original, generated in code, never Adobe's); dynamic symbols' `.ai` read and write.
+- **Missing:** more built-in brush libraries beyond the twenty-one shipped (and further graphic-style libraries beyond the twelve shipped, and further symbol libraries beyond the twenty-two shipped; original, generated in code, never Adobe's); dynamic symbols' `.ai` read and write.
 - **Estimate:** 3–13 h (estimated).
 
 ## G3 3D and Materials
@@ -838,7 +883,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   ray-traced rendering, exact visibility for intersecting and concave surfaces, Turntable, and in
   3D export the graphics on Revolve's side, materials and shading (graphics on planes and Extrude & Bevel's caps
   are exported as textures).
-- **Impact:** specialist; Materials is the one menu stub left.
+- **Impact:** specialist. Materials opens the panel; the expanded material catalog remains in review ([#13072](https://github.com/storytold/vectorcraft/pull/13072)).
 - **Estimate:** 25–45 h; plan in `plan/` before coding.
 
 ## G7 Views and windows
@@ -977,6 +1022,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   has sandboxed WebAssembly plug-ins for object filters, live effects, file formats it writes or reads and panels
   ([plugins.md](plugins.md)) and MCP; missing are tool plug-ins, a drawing surface a panel paints itself, a plug-in
   directory and any third-party plug-ins (#710).
+- **Done:** API 7 object filters can declare active-layer or document input. Last Filter uses the current selection.
 - **Done:** panel plug-ins (`"kind": "panel"`). A plug-in has a panel of its own, `plugin:<id>`, that Window ›
   Plug-ins shows and hides as the Window menu does the other panels; it floats, docks and tabs. The plug-in declares
   what the panel shows (headings, text, buttons, text, number and file fields, checkboxes, dropdowns, rows and groups

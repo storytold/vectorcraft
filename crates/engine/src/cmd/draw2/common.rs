@@ -4,7 +4,7 @@ use super::{
 };
 use crate::DocState;
 use crate::cmd::pathops::is_blend_key;
-use vectorcraft_doc::{LineCap, LineJoin, StrokeLayer, WidthProfile};
+use vectorcraft_doc::StrokeLayer;
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 // ---------- helpers ----------
@@ -129,6 +129,35 @@ fn stroke_pressure(samples: &[Sample]) -> Option<PressureProfile> {
         return None;
     }
     PressureProfile::from_samples(along(samples).into_iter().zip(samples).map(|(t, s)| (t, s.pressure.unwrap_or(1.0))))
+}
+
+/// Smooth Blob Brush pressure over the same document-space distance as its Fidelity setting.
+/// Do it before the tip's coordinate transform so changing tip roundness does not change
+/// how much pen jitter the tool removes.
+pub(super) fn smooth_blob_pressure(samples: &[Sample], mapped: &[Sample], fidelity: f64) -> Option<PressureProfile> {
+    let length: f64 = samples.windows(2).map(|pair| pair[0].pt.distance(pair[1].pt)).sum();
+    if length <= 1e-9 {
+        return None;
+    }
+    let profile = stroke_pressure(samples)?;
+    let smooth = profile.smoothed(fidelity / length);
+    let positions = along(samples);
+    let mapped_positions = along(mapped);
+    let mut knots: Vec<f64> = smooth.points.iter().map(|&(t, _)| t).chain(positions.iter().copied()).collect();
+    knots.sort_by(f64::total_cmp);
+    knots.dedup();
+    PressureProfile::from_samples(knots.into_iter().map(|t| {
+        let i = positions.partition_point(|at| *at <= t);
+        let at = if i == 0 {
+            0.0
+        } else if i == positions.len() {
+            1.0
+        } else {
+            let fraction = (t - positions[i - 1]) / (positions[i] - positions[i - 1]);
+            mapped_positions[i - 1] + fraction * (mapped_positions[i] - mapped_positions[i - 1])
+        };
+        (at, smooth.at(t))
+    }))
 }
 
 /// Where an airbrush pen's finger wheel was set along a freehand stroke, when any of its samples
@@ -258,16 +287,267 @@ pub(super) fn size_profile(p: &Value, samples: &[Sample], cmd: &str) -> Result<O
     Ok(read.filter(|_| variation > 0.0).map(|prof| (prof, variation)))
 }
 
-/// The area a stroke along `spine` covers with Size set to Pressure or Stylus Wheel: as wide at
-/// each point as [`vectorcraft_tools::draw2::pressure_size`] gives for the reading `prof` records there, with
-/// round ends and joins, its overlaps united into one outline.
+/// Tolerance, in points, used when flattening a pressure-sized stroke's spine and simplifying its
+/// swept disks into tapered capsules.
+const SWEEP_TOL: f64 = 0.05;
+
+/// Flatten the first subpath of `spine` into `(arc_length, point)` pairs.
+fn flatten_spine(spine: &PathData, tol: f64) -> Vec<(f64, Point)> {
+    let mut out: Vec<(f64, Point)> = Vec::new();
+    let mut at = 0.0;
+    let mut started = false;
+    craft_geom::flatten(spine.to_bezpath(), tol, |el| match el {
+        kurbo::PathEl::MoveTo(p) => {
+            if started {
+                return;
+            }
+            started = true;
+            out.push((0.0, p));
+        }
+        kurbo::PathEl::LineTo(p) => {
+            if let Some(&(_, prev)) = out.last() {
+                let d = prev.distance(p);
+                if d > 1e-9 {
+                    at += d;
+                    out.push((at, p));
+                }
+            } else {
+                started = true;
+                out.push((0.0, p));
+            }
+        }
+        kurbo::PathEl::ClosePath => {
+            if let (Some(&(_, first)), Some(&(_, prev))) = (out.first(), out.last()) {
+                let d = prev.distance(first);
+                if d > 1e-9 {
+                    at += d;
+                    out.push((at, first));
+                }
+            }
+        }
+        _ => {}
+    });
+    out
+}
+
+/// Linearly interpolate a point on flattened spine `poly` at arc length `s`.
+fn spine_point_at(poly: &[(f64, Point)], s: f64) -> Point {
+    let Some(&(s0, p0)) = poly.first() else { return Point::ORIGIN };
+    if s <= s0 {
+        return p0;
+    }
+    let idx = poly.partition_point(|&(d, _)| d < s);
+    let (Some(&(a, pa)), Some(&(b, pb))) = (idx.checked_sub(1).and_then(|i| poly.get(i)), poly.get(idx)) else {
+        return poly.last().map_or(p0, |&(_, p)| p);
+    };
+    let span = b - a;
+    if span <= 1e-12 {
+        return pb;
+    }
+    pa.lerp(pb, ((s - a) / span).clamp(0.0, 1.0))
+}
+
+/// A sampled station along a pressure-sized stroke's spine, retaining separate incoming and
+/// outgoing radii when multiple profile knots coincide at the same arc length (a step).
+#[derive(Clone, Copy, Debug)]
+struct DiskStep {
+    pt: Point,
+    r_in: f64,
+    r_out: f64,
+    r_max: f64,
+}
+
+impl DiskStep {
+    fn is_step(self) -> bool {
+        (self.r_in - self.r_out).abs() > 1e-6 || self.r_max > self.r_in.max(self.r_out) + 1e-6
+    }
+}
+
+/// Sample [`DiskStep`] stations along flattened spine `poly` at every spine vertex and every knot
+/// of `prof`, preserving both sides of any pressure step at the same arc length.
+fn sample_disks(poly: &[(f64, Point)], size: f64, variation: f64, prof: &PressureProfile) -> Vec<DiskStep> {
+    let Some(&(total, _)) = poly.last() else { return Vec::new() };
+    if total <= 1e-9 {
+        return Vec::new();
+    }
+    let mut knots: Vec<(f64, Option<f64>)> = Vec::with_capacity(poly.len() + prof.points.len());
+    knots.extend(poly.iter().map(|&(s, _)| (s, None)));
+    knots.extend(prof.points.iter().map(|&(t, p)| (t.clamp(0.0, 1.0) * total, Some(p))));
+    // Insert exact breakpoints where pressure_size crosses MIN_BRUSH_SIZE between profile knots.
+    if variation > 0.0 {
+        let p_floor = ((vectorcraft_tools::draw2::MIN_BRUSH_SIZE - size) / variation + 1.0) * 0.5;
+        if (0.0..1.0).contains(&p_floor) && p_floor > 0.0 {
+            for w in prof.points.windows(2) {
+                let (t0, p0) = (w[0].0.clamp(0.0, 1.0), w[0].1.clamp(0.0, 1.0));
+                let (t1, p1) = (w[1].0.clamp(0.0, 1.0), w[1].1.clamp(0.0, 1.0));
+                if t1 > t0 + 1e-9 && (p0 - p_floor) * (p1 - p_floor) < 0.0 {
+                    let u = (p_floor - p0) / (p1 - p0);
+                    knots.push(((t0 + (t1 - t0) * u) * total, Some(p_floor)));
+                }
+            }
+        }
+    }
+    knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut out: Vec<(f64, DiskStep, bool)> = Vec::with_capacity(knots.len());
+    for (s, pressure_opt) in knots {
+        let reading = pressure_opt.unwrap_or_else(|| prof.at(s / total));
+        let r = (vectorcraft_tools::draw2::pressure_size(size, variation, reading) * 0.5).max(0.0);
+        if let Some((prev_s, step, has_explicit)) = out.last_mut()
+            && (s - *prev_s) <= 1e-6
+        {
+            if pressure_opt.is_some() {
+                if !*has_explicit {
+                    step.r_in = r;
+                    *has_explicit = true;
+                }
+                step.r_out = r;
+                step.r_max = step.r_max.max(r);
+            } else if !*has_explicit {
+                step.r_max = step.r_max.max(r);
+            }
+            continue;
+        }
+        let step = DiskStep { pt: spine_point_at(poly, s), r_in: r, r_out: r, r_max: r };
+        out.push((s, step, pressure_opt.is_some()));
+    }
+    out.into_iter().map(|(_, step, _)| step).collect()
+}
+
+/// Simplify [`DiskStep`] stations with 3D Douglas–Peucker so intermediate disks stay within `tol`
+/// of the tapered capsules connecting consecutive kept stations, without simplifying across a step.
+fn simplify_disks(disks: &[DiskStep], tol: f64) -> Vec<DiskStep> {
+    let n = disks.len();
+    if n <= 2 {
+        return disks.to_vec();
+    }
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
+    let mut anchors = vec![0usize];
+    for (i, d) in disks.iter().enumerate().take(n - 1).skip(1) {
+        if d.is_step() {
+            keep[i] = true;
+            anchors.push(i);
+        }
+    }
+    anchors.push(n - 1);
+    let mut stack: Vec<(usize, usize)> = anchors.windows(2).map(|w| (w[0], w[1])).collect();
+    while let Some((lo, hi)) = stack.pop() {
+        if hi <= lo + 1 {
+            continue;
+        }
+        let (p0, r0) = (disks[lo].pt, disks[lo].r_out);
+        let (p1, r1) = (disks[hi].pt, disks[hi].r_in);
+        let v = p1 - p0;
+        let d2 = v.hypot2();
+        let mut best_i = lo;
+        let mut best_err = tol;
+        for (i, d) in disks.iter().enumerate().take(hi).skip(lo + 1) {
+            let u = if d2 > 1e-12 { ((d.pt - p0).dot(v) / d2).clamp(0.0, 1.0) } else { 0.0 };
+            let center_err = d.pt.distance(p0.lerp(p1, u));
+            let radius_err = (d.r_max - (r0 + (r1 - r0) * u)).abs();
+            let err = center_err + radius_err;
+            if err > best_err {
+                best_err = err;
+                best_i = i;
+            }
+        }
+        if best_i != lo {
+            keep[best_i] = true;
+            stack.push((lo, best_i));
+            stack.push((best_i, hi));
+        }
+    }
+    disks.iter().zip(keep).filter(|&(_, k)| k).map(|(&d, _)| d).collect()
+}
+
+/// Append a clockwise circular disk centered at `c` with radius `r` to `bp` within [`SWEEP_TOL`].
+fn push_disk(bp: &mut kurbo::BezPath, c: Point, r: f64) {
+    if r <= 1e-6 || !c.x.is_finite() || !c.y.is_finite() || !r.is_finite() {
+        return;
+    }
+    bp.move_to(Point::new(c.x + r, c.y));
+    kurbo::Arc::new(c, Vec2::new(r, r), 0.0, -std::f64::consts::TAU, 0.0).to_cubic_beziers(SWEEP_TOL, |c1, c2, p| bp.curve_to(c1, c2, p));
+    bp.close_path();
+}
+
+/// Append the exact convex hull (tapered capsule) of disks `(p0, r0)` and `(p1, r1)` to `bp`,
+/// oriented clockwise so overlapping capsules unite cleanly under [`FillRule::NonZero`].
+fn push_capsule(bp: &mut kurbo::BezPath, p0: Point, r0: f64, p1: Point, r1: f64) {
+    let v = p1 - p0;
+    let d = v.hypot();
+    if d + r0.min(r1) <= r0.max(r1) + 1e-6 {
+        let (c, r) = if r0 >= r1 { (p0, r0) } else { (p1, r1) };
+        push_disk(bp, c, r);
+        return;
+    }
+    let u = v / d;
+    let n = Vec2::new(-u.y, u.x);
+    let sin_a = ((r0 - r1) / d).clamp(-1.0, 1.0);
+    let cos_a = (1.0 - sin_a * sin_a).max(0.0).sqrt();
+    let nl = u * sin_a + n * cos_a;
+    let nr = u * sin_a - n * cos_a;
+    let a0 = p0 + nl * r0;
+    let a1 = p1 + nl * r1;
+    let b0 = p0 + nr * r0;
+    let sweep1 = -2.0 * cos_a.atan2(sin_a);
+    let sweep0 = -2.0 * cos_a.atan2(-sin_a);
+
+    bp.move_to(a0);
+    bp.line_to(a1);
+    if r1 > 1e-6 {
+        kurbo::Arc::new(p1, Vec2::new(r1, r1), nl.atan2(), sweep1, 0.0).to_cubic_beziers(SWEEP_TOL, |c1, c2, p| bp.curve_to(c1, c2, p));
+    }
+    bp.line_to(b0);
+    if r0 > 1e-6 {
+        kurbo::Arc::new(p0, Vec2::new(r0, r0), nr.atan2(), sweep0, 0.0).to_cubic_beziers(SWEEP_TOL, |c1, c2, p| bp.curve_to(c1, c2, p));
+    }
+    bp.close_path();
+}
+
+/// A single clockwise circular disk centered at `center` with diameter `size`, built within
+/// [`SWEEP_TOL`].
+pub(super) fn pressure_disk(center: Point, size: f64) -> PathData {
+    let mut bp = kurbo::BezPath::new();
+    push_disk(&mut bp, center, (size * 0.5).max(0.0));
+    PathData::from_bezpath(&bp)
+}
+
+/// The area a stroke along `spine` covers with Size set to Pressure or Stylus Wheel: the swept-disk
+/// envelope where the disk at each point is as wide as [`vectorcraft_tools::draw2::pressure_size`]
+/// gives for the reading `prof` records there, united into one smooth outline.
 pub(super) fn pressure_region(spine: &PathData, size: f64, variation: f64, prof: &PressureProfile) -> Result<PathData> {
-    let widest = size + variation;
-    let width = |t: f64| vectorcraft_tools::draw2::pressure_size(size, variation, prof.at(t)) / widest;
-    let profile = WidthProfile { points: prof.points.iter().map(|&(t, _)| (t, width(t), width(t))).collect() };
-    let round = StrokeLayer { cap: LineCap::Round, join: LineJoin::Round, ..StrokeLayer::new(Paint::None, widest) };
-    let outline = vectorcraft_render::effects::stroke::width_outline_untrimmed(&spine.to_bezpath(), widest, &profile, &round, 0.05);
-    let outline = PathData::from_bezpath(&outline);
+    let poly = flatten_spine(spine, SWEEP_TOL);
+    if poly.len() < 2 {
+        return Ok(PathData::new(Vec::new()));
+    }
+    let disks = simplify_disks(&sample_disks(&poly, size, variation, prof), SWEEP_TOL);
+    let mut bp = kurbo::BezPath::new();
+    if let &[only] = disks.as_slice() {
+        push_disk(&mut bp, only.pt, only.r_max);
+    } else {
+        for w in disks.windows(2) {
+            push_capsule(&mut bp, w[0].pt, w[0].r_out, w[1].pt, w[1].r_in);
+        }
+        let last_idx = disks.len().saturating_sub(1);
+        for (i, d) in disks.iter().enumerate() {
+            let edge_r = if i == 0 {
+                d.r_out
+            } else if i == last_idx {
+                d.r_in
+            } else {
+                d.r_in.max(d.r_out)
+            };
+            if d.r_max > edge_r + 1e-6 {
+                push_disk(&mut bp, d.pt, d.r_max);
+            }
+        }
+    }
+    if bp.elements().is_empty() {
+        return Ok(PathData::new(Vec::new()));
+    }
+    let outline = PathData::from_bezpath(&bp);
     po::try_unite_all(&[(&outline, FillRule::NonZero)]).map_err(|e| EngineError::Other(e.to_string()))
 }
 

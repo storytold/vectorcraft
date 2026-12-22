@@ -948,6 +948,7 @@ impl WidthTool {
         let Some(pr) = &st.profile else { return vec![] };
         let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { return vec![] };
         let Some(sp) = path.subpaths.get(sub) else { return vec![] };
+        let mut measured = None;
         pr.points
             .iter()
             .enumerate()
@@ -957,7 +958,12 @@ impl WidthTool {
                     Some(s) if sp.closed => StrokeLayer::shift_path_t(*t, s),
                     _ => st.path_t(*t, sp.closed),
                 };
-                let (p, tan) = eval_fraction_side(sp, path_t, endpoint_side(sp.closed, *t))?;
+                let (lengths, total) = measured.get_or_insert_with(|| {
+                    let lengths = seg_lengths(sp);
+                    let total = lengths.iter().sum();
+                    (lengths, total)
+                });
+                let (p, tan) = super::pathutil::eval_fraction_side_measured(sp, path_t, endpoint_side(sp.closed, *t), lengths, *total)?;
                 Some(WPoint { index, t: *t, p, n: left_normal(tan), left: l * st.width / 2.0, right: r * st.width / 2.0 })
             })
             .collect()
@@ -997,10 +1003,15 @@ impl WidthTool {
             }
             let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { continue };
             for (sub, sp) in path.subpaths.iter().enumerate() {
-                if !sp.closed || sp.segment_count() == 0 || seg_lengths(sp).into_iter().sum::<f64>() <= 1e-12 {
+                if !sp.closed || sp.segment_count() == 0 {
                     continue;
                 }
-                if let Some((p, tan)) = eval_fraction(sp, start) {
+                let lengths = seg_lengths(sp);
+                let total: f64 = lengths.iter().sum();
+                if total <= 1e-12 {
+                    continue;
+                }
+                if let Some((p, tan)) = super::pathutil::eval_fraction_side_measured(sp, start, None, &lengths, total) {
                     let u = unit_vec(tan);
                     let n = left_normal(u);
                     let left = start_left_reach(st, sp, start, p, n, shape.as_ref(), &mut scratch);
@@ -1398,6 +1409,13 @@ impl WidthTool {
 impl Tool for WidthTool {
     fn id(&self) -> &'static str {
         "width"
+    }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if !self.busy() {
+            self.hover = None;
+            self.hover_start = None;
+            self.hover_start_owner = None;
+        }
     }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
@@ -3085,6 +3103,20 @@ mod tests {
     }
 
     #[test]
+    fn unselected_hover_handles_clear_when_leaving_canvas() {
+        let (doc, _) = doc_square(WidthProfile::lens().points);
+        let (selection, paint) = (Selection::default(), paint());
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = WidthTool::default();
+        tool.pointer(&context, &ev(PointerKind::Move, 100.0, 100.0, Mods::default()));
+        assert!(!tool.visible_start_handles(&context).is_empty());
+        tool.hover_ended(&context);
+        assert!(tool.overlays(&context).is_empty(), "unselected hover-only handles disappear off canvas");
+        tool.pointer(&context, &ev(PointerKind::Move, 100.0, 100.0, Mods::default()));
+        assert!(!tool.visible_start_handles(&context).is_empty(), "the start handle returns on reentry");
+    }
+
+    #[test]
     fn closed_path_start_triangle_shows_arrows_on_hover_and_drags_start() {
         let mut d = Document::new(500.0, 500.0);
         let l = d.layers[0].id;
@@ -3185,7 +3217,6 @@ mod tests {
         tu.pointer(&c_unsel, &ev(PointerKind::Move, b1.x, b1.y, Mods::default()));
         assert!(tu.start_handle_at(&c_unsel, b1).is_some(), "triangle base corner hits");
         assert!(!tu.visible_start_handles(&c_unsel).is_empty(), "base corner keeps unselected hover");
-
         // Seam reach uses incoming width (Taper Start), Outside alignment uses full stroke width,
         // 1-anchor closed paths show no handle, and Shift-dragging snaps to eighths/anchors.
         let mut d_edge = Document::new(500.0, 500.0);

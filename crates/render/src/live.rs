@@ -186,13 +186,15 @@ struct Shown {
 
 /// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
 /// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the fills and strokes of its
-/// objects and of type's characters, the address of each symbol instance's art, and the address of
+/// objects and of type's characters, the address of the art of each symbol that an instance or an
+/// inline graphic of type shows with its 9-slice guides and natural size, and the address of
 /// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
 /// the file is read), its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
-/// and each symbol's art once ([`first_seen`]). `shown` records the type, placed files, reads,
+/// and each shared symbol art once ([`first_seen`]). Placement metadata is hashed for each symbol
+/// reference. `shown` records the type, placed files, reads,
 /// such images and plug-in effects found, counting a placed file as one that can hold plug-in
 /// effects. Symbols are found by name in `symbols`.
 fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown, h: &mut DefaultHasher) {
@@ -216,15 +218,22 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                     todo.extend(def.art.iter().map(|a| &**a));
                 }
             }
-            match &c.kind {
-                NodeKind::SymbolInstance { symbol, .. } => {
-                    if let Some(s) = symbols.symbol(symbol) {
-                        (Arc::as_ptr(&s.art) as usize).hash(h);
-                        if first_seen(&mut shown.seen, Arc::as_ptr(&s.art) as usize) {
-                            todo.push(&s.art);
-                        }
+            let instance = match &c.kind {
+                NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
+                _ => None,
+            };
+            for symbol in instance.into_iter().chain(runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()))) {
+                if let Some(s) = symbols.symbol(symbol) {
+                    (Arc::as_ptr(&s.art) as usize).hash(h);
+                    // Names that share the same art can place it differently.
+                    doc.symbol_nine_slice(symbol).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(h);
+                    doc.symbol_natural_xf(symbol).as_coeffs().map(f64::to_bits).hash(h);
+                    if first_seen(&mut shown.seen, Arc::as_ptr(&s.art) as usize) {
+                        todo.push(&s.art);
                     }
                 }
+            }
+            match &c.kind {
                 NodeKind::PlacedDocument(p) => {
                     let (read, scoped_brushes) = p.art_read(Some(doc));
                     read.as_ref().map(|r| (Arc::as_ptr(r) as usize, scoped_brushes)).hash(h);
