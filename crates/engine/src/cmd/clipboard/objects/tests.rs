@@ -541,6 +541,48 @@ fn gray_is_lightness_in_the_format_and_ink_in_vectorcraft() {
     assert!((s.colour.components[0] - 0.2).abs() < 1e-6, "{:?}", s.colour.components);
 }
 
+#[test]
+fn mixed_clipboard_profiles_convert_each_paint_to_the_destination() {
+    use craft_objects::model::{Profile, ProfileId};
+    use vectorcraft_color::cms::{self, Cms, ColorSettings, IccProfile};
+
+    let destination = Cms::new(&ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..ColorSettings::default() }).unwrap();
+    let numbers = [0.62, 0.35, 0.21];
+    let p3 = cms::icc_bytes(cms::DISPLAY_P3).unwrap();
+    let srgb = cms::icc_bytes(cms::SRGB).unwrap();
+    let target = cms::icc_bytes(cms::PROPHOTO_RGB).unwrap();
+    let target = IccProfile::from_bytes(None, &target).unwrap();
+    let mut payload = fixtures::minimal();
+    payload.profiles.push(Profile { name: "Built-in RGB".into(), icc_hash: super::write::icc_hash(&p3), bytes: None });
+    let asset = payload.add_asset("application/vnd.iccprofile", srgb.to_vec());
+    payload.profiles.push(Profile { name: "Embedded RGB".into(), icc_hash: super::write::icc_hash(&srgb), bytes: Some(asset) });
+    let CoKind::Path(path) = &mut payload.nodes[0].kind else { panic!("fixture must have a path") };
+    path.fills = [ProfileId(0), ProfileId(1)]
+        .into_iter()
+        .map(|id| {
+            CoPaint::Solid(Solid {
+                colour: Colour { space: ColourSpace::Rgb, components: numbers.map(f64::from).to_vec(), profile: Some(id), spot: None },
+                opacity: 1.0,
+                swatch: None,
+                tint: None,
+            })
+        })
+        .collect();
+
+    let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
+    let decoded = bundle::decode(&bytes, &Limits::DEFAULT).unwrap();
+    let (clip, report) = Clipboard::from_copy_in(super::super::OBJECTS, &bytes, &destination).unwrap();
+    assert!(!report.dropped().contains(&Feature::Profile));
+    let [one, other] = clip.nodes[0].appearance.items.as_slice() else { panic!("expected both fills") };
+    assert_ne!(one.paint(), other.paint(), "equal channels with different profiles must look different");
+    for (paint, bytes) in [(one.paint(), p3), (other.paint(), srgb)] {
+        let profile = IccProfile::from_bytes(None, &bytes).unwrap();
+        let [r, g, b] = profile.to_rgb_of(&target, &numbers, destination.settings().intent, destination.settings().bpc).unwrap();
+        assert_eq!(*paint, Paint::solid(Color::rgb(r, g, b)));
+    }
+    assert_eq!(super::from_objects_in(decoded, &destination).0.nodes, clip.nodes);
+}
+
 /// A gray stop among RGB ones is written in the RGB space the objects were copied in, whatever
 /// the active space is when the copy is written. Objects from outside a document are in sRGB.
 #[test]

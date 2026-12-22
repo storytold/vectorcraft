@@ -179,5 +179,9 @@ pub fn to_objects(clip: &Clipboard) -> Payload {
 /// The engine snapshot a craft-objects payload pastes as, and what the paste drops or replaces:
 /// the decode report merged with the converter's own losses.
 pub fn from_objects(decoded: Decoded) -> (Clipboard, Report) {
-    read::read(decoded)
+    from_objects_in(decoded, &vectorcraft_color::cms::active())
+}
+
+pub(super) fn from_objects_in(decoded: Decoded, destination: &vectorcraft_color::cms::Cms) -> (Clipboard, Report) {
+    read::read(decoded, destination)
 }

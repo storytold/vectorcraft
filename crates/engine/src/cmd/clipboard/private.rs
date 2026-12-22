@@ -200,11 +200,16 @@ impl Clipboard {
     /// decode within the format's limits, or hold no objects or artboards this app can paste: the
     /// paste then takes the next type on offer.
     pub fn from_copy(mime: &str, bytes: &[u8]) -> Result<(Self, Report)> {
+        Self::from_copy_in(mime, bytes, &vectorcraft_color::cms::active())
+    }
+
+    /// Decode the shared copy into the destination's color spaces.
+    pub fn from_copy_in(mime: &str, bytes: &[u8], destination: &vectorcraft_color::cms::Cms) -> Result<(Self, Report)> {
         let (clip, report) = match mime {
             PRIVATE => (Self::from_private(bytes)?, Report::default()),
             OBJECTS => {
                 let decoded = craft_objects::bundle::decode(bytes, &craft_objects::Limits::DEFAULT).map_err(|e| bad(CMD, e.to_string()))?;
-                objects::from_objects(decoded)
+                objects::from_objects_in(decoded, destination)
             }
             _ => return Err(bad(CMD, format!("`{mime}` is not a copy"))),
         };

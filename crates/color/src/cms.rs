@@ -893,6 +893,25 @@ impl Cms {
         matches!(&self.rgb, RgbSpace::Icc(own) if own.identity() == profile.identity())
     }
 
+    /// Convert tagged device values to the destination RGB space with its conversion options.
+    pub fn tagged_to_rgb(&self, source: &IccProfile, values: &[f32]) -> Option<[f32; 3]> {
+        let destination = match &self.rgb {
+            RgbSpace::Srgb => builtin_rgb_cache(SRGB)?,
+            RgbSpace::Icc(profile) => Arc::clone(profile),
+        };
+        source.to_rgb_of(&destination, values, self.settings.intent, self.settings.bpc)
+    }
+
+    /// Convert inks from a carried CMYK profile into this context's CMYK space.
+    pub fn tagged_cmyk(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Color {
+        let color = Color::cmyk(values[0], values[1], values[2], values[3]);
+        let source = Self { cmyk: CmykSpace::Icc(Arc::clone(profile)), ..self.clone() };
+        if source.same_source_profile(self, ProfileKind::Cmyk) {
+            return color;
+        }
+        source.convert_into(self, &color, self.settings.intent)
+    }
+
     /// Pin a named proof device once for a table or render operation, including a failed
     /// resolution. Source and working spaces keep this context's snapshot semantics.
     pub fn resolved_proof(&self, proof: &ProofSetup) -> Self {
