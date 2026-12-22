@@ -98,6 +98,10 @@ struct HandleDrag {
     last: Point,
     handle: Point,
     offset: Vec2,
+    /// From the pointer to the handle's end, without any snap: where the press took hold of it when
+    /// the drag begins with Space held, which carries the end along, and nothing when it begins as
+    /// an ordinary drag, which puts the end on the pointer. None before the first drag.
+    grab: Option<Vec2>,
     space: bool,
     independent: bool,
     /// How the opposite handle goes with this one ([`DirectSelectionTool::pairing`]).
@@ -2542,6 +2546,7 @@ impl DirectSelectionTool {
         drag.independent = ev.mods.alt;
         drag.pairing = self.pairing(cx, ev);
         let delta = p - drag.last;
+        let grab = *drag.grab.get_or_insert(if ev.mods.space { drag.handle - drag.last } else { Vec2::ZERO });
         if ev.mods.space {
             drag.at += delta;
             drag.handle += delta;
@@ -2565,9 +2570,9 @@ impl DirectSelectionTool {
                 drag.handle = self.snap_handle(cx, (id, si, ai), p + drag.offset, ev.mods.shift, drag.pairing);
             }
         }
-        // Scaling takes the pointer itself, whatever snap the ordinary drag carries in `offset` or
-        // `handle`. Space moves the anchor as far as the pointer, so the factor stays the same.
-        let to = if drag.pairing == Some(Pairing::Scale) { p } else { drag.handle };
+        // Scaling takes the pointer, less `grab`, whatever snap the ordinary drag carries in `offset`
+        // or `handle`. Space moves the anchor as far as the pointer, so the factor stays the same.
+        let to = if drag.pairing == Some(Pairing::Scale) { p + grab } else { drag.handle };
         drag.last = p;
         drag.space = ev.mods.space;
         let mut params = json!({
@@ -2603,6 +2608,7 @@ impl DirectSelectionTool {
                 last: p,
                 handle: if out { a.h_out } else { a.h_in },
                 offset: Vec2::ZERO,
+                grab: None,
                 space: false,
                 independent: false,
                 pairing: None,

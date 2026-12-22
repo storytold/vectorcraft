@@ -4065,8 +4065,8 @@ blends and envelopes start with as they were: `smooth` in `object.blend.make` an
 `independent`, `symmetric`, `link` and `proportional` in `object.blend.spine.moveAnchor`; `perpendicular` and `keepAngles` in `object.blend.spine.reshapeSegment`; `horizontal`
 in `object.envelope.makeWithWarp`, `resetWithWarp` and `options`, also when an `orientation` is given; `maintainShape`
 in `object.envelope.resetWithMesh`; `antiAlias`, `distortAppearance`, `distortLinearGradients` and
-`distortPatternFills` in `object.envelope.options`; and `editing` in `object.envelope.editContents`. A null is read as
-a key left out.
+`distortPatternFills` in `object.envelope.options`; and `editing` in `object.envelope.editContents`. An explicit null is
+refused the same way; omit the key to keep its default. A saved step reads a null as a key left out.
 
 `object.envelope.makeWithWarp`, `resetWithWarp` and `options` refuse a `style` that is not a string with
 `` `style` must be a string `` and a name that is no warp style with `` unknown warp style `foo` ``, and an

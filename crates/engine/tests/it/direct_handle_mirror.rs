@@ -862,7 +862,9 @@ fn proportional_refuses_what_it_cannot_scale_and_records_no_step_in_place() {
         let before = snapshot(&s);
         run(&mut s, command, with(there, json!({"proportional": true})));
         assert_eq!(snapshot(&s), before, "{command}: both handles already in place");
-        refused(&mut s, command, with(there, json!({"proportional": "yes"})), "`proportional` must be true or false");
+        for value in [json!("yes"), Value::Null] {
+            refused(&mut s, command, with(there, json!({"proportional": value})), "`proportional` must be true or false");
+        }
         for other in ["independent", "symmetric"] {
             let both = with(there, json!({"proportional": true, other: true}));
             refused(&mut s, command, both, &format!("`{other}` and `proportional` cannot both be true"));

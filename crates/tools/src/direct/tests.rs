@@ -3655,6 +3655,25 @@ fn a_scaling_drag_ignores_a_snap_carried_through_space() {
     assert_eq!((&v["at"], &v["proportional"]), (&json!([110.0, 320.0]), &json!(true)));
 }
 
+/// A handle pressed 2 pt off its end and dragged with Cmd/Ctrl and Space from the start moves with
+/// its anchor at the same length, and scales from there once Space is let go.
+#[test]
+fn a_scaling_drag_that_starts_with_space_keeps_the_handle_length() {
+    let (d, arch) = arch_doc();
+    let p = paint();
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let c = ToolContext { cmd_drag_scales_handles: true, ..cx(&d, &whole, &p) };
+    let mut t = DirectSelectionTool::new(false);
+    t.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 252.0));
+    let cmd = Mods { cmd: true, ..Mods::default() };
+    let to = (110.0, 262.0);
+    let (v, _) = step(&mut t, &c, to, Mods { space: true, ..cmd });
+    assert_eq!((&v["x"], &v["y"], &v["at"]), (&json!(110.0), &json!(260.0), &json!([110.0, 310.0])));
+    assert_eq!(step(&mut t, &c, to, cmd).0["y"], json!(260.0));
+    assert_eq!(step(&mut t, &c, (110.0, 272.0), cmd).0["y"], json!(270.0));
+}
+
 /// A path inside a selected group moves whole with the group, even with some of its anchors
 /// direct-selected, so a drag from a fill does not snap to its other anchors: here to the
 /// bottom-right corner (400, 400) of the path at (300, 300)–(400, 400).
