@@ -288,7 +288,7 @@ fn encode_flattening(
         // The SVG writes the art over its artboards, and only the symbols and patterns that art
         // uses: the warning covers the images made for them.
         let hidden = if opts.hidden_layers { super::export::HiddenArtwork::Included } else { super::export::HiddenArtwork::Omitted };
-        let written_band = super::export::band_fallback_over(doc, regions, hidden, Some(doc), |artwork| flatten(artwork).0);
+        let written_band = super::export::band_fallback_over(doc, regions, regions, hidden, Some(doc), |artwork| flatten(artwork).0);
         enc.warnings.extend(band.filter(|_| written_band).map(str::to_owned));
     }
     let doc = flat.as_ref().unwrap_or(doc);

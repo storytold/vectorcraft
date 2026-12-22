@@ -1078,11 +1078,10 @@ fn pdf_export_reports_a_rasterize_band_fallback_within_1_pt_of_the_page_only_for
     assert_eq!(found, [(false, true, 0), (false, false, 1), (true, true, 1), (true, false, 1)], "(grouped, trimming, band warnings)");
 }
 
-/// A PDF 1.3 reports a Rasterize band fallback in an image the transparency flattener makes only
-/// for the page that holds the image. With stroke trimming on, the page of the other artboard
-/// crops the image away and does not report it.
+/// PDF 1.3 and EPS report a Rasterize band fallback in an image the transparency flattener makes
+/// only for the page that holds the image, with stroke trimming on or off.
 #[test]
-fn pdf_export_reports_a_flattened_rasterize_band_fallback_only_on_the_page_with_its_image() {
+fn pdf_and_eps_exports_report_a_flattened_rasterize_band_fallback_only_on_the_page_with_its_image() {
     use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
 
     let mut s = session(1100.0, 80.0, 2);
@@ -1098,13 +1097,22 @@ fn pdf_export_reports_a_flattened_rasterize_band_fallback_only_on_the_page_with_
     s.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
     s.execute("transparency.set", &json!({"ids": [image], "opacity": 40})).unwrap();
 
-    // PDF 1.3 keeps the opaque vector regions and leaves out the flattened image on the first page.
-    let found = [0, 1].map(|board| {
-        let p = json!({"artboard": board, "compatibility": "1.3", "thumbnails": false, "preserveEditing": false});
-        let out = with_trim_inner_lobes(true, || s.execute("document.exportPdf", &p)).unwrap();
-        warnings_with(&out, BAND_FALLBACK)
-    });
-    assert_eq!(found, [0, 1], "PDF 1.3 band warnings on artboards 1 and 2");
+    // The flattener keeps the opaque vector regions and the flattened image lies on the second artboard.
+    for on in [true, false] {
+        let pdf = [0, 1].map(|board| {
+            let p = json!({"artboard": board, "compatibility": "1.3", "thumbnails": false, "preserveEditing": false});
+            let out = with_trim_inner_lobes(on, || s.execute("document.exportPdf", &p)).unwrap();
+            warnings_with(&out, BAND_FALLBACK)
+        });
+        assert_eq!(pdf, [0, 1], "PDF 1.3 band warnings on artboards 1 and 2 with trimming {on}");
+
+        let eps = [0, 1].map(|board| {
+            let p = json!({"artboard": board, "flattenerPreset": "high", "previewFormat": "none", "thumbnails": false});
+            let out = with_trim_inner_lobes(on, || s.execute("document.exportEps", &p)).unwrap();
+            warnings_with(&out, BAND_FALLBACK)
+        });
+        assert_eq!(eps, [0, 1], "EPS band warnings on artboards 1 and 2 with trimming {on}");
+    }
 }
 
 /// Print reports a Rasterize band fallback for an image that starts less than 1 pt past the right

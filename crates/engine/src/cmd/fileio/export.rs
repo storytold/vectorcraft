@@ -314,27 +314,28 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
 /// Rasterize image drawn at the resolution of the drawing around it ([`band_fallback_over`]). An
 /// empty region list checks the whole document.
 pub(crate) fn rasterize_band_fallback_over(doc: &Document, regions: &[craft_geom::Rect]) -> bool {
-    band_fallback_over(doc, regions, HiddenArtwork::Omitted, None, crate::cmd::rasterfx::flatten_raster_effects)
+    band_fallback_over(doc, regions, regions, HiddenArtwork::Omitted, None, crate::cmd::rasterfx::flatten_raster_effects)
 }
 
-/// Whether `prepare`, given the artwork of `doc` that reaches any of `regions` with only the
+/// Whether `prepare`, given the artwork of `doc` that reaches any of `prepare_regions` with only the
 /// symbols and patterns that artwork uses, draws a Rasterize image at the resolution of the
 /// drawing around it that the export writes. `prepare` returns the prepared document, `None` when
 /// it changes nothing. A fallback counts when an image that holds it
 /// ([`vectorcraft_render::holds_band_fallback`]) is in the art of that document over `regions`
 /// ([`art_over_any`]) that `hidden` lets the file hold, in its layers or in the symbols and
 /// patterns that art uses, and also when it was drawn outside the images that preparation makes.
-/// Its fallbacks are not added to the thread's count. An empty region list gives it the whole
-/// document. When there is no region and that artwork is `drew_fallback`, a document whose
+/// Its fallbacks are not added to the thread's count. Each empty region list means the whole
+/// document. When `regions` is empty and that artwork is `drew_fallback`, a document whose
 /// preparation already drew one, the answer is yes without preparing it again.
 pub(super) fn band_fallback_over(
     doc: &Document,
+    prepare_regions: &[craft_geom::Rect],
     regions: &[craft_geom::Rect],
     hidden: HiddenArtwork,
     drew_fallback: Option<&Document>,
     prepare: impl FnOnce(&Document) -> Option<Document>,
 ) -> bool {
-    let artwork = raster_art_over_any(doc, regions);
+    let artwork = raster_art_over_any(doc, prepare_regions);
     let used = without_unused_resources(&artwork, hidden);
     let artwork = used.as_ref().unwrap_or(&*artwork);
     if regions.is_empty()
@@ -395,7 +396,8 @@ pub(super) fn image_bytes(doc: &Document) -> Vec<Arc<Vec<u8>>> {
 /// show. When there is no region and that art is all of `prepared`, `check` does not run. When
 /// `shared` returns the flattener's lowest resolution (the flattener draws overlapping objects
 /// into one image, with one work allowance), `check` is given the art over
-/// [`with_overlapping_art`]'s areas instead.
+/// [`with_overlapping_art`]'s areas instead (the whole document if that list is empty), and its
+/// prepared images are checked over `regions`.
 /// Writers that prepare the raster effects of more art than they write use it to warn only about
 /// the art they write.
 pub(super) fn with_band_warning_over<R>(
@@ -413,8 +415,8 @@ pub(super) fn with_band_warning_over<R>(
         (out, vectorcraft_render::rasterize_band_fallbacks() != before)
     });
     let written_drew = drew && {
-        let regions = shared(&out).map_or_else(|| regions.to_vec(), |ppi| with_overlapping_art(written, regions, ppi));
-        band_fallback_over(written, &regions, hidden, Some(prepared), check)
+        let prepare_regions = shared(&out).map_or_else(|| regions.to_vec(), |ppi| with_overlapping_art(written, regions, ppi));
+        band_fallback_over(written, &prepare_regions, regions, hidden, Some(prepared), check)
     };
     (out, written_drew.then_some(crate::cmd::rasterfx::RASTERIZE_BAND_FALLBACK))
 }
