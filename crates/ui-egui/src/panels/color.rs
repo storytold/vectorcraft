@@ -19,6 +19,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{Arc, LazyLock};
 
 use craft::color_ui::ui::{
     ColorPanel, ColorPanelAction, ColorPanelCommand, ColorPanelLayout, ColorPanelMenu, ColorPanelMode, ColorPanelOutput, ColorPanelShown,
@@ -28,7 +29,9 @@ use craft::color_ui::web_safe;
 use craft::keymap::CommandRef;
 use craft::theme::{Channel, ColorModel, DefaultOn, MAX_CHANNELS, ModelValues, RgbModel, Srgba};
 use craft::ui::contract::{Bind, CommandSet};
+use craft::ui::dialog::DrawnColors;
 use craft::ui::menu::PanelRow;
+use craft::ui::patterns::form_dialogs::ParamRows;
 use craft::ui::runtime::commands::CommandStates;
 use egui::Ui;
 use serde_json::{Map, Value, json};
@@ -131,6 +134,32 @@ impl ColorModel for WorkingRgb {
     }
     fn default_on(&self) -> DefaultOn {
         RgbModel.default_on()
+    }
+}
+
+pub(crate) struct DocumentRgb(pub Arc<cms::Cms>);
+
+impl ColorModel for DocumentRgb {
+    fn id(&self) -> &'static str {
+        WorkingRgb.id()
+    }
+    fn name(&self) -> &'static str {
+        WorkingRgb.name()
+    }
+    fn channels(&self) -> &[Channel] {
+        static RGB: RgbModel = RgbModel;
+        RGB.channels()
+    }
+    fn from_srgb(&self, c: Srgba) -> ModelValues {
+        let rgb = self.0.srgb_to_rgb([c.r, c.g, c.b]);
+        ModelValues::new("rgb", &rgb.map(|value| (value * 255.0).clamp(0.0, 255.0)))
+    }
+    fn to_srgb(&self, v: &[f32; MAX_CHANNELS]) -> Srgba {
+        let [r, g, b] = self.0.display_rgb(&Color::rgb(v[0] / 255.0, v[1] / 255.0, v[2] / 255.0));
+        Srgba::rgb(r, g, b)
+    }
+    fn default_on(&self) -> DefaultOn {
+        WorkingRgb.default_on()
     }
 }
 
@@ -290,7 +319,18 @@ pub(crate) fn printable_display(cmyk: bool, shown: Srgba) -> Srgba {
         return shown;
     }
     let lab = cms::lab::srgb_to_lab([shown.r, shown.g, shown.b]);
-    srgba(&printable_color(cmyk, Color::lab(lab.l, lab.a, lab.b)))
+    let mut mapped = srgba(&printable_color(cmyk, Color::lab(lab.l, lab.a, lab.b)));
+    mapped.a = shown.a;
+    mapped
+}
+
+/// The drawn color of the color rows of a dialog or panel over a CMYK document: each row draws
+/// [`printable_display`] of its color and keeps its value.
+pub(crate) static PRINTED_ROWS: LazyLock<DrawnColors> = LazyLock::new(|| Arc::new(|shown| printable_display(true, shown)));
+
+/// `rows` drawing their colors as a CMYK document prints them when `cmyk` ([`PRINTED_ROWS`]).
+pub(crate) fn printed_rows(rows: ParamRows<'_>, cmyk: bool) -> ParamRows<'_> {
+    if cmyk { rows.drawn_colors(&PRINTED_ROWS) } else { rows }
 }
 
 /// The printable preview of a stored color in the supplied profiles.

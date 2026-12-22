@@ -16,8 +16,8 @@ Overlap repeats part of the drawing on adjacent sheets to help you align them af
    For example, use **Range:** `1` for the first artboard. Choose **Ignore Artboards (all the art as
    one page)** only if you want to tile the bounds of all the artwork instead of individual artboards.
 4. Under **Media**, set **Size** to the paper loaded in the printer, such as **A4**, **Letter** or a Japanese paper (**B5 (JIS)**, **Japanese Postcard**, **Japanese Envelope #3**).
-   Choose **Custom** to enter **Width** and **Height**. **Auto-Rotate (turn the paper to each artboard)**
-   is on by default; turn it off to choose a fixed **Orientation**, such as **Portrait** or **Landscape**.
+   Choose **Custom** to enter **Width** and **Height**. Custom paper dimensions can be as small as 3 pt (#11996), subject to the printer’s supported page sizes. **Auto-Rotate (turn the paper to each artboard)**
+   is on by default. Turn it off to choose a fixed **Orientation**, such as **Portrait** or **Landscape**.
 5. In **Advanced**, set **Unprintable margin** to allow for the edges your printer cannot print.
    VectorCraft uses one value for all four edges; use a value that covers the printer's largest
    required margin. The default is zero, and VectorCraft does not read this value from the printer.
@@ -37,6 +37,8 @@ Overlap repeats part of the drawing on adjacent sheets to help you align them af
     service. With **PDF File** selected, it asks where to save the PDF, with one page per printed
     tile for each copy in composite output. **Done** keeps the print settings with the document
     without printing; save the document to retain them for next time.
+
+Gutter is unavailable while tiling (#11668). The print preview honors Reverse Order and includes printable artboard backgrounds (#12138, #12355).
 
 The tiling controls belong to VectorCraft's **Print** dialog on Windows, macOS and Linux.
 **Setup…**, beside **Printer**, opens the system's printer settings, whose interface varies by
@@ -130,6 +132,10 @@ scale, margins and overlap before committing to a large job.
   **Skip Blank Artboards**. Paper size, orientation, scale, margins and overlap affect the grid.
   Under **Output**, **Mode → Separations** produces a page per enabled ink; use **Composite** for
   an ordinary poster. The dialog preview shows one copy; the saved PDF includes all copies.
+
+## Pending printer changes
+
+Two open pull requests cover printer behavior. Pull request #12343 proposes using millimeters or inches for paper and related fields in documents measured in points or pixels. Pull request #4007 addresses additional Windows driver custom-paper support through the shared print library. The current controls accept explicit units as described above. Custom paper output still depends on the printer and driver, so verify the physical size with a proof.
 
 ## Related documentation
 

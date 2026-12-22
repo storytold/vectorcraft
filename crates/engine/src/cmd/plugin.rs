@@ -1060,6 +1060,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Type"], "Find Font…"),
     (&["Type"], "Change Case"),
     (&["Type"], "Bullets and Numbering"),
+    (&["Type"], "Retype to Editable Text"),
     (&["Type"], "Show Hidden Characters"),
     (&["Type"], "Hide Hidden Characters"),
     (&["Type"], "Type Orientation"),
