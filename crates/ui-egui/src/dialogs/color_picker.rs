@@ -351,36 +351,39 @@ fn swatch_view_of(app: &VectorcraftApp, before_preview: bool) -> (PickerSwatches
 pub(crate) fn with_swatch_view(app: &VectorcraftApp, dialog: ColorPickerDialog, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
     let (swatches, listed) = swatch_view_of(app, false);
     let profiles = app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
-    drawn_in_print(dialog.swatch_view(swatches), &listed, cmyk, inks.or(profiles.as_ref()))
+    drawn_in_print(dialog.swatch_view(swatches), &listed, cmyk, inks.or(profiles.as_ref()), false)
 }
 
 /// Maps RGB and Lab swatches to their nearest CMYK reproduction for print in a CMYK document.
 /// Inks and grays keep their display colors. For screen or web colors, `cmyk` is false and all
-/// swatches draw raw. `inks` supplies the profiles of a script's document. A pick takes the swatch's own color.
-fn drawn_in_print(dialog: ColorPickerDialog, view: &ViewSwatches, cmyk: bool, inks: Option<&Arc<cms::Cms>>) -> ColorPickerDialog {
+/// swatches draw raw. Recolor Artwork applies the native swatch. Other pickers return display RGB.
+fn drawn_in_print(
+    dialog: ColorPickerDialog,
+    view: &ViewSwatches,
+    cmyk: bool,
+    inks: Option<&Arc<cms::Cms>>,
+    native: bool,
+) -> ColorPickerDialog {
     if !cmyk {
         return dialog;
     }
     let profiles = inks.cloned().unwrap_or_else(cms::active);
-    let source = cms::active();
-    let convert_rgb = source.settings().rgb != profiles.settings().rgb;
+    let gamut = gamut_of(profiles.clone());
     let display = |swatch: &vectorcraft_color::Swatch| {
         let color = swatch.paint.color()?;
-        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| {
-            let shown = srgba(&color);
-            // The picker returns a swatch selection in display sRGB. Match the receiving document's conversion.
-            let separated = if convert_rgb && matches!(color, Color::Rgb { .. }) {
-                screen_color::sampled(&profiles, [shown.r, shown.g, shown.b])
-            } else {
-                color
-            };
-            (separated, shown, OnceLock::<Srgba>::new())
-        }))
+        Some(matches!(color, Color::Rgb { .. } | Color::Lab { .. }).then(|| (color, srgba(&color), OnceLock::<Srgba>::new())))
     };
     let colors: Vec<Vec<_>> = view.iter().map(|(_, swatches)| swatches.iter().filter_map(display).collect()).collect();
     dialog.swatches_drawn(move |at| {
         let (color, shown, mapped) = colors.get(at.library)?.get(at.index)?.as_ref()?;
-        Some(*mapped.get_or_init(|| crate::panels::color::printable_native_display(&profiles, color, *shown)))
+        Some(*mapped.get_or_init(|| {
+            if native {
+                return crate::panels::color::printable_native_display(&profiles, color, *shown);
+            }
+            #[cfg(test)]
+            crate::panels::color::GAMUT_MAPS.set(crate::panels::color::GAMUT_MAPS.get() + 1);
+            gamut.nearest(*shown).unwrap_or(*shown)
+        }))
     })
 }
 
@@ -786,7 +789,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
             .working_rgb(WorkingRgb)
             .swatch_view(swatches);
         let profiles = app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc));
-        child = drawn_in_print(child, &listed, printed, profiles.as_ref());
+        child = drawn_in_print(child, &listed, printed, profiles.as_ref(), over_recolor);
         let view = if over_recolor { listed } else { Vec::new() };
         // A row picked from a swatch has that swatch marked again, while the row's colour is its colour.
         let row_swatch = super::recolor::row_swatch_of(&dialogs, parent, &key)

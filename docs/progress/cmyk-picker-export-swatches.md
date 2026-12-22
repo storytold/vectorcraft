@@ -1,1 +1,1 @@
-The Color Picker draws printable swatch previews using the opening drawing's CMYK profile. Raster export pickers show the stored swatch colors for RGB output and printable previews for CMYK output. Selecting a tile keeps its stored color.
+The Color Picker draws printable swatch previews using the opening drawing's CMYK profile. Raster export pickers show display RGB swatches for RGB output and printable previews for CMYK output.
