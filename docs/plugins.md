@@ -124,7 +124,7 @@ Plug-ins**; live effects under **Effect › Plug-ins** and in the Appearance pan
 parameters gets a dialog generated from its schema (numbers, whole numbers, checkboxes, dropdowns, text, lists
 of numbers and colors, labelled, explained and sorted into sections as its manifest says) with a live preview; without
 parameters it runs at once. A filter's dialog opens with the parameters that filter last ran with in the session,
-else with its defaults. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
+else with its defaults; a [script's](#object-filters-in-scripts) runs don't change them. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
 the filter that last ran again with the same parameters on the selection, without its dialog, as one undo step, and
 **Last Filter…** (`plugin.lastFilter`), which opens that filter's dialog with those parameters and runs on the current selection.
 Switching to a different document closes the dialog.
@@ -343,7 +343,7 @@ does outside a script. These are VectorCraft's own rules:
 - [Settings and cache](#settings-and-cache) that the filter wrote stay written when the script fails or its step is
   undone, as they do when a `plugin.run` outside a script is undone.
 - A filter that a script ran doesn't count for **Apply Last Filter** and **Last Filter…**, which keep the filter they
-  had.
+  had, and the filter's own dialog doesn't open with the parameters the script gave.
 
 ### Panels
 
