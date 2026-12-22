@@ -145,15 +145,19 @@ fn eval(xf: &Transform, v: &[f32], out: &mut [f32]) -> Option<()> {
     xf.eval_fast(input, out).ok()
 }
 
-/// The SHA-256 of the RGB and gray files that versions up to 0.25 wrote for the built-in spaces,
-/// whose primaries they rounded otherwise. The last four are the RGB working
-/// spaces as those versions held them, some under other names.
-const EARLIER_FILES: [(&str, &str); 9] = [
+/// The SHA-256 of the RGB and gray files that versions up to 0.27 wrote for the built-in spaces,
+/// whose primaries they rounded otherwise.
+const EARLIER_FILES: [(&str, &str); 12] = [
     (super::SRGB, "b4bbf9c90f5a08f889a91bda159d1c01b0745cc6f13fff741f059c2f810ae26d"),
     (super::DISPLAY_P3, "b7100c7bea0f970d4386d6741671465db37514ccc3e3747c6a698ca21b4e026e"),
     (super::PROPHOTO_RGB, "89a933fef549685db89f091f20f2d6ef1829bd1ce4a99ca5eeac3d71dd7d1077"),
     (super::WIDE_GAMUT_RGB, "b739a490d0682377c025555899c705f345fbf4db907928082af940ed0318d2ca"),
     (super::GRAY, "747a189cd1fe4d83294c77926219cc2eed3ac8a6b9f000d065652e128b5d6420"),
+    // Those of versions up to 0.10 that didn't start every tag on a 4-byte boundary (#1584).
+    (super::SRGB, "148b020e86e5e9fdf513456d19584cae7d3dd9a7e92a3b71eaee1866abe28bf9"),
+    (super::PROPHOTO_RGB, "924d5e15866695437bf6adcfe02e65d98dbf1aa77bb69356447d90f4b79f2b73"),
+    (super::WIDE_GAMUT_RGB, "c46923a68e1e79f471facd106ce49ec0666d8de6495196a7f9631fcb4e9b9d74"),
+    // The RGB working spaces as versions up to 0.27 held them, some under other names.
     (super::SRGB, "2340f9a7ead5f4a59e9b9ec07a818ec96a0f5148b14a5afaae91a2ae4d827623"),
     (super::DISPLAY_P3, "8c264a232145ba78dcec227b0798b51038264126c7aeaae5b968b5b2a01a809b"),
     (super::PROPHOTO_RGB, "be34c720fce1b0932ce8930dd94ba9ba6eecd3252b9f6a56f62d7f6dfb8ec619"),

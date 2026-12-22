@@ -639,7 +639,7 @@ fn mixed_clipboard_profiles_convert_each_paint_to_the_destination() {
     assert_eq!(super::from_objects_in(decoded, &destination).0.nodes, clip.nodes);
 }
 
-/// Versions up to 0.25 put Display P3 on the clipboard by its ID alone, and packed it into a file
+/// Versions up to 0.27 put Display P3 on the clipboard by its ID alone, and packed it into a file
 /// of another ID. This version sends the file along.
 #[test]
 fn display_p3_paint_copied_by_an_earlier_version_keeps_its_profile() {
@@ -660,6 +660,12 @@ fn display_p3_paint_copied_by_an_earlier_version_keeps_its_profile() {
     let p3 = IccProfile::from_bytes(None, &cms::icc_bytes(cms::DISPLAY_P3).unwrap()).unwrap();
     let [r, g, b] = destination.tagged_to_rgb(&p3, &numbers).unwrap();
     assert_ne!([r, g, b], numbers);
+    assert_eq!(*clip.nodes[0].appearance.items[0].paint(), Paint::solid(Color::rgb(r, g, b)));
+
+    // A document in that space takes the numbers as they are.
+    let same = Cms::new(&cms::ColorSettings { rgb: cms::DISPLAY_P3.into(), ..cms::ColorSettings::default() }).unwrap();
+    let (clip, _) = Clipboard::from_copy_in(super::super::OBJECTS, &bytes, &same).unwrap();
+    let [r, g, b] = numbers;
     assert_eq!(*clip.nodes[0].appearance.items[0].paint(), Paint::solid(Color::rgb(r, g, b)));
 
     let n = path_in_p3();

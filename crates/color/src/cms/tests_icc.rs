@@ -963,7 +963,7 @@ fn device_values_are_limited_before_they_convert() {
     }
 }
 
-/// The sRGB file that versions up to 0.25 embedded, byte for byte.
+/// The sRGB file that versions 0.11 to 0.27 embedded, byte for byte.
 const EARLIER_SRGB: &str = "0000027c00000000043000006d6e74725247422058595a2007ea0001000100000000000061637370000000000000000000000000000000\
     000000000000000000000000000000f6c3000100000000d323000000000000000000000000000000000000000000000000000000000000\
     0000000000000000000000000000000000000000000b7258595a00000108000000146758595a0000011c000000146258595a0000013000\
@@ -977,23 +977,43 @@ const EARLIER_SRGB: &str = "0000027c00000000043000006d6e74725247422058595a2007ea
     002d0032002e003100006d6c756300000000000000010000000c656e5553000000300000001c004e006f00200063006f00700079007200\
     69006700680074002c002000750073006500200066007200650065006c0079";
 
+/// `icc` with each tag's data right after the one before, as versions up to 0.10 wrote files.
+fn without_padding(icc: &[u8]) -> Vec<u8> {
+    let be = |b: &[u8]| u32::from_be_bytes(b.try_into().unwrap()) as usize;
+    let table = 132 + be(&icc[128..132]) * 12;
+    let mut out = icc[..table].to_vec();
+    for entry in (132..table).step_by(12) {
+        let (offset, size) = (be(&icc[entry + 4..entry + 8]), be(&icc[entry + 8..entry + 12]));
+        let at = out.len() as u32;
+        out[entry + 4..entry + 8].copy_from_slice(&at.to_be_bytes());
+        out.extend(&icc[offset..offset + size]);
+    }
+    let len = out.len() as u32;
+    out[..4].copy_from_slice(&len.to_be_bytes());
+    out
+}
+
 /// An image tagged by an earlier version with a built-in space is in that space as it is now: its
 /// numbers don't change, and the file it carries stays as it was.
 #[test]
 fn a_builtin_space_file_of_an_earlier_version_is_that_space() {
     let digits = EARLIER_SRGB.as_bytes().as_chunks::<2>().0;
     let file: Vec<u8> = digits.iter().map(|d| u8::from_str_radix(std::str::from_utf8(d).unwrap(), 16).unwrap()).collect();
-    let earlier = IccProfile::from_bytes(None, &file).unwrap();
+    let packed = without_padding(&file);
+    assert_ne!(packed, file);
     let now = IccProfile::from_bytes(None, &icc_bytes(SRGB).unwrap()).unwrap();
-    assert_eq!(earlier.identity(), now.identity());
-    assert_eq!(earlier.bytes().unwrap(), file);
-    let ([mut a, mut b], v) = ([[0.0; 3]; 2], [0.0, 1.0, 0.0]);
-    earlier.to_srgb_pixels(&v, &mut a, Intent::RelativeColorimetric).unwrap();
-    now.to_srgb_pixels(&v, &mut b, Intent::RelativeColorimetric).unwrap();
-    assert_eq!(a, b);
+    for file in [file, packed] {
+        let earlier = IccProfile::from_bytes(None, &file).unwrap();
+        assert_eq!(earlier.identity(), now.identity());
+        assert_eq!(earlier.bytes().unwrap(), file);
+        let ([mut a, mut b], v) = ([[0.0; 3]; 2], [0.0, 1.0, 0.0]);
+        earlier.to_srgb_pixels(&v, &mut a, Intent::RelativeColorimetric).unwrap();
+        now.to_srgb_pixels(&v, &mut b, Intent::RelativeColorimetric).unwrap();
+        assert_eq!(a, b);
+    }
 }
 
-/// The Wide Gamut RGB working space of versions up to 0.25, byte for byte.
+/// The Wide Gamut RGB working space of versions up to 0.27, byte for byte.
 const EARLIER_WORKING_SPACE: &str = "0000021800000000044000006d6e74725247422058595a2007ea0001000100000000000061637370000000000000000000000000000000\
     000000000000000000000000000000f6c3000100000000d323000000000000000000000000000000000000000000000000000000000000\
     0000000000000000000000000000000000000000000a7258595a000000fc000000146758595a00000110000000146258595a0000012400\
