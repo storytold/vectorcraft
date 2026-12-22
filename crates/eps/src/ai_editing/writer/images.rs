@@ -598,7 +598,8 @@ impl Writer<'_> {
 
     /// Whether image `im`, about to be written with its art style, may be written with the images of
     /// its drawn `look` and the copy of its own pixels on `%_` lines ([`Self::image_data_fits`]).
-    /// The look's pieces of one image, each written as the part it shows, count as one whole copy.
+    /// The look's pieces of one image count as one whole copy when written as the parts they show.
+    /// Pieces written as placed files each count with their whole preview.
     /// An image not written yet is written whatever its size, as the first copy of any image is.
     pub(super) fn styled_image_fits(&mut self, im: &ImageObject, look: &Node) -> bool {
         let doc = self.doc;
@@ -615,7 +616,8 @@ impl Writer<'_> {
         let mut counted = HashSet::new();
         let mut bytes = self.image_bytes(im);
         for shown in &images {
-            if doc.image_blob(shown).is_some_and(|b| counted.insert(Arc::as_ptr(&b.bytes) as usize)) {
+            let placed = shown.link.is_some() && (self.hidden == 0 || self.styled_copy) && !self.in_symbol;
+            if placed || doc.image_blob(shown).is_some_and(|b| counted.insert(Arc::as_ptr(&b.bytes) as usize)) {
                 bytes = bytes.saturating_add(self.image_bytes(shown));
             }
         }

@@ -10635,6 +10635,25 @@ fn a_warped_image_with_room_for_only_one_copy_is_left_out() {
     assert_eq!(back.layers[0].children().unwrap().len(), 1);
 }
 
+/// A linked image with a live Warp needs room for every piece's preview as well as its own preview.
+#[test]
+fn a_linked_warped_image_with_room_for_only_a_few_previews_is_left_out() {
+    let mut doc = photo_doc(|d| linked_warped_photo(d, vec![]));
+    let warped = linked_warped_photo(&mut doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))]);
+    put(&mut doc, warped);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    assert!(String::from_utf8_lossy(&out.program).matches("%AI5_BeginPlace\r\n").count() > 4);
+    assert_eq!(read_back(&doc).layers[0].children().unwrap().len(), 2);
+    // Room for four 8 × 8 previews of four bytes per pixel.
+    let was = writer::IMAGE_DATA_LIMIT.with(|l| l.replace(4 * 8 * 8 * 4));
+    let (out, back) = (export_ai_editing(&doc, &opts()).unwrap(), read_back(&doc));
+    writer::IMAGE_DATA_LIMIT.with(|l| l.set(was));
+    assert!(out.warnings.iter().any(|w| w == writer::IMAGE_DATA), "{:?}", out.warnings);
+    assert_eq!(String::from_utf8_lossy(&out.program).matches("%AI5_BeginPlace\r\n").count(), 1);
+    assert_eq!(back.layers[0].children().unwrap().len(), 1);
+}
+
 /// An image cut to a clipping path is written with all of its pixels when it is the first of them
 /// written, so releasing the clipping path shows the whole image; a second copy cut to a small part
 /// is written as that part, 2 pixels more on each side.
