@@ -97,20 +97,20 @@ fn type1_names(data: &[u8]) -> Option<Type1Names> {
 }
 
 /// The style a PostScript name's part after a hyphen, or a style name, names: its words (split at
-/// hyphens and where a capital follows a small letter) with the short names PostScript names use
-/// spelled out, in any case (`BoldIt` is Bold Italic, `Cn` Condensed), the common all-capital
-/// pairs of them (`BDCN`, `BDIT` and a few more) too, and `Plain` as Regular.
+/// hyphens, spaces and where a capital follows a small letter) with the short names PostScript
+/// names use spelled out, in any case (`BoldIt` and PDF import's `Bold It` are Bold Italic, `Cn`
+/// Condensed), the common all-capital pairs of them (`BDCN`, `BDIT` and a few more) too, and
+/// `Plain` as Regular.
 fn style_name(part: &str) -> String {
     let mut words = vec![String::new()];
     let mut prev_lower = false;
     for ch in part.chars() {
-        if ch == '-' || (ch.is_ascii_uppercase() && prev_lower) {
+        let gap = ch == '-' || ch.is_whitespace();
+        if gap || (ch.is_ascii_uppercase() && prev_lower) {
             words.push(String::new());
         }
         prev_lower = ch.is_ascii_lowercase();
-        if ch != '-'
-            && let Some(word) = words.last_mut()
-        {
+        if !gap && let Some(word) = words.last_mut() {
             word.push(ch);
         }
     }

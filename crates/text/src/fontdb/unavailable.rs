@@ -409,6 +409,7 @@ mod tests {
             ("pr-book.pfb", "UnavtestPr-Book", "", ""),
             ("pr-regular.pfb", "UnavtestPr-Regular", "", ""),
             ("nh.pfa", "UnavtestNh", "", ""),
+            ("sp.pfb", "UnavtestSp-BoldIt", "", ""),
         ];
         for (file, postscript, family, full) in fonts {
             let pfb = file.to_ascii_lowercase().ends_with("pfb");
@@ -437,6 +438,7 @@ mod tests {
             ("Unavtest Long", "Regular", "Long name"),
             ("Unavtest Pr", "Regular", "Regular before Book"),
             ("Unavtest Nh", "Regular", "No hyphen, no full name"),
+            ("Unavtest Sp", "Bold It", "Style with a space"),
             ("Unavtest Nowhere", "Bold", "Nowhere"),
         ]);
         let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("text") };
@@ -470,6 +472,7 @@ mod tests {
             "Unavtest Caps Bold Italic (UnavtestCaps-BDIT)",
             "Unavtest Pr Regular (UnavtestPr-Regular)",
             "Unavtest Nh Regular (UnavtestNh)",
+            "Unavtest Sp Bold It (UnavtestSp-BoldIt)",
         ] {
             assert!(type1[0].contains(named), "{named} in {notes:?}");
         }
