@@ -899,12 +899,19 @@ pub(crate) const FLIP_LEFT_RIGHT_ICON: &str = "flip-vertical-2";
 /// horizontal mirror line.
 pub(crate) const FLIP_TOP_BOTTOM_ICON: &str = "flip-horizontal-2";
 
+/// Whether axes turned by `degrees` lie nearer a quarter turn than upright, so that each one runs
+/// nearer the other page axis.
+pub(crate) fn nearer_quarter_turn(degrees: f64) -> bool {
+    let angle = degrees.to_radians();
+    angle.sin().abs() > angle.cos().abs()
+}
+
 /// The icons of a horizontal and a vertical flip, in that order, made along axes turned by `degrees`.
 /// Upright, the horizontal flip mirrors left to right ([`FLIP_LEFT_RIGHT_ICON`]); when the axes are
-/// nearer a quarter turn than upright, it mirrors top to bottom on the page and the two icons swap.
+/// nearer a quarter turn than upright ([`nearer_quarter_turn`]), it mirrors top to bottom on the page
+/// and the two icons swap.
 pub(crate) fn turned_flip_icons(degrees: f64) -> [&'static str; 2] {
-    let angle = degrees.to_radians();
-    if angle.sin().abs() > angle.cos().abs() { [FLIP_TOP_BOTTOM_ICON, FLIP_LEFT_RIGHT_ICON] } else { [FLIP_LEFT_RIGHT_ICON, FLIP_TOP_BOTTOM_ICON] }
+    if nearer_quarter_turn(degrees) { [FLIP_TOP_BOTTOM_ICON, FLIP_LEFT_RIGHT_ICON] } else { [FLIP_LEFT_RIGHT_ICON, FLIP_TOP_BOTTOM_ICON] }
 }
 
 /// The icons of the Flip Horizontal and Flip Vertical buttons, in that order. The flips mirror
