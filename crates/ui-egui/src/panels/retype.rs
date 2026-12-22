@@ -9,7 +9,8 @@
 //! panel menu sets their size; Reset Retype Panel clears the list. `retype.find`, `retype.list`,
 //! `retype.preview` and `retype.reset` do the same. A font's menu (a secondary click on its row, or
 //! Shift+F10 on the focused row) selects the row and holds Apply Font, which sets that font as a
-//! click does, then the panel menu's sample sizes and Reset Retype Panel.
+//! click does, then the panel menu's sample sizes and Reset Retype Panel. When no font matches every
+//! shape, fonts that look like the selection and can be downloaded are listed below ([`similar`]).
 
 use craft::behavior::{EditEvent, Mixed, keyed};
 use craft::keymap::CommandRef;
@@ -26,6 +27,12 @@ use egui::{Rect, Ui};
 use serde_json::{Value, json};
 
 use crate::VectorcraftApp;
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod similar;
+#[cfg(target_arch = "wasm32")]
+#[path = "retype/no_similar.rs"]
+pub(crate) mod similar;
 
 pub const ID: &str = "retype";
 
@@ -172,6 +179,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             run = Some(("retype.find", json!({ "more": true })));
         }
     }
+    similar::show(app, ui);
     if let Some((id, p)) = run
         && let Err(e) = app.run(id, p)
     {
@@ -209,28 +217,32 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new("retype.reset"), CommandState::new().enabled(app.ui.retype.searched));
 }
 
-/// The Retype panel's UI commands: `retype.find`, `retype.list`, `retype.preview` and
-/// `retype.reset`.
+/// The Retype panel's UI commands: `retype.find`, `retype.list`, `retype.preview`, `retype.reset`,
+/// `retype.downloadFont` and `retype.stopDownload`.
 pub(crate) fn command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     Some(match id {
         "retype.find" => find(app, p),
-        "retype.list" => Ok(list(&app.ui.retype)),
+        "retype.list" => Ok(list(app)),
+        "retype.downloadFont" | "retype.stopDownload" => similar::command(app, id, p).map(|()| list(app)),
         "retype.preview" => preview(app, p),
         "retype.reset" => {
             // A search Find Matching Fonts started does not fill the list again.
             crate::retype_runs::drop_panel_search(app);
             let v = &mut app.ui.retype;
             (v.searched, v.fonts, v.rest, v.shapes, v.truncated) = (false, vec![], vec![], 0, false);
-            Ok(list(&app.ui.retype))
+            similar::reset(app);
+            Ok(list(app))
         }
         _ => return None,
     })
 }
 
 /// `retype.list`: what the panel shows → `{searched, fonts: [{family, style, matched}], shapes,
-/// more, truncated, size, text}`.
-fn list(v: &View) -> Value {
+/// more, truncated, size, text, similar}`.
+fn list(app: &VectorcraftApp) -> Value {
+    let v = &app.ui.retype;
     json!({
+        "similar": similar::list(app),
         "searched": v.searched,
         "fonts": v.fonts.iter().map(|f| json!({"family": f.family, "style": f.style, "matched": f.matched})).collect::<Vec<_>>(),
         "shapes": v.shapes,
@@ -257,7 +269,7 @@ fn find(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         let v = &mut app.ui.retype;
         let next: Vec<Found> = v.rest.drain(..v.rest.len().min(MORE)).collect();
         v.fonts.extend(next);
-        return Ok(list(&app.ui.retype));
+        return Ok(list(app));
     }
     // A search Find Matching Fonts started in the background does not replace this one's list.
     crate::retype_runs::drop_panel_search(app);
@@ -306,7 +318,8 @@ pub(crate) fn search(app: &mut VectorcraftApp, p: &Value) -> Result<Value, Strin
     let v = &mut app.ui.retype;
     (v.searched, v.fonts, v.rest, v.shapes) = (true, fonts, rest, r["shapes"].as_u64().unwrap_or(0));
     v.truncated = r["truncated"].as_bool().unwrap_or(false);
-    Ok(list(&app.ui.retype))
+    similar::look(app);
+    Ok(list(app))
 }
 
 /// `retype.preview {size?, text?}`: the samples' size (small, medium or large) and text (at most
@@ -329,7 +342,7 @@ fn preview(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if let Some(t) = text {
         v.text = t;
     }
-    Ok(list(&app.ui.retype))
+    Ok(list(app))
 }
 
 #[cfg(test)]

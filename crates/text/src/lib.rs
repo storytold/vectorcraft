@@ -30,6 +30,7 @@ mod justify;
 mod kashida;
 mod kept;
 mod layout;
+pub mod letter_shapes;
 pub mod retype;
 mod shape;
 #[cfg(not(target_arch = "wasm32"))]

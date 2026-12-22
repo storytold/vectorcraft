@@ -71,8 +71,11 @@ pub(super) mod fonts;
 mod image;
 #[path = "retype_installed.rs"]
 mod installed;
+#[path = "retype_similar.rs"]
+pub(super) mod similar;
 
 pub use installed::{RetypeFound, RetypeRun, RetypeSearch};
+pub use similar::{SimilarFont, SimilarResult, SimilarSearch};
 
 /// A shape to match: a path or compound path, in document space.
 struct Piece {

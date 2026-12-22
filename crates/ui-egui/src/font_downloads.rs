@@ -23,7 +23,7 @@ pub(crate) const TURNED_OFF: &str = "Font downloads are turned off";
 /// Why nothing downloads when the choice to download was removed after the person last saw it.
 pub(crate) const NOT_ON_NOW: &str = "Font downloads are no longer on. Press Download again to turn them on and download";
 const NO_STORE: &str = "Fonts can't be downloaded here: there is no font store folder for this user";
-const BUSY: &str = "Another font download is still running";
+pub(crate) const BUSY: &str = "Another font download is still running";
 const NOT_READ: &str = "The list of fonts to download isn't read yet";
 const NOTHING_ASKED: &str = "Name the fonts to download";
 const ENDED: &str = "the download ended unexpectedly";
@@ -186,25 +186,30 @@ fn weight_name(weight: u16) -> Option<&'static str> {
     })
 }
 
-/// Matches a PostScript style suffix or a named instance. For static files of normal width without a PostScript
-/// style suffix, matches the conventional style name for the file's weight and italic flag.
-fn names_style(file: &FontFile, style: &str) -> bool {
+/// Matches a PostScript style suffix or a named instance of `family`'s `file`. For static files of normal width without
+/// a PostScript style suffix, matches the conventional style name for the file's weight and italic flag. The suffix
+/// starts after the family's name, which can hold the hyphen itself: `PTSans-NarrowBold` is PT Sans Narrow Bold. A
+/// PostScript name that is the family's name says the width with it.
+fn names_style(family: &str, file: &FontFile, style: &str) -> bool {
     let wanted = if style.trim().is_empty() { "regular".to_string() } else { plain(style) };
     if wanted.is_empty() {
         return false;
     }
-    let mut has_style_suffix = false;
-    for (_, suffix) in file.postscript.iter().filter_map(|name| name.split_once('-')) {
-        let suffix = plain(suffix);
+    let family = plain(family);
+    let (mut has_style_suffix, mut named_as_family) = (false, false);
+    for (start, end) in file.postscript.iter().filter_map(|name| name.split_once('-')) {
+        let end = plain(end);
+        let suffix = family.strip_prefix(&plain(start)).and_then(|rest| end.strip_prefix(rest)).unwrap_or(&end);
         if suffix == wanted {
             return true;
         }
         has_style_suffix |= !suffix.is_empty();
+        named_as_family |= suffix.is_empty();
     }
     if file.instances.iter().any(|instance| plain(&instance.name) == wanted) {
         return true;
     }
-    if has_style_suffix || file.is_variable() || !file.has_normal_width() {
+    if has_style_suffix || file.is_variable() || !(named_as_family || file.has_normal_width()) {
         return false;
     }
     let Some((weight, italic)) = parse_style(style) else { return false };
@@ -217,16 +222,23 @@ fn names_style(file: &FontFile, style: &str) -> bool {
     name == wanted && file.weight == weight && file.is_italic() == italic
 }
 
-/// Finds the exact family and style, preferring a static file over a variable file in that family.
+/// Finds the exact family and style. Among files naming the style in a family, prefers the matching
+/// italic flag, then a static file, then the first in list order.
 /// For an unknown family, tries the family and style joined as in `FontDb::canonical_alias`, followed
 /// by the family alone as a PostScript name.
 fn find<'a>(list: &'a FontList, font: &Font) -> Option<Face<'a>> {
     let mut family_found = false;
+    let italic = parse_style(&font.style).map_or_else(
+        || {
+            let style = plain(&font.style);
+            style.contains("italic") || style.contains("oblique")
+        },
+        |(_, italic)| italic,
+    );
     for family in list.index.families_named(&font.family) {
         family_found = true;
-        let mut named = family.files.iter().filter(|file| names_style(file, &font.style));
-        let first = named.next();
-        if let Some(file) = first.filter(|file| !file.is_variable()).or_else(|| named.find(|file| !file.is_variable())).or(first) {
+        let named = family.files.iter().filter(|file| names_style(&family.family, file, &font.style));
+        if let Some(file) = named.min_by_key(|file| (file.is_italic() != italic, file.is_variable())) {
             return Some(Face { family, file });
         }
     }

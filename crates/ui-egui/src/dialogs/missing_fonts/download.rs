@@ -28,9 +28,8 @@ use crate::font_downloads::{self, Access, Caller, End, Font, Offer, Progress};
 /// Most characters of a font's or a source's name shown.
 const MAX_NAME: usize = 80;
 
-const OUTSIDE_ROOTS: &str = "Font downloads are written into the font store the Craft apps share, outside the automation roots";
 const NO_DOWNLOAD_RUNNING: &str = "No download is running";
-const STYLE_NOT_FOUND: &str = "the file was downloaded, but this style still isn't available";
+pub(crate) const STYLE_NOT_FOUND: &str = "the file was downloaded, but this style still isn't available";
 
 /// What the dialog shows and edits about downloads.
 #[derive(Clone, Default)]
@@ -77,12 +76,76 @@ fn font_of(row: &Value) -> Font {
 }
 
 /// Who clicks in this pass: the person, or an agent whose input is injected.
-fn caller(ui: &Ui) -> Caller {
+pub(crate) fn caller(ui: &Ui) -> Caller {
     if injected(ui.ctx()) { Caller::Agent } else { Caller::User }
 }
 
-fn translated(error: &str) -> String {
+/// Why a download failed or did not start, `error` in English, as shown.
+pub(crate) fn translated(error: &str) -> String {
     shown_error(&crate::i18n::message(crate::i18n::current(), error))
+}
+
+/// The name of `access` for automation; empty where there is no font store.
+pub(crate) fn access_name(access: Option<Access>) -> &'static str {
+    match access {
+        Some(Access::On) => "on",
+        Some(Access::NotChosen) => "notChosen",
+        Some(Access::Off) => "off",
+        None => "",
+    }
+}
+
+/// The name of `font`, as shown.
+pub(crate) fn name(font: &Font) -> String {
+    shown(&format!("{} {}", font.family, font.style), MAX_NAME)
+}
+
+/// Where `offer` comes from, its license and its size.
+pub(crate) fn details(ui: &Ui, offer: &Offer) -> String {
+    crate::i18n::fmt(
+        tl!("Can be downloaded from {source} (license {license}, {size})"),
+        &[("source", &shown(&offer.source, MAX_NAME)), ("license", &shown(&offer.license, MAX_NAME)), ("size", &size_text(ui, offer.size))],
+    )
+}
+
+/// What Download does while downloads are `access`, with Turn On Font Downloads once they are off → whether that was
+/// pressed.
+pub(crate) fn consent(ui: &mut Ui, access: Option<Access>) -> bool {
+    match access {
+        Some(Access::On) => {
+            Text::new(tl!("Download gets the font files from the internet and installs them for every Craft app.")).shade(Shade::Muted).show(ui);
+        }
+        Some(Access::NotChosen) => {
+            Text::new(tl!(
+                "Download gets the font files from the internet and installs them for every Craft app. It also turns on font downloads in every Craft app."
+            ))
+            .shade(Shade::Muted)
+            .show(ui);
+        }
+        Some(Access::Off) => {
+            Notice::new(Tone::Warn, tl!("Font downloads are turned off in every Craft app, so nothing is downloaded.")).show(ui);
+            return clicked(&Button::new(tl!("Turn On Font Downloads")).id_salt("downloads-on").show(ui));
+        }
+        None => {}
+    }
+    false
+}
+
+/// The running download with Stop Download → whether that was pressed.
+pub(crate) fn running(ui: &mut Ui, progress: Progress) -> bool {
+    let fraction = if progress.total == 0 { 0.0 } else { (progress.done as f64 / progress.total as f64) as f32 };
+    let mut stop = false;
+    Row::new().wrap(true).show(ui, |ui, _| {
+        ProgressBar::new(fraction).show(ui);
+        let text = if progress.stopping {
+            tl!("Stopping…").to_string()
+        } else {
+            crate::i18n::fmt(tl!("Downloading… {percent}%"), &[("percent", &(fraction * 100.0).floor().to_string())])
+        };
+        Text::new(text).show(ui);
+        stop = clicked(&Button::new(tl!("Stop Download")).id_salt("stop-download").enabled(!progress.stopping).show(ui));
+    });
+    stop
 }
 
 impl Part {
@@ -130,12 +193,7 @@ impl Part {
                 json!({ "family": font.family, "style": font.style, "source": offer.source, "license": offer.license, "size": offer.size })
             })
             .collect();
-        fields["downloadAccess"] = json!(match self.access {
-            Some(Access::On) => "on",
-            Some(Access::NotChosen) => "notChosen",
-            Some(Access::Off) => "off",
-            None => "",
-        });
+        fields["downloadAccess"] = json!(access_name(self.access));
         fields["downloadState"] = json!(match self.progress {
             Some(progress) if progress.stopping => "stopping",
             Some(_) => "downloading",
@@ -209,15 +267,10 @@ pub(super) fn row(ui: &mut Ui, part: &mut Part, f: &Value) -> Option<Ask> {
         }
         return None;
     };
-    let details = crate::i18n::fmt(
-        tl!("Can be downloaded from {source} (license {license}, {size})"),
-        &[("source", &shown(&offer.source, MAX_NAME)), ("license", &shown(&offer.license, MAX_NAME)), ("size", &size_text(ui, offer.size))],
-    );
-    let name = shown(&format!("{} {}", font.family, font.style), MAX_NAME);
-    let label = crate::i18n::fmt(tl!("Download {font}"), &[("font", &name)]);
+    let label = crate::i18n::fmt(tl!("Download {font}"), &[("font", &name(&font))]);
     let mut pressed = false;
     Row::new().wrap(true).show(ui, |ui, _| {
-        Text::new(details).shade(Shade::Muted).show(ui);
+        Text::new(details(ui, offer)).shade(Shade::Muted).show(ui);
         let id = format!("download {} {}", font.family, font.style);
         pressed = clicked(&Button::new(label).id_salt(id).enabled(part.may_start()).show(ui));
     });
@@ -235,44 +288,16 @@ pub(super) fn foot(ui: &mut Ui, part: &mut Part) -> Option<Ask> {
     }
     let mut ask = None;
     if !part.offers.is_empty() {
-        match part.access {
-            Some(Access::On) => {
-                Text::new(tl!("Download gets the font files from the internet and installs them for every Craft app.")).shade(Shade::Muted).show(ui);
-            }
-            Some(Access::NotChosen) => {
-                Text::new(tl!(
-                    "Download gets the font files from the internet and installs them for every Craft app. It also turns on font downloads in every Craft app."
-                ))
-                .shade(Shade::Muted)
-                .show(ui);
-            }
-            Some(Access::Off) => {
-                Notice::new(Tone::Warn, tl!("Font downloads are turned off in every Craft app, so nothing is downloaded.")).show(ui);
-                if clicked(&Button::new(tl!("Turn On Font Downloads")).id_salt("downloads-on").show(ui)) {
-                    ask = Some(Ask::TurnOn(caller(ui)));
-                }
-            }
-            None => {}
+        if consent(ui, part.access) {
+            ask = Some(Ask::TurnOn(caller(ui)));
         }
         if part.offers.len() > 1 && clicked(&Button::new(tl!("Download All")).id_salt("download-all").enabled(part.may_start()).show(ui)) {
             part.wanted = part.offers.iter().map(|(font, _)| font.clone()).collect();
             ask = Some(Ask::Download(caller(ui)));
         }
     }
-    if let Some(progress) = part.progress {
-        let fraction = if progress.total == 0 { 0.0 } else { (progress.done as f64 / progress.total as f64) as f32 };
-        Row::new().wrap(true).show(ui, |ui, _| {
-            ProgressBar::new(fraction).show(ui);
-            let text = if progress.stopping {
-                tl!("Stopping…").to_string()
-            } else {
-                crate::i18n::fmt(tl!("Downloading… {percent}%"), &[("percent", &(fraction * 100.0).floor().to_string())])
-            };
-            Text::new(text).show(ui);
-            if clicked(&Button::new(tl!("Stop Download")).id_salt("stop-download").enabled(!progress.stopping).show(ui)) {
-                ask = Some(Ask::Stop);
-            }
-        });
+    if part.progress.is_some_and(|progress| running(ui, progress)) {
+        ask = Some(Ask::Stop);
     }
     if let Some(refusal) = &part.refusal {
         Notice::new(Tone::Bad, translated(refusal)).announce(Politeness::Assertive).show(ui);
@@ -300,9 +325,10 @@ pub(super) fn settle(app: &mut VectorcraftApp, state: &mut State, ask: Ask) -> R
     done
 }
 
-fn check_roots(app: &VectorcraftApp, caller: Caller) -> Result<(), String> {
+/// Refuses an agent limited to its automation roots, which the font store is outside of.
+pub(crate) fn check_roots(app: &VectorcraftApp, caller: Caller) -> Result<(), String> {
     if caller == Caller::Agent && app.automation_roots.is_some() {
-        return Err(OUTSIDE_ROOTS.to_string());
+        return Err("Font downloads are written into the font store the Craft apps share, outside the automation roots".to_string());
     }
     Ok(())
 }
@@ -348,6 +374,7 @@ pub(super) fn finish(app: &mut VectorcraftApp) {
             }
         }
     }
+    let retype_style_missing = crate::panels::retype::similar::ended(app, id, &fonts);
     let dialogs = app.dialogs();
     let open = dialogs.as_ref().and_then(|d| d.with(|h| h.get::<MissingFontsDialog>().map(|d| (d.state.uid, d.state.download.job))));
     let left = open.map(|(uid, _)| missing_rows(app, uid).map(<[Value]>::to_vec).unwrap_or_default());
@@ -363,7 +390,7 @@ pub(super) fn finish(app: &mut VectorcraftApp) {
             Err(error) => errors.push((font, error)),
         }
     }
-    if let Some(status) = status(installed, &errors, stopped, warning.as_deref()) {
+    if let Some(status) = status(installed, &errors, stopped, warning.as_deref(), retype_style_missing) {
         app.status(status);
     }
     let (Some(dialogs), Some(left)) = (dialogs, left) else { return };
@@ -397,8 +424,9 @@ fn own_id() -> DialogId {
 
 /// The status line of an ended download. Returns `None` when every font was downloaded and the rescan left a warning.
 /// The status bar already shows that warning.
-fn status(installed: u64, errors: &[(Font, String)], stopped: bool, warning: Option<&str>) -> Option<String> {
+fn status(installed: u64, errors: &[(Font, String)], stopped: bool, warning: Option<&str>, retype_style_missing: bool) -> Option<String> {
     let status = match (errors.first(), stopped) {
+        _ if retype_style_missing => translated(STYLE_NOT_FOUND),
         (None, false) if warning.is_some() => return None,
         (None, false) => crate::i18n::msg_n(installed, "{n} font was downloaded", "{n} fonts were downloaded", &[]),
         (None, true) => crate::i18n::msg_n(
@@ -435,12 +463,13 @@ fn status(installed: u64, errors: &[(Font, String)], stopped: bool, warning: Opt
 }
 
 /// Looks up the open dialog's fonts, refreshes access on focus changes into the window, and tracks download progress.
-/// A download stops when the dialog that started it closes.
+/// A download stops when the dialog that started it closes; the Retype panel's goes on.
 pub(super) fn follow(app: &mut VectorcraftApp) {
     let Some(dialogs) = app.dialogs() else { return };
     let open = dialogs.with(|h| h.get::<MissingFontsDialog>().map(|d| d.state.download.clone()));
     let mut progress = app.font_downloads.progress();
-    if progress.is_some_and(|p| open.as_ref().is_none_or(|part| part.job != Some(p.id))) {
+    let panel_job = app.similar_fonts.job();
+    if progress.is_some_and(|p| panel_job != Some(p.id) && open.as_ref().is_none_or(|part| part.job != Some(p.id))) {
         app.font_downloads.stop();
         progress = app.font_downloads.progress();
     }
@@ -449,7 +478,9 @@ pub(super) fn follow(app: &mut VectorcraftApp) {
         ctx.request_repaint_after(POLL);
     }
     let Some(mut part) = open else {
-        app.font_downloads.release_list();
+        if !app.similar_fonts.reads_list() {
+            app.font_downloads.release_list();
+        }
         return;
     };
     let focused = app.ui_ctx.as_ref().is_some_and(|ctx| ctx.input(|input| input.focused));

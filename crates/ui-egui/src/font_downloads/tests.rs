@@ -21,6 +21,11 @@ fn one_file_family(name: &str, folder: &str, n: u32) -> Value {
     json!({ "family": name, "license": "OFL", "license_path": null, "files": [file(&format!("ofl/{folder}/{folder}.ttf"), n, "normal", 400, &[&postscript])] })
 }
 
+fn narrow(mut file: Value) -> Value {
+    file["width"] = json!(75.0);
+    file
+}
+
 /// The test index. The families named "… Sans3" are as long as "Source Sans 3", so [`Fake`] can make their fonts.
 fn test_index() -> Index {
     let mut variable = file("ofl/variable/Variable[wght].ttf", 20, "normal", 400, &["ZzVariable-Regular"]);
@@ -30,6 +35,11 @@ fn test_index() -> Index {
         { "name": "SemiBold", "coordinates": { "wght": 600.0 } },
         { "name": "Bold", "coordinates": { "wght": 700.0 } },
     ]);
+    let mut leaning = file("ofl/leaning/Leaning-Italic[wght].ttf", 23, "italic", 400, &["ZzLeaningItalic-Bold", "ZzLeaningItalic-Book"]);
+    leaning["axes"] = variable["axes"].clone();
+    let mut upright = file("ofl/leaning/Leaning[wght].ttf", 24, "normal", 400, &["ZzLeaning-Regular"]);
+    upright["axes"] = variable["axes"].clone();
+    upright["instances"] = json!([{ "name": "Bold", "coordinates": { "wght": 700.0 } }]);
     let index = json!({
         "schema": 1, "version": "1.0", "source": "google/fonts", "commit": COMMIT,
         "base_url": format!("https://cdn.jsdelivr.net/gh/google/fonts@{COMMIT}/"),
@@ -40,12 +50,21 @@ fn test_index() -> Index {
             one_file_family("Closing Sans3", "closing", 6),
             one_file_family("Fetchme Sans3", "fetchme", 1),
             one_file_family("Halfway Sans3", "halfway", 2),
+            one_file_family("Likable Sans3", "likable", 7),
             one_file_family("Partial Sans3", "partial", 3),
             one_file_family("Refused Sans3", "refused", 4),
+            one_file_family("Similar Sans3", "similar", 8),
+            { "family": "Stylish Sans3", "license": "OFL", "license_path": null,
+              "files": [file("ofl/stylish/Stylish-Bold.ttf", 9, "normal", 700, &["StylishSans3-Bold"])] },
+            { "family": "Zz Narrow Kin", "license": "OFL", "license_path": null, "files": [
+                narrow(file("ofl/kin/Kin.ttf", 21, "normal", 400, &["ZzNarrow-Kin"])),
+                narrow(file("ofl/kin/KinBold.ttf", 22, "normal", 700, &["ZzNarrow-KinBold"])),
+            ] },
             { "family": "Zz Book", "license": "OFL", "license_path": null,
               "files": [file("ofl/book/Book.ttf", 16, "normal", 400, &["ZzBook-Book"])] },
             { "family": "Zz Display", "license": "OFL", "license_path": null,
               "files": [file("ofl/display/Display.ttf", 15, "normal", 400, &["ZzAlias-Display"])] },
+            { "family": "Zz Leaning", "license": "OFL", "license_path": null, "files": [leaning, upright] },
             { "family": "Zz Plain", "license": "OFL", "license_path": null,
               "files": [file("ofl/plain/Plain.ttf", 17, "normal", 400, &["ZzPlainFace"])] },
             { "family": "ZzRoman", "license": "OFL", "license_path": null,
@@ -196,7 +215,12 @@ fn only_the_exact_family_and_style_is_offered() {
     assert_eq!(path("Zz Book", "Book").as_deref(), Some("ofl/book/Book.ttf"));
     assert_eq!(path("Zz Plain", "Regular").as_deref(), Some("ofl/plain/Plain.ttf"), "weight fills in a missing style suffix");
     assert_eq!(path("ZzRoman", "Regular").as_deref(), Some("ofl/roman/Roman.ttf"));
+    // The hyphen of these names is inside the family's name, which names the width too.
+    assert_eq!(path("Zz Narrow Kin", "Regular").as_deref(), Some("ofl/kin/Kin.ttf"));
+    assert_eq!(path("Zz Narrow Kin", "Bold").as_deref(), Some("ofl/kin/KinBold.ttf"));
     assert_eq!(path("Zz Variable", "SemiBold").as_deref(), Some("ofl/variable/Variable[wght].ttf"));
+    assert_eq!(path("Zz Leaning", "Bold").as_deref(), Some("ofl/leaning/Leaning[wght].ttf"));
+    assert_eq!(path("Zz Leaning", "Book").as_deref(), Some("ofl/leaning/Leaning-Italic[wght].ttf"));
     assert_eq!(path("ZzStatic-Bold", "Regular").as_deref(), Some("apache/static/Static-Bold.ttf"), "a family that is a PostScript name");
     assert_eq!(path("zzstatic-bold", "Regular").as_deref(), Some("apache/static/Static-Bold.ttf"), "in any case");
     assert_eq!(path("Zz Static Bold", "Regular").as_deref(), Some("apache/static/Static-Bold.ttf"), "a normalized PostScript name");

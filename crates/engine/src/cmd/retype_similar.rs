@@ -1,0 +1,237 @@
+//! Fonts that look like the selected outlined text, or the lettering in selected placed images, and
+//! are not here (`type.retypeSimilar`): when no font the app has matches, the Retype panel offers
+//! to download one of them. A table of letter shapes measured ahead of time
+//! ([`vectorcraft_text::letter_shapes`]) stands in for the fonts' files, so nothing is requested.
+//! These are look-alikes: the font the lettering was set in may be another one. The suggestions,
+//! their order and their limits are VectorCraft's own.
+
+use std::sync::Arc;
+
+use kurbo::{BezPath, Rect, Shape as _};
+use serde_json::{Value, json};
+use vectorcraft_doc::{Document, NodeId, cancel};
+use vectorcraft_text::FontDb;
+use vectorcraft_text::letter_shapes::{LetterShape, LetterShapes, MAX_DISTANCE};
+use vectorcraft_text::retype::is_plain;
+
+use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd};
+use super::{MAX_SPLIT_TOTAL_CONTOURS, Piece, image, selected_roots, split_groups};
+
+pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
+    vec![cmd!(
+        query "type.retypeSimilar",
+        "Find Similar Fonts to Download",
+        [],
+        None,
+        "{count?: 1..50 (default 10)} the font families that are not here and whose letters look like the selected outlined text or the lettering in selected readable placed images, from a table of the Latin letters and digits of the Google Fonts and Noto families in the built-in font list; nothing is requested or downloaded and the document does not change; a compound path of several letters is split, a dot or accent goes with the letter under or over it, and plain shapes (a rectangle or a triangle) and marks far smaller than the letters are left out; each shape is compared with every letter of a face, upright and unturned, at any size, and a family ranks by the mean difference of its closest face (Regular, Bold, Italic or Bold Italic where it has them) → {fonts: [{family, style (of that face), source (the font source's ID), likeness (1: the letters look the same, 0: the least alike listed)}], truncated (some shapes were left out by the selection or comparison limits)}, closest first; empty when no family looks alike or fewer than three different letters are selected; similar fonts, not identified ones: the lettering may be in another font; the web build has no table, so the command is an error there; a count that is not a whole number from 1 to 50 is an error",
+        super::fonts::has_searchable_text,
+        retype_similar
+    )]
+}
+
+/// The families listed when `count` is left out.
+const DEFAULT_COUNT: usize = 10;
+/// The most families one query lists.
+const MAX_COUNT: usize = 50;
+/// The most letters compared with the table.
+const MAX_PARTS: usize = 512;
+/// The most parts grouped with their marks, before plain shapes are left out.
+const MAX_SCAN_PARTS: usize = 4096;
+/// A part at most this much of another one's height can be its dot or accent.
+const MARK_HEIGHT: f64 = 0.4;
+/// A dot or accent lies at most this much of the letter's height away from it.
+const MARK_GAP: f64 = 0.5;
+/// Parts less than this much of the median height are marks between letters (a period, a hyphen).
+const LETTER_HEIGHT: f64 = 0.4;
+
+/// A font that looks like the selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SimilarFont {
+    /// The ID of the font source that has it.
+    pub source: String,
+    pub family: String,
+    /// The style of the face that looks most alike.
+    pub style: String,
+    /// 1 when its letters look the same, down to 0 for the least alike listed.
+    pub likeness: f64,
+}
+
+/// The fonts found and whether any shapes were left out by the search limits.
+#[derive(Debug)]
+pub struct SimilarResult {
+    pub fonts: Vec<SimilarFont>,
+    pub truncated: bool,
+}
+
+/// A search for fonts like the selection, made away from its session, so the app can run it off
+/// the UI thread. A cancel ([`vectorcraft_doc::cancel`]) stops it.
+pub struct SimilarSearch {
+    /// The document as it was, and what was selected in it.
+    content: Arc<Document>,
+    roots: Vec<NodeId>,
+}
+
+impl SimilarSearch {
+    /// The search for the selection of the active document of `s`.
+    pub fn prepare(s: &Session) -> Result<Self> {
+        Ok(SimilarSearch { content: s.doc()?.doc.clone(), roots: selected_roots(s)? })
+    }
+
+    /// The families like the selection that are not here, the closest first, at most `count`.
+    pub fn run(&self, count: usize) -> Result<SimilarResult> {
+        self.run_in(count, FontDb::global(), table()?)
+    }
+
+    /// [`Self::run`] with the fonts of `db` here and the letter shapes of `table`.
+    fn run_in(&self, count: usize, db: &FontDb, table: &LetterShapes) -> Result<SimilarResult> {
+        let (pieces, pieces_truncated, _) = super::retype_pieces(&self.content, &self.roots, Some(image::DEFAULT_THRESHOLD))?;
+        let (letters, letters_truncated) = letters(&pieces)?;
+        let (found, shapes_truncated) = table.similar(&letters, count, &|face| !db.has_family(&face.family))?;
+        let likeness = |distance: f64| (1.0 - distance / MAX_DISTANCE).clamp(0.0, 1.0);
+        let fonts = found
+            .into_iter()
+            .map(|s| SimilarFont {
+                source: s.face.source.clone(),
+                family: s.face.family.clone(),
+                style: s.face.style.clone(),
+                likeness: likeness(s.distance),
+            })
+            .collect();
+        Ok(SimilarResult { fonts, truncated: pieces_truncated || letters_truncated || shapes_truncated })
+    }
+}
+
+/// The letter shapes of the Google Fonts and Noto families in the built-in font list, read once.
+/// `crates/text/examples/letter_shapes.rs` writes them.
+#[cfg(not(target_arch = "wasm32"))]
+fn table() -> Result<&'static LetterShapes> {
+    static TABLE: std::sync::OnceLock<Option<LetterShapes>> = std::sync::OnceLock::new();
+    let read = || {
+        let mut bytes = vec![];
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&include_bytes!("../../data/letter-shapes.bin.gz")[..]), &mut bytes).ok()?;
+        LetterShapes::from_bytes(&bytes)
+    };
+    TABLE.get_or_init(read).as_ref().ok_or_else(|| EngineError::Other("the table of letter shapes can't be read".into()))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn table() -> Result<&'static LetterShapes> {
+    Err(EngineError::Other("Similar fonts to download are not available on the web".into()))
+}
+
+/// A shape of the selection that may be a letter.
+struct Part {
+    path: BezPath,
+    bounds: Rect,
+    nonzero: bool,
+    plain: bool,
+}
+
+/// How the letters of `pieces` look: compound paths of several letters split, dots and accents put
+/// with their letters, and what says nothing about a font left out. A cancel stops it between shapes.
+fn letters(pieces: &[Piece]) -> Result<(Vec<LetterShape>, bool)> {
+    let mut budget = MAX_SPLIT_TOTAL_CONTOURS;
+    let mut parts: Vec<Part> = vec![];
+    let mut truncated = false;
+    'pieces: for piece in pieces {
+        cancel::check()?;
+        // The letters traced from an image are grouped already.
+        let groups = if piece.image.is_some() { vec![] } else { split_groups(&piece.path, &mut budget) };
+        let whole = groups.is_empty().then(|| piece.path.clone());
+        for path in groups.into_iter().chain(whole) {
+            let bounds = path.bounding_box();
+            if bounds.width() > 0.0 && bounds.height() > 0.0 && path.is_finite() {
+                if parts.len() == MAX_SCAN_PARTS {
+                    truncated = true;
+                    break 'pieces;
+                }
+                let plain = is_plain(&path);
+                parts.push(Part { path, bounds, nonzero: piece.nonzero, plain });
+            }
+        }
+    }
+    let mut parts = with_marks(parts)?;
+    // Before the median height: a page's frames and bars are no letters.
+    parts.retain(|p| !p.plain);
+    let mut heights: Vec<f64> = parts.iter().map(|p| p.bounds.height()).collect();
+    heights.sort_by(f64::total_cmp);
+    let median = heights.get(heights.len() / 2).copied().unwrap_or_default();
+    let mut out = vec![];
+    for (at, part) in parts.iter().filter(|p| p.bounds.height() >= median * LETTER_HEIGHT).enumerate() {
+        if at == MAX_PARTS {
+            truncated = true;
+            break;
+        }
+        cancel::check()?;
+        out.extend(LetterShape::of(&part.path, part.nonzero));
+    }
+    Ok((out, truncated))
+}
+
+/// `parts` with each dot and accent joined to the letter it belongs to: the nearest far taller part
+/// right above or below it.
+fn with_marks(parts: Vec<Part>) -> Result<Vec<Part>> {
+    let letter_of = |mark: &Rect| {
+        let near = |(at, part): (usize, &Part)| {
+            let b = part.bounds;
+            if part.plain && b.width() > b.height() * 0.5 {
+                return None;
+            }
+            let gap = (b.y0 - mark.y1).max(mark.y0 - b.y1);
+            let beside = b.x1.min(mark.x1) - b.x0.max(mark.x0);
+            let fits = mark.height() <= b.height() * MARK_HEIGHT && beside >= mark.width() * 0.5 && (0.0..=b.height() * MARK_GAP).contains(&gap);
+            fits.then_some((at, gap))
+        };
+        parts.iter().enumerate().filter_map(near).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(at, _)| at)
+    };
+    let mut letters = Vec::with_capacity(parts.len());
+    for part in &parts {
+        cancel::check()?;
+        letters.push(letter_of(&part.bounds));
+    }
+    // A mark's letter is far taller than the mark, so following the letters ends at one that is no mark.
+    let root = |mut at: usize| {
+        while let Some(letter) = letters.get(at).copied().flatten() {
+            at = letter;
+        }
+        at
+    };
+    let mut out: Vec<(usize, Part)> = vec![];
+    let mut marks: Vec<(usize, Part)> = vec![];
+    for (at, part) in parts.into_iter().enumerate() {
+        let letter = root(at);
+        if letter == at { out.push((at, part)) } else { marks.push((letter, part)) }
+    }
+    for (letter, mark) in marks {
+        cancel::check()?;
+        if let Some((_, part)) = out.iter_mut().find(|(at, _)| *at == letter) {
+            part.path.extend(mark.path);
+            part.bounds = part.bounds.union(mark.bounds);
+            part.plain = false;
+        }
+    }
+    Ok(out.into_iter().map(|(_, part)| part).collect())
+}
+
+/// The `count` param.
+fn count_param(p: &Value) -> Result<usize> {
+    match p.get("count") {
+        None | Some(Value::Null) => Ok(DEFAULT_COUNT),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| (1..=MAX_COUNT).contains(n))
+            .ok_or_else(|| bad("type.retypeSimilar", "`count` must be a whole number from 1 to 50")),
+    }
+}
+
+fn retype_similar(s: &mut Session, p: &Value) -> Result<Value> {
+    let count = count_param(p)?;
+    let SimilarResult { fonts, truncated } = SimilarSearch::prepare(s)?.run(count)?;
+    let row = |f: &SimilarFont| json!({"family": f.family, "style": f.style, "source": f.source, "likeness": (f.likeness * 100.0).round() / 100.0});
+    Ok(json!({ "fonts": fonts.iter().map(row).collect::<Vec<_>>(), "truncated": truncated }))
+}
+
+#[cfg(test)]
+#[path = "retype_similar_tests.rs"]
+mod tests;
