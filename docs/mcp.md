@@ -611,7 +611,10 @@ A successful desktop collection export to a file is recorded as an Actions step 
 `documents` array of zero-based open drawing indices in face order, `path` and
 `acknowledgeLoss`. Without `documents`, it uses the open drawings of the active
 drawing's family. It returns the drawing indices in `documents` and the style
-of each face in `styles`.
+of each face in `styles`. While an action records, a call that writes a file at
+`path` is a step of the action; a call without `path`, or one that fails, is
+not. The step leaves out `documents`, so it exports the family of the drawing
+that is active when it plays.
 
 ### Font metadata
 
