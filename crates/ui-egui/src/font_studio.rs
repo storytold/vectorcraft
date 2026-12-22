@@ -4913,9 +4913,11 @@ mod tests {
 
         panel.focus("Save Settings");
         panel.frame();
+        assert!(panel.focused("Save Settings"));
         assert!(focused_shows_whole(&panel), "Save Settings fits inside the narrow scroll view");
         panel.focus("Validate TTF");
         panel.frame();
+        assert!(panel.focused("Validate TTF"));
         assert!(focused_shows_whole(&panel), "Validate TTF fits inside the narrow scroll view");
         assert!(panel.rect("Validate TTF").top() > panel.rect("Save Settings").top(), "the action row wraps");
     }
