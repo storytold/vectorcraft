@@ -57,6 +57,8 @@ pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
 #[cfg(test)]
+pub(crate) use read::TYPE_STYLE_UNREAD;
+#[cfg(test)]
 pub(crate) use read::objects_read;
 #[cfg(test)]
 pub use read::read;
