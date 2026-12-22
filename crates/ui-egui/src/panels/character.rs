@@ -10,7 +10,7 @@ use std::sync::{Arc, Weak};
 
 // PLAN: assumed the framework paths below (craft::text::ui re-exports, craft_ui widgets and runtime, craft::font_manager).
 use craft::behavior::{CancelReason, EditEvent, Mixed, Preview};
-use craft::font_manager::axes::{FontAxis, NamedInstance};
+use craft::font_manager::axes::{FontAxis, NamedInstance, OpticalSize};
 use craft::font_manager::picker::{FilterLayout, FontScript};
 use craft::keymap::CommandRef;
 use craft::text::ui::DocUnit;
@@ -207,7 +207,7 @@ impl PartialEq for Metric {
 /// `f` of each character style in the selection, with its text object, the paragraph the
 /// characters are in (a run that spans paragraphs counts once for each) and whether the run is an
 /// inline graphic.
-fn shared_styles<T: PartialEq>(
+pub(super) fn shared_styles<T: PartialEq>(
     app: &VectorcraftApp,
     f: impl Fn(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool) -> Option<T>,
 ) -> Option<T> {
@@ -217,7 +217,8 @@ fn shared_styles<T: PartialEq>(
 }
 
 /// Whether `f` holds for any of the character styles [`shared`] reads.
-pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
+#[cfg(test)]
+fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) -> bool {
     let mut any = false;
     each_style(app, |_, _, style, _| any = any || f(style));
     any
@@ -226,7 +227,7 @@ pub(crate) fn any_style(app: &VectorcraftApp, f: impl Fn(&CharStyle) -> bool) ->
 /// Call `f` with each character style the panels act on, as [`shared_styles`] describes: the
 /// caret's style with the caret's paragraph at a Type tool caret, else each piece of the runs the Type tool's selection
 /// covers, else of every run of every frame of the selected stories.
-fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
+pub(super) fn each_style(app: &VectorcraftApp, mut f: impl FnMut(&vectorcraft_doc::TextObject, &vectorcraft_doc::ParaStyle, &CharStyle, bool)) {
     let Some(st) = app.session.active() else {
         return;
     };
@@ -1724,6 +1725,7 @@ pub(crate) fn controls_showing(app: &mut VectorcraftApp, ui: &mut Ui, rows: Char
         .rows(rows)
         .font_picker(source)
         .axes_layout(AxesLayout::Button)
+        .axes_optical_size(OpticalSize::Slider)
         .preview_font_choices(app.session.prefs.font_preview)
         .anti_alias_methods(&ANTI_ALIAS_METHODS)
         .edit_target(target);

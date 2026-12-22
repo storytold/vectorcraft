@@ -389,6 +389,10 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Highlight anchors on mouse over: Direct Selection marks the
     /// anchor under the pointer.
     pub highlight_anchors: bool,
+    /// Selection & Anchor Display → Highlight Nearest Scissors Cut Point: while hovering with
+    /// the Scissors tool, the nearest point a click could cut is highlighted even while the
+    /// pointer is not on it.
+    pub highlight_nearest_scissors_cut: bool,
     /// Selection & Anchor Display → Snap to Point (screen pixels): how near an anchor or a ruler
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,

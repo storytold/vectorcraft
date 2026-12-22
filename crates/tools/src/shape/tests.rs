@@ -1631,7 +1631,7 @@ fn a_shape_tool_drags_the_selected_shapes_widgets() {
     let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 130.0, 130.0));
     assert!(matches!(a.last(), Some(Action::Preview(cmd, _)) if cmd == "shape.line"), "{a:?}");
     // A whole live ellipse's pie widgets sit 12 px right of (300, 150).
-    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let c = cx(&d, &s, &p);
     let mut t = ShapeTool::new("ellipse");
     assert_eq!(t.cursor(&c, Point::new(312.0, 150.0), Mods::default()), Cursor::ArrowHollow);
@@ -1748,7 +1748,7 @@ fn hidden_shape_widgets_do_not_answer_a_shape_tool() {
     let xf = Affine::translate((100.0, 100.0));
     let p = paint();
     let rect = live(LiveShape::Rectangle { w: 100.0, h: 100.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf });
-    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let polygon = live(LiveShape::Polygon {
         radius: 80.0,
         sides: 5,
@@ -1804,7 +1804,7 @@ fn a_tool_switch_cancels_a_widget_drag() {
     };
     let xf = Affine::translate((100.0, 100.0));
     let rect = live(LiveShape::Rectangle { w: 100.0, h: 100.0, radii: [0.0; 4], kinds: Default::default(), radii_relative: false, xf });
-    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let ellipse = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let polygon = live(LiveShape::Polygon {
         radius: 80.0,
         sides: 5,
@@ -1920,7 +1920,7 @@ fn a_double_click_on_a_corner_widget_shows_the_transform_panel() {
     let mut t = ShapeTool::new("rectangle");
     assert!(t.pointer(&c, &PointerEvent::new(PointerKind::DoubleClick, at.x, at.y)).is_empty());
     // A live ellipse's pie widget, 12 px right of (300, 150), is not a corner widget.
-    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf });
+    let (d, s) = live(LiveShape::Ellipse { w: 200.0, h: 100.0, pie: (0.0, 360.0), xf, anchors: 4 });
     let c = cx(&d, &s, &p);
     let mut t = ShapeTool::new("ellipse");
     assert!(double_click(&mut t, &c, Point::new(312.0, 150.0)).iter().all(Vec::is_empty));

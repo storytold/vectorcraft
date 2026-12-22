@@ -14,6 +14,7 @@ use vectorcraft_doc::OrientedBox;
 
 use super::{BLUE, polygon, rect_corners};
 use crate::bbox::{Handle, hit_handle, in_rotate_zone, move_delta, rotate_for_drag_ticked, scale_for_drag};
+use crate::drawn::transform_on_canvas;
 use crate::guides::PointSnap;
 use crate::guides::level::LevelSnap;
 use crate::guides::ticks::{TickSnap, rotation_ticks};
@@ -239,7 +240,7 @@ impl FreeTransformTool {
                 if bx.angle != 0.0 {
                     params["angle"] = json!(bx.angle);
                 }
-                return Action::Preview("object.distort".into(), params);
+                return Action::Preview("object.distort".into(), transform_on_canvas(cx, params));
             }
             Op::Move => {
                 let v = move_delta(d.start, p, shift, cx.constrain_angle);
@@ -271,7 +272,7 @@ impl FreeTransformTool {
             }
         };
         self.quad = Some(bx.corners().map(|c| xf * c));
-        Action::Preview("object.transform".into(), json!({ "matrix": matrix_json(xf), "copy": false }))
+        Action::Preview("object.transform".into(), transform_on_canvas(cx, json!({ "matrix": matrix_json(xf), "copy": false })))
     }
 }
 
