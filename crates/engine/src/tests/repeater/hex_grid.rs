@@ -103,6 +103,38 @@ fn a_hex_grid_fits_its_cell_again_after_another_geometry() {
     assert_numbers(&info(&mut s), &[("extentW", 10.0), ("extentH", 20.0), ("spaceY", -5.0), ("shiftX", 50.0), ("shiftY", 0.0)]);
 }
 
+/// Rotating copies by the path measures the art across its own axes, and leaving that off turns the frame by the angle.
+#[test]
+fn a_hex_grid_fits_its_cell_again_when_a_path_option_turns_the_frame() {
+    let mut s = session();
+    repeater(&mut s, 20.0, 10.0, json!({"hexGrid": "auto", "angle": 90, "geometry": "offsetPath", "pathOptions": {"rotateByPath": true}}));
+    assert_numbers(&info(&mut s), &[("extentW", 20.0), ("extentH", 10.0)]);
+    s.execute("object.repeater.options", &json!({"pathOptions": {"rotateByPath": false}})).unwrap();
+    assert_numbers(&info(&mut s), &[("extentW", 10.0), ("extentH", 20.0), ("spaceY", -5.0), ("shiftX", 50.0), ("shiftY", 0.0)]);
+}
+
+#[test]
+fn shapes_without_a_size_refuse_a_hex_grid() {
+    let mut s = session();
+    let id = repeater(&mut s, 20.0, 10.0, json!({}));
+    s.edit("Empty the source", |doc, _| {
+        if let NodeKind::Repeat(spec) = &mut doc.node_mut(id).unwrap().kind {
+            for node in &mut spec.source {
+                let node = std::sync::Arc::make_mut(node);
+                if node.geometric_bounds().is_some_and(|b| b.width() < 100.0) {
+                    node.kind = NodeKind::Group { children: Vec::new(), clip: false };
+                }
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    let err = s.execute("object.repeater.options", &json!({"hexGrid": "auto"})).unwrap_err().to_string();
+    assert!(err.contains("no size to fit a hex grid to"), "{err}");
+    assert_eq!(undo_steps(&s), steps);
+}
+
 #[test]
 fn spacing_of_its_own_turns_a_hex_grid_off() {
     for own in [json!({"spaceX": 4}), json!({"spaceY": 4}), json!({"shiftX": 25}), json!({"shiftY": 25}), json!({"fixedTileCount": true})] {

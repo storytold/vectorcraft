@@ -190,7 +190,7 @@ fn set_geometry(s: &mut Session, id: NodeId, mut geometry: RepeaterGrid, command
     let RepeatKind::Repeater(target) = &spec.kind else { return Err(bad(command, "the Repeater no longer exists")) };
     // Geometry replacement leaves the target's source artwork in its current orientation.
     geometry.guide_art_angle = target.guide_art_angle;
-    fit_hex_cell(&spec, &mut geometry, doc);
+    fit_hex_cell(&spec, &mut geometry, doc, command)?;
     // A boundary without live effects keeps the distortion the target stored, as a refresh does.
     geometry.boundary_distortion = spec.boundary().and_then(|boundary| boundary_distortion(boundary)).or_else(|| target.boundary_distortion.clone());
     geometry.backdrop.sample =

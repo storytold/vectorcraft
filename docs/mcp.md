@@ -10981,7 +10981,7 @@ default 0) is the gap between neighboring hexagons, measured across their shared
 cell takes the size of a copy at 100 percent `content`, measured without strokes. With one of `extentW` and `extentH`
 given, the copy takes that size, and with both it fits inside them. Regular hexagons get the same gap on all six sides,
 and circles pack at their diameter plus the gap. A shape longer than a regular hexagon along its corners keeps a step of
-three quarters of its length plus the gap. A gap no larger than minus the cell's width by row, or minus its height by
+three quarters of its length plus the gap times √3/2. A gap no larger than minus the cell's width by row, or minus its height by
 column, is refused, and so is `hexGrid` with a different `spaceX`, `spaceY`, `shiftX` or `shiftY` or with
 `fixedTileCount: true`. `hexGap` needs a hex grid. With a hex grid on, a call without `hexGrid` that gives a different
 space or shift, or `fixedTileCount: true`, turns the hex grid off and keeps the other values, as the panel's fields and

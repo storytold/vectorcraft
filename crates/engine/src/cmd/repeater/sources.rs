@@ -143,7 +143,7 @@ fn edit(s: &mut Session, params: &Value) -> Result<Value> {
     }
     if let RepeatKind::Repeater(grid) = &proposal.kind {
         let mut grid = grid.clone();
-        fit_hex_cell(&proposal, &mut grid, &staged);
+        fit_hex_cell(&proposal, &mut grid, &staged, EDIT)?;
         validate_template_sources(&proposal, &grid, &staged, EDIT)?;
         proposal.kind = RepeatKind::Repeater(grid);
         let node = staged.node_mut(id).ok_or_else(|| bad(EDIT, "the Repeater no longer exists"))?;

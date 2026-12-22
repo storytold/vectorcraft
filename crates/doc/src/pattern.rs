@@ -1817,11 +1817,14 @@ impl RepeatSpec {
     }
     /// The bounds of a Repeater's shapes measured in the source frame of `grid`
     /// ([`RepeaterGrid::source_frame`]), as the Grid layout measures them. None when the shapes have
-    /// no geometry.
+    /// no geometry, or when nested layouts take more work to measure than the layout limits allow.
     pub fn repeater_source_bounds(&self, grid: &RepeaterGrid, doc: &Document) -> Option<Rect> {
         let symbols = doc.symbol_boxes();
         let count = NestedCount::new(None).with_template_symbols(Some(&symbols));
-        let (bounds, _) = self.budget_source_bounds(&count);
+        let (bounds, interrupted) = self.budget_source_bounds(&count);
+        if interrupted {
+            return None;
+        }
         self.source_in_frame(grid, bounds, &count).ok().flatten()
     }
     /// An interrupted walk returns an error even if some source art contributed bounds.

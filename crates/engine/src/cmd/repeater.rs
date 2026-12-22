@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Vec2};
+use craft_geom::{Affine, PathData, Rect, Vec2};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
@@ -929,15 +929,22 @@ fn refreshed_backdrop(
     Ok(result.map(Arc::new))
 }
 
-/// Fits a hex grid to the source artwork inside its current cell and updates the spacing.
-pub(super) fn fit_hex_cell(spec: &RepeatSpec, geometry: &mut RepeaterGrid, doc: &Document) {
+/// The bounds of `spec`'s shapes that a hex grid with the options `grid` fits its cell to. Shapes without any are an
+/// error.
+fn hex_source(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str) -> Result<Rect> {
+    spec.repeater_source_bounds(grid, doc).ok_or_else(|| bad(cmd, "the shapes have no size to fit a hex grid to"))
+}
+
+/// Fits a hex grid to the source artwork inside its current cell and updates the spacing. A grid without a hex grid
+/// stays as it is.
+fn fit_hex_cell(spec: &RepeatSpec, geometry: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
     if geometry.hex.is_some() {
-        if let Some(source) = spec.repeater_source_bounds(geometry, doc) {
-            let scale = geometry.cell_scale(source);
-            geometry.fit_cell(source, true, true, scale);
-        }
+        let source = hex_source(spec, geometry, doc, cmd)?;
+        let scale = geometry.cell_scale(source);
+        geometry.fit_cell(source, true, true, scale);
         geometry.follow_hex();
     }
+    Ok(())
 }
 
 /// The hex grid `p` asks for in `hexGrid`: `Some(None)` turns it off, and None when `p` leaves it out.
@@ -952,8 +959,8 @@ fn hex_choice(p: &Value, cmd: &str) -> Result<Option<Option<HexLayout>>> {
 }
 
 /// Set the hex grid of `n`, which holds the other options `p` gives on `old`, a layout of `spec`.
-/// Turning it on, or changing its gap, the cell or the angle, fits the cell to the art and works out
-/// Space and Shift. A different Space or Shift, or Fixed Tile Count, turns it off.
+/// Turning it on, or changing its gap, the cell or the frame the art is measured in, fits the cell to
+/// the art and works out Space and Shift. A different Space or Shift, or Fixed Tile Count, turns it off.
 fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatSpec, doc: &Document, cmd: &str) -> Result<()> {
     let chosen = hex_choice(p, cmd)?;
     let gap = given(p, "hexGap").map(|_| number_or(p, "hexGap", 0.0, cmd)).transpose()?;
@@ -976,13 +983,12 @@ fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatS
     if sets("fixedTileCount") && n.fixed_tile_count {
         return Err(bad(cmd, "fixedTileCount cannot be on with hexGrid"));
     }
-    // The angle and the geometry set the frame the art is measured in.
-    if chosen.is_none() && gap.is_none() && n.geometry == old.geometry && !["extentW", "extentH", "angle"].into_iter().any(sets) {
+    // The angle, the geometry and its options can turn the frame the art is measured in.
+    if chosen.is_none() && gap.is_none() && n.source_frame() == old.source_frame() && !["extentW", "extentH", "angle"].into_iter().any(sets) {
         return Ok(());
     }
-    if let (Some(before), Some(source)) = (spec.repeater_source_bounds(old, doc), spec.repeater_source_bounds(n, doc)) {
-        n.fit_cell(source, sets("extentW"), sets("extentH"), old.cell_scale(before));
-    }
+    let scale = old.cell_scale(hex_source(spec, old, doc, cmd)?);
+    n.fit_cell(hex_source(spec, n, doc, cmd)?, sets("extentW"), sets("extentH"), scale);
     let gap = gap.unwrap_or_else(|| old.hex.map_or(0.0, |hex| hex.gap));
     n.hex = Some(HexGrid { layout, gap });
     if n.hex_side().is_some_and(|side| gap <= -side) {
