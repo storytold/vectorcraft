@@ -3373,7 +3373,8 @@ fills (`stroke: true` is refused):
 Method (the Gradient panel's menu): `classic` (the default) mixes the colours between stops in display RGB, except that
 neighboring stops linked to two different spot swatches show the two inks printed over each other, in any gradient but a
 freeform one. Vector art that SVG, CSS and metafile exports, Expand and transparency flattening write mixes the display
-colors evenly there; art they rasterize shows the overprint.
+colors evenly there; art they rasterize shows the overprint. When one of the two swatches is named
+`Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead.
 `perceptual` mixes a linear, radial, conic or diamond gradient's colors in OKLab so the steps look even. An RGB color a
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
