@@ -17030,7 +17030,7 @@ which shows Custom again once a field it sets is changed. What DXF can't hold (g
 blending, opacity masks, raster effects, clipping) comes back in `warnings`. From 2004 on,
 entities, images included, hold their opacity. Before 2004, DXF has no transparency: transparent art is written opaque
 with a warning, and objects, fills and strokes at 0% opacity are left out without one. A gradient whose every stop is
-at 0% opacity is left out in every version. A text entity takes the color of the character fill, or that of the
+at 0% opacity is left out in every version, and so is a stroke without a paint, with its brush art. A text entity takes the color of the character fill, or that of the
 character stroke when the fill paints nothing and the stroke has a weight; type with neither is left out. In R13 and later, an image that can't be decoded is left out with
 no linked file, and `warnings` carries "an image couldn't be decoded and is missing from the picture" once for all such
 images.
@@ -17763,7 +17763,8 @@ WMF flattens curves into polygons in 16-bit units behind a placeable header (144
 over about 22 inches); it has no clipping, transparency or gradients, so clipped art is written whole, images over
 white and gradients and patterns as one colour. What a format leaves out comes back in `warnings`. Transparent paths are
 written opaque in both formats, with a warning; objects, fills and strokes at 0% opacity, and gradients written as one
-colour whose every stop is at 0% opacity, draw nothing and are left out without one. When the picture
+colour whose every stop is at 0% opacity, draw nothing and are left out without one, as is a stroke without a paint, with
+its brush art. When the picture
 would hold an image that can't be decoded, the image is left out, and `warnings` carries "an image couldn't be decoded
 and is missing from the picture" once for all such images.
 

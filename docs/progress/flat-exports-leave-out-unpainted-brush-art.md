@@ -1,0 +1,1 @@
+EMF, WMF, PICT, CMX, DXF and DWG export leave out the brush art of a stroke that has no paint, on paths and on type, as the canvas does. In the metafile formats and CMX, the blending mode of a fill or stroke without a paint gives no warning. Tests: `tests::a_brushed_stroke_without_a_paint_writes_no_brush_art` (vectorcraft-metafile, vectorcraft-cad). Headline numbers unchanged.

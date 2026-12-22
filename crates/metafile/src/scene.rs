@@ -399,7 +399,8 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// A path's fills and strokes, in paint order.
+    /// A path's fills and strokes, in paint order. One without a paint draws nothing, not even its
+    /// brush art, and gives no warning.
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule) {
         if bp.elements().is_empty() {
             return;
@@ -407,7 +408,7 @@ impl<'a> Scene<'a> {
         let bounds = bp.bounding_box();
         for item in &n.appearance.items {
             match item {
-                i if self.is_clear(i.opacity()) => {}
+                i if i.paint().is_none() || self.is_clear(i.opacity()) => {}
                 AppearanceItem::Fill(f) if f.visible => {
                     if f.blend != BlendMode::Normal {
                         self.warn(BLENDING);
