@@ -685,7 +685,7 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
                                 if folder.take_focus {
                                     took_focus = focus::request(ui.ctx(), FocusTarget::Id(button.response.id));
                                 }
-                                Text::new(localized_name(&folder.name, true)).show(ui);
+                                Text::new(localized_name(&folder.name, true).to_owned()).show(ui);
                             });
                         }
                         if show_recent {

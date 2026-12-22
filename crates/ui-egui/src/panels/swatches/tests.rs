@@ -19,6 +19,8 @@ fn app() -> VectorcraftApp {
 
 #[test]
 fn localized_swatch_labels_and_search_keep_document_names() {
+    use crate::i18n::LangExt as _;
+
     let app = app();
     let index = index_of(&app);
     let previous = crate::i18n::current();
