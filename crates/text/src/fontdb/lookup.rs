@@ -23,9 +23,6 @@ fn has_file_fonts(n: &vectorcraft_doc::Node) -> bool {
         || n.children().is_some_and(|children| children.iter().any(|child| has_file_fonts(child)))
 }
 
-/// The most faces [`FontDb::postscript_faces`] gives, and the most families it loads.
-const MAX_POSTSCRIPT_FACES: usize = 16;
-
 /// Keeps `other`'s variable flag in `traits`, and its likeness when it is nearer an upright
 /// Regular.
 fn merge_traits(traits: &mut FontTraits, other: &FontTraits) {
@@ -269,6 +266,9 @@ impl FontDb {
         loaded(self)
     }
 
+    /// The most faces [`Self::postscript_faces`] returns, and the most families it loads.
+    pub const MAX_POSTSCRIPT_FACES: usize = 16;
+
     /// Every installed face that [`find_postscript`](Self::find_postscript) could give for `name`
     /// (its PostScript name ignoring case and anything but letters and digits), its answer first,
     /// then the others in load order, at most 16 in all: copies of one font in
@@ -281,7 +281,7 @@ impl FontDb {
         let mut families: Vec<String> = vec![first.family.clone()];
         let named = |f: &&FaceInfo| f.postscript_name.as_deref().is_some_and(|p| norm(p) == key);
         for f in self.catalog().faces().iter().filter(named) {
-            if families.len() < MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
+            if families.len() < Self::MAX_POSTSCRIPT_FACES && !families.iter().any(|known| known.eq_ignore_ascii_case(&f.family)) {
                 families.push(f.family.clone());
             }
         }
@@ -291,7 +291,7 @@ impl FontDb {
         let mut out = vec![first.clone()];
         let faces = self.read_faces();
         let others = faces.iter().filter(|f| f.id != first.id && f.keys.postscript.contains(&key));
-        out.extend(others.take(MAX_POSTSCRIPT_FACES - 1).cloned());
+        out.extend(others.take(Self::MAX_POSTSCRIPT_FACES - 1).cloned());
         out
     }
 

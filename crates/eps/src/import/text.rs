@@ -199,7 +199,8 @@ pub fn page_widths_note(d: &vectorcraft_doc::Document, page: &vectorcraft_pdf::P
 /// are any (PostScript names are case-sensitive, so `SampleSans` isn't the face named
 /// `SAMPLESANS`, and `SampleSerif-Bold` isn't `SampleSerifBold`), and of those the one in
 /// `version` when it is installed. When only aliases match the name, the page's
-/// `widths` may disambiguate them if exactly one face in that version matches.
+/// `widths` may disambiguate them if exactly one face in that version matches
+/// and the list of faces is shorter than the lookup limit.
 /// Without a version take the first copy that sets the characters of `widths` at
 /// their widths ([`sets_page_widths`] compares up to 512 characters). Otherwise
 /// keep the first copy. `None` when no installed face has the name.
@@ -218,7 +219,9 @@ pub(crate) fn postscript_face(
     }
     let faces = db.postscript_faces(name);
     let named: Vec<_> = faces.iter().filter(|f| f.postscript_name() == name).cloned().collect();
+    // A full list can hide another matching alias beyond the lookup limit.
     if named.is_empty()
+        && faces.len() < vectorcraft_text::FontDb::MAX_POSTSCRIPT_FACES
         && let (Some(v), Some(w)) = (version, widths)
         && !w.is_empty()
         && faces.iter().filter(|f| f.version == v).nth(1).is_some()

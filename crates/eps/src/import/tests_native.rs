@@ -4768,6 +4768,36 @@ fn same_version_aliases_use_the_page_widths_without_displacing_an_exact_name() {
     assert_eq!(on(name, widths(name)), on(name, Default::default()));
 }
 
+/// A second alias that fits can be just past the lookup limit. Installing a full
+/// list of test faces can take over 0.1 s in debug. Share them across the three cases.
+#[test]
+fn a_full_alias_list_cannot_prove_a_unique_width_match() {
+    use vectorcraft_text::FontDb;
+    let limit = FontDb::MAX_POSTSCRIPT_FACES;
+    let add = |i: usize, inter| {
+        let family = format!("Limited Width {i}");
+        let alias = format!("Limited{}WidthReg", "-".repeat(i + 1));
+        install(&[(inter, (&family, "Regular", "1.0", &alias))]);
+    };
+    // Only the second face sets the page's widths while the list is still short.
+    for i in 0..limit - 1 {
+        add(i, i == 1);
+    }
+    let name = "LimitedWidthReg";
+    let record = "/0 (LimitedWidthReg) /5 (1.0)";
+    let previous = face_on_page(record, Default::default()).postscript_name();
+    let fitting = FontDb::global().postscript_faces(name)[1].clone();
+    let chosen = || face_on_page(record, page_widths(name, "Hamburg", |c| advance(&fitting, c))).postscript_name();
+    assert_ne!(previous, fitting.postscript_name());
+    assert_eq!(chosen(), fitting.postscript_name());
+
+    add(limit - 1, false);
+    let at_limit = chosen();
+    add(limit, true);
+    assert_eq!(chosen(), previous);
+    assert_eq!(at_limit, previous);
+}
+
 /// Two installed copies of one font can share its PostScript name, family and style, and differ
 /// in their glyphs' widths alone. Type from the text document of a `.ai` whose font record keeps no
 /// version is set in the copy that sets the characters its PDF part draws at the widths the PDF
