@@ -621,7 +621,8 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     }
     let active = active_swatch(app);
     let active = model.kept(app, active);
-    let focus = model.focus(app, active.as_deref());
+    // A measuring run scrolls nothing and leaves the change to the run that shows the swatches.
+    let focus = if super::measuring(ui) { None } else { model.focus(app, active.as_deref()) };
     let query = if model.show_find { model.state.browser.filter.clone() } else { String::new() };
     let data = groups(app, &index, model.kind, &query);
     let labels = localized_labels(&data);

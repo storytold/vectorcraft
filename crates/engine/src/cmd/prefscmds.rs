@@ -204,6 +204,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
         choice(&[("touching", "Touching"), ("enclosed", "Fully Enclosed"), ("directional", "Drag Direction")])
     ),
     p!("objectSelectionByPathOnly", "Selection & Anchor Display", "Selection", "Object Selection by Path Only", bool),
+    p!("selectBlendsAndEnvelopesByArt", "Selection & Anchor Display", "Selection", "Select Blends and Envelopes by Artwork", bool),
     p!("selectInsideUnfilledShapes", "Selection & Anchor Display", "Selection", "Select Inside Unfilled Shapes", bool),
     p!("selectNewlyDrawnObjects", "Selection & Anchor Display", "Selection", "Select Newly Drawn Objects", bool),
     p!("scissorsCutWidthProfile", "Selection & Anchor Display", "Selection", "Cut Width Profiles with Scissors (Shift+Alt)", bool),

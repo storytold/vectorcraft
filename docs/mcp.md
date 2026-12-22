@@ -14524,6 +14524,12 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `objectSelectionByPathOnly`: a click inside a filled path or compound path doesn't select it, one on its path does.
   In a live compound shape, a click on a member's path inside the shape's area hits that member, and a click
   inside the area elsewhere hits nothing.
+- `selectBlendsAndEnvelopesByArt` (Selection & Anchor Display › Select Blends and Envelopes by Artwork, off by
+  default): when on, a selection tool click or double-click hits a blend or an envelope only where its art paints, so one
+  in a gap reaches the art underneath. A blend's text keys are hit on their characters and inline graphics, and not in
+  the spaces between them. The unfilled inside of a key or of the art is not hit, also with
+  `selectInsideUnfilledShapes` on. When off, a click anywhere in the bounds of a blend or an envelope hits it, except with
+  `objectSelectionByPathOnly` on and in Outline view.
 - `selectInsideUnfilledShapes` (off by default): off, a selection tool click or drag inside a closed path with no fill
   that hits nothing else there (its stroke, other art, a selected object's center point) starts a marquee, as it does
   on empty canvas. A click inside an unselected object's closed path, on the center point the object shows (a
@@ -22319,9 +22325,9 @@ selects every object it touches (`select.set`), a click selects the front-most o
 toggles (`select.toggle`), `mods.alt` removes (`select.remove`), `mods.alt` with `mods.shift` adds (`select.add`), and
 Escape cancels the drag. Select by Path Tool Options (`tool.options {tool: "selectByPath"}`, double-clicking the tool,
 or pressing Enter while it is active; dialog `selectByPathOptions`), `tool.setOption {tool: "selectByPath", values}` and
-the Control bar's Ignore Fill Areas checkbox set `ignoreFillAreas` (off by default, saved with the preferences): when on,
-drags and clicks hit outlines and painted strokes and ignore filled interiors (non-boolean values return an error and
-change nothing).
+the Ignore Fill Areas checkbox in the Control bar and, with nothing selected, in the Properties panel's Tool Options
+section set `ignoreFillAreas` (off by default, saved with the preferences): when on, drags and clicks hit
+outlines and painted strokes and ignore filled interiors (non-boolean values return an error and change nothing).
 
 ## Perspective grid
 
