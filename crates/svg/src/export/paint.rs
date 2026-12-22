@@ -7,6 +7,8 @@ use super::{
     LinkedImage, Node, NodeKind, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
     base64_encode, blend_css, css, fmt_num, stroke, xml_escape,
 };
+use vectorcraft_doc::SymbolBoxes;
+use vectorcraft_doc::symbol_overrides::dynamic_art;
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
 /// CMYK TIFF) as PNG.
@@ -1027,13 +1029,16 @@ impl Writer<'_> {
             }
             return (0, false);
         }
-        let bounds = n.visual_bounds_with(&self.symbol_lookup.unmeasured());
+        let symbols = self.symbol_lookup.unmeasured();
+        let bounds = n.visual_bounds_with(&symbols);
         // An Outer Glow's silhouette grows by a quarter of a pixel of the document's raster grid first.
         let grow = 18.0 / self.doc.raster_ppi();
         let reach: f64 =
             fx.iter().map(|f| f.outset(bounds.unwrap_or_default()) + if matches!(f, RasterFx::OuterGlow { .. }) { grow } else { 0.0 }).sum::<f64>()
                 + 2.0;
-        let region = bounds.map(|b| self.xf.transform_rect_bbox(b).inflate(reach, reach));
+        // The region also holds what the type in the object paints past its bounds.
+        let past = if fx.is_empty() { 0.0 } else { vectorcraft_effects::type_reach_within(&symbols, n) };
+        let region = bounds.map(|b| self.xf.transform_rect_bbox(b.inflate(past, past)).inflate(reach, reach));
         let mut opened = 0;
         let mut live_filter_written = false;
         // An SVG filter that is the object's last effect is written as it is ([`Self::filtered`]).
@@ -1054,7 +1059,9 @@ impl Writer<'_> {
                 // around it in the document: a square that far to each side, as it measures in
                 // user space along each axis (a miter corner reaches that far along both).
                 let symbols = self.symbol_lookup.unmeasured();
-                let visual = input.visual_bounds_with(&symbols).unwrap_or_default();
+                let mut placements = MAX_BOX_PLACEMENTS;
+                let visual = if sf.measured() { box_with_type(&symbols, &input, &mut placements) } else { input.visual_bounds_with(&symbols) };
+                let visual = visual.unwrap_or_default();
                 let user_box = if sf.moves_only() {
                     visual - sf.origin()
                 } else {
@@ -1239,6 +1246,43 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
         }
         _ => None,
     }
+}
+
+/// The most symbol instances and live objects expanded to measure the box of one filtered object
+/// ([`box_with_type`]). These placements can multiply through nesting.
+const MAX_BOX_PLACEMENTS: usize = 4096;
+
+/// The visual box of `n`, holding what the type in it draws past that box
+/// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
+/// the art of symbol instances and live objects too. Of a clip group or clipping layer only the
+/// clipping path counts. `placements` is how many more symbol instances and live objects may be
+/// expanded. Beyond that limit, the box grows by the conservative reach. Type itself uses no placements.
+fn box_with_type(symbols: &SymbolBoxes, n: &Node, placements: &mut usize) -> Option<Rect> {
+    use vectorcraft_effects::outline_art;
+    let visual = n.visual_bounds_with(symbols);
+    let reach = vectorcraft_effects::type_reach_within(symbols, n);
+    if reach == 0.0 {
+        return visual;
+    }
+    let members = match &n.kind {
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.iter().take(1).collect(),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => n.drawn_children().collect(),
+        _ => vec![],
+    };
+    if !members.is_empty() {
+        return members.into_iter().fold(visual, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, placements)));
+    }
+    if matches!(&n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) {
+        let Some(left) = placements.checked_sub(1) else { return visual.map(|b| b.inflate(reach, reach)) };
+        *placements = left;
+    }
+    let doc = Some(symbols.document());
+    let drawn = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => symbols.measure_art(symbol, |art| outline_art(doc, n, Some(&dynamic_art(art, n)))).flatten(),
+        _ => outline_art(doc, n, None),
+    };
+    // The outlines keep the symbol instances nested in the art, which can hold type as well.
+    craft_geom::union_opt(visual, drawn.and_then(|d| box_with_type(symbols, &d, placements)))
 }
 
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?
