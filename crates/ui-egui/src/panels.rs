@@ -37,6 +37,7 @@ pub(crate) mod memo;
 pub mod navigator;
 pub mod opentype;
 pub mod paragraph;
+pub mod path_length;
 pub mod pathfinder;
 pub mod pattern_options;
 pub mod plugin_panel;
@@ -601,6 +602,7 @@ pub fn show_icon_panel(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
         "pathfinder" => pathfinder::show(app, ui),
         blend::ID => blend::show(app, ui),
         "transform" => transform::show(app, ui),
+        path_length::ID => path_length::show(app, ui),
         "history" => history::show(app, ui),
         "actions" => actions::show(app, ui),
         "info" => info::show(app, ui),
@@ -728,6 +730,7 @@ static PANEL_MENUS: &[PanelMenuSource] = &[
     menu!("brushes", brushes),
     menu!("symbols", symbols),
     menu!("patternOptions", pattern_options),
+    menu!(repeater::ID, repeater),
     menu!("imageTrace", image_trace),
     menu!("openType", opentype),
     menu!("docInfo", doc_info),
@@ -1223,6 +1226,8 @@ struct ProxyInputs<'a> {
     stroke_display: Paint,
     /// The color settings the wells convert the paints with ([`color_key`]); 0 for a proxy that is not memoized.
     color: u64,
+    /// The profile's default stroke and fill colours for the Default Fill and Stroke glyph.
+    default_colors: Option<[Option<Srgba>; 2]>,
     /// The selected objects' fills differ ("?").
     fill_mixed: bool,
     /// The selected objects' strokes differ ("?").
@@ -1259,6 +1264,7 @@ impl<'a> ProxyInputs<'a> {
             fill_display,
             stroke_display,
             color,
+            default_colors: profile_default_colors(app),
             fill_mixed,
             stroke_mixed,
             fill_active: app.session.fill_active,
@@ -1270,6 +1276,20 @@ impl<'a> ProxyInputs<'a> {
             picked: craft::ui::contract::Outbox::new(picks),
         }
     }
+}
+
+/// The two colours the current document's Default Graphic Style gives ordinary artwork. A gradient or pattern
+/// cannot be represented in the small colour glyph, so keep the standard glyph for those appearances.
+fn profile_default_colors(app: &VectorcraftApp) -> Option<[Option<Srgba>; 2]> {
+    let doc = &app.session.active()?.doc;
+    let appearance = &doc.graphic_style(vectorcraft_doc::DEFAULT_GRAPHIC_STYLE)?.appearance;
+    let cmyk = crate::panels::color::cmyk_document(app);
+    let color = |paint: Option<&Paint>| match paint {
+        None | Some(Paint::None) => Some(None),
+        Some(Paint::Solid { color, .. }) => Some(Some(srgba(&crate::panels::color::printable_color(cmyk, *color)))),
+        _ => None,
+    };
+    Some([color(appearance.stroke().map(|stroke| &stroke.paint))?, color(appearance.fill().map(|fill| &fill.paint))?])
 }
 
 /// What a Fill/Stroke proxy reported in a pass.
@@ -1300,15 +1320,16 @@ fn draw_proxy_inputs(p: &ProxyInputs<'_>, ui: &mut Ui) -> SwatchPairOutput<Panel
     let active = if p.fill_active { Well::Primary } else { Well::Secondary };
     let current = p.current.map(|[uid, reverts]| (uid, reverts));
     let source = current.map(|c| c.0);
-    SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
+    let pair = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
         .swap_button(p.names[2].clone())
         .default_button(p.names[3].clone())
         .popover(false)
         .fill_width(p.fill_width)
         .enabled(p.enabled)
         .drags([Some(PanelDrag::paint_from(p.fill.clone(), source)), Some(PanelDrag::paint_from(p.stroke.clone(), source))])
-        .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
-        .show(ui)
+        .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current));
+    let pair = if let Some(colors) = p.default_colors { pair.default_button_colors(colors) } else { pair };
+    pair.show(ui)
 }
 
 /// Runs what a Fill/Stroke proxy reported, in order, showing a command's error in the status line.
@@ -1685,13 +1706,17 @@ pub(crate) fn try_live_run(app: &mut VectorcraftApp, label: &str, cmd: &str, par
     }
     let setup = app.begin_interaction(label);
     if setup.is_ok() {
+        let taking_over = app.session.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.dialog_preview && label != it.label);
+        if taking_over {
+            app.session.move_dialog_text_place_to_base();
+        }
         // As the scrub's undo step was, the gesture's previews stay in their document when another becomes active.
         if let Some(it) = app.session.active_mut().and_then(|st| st.interaction.as_mut()) {
             it.keep_on_switch = true;
             // A drag that begins over a dialog's live preview takes its interaction over: the drag's preview replaces
             // the dialog's, so the step is named for the drag, and commands from outside run inside it as they do in
             // any panel's drag.
-            if it.dialog_preview && label != it.label {
+            if taking_over {
                 it.label = label.to_string();
                 it.dialog = false;
                 it.dialog_preview = false;
@@ -1980,6 +2005,31 @@ mod tests {
         let stroke = app.session.paint.stroke.clone();
         proxy_picks(&mut app, vec![ProxyPick::Command("paint.swap", json!({}))]);
         assert_eq!(app.session.paint.fill, stroke, "the swap runs");
+    }
+
+    #[test]
+    fn default_glyph_follows_the_documents_default_graphic_style() {
+        let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        app.adopt_context(&ctx);
+        assert_eq!(profile_default_colors(&app), None);
+        app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"})).unwrap();
+        let standard = profile_default_colors(&app).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+        app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
+        app.run("paint.setStroke", json!({"none": true})).unwrap();
+        assert_eq!(profile_default_colors(&app), Some(standard), "selection paint does not change the default glyph");
+        let before = proxy_key(&app, &ctx);
+        app.run("graphicStyle.redefine", json!({"name": vectorcraft_doc::DEFAULT_GRAPHIC_STYLE})).unwrap();
+        let expected = Some([None, Some(srgba(&Color::from_hex("#ff0000").unwrap()))]);
+        assert_eq!(profile_default_colors(&app), expected);
+        assert_ne!(proxy_key(&app, &ctx), before, "the glyph invalidates the memoized proxy");
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        assert_eq!(profile_default_colors(&app), expected, "the glyph still shows the profile default");
+        app.run("paint.default", json!({})).unwrap();
+        let (fill, stroke) = current_paints(&app);
+        assert_eq!(fill.color(), Some(Color::from_hex("#ff0000").unwrap()));
+        assert!(stroke.is_none());
     }
 
     /// The panel menus' states (the Color and Color Wheel menus) read whether the fill and stroke differ from the

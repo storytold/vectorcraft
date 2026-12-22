@@ -13,6 +13,9 @@ use super::tests_plugin_export::top;
 use crate::VectorcraftApp;
 use crate::i18n::LangExt as _;
 
+#[path = "tests_plugin_popup_sliders.rs"]
+mod popup;
+
 /// A filter whose parameters use every presentation key.
 fn manifest(id: &str) -> String {
     format!(

@@ -5,6 +5,7 @@
 //! Everything reads `attributes.info` ([`vectorcraft_engine::Session::attributes_info`]) and acts
 //! through `attributes.set`, `path.reverse` and `path.setFillRule`.
 
+use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
 
 use craft::behavior::{IconId, Mixed, Value as Valued};
@@ -109,10 +110,11 @@ fn info(app: &mut VectorcraftApp) -> (Arc<AttributesInfo>, bool) {
         return v.clone();
     }
     let info = app.session.attributes_info();
-    let mut paths = false;
-    for n in info.ids.iter().filter_map(|id| st.doc.node(*id)) {
-        n.walk(&mut |c| paths |= matches!(c.kind, NodeKind::Path { guide: false, .. }));
-    }
+    let paths = info
+        .ids
+        .iter()
+        .filter_map(|id| st.doc.node(*id))
+        .any(|n| n.try_walk(&mut |c| if matches!(c.kind, NodeKind::Path { guide: false, .. }) { Break(()) } else { Continue(()) }).is_break());
     let v = (Arc::new(info), paths);
     app.canvas.attributes_info = Some((key, v.clone()));
     v

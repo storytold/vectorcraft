@@ -948,6 +948,7 @@ impl WidthTool {
         let Some(pr) = &st.profile else { return vec![] };
         let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { return vec![] };
         let Some(sp) = path.subpaths.get(sub) else { return vec![] };
+        let mut measured = None;
         pr.points
             .iter()
             .enumerate()
@@ -957,7 +958,12 @@ impl WidthTool {
                     Some(s) if sp.closed => StrokeLayer::shift_path_t(*t, s),
                     _ => st.path_t(*t, sp.closed),
                 };
-                let (p, tan) = eval_fraction_side(sp, path_t, endpoint_side(sp.closed, *t))?;
+                let (lengths, total) = measured.get_or_insert_with(|| {
+                    let lengths = seg_lengths(sp);
+                    let total = lengths.iter().sum();
+                    (lengths, total)
+                });
+                let (p, tan) = super::pathutil::eval_fraction_side_measured(sp, path_t, endpoint_side(sp.closed, *t), lengths, *total)?;
                 Some(WPoint { index, t: *t, p, n: left_normal(tan), left: l * st.width / 2.0, right: r * st.width / 2.0 })
             })
             .collect()
@@ -997,10 +1003,15 @@ impl WidthTool {
             }
             let Some(NodeKind::Path { path, .. }) = cx.doc.node(id).map(|n| &n.kind) else { continue };
             for (sub, sp) in path.subpaths.iter().enumerate() {
-                if !sp.closed || sp.segment_count() == 0 || seg_lengths(sp).into_iter().sum::<f64>() <= 1e-12 {
+                if !sp.closed || sp.segment_count() == 0 {
                     continue;
                 }
-                if let Some((p, tan)) = eval_fraction(sp, start) {
+                let lengths = seg_lengths(sp);
+                let total: f64 = lengths.iter().sum();
+                if total <= 1e-12 {
+                    continue;
+                }
+                if let Some((p, tan)) = super::pathutil::eval_fraction_side_measured(sp, start, None, &lengths, total) {
                     let u = unit_vec(tan);
                     let n = left_normal(u);
                     let left = start_left_reach(st, sp, start, p, n, shape.as_ref(), &mut scratch);
