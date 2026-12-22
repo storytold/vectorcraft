@@ -92,6 +92,8 @@ pub(crate) struct Exporter<'a> {
     knockout: bool,
     /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    /// Spot colors written with an RGB alternate ([`crate::rgb_spot`]).
+    rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
     /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.

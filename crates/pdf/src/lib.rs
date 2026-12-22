@@ -70,6 +70,7 @@ mod pdfx;
 mod piece_info;
 mod post;
 mod print;
+mod rgb_spot;
 mod settings;
 mod streams;
 mod surface;

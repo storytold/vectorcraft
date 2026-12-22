@@ -12076,6 +12076,11 @@ setting.
 {"name":"run_command","arguments":{"command":"swatch.spotOptions","params":{"useLab":false}}}
 ```
 
+`useLab` does not change a spot color defined in RGB. PDF export of an RGB document gives its Separation space an RGB
+alternate, and a CMYK one in a gradient or image that mixes it with process inks or with a spot color not defined in
+RGB. A CMYK document, a PDF/X file and an export that converts colors to a CMYK destination always use a CMYK alternate,
+and so does a spot color named Cyan, Magenta, Yellow or Black, which prints on that process plate.
+
 ## Attributes, URLs and image maps
 
 The Attributes panel (`window.panel {panel: "attributes"}`, Cmd+F11) reads `attributes.info {ids?}`:
