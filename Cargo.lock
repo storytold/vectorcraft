@@ -2066,6 +2066,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-nest"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=f99d3a761343cbd1d137d3d175d352b1fa28c1c8#f99d3a761343cbd1d137d3d175d352b1fa28c1c8"
+
+[[package]]
 name = "craft-nightly"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=352e49044479550d90b81cc51db848ad80e4d21e#352e49044479550d90b81cc51db848ad80e4d21e"
@@ -8962,6 +8967,7 @@ dependencies = [
  "craft-materialx",
  "craft-mesh",
  "craft-mesh-ops",
+ "craft-nest",
  "craft-objects",
  "craft-pathops",
  "craft-pbr",
