@@ -201,10 +201,10 @@ pub(crate) fn picked(app: &VectorcraftApp, n: usize) -> Vec<usize> {
 /// The artboards (of `n`) the Artboard tool has selected while it is in use, sorted and once
 /// each; empty with another tool or with none selected.
 pub(crate) fn tool_selection(app: &VectorcraftApp, n: usize) -> Vec<usize> {
-    let tool = (app.session.tool_id() == "artboard").then(|| app.session.tool_options()["selected"].clone());
+    let tool = (app.session.tool_id() == "artboard").then(|| app.session.tool_options());
     let mut all: Vec<usize> = tool
         .iter()
-        .filter_map(Value::as_array)
+        .filter_map(|options| options["selected"].as_array())
         .flatten()
         .filter_map(Value::as_u64)
         .filter_map(|i| usize::try_from(i).ok())
@@ -564,7 +564,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Select All's keys with the rows focused are the app's ([`selects_all`]): every artboard with the Artboard tool,
     // the art with another tool.
     let mut list = PageList::new(tl!("Artboards"), &rows, &mut picked, active).select_all(false);
-    if let Some(row) = app.ui.artboards_ui.rename.take() {
+    if let Some(row) = super::take_request(ui, &mut app.ui.artboards_ui.rename) {
         list = list.start_rename(row);
     }
     let output = list.show(ui);

@@ -497,6 +497,18 @@ pub(crate) fn install_module_as(app: &mut VectorcraftApp, module: Value, automat
             .unwrap_or_default();
         let context = info["context"].as_array().is_some_and(|c| !c.is_empty());
         lines.extend(asked.iter().filter_map(Value::as_str).map(|p| format!("• {}", permission_words(p, &commands, context))));
+        let scopes =
+            std::iter::once(&info["inputScope"]).chain(info["commands"].as_array().into_iter().flatten().map(|command| &command["inputScope"]));
+        let (mut layer, mut document) = (false, false);
+        for scope in scopes.filter_map(Value::as_str) {
+            layer |= scope == "activeLayer";
+            document |= scope == "document";
+        }
+        if document {
+            lines.push(tl!("• A filter or command can read eligible artwork throughout the active document.").to_owned());
+        } else if layer {
+            lines.push(tl!("• A filter or command can read eligible artwork on the active layer.").to_owned());
+        }
         paragraphs.push(lines.join("\n"));
         install["grant"] = Value::Array(asked.clone());
     }

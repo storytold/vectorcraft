@@ -313,8 +313,9 @@ fn click_key(app: &VectorcraftApp, current: Option<&str>) -> Option<ClickKey> {
 /// left, and once another document, other objects or another current brush is active than the click was made with;
 /// `Some` of an empty selection after Cmd/Ctrl-clicks deselected every brush or Select All Unused found none.
 fn picked(app: &VectorcraftApp, list: &[(String, String)], current: Option<&str>) -> Option<Selection<String>> {
-    let (key, sel) = app.ui.brush_selection.as_ref()?;
-    if click_key(app, current).as_ref() != Some(key) {
+    let ((uid, objects, brush), sel) = app.ui.brush_selection.as_ref()?;
+    let st = app.session.active()?;
+    if st.uid != *uid || !st.selection.objects.iter().map(|id| id.0).eq(objects.iter().copied()) || current != brush.as_deref() {
         return None;
     }
     if sel.items.is_empty() {
@@ -637,15 +638,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         Some(sel) => store_selection(app, sel.clone()),
         None => app.ui.brush_selection = None,
     }
-    let sel_brush = selected_brush(app);
-    let highlighted = sel_brush.clone().or_else(|| current.clone());
+    let highlighted = selected_brush(app).or_else(|| current.clone());
     let given = match &multi {
         Some(sel) => keys_of(sel, (uid, reverts)),
         None => highlighted.as_deref().map(|name| Selection::single(BrushKey::brush((uid, reverts), name))).unwrap_or_default(),
     };
     let hidden = app.ui.brushes_view.hidden.clone();
     let view = if app.ui.brushes_view.list { PresetView::List } else { PresetView::Grid };
-    let targets = targets(app, &list, current.as_deref());
+    // The footer acts on the same selection the panel started this pass with.
+    let targets = match &multi {
+        Some(sel) => sel.items.as_slice(),
+        None => highlighted.as_slice(),
+    };
     let (remove, expand) = brush_actions(app);
     let on = FooterOn {
         libraries_open: library_panel::any_open::<BrushLibraries>(&app.ui),
@@ -742,7 +746,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         add(app, json!({"library": library, "name": name}));
     }
     if let Some(out) = footed {
-        run_footer(app, &out, &targets);
+        run_footer(app, &out, targets);
     }
 }
 

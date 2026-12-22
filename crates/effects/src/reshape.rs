@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
+use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes, TextObject,
 };
@@ -1774,13 +1775,22 @@ pub(crate) fn evaluated(doc: Option<&Document>, n: &Node) -> Node {
 /// ([`crate::group::PATHFINDER_MAX_SEGMENTS`]).
 pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS as u64;
 
-/// The objects of symbol art given to one compound shape or live Pathfinder operation so far,
-/// counted against [`SYMBOL_ART_MAX_NODES`]. Instances of symbols that hold several instances of
-/// others multiply at each level, which the depth limit does not stop.
+/// The budget for expanded art, counted against [`SYMBOL_ART_MAX_NODES`]. Instances of symbols
+/// that hold several instances of others multiply at each level, which the depth limit does not stop.
 #[derive(Debug, Default)]
 pub(crate) struct SymbolNodes(std::cell::Cell<u64>);
 
 impl SymbolNodes {
+    /// Starts with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
+    pub(crate) fn with_left(left: u64) -> Self {
+        Self(std::cell::Cell::new(SYMBOL_ART_MAX_NODES.saturating_sub(left)))
+    }
+
+    /// The number of objects the count still takes, or zero after it refuses art.
+    pub(crate) fn left(&self) -> u64 {
+        SYMBOL_ART_MAX_NODES.saturating_sub(self.0.get())
+    }
+
     /// Save the current symbol art count before an attempt that may be discarded.
     fn count(&self) -> u64 {
         self.0.get()
@@ -1796,7 +1806,16 @@ impl SymbolNodes {
     /// Count `art`'s objects: `false` once they would pass [`SYMBOL_ART_MAX_NODES`], and from then
     /// on for all art.
     pub(crate) fn charge(&self, art: &Node) -> bool {
-        let total = self.0.get().saturating_add(art.count() as u64);
+        self.charge_count(art.count() as u64)
+    }
+
+    /// Counts the objects of `art`, including its opacity mask art.
+    pub(crate) fn charge_with_masks(&self, art: &Node) -> bool {
+        self.charge_count(art.count_with_masks() as u64)
+    }
+
+    fn charge_count(&self, count: u64) -> bool {
+        let total = self.0.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.0.set(if fits { total } else { u64::MAX });
         fits
@@ -1832,7 +1851,9 @@ pub(crate) fn symbol_art_with(art: &Node, outline: OutlineHook, nodes: &SymbolNo
     resolved(None, art, outline, nodes, &[symbol.to_string()])
 }
 
-/// [`evaluated_with`] inside the art of the symbols named in `shown`, outermost first.
+/// [`evaluated_with`] inside the art of the symbols named in `shown`, outermost first. A placed
+/// document whose file shows symbol instances or effects gives the art they draw at the file's
+/// size, placed ([`crate::placed::file_art`]), and expansion continues on its remaining live art.
 fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Node {
     let inner = |m: &Node, _: usize, clipping: bool| match &m.kind {
         // The letters keep the room their inline graphics take at the current size of the symbols.
@@ -1842,7 +1863,8 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
         },
         _ => art_of(doc, m, outline, nodes, shown),
     };
-    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, ..Default::default() };
+    let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
+    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, placed_art: Some(&placed), ..Default::default() };
     let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
     instances_as_art(doc, &mut art, outline, nodes, shown);
     art
@@ -2135,7 +2157,7 @@ pub(crate) fn clip_bounds(n: &Node) -> Option<Rect> {
         if let Some(bounds) = n.clip_paint_bounds().cloned()
             && let Some(children) = n.children_mut()
         {
-            children.retain(|child| !bounds.excludes(child.id));
+            children.retain(|child| !bounds.excludes_node(child));
         }
         for c in n.children_mut().into_iter().flatten() {
             if holds(c) {
@@ -5213,7 +5235,7 @@ fn group_marks(
                 let counts = if let Some(index) = clip_index {
                     i == index
                 } else {
-                    i >= skip && (c.visible || !layer) && stored.is_none_or(|bounds| !bounds.excludes(c.id))
+                    i >= skip && (c.visible || !layer) && stored.is_none_or(|bounds| !bounds.excludes_node(c))
                 };
                 if counts {
                     bounds = craft_geom::union_opt(bounds, b);
@@ -5912,6 +5934,18 @@ mod review11_marks {
         let shapes = crate::group::member_shapes(None, &wrapper);
         assert_eq!(shapes.len(), 2);
         assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), expected);
+
+        let separated = Arc::clone(&wrapper.children().unwrap()[0]);
+        wrapper.children_mut().unwrap()[0] = Arc::new(Node::group(NodeId(12), vec![separated]));
+        assert_eq!(clip_bounds(&wrapper), expected, "a group containing only separated paint still contributes no bounds");
+        assert_eq!(group_marks(&wrapper, &mut vec![], &HashSet::new(), None, &mut vec![]).0, expected);
+        let new_art = shape(13, Rect::new(250.0, 150.0, 270.0, 160.0));
+        Arc::make_mut(&mut wrapper.children_mut().unwrap()[0]).children_mut().unwrap().push(new_art);
+        let mixed = Some(Rect::new(0.0, 0.0, 270.0, 160.0));
+        assert_eq!(clip_bounds(&wrapper), mixed, "ordinary artwork added to the group contributes to the effect bounds");
+        assert_eq!(group_marks(&wrapper, &mut vec![], &HashSet::new(), None, &mut vec![]).0, mixed);
+        let shapes = crate::group::member_shapes(None, &wrapper);
+        assert_eq!(shapes.iter().fold(None, |bounds, (path, _)| craft_geom::union_opt(bounds, path.bounds())), mixed);
     }
 }
 

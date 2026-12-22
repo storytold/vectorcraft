@@ -256,6 +256,190 @@ fn spacing_guides_resize_snaps_the_moving_edge_to_equal_gaps() {
     assert!(ov.iter().any(magenta), "{ov:?}");
 }
 
+/// A resize between two neighbors moves only the dragged edge, so equal gaps are solved for that
+/// edge: the right edge dragged to 198 goes to 200, 50 pt from each neighbor.
+#[test]
+fn spacing_guides_resize_between_neighbors_solves_the_gap_for_the_moving_edge() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    for r in [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let t = Targets::for_scale(&cx(&d, &s, &paint()));
+    let (a, _) = t.snap_scale(
+        &OrientedBox::aligned(r),
+        Handle::Right,
+        scale_for_drag(r, Handle::Right, Point::new(198.0, 150.0), false, false),
+        false,
+        false,
+        4.0,
+    );
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 100.0).abs() < 1e-9 && (out.x1 - 200.0).abs() < 1e-9, "{out:?}");
+}
+
+/// The right handle dragged past the left side flips the box, and its moving edge is then the
+/// left one: dragged to 99 it goes to 98, 50 pt from each neighbor.
+#[test]
+fn spacing_guides_resize_of_a_flipped_box_solves_the_gap_for_the_edge_that_moves() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    for r in [Rect::new(0.0, 70.0, 48.0, 230.0), Rect::new(150.0, 70.0, 200.0, 230.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let t = Targets::for_scale(&cx(&d, &s, &paint()));
+    let (a, _) = t.snap_scale(
+        &OrientedBox::aligned(r),
+        Handle::Right,
+        scale_for_drag(r, Handle::Right, Point::new(99.0, 150.0), false, false),
+        false,
+        false,
+        4.0,
+    );
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 98.0).abs() < 1e-9 && (out.x1 - 100.0).abs() < 1e-9, "{out:?}");
+}
+
+/// A spacing that would carry the dragged edge past the fixed one is passed over for the next
+/// nearest: the right edge of a 1 pt box dragged to 56 goes to 59, 5 pt from each neighbor, not
+/// back to 54.25, where the 9.75 pt gap beyond would repeat.
+#[test]
+fn spacing_guides_resize_skips_a_spacing_that_would_flip_the_box() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    for r in [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(64.0, 70.0, 100.0, 230.0), Rect::new(109.75, 70.0, 150.0, 230.0)] {
+        let id = d.alloc_id();
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    }
+    let r = Rect::new(55.0, 100.0, 65.0, 200.0);
+    let id = d.alloc_id();
+    d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art())).unwrap();
+    let s = Selection { objects: vec![id], ..Default::default() };
+    let t = Targets::for_scale(&cx(&d, &s, &paint()));
+    let (a, _) = t.snap_scale(
+        &OrientedBox::aligned(r),
+        Handle::Right,
+        scale_for_drag(r, Handle::Right, Point::new(56.0, 150.0), false, false),
+        false,
+        false,
+        4.0,
+    );
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 55.0).abs() < 1e-9 && (out.x1 - 59.0).abs() < 1e-9, "{out:?}");
+}
+
+/// The targets for resizing a selected rectangle over `moved` among rectangles over `others`.
+fn resize_targets(moved: Rect, others: &[Rect]) -> Targets {
+    use vectorcraft_doc::{Appearance, Node};
+    let mut d = Document::new(500.0, 500.0);
+    let l = d.layers[0].id;
+    let ids: Vec<_> = others
+        .iter()
+        .chain([&moved])
+        .map(|r| {
+            let id = d.alloc_id();
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(*r), Appearance::default_art())).unwrap();
+            id
+        })
+        .collect();
+    let s = Selection { objects: ids[others.len()..].to_vec(), ..Default::default() };
+    Targets::for_scale(&cx(&d, &s, &paint()))
+}
+
+/// A proportional drag of a side handle scales the box across too when a spacing moves the side.
+#[test]
+fn spacing_guides_keep_a_proportional_side_resize_uniform() {
+    use crate::bbox::scale_for_drag;
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let t = resize_targets(r, &[Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)]);
+    let a = scale_for_drag(r, Handle::Right, Point::new(198.0, 150.0), true, false);
+    let (a, _) = t.snap_scale(&OrientedBox::aligned(r), Handle::Right, a, true, false, 4.0);
+    let out = a.transform_rect_bbox(r);
+    assert!((out.x0 - 100.0).abs() < 1e-9 && (out.x1 - 200.0).abs() < 1e-9, "{out:?}");
+    assert!((out.width() - out.height()).abs() < 1e-9, "one scale for both axes: {out:?}");
+}
+
+/// A proportional corner has one scale: once its x is spaced, or in line with a target, a spacing
+/// along y does not pull it away again.
+#[test]
+fn spacing_guides_keep_the_first_axis_of_a_proportional_corner() {
+    use crate::bbox::scale_for_drag;
+    let r = Rect::new(100.0, 100.0, 200.0, 200.0);
+    // Equal gaps along y would put the bottom at 197.
+    let above_and_below = [Rect::new(70.0, 0.0, 230.0, 47.0), Rect::new(70.0, 250.0, 230.0, 300.0)];
+    let spaced = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)];
+    let in_line = [Rect::new(200.0, 400.0, 240.0, 440.0), Rect::new(320.0, 400.0, 360.0, 440.0)];
+    for beside in [spaced, in_line] {
+        let t = resize_targets(r, &[above_and_below, beside].concat());
+        let a = scale_for_drag(r, Handle::BottomRight, Point::new(198.0, 198.0), true, false);
+        let (a, _) = t.snap_scale(&OrientedBox::aligned(r), Handle::BottomRight, a, true, false, 4.0);
+        let out = a.transform_rect_bbox(r);
+        assert!((out.x1 - 200.0).abs() < 1e-9 && (out.y1 - 200.0).abs() < 1e-9, "{beside:?}: {out:?}");
+    }
+}
+
+/// The right handle of a box turned a quarter drags its bottom edge on the page: the gaps beside it
+/// that it cannot change are no snap, and the gaps above and below it are.
+#[test]
+fn spacing_guides_resize_of_a_quarter_turned_box_spaces_the_edge_that_moves() {
+    use crate::bbox::scale_for_drag;
+    let on_page = Rect::new(100.0, 100.0, 200.0, 200.0);
+    let bx = OrientedBox { angle: -90.0, rect: Rect::new(100.0, -200.0, 200.0, -100.0) };
+    let drag = scale_for_drag(bx.rect, Handle::Right, Point::new(198.0, -150.0), false, false);
+    let beside = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(252.0, 70.0, 302.0, 230.0)];
+    let above_and_below = [Rect::new(70.0, 0.0, 230.0, 50.0), Rect::new(70.0, 250.0, 230.0, 300.0)];
+
+    let (a, ov) = resize_targets(on_page, &beside).snap_scale(&bx, Handle::Right, drag, false, false, 4.0);
+    assert_eq!((a, ov.len()), (drag, 0), "{ov:?}");
+
+    let (a, ov) = resize_targets(on_page, &above_and_below).snap_scale(&bx, Handle::Right, drag, false, false, 4.0);
+    let out = (bx.to_doc() * a).transform_rect_bbox(bx.rect);
+    assert!((out.y0 - 100.0).abs() < 1e-9 && (out.y1 - 200.0).abs() < 1e-9, "{out:?}");
+    assert!(!ov.is_empty());
+}
+
+/// With strokes that scale, the edges that line up are inside the box the handle drags and the far
+/// one moves a little too. A gap repeated from two other objects lands exactly, also when it is
+/// farther than equal gaps either side that the far edge would leave again, which are no snap.
+#[test]
+fn spacing_guides_resize_of_inner_edges_marks_only_gaps_that_hold() {
+    use crate::bbox::scale_for_drag;
+    let (inner, outer) = (Rect::new(100.0, 100.0, 200.0, 200.0), Rect::new(95.0, 95.0, 205.0, 205.0));
+    let bx = OrientedBox::aligned(outer);
+    let beside = [Rect::new(0.0, 70.0, 50.0, 230.0), Rect::new(250.0, 70.0, 300.0, 230.0)];
+    // The right edge of `inner` dragged to `x`, among `beside` and the objects `beyond`.
+    let snap = |x: f64, beyond: &[Rect]| {
+        let handle = Point::new(95.0 + 110.0 * (x - 95.0) / 105.0, 150.0);
+        let drag = scale_for_drag(outer, Handle::Right, handle, false, false);
+        let t = resize_targets(inner, &[&beside[..], beyond].concat());
+        let (a, ov) = t.snap_scale_edges(&bx, Some((inner, false)), Handle::Right, drag, false, false, 4.0);
+        (a.transform_rect_bbox(inner).x1, ov)
+    };
+
+    let (x, ov) = snap(198.0, &[]);
+    assert!((x - 198.0).abs() < 1e-9 && ov.is_empty(), "{x}: {ov:?}");
+    for (from, beyond, to) in [(198.0, 350.0, 200.0), (200.9, 348.0, 202.0)] {
+        let (x, ov) = snap(from, &[Rect::new(beyond, 70.0, 400.0, 230.0)]);
+        assert!((x - to).abs() < 1e-9 && !ov.is_empty(), "as far from the next object as the one beyond it is: {x}, {ov:?}");
+    }
+}
+
 /// Preferences › Smart Guides › Display Options (#394): the colour, and Alignment Guides and
 /// Anchor/Path Labels off, change what shows and never where a point lands.
 #[test]
@@ -994,6 +1178,24 @@ fn changing_grid_force_invalidates_a_stationary_hover() {
     assert!(!snap.is_current(&near, &[]), "the cached hover must be refreshed without pointer movement");
     assert!(super::SnapSettings::of(&forced) != super::SnapSettings::of(&near));
     assert_eq!(snap.hover(&near, pointer, &[], None), pointer);
+}
+
+#[test]
+fn nearby_snap_targets_can_take_precedence_over_grid() {
+    let (mut doc, _) = doc_with_rect();
+    doc.grid = vectorcraft_doc::GridPrefs { spacing: 30.0, subdivisions: 1 };
+    let (selection, paint) = (Selection::default(), paint());
+    let grid = ToolContext { snap_to_grid: true, smart_guides: false, ..cx(&doc, &selection, &paint) };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let guides = ToolContext { smart_guides: true, ..preferred };
+    let near_anchor = Point::new(201.0, 199.0);
+    let at_anchor = Point::new(200.0, 200.0);
+    let mut snap = DrawSnap::default();
+    assert_eq!(snap.hover(&grid, near_anchor, &[], None), Point::new(210.0, 210.0));
+    assert!(!snap.is_current(&preferred, &[]), "the preference invalidates cached targets");
+    assert_eq!(snap.hover(&preferred, near_anchor, &[], None), at_anchor);
+    assert_eq!(snap.hover(&guides, near_anchor, &[], None), at_anchor);
+    assert_eq!(snap.hover(&preferred, Point::new(222.0, 222.0), &[], None), Point::new(210.0, 210.0));
 }
 
 /// A document holding point type `text` at (100, 300), 60 pt, turned `angle` radians about
@@ -1785,6 +1987,165 @@ fn a_drag_leaves_guide_objects_hidden_during_it_alone() {
     let snap = PointSnap::scaling_selection(&shown);
     assert!((right(&shown, &snap) - 310.0).abs() < 1e-9);
     assert!((right(&hidden, &snap) - 312.0).abs() < 1e-9);
+}
+
+/// A corner whose width or height is at the marked size keeps it there while the other side lines
+/// up with the art, in whichever corner, and from the center.
+#[test]
+fn a_marked_size_on_one_axis_leaves_the_other_to_the_smart_guides() {
+    use crate::bbox::scale_for_drag;
+    // The guide triangle's left edge is at x = 310, and its top at y = 320.
+    let (mut d, rect) = doc_with_rect();
+    add_guide_object(&mut d, guide_triangle());
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let shown = cx(&d, &s, &p);
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let resize = |size: [f64; 2], handle: Handle, to: Point, from_center: bool| {
+        let c = ToolContext { snap_size_reference: Some(size), ..shown };
+        let a = scale_for_drag(bx.rect, handle, to, false, from_center);
+        PointSnap::scaling_selection(&c).snap_scale(&c, &bx, handle, a, false, from_center).0.transform_rect_bbox(bx.rect)
+    };
+    let near = |got: Rect, want: Rect| {
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{got:?}, not {want:?}");
+    };
+    // The width is marked, and the bottom goes to y = 320.
+    near(resize([160.0, 40.0], Handle::BottomRight, Point::new(261.0, 318.5), false), Rect::new(100.0, 100.0, 260.0, 320.0));
+    near(resize([160.0, 40.0], Handle::BottomLeft, Point::new(41.0, 318.5), false), Rect::new(40.0, 100.0, 200.0, 320.0));
+    // The height is marked, and the right side goes to x = 310.
+    near(resize([40.0, 130.0], Handle::BottomRight, Point::new(308.5, 231.0), false), Rect::new(100.0, 100.0, 310.0, 230.0));
+    // From the center, the top mirrors the bottom.
+    near(resize([160.0, 40.0], Handle::BottomRight, Point::new(231.0, 318.5), true), Rect::new(70.0, -20.0, 230.0, 320.0));
+    // With no art near, the other side stays at the pointer.
+    near(resize([160.0, 40.0], Handle::BottomRight, Point::new(261.0, 283.0), false), Rect::new(100.0, 100.0, 260.0, 283.0));
+}
+
+/// A side dragged in proportion resizes both dimensions, so it lands on a marked width as on a
+/// marked height.
+#[test]
+fn a_proportional_side_drag_reaches_the_marked_size_of_either_dimension() {
+    use crate::bbox::scale_for_drag;
+    let (d, rect) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let shown = cx(&d, &s, &p);
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    // The size of a horizontal line, and of a vertical one.
+    for size in [[160.0, 0.0], [0.0, 160.0]] {
+        let c = ToolContext { snap_size_reference: Some(size), ..shown };
+        let a = scale_for_drag(bx.rect, Handle::Bottom, Point::new(150.0, 261.5), true, false);
+        let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, Handle::Bottom, a, true, false).0.transform_rect_bbox(bx.rect);
+        assert!((got.width() - 160.0).abs() < 1e-6 && (got.height() - 160.0).abs() < 1e-6, "{size:?}: {got:?}");
+    }
+    // A flat box's bottom handle has nowhere to scale it to, however far the marked size is.
+    let flat = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 100.0));
+    let c = ToolContext { snap_size_reference: Some([400.0, 0.0]), smart_guides: false, ..shown };
+    let a = scale_for_drag(flat.rect, Handle::Bottom, Point::new(150.0, 130.0), true, false);
+    let got = PointSnap::scaling_selection(&c).snap_scale(&c, &flat, Handle::Bottom, a, true, false).0.transform_rect_bbox(flat.rect);
+    assert!((got.width() - 100.0).abs() < 1e-6, "{got:?}");
+}
+
+/// A drag past the opposite edge lands on the marked size, but not with Use Preview Bounds on,
+/// where the strokes of the flipped art leave the box off it.
+#[test]
+fn a_flipped_visual_box_takes_no_marked_size() {
+    use crate::bbox::scale_for_drag;
+    let (d, rect) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let bx = OrientedBox::aligned(Rect::new(200.0, 100.0, 300.0, 200.0));
+    for (preview_bounds, width) in [(false, 160.0), (true, 161.0)] {
+        let c = ToolContext { preview_bounds, snap_size_reference: Some([160.0, 0.0]), smart_guides: false, ..cx(&d, &s, &p) };
+        let a = scale_for_drag(bx.rect, Handle::Right, Point::new(39.0, 150.0), false, false);
+        let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, Handle::Right, a, false, false).0.transform_rect_bbox(bx.rect);
+        assert!((got.width() - width).abs() < 1e-6 && (got.x1 - 200.0).abs() < 1e-6, "preview {preview_bounds}: {got:?}");
+    }
+}
+
+/// With Use Preview Bounds and Scale Strokes & Effects on, the margins of the visual box grow by
+/// the mean scale of the path, so the path's own edge lands on the art when a side, a corner, or
+/// the side a marked size leaves free snaps.
+#[test]
+fn a_stroke_that_scales_leaves_the_paths_edge_on_the_art() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+    // A 100 pt square with a 20 pt stroke, drawn from 90 to 210. At each size wanted, the stroke is
+    // 1.5 times as wide, which puts the path 15 pt inside the visual box.
+    for (art, marked, handle, to, want) in [
+        // The path gets 0.9 of its width and 2.5 times its height, and its bottom goes to y = 355.
+        (Rect::new(700.0, 355.0, 800.0, 455.0), None, Handle::Bottom, Point::new(150.0, 369.0), Rect::new(90.0, 90.0, 210.0, 370.0)),
+        // It gets 2.25 times its height, and its bottom right corner goes to (205, 330).
+        (Rect::new(205.0, 330.0, 305.0, 430.0), None, Handle::BottomRight, Point::new(221.0, 344.0), Rect::new(90.0, 90.0, 220.0, 345.0)),
+        // The same size from a marked width, with only y = 330 in reach.
+        (
+            Rect::new(700.0, 330.0, 800.0, 430.0),
+            Some([130.0, 0.0]),
+            Handle::BottomRight,
+            Point::new(221.0, 344.0),
+            Rect::new(90.0, 90.0, 220.0, 345.0),
+        ),
+    ] {
+        let mut d = vectorcraft_doc::Document::new(1000.0, 1000.0);
+        let l = d.layers[0].id;
+        let mut add = |r: Rect| {
+            let id = d.alloc_id();
+            let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), wide)).unwrap();
+            id
+        };
+        let square = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+        add(art);
+        let s = Selection { objects: vec![square], ..Default::default() };
+        let p = paint();
+        let shown = ToolContext { preview_bounds: true, scale_strokes: true, snap_size_reference: marked, ..cx(&d, &s, &p) };
+        let bx = OrientedBox::aligned(Rect::new(90.0, 90.0, 210.0, 210.0));
+        let a = scale_for_drag(bx.rect, handle, to, false, false);
+        // The same with Snap to Grid on and the snap targets going first.
+        for grid in [false, true] {
+            let c = ToolContext { snap_to_grid: grid, prefer_snap_targets_over_grid: grid, ..shown };
+            let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, handle, a, false, false).0.transform_rect_bbox(bx.rect);
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{handle:?}, marked {marked:?}, grid {grid}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// With Snap to Grid on, a resize lands on a marked size in reach only when snap targets go before
+/// the grid, also with Smart Guides and Snap to Point off, and on the grid when none is in reach.
+#[test]
+fn a_marked_size_goes_before_the_grid_when_snap_targets_do() {
+    use crate::bbox::scale_for_drag;
+    // The guide triangle's left edge is at x = 310, and its top at y = 320.
+    let (mut d, rect) = doc_with_rect();
+    add_guide_object(&mut d, guide_triangle());
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 30.0, subdivisions: 1 };
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let grid = ToolContext { snap_to_grid: true, snap_size_reference: Some([160.0, 0.0]), ..cx(&d, &s, &p) };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let alone = ToolContext { smart_guides: false, snap_to_point: false, ..preferred };
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let side = |x: f64| (Handle::Right, Point::new(x, 150.0));
+    let corner = |y: f64| (Handle::BottomRight, Point::new(261.0, y));
+    for (name, c, (handle, to), want) in [
+        ("grid", &grid, side(261.0), Point::new(270.0, 200.0)),
+        ("marked", &preferred, side(261.0), Point::new(260.0, 200.0)),
+        ("marked, no targets", &alone, side(261.0), Point::new(260.0, 200.0)),
+        ("out of reach", &preferred, side(236.0), Point::new(240.0, 200.0)),
+        // The side a marked width leaves free goes to the art, or stays at the pointer.
+        ("marked and art", &preferred, corner(318.5), Point::new(260.0, 320.0)),
+        ("marked, no art", &preferred, corner(283.0), Point::new(260.0, 283.0)),
+    ] {
+        let a = scale_for_drag(bx.rect, handle, to, false, false);
+        let got = PointSnap::scaling_selection(c).snap_scale(c, &bx, handle, a, false, false).0.transform_rect_bbox(bx.rect);
+        assert!((got.x1 - want.x).abs() < 1e-6 && (got.y1 - want.y).abs() < 1e-6, "{name}: {got:?}, not {want:?}");
+    }
 }
 
 /// Locking the guides during a drag stops the ruler guides from pulling and leaves the guide
