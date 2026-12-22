@@ -163,10 +163,10 @@ fn learn(ui: &mut Ui, pressed: &mut Option<(&'static str, serde_json::Value)>) {
             for skill in SKILLS {
                 let card = Stack::new().surface(SurfaceKind::Raised).pad(Pad::Regular).gap(Gap::Stack).fill_width();
                 let _ = card.show(ui, |ui, _| {
-                    let _ = Text::new(skill.title).role(TypeRole::BodyStrong).show(ui);
+                    let _ = Text::new(tl!(skill.title)).role(TypeRole::BodyStrong).show(ui);
                     let _ = Stack::new().gap(Gap::PageLink).show(ui, |ui, _| {
                         for t in skill.tutorials {
-                            if clicked(&Link::new(t.title).id_salt(t.id).show(ui)) {
+                            if clicked(&Link::new(tl!(t.title)).id_salt(t.id).show(ui)) {
                                 tutorial = Some(t.id);
                             }
                         }

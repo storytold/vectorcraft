@@ -791,6 +791,68 @@ fn type_in_perspective_copies_as_drawn_on_its_plane() {
     assert_bounds_near(back.nodes[0].geometric_bounds().unwrap(), want, 1e-6);
 }
 
+/// Type on a perspective plane that holds an inline graphic pastes with the graphic's art among its
+/// outlines, on the plane.
+#[test]
+fn type_in_perspective_copies_with_its_inline_graphics_on_the_plane() {
+    let (mut s, _, text) = in_perspective();
+    let count = |n: &Node| {
+        let mut paths = 0;
+        n.walk(&mut |c| {
+            assert!(!matches!(c.kind, NodeKind::Text(_) | NodeKind::SymbolInstance { .. } | NodeKind::Image(_)), "{:?}", c.kind);
+            paths += usize::from(matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }));
+        });
+        paths
+    };
+    let copied = |s: &crate::Session| round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false)).0.nodes.remove(0);
+    let letters = count(&copied(&s));
+    // Raised above the letters, so the graphic is part of the outlines' bounds.
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box", "shift": 80})).unwrap();
+    let want = drawn_on_plane(&s, text);
+    let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
+    assert!(clip.symbols.iter().any(|sym| sym.name == "Box"), "the symbol the graphic shows goes with the type");
+    let back = copied(&s);
+    assert_eq!(count(&back), letters + 1);
+    assert_bounds_near(back.geometric_bounds().unwrap(), want, 1e-6);
+}
+
+/// When placement drops an inline graphic, the projected outlines cannot serve as a vector fallback.
+#[test]
+fn incomplete_projected_type_is_rejected_as_a_vector_fallback() {
+    let (mut s, _, text) = in_perspective();
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Box"})).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let n = doc.node(text).unwrap();
+    assert!(super::write::on_plane(doc, n).is_some());
+    let mut left = 0;
+    let refused = vectorcraft_doc::live::with_placement_work(&mut left, || {
+        assert!(super::write::on_plane(doc, n).is_none(), "the projected letters are an incomplete fallback");
+        ((), 0)
+    });
+    assert!(refused.is_none(), "the placement limit was reached");
+}
+
+/// Type on a perspective plane with an inline graphic of a symbol that holds an instance of itself
+/// copies without writing that instance's art again and again.
+#[test]
+fn projected_type_with_a_graphic_that_shows_itself_copies() {
+    let (mut s, _, text) = in_perspective();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Loop".into(), art: Arc::new(square.clone()), dynamic: false });
+    s.execute("text.insertInline", &json!({"id": text.0, "at": 5, "symbol": "Loop"})).unwrap();
+    // Edits refuse a symbol that holds itself (too deep to draw), so the document is given one
+    // directly, as an opened file can.
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let itself = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Loop".into(), xf: Affine::translate((12.0, 0.0)) });
+    let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(square), Arc::new(itself)]));
+    let loop_symbol = d.symbols.iter_mut().find(|sym| sym.name == "Loop").unwrap();
+    loop_symbol.art = art;
+    d.resolve_inline_art();
+    let (back, _) = round_trip(&Clipboard::copy(s.doc().unwrap(), &[text], false));
+    assert_eq!(back.nodes.len(), 1);
+}
+
 /// Type and a symbol instance on a perspective plane with an effect of their own paste as a picture
 /// of them drawn on the plane, which Object › Expand would outline off it.
 #[test]
@@ -861,11 +923,11 @@ fn type_in_perspective_in_core_kinds_is_drawn_on_its_plane() {
     let want = drawn_on_plane(&s, text);
     let clip = Clipboard::copy(s.doc().unwrap(), &[text], false);
     let resources = Clipboard { nodes: vec![], ..clip.clone() };
-    let mut w = super::write::Writer::new(&resources);
+    let mut w = super::write::Writer::new(&resources, usize::MAX);
     let mut lost = vec![];
     let node = w.node(&clip.nodes[0], false, super::write::Mode::Core, &mut lost).unwrap();
     assert!(lost.is_empty(), "{lost:?}");
-    let mut payload = w.payload();
+    let mut payload = w.payload().unwrap();
     payload.nodes = vec![node];
     let bytes = bundle::encode(&payload, &Limits::DEFAULT).unwrap();
     let (back, _) = from_objects(bundle::decode(&bytes, &Limits::DEFAULT).unwrap());
@@ -1109,4 +1171,21 @@ fn a_verbatim_file_link_its_plain_form_would_change_is_refused() {
     assert_eq!(file_path("file:////%3F/UNC/server/share/a/../photo.png"), None);
     assert_eq!(file_path("file:////%3F/C:/art//photo.png"), None);
     assert_eq!(file_path("file:////%3F/C:"), None);
+}
+
+#[test]
+fn offer_budget_counts_identical_stored_images_once() {
+    let png = fixtures::PNG_2X2;
+    let blob = ImageBlob::png(png.to_vec());
+    let key = "small-png".to_owned();
+    let image = ImageObject { key: key.clone(), width: 2, height: 2, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+    let clip = Clipboard {
+        nodes: vec![Node::new(NodeId(1), NodeKind::Image(Box::new(image.clone()))), Node::new(NodeId(2), NodeKind::Image(Box::new(image)))],
+        images: [(key, blob)].into_iter().collect(),
+        ..Clipboard::default()
+    };
+    let payload = super::to_objects_with_limit(&clip, png.len()).expect("stored image fits once");
+    assert_eq!(payload.assets.len(), 1);
+    assert_eq!(payload.nodes.len(), 2);
+    assert!(super::to_objects_with_limit(&clip, png.len() - 1).is_none());
 }

@@ -494,6 +494,11 @@ impl Clipboard {
         d.layers = vec![Arc::new(layer)];
         d.text_threads = self.text_threads.clone();
         d.fix_next_id();
+        // Symbol instances and inline graphics are placed with their symbols' natural sizes and
+        // 9-slice guides.
+        for (name, options) in &self.symbol_options {
+            options.give(&mut d, name);
+        }
         // Art past a standard canvas's limit is kept on an infinite canvas; a copy within the limit stays on a
         // standard one, which older versions read.
         if d.has_beyond_canvas(vectorcraft_doc::CanvasKind::Standard) {
