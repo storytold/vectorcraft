@@ -1150,7 +1150,7 @@ impl Texts {
             for l in found {
                 let off = l.get("0").and_then(|o| o.get("0")).and_then(|o| o.first_nums(2)).unwrap_or_else(|| vec![0.0, 0.0]);
                 let Some(seg) = l.get("6").map(Val::list).and_then(|c| c.iter().find(|c| c.is_node("S"))) else { continue };
-                let so = seg.get("0").and_then(|o| o.get("0")).and_then(|o| o.first_nums(2)).unwrap_or_else(|| vec![0.0, 0.0]);
+                let so = seg.get("0").and_then(|o| o.get("0")).and_then(|o| o.first_nums(1)).unwrap_or_else(|| vec![0.0]);
                 if let (Some(ox), Some(oy), Some(sx)) = (off.first(), off.get(1), so.first()) {
                     lines.push((ox + sx, *oy));
                 }
@@ -3358,7 +3358,9 @@ mod tests {
         let color = |kind: &str, values: &str| numbers_read(|| paint(&read(format!("/0 << /0 {kind} /1 [ {values} ] >>").as_bytes()).unwrap()));
         assert_eq!(color("0", "1 0.25").0, Some(Color::gray(0.75)));
         assert_eq!(color("1", "1 0.2 0.4 0.6").0, Some(Color::rgb(0.2, 0.4, 0.6)));
-        assert_eq!(color("1", "1 0.2 0.4").0, None, "a value short");
+        for (kind, values) in [("0", "1"), ("1", "1 0.2 0.4"), ("2", "1 0 0.5 0.5")] {
+            assert_eq!(color(kind, values).0, None, "a value short: kind {kind}");
+        }
         assert_eq!(color("1", "1 0.2 /nil 0.6").0, None, "a value that isn't a number");
         let (other, read_none) = color("3", "");
         assert_eq!(other, None);
@@ -4508,7 +4510,7 @@ mod tests {
         for (got, what) in [
             (story("10 20", "30 40 /nil", "5 6", "7 8").0, "the layout's anchor"),
             (story("10 20", "30 40", "5 6 /nil", "7 8").0, "a line's offset"),
-            (story("10 20", "30 40", "5 6", "7 8 /nil").0, "its segment's offset"),
+            (story("10 20", "30 40", "5 6", "7 /nil").0, "its segment's offset"),
         ] {
             assert_eq!(got, plain, "{what}");
         }
