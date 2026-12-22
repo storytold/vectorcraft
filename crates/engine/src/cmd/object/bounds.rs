@@ -209,7 +209,7 @@ fn snapped_anchor_box(s: &Session, p: &Value, xf: Affine, required_partners: Opt
     if xf != Affine::IDENTITY {
         crate::cmd::path::transform_selected(Arc::make_mut(&mut after), &st.selection, &mut selection, &Default::default(), xf, sc, interpolate)
             .ok()?;
-        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners).ok()? {
+        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
     } else if required_partners.is_some() {
@@ -275,7 +275,7 @@ fn snapped_box(
     let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
     if xf != Affine::IDENTITY || copy {
         transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false));
-        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners).ok()? {
+        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
     } else if required_partners.is_some() {
@@ -368,6 +368,18 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     Ok(Bounds { ids, xf, anchors: false, sizing: Some(fit) })
 }
 
+/// The flat registration point for a singular size transform, when the requested origin is the
+/// drawn registration of one projected symbol. Arbitrary origins retain their ordinary meaning.
+fn singular_registration_origin(d: &Document, ids: &[NodeId], point: Point) -> Option<Point> {
+    let [id] = ids else { return None };
+    let node = d.node(*id)?;
+    if !matches!(node.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. }) || node.projection().is_none() {
+        return None;
+    }
+    let (flat, projected) = d.instance_registration_points(node, &d.symbol_boxes())?;
+    (projected == Some(point)).then_some(flat)
+}
+
 /// Fit whole objects and, for a mixed Page selection, the selected anchor coordinates.
 fn fitted_size(
     s: &Session,
@@ -437,7 +449,15 @@ fn fitted_size(
     let resize_areas = anchors.is_none() && transforms_objects(p) && bool_or(p, "typeAreas", false);
     let areas = || roots().filter_map(area_text);
     let reflows_area = resize_areas && areas().next().is_some();
-    let keep_origin = |xf: Affine| origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf);
+    // A singular affine leaves a perspective attachment's projection in place. When the
+    // origin is the selected symbol's drawn registration point, keep its flat point instead.
+    // The decision uses the fitted transform, since even a zero request can fit a nonzero scale.
+    let singular_registration =
+        origin.filter(|_| s.prefs.use_registration_point_for_symbol).and_then(|point| singular_registration_origin(d, ids, point));
+    let keep_origin = |xf: Affine| {
+        let origin = singular_registration.filter(|_| !craft_geom::Homography::affine_is_invertible(xf)).or(origin);
+        origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf)
+    };
     let recuts_corners = |keep| keep && roots().any(has_live_corners) || roots().any(|n| symbols.has_legacy_corners(n));
     // A blend places its keys along its path again after a scale, which can turn them further.
     let places_keys = roots().any(|n| placed_within(n).is_some());

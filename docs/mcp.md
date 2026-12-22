@@ -764,8 +764,10 @@ once those metrics are saved. Unpaired glyphs stay
 fixed. TTF, OTF, WOFF and WOFF2 support variable weights. Variable OTF uses
 CFF2 cubic outlines and requires matching cubic commands in its weight masters.
 Variable OTF keeps authored glyph names. It rounds outline coordinates to whole
-font units and reports detected changes in fill or winding. Rounding can
-change small gaps and overlaps. Ligature carets follow changes in advance
+font units and reports detected changes in fill or winding, including a thin
+contour whose direction reverses. All four formats refuse a weight master
+whose rounded contour winds the other way from the regular glyph's. Rounding
+can change small gaps and overlaps. Ligature carets follow changes in advance
 across the weight and width axes.
 All four formats support ligatures, alternates and color. SVG and UFOZ require empty feature rules.
 
@@ -6181,7 +6183,8 @@ app's own errors, syntax errors and limits. The status bar shows a `script` mess
   text.
 - `dialogs` lists the run's dialogs in the order they opened, as `{kind, message, title, errorIcon, answer}` for
   `alert`, `{kind, message, title, noAsDefault, answer}` for `confirm`, `{kind, message, title, preset, answer}`
-  for `prompt` and `{kind, title, controls, events, answer}` for a ScriptUI dialog's `show()` (kind `window`).
+  for `prompt` and `{kind, title, controls, events, answer}` for a ScriptUI dialog's `show()` (kind `window`),
+  with `drawErrors` when a control's `onDraw` threw or its `graphics` set a color or font it is not drawn with.
   `answer` is `"ok"`, `true`, `false`, the prompt's text, `null` for Cancel, the number `show()` returned, `"stop"`
   for a dialog the run ended at, `"missing"` for a dialog `answers` had no answer or no step for, or `"error"` for a
   `show()` that ended with an error. `app.showColorPicker` is listed as `{kind: "colorPicker", color, answer}`, with
@@ -6364,6 +6367,54 @@ list was read, or adds or removes a control after the controls were read, it rea
 is above 0 takes the place of `preferredSize`'s), `minimumSize`, `maximumSize` and `bounds`, which places it in its
 container. A control whose `visible` is false, and every control in it, takes no room in the layout. Sizes and places
 are kept within 8,192 pixels. These limits are VectorCraft's own.
+
+The dialog and each control have a `graphics` object
+(https://extendscript.docsforadobe.dev/user-interface-tools/graphic-customization-objects/):
+
+- `newBrush(type, color)` and `newPen(type, color[, lineWidth])` make a brush or a pen. `type` is
+  `graphics.BrushType.SOLID_COLOR` or `graphics.BrushType.THEME_COLOR` (`graphics.PenType` for a pen; `ScriptUIGraphics.BrushType` and
+  `ScriptUIGraphics.PenType` hold the same values). A solid color is an array of red, green, blue and an optional
+  opacity, each from 0 to 1 (1 when the opacity is left out), and a theme color is a name. A theme brush paints with
+  the dialog's background color and a theme pen with its text color (VectorCraft's own rule). `lineWidth` is 1 when
+  left out. An unknown brush or pen type throws an `Error`. A solid color that is not an array of numbers throws a
+  `TypeError`. An array with fewer than three or more than four values, a channel outside 0 to 1, an empty theme
+  name or a negative width throws a `RangeError`.
+- `backgroundColor` and `disabledBackgroundColor` take brushes. `foregroundColor` and `disabledForegroundColor` take
+  pens. `null` resets either, and `font` takes a font. A value of another kind throws a `TypeError`. The background
+  fills the control's place (a solid one fills a button's face), and a static text is drawn in the foreground color and the font, and measured in the
+  font's size. Other controls draw their own label in the interface's text color and font: a foreground color or font
+  set on one does not change the label, and a note saying so uses the drawing diagnostics below. Its font
+  is still the one `drawString` uses when given none. Edit fields and lists keep their own
+  background, so a background set on one shows only around it, with a note in the same way. A disabled control uses the disabled
+  colors, or the others when they are not set.
+- `ScriptUI.newFont(name, style, size)` makes a font. `style` is one of
+  `ScriptUI.FontStyle`'s `REGULAR`, `BOLD`, `ITALIC` and `BOLDITALIC` (in any case; `REGULAR` when left out) and
+  `size` is above 0 and at most 1,024 points (12 when left out); another style throws an `Error` and another size a
+  `RangeError`. The app draws every font in its interface face, at the size and style given, and a font with
+  another name than the default one adds a drawing note.
+- `onDraw(drawState)` runs when the app reads the controls to show or refresh a dialog or palette. A dialog is read
+  before it opens and again before waiting for an event. A change event can run several handlers before the next
+  read. Hidden controls and controls inside hidden containers are skipped. `drawState`'s key and mouse properties are all false. In it, the element's own graphics
+  object draws: `newPath()`, `moveto(x, y)`, `lineto(x, y)`, `rectPath(left, top[, width, height])`,
+  `ellipsePath(left, top[, width, height])` and `closePath()` build the current path, in pixels from the control's
+  top left corner (a width or height left out reaches the control's edge; a `closePath()` right after another one
+  adds nothing), `fillPath(brush[, path])` fills it by the
+  nonzero rule, `strokePath(pen[, path])` strokes it, `drawString(text, pen, x, y[, font])` draws a string with its
+  top left corner at `x`, `y` (an empty string draws nothing), and `drawOSControl()` draws the control's own look
+  over what was drawn before the first call. Later calls do not change the order. `currentPath` and `currentPoint` give the path and its last point. `lineto` without
+  a point to start from and a negative width or height throw an `Error` or `RangeError`. A button, check box, radio
+  button, static text or panel whose `onDraw` does not call `drawOSControl()` shows only its drawing; screen readers
+  read the strings the drawing shows, or else its text, and a button, check box or radio button still takes clicks and the keyboard focus; the
+  other controls always draw their own look. Drawing outside the
+  element's own `onDraw` throws an `Error`.
+- `measureString(text[, font, boundingWidth])` returns the width and height the text takes, as an array with `width`
+  and `height`, from an estimate of the font's size; with `boundingWidth`, the text wraps at that width.
+  `drawFocusRing` and `drawImage` throw that they are not available yet.
+- A path holds at most 1,024 points (an ellipse counts 32, a rectangle 4), and one dialog's drawings at most 4,096
+  operations and 65,536 points; past these, drawing throws a `RangeError`, and `show()` throws one when filling the
+  dialog's paths would take more than 67,108,864 steps. An `onDraw` that throws leaves its control in its own look:
+  the window stays usable. The run's console prints up to 16 distinct drawing errors or notes per dialog or palette.
+  The dialog also lists those entries in its report's `drawErrors`. These limits are VectorCraft's own.
 
 In the app, the dialog (kind `scriptWindow`) draws the controls where they were laid out and has a Stop button,
 which ends the run as `script.stop` does. It stays open while one of its handlers runs and closes when `show()`
@@ -7600,8 +7651,10 @@ command whose item ends in … opens its dialog, and the button is dimmed while 
 longer installed, such as an uninstalled plug-in's, keeps its button, dimmed and labeled with its id, until it is
 installed again or removed. Buttons for unavailable commands and items that are not built yet show why they are dimmed
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
-with the workspace, and toolbars saved before command buttons existed load without any. Command buttons are VectorCraft's
-own.
+with the workspace, and toolbars saved before command buttons existed load without any. A saved button for a command
+that needs values a click does not give loads as the button of the command that asks for them, with its own label, when
+a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary`. When several saved buttons load as
+one, it takes the first of their labels that is valid. Command buttons are VectorCraft's own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
 label of its own, and `toolbar.addCommand` takes the same optional `label`. Spaces at the ends of the label are
@@ -10980,7 +11033,13 @@ or with visible effects on their own fills or strokes stay linked. Both commands
 in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
 final IDs after applying effects that make copies. Repeat Expand also keeps uncolored symbol copies linked.
 Release and Expand accept `ids` to target specific Repeats; without `ids`, they use the selection. Target lists must not contain both a Repeat and one of its descendants. The panel footer targets only the displayed Repeater.
-The selected Repeater's spacing and shift handles are hidden with Fixed Tile Count on.
+With the Selection tool and the edges and bounding box shown, a single editable Repeater selected whole shows spacing and
+shift handles in the `grid` geometry with Fixed Tile Count off. With Shift held, a drag of the spacing handle, between
+the center cell and its neighbor down and across, adds the same distance to `spaceX` and `spaceY`. The distance is twice
+the pointer's move along the grid axis it moved further along (across in a tie), rounded to 0.01 pt, and each axis stops
+at its own shortest step. With Real-time Drawing on, pressing or releasing Shift updates the live preview while the
+pointer stays still. With Real-time Drawing off, the queued change applies when you release the button. These are
+VectorCraft's own rules.
 `object.repeater.make` and `object.repeater.options` refuse objects that are locked, hidden or on a locked artboard,
 including ones named in `ids`, and then change nothing. New art on a locked artboard, such as art an edit just made,
 is accepted while it stays selected.
@@ -11812,7 +11871,8 @@ edit the art it measures, or apply a style with those same colors. If you supply
 it replaces the whole style. Repeat any nondefault `lineColor`, `extensionColor` and `textColor` to keep their saved
 CMYK values. The Properties panel draws the selected dimension's swatches from valid saved CMYK inks and uses the
 active CMYK conversion when a saved ink is invalid. The Dimension picker's swatches preview the ink the chosen RGB values
-apply. The active color settings convert changed colors, including an extension color changed while its lines are
+apply. A picker opened from the Properties panel previews them through the profiles of the document it opened in, also
+while another document is active. One opened from Dimension Tool Options uses the active document's. The active color settings convert changed colors, including an extension color changed while its lines are
 hidden. Pasting a dimension or placing it as embedded artwork from RGB into a CMYK document saves
 the converted inks for colors other than black. Linked placements keep the source file's colors. Converting a drawing
 from RGB to CMYK also saves those inks, including when `document.open` converts it with `colorMode: "cmyk"`.
@@ -13913,26 +13973,45 @@ run it: no item of the menu bar runs it, it opens no dialog when run without par
   `stroke.set`, `layer.setProps`, `object.align`, `object.distribute`, `swatch.delete`, `swatch.move`,
   `swatch.spotOptions`, `edit.colors.adjustBalance`, `swatch.library.load`, `graphicStyle.loadLibrary`,
   `symbol.loadLibrary`, `brush.loadLibrary`, `dataset.import`, `variable.loadLibrary`, `charStyle.load`,
-  `paraStyle.load`, `textStyle.loadAll` and `svgFilter.import`;
+  `paraStyle.load`, `textStyle.loadAll`, `svgFilter.import`, `swatch.library.save`, `graphicStyle.saveLibrary`,
+  `brush.saveLibrary` and `symbol.saveLibrary`;
+- `document.exportForScreens`, which without a param writes no file and replaces the export settings the document
+  remembers with empty ones, a change that is not an undo step;
 - a command without a menu path that sets nothing, fails or only gives data back without a param:
-  `addon.pathtools.setAnchor`, `addon.shapes.configure`, `appearance.addEffect`, `artboard.align`,
-  `artboard.distribute`, `assets.export`, `assets.export3D`, `assets.settings.set`,
-  `attributes.set`, `brush.move`, `css.export`, `dimension.create`, `document.export`, `document.exportDxf`,
-  `document.exportEps`, `document.exportForWeb`, `document.exportPdf`, `document.save`, `document.setup`,
-  `edit.undoGroup.begin`, `edit.undoGroup.end`, `eyedropper.setOptions`, `file.package`, `library.createGroup`,
+  `addon.pathtools.setAnchor`, `addon.shapes.configure`, `appearance.addEffect`, `appearance.setNewArt`,
+  `artboard.align`, `artboard.distribute`, `assets.export`, `assets.export3D`, `assets.settings.set`,
+  `attributes.set`, `brush.freehand`, `brush.move`, `css.export`, `dimension.create`, `document.export`,
+  `document.exportDxf`, `document.exportEps`, `document.exportForWeb`, `document.exportForWeb.saveColorTable`,
+  `document.exportPdf`, `document.save`, `document.setup`, `edit.undoGroup.begin`, `edit.undoGroup.end`,
+  `eyedropper.setOptions`, `file.info.saveTemplate`, `file.package`, `library.createGroup`,
   `links.placementOptions`, `links.unembed`, `livePaint.gapOptions`, `object.blend.createSpine`,
   `object.blend.setEasing`, `object.intertwine.arrange`, `object.objectsOnPath.options`, `object.puppetWarp.pins`,
-  `object.setBounds`, `object.setLiveShape`, `object.setOverprint`, `object.setProps`, `object.slice.select`,
-  `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`, `paint.setStroke`, `perspective.grid.define`,
-  `perspective.grid.set`, `perspective.plane.move`, `print.setup`, `select.color`, `select.globalEditOptions`,
-  `stroke.setAdvanced`, `symbol.options`, `text.setFormat`, `text.setRangeStyle`, `text.setStyle` and `type.ruby`;
+  `object.repeater.geometry.apply`, `object.setBounds`, `object.setLiveShape`, `object.setOverprint`,
+  `object.setProps`, `object.slice.select`, `paint.freeform.setPoint`, `paint.setFill`, `paint.setGradientGeom`,
+  `paint.setStroke`, `path.quickPen`, `perspective.grid.define`, `perspective.grid.set`, `perspective.plane.infer`,
+  `perspective.plane.move`, `print.setup`, `select.color`, `select.globalEditOptions`, `stroke.setAdvanced`,
+  `symbol.options`, `text.setFormat`, `text.setRangeStyle`, `text.setStyle`, `threeD.mapArt` and `type.ruby`;
 - `symbol.new`, which the Symbols panel's New Symbol button and its New Symbol… menu item run through the Symbol
   Options dialog.
 
 They list such a command while the user has changed its shortcut (`overridden: true` in `shortcuts.list`), and
 `shortcuts.set` can change or clear it. When every menu bar item that runs a command gives it the same params, a
 shortcut for that command runs what a click on the item runs: Object › Path › Clean Up…, Print Ink Fixes… and Edit ›
-Find and Replace… open their dialogs.
+Find and Replace… open their dialogs. When another command asks for the values that such a command needs, a shortcut on
+the command that needs them runs the one that asks: `swatch.library.save` opens Save Swatch Library,
+`swatch.library.load` asks for a file, `document.exportPdf` opens Save PDF, `document.exportDxf` opens Export As on
+DXF, `document.save` runs File › Save, and `links.unembed` asks where to write the selected embedded images (the web
+downloads them). When the command that asks is not available, nothing opens and the status bar says why. While the
+Home screen covers the document, a shortcut on a command that acts on the document does nothing. A shortcut on any
+other command that these two lists name, such as `object.align`, runs nothing, and the status bar says that the
+command needs values. A shortcut still runs `symbol.new`, `assets.export`, `assets.export3D`, `assets.settings.set`,
+`edit.undoGroup.begin`, `edit.undoGroup.end`, `object.slice.select`, `paint.setGradientGeom` and
+`perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
+
+`ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
+The array must name embedded images, each once. In the desktop app the images link to the files written, and a question
+asks before an extension added to the name typed for one image replaces a file. On the web it downloads copies, and the
+images stay embedded.
 
 A command without a menu path of its own is listed when an item of the menu bar runs it with no params, or when every
 item that runs it gives it the same params. It is listed in the group named by the first part of its id. These
@@ -14384,6 +14463,34 @@ and shears by its tangent, so 120 slants as -60. An angle of 0 or ±180 (within 
 `copy`, nothing moves and no undo step is recorded, and with `copy` the copies keep the art's place. It returns an error for an angle outside that range, and, as
 VectorCraft's own rule, for ±90 and ±270 (within 1e-9 degrees), which have no finite shear; nothing moves and no undo
 step is recorded.
+
+## Path length
+
+`object.setLength {length: 500}` scales the selection evenly and answers `{ids, length}` with the measured outline
+length. It reaches the requested length within one millionth of it or 0.00001 pt, whichever is greater.
+Document Info uses the same outline measure for selected objects. The total counts compound paths' pieces and the
+paths in groups, blends, envelopes and repeats, including hidden, locked and clipping paths. Guides, type, images,
+symbols, strokes and effects add no length. A selected layer adds no length and stays in place. A path selected inside
+a compound path or group is measured and scaled on its own.
+
+`origin` is the page point the selection scales about. By default, the bounding box center stays in place, with
+selected ruler guides that scale with the objects included in the box. `copy`, `strokes`, `corners`, `patterns`,
+`symbolArtStrokes` and `drawn` work as in `object.scale`. With `corners` false, absolute radii stay and relative radii
+scale with the shape. With `copy`, a matching length still makes copies and adds an undo step. Without `copy`,
+paths that already have the length stay as they are, without an undo step.
+
+The command returns an error and changes nothing for a length under 0.01 pt, a selection without a measurable path,
+a path with only some anchors or segments selected, or a length the scale search cannot reach within tolerance, as when
+edges aligned to the pixel grid only take other lengths or a connector is joined to an object that is not selected.
+
+Window › Path Length shows the length in the document's unit. Committing a value scales the selection about the
+Transform panel's reference point. A refused value is reported in the status bar. The field is disabled, with the
+reason under it, while the selection has no length to set. The panel and the command are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"object.setLength","params":{"length":500,"origin":[100,100]}}}
+{"name":"run_command","arguments":{"command":"window.panel","params":{"panel":"pathLength"}}}
+```
 
 ## Glyph bounds for type
 
@@ -22533,7 +22640,8 @@ difference of its own. When the compared colors and opacities show no difference
 compared paint is a gradient or a pattern, the count is the largest distance between the keys' corresponding visible
 bounding-box edges divided by their mean width (left and right edges) or height (top and bottom), rounded, less one,
 from 1 to 1000. Keys with no width or no height are measured by their other side, keys with neither in points, and
-keys without bounds make 1 step. A fill with a color or gradient against a key with no fill keeps its paint at
+keys without bounds make 1 step. Print separations use the counts of the composite artwork on every plate.
+A fill with a color or gradient against a key with no fill keeps its paint at
 every step. A stroke with a color or gradient on the front key against a back key's stroke with no paint is drawn at
 every step with its own style, its weight growing from 0 at the back key; a back key's stroke with a color or
 gradient against a front key's stroke with no paint is not drawn on the steps, so Reverse Front to Back adds or

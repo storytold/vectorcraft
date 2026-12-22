@@ -6327,8 +6327,13 @@ fn cmd_released_while_carrying_art_suspends_snapping_when_pressed_again() {
 // One frame of the canvas as the app runs it, with Escape taken last in the pass; the commands the
 /// frame's keys fired then run, as the next frame's input takes them first.
 fn typing_frame(app: &mut VectorcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> egui::FullOutput {
+    typing_frame_at(app, ctx, None, events)
+}
+
+/// [`typing_frame`] at `time` seconds, or one frame after the last one.
+fn typing_frame_at(app: &mut VectorcraftApp, ctx: &egui::Context, time: Option<f64>, events: Vec<egui::Event>) -> egui::FullOutput {
     app.ui_ctx = Some(ctx.clone());
-    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), events, ..Default::default() };
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time, events, ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| {
         show(app, ui);
         crate::shortcuts::escape(app, ui.ctx());
@@ -6643,6 +6648,50 @@ fn the_type_tool_takes_text_and_editing_keys_in_the_order_they_came() {
     assert_eq!(plain(&app, id), "0abx9t\tupq1\n\nk2");
 }
 
+/// The caret of edited type blinks on the canvas, and a forward Delete, which leaves the caret where it is, shows it at
+/// once.
+#[test]
+fn a_forward_delete_starts_the_text_carets_blink_over() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.placeholder_text = false;
+    let ctx = crate::testing::ui_context();
+    let id = start_typing(&mut app, &ctx);
+    typing_frame(&mut app, &ctx, vec![egui::Event::Text("abc".into())]);
+    typing_frame(&mut app, &ctx, tap(egui::Key::Home).to_vec());
+    let caret = |app: &mut VectorcraftApp| {
+        let view = app.view_info();
+        app.session
+            .overlays(view)
+            .into_iter()
+            .find_map(|o| match o {
+                Overlay::TextCaret { a, b, at, .. } => Some((a, b, at)),
+                _ => None,
+            })
+            .expect("the Type tool has a caret")
+    };
+    // Whether the frame `after` seconds after the last one paints the caret.
+    let caret_painted = |app: &mut VectorcraftApp, after: f64, events: Vec<egui::Event>| {
+        let time = ctx.input(|i| i.time) + after;
+        let out = typing_frame_at(app, &ctx, Some(time), events);
+        let xf = app.canvas_view().unwrap();
+        let (a, b, _) = caret(app);
+        let (a, b) = (xf.to_screen(a), xf.to_screen(b));
+        let along = |points: &[Pos2]| matches!(points, [p, q] if p.distance(a) < 1.5 && q.distance(b) < 1.5);
+        flat_shapes(out.shapes).iter().any(|shape| match shape {
+            Shape::LineSegment { points, .. } => along(points),
+            Shape::Path(path) => along(&path.points),
+            _ => false,
+        })
+    };
+    assert!(caret_painted(&mut app, 0.01, vec![]), "on after a move");
+    assert!((0..100).any(|_| !caret_painted(&mut app, 0.05, vec![])), "it turns off");
+    let before = caret(&mut app);
+    caret_painted(&mut app, 0.01, tap(egui::Key::Delete).to_vec());
+    assert_eq!(plain(&app, id), "bc");
+    assert_eq!(caret(&mut app), before, "Delete leaves the caret endpoints and text offset unchanged");
+    assert!(caret_painted(&mut app, 0.01, vec![]), "on after the Delete");
+}
+
 /// A caret rotated onto its side still hosts a focused editor rather than leaving keys to the canvas.
 #[test]
 fn rotated_point_and_area_text_keep_the_editor_keys() {
@@ -6883,6 +6932,71 @@ fn a_modifier_changed_mid_scale_applies_with_the_pointer_held_still() {
     assert!(near(height(&app), 50.0), "releasing Shift frees it at once: {}", height(&app));
     with(&mut app, vec![button(to, false)], Modifiers::NONE);
     assert!(app.session.active().unwrap().interaction.is_none(), "committed");
+}
+
+#[test]
+fn shift_changed_mid_repeater_spacing_drag_applies_with_the_pointer_held_still() {
+    use egui::{Event, Modifiers};
+    use vectorcraft_tools::repeater::RepeaterHandles;
+
+    for live in [true, false] {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+        app.run("shape.rectangle", json!({"x": 75, "y": 60, "width": 200, "height": 160})).unwrap();
+        app.run("shape.rectangle", json!({"x": 300, "y": 60, "width": 10, "height": 10})).unwrap();
+        app.run("select.all", json!({})).unwrap();
+        app.run("object.repeater.make", json!({"extentW": 20, "extentH": 20, "spaceX": 40, "spaceY": 30})).unwrap();
+        app.select_tool("selection");
+        app.ui.task_bar = false;
+        app.ui.view.rulers = false;
+        app.ui.view.smart_guides = false;
+        app.ui.view.snap_to_point = false;
+        app.ui.view.snap_to_grid = false;
+        app.ui.view.snap_to_pixel = false;
+        app.ui.view.snap_to_glyph = false;
+        app.session.prefs.real_time_drawing = live;
+        let steps = app.session.active().unwrap().history.undo.len();
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let xf = app.canvas_view().unwrap();
+        let view = app.view_info();
+        let at = app.session.with_tool_context(view, |cx| RepeaterHandles::of(cx.doc, cx.selection).unwrap().spacing_at);
+        let from = xf.to_screen(at);
+        let to = xf.to_screen(at + craft_geom::Vec2::new(10.0, 0.0));
+        let button = |pos, pressed, modifiers| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers };
+        let check = |app: &mut VectorcraftApp, expected: [f64; 2]| {
+            let info = app.session.execute("object.repeater.info", &json!({})).unwrap();
+            for (key, want) in ["spaceX", "spaceY"].into_iter().zip(expected) {
+                let got = info["repeaters"][0][key].as_f64().unwrap();
+                // Allow for the pointer's f32 precision and rounding to 0.01 pt.
+                assert!((got - want).abs() < 0.02, "{key}: expected {want}, got {got} with Real-time Drawing {live}");
+            }
+        };
+        let start = [40.0, 30.0];
+        let across = [60.0, 30.0];
+        let even = [60.0, 50.0];
+        frame(&mut app, &ctx, vec![Event::PointerMoved(from)]);
+        frame(&mut app, &ctx, vec![button(from, true, Modifiers::NONE)]);
+        check(&mut app, start);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(to)]);
+        check(&mut app, if live { across } else { start });
+        frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+        check(&mut app, if live { even } else { start });
+        frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        check(&mut app, if live { across } else { start });
+        let released = if live {
+            Modifiers::NONE
+        } else {
+            frame(&mut app, &ctx, vec![Event::ModifiersChanged(Modifiers::SHIFT)]);
+            check(&mut app, start);
+            Modifiers::SHIFT
+        };
+        frame(&mut app, &ctx, vec![button(to, false, released)]);
+        check(&mut app, if live { across } else { even });
+        assert_eq!(app.session.active().unwrap().history.undo.len(), steps + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        check(&mut app, start);
+    }
 }
 
 /// Backtick switches a moved Selection drag's live preview while the pointer stays still.
