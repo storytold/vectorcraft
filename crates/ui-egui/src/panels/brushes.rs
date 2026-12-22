@@ -66,6 +66,7 @@ pub fn brushes(app: &VectorcraftApp) -> (Vec<(String, String)>, Option<String>) 
 pub(crate) struct Shown {
     pub(crate) name: String,
     pub(crate) ty: &'static str,
+    pub(crate) takes_width_profile: bool,
     pub(crate) def: Value,
     key: u64,
     /// Keeps the art and images `key` counts by address from being reused.
@@ -76,7 +77,7 @@ impl Shown {
     fn of(doc: &Document, b: &Brush) -> Self {
         let def = serde_json::to_value(b).unwrap_or_default();
         let (key, deps) = preview_key(doc, &def, b.art());
-        Self { name: b.name.clone(), ty: b.kind.type_id(), def, key, _deps: deps }
+        Self { name: b.name.clone(), ty: b.kind.type_id(), takes_width_profile: b.kind.takes_width_profile(), def, key, _deps: deps }
     }
 }
 

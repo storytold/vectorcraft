@@ -12,7 +12,7 @@ use vectorcraft_doc::corners::{convert_radii_relative, set_corners};
 use vectorcraft_doc::{Appearance, Document, Knockout, LiveCorners, LiveShape, Node, NodeId, NodeKind, OrientedBox, Scaling};
 use vectorcraft_render::effects;
 
-use super::edit::{duplicate_beside, outermost, selected_roots, selected_roots_to_transform};
+use super::edit::{duplicate_beside, outermost, outermost_once, selected_roots, selected_roots_to_transform};
 use super::opacitymask::percent;
 use super::{
     CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, f64_or, f64_req, has_doc, has_multi, has_selection,

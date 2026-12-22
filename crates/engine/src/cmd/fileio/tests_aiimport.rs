@@ -714,7 +714,9 @@ fn a_mixed_ai_graphic_style_library_reports_unsupported_tile_art_before_loading(
     let d = &s.doc().unwrap().doc;
     assert!(d.graphic_style("Vector Tile").is_some() && d.graphic_style("Placed Tile").is_some());
     let tile = d.pattern("Placed Artwork").expect("opening the document keeps its tile artwork");
-    let [node] = tile.art.as_slice() else { panic!("expected the placed EPS in the tile") };
+    // The file lies partly outside the tile: it is in a group clipped to it, after the clipping path.
+    let [group] = tile.art.as_slice() else { panic!("expected one clipping group in the tile") };
+    let Some([_, node]) = group.children().map(Vec::as_slice) else { panic!("expected the placed EPS in the tile") };
     let vectorcraft_doc::NodeKind::PlacedDocument(p) = &node.kind else { panic!("expected the placed EPS in the tile") };
     assert_eq!(&*d.images[&p.key].bytes, placed.as_bytes());
 
@@ -2415,6 +2417,100 @@ fn type_asked_for_as_outlines_opens_a_file_whose_type_shows_from_its_pdf_part() 
     let r = open(&mut s, "type.ai", &file, json!({"textAs": "outlines"})).unwrap();
     assert!(r["warnings"].to_string().contains("outlines"), "{r}");
     assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art"], "{r}");
+}
+
+/// A `.ai` with a gradient from the spot ink Harbor to the spot ink Berry, its midpoint at 30 %,
+/// which its page draws as a shading in a DeviceN space of the two inks, both inks at half their
+/// tint there. Harbor is cyan, and Berry magenta or, when `alike`, cyan too. `more` is the art after
+/// the gradient in the layers and on the page; `data` changes the editing data.
+fn two_ink_gradient_ai(alike: bool, more: (&str, &str), data: impl FnOnce(String) -> String) -> Vec<u8> {
+    let (berry, tint) = if alike { ("1 0 0 0", "{ add 0 0 0 }") } else { ("0 1 0 0", "{ 0 0 }") };
+    let gradient = format!(
+        "%AI5_BeginGradient: (Dusk)\n(Dusk) 0 2 Bd\n[\n%_1 0 0 0 (Harbor) 0 0 5 1 6 30 0 Bs\n%_{berry} (Berry) 0 0 5 1 6 50 100 Bs\nBD\n%AI5_EndGradient\n"
+    );
+    let fill = format!("{}Bb\n1 (Dusk) 10 50 0 80 1 0 0 1 0 0 1 Bg\nf\n0 BB\n", ai::rect(10.0, 10.0, 90.0, 90.0));
+    let data = data(ai::editing_data(200.0, 100.0, &format!("{gradient}{}", ai::layer("Art", &format!("{fill}{}", more.0)))));
+    let n = first_extra(1);
+    let half = |a: &str, b: &str| format!("<< /FunctionType 2 /Domain [0 1] /C0 [{a}] /C1 [{b}] /N 1 >>");
+    let ramp = format!(
+        "<< /FunctionType 3 /Domain [0 1] /Bounds [0.3] /Encode [0 1 0 1] /Functions [{} {}] >>",
+        half("1 0", "0.5 0.5"),
+        half("0.5 0.5", "0 1")
+    );
+    let page = PdfPage {
+        resources: format!(
+            "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> /Shading << /Sh0 << /ShadingType 2 /Coords [10 0 90 0] \
+             /Extend [true true] /ColorSpace [/DeviceN [/Harbor /Berry] /DeviceCMYK {} 0 R] /Function {ramp} >> >>",
+            n + 1
+        ),
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {n} 0 R /NumBlock 1 >> >> >>"),
+        ..PdfPage::new(200.0, 100.0, &format!("q 10 10 80 80 re W n /Sh0 sh Q {}", more.1))
+    };
+    let function = format!("<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length {} >>\nstream\n{tint}\nendstream", tint.len());
+    pdf_with(&[page], &[&format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len()), &function], None)
+}
+
+/// The notes in `r` on colors that mix several inks.
+fn inks_notes(r: &Value) -> Vec<&str> {
+    r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| vectorcraft_pdf::is_inks_note(w)).collect()
+}
+
+/// The swatches the stops of the first gradient fill in the first layer link to.
+fn stop_swatches(s: &Session) -> Vec<Option<String>> {
+    let art = s.doc().unwrap().doc.layers[0].children().unwrap().to_vec();
+    let gradient = art.iter().find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
+        Some(vectorcraft_color::Paint::Gradient(g)) => Some(g),
+        _ => None,
+    });
+    gradient.map(|g| g.gradient.stops.iter().map(|s| s.swatch.clone()).collect()).unwrap_or_default()
+}
+
+/// A `.ai` opened from its layers keeps the inks of its gradients, so the notes that its page's
+/// mixed inks were imported as RGB, or with the inks of the stops only, aren't given (#13748).
+/// Opened from its page, it has them.
+#[test]
+fn an_ai_opened_from_its_layers_has_no_note_on_its_pages_mixed_inks() {
+    for (alike, note) in [(false, vectorcraft_pdf::MIXED_INKS_NOTE), (true, vectorcraft_pdf::STOP_INKS_NOTE)] {
+        let file = two_ink_gradient_ai(alike, ("", ""), |data| data);
+        let mut s = Session::new();
+        let r = open(&mut s, "inks.ai", &file, json!({"editingData": false})).unwrap();
+        assert!(inks_notes(&r).contains(&note), "from the page: {r}");
+        let r = open(&mut s, "inks.ai", &file, json!({})).unwrap();
+        assert_eq!(names(&s.doc().unwrap().doc.layers), ["Art"], "{r}");
+        assert_eq!(stop_swatches(&s), [Some("Harbor".to_string()), Some("Berry".to_string())], "{r}");
+        assert!(inks_notes(&r).is_empty(), "from the layers: {r}");
+    }
+}
+
+/// Where art or type of the page comes in with the layers, or the layers can't be read, the note on
+/// the page's mixed inks can hold for what opened, and stays.
+#[test]
+fn an_ai_that_takes_art_from_its_page_keeps_the_note_on_mixed_inks() {
+    let square = format!("0 0 1 0 k\n{}f\n", ai::rect(160.0, 40.0, 176.0, 56.0));
+    let unread = format!("u\n{square}ZZ\nU\n");
+    let differs = square.replace("0 0 1 0 k", "0 0 0 1 k");
+    let text = "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let cyan = "1 0 0 0 k 160 40 16 16 re f";
+    for (what, more, note) in [
+        ("an object the layers can't give", (unread.as_str(), cyan), "`ZZ` (1)"),
+        ("an object that draws differently", (differs.as_str(), cyan), "objects that drew differently"),
+        ("the page's type", (text, "0 g BT /F1 12 Tf 120 50 Td (Hi) Tj ET"), ""),
+    ] {
+        let mut s = Session::new();
+        let r = open(&mut s, "inks.ai", &two_ink_gradient_ai(false, more, |data| data), json!({})).unwrap();
+        assert_eq!(names(&s.doc().unwrap().doc.layers), ["Art"], "{what}: {r}");
+        assert_eq!(stop_swatches(&s), [Some("Harbor".to_string()), Some("Berry".to_string())], "{what}: {r}");
+        assert!(r["warnings"].to_string().contains(note), "{what}: {r}");
+        assert_eq!(inks_notes(&r), [vectorcraft_pdf::MIXED_INKS_NOTE], "{what}: {r}");
+        if note.is_empty() {
+            assert_eq!(texts(&s), ["Hi"], "{what}: {r}");
+        }
+    }
+    let mut s = Session::new();
+    let damaged = two_ink_gradient_ai(false, ("", ""), |data| data.replace("LB\n%AI5_EndLayer--\n", ""));
+    let r = open(&mut s, "inks.ai", &damaged, json!({})).unwrap();
+    assert_ne!(names(&s.doc().unwrap().doc.layers), ["Art"], "{r}");
+    assert_eq!(inks_notes(&r), [vectorcraft_pdf::MIXED_INKS_NOTE], "{r}");
 }
 
 /// `data` as ASCII85, up to the `~>`.

@@ -687,6 +687,8 @@ impl VectorcraftApp {
                 // own name), and only when it changed some text.
                 let applied = match id {
                     "text.setStyle" | "text.setRangeStyle" => params.get("font").and_then(Value::as_str).map(str::to_string),
+                    // The command reads its family without the spaces around it.
+                    "text.keepFont" => params.get("font").and_then(Value::as_str).map(|font| font.trim().to_string()),
                     "text.replaceFont" if v["runs"].as_u64().is_some_and(|n| n > 0) => {
                         let to = &params["to"];
                         to["family"].as_str().and_then(|family| {

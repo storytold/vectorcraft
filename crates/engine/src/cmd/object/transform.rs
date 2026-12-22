@@ -1,8 +1,8 @@
 use super::align::choice;
 use super::{
     Affine, Arc, Document, EngineError, LastTransform, Node, NodeId, NodeKind, OrientedBox, Point, Rect, Result, Scaling, Session, Value, Vec2, bad,
-    bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, point_param,
-    selected_roots_to_transform,
+    bool_or, check_numbers, check_switches, duplicate_beside, effects, f64_or, f64_req, ids_param, json, matrix_param, ok, outermost, outermost_once,
+    point_param, selected_roots_to_transform,
 };
 use crate::DocState;
 use crate::cmd::oncanvas::{holding, is_drawn, measured_doc, stored_transform_in};
@@ -724,7 +724,9 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
         return Ok(json!({ "warning": crate::cmd::brushsym::part_only().to_string() }));
     }
     let (ids, anchors) = match ids_param(p, "ids", "object.transform")? {
-        Some(v) => (outermost(&s.doc()?.doc, v), false),
+        // An object listed twice is copied twice, and without `copy` transforms once.
+        Some(v) if bool_or(p, "copy", false) => (outermost(&s.doc()?.doc, v), false),
+        Some(v) => (outermost_once(&s.doc()?.doc, v), false),
         None => (selected_roots_to_transform(s)?, bool_or(p, "anchors", false)),
     };
     // Shaper's Construction mode: an original shape moved wholly outside its group's bounds leaves
@@ -791,6 +793,16 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     // Guides keep to the page's axes; art and anchors move along the constrain angle's.
     let (gx, gy) = (dx, dy);
     let (dx, dy) = along_constrain_angle(dx, dy, s.prefs.constrain_angle);
+    // The canvas records its resolved grid displacement so actions replay the move independently
+    // of the current snapping preference and Transform panel reference point.
+    let (dx, dy) = if crate::cmd::given(p, "gridDelta").is_some() {
+        let delta = point_param(p, "gridDelta")
+            .filter(|delta| p["gridDelta"].as_array().is_some_and(|a| a.len() == 2) && delta.x.is_finite() && delta.y.is_finite())
+            .ok_or_else(|| bad("object.nudge", "gridDelta must be [dx, dy] with finite numbers"))?;
+        (delta.x, delta.y)
+    } else {
+        (dx, dy)
+    };
     let objects = transforms_objects(p);
     if objects && !s.doc()?.selection.anchors.is_empty() {
         // When the anchors move by 0, the document and its undo history stay as they are.

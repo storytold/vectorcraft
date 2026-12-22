@@ -246,7 +246,8 @@ impl FontDb {
     /// the system keeps for documents only and fonts the user turned off). A loaded family the
     /// catalog does not hold, such as a font added from bytes, is listed. Hidden families still
     /// resolve by name, for documents and fallbacks that name them. The composite fonts
-    /// ([`FontDb::composite_font_names`]) come first. Cheap to call every frame.
+    /// ([`FontDb::composite_font_names`]) come first, and an installed family of the same name (in
+    /// any case) is not listed again: the name means the composite font. Cheap to call every frame.
     pub fn menu_family_list(&self) -> Arc<[String]> {
         let all = self.family_list();
         let mut cache = self.menu_cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -261,8 +262,7 @@ impl FontDb {
         let cataloged: std::collections::HashSet<String> = self.catalog().families().iter().map(|f| key(f)).collect();
         let listed: std::collections::HashSet<String> = self.catalog().listed_families().iter().map(|f| key(f)).collect();
         let shown = |f: &&String| !f.starts_with('.') && (listed.contains(&key(f)) || !cataloged.contains(&key(f)));
-        let composites = self.composite_font_names();
-        let list: Arc<[String]> = composites.into_iter().chain(all.iter().filter(shown).cloned()).collect();
+        let list = composites_first(self.composite_font_names(), all.iter().filter(shown).cloned());
         *cache = Some((all, list.clone()));
         list
     }
@@ -291,13 +291,17 @@ impl FontDb {
         let mut v: Vec<String> = self.read_faces().iter().map(|f| f.family.clone()).filter(|f| !f.starts_with('.')).collect();
         v.sort_by_key(|a| a.to_lowercase());
         v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        self.composite_font_names().into_iter().chain(v).collect()
+        composites_first(self.composite_font_names(), v.into_iter())
     }
 
     /// How a font menu labels `family`: the English name when `english` is on (Preferences › Type ›
     /// Show Font Names in English, the default), else the font's native-language name when it has
-    /// one. The document and commands still use the English family ([`Self::canonical`]).
+    /// one. The document and commands still use the English family ([`Self::canonical`]). A
+    /// composite font has its own name, also when an installed family shares it.
     pub fn family_display_name(&self, family: &str, english: bool) -> String {
+        if let Some(composite) = self.composite_font(family) {
+            return composite.name.clone();
+        }
         let (family, _) = self.canonical(family, "");
         if english {
             return family;
@@ -314,8 +318,12 @@ impl FontDb {
         native.unwrap_or(family)
     }
 
-    /// Style names available for `family`: upright styles by weight, then italics.
+    /// Style names available for `family`: upright styles by weight, then italics. A composite font
+    /// has none, also when an installed family shares its name: its parts name their own styles.
     pub fn styles(&self, family: &str) -> Vec<String> {
+        if self.composite_font(family).is_some() {
+            return Vec::new();
+        }
         let (family, _) = self.canonical(family, "");
         let family = family.as_str();
         let mut v: Vec<(bool, f32, String)> = Vec::new();
@@ -338,8 +346,12 @@ impl FontDb {
     /// The style a style-less request gets for `family`: its face nearest an upright Regular of
     /// normal width ([`super::build::StyleAsked`]), by the
     /// catalog's or the loaded faces' metadata. Unlike [`FontDb::face`] it reads no font files, so
-    /// the closest styles of many families cost little.
+    /// the closest styles of many families cost little. A composite font has none, as in
+    /// [`FontDb::styles`].
     pub fn closest_style(&self, family: &str) -> Option<String> {
+        if self.composite_font(family).is_some() {
+            return None;
+        }
         let (family, _) = self.canonical(family, "");
         let family = family.as_str();
         let asked = super::build::StyleAsked::new("");
@@ -604,6 +616,13 @@ impl FontDb {
         #[cfg(target_arch = "wasm32")]
         false
     }
+}
+
+/// A font menu's families: `composites`, then those of `installed` that no composite font's name
+/// (in any case) hides.
+fn composites_first(composites: Vec<String>, installed: impl Iterator<Item = String>) -> Arc<[String]> {
+    let hidden: std::collections::HashSet<String> = composites.iter().map(|name| name.to_lowercase()).collect();
+    composites.into_iter().chain(installed.filter(|family| !hidden.contains(&family.to_lowercase()))).collect()
 }
 
 /// [`FontDb::with_font_dirs`]'s catalog: it reads `font_dirs` (folders with their subfolders, and
