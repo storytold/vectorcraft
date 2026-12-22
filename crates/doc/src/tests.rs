@@ -1442,6 +1442,79 @@ fn art_bounds_without_template_layers_leave_out_clips_of_template_art() {
     }
 }
 
+/// A symbol holds a square and two clipping groups of template art. Those bounds keep the clipping
+/// group that an instance paints for that instance alone: the group it does not paint, and both groups
+/// of an instance that paints neither, are left out, also in another symbol. An override that paints
+/// the square, or gives a clipping path no paint, keeps no group.
+#[test]
+fn art_bounds_without_template_layers_keep_a_painted_clip_for_the_instance_that_paints_it() {
+    use vectorcraft_color::{Color, Paint};
+    let black = Paint::solid(Color::BLACK);
+    let cases = [
+        ("the first clipping path", vec![1, 0], black.clone(), 510.0),
+        ("the second clipping path", vec![2, 0], black.clone(), 910.0),
+        ("the group around both", vec![], black.clone(), 910.0),
+        ("the square", vec![0], black, 10.0),
+        ("no paint for a clipping path", vec![1, 0], Paint::None, 10.0),
+    ];
+    for (paints, path, fill, right) in cases {
+        for (nested, other) in [(false, ""), (false, "plain"), (false, "first painted"), (true, ""), (true, "plain"), (true, "first painted")] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut square = |at: f64| {
+                let path = shapes::rectangle(Rect::new(at, 0.0, at + 10.0, 10.0));
+                Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+            };
+            let (near, clips) = (square(0.0), [500.0, 900.0].map(|at| (square(at), square(at))));
+            let mut art = vec![near];
+            for (clip, held) in clips {
+                let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+                if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+                    *template = true;
+                    children.push(held);
+                }
+                let mut group = Node::group(d.alloc_id(), vec![clip, Arc::new(notes)]);
+                if let NodeKind::Group { clip, .. } = &mut group.kind {
+                    *clip = true;
+                }
+                art.push(Arc::new(group));
+            }
+            let art = Arc::new(Node::group(d.alloc_id(), art));
+            d.symbols.push(Symbol { name: "Clips".into(), art, dynamic: true });
+            let mut instance = |symbol: &str, x: f64| {
+                let xf = Affine::translate((x, 0.0));
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+            };
+            let mut painting = instance("Clips", 0.0);
+            painting.extras_mut().symbol_overrides.push(SymbolOverride { path: path.clone(), fill: Some(fill.clone()), ..Default::default() });
+            let mut shown = vec![Arc::new(painting)];
+            if !other.is_empty() {
+                let mut n = instance("Clips", 5000.0);
+                if other == "first painted" {
+                    let fill = Some(Paint::solid(Color::BLACK));
+                    n.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1, 0], fill, ..Default::default() });
+                }
+                shown.push(Arc::new(n));
+            }
+            if nested {
+                let holder = Arc::new(instance("Holder", 0.0));
+                let art = Arc::new(Node::group(d.alloc_id(), std::mem::replace(&mut shown, vec![holder])));
+                d.symbols.push(Symbol { name: "Holder".into(), art, dynamic: false });
+            }
+            let layer = d.layers[0].id;
+            for n in shown {
+                d.insert(Some(layer), usize::MAX, Node::clone(&n)).unwrap();
+            }
+            let right = match other {
+                "" => right,
+                "plain" => 5010.0,
+                _ => 5510.0,
+            };
+            let bounds = d.art_bounds_without_template_layers();
+            assert_eq!(bounds, Some(Rect::new(0.0, 0.0, right, 10.0)), "painting {paints}, in a symbol: {nested}, another instance: {other:?}");
+        }
+    }
+}
+
 /// Symbol editing is never read from a file, so a layer that file data names as the editing layer
 /// loads and stays in the document, and saving does not write the value again.
 #[test]
