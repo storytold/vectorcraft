@@ -378,7 +378,7 @@ fn build(
                 }
                 node
             }
-            ImportObject::Image(im) => image_node(doc, im, path).map_err(|e| e.to_string())?,
+            ImportObject::Image(im) => image_node(doc, im, path, warnings).map_err(|e| e.to_string())?,
         };
         if node.geometric_bounds().is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)) {
             return Err(format!("plug-in output: {at}: it reaches more than {MAX_COORD} pt from the origin"));
@@ -456,12 +456,18 @@ fn type_node(doc: &mut Document, t: import::OutType) -> Node {
 }
 
 /// Image `im` as a new node of `doc`, its PNG used as a preview when the source supplies a link.
-fn image_node(doc: &mut Document, im: import::OutImage, source: Option<&str>) -> Result<Node> {
+fn image_node(doc: &mut Document, im: import::OutImage, source: Option<&str>, warnings: &mut Vec<String>) -> Result<Node> {
     let pixels = image::RgbaImage::from_raw(im.width, im.height, im.rgba).ok_or_else(|| err("the image's pixels don't match its size"))?;
     let stored = super::load::as_png(pixels, None, None)?;
     let link = im.linked_path.and_then(|path| {
         let source = source?;
-        let resolved = super::document_path(&path, Some(source)).ok()?;
+        let resolved = match super::document_path(&path, Some(source)) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                warnings.push(format!("Linked image path '{path}' was refused ({error}); the image shows its preview."));
+                return None;
+            }
+        };
         Some(vectorcraft_doc::LinkInfo { relative: Some(path), ..vectorcraft_doc::LinkInfo::new(resolved) })
     });
     let mut blob = stored.blob;
@@ -529,11 +535,11 @@ mod tests {
             name: None,
         };
         let mut doc = Document::new(20.0, 20.0);
-        let fallback = image_node(&mut doc, make_image(), None).unwrap();
+        let fallback = image_node(&mut doc, make_image(), None, &mut Vec::new()).unwrap();
         let NodeKind::Image(fallback) = fallback.kind else { panic!("expected an image") };
         assert!(fallback.link.is_none());
         let source = source.to_str().unwrap();
-        let node = image_node(&mut doc, make_image(), Some(source)).unwrap();
+        let node = image_node(&mut doc, make_image(), Some(source), &mut Vec::new()).unwrap();
         let layer = doc.layers[0].id;
         let id = doc.insert(Some(layer), 0, node).unwrap();
         let read = crate::cmd::links::resolve(&mut doc, crate::cmd::links::LinkBase::file(Some(source)), false, false);
