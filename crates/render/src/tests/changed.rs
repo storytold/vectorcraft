@@ -1135,6 +1135,69 @@ fn drag_bounds_cover_a_hairline_in_an_inline_graphic() {
     assert!(around.above[0].x0 / px <= -1e9, "inline stroked type needs a whole frame");
 }
 
+/// Only the stroked type in a 9-slice symbol needs a whole frame.
+#[test]
+fn drag_bounds_fall_back_for_a_hairline_in_a_nine_slice_symbol() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let xf = Affine::translate((40.0, 60.0)) * Affine::scale_non_uniform(2.0, 1.0);
+    let instance = Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
+    old.insert(Some(layer), 1, instance).unwrap();
+    old.set_symbol_nine_slice("Type", Some(vectorcraft_doc::SymbolNineSlice::default()));
+
+    for stroke in [Paint::None, Paint::solid(Color::BLACK)] {
+        let stroked = !stroke.is_none();
+        let mut t = TextObject::point(Point::ZERO, "A", CharStyle { size: 40.0, stroke, stroke_width: 0.01, ..Default::default() });
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().unwrap());
+        let art = Arc::new(Node::new(old.alloc_id(), NodeKind::Text(Box::new(t))));
+        old.symbols = vec![vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art }];
+        assert!(old.symbol_slice_map("Type", xf).is_some());
+
+        let new = moved_by(&old, &[below], (4.0, 3.0));
+        let moved = moved_rigidly(&old, &new).unwrap();
+        let around = Renderer::new().drawn_around(&new, &moved, &RenderOptions::default(), 1.0);
+        assert_eq!(around.above[0].x0 <= -1e9, stroked);
+    }
+}
+
+/// A new scale walks the symbol again and shares the budget with earlier walks.
+#[test]
+fn drag_bounds_fall_back_when_symbol_art_walks_spend_the_budget() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut old = Document::new(160.0, 120.0);
+    let layer = old.layers[0].id;
+    let below = rect(&mut old, Rect::new(0.0, 0.0, 10.0, 10.0), Color::BLACK);
+    let below = old.insert(Some(layer), 0, below).unwrap();
+    let style = CharStyle { size: 40.0, stroke: Paint::solid(Color::BLACK), stroke_width: 0.01, ..Default::default() };
+    let children = [Point::ZERO, Point::new(30.0, 0.0)]
+        .into_iter()
+        .map(|at| {
+            let mut t = TextObject::point(at, "A", style.clone());
+            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).ink_bounds().unwrap());
+            Arc::new(Node::new(old.alloc_id(), NodeKind::Text(Box::new(t))))
+        })
+        .collect();
+    let art = Arc::new(Node::group(old.alloc_id(), children));
+    old.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Type".into(), art });
+    for (x, scale) in [(40.0, 1.0), (50.0, 1.0), (60.0, 2.0)] {
+        let xf = Affine::translate((x, 60.0)) * Affine::scale(scale);
+        let instance = Node::new(old.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf });
+        old.insert(Some(layer), usize::MAX, instance).unwrap();
+    }
+
+    let new = moved_by(&old, &[below], (4.0, 3.0));
+    let moved = moved_rigidly(&old, &new).unwrap();
+    // Three nodes fit once, but the second scale needs another three.
+    let around = Renderer::new().drawn_around_with_symbol_budget(&new, &moved, &RenderOptions::default(), 1.0, 5);
+    assert!(around.above[0].x0.abs() < 1e9 && around.above[1].x0.abs() < 1e9);
+    assert!(around.above[2].x0 <= -1e9);
+}
+
 /// An overridden instance can draw a hairline missing from its symbol, even inside another symbol.
 #[test]
 fn drag_bounds_fall_back_for_an_overridden_hairline_in_a_nested_symbol() {
