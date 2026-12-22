@@ -1822,6 +1822,30 @@ fn switching_repeat_kind_keeps_source() {
 }
 
 #[test]
+fn explicitly_nesting_repeats_keeps_each_repeat_live() {
+    let mut s = session();
+    let source = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
+    sel(&mut s, &[source]);
+    let radial = id_of(&s.execute("object.repeat.radial", &json!({"instances": 3})).unwrap());
+    let grid = id_of(&s.execute("object.repeat.grid", &json!({"nest": true, "rows": 2, "cols": 2})).unwrap());
+    assert_ne!(grid, radial);
+    let NodeKind::Repeat(spec) = node(&s, grid).kind else { panic!("the outer grid is live") };
+    assert!(matches!(spec.kind, RepeatKind::Grid { .. }));
+    assert_eq!(spec.source[0].id, radial);
+    assert!(
+        matches!(&spec.source[0].kind, NodeKind::Repeat(inner) if matches!(inner.kind, RepeatKind::Radial { instances: 3, .. }) && inner.source[0].id == source)
+    );
+    let mirrored = id_of(&s.execute("object.repeat.mirror", &json!({"nest": true})).unwrap());
+    let NodeKind::Repeat(spec) = node(&s, mirrored).kind else { panic!("the outer mirror is live") };
+    assert!(matches!(spec.kind, RepeatKind::Mirror { .. }));
+    assert_eq!(spec.source[0].id, grid);
+    assert!(s.execute("object.repeat.radial", &json!({"nest": "true"})).is_err());
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc().unwrap().selection.objects, [grid]);
+    assert!(matches!(node(&s, grid).kind, NodeKind::Repeat(spec) if matches!(spec.kind, RepeatKind::Grid { .. })));
+}
+
+#[test]
 fn release_restores_source() {
     let mut s = session();
     let a = rect(&mut s, 0.0, 0.0, 10.0, 10.0);
