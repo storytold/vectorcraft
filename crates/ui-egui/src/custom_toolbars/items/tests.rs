@@ -324,7 +324,8 @@ fn text_command_button_containment_follows_the_toolbar_width() {
             let item = menus::sub("Path", vec![menus::todo(LABEL)]);
             let items = MenuBarItems::of(vec![("Object", vec![item])], Target::Linux);
             let item = &items.items[0];
-            let look = crate::custom_toolbars::CommandLook { id: item.id.clone(), text: Some(item.text(Lang::EN)), own: None, icon: None, slot: None };
+            let look =
+                crate::custom_toolbars::CommandLook { id: item.id.clone(), text: Some(item.text(Lang::EN)), own: None, icon: None, slot: None };
             ui.scope(|ui| {
                 ui.set_width(width);
                 crate::custom_toolbars::command_button(app, ui, "Mine", &look, (0, 1), false);
