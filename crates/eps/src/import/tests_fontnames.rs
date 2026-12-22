@@ -134,6 +134,23 @@ fn a_name_that_differs_in_punctuation_alone_is_kept_as_another_font() {
     assert_eq!(font("varitestsans-bold", None), (VARIABLE_FAMILY.into(), "Bold".into(), None, None));
 }
 
+#[test]
+fn a_retained_postscript_name_keeps_the_version_of_its_fallback() {
+    use vectorcraft_text::test_fonts::named_copy;
+
+    let db = FontDb::global();
+    let family = "Kept Version Fixture";
+    assert_eq!(db.add_font(named_copy(true, (family, "Regular", "Version 1.000", "KeptVersionDefault")).unwrap()), 1);
+    assert_eq!(db.add_font(named_copy(false, (family, "Regular", "Version 2.000", "KeptVersionOddFace")).unwrap()), 1);
+    assert_eq!(db.face(family, "Regular").unwrap().version, "Version 1.000");
+    let name = "KeptVersion-OddFace";
+    assert_eq!(
+        crate::import::text::document_font_kept(name, None, None),
+        (family.into(), "Regular".into(), Some("Version 2.000".into()), Some(name.into()))
+    );
+    assert_eq!(faces_shown(&[name]), [("KeptVersionOddFace".into(), "Version 2.000".into())]);
+}
+
 /// Type a PostScript program shows in a font no installed face has, whose family and style are
 /// another installed font's, keeps the font's name and is named in a warning with the font it
 /// shows in (#12937).

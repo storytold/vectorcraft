@@ -2128,7 +2128,8 @@ mod tests {
         s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
         let made = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "Sans", "font": "Source Sans 3"})).unwrap();
         let id = NodeId(made["id"].as_u64().unwrap());
-        let NodeKind::Text(t) = &mut s.doc_mut().unwrap().doc.node_mut(id).unwrap().kind else { panic!("expected text") };
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("expected text") };
         let style = &mut t.runs[0].style;
         style.font_postscript = Some("MissingFont-Regular".to_string());
         let p = json!({"from": {"family": style.font_family}, "to": {"family": style.font_family, "style": style.font_style}});

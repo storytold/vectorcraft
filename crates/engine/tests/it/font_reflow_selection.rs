@@ -681,3 +681,21 @@ fn a_failed_font_refresh_batch_does_not_leave_a_selection_in_locked_text() {
 fn a_failed_font_refresh_batch_inside_an_undo_group_keeps_the_group() {
     check_font_reflow_after_failed_batch("Refresh Selection Undo Group Sans", false, true);
 }
+
+#[test]
+fn a_discarded_font_refresh_preserves_the_selected_story_range() {
+    let family = "Refresh Selection Discarded Preview Sans";
+    let (mut session, frames, story, word) = story_with_its_last_middle_word_selected(family, true);
+    let undo = undo_steps(&session);
+    supply_font(family);
+    session.execute("command.batch", &json!({"discard": true, "commands": [{"command": "text.rescanFonts", "params": {}}]})).unwrap();
+
+    let last = text(&mut session, frames[2]);
+    let at = last.find(&word).expect("the newly available font moves the word to the last frame");
+    let options = session.tool_options();
+    assert_eq!(options["editing"], frames[2]);
+    assert_eq!(options["anchor"], at + word.len());
+    assert_eq!(options["caret"], at);
+    assert_eq!(whole_story(&mut session, frames), story);
+    assert_eq!(undo_steps(&session), undo, "refreshing fonts and discarding the preview adds no undo step");
+}

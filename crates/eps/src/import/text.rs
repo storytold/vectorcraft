@@ -63,14 +63,14 @@ pub(super) fn bare_name(name: &str) -> &str {
 /// The font of type that a text document's font record names: by `name`, its PostScript name, and
 /// `version`, the version string (name ID 5) the record keeps, if any; `widths`, the widths the
 /// file's page gives the font's characters, if it has them ([`postscript_face`]). An installed face
-/// of that name gives its font ([`named_font`]). Without one, [`fallback_family_style`] supplies
-/// the family and style. → (family, style, version).
+/// of that name gives its font ([`named_font`]). Without one, [`fallback_font`] supplies the family,
+/// style and the chosen face's version. → (family, style, version).
 pub(crate) fn document_font(name: &str, version: Option<&str>, widths: Option<&vectorcraft_pdf::FontWidths>) -> (String, String, Option<String>) {
     let (family, style, version, _) = document_font_kept(name, version, widths);
     (family, style, version)
 }
 
-/// [`document_font`], and the PostScript name type keeps ([`kept_postscript`]) when no installed
+/// [`document_font`], and the PostScript name type keeps when no installed
 /// face has `name` and the family and style split from it are another installed font's. →
 /// (family, style, version, PostScript name).
 pub(crate) fn document_font_kept(
@@ -80,24 +80,13 @@ pub(crate) fn document_font_kept(
 ) -> (String, String, Option<String>, Option<String>) {
     match named_font(name, version, widths) {
         Some((family, style, version)) => (family, style, version, None),
-        None => {
-            let (family, style) = fallback_family_style(name);
-            let kept = kept_postscript(name, &family, &style);
-            (family, style, None, kept)
-        }
+        None => fallback_font(name),
     }
 }
 
-/// The PostScript name `name` (without a subset prefix or a re-encoded copy's `*1`) that type in
-/// `family` and `style` keeps ([`vectorcraft_doc::CharStyle::font_postscript`]) when no installed
-/// face has that name and is the font the type was set in ([`named_font`] found none): the family
-/// and style resolve exactly to an installed face whose PostScript names, including any instance
-/// aliases, differ from `name` even when ASCII case is ignored.
-pub(crate) fn kept_postscript(name: &str, family: &str, style: &str) -> Option<String> {
-    let name = bare_name(name);
-    let (face, found) = vectorcraft_text::FontDb::global().resolve(family, style)?;
-    let other = found == vectorcraft_text::FontMatch::Exact && !face.postscript_names().iter().any(|alias| alias.eq_ignore_ascii_case(name));
-    (!name.is_empty() && other).then(|| name.to_string())
+/// The bare PostScript name type keeps when the chosen fallback has no matching alias.
+fn kept_postscript(name: &str, face: &vectorcraft_text::FontFace) -> Option<String> {
+    (!name.is_empty() && !face.postscript_names().iter().any(|alias| alias.eq_ignore_ascii_case(name))).then(|| name.to_string())
 }
 
 /// The font of type set in the installed face of PostScript name `name` (a subset prefix and a
@@ -106,16 +95,16 @@ pub(crate) fn kept_postscript(name: &str, family: &str, style: &str) -> Option<S
 /// style alone resolve to another installed copy of the font. A library can keep two copies under
 /// one family and style that differ in their PostScript names or their versions, and draw the same
 /// text at different widths. → (family, style, version); `None` when no installed face has the name.
-pub(crate) fn named_font(
-    name: &str,
-    version: Option<&str>,
-    widths: Option<&vectorcraft_pdf::FontWidths>,
-) -> Option<(String, String, Option<String>)> {
+fn named_font(name: &str, version: Option<&str>, widths: Option<&vectorcraft_pdf::FontWidths>) -> Option<(String, String, Option<String>)> {
     let face = postscript_face(bare_name(name), version, widths)?;
+    Some(font_family_style_version(&face))
+}
+
+fn font_family_style_version(face: &vectorcraft_text::FontFace) -> (String, String, Option<String>) {
     // As the PDF import names a version: only one that the family and style don't resolve to.
     let default = vectorcraft_text::FontDb::global().face(&face.family, &face.style);
     let version = default.filter(|d| d.version != face.version).map(|_| face.version.clone());
-    Some((face.family.clone(), face.style.clone(), version))
+    (face.family.clone(), face.style.clone(), version)
 }
 
 /// How far an installed face's advance may be from the width a page gives a character, in
@@ -303,20 +292,23 @@ fn split_name(name: &str) -> (String, String) {
 
 /// Splits the bare PostScript name into a family and style, using the installed family's spelling
 /// when available. If the split does not resolve exactly within that family, the family and style
-/// of the face whose PostScript name matches ignoring case and punctuation, which the type is then
-/// drawn in; [`kept_postscript`] keeps the file's name for it. Else the split.
-pub(crate) fn fallback_family_style(name: &str) -> (String, String) {
+/// and version of the face whose PostScript name matches ignoring case and punctuation. The type
+/// keeps the file's name when it draws in a different face. Otherwise it uses the split name.
+fn fallback_font(name: &str) -> (String, String, Option<String>, Option<String>) {
     let db = vectorcraft_text::FontDb::global();
     let name = bare_name(name);
     let (family, style) = split_name(name);
     let family = db.find_family(&family).unwrap_or(family);
-    if matches!(db.resolve(&family, &style), Some((face, vectorcraft_text::FontMatch::Exact)) if face.family == family) {
-        return (family, style);
+    if let Some((face, vectorcraft_text::FontMatch::Exact)) = db.resolve(&family, &style)
+        && face.family == family
+    {
+        return (family, style, None, kept_postscript(name, &face));
     }
     if let Some(face) = db.find_postscript(name) {
-        return (face.family.clone(), face.style.clone());
+        let (family, style, version) = font_family_style_version(&face);
+        return (family, style, version, kept_postscript(name, &face));
     }
-    (family, style)
+    (family, style, None, None)
 }
 
 impl Interp<'_> {

@@ -5,6 +5,32 @@ use super::opacity::OpacityMask;
 use super::{Node, NodeId, PathData};
 use craft_geom::{Affine, Point};
 
+/// The clipping child and separated paint excluded from its parent's geometry effects.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClipPaintBounds {
+    pub clip: NodeId,
+    #[serde(deserialize_with = "super::wire::counted_list")]
+    pub paint: Vec<NodeId>,
+}
+
+impl ClipPaintBounds {
+    /// Whether this child supplies paint without enlarging the clipping bounds.
+    pub fn excludes(&self, id: NodeId) -> bool {
+        id != self.clip && self.paint.contains(&id)
+    }
+
+    /// Match the clipping child and separated paint to their reassigned IDs.
+    pub fn rename(&mut self, renamed: &std::collections::HashMap<NodeId, NodeId>) {
+        let rename = |id: &mut NodeId| {
+            if let Some(new) = renamed.get(id) {
+                *id = *new;
+            }
+        };
+        rename(&mut self.clip);
+        self.paint.iter_mut().for_each(rename);
+    }
+}
+
 /// The parts of a [`Node`] that few objects have: kept out of line, so that the nodes without
 /// them stay small ([`Node::extras`]).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -167,6 +193,8 @@ pub struct NodeExtras {
     /// apart and put its members back where it was. Groups with settings of their own, or without
     /// this mark (such as imported ones), stay as plain groups after Release.
     pub clip_wrapper: bool,
+    /// The frame and strokes excluded from geometry bounds when clipping type becomes outlines.
+    pub clip_paint_bounds: Option<Box<ClipPaintBounds>>,
     /// As an image after Perspective Distort or Free Distort, where its pixel rectangle's corners
     /// (top left, top right, bottom right, bottom left in pixel space) stand on the page when they
     /// do not make a parallelogram, which its transform alone could place ([`crate::image_quad`]).
@@ -241,6 +269,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clip_pieces: false,
     clip_intersect: false,
     clip_wrapper: false,
+    clip_paint_bounds: None,
     image_quad: None,
     embedded_profile: false,
     generated: None,

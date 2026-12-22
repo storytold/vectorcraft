@@ -2367,9 +2367,9 @@ pub(crate) fn delete_anchors(s: &mut Session, p: &Value) -> Result<Value> {
 /// path. When no subpath it changed keeps two anchors, the path stays selected whole, as Remove
 /// Anchor Points leaves it. Paths with a selected segment are cut there, as without `keep_joined`
 /// (their selected anchors stay in the path), and objects selected whole are deleted, in the same undo step.
-/// The top object envelopes `outlines` names lose those anchors of their outlines and stay selected.
-pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: bool, outlines: &[super::edit::OutlinePicks]) -> Result<Value> {
-    delete_path_parts(s, p, keep_joined, None, outlines)
+/// The gradient meshes and envelopes `picks` names lose those points and stay selected.
+pub(crate) fn delete_anchors_joined(s: &mut Session, p: &Value, keep_joined: bool, picks: &[super::edit::PointPicks]) -> Result<Value> {
+    delete_path_parts(s, p, keep_joined, None, picks)
 }
 
 fn edit_segment(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2416,23 +2416,23 @@ fn delete_path_parts(
     p: &Value,
     keep_joined: bool,
     target: Option<(NodeId, usize, usize)>,
-    outlines: &[super::edit::OutlinePicks],
+    picks: &[super::edit::PointPicks],
 ) -> Result<Value> {
     let ids: Vec<NodeId> = match target {
         Some((id, ..)) => vec![id],
-        None => s.doc()?.selection.anchors.keys().copied().chain(outlines.iter().map(|(id, _)| *id)).collect(),
+        None => s.doc()?.selection.anchors.keys().copied().chain(picks.iter().map(|(id, _)| *id)).collect(),
     };
-    holding(s, ids, |s| remove_path_parts(s, p, keep_joined, target, outlines))
+    holding(s, ids, |s| remove_path_parts(s, p, keep_joined, target, picks))
 }
 
 /// Deletes the segment `target` of a path, else the selected anchors, segments and whole objects,
-/// with the anchors `outlines` names of top object envelopes' outlines.
+/// with the points `picks` names of gradient meshes and envelopes.
 fn remove_path_parts(
     s: &mut Session,
     p: &Value,
     keep_joined: bool,
     target: Option<(NodeId, usize, usize)>,
-    outlines: &[super::edit::OutlinePicks],
+    picks: &[super::edit::PointPicks],
 ) -> Result<Value> {
     // `guides: true` (Cut, #3226): the selected ruler guides go in the same undo step.
     let with_guides = switch_or(p, "guides", false, "path.deleteAnchors")?;
@@ -2450,8 +2450,8 @@ fn remove_path_parts(
             let gone = selection.guides.clone();
             d.retain_guides(selection, |g| !g.id.is_some_and(|id| gone.contains(&id)));
         }
-        super::edit::remove_outline_picks(d, outlines)?;
-        let reshaped = |id: NodeId| outlines.iter().any(|(o, _)| *o == id);
+        super::edit::remove_point_picks(d, picks)?;
+        let reshaped = |id: NodeId| picks.iter().any(|(o, _)| *o == id);
         let targets: BTreeSet<NodeId> = whole.into_iter().filter(|id| !reshaped(*id) && d.node(*id).is_some_and(|n| !n.is_layer())).collect();
         let whole_ids: Vec<NodeId> = targets
             .iter()
@@ -2534,7 +2534,7 @@ fn remove_path_parts(
             }
         }
         super::edit::release_empty_clips(d, clipped);
-        survivors.extend(outlines.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
+        survivors.extend(picks.iter().map(|(id, _)| *id).filter(|id| d.node(*id).is_some()));
         selection.set(survivors);
         for (id, next) in following {
             if !next.is_empty() {
