@@ -214,6 +214,11 @@ fn suitcase_fonts<T>(
             Err(FontFileError::TooLarge { size, .. }) => {
                 return CatalogedFonts { bytes: out.bytes.saturating_add(size), too_long: true, ..Default::default() };
             }
+            // The read failed, perhaps part way. The catalog doesn't tell how much was read: the
+            // fork counts whole, so the reads keep to the limit.
+            Err(FontFileError::Io(e)) if !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied) => {
+                out.bytes = out.bytes.saturating_add(fork_read);
+            }
             // Removed, no longer readable, or outside its confined folder: nothing was read.
             Err(_) => {}
         }
@@ -419,8 +424,12 @@ mod tests {
         assert_eq!(*limits.borrow(), [300, 200, 100]);
 
         // A file that can't be opened, or is outside its confined folder, is not read.
-        let refused = suitcase_fonts(&[0, 1], 300, || 100, |_, _| Err(FontFileError::Gone));
+        let failing = |kind: std::io::ErrorKind| suitcase_fonts(&[0, 1], 300, || 100, |_, _| Err(FontFileError::Io(kind.into())));
+        let refused = failing(std::io::ErrorKind::PermissionDenied);
         assert_eq!((refused.fonts.len(), refused.bytes, refused.too_long), (0, 0, false));
+        // One that fails part way counts whole.
+        let failed = failing(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!((failed.fonts.len(), failed.bytes, failed.too_long), (0, 200, false));
     }
 
     /// A fork that grows between two reads is read no further than the limit for both, and the bytes
