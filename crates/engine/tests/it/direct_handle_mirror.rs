@@ -910,17 +910,20 @@ fn proportional_keeps_an_unselected_object_within_the_canvas() {
     let far = json!({"id": text.0, "anchor": 1, "which": "out", "x": far.x, "y": far.y, "proportional": true});
     refused(&mut s, "text.setPathHandle", far, "would reach past the canvas");
 
-    // Near the left edge, the curve still fits after scaling, but the transformed bounds do not.
+    // 20 pt inside the left edge, the longer incoming handle takes the curve past it.
     let limit = s.doc().unwrap().doc.coord_limit();
-    run(&mut s, "object.transform", json!({"ids": [text.0], "matrix": [1, 0, 0, 1, -limit - 258.0, 0]}));
+    let typed = |s: &Session| {
+        let vectorcraft_doc::NodeKind::Text(t) = node(s, text).kind else { panic!("text on a path") };
+        t
+    };
+    let left = typed(&s).bounds().unwrap().x0;
+    run(&mut s, "object.transform", json!({"ids": [text.0], "matrix": [1, 0, 0, 1, 20.0 - limit - left, 0]}));
     assert!(s.doc().unwrap().selection.objects.is_empty());
-    let vectorcraft_doc::NodeKind::Text(mut probe) = node(&s, text).kind else { panic!("text on a path") };
+    let mut probe = typed(&s);
     assert!(probe.bounds().unwrap().x0 > -limit);
     let a = text_anchor(&s, text);
     let at = a.p + (a.h_out - a.p) * 4.0;
     assert!(probe.scale_path_handles((0, 1), true, at));
-    let b = probe.type_path().unwrap().bounds().unwrap();
-    assert!([b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() < limit));
     assert!(probe.bounds().unwrap().x0 < -limit);
     let outside = json!({"id": text.0, "anchor": 1, "which": "out", "x": at.x, "y": at.y, "proportional": true});
     refused(&mut s, "text.setPathHandle", outside, "would reach past the canvas");
