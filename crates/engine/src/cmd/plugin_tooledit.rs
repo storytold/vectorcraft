@@ -22,8 +22,8 @@ fn err(e: vectorcraft_plugins::Error) -> EngineError {
 }
 
 /// `plugin.toolEdit {id, objects, select?}`: adds the objects without an `id` (where new art goes in
-/// the drawing mode in force, with the current fill and stroke when they give no paint of their own)
-/// and changes the ones with one, as one undo step named after the plug-in → `{plugin, ids}`.
+/// the drawing mode in force, or beside the changed objects they are listed with, and with the
+/// current fill and stroke when they give no paint of their own) and changes the ones with one, as one undo step named after the plug-in → `{plugin, ids}`.
 /// Objects that change nothing make no undo step.
 fn tool_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let id = str_param(p, "id").ok_or_else(|| bad(COMMAND, "missing `id` (see plugin.list)"))?;
@@ -107,7 +107,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Edit with Plug-in Tool",
         [],
         None,
-        "{id: an installed plug-in of kind \"tool\" with the permission doc.write (plugin.list), objects: [{…}] (what its tool returned, in the form of a filter's output: one with an `id` changes that path or compound path, one without is new), select?: bool = true (false keeps the prior selection)} apply the objects of a gesture with the plug-in's tool, as one undo step named after the plug-in; the tool sends this itself, so to use the tool choose it (tool.select \"plugin.<id>\") and make the gesture. Runs no plug-in code; objects it leaves out stay as they are, a locked, hidden or clipping path is refused, and a new object that gives no fills, strokes, effects or opacity takes the current fill and stroke → {plugin, ids}",
+        "{id: an installed plug-in of kind \"tool\" with the permission doc.write (plugin.list), objects: [{…}] (what its tool returned, in the form of a filter's output: one with an `id` changes that path or compound path, one without is new), select?: bool = true (false keeps the prior selection)} apply the objects of a gesture with the plug-in's tool, as one undo step named after the plug-in; the tool sends this itself, so to use the tool choose it (tool.select \"plugin.<id>\") and make the gesture. Runs no plug-in code; objects it leaves out stay as they are, a locked, hidden or clipping path is refused, and a new object that gives no fills, strokes, effects or opacity takes the current fill and stroke. New objects go where new art goes in the drawing mode in force, and beside the changed objects they are listed with when there are any → {plugin, ids}",
         has_doc,
         tool_edit
     )]

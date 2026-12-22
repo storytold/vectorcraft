@@ -510,7 +510,9 @@ tool's options and `"_context": {"mode": "tool"}`; `input` is:
   The document shows the objects as a preview; the ones returned for `up` or `doubleClick` are kept, as one undo step
   named after the plug-in, and new ones are selected (unless Select Newly Drawn Objects is off). An `up` without
   `objects` draws nothing, and neither does one that changes nothing. New objects go where the
-  built-in drawing tools put them, Draw Behind and Draw Inside included.
+  built-in drawing tools put them, Draw Behind and Draw Inside included. In a list that also changes an object, whatever
+  the drawing mode, a new object goes just above the object listed before it, or just below the first changed one when it
+  is listed ahead of it.
 - `guides`: lines shown over the art until the next answer, with at least two points each. They are not part of the
   document.
 - `state`: kept for the next event. Left out, the last one is kept; `null` forgets it.
