@@ -15670,7 +15670,8 @@ art's bounds); with `link: false` it is placed as one clipped group. An EPS file
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
 with `link: false` or from `dataBase64` it is one group. A placed document's art and symbols draw, on the canvas and in
 every output, without the template sublayers inside a layer or group with a fill, stroke or effect of its own; Break
-Link and Object › Expand give an editable copy whose symbols keep them. `at` centres it, `rect` fits it, `replace`
+Link and Object › Expand give an editable copy that keeps them, and so does a native save with `version: 3` or older,
+which writes each placed document as a group of its art. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
 composite font of that name, the placed type gets a free name such as "Name 2" so it keeps the font it was laid out in.

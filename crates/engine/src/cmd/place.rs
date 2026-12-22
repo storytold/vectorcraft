@@ -550,7 +550,7 @@ fn load_into(
     let natural = clip.or_else(|| {
         if matches!(format.id, "svg" | "svgz") {
             return nodes.iter().fold(None, |bounds, node| {
-                let measured = svg_measurement_art(node, false).and_then(|art| vectorcraft_render::encode::drawn_bounds(&symbols, &art));
+                let measured = svg_measurement_art(node, false).and_then(|art| exported_bounds(&symbols, Arc::new(art.into_owned())));
                 craft_geom::union_opt(bounds, measured)
             });
         }
@@ -778,7 +778,11 @@ pub fn pdf_preview_document(name: &str, bytes: &[u8], path: Option<&str>, page: 
     doc.artboards = vec![board];
     let layer = doc.add_layer(None);
     doc.children_mut(Some(layer)).ok()?.extend(art.nodes.into_iter().map(Arc::new));
-    Some(doc)
+    // The frame is measured without these sublayers.
+    Some(match doc.without_template_sublayers() {
+        Cow::Owned(drawn) => drawn,
+        Cow::Borrowed(_) => doc,
+    })
 }
 
 /// The bounds of what `nodes` draw, as an export measures art
