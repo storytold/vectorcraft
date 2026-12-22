@@ -8500,15 +8500,16 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 9, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 10, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View menu step is
   the id of a View menu command that the app runs itself (`view.outline`, `view.zoomIn`, `view.rotate` and the others
   `ui.action.insertMenuItem` lists) with the item's params. `excluded: true` preserves a step but omits it from playback;
-  an absent or false flag includes the step. Files with an `edit.clear` step that has `meshPoints`
-  (including excluded steps and steps inside `command.batch` or `action.batch`) use version 9. Other files with an
-  `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
+  an absent or false flag includes the step. Files with an `object.repeater.make` step whose `data` is non-null
+  use version 10 so older builds refuse the file. Other files with an `edit.clear` step that has `meshPoints`
+  use version 9. Both versions count excluded steps and steps inside `command.batch` or `action.batch`.
+  Other files with an `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
   top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
   version 7. Other files with View menu steps use version 6, files with Select Path steps and no View menu step use
@@ -8516,7 +8517,7 @@ already walks Image Trace. Short agent entry points:
   of these use version 3, and files with excluded steps and none of these use version 2, so older builds refuse them
   instead of playing the excluded steps or failing at a stop, a Select Object step, a Select Path step or a View menu
   step; other files use version 1, and earlier files still load. A file with another `format` or a `version` other than
-  1 to 9, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  1 to 10, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -11008,9 +11009,9 @@ While a script or a plug-in that calls commands is running, `object.repeater.geo
 refused, as the `clipboard.import*` commands are. When a `command.batch` fails, the copied geometry, the styles and
 the presets go back to what they were before the batch.
 `object.repeater.make` takes a geometry packet as `data`. Given `data` always supplies the starting settings, even
-with `repeaterLastSettings` off, in a saved step or in a plug-in call. Without `data`, saved steps and plug-in calls
-use defaults. For other calls the preference chooses between the last settings and the defaults. Call options
-apply over any starting settings.
+with `repeaterLastSettings` off, in a saved step or in a call from a running filter plug-in. Without `data`, saved
+steps and calls from a running filter plug-in use defaults. For other calls the preference chooses between the
+last settings and the defaults. Call options apply over any starting settings.
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
@@ -14507,7 +14508,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   limit's error. The make clears the steps to redo as any edit does, and Cancel does not bring them back. A recording
   started after the make records Cancel's Undo as it records Edit › Undo, and the make
   stays available to redo.
-- `repeaterLastSettings` (General › Repeat › Start New Repeaters from the Last Settings, off by default): on,
+- `repeaterLastSettings` (General › Repeat › Start New Repeaters From the Last Settings, off by default): on,
   `object.repeater.make` without `data` starts from the settings of the Repeater made, changed or released last in the
   session, in any open document. When those settings have the Template geometry and the call gives no `geometry` or
   `templateId`, the make falls back to Grid with the other settings if no shape with positive width and height has a
@@ -14520,9 +14521,10 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Canceling an undo group counts as undoing its steps. Once a command or a batch step deletes the Repeater, undoes
   its make, or closes or reverts its document, the settings it had before that command or step are used. When an
   open preview or drag deletes it after changing it only with commands that do not count, the settings it had
-  before the preview or drag are used. The journal records the starting settings as `data`. Given `data` always takes
-  precedence, even with the preference off, in a saved step or in a plug-in call. Without `data`, saved steps and
-  plug-in calls use defaults, as do other calls with the preference off.
+  before the preview or drag are used. When the preference supplies the starting settings, the journal records them
+  as `data`. A plug-in panel runs its commands as a `command.batch`, so a make in that batch follows the preference
+  and records `data` when it uses the last settings. Given `data` always takes precedence. Without `data`, saved steps
+  and calls from a running filter plug-in use defaults. Other calls use defaults with the preference off.
   Call options apply over any starting settings. A failed `command.batch`, script or plug-in run puts back the
   Repeater the settings come from. The settings are not saved.
 - `repeatPreviewRadialMirror` (General › Repeat › Preview in Radial and Mirror Repeat Options, off by default): on,

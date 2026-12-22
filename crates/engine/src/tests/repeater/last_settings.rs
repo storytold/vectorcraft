@@ -1,4 +1,4 @@
-//! General › Repeat › Start New Repeaters from the Last Settings (`repeaterLastSettings`).
+//! General › Repeat › Start New Repeaters From the Last Settings (`repeaterLastSettings`).
 
 use super::*;
 

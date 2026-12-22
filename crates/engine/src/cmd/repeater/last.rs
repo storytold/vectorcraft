@@ -1,4 +1,4 @@
-//! General › Repeat › Start New Repeaters from the Last Settings: `object.repeater.make` starts from
+//! General › Repeat › Start New Repeaters From the Last Settings: `object.repeater.make` starts from
 //! the settings of the Repeater made, changed or released last in the session.
 
 use std::sync::{Arc, Weak};
@@ -128,9 +128,8 @@ pub(crate) fn refresh(s: &mut Session) {
 /// Repeater. The interaction's remembered Repeater takes precedence when available during a
 /// preview or a command run directly in the interaction. The make reads its current settings from
 /// the document as it stands during the command, or uses the stored settings if the Repeater is
-/// unavailable. The journal entry records the settings as `data`. Saved steps that play take
-/// their settings from `data` only. A make run inside another command, such as a plug-in's call,
-/// starts from the defaults when no `data` is given and the journal cannot record its settings.
+/// unavailable. When the preference supplies settings, the journal records them as `data`.
+/// Saved steps and makes called by a running filter plug-in use defaults without `data`.
 pub(super) fn start(s: &mut Session, p: &Value, command: &str) -> Result<Option<RepeaterGrid>> {
     if let Some(packet) = p.get("data") {
         let geometry = copied(packet_geometry(packet, command)?);
