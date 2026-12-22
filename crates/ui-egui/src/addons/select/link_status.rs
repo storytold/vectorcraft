@@ -4,6 +4,7 @@
 //! selected and what was left out. Everything goes through `addon.select.byLinkStatus`; the dialog
 //! lists what `links.list` reports.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::{ColumnKey, ColumnWidth, EditEvent, keyed};
@@ -325,7 +326,7 @@ pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
     let list = app.session.execute("links.list", &json!({})).unwrap_or_default();
     let rows = canvas_rows(&list);
-    let selected: Vec<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
+    let selected: HashSet<u64> = app.session.active().map(|st| st.selection.objects.iter().map(|id| id.0).collect()).unwrap_or_default();
     let ids = rows.iter().filter_map(|r| r["id"].as_u64()).filter(|id| selected.contains(id)).collect();
     let fields = Fields { ids, show: "all".into(), search: String::new(), zoom: true };
     app.dialogs().ok_or("no window")?.with(|host| host.open(LinkStatusDialog { fields, rows }));
@@ -400,20 +401,19 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
             })
         })
         .collect();
-    let ids: Vec<u64> = lines.iter().map(|line| line.id).collect();
-    let on = fields.ids.clone();
+    let on: HashSet<_> = fields.ids.iter().copied().collect();
     let columns = vec![
         ColumnSpec::toggle(CHECK, Label::Empty, ToggleColumn::sweepable()),
         ColumnSpec::new(NAME, label(tl!("Name")), ColumnWidth::fill(1.0)),
         ColumnSpec::new(STATUS, label(tl!("Status")), ColumnWidth::Content),
         ColumnSpec::new(FORMAT, label(tl!("Format")), ColumnWidth::Content),
     ];
-    let source = keyed(&ids, |id| *id).with_toggled(|id, column| *column == CHECK && on.contains(id));
+    let source = keyed(&lines, |line| line.id).with_toggled(|line, column| *column == CHECK && on.contains(&line.id));
     let out = Table::<u64>::new(label(tl!("Select by Link Status")), columns)
         .select(SelectMode::None)
         .empty(label(tl!("No images match.")))
         .max_rows(LIST_ROWS)
-        .show_items(ui, &source, &mut |id, item| match lines.iter().find(|line| line.id == *id) {
+        .show_items(ui, &source, &mut |id, item| match lines.get(item.at) {
             Some(line) => ListRow::new(line.name.clone())
                 .cells(item.cells())
                 .toggle(ToggleCell::check(CHECK, ToggleState::of(on.contains(id)), "{row}"))
@@ -430,9 +430,11 @@ fn body(ui: &mut Ui, fields: &mut Fields, rows: &[Value]) {
     }
     Row::new().show(ui, |ui, _| {
         if Button::new(label(tl!("All"))).show(ui).clicked() {
+            let ids: Vec<_> = lines.iter().map(|line| line.id).collect();
             choose_shown(&mut fields.ids, &ids, true);
         }
         if Button::new(label(tl!("None"))).show(ui).clicked() {
+            let ids: Vec<_> = lines.iter().map(|line| line.id).collect();
             choose_shown(&mut fields.ids, &ids, false);
         }
         let count = crate::i18n::fmt(tl!("Chosen: {n} of {total}"), &[("n", &fields.ids.len().to_string()), ("total", &rows.len().to_string())]);

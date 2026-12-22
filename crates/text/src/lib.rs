@@ -45,10 +45,16 @@ pub use context_alternates::{ContextAlternate, ContextAlternates, alternate_chan
 pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, INTERFACE_FACES, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
 pub use craft_fonts::{SERVED_FONTS, ServedFace};
+/// The shared craft-fonts manifest reader, also used by the web font loader.
+pub use craft_fonts_build::parse_manifest as parse_font_manifest;
 pub use features::{
-    EXTRA_FEATURES, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES, OtFeatures, explicit_ligatures, ligatures_suppressed_by,
+    EXTRA_FEATURES, FILE_DISCRETIONARY_LIGATURE, FILE_LIGATURE, FILE_NO_LIGATURE, LIGATURE_TRACKING_LIMITS, MAX_FEATURE_VALUE, MAX_STYLE_FEATURES,
+    OtFeatures, explicit_ligatures, ligatures_suppressed_by,
 };
-pub use file_font::{FILE_FONT_UPEM, FileFontInfo, FileGlyph, MAX_FILE_GLYPHS, MAX_MERGED_NAMES, build_file_font, build_merged_file_font};
+pub use file_font::{
+    FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
+    build_merged_file_font, can_write_file_glyph,
+};
 pub use fontdb::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch,
     FontTraits, GENERIC_FAMILIES, GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace,
@@ -66,8 +72,8 @@ pub use kept::{KeptLayoutsFrame, LayoutSharing, LayoutStamp, keep_layout, share_
 use kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 pub use layout::{decorations, drawn, fit_first_line, fit_source_lines, layout, layout_and_ink, layout_for_proof, layout_with, scaled};
 pub use shape::{
-    aki_space, cased_chars, drawn_chars, drawn_clusters, inseparable, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts,
-    spacing_scale,
+    aki_space, cased_chars, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, kinsoku_set_from, line_breaks, line_start_space,
+    repeat_base, shaped_texts, spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 

@@ -227,6 +227,7 @@ pub(super) fn stamp_current(path: Option<&std::path::Path>, stamp: Option<FileSt
 pub(super) enum FontBytes {
     Static(&'static [u8]),
     Owned(Arc<Vec<u8>>),
+    Shared(Arc<[u8]>),
 }
 
 /// One loaded font face.
@@ -359,6 +360,7 @@ impl FontFace {
         match &self.bytes {
             FontBytes::Static(b) => b,
             FontBytes::Owned(v) => v.as_slice(),
+            FontBytes::Shared(b) => b,
         }
     }
     pub(crate) fn skrifa(&self) -> Option<skrifa::FontRef<'_>> {
@@ -940,6 +942,16 @@ impl FontFace {
             .take(crate::file_font::MAX_MERGED_NAMES)
             .map_while(|id| localized(&f, StringId::new(id)).into_iter().map(|(_, name)| name).next())
             .collect()
+    }
+    /// Glyph IDs mapped only to supply characters of ligatures in a synthesized file font.
+    pub fn file_ligature_components(&self) -> Option<std::ops::Range<u32>> {
+        use skrifa::raw::TableProvider;
+        let face = self.skrifa()?;
+        let table = face.table_data(skrifa::Tag::new(crate::file_font::LIGATURE_COMPONENTS_TAG))?;
+        let &[first_hi, first_lo, end_hi, end_lo] = table.as_bytes() else { return None };
+        let first = u16::from_be_bytes([first_hi, first_lo]);
+        let end = u16::from_be_bytes([end_hi, end_lo]);
+        (first != 0 && first < end && end <= face.maxp().ok()?.num_glyphs()).then_some(u32::from(first)..u32::from(end))
     }
     /// Are the face's outlines TrueType (`glyf`), not PostScript (`CFF `)?
     pub fn is_truetype(&self) -> bool {
