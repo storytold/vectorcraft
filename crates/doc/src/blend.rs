@@ -5781,24 +5781,26 @@ pub struct EditableSpine {
     pub anchors: Vec<usize>,
     /// Inserted anchor index, parameter on the current segment and whether it was a line, in insertion order.
     pub splits: Vec<(usize, f64, bool)>,
-    pub anchor_count: usize,
-    pub segment_count: usize,
+    /// The outline as it is displayed, before the splits.
+    pub displayed: SubPath,
 }
 
 /// The spine used by an edit, with ordered splits of the displayed segments. A blend whose
 /// displayed spine is already pinned has no splits, even if its saved spine differs.
 pub fn pin_spine_for_edit(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<EditableSpine> {
     let (displayed, pinned) = blend_spine(keys, spec)?;
-    let original = displayed.subpaths.first()?;
-    let (anchor_count, segment_count) = (original.anchors.len(), original.segment_count());
-    let Some(pinned) = pinned else {
-        let mut path = displayed;
-        let mut splits = Vec::new();
-        let mut anchors = spread_anchors_recording(&mut path, keys.len(), |_| {}, &mut |i, t, line| splits.push((i, t, line)))?;
-        open_at_start(path.subpaths.first_mut()?, &mut anchors);
-        return Some(EditableSpine { path, anchors, splits, anchor_count, segment_count });
+    let mut path = displayed;
+    let displayed = path.subpaths.first()?.clone();
+    let mut splits = Vec::new();
+    let anchors = match pinned {
+        Some(anchors) => anchors,
+        None => {
+            let mut anchors = spread_anchors_recording(&mut path, keys.len(), |_| {}, &mut |i, t, line| splits.push((i, t, line)))?;
+            open_at_start(path.subpaths.first_mut()?, &mut anchors);
+            anchors
+        }
     };
-    Some(EditableSpine { path: displayed, anchors: pinned, splits: Vec::new(), anchor_count, segment_count })
+    Some(EditableSpine { path, anchors, splits, displayed })
 }
 
 /// Do `keys` sit where a spine from Replace Spine spreads them: evenly along `spine` by arc length

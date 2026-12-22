@@ -838,6 +838,109 @@ fn a_scaling_drag_covers_type_on_a_path_in_drawn_space_and_blend_spines() {
     assert_eq!(after_keys, keys);
 }
 
+/// A selected blend of `keys` squares whose spine, a path of `anchors`, comes from Replace Spine.
+fn replaced_spine(s: &mut Session, keys: usize, anchors: Value, closed: bool) -> NodeId {
+    let mut ids = Vec::new();
+    for i in 0..keys {
+        ids.push(run(s, "shape.rectangle", json!({"x": 60 * i, "y": 400, "width": 10, "height": 10}))["id"].clone());
+    }
+    let id = NodeId(run(s, "object.blend.make", json!({"ids": ids, "steps": 1}))["id"].as_u64().unwrap());
+    let path = run(s, "path.create", json!({"anchors": anchors, "closed": closed}))["id"].clone();
+    run(s, "select.set", json!({"ids": [id.0, path]}));
+    run(s, "object.blend.replaceSpine", json!({}));
+    id
+}
+
+/// The outline of blend `id`'s spine as it is displayed, and as an edit pins it to the keys.
+fn spine_outlines(s: &Session, id: NodeId) -> (craft_geom::SubPath, craft_geom::SubPath) {
+    let vectorcraft_doc::NodeKind::Blend { children, spec } = node(s, id).kind else { panic!("blend") };
+    let edit = vectorcraft_doc::blend::pin_spine_for_edit(&children, &spec).unwrap();
+    (edit.displayed, edit.path.subpaths[0].clone())
+}
+
+/// A replacement spine whose first segment is split for the middle key: its second point's incoming
+/// handle is 50 pt long as displayed and shorter once the spine is pinned.
+fn split_spine(s: &mut Session) -> NodeId {
+    let anchors = json!([{"x": 100, "y": 100, "out": [150, 180]}, {"x": 250, "y": 100, "in": [200, 100], "out": [280, 100]}, {"x": 300, "y": 100}]);
+    let id = replaced_spine(s, 3, anchors, false);
+    let (displayed, pinned) = spine_outlines(s, id);
+    handles(displayed.anchors[1], Point::new(200.0, 100.0), Point::new(280.0, 100.0), AnchorKind::Smooth);
+    assert_eq!(pinned.anchors.len(), 4);
+    assert!(pinned.anchors[2].h_in.x > 226.0, "less than half of the displayed handle: {:?}", pinned.anchors[2]);
+    id
+}
+
+/// The first edit of a replacement spine can split a segment for a key, which shortens the handles
+/// at its ends. The factor is the displayed handle's all the same: half of it shortens both pinned
+/// handles to half, and a handle already where it is displayed records no undo step.
+#[test]
+fn proportional_scales_a_replacement_spine_by_its_displayed_handle() {
+    let mut s = session();
+    let id = split_spine(&mut s);
+    let from = spine_outlines(&s, id).1.anchors[2];
+    let to = |x: f64, mode: &str| json!({"id": id.0, "anchor": 1, "handle": "in", "x": x, "y": 100, mode: true});
+    let before = snapshot(&s);
+    for mode in ["proportional", "link"] {
+        run(&mut s, "object.blend.spine.moveAnchor", to(200.0, mode));
+        assert_eq!(snapshot(&s), before, "{mode}: already in place");
+    }
+    run(&mut s, "object.blend.spine.moveAnchor", to(225.0, "proportional"));
+    assert_scaled(spine_outlines(&s, id).0.anchors[2], from, 0.5);
+    assert_eq!(s.doc().unwrap().history.undo.len(), before.undo + 1);
+}
+
+/// The same with Direct Selection: every sample of the drag counts from the displayed handle, and a
+/// drop where the drag began records no undo step.
+#[test]
+fn a_scaling_drag_of_a_replacement_spine_counts_from_its_displayed_handle() {
+    let mut s = session();
+    scale_on_cmd(&mut s);
+    let id = split_spine(&mut s);
+    s.select_tool("directSelection", view()).unwrap();
+    let (displayed, pinned) = spine_outlines(&s, id);
+    let (shown, from) = (displayed.anchors[1], pinned.anchors[2]);
+    pointer(&mut s, PointerKind::Down, shown.p, Mods::default());
+    pointer(&mut s, PointerKind::Up, shown.p, Mods::default());
+    let before = snapshot(&s);
+    let half = Point::new(225.0, 130.0);
+    press_handle(&mut s, shown.h_in);
+    pointer(&mut s, PointerKind::Drag, half, cmd());
+    assert_scaled(spine_outlines(&s, id).0.anchors[2], from, 0.5);
+    pointer(&mut s, PointerKind::Drag, shown.h_in, cmd());
+    pointer(&mut s, PointerKind::Up, shown.h_in, cmd());
+    assert_eq!(snapshot(&s), before);
+
+    press_handle(&mut s, shown.h_in);
+    pointer(&mut s, PointerKind::Drag, Point::new(210.0, 100.0), cmd());
+    pointer(&mut s, PointerKind::Drag, half, cmd());
+    pointer(&mut s, PointerKind::Up, half, cmd());
+    assert_scaled(spine_outlines(&s, id).0.anchors[2], from, 0.5);
+    assert_eq!(s.doc().unwrap().history.undo.len(), before.undo + 1);
+}
+
+/// The first edit of a closed replacement spine opens it at its first point, and a copy of that
+/// point ends the closing segment: an edit of the point's handles shapes both of its segments.
+#[test]
+fn a_handle_of_a_closed_replacement_spines_first_point_shapes_both_segments() {
+    let anchors = json!([{"x": 200, "y": 100, "in": [140, 100], "out": [240, 100]}, {"x": 300, "y": 300}, {"x": 100, "y": 300}]);
+    let ends = |x: f64, side: &str, mode: &str| {
+        let mut s = session();
+        let id = replaced_spine(&mut s, 2, anchors.clone(), true);
+        assert!(spine_outlines(&s, id).0.closed);
+        run(&mut s, "object.blend.spine.moveAnchor", json!({"id": id.0, "anchor": 0, "handle": side, "x": x, "y": 100, mode: true}));
+        let after = spine_outlines(&s, id).0;
+        assert!(!after.closed);
+        let [first, .., last] = after.anchors.as_slice() else { panic!("a spine of several points") };
+        (first.h_out.x, last.h_in.x)
+    };
+    let near = |(out, incoming): (f64, f64), want: (f64, f64)| {
+        assert!((out - want.0).abs() < 1e-6 && (incoming - want.1).abs() < 1e-6, "{out} {incoming}, expected {want:?}");
+    };
+    near(ends(220.0, "out", "proportional"), (220.0, 170.0));
+    near(ends(170.0, "in", "independent"), (240.0, 170.0));
+    near(ends(230.0, "out", "symmetric"), (230.0, 170.0));
+}
+
 /// The three commands that place a handle: `proportional` records no undo step when both handles
 /// are already there, and is refused with a param that places the other handle otherwise, with a
 /// value that is not true or false, for an unknown handle side, and for a handle without a length.
