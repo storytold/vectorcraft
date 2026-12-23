@@ -125,6 +125,35 @@ fn a_text_clip_path_with_a_clip_rule_or_a_clip_of_its_own_clips_by_its_outlines(
     assert_eq!(shapes[0].1, craft_geom::FillRule::EvenOdd);
 }
 
+/// The importer works on a thread of its own: the outlines it makes of a clip's type are set in the
+/// composite fonts lent where the import starts. With none lent, that is the installed font, also
+/// when the front document has a composite font of its name.
+#[test]
+fn text_clip_outlines_do_not_take_a_front_documents_composite_font() {
+    const NAME: &str = "SVG Clip Installed";
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(vectorcraft_text::test_fonts::named_copy(true, (NAME, "Regular", "1.0", "SVGClipInstalled")).unwrap());
+    let body = format!(
+        r##"<clipPath id="c"><text x="20" y="150" font-size="100" clip-rule="evenodd" font-family="{NAME}">HI</text></clipPath>
+        <rect width="400" height="300" clip-path="url(#c)"/>"##
+    );
+    let bounds = |d: &Document| {
+        let (clip, _) = clip_group(&top(d)[0]);
+        assert!(!matches!(clip.kind, NodeKind::Text(_)), "CONTROL: the clip is outlines");
+        clip_bounds(clip)
+    };
+    let installed = bounds(&open(&body));
+    let front = vectorcraft_doc::CompositeFont::new(NAME, "JetBrains Mono", "Regular");
+    db.set_composite_font(&front);
+    let composite = bounds(&open(&body));
+    let lent = db.lend_document_composite_fonts(&[]);
+    let read = bounds(&open(&body));
+    drop(lent);
+    db.remove_composite_font(NAME);
+    assert_ne!(composite, installed, "CONTROL: the composite font draws otherwise");
+    assert_eq!(read, installed);
+}
+
 #[test]
 fn a_text_imported_as_several_objects_clips_by_all_their_outlines() {
     // One object cannot put ג on its x, so the text is several objects; the clip outlines all of them.

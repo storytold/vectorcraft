@@ -29,6 +29,35 @@ fn filled(d: &mut Document, p: PathData, c: Color) -> Node {
     Node::path(d.alloc_id(), p, Appearance::basic(Paint::solid(c), Paint::None, 1.0))
 }
 
+/// The pieces made to see whether a brushed stroke draws come off what the plot may look at. A stroke
+/// with more of them counts as drawing, so its blur is reported.
+#[test]
+fn brush_pieces_come_off_what_the_plot_may_look_at() {
+    let tile = |opacity: f32| {
+        let mut n =
+            Node::path(vectorcraft_doc::NodeId(0), rect(0.0, 0.0, 10.0, 4.0), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.opacity = opacity;
+        n
+    };
+    // A closed path takes no start tile, so only the clear side tiles are placed on it.
+    let pattern = vectorcraft_brush::PatternBrush { side: tile(0.0), start: Some(tile(1.0)), ..Default::default() };
+    let d = doc_with(|d| {
+        vectorcraft_brush::store(d, &[vectorcraft_brush::Brush { name: "Clear".into(), kind: vectorcraft_brush::BrushKind::Pattern(pattern) }]);
+        let mut n = stroked(d, rect(20.0, 20.0, 80.0, 80.0), Color::BLACK);
+        let stroke = n.appearance.stroke_mut().unwrap();
+        stroke.brush = Some("Clear".into());
+        stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+        vec![n]
+    });
+    for (limit, warned) in [(vectorcraft_effects::MAX_LOOKED_AT, false), (30, true)] {
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.look_left = limit;
+        walk.node(&d.layers[0], false);
+        assert_eq!(walk.warnings.iter().any(|w| w == RASTER_FX), warned, "{limit} to look at: {:?}", walk.warnings);
+        assert!(limit - walk.look_left > 20, "{limit} to look at, {} left", walk.look_left);
+    }
+}
+
 fn line(a: (f64, f64), b: (f64, f64)) -> PathData {
     let mut bp = BezPath::new();
     bp.move_to(a);
@@ -498,20 +527,43 @@ fn a_pattern_takes_the_color_of_its_first_visible_fill() {
     assert_eq!(plot(&d, &opts(&d)).pens, [[0, 0, 255]]);
 }
 
-/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
-/// without one.
+/// A fill's raster effect is left out with a warning, and that of a hidden fill or one at 0%
+/// opacity, which draw nothing, without one.
 #[test]
-fn a_hidden_fills_raster_effect_gives_no_warning() {
-    for visible in [true, false] {
+fn a_hidden_or_clear_fills_raster_effect_gives_no_warning() {
+    for (visible, opacity) in [(true, 1.0), (false, 1.0), (true, 0.0)] {
         let d = doc_with(|d| {
             let mut n = filled(d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
             let fill = n.appearance.fill_mut().unwrap();
             fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
             fill.visible = visible;
+            fill.opacity = opacity;
             vec![n, stroked(d, line((70.0, 20.0), (150.0, 80.0)), Color::BLACK)]
         });
         let warnings = plot(&d, &opts(&d)).warnings;
-        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), visible, "{warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), visible && opacity > 0.0, "visible {visible}, opacity {opacity}: {warnings:?}");
+    }
+}
+
+/// The art of a brush draws under a gradient with only clear stops, so the blur of its stroke is
+/// reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear, and
+/// so is one on a path too short for the brush's first copy.
+#[test]
+fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, side, art) in [(Some("Leaves"), 40.0, true), (Some("Leaves"), 1.0, false), (Some("3 pt. Round"), 40.0, false), (None, 40.0, false)] {
+        let d = doc_with(|d| {
+            let appearance = Appearance::basic(Paint::solid(Color::BLACK), paint.clone(), 1.0);
+            let mut n = Node::path(d.alloc_id(), rect(10.0, 10.0, 10.0 + side, 10.0 + side), appearance);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = brush.map(Into::into);
+            stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            vec![n]
+        });
+        let warnings = plot(&d, &opts(&d)).warnings;
+        assert_eq!(warnings.iter().any(|w| w == RASTER_FX), art, "{brush:?}, side {side}: {warnings:?}");
     }
 }
 

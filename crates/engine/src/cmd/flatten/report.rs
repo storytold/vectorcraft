@@ -234,10 +234,13 @@ impl FlattenReport {
         let ids = self.objects(h);
         let live_paths = (self.prepared.is_some() && !ids.is_empty()).then(|| doc.index_paths(ids.iter().copied()));
         let rect = |r: Rect| json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()});
-        let objects = ids.iter().filter_map(|id| {
-            let bounds = rect(art.node(*id)?.visual_bounds_with(&symbols)?);
-            Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(id)) {
-                json!({"id": id.0, "bounds": bounds})
+        // An object that holds other art too is measured without its symbol instances that draw nothing.
+        let mut drawn: Vec<_> = ids.iter().filter_map(|id| art.node_arc(*id).cloned()).collect();
+        art.empty_artless_objects(&mut drawn);
+        let objects = drawn.iter().filter_map(|n| {
+            let bounds = rect(n.visual_bounds_with(&symbols).or_else(|| art.node(n.id)?.visual_bounds_with(&symbols))?);
+            Some(if live_paths.as_ref().is_none_or(|paths| paths.contains_key(&n.id)) {
+                json!({"id": n.id.0, "bounds": bounds})
             } else {
                 json!({"bounds": bounds})
             })
@@ -355,9 +358,15 @@ impl Session {
             let mut roots = document_roots(doc);
             let art = doc.without_template_layers();
             if matches!(art, Cow::Owned(_)) {
-                // A layer or group whose art is all in template layers has nothing left to flatten.
-                let draws = |d: &Document, id| d.node(id).is_some_and(|n| n.visual_bounds().is_some());
-                roots.retain(|&id| art.is_visible(id) && (draws(&art, id) || !draws(doc, id)));
+                // A layer, group, live object or symbol instance whose art is all in template layers
+                // has nothing left to flatten.
+                let (before, after) = (doc.symbol_boxes(), art.symbol_boxes());
+                let (mut held, mut left) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+                roots.retain(|&id| {
+                    art.is_visible(id)
+                        && (art.node(id).is_some_and(|n| after.holds_art(n, &mut left))
+                            || !doc.node(id).is_some_and(|n| before.holds_art(n, &mut held)))
+                });
             }
             (roots, art)
         };
