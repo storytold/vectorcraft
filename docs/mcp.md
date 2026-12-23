@@ -7835,8 +7835,9 @@ installed again or removed. Buttons for unavailable commands and items that are 
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
 with the workspace, and toolbars saved before command buttons existed load without any. A saved button for a command
 that needs values a click does not give loads as the button of the command that asks for them, with its own label, when
-a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary`. When several saved buttons load as
-one, it takes the first of their labels that is valid. Command buttons are VectorCraft's own.
+a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary` and `cut.export` as `ui.cutDialog`,
+and `window.toolbar.list` reports those ids. When several saved buttons load as one, it takes the first of their labels
+that is valid. Command buttons are VectorCraft's own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
 label of its own, and `toolbar.addCommand` takes the same optional `label`. Spaces at the ends of the label are
@@ -14330,7 +14331,7 @@ default shortcut, no item of the menu bar runs it, it opens no dialog when run w
 - a command without a menu path that sets nothing, fails or only gives data back without a param:
   `addon.pathtools.setAnchor`, `addon.shapes.configure`, `appearance.addEffect`, `appearance.setNewArt`,
   `artboard.align`, `artboard.distribute`, `assets.export`, `assets.export3D`, `assets.settings.set`,
-  `attributes.set`, `brush.freehand`, `brush.move`, `css.export`, `dimension.create`, `document.export`,
+  `attributes.set`, `brush.freehand`, `brush.move`, `css.export`, `cut.export`, `dimension.create`, `document.export`,
   `document.exportDxf`, `document.exportEps`, `document.exportForWeb`, `document.exportForWeb.saveColorTable`,
   `document.exportPdf`, `document.save`, `document.setup`, `edit.undoGroup.begin`, `edit.undoGroup.end`,
   `eyedropper.setOptions`, `file.info.saveTemplate`, `file.package`, `library.createGroup`,
@@ -14492,7 +14493,9 @@ or given to another entry. `shortcuts.list` rows give the hold shortcut as `hold
 entries hold as `"Hold X"`, and Reset to Defaults and a preset remove every hold shortcut. `shortcuts.export` writes
 them as a `holds` object (entry id to key) when there are any, and `shortcuts.import` reads it; a file without `holds`
 has none, and a `holds` value that is not a usable hold shortcut fails the import, which then changes nothing.
-`shortcuts.exportText` adds a third `Hold X` column to a row with a hold shortcut while `holdShortcuts` is on.
+`shortcuts.exportText` adds a third `Hold X` column to a row with a hold shortcut while `holdShortcuts` is on. An
+imported set can give a command that `shortcuts.list` leaves out a hold shortcut alone; the text file, the sheet and
+the CSV file leave that command out too.
 
 A shortcut can't be a mouse button: `shortcuts.set` refuses one, and `shortcuts.import` and Import Shortcut Set refuse a
 set that binds one and change nothing. When the settings load, a saved set that already binds a mouse button loses that
