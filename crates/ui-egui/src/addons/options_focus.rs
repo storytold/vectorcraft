@@ -3,7 +3,7 @@
 //! view. The Window menu and the add-ons' menu items show the same panels and leave the focus where it is.
 
 use craft::ui::runtime::focus::FocusRequest;
-use egui::Ui;
+use egui::{Ui, ViewportCommand, ViewportId};
 use serde_json::Value;
 
 use crate::{VectorcraftApp, panel_docking};
@@ -45,7 +45,18 @@ pub(crate) fn take(app: &mut VectorcraftApp, ui: &Ui, tool: &str) -> Option<Focu
         return None;
     }
     app.addon_panels.options_focus = None;
+    focus_main_window(ui.ctx());
     Some(FocusRequest::Take)
+}
+
+/// Gives the main window the keyboard when it draws the panel and another window of the app has it, such as the floating
+/// Tools panel that was clicked. A panel in a window of its own is raised with the keyboard when it is revealed, and
+/// while another app is in front its windows keep the keyboard.
+fn focus_main_window(ctx: &egui::Context) {
+    let elsewhere = |input: &egui::InputState| input.raw.viewports.iter().any(|(id, info)| *id != ViewportId::ROOT && info.focused == Some(true));
+    if ctx.viewport_id() == ViewportId::ROOT && ctx.input(elsewhere) {
+        ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Focus);
+    }
 }
 
 /// Drops a request that the panel cannot meet as the pass left it, out of view or with no document open, so the panel

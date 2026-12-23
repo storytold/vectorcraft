@@ -1597,6 +1597,25 @@ fn double_clicking_a_tool_brings_its_floating_options_panel_forward() {
     assert!(host.windows[&viewport].focus_requests > raised, "the panel's window comes forward");
 }
 
+/// With the Tools panel floating in the window that has the keyboard, the options of a tool in a docked panel give the
+/// main window the keyboard, so what the user types reaches the field. While another app has the keyboard, they leave it.
+#[test]
+fn tool_options_in_a_docked_panel_take_the_keyboard_from_a_floating_tools_panel() {
+    for (case, other_app) in [("the Tools window has the keyboard", false), ("another app has it", true)] {
+        let mut h = Harness::new();
+        h.app.run("window.panel.dock", json!({"panel": crate::addons::pathtools::ID, "anchor": "layers"})).unwrap();
+        h.float("tools");
+        if other_app {
+            h.host.borrow_mut().focus = ViewportId::from_hash_of("a window of another app");
+        }
+        h.frames(2);
+        h.app.run("tool.options", json!({"tool": vectorcraft_tools::addons::corner_tool::ID})).unwrap();
+        let asks = |full: egui::FullOutput| full.viewport_output[&ViewportId::ROOT].commands.iter().any(|c| matches!(c, ViewportCommand::Focus));
+        let asked: Vec<bool> = (0..4).map(|_| asks(h.main_frame(vec![]))).collect();
+        assert_eq!(asked.contains(&true), !other_app, "{case}: {asked:?}");
+    }
+}
+
 /// A panel opened from the Window menu floats in an OS window that keeps showing while the art on
 /// the canvas is selected and moved, and the Selection tool's move ends where it is released.
 #[test]

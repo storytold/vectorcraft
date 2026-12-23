@@ -215,9 +215,31 @@ fn a_panel_shown_later_does_not_take_the_focus() {
 }
 
 /// Of two panels that commands show while the dock draws, the last is the one in view: a closed panel, which waits for
-/// its change to apply, gives way to one shown after it, whether the later command opens a flyout or activates a tab.
+/// its change to apply, gives way to one shown after it, whether the later command opens a flyout, activates a tab or
+/// shows the options of a tool in a panel that is in view already.
 #[test]
 fn the_last_panel_shown_during_a_pass_is_the_one_in_view() {
+    type Shown = fn(&mut Harness);
+    let show_gradient: [(&str, Shown); 2] = [
+        ("docked", |h| {
+            h.app.run("window.panel.dock", json!({"panel": "gradient", "anchor": "layers"})).unwrap();
+            h.app.run("window.panel.activate", json!({"panel": "gradient"})).unwrap();
+        }),
+        ("floating", |h| {
+            h.app.run("window.panel.float", json!({"panel": "gradient", "x": 500, "y": 200})).unwrap();
+        }),
+    ];
+    for (place, show) in show_gradient {
+        let mut h = Harness::new();
+        show(&mut h);
+        h.frames(3);
+        craft::ui::docking::open_requests::<String>(&h.ctx);
+        h.app.run("window.panel", json!({"panel": INSPECTOR})).unwrap();
+        assert_eq!(h.app.dock_rt.reveal.as_deref(), Some(INSPECTOR), "the closed panel waits for its change");
+        h.app.run("tool.options", json!({"tool": "gradient"})).unwrap();
+        craft::ui::docking::close_requests::<String>(&h.ctx);
+        assert_eq!(h.app.dock_rt.reveal, None, "the Gradient panel is in view already, {place}");
+    }
     for (command, params) in [("window.panel", json!({"panel": "color"})), ("window.panel.activate", json!({"panel": "color"}))] {
         let mut h = Harness::new();
         h.app.run("window.panel.dock", json!({"panel": INSPECTOR, "icon": true})).unwrap();

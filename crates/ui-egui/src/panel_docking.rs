@@ -936,6 +936,7 @@ pub(crate) fn flyout_tab(layout: &Layout<String>, panel: &str) -> Option<String>
 /// panel comes to the front of its group and shows when the mode ends.
 pub(crate) fn reveal_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     if visible(app, panel) {
+        app.dock_rt.reveal = None;
         if flyout_tab(layout_of(&app.ui), panel).is_some_and(|front| front != panel) {
             let ctx = app.ui_ctx.clone();
             apply(app, ctx.as_ref(), vec![Action::activate(panel.to_owned())])?;
@@ -1538,7 +1539,6 @@ fn run(app: &mut VectorcraftApp, actions: Vec<Action<String>>, reveal: Option<St
     let closed = apply(app, ctx.as_ref(), actions)?;
     if let Some(panel) = reveal {
         if layout_of(&app.ui).contains(&panel) {
-            app.dock_rt.reveal = None;
             reveal_now(app, panel);
         } else if changes {
             app.dock_rt.reveal = Some(panel);
@@ -1553,6 +1553,7 @@ fn reveal_now(app: &mut VectorcraftApp, panel: String) {
     if !layout_of(&app.ui).contains(&panel) {
         return;
     }
+    app.dock_rt.reveal = None;
     show_panels(app);
     if layout_of(&app.ui).opens_in_flyout(&panel) {
         app.ui.open_panel = Some(panel);
