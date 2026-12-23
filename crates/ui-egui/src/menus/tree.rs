@@ -27,6 +27,7 @@ pub fn menu_tree() -> Vec<(&'static str, Vec<Node>)> {
 pub struct Listed {
     /// Whether Path Precision Tools lists its Centerline command.
     pub show_centerline_command: bool,
+    pub show_print_and_cut: bool,
     /// Whether Object › Repeat › Radial, Grid and Mirror open Repeat Options after making the repeat
     /// (Preferences › General › Repeat), so their labels end in "…".
     pub repeat_options_on_make: bool,
@@ -45,6 +46,7 @@ impl Listed {
     pub fn of(app: &crate::VectorcraftApp) -> Listed {
         Listed {
             show_centerline_command: app.session.prefs.show_centerline_command,
+            show_print_and_cut: app.session.prefs.show_print_and_cut,
             repeat_options_on_make: app.session.prefs.repeat_options_on_make,
             workspaces: app.ui.workspaces.set.saved.iter().map(|w| w.name.clone()).collect(),
             toolbars: app.ui.custom_toolbars.iter().map(|b| b.name.clone()).collect(),
@@ -280,7 +282,13 @@ fn built_in_tree(english_names: bool, listed: &Listed) -> Vec<(&'static str, Vec
                 ),
                 c("Vector Halftone…", "object.vectorHalftone"),
                 c("Create Trim Marks", "object.createTrimMarks"),
-                sub("Cutting", vec![c("Add Registration Marks", "cut.marks")]),
+                sub("Cutting", {
+                    let mut rows = vec![c("Add Registration Marks", "cut.marks")];
+                    if listed.show_print_and_cut {
+                        rows.push(c("Export Print and Cut PDFs…", crate::dialogs::paired_pdf::CMD));
+                    }
+                    rows
+                }),
                 c("Flatten Transparency…", "ui.flattenTransparencyDialog"),
                 Sep,
                 c("Make Pixel Perfect", "object.makePixelPerfect"),
