@@ -1913,6 +1913,55 @@ fn distorted_repeater_clips_share_the_allowance() {
     }
 }
 
+/// A clipping group of a distorted Repeater and a path with Offset Path is charged once: when
+/// applying the path's effect leaves the Repeater live, and when the members of a clipping mask do
+/// not overlap, which leaves no region to clip to.
+#[test]
+fn a_clipping_group_with_a_distorted_repeater_is_charged_once() {
+    let group = |repeat: Node, at: f64| {
+        let mut path = Node::path(NodeId(905), shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0)), Appearance::default_art());
+        path.appearance.effects.push(fx("path.offsetPath", json!({"offset": 2})));
+        Node::group(NodeId(904), vec![Arc::new(repeat), Arc::new(path)])
+    };
+    let live = group(distorted_repeater(901), 20.0);
+    let mut repeat = distorted_repeater(901);
+    let NodeKind::Repeat(spec) = &mut repeat.kind else { panic!("a Repeater") };
+    Arc::make_mut(&mut spec.source[0]).appearance.effects.push(fx("distort.transform", json!({"moveV": 5})));
+    let mut apart = group(repeat, 1000.0);
+    apart.extras_mut().clip_intersect = true;
+    apart.name = Some("Mask".into());
+    assert!(crate::clip_outline(&apart).is_none(), "the members do not overlap");
+
+    let budget = RepeaterBudget::enter();
+    let charge = |run: &dyn Fn()| {
+        let before = REPEATER_LEFT.with(std::cell::Cell::get).unwrap();
+        run();
+        before - REPEATER_LEFT.with(std::cell::Cell::get).unwrap()
+    };
+    // What the Repeater costs alone, with room for the group and the path beside it.
+    let once = charge(&|| assert!(bake_object(&mut Document::new(400.0, 400.0), &distorted_repeater(901)).is_some())) + 2;
+    let region = charge(&|| {
+        let hiding = crate::clip::clip_for_bake(&apart).unwrap();
+        assert_eq!(hiding.name, apart.name);
+        assert!(hiding.geometric_bounds().is_some(), "a writer places the name in the clipping path's box");
+    });
+    for (what, clip, cost) in [("live", live, once), ("apart", apart, region)] {
+        let shown = crate::clip_outline(&clip).is_some();
+        let art = Node::path(NodeId(906), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let masked = Node::new(NodeId(900), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+        let mut d = doc_with(masked.clone());
+        REPEATER_LEFT.with(|c| c.set(Some(cost)));
+        let out = bake(&d, None).unwrap();
+        assert!(!found(&out, &out.layers[0]), "{what}: one charge fits in the allowance");
+        let baked = out.node(NodeId(900)).unwrap();
+        assert_eq!(crate::clip_outline(&baked.children().unwrap()[0]).is_some(), shown, "{what}: the region");
+        REPEATER_LEFT.with(|c| c.set(Some(cost)));
+        let pieces = bake_pieces(&mut d, masked);
+        assert!(!found(&d, &pieces), "{what}: one charge fits in evaluated art too");
+    }
+    drop(budget);
+}
+
 /// `n` in an envelope, with or without Distort Pattern Fills.
 fn envelope(n: Node, distort_pattern_fills: bool) -> Node {
     Node::new(

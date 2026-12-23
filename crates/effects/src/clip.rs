@@ -137,11 +137,15 @@ pub(crate) fn clips_by_distorted_repeater(clip: &Node) -> bool {
 /// Clipping path `clip` of a clip group for an export to bake: [`with_clip_effects_applied`], or a
 /// path of the region the canvas clips to when it clips by a live object whose source has geometry
 /// effects. All evaluation of a clip that depends on a distorted Repeater shares the export's
-/// Repeater allowance. `None` when nothing changes it or the allowance refuses the evaluation.
+/// Repeater allowance. When such a clip has no region, it becomes a group of a guide the size of its
+/// box, which hides the clipped art as well, so the Repeater is not evaluated again to bake it. One
+/// with text wrap options keeps its members. `None` when nothing changes it or the allowance refuses
+/// the evaluation.
 pub(crate) fn clip_for_bake(clip: &Node) -> Option<Node> {
     use crate::bake::{can_charge_repeaters, charged_to_repeaters};
     use vectorcraft_doc::live::generation_refusals;
 
+    let distorted = clips_by_distorted_repeater(clip);
     let bake = || {
         let applied = with_clip_effects_applied(clip);
         let n = applied.as_ref().unwrap_or(clip);
@@ -149,9 +153,31 @@ pub(crate) fn clip_for_bake(clip: &Node) -> Option<Node> {
             return applied;
         }
         let before = generation_refusals();
-        crate::reshape::clip_region_path(n).filter(|_| generation_refusals() == before).or(applied)
+        let region = crate::reshape::clip_region_path(n);
+        if generation_refusals() != before {
+            return applied;
+        }
+        // Text wraps around the members themselves, so a clip with wrap options keeps them.
+        if region.is_none() && distorted && clip.extras().wrap.is_none() {
+            // A guide adds nothing to a region, and keeps the box that writers place the clipping
+            // path's name and other attributes in.
+            let guide = clip.geometric_bounds().map(|b| {
+                let mut guide = Node::path(clip.id, craft_geom::shapes::rectangle(b), Appearance::default());
+                if let NodeKind::Path { guide, .. } = &mut guide.kind {
+                    *guide = true;
+                }
+                std::sync::Arc::new(guide)
+            });
+            let mut hiding = clip.clone();
+            hiding.appearance = Default::default();
+            // These mark the first of the old members as one that is not measured.
+            (hiding.extras_mut().shaper, hiding.extras_mut().trace) = (None, None);
+            hiding.kind = NodeKind::Group { children: guide.into_iter().collect(), clip: false };
+            return Some(hiding);
+        }
+        region.or(applied)
     };
-    if clips_by_distorted_repeater(clip) && can_charge_repeaters() { charged_to_repeaters(bake) } else { bake() }
+    if distorted && can_charge_repeaters() { charged_to_repeaters(bake) } else { bake() }
 }
 
 /// `n`, the clipping path of a clip group, with the live geometry effects of everything it clips by

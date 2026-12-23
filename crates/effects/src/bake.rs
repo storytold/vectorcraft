@@ -922,24 +922,14 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         }
         let mut m = n.clone();
         // A clipping path takes the geometry effects in it as the canvas clips by it, those of a
-        // compound path's paths before the compound path's own ([`crate::clip::clip_for_bake`]);
-        // the pieces it is made of then get ids of their own.
+        // compound path's paths before the compound path's own ([`bake_clip`]).
         let clip = usize::from(n.clips());
         let baked: Vec<Arc<Node>> = ch
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                let baked = if i < clip {
-                    baked_with_lobes(|| {
-                        let a = crate::clip::clip_for_bake(c)?;
-                        let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
-                        fresh_ids(d, &mut a, &mut std::collections::HashSet::new());
-                        Some(a)
-                    })
-                } else {
-                    None
-                };
-                baked.or_else(|| one_deeper(|| bake_clip_fallback(d, c, i < clip))).map_or_else(|| c.clone(), Arc::new)
+                let baked = if i < clip { baked_with_lobes(|| bake_clip(d, c)) } else { one_deeper(|| bake_node(d, c)) };
+                baked.map_or_else(|| c.clone(), Arc::new)
             })
             .collect();
         if let Some(ch) = m.children_mut() {
@@ -1013,14 +1003,19 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
     Some(m)
 }
 
-/// Bake an original clipping path within the shared allowance when its container or live source
-/// can evaluate a distorted Repeater before the Repeater reaches `bake_object`.
-fn bake_clip_fallback(d: &mut Document, n: &Node, clipping: bool) -> Option<Node> {
-    if clipping && !is_distorted_repeater(n) && can_charge_repeaters() && crate::clip::clips_by_distorted_repeater(n) {
-        charged_to_repeaters(|| bake_node(d, n))
-    } else {
-        bake_node(d, n)
-    }
+/// Clipping path `c` of a clip group, one level below it, baked with the geometry effects in it
+/// applied first as the canvas clips by it ([`crate::clip::clip_for_bake`]); the pieces it is then
+/// made of get ids of their own. A clip that depends on a distorted Repeater is charged once for all
+/// of this, as the applied clip can still hold the Repeater. `None` when nothing changes it or the
+/// Repeater allowance refuses it.
+fn bake_clip(d: &mut Document, c: &Node) -> Option<Node> {
+    let mut bake = || {
+        let Some(a) = crate::clip::clip_for_bake(c) else { return one_deeper(|| bake_node(d, c)) };
+        let mut a = one_deeper(|| bake_node(d, &a)).unwrap_or(a);
+        fresh_ids(d, &mut a, &mut HashSet::new());
+        Some(a)
+    };
+    if can_charge_repeaters() && crate::clip::clips_by_distorted_repeater(c) { charged_to_repeaters(bake) } else { bake() }
 }
 
 /// Clip group or clipping layer `n` whose clipping path draws art that is not part of the region it
@@ -1036,8 +1031,8 @@ fn region_and_paint(n: &Node) -> Option<Node> {
 /// pieces copied from the source keep the source's ids until then). The pieces are baked with the
 /// ids the renderer draws them with: Random in a Transform effect takes its seed from the id. When
 /// `m` clips, its clipping path, unless it is type, first takes the geometry effects in it as the
-/// canvas clips by it ([`crate::clip::clip_for_bake`]), and one that draws art outside its region is
-/// separated from that art ([`region_and_paint`]).
+/// canvas clips by it ([`bake_clip`]), and one that draws art outside its region is separated from
+/// that art ([`region_and_paint`]).
 fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
     if let Some(separated) = region_and_paint(&m) {
         m = separated;
@@ -1049,10 +1044,8 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let applied = (i < clip).then(|| crate::clip::clip_for_bake(&c)).flatten();
-            let fallback = applied.is_none() && i < clip;
-            let c = applied.unwrap_or_else(|| Arc::unwrap_or_clone(c));
-            let mut c = one_deeper(|| bake_clip_fallback(d, &c, fallback)).unwrap_or(c);
+            let baked = if i < clip { bake_clip(d, &c) } else { one_deeper(|| bake_node(d, &c)) };
+            let mut c = baked.unwrap_or_else(|| Arc::unwrap_or_clone(c));
             fresh_ids(d, &mut c, &mut seen);
             Arc::new(c)
         })
