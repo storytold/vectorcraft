@@ -274,10 +274,11 @@ impl StrokeChange {
 }
 
 /// The largest weight or dash length the characters of `t` take in text space: [`crate::MAX_COORD`],
-/// or the largest one they already have, with room for its rounding.
+/// or the largest one they already have, with room for its rounding. A negative length, which a file
+/// can hold, counts by its magnitude, as [`StrokeChange::check_char_lengths`] compares it.
 fn char_length_limit(t: &TextObject) -> f64 {
     let lengths = t.runs.iter().flat_map(|r| r.style.stroke_dash.iter().flat_map(|d| d.pattern.iter().copied()).chain([r.style.stroke_width]));
-    lengths.fold(crate::MAX_COORD, f64::max) * (1.0 + 1e-8)
+    lengths.map(f64::abs).fold(crate::MAX_COORD, f64::max) * (1.0 + 1e-8)
 }
 
 /// Does a Stroke panel edit find nothing selected (and no `ids`)? It then sets up new art.
@@ -1254,6 +1255,9 @@ mod tests {
         assert_eq!(dash(3e6).char_scale(&scaled(8e6), "stroke.set").unwrap(), 0.5, "6,000,000 pt is under the dash it has");
         assert!(dash(5e6).char_scale(&scaled(8e6), "stroke.set").is_err(), "10,000,000 pt is over it");
         assert!(dash(3e6).char_scale(&scaled(4.0), "stroke.set").is_err(), "6,000,000 pt is over the fixed limit");
+        // A file can hold a negative length, which counts by its magnitude.
+        assert_eq!(dash(-4e6).char_scale(&scaled(-8e6), "stroke.set").unwrap(), 0.5, "the negative dash it has, given back");
+        assert!(dash(-5e6).char_scale(&scaled(-8e6), "stroke.set").is_err(), "-10,000,000 pt is over it");
     }
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
