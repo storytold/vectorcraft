@@ -192,10 +192,8 @@ fn type_in_a_named_font_is_not_kerned() {
 fn hand_spaced_letters_take_the_kerning_they_follow() {
     let set = "/SourceSans3-Regular findfont 50 scalefont setfont 10 20 moveto";
     let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: 50.0, ..Default::default() };
-    let laid = vectorcraft_text::layout(
-        vectorcraft_text::FontDb::global(),
-        &vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "AVAToYo", style),
-    );
+    let laid =
+        vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "AVAToYo", style));
     let kerned: Vec<f64> = laid.glyphs.iter().map(|g| g.advance).collect();
     let spaced = |moves: &[f64]| {
         let list: String = moves.iter().map(|m| format!("{m} ")).collect();
