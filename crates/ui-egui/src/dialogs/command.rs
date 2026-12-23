@@ -547,8 +547,8 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
     rows.retain(|row| match params.get(&row.key) {
         Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()) || is_step_value(command, &row.key),
         Some(Value::String(text)) => {
-            (STEP_TEXTS.contains(&row.key.as_str()) && !is_step_value(command, &row.key))
-                || (hex_rgb(text).is_some() && is_color_param(&row.key))
+            (is_step_text(command, &row.key) && !is_step_value(command, &row.key))
+                || (hex_rgb(text).is_some() && is_color_param(command, &row.key))
                 || choices(command, &row.key).is_some()
                 || is_text_flow(command, &row.key)
                 || rasterize_color_models(command, &row.key, setting.cmyk).is_some()
@@ -560,7 +560,7 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
         // Blend Options' `value` is a count of steps, except as a distance between them.
         let blend_steps = command == "object.blend.options" && row.key == "value" && units_of("value").is_none();
         let counts = blend_steps || STEP_COUNTS.contains(&row.key.as_str());
-        if let Some(count) = params.get(&row.key).and_then(Value::as_i64).filter(|_| counts) {
+        if let Some(count) = params.get(&row.key).and_then(form::whole_number).filter(|_| counts) {
             row.kind = ParamKind::int(None, None, count);
             return row;
         }
@@ -576,11 +576,23 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
     rows.into_iter().map(in_units).collect()
 }
 
-/// Whether `key` holds a color. A symbol, a swatch or a style can be named `#abcdef` too, and that text is its name.
-fn is_color_param(key: &str) -> bool {
+/// Whether `key` of `command` holds a color. A symbol, a swatch or a style can be named `#abcdef` too, and that text is
+/// its name, as is the new name of a graph design or a width profile. The value of an object's tag is no color either.
+fn is_color_param(command: &str, key: &str) -> bool {
+    match command {
+        "graph.design" | "stroke.widthProfile.rename" if key == "to" => return false,
+        "object.tag.add" | "object.tag.set" if key == "value" => return false,
+        _ => {}
+    }
     key == "color"
         || key.ends_with("Color")
         || matches!(key, "fill" | "stroke" | "hex" | "background" | "against" | "source" | "from" | "to" | "value")
+}
+
+/// Whether `key` of `command` holds text a person writes: one of [`STEP_TEXTS`], or the word that Check Spelling's
+/// Change All puts in place of each word.
+fn is_step_text(command: &str, key: &str) -> bool {
+    STEP_TEXTS.contains(&key) || (command == "text.spelling.change" && key == "to")
 }
 
 /// The params of a recorded step as its dialog reads them: a color recorded as its components is its `#rrggbb`.
@@ -873,7 +885,7 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
             param
         }
         // Text that reads as a color is still text.
-        Value::String(s) => match hex_rgb(s).filter(|_| !STEP_TEXTS.contains(&key)) {
+        Value::String(s) => match hex_rgb(s).filter(|_| !is_step_text(command, key)) {
             Some(rgb) => Param::new(key, label, ParamKind::color(Some(rgb))),
             None if s.contains('\n') => Param::new(key, label, ParamKind::text(s.clone())).multiline(4),
             None => Param::new(key, label, ParamKind::text(s.clone())),

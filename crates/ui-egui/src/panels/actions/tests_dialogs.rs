@@ -86,10 +86,18 @@ fn a_step_whose_params_only_name_objects_has_no_dialog() {
     app.ui.actions = ActionList::new();
     let link = json!({"id": 3, "side": "next", "neighbor": 12});
     let symbol = ("symbol.place", json!({"name": "#abcdef"}));
-    let steps = [("select.set", json!({"ids": [3], "group": 4})), ("shape.rectangle", rectangle), ("text.thread.setNeighbor", link), symbol];
+    let steps = [
+        ("select.set", json!({"ids": [3], "group": 4})),
+        ("shape.rectangle", rectangle),
+        ("text.thread.setNeighbor", link),
+        symbol,
+        ("graph.design", json!({"rename": "Mark", "to": "#abcdef"})),
+        ("stroke.widthProfile.rename", json!({"name": "Mine", "to": "#abcdef"})),
+        ("object.tag.set", json!({"id": 3, "tag": 0, "value": "#abcdef"})),
+    ];
     push_set(&mut app, "Set", vec![action("A", &steps)]);
     app.run(STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
-    assert_eq!(dialogs(&app, 0), [BTreeSet::from([1])], "a linked frame and a symbol's name are no values to change either");
+    assert_eq!(dialogs(&app, 0), [BTreeSet::from([1])], "a linked frame, a name and a tag's value are no values to change either");
     app.run(INCLUDE_STEPS, json!({"set": 0, "action": 0, "step": 0, "included": false})).unwrap();
     play_first(&mut app);
     assert_eq!(shown(&app, "width"), Some(30.0));
@@ -148,6 +156,20 @@ fn a_count_in_a_steps_dialog_takes_no_fraction() {
     assert!(takes_fraction("object.path.splitIntoGrid", grid, "gutter"));
     assert!(!takes_fraction("object.blend.options", json!({"spacing": "steps", "value": 3}), "value"));
     assert!(takes_fraction("object.blend.options", json!({"spacing": "distance", "value": 3}), "value"));
+    assert!(!takes_fraction("object.blend.options", json!({"spacing": "steps", "value": 3.0}), "value"), "3.0 is a count too");
+    assert!(takes_fraction("object.blend.options", json!({"spacing": "distance", "value": 3.0}), "value"));
+}
+
+/// A count recorded as 3.0 opens as the whole number 3, which its field takes.
+#[test]
+fn a_count_recorded_as_a_decimal_opens_as_a_whole_number() {
+    let (mut app, _) = app_with_three_moves();
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Set", vec![action("A", &[("object.blend.options", json!({"spacing": "steps", "value": 3.0}))])]);
+    step_dialog(&mut app, 0, true);
+    play_first(&mut app);
+    let fields = app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.json_fields()));
+    assert_eq!(fields.expect("the step's dialog is open")["value"].as_i64(), Some(3));
 }
 
 /// Text Flow of Area Type Options has its two choices in the step's dialog, also in a step that sets nothing else.
@@ -188,6 +210,23 @@ fn text_that_reads_as_a_color_stays_text_in_the_steps_dialog() {
     let state = app.session.active().unwrap();
     let vectorcraft_doc::NodeKind::Text(text) = &state.doc.node(state.selection.objects[0]).unwrap().kind else { panic!("no type selected") };
     assert_eq!(text.plain_text(), "plain words");
+}
+
+/// The word that Change All of Check Spelling puts in is text, also when it reads as a color.
+#[test]
+fn the_word_that_change_all_puts_in_can_be_changed_to_any_text() {
+    let (mut app, _) = app_with_three_moves();
+    let id = app.run("text.create", json!({"x": 1, "y": 2, "text": "teh cat"})).unwrap()["id"].as_u64().unwrap();
+    app.ui.actions = ActionList::new();
+    let change = json!({"to": "#abcdef", "words": [{"id": id, "start": 0, "end": 3}]});
+    push_set(&mut app, "Set", vec![action("A", &[("text.spelling.change", change)])]);
+    step_dialog(&mut app, 0, true);
+    play_first(&mut app);
+    set_dialog::<HostedParamDialog>(&mut app, "to", json!("the"));
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    let state = app.session.active().unwrap();
+    let vectorcraft_doc::NodeKind::Text(text) = &state.doc.node(vectorcraft_doc::NodeId(id)).unwrap().kind else { panic!("not a type object") };
+    assert_eq!(text.plain_text(), "the cat");
 }
 
 #[test]
