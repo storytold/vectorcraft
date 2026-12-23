@@ -1359,10 +1359,11 @@ fn clear_resolved_link_warnings(loaded: &mut Loaded) {
     if !loaded.warnings.iter().any(|w| matches!(w.as_str(), LINKED_PAGE_PICTURES | LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
         return;
     }
-    let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(&loaded.doc);
+    let shows = crate::cmd::links::linked_import_previews(&loaded.doc);
     loaded.warnings.retain(|w| match w.as_str() {
-        LINKED_PLACEHOLDERS => shows_placeholder,
-        LINKED_PAGE_PICTURES | LINKED_PREVIEWS => shows_preview,
+        LINKED_PLACEHOLDERS => shows.placeholder,
+        LINKED_PREVIEWS => shows.preview,
+        LINKED_PAGE_PICTURES => shows.page_picture,
         _ => true,
     });
 }

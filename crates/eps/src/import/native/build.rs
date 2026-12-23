@@ -234,15 +234,14 @@ fn take_type_proportions(setup: &mut vectorcraft_doc::DocSetup, texts: Option<&T
 
 /// Is nothing in `structure` waiting on the page: no object unread (the page's art takes its
 /// place), no placed file with another placement, no live envelope with the drawn art it replaced
-/// (the comparison with the page chooses between them), no linked image showing a placeholder or a
-/// preview where the page may have its pixels?
+/// (the comparison with the page chooses between them), no linked image showing a placeholder
+/// where the page has its pixels?
 fn nothing_waits_on_page(structure: &Structure) -> bool {
     structure.placeholders.is_empty()
         && structure.unread.is_empty()
         && structure.unread_elsewhere.is_empty()
         && structure.placed_elsewhere.is_empty()
         && structure.envelopes_drawn.is_empty()
-        && !structure.warnings.iter().any(|w| w == ai::LINKED_PREVIEWS)
 }
 
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those

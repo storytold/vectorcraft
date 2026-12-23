@@ -2821,27 +2821,41 @@ impl Resolved {
     }
 }
 
-/// Whether linked artwork still displays the importer's no-preview placeholder or a saved preview, respectively.
+/// What an import's linked artwork still displays in place of its files.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ImportPreviews {
+    /// The importer's no-preview placeholder.
+    pub placeholder: bool,
+    /// A preview saved in the file.
+    pub preview: bool,
+    /// The picture the file's page has.
+    pub page_picture: bool,
+}
+
+/// What the linked artwork of `d`, just imported, still displays in place of its files.
 /// Stored pattern, symbol, graph, mask and brush art count just as they do for link resolution.
-pub(crate) fn linked_import_previews(d: &Document) -> (bool, bool) {
-    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else { return (true, true) };
+pub(crate) fn linked_import_previews(d: &Document) -> ImportPreviews {
+    let Some(placeholder) = vectorcraft_doc::links::missing_placeholder() else {
+        return ImportPreviews { placeholder: true, preview: true, page_picture: true };
+    };
     let view = with_brush_art(d);
-    let mut shows_placeholder = false;
-    let mut shows_preview = false;
+    let mut shows = ImportPreviews::default();
     view.visit_stored(|n, _| {
-        if !(shows_placeholder && shows_preview)
+        if !(shows.placeholder && shows.preview && shows.page_picture)
             && let Some((_, key, placed)) = linked(n)
             && let Some(blob) = view.images.get(key)
             && blob.is_proxy()
         {
-            if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
-                shows_placeholder = true;
+            if placed.is_none() && vectorcraft_eps::is_page_picture(key) {
+                shows.page_picture = true;
+            } else if placed.is_none() && blob.bytes.as_slice() == placeholder.as_slice() {
+                shows.placeholder = true;
             } else {
-                shows_preview = true;
+                shows.preview = true;
             }
         }
     });
-    (shows_placeholder, shows_preview)
+    shows
 }
 
 /// The linked files of document `d`, just read and looking from `base`: those found unchanged are

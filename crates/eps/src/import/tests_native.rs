@@ -1693,6 +1693,96 @@ fn a_missing_linked_picture_keeps_its_preview_without_one_picture_of_its_own_on_
     }
 }
 
+/// Each image of a linked file is matched with the page on its own: one without a picture of its own
+/// there keeps the preview, and doesn't take the picture, or the soft mask, of another.
+#[test]
+fn a_missing_linked_picture_takes_no_page_picture_of_another_place() {
+    // The second one is off the page.
+    let one = linked_picture("");
+    let start = one.find("%AI5_BeginPlace").unwrap();
+    let end = one.find("%AI5_EndPlace\n").unwrap() + "%AI5_EndPlace\n".len();
+    let data = linked_picture(&one[start..end].replace("-7970 8070", "-7770 8070"));
+    let page = page_with_pictures([255, 0, 0], &[(30.0, 30.0)], true);
+    let (d, warnings, read) = crate::layered_ai(&private(&data), page, vec![], false, false, 1.0).unwrap();
+    assert!(read, "{warnings:?}");
+    let mut found = pictures(&d);
+    found.sort_by(|a, b| a.2.x0.total_cmp(&b.2.x0));
+    let [(Some(_), 20, _), (Some(_), 2, _)] = &found[..] else { panic!("{found:?} {warnings:?}") };
+    for note in [crate::LINKED_PAGE_PICTURES, crate::LINKED_PREVIEWS] {
+        assert!(warnings.iter().any(|w| w == note), "{warnings:?}");
+    }
+}
+
+/// A linked picture under an opacity mask of the layers doesn't take a page's picture with a soft
+/// mask, which may be the same one: it would cover the picture twice.
+#[test]
+fn a_masked_linked_picture_takes_no_page_picture_with_a_mask() {
+    let mask = "%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_1 g\n%_30 30 m\n%_30 70 L\n%_70 70 L\n%_70 30 L\n%_f\n%_X+\n%_(Art) ,\n\
+         %_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n";
+    for (mask, page_mask, taken) in [(mask, true, false), (mask, false, true), ("", true, true)] {
+        let mut page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], page_mask);
+        // The page's soft mask lets the whole picture show, as the layers' mask does.
+        let mut white = vec![];
+        image::GrayImage::from_pixel(10, 10, image::Luma([255])).write_to(&mut std::io::Cursor::new(&mut white), image::ImageFormat::Png).unwrap();
+        let mut alpha = None;
+        page.walk(|n| {
+            if let Some(NodeKind::Image(im)) = n.extras().mask.as_deref().map(|m| &m.art.kind) {
+                alpha = Some(im.key.clone())
+            }
+        });
+        if let Some(alpha) = alpha {
+            page.images.insert(alpha, vectorcraft_doc::ImageBlob::new("image/png", white));
+        }
+        let (d, warnings, read) = crate::layered_ai(&private(&linked_picture(mask)), page, vec![], false, false, 1.0).unwrap();
+        assert!(read, "{warnings:?}");
+        let mut masked = false;
+        d.visit_images(|n, im| masked |= im.link.is_some() && n.extras().mask.is_some());
+        assert!(masked != mask.is_empty() || !taken, "{warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w == crate::LINKED_PAGE_PICTURES), taken, "{warnings:?}");
+    }
+}
+
+/// Layers that need nothing but the pictures of their linked files from the page open alone, their
+/// images linked, when they don't draw as the page.
+#[test]
+fn layers_with_a_missing_linked_picture_open_alone_when_the_page_differs() {
+    let Some(family) = installed_family() else { return };
+    let doc = text_document(&[("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)]).replace("(Helvetica)", &format!("({family})"));
+    // [`native_with_text`] writes 60 characters a line: the end of the data, `~>`, isn't split.
+    let doc = if ascii85(doc.as_bytes()).len() % 60 == 1 { doc + "\n" } else { doc };
+    let one = linked_picture("");
+    let start = one.find("%AI5_BeginPlace").unwrap();
+    let end = one.find("%AI5_EndPlace\n").unwrap() + "%AI5_EndPlace\n".len();
+    // Its box's corner is the canvas point its pixels start at: the data gives one place.
+    let place = one[start..end].replace("-7970 8070] 8000 8000 8040 8040", "-8111.5 8311.5] 8141.5 8241.5 8181.5 8281.5");
+    let file = private(&native_with_text(&layer("Art", true, &(place + &text_object(0))), &doc));
+    let names = crate::NameEncoding::default();
+    let open = |page: Document| {
+        let Err(layers) = crate::ai_layers_alone(&file, &[(100.0, 100.0)], 1.0, names, Default::default()) else { panic!("opened without the page") };
+        let (d, notes, read) = crate::layered_ai_from(layers, page, vec![], false, false, 1.0, names).unwrap();
+        assert!(read, "{notes:?}");
+        (d, notes)
+    };
+    let (alone, notes) = open(pdf_part(80.0, 80.0));
+    assert!(matches!(&pictures(&alone)[..], [(Some(_), 2, _)]), "{notes:?}");
+    assert!(notes.iter().any(|n| n == crate::LINKED_PREVIEWS), "{notes:?}");
+    // A page that draws as those layers, with more pixels of the picture.
+    let mut page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], false);
+    let layer = page.layers[0].id;
+    let mut text = None;
+    alone.walk(|n| {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            text = Some(n.clone());
+        }
+    });
+    let mut text = text.expect("the type");
+    text.id = page.alloc_id();
+    page.insert(Some(layer), 1, text).unwrap();
+    let (d, notes) = open(page);
+    assert!(matches!(&pictures(&d)[..], [(Some(_), 20, _)]), "{notes:?}");
+    assert!(notes.iter().any(|n| n == crate::LINKED_PAGE_PICTURES), "{notes:?}");
+}
+
 /// A palette of `[None]` and White, and a color group `Inks` holding a spot color, Red ink.
 const PALETTE: &str =
     "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0 1 1 1 Xa\n(White)\nPc\n1 (Inks) 1 Pg\n0.06 0.98 1 0 (Red ink) 0 x\n(Red ink)\nPc\nPB\n%AI5_EndPalette\n";

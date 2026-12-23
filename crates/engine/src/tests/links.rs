@@ -2492,6 +2492,38 @@ fn a_missing_link_of_an_imported_file_shows_the_pdf_parts_copy_until_it_is_found
     }
 }
 
+/// A file with a linked picture that shows its PDF part's copy and one that shows its own preview
+/// says so of each only while its file is missing.
+#[test]
+fn the_notes_on_missing_links_follow_what_each_still_shows() {
+    use vectorcraft_eps::{LINKED_PAGE_PICTURES, LINKED_PREVIEWS};
+    use vectorcraft_testkit::ai;
+    let place = |name: &str, x: u32| {
+        format!(
+            "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 {x} 80] 0 0 600 300 4 4 0\n(/no/such/folder/src/{name})`\n\
+             %%IncludeFile:/no/such/folder/src/{name}\n%AI17_Begin_Content_if_version_gt:24 12\n%AI28_BeginPlacedRelativePath\n(src/)\n\
+             %AI28_EndPlacedRelativePath\n%AI17_Alternate_Content\n%AI17_End_Versioned_Content\n%AI26_BeginPlacedObjectPreview\n\
+             2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n"
+        )
+    };
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", &format!("{}{}", place("copy.png", 20), place("preview.png", 110))));
+    // The PDF part has pixels of the first, and draws the look of the second's preview.
+    let samples = "0f".repeat(38 * 150);
+    let page = format!("q 60 0 0 30 20 50 cm BI /W 300 /H 150 /CS /G /BPC 1 /F /AHx ID {samples}> EI Q 0.56 0.56 0.87 rg 110 50 60 30 re f");
+    for (there, want) in [(None, [true, true]), (Some("copy.png"), [false, true]), (Some("preview.png"), [true, false])] {
+        let dir = Folder::new("imported-mixed-previews");
+        std::fs::create_dir_all(dir.0.join("src")).unwrap();
+        let doc_path = dir.file("poster.ai");
+        write(&doc_path, &ai::ai(data.as_bytes(), &page));
+        if let Some(name) = there {
+            write(&dir.file(&format!("src/{name}")), &png(600, 300, RED));
+        }
+        let r = open(&mut session(), &doc_path);
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!([LINKED_PAGE_PICTURES, LINKED_PREVIEWS].map(|note| warnings.iter().any(|w| w == note)), want, "{there:?}: {r}");
+    }
+}
+
 /// A placed file of a `.ai` file whose folder moved with the document is found by the folder the
 /// file keeps relative to the document's (`src/`), and its link takes the size, modification time
 /// and hash of the file found there. Not found, the link keeps no such details.

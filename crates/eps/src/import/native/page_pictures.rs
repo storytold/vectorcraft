@@ -28,24 +28,39 @@ fn same_place(a: &Corners, b: &Corners) -> bool {
     a.iter().zip(b).all(|(a, b)| a.distance(*b) <= CORNER_REACH)
 }
 
-/// Every image under `nodes` that shows and prints, opacity-mask art left out.
-fn shown_images<'a>(nodes: &'a [Arc<Node>], out: &mut Vec<(&'a Node, &'a ImageObject)>) {
+/// What the key of a page's picture taken for a linked image ends with.
+const PAGE_PICTURE: &str = "-page";
+
+/// Is `key`, of a linked image an import just read, that of the page's picture of its file (see
+/// [`ai::LINKED_PAGE_PICTURES`]), and not of the preview the editing data keeps?
+pub fn is_page_picture(key: &str) -> bool {
+    key.ends_with(PAGE_PICTURE)
+}
+
+/// Every image under `nodes` that shows and prints, opacity-mask art left out, and whether an
+/// opacity mask (its own, or one of a group it is in) covers it; `masked` says so of `nodes`.
+fn shown_images<'a>(nodes: &'a [Arc<Node>], masked: bool, out: &mut Vec<(&'a Node, &'a ImageObject, bool)>) {
     for n in nodes.iter().filter(|n| n.visible) {
+        let masked = masked || n.extras().mask.as_deref().is_some_and(|m| !m.disabled);
         match &n.kind {
             NodeKind::Layer { printable: false, .. } => {}
-            NodeKind::Image(im) => out.push((&**n, &**im)),
-            _ => shown_images(n.children().map_or(&[], Vec::as_slice), out),
+            NodeKind::Image(im) => out.push((&**n, &**im, masked)),
+            _ => shown_images(n.children().map_or(&[], Vec::as_slice), masked, out),
         }
     }
 }
+
+/// A page's picture taken for a linked image: its key and its size in pixels.
+type Taken = (String, (u32, u32));
 
 /// The linked images of `doc` that show a preview take the pixels the page has of them, and stay
 /// linked, with those pixels as their preview. An image takes the page's picture that is at its
 /// place, or at the other place its data gives (`placed`: a move in the preview's pixels, kept
 /// right for the new ones), when there is one such picture with more pixels and no other image of
-/// the layers is there. The other images of the same file take it too. Those in `skip` keep their
-/// preview, as do images whose picture is in ink amounts, which a preview can't hold. `notes` then
-/// says which pictures the linked images show.
+/// the layers is there. Those in `skip` keep their preview, as do images whose picture is in ink
+/// amounts, which a preview can't hold, and masked ones whose picture is masked too: it may be the
+/// same mask, which would then cover them twice. `notes` then says which pictures the linked
+/// images show.
 pub(super) fn take_page_pictures(
     doc: &mut Document,
     frame: &Frame<'_>,
@@ -53,61 +68,71 @@ pub(super) fn take_page_pictures(
     skip: &BTreeSet<NodeId>,
     notes: &mut Vec<String>,
 ) {
-    let mut found: BTreeMap<String, (String, ImageBlob, (u32, u32))> = BTreeMap::new();
+    let mut found: BTreeMap<NodeId, Taken> = BTreeMap::new();
+    let mut blobs: BTreeMap<String, ImageBlob> = BTreeMap::new();
     {
         let mut layers = vec![];
-        shown_images(&doc.layers, &mut layers);
+        shown_images(&doc.layers, false, &mut layers);
         let previews =
             |n: &Node, im: &ImageObject| im.link.is_some() && !skip.contains(&n.id) && doc.images.get(&im.key).is_some_and(ImageBlob::is_proxy);
-        if !layers.iter().any(|(n, im)| previews(n, im)) {
+        if !layers.iter().any(|(n, im, _)| previews(n, im)) {
             return;
         }
         let moves: BTreeMap<NodeId, Affine> = placed.iter().copied().collect();
         let places: Vec<(Corners, Option<Corners>)> = layers
             .iter()
-            .map(|(n, im)| {
+            .map(|(n, im, _)| {
                 let elsewhere = moves.get(&n.id).map(|shift| corners(&ImageObject { xf: im.xf * *shift, ..(*im).clone() }, Affine::IDENTITY));
                 (corners(im, Affine::IDENTITY), elsewhere)
             })
             .collect();
         let areas: Vec<Rect> = frame.pages.iter().map(|(page, _)| *page).collect();
         let mut pictures = vec![];
-        shown_images(&frame.page.layers, &mut pictures);
-        let pictures: Vec<(&Node, &ImageObject, Corners)> = pictures
-            .into_iter()
-            .filter_map(|(n, im)| {
-                let (_, to_doc) = frame.pages.get(page_for(n.visual_bounds()?, &areas))?;
-                Some((n, im, corners(im, *to_doc)))
-            })
-            .collect();
+        shown_images(&frame.page.layers, false, &mut pictures);
         if layers.len().saturating_mul(pictures.len()) > MAX_PICTURE_PAIRS {
             return;
         }
         let at = |place: &(Corners, Option<Corners>), c: &Corners| same_place(&place.0, c) || place.1.as_ref().is_some_and(|p| same_place(p, c));
-        for ((_, im), place) in layers.iter().zip(&places).filter(|((n, im), _)| previews(n, im)) {
-            if found.contains_key(&im.key) {
-                continue;
-            }
-            let mut here = pictures.iter().filter(|(_, _, c)| at(place, c));
-            let (Some((picture, shown, c)), None) = (here.next(), here.next()) else { continue };
-            if places.iter().filter(|p| at(p, c)).count() != 1 {
-                continue;
-            }
+        // Each picture with its place and whether just one image of the layers is there.
+        let pictures: Vec<(&Node, &ImageObject, Corners, bool)> = pictures
+            .into_iter()
+            .filter_map(|(n, im, _)| {
+                let (_, to_doc) = frame.pages.get(page_for(n.visual_bounds()?, &areas))?;
+                let c = corners(im, *to_doc);
+                let alone = places.iter().filter(|p| at(p, &c)).count() == 1;
+                Some((n, im, c, alone))
+            })
+            .collect();
+        // The key of each picture (by its own key and its mask's) taken for a file, by its path.
+        let mut keys: BTreeMap<(&str, Option<&str>, &str), Option<String>> = BTreeMap::new();
+        for ((n, im, masked), place) in layers.iter().zip(&places).filter(|((n, im, _), _)| previews(n, im)) {
+            let mut here = pictures.iter().filter(|(_, _, c, _)| at(place, c));
+            let (Some((picture, shown, _, true)), None) = (here.next(), here.next()) else { continue };
             let Some(old) = doc.images.get(&im.key).and_then(|b| vectorcraft_doc::header_size(&b.bytes)) else { continue };
             if u64::from(shown.width) * u64::from(shown.height) <= u64::from(old.0) * u64::from(old.1) {
                 continue;
             }
-            let Some((blob, link)) = picture_blob(frame.page, picture, shown).zip(im.link.as_ref()) else { continue };
-            let key = ai::linked_key(&blob, &link.path);
-            found.insert(im.key.clone(), (key, blob, (shown.width, shown.height)));
+            let Some((alpha, link)) = picture_alpha(picture, shown).zip(im.link.as_ref()) else { continue };
+            if *masked && alpha.is_some() {
+                continue;
+            }
+            let key = keys.entry((&shown.key, alpha, &link.path)).or_insert_with(|| {
+                let blob = picture_blob(frame.page, &shown.key, alpha)?;
+                let key = format!("{}{PAGE_PICTURE}", ai::linked_key(&blob, &link.path));
+                blobs.insert(key.clone(), blob);
+                Some(key)
+            });
+            if let Some(key) = key {
+                found.insert(n.id, (key.clone(), (shown.width, shown.height)));
+            }
         }
     }
     if found.is_empty() {
         return;
     }
     let mut scales: BTreeMap<NodeId, (f64, f64)> = BTreeMap::new();
-    for root in doc.art_roots_mut() {
-        show_pictures(root, &found, skip, &mut scales);
+    for layer in &mut doc.layers {
+        show_pictures(layer, &found, &mut scales);
     }
     for (id, shift) in placed {
         if let Some((sx, sy)) = scales.get(id) {
@@ -116,40 +141,27 @@ pub(super) fn take_page_pictures(
             *shift = Affine::new([a, b, c, d, e / sx, f / sy]);
         }
     }
-    let taken: BTreeSet<String> = found.values().map(|(key, ..)| key.clone()).collect();
-    for (key, blob, _) in found.into_values() {
-        doc.images.entry(key).or_insert(blob);
-    }
+    doc.images.extend(blobs);
     let mut low = false;
-    doc.visit_images(|_, im| low |= im.link.is_some() && !taken.contains(&im.key) && doc.images.get(&im.key).is_some_and(ImageBlob::is_proxy));
+    doc.visit_images(|_, im| low |= im.link.is_some() && !is_page_picture(&im.key) && doc.images.get(&im.key).is_some_and(ImageBlob::is_proxy));
     if !low {
         notes.retain(|n| n != ai::LINKED_PREVIEWS);
     }
     notes.push(ai::LINKED_PAGE_PICTURES.to_string());
 }
 
-/// The linked images of the files `found` names (by the key of their preview) in `node` and
-/// everything in it show the page's picture, in the same place. `scales`: the size of each new
-/// pixel in the preview's.
-fn show_pictures(
-    node: &mut Arc<Node>,
-    found: &BTreeMap<String, (String, ImageBlob, (u32, u32))>,
-    skip: &BTreeSet<NodeId>,
-    scales: &mut BTreeMap<NodeId, (f64, f64)>,
-) {
+/// The images of `node` and everything in it that `found` names show the page's picture, in the
+/// same place. `scales`: the size of each new pixel in the preview's.
+fn show_pictures(node: &mut Arc<Node>, found: &BTreeMap<NodeId, Taken>, scales: &mut BTreeMap<NodeId, (f64, f64)>) {
     let mut holds = false;
-    vectorcraft_doc::swatches::walk_with_masks(node, &mut |n| {
-        holds |= matches!(&n.kind, NodeKind::Image(im) if im.link.is_some() && found.contains_key(&im.key));
-    });
+    node.walk(&mut |n| holds |= found.contains_key(&n.id));
     if !holds {
         return;
     }
     let n = Arc::make_mut(node);
     let id = n.id;
     if let NodeKind::Image(im) = &mut n.kind
-        && im.link.is_some()
-        && !skip.contains(&id)
-        && let Some((key, _, (w, h))) = found.get(&im.key)
+        && let Some((key, (w, h))) = found.get(&id)
     {
         let scale = (f64::from(im.width) / f64::from(*w), f64::from(im.height) / f64::from(*h));
         im.xf *= Affine::scale_non_uniform(scale.0, scale.1);
@@ -157,36 +169,35 @@ fn show_pictures(
         im.key.clone_from(key);
         scales.insert(id, scale);
     }
-    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        show_pictures(&mut mask.art, found, skip, scales);
-    }
     for child in n.children_mut().into_iter().flatten() {
-        show_pictures(child, found, skip, scales);
+        show_pictures(child, found, scales);
     }
 }
 
-/// The page's picture `im` (object `n` of `page`) as a linked image's preview: a PNG or JPEG as
-/// the page has it, or a PNG with the page's soft mask of it as its alpha. `None` for a picture
-/// that isn't one of them, that a paint colorizes, or whose mask isn't an image over it.
-fn picture_blob(page: &Document, n: &Node, im: &ImageObject) -> Option<ImageBlob> {
-    use craft_image_codecs::Format;
-    let blob = page.images.get(&im.key)?;
-    if !matches!(craft_image_codecs::detect(&blob.bytes), Some(Format::Png | Format::Jpeg)) || blob.cmyk().is_some() {
-        return None;
-    }
+/// The key of the image that is the soft mask of the page's picture `im` (object `n`), if it has
+/// one. `None` for a picture that a paint colorizes, or whose mask isn't an image over it.
+fn picture_alpha<'a>(n: &'a Node, im: &ImageObject) -> Option<Option<&'a str>> {
     let extras = n.extras();
     if extras.colorize.is_some() {
         return None;
     }
-    let (mime, bytes) = match extras.mask.as_deref() {
+    let Some(mask) = extras.mask.as_deref() else { return Some(None) };
+    let NodeKind::Image(alpha) = &mask.art.kind else { return None };
+    let over = !mask.invert && !mask.disabled && same_place(&corners(im, Affine::IDENTITY), &corners(alpha, Affine::IDENTITY));
+    over.then_some(Some(&alpha.key))
+}
+
+/// The picture `key` of `page` as a linked image's preview: a PNG or JPEG as the page has it, or a
+/// PNG with the image `alpha` as its alpha. `None` for a picture that isn't one of them.
+fn picture_blob(page: &Document, key: &str, alpha: Option<&str>) -> Option<ImageBlob> {
+    use craft_image_codecs::Format;
+    let blob = page.images.get(key)?;
+    if !matches!(craft_image_codecs::detect(&blob.bytes), Some(Format::Png | Format::Jpeg)) || blob.cmyk().is_some() {
+        return None;
+    }
+    let (mime, bytes) = match alpha {
         None => (blob.mime.clone(), blob.bytes.clone()),
-        Some(mask) => {
-            let NodeKind::Image(alpha) = &mask.art.kind else { return None };
-            if mask.invert || mask.disabled || !same_place(&corners(im, Affine::IDENTITY), &corners(alpha, Affine::IDENTITY)) {
-                return None;
-            }
-            ("image/png".into(), Arc::new(with_alpha(&blob.bytes, &page.images.get(&alpha.key)?.bytes)?))
-        }
+        Some(alpha) => ("image/png".into(), Arc::new(with_alpha(&blob.bytes, &page.images.get(alpha)?.bytes)?)),
     };
     Some(ImageBlob { mime, bytes: bytes.clone(), proxy: Some(bytes), file_font: Default::default() })
 }
