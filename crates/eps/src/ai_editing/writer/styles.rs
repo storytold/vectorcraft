@@ -8,7 +8,7 @@
 //! limit ([`Parsed`]).
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ pub(in crate::ai_editing) type StyledMap = HashMap<NodeId, Arc<Node>>;
 /// each of its patterns' tile art, by pattern name, that may be written with an art style, as
 /// [`styled_objects`] finds them on the layers. A definition's own objects outside its masks' art
 /// are not among them, and definitions without such objects are left out.
-pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (HashMap<String, StyledMap>, HashMap<String, StyledMap>) {
+pub(in crate::ai_editing) fn styled_definitions(doc: &Document) -> (BTreeMap<String, StyledMap>, BTreeMap<String, StyledMap>) {
     let symbols = doc.symbols.iter().map(|s| (s.name.clone(), styled_in(std::slice::from_ref(&s.art), false)));
     let patterns = doc.patterns.iter().map(|p| (p.name.clone(), styled_in(&p.art, false)));
     let kept = |(_, m): &(String, StyledMap)| !m.is_empty();

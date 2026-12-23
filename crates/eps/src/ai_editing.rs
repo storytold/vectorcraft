@@ -839,7 +839,8 @@ fn bake_styled_masks<'a>(doc: &Document, styled: impl Iterator<Item = &'a mut wr
         new
     }
     let mut objects: Vec<&mut Arc<Node>> = styled.flat_map(|m| m.values_mut()).collect();
-    // The order of the ids, as a map's own order changes from one save to the next.
+    // The order of the ids, as a map's own order changes from one save to the next. The sort is
+    // stable: objects with one id, in the art of several definitions, keep the order of `styled`.
     objects.sort_by_key(|n| n.id.0);
     let (mut seen, mut arts, mut held) = (HashSet::new(), HashSet::new(), vec![]);
     for n in &objects {

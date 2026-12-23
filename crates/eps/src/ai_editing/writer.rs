@@ -1,7 +1,7 @@
 //! The program's art and swatches (see [`super`] for the form).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -345,8 +345,8 @@ pub(super) struct Writer<'a> {
     /// may be written with an art style, by the symbol's or pattern's name
     /// ([`styles::styled_definitions`]). [`Self::define_symbol`] and [`Self::define_pattern`] write
     /// a definition's art with its own as [`Self::styled`].
-    pub(super) symbol_styled: HashMap<String, styles::StyledMap>,
-    pub(super) pattern_styled: HashMap<String, styles::StyledMap>,
+    pub(super) symbol_styled: BTreeMap<String, styles::StyledMap>,
+    pub(super) pattern_styled: BTreeMap<String, styles::StyledMap>,
     /// The art styles written ([`styles`]).
     styles: styles::Styles,
     /// An object's drawn look is being written: no object in it is written with a style, and its
@@ -481,8 +481,8 @@ impl<'a> Writer<'a> {
             root_entries: None,
             instance_entries: None,
             styled: HashMap::new(),
-            symbol_styled: HashMap::new(),
-            pattern_styled: HashMap::new(),
+            symbol_styled: BTreeMap::new(),
+            pattern_styled: BTreeMap::new(),
             styles: styles::Styles::default(),
             in_look: false,
             drawn: 0,
