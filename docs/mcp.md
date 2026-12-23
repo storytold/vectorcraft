@@ -15224,7 +15224,7 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   button comes up, whether Alt was down from the press or only partway through, and Escape still cancels it. It covers
   the drags that copy while Alt is down: moving or turning objects with the selection, shape, Rotate, Reflect, Scale and
   Shear tools and with the Perspective Selection tool, a perspective plane's objects, an artboard, a guide and a width
-  point.
+  point. Art dragged into another view of its document keeps a copy shown there or on its own canvas too.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve
