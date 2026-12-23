@@ -5,14 +5,15 @@ use std::sync::Arc;
 use craft_geom::BezPath;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
-use vectorcraft_doc::{AppearanceItem, BlendSpacing, BlendSpec, Document, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, BlendOrientation, BlendSpec, Document, Node, NodeKind, StrokeLayer, blend};
 
 use crate::stroke::without_lobe_fallback;
 
 /// How deep symbols and pattern tiles are followed into one another, as deep as exporters write them.
 const MAX_NEST: u32 = 8;
 /// The objects that [`art_draws`] and [`crate::raster_effects_draw`] may look at in one export, with
-/// the objects and anchors of the brush pieces made for them. Art past them counts as drawing.
+/// the objects and anchors of the brush pieces made for them and of the art those are made of. Art
+/// past them counts as drawing.
 pub const MAX_LOOKED_AT: usize = 100_000;
 
 /// The art of a stroke's brush: the pieces it draws along a path, or without a path the art they are
@@ -57,8 +58,9 @@ struct Drawn<'a> {
     nest: u32,
     /// Objects left to look at.
     left: &'a mut usize,
-    /// Inside a pattern's tile or a live object, which draws its art in other places and sizes. A
-    /// brush that places no copy on a path can place one on the path moved or enlarged.
+    /// Inside a pattern's tile or a live object, which draws its art in other places and sizes (a
+    /// blend without a spine draws its keys in place). A brush can place copies on the path moved
+    /// or enlarged that it doesn't place on the path here.
     in_copies: bool,
     /// Inside the art of a brush, whose own brushed strokes are left to its pieces.
     in_brush: bool,
@@ -74,6 +76,21 @@ impl<'a> Drawn<'a> {
         let left = self.left.checked_sub(count);
         *self.left = left.unwrap_or(0);
         left.is_some()
+    }
+
+    /// Take the objects and anchors of `art`, masks included, off what is left to look at, up to
+    /// where nothing is left; `false` when nothing is.
+    fn take_art(&mut self, art: &[Node]) -> bool {
+        let mut stack: Vec<&Node> = art.iter().collect();
+        while let Some(n) = stack.pop() {
+            let anchors: usize = n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum());
+            if !self.take(1 + anchors) {
+                return false;
+            }
+            stack.extend(n.children().into_iter().flatten().map(Arc::as_ref));
+            stack.extend(n.extras().mask.as_ref().map(|m| m.art.as_ref()));
+        }
+        *self.left > 0
     }
 
     fn node(&mut self, n: &Node, force: bool) -> bool {
@@ -131,11 +148,21 @@ impl<'a> Drawn<'a> {
                 self.in_copies = outer;
                 draws
             }
+            NodeKind::Blend { children, spec } => {
+                // The keys are drawn where they are, unless the blend places them along a spine.
+                let placed = spec.orientation == BlendOrientation::AlignToPath || (spec.spine.is_some() && !spec.no_spine);
+                let outer = self.in_copies;
+                self.in_copies = outer || placed;
+                let keys_draw = children.iter().any(|c| self.node(c, false));
+                self.in_copies = true;
+                let draws = keys_draw || self.steps_draw(children, spec);
+                self.in_copies = outer;
+                draws
+            }
             // What live objects are made of, not their art, which can be much more.
-            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
+            NodeKind::Envelope { .. } | NodeKind::Mesh(_) | NodeKind::PlacedDocument(_) | NodeKind::Intertwine { .. } => {
                 let outer = std::mem::replace(&mut self.in_copies, true);
-                let draws = n.children().is_none_or(|children| children.iter().any(|c| self.node(c, false)))
-                    || matches!(&n.kind, NodeKind::Blend { children, spec } if self.steps_draw(n, children, spec));
+                let draws = n.children().is_none_or(|children| children.iter().any(|c| self.node(c, false)));
                 self.in_copies = outer;
                 draws
             }
@@ -144,29 +171,58 @@ impl<'a> Drawn<'a> {
 
     /// Do steps between the blend keys `keys` draw? They can where no key does: steps between hidden
     /// keys are visible, and a key can give them its paint and the other its opacity. A step takes
-    /// what it draws from the nearer key or from between the two, so where `spec` can give more than
-    /// one step, one nearer each key is looked at, not all of them. The anchors of the keys count as
-    /// looked at for each step.
-    fn steps_draw(&mut self, blend: &Node, keys: &[Arc<Node>], spec: &BlendSpec) -> bool {
+    /// its shape and its colors each from the nearer key or from between the two, and easing and a
+    /// color shift can put either nearer one key at another step. So the first and the last step are
+    /// looked at for each way the steps between two keys are nearer them: a blend inside a key makes
+    /// its most steps at the largest or the smallest copy. Where the steps are placed and where
+    /// their contours start are left out. The objects and anchors of the keys count as looked at once,
+    /// and again for each step looked at.
+    fn steps_draw(&mut self, keys: &[Arc<Node>], spec: &BlendSpec) -> bool {
         if keys.len() < 2 {
             return false;
         }
-        let mut anchors = 0;
-        for key in keys {
-            key.walk(&mut |n| anchors += n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
-        }
-        if !self.take(anchors.saturating_mul(2)) {
+        let sizes: Vec<usize> = keys
+            .iter()
+            .map(|key| {
+                let mut size = key.count_with_masks();
+                key.walk(&mut |n| size += n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
+                size
+            })
+            .collect();
+        if !self.take(sizes.iter().sum()) {
             return true;
         }
-        let spec = match (vectorcraft_doc::blend::blend_steps_made(blend), spec.spacing) {
-            // Keys nearer than the distance between steps have none.
-            (0, _) => return false,
-            (1, _) | (_, BlendSpacing::Steps(0 | 1)) => spec.clone(),
-            _ => BlendSpec { spacing: BlendSpacing::Steps(2), ease: Default::default(), color_shift: 0.0, ..spec.clone() },
-        };
-        let blend = Node::new(NodeId(0), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
-        let Some((art, _)) = crate::expanded_live_group_charged(Some(self.doc), &blend, self.left) else { return true };
-        art.children().into_iter().flatten().any(|c| self.node(c, false))
+        // Steps are eased only along a line they can be placed on, as when the blend is drawn.
+        let eased = spec.eases_along_spine() && blend::blend_layout_line(keys, spec).is_some_and(|line| blend::Spine::has_length(&line));
+        // Keys nearer than the distance between steps have none.
+        for ((pair, sizes), count) in keys.windows(2).zip(sizes.windows(2)).zip(blend::blend_steps(keys, spec)) {
+            let [a, b] = pair else { continue };
+            let mut ends: Vec<[(f64, f64); 2]> = vec![];
+            for i in 1..=count {
+                let u = i as f64 / (count + 1) as f64;
+                let step = (if eased { spec.ease.apply(u) } else { u }, spec.color_position(u));
+                let nearer = |(shape, colors): (f64, f64)| (shape < 0.5, colors < 0.5);
+                match ends.iter_mut().find(|[first, _]| nearer(*first) == nearer(step)) {
+                    Some([_, last]) => *last = step,
+                    None => ends.push([step, step]),
+                }
+            }
+            let steps: Vec<(f64, f64)> =
+                ends.into_iter().flat_map(|[first, last]| std::iter::once(first).chain((last != first).then_some(last))).collect();
+            if steps.is_empty() {
+                continue;
+            }
+            // Measuring the keys for steps drawn as rings costs far more than looking at the steps.
+            let measured = if spec.rings { MAX_LOOKED_AT / 20 } else { 0 };
+            if !self.take(sizes.iter().sum::<usize>().saturating_mul(steps.len()).saturating_add(measured)) {
+                return true;
+            }
+            let between = blend::Lerp::new(a, b, (None, None)).with_rings(spec.rings);
+            if steps.into_iter().any(|(shape, colors)| self.node(&between.at_eased(shape, colors), false)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Does `item`, a fill or stroke of `n`, draw?
@@ -200,8 +256,10 @@ impl<'a> Drawn<'a> {
     }
 
     /// Does the brush of `st`, a stroke of `n`, draw any of its art `art`? The pieces are made only
-    /// when the art they are made of draws, and count as drawing when there are more than may be
-    /// looked at. On type the brush counts as placing it.
+    /// when the art they are made of draws, and count as drawing when they or that art are more than
+    /// may be looked at. On type the brush counts as placing it, and so it does inside a tile or a
+    /// live object ([`Self::in_copies`]): the pieces on the path moved or enlarged can be others than
+    /// those on the path here.
     fn brush_draws(&mut self, n: &Node, st: &StrokeLayer, art: &[Node]) -> bool {
         self.in_brush = true;
         let draws = art.iter().any(|a| self.node(a, true));
@@ -209,15 +267,16 @@ impl<'a> Drawn<'a> {
         if !draws {
             return false;
         }
-        if *self.left == 0 {
+        if self.in_copies || *self.left == 0 {
+            return true;
+        }
+        // Placing the pieces measures all of the art, however little of it was looked at above.
+        if !self.take_art(art) {
             return true;
         }
         let Some(pieces) = item_path(n).and_then(|path| (self.brush_art)(Some(&path), st, self.left)) else { return true };
         if *self.left == 0 {
             return true;
-        }
-        if pieces.is_empty() {
-            return self.in_copies;
         }
         pieces.iter().any(|piece| self.node(piece, true))
     }
