@@ -9449,7 +9449,8 @@ list (what dragging a style in the panel does). `graphicStyle.duplicate {name}` 
 of the list, named `<name> copy` (`<name> copy 2` and so on when that is taken), with no object linked to it; the
 panel menu's Duplicate Graphic Style and a style dropped on the panel's New Graphic Style button run it.
 `graphicStyle.rename {name, to}` renames a style in one undo step; an empty name and a name another style has return an
-error, and the name the style already has, with or without spaces around it, changes nothing and records no undo step.
+error. Spaces around `to` are removed, and a `to` that is the style's name before or after that changes nothing and
+records no undo step.
 `graphicStyle.delete {name}` or `{names}` deletes styles in one undo step; objects linked to them keep their look and
 are no longer linked. The panel's Delete Graphic Style button and menu item, and a style dropped on the button, run it
 after asking; Alt held on the button, or on the drop, deletes without asking. Override Character Color (`graphicStyle.setOptions
