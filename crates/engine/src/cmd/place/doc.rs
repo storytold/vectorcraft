@@ -22,7 +22,8 @@
 //!   box in the order of their anchors, each from a new paragraph and without blank paragraphs at
 //!   its end ([`boxes`]). A text box anchored in hidden or deleted text or in a field's
 //!   instructions is left out with them; one in a group has no anchor of its own and is always
-//!   placed. When the text boxes can't be read, the main text is placed without them. This order is
+//!   placed. A text box whose anchor can't be read is placed after those with one, with a warning.
+//!   When the text boxes can't be read, the main text is placed without them. These rules are
 //!   VectorCraft's own.
 //! - Character formatting: the font (`sprmCRgFtc0`, named by the font table SttbfFfn), the size,
 //!   bold, italic, underline (every style but none), strikethrough and double strikethrough, all
@@ -1253,6 +1254,8 @@ struct Seen {
     text_boxes: bool,
     /// Text boxes anchored in text that is left out.
     hidden_boxes: bool,
+    /// Text boxes whose text was placed though their anchor could not be read.
+    unread_anchors: bool,
     /// Text boxes that could not be read.
     unread_boxes: bool,
 }
@@ -1346,7 +1349,7 @@ impl<'a> Reader<'a> {
         while start < text.len() && !self.full {
             let text_box = self.boxes.get(boxes_read).filter(|b| b.at == start).map(|b| b.shown);
             if text_box.is_some() {
-                self.end_story(boxes_read > 0);
+                self.end_story(boxes_read.checked_sub(1));
                 boxes_read += 1;
             }
             let story_end = self.boxes.get(boxes_read).map_or(text.len(), |b| b.at);
@@ -1410,7 +1413,7 @@ impl<'a> Reader<'a> {
             start = end;
         }
         if boxes_read > 0 {
-            self.end_story(true);
+            self.end_story(Some(boxes_read - 1));
         }
         Ok(())
     }
@@ -1469,10 +1472,10 @@ impl<'a> Reader<'a> {
         (restyled, base)
     }
 
-    /// Ends the story being read, the main text or (`text_box`) a text box: its open fields and
-    /// cells end with it, the blank paragraphs at its end are dropped, and the next story starts a
-    /// paragraph.
-    fn end_story(&mut self, text_box: bool) {
+    /// Ends the story being read, the main text or the text box at `text_box` in the text boxes: its
+    /// open fields and cells end with it, the blank paragraphs at its end are dropped, and the next
+    /// story starts a paragraph.
+    fn end_story(&mut self, text_box: Option<usize>) {
         // A field still in its instructions has no result.
         self.seen.unread_fields |= self.in_instructions > 0;
         self.fields.clear();
@@ -1511,7 +1514,10 @@ impl<'a> Reader<'a> {
         } else {
             self.pending = Some(last);
         }
-        self.seen.text_boxes |= text_box && !blank;
+        if let Some(text_box) = text_box.and_then(|i| self.boxes.get(i)).filter(|_| !blank) {
+            self.seen.text_boxes = true;
+            self.seen.unread_anchors |= text_box.unread_anchor;
+        }
         self.story = StoryStart {
             spans: self.spans.len(),
             last: self.spans.last().map_or(0, |(s, _)| s.len()),
@@ -1730,6 +1736,9 @@ impl<'a> Reader<'a> {
         if self.seen.hidden_boxes {
             out.push("the Word document's text boxes anchored in hidden or deleted text or in a field's instructions were left out".to_string());
         }
+        if self.seen.unread_anchors {
+            out.push("the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included".to_string());
+        }
         let names = ["footnotes", "headers and footers", "comments", "endnotes", "text boxes"];
         let [ftn, hdd, atn, edn, _, hdr_txbx] = fib.stories;
         // The headers and footers take their text boxes with them.
@@ -1843,7 +1852,7 @@ mod tests {
             for (text, chars) in story {
                 text.chars().for_each(|c| r.character(c, *chars, false));
             }
-            r.end_story(true);
+            r.end_story(None);
             sizes.push((r.spans.iter().map(|(s, _)| s.as_str()).collect::<String>(), r.len));
         }
         assert_eq!(sizes, [("a".to_string(), 1), ("a".to_string(), 1), ("a\né".to_string(), 4)]);

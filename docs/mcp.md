@@ -17408,10 +17408,15 @@ text is read, then the text of its text boxes, each from a new paragraph after t
 anchors (text boxes in a group have none of their own and come last); table cells are separated by tabs and each row is
 a paragraph, and a field places as its result. Hidden and deleted text, field instructions, pictures and embedded
 objects, headers, footers, notes and comments are left out, and so are a text box anchored in text that is left out and
-text boxes that can't be read. `warnings` names each kind of content left out or changed once (pictures and objects,
-fields, tracked changes, tables, text boxes, and the other stories the document has); a field with no result is left out
-with its own warning. A document last saved with fast save places as it was last saved, with the formatting its piece
-table gives the changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
+text boxes that can't be read. A text box whose anchor can't be read is placed after the others, in the order the
+document lists them, even when it is anchored in hidden or deleted text, and a warning says so. That holds for every text
+box when the list of anchors has a wrong size or is missing though the main text has anchors, and otherwise for the text
+boxes whose own entry gives a position that holds no anchor; anchors in placed text that no text box takes count as
+pictures. `warnings` names each kind of
+content left out or changed once (pictures and objects, fields, tracked changes, tables, text boxes, and the other
+stories the document has); a field with no result is left out with its own warning. A document last saved with fast save
+places as it was last saved, with the formatting its piece table gives the changed text. Documents saved by Word 6.0 or
+Word 95 and encrypted or password-protected documents
 are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
 16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
 property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties

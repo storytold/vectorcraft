@@ -1345,7 +1345,24 @@ fn a_doc_text_box_takes_its_first_anchor_and_none_from_a_damaged_list_of_anchors
     // With a byte too many, the same list gives no anchors: both text boxes place, in the order they
     // are listed, and the shown anchor counts as a picture.
     let pictures = "the Word document's pictures and embedded objects were left out";
-    assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![0])), ("ab\np\nq".into(), json!([pictures, after])));
+    let unread = "the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included";
+    assert_eq!(place(&doc(vec![(1, 2), (3, 1)], vec![0])), ("ab\np\nq".into(), json!([pictures, after, unread])));
+    // No list at all does the same.
+    assert_eq!(place(&doc(vec![], vec![])), ("ab\np\nq".into(), json!([pictures, after, unread])));
+    // An entry whose position holds no anchor (the "b" at 2, or past the main text) leaves its own
+    // shape without one, and shape 1's hidden anchor at 3 still leaves its text box out.
+    for anchors in [vec![(2, 2), (3, 1)], vec![(3, 1), (9, 2)]] {
+        assert_eq!(place(&doc(anchors.clone(), vec![])), ("ab\nq".into(), json!([pictures, after, hidden, unread])), "{anchors:?}");
+    }
+    // Such an entry of a shape that is no text box changes nothing for the text boxes.
+    assert_eq!(place(&doc(vec![(1, 2), (2, 3), (3, 1)], vec![])), ("ab\nq".into(), json!([after, hidden])));
+    // A main text with no anchors: a list that names one for shape 1 is damaged, no list is not.
+    let plain = |anchors| Word97 { pieces: vec![("a-b-\rp\rq\r\r", true)], chpx: vec![], ..doc(anchors, vec![]) };
+    assert_eq!(place(&plain(vec![(1, 1)])), ("a-b-\np\nq".into(), json!([after, unread])));
+    assert_eq!(place(&plain(vec![])), ("a-b-\np\nq".into(), json!([after])));
+    // A blank text box whose anchor can't be read places nothing, so no warning says it was placed.
+    let blank = Word97 { pieces: vec![("a\u{8}b\u{8}\r \r \r\r", true)], ..doc(vec![], vec![]) };
+    assert_eq!(place(&blank), ("ab".into(), json!([pictures])));
 }
 
 #[test]
