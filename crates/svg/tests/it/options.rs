@@ -1,7 +1,9 @@
 //! SVG Options across each other: every styling, id mode and tspan mode reads back, and linked
 //! images are named after their bytes (and are formats browsers show).
 
-use craft_geom::{Affine, Point, Rect, shapes};
+use std::sync::Arc;
+
+use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Document, ImageBlob, ImageObject, Node, NodeKind, TextKind, TextObject, TextRun};
 use vectorcraft_svg::{ExportOptions, ImageMode, ObjectIds, Styling, export, export_full, import};
@@ -110,23 +112,37 @@ fn cmyk_tiffs_are_written_as_png() {
     assert!(linked.linked[0].name.ends_with(".png"), "{}", linked.linked[0].name);
 }
 
-/// Internal CSS also writes each `fill` as a presentation attribute, which the style rules
-/// override: a reader that skips `<style>` leaves an unfilled shape unpainted and paints a filled
-/// one in its colour, not in the initial black fill, and a reader of the style sheet draws what
-/// presentation attributes draw (#10564).
+/// Internal CSS also writes the fill and stroke as presentation attributes, which the style rules
+/// override: a reader that skips `<style>` leaves an unfilled shape and a hole unpainted, draws
+/// strokes, and paints a filled shape in its color and opacity, not in the initial opaque black
+/// fill. A reader of the style sheet draws what presentation attributes draw (#10564).
 #[test]
-fn internal_css_fills_read_without_the_style_sheet() {
+fn internal_css_paint_reads_without_the_style_sheet() {
     use craft_svg::tree::draw::resvg;
     use vectorcraft_doc::{FillLayer, StrokeLayer};
     let mut d = Document::new(100.0, 100.0);
     let l = d.layers[0].id;
-    let outline =
-        Appearance { items: vec![AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 4.0))], ..Default::default() };
-    let red = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb8(255, 0, 0))))], ..Default::default() };
-    for (r, a) in [(Rect::new(10.0, 10.0, 60.0, 60.0), outline), (Rect::new(70.0, 70.0, 90.0, 90.0), red)] {
+    let stroke = StrokeLayer { opacity: 0.5, ..StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 6.0) };
+    let outline = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() };
+    let filled = |color: Color, opacity: f32| {
+        let fill = FillLayer { opacity, ..FillLayer::new(Paint::solid(color)) };
+        Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }
+    };
+    // The stroke is under the fill, which covers its inner half (`paint-order`).
+    let mut red = filled(Color::rgb8(255, 0, 0), 1.0);
+    red.items.insert(0, AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb8(0, 0, 255)), 6.0)));
+    let faded = filled(Color::rgb8(255, 0, 0), 0.25);
+    for (r, a) in [(Rect::new(10.0, 10.0, 60.0, 60.0), outline), (Rect::new(70.0, 70.0, 90.0, 90.0), red), (Rect::new(70.0, 10.0, 90.0, 30.0), faded)]
+    {
         let n = Node::path(d.alloc_id(), shapes::rectangle(r), a);
         d.insert(Some(l), usize::MAX, n).unwrap();
     }
+    // A green frame: both rectangles run the same way, so only the even-odd rule leaves the hole.
+    let children = [Rect::new(10.0, 70.0, 40.0, 95.0), Rect::new(18.0, 76.0, 32.0, 89.0)]
+        .map(|r| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::default())));
+    let mut frame = Node::new(d.alloc_id(), NodeKind::Compound { children: children.to_vec(), rule: FillRule::EvenOdd });
+    frame.appearance = filled(Color::rgb8(0, 255, 0), 1.0).into();
+    d.insert(Some(l), usize::MAX, frame).unwrap();
     let render = |svg: &str| {
         let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).expect("parse");
         let mut pm = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
@@ -141,7 +157,16 @@ fn internal_css_fills_read_without_the_style_sheet() {
     let [r, g, b] = at(&bare, 35, 35);
     assert!(r > 240 && g > 240 && b > 240, "the unfilled shape stays unpainted: {:?}", [r, g, b]);
     let [r, g, b] = at(&bare, 80, 80);
-    assert!(r > 200 && g < 60 && b < 60, "the filled shape keeps its colour: {:?}", [r, g, b]);
+    assert!(r > 200 && g < 60 && b < 60, "the filled shape keeps its color: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 80, 20);
+    assert!(r > 200 && g > 150 && b > 150, "the faded fill keeps its opacity: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 14, 82);
+    assert!(r < 60 && g > 200 && b < 60, "the frame keeps its color: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 25, 82);
+    assert!(r > 240 && g > 240 && b > 240, "the frame's hole stays unpainted: {:?}", [r, g, b]);
+    let [r, g, b] = at(&bare, 10, 35);
+    assert!(b > 240 && r > 90 && r < 165 && g > 90 && g < 165, "the faded stroke is drawn: {:?}", [r, g, b]);
     let plain = render(&export(&d, &ExportOptions::default()));
-    assert_eq!(render(&css).data(), plain.data(), "with the style sheet, the picture presentation attributes give");
+    assert!(bare.data() == plain.data(), "without the style sheet, the picture presentation attributes give");
+    assert!(render(&css).data() == plain.data(), "with the style sheet, the picture presentation attributes give");
 }

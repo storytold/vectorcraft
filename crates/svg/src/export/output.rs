@@ -417,12 +417,17 @@ impl Writer<'_> {
             Styling::InlineStyle => format!(" style=\"{}\"", xml_escape(&css::declarations(props))),
             Styling::StyleEntities => format!(" style=\"&st{};\"", self.class(css::declarations(props))),
             Styling::InternalCss => {
-                // `fill` also as a presentation attribute, which any style rule overrides: a reader
-                // that skips `<style>` otherwise paints the shape in the initial black fill, an unfilled
-                // shape included (#10564).
-                let fill = props.iter().find(|(k, _)| *k == "fill").map(|(_, v)| format!(" fill=\"{}\"", xml_escape(v))).unwrap_or_default();
+                // The fill and stroke are also presentation attributes, which the style rule overrides
+                // (https://www.w3.org/TR/SVG11/styling.html#UsingPresentationAttributes). A reader
+                // that skips `<style>` otherwise takes their initial values: an opaque black fill
+                // under the nonzero rule, also in unfilled shapes and holes, and no stroke (#10564).
+                let paint: String = props
+                    .iter()
+                    .filter(|(k, _)| k.starts_with("fill") || k.starts_with("stroke") || *k == "paint-order")
+                    .map(|(k, v)| format!(" {k}=\"{}\"", xml_escape(v)))
+                    .collect();
                 let i = self.class(css::declarations(props));
-                format!("{fill} class=\"{}-{i}\"", super::CLASS_PREFIX_SLOT)
+                format!("{paint} class=\"{}-{i}\"", super::CLASS_PREFIX_SLOT)
             }
         }
     }
