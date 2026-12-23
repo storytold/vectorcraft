@@ -211,6 +211,114 @@ fn print_lengths_show_and_take_the_documents_general_unit() {
 }
 
 #[test]
+fn paper_shows_and_takes_millimeters_or_inches_in_a_document_in_points_or_pixels() {
+    use craft::i18n::{Measurement, Region};
+    use vectorcraft_doc::Unit;
+
+    use super::print::paper_unit_of;
+
+    for general in [Unit::Points, Unit::Pixels] {
+        assert_eq!(paper_unit_of(general, Measurement::Metric), Unit::Millimeters);
+        assert_eq!(paper_unit_of(general, Measurement::Us), Unit::Inches);
+        // The dialog shows the unit of the system these tests run on.
+        let paper = paper_unit_of(general, Region::system().measurement);
+        let (mut app, _) = app();
+        app.run("document.setUnits", json!({"units": general.label()})).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "media", json!("custom"));
+        set(&mut app, "width", json!(10.0 * paper.points()));
+        let texts = window_texts(&mut app);
+        let shown = format!("10 {}", paper.suffix());
+        assert!(texts.iter().any(|(t, _)| *t == shown), "Width shows {shown} in a document in {}: {texts:?}", general.label());
+        // A number typed into Width is read in that unit too.
+        press_control(&mut app, json!({"name": "Width", "index": 0}));
+        call(&mut app, "ui.text", json!({"text": "20"}));
+        call(&mut app, "ui.key", json!({"key": "Tab"}));
+        let width = fields(&app)["width"].as_f64().unwrap();
+        assert!((width - 20.0 * paper.points()).abs() < 1e-6, "20 {} is stored as {width} pt", paper.suffix());
+    }
+}
+
+/// One arrow press in a length adds one step of the unit it shows: a millimeter where it shows millimeters and a
+/// sixteenth of an inch where it shows inches, not a whole inch.
+#[test]
+fn an_arrow_press_steps_a_length_by_a_millimeter_or_a_sixteenth_of_an_inch() {
+    use vectorcraft_doc::Unit;
+
+    use super::print::length_step;
+
+    for (unit, step) in [(Unit::Millimeters, 1.0), (Unit::Centimeters, 0.1), (Unit::Inches, 0.0625), (Unit::Points, 1.0)] {
+        assert!((length_step(unit) - step).abs() < 1e-9, "{}: {}", unit.label(), length_step(unit));
+    }
+    // The document's unit picks the dialog's.
+    for (units, points) in [("mm", 72.0 / 25.4), ("inches", 72.0 / 16.0)] {
+        let (mut app, _) = app();
+        app.run("document.setUnits", json!({ "units": units })).unwrap();
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        set(&mut app, "media", json!("custom"));
+        set(&mut app, "width", json!(360.0));
+        press_control(&mut app, json!({"name": "Width", "index": 0}));
+        call(&mut app, "ui.key", json!({"key": "ArrowUp"}));
+        let added = fields(&app)["width"].as_f64().unwrap() - 360.0;
+        assert!((added - points).abs() < 1e-3, "one press in {units} adds {points} pt, not {added} pt");
+    }
+}
+
+/// The Units row beside Size shows every length in the unit chosen there, points included, and a bare number typed
+/// into a length is read in it.
+#[test]
+fn the_units_beside_size_show_and_take_lengths_in_points_again() {
+    let (mut app, _) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "media", json!("custom"));
+    set(&mut app, "width", json!(612.0));
+    for (unit, shown) in [("Points", "612 pt"), ("Inches", "8.5 in"), ("Millimeters", "215.9 mm")] {
+        set(&mut app, "__units", json!(unit));
+        pump(&mut app);
+        let texts = window_texts(&mut app);
+        assert!(texts.iter().any(|(t, _)| t == shown), "Width shows {shown} in {unit}: {texts:?}");
+    }
+    set(&mut app, "__units", json!("Points"));
+    pump(&mut app);
+    press_control(&mut app, json!({"name": "Width", "index": 0}));
+    call(&mut app, "ui.text", json!({"text": "20"}));
+    call(&mut app, "ui.key", json!({"key": "Tab"}));
+    assert_eq!(fields(&app)["width"].as_f64(), Some(20.0), "20 is read in points");
+}
+
+/// The Summary shows a changed length in the unit of the fields, not in bare points.
+#[test]
+fn the_summary_shows_lengths_in_the_unit_of_the_fields() {
+    use vectorcraft_doc::Unit;
+
+    let changed = [json!({"option": "bleed.top", "value": 9.0}), json!({"option": "copies", "value": 2})];
+    let lines = super::print::changed_lines(&changed, Unit::Inches);
+    assert!(lines[0].ends_with(" 0.125 in"), "{lines:?}");
+    assert!(lines[1].ends_with(" 2"), "a count is no length: {lines:?}");
+    assert!(super::print::changed_lines(&changed, Unit::Millimeters)[0].ends_with(" 3.175 mm"));
+
+    let (mut app, _) = app();
+    app.run("file.print", json!({})).unwrap();
+    pump(&mut app);
+    set(&mut app, "margin", json!(9.0));
+    set(&mut app, "section", json!("Summary"));
+    for (unit, shown) in [("Inches", "0.125 in"), ("Points", "9 pt")] {
+        set(&mut app, "__units", json!(unit));
+        pump(&mut app);
+        let nodes = summary_tree(&mut app).nodes;
+        let options = nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::Label && n.label() == Some("Options"))
+            .find_map(|(_, n)| n.value())
+            .expect("the Options summary");
+        assert!(options.lines().any(|l| l.ends_with(&format!(" {shown}"))), "the margin shows as {shown} in {unit}: {options}");
+    }
+}
+
+#[test]
 fn print_sends_every_page_to_the_chosen_printer_and_keeps_the_settings() {
     let (mut app, jobs) = app();
     app.run("file.print", json!({})).unwrap();
@@ -2052,6 +2160,41 @@ fn a_simulated_composite_preview_darkens_character_overprints() {
     let simulated = super::print::art_image(doc, layers, area, None, true);
     let p = simulated.pixels[glyph];
     assert!(p.r() < 100 && p.g() > p.b() + 40, "yellow overprinting cyan previews as green, as it prints: {p:?}");
+}
+
+/// The preview pictures a layer's own fill without the shapes of its template sublayers, which
+/// never print: as composite art, with simulated overprints and as an ink's plate, including symbol instances.
+#[test]
+fn the_preview_leaves_template_sublayers_out_of_a_layers_fill() {
+    use vectorcraft_doc::{Node, NodeKind, Symbol};
+
+    let area = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}})).unwrap();
+    for symbol in [false, true] {
+        for (plate, simulate) in [(false, false), (false, true), (true, false)] {
+            let picture = |template| {
+                let mut doc = crate::testing::filled_layer_with_sublayer(template);
+                if symbol {
+                    let art = doc.layers.pop().unwrap();
+                    doc.symbols.push(Symbol { name: "Art".into(), art, dynamic: false });
+                    let layer = doc.add_layer(None);
+                    let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: craft_geom::Affine::IDENTITY });
+                    doc.insert(Some(layer), 0, instance).unwrap();
+                }
+                super::print::art_image(&doc, set.print_layers, area, plate.then_some((&set, "Magenta")), simulate)
+            };
+            let template = picture(true);
+            assert!(!template.pixels.is_empty(), "the preview has pixels");
+            assert!(
+                template.pixels.iter().all(|p| *p == egui::Color32::WHITE),
+                "symbol {symbol}, plate {plate}, simulated {simulate}: the template prints nothing"
+            );
+            assert!(
+                picture(false).pixels.iter().any(|p| *p != egui::Color32::WHITE),
+                "symbol {symbol}, plate {plate}, simulated {simulate}: an ordinary sublayer prints"
+            );
+        }
+    }
 }
 
 /// What the Advanced section shows, read from the window's access tree after the pump has run: whether

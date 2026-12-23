@@ -44,6 +44,7 @@ pub mod plugin_panel;
 pub(crate) mod popup_view;
 pub mod preflight;
 pub mod properties;
+pub(crate) mod rename_key;
 pub mod repeater;
 pub mod retype;
 pub mod script_console;
