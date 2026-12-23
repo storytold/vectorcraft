@@ -18,7 +18,7 @@
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, path_start, source};
+use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, path_start, plain_let, source, unborrowed};
 use super::shared_process::{Scope, ignored, isolated, literal, one_item};
 use super::{
     File, Hit, Rule, annotation_start, block_close, calls_at, contains, enclosing_open, in_regions, is_ident, let_pattern_end, matching, norm,
@@ -135,13 +135,18 @@ impl Search<'_> {
         // A function or a closure of the file that makes the placed document.
         let Some(callee) = called(self.file, &self.all, name, last).pop() else { return vec![] };
         let Some((Some(key), _)) = self.key_field(self.all[callee].body) else { return vec![] };
-        let key = unborrowed(m, without_conversions(m, key));
-        match std::str::from_utf8(&m[key.0..key.1]).ok().and_then(|name| source(m, &self.all, name, key.0)) {
-            Some(Source::Param(owner, param)) if owner == callee => {
-                arguments(m, last).get(param).map_or(vec![], |&given| self.keys(given, at, steps + 1))
+        let mut key = unborrowed(m, without_conversions(m, key));
+        // Through the locals of the function: this call alone gives its parameter.
+        for _ in 0..STEPS {
+            match std::str::from_utf8(&m[key.0..key.1]).ok().and_then(|name| source(m, &self.all, name, key.0)) {
+                Some(Source::Param(owner, param)) if owner == callee => {
+                    return arguments(m, last).get(param).map_or(vec![], |&given| self.keys(given, at, steps + 1));
+                }
+                Some(Source::Let(value)) => key = unborrowed(m, without_conversions(m, value)),
+                _ => break,
             }
-            _ => self.keys(key, at, steps + 1),
         }
+        self.keys(key, at, steps + 1)
     }
 
     /// The value of `key` in the `PlacedDocument { … }` that the expression holds, or the `..base` of
@@ -247,13 +252,43 @@ impl Search<'_> {
             Some(Source::Param(..)) => false,
             None => m[span.0..].starts_with(b"fn"),
         };
+        let values = scope.map_or(vec![], |scope| locals(m, scope)).into_iter().filter(|(at, own)| own == name && value(*at));
+        let calls = calls_of(self.file, &self.all, own).into_iter().map(|(at, _)| at);
+        calls.chain(values.flat_map(|(at, _)| self.value_runs(name, at, 0))).collect()
+    }
+
+    /// Where the function or the closure runs that `name` at `at` is as a value: at `at`, or where the
+    /// local that a `let` gives it to runs. `drop(put)` and a local that nothing uses do not run it.
+    fn value_runs(&self, name: &str, at: usize, steps: usize) -> Vec<usize> {
+        let m = &self.file.m;
+        let own = (at, at + name.len());
+        let head = m[..at].trim_ascii_end();
         // The name after `let` or `let mut`; `&mut put` is a value.
-        let bound = |at: usize| {
-            let head = m[..at].trim_ascii_end();
-            head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().ends_with(b"let")
-        };
-        let values = scope.map_or(vec![], |scope| locals(m, scope)).into_iter().filter(|(at, own)| own == name && !bound(*at) && value(*at));
-        calls_of(self.file, &self.all, own).into_iter().map(|(at, _)| at).chain(values.map(|(at, _)| at)).collect()
+        let bound = head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().ends_with(b"let");
+        let mutable = head.strip_suffix(b"mut").map(|head| head.trim_ascii_end()).filter(|head| head.ends_with(b"&"));
+        let borrowed = mutable.unwrap_or(head);
+        let given = borrowed.strip_suffix(b"&").map_or(borrowed, |head| head.trim_ascii_end());
+        let dropped = given.strip_suffix(b"(").is_some_and(|head| {
+            let word = head.trim_ascii_end().strip_suffix(b"drop");
+            word.is_some_and(|before| !before.last().copied().is_some_and(is_ident)) && m.get(skip_ws(m, own.1)) == Some(&b')')
+        });
+        if bound || dropped || steps > STEPS {
+            return vec![];
+        }
+        let start = skip_ws(m, statement_start(m, 0, at));
+        let given = m[start..].starts_with(b"let ").then(|| plain_let(m, start)).flatten();
+        let Some((alias, value)) = given.filter(|&(_, value)| unborrowed(m, value) == own) else { return vec![at] };
+        if alias == "_" {
+            return vec![];
+        }
+        let scope = (value.1, block_close(m, start));
+        let same = |at: usize| source(m, &self.all, &alias, at) == Some(Source::Let(value));
+        let calls = calls_at(m, scope.0, scope.1).into_iter().filter(|(at, name, method)| !method && *name == alias && path_start(m, *at) == *at);
+        let mut found: Vec<usize> = calls.map(|(at, ..)| at).filter(|&at| same(at)).collect();
+        for (at, _) in locals(m, scope).into_iter().filter(|(at, name)| *name == alias && same(*at)) {
+            found.extend(self.value_runs(&alias, at, steps + 1));
+        }
+        found
     }
 
     /// The tests that come to `at` with the locks `held`. `route` holds the functions between `at`
@@ -334,8 +369,9 @@ fn add(tests: &mut Tests, more: Tests) {
 }
 
 /// Whether a local keeps the guard that the call at `call` gives until `to`: a `let` binds the whole
-/// value, its block is open at `to`, and no `drop` takes the guard first. The value starts at `start`,
-/// with the path of the function or the mutex.
+/// value, its block is open at `to`, and no `drop` takes the guard first, nor a `turn = None;` or a
+/// `turn.take();` the one in an `Option`. The value starts at `start`, with the path of the function or
+/// the mutex.
 fn keeps(m: &[u8], from: usize, (start, call): Span, to: usize) -> bool {
     let at = skip_ws(m, statement_start(m, from, start));
     if !m[at..].starts_with(b"let ") {
@@ -346,20 +382,42 @@ fn keeps(m: &[u8], from: usize, (start, call): Span, to: usize) -> bool {
     if equals >= start || m[equals] != b'=' || block_close(m, at) < to {
         return false;
     }
-    let names: Vec<String> =
-        locals(m, (pattern, annotation_start(m, pattern, equals))).into_iter().map(|(_, name)| name).filter(|name| name != "_").collect();
+    let bound = (pattern, annotation_start(m, pattern, equals));
+    let names: Vec<String> = locals(m, bound).into_iter().map(|(_, name)| name).filter(|name| name != "_").collect();
+    // `take` on a guard itself takes the data and keeps the lock.
+    let value = norm(&m[equals + 1..statement_end(m, start)]);
+    let option = !m[bound.0..bound.1].contains(&b'(') && (value.starts_with("Some(") || value.ends_with(".ok()"));
     // A `drop` in a block that leaves the function is not on the way to `to`.
     let leaves = |drop: usize| {
         let close = block_close(m, drop);
         let exits = [&b"return"[..], b"panic", b"unreachable"].into_iter().flat_map(|word| words(m, word, drop, close));
         close < to && exits.into_iter().any(|exit| block_close(m, exit) == close)
     };
+    // The local gets the guard of the same lock again on the way to `to`.
+    let retaken = |after: usize| {
+        names.iter().any(|name| {
+            words(m, name.as_bytes(), after, to).into_iter().any(|at| {
+                let statement = norm(&m[statement_start(m, from, at)..at]).is_empty() && block_close(m, at) >= to;
+                statement && norm(&m[at + name.len()..statement_end(m, at)]).strip_prefix('=') == Some(&value)
+            })
+        })
+    };
     let dropped = words(m, b"drop", call, to).into_iter().any(|drop| {
         let open = skip_ws(m, drop + "drop".len());
         let given = matching(m, open).map(|close| norm(&m[open + 1..close])).unwrap_or_default();
-        given.split(['(', ')', ',']).any(|arg| names.iter().any(|name| name == arg)) && !leaves(drop)
+        let guard = |arg: &str| names.iter().any(|name| name == arg || option && arg.strip_suffix(".take") == Some(name));
+        given.split(['(', ')', ',']).any(guard) && !leaves(drop) && !retaken(drop)
     });
-    if names.is_empty() || dropped {
+    let emptied = |name: &String| {
+        words(m, name.as_bytes(), call, to).into_iter().any(|at| {
+            let head = norm(&m[statement_start(m, from, at)..at]);
+            let rest = norm(&m[at + name.len()..statement_end(m, at)]);
+            (head.is_empty() && rest == "=None" || option && matches!(head.as_str(), "" | "let_=") && rest == ".take()")
+                && !leaves(at)
+                && !retaken(at)
+        })
+    };
+    if names.is_empty() || dropped || names.iter().any(emptied) {
         return false;
     }
     // The end of the call at `name`.
@@ -408,18 +466,6 @@ fn keeps(m: &[u8], from: usize, (start, call): Span, to: usize) -> bool {
         }
         end = skip_ws(m, close + 1);
     }
-}
-
-/// The expression without the space around it and the `&` in front of it.
-fn unborrowed(m: &[u8], (from, to): Span) -> Span {
-    let mut from = skip_ws(m, from).min(to);
-    while from < to && m[from] == b'&' {
-        from = skip_ws(m, from + 1).min(to);
-        if m[from..to].starts_with(b"mut ") {
-            from += "mut ".len();
-        }
-    }
-    (from, from + m[from..to].trim_ascii_end().len())
 }
 
 /// The expression without the calls at its end that keep its text.
@@ -490,6 +536,20 @@ mod tests {
         assert_eq!(pair(&constant, "prime(&file(KEY), bytes, read);", "let p = file(KEY);\nprime(&p, bytes, read);"), 1);
     }
 
+    /// The other test makes the placed document and does not cache it.
+    #[test]
+    fn a_function_that_makes_the_document_gives_the_key_of_the_call_that_is_cached() {
+        for key in ["key.to_owned()", "own", "&again.clone()"] {
+            let file = format!(
+                "fn file(key: &str) -> PlacedDocument {{\nlet own = key.to_owned();\nlet again = &own;\nPlacedDocument {{ key: {key}, width: 1.0 }}\n}}\n"
+            );
+            let k = "prime(&file(\"k\"), bytes, read);";
+            assert_eq!(pair(&file, k, k), 1, "CONTROL: {key}");
+            assert_eq!(pair(&file, k, "let p = file(\"k\");\nassert_eq!(p.width, 1.0);"), 0, "{key}");
+            assert_eq!(pair(&file, k, "prime(&file(\"other\"), bytes, read);"), 0, "{key}");
+        }
+    }
+
     #[test]
     fn keys_of_one_test_and_keys_that_differ_pass() {
         let file = "fn file(key: &str) -> PlacedDocument {\n    PlacedDocument { key: key.to_owned(), width: 1.0 }\n}\n";
@@ -543,6 +603,11 @@ mod tests {
             "let _turn = TURN.get_or_init(|| Mutex::new(())).lock().unwrap();",
             "let _turn = block_on(TURN.lock());",
             "let _turns = [Box::new(cache_lock())];",
+            "let mut turn = Some(cache_lock());\nlet _kept = turn.take();",
+            "let mut turn = Some(cache_lock());\nif !supported() {\nturn = None;\nreturn;\n}",
+            "let mut turn = Some(cache_lock());\nturn = None;\nother();\nturn = Some(cache_lock());",
+            "let mut turn = TURN.lock().unwrap();\nturn.take();\n*turn = None;",
+            "let mut turn = cache_lock();\nturn = CHANGED.wait(turn).unwrap();",
         ] {
             assert_eq!(after(guard, guard), 0, "{guard}");
         }
@@ -564,6 +629,11 @@ mod tests {
             "let count = TURN.lock().unwrap().clone();",
             "let count = read(&TURN.lock().unwrap());",
             "let own = Mutex::new(());\nlet _own = own.lock().unwrap();",
+            "let mut turn = Some(cache_lock());\nturn = None;",
+            "let mut turn = Some(cache_lock());\nturn = None;\nif late {\nturn = Some(cache_lock());\n}",
+            "let mut turn = TURN.lock().ok();\nturn.take();",
+            "let mut turn = Some(cache_lock());\nlet _ = turn.take();",
+            "let mut turn = Some(cache_lock());\ndrop(turn.take());",
         ] {
             assert_eq!(after(no_guard, no_guard), 1, "holds no other test back: {no_guard}");
         }
@@ -626,6 +696,14 @@ mod tests {
             ("list.iter().for_each(&mut put);", 1),
             ("let _turn = TURN.lock().unwrap();\nput();", 1),
             ("let put = 1;\nuse_it(put);", 0),
+            ("drop(put);", 0),
+            ("std::mem::drop(&put);", 0),
+            ("let unused = put;", 0),
+            ("let _ = put;", 0),
+            ("let kept = &put;\ndrop(kept);", 0),
+            ("let kept = put;\nkept();", 1),
+            ("let kept = put;\nlet again = &kept;\nlist.iter().for_each(again);", 1),
+            ("let put = noop;\nput();", 0),
         ] {
             assert_eq!(with(&format!("let put = || {{\n{k}\n}};\n{run}")), found, "a closure and {run:?}");
             assert_eq!(with(&format!("fn put() {{\n{k}\n}}\n{run}")), found, "a function and {run:?}");

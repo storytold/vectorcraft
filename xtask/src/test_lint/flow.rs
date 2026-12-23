@@ -72,7 +72,7 @@ pub(super) fn callables(m: &[u8]) -> Vec<Callable> {
 }
 
 /// The name that the `let` at `at` gives its whole value, and the value.
-fn plain_let(m: &[u8], at: usize) -> Option<(String, Span)> {
+pub(super) fn plain_let(m: &[u8], at: usize) -> Option<(String, Span)> {
     let equals = let_pattern_end(m, at + "let".len());
     let pattern = m.get(at + "let".len()..equals).filter(|_| m.get(equals) == Some(&b'='))?.trim_ascii();
     let pattern = pattern.strip_prefix(b"mut ").unwrap_or(pattern).trim_ascii_start();
@@ -81,6 +81,18 @@ fn plain_let(m: &[u8], at: usize) -> Option<(String, Span)> {
     let typed = rest.first() == Some(&b':') && rest.get(1) != Some(&b':');
     (name > 0 && (rest.is_empty() || typed))
         .then(|| (String::from_utf8_lossy(&pattern[..name]).into_owned(), (skip_ws(m, equals + 1), statement_end(m, equals))))
+}
+
+/// The expression without the space around it and the `&` in front of it.
+pub(super) fn unborrowed(m: &[u8], (from, to): Span) -> Span {
+    let mut from = skip_ws(m, from).min(to);
+    while from < to && m[from] == b'&' {
+        from = skip_ws(m, from + 1).min(to);
+        if m[from..to].starts_with(b"mut ") {
+            from += "mut ".len();
+        }
+    }
+    (from, from + m[from..to].trim_ascii_end().len())
 }
 
 /// The index in `all` of the function or named closure that has `at` in its body. A closure that
@@ -93,22 +105,59 @@ pub(super) fn holder(all: &[Callable], at: usize) -> Option<usize> {
 /// the function. The modules and imports of the file lead to the one of several functions of the name,
 /// and a call that they do not lead to one is left out. Two that a `cfg` tells apart are both given.
 /// The only function of the name also takes a call without a path, which can come through a `*` import
-/// of another file, and one whose path names its module or its type.
+/// of another file, and one whose path names its module or its type. A local or an import of the name
+/// comes before it.
 pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Vec<usize> {
     let m = &file.m;
     let start = path_start(m, at);
     let named: Vec<usize> = (0..all.len()).filter(|&i| all[i].name == name).collect();
-    let seen = |i: &usize| all[*i].scope.is_some_and(|(from, to)| start == at && from <= at && at < to);
-    if let Some(nearest) = named.iter().copied().filter(seen).max_by_key(|&i| all[i].scope) {
-        return vec![nearest];
+    if named.is_empty() {
+        return named;
+    }
+    if start == at {
+        // A function in a function does not see the locals around it.
+        let item = all.iter().filter(|c| c.scope.is_none() && c.body.0 < at && at < c.body.1).map(|c| c.span.0).max().unwrap_or(0);
+        let local = source(m, all, name, at).filter(|local| match local {
+            Source::Let(value) => value.0 > item,
+            Source::Param(callee, _) => all[*callee].span.0 >= item,
+        });
+        match local {
+            Some(Source::Let(value)) => {
+                let closure = |i: &usize| all[*i].scope.is_some() && all[*i].span.0 < value.0 && value.0 <= all[*i].body.0;
+                if let Some(own) = named.iter().copied().find(closure) {
+                    return vec![own];
+                }
+                // `let put = Rc::new(put);` keeps what the name runs, and `let put = &kit::other;` runs `other`.
+                if let Some((before, _)) = locals(m, value).into_iter().find(|(_, own)| own == name) {
+                    return called(file, all, name, before);
+                }
+                let (from, to) = unborrowed(m, value);
+                let last = to - m[from..to].iter().rev().take_while(|&&c| is_ident(c)).count();
+                let other = std::str::from_utf8(&m[last..to]).ok().filter(|other| !other.is_empty() && path_start(m, last) == from);
+                return other.map_or(vec![], |other| called(file, all, other, last));
+            }
+            Some(Source::Param(..)) => return vec![],
+            // A pattern hides the closure, or the closure is no longer the value of its name.
+            None if named.iter().any(|&i| all[i].span.0 > item && all[i].scope.is_some_and(|(from, to)| from <= at && at < to)) => return vec![],
+            None => {}
+        }
     }
     let functions: Vec<usize> = named.into_iter().filter(|&i| all[i].scope.is_none()).collect();
-    if functions.is_empty() || functions.len() == 1 && start == at {
+    let imported = || words(m, b"use", 0, m.len()).into_iter().any(|at| !words(m, name.as_bytes(), at, statement_end(m, at)).is_empty());
+    let alone = functions.len() == 1 && start == at;
+    if functions.is_empty() || alone && !imported() {
         return functions;
     }
     let scope = Scope::of_functions(file, name);
     let path = format!("{}{name}", String::from_utf8_lossy(&m[start..at]));
     let led = scope.leads_to(file, &path, at);
+    if alone {
+        let own = scope.declared(file, name, all[functions[0]].span.0);
+        // `use crate::seed;` can be a `pub use` of the module that holds the function.
+        let shared = |led: &[String]| led.split_last().is_some_and(|(last, module)| last == name && own.starts_with(module));
+        let other = led.is_some_and(|led| !shared(&led)) && scope.imports(file, name, at);
+        return if other { vec![] } else { functions };
+    }
     let found: Vec<usize> =
         functions.iter().copied().filter(|&i| led.as_ref().is_some_and(|led| scope.declared(file, name, all[i].span.0) == *led)).collect();
     if !found.is_empty() {
@@ -307,6 +356,51 @@ mod tests {
              Thing::make();\n    Other::make();\n}\n";
         assert_eq!(lines(renamed), [7, 8, 9]);
         assert_eq!(lines("trait Case {\n    fn make() {}\n}\nfn t<T: Case>() {\n    T::make();\n}\n"), [5]);
+    }
+
+    /// `seed` is the only function of its name, and `put` the only closure.
+    #[test]
+    fn a_local_or_an_import_of_the_name_comes_before_the_callable() {
+        let calls = |src: &str, name: &str| {
+            let file = File::new("src/kit.rs", src);
+            let all = callables(&file.m);
+            let own = all.iter().position(|c| c.name == name).unwrap();
+            calls_of(&file, &all, own).into_iter().map(|(at, _)| file.lines.of(at)).collect::<Vec<_>>()
+        };
+        let put = |between: &str| calls(&format!("fn t() {{\n    let put = |n: u8| n;\n    {between}\n    put(1);\n}}\n"), "put");
+        for (between, own) in [
+            ("", true),
+            ("let put = &put;", true),
+            ("other(put);", true),
+            ("let put = noop;", false),
+            ("let put = Rc::new(put);", true),
+            ("let put = put.clone();", true),
+            ("let put = kit::noop;", false),
+            ("let put = |n: u8| n + 1;", false),
+            ("let (put, n) = noop();", false),
+        ] {
+            assert_eq!(put(between), if own { vec![4] } else { vec![] }, "{between}");
+        }
+        let seed =
+            "fn seed() {}\nfn t(n: u8) {\n    seed();\n}\nfn u(seed: fn()) {\n    seed();\n}\nfn v() {\n    let seed = noop;\n    seed();\n}\n";
+        assert_eq!(calls(seed, "seed"), [3]);
+        let nested = "fn seed() {}\nfn t(n: u8) {\n    let seed = 7;\n    fn put() {\n        seed();\n    }\n}\nfn u() {\n    let seed = far::seed;\n    seed();\n}\n";
+        assert_eq!(calls(nested, "seed"), [5], "a function in a function does not see its locals");
+        assert_eq!(calls(&nested.replace("far::seed", "self::seed"), "seed"), [5, 10], "a path to the function");
+        let module = |import: &str| calls(&format!("fn seed() {{}}\nmod t {{\n    {import}\n    fn t() {{\n        seed();\n    }}\n}}\n"), "seed");
+        for (import, own) in [
+            ("use super::*;", true),
+            ("use super::seed;", true),
+            ("use crate::kit::seed;", true),
+            ("use crate::seed;", true),
+            ("use far::*;", true),
+            ("use crate::far::{list, seed};", false),
+            ("use far::seed;", false),
+            ("use far::grow as seed;", false),
+        ] {
+            assert_eq!(module(import), if own { vec![5] } else { vec![] }, "{import}");
+        }
+        assert_eq!(calls("fn seed() {}\nfn t() {\n    use far::seed;\n    seed();\n}\nfn u() {\n    seed();\n}\n", "seed"), [7]);
     }
 
     #[test]

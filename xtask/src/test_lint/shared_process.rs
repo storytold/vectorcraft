@@ -512,6 +512,22 @@ impl Scope {
         self.follow(&scope_at(&file.m, at), &parts, true, &mut Seen::default()).ok()
     }
 
+    /// Whether an import that writes `name` out is in scope at `at`: in its module, or in a block
+    /// around it.
+    pub(super) fn imports(&self, file: &File, name: &str, at: usize) -> bool {
+        let scope = scope_at(&file.m, at);
+        let mut here = &scope[..];
+        loop {
+            if self.imports.iter().any(|i| i.scope == here && i.name == name) {
+                return true;
+            }
+            if !in_block(here) {
+                return false;
+            }
+            here = &here[..here.len() - 1];
+        }
+    }
+
     pub(super) fn of(file: &File) -> Scope {
         let m = &file.m;
         let statics = words(m, b"static", 0, m.len())
