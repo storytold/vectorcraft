@@ -42,6 +42,8 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
             let mut art = doc.place_symbol_art_reserving(symbol, &art, *xf, |most| {
                 live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
             })?;
+            // The instance draws the definition's root even when the definition is hidden.
+            art.visible = true;
             let turn = vectorcraft_doc::orient::placed_turn(n.bbox_angle, *xf);
             if turn != 0.0 {
                 art.turn_boxes(turn);
@@ -51,6 +53,15 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
             Some(out)
         }
         _ => outline_text(n),
+    }
+}
+
+/// Bake the geometry effects of a clipping member, marked as a clipping path or not, while keeping
+/// its paints and clipping geometry.
+pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
+    match n.kind {
+        NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => crate::clip::with_clip_effects_applied(n),
+        _ => None,
     }
 }
 
@@ -73,6 +84,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
         outline: Some(&outline),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
+        clip_appearance: Some(&bake_clip_appearance),
         pattern: Some(&tiles),
         symbols: doc,
         ..Default::default()
@@ -108,6 +120,20 @@ pub fn expanded_live_group_charged(doc: Option<&Document>, n: &Node, left: &mut 
     with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_charged(n, h, left))
 }
 
+/// [`expanded_live_group_charged`] with `appearance` in place of [`bake_appearance`] for the paths
+/// that an envelope with Distort Appearance bends, retaining hidden members without expanding their art.
+pub fn expanded_live_group_charged_with(
+    doc: Option<&Document>,
+    n: &Node,
+    appearance: &dyn Fn(&Node) -> Option<Node>,
+    left: &mut usize,
+) -> Option<(Node, usize)> {
+    with_hooks(doc, Vec2::ZERO, |h| {
+        let hooks = Hooks { appearance: Some(appearance), visible_appearance_only: true, ..h };
+        live::expanded_group_charged(n, hooks, left)
+    })
+}
+
 /// Evaluate a live object for drawing into a plain group.
 pub fn expanded_live_group_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
     with_drawing_hooks(doc, |h| live::expanded_group_hooks(n, h))
@@ -141,6 +167,61 @@ mod tests {
     use craft_geom::shapes;
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
     use vectorcraft_doc::{Appearance, ImageObject, NodeId, PatternDef, Symbol};
+
+    /// An envelope of an instance draws its symbol's art whatever the visibility of the art's
+    /// root, as the canvas draws the instance, and a hidden object inside the art stays out.
+    #[test]
+    fn an_envelope_draws_symbol_art_whose_root_is_hidden() {
+        fn drawn(n: &Node) -> usize {
+            if !n.visible {
+                return 0;
+            }
+            n.children().map_or(1, |ch| ch.iter().map(|c| drawn(c)).sum())
+        }
+        let square = |id: u64, x: f64, visible: bool| {
+            let fill = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+            let look = Appearance::basic(fill, vectorcraft_doc::color::Paint::None, 0.0);
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look);
+            n.visible = visible;
+            Arc::new(n)
+        };
+        let doc = |root_visible: bool| {
+            let mut root = Node::group(NodeId(1), vec![square(2, 0.0, true), square(3, 20.0, false)]);
+            root.visible = root_visible;
+            let mut doc = Document::new(100.0, 100.0);
+            doc.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(root) });
+            doc
+        };
+        let instance = Arc::new(Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }));
+        let warp = |content| {
+            Node::new(
+                NodeId(5),
+                NodeKind::Envelope {
+                    content,
+                    kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: EnvelopeOptions::default(),
+                    fidelity: 0.0,
+                    editing: false,
+                },
+            )
+        };
+        let (hidden, visible) = (doc(false), doc(true));
+        assert_eq!(outline_object(Some(&hidden), &instance).map(|n| drawn(&n)), Some(1));
+        // The square beside the instance gives the envelope its box.
+        let (alone, both) = (warp(vec![square(6, 40.0, true)]), warp(vec![square(6, 40.0, true), instance.clone()]));
+        let art = expand_live_deep(Some(&hidden), &both);
+        assert!(drawn(&art) > drawn(&expand_live_deep(Some(&hidden), &alone)), "{art:?}");
+        assert_eq!(art, expand_live_deep(Some(&visible), &both));
+        // A hidden instance stays hidden, whatever the visibility of the art's root.
+        let mut off = Node::clone(&instance);
+        off.visible = false;
+        let off = warp(vec![square(6, 40.0, true), Arc::new(off)]);
+        for doc in [&hidden, &visible] {
+            let art = expand_live_deep(Some(doc), &off);
+            assert_eq!(drawn(&art), drawn(&expand_live_deep(Some(doc), &alone)), "{art:?}");
+        }
+    }
 
     #[test]
     fn review_refused_warp_charges_symbol_art() {

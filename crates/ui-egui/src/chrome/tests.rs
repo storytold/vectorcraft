@@ -124,6 +124,12 @@ impl Shown {
             .find(|target| title_bar.contains(target.rect.center()))
     }
 
+    /// The menu row named `label` in the latest frame. A title bar button can have the same name.
+    fn menu_item(&self, label: &str) -> Option<Target> {
+        let tree = self.fixture.tree();
+        self.fixture.by_role(Role::MENU_ITEM).into_iter().find(|row| tree.name_of(row.node) == Some(label))
+    }
+
     /// The names the latest frame gives screen readers.
     fn names(&self) -> Vec<String> {
         let tree = self.fixture.tree();
@@ -548,7 +554,7 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     for name in links {
         assert!(window.find(name).is_some(), "wide Help exposes {name:?}");
     }
-    assert!(window.find("About VectorCraft").is_some());
+    assert!(window.menu_item("About VectorCraft").is_some());
     window.key(egui::Key::Escape).settle();
 
     // Keep the supported 800-point desktop window, and vary UI Scaling as the host does.
@@ -573,7 +579,8 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     for name in links {
         assert!(window.find(name).is_some(), "overflow Help exposes {name:?}");
     }
-    window.click("About VectorCraft");
+    let about = window.menu_item("About VectorCraft").expect("overflow Help lists About VectorCraft");
+    window.click_on(&about);
     window.app().session.prefs.ui_scaling = 1.0;
     window.fixture.ctx().set_zoom_factor(1.0);
     window.room(egui::vec2(1600.0, 1000.0)).settle();
@@ -661,6 +668,70 @@ fn the_app_bar_keeps_its_right_hand_controls_an_item_gap_apart() {
     for pair in rects.windows(2) {
         let between = pair[1].left() - pair[0].right();
         assert!(between >= gap.get() - 0.5, "neighboring controls {pair:?} are {between} apart, under the item gap {}", gap.get());
+    }
+}
+
+/// The app bar alone in a window whose frame `chrome` draws.
+fn app_bar_in(chrome: craft::host::target::WindowChrome) -> Shown {
+    use craft::ui::{runtime::env::WindowKey, shell::AppShell};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 1000.0), |app, ui| {
+        AppShell::new(WindowKey::main()).title_bar_if(true, |_| None, super::app_bar).show(ui, app);
+    });
+    bar.fixture.os(craft::window::policy::Os::Windows).chrome(chrome);
+    bar.settle();
+    bar
+}
+
+/// The ArtCraft mark shows in every window frame, directly left of Home and right of the app icon where the bar draws
+/// one, and stays inside the bar at UI scales 1 and 2.
+#[test]
+fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
+    use craft::host::target::WindowChrome;
+    for (chrome, has_icon) in [(WindowChrome::Integrated, true), (WindowChrome::Native, false)] {
+        let mut bar = app_bar_in(chrome);
+        for scale in [1.0_f32, 2.0] {
+            bar.app().session.prefs.ui_scaling = f64::from(scale);
+            bar.fixture.ctx().set_zoom_factor(scale);
+            bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+            bar.settle();
+            let rect = |name: &str| bar.app_bar_control(name).map(|control| control.rect);
+            let mark = rect("About VectorCraft").unwrap_or_else(|| panic!("the mark shows in {:?}", bar.names()));
+            let home = rect("Home").expect("Home shows");
+            let window = bar.fixture.ctx().content_rect();
+            let title = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
+            assert!(mark.top() >= window.top() && mark.bottom() <= window.top() + title, "{mark:?} is outside the {title} pt bar");
+            assert!(mark.right() <= home.left(), "the mark {mark:?} is left of Home {home:?}");
+            let icon = rect("VectorCraft");
+            assert_eq!(icon.is_some(), has_icon, "the app icon in {chrome:?}");
+            assert!(icon.is_none_or(|icon| icon.right() <= mark.left()), "the app icon {icon:?} is left of the mark {mark:?}");
+        }
+    }
+}
+
+/// A click on the ArtCraft mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
+#[test]
+fn the_artcraft_mark_opens_about_from_the_pointer_and_the_keyboard() {
+    use craft::host::target::WindowChrome;
+    let link = "ArtCraft website";
+    let mut clicked = app_bar_in(WindowChrome::Integrated);
+    assert!(clicked.find(link).is_none(), "About is closed");
+    let mark = clicked.app_bar_control("About VectorCraft").expect("the mark shows");
+    clicked.click_on(&mark).settle();
+    assert!(clicked.find(link).is_some(), "a click opens About");
+
+    for activate in [egui::Key::Enter, egui::Key::Space] {
+        let mut keyed = app_bar_in(WindowChrome::Integrated);
+        let mark = keyed.app_bar_control("About VectorCraft").expect("the mark shows");
+        // A round of Tab passes every stop of the bar.
+        let reached = (0..16).any(|_| {
+            keyed.key(egui::Key::Tab).settle();
+            keyed.tree().focused_key() == mark.node
+        });
+        assert!(reached, "Tab reaches the mark");
+        keyed.key(activate).settle();
+        assert!(keyed.find(link).is_some(), "{activate:?} opens About");
     }
 }
 
@@ -3386,6 +3457,13 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     open(&mut bar);
     check(&bar, "Snap to Glyph", false);
     check(&bar, "Alignment Guides", true);
+    // Snap to Slices starts off; a click turns it on.
+    let slices = check(&bar, "Snap to Slices", false);
+    bar.click_on(&slices).settle();
+    assert!(bar.app().session.prefs.snap_to_slices);
+    dismiss(&mut bar);
+    open(&mut bar);
+    check(&bar, "Snap to Slices", true);
 }
 
 /// `window.control.dock {edge}` docks the Control bar to the top or the bottom of the window, or floats it, and the
