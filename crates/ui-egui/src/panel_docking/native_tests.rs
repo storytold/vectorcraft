@@ -35,6 +35,10 @@ struct Window {
     hides: usize,
     /// The title its builder gives it.
     title: Option<String>,
+    /// The window its builder names as its owner, which Windows keeps it above.
+    owner: Option<ViewportId>,
+    /// The window level its builder gives it.
+    level: Option<egui::WindowLevel>,
     /// Whether the OS reports the window minimized.
     minimized: bool,
     /// How many `Focus` commands the window was sent.
@@ -119,6 +123,8 @@ impl Host {
                 visible: builder.visible != Some(false),
                 hides: 0,
                 title: builder.title.clone(),
+                owner: builder.owner,
+                level: builder.window_level,
                 minimized: false,
                 focus_requests: 0,
                 frames: 0,
@@ -132,6 +138,8 @@ impl Host {
             window.tool_window = builder.tool_window;
             window.resizable = builder.resizable;
             window.title = builder.title.clone().or(window.title.take());
+            window.owner = builder.owner;
+            window.level = builder.window_level;
             egui::RawInput {
                 viewport_id: id,
                 viewports,
@@ -966,6 +974,30 @@ fn floating_a_toolbar_at_a_point_moves_its_native_window() {
     h.frames(3);
     assert_eq!(h.viewport(&panel), viewport);
     assert_eq!(h.host.borrow().windows[&viewport].rect.min, ORIGIN + vec2(300.0, 220.0));
+}
+
+/// On Windows a floating toolbar's OS window is owned by the main window and stands at the ordinary level, so it stays
+/// shown above the main window when another app takes the focus instead of going behind it (#13176).
+#[test]
+fn a_floating_toolbar_stays_above_the_main_window_on_windows_when_another_app_takes_the_focus() {
+    let mut h = Harness::new();
+    craft::ui::testing::windows::set_os(&h.ctx, craft::host::target::Os::Windows);
+    h.app.run("window.toolbar.new", json!({"name": "Mine"})).unwrap();
+    h.app.run("window.toolbar.float", json!({"name": "Mine", "x": 240, "y": 160})).unwrap();
+    h.frames(3);
+    let panel = crate::custom_toolbars::panel_id(crate::custom_toolbars::find(&h.app.ui, "Mine").unwrap().id);
+    let viewport = h.viewport(&panel);
+    let standing = |h: &Harness| {
+        let host = h.host.borrow();
+        let window = &host.windows[&viewport];
+        (window.owner, window.level, window.visible)
+    };
+    let above_main = (Some(ViewportId::ROOT), Some(egui::WindowLevel::Normal), true);
+    assert_eq!(standing(&h), above_main, "the toolbar's window is owned by the main window while the app has the focus");
+    // Another app takes the focus: no window of this app has it.
+    h.host.borrow_mut().focus = ViewportId::from_hash_of("another app");
+    h.frames(12);
+    assert_eq!(standing(&h), above_main, "the toolbar's window stays above the main window while another app has the focus");
 }
 
 #[test]
