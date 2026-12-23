@@ -1107,11 +1107,13 @@ enum MaskedIn {
     Blend,
     /// A clipping group, whose clipping path the object is.
     ClipGroup,
+    /// A clipping group, whose clipping path is a group that holds the object.
+    ClipPieces,
 }
 
-/// The art of an opacity mask, on an object at any depth and on a clipping path, is a tree of its
-/// own: its template sublayers are emptied when a group in the mask has an appearance, and the
-/// appearance of the masked object and of the layer that holds it don't count.
+/// The art of an opacity mask, on an object at any depth, on a clipping path and on a piece of one, is
+/// a tree of its own: its template sublayers are emptied when a group in the mask has an appearance,
+/// and the appearance of the masked object and of the layer that holds it don't count.
 #[test]
 fn template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearance() {
     use vectorcraft_color::Paint;
@@ -1131,6 +1133,9 @@ fn template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearanc
         }
         let mut masked = square(&mut d);
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        if holder == MaskedIn::ClipPieces {
+            masked = Node::group(d.alloc_id(), vec![Arc::new(masked)]);
+        }
         if holder != MaskedIn::Layer {
             let children = vec![Arc::new(masked), Arc::new(square(&mut d))];
             let kind = match holder {
@@ -1146,11 +1151,13 @@ fn template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearanc
         d
     };
     let held = |d: &Document| {
-        let object = &d.layers[0].children().unwrap()[0];
-        let masked = if object.extras().mask.is_some() { object } else { &object.children().unwrap()[0] };
+        let mut masked = &d.layers[0].children().unwrap()[0];
+        while masked.extras().mask.is_none() {
+            masked = &masked.children().unwrap()[0];
+        }
         masked.extras().mask.as_ref().unwrap().art.children().unwrap()[0].children().unwrap().len()
     };
-    for holder in [MaskedIn::Layer, MaskedIn::Blend, MaskedIn::ClipGroup] {
+    for holder in [MaskedIn::Layer, MaskedIn::Blend, MaskedIn::ClipGroup, MaskedIn::ClipPieces] {
         let read = doc(true, false, holder);
         assert_eq!((held(&read), held(&read.without_template_sublayers())), (1, 0), "in {holder:?}");
         for fill_layer in [false, true] {
