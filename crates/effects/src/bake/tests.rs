@@ -2065,7 +2065,7 @@ fn a_group_whose_repeaters_do_not_fit_leaves_room_for_the_next() {
 }
 
 /// Only distorted Repeaters that the export writes take from their allowance: other live objects in a
-/// group with an effect do not, and neither does a hidden Repeater there.
+/// group with an effect do not, and neither does a hidden Repeater there, in an envelope or not.
 #[test]
 fn other_art_under_a_group_effect_costs_nothing() {
     let square = Node::path(NodeId(950), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
@@ -2076,9 +2076,21 @@ fn other_art_under_a_group_effect_costs_nothing() {
     group.children_mut().unwrap().push(Arc::new(distorted_repeater(970)));
     let cost = repeater_cost(&Document::new(400.0, 400.0), &group);
     assert!(cost > 0);
-    group.children_mut().unwrap().insert(0, Arc::new(Node { visible: false, ..distorted_repeater(960) }));
-    let out = with_repeater_allowance(cost, || bake(&doc_with(group), Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
-    assert!(out.node(NodeId(900)).unwrap().appearance.effects.is_empty(), "the group's effect is applied");
+    let hidden = |n: Node| Node { visible: false, ..n };
+    let beside_square = |n: Node| {
+        let square = Node::path(NodeId(951), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        envelope(Node::group(NodeId(952), vec![Arc::new(square), Arc::new(n)]), false)
+    };
+    for (what, left_out) in [
+        ("a Repeater", hidden(distorted_repeater(960))),
+        ("a Repeater in an envelope", beside_square(hidden(distorted_repeater(960)))),
+        ("a group in an envelope", beside_square(hidden(Node::group(NodeId(953), vec![Arc::new(distorted_repeater(960))])))),
+    ] {
+        let mut group = group.clone();
+        group.children_mut().unwrap().insert(0, Arc::new(left_out));
+        let out = with_repeater_allowance(cost, || bake(&doc_with(group), Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
+        assert!(out.node(NodeId(900)).unwrap().appearance.effects.is_empty(), "hidden: {what}; the group's effect is applied");
+    }
 }
 
 /// `n` in an envelope, with or without Distort Pattern Fills.

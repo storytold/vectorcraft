@@ -234,6 +234,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if w.hidden {
         return map_plain_node(n, w);
     }
+    let _charging = RepeaterCharging::enter(n);
     // A hidden contour retains its effects, and a hidden clipping path still bakes its geometry effects.
     let hidden;
     let w = if w.hooks.skips(n) {
@@ -708,6 +709,7 @@ pub fn expand_live_with(n: &Node, outline: Outliner) -> Vec<Node> {
 
 /// [`expand_live_with`] with everything an envelope can ask of the crates above (see [`Hooks`]).
 pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
+    let _charging = RepeaterCharging::enter(n);
     if let Some(art) = RepeaterWork::charged(n, || expand_live_hooks(n, hooks)) {
         return art;
     }
@@ -1559,6 +1561,66 @@ mod tests {
         let ordinary = expand_live(&envelope);
         let actual = expand_live_hooks(&envelope, Hooks { reserve: Some(&|_| true), ..Default::default() });
         assert_eq!(actual, ordinary[1..]);
+    }
+
+    /// Nothing in an object that the caller of [`with_distorted_repeater_work`] leaves out is charged,
+    /// when that object is expanded directly and when it is in an envelope. In an envelope, a distorted
+    /// Repeater costs what it costs on its own, the live objects in its copies included.
+    #[test]
+    fn distorted_repeaters_left_out_cost_nothing_alone_and_in_an_envelope() {
+        let square = |id, side| {
+            let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+            Arc::new(Node::path(NodeId(id), path, Appearance::default_art()))
+        };
+        let grid = Node::new(NodeId(1), NodeKind::Repeat(crate::RepeatSpec::grid(vec![square(2, 10.0)], 2.0, 2.0)));
+        let mut spec = crate::RepeatSpec::repeater(vec![Arc::new(grid)], square(3, 100.0));
+        let crate::RepeatKind::Repeater(layout) = &mut spec.kind else { panic!("a Repeater") };
+        layout.distorted = true;
+        let effect = crate::Effect { id: "distort.transform".into(), params: Default::default(), visible: true };
+        layout.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![effect] }));
+        let repeater = Node::new(NodeId(4), NodeKind::Repeat(spec));
+        let envelope = |n: Node| {
+            Node::new(
+                NodeId(5),
+                NodeKind::Envelope {
+                    content: vec![square(6, 100.0), Arc::new(n)],
+                    kind: Box::new(crate::EnvelopeKind::Warp {
+                        style: "arc".into(),
+                        bend: 35.0,
+                        h: 0.0,
+                        v: 0.0,
+                        horizontal: true,
+                        version: crate::live::WARP_NET,
+                    }),
+                    fidelity: 0.0,
+                    options: EnvelopeOptions::NEW,
+                    frame: Box::new(Affine::IDENTITY),
+                    editing: false,
+                },
+            )
+        };
+        let hidden = |n: Node| Node { visible: false, ..n };
+        let group = || Node::group(NodeId(7), vec![Arc::new(repeater.clone())]);
+        let cost = |expand: &dyn Fn()| {
+            let mut left = MAX_GENERATED;
+            assert!(with_distorted_repeater_work(&mut left, |n| !n.visible, expand).is_some());
+            MAX_GENERATED - left
+        };
+        let alone = cost(&|| drop(expand_deep(&repeater, None)));
+        assert!(alone > cost(&|| drop(expand_live(&repeater))), "the live objects in the copies are charged too");
+        for n in [envelope(repeater.clone()), envelope(group())] {
+            assert_eq!(cost(&|| drop(expand_live(&n))), alone);
+        }
+        for (what, n) in [
+            ("the Repeater", hidden(repeater.clone())),
+            ("an envelope around it", hidden(envelope(repeater.clone()))),
+            ("the Repeater in an envelope", envelope(hidden(repeater.clone()))),
+            ("a group in an envelope", envelope(hidden(group()))),
+        ] {
+            let mut left = 0;
+            let art = with_distorted_repeater_work(&mut left, |n| !n.visible, || expand_live(&n));
+            assert!(art.is_some_and(|art| art == expand_live(&n)), "{what}: left out, so expanded without a charge");
+        }
     }
 
     /// An envelope bends the unlinked opacity mask of a graph's copy of a design with the copy, also
