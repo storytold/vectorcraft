@@ -175,6 +175,8 @@ struct EnvelopeContents {
 }
 
 pub(super) struct Writer<'a> {
+    /// Template layers are written with their own Print and Dim Images settings, as in an EPS's data.
+    pub(super) template_settings: bool,
     doc: &'a Document,
     /// The document → art space.
     to_art: Affine,
@@ -411,6 +413,7 @@ impl<'a> Writer<'a> {
     /// A writer of `doc`'s art through `to_art`; `origin` is art space's origin on the canvas.
     pub(super) fn new(doc: &'a Document, to_art: Affine, origin: (f64, f64)) -> Self {
         Self {
+            template_settings: false,
             doc,
             to_art,
             mask_canvas_scale: 1.0,
@@ -707,15 +710,17 @@ impl<'a> Writer<'a> {
         // clipping path or compound path, outside any art cut to a clipping object, is written as
         // one ([`Self::clip_group`] writes the others).
         let clips = *clip && after.is_empty() && self.clip.is_none() && children.first().is_some_and(|c| clip_path(c).is_some());
-        // A template layer doesn't print and shows dimmed, and has a flag of its own.
+        // A template layer doesn't print and shows dimmed, and has a flag of its own. An EPS's data
+        // has the layer's own Print and Dim Images settings beside the flag.
+        let dimmed_template = *template && !self.template_settings;
         let _ = writeln!(
             self.body,
             "%AI5_BeginLayer\n{} {} {} {} {} 0 1 {index} {r} {g} {b} {} {dim} {} Lb\n{} Ln",
             flag(n.visible),
             flag(*preview),
             flag(!n.locked),
-            flag(*printable && !*template),
-            flag(dim_images.is_some() || *template),
+            flag(*printable && !dimmed_template),
+            flag(dim_images.is_some() || dimmed_template),
             flag(*template),
             flag(clips),
             ps::bytes(name.as_bytes()),
