@@ -342,12 +342,24 @@ fn through_editing_data(
 /// A `.ai` saved without PDF compatibility (its PDF part is a placeholder page), `opened`, from the
 /// editor's own copy of its art alone: `None` when the file has none (or the pages picked don't
 /// name every page, or layers or the editing data are off), an error when it can't be read.
-fn from_editing_data_alone(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<Result<(Document, Vec<String>)>> {
+fn from_editing_data_alone(
+    opened: &vectorcraft_pdf::Opened,
+    opts: &LoadOptions,
+    layers: Option<&vectorcraft_eps::AiLayers>,
+) -> Option<Result<(Document, Vec<String>)>> {
     if !every_page(opened.page_count(), opts) || !opts.layers || !opts.editing_data {
         return None;
     }
     // A placeholder page's fonts aren't the art's.
-    Some(editing_copy_alone(&decoded_copy(opened)?, opts, Default::default(), None))
+    let decoded;
+    let data = match layers {
+        Some(layers) => layers.data(),
+        None => {
+            decoded = vectorcraft_eps::AiLayers::read_data(opened)?;
+            &decoded
+        }
+    };
+    Some(editing_copy_alone(data, opts, Default::default(), None))
 }
 
 /// [`from_editing_data_alone`] of `decoded`, the editor's copy already read and decoded, or why it
@@ -366,13 +378,6 @@ fn editing_copy_alone(
         .map_err(|why| err(format!("this file was saved without PDF compatibility, and its editing data can't be read ({why})")))
 }
 
-/// The editor's own copy of its art that `opened` carries, read from its streams one after the
-/// other and decoded as it is read ([`vectorcraft_eps::decode_ai_private`]): the decoded data or why
-/// it can't be decoded, `None` as for [`vectorcraft_pdf::Opened::illustrator_data`].
-fn decoded_copy(opened: &vectorcraft_pdf::Opened) -> Option<std::result::Result<Vec<u8>, String>> {
-    opened.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))
-}
-
 /// Does a file opened with `opts` read the editor's own copy of its art: no pages picked, and
 /// layers and the editing data on?
 fn reads_editing_copy(opts: &LoadOptions) -> bool {
@@ -389,10 +394,10 @@ fn reads_layers_alone(opts: &LoadOptions) -> bool {
         && opts.text_as != vectorcraft_pdf::TextAs::Outlines
 }
 
-/// The editor's own copy of its art that `opened` carries, decoded ([`decoded_copy`]), when `opts`
+/// The editor's own copy of its art that `opened` carries, decoded ([`vectorcraft_eps::AiLayers::read_data`]), when `opts`
 /// read it ([`reads_editing_copy`]).
 fn editing_copy(opened: &vectorcraft_pdf::Opened, opts: &LoadOptions) -> Option<std::result::Result<Vec<u8>, String>> {
-    reads_editing_copy(opts).then(|| decoded_copy(opened)).flatten()
+    reads_editing_copy(opts).then(|| vectorcraft_eps::AiLayers::read_data(opened)).flatten()
 }
 
 /// Refit the editing copy only when the PDF part supplied a subset its type can use.
@@ -1006,15 +1011,7 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         // decoded draws nothing either): its notes are at most the page's own.
                         let empty = draws_nothing(&r.document) && r.warnings.iter().all(|w| is_page_note(w));
                         let copy_alone = || {
-                            let decoded;
-                            let private = match &private {
-                                Some(private) => private,
-                                None if layers.is_some() => {
-                                    decoded = editing_copy(opened.as_ref().ok()?, opts)?;
-                                    &decoded
-                                }
-                                None => return None,
-                            };
+                            let private = private.as_ref().or_else(|| layers.as_ref().map(vectorcraft_eps::AiLayers::data))?;
                             let fonts = vectorcraft_eps::PageFonts::of(&r.document);
                             Some(editing_copy_alone(private, opts, widths(), Some(&fonts)))
                         };
@@ -1050,18 +1047,21 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                         opened
                             .as_ref()
                             .ok()
-                            .and_then(|o| from_editing_data_alone(o, opts))
+                            .and_then(|o| from_editing_data_alone(o, opts, layers.as_ref()))
                             .unwrap_or(Err(e))
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts))
                             .inspect(|_| editing_data = true)
                     }
                     // A PDF part that can't be read (a stream the import refuses): the editing copy
                     // alone where it reads, else the error.
-                    Err(e) => without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
-                        editing_data = true;
-                        editor_copy = true;
-                        text_as = recovery_opts.text_as;
-                    }),
+                    Err(e) => {
+                        drop(layers);
+                        without_pdf_part(bytes, recovery_opts, e).inspect(|_| {
+                            editing_data = true;
+                            editor_copy = true;
+                            text_as = recovery_opts.text_as;
+                        })
+                    }
                 }
             })?;
             // An AI file may advertise editing data that was not restored. Apply the opt-in
@@ -1107,7 +1107,9 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
             // A restored document opens on the artboard that the editing copy beside it names as
             // active, as a file read from that copy does (the restored document never holds one).
             if read.2
-                && let Some(Ok(data)) = opened.as_ref().ok().and_then(decoded_copy)
+                && let Ok(o) = &opened
+                // Reading only the active artboard never warrants the large layer-import allowance.
+                && let Some(Ok(data)) = o.read_illustrator_data(|private| vectorcraft_eps::decode_ai_private(private))
             {
                 read.0.opened_artboard = vectorcraft_eps::ai_opened_artboard_decoded(&data, &read.0);
             }
