@@ -1072,7 +1072,91 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         shadow(layer, -20.0);
         d
     };
+    // A square that ends at `right`, whose fill has a shadow of its own.
+    let square = |right: f64, by: f64| {
+        let mut n = filled(&mut Document::new(200.0, 100.0), rect(right - 10.0, 40.0, right, 50.0), Color::BLACK);
+        shadow(&mut n, by);
+        n
+    };
+    // Placing the art at a quarter of its size leaves its shadow at 20 pt.
+    let small_symbol = {
+        let mut d = symbol_doc(square(-100.0, 20.0), |n| {
+            if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
+                *xf = Affine::scale(0.25);
+            }
+        });
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    // The instance shows a square that is at 0% opacity in the symbol.
+    let changed_symbol = |shows: bool| {
+        let mut art = square(-25.0, 20.0);
+        art.opacity = 0.0;
+        let mut d = symbol_doc(Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(art)]), |n| {
+            if shows {
+                let change = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(1.0), ..Default::default() };
+                n.extras_mut().symbol_overrides.push(change);
+            }
+        });
+        d.symbols[0].dynamic = true;
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    let hidden_keys = {
+        let mut d = Document::new(200.0, 100.0);
+        let keys = [-65.0, -25.0].map(|right| {
+            let mut key = square(right, 20.0);
+            key.visible = false;
+            key
+        });
+        let blend = blend_of(&mut d, keys.to_vec(), 3);
+        in_layer(blend)
+    };
+    // A square with a 50 pt shadow, repeated within a boundary that ends 30 pt left of the artboard.
+    let repeater = |clipped: bool| {
+        let boundary = filled(&mut Document::new(200.0, 100.0), rect(-80.0, 20.0, -30.0, 70.0), Color::BLACK);
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(square(-50.0, 50.0))], Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = clipped;
+        in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::Repeat(spec)))
+    };
+    // A document placed 25 pt left of the artboard, whose art has a shadow of its own or not.
+    let placed = |by: f64| {
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/shadow.vectorcraft"),
+            key: format!("hpgl-placed-shadow-{by}"),
+            bounding: true,
+            page_box: Default::default(),
+            width: 10.0,
+            height: 10.0,
+            xf: Affine::translate((-35.0, 40.0)),
+            placement: Default::default(),
+        };
+        let art = Node::group(vectorcraft_doc::NodeId(0), vec![Arc::new(square(10.0, by))]);
+        let file = (Document::new(0.0, 0.0), art, Rect::new(0.0, 40.0, 10.0, 50.0));
+        vectorcraft_doc::placed_document::prime(&placed, Default::default(), file);
+        in_layer(Node::new(vectorcraft_doc::NodeId(901), NodeKind::PlacedDocument(Box::new(placed))))
+    };
+    // The clipping path of a layer near the artboard has a stroke, and a fill with a shadow.
+    let fill_and_stroke = {
+        let mut paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+        let params = serde_json::json!({ "x": 20.0, "y": 0.0, "blur": 0.0 });
+        paint.fill_mut().unwrap().effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        let mut d = clipped(215.0, true);
+        let clip = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        clip.appearance = paint.into();
+        d
+    };
     for (what, d, warned) in [
+        ("a small instance of art with a shadow", small_symbol, true),
+        ("an instance that shows a clear square with a shadow", changed_symbol(true), true),
+        ("an instance of a clear square with a shadow", changed_symbol(false), false),
+        ("a blend between hidden keys with shadows", hidden_keys, true),
+        ("a clipped Repeater of a square with a shadow", repeater(true), false),
+        ("a Repeater of a square with a shadow", repeater(false), true),
+        ("a placed document whose art has a shadow", placed(20.0), true),
+        ("a placed document whose shadow is short", placed(1.0), false),
+        ("a layer whose clipping path has a stroke, and a shadow on its fill", fill_and_stroke, false),
         ("a line with a shadow of its own under the layer's", shadowed_line, true),
         ("a line with a brush", brushed_line, true),
         ("a layer whose longer shadow is on a hidden fill", hidden_shadow, false),

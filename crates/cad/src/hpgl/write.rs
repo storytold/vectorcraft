@@ -576,6 +576,9 @@ struct Walk<'a> {
     /// While the fill of a clipping path is drawn: how many of `spreads` lie around it, and the box of
     /// that path, which clips what the fill and its effects paint.
     fill_clip: Option<(usize, Rect)>,
+    /// While a clipping path with a fill and a stroke is drawn whole: [`Walk::spread_warning`] has
+    /// measured the two apart already.
+    spread_asked: bool,
     /// What the walks of [`Walk::art_past_range`] have spent of limits of their own; the plot's while
     /// one runs. [`Walk::measured_effects_draw`] spends `look_left` of it too.
     range_walks: Spent,
@@ -623,6 +626,7 @@ impl<'a> Walk<'a> {
             generated: 0,
             spreads: vec![],
             fill_clip: None,
+            spread_asked: false,
             range_walks: Spent { points: 0, clip_tests: 0, symbol_nodes: 0, generated: 0, look_left: vectorcraft_effects::MAX_LOOKED_AT },
             range_walking: false,
             scratch: None,
@@ -753,7 +757,7 @@ impl<'a> Walk<'a> {
     /// masks inside an object cut the art its effects paint around, and those outside it cut what the
     /// effects paint. An object with no such effects around it gives no warning of its own.
     fn spread_warning(&mut self, n: &Node, own: bool) {
-        if self.spreads.is_empty() || self.range_walking || self.warned(RASTER_FX) {
+        if self.spreads.is_empty() || self.spread_asked || self.range_walking || self.warned(RASTER_FX) {
             return;
         }
         let mut art = self.painted_box(n, own);
@@ -850,8 +854,8 @@ impl<'a> Walk<'a> {
     }
 
     /// How far the raster effects of the objects in symbol instance or live object `n` can paint past
-    /// their art, `nest` symbols deep. Those of the instance's art are stretched as it places them. Of
-    /// a group or layer with a clipping path only the stroke and type frame of that path count, as the
+    /// their art, `nest` symbols deep. An instance places its art without scaling its effects. Of a
+    /// group or layer with a clipping path only the stroke and type frame of that path count, as the
     /// clip cuts what the effects of its fill and of the members paint. The paths of a compound path
     /// have no look of their own.
     fn inner_effects_reach(&self, n: &Node, nest: u32) -> f64 {
@@ -863,10 +867,24 @@ impl<'a> Walk<'a> {
             inner + first + chained_reach(&c.appearance.effects, b.inflate(first, first))
         };
         match &n.kind {
-            NodeKind::SymbolInstance { symbol, xf } if nest < MAX_NEST => {
-                let art = || self.doc.symbols.iter().find(|s| s.name == *symbol).map(|s| with_own(&s.art, nest + 1));
-                self.symbols.measured_width("raster effects reach", symbol, art).unwrap_or(0.0) * self.symbols.placed_stretch(symbol, *xf)
+            NodeKind::SymbolInstance { symbol, .. } if nest < MAX_NEST => {
+                let source = || self.doc.symbols.iter().find(|s| s.name == *symbol);
+                let reach = if n.extras().symbol_overrides.is_empty() {
+                    self.symbols.measured_width("raster effects reach", symbol, || source().map(|s| with_own(&s.art, nest + 1)))
+                } else {
+                    // The instance's changes can show an object and the effects of its fill.
+                    source().map(|s| with_own(&vectorcraft_brush::instance_art(&s.art, n), nest + 1))
+                };
+                reach.unwrap_or(0.0)
             }
+            // Its copies can be scaled, and a clipped Repeater cuts what their effects paint.
+            NodeKind::Repeat(r) => {
+                let sources: Vec<f64> = r.repeated().iter().map(|c| shown(std::slice::from_ref(c)).map(|c| with_own(c, nest)).sum()).collect();
+                r.reach_of_copies(&self.symbols, &sources)
+            }
+            // The steps between hidden keys show, with the effects of the keys.
+            NodeKind::Blend { children, .. } => children.iter().map(|c| with_own(c, nest)).fold(0.0, f64::max),
+            NodeKind::PlacedDocument(p) if nest < MAX_NEST => p.art_in(n, Some(self.doc)).iter().map(|c| with_own(c, nest + 1)).fold(0.0, f64::max),
             NodeKind::SymbolInstance { .. } | NodeKind::Compound { .. } => 0.0,
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
                 let ClipPaint { background, stroke, .. } =
@@ -1109,13 +1127,22 @@ impl<'a> Walk<'a> {
         let (doc, brushes) = (self.doc, &self.brushes);
         paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
         let outline = vectorcraft_effects::clip_outline(first);
-        if paint.stroke.is_none()
-            && let Some(fill) = &paint.fill
-        {
+        let mut spread_asked = false;
+        if let Some(fill) = &paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.
             let clip = outline.as_ref().map(|(bp, _)| (self.spreads.len(), bp.bounding_box()));
             let outer = std::mem::replace(&mut self.fill_clip, clip);
-            self.node(fill, false);
+            if paint.stroke.is_none() {
+                self.node(fill, false);
+            } else if !self.spreads.is_empty()
+                && !first.extras().clip_pieces
+                && !matches!(first.kind, NodeKind::Text(_))
+                && first.visible
+                && first.opacity > 0.0
+            {
+                self.spread_warning(fill, true);
+                spread_asked = true;
+            }
             self.fill_clip = outer;
         }
         match outline.map(|(bp, rule)| (self.rings(&bp), rule)) {
@@ -1151,7 +1178,12 @@ impl<'a> Walk<'a> {
                 }
                 self.node(&foreground, false);
             } else {
+                if spread_asked {
+                    self.spread_warning(stroke, true);
+                }
+                let asked = std::mem::replace(&mut self.spread_asked, spread_asked);
                 self.node(first, false);
+                self.spread_asked = asked;
             }
         }
     }
