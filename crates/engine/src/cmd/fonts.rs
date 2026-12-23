@@ -1103,7 +1103,7 @@ impl<'a> Printed<'a> {
                 let shifted = translated_areas(areas, offset);
                 let areas = offset.and(shifted.as_ref().or(areas));
                 let own = std::mem::replace(&mut self.own, false);
-                for art in p.art(n) {
+                for art in p.art_in(n, Some(self.d)) {
                     self.node(&art, areas);
                 }
                 self.own = own;
@@ -1161,8 +1161,8 @@ impl<'a> Printed<'a> {
         inner.raster_depth = Some(depth + 1);
         inner.node(&read.art, None);
         if let (Some(out), Some(inside)) = (&mut self.fallbacks, inner.fallbacks) {
-            let prefix = vectorcraft_doc::placed_document::RESOURCE_PREFIX;
-            let qualified = |key: String| format!("{prefix}{}/{key}", p.key);
+            let prefix = self.d.placed_prefix(&p.key);
+            let qualified = |key: String| format!("{prefix}{key}");
             out.images.extend(inside.images.into_iter().map(qualified));
             out.image_read_limit.extend(inside.image_read_limit.into_iter().map(qualified));
             out.placed.extend(inside.placed.into_iter().map(qualified));

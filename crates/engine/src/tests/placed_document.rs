@@ -2784,6 +2784,44 @@ fn saved_for_older_apps_the_placed_art_keeps_its_resources_in_later_saves() {
     }
 }
 
+/// A file placed in a document that has the resources of an earlier placement of it, from a save for
+/// an older version, is saved with its own symbol, also after the document's was edited.
+#[test]
+fn a_file_placed_again_after_a_save_for_older_apps_is_saved_with_its_own_symbol() {
+    let dir = Folder::new("placed-older-placed-again");
+    let (src, older) = (dir.file("star.vectorcraft"), dir.file("older.vectorcraft"));
+    star_source(&src, "star");
+    let mut s = session();
+    // The saved art keeps its ids: keep the document's apart from the file's.
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(5000);
+    place(&mut s, &src);
+    let old = vectorcraft_format::PLACED_SINCE - 1;
+    s.execute("file.saveCopy", &json!({"path": older, "version": old})).unwrap();
+
+    open(&mut s, &older);
+    let symbols = &mut Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols;
+    assert_eq!(symbols.len(), 1);
+    let own = symbols[0].name.clone();
+    symbols[0].art = Arc::new(rect(901, 0.0, 100.0, look(RED)));
+    let id = place(&mut s, &src);
+    assert_eq!(own, format!("{}{}/Star", vectorcraft_doc::placed_document::RESOURCE_PREFIX, placed(&s, id).key));
+
+    // The second placement covers the first.
+    assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE), "the canvas draws the file");
+    let saved = decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "version": old})).unwrap());
+    let mut saved = vectorcraft_format::load(&saved).unwrap();
+    assert!(!saved.has_placed());
+    assert!(near(centre_colour(&saved), BLUE), "the art of the second placement");
+    let names: Vec<&str> = saved.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[0], own);
+    // Without it, the first shows the document's edited symbol.
+    let layer = saved.layers[0].id;
+    let top = saved.node(layer).unwrap().children().unwrap().last().unwrap().id;
+    saved.remove(top).unwrap();
+    assert!(near(centre_colour(&saved), RED), "the art of the first placement");
+}
+
 #[test]
 fn saved_for_older_apps_with_a_precision_the_placed_art_is_rounded_too() {
     let dir = Folder::new("placed-precision");
