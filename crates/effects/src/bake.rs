@@ -38,7 +38,7 @@ use crate::reshape::{
 use crate::stroke::{TooComplex, try_outline_region};
 use crate::{
     GeomContext, adjust_in_document, apply_geometry_carrying, crop_marks_art, evaluate_container, has_adjustment, has_crop_marks, has_geometry,
-    has_instance_row_raster, has_item_geometry, has_pathfinder, is_pathfinder, merged_params, needs_outline, outline_text, reshape,
+    has_instance_row_raster, has_item_geometry, has_pathfinder, is_pathfinder, merged_params, needs_outline, reshape,
 };
 
 pub(crate) fn item_effects(item: &AppearanceItem) -> &[vectorcraft_doc::Effect] {
@@ -795,7 +795,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     // frame and a placed document.
     if baking_clipping_path()
         && (needs_own_bake(n) || matches!(n.kind, NodeKind::Blend { .. }))
-        && let Some(framed) = n.with_placed_frames(Some(&outline_text))
+        && let Some(framed) = n.with_placed_frames(Some(&crate::clip::glyph_runs))
     {
         return Some(bake_object(d, &framed).unwrap_or(framed));
     }

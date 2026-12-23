@@ -1891,6 +1891,41 @@ fn a_compound_shape_that_clips_subtracts_the_frames_of_placed_documents() {
     }
 }
 
+/// Area type beside a placed document in a clipping envelope with an effect clips by its glyphs in an
+/// export, as on the canvas: the paint of its frame is not part of the region.
+#[test]
+fn painted_area_type_beside_a_clipping_placed_document_clips_by_its_glyphs() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
+    use vectorcraft_text::test_fonts::{HEIGHT_FAMILY, height_font};
+    vectorcraft_text::FontDb::global().add_font(height_font(true).unwrap());
+    let style = CharStyle { font_family: HEIGHT_FAMILY.into(), size: 20.0, ..Default::default() };
+    let mut area = TextObject::point(Point::new(0.0, 40.0), "II", style);
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 30.0, 300.0, 200.0)) };
+    area.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let content = vec![Arc::new(placed_with_small_art(701, 0.0)), Arc::new(Node::new(NodeId(702), NodeKind::Text(Box::new(area))))];
+    let mut envelope = Node::new(
+        NodeId(703),
+        NodeKind::Envelope {
+            content,
+            kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: EnvelopeOptions::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    envelope.appearance.effects.push(fx("distort.transform", json!({"moveH": 100.0})));
+    let region = |clip: &Node| crate::clip_outline(clip).unwrap().0;
+    let want = region(&envelope);
+    let out = bake_document(&doc_with(clipping_to(envelope))).unwrap();
+    let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+    let got = region(&art.children().unwrap()[0]);
+    let (g, w) = (got.bounding_box(), want.bounding_box());
+    assert!([(g.x0, w.x0), (g.y0, w.y0), (g.x1, w.x1), (g.y1, w.y1)].iter().all(|(a, b)| (a - b).abs() < 0.05), "exported {g:?}, canvas {w:?}");
+    assert!((got.area().abs() - want.area().abs()).abs() < 5.0, "exported {}, canvas {}", got.area(), want.area());
+}
+
 /// A Transform effect on a placed document in a repeat moves its frame in the exported region, as it
 /// moves a path of that shape, also when the repeat has a Transform effect of its own.
 #[test]

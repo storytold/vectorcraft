@@ -482,7 +482,8 @@ impl Document {
             }
             let clips = n.clips();
             for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-                update(c, doc, clipping || (clips && i == 0), steps);
+                // A clip group gives its clipping path to the region around it, and keeps the art it clips.
+                update(c, doc, if clips { i == 0 } else { clipping }, steps);
             }
         }
         if self.has_placed() {
@@ -2179,6 +2180,27 @@ mod tests {
             assert!(!d.has_placed(), "{what}");
             assert_near(region_box(d.node(NodeId(900)).unwrap()), want, &format!("{what}, for older apps"));
         }
+    }
+
+    /// A clip group in a clipping path clips by its own clipping path, so for older apps that becomes
+    /// the frame, and a placed document it clips becomes its art.
+    #[test]
+    fn a_clip_group_in_a_clipping_path_keeps_the_art_it_clips_for_older_apps() {
+        let mut inner = Node::group(NodeId(4), vec![Arc::new(small_art(2, 0.0)), Arc::new(small_art(3, 0.0))]);
+        inner.set_clips(true);
+        let group = clipped_by(inner);
+        let want = region_box(&group).unwrap();
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        d.placed_as_groups();
+        let saved = d.node(NodeId(900)).unwrap();
+        assert_near(region_box(saved), want, "for older apps");
+        let inner = saved.children().unwrap()[0].children().unwrap();
+        assert!(matches!(inner[0].kind, NodeKind::Path { .. }), "the frame clips");
+        let mut painted = false;
+        inner[1].walk(&mut |n| painted |= matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.items.is_empty());
+        assert!(painted, "the clipped placed document keeps its art");
     }
 
     /// The steps of a blend turn a placed document from one key to the next, so in a clipping path

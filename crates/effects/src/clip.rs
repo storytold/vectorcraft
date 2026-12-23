@@ -278,10 +278,12 @@ fn members_cut(n: &Node) -> Option<Node> {
 }
 
 /// Type `n` as the shapes of the region it clips to ([`outline_clip_glyphs`]), one path per run in
-/// the run's paint: without its underline and strikethrough bars and the art of its color glyphs,
-/// and projected onto its plane when it has one. `None` for any other object.
-fn glyph_runs(n: &Node) -> Option<Node> {
+/// the run's paint: without its painted frame, the strokes that would become paths, its underline and
+/// strikethrough bars and the art of its color glyphs, and projected onto its plane when it has one.
+/// `None` for any other object.
+pub(crate) fn glyph_runs(n: &Node) -> Option<Node> {
     let mut n = n.clone();
+    clear_paint_beside_glyphs(&mut n);
     let NodeKind::Text(t) = &mut n.kind else { return None };
     for r in &mut t.runs {
         (r.style.underline, r.style.strikethrough) = (false, false);

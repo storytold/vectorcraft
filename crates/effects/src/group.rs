@@ -193,7 +193,7 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
                 let region = |m: &Node| if matches!(m.kind, NodeKind::SymbolInstance { .. }) { None } else { hook?(m) };
                 let clipping_path = usize::from(n.clips());
                 for c in children.iter().take(clipping_path) {
-                    let framed = c.with_placed_frames(Some(&crate::outline_text));
+                    let framed = c.with_placed_frames(Some(&crate::clip::glyph_runs));
                     leaves(doc, framed.as_ref().unwrap_or(c), hook.is_some().then_some(&region as OutlineHook), nodes, out);
                 }
                 for c in children.iter().skip(clipping_path) {
