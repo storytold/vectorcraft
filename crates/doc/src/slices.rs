@@ -13,7 +13,7 @@ use std::sync::Arc;
 use craft_geom::Rect;
 use serde::{Deserialize, Serialize};
 
-use crate::{Document, Node, NodeId};
+use crate::{Document, Node, NodeId, SymbolBoxes};
 
 /// Below this a slice edge or size is no edge or size (points).
 const EPS: f64 = 1e-6;
@@ -191,25 +191,25 @@ impl Document {
     pub fn slice_bounds(&self, id: NodeId) -> Option<Rect> {
         match self.slice(id) {
             Some(s) => Some(s.rect),
-            None => self.node(id).filter(|n| n.extras().slice.is_some())?.visual_bounds(),
+            None => self.node(id).filter(|n| n.extras().slice.is_some())?.visual_bounds_with(&self.symbol_boxes()),
         }
     }
     /// The visible objects with slice options and their visual bounds, in paint order.
     pub fn object_slices(&self) -> Vec<(NodeId, Rect)> {
-        fn walk(nodes: &[Arc<Node>], out: &mut Vec<(NodeId, Rect)>) {
+        fn walk(nodes: &[Arc<Node>], symbols: &SymbolBoxes, out: &mut Vec<(NodeId, Rect)>) {
             for n in nodes.iter().filter(|n| n.visible) {
                 if n.extras().slice.is_some()
-                    && let Some(b) = n.visual_bounds()
+                    && let Some(b) = n.visual_bounds_with(symbols)
                 {
                     out.push((n.id, b));
                 }
                 if let Some(ch) = n.children() {
-                    walk(ch, out);
+                    walk(ch, symbols, out);
                 }
             }
         }
         let mut out = vec![];
-        walk(&self.layers, &mut out);
+        walk(&self.layers, &self.symbol_boxes(), &mut out);
         out
     }
     /// Every slice id: the user slices, then the object slices.

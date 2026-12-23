@@ -227,6 +227,19 @@ fn glyph_bounds_with_preview_bounds_hold_the_strokes_of_inline_graphics() {
     assert!(left(&s) >= -0.5, "the stroke is inside the artboard: {}", left(&s));
 }
 
+/// The slice of a type object is as large as what the object paints, its inline strokes included.
+#[test]
+fn an_object_slice_holds_the_strokes_of_inline_graphics() {
+    let (mut s, id) = boxed(4.0, 4.0, 52.0, false);
+    exec(&mut s, "object.slice.make", json!({}));
+    let d = doc(&s);
+    let center = art_rect(&d, id).center();
+    let painted = Rect::from_center_size(center, (99.0, 99.0));
+    let (one, listed) = (d.slice_bounds(id).unwrap(), d.object_slices());
+    assert!(one.contains_rect(painted), "{one:?} holds {painted:?}");
+    assert_eq!(listed, [(id, one)]);
+}
+
 /// Type on a path stands above it, outside the path's box: the box the canvas skips the type by
 /// holds the strokes of its inline graphics there too.
 #[test]

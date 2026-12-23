@@ -283,6 +283,24 @@ fn a_selected_clipping_path_and_a_blend_object_export_on_their_own() {
     assert!(centre[0] > 200 && centre[3] > 200, "the object is drawn: {centre:?}");
 }
 
+/// A symbol instance beside an artboard is in the artboard's own file when the stroke in its art
+/// reaches onto the artboard.
+#[test]
+fn a_file_for_one_artboard_keeps_an_instance_whose_stroke_reaches_it() {
+    let mut s = session();
+    let kept = |s: &mut Session, x: f64| {
+        run(s, "shape.rectangle", json!({"x": x, "y": 100, "width": 60, "height": 40}));
+        run(s, "paint.setStroke", json!({"color": "#000000"}));
+        run(s, "stroke.set", json!({"weight": 10}));
+        run(s, "symbol.new", json!({"name": format!("Box {x}")}));
+        let d = super::save::artboard_doc(&s.doc().unwrap().doc, 0);
+        run(s, "edit.clear", json!({}));
+        d.layers.iter().filter_map(|l| l.children()).map(|c| c.len()).sum::<usize>()
+    };
+    assert_eq!(kept(&mut s, 503.0), 1, "2 pt of the stroke are on the artboard");
+    assert_eq!(kept(&mut s, 507.0), 0, "the stroke ends 2 pt beside it");
+}
+
 #[test]
 fn a_css_picture_of_a_clipped_object_is_clipped() {
     let mut s = session();
