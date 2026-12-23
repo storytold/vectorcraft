@@ -33,8 +33,8 @@ Windows, the supported Linux tablet input path, and Pointer Events in the browse
 reports tangential pressure. Web tilt, bearing and barrel rotation depend on the pen and browser reporting those angles. Physical-device verification remains outstanding.
 
 On Windows, a pen whose tablet driver has Windows Ink turned off is read through the driver's Wintab interface:
-pressure, tilt, barrel rotation, airbrush wheel and eraser end, while the active tool takes something from the pen. It
-is not yet tried with a pen.
+pressure, tilt, barrel rotation, airbrush wheel and eraser end, while the active tool takes something from the pen. The
+Windows 7 build does not read that interface. It is not yet tried with a pen.
 
 Two renderer proposals are open at this date. #2993 proposes an opt-in native GPU canvas with
 CPU fallback. #9925 proposes a persisted desktop Graphics Backend preference. The current hardware

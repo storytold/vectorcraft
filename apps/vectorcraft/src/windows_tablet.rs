@@ -23,7 +23,8 @@
 //! its readings ([`Press`]): a press during which the pen touches the tablet is the pen's, and any
 //! other press draws as a mouse does. The touch can be read a little after the press
 //! ([`TOUCH_WAIT`]), so beside a resting pen a mouse's stroke starts with that pen's readings, its
-//! pressure of 0 included, for as long. A press that brings the app back opens the context itself: it
+//! pressure of 0 included, for as long. The pen's last touches can be read after its release: until
+//! its lift, or for as long, they are not the next press's ([`Lift`]). A press that brings the app back opens the context itself: it
 //! starts at a pressure of 0 when the press before it was the pen's, and as a mouse's otherwise. As in [`crate::windows_wintab`], a finger wheel at 0 counts
 //! as none until the pen has reported another value since it came near or turned over. These rules
 //! are VectorCraft's own.
@@ -42,8 +43,8 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const MK_LBUTTON: usize = 0x0001;
 
 /// For how long from its first frame a press waits for the pen's touch, with the pen's last reading
-/// above the tablet in the source: a frame can come before the tablet's next report. VectorCraft's
-/// own value.
+/// above the tablet in the source, and a release for the pen's lift: a frame can come before the
+/// tablet's next report. VectorCraft's own value.
 const TOUCH_WAIT: Duration = Duration::from_millis(50);
 
 /// The tablet driver's Wintab context, as [`Router`] uses it.
@@ -72,10 +73,23 @@ enum Route {
 struct Press {
     /// The pen touched the tablet during it, so it is the pen's.
     contact: bool,
+    /// It began while the press before it waited for its lift, so a touch is its own only once
+    /// [`Router::lift`] is over.
+    after_lift: bool,
     /// When its first frame ran, once it has.
     since: Option<Duration>,
     /// The button is up again.
     released: bool,
+}
+
+/// The pen's lift at the end of a press, from the button's release until it is read or for
+/// [`TOUCH_WAIT`]: the press's last touches can be read after its release.
+#[derive(Clone, Copy, Debug, Default)]
+struct Lift {
+    /// When its first frame ran, once it has.
+    since: Option<Duration>,
+    /// The last touch read since the release.
+    touch: Option<PointerSample>,
 }
 
 #[derive(Debug, Default)]
@@ -87,10 +101,14 @@ struct Router {
     mouse: bool,
     /// One came since the last frame.
     moved: bool,
+    /// A pen's pointer message came since the last frame.
+    inked: bool,
     /// The driver has no Wintab interface.
     missing: bool,
     /// The last reading had the pen touching the tablet.
     touching: bool,
+    /// The lift that a press which ended still waits for.
+    lift: Option<Lift>,
     /// The end of the pen (`true` for the eraser end) whose finger wheel has reported a value other
     /// than 0.
     wheel: Option<bool>,
@@ -109,20 +127,28 @@ impl Router {
         self.moved = true;
         if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
             // The pen's touch can be read before its press.
-            self.press = Some(Press { contact: self.touching, ..Press::default() });
+            let after_lift = self.lift.is_some();
+            self.press = Some(Press { contact: self.touching && !after_lift, after_lift, ..Press::default() });
         } else if wparam & MK_LBUTTON == 0
             && let Some(press) = &mut self.press
         {
-            // The touch ended with it, though its last reading may not have been read yet.
             press.released = true;
-            self.touching = false;
+            // One that began before the lift of the press before it waits for that lift.
+            press.after_lift &= self.lift.is_some();
+            if !press.after_lift {
+                // A short tap can end before any of its touches has been read.
+                let unread = self.route == Route::Wintab && (self.touching || !press.contact);
+                self.lift = unread.then(Lift::default);
+            }
         }
     }
 
     /// The main window lost the keyboard focus and has it back ([`refocused`]), and no frame saw it
-    /// away, as when it was minimized: the reader is chosen afresh all the same.
-    fn came_back(&mut self) {
-        if self.route != Route::Wintab {
+    /// away, as when it was minimized: the reader is chosen afresh all the same. `touched` is whether
+    /// a pen or a finger touched the window since: with a pen's pointer message since the last frame,
+    /// that pen has chosen the reader already.
+    fn came_back(&mut self, touched: bool) {
+        if self.route != Route::Wintab && !(touched && self.inked) {
             self.route = Route::Unknown;
             self.missing = false;
             self.mouse = self.moved;
@@ -137,6 +163,7 @@ impl Router {
         }
         self.stop(driver, pen);
         self.route = Route::Ink;
+        self.inked = true;
         true
     }
 
@@ -146,6 +173,7 @@ impl Router {
             driver.close();
             pen.set(None);
             self.touching = false;
+            self.lift = None;
             self.wheel = None;
             self.route = Route::Unknown;
         }
@@ -179,6 +207,7 @@ impl Router {
             self.write(driver.poll(), now, pen);
         }
         self.moved = false;
+        self.inked = false;
         self.press = self.press.filter(|press| !press.released);
     }
 
@@ -203,10 +232,45 @@ impl Router {
         for sample in readings {
             let sample = self.with_wheel(sample);
             self.touching = sample.is_some_and(|sample| sample.pressure > 0.0);
+            if !self.touching {
+                self.lift = None;
+            } else if let Some(lift) = &mut self.lift {
+                lift.touch = sample;
+                if lift.since.is_some() {
+                    // The press is drawn, and the source would keep the touch for the next one.
+                    continue;
+                }
+                if self.press.is_some_and(|press| press.after_lift) {
+                    // This frame draws the end of the press before as well.
+                    pen.set(sample);
+                    continue;
+                }
+            }
             contact |= self.touching && self.press.is_some();
             if contact || self.touching || (!waited && (self.moved || !at_rest(sample, pen.current()))) {
                 pen.set(sample);
             }
+        }
+        // Until the lift, the press starts at a pressure of 0 as beside a resting pen, and not at the
+        // one that the press before it ended with.
+        if self.lift.is_some()
+            && self.press.is_some_and(|press| press.after_lift)
+            && let Some(mut light) = pen.current().filter(|sample| sample.pressure > 0.0)
+        {
+            light.pressure = 0.0;
+            pen.set(Some(light));
+        }
+        if let Some(lift) = &mut self.lift
+            && now.saturating_sub(*lift.since.get_or_insert(now)) >= TOUCH_WAIT
+        {
+            // A driver can end a press at a pressure above 0, and then no lift comes between two
+            // presses of the pen: a touch that lasts through the wait is the new press's own.
+            if lift.touch.is_some() && self.press.is_some_and(|press| press.after_lift) {
+                contact = true;
+                pen.set(lift.touch);
+            }
+            self.touching = lift.touch.is_some();
+            self.lift = None;
         }
         if let Some(press) = &mut self.press {
             press.contact = contact;
@@ -236,11 +300,13 @@ impl Router {
     }
 }
 
-/// Whether one frame's `events` hold the main window's loss of the focus and its return. A loss alone
-/// says little: another window of this app can have taken it.
-fn refocused(events: &[egui::Event]) -> bool {
-    let lost = events.iter().position(|event| *event == egui::Event::WindowFocused(false));
-    lost.is_some_and(|at| events[at..].contains(&egui::Event::WindowFocused(true)))
+/// Whether a touch follows the main window's loss of the focus and its return in one frame's `events`
+/// (Windows Ink's pen comes as one); `None` without both. A loss alone says little: another window of
+/// this app can have taken it.
+fn refocused(events: &[egui::Event]) -> Option<bool> {
+    let back = events.iter().rposition(|event| *event == egui::Event::WindowFocused(true))?;
+    let (before, since) = events.split_at(back);
+    before.contains(&egui::Event::WindowFocused(false)).then(|| since.iter().any(|event| matches!(event, egui::Event::Touch { .. })))
 }
 
 /// Whether both readings are of a pen that stays above the tablet with the same end down.
@@ -291,8 +357,8 @@ pub fn frame(raw: &egui::RawInput) {
     static CLOCK: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
     let now = CLOCK.elapsed();
     with_host(|host| {
-        if refocused(&raw.events) {
-            host.router.came_back();
+        if let Some(touched) = refocused(&raw.events) {
+            host.router.came_back(touched);
         }
         host.router.frame(crate::windows_wintab::is_active(), now, host.driver.as_mut(), &host.pen);
     });
@@ -601,25 +667,156 @@ mod tests {
     }
 
     #[test]
+    fn a_pens_touches_read_after_its_release_do_not_claim_the_next_press() {
+        // A stroke of the pen, and then the mouse's press before the pen's last touches are read.
+        let pressed = || {
+            let mut rig = Rig::reading();
+            rig.down();
+            rig.frame(&[0.5]);
+            rig.up();
+            rig.down();
+            assert_eq!(rig.frame(&[]), Some(0.0), "the press starts light, not at the stroke's pressure");
+            rig
+        };
+        let mut rig = pressed();
+        assert_eq!(rig.frame(&[0.4]), Some(0.0), "held back, so it does not wait in the source for the mouse's move");
+        assert_eq!(rig.frame(&[0.2, 0.0]), Some(0.0), "the lift");
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None, "the mouse draws");
+
+        let mut rig = pressed();
+        rig.wait();
+        assert_eq!(rig.frame(&[0.4, 0.2, 0.0]), None, "read by a slow frame");
+
+        let mut rig = pressed();
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None, "nothing was read since the release");
+        assert_eq!(rig.frame(&[0.0]), None, "a lift after the wait");
+    }
+
+    #[test]
+    fn a_tap_read_after_its_release_does_not_claim_the_next_press() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.up();
+        rig.down();
+        rig.frame(&[]);
+        rig.frame(&[0.6, 0.0]);
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None, "the pen tapped, and the mouse draws");
+
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.up();
+        rig.down();
+        rig.frame(&[0.6, 0.0, 0.3]);
+        rig.wait();
+        assert_eq!(rig.frame(&[]), Some(0.3), "the pen touches again after its lift, so the second press is its own");
+    }
+
+    #[test]
+    fn a_pens_second_press_keeps_its_pressure_when_no_lift_comes_between_the_two() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.frame(&[0.5]);
+        rig.up();
+        assert_eq!(rig.frame(&[0.05]), Some(0.05), "the driver ends the press before the pen is off the tablet");
+        rig.down();
+        assert_eq!(rig.frame(&[0.5]), Some(0.0), "it may be the first press's");
+        rig.wait();
+        assert_eq!(rig.frame(&[]), Some(0.5), "a touch that lasts is the press's own");
+        assert_eq!(rig.frame(&[0.7]), Some(0.7));
+        rig.up();
+        assert_eq!(rig.frame(&[0.05]), Some(0.05));
+        rig.wait();
+        rig.frame(&[]);
+        rig.down();
+        assert_eq!(rig.frame(&[0.6]), Some(0.6), "a press long after the release waits for nothing");
+        assert_eq!(rig.frame(&[0.0]), Some(0.0));
+        rig.wait();
+        assert_eq!(rig.frame(&[]), Some(0.0), "and stays the pen's");
+    }
+
+    #[test]
+    fn a_pens_second_press_that_ends_between_two_slow_frames_keeps_its_pressure() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.frame(&[0.5]);
+        rig.up();
+        rig.down();
+        rig.frame(&[]);
+        rig.wait();
+        rig.up();
+        assert_eq!(rig.frame(&[0.5, 0.6]), Some(0.6), "its release does not start the wait again");
+    }
+
+    #[test]
+    fn a_touch_read_long_after_its_press_was_drawn_does_not_wait_for_the_next_move() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.frame(&[0.5]);
+        rig.up();
+        assert_eq!(rig.frame(&[0.4]), Some(0.4), "this frame draws the release");
+        assert_eq!(rig.frame(&[0.3]), Some(0.4), "and nothing is left to draw");
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "the lift");
+    }
+
+    #[test]
+    fn a_pen_that_touches_after_a_mouses_quick_click_draws_with_its_pressure() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.up();
+        rig.frame(&[]);
+        rig.down();
+        rig.frame(&[0.4]);
+        rig.wait();
+        assert_eq!(rig.frame(&[]), Some(0.4), "the click left no lift to wait for");
+    }
+
+    #[test]
     fn the_app_coming_back_without_a_frame_away_chooses_the_reader_afresh() {
         let focused = egui::Event::WindowFocused;
-        assert!(refocused(&[focused(false), egui::Event::PointerGone, focused(true)]));
-        assert!(!refocused(&[focused(false)]), "a floating panel can have the focus");
-        assert!(!refocused(&[focused(true), focused(false)]), "it left again");
+        let touch = egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1),
+            id: egui::TouchId(1),
+            phase: egui::TouchPhase::Start,
+            pos: egui::Pos2::ZERO,
+            force: None,
+        };
+        assert_eq!(refocused(&[touch.clone(), focused(false), egui::Event::PointerGone, focused(true)]), Some(false));
+        assert_eq!(refocused(&[focused(false), focused(true), touch]), Some(true));
+        assert_eq!(refocused(&[focused(false)]), None, "a floating panel can have the focus");
+        assert_eq!(refocused(&[focused(true), focused(false)]), None, "it left again");
 
         let mut rig = Rig::new();
         assert!(rig.pen_message(), "Windows Ink is on");
         rig.moved(false);
         rig.frame(&[]);
         assert_eq!(rig.tablet.asked, 0);
-        rig.router.came_back();
+        rig.router.came_back(false);
         rig.frame(&[]);
         assert_eq!(rig.tablet.asked, 0, "the earlier mouse message says nothing about now");
         rig.moved(false);
         rig.frame(&[]);
         assert!(rig.tablet.open, "Windows Ink was turned off meanwhile");
-        rig.router.came_back();
+        rig.router.came_back(false);
         assert!(rig.tablet.open && rig.router.route == Route::Wintab, "a pen's pointer message closes it");
+    }
+
+    #[test]
+    fn a_pens_pointer_message_after_the_app_came_back_keeps_its_reader() {
+        let mut rig = Rig::new();
+        rig.moved(false);
+        assert!(rig.pen_message(), "the pen's press after the focus came back");
+        rig.router.came_back(true);
+        rig.frame(&[]);
+        assert_eq!((rig.tablet.asked, rig.router.route), (0, Route::Ink));
+        rig.router.came_back(true);
+        assert_eq!(rig.router.route, Route::Unknown, "a finger's touch chooses nothing");
+
+        assert!(rig.pen_message(), "the pen that minimized the window");
+        rig.router.came_back(false);
+        assert_eq!(rig.router.route, Route::Unknown, "its message came before the focus left");
     }
 
     #[test]

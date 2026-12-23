@@ -822,8 +822,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   rotation, and Calligraphic and Scatter brushes vary with them (#764; not yet tried on a Mac with a tablet).
   On Windows with Windows Ink, the pen's tilt and barrel rotation where the pen reports them (#372; not yet
   tried with a pen). On Windows with Windows Ink turned off in the tablet driver, the pen's pressure, tilt, barrel
-  rotation, airbrush wheel and eraser end from the driver's Wintab interface (part of #1990; not yet tried with
-  a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
+  rotation, airbrush wheel and eraser end from the driver's Wintab interface, except in the Windows 7 build
+  (part of #1990; not yet tried with a pen). On native Wayland, the pen's pressure, tilt, bearing, barrel rotation, airbrush wheel and
   eraser end, and its moves and presses, read from the compositor's tablet v2 protocol when a pen is attached
   as the app starts and the compositor offers the protocol (#491, #764; not yet tried with a pen).
   Native floating panels become reachable after the first pen motion or button event over the main window.
