@@ -4593,7 +4593,7 @@ fn empty_threaded_frames_do_not_set_the_scale_of_the_styles_they_do_not_hold() {
 /// object at scale 2, so Heading is defined at scale 1.
 #[test]
 fn paragraph_styles_count_the_type_of_live_envelopes_at_its_scale() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let scales = [1.0, 1.0, 2.0];
     let stories: Vec<Story<'_>> = (0..3).map(|i| ("FLUX\r", 0, (8170.0, 8180.0 - 20.0 * i as f64), (0.0, 0.0), 0.0)).collect();
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})")).replacen(
@@ -9036,16 +9036,12 @@ fn envelope_options_keep_the_source_text_hidden_under_its_outlined_appearance() 
     assert_eq!(super::tests::program_warnings(&r.warnings), [crate::import::ai::ENVELOPE_TYPE_DRAWN], "{:?}", r.warnings);
 }
 
-/// A family that is installed, for type that must draw as itself; `None` (the test is skipped)
-/// when no font is available.
-fn installed_family() -> Option<String> {
+/// A family that is installed, for type that must draw as itself: at the least Source Sans 3, which
+/// is bundled.
+fn installed_family() -> String {
     let db = vectorcraft_text::FontDb::global();
-    let plain = |f: &String| !f.is_empty() && f.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ');
-    ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Source Sans 3", "Arial", "Helvetica"]
-        .iter()
-        .map(|f| f.to_string())
-        .find(|f| db.has_family(f))
-        .or_else(|| db.families().into_iter().find(|f| plain(f) && db.has_family(f)))
+    let family = ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Source Sans 3"].into_iter().find(|f| db.has_family(f));
+    family.expect("Source Sans 3 is bundled").to_string()
 }
 
 /// The art space of the 100 × 100 page of [`native_with_text`] has y up.
@@ -9241,7 +9237,7 @@ fn envelopes_and_type(d: &Document) -> (Vec<Vec<String>>, Vec<(String, bool)>) {
 /// type goes (#3179).
 #[test]
 fn an_envelope_of_type_that_draws_as_its_drawn_art_opens_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let art = native_with_text(&layer("Art", true, &format!("{}\n{}", square(10, 10), type_envelope(&arc_keys(0.3), &drawn))), &doc);
@@ -9257,7 +9253,7 @@ fn an_envelope_of_type_that_draws_as_its_drawn_art_opens_live() {
 /// live: neither draws a pixel, so they draw alike, and the type stays editable.
 #[test]
 fn an_envelope_of_unpainted_type_whose_drawn_art_paints_nothing_opens_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     // The outlines come from the type filled; the file's type has its fill turned off (`/56 false`).
     let filled = type_envelope_text(&family, None);
     let mut doc = text_document(&[("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0)])
@@ -9283,7 +9279,7 @@ fn an_envelope_of_unpainted_type_whose_drawn_art_paints_nothing_opens_live() {
 /// other way) keeps its drawn art and its type, hidden, with a note.
 #[test]
 fn an_envelope_of_type_that_draws_apart_from_its_drawn_art_keeps_it() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), -30.0));
     let art = native_with_text(&layer("Art", true, &format!("{}\n{}", square(10, 10), type_envelope(&arc_keys(0.3), &drawn))), &doc);
@@ -9299,7 +9295,7 @@ fn an_envelope_of_type_that_draws_apart_from_its_drawn_art_keeps_it() {
 /// envelope and its drawn art are each drawn on their own, where white shows only on black.
 #[test]
 fn an_envelope_of_white_type_that_draws_apart_from_its_drawn_art_keeps_it() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, Some("/0 << /0 1 /1 [ 1.0 1.0 1.0 1.0 ] >>"));
     let text = made_envelope_type(&doc);
     assert_eq!(text_fill(&text), Some(vectorcraft_color::Color::rgb(1.0, 1.0, 1.0)));
@@ -9321,7 +9317,7 @@ fn an_envelope_of_white_type_that_draws_apart_from_its_drawn_art_keeps_it() {
 /// note, even though it would draw as that drawn art; where they do, it opens live (#3179).
 #[test]
 fn an_envelope_of_type_waits_on_the_page_of_layers_that_would_open_alone() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     // [`native_with_text`] writes 60 characters a line: the end of the data, `~>`, isn't split.
@@ -9365,7 +9361,7 @@ fn standalone_envelope_file(family: &str) -> Vec<u8> {
 /// recover its editing layers when the page differs.
 #[test]
 fn an_explicit_crop_box_checks_layers_that_would_open_alone() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let file = standalone_envelope_file(&family);
     let names = crate::NameEncoding::default();
     let open = |page, crop| {
@@ -9400,7 +9396,7 @@ fn an_explicit_crop_box_checks_layers_that_would_open_alone() {
 /// that route available, as it does for the default page frame.
 #[test]
 fn a_bounding_source_checks_layers_that_would_open_alone() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let file = standalone_envelope_file(&family);
     let names = crate::NameEncoding::default();
     let open = |page, source| {
@@ -9479,7 +9475,7 @@ fn layers_whose_text_document_cannot_be_read_read_it_once_with_the_page() {
 /// them reads them anew.
 #[test]
 fn an_envelope_of_type_waiting_on_the_page_reads_the_text_once() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
@@ -9532,7 +9528,7 @@ fn loose_type_names(d: &Document) -> Vec<Option<String>> {
 /// with the drawn art (#3179).
 #[test]
 fn an_envelope_of_type_that_draws_apart_from_the_page_does_not_open_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let text = made_envelope_type(&doc);
     let (drawn, _) = drawn_envelope(&arc_envelope(&text, 30.0));
@@ -9551,7 +9547,7 @@ fn an_envelope_of_type_that_draws_apart_from_the_page_does_not_open_live() {
 /// alone, as it would without the envelope (#3179).
 #[test]
 fn trusted_layers_that_draw_apart_from_the_page_leave_an_envelope_of_type_its_drawn_art() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, _) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let art = native_with_text(&layer("Art", true, &format!("{}\n{}", square(10, 10), type_envelope(&arc_keys(0.3), &drawn))), &doc);
@@ -9602,7 +9598,7 @@ fn envelope_beside_a_differing_square(family: &str, page_bend: f64) -> (String, 
 /// the live envelope's (#9231).
 #[test]
 fn an_asset_holding_an_envelope_s_type_keeps_it_when_trusted_layers_leave_the_drawn_art() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let text = made_envelope_type(&doc);
     let (drawn, _) = drawn_envelope(&arc_envelope(&text, 30.0));
@@ -9628,7 +9624,7 @@ fn an_asset_holding_an_envelope_s_type_keeps_it_when_trusted_layers_leave_the_dr
 /// the layers with it then draw as the page (#3179).
 #[test]
 fn layers_with_objects_that_come_in_as_the_page_art_keep_an_envelope_of_type_that_draws_as_the_page_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let (art, page) = envelope_beside_a_differing_square(&family, 30.0);
     let r = import(&eps(&page, &art)).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
@@ -9649,7 +9645,7 @@ fn layers_with_objects_that_come_in_as_the_page_art_keep_an_envelope_of_type_tha
 /// envelope against them where it is (#3179).
 #[test]
 fn trusted_layers_leave_an_envelope_of_type_the_page_draws_otherwise_its_drawn_art() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let (art, page) = envelope_beside_a_differing_square(&family, -30.0);
     let r = crate::import_trusting(&eps(&page, &art), true, true).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
@@ -9665,7 +9661,7 @@ fn trusted_layers_leave_an_envelope_of_type_the_page_draws_otherwise_its_drawn_a
 /// (#3179).
 #[test]
 fn trusted_layers_keep_an_envelope_of_type_live_where_other_art_differs_from_the_page() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let (art, page) = envelope_beside_a_differing_square(&family, 30.0);
     let r = crate::import_trusting(&eps(&page, &art), true, true).unwrap();
     assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
@@ -9682,7 +9678,7 @@ fn trusted_layers_keep_an_envelope_of_type_live_where_other_art_differs_from_the
 /// draw as the page (#3179).
 #[test]
 fn layers_that_would_open_alone_keep_an_envelope_of_type_live_where_other_art_differs_from_the_page() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     // [`native_with_text`] writes 60 characters a line: the end of the data, `~>`, isn't split.
@@ -9726,7 +9722,7 @@ fn add_black_square(page: &mut Document, x: f64, y: f64) {
 /// editing data all the same (#3179).
 #[test]
 fn trusted_layers_that_would_open_alone_open_alone_with_an_envelope_of_type_the_page_doesnt_hold_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Note\r", 0, (8170.0, 8220.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
@@ -9756,7 +9752,7 @@ fn trusted_layers_that_would_open_alone_open_alone_with_an_envelope_of_type_the_
 /// as the layers are read, both times they are (#3179).
 #[test]
 fn layers_that_would_open_alone_keep_live_only_the_envelopes_of_type_the_page_doesnt_hold() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [
         ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
         ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
@@ -9806,7 +9802,7 @@ fn layers_that_would_open_alone_keep_live_only_the_envelopes_of_type_the_page_do
 #[test]
 fn an_envelope_of_type_bound_to_a_text_variable_opens_live_with_its_type_bound() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let reference = "/XMLUIDREF : (type_x5F_1) ;";
@@ -9836,7 +9832,7 @@ fn an_envelope_of_type_bound_to_a_text_variable_opens_live_with_its_type_bound()
 /// took the place of the hidden text object the asset names (#9231).
 #[test]
 fn an_asset_holding_an_envelope_s_type_holds_its_type_when_it_opens_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let envelope = type_envelope_with(&arc_keys(0.3), &drawn, &asset_art_id(2).replace("%_", ""));
@@ -9860,7 +9856,7 @@ fn an_asset_holding_an_envelope_s_type_holds_its_type_when_it_opens_live() {
 #[test]
 fn a_text_variable_follows_its_type_into_a_live_envelope_and_back() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [
         ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
         ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
@@ -9923,7 +9919,7 @@ fn a_text_variable_follows_its_type_into_a_live_envelope_and_back() {
 /// hidden type put back, and the other the type in the live envelope (#9231).
 #[test]
 fn an_asset_follows_its_type_into_a_live_envelope_and_back() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [
         ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0),
         ("HILL\r", 0, (8170.0, 8200.0), (0.0, 0.0), 0.0),
@@ -9979,7 +9975,7 @@ fn an_asset_follows_its_type_into_a_live_envelope_and_back() {
 #[test]
 fn an_envelope_of_type_bound_to_a_visibility_variable_keeps_its_drawn_art() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let (drawn, page) = drawn_envelope(&arc_envelope(&made_envelope_type(&doc), 30.0));
     let reference = "/XMLUIDREF : (type_x5F_1) ;";
@@ -10014,7 +10010,7 @@ fn an_envelope_of_type_bound_to_a_visibility_variable_keeps_its_drawn_art() {
 #[test]
 fn a_styled_type_s_group_and_a_live_envelope_s_type_are_bound_apart() {
     use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let stories = [("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0), ("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories).replace("(Helvetica)", &format!("({family})"));
     while ascii85(doc.as_bytes()).len() % 60 == 1 {
@@ -10113,7 +10109,7 @@ fn drawn_anchors(n: &Node) -> Vec<kurbo::Point> {
 #[test]
 fn a_warp_of_type_opens_as_a_mesh_on_its_saved_grid_and_keeps_its_shape_when_its_text_changes() {
     use vectorcraft_doc::live::EnvelopeKind;
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let mut text = made_envelope_type(&doc);
     text.visible = true;
@@ -10170,7 +10166,7 @@ fn a_warp_of_type_opens_as_a_mesh_on_its_saved_grid_and_keeps_its_shape_when_its
 #[test]
 fn type_made_a_clipping_mask_clips_its_group_in_the_layers() {
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_content_bounds};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     // The page: the type's glyphs in the yellow of the square they clip, which covers the page, and
     // drawn through a flat mesh over their box, which leaves them where they are.
@@ -10206,7 +10202,7 @@ fn type_made_a_clipping_mask_clips_its_group_in_the_layers() {
 /// inside their box, so the envelope maps from that box however the art past the type would count.
 #[test]
 fn an_envelope_whose_type_clips_its_contents_opens_live_with_the_type_clipping_them() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     // What it draws: the type in the yellow of the square it clips, which covers it.
     let yellow = made_envelope_type(&type_envelope_text(&family, Some("/0 << /0 2 /1 [ 1.0 0.0 0.0 1.0 0.0 ] >>")));
@@ -10251,7 +10247,7 @@ fn an_envelope_whose_type_clips_its_contents_opens_live_with_the_type_clipping_t
 #[test]
 fn a_warp_of_stroked_type_maps_from_its_bounds_with_strokes_where_its_drawn_art_does() {
     use vectorcraft_doc::live::{envelope_content_boxes, envelope_stroke_margin};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     // "FLUX" stroked 4 points wide in black.
     let stroked = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> /54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /63 4.0";
     let doc = type_envelope_text(&family, None).replace("/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>", stroked);
@@ -10316,7 +10312,7 @@ fn painted_by_kurbo(content: &[std::sync::Arc<Node>]) -> kurbo::Rect {
 #[test]
 fn a_warp_of_mitred_type_maps_from_what_its_stroke_paints_where_its_drawn_art_does() {
     use vectorcraft_doc::live::{envelope_content_boxes, envelope_stroke_margin};
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     // "FLUX" stroked 4 points wide in black, with miter joins at a limit of 10.
     let stroked = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> /54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /62 0 /63 4.0 /64 10.0";
     let doc = type_envelope_text(&family, None).replace("/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>", stroked);
@@ -10426,7 +10422,7 @@ fn drawn_stroked_envelope(envelope: &Node) -> (String, String) {
 /// stroke that way too (#6644).
 #[test]
 fn an_envelope_of_stroked_type_whose_drawn_art_strokes_the_bent_outlines_at_the_weight_opens_live() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     // "FLUX" stroked 1.5 points wide in black with round joins.
     let stroked = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >> /54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /62 1 /63 1.5";
     let doc = type_envelope_text(&family, None).replace("/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>", stroked);
@@ -10461,7 +10457,7 @@ fn an_envelope_of_stroked_type_whose_drawn_art_strokes_the_bent_outlines_at_the_
 /// type, hidden, with the note, when its own warp draws apart from that art (#3179).
 #[test]
 fn a_warp_of_type_without_a_saved_grid_keeps_its_drawn_art() {
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let mut text = made_envelope_type(&doc);
     text.visible = true;
@@ -10500,7 +10496,7 @@ fn type_envelope_editing(keys: &str, shape: &str, drawn: &str) -> String {
 #[test]
 fn a_warp_of_type_in_edit_contents_whose_grid_stayed_behind_opens_on_its_drawn_art() {
     use vectorcraft_doc::live::EnvelopeKind;
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let doc = type_envelope_text(&family, None);
     let mut text = made_envelope_type(&doc);
     text.visible = true;
@@ -10547,7 +10543,7 @@ fn a_warp_of_type_in_edit_contents_whose_grid_stayed_behind_opens_on_its_drawn_a
 #[test]
 fn a_warp_of_type_tried_again_leaves_the_next_envelope_its_check() {
     use vectorcraft_doc::live::EnvelopeKind;
-    let Some(family) = installed_family() else { return };
+    let family = installed_family();
     let story = ("FLUX\r", 0, (8170.0, 8180.0), (0.0, 0.0), 0.0);
     let mut doc = text_document(&[story, story]).replace("(Helvetica)", &format!("({family})"));
     // [`native_with_text`] writes 60 characters a line: the end of the data, `~>`, isn't split.
