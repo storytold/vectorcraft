@@ -740,7 +740,8 @@ fn a_matching_tile_that_has_its_brush_is_used_before_one_that_lacks_it() {
 }
 
 /// A brush named only by a Shaper look that is never drawn (a face's, or an edge's that a later edit
-/// replaced or erased) doesn't stop the save or give the missing brush warning.
+/// replaced or erased) doesn't stop the save, give the missing brush warning or keep the tile from
+/// matching the library's.
 #[test]
 fn a_tiles_undrawn_shaper_strokes_need_no_brush() {
     let mut source = session();
@@ -774,6 +775,22 @@ fn a_tiles_undrawn_shaper_strokes_need_no_brush() {
     assert_eq!(library_brushes(&target, &library), ["Nib"]);
     let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
     assert_eq!((&added["added"], added.get("warning")), (&json!(["Hatched"]), None));
+
+    // Nor does the name such a look has count when the style is added again.
+    target
+        .edit("Rename", |d, _| {
+            let tile = Arc::make_mut(&mut d.pattern_mut("Hatch").unwrap().art[0]);
+            let mut extras = tile.extras_mut();
+            for item in &mut extras.shaper.as_mut().unwrap().faces[0].paint.as_mut().unwrap().items {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.brush = Some("Other Nib".into());
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    let again = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": library}));
+    assert_eq!((&again["existing"], &again["added"]), (&json!(["Hatched"]), &json!([])));
 }
 
 /// A tile that names a brush the library doesn't hold reuses the document's brush by name.

@@ -222,9 +222,10 @@ impl Brushes {
         have.len() == wanted.len() && have.into_iter().zip(wanted).all(|(kept, name)| self.matches_name(kept, name))
     }
 
-    /// Does the document have every brush the strokes of its pattern tile `art` name?
-    pub(super) fn has_tile(&self, art: &[Arc<Node>]) -> bool {
-        tile_brushes(art).into_iter().all(|name| self.ours.iter().any(|b| b.name == name))
+    /// Would [`Self::restore_tile`] add a brush for the document's pattern tile `art`?
+    pub(super) fn restores_tile(&self, art: &[Arc<Node>]) -> bool {
+        let named = |brushes: &[Brush], name: &str| brushes.iter().any(|b| b.name == name);
+        tile_brushes(art).into_iter().any(|name| !named(&self.ours, name) && named(&self.theirs, name))
     }
 
     /// Restore the brushes the strokes of the document's pattern tile `art` use that the document
@@ -342,32 +343,29 @@ impl Brushes {
     }
 }
 
-/// The names of the brushes the strokes in pattern tile `art` name, in [`art_brushes`] order,
-/// Shaper looks that are never drawn included.
+/// The names of the brushes pattern tile `art` draws with, in [`art_brushes`] order.
 fn tile_brushes(art: &[Arc<Node>]) -> Vec<&str> {
     let mut names = vec![];
     for n in art {
-        art_brushes(n, true, &mut |b| names.push(b));
+        art_brushes(n, false, &mut |b| names.push(b));
     }
     names
 }
 
 /// The first brush a tile draws with that the library does not include.
 pub(super) fn missing_tile_brush<'a>(art: &'a [Arc<Node>], held: &[&str]) -> Option<&'a str> {
-    let mut missing = None;
-    for n in art {
-        art_brushes(n, false, &mut |b| {
-            if missing.is_none() && !held.contains(&b) {
-                missing = Some(b);
-            }
-        });
-    }
-    missing
+    tile_brushes(art).into_iter().find(|name| !held.contains(name))
 }
 
-/// Pattern tile `art` with its brush names blanked for artwork comparison.
+/// Pattern tile `art` with its brush names blanked for artwork comparison, those of Shaper looks
+/// that are never drawn included.
 pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    let renamed: HashMap<_, _> = tile_brushes(art).into_iter().map(|name| (name.to_string(), String::new())).collect();
+    let mut renamed = HashMap::new();
+    for n in art {
+        art_brushes(n, true, &mut |name| {
+            renamed.insert(name.to_string(), String::new());
+        });
+    }
     let mut art = art.to_vec();
     if !renamed.is_empty() {
         for n in &mut art {
