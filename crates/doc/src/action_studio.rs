@@ -152,6 +152,15 @@ impl ActionStudio {
     /// Maximum history limit allowed by commands, dialogs, and loaded documents.
     pub const MAX_LIMIT: usize = 100_000;
 
+    /// Function keys eligible for Action Studio bindings (excluding reserved default shortcuts
+    /// `F1` and `F5`..=`F8`).
+    pub const ALLOWED_HOTKEYS: [&'static str; 7] = ["F2", "F3", "F4", "F9", "F10", "F11", "F12"];
+
+    /// Whether `key` is an eligible Action Studio hotkey name.
+    pub fn is_allowed_hotkey(key: &str) -> bool {
+        Self::ALLOWED_HOTKEYS.contains(&key)
+    }
+
     /// Allocate the next non-zero item id without wrapping or panicking on overflow.
     fn alloc_id(&mut self) -> Option<u64> {
         let id = self.next_id.max(1);
@@ -215,7 +224,7 @@ impl ActionStudio {
         };
         let mut dedup_hotkey = |hotkey: &mut Option<String>| {
             if let Some(k) = hotkey.as_ref()
-                && !used_hotkeys.insert(k.clone())
+                && (!Self::is_allowed_hotkey(k) || !used_hotkeys.insert(k.clone()))
             {
                 *hotkey = None;
             }
@@ -1016,7 +1025,7 @@ mod tests {
                     params: serde_json::json!({}),
                     lock: Lock::None,
                     pause_type: false,
-                    hotkey: Some("F5".into()),
+                    hotkey: Some("F9".into()),
                 }),
                 LiveNode::Entry(LiveEntry {
                     id: 5,
@@ -1025,7 +1034,7 @@ mod tests {
                     params: serde_json::json!({}),
                     lock: Lock::None,
                     pause_type: false,
-                    hotkey: Some("F5".into()),
+                    hotkey: Some("F9".into()),
                 }),
                 LiveNode::Entry(LiveEntry {
                     id: 5,
@@ -1034,7 +1043,7 @@ mod tests {
                     params: serde_json::json!({}),
                     lock: Lock::None,
                     pause_type: false,
-                    hotkey: Some("F6".into()),
+                    hotkey: Some("F5".into()),
                 }),
             ],
             next_id: 1,
@@ -1056,7 +1065,7 @@ mod tests {
                 LiveNode::Group(g) => g.hotkey.as_deref(),
             })
             .collect();
-        assert_eq!(hotkeys, [Some("F5"), None, Some("F6")]);
+        assert_eq!(hotkeys, [Some("F9"), None, None]);
     }
 
     #[test]

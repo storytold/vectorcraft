@@ -555,14 +555,13 @@ fn set_limit(s: &mut Session, p: &Value) -> Result<Value> {
 /// panel/help shortcuts `F1` and `F5`..=`F8` that are already in use).
 fn parse_hotkey(raw: &str, cmd: &str) -> Result<String> {
     let key = raw.trim().to_ascii_uppercase();
-    let valid = ["F2", "F3", "F4", "F9", "F10", "F11", "F12"];
-    if valid.contains(&key.as_str()) {
+    if vectorcraft_doc::ActionStudio::is_allowed_hotkey(&key) {
         return Ok(key);
     }
     if matches!(key.as_str(), "F1" | "F5" | "F6" | "F7" | "F8") {
         return Err(bad(cmd, format!("function key `{key}` is already reserved by a default shortcut")));
     }
-    Err(bad(cmd, format!("`hotkey` must be one of {} (got `{raw}`)", valid.join(", "))))
+    Err(bad(cmd, format!("`hotkey` must be one of {} (got `{raw}`)", vectorcraft_doc::ActionStudio::ALLOWED_HOTKEYS.join(", "))))
 }
 
 fn set_hotkey(s: &mut Session, p: &Value) -> Result<Value> {

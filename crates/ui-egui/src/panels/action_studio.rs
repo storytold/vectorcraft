@@ -831,6 +831,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             paint_group_links(ui, &live, &row_rects);
         });
     for (command, params) in pending {
+        if app.session.active().map(|st| (st.uid, st.reverts)) != Some(doc_key) {
+            break;
+        }
         let _ = app.run(command, params);
     }
     // Hotkeys play their entry or group while the panel is open and no text field takes
@@ -890,6 +893,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     app.ui.action_studio_ui.manual = manual;
     app.ui.action_studio_ui.seen = seen;
     for act in acts {
+        if app.session.active().map(|st| (st.uid, st.reverts)) != Some(doc_key) {
+            break;
+        }
         match act {
             Act::Play(id) => play(app, &live, id, now),
             Act::Delete(id) => {
@@ -1307,18 +1313,16 @@ fn save_as_action(app: &mut VectorcraftApp, id: u64) {
     }
 }
 
-/// The egui key a stored hotkey name (`F5`) names.
+/// The egui key an eligible stored hotkey name (`F2`..=`F4`, `F9`..=`F12`) names.
 fn fkey(name: &str) -> Option<egui::Key> {
+    if !ActionStudio::is_allowed_hotkey(name) {
+        return None;
+    }
     use egui::Key::*;
     Some(match name {
-        "F1" => F1,
         "F2" => F2,
         "F3" => F3,
         "F4" => F4,
-        "F5" => F5,
-        "F6" => F6,
-        "F7" => F7,
-        "F8" => F8,
         "F9" => F9,
         "F10" => F10,
         "F11" => F11,
