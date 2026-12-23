@@ -131,8 +131,7 @@ fn the_assets_tab_exports_the_checked_assets_into_the_folder() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// [`app`] with a 3D asset named Solid in mesh format `format` and a picture asset named Flat, and Export for Screens
-/// open on its Assets tab.
+/// [`app`] with a 3D asset named Solid in mesh format `format` and a picture asset named Flat.
 fn solid_and_flat(web: bool, format: &str) -> (VectorcraftApp, Log, [u64; 2]) {
     let (mut app, log, [a, b]) = app(web);
     app.run("select.set", json!({"ids": [a]})).unwrap();
@@ -140,16 +139,23 @@ fn solid_and_flat(web: bool, format: &str) -> (VectorcraftApp, Log, [u64; 2]) {
     let solid = app.run("assets.add3D", json!({"ids": [a], "format": format})).unwrap()["assets"][0].as_u64().unwrap();
     let flat = app.run("assets.add", json!({"ids": [b], "name": "Flat"})).unwrap()["assets"][0].as_u64().unwrap();
     app.run("assets.rename", json!({"asset": solid, "name": "Solid"})).unwrap();
-    app.run("file.exportForScreens", json!({})).unwrap();
-    assert_eq!(field(&app, "assets"), json!([solid, flat]), "every asset checked");
-    set(&mut app, "tab", json!("assets"));
     (app, log, [solid, flat])
 }
 
-/// The window's dialogs over `app`, drawn once.
-fn dialog_panel(app: VectorcraftApp) -> Panel {
+/// Opens Export for Screens on its Assets tab, with every asset checked.
+fn open_assets_tab(app: &mut VectorcraftApp) {
+    let ids: Vec<Value> = assets(app).iter().map(|a| a["id"].clone()).collect();
+    app.run("file.exportForScreens", json!({})).unwrap();
+    assert_eq!(field(app, "assets"), json!(ids), "every asset checked");
+    set(app, "tab", json!("assets"));
+}
+
+/// The window's dialogs over `app`, with Export for Screens open on its Assets tab. The panel's window has a dialog
+/// host of its own, so the dialog opens once the panel holds the app.
+fn assets_tab_panel(app: VectorcraftApp) -> Panel {
     let mut panel = Panel::new(app, crate::tests::picks::dialogs);
     panel.room(egui::vec2(1100.0, 1000.0));
+    open_assets_tab(&mut panel.app());
     panel.frame();
     panel
 }
@@ -158,7 +164,7 @@ fn dialog_panel(app: VectorcraftApp) -> Panel {
 #[test]
 fn the_assets_tab_lists_3d_assets_with_their_mesh_format() {
     let (app, ..) = solid_and_flat(false, "usdz");
-    let mut panel = dialog_panel(app);
+    let mut panel = assets_tab_panel(app);
     let paints = |panel: &Panel, text: &str| !panel.painted(text).is_empty();
     assert!(["Solid", "Flat", "3D", "USDZ"].iter().all(|text| paints(&panel, text)), "{:?}", panel.texts());
     set(&mut panel.app(), "view", json!("list"));
@@ -171,6 +177,7 @@ fn the_assets_tab_lists_3d_assets_with_their_mesh_format() {
 #[test]
 fn the_assets_tab_exports_meshes_beside_pictures() {
     let (mut app, log, _) = solid_and_flat(false, "obj");
+    open_assets_tab(&mut app);
     let dir = vectorcraft_testkit::TempDir::new("screens-mixed-assets");
     set(&mut app, "folder", json!(dir.to_string_lossy().replace('\\', "/")));
     set(&mut app, "openLocation", json!(false));
@@ -190,10 +197,11 @@ fn the_assets_tab_exports_meshes_beside_pictures() {
 /// on, and the export writes the mesh files without remembering picture settings. Checking a picture turns them on again.
 #[test]
 fn only_3d_assets_turn_the_picture_settings_off() {
-    let (mut app, _, [solid, flat]) = solid_and_flat(false, "usda");
+    let (app, _, [solid, flat]) = solid_and_flat(false, "usda");
     let dir = vectorcraft_testkit::TempDir::new("screens-only-3d");
-    set(&mut app, "subfolders", json!(true));
-    let mut panel = dialog_panel(app);
+    let mut panel = assets_tab_panel(app);
+    set(&mut panel.app(), "subfolders", json!(true));
+    panel.frame();
     let text = craft::ui::contract::Role::TEXT_INPUT;
     let rows = ["iOS", "Android", "Format Settings", "+ Add Scale"];
     let names = |panel: &Panel| {
@@ -243,6 +251,7 @@ fn only_3d_assets_turn_the_picture_settings_off() {
 #[test]
 fn the_web_downloads_meshes_and_pictures() {
     let (mut app, log, _) = solid_and_flat(true, "usda");
+    open_assets_tab(&mut app);
     try_confirm(&mut app).unwrap();
     assert_eq!(log.borrow().iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(), ["Solid.usda", "Flat.png"]);
     assert_eq!((kind(&app), app.ui.status.as_str()), (None, "Downloaded 2 files"));
@@ -263,10 +272,8 @@ fn a_web_export_downloads_nothing_when_a_half_fails() {
 /// Without assets the tab says where to collect them.
 #[test]
 fn the_assets_tab_says_when_it_has_nothing_to_list() {
-    let (mut app, ..) = app(false);
-    app.run("file.exportForScreens", json!({})).unwrap();
-    set(&mut app, "tab", json!("assets"));
-    let mut panel = dialog_panel(app);
+    let (app, ..) = app(false);
+    let mut panel = assets_tab_panel(app);
     for view in ["grid", "list"] {
         set(&mut panel.app(), "view", json!(view));
         panel.frame();
