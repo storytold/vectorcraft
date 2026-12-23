@@ -18,7 +18,8 @@
 //!   `%AI5_ArtFlags`, `%AI5_TargetResolution`, `%AI5_NumLayers`, `%AI5_OpenViewLayers` (a digit for
 //!   each layer, 7 shown and 6 hidden), `%AI7_GridSettings` (§2.1.1), and the version comment
 //!   `%%AI8_CreatorVersion` ([`CREATOR_VERSION`]); with patterns, `%%VectorCraftPatternRasterSpace:
-//!   CanvasOrigin` ([`PATTERN_RASTER_CANVAS`]).
+//!   CanvasOrigin` ([`PATTERN_RASTER_CANVAS`]); in an EPS, `%%VectorCraftTemplateLayers: Flagged`
+//!   ([`TEMPLATE_LAYERS_FLAGGED`]).
 //! - Setup: the gradients the art uses as `n Bn` and a definition of each (§3.5: `%AI5_BeginGradient:
 //!   (name)`, `(name) type stops Bd`, `[`, each stop on a `%_` line as `color style opacity 6 midpoint
 //!   rampPoint Bs`, `BD`, `%AI5_EndGradient`), those only the swatches use in a non-printing block
@@ -53,8 +54,9 @@
 //! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed 0 1 colorIndex r g b
 //!   template dimPercent clipping Lb` (14 operands; a color that isn't one of the preset layer colors
 //!   has the index -1; `template` is 1 for a template layer, which is written as not printing and
-//!   dimmed; `clipping` is 1 for a clipping layer), `(name) Ln`, the layer's name as an XML id in an
-//!   `/ArtDictionary`, its art and sublayers, `LB`, `%AI5_EndLayer--`.
+//!   dimmed, or in an EPS with its own Print and Dim Images settings; `clipping` is 1 for a clipping
+//!   layer), `(name) Ln`, the layer's name as an XML id in an `/ArtDictionary`, its art and
+//!   sublayers, `LB`, `%AI5_EndLayer--`.
 //! - Colors: `g` gray, `k` CMYK, `c m y k r g b Xa` RGB (Lab is written as RGB); a spot color
 //!   `c m y k (name) tint x` (CMYK) or `c m y k r g b|L a b (name) tint 1|2 Xx` (RGB or Lab); a
 //!   global process color `… (name) tint model Xk`; Registration `1 1 1 1 ([Registration]) tint
@@ -289,6 +291,11 @@ pub(crate) const CREATOR_TEXT: &str = "VectorCraft, editing data for Illustrator
 /// Illustrator writes them. Data VectorCraft wrote without it has them in the tile's own space.
 pub(crate) const PATTERN_RASTER_CANVAS: &str = "%VectorCraftPatternRasterSpace: CanvasOrigin";
 
+/// The header comment (after the `%` the reader's lexer takes off) that marks an EPS's data whose
+/// template layers have the template flag. Data VectorCraft wrote without it can have them as dimmed
+/// layers that don't print.
+pub(crate) const TEMPLATE_LAYERS_FLAGGED: &str = "%VectorCraftTemplateLayers: Flagged";
+
 /// The first line of a PostScript file (the DSC version comment).
 const PS_HEADER: &str = "%!PS-Adobe-3.0"; // brand-ok: the PostScript header comment
 
@@ -401,6 +408,7 @@ fn export_held_inner(
     let to_art = Affine::new([1.0, 0.0, 0.0, -1.0, -board.x0, board.y0]);
     let origin = ruler_origin(doc, to_art);
     let mut w = Writer::new(doc, to_art, origin);
+    w.template_settings = eps_page.is_some();
     // On a large canvas the layers' symbol instances are written as their art.
     w.symbols_live = scale == 1.0;
     w.brushes_live = scale == 1.0;
@@ -408,6 +416,7 @@ fn export_held_inner(
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
+    w.texts.canvas_scale = scale;
     w.max_objects = max_objects;
     w.wraps_held = wraps_held;
     w.reserve_swatch_gradients();
@@ -938,6 +947,9 @@ fn header(doc: &Document, o: &AiEditingOptions, w: &Writer, art: Rect, first: Re
     let _ = writeln!(s, "%%AI8_CreatorVersion: {CREATOR_VERSION}");
     if !doc.patterns.is_empty() {
         let _ = writeln!(s, "%{PATTERN_RASTER_CANVAS}");
+    }
+    if w.template_settings {
+        let _ = writeln!(s, "%{TEMPLATE_LAYERS_FLAGGED}");
     }
     // The user and the organization (§2.1.1).
     let _ = writeln!(s, "%%For: {} ()", ps::bytes(doc.metadata.author.as_bytes()));
