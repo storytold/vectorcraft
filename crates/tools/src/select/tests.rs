@@ -181,6 +181,32 @@ fn an_anchor_label_follows_the_art_covering_it() {
     assert_eq!(SelectionTool::nearby_guide_anchor(&covered, p), None);
 }
 
+thread_local! {
+    /// How many times this thread has found images that do not decode: with any, no image does.
+    static UNDECODABLE_IMAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// An anchor under an image is labeled on the next move once the image turns out not to decode, at the
+/// same document revision.
+#[test]
+fn an_anchor_label_shows_once_the_image_over_it_does_not_decode() {
+    vectorcraft_doc::hit::set_image_decodes(|_| UNDECODABLE_IMAGES.get() == 0, || UNDECODABLE_IMAGES.get());
+    let _held = hold_outside_inputs();
+    let (mut d, cover) = doc_with_rect();
+    let anchor = Point::new(120.0, 130.0);
+    add_anchors_below(&mut d, &[anchor]);
+    d.images.insert("k".into(), vectorcraft_doc::ImageBlob::new("image/png", vec![1]));
+    let xf = Affine::IDENTITY;
+    let im = vectorcraft_doc::ImageObject { key: "k".into(), width: 200, height: 200, xf, link: None, placement: Default::default(), pixels: None };
+    d.node_mut(cover).unwrap().kind = NodeKind::Image(Box::new(im));
+    let (selection, paint, memo) = (Selection::default(), paint(), PreviewMemo::default());
+    let c = ToolContext { revision: (1, 1), preview_memo: Some(&memo), anchor_path_labels: true, ..cx(&d, &selection, &paint) };
+    let p = anchor - Vec2::new(3.0, 3.0);
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), None, "the image covers the anchor");
+    UNDECODABLE_IMAGES.set(1);
+    assert_eq!(SelectionTool::nearby_guide_anchor(&c, p), Some((anchor, "anchor")));
+}
+
 /// Two paths with an anchor at the same place, one over some art and one under it, each keep their
 /// own answer.
 #[test]

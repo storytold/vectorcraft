@@ -13349,9 +13349,11 @@ joins. Of several
 ends within reach the click takes the nearest, and it passes over an end of an unselected path that a fill, type, an
 image, a symbol or a placed file above it covers, locked art included, or that a clipping mask cuts off. Art that shows
 what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
-than Normal. In a group with Knockout Group on, such an object or group still covers the ends of the paths below it in
+than Normal, an object, a group or a layer with an opacity mask, and an image whose pixels are missing or, once it
+was drawn, turned out not to decode. In a group with Knockout Group on, such an object or group still covers the ends of the paths below it in
 that group, unless Opacity & Mask Define Knockout Shape is on for it and its opacity is below 100% or it has an opacity
-mask. An image that its layer dims covers an end, and so does a template layer that the view shows. The joined
+mask. In such an object or group, blend modes do not matter, also those of its fills and members. An image that its
+layer dims covers an end, and so does a template layer that the view shows, also with its Preview off. The joined
 path keeps the look of the path being drawn. With no path being drawn, a click on an end of an open path goes on drawing
 from that end. Escape or Enter ends the path,
 and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit

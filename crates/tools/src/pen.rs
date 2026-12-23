@@ -214,9 +214,9 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
 ///
 /// An end is hidden where a clipping mask that holds its path cuts it off, or where art above the path
 /// covers it ([`hit_test_hiding_art`]), locked art included. Strokes do not cover: an end often lies on a
-/// line that crosses it. Nor does art with an opacity below 100% or a blend mode other than Normal, which
-/// shows the end, except in a knockout group that holds the end too. A template layer covers while the view
-/// shows it. The path being drawn and its compound path do not count, nor does art outside the isolated
+/// line that crosses it. Nor does art with an opacity below 100%, a blend mode other than Normal or an
+/// opacity mask, which shows the end, except in a knockout group that holds the end too. An image without
+/// pixels to show does not cover. A template layer covers while the view shows it, whatever its Preview. The path being drawn and its compound path do not count, nor does art outside the isolated
 /// object or the pattern being edited. Outline view hides nothing.
 fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> Option<(NodeId, usize, bool)> {
     let scope = cx.isolation.or_else(|| cx.doc.pattern_edit.as_ref().map(|edit| edit.layer));

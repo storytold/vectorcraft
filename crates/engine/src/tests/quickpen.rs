@@ -2394,6 +2394,107 @@ fn c_flips_an_arc_that_took_the_turn_of_its_key_away() {
     assert_near(&drawn_points(&s, line), &[pt(880.0, 510.0), pt(940.0, 510.0), pt(1400.0, 50.0), pt(940.0, -410.0)]);
 }
 
+/// The pens pass over an end that art above it hides, as the canvas draws that art: each case is
+/// rendered with the object below and without it, and the art hides it where that makes no difference.
+#[test]
+fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
+    use std::sync::Arc;
+    use vectorcraft_color::{BlendMode, Color, Paint};
+    use vectorcraft_doc::hit::{HitOptions, hit_test_hiding_art};
+    use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, OpacityMask};
+
+    // The hit tests ask the renderer which images decode.
+    let _registers = Session::new();
+    let square = |id| Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    let mut blank = Document::new(100.0, 100.0);
+    let bottom = blank.layers[0].id;
+    let layer = blank.add_layer(Some("Above"));
+    let [below, sheet, element, both, mask] = std::array::from_fn(|_| blank.alloc_id());
+    let red = {
+        let mut n = square(below);
+        n.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 1.0).into();
+        n
+    };
+    let masked = |mut n: Node, id| {
+        let mut dark = square(id);
+        dark.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 1.0).into();
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(dark, true)));
+        n
+    };
+    // Off the diagonals, where the box of an image without pixels has its cross.
+    let p = pt(30.0, 50.0);
+    let check = |name: &str, d: &Document, hides: bool| {
+        let shot = |d: &Document| {
+            let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), dim_templates: true, ..Default::default() };
+            vectorcraft_render::Renderer::new().render(d, 100, 100, craft_geom::Affine::IDENTITY, &opts).pixel(30, 50)
+        };
+        let mut without = d.clone();
+        without.node_mut(below).unwrap().visible = false;
+        assert_eq!(shot(d) == shot(&without), hides, "{name}: the pixels");
+        // After the document was drawn, which finds the images that do not decode.
+        assert_eq!(hit_test_hiding_art(d, below, p, HitOptions::default(), &|id| id == below).is_some(), hides, "{name}: the hit test");
+    };
+
+    // Above the object, on a layer of its own.
+    let above = |art: Node| {
+        let mut d = blank.clone();
+        d.insert(Some(bottom), 0, red.clone()).unwrap();
+        d.insert(Some(layer), 0, art).unwrap();
+        d
+    };
+    check("a filled shape", &above(square(sheet)), true);
+    check("an opacity mask", &above(masked(square(sheet), mask)), false);
+    for (name, bytes, hides) in [
+        ("an image without pixels", None, false),
+        ("an image that does not decode", Some(b"not the pixels of the image over the end".to_vec()), false),
+        ("an image", Some(super::links::png(4, 4, [0, 90, 170])), true),
+    ] {
+        let xf = craft_geom::Affine::scale(25.0);
+        let im = ImageObject { key: "k".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+        let mut d = above(Node::new(sheet, NodeKind::Image(Box::new(im))));
+        if let Some(bytes) = bytes {
+            d.images.insert("k".into(), ImageBlob::new("image/png", bytes));
+        }
+        check(name, &d, hides);
+    }
+    for (name, on, hides) in [("a layer with Preview off", false, false), ("a template layer with Preview off", true, true)] {
+        let mut d = above(square(sheet));
+        if let NodeKind::Layer { preview, template, .. } = &mut d.node_mut(layer).unwrap().kind {
+            (*preview, *template) = (false, on);
+        }
+        check(name, &d, hides);
+    }
+
+    // In a knockout group with the object: `edit` changes the shape and the group that holds it.
+    let knockout = |edit: &dyn Fn(&mut Node, &mut Node)| {
+        let mut art = square(sheet);
+        let mut held = Node::group(element, vec![]);
+        held.knockout = Knockout::Off;
+        edit(&mut art, &mut held);
+        if let NodeKind::Group { children, .. } = &mut held.kind {
+            children.push(Arc::new(art));
+        }
+        let mut group = Node::group(both, vec![Arc::new(red.clone()), Arc::new(held)]);
+        group.knockout = Knockout::On;
+        let mut d = blank.clone();
+        d.insert(Some(layer), 0, group).unwrap();
+        d
+    };
+    let multiplied = knockout(&|art, _| art.appearance.fill_mut().unwrap().blend = BlendMode::Multiply);
+    check("a fill that multiplies in a knockout group", &multiplied, true);
+    let member = knockout(&|art, held| (art.blend, held.opacity) = (BlendMode::Multiply, 0.5));
+    check("a member that multiplies in a faded element", &member, true);
+    check("a faded member of an element", &knockout(&|art, _| art.opacity = 0.5), false);
+    let shaped = |defines| {
+        knockout(&|_, held| {
+            *held = masked(held.clone(), mask);
+            held.knockout_shape = defines;
+        })
+    };
+    check("a mask that defines the knockout shape", &shaped(true), false);
+    check("a mask that does not", &shaped(false), true);
+}
+
 /// When another command bends the spine of the blend, the path being drawn, which the canvas then
 /// shows elsewhere, ends, and a press on one of its points no longer moves the point.
 #[test]
