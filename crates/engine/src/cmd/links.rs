@@ -895,6 +895,8 @@ pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: 
 #[derive(Clone, Copy)]
 pub(super) enum OutputArt<'a> {
     All,
+    /// [`Self::All`], with the template sublayers that drawing leaves out of a placed file's art.
+    Editable,
     AllWithReadableLinks(&'a SvgLinkChecks),
     Visible,
 }

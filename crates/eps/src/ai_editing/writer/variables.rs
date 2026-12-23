@@ -168,7 +168,7 @@ impl Writer<'_> {
     /// variables when `n` was written as type (`typed`, see [`Self::typed`]). Only objects of the
     /// document's own tree are bound, not copies of them (symbol art, live objects' art, opacity
     /// masks' art, pattern tiles), and the widened pieces written in place of them
-    /// ([`Self::member`]). In a live envelope's contents only type directly in them is, to
+    /// ([`Self::warp_pieces`]). In a live envelope's contents only type directly in them is, to
     /// text variables (not type in a group inside them): the reader binds them to the type it makes
     /// the envelope's contents of again.
     /// The bindings left out are reported by [`Self::variable_library`].
@@ -177,7 +177,7 @@ impl Writer<'_> {
         let Some(names) = doc.variables.bindings.get(&n.id) else { return vec![] };
         let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
         let in_contents = contents.is_some();
-        let own = self.widened.iter().find(|(copy, _)| std::ptr::eq(*copy, n)).map_or(std::ptr::from_ref(n), |(_, c)| *c);
+        let own = self.widened.get(&std::ptr::from_ref(n)).copied().unwrap_or(std::ptr::from_ref(n));
         if (!in_contents && (self.nest > 0 || self.hidden > 0)) || !doc.node(n.id).is_some_and(|d| std::ptr::eq(d, own)) {
             return vec![];
         }

@@ -882,6 +882,7 @@ impl Session {
             highlight_nearest_scissors_cut: self.prefs.highlight_nearest_scissors_cut,
             snap_tolerance: self.prefs.snap_to_point_tolerance,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
+            cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
             move_locked_with_artboard: self.prefs.move_locked_with_artboard,
             pen_rubber_band: self.prefs.pen_rubber_band,
@@ -901,6 +902,7 @@ impl Session {
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
             rotation_level_guides: self.prefs.rotation_level_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
+            snap_moved_nearest: self.prefs.snap_moved_nearest,
             snap_scope: vectorcraft_tools::guides::SnapScope {
                 // Pattern, opacity mask and symbol editing draw on a layer of their own, which may
                 // lie off every artboard: the artboard limit leaves them alone.

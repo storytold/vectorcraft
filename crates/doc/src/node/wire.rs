@@ -570,6 +570,7 @@ impl From<NodeWire> for Node {
             converted_type: false,
             repeater_copies: false,
             instance_art: w.instance_art,
+            placed_around: None,
             pixelated: w.pixelated,
             shaper: w.shaper,
             graphic_style: w.graphic_style,

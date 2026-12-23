@@ -1,0 +1,1 @@
+The Pathfinder panel's operations, Trap included, and Stencil Bridges take a group, layer or compound shape with a live Pathfinder effect as the shapes that effect leaves. The fills, strokes, opacity and blend mode of a compound shape go to its shapes; those of a group or layer itself do not take part (VectorCraft's own rule).
