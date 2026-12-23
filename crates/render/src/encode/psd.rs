@@ -10,13 +10,16 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect};
 use vectorcraft_color::{BlendMode, cms};
 use vectorcraft_doc::text::TypeAntiAlias;
-use vectorcraft_doc::{Document, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, SymbolBoxes};
+use vectorcraft_doc::{
+    AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, SymbolBoxes,
+};
 
 use super::jpeg::{self, ColorModel};
 use super::psd_type;
 use super::tiff::packbits;
 use super::{RasterExportOptions, RasterFormat, on_white};
-use crate::{AntiAlias, RenderOptions, Rendered, Renderer, fx};
+use crate::bounds::result_piece_paints;
+use crate::{AntiAlias, RenderOptions, Rendered, Renderer, effects, fx};
 
 /// Most pixels a side of a PSD can have (larger images need the format's large-document variant).
 pub const MAX_SIDE: u32 = 30_000;
@@ -707,12 +710,12 @@ impl Parts<'_> {
         let hidden_layers = self.o.hidden_layers;
         let per_object = self.o.max_editability && splits(n);
         let inner = self.inner(n);
-        let blending = members(n, &self.symbols, &|_| false).count;
+        let blending = members(n, self.blending(), &|_| false).count;
         // On a page that is a knockout group, art blends only with what its layer holds: that layer
         // stays whole.
         let fits = self.apart + blending <= MAX_APART && (blending == 0 || !self.base.page_knockout);
         // A layer with a blend mode of its own blends as a whole either way, so its type stays type.
-        let typed = self.o.preserve_text && holds_type(n, &self.symbols, hidden_layers);
+        let typed = self.o.preserve_text && holds_type(n, self.blending(), hidden_layers);
         let split = per_object || fits && (typed || inner.over && !inner.lost);
         // A group in normal blending that isn't isolated lets its layers blend with what is below it.
         let pass = n.blend == BlendMode::Normal && !n.isolate;
@@ -733,7 +736,7 @@ impl Parts<'_> {
                 let mut stretch: Vec<Arc<Node>> = vec![];
                 for c in children {
                     let blends = self.blends_over(c);
-                    if blends || self.o.preserve_text && type_layer(c, &self.symbols, hidden_layers) {
+                    if blends || self.o.preserve_text && type_layer(c, self.blending(), hidden_layers) {
                         self.add_stretch(n, std::mem::take(&mut stretch));
                         self.apart += usize::from(blends);
                         self.add(c);
@@ -758,7 +761,11 @@ impl Parts<'_> {
     /// The blending inside `n` ([`inner`]), over the layers written so far.
     fn inner(&self, n: &Node) -> Inner {
         let symbols = self.base.symbol_boxes();
-        inner(n, &self.symbols, &|c| self.over(&symbols, c))
+        inner(n, self.blending(), &|c| self.over(&symbols, c))
+    }
+
+    fn blending(&self) -> Blending<'_> {
+        Blending { doc: &self.base, symbols: &self.symbols }
     }
 
     /// Does child `c` of a group that is split blend, itself or something inside it, with a layer
@@ -861,9 +868,10 @@ impl Parts<'_> {
     }
 }
 
-/// Is `n`, a member of a layer or group, part of what an export shows?
+/// Is `n`, a member of a layer or group, part of what an export shows? An object at no opacity, or
+/// whose art has no paint, isn't ([`result_piece_paints`]).
 fn drawn(n: &Node) -> bool {
-    n.visible && n.opacity > 0.0 && !n.is_template() && !n.is_guide()
+    n.visible && !n.is_template() && !n.is_guide() && result_piece_paints(n)
 }
 
 /// The members of layer or group `n` when it can be written as a group of them without changing its
@@ -871,11 +879,8 @@ fn drawn(n: &Node) -> bool {
 fn parts(n: &Node) -> Option<&[Arc<Node>]> {
     let (NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }) = &n.kind else { return None };
     // A Shaper group doesn't draw its first member, and a Pathfinder effect draws its result.
-    let whole = n.extras().mask.is_some()
-        || n.extras().shaper.is_some()
-        || n.knockout == Knockout::On
-        || fx::has_object_fx(n)
-        || crate::effects::has_pathfinder(n);
+    let whole =
+        n.extras().mask.is_some() || n.extras().shaper.is_some() || n.knockout == Knockout::On || fx::has_object_fx(n) || effects::has_pathfinder(n);
     (!whole).then_some(children)
 }
 
@@ -897,27 +902,36 @@ struct Inner {
     lost: bool,
 }
 
+/// What finding the art that blends takes from the document.
+#[derive(Clone, Copy)]
+struct Blending<'a> {
+    /// Its symbols, for the shapes of its art ([`has_shape`]).
+    doc: &'a Document,
+    /// Its [`blending_symbols`].
+    symbols: &'a HashSet<String>,
+}
+
 /// What blends inside `n` with what is below `n`. `over` tells whether an object paints over a layer
-/// already written; `symbols` are the document's [`blending_symbols`].
-fn inner(n: &Node, symbols: &HashSet<String>, over: &dyn Fn(&Node) -> bool) -> Inner {
+/// already written.
+fn inner(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
     if n.isolate {
         return Inner::default();
     }
     if parts(n).is_none() {
-        return if blends_through(n, symbols) { Inner { count: 1, over: over(n), lost: true } } else { Inner::default() };
+        return if blends_through(n, by) { Inner { count: 1, over: over(n), lost: true } } else { Inner::default() };
     }
-    let found = members(n, symbols, over);
+    let found = members(n, by, over);
     let blends = found.count > 0;
     Inner { count: found.count + usize::from(blends), lost: found.lost || blends && n.blend != BlendMode::Normal, ..found }
 }
 
 /// What blends among the members of `n` ([`parts`]), whether or not `n` lets it reach what is below
 /// `n`.
-fn members(n: &Node, symbols: &HashSet<String>, over: &dyn Fn(&Node) -> bool) -> Inner {
+fn members(n: &Node, by: Blending, over: &dyn Fn(&Node) -> bool) -> Inner {
     let mut found = Inner::default();
     for c in parts(n).unwrap_or_default().iter().filter(|c| drawn(c)) {
         let own = c.blend != BlendMode::Normal;
-        let inside = inner(c, symbols, over);
+        let inside = inner(c, by, over);
         found.count += inside.count + usize::from(own);
         found.over = found.over || inside.over || own && over(c);
         found.lost |= inside.lost;
@@ -929,40 +943,76 @@ fn members(n: &Node, symbols: &HashSet<String>, over: &dyn Fn(&Node) -> bool) ->
 /// layer? Not when art in it blends in a way that a PSD layer of its own can't ([`Inner::lost`]):
 /// split from the art around it, it would no longer blend with it. Hidden type counts only when
 /// `hidden` (Include Hidden Layers) writes it.
-fn holds_type(n: &Node, symbols: &HashSet<String>, hidden: bool) -> bool {
+fn holds_type(n: &Node, by: Blending, hidden: bool) -> bool {
     let Some(children) = n.children().filter(|_| splits(n)) else { return false };
-    children.iter().any(|c| type_layer(c, symbols, hidden)) && !members(n, symbols, &|_| false).lost
+    children.iter().any(|c| type_layer(c, by, hidden)) && !members(n, by, &|_| false).lost
 }
 
 /// Is child `c` written as a type layer, or as a group holding one ([`holds_type`])? A hidden child
 /// is written only when `hidden`.
-fn type_layer(c: &Node, symbols: &HashSet<String>, hidden: bool) -> bool {
-    (c.visible || hidden) && (psd_type::editable(c).is_some() || holds_type(c, symbols, hidden))
+fn type_layer(c: &Node, by: Blending, hidden: bool) -> bool {
+    (c.visible || hidden) && (psd_type::editable(c).is_some() || holds_type(c, by, hidden))
 }
 
-/// Does `n` have a shape that the fills and strokes of a layer or group paint, its own or those of
-/// one it is in ([`crate::effects::member_shapes`])? Images, symbol instances and guides have none,
-/// nor do layers and groups of those alone. A clipping path gives its outline, hidden or not, and
-/// compound shapes, live objects and effects (Pathfinder, Outline Object) can make shapes of any art.
-fn has_shape(n: &Node) -> bool {
-    match &n.kind {
-        _ if n.is_guide() => false,
-        _ if n.clips() || n.is_compound_shape() || n.appearance.effects.iter().any(|e| e.visible) => true,
-        NodeKind::Image(_) | NodeKind::SymbolInstance { .. } => false,
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| c.visible && has_shape(c)),
-        _ => true,
+/// Do the own fills and strokes of layer or group `n` have a shape to paint? Its Pathfinder and
+/// geometry effects are applied first, as [`effects::evaluate_container`] applies them, and the
+/// shapes are the ones it paints ([`effects::member_shapes`]): images, symbol instances and guides
+/// give none, and a clipping path gives its outline. Raster effects, color adjustments, Crop Marks
+/// and Vector Halftone work on what the fills and strokes have painted, and add no shape. A 3D
+/// effect builds its own.
+fn has_shape(doc: &Document, n: &Node) -> bool {
+    if effects::has_solid(n) || effects::has_revolve(n) {
+        return true;
     }
+    let reshaped = effects::has_pathfinder(n) || effects::has_geometry(&n.appearance.effects);
+    let art = reshaped.then(|| effects::evaluate_container(Some(doc), n)).flatten();
+    effects::member_shapes(Some(doc), art.as_ref().unwrap_or(n)).iter().any(|(path, _)| !path.is_empty())
 }
 
-/// [`Node::blends_through`], also with the fills and strokes that a layer or group has of its own,
-/// and through the art of a symbol instance: `symbols` names the symbols whose art blends with what
-/// is below an instance; an instance can also give its art a blend mode. An instance that takes its
-/// symbol's blend modes away still counts.
-fn blends_through(n: &Node, symbols: &HashSet<String>) -> bool {
-    matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbols.contains(symbol))
-        || n.appearance.items.iter().any(|i| crate::effects::paints(i) && i.blend() != BlendMode::Normal) && has_shape(n)
-        || n.extras().symbol_overrides.iter().any(|o| o.blend.is_some_and(|b| b != BlendMode::Normal))
-        || n.blends_through_with(&mut |c| blends_through(c, symbols))
+/// Does fill or stroke `i` of `n` paint in a blend mode, given a shape? One with no paint or at no
+/// opacity doesn't. A stroke of no weight does when an effect of its own paints for it (Rasterize's
+/// white background).
+fn item_blends(n: &Node, i: &AppearanceItem) -> bool {
+    let adds_paint = |e: &Effect| e.visible && !effects::is_geometry_only(&e.id);
+    i.blend() != BlendMode::Normal && i.opacity() > 0.0 && (effects::paints(i) || effects::draws_effects(n, i) && i.effects().iter().any(adds_paint))
+}
+
+/// Does art inside `n` blend with what is below `n` when `n` doesn't isolate it? Only what the
+/// renderer paints counts:
+/// - The fills and strokes of paths, compound paths and type paint them, and those of a type path
+///   paint the path.
+/// - Those of a layer or group paint the shapes in it ([`has_shape`]).
+/// - Those of an image paint only with an effect that gives them a shape.
+/// - Those of a symbol instance only stain its art, and other live objects don't draw theirs.
+///
+/// An instance blends when its symbol does or when it gives an object of its art a blend mode. One
+/// that takes its symbol's blend modes away still counts. Type blends when the symbol of an inline
+/// graphic does.
+fn blends_through(n: &Node, by: Blending) -> bool {
+    let items = || n.appearance.items.iter().filter(|i| item_blends(n, i));
+    let inside = |c: &Node| c.blend != BlendMode::Normal || !c.isolate && blends_through(c, by);
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => items().next().is_some(),
+        NodeKind::Text(t) => {
+            items().next().is_some()
+                || n.type_path_shape().is_some_and(|path| path.appearance.items.iter().any(|i| item_blends(&path, i)))
+                || t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|art| by.symbols.contains(&art.symbol))
+        }
+        NodeKind::Image(_) => items().any(|i| effects::gives_image_shape(i.effects())),
+        NodeKind::SymbolInstance { symbol, .. } => {
+            by.symbols.contains(symbol) || n.extras().symbol_overrides.iter().any(|o| o.blend.is_some_and(|b| b != BlendMode::Normal))
+        }
+        NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+            // A Shaper group doesn't draw its first member, and a compound shape draws its members
+            // as one area in its own fills and strokes, unless they are too many to combine.
+            let mut members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| drawn(c));
+            let outlined = |c: &Node| effects::outline_object(Some(by.doc), c);
+            members.any(|c| inside(c)) && effects::compound_shape_area(Some(by.doc), n, Some(&outlined)).is_none()
+                || items().any(effects::paints) && has_shape(by.doc, n)
+        }
+        // Their art is made from these: a blend's steps from two of them, whatever each one paints.
+        _ => n.children().is_some_and(|children| children.iter().any(|c| c.visible && inside(c))),
+    }
 }
 
 /// The symbols of `doc` whose art blends with what is below an instance of them, directly or
@@ -971,7 +1021,7 @@ fn blending_symbols(doc: &Document) -> HashSet<String> {
     let mut found = HashSet::new();
     // Until a round finds no more: symbols nest, and a damaged file may nest them in a circle.
     loop {
-        let blends = |art: &Node| art.blend != BlendMode::Normal || !art.isolate && blends_through(art, &found);
+        let blends = |art: &Node| art.blend != BlendMode::Normal || !art.isolate && blends_through(art, Blending { doc, symbols: &found });
         let more: Vec<String> = doc.symbols.iter().filter(|s| !found.contains(&s.name) && blends(&s.art)).map(|s| s.name.clone()).collect();
         if more.is_empty() {
             return found;

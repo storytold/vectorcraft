@@ -931,6 +931,13 @@ fn blending_that_cant_be_split_out_is_reported() {
     let art = Arc::new(Node::group(vectorcraft_doc::NodeId(900), vec![square.clone()]));
     shapeless.symbols.push(vectorcraft_doc::Symbol { name: "Plain".into(), art, dynamic: false });
     assert!(export_lost(&shapeless, PsdOptions::default()).1.is_empty(), "a fill with no shape to paint blends nothing");
+    // These effects work on what the fill has painted: none of them gives it a shape.
+    for id in ["blur.gaussian", "stylize.dropShadow", "cropMarks", "addon.color.halftone"] {
+        let mut doc = shapeless.clone();
+        let effect = Effect { id: id.into(), params: serde_json::json!({}), visible: true };
+        Arc::make_mut(&mut doc.layers[1]).appearance.effects.push(effect);
+        assert!(export_lost(&doc, PsdOptions::default()).1.is_empty(), "{id} gives a fill no shape to paint");
+    }
     // Pathfinder makes shapes of the instances, which the fill then paints.
     let mut added = shapeless.clone();
     let add = Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true };
@@ -1011,6 +1018,76 @@ fn blending_that_cant_be_split_out_is_reported() {
         Arc::make_mut(&mut hidden.layers[1]).visible = false;
         assert!(export_lost(&hidden, PsdOptions { hidden_layers: true, ..PsdOptions::default() }).1.is_empty(), "{what}, hidden");
     }
+}
+
+/// An object's fill with a blend mode is reported only when the object paints it: a fill of None or
+/// at no opacity paints nothing on any object, and an image's fill needs an effect that gives it a
+/// shape.
+#[test]
+fn a_fill_that_an_object_does_not_paint_blends_nothing() {
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::text::CharStyle;
+    use vectorcraft_doc::{Appearance, AppearanceItem, Effect, ImageObject, NodeKind, TextKind, TextObject};
+    let area = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let line = craft_geom::shapes::rectangle(area);
+    let square = Arc::new(Node::path(NodeId(910), line.clone(), Appearance::default()));
+    let mut typed = TextObject::point(craft_geom::Point::ZERO, "Type", CharStyle { size: 8.0, ..CharStyle::default() });
+    typed.kind = TextKind::OnPath { path: line.clone(), start: 0.0, end: None };
+    let image = ImageObject {
+        key: "image".into(),
+        width: 20,
+        height: 20,
+        xf: craft_geom::Affine::translate((10.0, 10.0)),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    // The names the export reports for `kind` with a fill in Multiply that `f` changes, in a clip
+    // group with a square in normal blending.
+    let lost = |kind: &NodeKind, f: &dyn Fn(&mut AppearanceItem)| {
+        let doc = shaded(|b| {
+            let mut n = Node::new(b.alloc(), kind.clone());
+            n.appearance = Appearance::basic(Paint::solid(Color::rgb8(200, 200, 200)), Paint::None, 0.0).into();
+            n.appearance.items.retain(AppearanceItem::is_fill);
+            for item in &mut n.appearance.items {
+                if let AppearanceItem::Fill(fill) = item {
+                    fill.blend = BlendMode::Multiply;
+                }
+                f(item);
+            }
+            let clip = b.rect_node(Rect::new(0.0, 0.0, 40.0, 60.0), Color::rgb8(255, 255, 255));
+            let plain = grey(b, "Plain");
+            b.group(vec![clip, plain, n], true);
+        });
+        export_lost(&doc, PsdOptions::default()).1
+    };
+    let compound = NodeKind::Compound { children: vec![square], rule: Default::default() };
+    let instance = NodeKind::SymbolInstance { symbol: "Plain".into(), xf: craft_geom::Affine::IDENTITY };
+    let image = NodeKind::Image(Box::new(image));
+    let path = Node::path(NodeId(911), line, Appearance::default()).kind;
+    for (what, kind, paints) in [
+        ("an image", &image, false),
+        ("a symbol instance", &instance, false),
+        ("a path", &path, true),
+        ("a compound path", &compound, true),
+        ("type on a path", &NodeKind::Text(Box::new(typed)), true),
+    ] {
+        assert!(lost(kind, &|i| *i.paint_mut() = Paint::None).is_empty(), "{what}, a fill of None");
+        let clear = |i: &mut AppearanceItem| {
+            if let AppearanceItem::Fill(fill) = i {
+                fill.opacity = 0.0;
+            }
+        };
+        assert!(lost(kind, &clear).is_empty(), "{what}, a fill at no opacity");
+        let want: &[&str] = if paints { &["Shading"] } else { &[] };
+        assert_eq!(lost(kind, &|_| {}), want, "{what}, a gray fill");
+    }
+    let outlined = |i: &mut AppearanceItem| {
+        if let AppearanceItem::Fill(fill) = i {
+            fill.effects.push(Effect { id: "path.outlineObject".into(), params: serde_json::json!({}), visible: true });
+        }
+    };
+    assert_eq!(lost(&image, &outlined), ["Shading"], "an image with Outline Object on its fill");
 }
 
 /// Maximum Editability names the object that can't blend, and a layer with a blend mode of its own
