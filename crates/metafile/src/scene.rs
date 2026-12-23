@@ -105,9 +105,10 @@ fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
-/// Does the outline that the clipping path `clip` clips to reach `region`?
-fn clip_reaches(clip: &Node, region: Rect) -> bool {
-    vectorcraft_effects::clip_outline(clip).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
+/// Does the `outline` a clipping path clips to ([`vectorcraft_effects::clip_outline`]) reach
+/// `region`? Making it here reports no stroke lobes, as nothing is written from it.
+fn clip_reaches(region: Rect, outline: impl FnOnce() -> Option<(BezPath, FillRule)>) -> bool {
+    stroke::without_lobe_fallback(outline).is_some_and(|(path, _)| !path.elements().is_empty() && overlaps(path.bounding_box(), region))
 }
 
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
@@ -440,7 +441,7 @@ impl<'a> Scene<'a> {
         };
         let clipped = outline.is_some();
         let mut clipped_art = false;
-        if !off || clip_reaches(first, self.region) {
+        if !off || clip_reaches(self.region, || vectorcraft_effects::clip_outline(first)) {
             let start = self.painted;
             let outer_crop = self.crop;
             if let Some((path, rule)) = outline {
@@ -1000,6 +1001,23 @@ mod merge_tests {
         two.extend(poly(&[(5.0, 5.0), (6.0, 5.0), (6.0, 6.0)]));
         assert!(convex_polygon(&two).is_none(), "two figures");
         assert!(convex_polygon(&poly(&[(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)])).is_none(), "a line");
+    }
+
+    /// Testing whether a clipping outline reaches the region reports no kept stroke lobes, whether
+    /// it does or not.
+    #[test]
+    fn testing_a_clip_against_the_region_reports_no_lobes() {
+        let region = Rect::new(0.0, 0.0, 100.0, 100.0);
+        for (x, reaches) in [(50.0, true), (150.0, false)] {
+            let (reached, reported) = stroke::with_lobe_fallback(|| {
+                clip_reaches(region, || {
+                    stroke::note_lobe_fallback();
+                    Some((poly(&[(x, 10.0), (x + 40.0, 10.0), (x + 40.0, 40.0)]), FillRule::NonZero))
+                })
+            });
+            assert_eq!(reached, reaches, "x={x}");
+            assert!(!reported, "x={x}");
+        }
     }
 
     /// A tile whose fill reaches past its clip keeps the clip, so the tiles aren't merged.
