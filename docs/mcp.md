@@ -17170,7 +17170,9 @@ places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
-the document; so does `object.expand`. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
+the document; so does `object.expand`. A tint or gradient swatch linked to a swatch that the document defines
+differently joins without that link. Another editable copy of the file uses the swatches, patterns and brushes that the
+first one brought. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
 take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
 widths and the distances of effects take the mean scale, the square root of the two multiplied, so a Transform effect
 that moves art along one axis can leave it in another place than the placed file shows. A symbol whose art changes
