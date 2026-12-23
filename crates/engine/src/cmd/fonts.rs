@@ -1995,6 +1995,35 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
 mod tests {
     use super::*;
 
+    /// All the type of a clipping path shapes its region, but the type on a template layer in the
+    /// opacity mask of an object in it is not drawn.
+    #[test]
+    fn drawn_fonts_leave_out_template_type_in_the_masks_of_a_clipping_path() {
+        for in_template in [true, false] {
+            let mut doc = Document::new(100.0, 80.0);
+            let mut layer_of_type = |font: &str| {
+                let style = CharStyle { font_family: font.into(), ..Default::default() };
+                let text = TextObject::point(craft_geom::Point::new(40.0, 40.0), "x", style);
+                let text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+                let mut layer = Node::layer(doc.alloc_id(), "Type", vectorcraft_doc::LayerColor::Preset(0));
+                if let NodeKind::Layer { children, template, .. } = &mut layer.kind {
+                    children.push(Arc::new(text));
+                    *template = in_template;
+                }
+                layer
+            };
+            let (mut shape, mask) = (layer_of_type("Region Font"), layer_of_type("Mask Font"));
+            let masked = shape.children_mut().unwrap().first_mut().unwrap();
+            Arc::make_mut(masked).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+            let clip = Node::group(doc.alloc_id(), vec![Arc::new(shape)]);
+            let set = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip)], clip: true });
+
+            let families: Vec<String> = fonts_of(&doc, &[set], true).into_iter().map(|(family, ..)| family).collect();
+            let expected: &[&str] = if in_template { &["Region Font"] } else { &["Mask Font", "Region Font"] };
+            assert_eq!(families, expected, "on a template layer: {in_template}");
+        }
+    }
+
     #[test]
     fn font_list_includes_warnings_only_when_the_folder_has_problems() {
         let result = json!({ "families": ["A"] });
