@@ -94,10 +94,13 @@ fn a_step_whose_params_only_name_objects_has_no_dialog() {
         ("graph.design", json!({"rename": "Mark", "to": "#abcdef"})),
         ("stroke.widthProfile.rename", json!({"name": "Mine", "to": "#abcdef"})),
         ("object.tag.set", json!({"id": 3, "tag": 0, "value": "#abcdef"})),
+        ("object.tag.remove", json!({"id": 3, "tag": 0})),
+        ("artboard.new", json!({"beside": 0, "side": "bottom"})),
+        ("conceptVector.insert", json!({"job": 1, "variations": ["line"]})),
     ];
     push_set(&mut app, "Set", vec![action("A", &steps)]);
     app.run(STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
-    assert_eq!(dialogs(&app, 0), [BTreeSet::from([1])], "a linked frame, a name and a tag's value are no values to change either");
+    assert_eq!(dialogs(&app, 0), [BTreeSet::from([1])], "a linked frame, a name, a tag, an artboard and a job are no values to change either");
     app.run(INCLUDE_STEPS, json!({"set": 0, "action": 0, "step": 0, "included": false})).unwrap();
     play_first(&mut app);
     assert_eq!(shown(&app, "width"), Some(30.0));
