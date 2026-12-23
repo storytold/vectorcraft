@@ -270,8 +270,13 @@ mod tests {
         assert!(dir.join("Panel_corte.pdf").exists());
         let bytes = std::fs::read(dir.join("Panel-art.pdf")).unwrap();
         let mut reopened = vectorcraft_pdf::import(&bytes).unwrap();
-        let contours = |r: &&craft_geom::Rect| (r.x0 - 320.).abs() < 0.01 || (r.x0 - 520.).abs() < 0.01;
-        assert_eq!(paths(&reopened).iter().filter(contours).count(), 1);
+        // A fill and its stroke can reopen as separate paths. Check the
+        // location of every contour rather than counting PDF paint operations.
+        let chosen = s.doc().unwrap().doc.node(vectorcraft_doc::NodeId(p["cut"].as_u64().unwrap())).unwrap();
+        let x = chosen.geometric_bounds().unwrap().x0;
+        let all = paths(&reopened);
+        assert!(all.iter().any(|r| (r.x0 - x).abs() < 0.01));
+        assert!(all.iter().filter(|r| (r.x0 - 320.).abs() < 0.01 || (r.x0 - 520.).abs() < 0.01).all(|r| (r.x0 - x).abs() < 0.01));
         reopened.layers.retain(|l| l.visible);
         let print = paths(&reopened);
         assert!(!print.iter().any(|r| (r.x0 - 320.).abs() < 0.01 || (r.x0 - 520.).abs() < 0.01));
