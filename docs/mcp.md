@@ -18893,7 +18893,9 @@ is Open Location after Export, kept in `document.exportSettings` (not in presets
 Open Location after Export run these two (sub-folders sort the pictures; `assets.export3D` writes mesh files in the
 folder itself), and its Format Settings… opens Export for Screens on the first row's format
 settings (it is off when the panel would export 3D assets alone). `document.exportForScreens {assets: [id…]}` does the
-same with its own params (the dialog's Assets tab, which writes the 3D assets with `assets.export3D`). An asset's crop, and the crop of `export` with `selection: true`, is the bounds the
+same with its own params, for picture assets: it refuses the id of a 3D asset. The dialog's Assets tab runs it for the
+checked picture assets and `assets.export3D` for the checked 3D assets, so a caller that exports both kinds runs both
+commands. An asset's crop, and the crop of `export` with `selection: true`, is the bounds the
 renderer measures for what the art draws, its effects included. In the panel, Export Settings takes at most half the
 panel's height and scrolls on its own, so every format row can be reached in a short panel while Export and the footer
 bar stay in place.
