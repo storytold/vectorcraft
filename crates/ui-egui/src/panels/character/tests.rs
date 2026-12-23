@@ -4160,3 +4160,83 @@ fn ruby_section_is_disabled_for_several_selected_type_objects() {
     assert!(ruby(a, &panel.app()).is_empty(), "the unselected type is left alone");
     assert_eq!(ruby(b, &panel.app()).len(), 1, "the selected type gets the reading");
 }
+
+/// The helper a path type for the Ruby tests: a straight line with `text` on it.
+fn path_type(app: &mut VectorcraftApp, id: u64, text: &str) {
+    use vectorcraft_doc::NodeKind as K;
+    let line = {
+        use craft_geom::Shape as _;
+        craft_geom::Line::new((0.0, 100.0), (600.0, 100.0)).into_path(0.1)
+    };
+    let mut t = TextObject::point(craft_geom::Point::ZERO, text, CharStyle::default());
+    t.kind = TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None };
+    let node = vectorcraft_doc::Node::new(NodeId(id), K::Text(Box::new(t)));
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
+}
+
+/// Type on a path with a range of its characters selected by the Type tool: the section checks the
+/// edited text's kind first, so Apply is still disabled with the note, not left enabled.
+#[test]
+fn ruby_section_disables_apply_on_type_on_a_path_with_a_selected_range() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    app.session.prefs.show_east_asian_options = true;
+    path_type(&mut app, 9001, "漢字");
+    let id = NodeId(9001);
+    app.run("select.set", json!({"ids": [id.0]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Ruby is not drawn on type on a path."), "the note is shown");
+    // The Type tool selects the characters 0..1 of the path type.
+    panel.app().session.select_tool("type", Default::default()).unwrap();
+    panel.app().session.set_tool_option("textSelection", &json!({"editing": id.0, "anchor": 0, "caret": 1}));
+    assert_eq!(crate::panels::character::text_editing(&panel.app()), Some((NodeId(9001), 0, 1)), "the Type tool edits the range");
+    panel.frame();
+    assert!(panel.shows("Ruby is not drawn on type on a path."), "the note stays with a range selected");
+    assert!(!panel.shows("applied"), "not shown as applied");
+    panel.type_into("Reading:", "かんじ");
+    assert!(!panel.enabled("Apply"), "Apply is disabled for type on a path even with a range selected");
+}
+
+/// Two groups, each with one type object: the selection holds two type objects, so the section
+/// says so and edits neither (the type of the second group is not skipped for the first).
+#[test]
+fn ruby_section_is_disabled_for_two_groups_with_one_type_each() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let a = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    let g1 = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
+    let b = NodeId(app.run("text.create", json!({"x": 20, "y": 90, "text": "かな", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [b.0]})).unwrap();
+    let g2 = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [g1, g2]})).unwrap();
+    let panel = Panel::new(app, show);
+    assert!(panel.shows("Select a single text object to edit its ruby."), "two groups' type objects count as two");
+    for name in ["Apply", "Remove", "Reading:", "Position:"] {
+        assert!(!panel.shows(name), "`{name}` is not drawn");
+    }
+}
+
+/// A type object and a group holding another: two type objects in the selection, so the section is
+/// disabled; a type object selected directly does not hide the group's type.
+#[test]
+fn ruby_section_is_disabled_for_a_type_object_and_a_group_with_type() {
+    use crate::tests::panel_harness::Panel;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.prefs.show_east_asian_options = true;
+    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
+    let b = NodeId(app.run("text.create", json!({"x": 20, "y": 90, "text": "かな", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [b.0]})).unwrap();
+    let g = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
+    let a = NodeId(app.run("text.create", json!({"x": 20, "y": 50, "text": "漢字", "size": 12})).unwrap()["id"].as_u64().unwrap());
+    app.run("select.set", json!({"ids": [a.0, g]})).unwrap();
+    let panel = Panel::new(app, show);
+    assert!(panel.shows("Select a single text object to edit its ruby."), "the type object and the group count as two");
+    for name in ["Apply", "Remove", "Reading:", "Position:"] {
+        assert!(!panel.shows(name), "`{name}` is not drawn");
+    }
+}

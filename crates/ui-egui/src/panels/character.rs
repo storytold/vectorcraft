@@ -2707,71 +2707,62 @@ impl RubyFields {
     }
 }
 
+/// Every type node of the selection: each selected object and, below a group, its type objects —
+/// in selection order, and a selected type object itself counts ([`ruby_target`] and
+/// [`ruby_blocked`] both read the selection through this, so they agree on how many there are).
+fn ruby_nodes(app: &VectorcraftApp) -> Vec<(NodeId, TextKind)> {
+    let Some(st) = app.session.active() else { return Vec::new() };
+    let mut out = Vec::new();
+    for node in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
+        node.walk(&mut |n| {
+            if let NodeKind::Text(t) = &n.kind {
+                out.push((n.id, t.kind.clone()));
+            }
+        });
+    }
+    out
+}
+
 /// The text the Ruby section acts on: the Type tool's selected characters when it edits a range,
 /// else the selected type's whole text. None when the selection is not exactly one text object
 /// ([`ruby_blocked`] tells the section why: several type objects, or type on a path), so a Ruby
-/// action never runs on only the first of several objects. The command itself refuses type on a
-/// path, where ruby is not drawn.
+/// action never runs on only the first of several objects. On type on a path the section offers
+/// no Apply (ruby is not drawn there); the command itself does not refuse it.
 fn ruby_target(app: &VectorcraftApp) -> Option<(NodeId, usize, usize)> {
     if let Some((id, a, b)) = text_editing(app) {
         return (b > a).then_some((id, a, b));
     }
-    let st = app.session.active()?;
-    let mut texts: Vec<&vectorcraft_doc::Node> = Vec::new();
-    for node in st.selection.objects.iter().filter_map(|id| st.doc.node(*id)) {
-        node.walk(&mut |n| {
-            if matches!(n.kind, NodeKind::Text(_)) {
-                texts.push(n);
-            }
-        });
-        if !texts.is_empty() {
-            // The first selected object holds type: its type nodes are the selection's.
-            break;
-        }
-    }
+    let texts = ruby_nodes(app);
     if texts.len() != 1 {
         return None;
     }
-    let n = texts[0];
-    let NodeKind::Text(t) = &n.kind else { return None };
+    let st = app.session.active()?;
+    let id = texts[0].0;
+    let NodeKind::Text(t) = &st.doc.node(id)?.kind else { return None };
     let len = t.plain_text().len();
-    (len > 0).then_some((n.id, 0, len))
+    (len > 0).then_some((id, 0, len))
 }
 
 /// Why the Ruby section cannot act on the current selection: more than one type object is
 /// selected, or the type is on a path (ruby is drawn only for point and area type). None when
 /// [`ruby_target`] names one text object, or when there is no type at all.
 fn ruby_blocked(app: &VectorcraftApp) -> Option<RubyBlocked> {
-    if text_editing(app).is_some_and(|(_, a, b)| b > a) {
-        return None;
+    if let Some((id, a, b)) = text_editing(app)
+        && b > a
+    {
+        // The edited range is in one text: its kind decides, whatever else is selected.
+        let on_path = app
+            .session
+            .active()
+            .and_then(|st| st.doc.node(id))
+            .is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::OnPath { .. })));
+        return on_path.then_some(RubyBlocked::OnPath);
     }
-    let st = app.session.active()?;
-    // The selected top-level ids' type nodes, in selection order: the same set [`ruby_target`]
-    // reads (a selection is either one object or several at the top level).
-    let nodes: Vec<&vectorcraft_doc::Node> = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).collect();
-    let mut texts: Vec<&vectorcraft_doc::Node> = Vec::new();
-    for node in &nodes {
-        if matches!(node.kind, NodeKind::Text(_)) {
-            texts.push(node);
-        }
-    }
-    if texts.is_empty() {
-        // A group holding type counts its type objects below it.
-        for node in &nodes {
-            node.walk(&mut |n| {
-                if matches!(n.kind, NodeKind::Text(_)) {
-                    texts.push(n);
-                }
-            });
-            if !texts.is_empty() {
-                break;
-            }
-        }
-    }
+    let texts = ruby_nodes(app);
     if texts.len() > 1 {
         return Some(RubyBlocked::Many);
     }
-    let on_path = texts.iter().any(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::OnPath { .. })));
+    let on_path = texts.iter().any(|(_, kind)| matches!(kind, TextKind::OnPath { .. }));
     (texts.len() == 1 && on_path).then_some(RubyBlocked::OnPath)
 }
 
@@ -2887,7 +2878,7 @@ struct RubyButtons {
 /// every reading under the selection, each keeping its reading and its range (`optionsOnly`); Apply
 /// replaces the ruby over the selection with the reading and options shown. With more than one
 /// type object selected (`ruby_blocked`) the section only says so, since an action would reach the
-/// first object alone.
+/// first object alone. On type on a path it offers no action but Remove.
 fn ruby_section(app: &mut VectorcraftApp, ui: &mut Ui) {
     if ruby_blocked(app) == Some(RubyBlocked::Many) {
         ui.add_space(4.0);
