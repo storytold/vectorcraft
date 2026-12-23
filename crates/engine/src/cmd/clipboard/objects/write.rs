@@ -89,6 +89,7 @@ pub(super) struct Writer<'a> {
     pub(super) doc: Document,
     pub(super) payload: Payload,
     next_id: u32,
+    text_frames: HashMap<vectorcraft_doc::NodeId, (co::NodeId, co::StoryId)>,
     stored_image_bytes: usize,
     offer_limit: usize,
     swatches: HashMap<String, Option<SwatchId>>,
@@ -112,6 +113,7 @@ impl<'a> Writer<'a> {
             doc: clip.to_document(),
             payload: Payload::new(generator),
             next_id: 0,
+            text_frames: HashMap::new(),
             stored_image_bytes: 0,
             offer_limit,
             swatches: HashMap::new(),
@@ -155,6 +157,7 @@ impl<'a> Writer<'a> {
                 return None;
             }
         }
+        self.join_text_threads(&mut roots);
         self.payload.bounds = bounds;
         self.payload.nodes = roots;
         Some(self.payload)
@@ -178,6 +181,44 @@ impl<'a> Writer<'a> {
             self.stored_image_bytes = self.stored_image_bytes.saturating_add(len);
         }
         (!self.over_offer_limit()).then_some(asset)
+    }
+
+    fn join_text_threads(&mut self, roots: &mut [co::Node]) {
+        if self.clip.text_threads.is_empty() {
+            return;
+        }
+        let mut supported = std::collections::HashSet::new();
+        editable_text_nodes(roots, &mut supported);
+        let mut joined = HashMap::new();
+        for thread in &self.clip.text_threads {
+            if thread.len() < 2 {
+                continue;
+            }
+            let Some(frames) = thread.iter().map(|id| self.text_frames.get(id).copied()).collect::<Option<Vec<_>>>() else { continue };
+            if frames.iter().any(|(id, _)| !supported.contains(id)) {
+                continue;
+            }
+            let Some(story) = text::thread_story(self, thread) else { continue };
+            let first = frames[0].1;
+            self.payload.stories[first.0 as usize] = co::Story { frames: frames.iter().map(|(id, _)| *id).collect(), ..story };
+            for (_, old) in frames.into_iter().skip(1) {
+                joined.insert(old, first);
+            }
+        }
+        if joined.is_empty() {
+            return;
+        }
+        let mut ids = Vec::new();
+        let mut stories = Vec::new();
+        for (index, story) in std::mem::take(&mut self.payload.stories).into_iter().enumerate() {
+            let old = co::StoryId(index as u32);
+            ids.push(co::StoryId(stories.len() as u32));
+            if !joined.contains_key(&old) {
+                stories.push(story);
+            }
+        }
+        self.payload.stories = stories;
+        remap_stories(roots, &joined, &ids);
     }
 
     pub(super) fn id(&mut self) -> CoId {
@@ -232,6 +273,14 @@ impl<'a> Writer<'a> {
         own.sort_unstable();
         own.dedup();
         let text = matches!(node.kind, CoKind::Text(_));
+        // A reader may fall back an entire story if any frame needs an unsupported feature.
+        if matches!(mode, Mode::Full)
+            && own.is_empty()
+            && !self.clip.text_threads.is_empty()
+            && let CoKind::Text(text) = &node.kind
+        {
+            self.text_frames.insert(n.id, (node.id, text.story));
+        }
         match mode {
             Mode::Core => lost.extend(own),
             Mode::Full if self.clipping && !own.is_empty() => {
@@ -324,7 +373,11 @@ impl<'a> Writer<'a> {
             NodeKind::SymbolInstance { .. } => {
                 // Other apps have no symbols: the instance is the art it shows, on its perspective
                 // plane when it has one.
-                let shown = on_plane(&self.doc, n).or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
+                let projected = on_plane(&self.doc, n);
+                if projected.is_none() && n.projection().is_some() {
+                    own.push(needs::PERSPECTIVE);
+                }
+                let shown = projected.or_else(|| crate::cmd::flatten::instance_group(&self.doc, n));
                 let Some(mut art) = shown else { return Some(CoKind::Group(Group::default())) };
                 // The outer node carries the instance's name, visibility, transparency, mask and
                 // effects.
@@ -727,6 +780,29 @@ impl<'a> Writer<'a> {
         let (png, w, h, _) = one.png_over(b, scale).ok()?;
         let asset = self.store_image("image/png".into(), png)?;
         Some(Fallback::Image { asset, transform: Affine::new([b.width() / f64::from(w), 0.0, 0.0, b.height() / f64::from(h), b.x0, b.y0]) })
+    }
+}
+
+/// Collect text that survives resolving every container's requirements in a core reader.
+fn editable_text_nodes(nodes: &[co::Node], supported: &mut std::collections::HashSet<CoId>) {
+    for node in nodes.iter().filter(|node| node.requires.is_empty()) {
+        match &node.kind {
+            CoKind::Text(_) => {
+                supported.insert(node.id);
+            }
+            CoKind::Group(group) => editable_text_nodes(&group.children, supported),
+            _ => {}
+        }
+    }
+}
+
+fn remap_stories(nodes: &mut [co::Node], joined: &HashMap<co::StoryId, co::StoryId>, ids: &[co::StoryId]) {
+    for node in nodes {
+        match &mut node.kind {
+            CoKind::Text(text) => text.story = ids[joined.get(&text.story).copied().unwrap_or(text.story).0 as usize],
+            CoKind::Group(group) => remap_stories(&mut group.children, joined, ids),
+            _ => {}
+        }
     }
 }
 

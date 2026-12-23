@@ -134,6 +134,25 @@ fn paints(i: &AppearanceItem) -> bool {
     i.visible() && i.opacity() > 0.0 && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
 }
 
+/// The patterns that paint `n` when it prints: those of its own fills and strokes and of `runs`,
+/// its characters that draw. A fill or stroke of an image prints only with an effect that gives it
+/// a shape.
+fn printed_patterns<'a>(n: &'a Node, runs: &[&'a TextRun]) -> Vec<&'a str> {
+    let image = matches!(n.kind, NodeKind::Image(_));
+    let rows = n.appearance.items.iter().filter(|i| paints(i) && (!image || vectorcraft_doc::overprint::image_row_draws(i)));
+    let mut out: Vec<&str> = rows.filter_map(|i| pattern_name(i.paint())).collect();
+    if let NodeKind::Text(t) = &n.kind {
+        let ruby = ruby_runs(t);
+        out.extend(runs.iter().copied().flat_map(|r| drawn_run_paints(t, &ruby, r)).filter_map(pattern_name));
+    }
+    out
+}
+
+/// The patterns that paint the frame or path of type `n` when it prints.
+fn type_path_patterns(n: &Node) -> Vec<&str> {
+    drawn_type_path_appearance(n).into_iter().flat_map(|a| a.items.iter()).filter(|i| paints(i)).filter_map(|i| pattern_name(i.paint())).collect()
+}
+
 /// The name of pattern paint `p`.
 fn pattern_name(p: &Paint) -> Option<&str> {
     match p {
@@ -533,6 +552,7 @@ pub(super) fn printed_art(
         fallbacks: walk.fallbacks.unwrap_or_default(),
         images: walk.images.unwrap_or_default().into_values().collect(),
         missing_image: walk.missing_image,
+        objects: walk.objects,
     }
 }
 
@@ -545,6 +565,8 @@ pub(super) struct PrintedArt {
     pub images: Vec<PrintedImage>,
     /// Whether the document doesn't hold the pixels of an image that prints.
     pub missing_image: bool,
+    /// The objects that print.
+    pub objects: HashSet<NodeId>,
 }
 
 /// The pixels of an image that prints.
@@ -642,6 +664,20 @@ enum ImagePixels {
     None,
 }
 
+/// The art that an object's fills, strokes and effects draw from the document's resources.
+struct PaintArt<'a> {
+    /// The patterns that paint it.
+    patterns: Vec<&'a str>,
+    /// The symbols on the faces its 3D effects show.
+    graphics: Vec<String>,
+}
+
+impl PaintArt<'_> {
+    fn is_empty(&self) -> bool {
+        self.patterns.is_empty() && self.graphics.is_empty()
+    }
+}
+
 /// What the walk of a resource's art depends on besides the art: whether it paints, whether it
 /// only shapes a mask, whether it is in a raster effect, whether overprinting images are omitted,
 /// and which images draw their pixels.
@@ -679,6 +715,8 @@ struct Printed<'a> {
     missing_image: bool,
     /// Whether the walk is in an object with raster effects, while [`Printed::images`] are collected.
     in_effect: bool,
+    /// [`PrintedArt::objects`], while the images are collected.
+    objects: HashSet<NodeId>,
     /// Whether hidden objects of pattern tiles print: the PDF and PostScript writers draw them. A tile
     /// that a flattener expands loses them, which is known only once the flattener has run, so they count.
     force_pattern_roots: bool,
@@ -862,6 +900,7 @@ impl<'a> Printed<'a> {
             separations: false,
             missing_image: false,
             in_effect: false,
+            objects: HashSet::new(),
             force_pattern_roots: false,
             pixels: ImagePixels::All,
             painting: true,
@@ -1014,30 +1053,22 @@ impl<'a> Printed<'a> {
             self.overset_text_findings(n, a);
             return;
         }
+        // A hidden clipping path only shapes what it clips.
+        if self.images.is_some() && self.painting && self.pixels != ImagePixels::None {
+            self.objects.insert(n.id);
+        }
         // The art that its opacity mask, pattern paints and brushed strokes draw.
         let mask = n.extras().mask.as_deref().filter(|m| !m.disabled);
         let (runs, overflows, ruby_omitted) = match &n.kind {
             NodeKind::Text(t) => drawn_runs(t, (self.preflight.is_some() || self.check_ruby) && !t.ruby.is_empty()),
             _ => (vec![], false, false),
         };
-        let items: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| paints(i)).collect();
-        let ruby = match &n.kind {
-            NodeKind::Text(t) => ruby_runs(t),
-            _ => HashSet::new(),
-        };
-        let own_paint = items.iter().any(|i| !i.paint().is_none());
-        let run_patterns = runs.iter().flat_map(|r| match &n.kind {
-            NodeKind::Text(t) => Some(drawn_run_paints(t, &ruby, r)),
-            _ => None,
-        });
-        // A type path draws its own fills and strokes.
-        let type_path = drawn_type_path_appearance(n).into_iter().flat_map(|a| a.items.iter());
-        let type_path = type_path.filter(|i| paints(i)).map(AppearanceItem::paint);
-        let patterns: Vec<&str> = items.iter().map(|i| i.paint()).chain(run_patterns.flatten()).chain(type_path).filter_map(pattern_name).collect();
+        let own_paint = n.appearance.items.iter().any(|i| paints(i) && !i.paint().is_none());
+        let paint = PaintArt { patterns: printed_patterns(n, &runs), graphics: vectorcraft_render::effects::shown_graphic_symbols(self.d, n) };
+        let frame = PaintArt { patterns: type_path_patterns(n), graphics: type_path_graphic_symbols(self.d, n) };
         let brushed = vectorcraft_brush::has_brush(n);
-        let graphics = shown_graphic_symbols(self.d, n);
-        if (mask.is_some() || !patterns.is_empty() || brushed || !graphics.is_empty()) && areas.is_none_or(|a| !open || self.meets(n, a)) {
-            self.drawn_art(n, mask.map(|m| &*m.art), &patterns, brushed, &graphics);
+        if (mask.is_some() || !paint.is_empty() || !frame.is_empty() || brushed) && areas.is_none_or(|a| !open || self.meets(n, a)) {
+            self.drawn_art(n, mask.map(|m| &*m.art), &paint, &frame, brushed);
         }
         match &n.kind {
             NodeKind::Text(t) => {
@@ -1270,9 +1301,9 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Adds the fonts of the art `n` draws besides its own shapes: its opacity mask, the patterns
-    /// it paints with, the pieces its brushes draw and the symbols its 3D effects draw.
-    fn drawn_art(&mut self, n: &Node, mask: Option<&Node>, patterns: &[&str], brushed: bool, graphics: &[String]) {
+    /// Adds the fonts of the art `n` draws besides its own shapes: its opacity mask, the art of its
+    /// paints and of those of its frame or path of type, and the pieces its brushes draw.
+    fn drawn_art(&mut self, n: &Node, mask: Option<&Node>, paint: &PaintArt<'_>, frame: &PaintArt<'_>, brushed: bool) {
         if let Some(m) = mask {
             let own = std::mem::replace(&mut self.own, false);
             let overprints = self.skip_overprints.take();
@@ -1280,12 +1311,30 @@ impl<'a> Printed<'a> {
             self.skip_overprints = overprints;
             self.own = own;
         }
+        self.paint_art(paint);
+        if !frame.is_empty() {
+            // The frame or path of type has raster effects of its own.
+            let in_effect = self.in_effect;
+            self.in_effect |= self.images.is_some() && n.type_path_shape().is_some_and(|shape| !super::rasterfx::raster_fx(&shape).is_empty());
+            self.paint_art(frame);
+            self.in_effect = in_effect;
+        }
+        // The pieces its brushes draw along the path (art and pattern brushes leave type out).
+        if brushed {
+            for piece in vectorcraft_brush::node_pieces(self.d, n).unwrap_or_default() {
+                self.art(&piece);
+            }
+        }
+    }
+
+    /// Adds the art of the patterns and symbols of `paint` that the walk hasn't been through yet.
+    fn paint_art(&mut self, paint: &PaintArt<'_>) {
         let d = self.d;
         let pixels = self.pixels;
         if pixels == ImagePixels::InPatterns {
             self.pixels = ImagePixels::All;
         }
-        for &name in patterns {
+        for &name in &paint.patterns {
             if self.patterns.insert((name.to_string(), self.state()))
                 && let Some(p) = d.pattern(name)
             {
@@ -1296,17 +1345,10 @@ impl<'a> Printed<'a> {
                 self.own = own;
             }
         }
-        self.pixels = pixels;
-        // The pieces its brushes draw along the path (art and pattern brushes leave type out).
-        if brushed {
-            for piece in vectorcraft_brush::node_pieces(d, n).unwrap_or_default() {
-                self.art(&piece);
-            }
-        }
-        // The symbols its 3D effects draw on their faces. The PDF writer omits none of their images.
+        // The symbols on the faces of 3D effects. The PDF writer omits none of their images.
         let overprints = self.skip_overprints.take();
         self.pixels = pixels.max(ImagePixels::InPatterns);
-        for name in graphics {
+        for name in &paint.graphics {
             self.symbol(name);
         }
         self.pixels = pixels;
@@ -1393,16 +1435,11 @@ fn drawn_type_path_appearance(n: &Node) -> Option<&vectorcraft_doc::Appearance> 
     }
 }
 
-/// The symbols that the shown 3D effects of `n` and of its type path draw on faces the viewer sees.
-fn shown_graphic_symbols(d: &Document, n: &Node) -> Vec<String> {
+/// The symbols that the shown 3D effects of the type path of `n` draw on faces the viewer sees.
+fn type_path_graphic_symbols(d: &Document, n: &Node) -> Vec<String> {
     use vectorcraft_render::effects::{appearance_graphic_symbols, shown_graphic_symbols};
-    let mut named = shown_graphic_symbols(d, n);
-    if drawn_type_path_appearance(n).is_some_and(|a| !appearance_graphic_symbols(a).is_empty())
-        && let Some(frame) = n.type_path_shape()
-    {
-        named.extend(shown_graphic_symbols(d, &frame));
-    }
-    named
+    let named = drawn_type_path_appearance(n).is_some_and(|a| !appearance_graphic_symbols(a).is_empty());
+    n.type_path_shape().filter(|_| named).map_or_else(Vec::new, |frame| shown_graphic_symbols(d, &frame))
 }
 
 /// The runs of `t` that print, and whether its text doesn't fit: all of them, or of area type and
@@ -1940,8 +1977,10 @@ fn font_list(_: &mut Session, p: &Value) -> Result<Value> {
             if !db.has_family(family) {
                 return Err(font_unavailable("text.fontList", format!("font family `{family}` is not available")));
             }
-            // The name as the font spells it.
-            let name = db.family_list().iter().find(|f| f.eq_ignore_ascii_case(family)).cloned().unwrap_or_else(|| family.to_string());
+            // The name as the font spells it, a composite font's before an installed font's.
+            let composite = db.composite_font(family).map(|f| f.name.clone());
+            let installed = || db.family_list().iter().find(|f| f.eq_ignore_ascii_case(family)).cloned();
+            let name = composite.or_else(installed).unwrap_or_else(|| family.to_string());
             let styles = db.styles(family);
             let style = str_param(p, "style").map(str::to_string).or_else(|| styles.first().cloned()).unwrap_or_else(|| "Regular".into());
             let axes: Vec<Value> = db
