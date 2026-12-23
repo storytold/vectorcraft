@@ -103,6 +103,10 @@ impl<'a> Reader<'a> {
                 self.pattern_raster_canvas = true;
                 return Ok(());
             }
+            if bytes == crate::ai_editing::TEMPLATE_LAYERS_FLAGGED.as_bytes() {
+                self.template_layers_flagged = true;
+                return Ok(());
+            }
             if bytes == b"%EndComments" {
                 self.header_done = true;
             }
