@@ -614,10 +614,11 @@ impl<'a> Walk<'a> {
     }
 
     /// Can the type in `n`, whose box `b` is off `area`, draw past that box onto it? Area type's box
-    /// is its frame, which its glyphs can hang past, and type on a path's is its path. Type itself is
-    /// measured by its glyphs without their strokes, as the plot draws center lines. An object that
-    /// holds type is measured by how far that type can paint past the object's box
-    /// ([`vectorcraft_effects::type_reach_within`]), and the type in it again when it is drawn.
+    /// is its frame, which its glyphs can hang past, and type on a path's is its path, each grown by
+    /// the type's own strokes. Type itself is measured by its glyphs without their strokes, as the
+    /// plot draws center lines. An object that holds type is measured by how far that type can paint
+    /// past the object's box ([`vectorcraft_effects::type_reach_within`]), and the type in it again
+    /// when it is drawn.
     fn type_reaches(&self, n: &Node, b: Rect, area: Rect) -> bool {
         if let NodeKind::Text(t) = &n.kind
             && n.projection().is_none()
