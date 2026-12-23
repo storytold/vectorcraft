@@ -6844,15 +6844,21 @@ rules for these objects:
   change one part of a value. Reading a part that is not there gives `undefined`, and deleting one does nothing. A set
   makes the structures its path goes through, but a qualifier is set only on a value that exists. `setProperty` on a
   value with qualifiers changes its text and keeps them. A change that throws leaves the metadata as it was. The
-  parts of a value can be read and changed when it holds at most 65,536 values and qualifiers; a larger value throws
-  `… the XMP data is too large` and can still be read, deleted and serialized whole. A value in an RDF form without
+  parts of a value can be read and changed when it holds at most 65,536 values and qualifiers in at most 262,144 XML elements;
+  a larger value throws `… the XMP data is too large` and can still be read, deleted and serialized whole. The
+  `options` of a value describe the value and not its items: an unordered array of structures gives 0x200. The bits
+  0x10 and 0x40 say that the value itself has qualifiers and an `xml:lang`. A value in an RDF form without
   parts, such as `rdf:parseType="Literal"`, throws `… is not available yet` when a path goes into it.
 - `iterator(options, schemaNS, propName)` walks a copy of the metadata, so later changes do not affect it. `next()` gives an
   `XMPProperty` for each property, then for its qualifiers, its items or fields, and `null` at the end. The properties
   are grouped by namespace, and each `path` starts with a prefix and can be given to `getProperty` with the
   property's `namespace`. `ITERATOR_JUST_CHILDREN` gives the top-level properties, or the children of `propName` without the
   property itself. `skipSiblings()` after a top-level property skips the rest of its namespace.
-  `ITERATOR_INCLUDE_ALIASES` adds each alias whose property has a value.
+  `ITERATOR_INCLUDE_ALIASES` adds each alias whose property has a value. A property with more parts than can be reached is
+  given whole: `skipSubtree()` or the next property follows it, and a `next()` that goes into it throws `… the XMP data
+  is too large`, after which the walk goes on with the next property. The prefixes are those registered when `next()`
+  runs, so after `deleteNamespace` it throws `… the metadata uses a namespace that is not registered` for a field or
+  qualifier in that namespace.
 - `XMPMeta.registerAlias` makes a name stand for a property, or for the first or `x-default` item of an array, and every
   member that takes a path follows it. Metadata that already has a property with the alias's own name keeps it, and
   that name then means the property. No alias is registered at the start. An alias of an alias, a second target for
@@ -6861,7 +6867,8 @@ rules for these objects:
   namespace's aliases and refuses the namespaces every script starts with; metadata that uses a deleted namespace
   throws from `serialize()` until the namespace is registered again.
 - `sort()` orders the properties by prefix and name, structure fields by their qualified names, unordered arrays of
-  simple items by value, and language alternatives by language with `x-default` first. `dumpObject()` gives the packet
+  simple items by value, and language alternatives by language with `x-default` first. A value with more parts than can
+  be reached keeps its order. `dumpObject()` gives the packet
   without its wrapper, and `dumpNamespaces()` and `dumpAliases()` give one line for each entry. `serializeToArray(options?)`
   gives the packet's bytes in UTF-8, and `new XMPMeta(bytes)`, `putXMP` and `canPutXMP` take an array of bytes in UTF-8 or
   UTF-16.

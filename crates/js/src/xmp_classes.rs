@@ -38,7 +38,8 @@
 
 use crate::builtins::arg;
 use crate::heap::{Class, ENUMERABLE, HIDDEN, NativeKind, OBJECT_BYTES, ObjId, Object, PROP_BYTES, Prop, PropMap, key, string_bytes};
-use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
+use crate::interp::{Abrupt, ErrorType, HeldBytes, Interp, JsResult};
+use crate::string_builtins::push_held;
 use crate::value::Value;
 use crate::xmp::alias::{AliasForm, Aliases};
 use crate::xmp::tree::{New, position};
@@ -247,6 +248,11 @@ fn spend(i: &mut Interp, bytes: usize) -> JsResult<()> {
     crate::regexp_vm::use_fuel_n(i, 1 + bytes as u64 / 256)
 }
 
+/// The bytes the fuel left does not pay for: [`spend`] of that many throws.
+fn fuel_bytes(i: &Interp) -> usize {
+    usize::try_from(i.fuel).unwrap_or(usize::MAX).saturating_mul(256)
+}
+
 /// Takes fuel for turning a value of `bytes` bytes into a tree or a tree into the value, which a
 /// script can ask for again with each call.
 fn spend_tree(i: &mut Interp, bytes: usize) -> JsResult<()> {
@@ -423,8 +429,13 @@ fn parse_packet(i: &mut Interp, what: &str, text: &str) -> JsResult<Meta> {
     let copied = staged.bytes();
     spend(i, text.len().saturating_add(2 * copied))?;
     i.collect_garbage();
-    let budget = i.limits.heap_bytes.saturating_sub(i.heap.bytes).saturating_sub(OBJECT_BYTES);
-    let meta = xmp::parse_within(text, &mut staged, budget).map_err(|e| xmp_error(i, what, e, ""))?;
+    let room = xmp::tree::packet_room(text);
+    i.reserve_heap(room)?;
+    let budget = i.limits.heap_bytes.saturating_sub(i.heap.bytes).saturating_sub(room).saturating_sub(OBJECT_BYTES);
+    staged.limit_work(fuel_bytes(i));
+    let read = xmp::parse_within(text, &mut staged, budget);
+    spend(i, staged.take_work())?;
+    let meta = read.map_err(|e| xmp_error(i, what, e, ""))?;
     let growth = staged.bytes().saturating_sub(copied);
     i.reserve_heap(OBJECT_BYTES.saturating_add(meta.heap_bytes()).saturating_add(growth))?;
     *registry(i)? = staged;
@@ -444,16 +455,18 @@ fn packet_text(i: &mut Interp, v: &Value, what: &str) -> JsResult<String> {
     let Some(length) = u32::try_from(limit).ok().filter(|limit| length <= f64::from(*limit)).map(|_| length as u32) else {
         return Err(xmp_error(i, what, XmpError::TooLarge, ""));
     };
-    i.reserve_heap(2 * length as usize)?;
+    // Reading an element can run script code while the bytes read so far are held.
+    let mut held = HeldBytes::new(i);
     let mut bytes = Vec::new();
     for n in 0..length {
         i.use_fuel()?;
         match i.get_from(o, &crate::value::index_key(n), v)? {
-            Value::Number(b) if b.fract() == 0.0 && (0.0..=255.0).contains(&b) => bytes.push(b as u8),
+            Value::Number(b) if b.fract() == 0.0 && (0.0..=255.0).contains(&b) => push_held(i, &mut held, &mut bytes, b as u8)?,
             _ => return Err(i.throw(ErrorType::Range, &format!("{what}: a packet's bytes are whole numbers from 0 to 255"))),
         }
     }
     spend(i, bytes.len().saturating_mul(2))?;
+    i.reserve_heap(2 * bytes.len())?;
     xmp::text_of_bytes(&bytes).map_err(|e| xmp_error(i, what, e, ""))
 }
 
@@ -489,6 +502,8 @@ struct Target {
     path: String,
     /// The form of the alias given, whose step is the first of `steps`; `Simple` without an alias.
     form: AliasForm,
+    /// The bytes of the strings, which are held while the later arguments run script code.
+    held: HeldBytes,
 }
 
 /// The namespace and path arguments at `at` of a member of `o`. A property of `o` with the name of an
@@ -504,18 +519,19 @@ fn target(i: &mut Interp, o: ObjId, args: &[Value], at: usize, what: &str) -> Js
     let r = xmp::path::parse_path(&path, &ns, registry(i)?);
     let (name, mut steps) = r.map_err(|e| xmp_error(i, what, e, &path))?;
     // A short path can name a long namespace in each of its steps.
-    let held = xmp::path::steps_bytes(&steps);
-    spend(i, held)?;
-    i.reserve_heap(held)?;
+    let bytes = xmp::path::steps_bytes(&steps);
+    spend(i, bytes)?;
+    let mut held = HeldBytes::new(i);
+    held.add(i, bytes + 2 * (ns.len() + name.len()) + path.len())?;
     let mut alias = i.xmp.as_ref().and_then(|c| c.aliases.get(&ns, &name)).cloned();
     if alias.is_some() && meta_of(i, o)?.find(&ns, &name).is_some() {
         alias = None;
     }
     Ok(match alias {
-        None => Target { given: ns.clone(), ns, name, steps, path, form: AliasForm::Simple },
+        None => Target { given: ns.clone(), ns, name, steps, path, form: AliasForm::Simple, held },
         Some(alias) => {
             steps.splice(0..0, alias.form.step());
-            Target { ns: alias.ns, name: alias.name, steps, given: ns, path, form: alias.form }
+            Target { ns: alias.ns, name: alias.name, steps, given: ns, path, form: alias.form, held }
         }
     })
 }
@@ -632,6 +648,10 @@ fn get_property(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResul
     };
     let found = found.map_err(|()| not_array(i, what, &name))?;
     let Some((at, item)) = found else { return Ok(Value::Undefined) };
+    let value = &meta_of(i, o)?.props[at].value;
+    if matches!(value, xmp::Value::Other { .. }) && value.options() & xmp::PROP_HAS_LANG != 0 {
+        return nodes::whole_property(i, o, at, &given, &path);
+    }
     property_at(i, o, at, item, &given, &path)
 }
 
@@ -973,8 +993,9 @@ fn alt_target(i: &mut Interp, o: ObjId, args: &[Value], what: &str) -> JsResult<
 fn get_localized_text(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.getLocalizedText";
     let o = this_meta(i, &this, what)?;
-    let t = alt_target(i, o, args, what)?;
+    let mut t = alt_target(i, o, args, what)?;
     let generic = lang(i, &arg(args, 2), what)?;
+    t.held.add(i, generic.len())?;
     let specific = lang(i, &arg(args, 3), what)?;
     if !is_plain(i, o, &t)? {
         return nodes::alt_text(i, o, &t, (&generic, &specific), what);
@@ -1003,9 +1024,11 @@ fn get_localized_text(i: &mut Interp, this: Value, args: &[Value], _: bool) -> J
 fn set_localized_text(i: &mut Interp, this: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.setLocalizedText";
     let o = this_meta(i, &this, what)?;
-    let t = alt_target(i, o, args, what)?;
+    let mut t = alt_target(i, o, args, what)?;
     let generic = lang(i, &arg(args, 2), what)?;
+    t.held.add(i, generic.len())?;
     let specific = lang(i, &arg(args, 3), what)?;
+    t.held.add(i, specific.len())?;
     if specific.is_empty() || specific.contains(char::is_whitespace) {
         return Err(not_handled(i, what, &specific));
     }
@@ -1115,6 +1138,8 @@ fn serialized(i: &mut Interp, o: ObjId, v: &Value, what: &str) -> JsResult<Strin
         meta.heap_bytes().saturating_mul(6).saturating_add(prefixes.saturating_mul(3))
     };
     spend(i, work)?;
+    // A packet being added to can have room for twice its bytes.
+    i.reserve_heap(work.min(xmp::MAX_BYTES).saturating_mul(2))?;
     let r = {
         let Some(c) = i.xmp.as_ref() else { return Err(Abrupt::Internal("ExternalObject is not installed".into())) };
         xmp::serialize(meta_of(i, o)?, &c.registry, options & SERIALIZE_OMIT_PACKET_WRAPPER == 0)
@@ -1165,17 +1190,18 @@ fn dump_object(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Va
 fn register_namespace(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.registerNamespace";
     let uri = text(i, &arg(args, 0))?;
-    let prefix = text(i, &arg(args, 1))?;
-    let (proposed, growth) = registry(i)?.registration(&uri, &prefix).map_err(|e| xmp_error(i, what, e, &prefix))?;
-    i.reserve_heap(growth.saturating_add(string_bytes(proposed.len() + 1)))?;
-    let r = registry(i)?.register(&uri, &prefix);
-    match r {
-        Ok(p) => {
-            i.heap.bytes = i.heap.bytes.saturating_add(growth);
-            string(i, &format!("{p}:"))
-        }
-        Err(e) => Err(xmp_error(i, what, e, &prefix)),
-    }
+    // Converting the prefix can run script code while the namespace is held.
+    let mut held = HeldBytes::new(i);
+    held.add(i, uri.len())?;
+    let suggested = text(i, &arg(args, 1))?;
+    let found = registry(i)?.registration(&uri, &suggested);
+    let work = registry(i)?.take_work();
+    spend(i, work)?;
+    let (prefix, growth) = found.map_err(|e| xmp_error(i, what, e, &suggested))?;
+    i.reserve_heap(growth.saturating_add(string_bytes(prefix.len() + 1)))?;
+    registry(i)?.add(&uri, &prefix, growth);
+    i.heap.bytes = i.heap.bytes.saturating_add(growth);
+    string(i, &format!("{prefix}:"))
 }
 
 fn get_namespace_prefix(i: &mut Interp, _: Value, args: &[Value], _: bool) -> JsResult<Value> {
@@ -1364,7 +1390,12 @@ fn packet_arg(i: &mut Interp, v: &Value, what: &str) -> JsResult<String> {
     // registers nothing.
     let mut scratch = registry(i)?.clone();
     spend(i, s.len().saturating_add(2 * scratch.bytes()))?;
-    xmp::validate_within(&s, &mut scratch, i.limits.heap_bytes).map_err(|e| xmp_error(i, what, e, ""))?;
+    let room = xmp::tree::packet_room(&s);
+    i.reserve_heap(room)?;
+    scratch.limit_work(fuel_bytes(i));
+    let checked = xmp::validate_within(&s, &mut scratch, i.limits.heap_bytes.saturating_sub(i.heap.bytes).saturating_sub(room));
+    spend(i, scratch.take_work())?;
+    checked.map_err(|e| xmp_error(i, what, e, ""))?;
     Ok(s)
 }
 
@@ -2005,6 +2036,95 @@ mod namespace_heap_tests {
                 }
                 let visits = xmp::ACCOUNTING_ITEM_VISITS.with(|visits| visits.get());
                 assert!(visits <= 2000, "accounting visited {visits} items for 1000 appends");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The prefixes `p_1_`, `p_2_` and on are tried until a free one is found, also after a namespace
+    /// is deleted and in a packet.
+    #[test]
+    fn prefixes_tried_for_a_namespace_take_fuel() {
+        const TAKEN: usize = 500;
+        fn used(interp: &mut Interp, f: impl FnOnce(&mut Interp) -> JsResult<()>) -> usize {
+            let before = interp.fuel;
+            f(interp).unwrap();
+            usize::try_from(before - interp.fuel).unwrap()
+        }
+        let mut interp = Interp::new(crate::Options::default(), crate::Limits::default());
+        install(&mut interp).unwrap();
+        for index in 0..TAKEN {
+            registry(&mut interp).unwrap().register(&format!("urn:taken:{index}"), "p").unwrap();
+        }
+        registry(&mut interp).unwrap().take_work();
+        let uri = Value::str("urn:new");
+        let register = |interp: &mut Interp, prefix: &str| {
+            used(interp, |i| register_namespace(i, Value::Undefined, &[uri.clone(), Value::str(prefix)], false).map(|_| ()))
+        };
+        let free = register(&mut interp, "q");
+        for _ in 0..2 {
+            aliases::delete_namespace(&mut interp, Value::Undefined, std::slice::from_ref(&uri), false).unwrap();
+            let taken = register(&mut interp, "p");
+            assert!(taken >= free + TAKEN, "{taken} fuel for a taken prefix and {free} for a free one");
+        }
+        let parse = |interp: &mut Interp, prefix: &str| {
+            let packet = format!(
+                "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:{prefix}=\"urn:packet:{prefix}\">\
+                 <rdf:Description><{prefix}:a>v</{prefix}:a></rdf:Description></rdf:RDF>"
+            );
+            used(interp, |i| parse_packet(i, "XMPMeta", &packet).map(|_| ()))
+        };
+        let (free, taken) = (parse(&mut interp, "r"), parse(&mut interp, "p"));
+        assert!(taken >= free + TAKEN, "{taken} fuel for a taken prefix and {free} for a free one");
+    }
+
+    /// Each name in a packet is looked up among the namespaces declared around it.
+    #[test]
+    fn reading_a_packet_takes_fuel_for_its_namespace_lookups() {
+        let mut interp = Interp::new(crate::Options::default(), crate::Limits::default());
+        install(&mut interp).unwrap();
+        for (declared, enough) in [(1, true), (500, false)] {
+            let declarations: String = (0..declared).map(|n| format!(" xmlns:n{n}=\"urn:{n}\"")).collect();
+            let packet = format!(
+                "<rdf:RDF xmlns:rdf=\"{}\" xmlns:dc=\"{}\"><rdf:Description{declarations}><dc:p><rdf:Bag>{}</rdf:Bag></dc:p></rdf:Description></rdf:RDF>",
+                xmp::RDF,
+                xmp::DC,
+                vec!["<rdf:li rdf:parseType=\"Resource\"/>"; 1000].concat()
+            );
+            interp.fuel = 50_000;
+            let read = parse_packet(&mut interp, "XMPMeta", &packet);
+            assert!(if enough { read.is_ok() } else { matches!(read, Err(Abrupt::Limit(crate::LimitKind::Fuel))) }, "{declared}: {read:?}");
+        }
+    }
+
+    /// Each name of a value is looked up among the namespaces declared around it.
+    #[test]
+    fn reading_a_value_takes_fuel_for_its_namespace_lookups() {
+        let mut interp = Interp::new(crate::Options::default(), crate::Limits::default());
+        install(&mut interp).unwrap();
+        let xml = format!(
+            "<dc:p xmlns:dc=\"{}\" xmlns:rdf=\"{}\"><rdf:Bag>{}</rdf:Bag></dc:p>",
+            xmp::DC,
+            xmp::RDF,
+            vec!["<rdf:li rdf:parseType=\"Resource\"/>"; 1000].concat()
+        );
+        let value = |decls| xmp::Value::Other {
+            xml: xml.clone(),
+            expanded_bytes: xml.len(),
+            options: xmp::PROP_IS_ARRAY | xmp::PROP_IS_STRUCT,
+            text: None,
+            decls,
+        };
+        let props = [("few", 2), ("many", 1000)].map(|(name, decls)| xmp::Prop { ns: xmp::DC.into(), name: name.into(), value: value(decls) });
+        let meta = new_meta(&mut interp, Meta { props: props.into(), ..Meta::default() }).unwrap();
+        interp
+            .rooted(std::slice::from_ref(&meta), |interp| {
+                interp.fuel = 100_000;
+                let few = count_array_items(interp, meta.clone(), &[Value::str(xmp::DC), Value::str("few")], false);
+                assert!(matches!(few, Ok(Value::Number(1000.0))), "{few:?}");
+                interp.fuel = 100_000;
+                let many = count_array_items(interp, meta.clone(), &[Value::str(xmp::DC), Value::str("many")], false);
+                assert!(matches!(many, Err(Abrupt::Limit(crate::LimitKind::Fuel))), "{many:?}");
                 Ok(())
             })
             .unwrap();

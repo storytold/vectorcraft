@@ -2,14 +2,15 @@
 //! depth first.
 //!
 //! A walk keeps its own copy of the properties it visits, so changes to the metadata do not affect
-//! it. It turns one property at a time into a [`Tree`], when it comes to that property.
+//! it. It turns one property at a time into a [`Tree`], when it comes to that property. A property too
+//! large for a tree is reported, and going into it is [`XmpError::TooLarge`].
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use super::alias::Aliases;
 use super::path::{leaf_start, steps_bytes};
-use super::tree::{Fault, Slot, Tree};
+use super::tree::{Cost, Slot, Tree};
 use super::{Meta, Prop, Registry, Step, XmpError};
 
 /// Only the children of the property given, or only the top-level properties without one.
@@ -67,8 +68,12 @@ struct Frame {
 struct Open {
     ns: Rc<str>,
     tree: Tree,
+    /// `tree` is [`Tree::whole`] for a value too large to be reached by part.
+    refused: bool,
     /// The bytes `tree`, which does not change, holds with the namespaces its fields share.
     bytes: usize,
+    /// The bytes of the longest text in `tree`.
+    longest: usize,
     path: String,
     stack: Vec<Frame>,
 }
@@ -171,7 +176,16 @@ impl Walk {
         }
     }
 
-    /// Moves the walk on by one node.
+    /// What the next step takes, besides copies of its [`Walk::work`]: a copy of a text of the property
+    /// it is in, or the next property read into a tree.
+    pub(crate) fn cost(&self) -> Cost {
+        if let Some(open) = &self.open {
+            return Cost { room: open.longest, lookups: 0 };
+        }
+        self.roots.get(self.next).and_then(|root| self.props.get(root.prop)).and_then(|prop| Tree::cost(&prop.value).ok()).unwrap_or_default()
+    }
+
+    /// Moves the walk on by one node. The walk goes on with the next property after an error.
     pub(crate) fn step(&mut self, registry: &Registry) -> Result<Walked, XmpError> {
         self.held = 0;
         let Some(mut open) = self.open.take() else { return self.open_next() };
@@ -197,7 +211,7 @@ impl Walk {
     }
 
     fn hold(&mut self, open: Open) {
-        self.held = open.bytes + open.path.len() + open.stack.len() * std::mem::size_of::<Frame>();
+        self.held = open.bytes + open.path.capacity() + open.stack.capacity() * std::mem::size_of::<Frame>();
         self.open = Some(open);
     }
 
@@ -211,7 +225,12 @@ impl Walk {
             node = child;
         }
         let Some(frame) = open.stack.last_mut() else { return Ok(Walked::Moved) };
-        let next = if depth <= deepest { node.next_child(frame.last, self.options & OMIT_QUALIFIERS != 0) } else { None };
+        let omit = self.options & OMIT_QUALIFIERS != 0;
+        // A value with a text has only qualifiers.
+        if open.refused && depth <= deepest && !(omit && node.text().is_some()) {
+            return Err(XmpError::TooLarge);
+        }
+        let next = if depth <= deepest { node.next_child(frame.last, omit) } else { None };
         let Some((slot, child)) = next.and_then(|slot| Some((slot, node.child(slot)?))) else {
             open.stack.pop();
             return Ok(Walked::Moved);
@@ -223,7 +242,7 @@ impl Walk {
             (Some(field), Slot::Child(_)) => open.path.push_str(&format!("/{}", field.qualified(registry)?)),
             (None, Slot::Child(n) | Slot::Qual(n)) => open.path.push_str(&format!("[{}]", n + 1)),
         }
-        let walked = self.report(child, &open.ns, &open.path, matches!(slot, Slot::Qual(_)));
+        let walked = self.report((child, child.is_leaf()), &open.ns, &open.path, matches!(slot, Slot::Qual(_)));
         open.stack.push(Frame { last: None, path: open.path.len() });
         Ok(walked)
     }
@@ -233,28 +252,30 @@ impl Walk {
         let Some(root) = self.roots.get(self.next) else { return Ok(Walked::End) };
         self.next += 1;
         let Some(prop) = self.props.get(root.prop) else { return Ok(Walked::Moved) };
-        let mut tree = Tree::from_value(&prop.value)?;
-        let found = match tree.find_mut(&root.steps) {
-            Ok(found) => found,
-            Err(Fault::Kept) => return Err(XmpError::NotYet),
-            Err(_) => None,
+        let (tree, refused) = match Tree::part(&prop.value, &root.steps) {
+            Ok(Some(tree)) => (tree, false),
+            Ok(None) => return Ok(Walked::Moved),
+            // A property too large to be reached by part is still reported.
+            Err(XmpError::TooLarge) if root.steps.is_empty() => (Tree::whole(&prop.value), true),
+            Err(e) => return Err(e),
         };
-        let Some(node) = found else { return Ok(Walked::Moved) };
-        let tree = std::mem::replace(node, Tree::leaf(String::new(), false));
+        let leaf = if refused { tree.text().is_some() } else { tree.is_leaf() };
         // The children of a named property are asked for without the property itself.
         let walked = if self.named && self.options & JUST_CHILDREN != 0 {
             Walked::Moved
         } else {
-            self.report(&tree, &root.ns, &root.path, matches!(root.steps.last(), Some(Step::Qual { .. })))
+            self.report((&tree, leaf), &root.ns, &root.path, matches!(root.steps.last(), Some(Step::Qual { .. })))
         };
         let stack = vec![Frame { last: None, path: root.path.len() }];
-        let open = Open { ns: Rc::clone(&root.ns), path: root.path.clone(), stack, bytes: tree.heap_bytes() + tree.namespace_bytes(), tree };
+        let bytes = tree.heap_bytes() + tree.namespace_bytes();
+        let open = Open { ns: Rc::clone(&root.ns), path: root.path.clone(), stack, bytes, longest: tree.longest_text(), tree, refused };
         self.hold(open);
         Ok(walked)
     }
 
-    fn report(&self, node: &Tree, ns: &Rc<str>, path: &str, qualifier: bool) -> Walked {
-        if self.options & JUST_LEAFNODES != 0 && !node.is_leaf() {
+    /// What the walk gives for a node, which comes with whether it is a leaf.
+    fn report(&self, (node, leaf): (&Tree, bool), ns: &Rc<str>, path: &str, qualifier: bool) -> Walked {
+        if self.options & JUST_LEAFNODES != 0 && !leaf {
             return Walked::Moved;
         }
         let start = if self.options & JUST_LEAFNAMES != 0 { leaf_start(path) } else { 0 };

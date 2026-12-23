@@ -7,7 +7,7 @@ use super::{
     set_lang, spend, spend_tree, target, text, this_meta, xml_text, xmp_error,
 };
 use crate::heap::ObjId;
-use crate::interp::{Abrupt, ErrorType, Interp, JsResult};
+use crate::interp::{Abrupt, ErrorType, HeldBytes, Interp, JsResult};
 use crate::value::Value;
 use crate::xmp::path::{checked, local_name};
 use crate::xmp::tree::{Fault, New, Tree, position};
@@ -51,17 +51,27 @@ pub(super) fn new_value(i: &mut Interp, value: &Value, options: u32, what: &str)
     }
 }
 
-/// The property at `at` of `o` as a tree.
-fn tree_at(i: &mut Interp, o: ObjId, at: usize, what: &str) -> JsResult<Tree> {
-    let bytes = meta_of(i, o)?.props.get(at).map_or(0, Prop::heap_bytes);
+/// The property at `at` of `o`.
+fn prop_at(i: &Interp, o: ObjId, at: usize) -> JsResult<&Prop> {
+    meta_of(i, o)?.props.get(at).ok_or_else(|| Abrupt::Internal("an XMPMeta lost a property".into()))
+}
+
+/// The property at `at` of `o` as a tree, or why its value is not read into one.
+fn read_tree(i: &mut Interp, o: ObjId, at: usize) -> JsResult<Result<Tree, XmpError>> {
+    let bytes = prop_at(i, o, at)?.heap_bytes();
     spend_tree(i, bytes)?;
-    i.reserve_heap(bytes)?;
-    let tree = meta_of(i, o)?.props.get(at).map(|p| Tree::from_value(&p.value));
-    match tree {
-        Some(Ok(tree)) => Ok(tree),
-        Some(Err(e)) => Err(xmp_error(i, what, e, "")),
-        None => Err(Abrupt::Internal("an XMPMeta lost a property".into())),
-    }
+    let cost = match Tree::cost(&prop_at(i, o, at)?.value) {
+        Ok(cost) => cost,
+        Err(e) => return Ok(Err(e)),
+    };
+    spend(i, cost.lookups)?;
+    i.reserve_heap(cost.room)?;
+    Ok(Tree::from_value(&prop_at(i, o, at)?.value))
+}
+
+/// [`read_tree`], throwing when the value is not read.
+fn tree_at(i: &mut Interp, o: ObjId, at: usize, what: &str) -> JsResult<Tree> {
+    read_tree(i, o, at)?.map_err(|e| xmp_error(i, what, e, ""))
 }
 
 /// What `f` gives for the node `t` names, `None` when there is no such node.
@@ -92,6 +102,20 @@ pub(super) fn exists(i: &mut Interp, o: ObjId, t: &Target, what: &str) -> JsResu
 /// property's tree and whether the node `t` names is new: with `make`, a property that does not
 /// exist is made, and so is the array item an alias stands for.
 fn edit(i: &mut Interp, o: ObjId, t: &Target, what: &str, make: bool, f: impl FnOnce(&mut Tree, bool) -> Result<bool, Fault>) -> JsResult<()> {
+    edit_within(i, o, t, what, make, |_| 0, f)
+}
+
+/// [`edit`] for a change that copies more than the one text it is given: `room` gives the bytes `f`
+/// takes for the tree as it is.
+fn edit_within(
+    i: &mut Interp,
+    o: ObjId,
+    t: &Target,
+    what: &str,
+    make: bool,
+    room: impl FnOnce(&Tree) -> usize,
+    f: impl FnOnce(&mut Tree, bool) -> Result<bool, Fault>,
+) -> JsResult<()> {
     let at = meta_of(i, o)?.find(&t.ns, &t.name);
     let mut tree = match (at, t.form.array()) {
         (Some(at), _) => tree_at(i, o, at, what)?,
@@ -99,6 +123,9 @@ fn edit(i: &mut Interp, o: ObjId, t: &Target, what: &str, make: bool, f: impl Fn
         (None, Some(form)) => Tree::array(form, Vec::new()),
         (None, None) => Tree::fresh(t.steps.first()).map_err(|fault| faulted(i, what, &t.path, fault))?,
     };
+    let room = room(&tree);
+    spend(i, room)?;
+    i.reserve_heap(room)?;
     // The steps an alias leads through come first.
     let alias = t.form.step().filter(|_| make);
     let fresh = match &alias {
@@ -109,6 +136,9 @@ fn edit(i: &mut Interp, o: ObjId, t: &Target, what: &str, make: bool, f: impl Fn
     if !changed.map_err(|fault| faulted(i, what, &t.path, fault))? {
         return Ok(());
     }
+    // The value made from the tree is held beside it.
+    spend_tree(i, tree.heap_bytes())?;
+    i.reserve_heap(tree.heap_bytes().saturating_add(tree.value_room()))?;
     let value = tree.to_value(&t.ns, &t.name, registry(i)?).map_err(|e| xmp_error(i, what, e, &t.path))?;
     let prop = Prop { ns: t.ns.as_str().into(), name: t.name.clone(), value };
     let added = prop.heap_bytes();
@@ -142,6 +172,18 @@ pub(super) fn node_property(i: &mut Interp, o: ObjId, t: &Target, what: &str) ->
     let Some((value, options, locale)) = found else { return Ok(Value::Undefined) };
     spend(i, value.as_ref().map_or(0, String::len).saturating_mul(4))?;
     property(i, &t.given, &t.path, value.as_deref(), options, &locale)
+}
+
+/// The `XMPProperty` of the whole property at `at`, whose value has a language. The language of a
+/// value that is not read by part is left empty.
+pub(super) fn whole_property(i: &mut Interp, o: ObjId, at: usize, ns: &str, path: &str) -> JsResult<Value> {
+    let locale = read_tree(i, o, at)?.ok().and_then(|tree| tree.lang().map(str::to_string)).unwrap_or_default();
+    let value = &prop_at(i, o, at)?.value;
+    let (options, bytes) = (value.options(), value.text().map_or(0, str::len));
+    spend(i, bytes.saturating_mul(4))?;
+    i.reserve_heap(bytes)?;
+    let text = prop_at(i, o, at)?.value.text().map(str::to_string);
+    property(i, ns, path, text.as_deref(), options, &locale)
 }
 
 // ---- arrays inside a value ----
@@ -237,7 +279,19 @@ pub(super) fn alt_text(i: &mut Interp, o: ObjId, t: &Target, (generic, specific)
 /// Sets the text of the language alternative `t` names as [`set_lang`] does, making the array when
 /// there is none.
 pub(super) fn set_alt_text(i: &mut Interp, o: ObjId, t: &Target, (generic, specific): (&str, &str), value: String, what: &str) -> JsResult<()> {
-    edit(i, o, t, what, true, |tree, fresh| {
+    let each = 64 + value.len() + specific.len();
+    // An item and the `x-default` item change, or every item with the text of the `x-default` one.
+    let room = |tree: &Tree| {
+        let Ok(Some(node)) = tree.find(&t.steps) else { return 2 * each };
+        let items = node.items().unwrap_or_default();
+        let is_default = |item: &&Tree| super::same_lang(item.lang(), "x-default");
+        let changed = match items.iter().find(is_default).map(Tree::text) {
+            Some(old) if specific.eq_ignore_ascii_case("x-default") => items.iter().filter(|item| item.text() == old).count().max(2),
+            _ => 2,
+        };
+        changed.saturating_mul(each).saturating_add(node.heap_bytes())
+    };
+    edit_within(i, o, t, what, true, room, |tree, fresh| {
         let (node, made) = tree.make(&t.steps)?;
         if made || fresh {
             node.put(New::Array(Form::Alt), true)?;
@@ -245,7 +299,7 @@ pub(super) fn set_alt_text(i: &mut Interp, o: ObjId, t: &Target, (generic, speci
         let mut items = alt_items(node)?;
         set_lang(&mut items, generic, specific, value);
         let xml = xmp::XML.into();
-        *node.items_mut()? = items.iter().map(|item| Tree::from_item(item, &xml)).collect();
+        *node.items_mut()? = items.into_iter().map(|item| Tree::from_item(item, &xml)).collect();
         Ok(true)
     })
 }
@@ -268,6 +322,7 @@ fn member(i: &mut Interp, o: ObjId, args: &[Value], qualifier: bool, what: &str)
         })
     };
     let (step, path) = found.map_err(|e| xmp_error(i, what, e, &name))?;
+    t.held.add(i, xmp::path::steps_bytes(std::slice::from_ref(&step)) + path.len())?;
     t.steps.push(step);
     t.path.push_str(&path);
     Ok(t)
@@ -349,39 +404,54 @@ pub(super) fn does_qualifier_exist(i: &mut Interp, this: Value, args: &[Value], 
 // ---- sorting ----
 
 /// `XMPMeta.sort()`: the properties by the prefix of their namespace and then by name, and each value
-/// as [`Tree::sort`] does.
+/// as [`Tree::sort`] does. A value too large to be changed by part keeps its order.
 pub(super) fn sort(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     let what = "XMPMeta.sort";
     let o = this_meta(i, &this, what)?;
     let count = meta_of(i, o)?.props.len();
     let mut values = Vec::new();
+    let mut held = HeldBytes::new(i);
     let mut grow = 0usize;
     for at in 0..count {
         if matches!(meta_of(i, o)?.props.get(at).map(|p| &p.value), None | Some(xmp::Value::Simple { .. })) {
             continue;
         }
-        let mut tree = tree_at(i, o, at, what)?;
+        let mut tree = match read_tree(i, o, at)? {
+            Err(XmpError::TooLarge) => continue,
+            read => read.map_err(|e| xmp_error(i, what, e, ""))?,
+        };
+        // Sorting holds the qualified names, and then the sorted value is held beside the tree.
+        spend_tree(i, tree.heap_bytes())?;
+        i.reserve_heap(tree.heap_bytes().saturating_add(tree.value_room()))?;
         let known = registry(i)?;
         if tree.sort(known).map_err(|e| xmp_error(i, what, e, ""))? {
             let sorted = {
                 let (Some(classes), Some(p)) = (i.xmp.as_ref(), meta_of(i, o)?.props.get(at)) else { continue };
                 tree.to_value(&p.ns, &p.name, &classes.registry).map(|value| Prop { ns: std::rc::Rc::clone(&p.ns), name: p.name.clone(), value })
             };
-            let prop = sorted.map_err(|e| xmp_error(i, what, e, ""))?;
+            let prop = match sorted {
+                Err(XmpError::TooLarge) => continue,
+                sorted => sorted.map_err(|e| xmp_error(i, what, e, ""))?,
+            };
             grow = grow.saturating_add(prop.heap_bytes());
             spend_tree(i, prop.heap_bytes())?;
-            i.reserve_heap(grow)?;
+            held.add(i, prop.heap_bytes())?;
             values.push((at, prop));
         }
     }
     let names = meta_of(i, o)?.props.iter().map(|p| 64 + p.name.len()).sum::<usize>();
     spend(i, names.saturating_mul(16))?;
+    // The keys and the list of properties sorted by them.
+    let keyed = names.saturating_add(count.saturating_mul(xmp::MAX_PREFIX_BYTES + 2 * std::mem::size_of::<Prop>()));
+    i.reserve_heap(keyed)?;
     let keys = {
         let (Some(classes), props) = (i.xmp.as_ref(), &meta_of(i, o)?.props) else { return Ok(Value::Undefined) };
         let keys = props.iter().map(|p| Some((classes.registry.prefix_of(&p.ns)?.to_string(), p.name.clone())));
         keys.collect::<Option<Vec<_>>>()
     };
     let Some(keys) = keys else { return Err(xmp_error(i, what, XmpError::NoPrefix, "")) };
+    // The change counts the sorted values.
+    drop(held);
     super::change(i, o, grow, |m, _| {
         for (at, prop) in values {
             if let Some(old) = m.props.get_mut(at) {

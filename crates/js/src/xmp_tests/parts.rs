@@ -3,6 +3,8 @@
 
 use super::{realm, run, string, thrown, truth};
 use crate::xmp::alias::{Alias, AliasForm, Aliases, Refused};
+use crate::xmp::tree::Tree;
+use crate::xmp::{Form, Value, XmpError};
 use crate::{JsValue, LimitKind, Limits, RunErrorKind};
 
 /// `m` is empty metadata, and `NS` a registered namespace with the prefix `ex`.
@@ -162,7 +164,247 @@ fn a_value_with_too_many_parts_is_refused() {
         m = new XMPMeta(\"<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:ex='http://example.com/ns/'>\
         <ex:list><rdf:Bag>\" + items + \"</rdf:Bag></ex:list></rdf:Description></rdf:RDF>\");";
     assert_eq!(error(&format!("{packet} m.countArrayItems(NS, 'list')")), "RangeError: XMPMeta.countArrayItems: the XMP data is too large");
-    holds(&format!("{packet} (m.getProperty(NS, 'list').options & XMPConst.PROP_IS_ARRAY) !== 0"));
+    // The options are those a short array of structures has.
+    holds(&format!("{packet} m.getProperty(NS, 'list').options === 0x200 && m.iterator().next().options === 0x200"));
+}
+
+/// `m` with the unordered array `list` that holds `items`.
+fn list_packet(items: &str) -> String {
+    format!(
+        "m = new XMPMeta(\"<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:ex='http://example.com/ns/'>\
+         <ex:list><rdf:Bag>\" + {items} + \"</rdf:Bag></ex:list></rdf:Description></rdf:RDF>\");"
+    )
+}
+
+/// 66,000 structures, more than a tree may hold.
+const TOO_MANY: &str = "new Array(66001).join(\"<rdf:li rdf:parseType='Resource'/>\")";
+
+/// An iterator reports a property with too many parts, throws only when it goes into it, and then
+/// goes on with the next property.
+#[test]
+fn an_iterator_passes_a_value_with_too_many_parts() {
+    let packet = format!("{} m.setProperty(DC, 'format', 'f');", list_packet(TOO_MANY));
+    let walked = text(&format!(
+        "{packet} var out = [walk(XMPConst.ITERATOR_JUST_CHILDREN)], it = m.iterator();
+         out.push(it.next().path); try {{ it.next(); }} catch (e) {{ out.push(e.name + ': ' + e.message); }}
+         out.push(it.next().path, it.next());
+         it = m.iterator(); it.next(); it.skipSubtree(); out.push(it.next().path);
+         out.join('|')"
+    ));
+    assert_eq!(walked, "ex:list dc:format|ex:list|RangeError: XMPIterator.next: the XMP data is too large|dc:format||dc:format");
+    assert_eq!(
+        error(&format!("{packet} m.iterator(XMPConst.ITERATOR_JUST_CHILDREN, NS, 'list').next()")),
+        "RangeError: XMPIterator.next: the XMP data is too large"
+    );
+    // One item of an array of simple items is read without the others.
+    let long = list_packet("new Array(70001).join('<rdf:li>v</rdf:li>')");
+    holds(&format!("{long} var p = m.iterator(0, NS, 'list[2]').next(); p.path === 'ex:list[2]' && p.value === 'v'"));
+}
+
+/// A value with too many parts keeps its order, and the others are sorted.
+#[test]
+fn sorting_passes_a_value_with_too_many_parts() {
+    let sorted = text(&format!(
+        "{} m.setStructField(NS, 'thing', NS, 'b', '1'); m.setStructField(NS, 'thing', NS, 'a', '2'); m.setProperty(DC, 'format', 'f'); m.sort();
+         var it = m.iterator(XMPConst.ITERATOR_JUST_CHILDREN, NS, 'thing');
+         [walk(XMPConst.ITERATOR_JUST_CHILDREN), it.next().path, it.next().path].join('|')",
+        list_packet(TOO_MANY)
+    ));
+    assert_eq!(sorted, "dc:format ex:list ex:thing|ex:thing/ex:a|ex:thing/ex:b");
+}
+
+/// The line breaks between the elements of a value do not count as its parts.
+#[test]
+fn an_indented_value_is_reached_by_part() {
+    let item = "'<rdf:li>\\n<rdf:Description>\\n<ex:a>1</ex:a>\\n</rdf:Description>\\n</rdf:li>\\n'";
+    let packet = list_packet(&format!("new Array(30001).join({item})"));
+    let read = text(&format!("{packet} [m.countArrayItems(NS, 'list'), m.getProperty(NS, 'list[30000]/ex:a').value].join('|')"));
+    assert_eq!(read, "30000|1");
+}
+
+/// A value read from too many elements is refused before it is read.
+#[test]
+fn a_value_with_too_many_elements_is_refused_unread() {
+    let value = |count: usize| Value::Other {
+        xml: format!("<p>{}</p>", vec!["<a b=\"&lt;>\">t</a>"; count].concat()),
+        expanded_bytes: 0,
+        options: 0,
+        text: None,
+        decls: 1,
+    };
+    assert_eq!(Tree::cost(&value(262_144)), Err(XmpError::TooLarge));
+    let (small, large) = (Tree::cost(&value(10)).unwrap(), Tree::cost(&value(262_143)).unwrap());
+    assert!(large.room > small.room && large.lookups > small.lookups, "{small:?} {large:?}");
+}
+
+/// A tree counts the room its lists and texts have besides what they hold.
+#[test]
+fn a_tree_counts_its_unused_room() {
+    let array = |room: usize| {
+        let mut items = Vec::with_capacity(room);
+        items.push(Tree::leaf(String::new(), false));
+        Tree::array(Form::Bag, items)
+    };
+    assert!(array(101).heap_bytes() >= array(1).heap_bytes() + 100 * std::mem::size_of::<Tree>());
+    let mut text = String::with_capacity(1000);
+    text.push('x');
+    assert!(Tree::leaf(text, false).heap_bytes() >= Tree::leaf("x".to_string(), false).heap_bytes() + 999);
+}
+
+/// The room a value takes as parsed XML and as a tree is checked before it is read.
+#[test]
+fn reading_a_part_checks_the_heap_first() {
+    let mut realm = realm();
+    let packet = list_packet("new Array(30001).join(\"<rdf:li ex:q='w'>v</rdf:li>\")");
+    realm.run(&format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} {packet} 0")).unwrap();
+    for read in ["m.countArrayItems(NS, 'list')", "it.next(); it.next()"] {
+        realm.set_limits(Limits::default());
+        realm.run("var it = m.iterator(); 0").unwrap();
+        realm.interp().collect_for_room();
+        let baseline = realm.interp().settled_heap_bytes();
+        // The value has less than 1 MiB of text, and its 60,000 parsed elements and texts take more
+        // than 4 MiB.
+        realm.set_limits(Limits { heap_bytes: baseline + (4 << 20), ..Limits::default() });
+        let result = realm.run(read);
+        assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{read}: {result:?}");
+    }
+}
+
+/// A text set in the `x-default` item is copied into each item that had its text. The copies take
+/// fuel before they are made.
+#[test]
+fn a_text_copied_into_many_languages_takes_fuel_first() {
+    let mut realm = realm();
+    let src = format!(
+        "new ExternalObject('lib:AdobeXMPScript'); {SETUP} var items = \"<rdf:li xml:lang='x-default'>a</rdf:li>\";
+         for (var n = 0; n < 2000; n++) items += \"<rdf:li xml:lang='x-\" + n + \"'>a</rdf:li>\";
+         m = new XMPMeta(\"<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:ex='http://example.com/ns/'>\
+         <ex:thing rdf:parseType='Resource'><ex:t><rdf:Alt>\" + items + \"</rdf:Alt></ex:t></ex:thing></rdf:Description></rdf:RDF>\");
+         var long = new Array(100001).join('x'); m.countArrayItems(NS, 'thing/ex:t')"
+    );
+    assert_eq!(realm.run(&src).unwrap(), JsValue::Number(2001.0));
+    realm.set_limits(Limits { fuel: 400_000, ..Limits::default() });
+    realm.run("m.setLocalizedText(NS, 'thing/ex:t', null, 'x-default', 'b'); 0").unwrap();
+    let result = realm.run("m.setLocalizedText(NS, 'thing/ex:t', null, 'x-default', long); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Fuel)), "{result:?}");
+}
+
+/// The strings a member has converted count toward the heap limit while the arguments after them run
+/// script code.
+#[test]
+fn converted_arguments_count_while_later_ones_run() {
+    let calls = [
+        "XMPMeta.registerNamespace(long, again)",
+        "XMPMeta.registerAlias(DC, long, again, 'x')",
+        "m.getQualifier(DC, long, again, 'x')",
+        "m.setStructField(DC, 'p', DC, long, again)",
+        "m.setLocalizedText(DC, 'title', long, again, 'x')",
+        "m.getLocalizedText(DC, 'title', long, again)",
+    ];
+    for call in calls {
+        let mut realm = realm();
+        let src = format!(
+            "new ExternalObject('lib:AdobeXMPScript'); {SETUP} var long = new Array(1000001).join('n');
+             var again = {{ toString: function () {{ call(); return 'p'; }} }}, call = function () {{ {call}; }}; long.length"
+        );
+        assert_eq!(realm.run(&src).unwrap(), JsValue::Number(1_000_000.0));
+        realm.interp().collect_for_room();
+        let baseline = realm.interp().settled_heap_bytes();
+        realm.set_limits(Limits { heap_bytes: baseline + (12 << 20), ..Limits::default() });
+        let result = realm.run("call(); 0");
+        assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{call}: {result:?}");
+    }
+}
+
+/// The sorted values count toward the heap limit while the ones after them are read.
+#[test]
+fn sorted_values_count_while_others_are_read() {
+    let mut realm = realm();
+    let src = format!(
+        "new ExternalObject('lib:AdobeXMPScript'); {SETUP} var long = new Array((1 << 20) + 1).join('x');
+         for (var n = 0; n < 5; n++) {{ m.setStructField(NS, 'p' + n, NS, 'b', long); m.setStructField(NS, 'p' + n, NS, 'a', ''); }}
+         var one = new XMPMeta(); one.setStructField(NS, 'p', NS, 'b', long); one.setStructField(NS, 'p', NS, 'a', ''); 0"
+    );
+    realm.run(&src).unwrap();
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    // One value takes more than 13 MiB to read, sort and write, and each sorted one holds 1 MiB.
+    realm.set_limits(Limits { heap_bytes: baseline + (16 << 20), ..Limits::default() });
+    realm.run("one.sort(); 0").unwrap();
+    let result = realm.run("m.sort(); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
+}
+
+/// Writing a changed value takes fuel and room for its escaped text before the text is written, also
+/// when the value is then refused.
+#[test]
+fn escaping_a_changed_value_takes_fuel_and_room_first() {
+    let mut realm = realm();
+    let src = format!(
+        "new ExternalObject('lib:AdobeXMPScript'); {SETUP} var small = new Array(1500001).join('&'), large = new Array(2000001).join('&');
+         var refused = 0, set = function () {{ try {{ m.setStructField(NS, 'thing', NS, 'a', large); }} catch (e) {{ refused++; }} }}; set(); refused"
+    );
+    assert_eq!(realm.run(&src).unwrap(), JsValue::Number(1.0));
+    realm.set_limits(Limits { fuel: 2_000_000, ..Limits::default() });
+    let result = realm.run("for (var n = 0; n < 20; n++) set(); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Fuel)), "{result:?}");
+    realm.set_limits(Limits::default());
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    realm.set_limits(Limits { heap_bytes: baseline + (10 << 20), ..Limits::default() });
+    let result = realm.run("m.setStructField(NS, 'thing', NS, 'a', small); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
+}
+
+/// The room of a packet with escaped text is checked before the packet is written.
+#[test]
+fn serializing_checks_the_heap_first() {
+    let mut realm = realm();
+    let src = format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} m.setProperty(NS, 'p', new Array(3000001).join('&')); 0");
+    realm.run(&src).unwrap();
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    realm.set_limits(Limits { heap_bytes: baseline + (10 << 20), ..Limits::default() });
+    let result = realm.run("m.serialize(); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
+}
+
+/// The room the elements of a packet take is checked before the packet is read.
+#[test]
+fn reading_a_packet_checks_the_heap_first() {
+    let mut realm = realm();
+    realm.run("new ExternalObject('lib:AdobeXMPScript'); var packet = '<r>' + new Array(100001).join('<a/>') + '</r>'; packet.length").unwrap();
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    realm.set_limits(Limits { heap_bytes: baseline + (8 << 20), ..Limits::default() });
+    let result = realm.run("new XMPMeta(packet); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
+}
+
+/// A long text is escaped in pieces, which do not split a character.
+#[test]
+fn a_long_text_is_escaped_whole() {
+    let read = read_twice(
+        "var long = 'a' + new Array(50001).join('\\u00E9&<'); m.setStructField(NS, 'thing', NS, 'a', long); m.setQualifier(NS, 'thing/ex:a', XMPConst.NS_XML, 'lang', 'en')",
+        "m.getStructField(NS, 'thing', NS, 'a').value === long",
+    );
+    assert_eq!(read, ["true"; 2]);
+}
+
+/// The bytes of a packet read from an array count toward the heap limit while its getters run.
+#[test]
+fn packet_bytes_count_while_getters_run() {
+    let mut realm = realm();
+    let src = format!(
+        "new ExternalObject('lib:AdobeXMPScript'); {SETUP} var bytes = []; for (var n = 0; n < 100000; n++) bytes.push(60);
+         Object.defineProperty(bytes, '100000', {{ get: function () {{ new XMPMeta(bytes); return 60; }} }}); bytes.length"
+    );
+    assert_eq!(realm.run(&src).unwrap(), JsValue::Number(100_001.0));
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    realm.set_limits(Limits { heap_bytes: baseline + (1 << 20), ..Limits::default() });
+    let result = realm.run("new XMPMeta(bytes); 0");
+    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{result:?}");
 }
 
 /// A structure, an array with languages, a value with a qualifier and a simple value.
@@ -194,15 +436,15 @@ fn an_iterator_walks_each_property_and_its_parts() {
 #[test]
 fn iterated_properties_read_back_by_their_paths() {
     let count = run(&format!(
-        "{SETUP}{TREE} var it = m.iterator(), n = 0, p;
+        "{SETUP}{TREE} m.setProperty(NS, 'word', 'w'); m.setQualifier(NS, 'word', XMPConst.NS_XML, 'lang', 'en'); var it = m.iterator(), n = 0, p;
          while ((p = it.next()) !== null) {{
              var q = m.getProperty(p.namespace, p.path);
-             if (q.value !== p.value || q.options !== p.options || q.path !== p.path) throw new Error(p.path);
+             if (q.value !== p.value || q.options !== p.options || q.path !== p.path || q.locale !== p.locale) throw new Error(p.path);
              n++;
          }}
-         it.next() === null && n"
+         it.next() === null && m.getProperty(NS, 'word').locale === 'en' && n"
     ));
-    assert_eq!(count, JsValue::Number(10.0));
+    assert_eq!(count, JsValue::Number(12.0));
 }
 
 #[test]
@@ -386,6 +628,10 @@ fn a_deleted_namespace_takes_its_aliases_with_it() {
         try { m.serialize(); } catch (e) { out.push(e.message); }
         XMPMeta.registerNamespace(NS, 'again'); out.push(m.serialize().indexOf('<again:p>v</again:p>') > 0); out.join('|')";
     assert_eq!(text(deleted), "true||true|true|XMPMeta.serialize: the metadata uses a namespace that is not registered|true");
+    // An argument that deletes the namespace of the ones before it leaves no alias in it.
+    let during = "var late = { toString: function () { XMPMeta.deleteNamespace(NS); return 'format'; } }, message;
+        try { XMPMeta.registerAlias(NS, 'a', DC, late); } catch (e) { message = e.message; } message + '|' + XMPMeta.dumpAliases()";
+    assert_eq!(text(during), "XMPMeta.registerAlias: the namespace http://example.com/ns/ is not registered|");
     assert_eq!(
         error("XMPMeta.deleteNamespace(DC)"),
         "Error: XMPMeta.deleteNamespace: the namespace http://purl.org/dc/elements/1.1/ cannot be deleted"

@@ -7,20 +7,27 @@
 //! elements) is [`Data::Kept`]: it has options and text, and its parts are not reached.
 //!
 //! A tree holds at most [`MAX_TREE_NODES`] nodes, counting each value and each qualifier, and is
-//! written at most [`MAX_DEPTH`] elements deep, those around the property included.
+//! written at most [`MAX_DEPTH`] elements deep, those around the property included. It is read from
+//! at most [`MAX_TREE_ELEMENTS`] XML elements.
 
 use std::collections::HashSet;
+use std::mem::size_of;
 use std::rc::Rc;
 
-use craft_xml::{Doctype, El, Limits, Names, Options, UnknownEntity};
+use craft_xml::{Doctype, El, Limits, Names, Node, Options, UnknownEntity};
 
 use super::{
-    Form, Item, MAX_ATTRS, MAX_BYTES, MAX_DEPTH, PROP_HAS_LANG, PROP_HAS_QUALIFIERS, PROP_IS_QUALIFIER, PROP_IS_STRUCT, PROP_VALUE_IS_URI,
-    PROPERTY_DEPTH, RDF, Registry, Scope, Step, Value, XML, XmpError, attrs, is_named, is_stray_text, push_decls, resolve, text_of,
+    BINDING_BYTES, Form, Item, MAX_ATTRS, MAX_BYTES, MAX_DEPTH, MAX_NODES, PROP_HAS_LANG, PROP_HAS_QUALIFIERS, PROP_IS_QUALIFIER, PROP_IS_STRUCT,
+    PROP_VALUE_IS_URI, PROPERTY_DEPTH, RDF, Registry, Scope, Step, Value, XML, XmpError, attrs, is_named, is_stray_text, push_decls, push_escaped,
+    resolve, text_of,
 };
 
 /// The most nodes of the value of one property that is read or changed by part.
 pub(crate) const MAX_TREE_NODES: usize = 1 << 16;
+/// The most XML elements a tree is read from: a value takes at most four, those of the property,
+/// field or item, of an `rdf:Description`, of its `rdf:value` and of an array, unless one
+/// `rdf:value` holds another.
+const MAX_TREE_ELEMENTS: usize = 4 * MAX_TREE_NODES;
 
 /// A value and its qualifiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,6 +94,83 @@ pub(crate) enum Slot {
     Child(usize),
 }
 
+/// What reading a value into a tree takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Cost {
+    /// The most bytes the parsed XML, the tree and one more copy of its text hold together.
+    pub(crate) room: usize,
+    /// The bytes compared to find the namespaces of the names.
+    pub(crate) lookups: usize,
+}
+
+/// How many of each part an XML fragment has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Parts {
+    elements: usize,
+    /// The namespace declarations included.
+    attributes: usize,
+    /// The texts between two tags.
+    texts: usize,
+}
+
+impl Parts {
+    /// The most bytes the lists of the parsed XML and a tree read from it take, their texts left out.
+    fn room(self) -> usize {
+        // A list has room for four entries or for twice those it holds, which is at most twice its
+        // entries and two more.
+        let nodes = 2 * (self.elements + self.texts).min(MAX_NODES) + 2 * self.elements.min(MAX_NODES);
+        let tree = 2 * (self.elements + self.attributes).min(MAX_TREE_NODES);
+        let attributes = self.attributes.saturating_mul(4 * size_of::<(String, String)>());
+        (nodes * size_of::<Node>() + tree * size_of::<Field>()).saturating_add(attributes)
+    }
+}
+
+/// The most bytes reading the packet `text` takes besides copies of its text and the metadata it
+/// gives. The parts are counted without following comments and quotes, which can only add to them.
+pub(crate) fn packet_room(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let mut found = Parts::default();
+    for (at, b) in bytes.iter().enumerate() {
+        let next = bytes.get(at + 1);
+        match b {
+            b'<' => found.elements += usize::from(next != Some(&b'/')),
+            b'>' => found.texts += usize::from(next.is_some_and(|&next| next != b'<')),
+            b'=' => {
+                let value = bytes.iter().skip(at + 1).find(|b| !b.is_ascii_whitespace());
+                found.attributes += usize::from(matches!(value, Some(b'"' | b'\'')));
+            }
+            _ => {}
+        }
+    }
+    found.room()
+}
+
+/// The parts of `xml`, as a [`Value::Other`] holds it: without comments, CDATA sections and
+/// processing instructions, and with its attribute values in double quotes.
+fn parts(xml: &str) -> Parts {
+    let bytes = xml.as_bytes();
+    let mut found = Parts::default();
+    let (mut tag, mut quoted) = (false, false);
+    for (at, b) in bytes.iter().enumerate() {
+        match b {
+            b'<' if !tag => {
+                tag = true;
+                found.elements += usize::from(bytes.get(at + 1) != Some(&b'/'));
+            }
+            b'"' if tag => {
+                quoted = !quoted;
+                found.attributes += usize::from(quoted);
+            }
+            b'>' if tag && !quoted => {
+                tag = false;
+                found.texts += usize::from(bytes.get(at + 1).is_some_and(|&next| next != b'<'));
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// The index an item position names in an array of `len` items: -1 is the last.
 pub(crate) fn position(index: i64, len: usize) -> Option<usize> {
     let i = if index == -1 { len } else { usize::try_from(index).ok()? };
@@ -135,10 +219,10 @@ impl Tree {
         }
     }
 
-    /// `text` with the language `lang` when it has one.
-    pub(crate) fn from_item(item: &Item, xml: &Rc<str>) -> Tree {
-        let quals = item.lang.iter().map(|l| Field { ns: Rc::clone(xml), name: "lang".into(), tree: Tree::leaf(l.clone(), false) }).collect();
-        Tree { quals, data: Data::Simple { text: item.text.clone(), uri: false } }
+    /// The text of `item`, with its language when it has one.
+    pub(crate) fn from_item(item: Item, xml: &Rc<str>) -> Tree {
+        let quals = item.lang.into_iter().map(|l| Field { ns: Rc::clone(xml), name: "lang".into(), tree: Tree::leaf(l, false) }).collect();
+        Tree { quals, data: Data::Simple { text: item.text, uri: false } }
     }
 
     /// The array item this simple value is, `None` when it is a URI or has a qualifier other than a
@@ -211,15 +295,30 @@ impl Tree {
         self.len() == 0
     }
 
-    /// The estimated bytes the tree holds. The namespaces, which its fields share, are not counted.
+    /// The estimated bytes the tree holds, the unused room of its lists and texts included. The
+    /// namespaces, which its fields share, are not counted.
     pub(crate) fn heap_bytes(&self) -> usize {
-        let field = |f: &Field| f.name.len() + f.tree.heap_bytes();
+        let spare = |capacity: usize, len: usize| (capacity - len) * size_of::<Field>();
+        let fields =
+            |list: &Vec<Field>| spare(list.capacity(), list.len()) + list.iter().map(|f| f.name.capacity() + f.tree.heap_bytes()).sum::<usize>();
         let own = match &self.data {
-            Data::Array { items, .. } => items.iter().map(Tree::heap_bytes).sum(),
-            Data::Struct(fields) => fields.iter().map(field).sum(),
-            Data::Simple { .. } | Data::Kept { .. } => self.text().map_or(0, str::len),
+            Data::Array { items, .. } => spare(items.capacity(), items.len()) + items.iter().map(Tree::heap_bytes).sum::<usize>(),
+            Data::Struct(list) => fields(list),
+            Data::Simple { text, .. } => text.capacity(),
+            Data::Kept { text, .. } => text.as_ref().map_or(0, String::capacity),
         };
-        std::mem::size_of::<Field>() + own + self.quals.iter().map(field).sum::<usize>()
+        size_of::<Field>() + own + fields(&self.quals)
+    }
+
+    /// Gives back the unused room of the node's own lists and text.
+    fn shrink(&mut self) {
+        self.quals.shrink_to_fit();
+        match &mut self.data {
+            Data::Simple { text, .. } => text.shrink_to_fit(),
+            Data::Array { items, .. } => items.shrink_to_fit(),
+            Data::Struct(fields) => fields.shrink_to_fit(),
+            Data::Kept { .. } => {}
+        }
     }
 
     /// The bytes of the namespaces of the fields and qualifiers, each counted once.
@@ -227,6 +326,23 @@ impl Tree {
         let mut found = Namespaces { list: Vec::new(), seen: HashSet::new() };
         found.of(self);
         found.list.iter().map(|ns| ns.len()).sum()
+    }
+
+    /// The most bytes [`Tree::to_value`] holds: a copy of the tree, or its XML, in which a character
+    /// can take six bytes and a text being added to can have room for twice its bytes.
+    pub(crate) fn value_room(&self) -> usize {
+        let bytes = self.heap_bytes().saturating_add(self.namespace_bytes());
+        bytes.saturating_mul(2).max(bytes.saturating_mul(6).min(MAX_BYTES).saturating_mul(2))
+    }
+
+    /// The bytes of the longest text in the tree.
+    pub(crate) fn longest_text(&self) -> usize {
+        let fields = match &self.data {
+            Data::Struct(fields) => fields.as_slice(),
+            _ => &[],
+        };
+        let parts = self.items().unwrap_or_default().iter().chain(self.quals.iter().chain(fields).map(|f| &f.tree));
+        parts.map(Tree::longest_text).max().unwrap_or(0).max(self.text().map_or(0, str::len))
     }
 
     // ---- paths ----
@@ -464,8 +580,59 @@ impl Tree {
 
     // ---- to and from values ----
 
+    /// What [`Tree::from_value`] takes for `value`, or [`XmpError::TooLarge`] when the value is known
+    /// to be too large without reading it.
+    pub(crate) fn cost(value: &Value) -> Result<Cost, XmpError> {
+        match value {
+            Value::Simple { text, .. } => Ok(Cost { room: size_of::<Field>() + 2 * text.len(), lookups: 0 }),
+            Value::Array { items, .. } => {
+                if !fits(items) {
+                    return Err(XmpError::TooLarge);
+                }
+                let texts: usize = items.iter().map(|i| i.text.len() + i.lang.as_ref().map_or(0, String::len)).sum();
+                Ok(Cost { room: (2 * items.len() + 1) * 2 * size_of::<Field>() + 2 * texts, lookups: 0 })
+            }
+            Value::Other { xml, decls, .. } => {
+                let parts = parts(xml);
+                if parts.elements > MAX_TREE_ELEMENTS {
+                    return Err(XmpError::TooLarge);
+                }
+                // An element's name is looked up up to six times, among all the declarations in scope.
+                let lookups = (6 * parts.elements + parts.attributes).saturating_mul(BINDING_BYTES * (decls + 1));
+                Ok(Cost { room: parts.room() + 4 * xml.len(), lookups })
+            }
+        }
+    }
+
+    /// The node at `steps` in `value`, `None` when they lead to none. An item of an array of simple
+    /// items is read alone, however long the array is.
+    pub(crate) fn part(value: &Value, steps: &[Step]) -> Result<Option<Tree>, XmpError> {
+        let (mut tree, rest) = match (value, steps.split_first()) {
+            (Value::Array { items, .. }, Some((step, rest))) => {
+                let item = match step {
+                    Step::Item(index) => position(*index, items.len()).and_then(|at| items.get(at)),
+                    Step::Lang(lang) => items.iter().find(|i| i.lang.as_ref().is_some_and(|l| l.eq_ignore_ascii_case(lang))),
+                    Step::Where { .. } | Step::Field { .. } | Step::Qual { .. } => None,
+                };
+                let Some(item) = item else { return Ok(None) };
+                (Tree::from_item(item.clone(), &XML.into()), rest)
+            }
+            _ => (Tree::from_value(value)?, steps),
+        };
+        match tree.find_mut(rest) {
+            Ok(node) => Ok(node.map(|node| std::mem::replace(node, Tree::leaf(String::new(), false)))),
+            Err(Fault::Kept) => Err(XmpError::NotYet),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// `value` as one node whose parts are not reached.
+    pub(crate) fn whole(value: &Value) -> Tree {
+        Tree { quals: Vec::new(), data: Data::Kept { options: value.options(), text: value.text().map(str::to_string) } }
+    }
+
     /// The tree of `value`, or [`XmpError::TooLarge`] when it would hold more than [`MAX_TREE_NODES`]
-    /// nodes.
+    /// nodes or be read from more than [`MAX_TREE_ELEMENTS`] elements.
     pub(crate) fn from_value(value: &Value) -> Result<Tree, XmpError> {
         match value {
             Value::Simple { text, uri } => Ok(Tree::leaf(text.clone(), *uri)),
@@ -474,12 +641,19 @@ impl Tree {
                     return Err(XmpError::TooLarge);
                 }
                 let xml: Rc<str> = XML.into();
-                Ok(Tree::array(*form, items.iter().map(|i| Tree::from_item(i, &xml)).collect()))
+                Ok(Tree::array(*form, items.iter().map(|i| Tree::from_item(i.clone(), &xml)).collect()))
             }
             Value::Other { xml, options, text, .. } => {
-                // A node is written as at most three elements and one text.
-                let limits =
-                    Limits { max_input: usize::MAX, max_depth: MAX_DEPTH, max_nodes: 4 * MAX_TREE_NODES, max_attrs: MAX_ATTRS, ..Limits::DEFAULT };
+                Tree::cost(value)?;
+                // The XML nodes also count the text between the elements, indentation included.
+                let limits = Limits {
+                    max_input: usize::MAX,
+                    max_depth: MAX_DEPTH,
+                    max_nodes: MAX_NODES,
+                    max_elements: MAX_TREE_ELEMENTS,
+                    max_attrs: MAX_ATTRS,
+                    ..Limits::DEFAULT
+                };
                 let opts = Options {
                     names: Names::AsWritten,
                     doctype: Doctype::Reject,
@@ -528,6 +702,7 @@ impl Tree {
         if out.nodes > MAX_TREE_NODES {
             return Err(XmpError::TooLarge);
         }
+        out.out.shrink_to_fit();
         Ok(Value::Other {
             expanded_bytes: out.out.len(),
             xml: out.out,
@@ -694,6 +869,7 @@ impl Reader {
             let lang = self.field(XML, "lang", Tree::leaf(lang.to_string(), false));
             tree.quals.insert(0, lang);
         }
+        tree.shrink();
         Ok(Some(tree))
     }
 
@@ -789,6 +965,11 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// `text` escaped for an attribute or for an element.
+    fn escaped(&mut self, text: &str, attribute: bool) -> Result<(), XmpError> {
+        push_escaped(text, attribute, |piece| self.push(piece))
+    }
+
     /// The element `name`, `depth` elements deep in the property, with the namespace declarations
     /// `header` and the value and qualifiers of `tree`.
     fn element(&mut self, name: &str, tree: &Tree, header: &str, depth: usize) -> Result<(), XmpError> {
@@ -808,7 +989,7 @@ impl Writer<'_> {
             }
             self.nodes += 1;
             self.push(" xml:lang=\"")?;
-            self.push(&craft_xml::esc_attr(text))?;
+            self.escaped(text, true)?;
             self.push("\"")?;
         }
         let plain = tree.quals.iter().all(Field::is_lang) && (tree.quals.is_empty() || matches!(tree.data, Data::Simple { .. }));
@@ -837,13 +1018,13 @@ impl Writer<'_> {
         match data {
             Data::Simple { text, uri: true } => {
                 self.push(" rdf:resource=\"")?;
-                self.push(&craft_xml::esc_attr(text))?;
+                self.escaped(text, true)?;
                 self.push("\"/>")
             }
             Data::Simple { text, uri: false } if text.is_empty() => self.push("/>"),
             Data::Simple { text, uri: false } => {
                 self.push(">")?;
-                self.push(&craft_xml::esc(text))?;
+                self.escaped(text, false)?;
                 self.close(name)
             }
             Data::Array { form, items } => {

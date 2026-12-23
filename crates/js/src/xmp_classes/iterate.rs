@@ -79,7 +79,9 @@ fn next(i: &mut Interp, this: Value, _: &[Value], _: bool) -> JsResult<Value> {
     loop {
         let work = walk_of(i, &this, what)?.work();
         spend_tree(i, work)?;
-        i.reserve_heap(work.saturating_mul(2))?;
+        let cost = walk_of(i, &this, what)?.cost();
+        spend(i, cost.lookups)?;
+        i.reserve_heap(cost.room.saturating_add(work.saturating_mul(2)))?;
         let walked = {
             let Some(o) = this.as_object() else { return Err(wrong_object(i, what, "XMPIterator")) };
             let (Some(c), Some(Class::XmpIterator(walk))) = (i.xmp.as_ref(), i.heap.object_mut(o).map(|ob| &mut ob.class)) else {
