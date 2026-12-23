@@ -1347,6 +1347,13 @@ impl Window {
         update.nodes.iter().find(|(id, _)| *id == update.focus).and_then(|(_, n)| n.label().map(str::to_string))
     }
 
+    /// Whether the keyboard focus is in a text field, after the frame that lays the dialogs out.
+    fn in_text_field(&mut self, app: &mut VectorcraftApp) -> bool {
+        self.run(app, vec![]);
+        let update = self.run(app, vec![]).platform_output.accesskit_update.expect("an accessibility tree");
+        update.nodes.iter().any(|(id, n)| *id == update.focus && n.role() == Role::TextInput)
+    }
+
     /// Types `text` where the focus is.
     fn type_text(&mut self, app: &mut VectorcraftApp, text: &str) {
         self.run(app, vec![egui::Event::Text(text.into())]);
@@ -1921,6 +1928,7 @@ fn double_clicking_an_artboard_name_in_export_for_screens_renames_it() {
         w.key(&mut app, egui::Key::Enter);
         assert_eq!(name(&app), "Cover", "{view}: the typed name renames the artboard");
         w.double_click_name(&mut app, "1  Cover");
+        assert!(w.in_text_field(&mut app), "{view}: the second double click opens the name for typing");
         w.type_text(&mut app, "Discard");
         w.key(&mut app, egui::Key::Escape);
         assert_eq!(name(&app), "Cover", "{view}: Escape keeps the name");
@@ -1958,6 +1966,7 @@ fn double_clicking_an_asset_name_in_export_for_screens_renames_it() {
             assert_eq!(names(&app), all, "{view}: the typed name renames the asset");
         }
         w.double_click_name(&mut app, "Logo");
+        assert!(w.in_text_field(&mut app), "{view}: the last double click opens the name for typing");
         w.type_text(&mut app, "Discard");
         w.key(&mut app, egui::Key::Escape);
         assert_eq!(names(&app), ["Logo", "Header"], "{view}: Escape keeps the name");
