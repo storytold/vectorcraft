@@ -1,7 +1,7 @@
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::ops::{paints_apart, path_rule};
-use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, PendingEnvelope};
+use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, PendingEnvelope, SetFor};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
     Reader, V, obj,
@@ -120,21 +120,33 @@ impl<'a> Reader<'a> {
             ..
         } = f;
         if matches!(kind, Kind::Clip) {
-            // `Q` restores the painting state, not the transparency or the fill rule: the writer sets
-            // `Xy` only when the next object's differs from the last one written, wherever that was,
-            // so a state set inside a clipping group stays after it (a glow set to Screen, then a
-            // clipping path set back to Normal: the type after the group has no `Xy` and is Normal).
+            // `Q` restores the colors, not the stroke settings, the transparency or the fill rule: the
+            // writer sets each only when the next object's differs from the last one written, wherever
+            // that was, so one set inside a clipping group stays after it (a glow set to Screen, then
+            // a clipping path set back to Normal: the type after the group has no `Xy` and is Normal;
+            // round joins, then a miter `j` in the group: the next outline has no `j` and miter joins).
             // The fill rule stays too: PostScript keeps none in its graphics state, and `XR` is
             // written only when it changes (an even-odd clipping path, then a ring with no `XR`:
-            // even-odd, not a disc).
-            let now = &self.gs;
-            let transparency = (now.opacity, now.blend, now.isolate, now.knockout, now.knockout_shape);
-            let rule = now.rule;
-            self.gs = gs.clone();
-            (self.gs.opacity, self.gs.blend, self.gs.isolate, self.gs.knockout, self.gs.knockout_shape) = transparency;
-            self.gs.rule = rule;
-            self.pending_unread_fill = pending_unread_fill;
-            self.pending_unread_stroke = pending_unread_stroke;
+            // even-odd, not a disc). A color set for the clipping path stays as well: the page paints
+            // the next object with it. Whether one set for other art in the group does isn't known,
+            // as the files write the color again after those. One the clipping path of a nested group sets
+            // is taken to stay after the outer group too: no file shows it either way.
+            let kept = std::mem::replace(&mut self.gs, gs.clone());
+            self.gs.used_by_art();
+            let now = &mut self.gs;
+            (now.width, now.cap, now.join, now.miter, now.dash) = (kept.width, kept.cap, kept.join, kept.miter, kept.dash);
+            (now.opacity, now.blend, now.isolate) = (kept.opacity, kept.blend, kept.isolate);
+            (now.knockout, now.knockout_shape, now.rule) = (kept.knockout, kept.knockout_shape, kept.rule);
+            if kept.fill_for == SetFor::ClippingPath {
+                (now.fill, now.fill_for) = (kept.fill, kept.fill_for);
+            } else {
+                self.pending_unread_fill = pending_unread_fill;
+            }
+            if kept.stroke_for == SetFor::ClippingPath {
+                (now.stroke, now.stroke_for) = (kept.stroke, kept.stroke_for);
+            } else {
+                self.pending_unread_stroke = pending_unread_stroke;
+            }
         }
         // Wraparound text: every object in it other than type is a wrap object, before the text or
         // after it, with no offset (the format gives none) unless its dictionary gives its options.
