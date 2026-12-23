@@ -930,6 +930,8 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         rows.push(row("openLocation", Value::Null));
     }
     rows.push(PanelRow::Separator);
+    // Custom: no preset.
+    rows.push(row("applyPreset", json!({ "name": "" })));
     let list = screen_export_preset_list(&app.session.prefs.screen_export_presets);
     let names = list.as_array().into_iter().flatten().filter_map(|p| p["name"].as_str());
     rows.extend(names.map(|name| row("applyPreset", json!({ "name": name }))));
@@ -951,13 +953,19 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
             (Some(f), "remove") => CommandState::new().enabled(f.has_selected),
             (Some(f), "subfolders") => CommandState::new().checked(f.subfolders),
             (Some(f), "openLocation") => CommandState::new().checked(f.open_location),
-            (Some(f), "applyPreset") => CommandState::new().checked(f.applied == command.params["name"].as_str().unwrap_or_default()),
+            (Some(f), "applyPreset") => CommandState::new().checked(match command.params["name"].as_str() {
+                None | Some("") => !f.known,
+                Some(name) => f.applied == name,
+            }),
             (Some(f), "saveChanges" | "deletePreset") => CommandState::new().enabled(f.saved),
             (Some(f), "exportPreset") => CommandState::new().enabled(f.known),
             _ => CommandState::new(),
         };
         let title = match row {
-            "applyPreset" => command.params["name"].as_str().unwrap_or_default().to_string(),
+            "applyPreset" => match command.params["name"].as_str() {
+                None | Some("") => tl!("Custom").to_string(),
+                Some(name) => name.to_string(),
+            },
             "add" if command.params["multiple"] == true => tl!("Add Selected Artwork as Multiple Assets").to_string(),
             row => tl!(menu_label(row)).to_string(),
         };
@@ -1019,10 +1027,18 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
         }
         "subfolders" => app.run("assets.settings.set", json!({ "subfolders": !f.subfolders })).map(|_| ()),
         "openLocation" => app.run("assets.settings.set", json!({ "openLocation": !f.open_location })).map(|_| ()),
-        "applyPreset" => {
-            preset(app, uid, PresetPick::Apply(json!({ "name": params["name"] })));
-            Ok(())
-        }
+        "applyPreset" => match params["name"].as_str() {
+            None => Err("missing `name`: a preset of document.exportPresets.list, or \"\" for none".to_string()),
+            // Custom, and the checked preset picked again, turn the preset off and keep the settings.
+            Some(name) if name.is_empty() || (f.known && f.applied == name) => {
+                set_applied(app, uid, None);
+                Ok(())
+            }
+            Some(name) => {
+                preset(app, uid, PresetPick::Apply(json!({ "name": name })));
+                Ok(())
+            }
+        },
         "savePresetAs" => {
             if let Some(d) = doc_panel(app) {
                 d.saving = Some(String::new());

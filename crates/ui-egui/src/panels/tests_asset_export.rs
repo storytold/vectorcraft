@@ -474,6 +474,50 @@ fn asset_export_preserves_applied_mobile_preset_folder_choice() {
     assert_eq!(saved.get("subfolders"), Some(&json!(false)));
 }
 
+/// Custom, and the checked preset chosen again, turn the preset off: Custom is then the checked row, the commands
+/// that act on the preset are off, and the settings stay as they are, later changes included.
+#[test]
+fn custom_or_the_checked_preset_turns_the_preset_off() {
+    let (mut app, _, _) = app(true);
+    app.run("document.exportPresets.save", json!({"name": "Pack", "settings": {"formats": [{"format": "svg"}]}})).unwrap();
+    let p = panel(app);
+    let enabled = |name: &str| {
+        let mut states = CommandStates::new();
+        menu_states(&p.app(), &mut states);
+        states.get(&CommandRef::new(format!("ui.assetExport.{name}"))).is_some_and(|s| s.is_enabled())
+    };
+    assert!(preset_checked(&p, ""), "no preset is applied at first");
+    for (name, off) in [("Logo Package", "Logo Package"), ("Pack", "Pack"), ("Logo Package", ""), ("Pack", "")] {
+        apply_preset(&p, name);
+        assert!(preset_checked(&p, name) && !preset_checked(&p, ""), "{name} is applied");
+        assert!(enabled("exportPreset"), "{name} can be exported");
+        run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "3x"}]}));
+        let before = settings(&p);
+        apply_preset(&p, off);
+        assert!(preset_checked(&p, "") && !preset_checked(&p, name), "{name} is turned off by {off:?}");
+        assert_eq!(settings(&p), before, "turning {name} off by {off:?} keeps the settings");
+        for command in ["saveChanges", "deletePreset", "exportPreset"] {
+            assert!(!enabled(command), "{command} has no preset to act on");
+        }
+    }
+    // A preset deleted elsewhere leaves none applied.
+    apply_preset(&p, "Pack");
+    run(&p, "document.exportPresets.delete", json!({"name": "Pack"}));
+    assert!(preset_checked(&p, ""));
+}
+
+/// The menu command refuses params without a preset name and keeps the applied preset.
+#[test]
+fn applying_a_preset_without_a_name_is_an_error() {
+    let (app, _, _) = app(true);
+    let p = panel(app);
+    apply_preset(&p, "Logo Package");
+    for bad in [json!({}), json!({"name": 3})] {
+        assert!(p.app().run(APPLY_PRESET, bad.clone()).is_err(), "{bad}");
+        assert!(preset_checked(&p, "Logo Package"), "{bad} keeps the preset");
+    }
+}
+
 #[test]
 fn the_preset_menu_saves_changes_and_opens_import_and_export() {
     let (mut app, log, _) = app(true);

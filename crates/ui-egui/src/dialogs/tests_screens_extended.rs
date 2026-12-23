@@ -176,6 +176,32 @@ fn a_built_in_preset_is_not_deleted() {
     assert!(!panel.enabled("Delete Preset"));
 }
 
+/// The standard dialog's Format Presets menu: Custom, and the checked preset picked again, turn the preset off and
+/// keep the rows, later changes included.
+#[test]
+fn the_format_presets_menu_turns_a_preset_off() {
+    let mut panel = panel(false);
+    let checked = |panel: &Panel, name: &str| panel.toggled(name) == Some(craft::behavior::Mixed::Same(true));
+    let builtin = vectorcraft_engine::cmd::fileio::screen_export_builtin_presets().remove(0).name;
+    let rows = json!([{"format": "png", "scale": "3x", "suffix": ""}]);
+    for off in ["Custom", &builtin] {
+        panel.click("Format Presets");
+        assert!(checked(&panel, "Custom") && !checked(&panel, &builtin), "no preset is applied");
+        panel.click(&builtin);
+        panel.frame();
+        assert_eq!(fields(&panel)["exportPreset"], builtin.as_str());
+        assert_ne!(fields(&panel)["formats"], rows, "the preset sets its rows");
+        set(&panel, "formats", rows.clone());
+
+        panel.click("Format Presets");
+        assert!(checked(&panel, &builtin) && !checked(&panel, "Custom"), "the applied preset is checked");
+        panel.click(off);
+        panel.frame();
+        assert_eq!(fields(&panel)["exportPreset"], "", "{off} turns the preset off");
+        assert_eq!(fields(&panel)["formats"], rows, "{off} keeps the rows");
+    }
+}
+
 /// `ui.dialog.set` accepts each Folders mode and leaves the fields alone when it refuses a value.
 #[test]
 fn folders_accepts_only_known_modes() {
