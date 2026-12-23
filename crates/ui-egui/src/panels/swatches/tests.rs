@@ -2774,13 +2774,14 @@ fn a_pattern_swatch_is_drawn_again_when_the_color_mode_changes() {
     rgb.patterns.push(def);
     let mut cmyk = rgb.clone();
     cmyk.color_mode = ColorMode::Cmyk;
+    let (rgb, cmyk) = (Arc::new(rgb), Arc::new(cmyk));
     let cms = vectorcraft_color::cms::active();
-    let (a, b) = (pattern_key(&rgb, &cms, "Gray", 24).expect("a key"), pattern_key(&cmyk, &cms, "Gray", 24).expect("a key"));
+    let (a, b) = (pattern_key(&rgb, &cms, "Gray", 24).expect("a key").0, pattern_key(&cmyk, &cms, "Gray", 24).expect("a key").0);
     assert_eq!(a.1, b.1, "both documents hold the same art");
     assert_ne!(a, b, "the swatch is keyed by the color mode");
     let settings = vectorcraft_color::cms::ColorSettings { cmyk: vectorcraft_color::cms::FOGRA51_CMYK.into(), ..Default::default() };
     let other = Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap());
-    assert_ne!(pattern_key(&cmyk, &other, "Gray", 24), Some(b), "the swatch is keyed by the color settings");
+    assert_ne!(pattern_key(&cmyk, &other, "Gray", 24).expect("a key").0, b, "the swatch is keyed by the color settings");
     let center = |d: &Document| pattern_image(d, "Gray", 24).expect("the pattern draws").pixels[12 * 24 + 12];
     assert_ne!(center(&rgb), center(&cmyk), "the CMYK swatch shows the black ink's color");
     assert!(pattern_key(&rgb, &cms, "Missing", 24).is_none(), "no key for a pattern the document lacks");
@@ -2936,6 +2937,64 @@ fn a_library_panels_gradient_tile_overprints_a_renamed_process_plate_ink() {
     panel.app().run("swatch.new", json!({"name": "Black", "color": "#000000"})).unwrap();
     panel.frame();
     assert_eq!(duotones_overprint(&mut panel), [true], "the spot ink takes a numbered name");
+
+    // The document holds a numbered swatch and nothing named Black.
+    let copy = Swatch { name: "Black 2".into(), paint: Paint::solid(Color::BLACK), global: true, spot: true };
+    let set_copy = |panel: &Panel, copy: Swatch| {
+        let mut app = panel.app();
+        let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+        doc.swatches.retain(|w| !w.name.starts_with("Black"));
+        doc.swatches.push(copy);
+    };
+    set_copy(&panel, Swatch { paint: Paint::solid(Color::rgb8(0, 0, 255)), ..copy.clone() });
+    panel.frame();
+    assert_eq!(duotones_overprint(&mut panel), [false], "a Black 2 of another color is no copy of the library's ink");
+
+    set_copy(&panel, copy);
+    panel.frame();
+    assert_eq!(duotones_overprint(&mut panel), [true], "the gradient links to the document's copy, Black 2");
+    panel.app().run("swatch.library.add", json!({"library": id, "names": ["Duotone"]})).unwrap();
+    let added = Arc::clone(&panel.app().session.active().unwrap().doc);
+    let Some(Paint::Gradient(g)) = added.swatch("Duotone").map(|w| &w.paint) else { panic!("the gradient is added") };
+    let links: Vec<_> = g.gradient.stops.iter().map(|s| s.swatch.as_deref()).collect();
+    assert_eq!(links, [Some("Warm"), Some("Black 2")], "the added gradient links where its tile shows");
+}
+
+/// A library gradient between "Warm", the library's, and "Warm 2", which the library lacks, shows no overprint when the
+/// document's "Warm 2" is its copy of "Warm": added, both ends link to that one ink.
+#[test]
+fn a_library_panels_gradient_tile_mixes_evenly_between_two_names_of_one_ink() {
+    use crate::tests::panel_harness::{Panel, duotone, duotones_overprint};
+
+    let mut app = app();
+    let [warm, ink, mut ramp] = duotone("Duotone");
+    if let Paint::Gradient(g) = &mut ramp.paint {
+        g.gradient.stops[1].swatch = Some("Warm 2".into());
+    }
+    Arc::make_mut(&mut app.session.active_mut().unwrap().doc).swatches.extend([warm.clone(), ramp]);
+    let data = app.run("swatch.library.save", json!({"names": ["Warm", "Duotone"], "name": "Inks"})).unwrap()["data"].as_str().unwrap().to_owned();
+    let id = app.run("swatch.library.load", json!({"data": data, "name": "inks.vcswatches"})).unwrap()["library"].clone();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("window.swatchLibrary", json!({"library": id})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        let panel = library_panel::last_open(&app.ui).expect("a library panel is open").panel();
+        library_panel::show(app, ui, &panel);
+    });
+    for (paint, overprints) in [(ink.paint, true), (warm.paint.clone(), false)] {
+        {
+            let mut app = panel.app();
+            let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+            doc.swatches.retain(|w| w.name != "Warm 2");
+            doc.swatches.push(Swatch { name: "Warm 2".into(), paint, ..warm.clone() });
+        }
+        panel.frame();
+        assert_eq!(duotones_overprint(&mut panel), [overprints], "Warm 2 is another ink than the library's Warm: {overprints}");
+    }
+    panel.app().run("swatch.library.add", json!({"library": id, "names": ["Duotone"]})).unwrap();
+    let added = Arc::clone(&panel.app().session.active().unwrap().doc);
+    let Some(Paint::Gradient(g)) = added.swatch("Duotone").map(|w| &w.paint) else { panic!("the gradient is added") };
+    let links: Vec<_> = g.gradient.stops.iter().map(|s| s.swatch.as_deref()).collect();
+    assert_eq!(links, [Some("Warm 2"), Some("Warm 2")], "both ends of the added gradient link to the document's copy");
 }
 
 /// The Swatches panel keeps a pattern swatch's image across idle frames and renders it again when the document's
@@ -2962,4 +3021,103 @@ fn the_panel_renders_a_pattern_swatch_again_after_a_color_mode_change() {
     panel.frame();
     panel.frame();
     assert!(renders() > shown, "the swatch is rendered again in the CMYK document");
+}
+
+/// The Swatches panel renders a pattern swatch again when a swatch its gradient links to stops being a spot ink, which
+/// leaves the pattern's art as it was, and keeps the image when another swatch is added.
+#[test]
+fn the_panel_renders_a_pattern_swatch_again_after_its_gradients_spot_ink_changes() {
+    use crate::tests::panel_harness::duotone;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{Appearance, NodeId};
+    let mut app = app();
+    let [warm, ink, duo] = duotone("Duotone");
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let tile = Node::path(NodeId(900), square, Appearance::basic(duo.paint, Paint::None, 0.0));
+    let d = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    d.patterns.push(PatternDef::new("Fade", vec![Arc::new(tile)]));
+    // Few enough swatches that the pattern's tile is in view.
+    d.swatches.retain(|w| w.paint.is_none());
+    d.swatches.extend([warm, ink, Swatch { name: "Fade".into(), paint: pattern_paint("Fade"), global: false, spot: false }]);
+
+    let art = |app: &VectorcraftApp| Arc::as_ptr(&doc(app).pattern("Fade").expect("the pattern").art[0]) as usize;
+    let image = |panel: &Panel| pattern_image(&doc(&panel.app()), "Fade", 24).expect("the pattern draws").pixels;
+    let renders = || PATTERN_RENDERS.with(std::cell::Cell::get);
+    let start = renders();
+    let mut panel = Panel::new(app, show);
+    let settle = |panel: &mut Panel| {
+        panel.frame();
+        panel.frame();
+        renders()
+    };
+    let shown = settle(&mut panel);
+    assert!(shown > start, "the panel renders the pattern swatch");
+    let before = art(&panel.app());
+    let overprinted = image(&panel);
+
+    panel.app().run("swatch.new", json!({"name": "Other", "color": "#00ff00"})).unwrap();
+    assert_eq!(settle(&mut panel), shown, "a swatch the pattern does not use leaves its image");
+
+    panel.app().run("swatch.edit", json!({"name": "Ink", "spot": false})).unwrap();
+    assert_eq!(art(&panel.app()), before, "the pattern keeps its art");
+    assert_ne!(image(&panel), overprinted, "a spot ink and a process color mix evenly");
+    assert!(settle(&mut panel) > shown, "the swatch is rendered again once Ink is a process color");
+}
+
+/// A pattern swatch's cache key follows the swatches a gradient links to, in the pattern's own art and in a pattern or
+/// symbol the art shows, and the definitions of those. A pattern that uses none of them keeps its key, and what the art
+/// uses is worked out once for a document version.
+#[test]
+fn a_pattern_swatch_is_keyed_by_what_its_art_uses() {
+    use crate::tests::panel_harness::duotone;
+    use vectorcraft_doc::pattern::{PatternDef, pattern_paint};
+    use vectorcraft_doc::{Appearance, NodeId, NodeKind, Symbol};
+    let [warm, ink, duo] = duotone("Duotone");
+    let square = |id: u64, fill: Paint| {
+        let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        Arc::new(Node::path(NodeId(id), path, Appearance::basic(fill, Paint::None, 0.0)))
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.swatches.extend([warm, ink]);
+    d.symbols.push(Symbol { name: "Badge".into(), art: square(900, duo.paint.clone()), dynamic: false });
+    let badge = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+    d.patterns.push(PatternDef::new("Fade", vec![square(902, duo.paint)]));
+    d.patterns.push(PatternDef::new("Nested", vec![square(903, pattern_paint("Fade"))]));
+    d.patterns.push(PatternDef::new("Badges", vec![Arc::new(badge)]));
+    d.patterns.push(PatternDef::new("Plain", vec![square(904, Paint::solid(Color::BLACK))]));
+
+    let cms = vectorcraft_color::cms::active();
+    let changed = |other: &Document| -> Vec<&'static str> {
+        let (d, other) = (Arc::new(d.clone()), Arc::new(other.clone()));
+        let key = |d: &Arc<Document>, name: &str| pattern_key(d, &cms, name, 24).expect("a key").0;
+        ["Fade", "Nested", "Badges", "Plain"].into_iter().filter(|&name| key(&d, name) != key(&other, name)).collect()
+    };
+    assert!(changed(&d.clone()).is_empty(), "the same document gives the same keys");
+
+    let mut process = d.clone();
+    process.swatch_mut("Ink").unwrap().spot = false;
+    assert_eq!(changed(&process), ["Fade", "Nested", "Badges"], "a swatch that stops being a spot ink");
+
+    let mut spaced = d.clone();
+    spaced.patterns.iter_mut().filter(|p| p.name == "Fade").for_each(|p| p.tile = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0));
+    assert_eq!(changed(&spaced), ["Fade", "Nested"], "a pattern's larger tile");
+
+    let mut redrawn = d.clone();
+    redrawn.symbols.iter_mut().filter(|s| s.name == "Badge").for_each(|s| s.art = square(905, Paint::solid(Color::BLACK)));
+    assert_eq!(changed(&redrawn), ["Badges"], "a symbol's new art");
+
+    let mut sliced = d.clone();
+    sliced.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    assert_eq!(changed(&sliced), ["Badges"], "a symbol's 9-slice guides");
+
+    let mut resized = d.clone();
+    resized.unknown.insert(vectorcraft_doc::SYMBOL_SIZES.into(), json!({"Badge": [40.0, 10.0]}));
+    assert_eq!(changed(&resized), ["Badges"], "a symbol's natural size");
+
+    let mut version = Arc::new(d);
+    let uses = |d: &Arc<Document>| pattern_key(d, &cms, "Fade", 24).expect("a key").1;
+    let first = uses(&version);
+    assert!(Rc::ptr_eq(&first, &uses(&version)), "worked out once for the version");
+    Arc::make_mut(&mut version).swatch_mut("Ink").unwrap().spot = false;
+    assert_ne!(uses(&version).deps.key, first.deps.key, "and again for an edited one");
 }
