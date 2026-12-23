@@ -436,13 +436,14 @@ impl Renderer {
     /// of objects that hold a placed document or a symbol instance. Drop the bounds of objects
     /// that hold type, a placed document or a symbol instance when the fonts have changed
     /// ([`vectorcraft_text::layout_inputs`]): they measured the art shown before. The same rules
-    /// apply to bounds kept for a pass over artboards.
+    /// apply to bounds kept for a pass over artboards, except that [`Self::let_go_of_pass_brush_art`]
+    /// drops all of those that hold brush art.
     pub(crate) fn check_reads_and_fonts(&mut self) {
         let reads = vectorcraft_doc::placed_document::reads_revision();
         if reads != self.placed_reads {
             self.placed_reads = reads;
             self.pass_bounds.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
-            self.pass_pieces.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.geom.retain(|_, e| !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
             self.forget_wide_layers(|n| crate::holds_placed_document(n) || holds_instance(n));
@@ -452,11 +453,19 @@ impl Renderer {
         if fonts != self.layout_fonts {
             self.layout_fonts = fonts;
             self.pass_bounds.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
-            self.pass_pieces.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
+            self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !crate::holds_type(&e.0) && !crate::holds_placed_document(&e.0) && !holds_instance(&e.0));
             self.geom.retain(|_, e| !crate::holds_type(&e.node) && !crate::holds_placed_document(&e.node) && !holds_instance(&e.node));
             self.forget_wide_layers(|n| crate::holds_type(n) || crate::holds_placed_document(n) || holds_instance(n));
         }
+    }
+
+    /// Drop the bounds kept for a pass over artboards that hold brush art. An object names its
+    /// brushes and does not hold their art, so nothing in it tells whether that art shows a placed
+    /// document, type or a plug-in effect.
+    fn let_go_of_pass_brush_art(&mut self) {
+        self.pass_pieces.clear();
+        self.pass_brushes.clear();
     }
 
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
@@ -544,7 +553,8 @@ impl Renderer {
     /// objects that have a plug-in effect or hold one. Rasters of raster effects and evaluations of live objects hold
     /// the revision in their keys when what they draw has a plug-in effect (`fx::Inputs`,
     /// `live::resources_key`). Bounds kept for a pass over artboards are dropped for objects that
-    /// hold a plug-in effect, a symbol instance or a placed document.
+    /// hold a plug-in effect, a symbol instance or a placed document, and all of those that hold
+    /// brush art are dropped ([`Self::let_go_of_pass_brush_art`]).
     ///
     /// The same caches are dropped when a live-effect plug-in that paints its pieces is installed
     /// and the names of `doc`'s swatches or patterns have changed since the last check: whether its
@@ -565,7 +575,7 @@ impl Renderer {
         }
         if stale {
             self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
-            self.pass_pieces.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
+            self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0));

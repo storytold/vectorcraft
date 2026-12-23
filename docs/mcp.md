@@ -2819,8 +2819,12 @@ Omitted options use the dialog defaults. Nonpositive resolutions are rejected wh
 Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true` writes one file per artboard (all,
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an
 SVG writes one file per artboard of a `range`); `useArtboards: false` exports the bounds of the visible art with what
-its effects paint, the effects of groups, type and images included. `artboard.fitToArt` measures the art the same
-way. `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
+its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included. An SVG
+of a document without artboards and `clipboard.exportSvg` are sized the same way. Of these, an SVG that keeps
+hidden art (`hiddenLayers: true`) is large enough for that art too. An SVG of an artboard is the artboard's size, so
+hidden art outside it is outside the SVG's viewport.
+`artboard.fitToArt` measures each object the same way, brush art included.
+`document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
 art's bounds is measured without what the plot leaves out: non-printing layers, objects at 0% opacity, placed images,
@@ -2831,7 +2835,9 @@ else is left out. In the art of a dynamic symbol, an object that an instance's f
 the plot draw is measured. The art of an instance that goes through 9-slice guides is placed through them first, and
 such objects are then left out of the placed art.
 A document whose only visible art is left out is refused, and Export As refuses an HP-GL plot of it before the save
-dialog. A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
+dialog. An HP-GL plot follows the paths of brushed strokes. DXF and DWG use the region to set the drawing's origin
+and omit objects wholly outside it. All three measure the art or selection by its plain paths and strokes.
+A PDF of that page, from either command, carries no Preserve Editing data; when Preserve Editing is on (as it
 is in VectorCraft Default), the export comes back with a warning that says so. A `.ai` export with
 `useArtboards: false` writes that one page too, without the native document and without the editing copy for other
 apps (`editingData`), and always comes back with the warning `Preserve editing was left out: an .ai file of the art's
@@ -14715,13 +14721,14 @@ starts the tool on it. When a later step of the batch chooses the tool's artboar
 tool then has active becomes the active one.
 
 `artboard.fitToArt {index? | indices?}` (Object › Artboards › Fit to Artwork Bounds) fits each artboard it names to
-the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes and with the
-effects on paths, compound paths and symbol instances. The Pathfinder effect of a layer, and every effect of a clipping
-layer, is measured without the layer's template sublayers, as an export draws it. An object counts for every artboard
-its bounds overlap, also when it reaches past the artboard's edge, and a group or a clipping layer counts whole. An
-artboard with no art on it, or a locked one, keeps its size and place. The call fails with `the artboard is locked`
-when every artboard it names is locked, and with `no artwork` when none of the others has art. When every artboard
-already fits its art, no undo step is recorded.
+the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes, with the brush
+art of brushed strokes and with the effects on paths, compound paths and symbol instances. The Pathfinder effect of a
+layer, and every effect of a clipping layer, is measured without the layer's template sublayers, as an export draws it.
+An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
+art is on the artboard, and a group or a clipping layer counts whole. Each contour of a path that a layer's Pathfinder
+effect makes counts alone. An artboard with no art on it, or a locked one, keeps its size and place. The call fails
+with `the artboard is locked` when every artboard it names is locked, and with `no artwork` when none of the others has
+art. When every artboard already fits its art, no undo step is recorded.
 `artboard.fitToSelection {index?}` (Object › Artboards › Fit to Selected Art) fits artboard `index` to the selected
 art. Both commands take 0-based indexes and resize the first artboard when the call names none. The desktop app adds
 the selected artboards (those the Artboard tool has selected, else the active one) as `indices` to the
@@ -14866,7 +14873,10 @@ With Use Preview Bounds off, these commands measure the paths. The three Align c
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
 Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
-inner lobes, so a crop can have empty space where a lobe was left out.
+inner lobes, so a crop can have empty space where a lobe was left out. Fit to Artwork Bounds and the crop of an export
+also hold the brush art of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of
+up to 4,096 symbol instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art
+of the rest from their sources, so a brush with random variation can paint past the crop there.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -18098,7 +18108,8 @@ Batch exports (#1935):
 
 `document.exportEps` (also `document.export` / `export` with format `eps`) writes Encapsulated PostScript: a DSC header
 (`%!PS-Adobe-3.0 EPSF-3.0`, `%%BoundingBox`, `%%HiResBoundingBox`, `%%LanguageLevel`, spot colours as
-`%%DocumentCustomColors`), then the page. Without `useArtboards` the file covers the visible art, its bounding box y up
+`%%DocumentCustomColors`), then the page. Without `useArtboards` the file covers the visible art, brush art included
+(estimated past 4,096 placements, as the crop of Export Selection is), its bounding box y up
 from the first artboard's bottom-left corner; `useArtboards: true` (or `range`, `artboards`, `artboard`) writes one file
 per artboard, `{stem}_{artboard}.eps`, each bounded by its artboard. When it writes two or more artboards, it also
 writes a central file first under the path's own name, `{stem}.eps`: the whole document, bounded by the visible art as
@@ -19275,7 +19286,8 @@ fill as `background-color` or a `linear-gradient()`/`radial-gradient()`, its str
 `text-shadow`) and blur (`filter`). Layers and plain groups stand for what they hold. Properties SVG export writes too
 (font, spacing, opacity, blend mode, colours, gradient stops) read exactly as in its style sheets. Each rule in `rules`
 says when CSS can't describe the art exactly (`unsupported`: other shapes, images, patterns, live effects…); it is then
-written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. `units` is `px` (1 px per
+written as its box, or with `rasterize: true` as `background-image: url(<class>.png)`. For rasterized art the rule's
+position and size are those of the picture, effects and brush art included. `units` is `px` (1 px per
 point, as in SVG export), `pt`, `mm`, `cm` or `in`; `unnamed: false` leaves out unnamed objects (counted in
 `skipped`). `css.generate` does the same for the whole document, and `css.export {path?, scope?: selection|all}`
 writes the `.css` file with the PNGs of rasterized art next to it (no path: `data` and `images` as base64). A left-out

@@ -23,7 +23,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "useArtboards",
         ty: "boolean",
         default: "true",
-        description: "false: one SVG of the bounds of all art instead of artboards (several artboards write one file each; a named artboard's file holds only the art over it)",
+        description: "false: one SVG of the bounds of all art, its brush art and effects included, instead of artboards (several artboards write one file each; a named artboard's file holds only the art over it)",
     },
     FormatOption {
         name: "styling",
@@ -204,6 +204,21 @@ fn native_attachment(doc: &Document) -> Vec<u8> {
     vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false)
 }
 
+/// The page of an SVG of `doc` without an artboard: what its visible art draws, brush art and
+/// effects included ([`super::export_art_bounds`]), and with `hidden` the hidden art the file keeps,
+/// measured as if it were shown. Type is measured in the document's own composite fonts, as the
+/// writer draws it. `None` when there is no such art.
+pub(crate) fn art_page_bounds(doc: &Document, hidden: bool) -> Option<craft_geom::Rect> {
+    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&doc.composite_fonts);
+    let is_hidden = |n: &Node| !n.visible;
+    if hidden && doc.any_node(is_hidden) {
+        let mut shown = doc.clone();
+        shown.edit_nodes_where(is_hidden, |n| n.visible = true);
+        return super::export_art_bounds(&shown, "svg");
+    }
+    super::export_art_bounds(doc, "svg")
+}
+
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
 /// link to and the writer's warnings.
 pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase<'_>) -> Result<Encoded, String> {
@@ -318,7 +333,8 @@ fn encode_flattening(
     for artboard in boards {
         // A chosen artboard's file holds the art over it (#550) and is named after it (#3544).
         let over = artboard.filter(|_| chosen).and_then(|b| doc.artboards.get(b)).map(|a| super::export::art_over(doc, a.rect, &mut renderer));
-        let file = ExportOptions { artboard, artboard_title: chosen, ..opts.clone() };
+        let art_bounds = if artboard.is_none() { without_lobe_fallback(|| art_page_bounds(doc, opts.hidden_layers)) } else { None };
+        let file = ExportOptions { artboard, art_bounds, artboard_title: chosen, ..opts.clone() };
         let mut out = vectorcraft_svg::export_full_observing_image_sources(over.as_ref().unwrap_or(doc), &file, native.as_deref(), observer);
         let bytes = out.take_bytes();
         for l in out.linked {

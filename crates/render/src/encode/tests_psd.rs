@@ -291,6 +291,27 @@ fn guides_are_not_layers() {
     assert_eq!(parse(&export(&b.build(), &o)).count, -3, "the group and the square");
 }
 
+/// The layer of a brushed stroke holds all of its brush art: a 1 pt line from 50, 40 to 50, 60 whose
+/// 20 pt nib paints from 40, 30 to 60, 70.
+#[test]
+fn a_layer_holds_the_brush_art_of_its_strokes() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut lib = vectorcraft_brush::library(&d);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    c.size = 20.0;
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, vectorcraft_color::Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let line = craft_geom::shapes::line((50.0, 40.0).into(), (50.0, 60.0).into());
+    let (id, layer) = (d.alloc_id(), d.layers[0].id);
+    d.insert(Some(layer), 0, Node::path(id, line, look)).unwrap();
+    let f = export(&d, &opts(PsdOptions::default()));
+    let rect = parse(&f).records[0].rect;
+    assert!(rect.iter().zip([30, 40, 70, 60]).all(|(got, want)| (got - want).abs() <= 1), "{rect:?}");
+}
+
 /// Ruler guides on a layer and a sublayer change nothing in the export: the same file with and
 /// without Maximum Editability, the same drawn bounds and the same cached size of each layer.
 #[test]

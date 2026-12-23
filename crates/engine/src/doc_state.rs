@@ -871,10 +871,9 @@ impl DocState {
     }
     /// [`Self::any_art_to_fit`], measured now, without template sublayers as the fit measures it.
     fn measure_art_to_fit(&self, indices: &[usize]) -> bool {
-        // One renderer measures every artboard: each object once.
-        let mut r = vectorcraft_render::Renderer::new();
         let art = self.doc.without_template_sublayers();
-        indices.iter().filter_map(|i| art.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&art, a.rect).is_some())
+        let unlocked = indices.iter().filter_map(|i| art.artboards.get(*i)).filter(|a| !a.locked);
+        vectorcraft_render::encode::has_art_on_any(&art, unlocked.map(|a| a.rect))
     }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
     /// are not edits to save don't count, [`DocState::same_content`]).

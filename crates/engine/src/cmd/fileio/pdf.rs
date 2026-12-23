@@ -353,7 +353,8 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(D
     let keeps = set.include_non_printing || set.create_layers;
     // The bounds leave template sublayers out of a layer's own fills, strokes and effects, so the
     // page, which carries no editing data, does too.
-    super::encode::art_page(cmd, &doc.without_template_sublayers(), p, |l| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. }))
+    let doc = &*doc.without_template_sublayers();
+    super::encode::art_page(cmd, "pdf", doc, p, |l| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. }))
 }
 
 /// The warning for a PDF/X file that leaves out the document's bleed

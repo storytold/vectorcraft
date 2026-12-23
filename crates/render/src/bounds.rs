@@ -28,6 +28,13 @@ pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     effect_bounds_with(symbols, n, None, None)
 }
 
+/// [`effect_bounds`] of `n` grown to the brush art its brushed strokes draw, and to that of the
+/// objects, symbol instances and placed documents in it: what an export crops to so that it holds
+/// all of `n`.
+pub fn output_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    craft_geom::union_opt(effect_bounds(symbols, n), fx::brush_art_bounds(symbols, n))
+}
+
 impl crate::Renderer {
     /// [`effect_bounds`] of `n`, its 3D art measured as this renderer draws and keeps it
     /// (`Renderer::bounds_of`): a pass that measures the same objects again, over each
