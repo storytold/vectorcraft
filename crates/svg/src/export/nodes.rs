@@ -1591,6 +1591,14 @@ impl Writer<'_> {
         Some((elements.iter().map(|c| widen(c).map_or_else(|| (*c).clone(), std::sync::Arc::new)).collect(), translucent))
     }
 
+    /// The decimal places for the pieces of a bent image written in a user space that `placed` puts
+    /// on the page. Enlarged, they keep the page's precision, or their overlap could be rounded
+    /// away.
+    pub(super) fn placed_decimals(&self, placed: Affine) -> u8 {
+        let extra = (vectorcraft_doc::image_quad::max_stretch(placed).log10() - 1e-9).ceil().clamp(0.0, 6.0) as u8;
+        self.decimals.max(self.opts.decimals.saturating_add(extra))
+    }
+
     /// The pieces of a partly transparent mesh-warped image (`elements`) as the elements of a
     /// knockout group ([`vectorcraft_effects::warp_pieces_translucent`]). Each piece is drawn
     /// through one mask of where the pieces above it that reach it don't cover
@@ -1989,9 +1997,10 @@ impl Writer<'_> {
         let own_placement = def.warp_pieces && !keeps_page_axes(placed);
         if own_placement {
             let [a, b, c, d, ..] = placed.as_coeffs();
-            // Rounded, so that transforms composed in another order give the same def.
-            let least = [a, b, c, d].iter().fold(0.0_f64, |m, v| m.max(v.abs())) * 1e-9;
-            let own = Some([a, b, c, d].map(|v| if v.abs() > least { (v as f32).to_bits() } else { 0 }));
+            // Rounded, so that transforms composed in another order give the same def. What is as good
+            // as zero is measured against the same axis's other part: the axes can differ in scale.
+            let rounded = |v: f64, other: f64| if v.abs() > other.abs() * 1e-9 { (v as f32).to_bits() } else { 0 };
+            let own = Some([rounded(a, b), rounded(b, a), rounded(c, d), rounded(d, c)]);
             let known = def.written.contains_key(&own);
             if known || self.placed_symbols < MAX_PLACED_SYMBOLS {
                 self.placed_symbols += u32::from(!known);
@@ -2028,10 +2037,8 @@ impl Writer<'_> {
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let saved_outer_xf = std::mem::replace(&mut self.outer_xf, def_xf);
-        // An enlarged def keeps the page's precision, or its overlap could be rounded away.
-        let extra = (vectorcraft_doc::image_quad::max_stretch(def_xf).log10() - 1e-9).ceil().clamp(0.0, 6.0) as u8;
         let saved_decimals = self.decimals;
-        self.decimals = saved_decimals.max(self.opts.decimals.saturating_add(extra));
+        self.decimals = self.placed_decimals(def_xf);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
