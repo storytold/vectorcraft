@@ -248,7 +248,7 @@ fn same_state(m: &[u8], t: &TestFn, list: &str, (check, count): (&MacroCall, &st
     let (check_first, a, b) = (check.at <= compared.at, (check, count), (compared, chain));
     let ((first, first_read), (last, last_read)) = if check_first { (a, b) } else { (b, a) };
     // The message runs only when the assertion fails.
-    let end = |a: &MacroCall, args: usize| a.args.iter().take(args).last().map_or(a.at, |arg| arg.1) - start;
+    let end = |a: &MacroCall, args: usize| a.args[..args.min(a.args.len())].last().map_or(a.at, |arg| arg.1) - start;
     let operands = |a: &MacroCall| (a.at - start, end(a, if a.name.ends_with("assert") { 1 } else { 2 }));
     // An operand can change the list after the first assertion reads it (`{ got.push(1); 2 }`), or
     // before the last one does.
