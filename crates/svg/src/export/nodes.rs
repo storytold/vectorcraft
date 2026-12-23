@@ -1328,6 +1328,7 @@ impl Writer<'_> {
     /// same look for Normal blending). The masks share one copy of each element's knockout shape,
     /// and the elements stay siblings however many there are. A group whose masks would hold more
     /// than [`MAX_KNOCKOUT_MASK_SHAPES`] shapes is written as a plain group, with a warning.
+    /// Hidden members that the options keep are written in their place and knock out nothing.
     pub(super) fn children(&mut self, children: &[std::sync::Arc<Node>]) {
         if self.knockout && self.tiny() {
             self.warn(TINY_MASKS);
@@ -1339,31 +1340,23 @@ impl Writer<'_> {
             return;
         }
         let elements = Node::knockout_elements(children);
+        let mut hidden = self.kept_hidden(children);
         if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
             let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
             if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
-                return self.warp_pieces(&elements);
+                return self.warp_pieces(&elements, hidden);
             }
-            for c in elements {
-                self.node(c);
-            }
-            return;
+            return self.plain_elements(&elements, hidden);
         }
         // Where every element over another covers it fully, drawing them in order knocks out as
         // much: the masks would only add seams along the shapes' antialiased edges.
         if elements.iter().skip(1).all(|c| paints_opaque(c)) {
-            for c in elements {
-                self.node(c);
-            }
-            return;
+            return self.plain_elements(&elements, hidden);
         }
         let all: Vec<&Node> = elements.iter().map(|c| &***c).collect();
         let Some(above) = self.knockout_masks(&all) else {
             self.warn(KNOCKOUT_SIZE);
-            for c in elements {
-                self.node(c);
-            }
-            return;
+            return self.plain_elements(&elements, hidden);
         };
         // The elements are written first, in paint order, so that each shape copies an element
         // with the symbol art count the element itself was written with
@@ -1395,7 +1388,8 @@ impl Writer<'_> {
             };
             above.iter().map(mask).collect()
         });
-        for ((c, mid), (_, body, _)) in elements.iter().zip(&masks.ids).zip(written) {
+        for (i, ((c, mid), (_, body, _))) in elements.iter().zip(&masks.ids).zip(written).enumerate() {
+            self.hidden_up_to(&mut hidden, i);
             let Some(mid) = mid else {
                 self.body.push_str(&body);
                 continue;
@@ -1409,6 +1403,43 @@ impl Writer<'_> {
             self.body.push_str(&body);
             self.line("</g>");
         }
+        self.hidden_up_to(&mut hidden, elements.len());
+    }
+
+    /// The hidden members of a knockout group made of `children` that the options keep, bottom
+    /// first, each with the number of the group's elements ([`Node::knockout_elements`]) below it.
+    fn kept_hidden<'n>(&self, children: &'n [std::sync::Arc<Node>]) -> VecDeque<(usize, &'n Node)> {
+        fn push<'n>(children: &'n [std::sync::Arc<Node>], elements: &mut usize, out: &mut VecDeque<(usize, &'n Node)>) {
+            for c in children.iter().filter(|c| !c.is_ruler_guide()) {
+                match c.children() {
+                    _ if !c.visible => out.push_back((*elements, c)),
+                    Some(ch) if c.passes_knockout_through() => push(ch, elements, out),
+                    _ => *elements += 1,
+                }
+            }
+        }
+        let mut out = VecDeque::new();
+        if self.opts.hidden_layers {
+            push(children, &mut 0, &mut out);
+        }
+        out
+    }
+
+    /// Writes the members from `hidden` ([`Self::kept_hidden`]) that have at most `elements`
+    /// elements below them, and takes them out of it.
+    fn hidden_up_to(&mut self, hidden: &mut VecDeque<(usize, &Node)>, elements: usize) {
+        while let Some((_, n)) = hidden.pop_front_if(|(below, _)| *below <= elements) {
+            self.node(n);
+        }
+    }
+
+    /// The `elements` of a knockout group and its `hidden` members, in order and without masks.
+    fn plain_elements(&mut self, elements: &[&std::sync::Arc<Node>], mut hidden: VecDeque<(usize, &Node)>) {
+        for (i, c) in elements.iter().enumerate() {
+            self.hidden_up_to(&mut hidden, i);
+            self.node(c);
+        }
+        self.hidden_up_to(&mut hidden, elements.len());
     }
 
     /// For each element of a knockout group, the indices of the elements above it whose painted
@@ -1504,8 +1535,9 @@ impl Writer<'_> {
     /// (their triangles, [`vectorcraft_effects::knockout_silhouette`], black over white):
     /// only neighbors overlap, so each mask holds a few triangles and no mask nests in another.
     /// A piece above that overlaps it only over opaque pixels ([`vectorcraft_effects::WarpSeams`])
-    /// is left out of its mask.
-    fn warp_pieces(&mut self, elements: &[&std::sync::Arc<Node>]) {
+    /// is left out of its mask. The `hidden` pieces ([`Self::kept_hidden`]) are written in their
+    /// place.
+    fn warp_pieces(&mut self, elements: &[&std::sync::Arc<Node>], mut hidden: VecDeque<(usize, &Node)>) {
         // Each piece's triangle and its box: a piece paints inside its triangle only.
         let silhouette = |c: &Node| {
             let b = c.knockout_outline()?.geometric_bounds()?;
@@ -1515,6 +1547,7 @@ impl Writer<'_> {
         let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
         let seams = vectorcraft_effects::WarpSeams::new(self.doc, &pieces);
         for (i, c) in elements.iter().enumerate() {
+            self.hidden_up_to(&mut hidden, i);
             let Some((own, reach)) = &silhouettes[i] else { continue };
             let reach = reach.inflate(1.0, 1.0);
             let overlaps = |b: &Rect| b.x0 <= reach.x1 && reach.x0 <= b.x1 && b.y0 <= reach.y1 && reach.y0 <= b.y1;
@@ -1546,6 +1579,7 @@ impl Writer<'_> {
             self.depth -= 1;
             self.line("</g>");
         }
+        self.hidden_up_to(&mut hidden, elements.len());
     }
 
     /// An object, inside `<a>` when it links to a URL (Attributes panel).
