@@ -111,22 +111,39 @@ pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
     false
 }
 
+/// Where the lines of `text` that end before the bytes `ends` end without the spaces they wrap at,
+/// read in one pass over the text. None when the ends are out of order or not in the text.
+fn ink_ends(text: &str, ends: impl Iterator<Item = usize>) -> Option<Vec<usize>> {
+    let (mut from, mut ink) = (0, 0);
+    ends.map(|end| {
+        let line = text.get(from..end)?.trim_end();
+        if !line.is_empty() {
+            ink = from + line.len();
+        }
+        from = end;
+        Some(ink)
+    })
+    .collect()
+}
+
 /// Area type that keeps the lines its file laid it out in ([`vectorcraft_doc::SourceLines`]) and is
 /// set in the Every-line Composer: takes the Single-line Composer when that finds more of those
 /// breaks, at least half of them, so that the lines an edit doesn't reach stay where they are.
-/// Whether it did. Its wrap objects and fonts must be settled.
+/// Whether it did. Its wrap objects and fonts must be settled. Type with right-to-left text or a
+/// Mojikumi set of its own is left as it is: it doesn't keep its file's lines.
 pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
-    use vectorcraft_doc::Composer;
+    use vectorcraft_doc::{Composer, ParaDirection::RightToLeft};
     let Some(lines) = t.source_lines_in_use() else { return false };
-    if t.para_styles().any(|p| p.composer != Composer::EveryLine) {
+    if t.para_styles().any(|p| p.composer != Composer::EveryLine || p.direction == Some(RightToLeft) || p.mojikumi_set.is_some())
+        || t.runs.iter().any(|r| r.style.char_direction == Some(RightToLeft) || r.text.contains(super::starts_bidi))
+    {
         return false;
     }
     let text = t.plain_text();
-    // A line's end without the spaces it wraps at.
-    let ink = |end: usize| text.get(..end).map_or(0, |line| line.trim_end().len());
     let forced = |end: usize| matches!(text.get(end..).and_then(|rest| rest.chars().next()), None | Some('\n' | '\u{2028}'));
-    let mut wraps: Vec<usize> = lines.ends.iter().map(|&end| ink(end)).filter(|&end| !forced(end)).collect();
+    let Some(mut wraps) = ink_ends(&text, lines.ends.iter().copied()) else { return false };
     wraps.dedup();
+    wraps.retain(|&end| !forced(end));
     if wraps.is_empty() {
         return false;
     }
@@ -137,7 +154,8 @@ pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
     probe.edit_paras(None, |p| p.right_indent -= slack);
     let found = |composer| {
         let laid = layout_with(db, &probe, &LayoutOptions { composer: Some(composer), ..object_options(&probe, false) });
-        laid.lines.iter().filter(|l| wraps.binary_search(&ink(l.end)).is_ok()).count()
+        let ends = ink_ends(&text, laid.lines.iter().map(|l| l.end)).unwrap_or_default();
+        ends.iter().filter(|end| wraps.binary_search(end).is_ok()).count()
     };
     let single = found(Composer::SingleLine);
     if single * 2 < wraps.len() || single <= found(Composer::EveryLine) {

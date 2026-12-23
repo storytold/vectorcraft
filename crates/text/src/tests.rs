@@ -912,6 +912,32 @@ fn type_from_a_file_takes_the_composer_that_finds_its_lines() {
     assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
 }
 
+/// Type with right-to-left text doesn't keep its file's lines, so it keeps its composer too.
+#[test]
+fn right_to_left_type_from_a_file_keeps_its_composer() {
+    use vectorcraft_doc::ParaDirection::RightToLeft;
+    let sets: [fn(&mut TextObject); 3] = [
+        |t| t.para.direction = Some(RightToLeft),
+        |t| t.runs[0].style.char_direction = Some(RightToLeft),
+        |t| t.runs[0].text.insert_str(0, "\u{5d0} "),
+    ];
+    for (k, set) in sets.into_iter().enumerate() {
+        let with = |width: f64, composer| {
+            let mut t = from_file(width, vec![], vec![]);
+            set(&mut t);
+            t.para.composer = composer;
+            t
+        };
+        let (mut t, single) = (150..260)
+            .map(|w| (with(f64::from(w), Composer::EveryLine), line_ends(&with(f64::from(w), Composer::SingleLine))))
+            .find(|(t, single)| *single != line_ends(t))
+            .expect("a width the composers differ at");
+        t.keep_source_lines(single, vec![]);
+        assert!(t.source_lines_in_use().is_some());
+        assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine, "{k}");
+    }
+}
+
 /// A source that sets a last line whose descent passes its frame's bottom: the frame grows from its
 /// bottom by its lines' deepest descent plus 0.05 pt, so that line shows, and only as many lines as
 /// the source has.
