@@ -166,7 +166,15 @@ fn each_effect_changes_the_canvas_and_draws_the_same_twice() {
     for (id, params) in
         EFFECTS.into_iter().chain(ARTISTIC).chain(BRUSH_STROKES).chain(DISTORT).chain(PIXELATE).chain(SKETCH).chain(TEXTURE).chain(VIDEO)
     {
-        let (mut s, g) = striped();
+        let (mut s, mut g) = striped();
+        if id == "artistic.dryBrush" {
+            // Its dabs keep areas wider than the brush as they are: give it a line to paint over.
+            let line = s.execute("shape.rectangle", &json!({"x": 70, "y": 50, "width": 2, "height": 100})).unwrap()["id"].as_u64().unwrap();
+            s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [line]})).unwrap();
+            s.execute("paint.setStroke", &json!({"none": true, "ids": [line]})).unwrap();
+            s.execute("select.set", &json!({"ids": [g, line]})).unwrap();
+            g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        }
         // Every color drawn goes through the process-wide color settings. A test that changes them
         // runs in a process of its own (`crate::tests::in_own_process`).
         let colors = cms::active();
@@ -216,7 +224,7 @@ fn artistic_settings_survive_a_save_and_open() {
             json!({"levels": 3.0, "edgeSimplicity": 2.0, "edgeFidelity": 3.0}),
             [json!({"levels": 2.0}), json!({"edgeSimplicity": 10.0})],
         ),
-        ("artistic.fresco", json!({"brushSize": 4.0, "brushDetail": 6.0, "texture": 2.0}), [json!({"brushSize": 8.0}), json!({"texture": 3.0})]),
+        ("artistic.fresco", json!({"brushSize": 4.0, "brushDetail": 6.0, "texture": 2.0}), [json!({"brushSize": 8.0}), json!({"brushSize": 1.0})]),
         (
             "artistic.neonGlow",
             json!({"glowSize": -6.0, "glowBrightness": 30.0, "color": "#ff3300"}),

@@ -393,18 +393,14 @@ fn hand_drawn() -> Vec<GraphicStyle> {
 }
 
 /// Painted and Sketched: one catalog paint or sketch effect over the whole appearance, so it
-/// repaints the fill and the stroke together (watercolor, dry brush, pastels, charcoal and ink).
+/// repaints the fill and the stroke together (sponge, bristles, pastels, charcoal and ink).
 fn painted_sketched() -> Vec<GraphicStyle> {
     vec![
-        style(
-            "Washed Blue",
-            vec![F(fill("#8ab9c9"))],
-            vec![fx("artistic.watercolor", json!({"brushDetail": 8.0, "shadowIntensity": 2.0, "texture": 2.0}))],
-        ),
+        style("Washed Blue", vec![F(fill("#8ab9c9"))], vec![fx("artistic.sponge", json!({"brushSize": 4.0, "definition": 6.0, "smoothness": 5.0}))]),
         style(
             "Bristle Ochre",
-            vec![F(fill("#c4975a")), S(stroke("#76533d", 1.0))],
-            vec![fx("artistic.dryBrush", json!({"brushSize": 4.0, "brushDetail": 7.0, "texture": 2.0}))],
+            vec![F(fill("#c4975a"))],
+            vec![fx("artistic.paintDaubs", json!({"brushSize": 8.0, "sharpness": 7.0, "brushType": "lightRough"}))],
         ),
         style(
             "Pastel Heather",
@@ -833,8 +829,8 @@ mod tests {
         assert_eq!(
             effects,
             [
-                "artistic.watercolor",
-                "artistic.dryBrush",
+                "artistic.sponge",
+                "artistic.paintDaubs",
                 "artistic.roughPastels",
                 "sketch.charcoal",
                 "brushStrokes.inkOutlines",
