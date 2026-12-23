@@ -313,12 +313,20 @@ impl GlobalAdjust {
         self.amounts().iter().all(|v| *v == 0.0)
     }
 
-    /// `c` with the adjustment, in `c`'s model; `c` itself when [`GlobalAdjust::is_identity`].
+    /// `c` with the adjustment, in `c`'s model; `c` itself when [`GlobalAdjust::is_identity`] or
+    /// when the result is the same color as `c` but for rounding (as [`ColorKey`]s), such as a color
+    /// at full brightness made brighter.
     pub fn apply(&self, c: Color) -> Color {
-        let [sat, bri, temp, lum] = self.amounts();
-        if [sat, bri, temp, lum].iter().all(|v| *v == 0.0) {
+        if self.is_identity() {
             return c;
         }
+        let new = self.adjusted(c);
+        if same_color(new, c) && clamped(c) == c { c } else { new }
+    }
+
+    /// `c` after the four steps, which convert it to HSB, display RGB or Lab and back.
+    fn adjusted(&self, c: Color) -> Color {
+        let [sat, bri, temp, lum] = self.amounts();
         // `v` moved the share `a` of the way to `top` (a > 0) or to 0 (a < 0).
         let toward = |v: f32, a: f32, top: f32| if a >= 0.0 { v + (top - v) * a } else { v * (1.0 + a) };
         // The display color through the first three steps, which is converted once, at the end.
@@ -355,8 +363,8 @@ fn clamped(c: Color) -> Color {
 const MEAN_L_SLACK: f32 = 0.05;
 
 /// One row of Recolor Artwork prepared for mapping: its current colours take `to` by `method`.
-/// While the new color is the row's key color, its tints (Preserve Tints and Scale Tints) and its
-/// other hues (Hue Shift) stay exactly as they are.
+/// While the new color is the row's key color, that color keeps its color key, and its tints
+/// (Preserve Tints and Scale Tints) and its other hues (Hue Shift) stay exactly as they are.
 #[derive(Clone, Copy, Debug)]
 pub struct RowMap {
     method: Method,
@@ -427,10 +435,11 @@ impl RowMap {
         if same_color(c, self.key) { 1.0 } else { tint_of(c, self.key) }
     }
 
-    /// How much lighter (in Lab L) `c` is than the row's average, below 0 when it is darker.
+    /// How much lighter (in Lab L) `c` is than the row's average, below 0 when it is darker. The key
+    /// color counts as the average while it is the new color, which leaves it as it is.
     fn lighter(&self, c: Color) -> f32 {
         let d = c.to_lab().l - self.mean_l;
-        if d.abs() <= MEAN_L_SLACK { 0.0 } else { d }
+        if d.abs() <= MEAN_L_SLACK || (same_color(c, self.key) && same_color(self.key, self.to)) { 0.0 } else { d }
     }
 
     /// `c` as it is, in the new color's model when the row's colors take that.
@@ -992,6 +1001,13 @@ mod tests {
         for method in [Method::PreserveTints, Method::ScaleTints] {
             assert!(same_color(RowMap::new(method, &[red, close_by], red).map(close_by), red), "{}", method.label());
         }
+        // Tints and Shades measures from the row's average lightness, which is not the key color's.
+        let (mid, light) = (Color::lab(60.0, 0.0, 0.0), Color::lab(60.6, 0.0, 0.0));
+        let m = RowMap::new(Method::TintsShades, &[mid, light], mid);
+        assert_eq!((m.map(mid), m.tint(mid)), (mid, Some(1.0)), "the key color is not shaded");
+        assert!(m.map(light).to_lab().l > 60.0, "the lighter color still becomes a tint: {:?}", m.map(light));
+        let darker = RowMap::new(Method::TintsShades, &[mid, light], Color::lab(40.0, 0.0, 0.0));
+        assert!(darker.map(mid).to_lab().l < 40.0, "a new color is still shaded for the key color: {:?}", darker.map(mid));
         // The model the row asks for still applies.
         let rgb = Color::rgb(0.8, 0.8, 0.8);
         let own = RowMap::new(Method::HueShift, &[key, rgb], key).with_own_model(true);
@@ -1042,6 +1058,10 @@ mod tests {
             assert_eq!(zero.apply(c), c);
         }
         assert!(!adjust(0.0, 0.0, 0.0, 0.01).is_identity());
+        // At full brightness already: the way through HSB and back only rounds it.
+        let bright = Color::rgb(1.0, 65.0 / 255.0, 35.0 / 255.0);
+        assert_eq!(adjust(0.0, 0.5, 0.0, 0.0).apply(bright), bright);
+        assert_eq!(adjust(0.0, 0.5, 0.0, 0.0).apply(Color::rgb(1.2, 1.0, 1.0)), Color::rgb(1.0, 1.0, 1.0), "still clamped");
     }
 
     #[test]

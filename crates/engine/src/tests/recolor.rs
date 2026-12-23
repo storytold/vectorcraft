@@ -1133,17 +1133,35 @@ fn an_untouched_color_finer_than_its_key_is_unlinked_by_a_group_rewrite() {
 }
 
 /// A group rewrite to the next color key is another color too: art its row leaves alone keeps its
-/// color and loses the link.
+/// color and loses the link, also at a tint that has the same key of both swatch colors.
 #[test]
 fn an_untouched_color_is_unlinked_by_a_group_rewrite_one_key_step_away() {
     let mut s = session();
-    let color = Color::cmyk(0.0, 0.0, 0.0, 0.4);
-    let [full, _] = inked(&mut s, color, "global", 43.0);
+    let ids = inked(&mut s, Color::cmyk(0.0, 0.0, 0.0, 0.4), "global", 10.0);
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]}));
+    let before = ids.map(|id| solid(&s, id).0);
+    let key = before.map(|c| vectorcraft_color::recolor::ColorKey::of(&c).to_string());
+    run(&mut s, "select.set", json!({"ids": ids.map(|id| id.0)}));
+    let map = json!([{"from": [key[0]], "to": key[0]}, {"from": [key[1]], "to": key[1]}]);
+    run(&mut s, "recolor.apply", json!({"map": map, "group": "Inks", "groupColors": ["cmyk 0 0 0 40.01"]}));
+    for (id, color) in ids.into_iter().zip(before) {
+        let (c, link, _) = solid(&s, id);
+        assert_eq!((c, link), (color, None));
+    }
+}
+
+/// A row's new color and a finer one the group gives the art's swatch are two colors: the art takes
+/// its row's color and loses the link.
+#[test]
+fn a_group_color_finer_than_the_rows_new_color_unlinks_the_art() {
+    let mut s = session();
+    let [full, _] = inked(&mut s, Color::cmyk(0.0, 0.0, 0.0, 0.4), "global", 43.0);
     run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]}));
     run(&mut s, "select.set", json!({"ids": [full.0]}));
-    let key = vectorcraft_color::recolor::ColorKey::of(&color).to_string();
-    run(&mut s, "recolor.apply", json!({"map": [{"from": [key], "to": key}], "group": "Inks", "groupColors": ["cmyk 0 0 0 40.01"]}));
-    assert_eq!(solid(&s, full), (color, None, 1.0));
+    let (row, finer) = (Color::cmyk(0.0, 0.0, 0.0, 0.6), Color::cmyk(0.0, 0.0, 0.0, 0.600_03));
+    run(&mut s, "recolor.apply", json!({"map": [{"from": ["cmyk 0 0 0 40"], "to": row}], "group": "Inks", "groupColors": [finer]}));
+    assert_eq!(solid(&s, full), (row, None, 1.0));
+    assert_eq!(s.doc().unwrap().doc.swatch("Ink").unwrap().paint.color(), Some(finer));
 }
 
 /// A Global Adjust and a color model still change a color whose row gives it its own color.
@@ -1164,6 +1182,24 @@ fn a_global_adjust_or_a_model_still_changes_a_color_mapped_to_itself() {
     run(&mut s, "recolor.apply", json!({"map": [{"from": [key], "to": cmyk}], "model": "new"}));
     let (c, link, _) = solid(&s, full);
     assert!(matches!(c, Color::Cmyk { .. }) && link.is_none(), "{c:?} {link:?}");
+}
+
+/// A Global Adjust with no effect on a color, such as more brightness at full brightness, leaves the
+/// art and the rewritten group's swatch as they are, with the link.
+#[test]
+fn a_global_adjust_with_no_effect_keeps_the_link_to_the_groups_swatch() {
+    let mut s = session();
+    let ids = inked(&mut s, Color::rgb(1.0, 65.0 / 255.0, 35.0 / 255.0), "global", 50.0);
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]}));
+    let before = ids.map(|id| solid(&s, id));
+    let key = before.each_ref().map(|p| vectorcraft_color::recolor::ColorKey::of(&p.0).to_string());
+    run(&mut s, "select.set", json!({"ids": ids.map(|id| id.0)}));
+    let undo = undo_steps(&s);
+    let params = json!({"map": [{"from": key, "to": key[0]}], "method": "hueShift", "group": "Inks", "globalAdjust": {"brightness": 50}});
+    let r = run(&mut s, "recolor.apply", params);
+    assert_eq!(r["changed"], 0, "{r}");
+    assert_eq!(ids.map(|id| solid(&s, id)), before);
+    assert_eq!(undo_steps(&s), undo);
 }
 
 /// A row's `swatch` that is a global swatch of the group being rewritten with another color links

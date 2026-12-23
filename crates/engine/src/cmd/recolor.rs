@@ -1664,11 +1664,12 @@ struct Link {
     tint: f32,
 }
 
-/// A global swatch of the color group `recolor.apply` rewrites: its name, the color it is
-/// rewritten with, the color art linked to it shows afterwards and whether that is another color
-/// than before.
+/// A global swatch of the color group `recolor.apply` rewrites: its name, its own color, the color
+/// it is rewritten with, the color art linked to it shows afterwards and whether that is another
+/// color than before.
 struct GroupSwatch {
     name: String,
+    own: Color,
     color: Color,
     shown: Color,
     changes: bool,
@@ -1761,9 +1762,9 @@ impl ColorMap {
     }
 
     /// Whether the rewritten group gives a color linked to swatch `link`, `c` at `tint` of it,
-    /// another color.
+    /// another color. Compared exactly: tints of two swatch colors can round to one color key.
     fn rewrites(&self, link: Option<&str>, tint: f32, c: Color) -> bool {
-        link.and_then(|n| self.group.iter().find(|g| g.name == n)).is_some_and(|g| g.changes && !same_color(g.shown.tinted(tint), c))
+        link.and_then(|n| self.group.iter().find(|g| g.name == n)).is_some_and(|g| g.changes && g.shown.tinted(tint) != c)
     }
 
     /// Recolour a colour that can link to a swatch: a color its row leaves as it is (compared as
@@ -1814,7 +1815,8 @@ impl ColorMap {
         }
         if l.is_none()
             && let Some(g) = link.as_deref().and_then(|n| self.group.iter().find(|g| g.name == n))
-            && self.tos.get(i).is_some_and(|to| same_color(*to, g.color))
+            // The key of the swatch's own color is that color, as for the group.
+            && self.tos.get(i).is_some_and(|to| unrounded(*to, g.own) == g.color)
             && !row.converts(*c)
             && let Some(t) = row.tint(*c).map(|t| t.clamp(0.0, 1.0))
             && (self.adjust.is_identity() || same_ink(self.adjust.apply(row.map(*c)), g.shown.tinted(t)))
@@ -2021,7 +2023,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                     .filter_map(|((w, own), c)| {
                         let color = (*c)?;
                         let shown = d.linked_color(color, w.spot);
-                        Some(GroupSwatch { name: w.name.clone(), color, shown, changes: shown != d.linked_color(own, w.spot) })
+                        Some(GroupSwatch { name: w.name.clone(), own, color, shown, changes: shown != d.linked_color(own, w.spot) })
                     })
                     .collect()
             })
