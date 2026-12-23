@@ -120,6 +120,19 @@ fn a_folder_still_to_be_made_does_not_hide_a_lossy_source() {
     assert!(!dir.join("new").exists(), "no folder is made before the check");
 }
 
+/// Once the source file was moved away, an export to its name replaces nothing.
+#[test]
+fn an_export_to_the_name_of_a_moved_lossy_source_writes() {
+    let dir = TempDir::new("lossy-exports-moved");
+    let mut s = session();
+    let p = json!({"folder": dir.to_string_lossy(), "formats": [{"format": "svg"}]});
+    let source = last_file(&run(&mut s, SCREENS, &p));
+    read_with_losses(&mut s, &source);
+    std::fs::remove_file(&source).unwrap();
+    run(&mut s, SCREENS, &p);
+    assert!(source.exists());
+}
+
 /// `acknowledgeLoss` holds for the export it is given to: the settings Export for Screens remembers
 /// leave it out, and the next export is refused again.
 #[test]

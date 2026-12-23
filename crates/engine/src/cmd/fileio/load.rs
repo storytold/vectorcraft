@@ -2391,7 +2391,14 @@ pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<Stri
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: its
 /// losses when `target` is its file. Checks a write after the document may have closed.
 pub fn source_overwrite_losses<'a>(source: &'a (String, Vec<String>), target: &str) -> Option<&'a [String]> {
-    same_file(&source.0, target).then_some(source.1.as_slice())
+    replaces_source(source, target).then_some(source.1.as_slice())
+}
+
+/// Whether writing `target` replaces the file of `source` ([`lossy_source`]): not when nothing is
+/// there, as when that file was moved away.
+fn replaces_source(source: &(String, Vec<String>), target: &str) -> bool {
+    let gone = || std::fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    same_file(&source.0, target) && (real_file(target.as_ref()).is_some() || !gone())
 }
 
 /// None of the files `targets` (every file a save writes, before any is written) is the
@@ -2401,7 +2408,7 @@ pub(crate) fn check_files_not_lossy_overwrite<'a>(
     targets: impl IntoIterator<Item = &'a str>,
     cmd: &str,
 ) -> Result<()> {
-    match targets.into_iter().find(|t| same_file(&source.0, t)) {
+    match targets.into_iter().find(|t| replaces_source(source, t)) {
         Some(target) => Err(lossy_overwrite(target, &source.1, cmd)),
         None => Ok(()),
     }
