@@ -320,7 +320,8 @@ fn bent_text_on_a_path_has_actual_text() {
     assert!(layout.glyphs.iter().filter(|g| !g.off_path && g.len > 0).map(|g| g.byte).is_sorted());
     let pdf = tagged(&doc(vec![Node::new(NodeId(0), NodeKind::Text(Box::new(t)))]), json!({}));
     let [p] = &read(&pdf)[..] else { panic!("one paragraph") };
-    assert!(p.content.contains("TJ") && p.content.contains(" Do"), "{p:?}");
+    // Each glyph on the path is placed on its own, so it is shown by `Tj`, with no spacing array.
+    assert!(p.content.contains("Tj") && p.content.contains(" Do"), "{p:?}");
     assert_eq!(p.actual.as_deref(), Some(text));
 }
 
