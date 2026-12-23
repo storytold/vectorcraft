@@ -11,7 +11,7 @@ use craft_geom::Point;
 
 use super::pixelate::{Around, Place, cell, rand, value_noise};
 use super::texture::{premultiply, straight};
-use super::{Channels, PixelSpace, blur_plane, box_plane, transpose};
+use super::{Channels, GROUT_WIDTH, PixelSpace, TILE_SIZE, blur_plane, box_plane, transpose};
 
 /// Seeds of the patterns (the other Texture filters use the ones between and above).
 const SALT_CRACKS: u64 = 64;
@@ -295,13 +295,10 @@ pub(super) fn craquelure(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     light_from_above(px, w, h, &place, &value, &high, (relief, 1.0));
 }
 
-/// The distance between the grout lines of the smallest tiles and grout the dialog offers, in points.
-const SMALLEST_PITCH: f64 = 3.0;
-
-/// How long a point of the grout's raggedness and of the tiles' light is: tiles scaled below the
-/// smallest the dialog offers keep the look of those.
+/// How long a point of the grout's raggedness and of the tiles' light is: tiles or grout scaled
+/// below the smallest the dialog offers keep the look of those.
 fn tile_point(tile: f64, grout: f64) -> f64 {
-    ((tile + grout) / SMALLEST_PITCH).min(1.0)
+    (tile / TILE_SIZE.range.0).min(grout / GROUT_WIDTH.range.0).min(1.0)
 }
 
 /// How much of the pixel at `b` across and `a` along the grout lines of pattern `salt` is grout:
