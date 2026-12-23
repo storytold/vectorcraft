@@ -63,12 +63,6 @@ pub fn mean_size(b: Rect) -> f64 {
     (b.width().abs() + b.height().abs()) / 2.0
 }
 
-/// Segment as a cubic; straight lines get handles at 1/3 and 2/3 so a non-linear map bends them.
-pub fn seg_cubic(sp: &SubPath, i: usize) -> CubicBez {
-    let c = sp.segment(i);
-    if sp.segment_is_line(i) { CubicBez::new(c.p0, c.p0.lerp(c.p3, 1.0 / 3.0), c.p0.lerp(c.p3, 2.0 / 3.0), c.p3) } else { c }
-}
-
 /// Non-linear path mapping (shared with live envelopes in `vectorcraft-doc`), and the split of
 /// segments into pieces within an anchor budget.
 pub use vectorcraft_doc::live::{fit_piece, map_handles_within, map_nonlinear_within, pieces};
