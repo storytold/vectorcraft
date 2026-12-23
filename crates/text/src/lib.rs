@@ -357,6 +357,9 @@ impl PositionedGlyph {
 pub struct LineInfo {
     /// Automatically detected paragraph base direction.
     pub rtl: bool,
+    /// Whether the line's paragraph runs right to left, in vertical type too, where `rtl` is
+    /// false: the direction an Auto paragraph is aligned by.
+    pub para_rtl: bool,
     pub baseline: f64,
     /// Left edge of the line content (after alignment).
     pub x0: f64,

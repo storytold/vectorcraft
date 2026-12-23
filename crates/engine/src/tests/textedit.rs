@@ -3173,6 +3173,108 @@ fn convert_to_area_leaves_the_options_of_an_earlier_frame_out() {
     }
 }
 
+/// Convert To Area Type makes a frame that holds each paragraph's indents, so indented lines stay
+/// where they are and don't wrap, however they are aligned.
+#[test]
+fn convert_to_area_keeps_indented_lines_in_place() {
+    let mut s = session();
+    for vertical in [false, true] {
+        for justify in ["left", "center", "right"] {
+            for format in [
+                json!({"leftIndent": 30}),
+                json!({"rightIndent": 30}),
+                json!({"firstLineIndent": 30}),
+                json!({"leftIndent": 30, "rightIndent": 10, "firstLineIndent": -20}),
+                json!({"leftIndent": -20, "rightIndent": -15}),
+                json!({"list": "bullet", "listLevel": 3}),
+            ] {
+                // A forced line break: its second line has no first-line indent.
+                let created = json!({"x": 300, "y": 100, "text": "Wave\u{2028}Waves\nSurf", "size": 20, "vertical": vertical});
+                let r = s.execute("text.create", &created).unwrap();
+                let id = NodeId(r["id"].as_u64().unwrap());
+                s.execute("text.setStyle", &json!({"ids": [id.0], "justify": justify})).unwrap();
+                let mut params = format.clone();
+                params["ids"] = json!([id.0]);
+                s.execute("text.setFormat", &params).unwrap();
+                assert_conversions_keep_lines(&mut s, id, &format!("vertical {vertical}, {justify}, {format}"));
+            }
+        }
+    }
+
+    // Paragraphs with indents of their own.
+    let id = text(&mut s, "Wave\nWaves\nSurf");
+    s.execute("text.setFormat", &json!({"id": id.0, "start": 0, "end": 4, "leftIndent": 40})).unwrap();
+    s.execute("text.setFormat", &json!({"id": id.0, "start": 5, "end": 10, "leftIndent": 15, "rightIndent": 60})).unwrap();
+    assert_conversions_keep_lines(&mut s, id, "paragraphs with their own indents");
+}
+
+/// A right-to-left list has its indents mirrored: both conversions keep it in place.
+#[test]
+fn conversions_keep_a_right_to_left_list_with_indents_in_place() {
+    let mut s = session();
+    let id = text(&mut s, "שלום\nעולם");
+    let format = json!({"ids": [id.0], "list": "bullet", "leftIndent": 40, "firstLineIndent": -20, "rightIndent": 10});
+    s.execute("text.setFormat", &format).unwrap();
+    assert!(laid(&obj(&s, id)).lines.iter().all(|l| l.rtl), "the paragraphs run right to left");
+    assert_conversions_keep_lines(&mut s, id, "right-to-left list");
+}
+
+/// Vertical type in a right-to-left paragraph is aligned at the column's end by the Auto
+/// alignment: both conversions keep it there.
+#[test]
+fn conversions_keep_vertical_right_to_left_type_in_place() {
+    let mut s = session();
+    for text in ["שלום", "Wave"] {
+        let created = json!({"x": 300, "y": 300, "text": text, "size": 20, "vertical": true});
+        let id = NodeId(s.execute("text.create", &created).unwrap()["id"].as_u64().unwrap());
+        let format = json!({"ids": [id.0], "direction": "rightToLeft", "leftIndent": 15, "rightIndent": 10});
+        s.execute("text.setFormat", &format).unwrap();
+        let t = obj(&s, id);
+        assert_eq!(t.para_at(0).justify, vectorcraft_doc::Justify::Auto, "{text}: new type is aligned by its direction");
+        let line = laid(&t).lines[0].clone();
+        assert!(!line.rtl && line.para_rtl && line.x1 < 0.0, "{text}: the line ends before the origin");
+        assert_conversions_keep_lines(&mut s, id, text);
+    }
+}
+
+/// Convert To Area Type places the frame by the lines' margins, not by the punctuation that
+/// Optical Margin Alignment hangs outside them.
+#[test]
+fn convert_to_area_keeps_hanging_punctuation_in_place() {
+    let mut s = session();
+    let id = text(&mut s, "“Wave”\nSurf");
+    s.execute("type.opticalMarginAlignment", &json!({"ids": [id.0], "on": true})).unwrap();
+    let starts: Vec<f64> = laid(&obj(&s, id)).lines.iter().map(|l| l.x0).collect();
+    assert!(starts[0] < starts[1] - 0.5, "the quotation mark hangs: {starts:?}");
+    for justify in ["left", "center", "right"] {
+        s.execute("text.setStyle", &json!({"ids": [id.0], "justify": justify})).unwrap();
+        assert_conversions_keep_lines(&mut s, id, justify);
+    }
+}
+
+/// Area type sets a line only where its room is more than its ascent: Convert To Area Type makes
+/// the frame of narrower type wide enough, so the type doesn't disappear.
+#[test]
+fn convert_to_area_keeps_type_narrower_than_its_ascent() {
+    let mut s = session();
+    for justify in ["left", "center", "right"] {
+        for indent in [0, 30] {
+            let r = s.execute("text.create", &json!({"x": 300, "y": 200, "text": "I", "size": 80})).unwrap();
+            let id = NodeId(r["id"].as_u64().unwrap());
+            s.execute("text.setStyle", &json!({"ids": [id.0], "justify": justify})).unwrap();
+            s.execute("text.setFormat", &json!({"ids": [id.0], "leftIndent": indent})).unwrap();
+            let line = laid(&obj(&s, id)).lines[0].clone();
+            assert!(line.x1 - line.x0 + 40.0 < line.ascent, "the letter and half its size are narrower than its ascent");
+            assert_conversions_keep_lines(&mut s, id, &format!("{justify}, indent {indent}"));
+        }
+    }
+
+    // The slack follows the first characters' size: a larger line after them needs its own room.
+    let id = text(&mut s, "a\nI");
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 2, "end": 3, "size": 90})).unwrap();
+    assert_conversions_keep_lines(&mut s, id, "a larger second line");
+}
+
 #[test]
 fn convert_area_to_point_keeps_a_deeper_list_item_in_place() {
     let mut s = session();

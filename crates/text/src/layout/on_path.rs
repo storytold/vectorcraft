@@ -506,6 +506,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
         cx.out.overflow = !sg.is_empty();
         cx.out.lines.push(LineInfo {
             rtl,
+            para_rtl: rtl,
             baseline: 0.0,
             x0: 0.0,
             x1: 0.0,
@@ -844,6 +845,7 @@ pub(super) fn on_path(cx: &mut Ctx<'_>, paras: &[Range<usize>], t: &TextObject, 
     let (pe, _) = ap.at(s0 + x);
     cx.out.lines.push(LineInfo {
         rtl,
+        para_rtl: rtl,
         baseline: ps.y,
         x0: ps.x,
         x1: pe.x,

@@ -1732,6 +1732,7 @@ fn emit_flow_line(cx: &mut Ctx<'_>, pen: &mut Pen<'_>, paragraph: &ParagraphData
     }
     cx.out.lines.push(LineInfo {
         rtl: paragraph.rtl && !cx.vertical,
+        para_rtl: paragraph.rtl,
         baseline: position.baseline,
         x0: start_x,
         x1: x_end,

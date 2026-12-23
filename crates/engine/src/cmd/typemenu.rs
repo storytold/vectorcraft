@@ -7,7 +7,10 @@ use std::ops::ControlFlow;
 
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_doc::{AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{
+    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, Quotes, TextKind, TextObject, TextRun,
+};
+use vectorcraft_text::LineInfo;
 
 use super::object::choice;
 use super::textedit::CharChange;
@@ -43,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
+            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Point), "select point type"),
             to_area
         ),
@@ -785,8 +788,9 @@ fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-/// Point type `t` turned into area type in a frame around its lines, with a little slack where its
-/// alignment leaves room, so the text stays where it is and does not rewrap. The frame's top is
+/// Point type `t` turned into area type in a frame around its lines and their paragraphs' indents,
+/// with a little slack where its alignment leaves room, so the text stays where it is and does not
+/// rewrap. The frame is wide enough for area type to set every line in it, and its top is
 /// where area type measures the first line from, so letters taller than that reach out of it. The
 /// Area Type Options are the defaults but for how the frame and its text fit each other and Dynamic
 /// Text's gaps.
@@ -801,19 +805,20 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     // into text space with the lines.
     let text_bounds = if lay.bounds.area() > 0.0 { lay.bounds } else { t.estimate_bounds() };
     let mut b = lay.line_xf.inverse().transform_rect_bbox(text_bounds);
-    // Across, the frame spans the lines as they are aligned: from their starts to their ends
-    // without the tracking after their last characters (`LineInfo::trailing`), not to the
-    // ink, which tracking can pull past an advance. Area type aligns them alike.
-    let (x0, x1) = lay.lines.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, z), l| (a.min(l.x0), z.max(l.x1 - l.trailing)));
+    // Across, the frame spans the lines as they are aligned, with their paragraphs' indents: each
+    // line takes its room from the point type's origin, which its alignment anchors it to.
+    let LineRoom { x0, x1, least } = line_room(t, &lay.lines);
     if x0.is_finite() && x1.is_finite() && x0 <= x1 {
         (b.x0, b.x1) = (x0, x1);
     }
-    // Line breaking counts that tracking: the slack holds the most of it.
+    // Line breaking counts the tracking after a line's last character: the slack holds the most
+    // of it.
     let trailing = lay.lines.iter().map(|l| l.trailing).filter(|t| t.is_finite()).fold(0.0, f64::max);
     let size = t.first_style().size;
-    // A little slack on the right so the text doesn't rewrap.
-    let slack = size * 0.5 + trailing;
-    let (sl, sr) = slack_sides(t.para_at(0).justify, lay.lines.first().is_some_and(|l| l.rtl), slack);
+    // A little slack so the text doesn't rewrap, and more when the lines are narrower than the
+    // least room area type sets a line in.
+    let slack = (size * 0.5 + trailing).max(least - (b.x1 - b.x0));
+    let (sl, sr) = slack_sides(t.para_at(0).justify, lay.lines.first().is_some_and(|l| l.para_rtl), slack);
     let framed = |top: f64| {
         let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0 - sl, top, b.x1 + sr, b.y1.max(top + 1.0)));
         TextKind::Area { frame: shapes::rectangle(frame) }
@@ -831,6 +836,56 @@ pub(super) fn point_to_area(t: &mut TextObject) {
         }
     }
     refresh_bounds(t);
+}
+
+/// The room point type's lines take across a frame, in line space ([`line_room`]).
+struct LineRoom {
+    /// Where the lines' room starts and ends. Not finite when there are no lines.
+    x0: f64,
+    x1: f64,
+    /// The least width of a frame that area type sets every line in, 0 when there are no lines.
+    least: f64,
+}
+
+/// The room the `lines` of point type `t` take, each with its paragraph's indents. A line's width
+/// is the one it is aligned by, without the tracking after its last character
+/// (`LineInfo::trailing`), not its ink's, which tracking can pull past an advance.
+fn line_room(t: &TextObject, lines: &[LineInfo]) -> LineRoom {
+    let text = t.plain_text();
+    let mut room = LineRoom { x0: f64::INFINITY, x1: f64::NEG_INFINITY, least: 0.0 };
+    // The paragraph of each line, counted on from the line before (the lines run in order).
+    let (mut para, mut counted_to) = (0, 0);
+    for l in lines {
+        if let Some(between) = text.get(counted_to..l.start) {
+            para += between.matches('\n').count();
+            counted_to = l.start;
+        }
+        let style = t.para_at(para);
+        let starts = if l.start == 0 { !t.first_para_continues } else { text.as_bytes().get(l.start - 1) == Some(&b'\n') };
+        let (left, right) = line_indents(style, l, t.vertical, starts);
+        let indents = left + right;
+        let width = l.x1 - l.trailing - l.x0;
+        if !(indents + width).is_finite() {
+            continue;
+        }
+        let (before, after) = slack_sides(style.justify, l.para_rtl, (indents + width).max(0.0));
+        (room.x0, room.x1) = (room.x0.min(-before), room.x1.max(after));
+        // Area type sets a line only where its room is more than its ascent and more than a point.
+        // A twentieth more keeps the line there when the frame's coordinates are rounded.
+        let least = indents + l.ascent.max(1.0) * 1.05;
+        if least.is_finite() {
+            room.least = room.least.max(least);
+        }
+    }
+    room
+}
+
+/// The indents at the left and at the right of `line`, of a paragraph styled `para` that the line
+/// `starts` or goes on with. A horizontal right-to-left list paragraph has them mirrored, as the
+/// layout sets them.
+fn line_indents(para: &ParaStyle, line: &LineInfo, vertical: bool, starts: bool) -> (f64, f64) {
+    let start = para.laid_out_left_indent() + if starts { para.first_line_indent } else { 0.0 };
+    if line.rtl && !vertical && para.list.is_some() { (para.right_indent, start) } else { (start, para.right_indent) }
 }
 
 /// How `slack` added to point type's lines in a frame is shared before and after them: where the
@@ -872,10 +927,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // Across, the widest line as it is aligned, with its paragraph's indents, which the frame holds.
     let para = t.para_at(para_index);
     let starts = widest == 0 || t.plain_text().as_bytes().get(widest - 1) == Some(&b'\n');
-    let start_indent = para.laid_out_left_indent() + if starts { para.first_line_indent } else { 0.0 };
-    // A horizontal right-to-left list paragraph has its indents mirrored, as the layout sets them.
-    let mirror = line.rtl && !t.vertical && para.list.is_some();
-    let (left, right) = if mirror { (para.right_indent, start_indent) } else { (start_indent, para.right_indent) };
+    let (left, right) = line_indents(para, line, t.vertical, starts);
     // Spaces typed at the line's end, with no tab among them, count in its alignment (a negative
     // `trailing`). They are left out, as `needed_room` leaves them out of the room: the frame is
     // placed by the line as it is drawn. Any other line is placed as it is aligned, by its signed
@@ -893,7 +945,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     // Negative indents can take more than the line's width (hi below lo); the frame is then wider
     // than the line with its indents, and the same split of the difference keeps the line's
     // aligned point (its start, center or end) where it was when Block makes the line fill it.
-    let (sl, _) = slack_sides(para.justify, line.rtl, room - (hi - lo));
+    let (sl, _) = slack_sides(para.justify, line.para_rtl, room - (hi - lo));
     let placed = |sl: f64, depth: f64| lay.line_xf.transform_rect_bbox(Rect::new(lo - sl, top, lo - sl + room, top + depth.max(1.0)));
     let block = |frame: Rect| {
         let mut out = t.clone();
@@ -925,7 +977,7 @@ fn point_to_block(t: &TextObject, wrap: &[vectorcraft_doc::WrapShape]) -> Option
     } else {
         0.0
     };
-    let (back, _) = slack_sides(para.justify, line.rtl, if counted.is_finite() { counted } else { 0.0 });
+    let (back, _) = slack_sides(para.justify, line.para_rtl, if counted.is_finite() { counted } else { 0.0 });
     let sl = sl - back;
     let frame = |depth: f64| placed(sl, depth);
     let start = frame(bottom - top);
@@ -1021,14 +1073,14 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // The point origin sits where the alignment anchors the first line.
             let p0 = t.para_at(0);
-            let (x0, x1) = lay
-                .lines
-                .first()
-                .map_or((fb.x0, fb.x1), |l| (l.avail.0 - p0.laid_out_left_indent() - p0.first_line_indent, l.avail.1 + p0.right_indent));
+            let (x0, x1) = lay.lines.first().map_or((fb.x0, fb.x1), |l| {
+                let (left, right) = line_indents(p0, l, t.vertical, true);
+                (l.avail.0 - left, l.avail.1 + right)
+            });
             let ox = match p0.justify {
                 Justify::Center | Justify::JustifyCenter => (x0 + x1) * 0.5,
                 Justify::Right | Justify::JustifyRight => x1,
-                Justify::Auto if lay.lines.first().is_some_and(|l| l.rtl) => x1,
+                Justify::Auto if lay.lines.first().is_some_and(|l| l.para_rtl) => x1,
                 _ => x0,
             };
             // Point type has no Dynamic Text: Block is turned off, keeping the sizes it set, so

@@ -176,6 +176,7 @@ fn lines_of_clusters(lines: &[&[(usize, usize, f64)]], rtl: bool) -> TextLayout 
         }
         l.lines.push(LineInfo {
             rtl,
+            para_rtl: rtl,
             baseline,
             x0: 0.0,
             x1: x,
