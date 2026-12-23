@@ -2027,8 +2027,8 @@ pub(crate) fn os_window_at(app: &VectorcraftApp, ctx: &egui::Context, pos: egui:
     if app.dock_rt.windows.is_empty() {
         return false;
     }
-    // A dialog hides the palette windows a few passes after it opens, and `WindowHost::viewports_at` lists them until
-    // then: while a dialog is open, none counts.
+    // A dialog takes the pointer from the canvas. It hides the palette windows a few passes after it opens (on Windows
+    // they can stay behind it), and `WindowHost::viewports_at` lists the shown ones: while a dialog is open, none counts.
     if app.any_dialog_open() {
         return false;
     }
