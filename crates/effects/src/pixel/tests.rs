@@ -1835,6 +1835,8 @@ fn a_transform_turns_and_reflects_the_patterns_before_it() {
     let w = 64;
     let turn = Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true };
     let flip = Effect { id: "distort.transform".into(), params: json!({"reflectX": true}), visible: true };
+    // The largest difference in a channel.
+    let off = |p: [u8; 4], q: [u8; 4]| (0..4).fold(0, |most, c| p[c].abs_diff(q[c]).max(most));
     for (id, params, reflects) in [
         ("brushStrokes.crosshatch", json!({"strength": 2}), false),
         ("pixelate.mezzotint", json!({"type": "mediumLines"}), true),
@@ -1853,10 +1855,10 @@ fn a_transform_turns_and_reflects_the_patterns_before_it() {
         for y in 12..w - 12 {
             for x in 12..w - 12 {
                 let (p, q) = (at(&plain, w, x, y), at(&turned, w, y, w - 1 - x));
-                assert!(p.iter().zip(&q).all(|(p, q)| p.abs_diff(*q) <= 1), "{id} {params} turned at ({x}, {y}): {p:?} {q:?}");
+                assert!(off(p, q) <= 1, "{id} {params} turned at ({x}, {y}): {p:?} {q:?}");
                 if reflects {
                     let q = at(&flipped, w, w - 1 - x, y);
-                    assert!(p.iter().zip(&q).all(|(p, q)| p.abs_diff(*q) <= 1), "{id} {params} flipped at ({x}, {y}): {p:?} {q:?}");
+                    assert!(off(p, q) <= 1, "{id} {params} flipped at ({x}, {y}): {p:?} {q:?}");
                 }
             }
         }
