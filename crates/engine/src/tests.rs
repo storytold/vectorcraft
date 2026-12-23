@@ -174,6 +174,7 @@ mod placed_document;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin_archives;
 mod plugin_events;
+mod plugin_tools;
 mod plugins;
 mod prefs;
 mod prefs_file;
@@ -4723,8 +4724,7 @@ pub(crate) fn prophoto_png(width: u32, height: u32, pixel: impl Fn(u32, u32) -> 
     let pixels = image::RgbaImage::from_fn(width, height, |x, y| image::Rgba(pixel(x, y)));
     let mut png = Vec::new();
     let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
-    // Use the exact working-space ICC identity, before export-specific labeling.
-    encoder.set_icc_profile(cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap()).unwrap();
+    encoder.set_icc_profile(cms::icc_bytes(cms::PROPHOTO_RGB).unwrap().to_vec()).unwrap();
     image::DynamicImage::ImageRgba8(pixels).write_with_encoder(encoder).unwrap();
     png
 }
@@ -4735,7 +4735,7 @@ pub(crate) fn tagged_working_display(blob: &vectorcraft_doc::ImageBlob) -> [f32;
     let (_, bytes, kind) = blob.grid_samples_with_profile(1, 1).unwrap();
     assert_eq!(kind, ProfileKind::Rgb);
     let bytes = bytes.expect("placement retained the ICC profile");
-    assert_eq!(bytes, cms::icc::builtin_rgb(cms::PROPHOTO_RGB).unwrap().bytes().unwrap());
+    assert_eq!(bytes[..], cms::icc_bytes(cms::PROPHOTO_RGB).unwrap()[..]);
     assert!(vectorcraft_doc::cmyk::valid_icc(&bytes, *b"RGB "));
     let source = IccProfile::from_bytes(None, &bytes).unwrap();
     assert_eq!(cms::active().uses_rgb_icc(&source), cms::active_settings().rgb == cms::PROPHOTO_RGB);

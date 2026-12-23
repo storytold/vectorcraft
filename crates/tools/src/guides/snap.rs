@@ -213,6 +213,16 @@ impl PointSnap {
         Self::for_op(cx, PixelOp::Scaling, targets)
     }
 
+    /// [`Self::scaling`] for a handle of user slice `id`, which is no target of its own resize.
+    pub(crate) fn scaling_slice(cx: &ToolContext, id: NodeId, targets: impl FnOnce() -> Targets) -> Self {
+        Self::for_op_with(cx, PixelOp::Scaling, targets, |t| t.with_slices(cx, Some(id)))
+    }
+
+    /// [`Self::scaling`] onto `targets` alone, without the slices Snap to Slices adds.
+    pub(crate) fn scaling_without_slices(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
+        Self::for_op_with(cx, PixelOp::Scaling, targets, |t| t)
+    }
+
     /// [`Self::scaling`] for the selection's bounding box: with Smart Guides and Use Preview
     /// Bounds on, the selection's geometric bounds are the edges that line up.
     pub fn scaling_selection(cx: &ToolContext) -> Self {
@@ -240,11 +250,16 @@ impl PointSnap {
     }
 
     fn for_op(cx: &ToolContext, op: PixelOp, targets: impl FnOnce() -> Targets) -> Self {
+        Self::for_op_with(cx, op, targets, |t| t.with_slices(cx, None))
+    }
+
+    /// [`Self::for_op`] with `add_slices` adding the user slices to the Smart Guides targets.
+    fn for_op_with(cx: &ToolContext, op: PixelOp, targets: impl FnOnce() -> Targets, add_slices: impl FnOnce(Targets) -> Targets) -> Self {
         let targets = if cx.snaps_to_pixel(op) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {
             // Snap to Point keeps pulling points onto the ruler guides with Smart Guides on (#812).
-            let mut t = targets().styled(cx);
+            let mut t = add_slices(targets().styled(cx));
             (t.tangent, t.perpendicular) = (cx.snap_tangent, cx.snap_perpendicular);
             Some((if cx.snap_to_point { t.with_rulers(cx) } else { t }, cx.snapping_tolerance))
         } else if cx.snap_to_point {
@@ -723,7 +738,7 @@ struct SnapKey {
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
-    view: [bool; 11],
+    view: [bool; 12],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -752,6 +767,7 @@ impl SnapKey {
                 cx.snap_tangent,
                 cx.snap_perpendicular,
                 cx.outline,
+                cx.snap_to_slices,
             ],
             snap_to_glyph: (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap),
             style: GuideStyle::of(cx),
@@ -770,7 +786,7 @@ pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
     isolation: Option<NodeId>,
-    view: [bool; 11],
+    view: [bool; 12],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
@@ -900,7 +916,7 @@ impl DrawSnap {
         out
     }
 
-    /// How far from `p` the nearest Smart Guides point (an anchor or a center) or crossing of the
+    /// How far from `p` the nearest Smart Guides point (an anchor, a box corner or a center) or crossing of the
     /// targets lies, when one is within the snapping tolerance: none otherwise, and none while
     /// pixels or the grid snap instead.
     pub(crate) fn point_within_reach(&self, cx: &ToolContext, p: Point) -> Option<f64> {
@@ -917,8 +933,8 @@ impl DrawSnap {
         }
     }
 
-    /// Whether `q`, where a point at `p` snapped to, is the nearest Smart Guides point (an anchor or
-    /// a center) or the nearest crossing of the targets within the snapping tolerance of `p`.
+    /// Whether `q`, where a point at `p` snapped to, is the nearest Smart Guides point (an anchor, a
+    /// box corner or a center) or the nearest crossing of the targets within the snapping tolerance of `p`.
     pub(crate) fn snapped_to_point(&self, cx: &ToolContext, p: Point, q: Point) -> bool {
         let Some((t, tol)) = self.targets.as_ref().and_then(|(_, snap)| snap.shown(cx)) else { return false };
         if !cx.smart_guides {
@@ -1026,8 +1042,8 @@ impl HandleSnap {
     }
 }
 
-/// Snap a picked point (where a transform drag takes hold of the art) to the nearest anchor or
-/// centre of the selection or of the object under the pointer, when Snap to Point or Smart Guides
+/// Snap a picked point (where a transform drag takes hold of the art) to the nearest anchor, centre
+/// or corner of an image, placed file, text object or symbol instance, of the selection or of the object under the pointer, when Snap to Point or Smart Guides
 /// is on.
 pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
     snap_near(cx, p, false, false, |t| t)
@@ -1036,12 +1052,14 @@ pub fn snap_pick(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
 /// Snap a transform tool's clicked or hovered reference point as [`snap_pick`] does, also to the
 /// visible object under the pointer when it is locked, else to the ruler guides (shown, with Lock
 /// Guides off; one locked on its own counts) and, with Smart Guides on, to the path segments of the
-/// same objects. An anchor or a centre in reach wins, then a crossing, then a path.
+/// same objects and the middles of the sides of their boxes. An anchor, a corner or a centre in
+/// reach wins, then a crossing, then the middle of a segment or side, then a path.
 pub(crate) fn snap_reference_point(cx: &ToolContext, p: Point) -> (Point, Vec<Overlay>) {
     snap_near(cx, p, true, cx.smart_guides, |t| t.with_rulers(cx))
 }
 
-/// Snap `p` to the anchors and centres (with `segments`, the path segments too) of the selection
+/// Snap `p` to the anchors, box corners and centres (with `segments`, the path segments and the
+/// middles of the boxes' sides too) of the selection
 /// and of the object under the pointer (with `locked`, the topmost visible one too, which need not
 /// be editable), and to what `add` adds to those targets, when Snap to Point or Smart Guides is
 /// on. Guide objects count unless the guides are hidden, and art on template layers unless the
