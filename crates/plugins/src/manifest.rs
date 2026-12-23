@@ -7,7 +7,8 @@ use serde_json::{Map, Value, json};
 use crate::dialog::ParamUi;
 use crate::events::{EVENTS_API, Event};
 use crate::permissions::{
-    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API, WRITES_API,
+    self, API_LEVEL, APPEARANCE_API, CONTEXT_API, DELETE_INPUTS_API, INPUTS_API, OUTPUT_KINDS_API, PROGRESS_API, Permission, SCOPE_API, TOOL_API,
+    WRITES_API,
 };
 use crate::translations::Translations;
 use crate::{Error, Result};
@@ -249,6 +250,9 @@ pub enum Kind {
     /// A panel: a panel of its own whose contents it declares, answering the events of its fields
     /// with new contents and commands to run (`plugin.panelEvent`; see [`crate::panel`]).
     Panel,
+    /// A tool: a tool of its own in the toolbar, which answers the presses and drags made with it on
+    /// the canvas with guides and with new or changed paths (see [`crate::tool`]).
+    Tool,
 }
 
 /// An event a panel asks for in its manifest (`panelEvents`), besides those of its own fields.
@@ -273,6 +277,7 @@ impl Kind {
             Kind::Importer => "importer",
             Kind::Generator => "generator",
             Kind::Panel => "panel",
+            Kind::Tool => "tool",
         }
     }
 }
@@ -782,6 +787,18 @@ pub struct Manifest {
     /// declare them.
     #[serde(default, rename = "panelEvents", skip_serializing_if = "Vec::is_empty")]
     pub panel_events: Vec<PanelEvent>,
+    /// The toolbar group a tool joins, by the id of the group's first tool (one of
+    /// [`crate::tool::GROUPS`]). Every tool gives it, and only a tool does.
+    #[serde(default, rename = "toolGroup", skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub tool_group: Option<String>,
+    /// The icon of a tool, one of [`crate::tool::ICONS`] (the first of them when left out). Only a
+    /// tool gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub icon: Option<String>,
+    /// The pointer shown while a tool is chosen, one of [`crate::tool::CURSORS`] (the first of them
+    /// when left out). Only a tool gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "tool_key")]
+    pub cursor: Option<String>,
     /// An importer whose files File › Place also reads (`file.place`), into the open document as one
     /// group ([`crate::import::Mode::Place`]): `true` when the manifest has `"place": true`. Only an
     /// importer sets it.
@@ -844,6 +861,11 @@ impl Manifest {
             return Err(Error::Manifest("`appearanceOutput` may only be true".into()));
         }
         let mut man: Manifest = serde_json::from_str(text).map_err(|e| Error::Manifest(format!("manifest: {e}")))?;
+        // Below the level that adds tools, their keys are ignored like any other key this host
+        // doesn't read.
+        if man.api < TOOL_API && man.kind != Kind::Tool {
+            (man.tool_group, man.icon, man.cursor) = (None, None, None);
+        }
         man.validate()?;
         man.read_places()?;
         Ok(man)
@@ -869,6 +891,9 @@ impl Manifest {
             params: Vec::new(),
             extensions: Vec::new(),
             panel_events: Vec::new(),
+            tool_group: None,
+            icon: None,
+            cursor: None,
             place: false,
             budget: Budget::Light,
             paint_output: false,
@@ -983,6 +1008,7 @@ impl Manifest {
         if self.kind == Kind::Panel && self.permissions.is_none() {
             return Err(Error::Manifest("a panel lists its `permissions`, `ui.panel` among them".into()));
         }
+        self.validate_tool()?;
         if self.place && self.kind != Kind::Importer {
             return Err(Error::Manifest("`place` is only for an importer (`kind` \"importer\")".into()));
         }
@@ -1003,6 +1029,9 @@ impl Manifest {
             (Budget::Heavy, Kind::Panel) => {
                 return Err(Error::Manifest("a panel answers its events while the user waits, so it can't be `heavy`".into()));
             }
+            (Budget::Heavy, Kind::Tool) => {
+                return Err(Error::Manifest("a tool answers the pointer while the user drags, so it can't be `heavy`".into()));
+            }
         }
         self.validate_params()?;
         self.validate_commands()?;
@@ -1010,6 +1039,44 @@ impl Manifest {
         self.validate_events()?;
         self.validate_translations()?;
         self.validate_runtime()
+    }
+
+    /// A tool needs `api` [`TOOL_API`], lists its `permissions`, names the toolbar group it joins
+    /// and may choose its icon and pointer from the host's lists; another kind gives none of those
+    /// keys. Each error names the key it is about.
+    fn validate_tool(&self) -> Result<()> {
+        if self.kind != Kind::Tool {
+            let given = [("toolGroup", &self.tool_group), ("icon", &self.icon), ("cursor", &self.cursor)];
+            return match given.into_iter().find(|(_, v)| v.is_some()) {
+                Some((key, _)) => Err(Error::Manifest(format!("only a tool (`kind` \"tool\") declares `{key}`"))),
+                None => Ok(()),
+            };
+        }
+        if self.api < TOOL_API {
+            return Err(Error::Manifest(format!("a tool needs plug-in API level {TOOL_API}: give `api` {TOOL_API}")));
+        }
+        // Installing a tool always asks the user: its manifest lists what it may do.
+        if self.permissions.is_none() {
+            return Err(Error::Manifest("a tool lists its `permissions`, `ui.tool` among them".into()));
+        }
+        let one_of = |key: &str, what: &str, given: &str, list: &[&str]| {
+            if list.contains(&given) {
+                return Ok(());
+            }
+            let shown = permissions::display_text(given, permissions::MAX_SHOWN_FIELD);
+            Err(Error::Manifest(format!("`{key}` names an unknown {what} `{shown}`: use {}", list.join(", "))))
+        };
+        let Some(group) = &self.tool_group else {
+            return Err(Error::Manifest(format!("a tool names its toolbar group in `toolGroup`: use {}", crate::tool::GROUPS.join(", "))));
+        };
+        one_of("toolGroup", "toolbar group", group, crate::tool::GROUPS)?;
+        if let Some(icon) = &self.icon {
+            one_of("icon", "icon", icon, crate::tool::ICONS)?;
+        }
+        match &self.cursor {
+            Some(cursor) => one_of("cursor", "pointer", cursor, crate::tool::CURSORS),
+            None => Ok(()),
+        }
     }
 
     /// `events` names each [`Event`] at most once, and a list needs `api` 2 or later and the
@@ -1116,6 +1183,14 @@ impl Manifest {
         let shared = ungrouped.remove(&None).unwrap_or_default();
         if shared > MAX_UNGROUPED || ungrouped.values().any(|count| shared + count > MAX_UNGROUPED) {
             return Err(Error::Manifest(format!("at most {MAX_UNGROUPED} parameters outside groups: give the others a `group`")));
+        }
+        // A tool starts with its defaults, which can take more room written out than in the manifest.
+        if self.kind == Kind::Tool {
+            let most = crate::tool::MAX_PARAMS_BYTES;
+            let defaults: Map<String, Value> = self.params.iter().map(|(k, p)| (k.clone(), p.spec.default_value())).collect();
+            if serde_json::to_vec(&defaults).map_or(usize::MAX, |b| b.len()) > most {
+                return Err(Error::Manifest(format!("the defaults of `params` are larger than the {most} bytes a tool keeps")));
+            }
         }
         Ok(())
     }
@@ -1273,7 +1348,7 @@ impl Manifest {
         if self.commands.is_empty() {
             return Ok(());
         }
-        if matches!(self.kind, Kind::Exporter | Kind::Importer | Kind::Generator | Kind::Panel) {
+        if matches!(self.kind, Kind::Exporter | Kind::Importer | Kind::Generator | Kind::Panel | Kind::Tool) {
             return Err(Error::Manifest("only a filter or a live effect declares `commands`".into()));
         }
         if self.budget == Budget::Heavy {
@@ -1515,6 +1590,17 @@ fn output_kind_names<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Res
         Value::Array(names) => names.into_iter().map(|n| if let Value::String(s) = n { Ok(s) } else { Err(wrong()) }).collect(),
         _ => Err(wrong()),
     }
+}
+
+/// Reads one of a tool's keys, `toolGroup`, `icon` and `cursor`: its text (`null`: left out).
+/// Another value is kept as its JSON, which [`Manifest::validate_tool`] refuses naming the key when
+/// the manifest is one that reads it.
+fn tool_key<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::Null => None,
+        Value::String(s) => Some(s),
+        other => Some(other.to_string()),
+    })
 }
 
 /// Reads `writes` as [`input_names`] reads `inputs`.
@@ -2060,7 +2146,7 @@ mod tests {
         assert!(!plain2.permissions().iter().any(|p| permissions::HOST.contains(p)), "never implied");
         for (bad, says) in [
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["doc.read","net.fetch"]}"#, "unknown permission `net.fetch`"),
-            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.tool"]}"#, "reserved"),
+            (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.tool"]}"#, "doesn't apply to a plug-in of kind `filter`"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":["ui.panel"]}"#, "doesn't apply to a plug-in of kind `filter`"),
             (r#"{"id":"a","name":"x","kind":"effect","permissions":["doc.read"]}"#, "effect.render"),
             (r#"{"id":"a","name":"x","kind":"filter","permissions":"doc.read"}"#, "manifest"),
@@ -2074,6 +2160,73 @@ mod tests {
         ] {
             let e = Manifest::parse(bad.as_bytes()).unwrap_err().to_string();
             assert!(e.contains(says), "{bad}: {e}");
+        }
+    }
+
+    /// A tool at `api` 8 lists its permissions and names its toolbar group; its icon and pointer
+    /// come from the host's lists. Each error names the key it is about, the keys of other kinds
+    /// are refused, and a manifest for an earlier level may still hold keys of those names.
+    #[test]
+    fn a_tool_names_its_group_icon_and_cursor() {
+        let tool = |extra: Value| {
+            let mut m = json!({"id": "a", "name": "x", "kind": "tool", "api": 8, "permissions": ["ui.tool"], "toolGroup": "rectangle"});
+            for (k, v) in extra.as_object().unwrap() {
+                m[k] = v.clone();
+            }
+            Manifest::parse(m.to_string().as_bytes())
+        };
+        let plain = tool(json!({})).unwrap();
+        assert_eq!((plain.kind, plain.tool_group.as_deref(), &plain.icon, &plain.cursor), (Kind::Tool, Some("rectangle"), &None, &None));
+        assert_eq!(plain.permissions(), [Permission::UiTool]);
+        assert!(plain.asks_permissions(), "installing a tool always asks");
+        let all = tool(json!({"icon": "ruler", "cursor": "pen", "permissions": ["doc.read", "doc.write", "ui.tool"]})).unwrap();
+        let written = serde_json::to_value(&all).unwrap();
+        assert_eq!((&written["toolGroup"], &written["icon"], &written["cursor"]), (&json!("rectangle"), &json!("ruler"), &json!("pen")));
+        assert!(tool(json!({"toolGroup": "pen"})).is_ok(), "another drawing group");
+        assert!(tool(json!({"icon": "star"})).is_ok(), "another icon of the list");
+        for (extra, says) in [
+            (json!({"toolGroup": null}), "names its toolbar group in `toolGroup`"),
+            (json!({"toolGroup": "selection"}), "`toolGroup` names an unknown toolbar group `selection`"),
+            (json!({"toolGroup": 3}), "`toolGroup` names an unknown toolbar group `3`"),
+            (json!({"icon": "nope"}), "`icon` names an unknown icon `nope`"),
+            (json!({"icon": {"svg": ""}}), "`icon` names an unknown icon"),
+            (json!({"cursor": "none"}), "`cursor` names an unknown pointer `none`"),
+            (json!({"permissions": null}), "a tool lists its `permissions`"),
+            (json!({"permissions": ["doc.read"]}), "needs the permission `ui.tool`"),
+            (json!({"api": 7}), "a tool needs plug-in API level 8"),
+            (json!({"budget": "heavy"}), "a tool answers the pointer while the user drags"),
+            (json!({"commands": [{"id": "c", "label": "C"}]}), "only a filter or a live effect declares `commands`"),
+            (json!({"commandAllowlist": ["shape.rectangle"]}), "`commandAllowlist` needs the permission `commands`"),
+            (json!({"events": ["selection.changed"]}), "`events` needs the permission `events`"),
+            (json!({"panelEvents": ["selection"]}), "only a panel declares `panelEvents`"),
+            (json!({"inputs": ["type"]}), "only a filter declares `inputs`"),
+            (json!({"writes": ["type"]}), "only a filter declares `writes`"),
+            (json!({"extensions": ["plt"]}), "extensions"),
+            (json!({"place": true}), "`place` is only for an importer"),
+            (json!({"paintOutput": true}), "`paintOutput` is only for a live effect"),
+            (json!({"runtime": "js"}), "`runtime` \"js\" is for an object filter"),
+        ] {
+            let e = tool(extra.clone()).unwrap_err().to_string();
+            assert!(e.contains(says), "{extra}: {e}");
+        }
+        // Each 0 of the defaults is 0.0 in the options, so they outgrow the limit the manifest is within.
+        let lists = |n: usize| {
+            let list = json!({"type": "numberList", "min": 0, "max": 1, "maxItems": MAX_LIST, "default": vec![0; MAX_LIST]});
+            tool(json!({"params": (0..n).map(|i| (format!("list{i}"), list.clone())).collect::<Map<_, _>>()}))
+        };
+        assert!(lists(32).is_ok());
+        let e = lists(64).unwrap_err().to_string();
+        assert!(e.contains("the defaults of `params` are larger than the 65536 bytes"), "{e}");
+        for key in ["toolGroup", "icon", "cursor"] {
+            let filter = |api: u32| {
+                let mut m = json!({"id": "a", "name": "x", "kind": "filter", "api": api});
+                m[key] = json!("rectangle");
+                Manifest::parse(m.to_string().as_bytes())
+            };
+            let e = filter(8).unwrap_err().to_string();
+            assert!(e.contains(&format!("only a tool (`kind` \"tool\") declares `{key}`")), "{e}");
+            let old = filter(7).unwrap();
+            assert!(old.tool_group.is_none() && old.icon.is_none() && old.cursor.is_none(), "`{key}` is ignored below level 8");
         }
     }
 

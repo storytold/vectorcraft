@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Rect};
-use vectorcraft_color::BlendMode as Blend;
+use vectorcraft_color::{BlendMode as Blend, Paint};
 use vectorcraft_doc::Node;
 use vello_cpu::peniko::{self, BlendMode, Compose, Mix};
 use vello_cpu::{Pixmap, RenderContext};
@@ -51,8 +51,9 @@ pub(crate) struct Region {
     pub h: u16,
 }
 
-/// Groups drawn twice ([`Renderer::group_offscreen`]: blending with their backdrop) that may be
-/// nested in each other before deeper ones are drawn isolated, once.
+/// Groups drawn twice ([`Renderer::group_offscreen`]: blending with their backdrop, and
+/// [`Renderer::group_probe`]: alone in both probe values) that may be nested in each other before
+/// deeper ones are drawn once: isolated, or in Normal mode in a probe.
 const MAX_TWICE_DRAWN: u32 = 4;
 
 /// Knockout elements drawn once per pass ([`Renderer::draw_knockout`]) that may be nested in each
@@ -66,7 +67,19 @@ impl Renderer {
     /// non-isolated groups inside can copy their backdrop).
     pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, mut c: Composite, draw: &mut Content) {
         let frame = f.blended(c.blend);
-        if f.editor_probe.is_some() && c.editor_marks {
+        if f.editor_probe.is_some() && !f.neutral_editor_marks && c.editor_marks && c.blend != Blend::Normal {
+            // Marks draw up to 1.5 hairlines wide, centered on their paths, which a supersampled
+            // frame makes several pixels.
+            let pad = self.hairline * f.px;
+            c.bounds = c.bounds.map(|b| b.inflate(pad, pad));
+            if c.mask.is_none()
+                && self.twice_drawn < MAX_TWICE_DRAWN
+                && let Some(r) = region(ctx, f, c.bounds)
+                && self.offscreen_fits(ctx, r, false)
+            {
+                return self.group_probe(ctx, &frame, c, r, draw);
+            }
+            // Past the limits the marks still show, over the group's own art in Normal mode.
             c.blend = Blend::Normal;
         }
         let f = &frame;
@@ -120,6 +133,39 @@ impl Renderer {
         ctx.pop_layer();
     }
 
+    /// Draw a fill with paint `paint` over `area` (document space) with `draw`, and composite it
+    /// with `opacity` and `blend`.
+    pub(crate) fn paint_layer(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        paint: &Paint,
+        (opacity, blend): (f32, Blend),
+        area: impl FnOnce() -> Rect,
+        draw: &mut Content,
+    ) {
+        if f.probes_paint(paint, blend) {
+            return self.paint_probe(ctx, f, (opacity, blend), area(), draw);
+        }
+        let layered = opacity < 1.0 || blend != Blend::Normal;
+        if layered {
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.push_layer(None, Some(blend_mode(blend)), Some(opacity), None, None);
+        }
+        draw(self, ctx, &f.paint_frame(paint, blend));
+        if layered {
+            ctx.pop_layer();
+        }
+    }
+
+    /// Draw a fill or stroke whose pattern can hold editor marks ([`Frame::probes_paint`]) in an
+    /// editor visibility probe, as a group with those marks ([`Self::group_probe`]). `draw` paints
+    /// it over `area` (document space) at full opacity in Normal mode.
+    pub(crate) fn paint_probe(&mut self, ctx: &mut RenderContext, f: &Frame, (opacity, blend): (f32, Blend), area: Rect, draw: &mut Content) {
+        let c = Composite { blend, editor_marks: true, opacity, isolated: true, bounds: Some(area), ..Default::default() };
+        self.group(ctx, f, c, draw);
+    }
+
     /// Whether a group drawn offscreen over region `r` keeps the offscreen pixels alive within
     /// [`OFFSCREEN_FRAMES`] times the frame `ctx` (the frame's own context when none is alive).
     fn offscreen_fits(&self, ctx: &RenderContext, r: Region, isolated: bool) -> bool {
@@ -136,6 +182,107 @@ impl Renderer {
         let cost = offscreen_cost(r, isolated);
         self.offscreen_live = self.offscreen_live.saturating_add(cost);
         cost
+    }
+
+    /// Recover mark coverage in an editor visibility probe, then composite the art in the
+    /// group's blend mode and the marks in Normal mode. Scale the art's coverage so their
+    /// shared coverage attenuates the backdrop only once.
+    fn group_probe(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, r: Region, draw: &mut Content) {
+        let Some(value) = f.editor_probe else { return };
+        let (clip, opacity) = (c.clip, c.opacity);
+        let before = self.draw_work();
+        let art = Frame { neutral_editor_marks: true, ..*f };
+        let probes = self.probe_marks(ctx, f, r, value, &before, draw);
+        self.set_draw_work(&before);
+        let isolated_art = c.isolated || !c.blends;
+        if !isolated_art && probes.is_none() {
+            return self.group(ctx, &art, Composite { editor_marks: false, mask: None, ..c }, draw);
+        }
+        let marks_cost = if probes.is_some() { self.begin_offscreen(ctx, r, true) } else { 0 };
+        let alone_cost = if probes.is_some() { self.begin_offscreen(ctx, r, true) } else { 0 };
+        let art_cost = self.begin_offscreen(ctx, r, true);
+        let extra_pass = u32::from(probes.is_some());
+        self.twice_drawn += extra_pass;
+        let mut content = self.offscreen(r, &frame_over(&art, r), None, draw);
+        self.twice_drawn -= extra_pass;
+        let mut mask = None;
+        let marks = probes.map(|(marks, alone)| {
+            let scales = marks.data().iter().zip(alone.data()).map(|(mark, a)| (mark.a, a.a));
+            let scale = |m: u8, a: u8, b: u8| {
+                if m == 0 || b == 0 {
+                    return 1.0;
+                }
+                let keep = 1.0 - opacity * (f32::from(m) / 255.0);
+                let remaining = f32::from(a.saturating_sub(m));
+                if keep > 0.0 { (remaining / (keep * f32::from(b))).min(1.0) } else { 0.0 }
+            };
+            if isolated_art {
+                for (p, (m, a)) in content.data_mut().iter_mut().zip(scales) {
+                    let factor = scale(m, a, p.a);
+                    let scaled = |v: u8| (f32::from(v) * factor).round() as u8;
+                    (p.r, p.g, p.b, p.a) = (scaled(p.r), scaled(p.g), scaled(p.b), scaled(p.a));
+                }
+            } else {
+                mask = Some(content.data().iter().zip(scales).map(|(p, (m, a))| (255.0 * scale(m, a, p.a)).round() as u8).collect());
+            }
+            marks
+        });
+        self.offscreen_live = self.offscreen_live.saturating_sub(alone_cost);
+        if isolated_art {
+            ctx.set_transform(f.view);
+            if let Some((_, rule)) = clip {
+                ctx.set_fill_rule(fill_rule(rule));
+            }
+            ctx.push_layer(clip.map(|(p, _)| p), Some(blend_mode(c.blend)), Some(opacity), None, None);
+            draw_pixmap(ctx, Arc::new(content), (f64::from(r.x), f64::from(r.y)));
+            ctx.pop_layer();
+            self.offscreen_live = self.offscreen_live.saturating_sub(art_cost);
+        } else {
+            drop(content);
+            self.offscreen_live = self.offscreen_live.saturating_sub(art_cost);
+            self.set_draw_work(&before);
+            let isolated = !self.offscreen_fits(ctx, r, false);
+            self.group(ctx, &art, Composite { editor_marks: false, mask, isolated, ..c }, draw);
+        }
+        let Some(marks) = marks else { return };
+        ctx.set_transform(f.view);
+        if let Some((_, rule)) = clip {
+            ctx.set_fill_rule(fill_rule(rule));
+        }
+        ctx.push_layer(clip.map(|(p, _)| p), Some(blend_mode(Blend::Normal)), Some(opacity), None, None);
+        draw_pixmap(ctx, Arc::new(marks), (f64::from(r.x), f64::from(r.y)));
+        ctx.pop_layer();
+        self.offscreen_live = self.offscreen_live.saturating_sub(marks_cost);
+    }
+
+    /// Draw both probe values to recover the coverage of visible marks and the content's alpha.
+    fn probe_marks(
+        &mut self,
+        ctx: &RenderContext,
+        f: &Frame,
+        r: Region,
+        value: u8,
+        before: &crate::fx::DrawWork,
+        draw: &mut Content,
+    ) -> Option<(Pixmap, Pixmap)> {
+        let cost = self.begin_offscreen(ctx, r, false);
+        let sub = frame_over(f, r);
+        let [mut marks, light] = [0, 255].map(|value| {
+            // Both start with the same allowances as the art pass, so they draw the same objects.
+            self.set_draw_work(before);
+            self.twice_drawn += 1;
+            self.offscreen(r, &Frame { editor_probe: Some(value), ..sub }, None, draw)
+        });
+        let [red, green, blue, _] = f.ink.fixed8([value, value, value, 255]);
+        let mut shown = false;
+        for (p, l) in marks.data_mut().iter_mut().zip(light.data()) {
+            let cover = p.r.abs_diff(l.r).max(p.g.abs_diff(l.g)).max(p.b.abs_diff(l.b));
+            shown |= cover > 0;
+            let scale = |v: u8| ((u32::from(v) * u32::from(cover) + 127) / 255) as u8;
+            (p.r, p.g, p.b, p.a) = (scale(red), scale(green), scale(blue), cover);
+        }
+        self.offscreen_live = self.offscreen_live.saturating_sub(cost);
+        shown.then_some((marks, light))
     }
 
     fn group_offscreen(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, r: Region, draw: &mut Content) {
@@ -380,8 +527,11 @@ impl Renderer {
         let mask = c.extras().mask.as_deref().filter(|m| !m.disabled && !f.opts.outline);
         // Inside a layer a masked object is an isolated group in Normal mode ([`Self::group`]).
         // Editor visibility probes also composite elements that can hold editor marks in Normal mode.
-        let blend =
-            if mask.is_some() || f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, c) { Blend::Normal } else { blend };
+        let blend = if mask.is_some() || f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, c) {
+            Blend::Normal
+        } else {
+            blend
+        };
         let as_shape = c.knockout_shape || opacity >= 1.0 && mask.is_none();
         if as_shape && backdrop.is_none() {
             return self.knockout_pass(ctx, f, c, Compose::SrcOver);
