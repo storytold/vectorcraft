@@ -9,6 +9,7 @@ use super::save::{
     write_named_for, write_reporting,
 };
 use super::{EngineError, Progress, Value, VectorcraftApp, Writer, background, cancel, fileio, json, progress};
+use crate::background::Waits;
 use crate::file_asks::Owner;
 use crate::panels::actions::{WriteSnapshot, WrittenStep};
 
@@ -711,9 +712,10 @@ pub fn export_for_screens(app: &mut VectorcraftApp, params: Value) -> Result<Val
 /// and the files are encoded and written on the background thread ([`background`]): this returns
 /// `{background: true, status}` at once, with the progress dialog's Cancel, and the status bar
 /// reports the files once they are written and journals the completed export when its snapshot
-/// still matches. Before any file is written, it asks whether to replace
-/// those that are there, as a save asks ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`,
-/// or comes once the background thread gets to the export.
+/// still matches. The files of an export that runs at once, prepared the same way, are queued behind
+/// earlier jobs still in progress, except for a control client, which waits ([`background::queues`]).
+/// Before any file is written, it asks whether to replace those that are there, as a save asks
+/// ([`ReplaceAsk`]): the reply is `{pending: "replaceFiles"}`, or comes once the export gets its turn.
 pub(crate) fn export_files(app: &mut VectorcraftApp, id: &str, params: Value) -> Result<Value, String> {
     export_files_then(app, id, params, None, None)
 }
@@ -727,7 +729,6 @@ pub(crate) fn export_files_then(
     then: Option<crate::dialogs::confirm::Then>,
     retry: Option<crate::dialogs::confirm::Then>,
 ) -> Result<Value, String> {
-    let asking = ReplaceAsk::new(app, "");
     let (again, p) = (id.to_string(), params.clone());
     let open_location = params.get("openLocation").and_then(Value::as_bool).unwrap_or(false);
     // `assets.export3D` takes no `openLocation`.
@@ -749,13 +750,11 @@ pub(crate) fn export_files_then(
         && !is_web(app)
         && !folder.is_empty()
         && id != "assets.export3D";
+    let asking = ReplaceAsk::new(app, "");
     if id == "assets.export3D" && !folder.is_empty() && !is_web(app) {
-        background::wait_all(app);
         return write_mesh_export(app, params, folder, open_location, asking, then);
     }
     if !in_background && (folder.is_empty() || id == "assets.export3D") {
-        // Made at once, after the exports and saves started before it.
-        background::wait_all(app);
         let r = if folder.is_empty() && is_web(app) { app.run_for_download(id, params) } else { run_asking(app, &asking, id, params) }?;
         let mut replaces = ReplaceAsk::replaces(&r);
         if hidden.is_some() {
@@ -768,9 +767,6 @@ pub(crate) fn export_files_then(
         let r = report_exported(app, r, &folder, hidden.as_deref(), open_location)?;
         return then.map_or(Ok(r), |then| then(app));
     }
-    if !in_background {
-        background::wait_all(app);
-    }
     let at = app.session.journal.len();
     let mut export = asking
         .checking(app, |app| app.session.prepare_screen_export(id, &params))
@@ -781,15 +777,29 @@ pub(crate) fn export_files_then(
     let recorded = take_back_step(app, at, id, None);
     let step = recorded.map(|(id, params, snapshot)| WrittenStep::new(app, &id, params, snapshot)).transpose()?;
     let settings = export.take_settings();
-    write_prepared(
-        app,
-        Arc::new(Mutex::new(ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0 })),
-        ExportTo { folder, hidden, open_location, enabled: in_background },
-        asking,
-        step,
-        then,
-        settings,
-    )
+    let label = export_label(&folder);
+    let work = Arc::new(Mutex::new(ScreenWork { export: Some(export), files: StagedFiles::default(), reply: None, written: 0 }));
+    let to = ExportTo { folder, hidden, open_location, enabled: in_background };
+    let write = move |app: &mut VectorcraftApp| write_prepared(app, work, to, asking, step, then, settings);
+    if in_background { write(app) } else { write_in_turn(app, label, write) }
+}
+
+/// What the status bar shows for an export into `folder`.
+fn export_label(folder: &str) -> String {
+    format!("Exporting {}", fileio::file_name(folder))
+}
+
+/// Runs `write`, the writing of an export made at once and prepared from the document as it is now, after
+/// the exports and saves started before it.
+fn write_in_turn(
+    app: &mut VectorcraftApp,
+    label: String,
+    write: impl FnOnce(&mut VectorcraftApp) -> Result<Value, String> + 'static,
+) -> Result<Value, String> {
+    if background::queues(app, Waits::All) {
+        return background::queue(app, Waits::All, background::Kind::Export, label, write);
+    }
+    write(app)
 }
 
 /// Mesh-only exports use the same retained commit flow as the joint asset batch.
@@ -833,16 +843,18 @@ fn write_mesh_export(
         reply["files"] = json!(paths);
     }
     vectorcraft_engine::file_access::check_write(&folder)?;
-    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    batch.write(
-        app,
-        asking,
-        Box::new(move |app| {
-            let reply = report_exported(app, reply, &folder, None, open_location)?;
-            step.journal(app);
-            then.map_or(Ok(reply), |then| then(app))
-        }),
-    )
+    write_in_turn(app, export_label(&folder), move |app| {
+        std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+        batch.write(
+            app,
+            asking,
+            Box::new(move |app| {
+                let reply = report_exported(app, reply, &folder, None, open_location)?;
+                step.journal(app);
+                then.map_or(Ok(reply), |then| then(app))
+            }),
+        )
+    })
 }
 
 /// Where a prepared export goes.

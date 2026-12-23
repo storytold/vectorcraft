@@ -154,6 +154,7 @@ pub(crate) fn overtaken(app: &VectorcraftApp, uid: u64) -> bool {
         || app.session.active().map(|d| d.uid) != Some(uid)
         || app.ui.recording.is_some()
         || app.closing.is_some()
+        || app.close_waits.any()
         || app.dialog_has_keys()
         || app.file_dialog_open()
         || app.session.script_running()
@@ -230,6 +231,7 @@ pub fn frame(app: &mut VectorcraftApp, now: f64) -> Option<f64> {
 fn busy(app: &VectorcraftApp) -> bool {
     agents_can_act(app)
         || app.closing.is_some()
+        || app.close_waits.any()
         || app.ui.recording.is_some()
         || app.session.plugin_calls_open()
         || crate::plugin_runs::any_running(app)

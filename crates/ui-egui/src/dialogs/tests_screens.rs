@@ -768,7 +768,8 @@ fn cancel_stops_the_export_before_its_next_file() {
 }
 
 /// With Background Export turned off, an export into the same folder is written after the one in
-/// the background.
+/// the background, and the interface does not wait for either. Its files hold the artwork as it was
+/// when the export was asked for, and an action that starts to record meanwhile gets no step for it.
 #[test]
 fn an_export_made_at_once_waits_for_one_in_the_background() {
     let gate = Gate::default();
@@ -780,10 +781,21 @@ fn an_export_made_at_once_waits_for_one_in_the_background() {
     background_export(&mut app, false);
     let waited = gate.open_on_wait();
     let r = app.run("file.exportForScreens", p).unwrap();
-    assert!(waited.get(), "the export made at once waited for the one in the background");
-    assert!(app.background.jobs.is_empty(), "the export in the background was written first");
+    assert_eq!(r, json!({"background": true, "queued": true}));
+    assert!(!waited.get(), "the interface waited for the export in the background");
     let file = format!("{folder}/Artboard-1.svg");
-    assert_eq!((written(&files), r["files"].clone()), (vec![file.clone()], json!([file])));
+    assert!(!std::path::Path::new(&file).exists());
+    let start = app.session.journal.len();
+    app.ui.recording = Some((0, "Take".into(), start));
+    app.run("shape.rectangle", json!({"x": 1, "y": 1, "width": 5, "height": 5})).unwrap();
+    gate.open();
+    background::wait_all(&mut app);
+    // The one in the background goes through its own writer, and the one made at once writes the file.
+    assert_eq!(written(&files), [file.as_str()]);
+    assert_eq!(std::fs::read(&file).unwrap(), files.lock().unwrap()[0].1, "both hold the same artwork");
+    let steps: Vec<String> = app.session.journal_for_action(start).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(steps, ["shape.rectangle"]);
+    assert!(app.ui.recording.is_some());
     assert_eq!(app.ui.status, format!("Exported 1 file to {folder}"));
     let _ = std::fs::remove_dir_all(&dir);
 }

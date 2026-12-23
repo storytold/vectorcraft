@@ -286,6 +286,33 @@ fn ordinary_tab_close_and_shift_middle_click_close_only_that_document() {
     assert_eq!(order(&app), ["Alpha", "Charlie"]);
 }
 
+/// A tab's × on a document whose file is being written leaves the tab until the file is written.
+#[test]
+fn a_tab_close_waits_for_its_save_while_frames_go_on() {
+    use super::background::{Gate, threaded};
+    let (mut app, _) = app();
+    let gate = Gate::default();
+    let writer = gate.clone();
+    app.services.write_shared = Some(std::sync::Arc::new(move |_: &str, _: &[u8]| {
+        writer.wait();
+        Ok(())
+    }));
+    threaded(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    ctx.enable_accesskit();
+    assert_eq!(app.run("file.save", json!({"path": "/docs/delta.vectorcraft"})).unwrap()["background"], true);
+    let waited = gate.open_on_wait();
+    click_close(&mut app, &ctx, "Delta", egui::Modifiers::NONE);
+    frame(&mut app, &ctx, 0.4, vec![]);
+    crate::background::ON_WAIT.set(None);
+    assert!(!waited.get(), "the interface waited for the file");
+    assert_eq!(order(&app), NAMES, "the tab stays");
+    gate.open();
+    crate::background::wait_until(&mut app, |_| false);
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    assert_eq!(order(&app), ["Alpha", "Bravo", "Charlie"]);
+}
+
 #[test]
 fn shift_tab_close_prompts_for_modified_documents_and_cancel_keeps_them_open() {
     let (mut app, _) = app();
