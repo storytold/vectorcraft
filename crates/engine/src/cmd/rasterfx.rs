@@ -233,9 +233,10 @@ pub fn png_export_render_options(s: &Session, background: [u8; 3]) -> RenderOpti
 /// What `draw` returns when it draws `doc`'s artboard `artboard` (0-based) as a PNG export does,
 /// with that export's notes in its order. `draw` is given `doc` with its linked images and placed
 /// documents read from their files (`place::document::full_documents`), without the opacity-mask or
-/// symbol editing layer ([`Document::without_edit_modes`]) and with the artboard's background color
-/// behind its art ([`Document::with_artboard_fills`]). The notes are type on the artboard that
-/// doesn't fit its frame, then a stroke outline drawn with its inner lobes
+/// symbol editing layer ([`Document::without_edit_modes`]) and its template sublayers
+/// ([`Document::without_template_sublayers`]), and with the artboard's background color behind its
+/// art ([`Document::with_artboard_fills`]). The notes are type on the artboard that doesn't fit its
+/// frame, then a stroke outline drawn with its inner lobes
 /// (`STROKE_OUTLINE_LOBES`), then those of [`with_render_warnings`], then type in a missing font or
 /// style (drawn in another one), then linked files drawn from their previews. A canceled draw gives
 /// no notes.
@@ -245,6 +246,7 @@ pub fn with_png_export_warnings<R>(doc: &Document, artboard: usize, draw: impl F
     let (full, linked) = super::place::document::full_documents(doc);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
+    let art = art.without_template_sublayers();
     let filled = art.with_artboard_fills([artboard]);
     let shown = filled.as_ref().unwrap_or(&art);
     let ((drawn, notes), lobes) = with_lobe_fallback(|| with_render_warnings(|| draw(shown)));
@@ -974,8 +976,13 @@ fn simple_rgb_shadow_source(n: &Node, fx: &[RasterFx]) -> bool {
 /// its opacity mask's or (groups and layers) its members'? Hidden objects, template layers and
 /// disabled opacity masks aren't drawn.
 fn needs(n: &Node, which: Which) -> bool {
-    n.visible
-        && !matches!(n.kind, NodeKind::Layer { template: true, .. })
+    n.visible && needs_shown(n, which)
+}
+
+/// [`needs`] of the root of a symbol's art, which instances draw whatever its own visibility
+/// ([`root_shown`]).
+fn needs_shown(n: &Node, which: Which) -> bool {
+    !matches!(n.kind, NodeKind::Layer { template: true, .. })
         && (imaged(n, which)
             || n.type_path_shape().is_some_and(|shape| needs(&shape, which))
             || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && needs(&m.art, which))
@@ -983,7 +990,7 @@ fn needs(n: &Node, which: Which) -> bool {
 }
 
 pub(crate) fn has_raster_symbols(doc: &Document) -> bool {
-    doc.symbols.iter().any(|s| needs(&root_shown(&s.art), Which::All))
+    doc.symbols.iter().any(|s| needs_shown(&s.art, Which::All))
 }
 
 /// `doc` with each symbol's art as its instances draw it ([`root_shown`]); `doc` itself when no
@@ -1092,11 +1099,13 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
     if !below && let Some(g) = split_items(out, n) {
         return Some(walk(out, &g, report).unwrap_or(g));
     }
+    let undecoded = vectorcraft_render::decode_failures();
     // An image that can't be made leaves the object as it is (the writer reports its effects).
     let mut v = n.clone();
     strip_raster(&mut v, false);
     let mut m = if below {
         let images = below_images(out, n, report.png_compression, report.shadow_cache.as_mut())?;
+        report.record_lost(n, undecoded);
         if report.svg_previews.is_some() {
             report.record_svg_previews(out, &effect_source(n), &images);
         }
@@ -1111,6 +1120,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         m
     } else {
         let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
+        report.record_lost(n, undecoded);
         report.record(n, &image);
         replace_with_image(v, image)
     };
@@ -1172,13 +1182,22 @@ fn staged(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<No
             v.kind = NodeKind::Group { children: vec![], clip: false };
             return Some(v);
         }
+        let undecoded = vectorcraft_render::decode_failures();
         let image = raster_image_with_compression(out, n, false, false, report.png_compression, None, Some(report))?;
+        report.record_lost(n, undecoded);
         // The placements share one image: its resolution is the first one's.
         let first = match &image.kind {
             NodeKind::Group { children, clip: false } => children.first().map_or(&image, |c| &**c),
             _ => &image,
         };
         report.record(n, first);
+        vectorcraft_doc::swatches::walk_with_masks(&image, &mut |n| {
+            if let NodeKind::Image(im) = &n.kind
+                && let Some(blob) = out.image_blob(im)
+            {
+                report.staged_images.push(blob.clone());
+            }
+        });
         let mut m = replace_with_image(v, image);
         staged_mask(out, &mut m, report);
         return Some(m);
@@ -1280,9 +1299,23 @@ fn staged_all(out: &mut Document, nodes: &[Arc<Node>], report: &mut FlattenRepor
 /// type, images, symbol instances, live objects) and on single fills and strokes, in the layers,
 /// opacity masks, symbol definitions and pattern tiles.
 pub fn flatten_raster_effects(doc: &Document) -> Option<Document> {
+    flatten_raster_effects_noting(doc).0
+}
+
+/// [`flatten_raster_effects`], with the images that failed to decode in the effects of each object
+/// that lost any, and the images that staging makes for later effects. A piece the flattening
+/// makes is listed as the innermost object of `doc` around it.
+pub(super) fn flatten_raster_effects_noting(doc: &Document) -> (Option<Document>, RasterImageNotes) {
     #[cfg(test)]
     FLATTENED.with(|n| n.set(n.get() + 1));
-    flatten(doc, &mut FlattenReport::new(Which::All, doc))
+    let mut report = FlattenReport::new(Which::All, doc);
+    let flat = flatten(doc, &mut report);
+    (flat, RasterImageNotes { lost: report.lost, staged_images: report.staged_images })
+}
+
+pub(super) struct RasterImageNotes {
+    pub lost: Vec<(NodeId, vectorcraft_render::DecodeFailures)>,
+    pub staged_images: Vec<ImageBlob>,
 }
 
 #[cfg(test)]
@@ -1317,12 +1350,12 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
         return None;
     }
     let which = report.which;
-    let shown = symbol_roots_shown(doc);
-    let doc = &*shown;
     let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
-    if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
+    if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs_shown(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
         return None;
     }
+    let shown = symbol_roots_shown(doc);
+    let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = staged_document(doc, report);
     let doc = pre.as_ref().unwrap_or(doc);
