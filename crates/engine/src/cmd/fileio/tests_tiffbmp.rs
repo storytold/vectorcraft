@@ -103,9 +103,9 @@ fn a_gray_tiff_can_be_wider_than_one_render() {
     let img = craft_image_codecs::decode_as(craft_image_codecs::Format::Tiff, &file).unwrap();
     assert_eq!((img.width(), img.height()), (40_000, 160));
     let row = &img.data()[80 * 40_000..][..40_000];
-    assert_eq!((row[39_599], row[39_800]), (255, 255), "white beside the rectangle");
-    assert!(row[39_600..39_800].iter().all(|v| *v < 80), "the rectangle is dark from edge to edge");
-    assert!(row[..39_600].iter().all(|v| *v == 255), "nothing is drawn before it");
+    assert_eq!(row.iter().position(|v| *v != 255), Some(39_600), "nothing is drawn before the rectangle");
+    assert_eq!(row.iter().rposition(|v| *v != 255), Some(39_799), "nothing is drawn after it");
+    assert_eq!(row.iter().filter(|v| **v < 80).count(), 200, "the rectangle is dark from edge to edge");
     for model in ["rgb", "cmyk"] {
         let e = s.execute("document.export", &options(model)).unwrap_err().to_string();
         assert!(e.contains("32768 pixels per side"), "{model}: {e}");

@@ -555,7 +555,8 @@ fn nested_groups_blend_alike_in_a_tile_and_in_the_whole_picture() {
     let tile = crate::renderer::PixelRect { x: 40, y: 40, width: 20, height: 20 };
     let part = Renderer::new().render_region_part(&d, page, 1.0, &opts, tile, 20);
     let (tiled, drawn) = (part.pixel(10, 10), whole.pixel(50, 50));
-    assert!(tiled.iter().zip(drawn).all(|(a, b)| a.abs_diff(b) <= 1), "{tiled:?} in the tile, {drawn:?} in the whole picture");
+    let furthest = tiled.iter().zip(drawn).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+    assert!(furthest <= 1, "{tiled:?} in the tile, {drawn:?} in the whole picture");
 }
 
 /// An isolated type frame composites its stroke blend within the text object before the backdrop.
