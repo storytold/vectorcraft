@@ -3,6 +3,8 @@
 //! are read as craft-image-codecs's decoder reads them, so both find the same items.
 
 use std::collections::BTreeMap;
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+use std::collections::BTreeSet;
 
 use super::jp2read::boxes;
 
@@ -147,15 +149,29 @@ impl<'a> Container<'a> {
         Some(types)
     }
 
-    /// What the primary image is made of. `None` when the items can't be read.
+    /// Whether the data of an `auxC` property names an alpha image: one of [`Self::ALPHA`], ended by
+    /// a zero byte or the end of the box. Only that much of it is read, since an item can list one
+    /// long property many times.
+    fn names_alpha(auxc: &[u8]) -> bool {
+        let ends = |rest: &[u8]| rest.first().is_none_or(|b| *b == 0);
+        auxc.get(4..).is_some_and(|name| Self::ALPHA.iter().any(|alpha| name.strip_prefix(*alpha).is_some_and(ends)))
+    }
+
+    /// What the primary image is made of. `None` when the items can't be read, or when an item
+    /// refers to the primary one in several `auxl` boxes: an item's references of one type are in
+    /// one box (ISO/IEC 14496-12 §8.11.12), and the decoder checks all the item's properties for
+    /// each.
     pub(super) fn parts(&self) -> Option<Parts> {
         let types = self.types()?;
-        let is_alpha = |item: u32| {
-            let urn = |d: &'a [u8]| d.get(4..).and_then(|d| d.split(|b| *b == 0).next()).unwrap_or_default();
-            types.get(&item).is_some_and(|t| *t == b"av01" || *t == b"grid") && self.properties(item, b"auxC").any(|d| Self::ALPHA.contains(&urn(d)))
-        };
+        let is_alpha =
+            |item: u32| types.get(&item).is_some_and(|t| *t == b"av01" || *t == b"grid") && self.properties(item, b"auxC").any(Self::names_alpha);
+        let auxiliary: Vec<_> = self.references(b"auxl")?.into_iter().filter(|r| r.to.contains(&self.primary)).map(|r| r.from).collect();
+        let mut seen = BTreeSet::new();
+        if !auxiliary.iter().all(|item| seen.insert(*item)) {
+            return None;
+        }
         // The first alpha image counts.
-        let alpha = self.references(b"auxl")?.into_iter().find(|r| r.to.contains(&self.primary) && is_alpha(r.from)).map(|r| r.from);
+        let alpha = auxiliary.into_iter().find(|item| is_alpha(*item));
         let lists = self.references(b"dimg")?;
         let tiles = |grid: u32| -> Option<Vec<u32>> {
             types.get(&grid).filter(|t| **t == b"grid")?;
@@ -174,6 +190,12 @@ impl<'a> Container<'a> {
     /// operating point (`a1op`), or says where the layers end (`a1lx`).
     pub(super) fn layered(&self, item: u32) -> bool {
         [b"lsel", b"a1op", b"a1lx"].into_iter().any(|kind| self.properties(item, kind).next().is_some())
+    }
+
+    /// Whether `item`'s AV1 configuration (`av1C`) says that its samples have more than 8 bits: the
+    /// `high_bitdepth` flag, in the third byte.
+    pub(super) fn deep(&self, item: u32) -> bool {
+        self.properties(item, b"av1C").next().and_then(|d| d.get(2)).is_some_and(|b| b & 0x40 != 0)
     }
 
     /// The transfer characteristics (ITU-T H.273) that `item`'s first `nclx` box names.

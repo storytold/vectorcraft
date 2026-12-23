@@ -361,6 +361,102 @@ fn the_allowance_counts_the_copies_of_an_image() {
         let refused = super::avifread::decode(&file, allowance - 1).unwrap_err();
         assert!(refused.contains("too large to draw"), "nclx {nclx:?}: {refused}");
     }
+    // A 10-bit picture's 16-bit samples are held beside its RGBA pixels. That is counted before it
+    // is decoded, which this message stands for: the other one gives the decoded size.
+    let allowance = 32 * 32 * (8 + 4);
+    assert!(super::avifread::decode(TEN_BIT, allowance).is_ok());
+    assert_eq!(super::avifread::decode(TEN_BIT, allowance - 1).unwrap_err(), "an image is too large to draw");
+    // One that declares 8 bits is refused once its samples are there, 6 bytes a pixel without alpha.
+    let mut shallow = TEN_BIT.to_vec();
+    let av1c = shallow.windows(4).position(|w| w == b"av1C").unwrap();
+    shallow[av1c + 6] &= !0x40;
+    let allowance = 32 * 32 * (6 + 4);
+    assert!(super::avifread::decode(&shallow, allowance).is_ok());
+    let refused = super::avifread::decode(&shallow, allowance - 1).unwrap_err();
+    assert!(refused.contains("32 × 32 pixels is too large to draw"), "{refused}");
+}
+
+/// The alpha image is found by its `auxC` name, and an item says what it belongs to once.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn the_alpha_image_is_named_by_auxc_and_referred_to_once() {
+    use super::avifbox::Container;
+    const ALPHA_NAME: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
+    let file = |name: &[u8], references: &[(&[u8; 4], u16, &[u16])]| {
+        let properties = [ispe(32, 32), bx(b"av1C", &[&[0x81, 0x20, 0, 0]]), bx(b"auxC", &[&FULL, name])];
+        container(&[(1, b"av01", picture(), &[1, 2]), (2, b"av01", picture(), &[1, 2, 3])], &properties, references)
+    };
+    let images = |file: &[u8]| Container::read(file).unwrap().parts().map(|p| p.images);
+    for (end, want) in [(&b""[..], vec![1, 2]), (b"\0", vec![1, 2]), (b"\0subtype", vec![1, 2]), (b"s\0", vec![1])] {
+        assert_eq!(images(&file(&[ALPHA_NAME, end].concat(), &[(b"auxl", 2, &[1])])), Some(want), "{end:?}");
+    }
+    assert_eq!(images(&file(b"urn:mpeg:mpegB:cicp:systems:auxiliary:depth\0", &[(b"auxl", 2, &[1])])), Some(vec![1]));
+    let twice = file(ALPHA_NAME, &[(b"auxl", 2, &[1]), (b"auxl", 2, &[1])]);
+    assert_eq!(images(&twice), None);
+    assert!(super::avifread::decode(&twice, MAX_RASTER_ALLOC).unwrap_err().contains("the AVIF file can't be read"));
+}
+
+/// An RGB ICC profile (version 2.1, XYZ connection space) with one lookup table of two grid points,
+/// `tag`: `A2B0` for the perceptual intent, `A2B2` for saturation.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn one_table_profile(tag: &[u8; 4]) -> Vec<u8> {
+    let d50 = [0x0000_F6D6u32, 0x0001_0000, 0x0000_D32D].map(u32::to_be_bytes).concat();
+    let mut lut = b"mft2\0\0\0\0\x03\x03\x02\0".to_vec();
+    // The identity matrix, as s15Fixed16 numbers, then two entries for each input and output curve.
+    lut.extend([1u32, 0, 0, 0, 1, 0, 0, 0, 1].iter().flat_map(|v| (v << 16).to_be_bytes()));
+    lut.extend([0, 2, 0, 2]);
+    lut.extend([0, 0, 0xFF, 0xFF].repeat(3));
+    for corner in 0..8u16 {
+        lut.extend([corner >> 2 & 1, corner >> 1 & 1, corner & 1].iter().flat_map(|on| (on * 0x7000).to_be_bytes()));
+    }
+    lut.extend([0, 0, 0xFF, 0xFF].repeat(3));
+    // The header, a tag table of two entries, and their data.
+    let table_at = 128 + 4 + 2 * 12;
+    let white_at = table_at + lut.len();
+    let size = white_at + 8 + d50.len();
+    let mut icc = vec![0; 128];
+    icc[..4].copy_from_slice(&(size as u32).to_be_bytes());
+    icc[8..10].copy_from_slice(&[2, 0x10]);
+    icc[12..24].copy_from_slice(b"mntrRGB XYZ ");
+    icc[36..40].copy_from_slice(b"acsp");
+    icc[68..80].copy_from_slice(&d50);
+    icc.extend(2u32.to_be_bytes());
+    for (tag, at, len) in [(tag, table_at, lut.len()), (b"wtpt", white_at, 8 + d50.len())] {
+        icc.extend(tag);
+        icc.extend((at as u32).to_be_bytes());
+        icc.extend((len as u32).to_be_bytes());
+    }
+    icc.extend(lut);
+    icc.extend(b"XYZ \0\0\0\0");
+    icc.extend(d50);
+    icc
+}
+
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn a_profile_without_a_colorimetric_table_uses_its_perceptual_one() {
+    use vectorcraft_color::cms::{IccProfile, Intent, ProfileKind};
+    let with = |nclx, icc| decoded(&tones(&Parts { nclx: Some(nclx), icc, ..Parts::default() }));
+    let wide = with((9, 13), None);
+    assert_ne!(wide, with((1, 13), None), "the nclx box is applied");
+    // `A2B0` is the default for a missing table, and the profile wins over the `nclx` box.
+    let icc = one_table_profile(b"A2B0");
+    let profile = IccProfile::from_bytes(None, &icc).unwrap();
+    assert!(profile.kind == ProfileKind::Rgb);
+    assert!(profile.to_srgb_into(&[0.5; 3], Intent::RelativeColorimetric).is_none());
+    let shown = with((9, 13), Some(&icc[..]));
+    assert_eq!(shown, with((1, 13), Some(&icc[..])), "whatever the nclx box says");
+    for ((x, y), tone) in centers(32).into_iter().zip(TONE_VALUES) {
+        let want = profile.to_srgb_into(&tone.map(|v| f32::from(v) / 255.0), Intent::Perceptual).unwrap();
+        let want = want.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+        let got = shown.get_pixel(x, y).0;
+        assert!(close(got, [want[0], want[1], want[2], 255], 3), "({x}, {y}): {got:?} != {want:?}");
+    }
+    // A table for the saturation intent alone converts nothing, so the `nclx` box counts.
+    let icc = one_table_profile(b"A2B2");
+    let profile = IccProfile::from_bytes(None, &icc).unwrap();
+    assert!(profile.to_srgb_into(&[0.5; 3], Intent::Saturation).is_some());
+    assert_eq!(with((9, 13), Some(&icc[..])), wide);
 }
 
 /// A file with a grid of one tile, the picture of `tones.avif`, and an item that is no part of the
@@ -440,7 +536,7 @@ fn avif_bytes_are_not_read_as_a_stored_image() {
     assert!(matches!(vectorcraft_trace::decode_alpha(QUADRANTS), Err(vectorcraft_trace::TraceError::Decode(_))));
 }
 
-/// An SVG's link to an AVIF file keeps a placeholder and says so.
+/// SVG import itself leaves a linked AVIF file as a placeholder and says so.
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 #[test]
 fn an_svg_link_to_an_avif_file_becomes_a_placeholder() {
@@ -458,6 +554,36 @@ fn an_svg_link_to_an_avif_file_becomes_a_placeholder() {
     });
     let [key] = &keys[..] else { panic!("one image: {keys:?}") };
     assert!(doc.images[key].is_proxy(), "a placeholder, not the file's pixels");
+}
+
+/// Opening or placing an SVG file reads the links its import left as placeholders, an AVIF file
+/// with its own reader: the image is upright, in the box the SVG gives it.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn an_avif_file_that_an_svg_links_to_is_read_with_its_links() {
+    use crate::tests::links::{Folder, write};
+    use vectorcraft_doc::NodeKind;
+    let dir = Folder::new("avif-svg");
+    let (pic, art) = (dir.file("art/turned.avif"), dir.file("art/art.svg"));
+    write(&pic, ROTATED);
+    write(&art, br#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image href="turned.avif" width="16" height="32"/></svg>"#);
+    for command in ["document.open", "file.place"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        s.execute(command, &json!({"path": art})).unwrap();
+        let doc = &s.doc().unwrap().doc;
+        let mut images = vec![];
+        doc.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                images.push((**im).clone());
+            }
+        });
+        let [im] = &images[..] else { panic!("{command}: {} images", images.len()) };
+        assert!(im.link.as_ref().is_some_and(|l| l.hash.is_some()), "{command}: {:?}", im.link);
+        assert_eq!(image::load_from_memory(&doc.images[&im.key].bytes).unwrap().to_rgba8(), decoded(ROTATED), "{command}");
+        let shown = im.xf.transform_rect_bbox(craft_geom::Rect::new(0.0, 0.0, im.width.into(), im.height.into()));
+        assert!((shown.height() - shown.width() * 2.0).abs() < 1e-6, "{command}: {shown:?}");
+    }
 }
 
 /// The gray tone (128 in the file) of [`tones`] with `nclx` color primaries and transfer.

@@ -10,8 +10,8 @@
 //! color information takes its first tile's ICC profile.
 //! Colors become sRGB. The decoder gives a PQ or HLG image as linear light, which is clipped at SDR
 //! reference white; an ICC profile beside it is not applied. In every other image an embedded RGB
-//! ICC profile is converted by the color engine and wins over an `nclx` box. Without one, the
-//! `nclx` box's transfer curve is undone (the BT.709 one for codes 1, 6, 14 and 15, none for
+//! ICC profile is converted by the color engine and wins over an `nclx` box. Without one that
+//! converts, the `nclx` box's transfer curve is undone (the BT.709 one for codes 1, 6, 14 and 15, none for
 //! linear samples, the sRGB one for the other codes), its Display P3 or BT.2020 primaries are
 //! converted by their matrices, and other primaries are read as sRGB's. The EXIF resolution tags
 //! size the image when both axes are in the range the other formats use
@@ -155,13 +155,15 @@ mod decoder {
         if items.into_iter().any(|item| container.layered(*item)) {
             return Err(UNSUPPORTED.into());
         }
-        // Several copies of the image are held at once: 16-bit RGBA samples, and for PQ and HLG
-        // images two in 32-bit floating point as well. Without an `nclx` box only the AV1 data says
-        // whether an image is one of them, so it counts as one. The AV1 decoder keeps to a memory
-        // budget of its own, which holds a dozen pictures.
+        // Several copies of the image are held at once: 16-bit RGBA samples, the 8-bit RGBA pixels
+        // beside them when the file has more than 8 bits, and for PQ and HLG images two in 32-bit
+        // floating point as well. Without an `nclx` box only the AV1 data says whether an image is
+        // one of them, so it counts as one. The AV1 decoder keeps to a memory budget of its own,
+        // which holds a dozen pictures.
         let bytes_per_pixel = match container.transfer(container.primary) {
-            Some(transfer) if ![16, 18].contains(&transfer) => 8,
-            _ => 32,
+            Some(16 | 18) | None => 32,
+            Some(_) if container.deep(parts.tile.unwrap_or(container.primary)) => 12,
+            Some(_) => 8,
         };
         let limits = Limits { max_pixels: max_alloc / bytes_per_pixel, ..Limits::default() };
         check_grids(&container, &parts.grids, &limits)?;
@@ -202,6 +204,19 @@ mod decoder {
         let tile = parts.tile.filter(|_| container.properties(container.primary, b"colr").next().is_none());
         let icc = image.icc.as_deref().or_else(|| container.icc(tile?));
         let profile = icc.filter(|_| stored).and_then(|icc| IccProfile::from_bytes(None, icc).ok()).filter(|p| p.kind == ProfileKind::Rgb);
+        // The perceptual table (`A2B0`) is the default of a profile without one for the intent
+        // asked for (ICC.1:2022 §8.10.2). A profile that converts with neither intent converts
+        // nothing, so the `nclx` box counts.
+        let profile = profile.and_then(|profile| {
+            let converts = |intent: &Intent| profile.to_srgb_into(&[0.0; 3], *intent).is_some();
+            let intent = [Intent::RelativeColorimetric, Intent::Perceptual].into_iter().find(converts)?;
+            Some((profile, intent))
+        });
+        // The decoded samples are still held while the RGBA pixels are made. This refuses a file that
+        // declares fewer bits than it has.
+        if rgba_size.saturating_add(image.data().len() as u64) > max_alloc {
+            return Err(too_large());
+        }
         let read = |s: &[u8]| -> f32 {
             match sample {
                 SampleType::U8 => f32::from(s.first().copied().unwrap_or(0)) / 255.0,
@@ -218,8 +233,8 @@ mod decoder {
         for px in data.chunks_exact(pixel_bytes) {
             let at = |i: usize| read(px.get(i * width..).unwrap_or_default());
             let device = [at(0), at(1), at(2)];
-            let rgb = if let Some(profile) = profile.as_ref() {
-                profile.to_srgb_into(&device, Intent::RelativeColorimetric).unwrap_or(device)
+            let rgb = if let Some((profile, intent)) = profile.as_ref() {
+                profile.to_srgb_into(&device, *intent).unwrap_or(device)
             } else if linear || bt709 || matrix.is_some() {
                 let light = if linear {
                     device
