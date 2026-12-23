@@ -82,7 +82,7 @@ pub use bake::{
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,
-    geometric_clip_outline, knockout_silhouette, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
+    geometric_clip_outline, knockout_silhouette, outline_clip_glyphs, reshaped_clip_outline, warp_pieces_translucent, warp_pieces_translucent_under,
 };
 pub use distort::transform_move;
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};

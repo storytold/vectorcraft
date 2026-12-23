@@ -190,6 +190,10 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     empty.set_clipping_path(true);
     let members = std::iter::once(std::sync::Arc::new(empty)).chain(rest[..guides].iter().cloned()).collect();
     let mut inner = Node::new(n.id, NodeKind::Group { children: members, clip: true });
+    // The art it hides stays here, with the group's own fills, strokes and Knockout Group.
+    m.appearance.items.clone_from(&n.appearance.items);
+    m.appearance.contents_index = n.appearance.contents_index;
+    m.knockout = n.knockout;
     crate::reshape::move_clip_appearance(n, &mut m, &mut inner);
     m.children_mut()?.insert(background, std::sync::Arc::new(inner));
     Some(m)
@@ -726,7 +730,7 @@ fn outline_text(n: &Node) -> Option<Node> {
 
 /// Text as one path of its glyph outlines, in document space. Inline symbols can affect
 /// layout through their bounds. Only the glyph contours supply clipping geometry.
-pub(crate) fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
+pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let mut glyphs = flat_clip_glyphs(n, inline_bounds)?;
     if let Some(h) = n.projection() {
         crate::reshape::project_leaves(&mut glyphs, &h, None);
