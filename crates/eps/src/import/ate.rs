@@ -2250,6 +2250,7 @@ impl Story {
             text: text.to_string(),
             anchor: (0.0, 0.0),
             lines: vec![],
+            laid_out: vec![],
             frames: vec![],
             paras: vec![],
             runs: vec![],
