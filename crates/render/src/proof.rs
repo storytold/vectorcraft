@@ -80,6 +80,8 @@ pub(crate) fn colored_plate(opts: &RenderOptions) -> Option<&str> {
 }
 
 /// Whether an effect raster can reuse editing marks without painting them in the current frame.
+/// `node` and the art of each symbol in it count as drawn whatever their own visibility, as
+/// [`crate::Renderer::draw_forced_arc`] draws them. The objects inside keep theirs.
 pub(crate) fn raster_can_hold_editor_marks(f: &crate::frame::Frame, node: &Node) -> bool {
     f.opts.outline || node_holds_marks(f, node, &mut MarkScan::new())
 }
@@ -132,16 +134,20 @@ fn paint_holds_marks(f: &crate::frame::Frame, paint: &Paint, seen: &mut MarkScan
     }
     seen.definition(format!("pattern:{pattern}"), |seen| {
         seen.tiles += 1;
-        let marks = def.art.iter().any(|art| node_holds_marks(f, art, seen));
+        let marks = def.art.iter().any(|art| member_holds_marks(f, art, seen));
         seen.tiles -= 1;
         marks
     })
 }
 
+/// Whether `node`, a member of a container or of pattern art, holds marks. One left out of the frame
+/// holds none.
+fn member_holds_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -> bool {
+    !crate::node_checks::left_out(f.opts, f.doc, node) && node_holds_marks(f, node, seen)
+}
+
+/// Whether `node`, drawn whatever its own visibility, holds marks.
 fn node_holds_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -> bool {
-    if crate::node_checks::left_out(f.opts, f.doc, node) {
-        return false;
-    }
     let own = match &node.kind {
         NodeKind::Path { guide: true, .. } => f.opts.guide.0 != [255; 3],
         NodeKind::Layer { preview: false, template: false, .. } if f.opts.dim_templates && !f.opts.skip_templates => true,
@@ -149,7 +155,7 @@ fn node_holds_marks(f: &crate::frame::Frame, node: &Node, seen: &mut MarkScan) -
         NodeKind::PlacedDocument(_) => true,
         NodeKind::Text(_) if f.opts.highlight_substitutions => true,
         NodeKind::SymbolInstance { symbol: name, .. } => symbol_holds_marks(f, name, seen) || overrides_hold_marks(f, name, node, seen),
-        _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| node_holds_marks(f, child, seen)),
+        _ => f.opts.trace_views && node.extras().trace.is_some() || node.drawn_children().any(|child| member_holds_marks(f, child, seen)),
     };
     own || paints_hold_marks(f, node, seen)
 }
