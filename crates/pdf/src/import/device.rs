@@ -15,7 +15,7 @@ use super::{
 /// differently.
 const BOX_ROUNDING: f64 = 1.0;
 
-/// How far past the artboard a clip's side bounds an `sh`, in points. A form with no extent of its
+/// How far past the artboard a form's box bounds an `sh`, in points. A form with no extent of its
 /// own has a ±32767 box, which stays far larger than the artboard when the form is scaled down.
 const SHADING_REACH: f64 = 4096.0;
 
@@ -80,9 +80,10 @@ impl Builder<'_> {
     }
 
     /// `sh` fills the area the clips leave of what the interpreter draws. On a `.ai` page that is
-    /// far wider than the artboard ([`Builder::place_page`]): the area `path` of an `sh`, its sides
-    /// that no clip bounds within [`SHADING_REACH`] moved to the artboard's. `drawn` is its place in
-    /// the page's walk. `None` for the fill of another path, and when nothing moves.
+    /// far wider than the artboard ([`Builder::place_page`]): the area `path` of an `sh`, its open
+    /// sides moved to the artboard's. A side is open when nothing bounds it but a form's box past
+    /// [`SHADING_REACH`]. `drawn` is its place in the page's walk. `None` for the fill of another
+    /// path, and when nothing moves.
     fn shading_area(&self, path: &BezPath, drawn: Option<Walked>) -> Option<BezPath> {
         let (page, b) = (self.page, path.bounding_box());
         if self.page_boxes.is_empty() || page.area() <= 0.0 || !is_rectangle(path) || !self.fills_by_sh(b, drawn) {
@@ -91,12 +92,14 @@ impl Builder<'_> {
         // The interpreter's area doesn't stop at the box of the form that draws the `sh`.
         let boxed = b.intersect(self.clipped_view());
         let left = if drawn.is_some() && boxed.area() > 0.0 { boxed } else { b };
-        // One axis: the area's sides and the artboard's. In a clip wholly past the artboard, an
-        // open side is an artboard's size from the side the clip gives.
-        let sides = |at: (f64, f64), page: (f64, f64)| {
+        // One axis: the area's sides, before a form's box bounds them and after, the view's and the
+        // artboard's. A path clips the interpreter's area, so its far side isn't open. In a clip
+        // wholly past the artboard, an open side is an artboard's size from the side the clip gives.
+        let sides = |drawn: (f64, f64), at: (f64, f64), view: (f64, f64), page: (f64, f64)| {
             let wide = at.1 - at.0 > SHADING_REACH;
-            let open = (wide && at.0 < page.0 - SHADING_REACH, wide && at.1 > page.1 + SHADING_REACH);
-            let size = page.1 - page.0;
+            let low = wide && (drawn.0 - view.0).abs() <= 1.0 && at.0 < page.0 - SHADING_REACH;
+            let high = wide && (drawn.1 - view.1).abs() <= 1.0 && at.1 > page.1 + SHADING_REACH;
+            let (open, size) = ((low, high), page.1 - page.0);
             match open {
                 (false, false) => at,
                 (true, true) => page,
@@ -104,8 +107,9 @@ impl Builder<'_> {
                 (false, true) => (at.0, if at.0 < page.1 { page.1 } else { at.0 + size }),
             }
         };
-        let (x0, x1) = sides((left.x0, left.x1), (page.x0, page.x1));
-        let (y0, y1) = sides((left.y0, left.y1), (page.y0, page.y1));
+        let view = self.view;
+        let (x0, x1) = sides((b.x0, b.x1), (left.x0, left.x1), (view.x0, view.x1), (page.x0, page.x1));
+        let (y0, y1) = sides((b.y0, b.y1), (left.y0, left.y1), (view.y0, view.y1), (page.y0, page.y1));
         let mut area = craft_geom::Rect::new(x0, y0, x1, y1);
         // Each artboard inside one clip draws the `sh` again: each takes its own part.
         if self.shared_pages && drawn.is_some() && area.intersect(page).area() > 0.0 {

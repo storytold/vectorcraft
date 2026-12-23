@@ -1105,6 +1105,33 @@ fn a_constant_mask_with_a_larger_box_in_an_ai_file_is_opacity() {
     assert!(matches!(art.as_slice(), [one] if one.extras().mask.is_none() && (one.opacity - 0.5).abs() < 0.01), "{art:?}");
 }
 
+/// A rectangle filled with a gradient in a soft mask keeps its size far past the artboard: only an
+/// `sh` with no clip stops there.
+#[test]
+fn a_wide_gradient_rectangle_in_a_mask_of_an_ai_file_keeps_its_size() {
+    let mask = stream(
+        "/Type /XObject /Subtype /Form /BBox [-9000 -9000 9000 9000] /Group << /S /Transparency /CS /DeviceGray >> \
+         /Resources << /Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceGray /Coords [0 0 100 0] \
+         /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [0] /C1 [1] /N 1 >> >> >> >> >>",
+        "/Pattern cs /P0 scn -5000 40 10100 20 re f",
+    );
+    let resources = format!("/ExtGState << /M << /SMask << /S /Luminosity /G {} 0 R >> >> >>", first_extra(1));
+    let page = PdfPage { resources, ..ai_page("/M gs 1 0 0 rg 20 20 60 60 re f") };
+    let mut widths = vec![];
+    open_trimmed(&[page], &[&mask], "").walk(|n| {
+        if let Some(mask) = &n.extras().mask {
+            mask.art.walk(&mut |m| {
+                if matches!(m.kind, NodeKind::Path { clipping: false, .. })
+                    && m.appearance.fill().is_some_and(|f| matches!(f.paint, vectorcraft_color::Paint::Gradient(_)))
+                {
+                    widths.push(m.geometric_bounds().unwrap().width().round());
+                }
+            });
+        }
+    });
+    assert_eq!(widths, [10100.0]);
+}
+
 /// A line of type is cut by where the file draws its glyphs, which are wider here than its own
 /// bounds estimate. The lines next to it, which can be one paragraph with it, stay with it.
 #[test]
@@ -1147,7 +1174,7 @@ fn an_artboard_on_the_art_of_an_ai_file_is_no_larger_than_what_its_clip_shows() 
     let cut = artboard("q -5 -5 5000 5000 re W n 1 0 0 rg -40 -40 180 180 re f Q");
     assert_eq!((cut.width().round(), cut.height().round()), (145.0, 145.0));
     let hidden = artboard("q -5 -5 110 110 re W n 1 0 0 rg 500 20 50 30 re f Q 20 20 30 30 re f");
-    assert!(hidden.width() < 100.0, "art wholly past the clip: {hidden:?}");
+    assert_eq!((hidden.width().round(), hidden.height().round()), (30.0, 30.0), "art wholly past the clip");
 }
 
 /// A group the file draws opens whole on one of several artboards, also the art in it that a larger
@@ -1254,6 +1281,7 @@ fn an_ai_files_sh_gradient_fills_its_clip_or_the_artboard() {
         ("-5 -5 110 110 re W n", (110.0, 110.0)),
         ("60 20 80 30 re W n", (80.0, 30.0)),
         ("6000 20 1000 30 re W n", (1000.0, 30.0)),
+        ("-5000 -5000 10100 10100 re W n", (10100.0, 10100.0)),
         // Past the artboard, and open on the far side.
         ("200 -20000 40000 40000 re W n", (100.0, 100.0)),
         ("", (100.0, 100.0)),

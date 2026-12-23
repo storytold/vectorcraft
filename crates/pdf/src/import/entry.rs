@@ -571,8 +571,11 @@ fn read_opened(
         only_text &= ai && is_only_text(&children);
         art_boxes |= crate::pages::states_art(page);
         let mut right = ab.x1;
+        // A clip group with an empty box shows none of its art.
+        let empty = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. }) && n.geometric_bounds().is_some_and(|b| b.area() <= 0.0);
+        let shown = || children.iter().filter(|n| !empty(n)).cloned().collect::<Vec<_>>();
         if opts.crop == CropTo::Bounding
-            && let Some(art) = vectorcraft_doc::live::nodes_bounds(&children)
+            && let Some(art) = vectorcraft_doc::live::nodes_bounds(&shown())
         {
             right = right.max(art.x1);
             if ai && pages.len() == 1 {
