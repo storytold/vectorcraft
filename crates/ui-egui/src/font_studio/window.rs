@@ -70,6 +70,8 @@ pub(super) struct Parts {
     footer: f32,
     /// Whether the header and the footer stayed in place.
     pinned: bool,
+    /// Whether the parts became taller than in the frame before while the header and the footer stayed in place.
+    grew: bool,
 }
 
 impl Parts {
@@ -163,13 +165,11 @@ impl Contents<'_> {
             });
             Scrolled { content: shown.content_size, inner: shown.inner_rect }
         } else if !painted || self.s.parts.scroll_together(room, gap) {
-            let mut scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
-            if painted && self.s.parts.pinned {
-                // The header or the footer grew: the view starts at the top, where a new error shows, instead of where
-                // it was the last time all parts scrolled together. Without an error, the focused control stays in sight.
-                scroll = scroll.vertical_scroll_offset(0.);
-                let focused = ui.memory(|memory| memory.focused()).filter(|_| self.state.font_import_error.is_none());
-                self.s.reveal = focused.map(|id| super::FocusReveal { id, last_attempt: None });
+            let scroll = scroll.id_salt("create-font-body").max_height(room).min_scrolled_height(room.min(64.));
+            if painted && self.s.parts.grew {
+                // The view takes the place it had the last time all parts scrolled together, which can be away from the
+                // control in use.
+                self.s.reveal = ui.memory(|memory| memory.focused()).map(|id| super::FocusReveal { id, last_attempt: None });
             }
             let shown = scroll.show(ui, |ui| {
                 parts.header = self.region(ui, "header", |contents, ui| contents.header(ui, true));
@@ -189,11 +189,16 @@ impl Contents<'_> {
                 reveal_focused(ui, &mut self.s.reveal);
             });
             parts.footer = self.region(ui, "footer", Self::footer);
+            let last = self.s.parts;
+            parts.grew = last.pinned && parts.header + parts.content + parts.footer > last.header + last.content + last.footer + 1.;
             Scrolled { content: shown.content_size, inner: shown.inner_rect }
         };
         if painted && parts != self.s.parts {
             self.s.parts = parts;
             ui.ctx().request_repaint();
+        } else if parts.pinned {
+            // The header kept its place with a new error in it, so the error needs no scroll.
+            self.state.scroll_to_font_import_error = false;
         }
         scrolled
     }
@@ -243,13 +248,18 @@ impl Contents<'_> {
         self.tabs(ui);
     }
 
-    /// The error of a font's import, or of an export that could not be saved.
+    /// The error of a font's import, or of an export that could not be saved. A new one scrolls into view where it
+    /// `scrolls`, also when the focused control was still scrolling into view.
     fn panel_error(&mut self, ui: &mut egui::Ui, scrolls: bool) {
-        let scroll_to_error = std::mem::take(&mut self.state.scroll_to_font_import_error);
+        let painted = !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx());
+        let scroll_to_error = painted && scrolls && std::mem::take(&mut self.state.scroll_to_font_import_error);
         let Some(error) = &self.state.font_import_error else { return };
         let response = show_error_text(ui, panel_error_text(self.lang, self.state.font_import_error_export, error));
-        if scroll_to_error && scrolls {
-            response.scroll_to_me(None);
+        if scroll_to_error {
+            self.s.reveal = None;
+            // An error taller than the view shows its start.
+            let align = (response.rect.height() > ui.clip_rect().height()).then_some(egui::Align::Min);
+            response.scroll_to_me(align);
         }
     }
 
@@ -1009,7 +1019,7 @@ mod tests {
     /// everything fits.
     #[test]
     fn a_short_window_scrolls_all_parts_together() {
-        let parts = Parts { header: 100., content: 400., footer: 40., pinned: false };
+        let parts = Parts { header: 100., content: 400., footer: 40., ..Default::default() };
         assert!(Parts::default().scroll_together(1000., 0.), "nothing is measured before the first frame");
         assert!(!parts.scroll_together(600., 0.));
         assert!(!parts.scroll_together(300., 0.));
@@ -1027,33 +1037,33 @@ mod tests {
     fn an_import_error_scrolls_into_view_in_a_short_window() {
         let mut panel = studio_with_a_clean_glyph();
         panel.exact_window(egui::vec2(800., 260.)).frame();
-        for name in ["Import font outlines", "Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC"] {
-            panel.focus(name);
-            for _ in 0..3 {
+        let settle = |panel: &mut Panel| {
+            for _ in 0..5 {
                 panel.advance(1.);
                 panel.frame();
             }
-            assert!(!in_sight(&panel, "Sample"), "{name} is below the sample");
-            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
-            panel.advance(1.);
-            panel.frame();
-        }
-        for _ in 0..3 {
-            panel.advance(1.);
-            panel.frame();
-        }
+        };
+        panel.focus("Import font outlines");
+        settle(&mut panel);
+        assert!(!in_sight(&panel, "Sample"), "the import is below the sample");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        settle(&mut panel);
+        // The import runs while its button still scrolls into view.
+        panel.focus("Choose TTF, OTF, WOFF, WOFF2, TTC, or OTC");
+        panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+        settle(&mut panel);
         assert!(in_sight(&panel, "Enter 1 to 256 characters to import."));
     }
 
-    /// An export error that makes the header too tall to stay in place shows at the top of the window, although all
-    /// parts were scrolled to their end the last time they scrolled together.
+    /// An export error that makes the header too tall to stay in place scrolls into view, although all parts were
+    /// scrolled to their end the last time they scrolled together. A resize alone brings that place back.
     #[test]
     fn an_export_error_shows_when_it_ends_the_fixed_header() {
         let mut panel = studio_with_a_clean_glyph();
         let picker = crate::tests::picks::scripted(&mut panel.app());
         let pinned = |panel: &Panel| panel.app().ui.font_studio.as_ref().unwrap().parts.pinned;
         let settle = |panel: &mut Panel| {
-            for _ in 0..3 {
+            for _ in 0..5 {
                 panel.advance(1.);
                 panel.frame();
             }
@@ -1072,9 +1082,11 @@ mod tests {
         panel.scroll_at(dialog(&panel).center(), -5000.);
         settle(&mut panel);
         assert!(!in_sight(&panel, "Sample"));
-        panel.exact_window(egui::vec2(800., height + 10.)).frame();
-        settle(&mut panel);
-        assert!(pinned(&panel) && in_sight(&panel, "Sample"));
+        for (height, fixed) in [(height + 10., true), (height, false), (height + 10., true)] {
+            panel.exact_window(egui::vec2(800., height)).frame();
+            settle(&mut panel);
+            assert_eq!((pinned(&panel), in_sight(&panel, "Sample")), (fixed, fixed), "at a height of {height}");
+        }
 
         panel.click("Export");
         picker.fail("Could not show the save dialog.");
