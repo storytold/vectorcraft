@@ -420,13 +420,14 @@ impl Writer<'_> {
 
     /// A stroke's basic filter: a color, its line style, and its width profile as the arrays
     /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke with a
-    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint or a shifted
-    /// profile that cannot be expressed in path coordinates.
+    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint, a shifted
+    /// profile that cannot be expressed in path coordinates, or any profile in version 14 data, which
+    /// is older than them.
     fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
-        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
+        if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) || (self.v14 && st.profile.is_some()) {
             return None;
         }
         let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {

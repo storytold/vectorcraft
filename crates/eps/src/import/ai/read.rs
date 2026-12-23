@@ -21,8 +21,8 @@
 //! - State: hidden `Xw`, locked `A`, transparency `mode opacity isolate knockout shape Xy`.
 //! - Names: an `/ArtDictionary` after an object, its `AI10_ArtUID` the name's XML id.
 //! - Artboards: the `ArtboardArray` of the `/Document` dictionary, with each one's display
-//!   options, else `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default,
-//!   US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
+//!   options (in a version 14 file its `CropAreaArray`, which holds no names), else
+//!   `%AI3_Cropmarks`, else the art size (`%AI5_ArtSize`; VectorCraft's own default, US Letter, in a `.ai` of versions 3 and 4, which don't give it) around the template box's center (`%AI3_TemplateBox`,
 //!   `%%TemplateBox` in older files), which the version 7 specification (§2.2) puts at the
 //!   artboard's center, else (a file in the legacy format another app wrote) the bounding box.
 //! - Document settings: Document Raster Effects Settings from the `/Document` dictionary's
@@ -821,6 +821,8 @@ struct Reader<'a> {
     symbols_own_size: bool,
     /// The header's `%%Creator` names Illustrator.
     illustrator_creator: bool,
+    /// The header's `%%Creator` names a version whose crop areas aren't its artboards.
+    crops_before_artboards: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
     /// This reader reads a pattern's definition whose images are written about the canvas point of
@@ -1064,6 +1066,7 @@ impl<'a> Reader<'a> {
             canvas_scale: 1.0,
             symbols_own_size: false,
             illustrator_creator: false,
+            crops_before_artboards: false,
             pattern_raster_canvas: false,
             tile_images_about_canvas: false,
             ruler_units: None,

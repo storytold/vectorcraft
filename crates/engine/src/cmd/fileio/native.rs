@@ -115,7 +115,7 @@ pub const AI_OPTIONS: &[FormatOption] = &[
         name: "aiVersion",
         ty: "string",
         default: "\"pdf\"",
-        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
+        description: "pdf (a PDF-compatible .ai carrying the VectorCraft document), 14 (the same file with its editing copy in the older form of version 14, for apps that don't read the newer one: artboard names are left out, strokes with a gradient or a width profile are written as filled outlines, strokes with an Art brush as the brush's art and gradient meshes with see-through points as their drawn look; it needs every artboard, together within 16,381 pt by 16,381 pt, and editingData; an error for a .ait template) or 7 (the legacy, PostScript-form .ai of version 7, which keeps layers, groups, compound paths and clipping groups in apps that read it; one file per artboard, transparent objects opaque; the other .ai options don't apply; an error for a .ait template)",
     },
     FormatOption {
         name: "transparentImages",

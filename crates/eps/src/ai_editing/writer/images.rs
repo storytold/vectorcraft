@@ -587,7 +587,7 @@ impl Writer<'_> {
     /// as large as the file has pixels (`w` × `h`, the object's pixel grid, which `xf` places in the
     /// document), at art space's origin on the canvas (y down); the matrix takes it from there into
     /// art space. Each marked part newer releases read is in versioned content, as in the files
-    /// users sent.
+    /// users sent. Version 14 data has neither: the file's name and place only.
     fn placed_file(&mut self, link: &LinkInfo, s: &Samples, (w, h): (u32, u32), xf: Affine) {
         let (x, y) = self.canvas_origin;
         let m = matrix(self.to_art * xf * Affine::translate((-x, -y)));
@@ -599,6 +599,10 @@ impl Writer<'_> {
         let _ = writeln!(self.body, "\n{path}`");
         if !link.path.chars().any(char::is_control) {
             let _ = writeln!(self.body, "%%IncludeFile:{}", link.path);
+        }
+        if self.v14 {
+            self.line("~\n%AI5_EndPlace");
+            return;
         }
         // The section holds a folder only, the file's name comes from the path: a relative path to a
         // file of another name isn't written. On Windows and macOS, whose file names ignore letter
