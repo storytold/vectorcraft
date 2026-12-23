@@ -4425,6 +4425,93 @@ fn editing_data_keeps_named_paragraph_styles_and_local_overrides() {
 }
 
 #[test]
+fn editing_data_keeps_named_character_styles_and_local_overrides() {
+    let stories = [("Styled\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Plain\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories)
+        .replacen(
+            "/0 << /1 ",
+            "/0 << /5 << /0 [ << /0 << /0 (Normal) /6 << /8 21 >> >> >> \
+             << /0 << /0 (Title) /5 0 /6 << /0 0 /1 18 >> >> >> ] >> /1 ",
+            1,
+        )
+        .replacen("/0 () /5 0 /6 << /0 0 /1 14.0", "/0 () /5 1 /6 << /0 0 /1 14.0", 1);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(text_object(0) + &text_object(1)));
+    let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let catalog = &result.document.char_styles;
+    assert_eq!(catalog.iter().map(|style| style.name.as_str()).collect::<Vec<_>>(), ["[Normal Character Style]", "Title"]);
+    assert_eq!(catalog[1].attrs["size"], serde_json::json!(18.0));
+    assert_eq!(catalog[1].attrs["tracking"], serde_json::json!(21.0));
+    assert_eq!(catalog[1].attrs["fontAxes"], serde_json::json!({}));
+    let text = text_of(&result.document.layers[1]);
+    assert_eq!(text.len(), 2);
+    assert_eq!(text[0].runs[0].style.style_name.as_deref(), Some("Title"));
+    assert_eq!(text[0].runs[0].style.size, 14.0);
+    assert_eq!(text[0].runs[0].style.tracking, 21.0);
+    for (key, expected) in [
+        ("font_version", serde_json::json!(text[0].runs[0].style.font_version)),
+        ("font_postscript", serde_json::json!(text[0].runs[0].style.font_postscript)),
+    ] {
+        assert_eq!(catalog[1].attrs.get(key), Some(&expected));
+    }
+    assert!(text[1].runs[0].style.style_name.is_none());
+}
+
+#[test]
+fn editing_data_rejects_fractional_character_style_references() {
+    let stories = [("Child\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Invalid\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen(
+        "/0 << /1 ",
+        "/0 << /5 << /0 [ << /0 << /0 (Normal) /6 << /8 21 >> >> >> \
+             << /0 << /0 (Parent) /5 0 /6 << /8 78 >> >> >> \
+             << /0 << /0 (Child) /5 1.5 /6 << /9 4 >> >> >> ] >> /1 ",
+        1,
+    );
+    let run = "/0 () /5 0 /6 << /0 0 /1 14.0";
+    let doc = doc.replacen(run, "/0 () /5 2 /6 << /0 0 /1 14.0", 1).replacen(run, "/0 () /5 1.5 /6 << /0 0 /1 14.0", 1);
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &(text_object(0) + &text_object(1)));
+    let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let catalog = &result.document.char_styles;
+    let child = catalog.iter().find(|style| style.name == "Child").expect("the named child still imports");
+    assert_eq!(child.attrs["baseline_shift"], serde_json::json!(4.0));
+    assert!(!child.attrs.contains_key("tracking"), "the rejected parent adds no catalog attributes");
+    let text = text_of(&result.document.layers[1]);
+    assert_eq!(text.len(), 2);
+    let child_run = &text[0].runs[0].style;
+    assert_eq!(child_run.style_name.as_deref(), Some("Child"));
+    assert_eq!((child_run.baseline_shift, child_run.tracking), (4.0, 21.0));
+    let invalid_run = &text[1].runs[0].style;
+    assert!(invalid_run.style_name.is_none());
+    assert_eq!(invalid_run.tracking, 21.0);
+}
+
+#[test]
+fn character_style_catalog_and_runs_share_the_ancestry_depth_limit() {
+    let mut sheets = String::from("<< /0 << /0 (Normal) /6 << /8 21 >> >> >> ");
+    for index in 1..=17 {
+        let features = match index {
+            1 => "/56 false",
+            17 => "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>",
+            _ => "",
+        };
+        sheets.push_str(&format!("<< /0 << /0 (Style {index}) /5 {} /6 << {features} >> >> >> ", index - 1));
+    }
+    let stories = [("Deep\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)];
+    let doc = text_document(&stories).replacen("/0 << /1 ", &format!("/0 << /5 << /0 [ {sheets} ] >> /1 "), 1).replacen(
+        "/0 () /5 0 /6 << /0 0 /1 14.0",
+        "/0 () /5 17 /6 << /0 0 /1 14.0",
+        1,
+    );
+    let layers = layer("Back", true, &square(10, 10)) + &layer("Spare", false, &text_object(0));
+    let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+    let style = result.document.char_styles.iter().find(|style| style.name == "Style 17").unwrap();
+    let text = text_of(&result.document.layers[1]);
+    let run = &text[0].runs[0].style;
+    assert_eq!(run.style_name.as_deref(), Some("Style 17"));
+    assert!(!run.fill.is_none());
+    assert_eq!(style.attrs["fill"], serde_json::json!(run.fill));
+}
+
+#[test]
 fn editing_data_resolves_direct_paragraph_sheet_references() {
     let stories = [("Heading\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Invalid\r", 0, (8200.0, 8160.0), (0.0, 0.0), 0.0)];
     let mut doc = text_document(&stories)

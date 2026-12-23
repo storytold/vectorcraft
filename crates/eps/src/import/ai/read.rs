@@ -267,6 +267,8 @@ pub struct Structure {
     /// The data's symbols are at their own size, whatever its scale: VectorCraft wrote it (its
     /// `%%Creator` is [`crate::ai_editing::CREATOR_TEXT`]).
     pub symbols_own_size: bool,
+    /// The header has [`crate::ai_editing::TEMPLATE_LAYERS_FLAGGED`].
+    pub template_layers_flagged: bool,
     /// The objects by their XML id (`AI10_ArtUID`), a text object by its slot's id, and the slot of
     /// a story's first frame by the story's XML id (`AI11_StoryUID`): `None` for an id two objects
     /// have.
@@ -831,6 +833,8 @@ struct Reader<'a> {
     illustrator_creator: bool,
     /// The header has [`crate::ai_editing::PATTERN_RASTER_CANVAS`].
     pattern_raster_canvas: bool,
+    /// [`Structure::template_layers_flagged`].
+    template_layers_flagged: bool,
     /// This reader reads a pattern's definition whose images are written about the canvas point of
     /// art space's origin ([`Reader::image_space`]): Illustrator's data, and VectorCraft's that says so.
     tile_images_about_canvas: bool,
@@ -1075,6 +1079,7 @@ impl<'a> Reader<'a> {
             symbols_own_size: false,
             illustrator_creator: false,
             pattern_raster_canvas: false,
+            template_layers_flagged: false,
             tile_images_about_canvas: false,
             ruler_units: None,
             pattern: None,

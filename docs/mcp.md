@@ -3064,11 +3064,23 @@ frame (the frame's outline within half a point, with its fill or its stroke) is 
 compare with the frame is kept, with a warning. Where a layer's or group's drawn look draws a copy of art with type, the import puts the page's type that
 lies over that copy's other art into the copy's group, unless the file is past the import's text-object limits.
 A text object on a layer that shows and doesn't print keeps the type the text document makes for it, on that
-layer, even where the page doesn't draw it. A file whose editing data can't be decompressed or has symbols,
-pattern fills, placed files or anything else the reader doesn't read on a layer that shows, or whose layers look
-different from its page, opens as before: an EPS as its printed page, a `.ai` file from its PDF content (where plain
-groups open ungrouped), with a warning saying why. Layers look different when they draw an object the page doesn't (or
-miss one it draws), and, for an EPS whose page is the box of its art, when they print art outside it. When the PDF
+layer, even where the page doesn't draw it. The layers are compared with the page as it was written: an EPS
+exported by VectorCraft with `editableEps` draws the visible layers, those that don't print too, and leaves out template
+layers. They come back as template layers with their Print and Dim Images settings; the editing data's header then has the comment
+`%%VectorCraftTemplateLayers: Flagged`. In an editable EPS from an earlier version, without that comment, they can come back as
+dimmed layers that don't print: when a layer that shows is dimmed and doesn't print, the page is compared with the layers
+that print, otherwise with the visible layers. That comparison can fail, for example because the file also has another
+visible layer that doesn't print, whose art is on the page. The page of any other EPS is compared
+with the layers that print. A file whose editing data can't be decompressed or has symbols, pattern fills, placed
+files or anything else the reader doesn't read on a layer that shows, or whose layers look
+different from its page, opens as before: an EPS as its printed page, on a layer above its own layers, which come in
+empty (left out when they can't be read), and a `.ai` file from its PDF content (where plain groups open ungrouped), with a warning saying why. Where only
+some objects look different, the import first tries to replace each of them with the page's art in its place. When the
+layers then look like the page, the file opens with its layers, and a warning counts the replaced objects on each layer.
+A replaced group keeps the art in it that the page leaves out, such as guides and hidden objects, still with the
+clipping path, opacity, blending mode and opacity mask of the groups it was in, but without those groups' effects.
+Layers look different when they draw an object the page doesn't (or miss one it draws), and, for an EPS whose page
+is the box of its art, when they print art outside it. When the PDF
 content of a `.ai` has a page for each artboard, the layers are compared with each page on its artboard, until the
 pages compared take 8,388,608 pixels at the comparison's scale (about 67 letter-size pages, or 4 when the PDF content
 is only images) or number 128; when it has pages for some of the artboards, or its pages are cropped to the art, they
@@ -7835,8 +7847,9 @@ installed again or removed. Buttons for unavailable commands and items that are 
 when they receive keyboard focus. `toolbar.reset {toolbar}` takes the buttons off with the tools. The buttons are kept
 with the workspace, and toolbars saved before command buttons existed load without any. A saved button for a command
 that needs values a click does not give loads as the button of the command that asks for them, with its own label, when
-a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary`. When several saved buttons load as
-one, it takes the first of their labels that is valid. Command buttons are VectorCraft's own.
+a toolbar can hold that one: `swatch.library.save` loads as `ui.saveSwatchLibrary` and `cut.export` as `ui.cutDialog`,
+and `window.toolbar.list` reports those ids. When several saved buttons load as one, it takes the first of their labels
+that is valid. Command buttons are VectorCraft's own.
 
 `toolbar.renameCommand {command, toolbar, label?}` (Rename Button… in the button's context menu) gives a button a
 label of its own, and `toolbar.addCommand` takes the same optional `label`. Spaces at the ends of the label are
@@ -11232,11 +11245,31 @@ the shapes' size; shapes whose larger side is under 1 pt are scaled up, keeping 
 1 pt; after that, a side shorter than 0.01 pt is raised to 0.01 pt, and a side with no length gets 1 pt), cells are `spaceX` and `spaceY` apart
 (default: a quarter of the default cell, even when `extentW` or `extentH` is given),
 and the shapes are scaled to fill `content` percent of a cell (0 to 1000, default 100), keeping their proportions.
-If the default Grid reaches the 100,000-copy limit or runs out of layout work, `object.repeater.make` tries a minimum of 1 pt per cell side and a gap of one quarter of that side.
+If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, `object.repeater.make` tries a minimum of 1 pt per cell side and a gap of one quarter of that side.
 A make that starts from `data`, or from the last settings (`repeaterLastSettings`), keeps their cell and gaps unless the call gives its own.
+A hex grid in those settings is fitted to the new shapes inside its cell, unless the call gives `hexGrid: "none"`.
 When a saved step replays, `object.repeater.make` treats null cell sizes and gaps as omitted.
 `shiftX` moves every other row across and `shiftY` every other column down, in percent of a step (-1000 to 1000 inclusive,
 default 0).
+`hexGrid` sets the spaces and shifts of the Grid layout for hexagons: `hexByRow` staggers every other row, for hexagons
+with a corner at the top, `hexByColumn` staggers every other column, for hexagons with an edge at the top, and `auto`
+picks by row for a cell at least as tall as it is wide, otherwise by column. `none` is the default. `hexGap` (points,
+default 0) is the gap between neighboring hexagons, measured across their shared edge; a negative gap overlaps them. The
+cell takes the size of a copy at 100 percent `content`, measured without strokes and with symbol instances measured by
+their artwork, also where a Repeat among the shapes draws them. Shapes without a size, or too complex to measure, are
+refused. With one of `extentW` and `extentH`
+given, the copy takes that size, and with both it fits inside them. Regular hexagons get the same gap on all six sides,
+and circles pack at their diameter plus the gap. Another `content` scales the copies in cells that keep their spacing,
+so a lower one widens the gaps that show and a higher one narrows or overlaps them. A shape longer than a regular hexagon along its corners keeps a step of
+three quarters of its length plus the gap times √3/2. A gap no larger than minus the cell's width by row, or minus its height by
+column, is refused, and so is a `hexGrid` other than `none` with a different `spaceX`, `spaceY`, `shiftX` or `shiftY` or with
+`fixedTileCount: true`. `hexGap` needs a hex grid. With a hex grid on, a call without `hexGrid` that gives a different
+space or shift, or `fixedTileCount: true`, turns the hex grid off and keeps the other values, as the panel's fields and
+the on-canvas handles do. `hexGrid: "none"` keeps the spacing as it is, apart from the
+spaces, shifts and `fixedTileCount` that the same call gives. After a hex grid is turned
+off, the cell still fits symbol instances by their artwork, so the copies keep their size. Turning, mirroring or evenly scaling the
+Repeater keeps the hex grid, and a stretch or skew turns it off. `copyRotation` leaves the cells of a hex grid as they
+are, so hexagons turned by anything but a multiple of 60 degrees no longer have even gaps.
 `copyRotation` turns every copy about its own center by that many degrees, clockwise, and leaves the copies where the
 layout places them (-360 to 360 inclusive, default 0). It applies in every layout.
 Which copies a layout keeps, and which source each copy draws, are independent of `copyRotation`.
@@ -11443,6 +11476,10 @@ dimmed while they cannot act. Its source list shows artwork thumbnails. `object.
 `object.repeater.editSources` adds or replaces a document symbol, removes a source, or moves it to a new position.
 Pass the Repeater's `id` to target it explicitly. Each edit that changes the list records one undo step. Replacing
 a source with the symbol it already shows, or moving it to the position it already has, records none.
+With a hex grid on, a source list change fits the new artwork inside the current cell and updates the spaces and shifts,
+while editing artwork inside the Repeater leaves the cell as it is until the hex grid, gap, an extent, angle or geometry
+is set again, or a path or radial option turns the frame the shapes are measured in (such as `pathOptions.rotateByPath`
+with an angle other than 0).
 
 `sourceSelection` accepts `together`, `cycle`, `random`, or `backdrop`. The default places all sources at each
 position. Random uses `sourceSeed`. Backdrop maps dark samples to the first source and light samples to the last.
@@ -11451,7 +11488,8 @@ Template continues to place the source that matches each area's name.
 `object.repeater.geometry.copy` copies the current geometry to the session clipboard and returns a geometry packet.
 `object.repeater.geometry.paste` accepts that packet as `data` or uses the session clipboard. Use
 `object.repeater.geometry.save`, `.list`, and `.apply` with `scope` set to `style` for the drawing
-or `preset` for preferences. Saved geometry keeps its settings and samples the target boundary when applied.
+or `preset` for preferences. Saved geometry keeps its settings and samples the target boundary when applied. With a hex
+grid on, the cell is fitted to the target's shapes inside the saved cell.
 Paste and Apply record the resolved geometry as `data`, so replay uses the same settings without the
 clipboard or the named style or preset. Apply accepts `data` in place of a name. Paste, Apply,
 `object.repeater.options` and `object.repeater.editSources` refuse a change that leaves a Template Repeater around
@@ -11485,7 +11523,8 @@ says so. Print as Bitmap draws each Repeater with them, so it gives no such warn
 hold those in the art of linked placed documents that way, with the same warning. Outside placed documents, the
 art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
 The Adjustment dialog previews edits before applying them in one step.
-For the Grid layout it also edits `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
+For the Grid layout it also edits `hexGrid`, `hexGap` (shown with a hex grid on, in place of the spaces, the shifts and
+`fixedTileCount`), `extentW`, `extentH`, `spaceX`, `spaceY`, `shiftX`, `shiftY`, `content`,
 `fixedTileCount`, `verticalFirst` and the four flips. Clipped Content is in Repeater Style itself.
 Use `object.repeater.options` for scripted settings on a Repeater.
 
@@ -14330,7 +14369,7 @@ default shortcut, no item of the menu bar runs it, it opens no dialog when run w
 - a command without a menu path that sets nothing, fails or only gives data back without a param:
   `addon.pathtools.setAnchor`, `addon.shapes.configure`, `appearance.addEffect`, `appearance.setNewArt`,
   `artboard.align`, `artboard.distribute`, `assets.export`, `assets.export3D`, `assets.settings.set`,
-  `attributes.set`, `brush.freehand`, `brush.move`, `css.export`, `dimension.create`, `document.export`,
+  `attributes.set`, `brush.freehand`, `brush.move`, `css.export`, `cut.export`, `dimension.create`, `document.export`,
   `document.exportDxf`, `document.exportEps`, `document.exportForWeb`, `document.exportForWeb.saveColorTable`,
   `document.exportPdf`, `document.save`, `document.setup`, `edit.undoGroup.begin`, `edit.undoGroup.end`,
   `eyedropper.setOptions`, `file.info.saveTemplate`, `file.package`, `library.createGroup`,
@@ -14492,7 +14531,9 @@ or given to another entry. `shortcuts.list` rows give the hold shortcut as `hold
 entries hold as `"Hold X"`, and Reset to Defaults and a preset remove every hold shortcut. `shortcuts.export` writes
 them as a `holds` object (entry id to key) when there are any, and `shortcuts.import` reads it; a file without `holds`
 has none, and a `holds` value that is not a usable hold shortcut fails the import, which then changes nothing.
-`shortcuts.exportText` adds a third `Hold X` column to a row with a hold shortcut while `holdShortcuts` is on.
+`shortcuts.exportText` adds a third `Hold X` column to a row with a hold shortcut while `holdShortcuts` is on. An
+imported set can give a command that `shortcuts.list` leaves out a hold shortcut alone; the text file, the sheet and
+the CSV file leave that command out too.
 
 A shortcut can't be a mouse button: `shortcuts.set` refuses one, and `shortcuts.import` and Import Shortcut Set refuse a
 set that binds one and change nothing. When the settings load, a saved set that already binds a mouse button loses that
@@ -21485,6 +21526,16 @@ import reads `font-variation-settings` back. Another font or style (`text.setSty
 clears the settings, and Missing Glyph Protection keeps them on the characters that keep their font. They are saved as
 `fontAxes` only when set, and a character style captured from type (`charStyle.new`, `charStyle.redefine`) sets them
 explicitly, `{}` for none. Each command is one undo step.
+
+A character style's `attrs` can hold `font_postscript`, the PostScript name an opened file gave the font (`null`: none).
+`charStyle.new` does not capture it from type, and `charStyle.redefine` does only when the style already has the key.
+With `charStyle.edit` and `charStyle.setAttrs`, `null` or a name goes to the linked text that already has the style's font
+when the text has no name of its own: its name is the one the old definition gave or, when that left the key out, the one
+the text had under it. Leaving the key out removes the name the style gave. Linked text that changes to the style's font
+with the edit takes the version, PostScript name and Variable Font settings the new definition gives, also in place of
+values set on the text for the font it had. When that font is the Normal style's, it takes from Normal those the new
+definition leaves out; a value the definition gives, `null` included, replaces Normal's. Text in another font does not
+take Normal's.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.fontList","params":{"family":"Bahnschrift","style":"Regular"}}}
