@@ -3048,28 +3048,30 @@ fn light_type_from_a_colorized_image_takes_a_tint_of_its_paint() {
 
 #[test]
 fn lettering_is_light_on_a_mostly_dark_or_a_clear_background() {
+    use super::image::{Backdrop, light_ink};
     const DARK: [u8; 4] = [30, 30, 30, 255];
     const LIGHT: [u8; 4] = [220, 220, 220, 255];
     const CLEAR: [u8; 4] = [0, 0, 0, 0];
     let within = |x: u32, y: u32, pad: u32| (pad..20 - pad).contains(&x) && (pad..20 - pad).contains(&y);
-    // The background, the ink on it, how far the ink is from the border, the threshold.
-    for (background, ink, pad, threshold, light) in [
-        (DARK, LIGHT, 6, 128, true),
-        (LIGHT, DARK, 6, 128, false),
+    // The background, the ink on it, how far the ink is from the border, the threshold, and what the
+    // lettering stands on when it is light.
+    for (background, ink, pad, threshold, backdrop) in [
+        (DARK, LIGHT, 6, 128, Some(Backdrop::Dark)),
+        (LIGHT, DARK, 6, 128, None),
         // A light page in a dark frame, and a dark one in a light frame.
-        (DARK, LIGHT, 1, 128, false),
-        (LIGHT, DARK, 1, 128, false),
-        (CLEAR, LIGHT, 6, 128, true),
-        (CLEAR, DARK, 6, 128, false),
+        (DARK, LIGHT, 1, 128, None),
+        (LIGHT, DARK, 1, 128, None),
+        (CLEAR, LIGHT, 6, 128, Some(Backdrop::Clear)),
+        (CLEAR, DARK, 6, 128, None),
         // No pixel is light, or none is ink.
-        (DARK, DARK, 6, 128, false),
-        (DARK, LIGHT, 6, 240, false),
-        (DARK, LIGHT, 6, 0, false),
-        (CLEAR, LIGHT, 6, 0, false),
-        (CLEAR, CLEAR, 6, 128, false),
+        (DARK, DARK, 6, 128, None),
+        (DARK, LIGHT, 6, 240, None),
+        (DARK, LIGHT, 6, 0, None),
+        (CLEAR, LIGHT, 6, 0, None),
+        (CLEAR, CLEAR, 6, 128, None),
     ] {
         let raster = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| if within(x, y, pad) { ink } else { background });
-        assert_eq!(super::image::light_ink(&raster, threshold).unwrap(), light, "{ink:?} on {background:?}, {pad} px in, at {threshold}");
+        assert_eq!(light_ink(&raster, threshold).unwrap(), backdrop, "{ink:?} on {background:?}, {pad} px in, at {threshold}");
     }
     // Dark lettering on a light label with a clear background stays dark.
     let label = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| match (within(x, y, 8), within(x, y, 3)) {
@@ -3077,19 +3079,40 @@ fn lettering_is_light_on_a_mostly_dark_or_a_clear_background() {
         (_, true) => LIGHT,
         _ => CLEAR,
     });
-    assert!(!super::image::light_ink(&label, 128).unwrap());
+    assert_eq!(light_ink(&label, 128).unwrap(), None);
     // Light lettering on a dark badge whose rounded corners are clear.
     let badge = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| match (within(x, y, 6), (3..17).contains(&x) || (3..17).contains(&y)) {
         (true, _) => LIGHT,
         (_, true) => DARK,
         _ => CLEAR,
     });
-    assert!(super::image::light_ink(&badge, 128).unwrap());
+    assert_eq!(light_ink(&badge, 128).unwrap(), Some(Backdrop::Dark));
     // A heavy dark E cropped to its edges: its two gaps leave a sixth of the border light.
     let e = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| if x >= 6 && ((3..9).contains(&y) || (11..17).contains(&y)) { LIGHT } else { DARK });
-    assert!(!super::image::light_ink(&e, 128).unwrap());
+    assert_eq!(light_ink(&e, 128).unwrap(), None);
     let empty = vectorcraft_trace::Raster::from_fn(0, 0, |_, _| DARK);
-    assert!(!super::image::light_ink(&empty, 128).unwrap());
+    assert_eq!(light_ink(&empty, 128).unwrap(), None);
+}
+
+#[test]
+fn heavy_light_lettering_on_a_clear_background_is_read_as_light() {
+    use super::image::{Ink, ink_parts};
+    const CLEAR: [u8; 4] = [0, 0, 0, 0];
+    // A light block with this many small counters: on black these are labels with dark text.
+    for counters in [1, 3] {
+        let ink = |x: u32, y: u32| {
+            let counter = (30..50).contains(&y) && x >= 40 && (x - 40) % 15 < 6 && (x - 40) / 15 < counters;
+            (30..90).contains(&x) && (20..60).contains(&y) && !counter
+        };
+        let on = |background: [u8; 4]| {
+            let raster = vectorcraft_trace::Raster::from_fn(120, 80, |x, y| if ink(x, y) { [255, 255, 255, 255] } else { background });
+            let (parts, read) = ink_parts(&raster, 128, true).unwrap();
+            (parts.len(), read)
+        };
+        assert_eq!(on(CLEAR), (1, Ink::light(128)), "{counters} counters");
+        // The background and each counter are dark parts.
+        assert_eq!(on([0, 0, 0, 255]), (counters as usize + 1, Ink::dark(128)), "{counters} counters");
+    }
 }
 
 #[test]

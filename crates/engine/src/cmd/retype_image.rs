@@ -95,17 +95,27 @@ impl Ink {
     }
 }
 
-/// Whether the lettering of `raster` is light at `threshold`: most of its pixels, most of its border
-/// and nine tenths of the border's opaque pixels are dark (heavy dark letters cropped to their edges
-/// leave more of the border light), or its border is mostly transparent and no opaque pixel is dark.
-/// An image with no light pixel has no light lettering, and at threshold 0 no pixel is ink.
-pub(super) fn light_ink(raster: &tr::Raster, threshold: u8) -> Result<bool> {
+/// What light lettering stands on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Backdrop {
+    /// Dark pixels.
+    Dark,
+    /// Transparent pixels, in an image with no dark ones.
+    Clear,
+}
+
+/// The backdrop of the lettering of `raster` when that is light at `threshold`: dark when most of the
+/// image, most of its border and nine tenths of the border's opaque pixels are dark (heavy dark
+/// letters cropped to their edges leave more of the border light), and clear when its border is
+/// mostly transparent and no opaque pixel is dark. `None` for any other image: one with no light
+/// pixel has no light lettering, and at threshold 0 no pixel is ink.
+pub(super) fn light_ink(raster: &tr::Raster, threshold: u8) -> Result<Option<Backdrop>> {
     const DARK: usize = 0;
     const LIGHT: usize = 1;
     const CLEAR: usize = 2;
     let (w, h) = (raster.width as usize, raster.height as usize);
     if threshold == 0 || w == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     // How many pixels are dark, light and transparent, in all and along the border.
     let (mut all, mut border) = ([0u64; 3], [0u64; 3]);
@@ -126,9 +136,15 @@ pub(super) fn light_ink(raster: &tr::Raster, threshold: u8) -> Result<bool> {
         }
     }
     let mostly = |counts: &[u64; 3], tone: usize| 2 * counts[tone] > counts.iter().sum::<u64>();
-    let on_dark = mostly(&all, DARK) && mostly(&border, DARK) && border[DARK] >= 9 * border[LIGHT];
-    let on_clear = all[DARK] == 0 && mostly(&border, CLEAR);
-    Ok(all[LIGHT] > 0 && (on_dark || on_clear))
+    Ok(if all[LIGHT] == 0 {
+        None
+    } else if mostly(&all, DARK) && mostly(&border, DARK) && border[DARK] >= 9 * border[LIGHT] {
+        Some(Backdrop::Dark)
+    } else if all[DARK] == 0 && mostly(&border, CLEAR) {
+        Some(Backdrop::Clear)
+    } else {
+        None
+    })
 }
 
 /// The share of the inside of part `t`'s outer contour that is inked: 1 for a part with no hole.
@@ -192,12 +208,13 @@ fn dark_parts(raster: &tr::Raster, threshold: u8) -> Result<Vec<tr::TracedPath>>
 
 /// The ink parts of `raster` at `threshold`, and which pixels they were traced from. Light ink is
 /// traced as the dark ink of the negative, at the threshold that splits the pixels the same way.
-/// Light ink that is mostly panels is left, and the dark ink is traced, as it is when the image
-/// does not paint its light pixels (`paints_light`).
+/// Light ink on a dark backdrop that is mostly panels is left, and the dark ink is traced, as it is
+/// when the image does not paint its light pixels (`paints_light`). A clear backdrop has no dark ink
+/// that could be text on a panel.
 pub(super) fn ink_parts(raster: &tr::Raster, threshold: u8, paints_light: bool) -> Result<(Vec<tr::TracedPath>, Ink)> {
-    if paints_light && light_ink(raster, threshold)? {
+    if paints_light && let Some(backdrop) = light_ink(raster, threshold)? {
         let traced = dark_parts(&negative(raster), (u8::MAX - threshold).saturating_add(1))?;
-        if !mostly_panels(&traced) {
+        if backdrop == Backdrop::Clear || !mostly_panels(&traced) {
             return Ok((traced, Ink::light(threshold)));
         }
     }

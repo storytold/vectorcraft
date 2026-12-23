@@ -20075,10 +20075,10 @@ Light lettering is read too. The opaque pixels that are not darker than `thresho
 image's pixels, most of its border pixels and nine tenths of the opaque ones among them are darker, or when most of its
 border is transparent and no opaque pixel is darker. The dark pixels stay the ink in these cases:
 
-- More than half of the light ink lies in parts with three or more holes that are at least half inked, as a page of dark
-  text is.
-- One light part with a hole, at least three quarters inked, holds all the other light ink within its box (specks of a
-  hundredth of its pixels in all aside), as a label with a dark letter on it does.
+- In a dark image, more than half of the light ink lies in parts with three or more holes that are at least half inked,
+  as a page of dark text is.
+- In a dark image, one light part with a hole, at least three quarters inked, holds all the other light ink within its
+  box (specks of a hundredth of its pixels in all aside), as a label with a dark letter on it does.
 - The image is colorized and not opaque, so its white pixels are clear.
 
 One image is read one way, chosen before any letter is matched. These stay in the image: light text on a dark banner in
