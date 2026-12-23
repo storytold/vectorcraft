@@ -340,6 +340,9 @@ fn an_open_menu_of_a_panel_asks_the_main_window_for_the_next_look() {
 /// The Character and Properties panels replay their body while its inputs stay the same: a changed library is one.
 #[test]
 fn a_changed_library_draws_the_panels_with_a_font_picker_again() {
+    // The version holds the installed fonts and the plug-ins too: the scan the app starts ends before it is read.
+    let fonts = vectorcraft_text::FontDb::global();
+    let _steady = (vectorcraft_text::test_fonts::steady_fonts(fonts), vectorcraft_plugins::steady::steady_plugins());
     let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
     app.run("file.new", serde_json::json!({})).unwrap();
     let ctx = app.ui_ctx.clone().unwrap();
