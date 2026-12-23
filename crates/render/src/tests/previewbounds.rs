@@ -376,6 +376,30 @@ fn effects_in_symbol_art_measure_as_they_are_painted() {
     assert!(near(measured, Rect::new(100.0, 100.0, 260.0, 200.0), 1e-6), "{measured:?}");
 }
 
+/// An envelope draws an Intertwine group in it where the group's Transform effect moves it, 200 pt
+/// to the right, directly and through a symbol instance.
+#[test]
+fn an_intertwine_group_that_an_envelope_moves_measures_where_it_is_painted() {
+    for in_symbol in [false, true] {
+        let mut d = doc();
+        let squares = (0..2).map(|_| Arc::new(square(&mut d, 100.0, 100.0, 50.0))).collect();
+        let woven = Node::new(d.alloc_id(), NodeKind::Intertwine { children: squares });
+        let woven = with(woven, &[effect("distort.transform", json!({"moveH": 200}))]);
+        let content = if in_symbol { instance(&mut d, woven, Affine::IDENTITY) } else { woven };
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(content)],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let envelope = Node::new(d.alloc_id(), envelope);
+        let measured = assert_measured_as_painted(d, envelope, 1e-6, "a moved Intertwine group");
+        assert!((measured.x1 - 350.0).abs() < 1e-6, "in a symbol: {in_symbol}, {measured:?}");
+    }
+}
+
 #[test]
 fn effects_around_an_instance_spread_from_the_effects_in_its_art() {
     let shadowed = |d: &mut Document| with(square(d, 0.0, 0.0, 50.0), &[shadow(60.0, 0.0)]);

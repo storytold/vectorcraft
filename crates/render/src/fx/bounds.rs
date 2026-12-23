@@ -1857,12 +1857,18 @@ fn outlines_type(n: &Node) -> bool {
 /// object in `n`, those of its own fills and strokes included, paint past that object's visual
 /// bounds, on its farthest side ([`member_reach`]). `type_art` is how the art around `n` draws the
 /// type in it; a clip hides what the effects on that type's own fills and strokes paint past it. 0
-/// for a clipped Repeater, as in [`live_content_reach`].
+/// for a clipped Repeater, as in [`live_content_reach`]. A clipping path that holds an Intertwine
+/// group with geometry effects is measured without them, as an envelope leaves them out of it.
 fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt) -> f64 {
     let type_art = type_art.within(n);
-    let clipped = |i: usize| i > 0 && n.clips();
+    let art_of = |i: usize, c: &Node| match type_art {
+        _ if !n.clips() => type_art,
+        _ if i > 0 => TypeArt::Live,
+        TypeArt::Bent if holds_reshaped_intertwine(symbols, c) => TypeArt::Outlined,
+        _ => type_art,
+    };
     let members = art_members(n).iter().enumerate().filter(|(_, c)| c.visible);
-    members.map(|(i, c)| member_reach(symbols, c, culls, if clipped(i) { TypeArt::Live } else { type_art })).fold(0.0, f64::max)
+    members.map(|(i, c)| member_reach(symbols, c, culls, art_of(i, c))).fold(0.0, f64::max)
 }
 
 /// [`member_effects_reach`] of one object, `c`, in art whose type is drawn as `type_art`. An object
@@ -1889,7 +1895,8 @@ fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt)
     }
     let rows = if type_art == TypeArt::Live { 0.0 } else { type_rows_reach(symbols, c, type_art == TypeArt::Bent, false) };
     if effected {
-        past_box(cull_bounds(symbols, c), c.visual_bounds_with(symbols)) + rows
+        let nested = if type_art == TypeArt::Bent { nested_bent_reach(symbols, c) } else { 0.0 };
+        past_box(cull_bounds(symbols, &with_bent_intertwines(symbols, c, type_art)), c.visual_bounds_with(symbols)) + nested + rows
     } else if rows > 0.0 {
         placed_type_reach_in(symbols, c, culls) + rows
     } else {
@@ -2003,16 +2010,80 @@ fn without_type_rows(n: &Node, type_art: TypeArt) -> std::borrow::Cow<'_, Node> 
     std::borrow::Cow::Owned(plain)
 }
 
+/// Is `n` an Intertwine group with a visible geometry effect of its own?
+fn is_reshaped_intertwine(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Intertwine { .. }) && effects::has_geometry(&n.appearance.effects)
+}
+
+/// Is or holds `n` an Intertwine group with a visible geometry effect, in symbol art too?
+fn holds_reshaped_intertwine(symbols: &SymbolBoxes, n: &Node) -> bool {
+    node_holds(symbols, "reshaped Intertwine group", n, is_reshaped_intertwine)
+}
+
+/// How far culling lets the Intertwine groups reach that an envelope bends in the live objects and
+/// the symbol instances in `n`, `n` included ([`member_reach`]). [`cull_bounds`] measures those
+/// groups as they are drawn outside an envelope. 0 when no such group has a geometry effect.
+fn nested_bent_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    if !n.visible || n.clips() || n.is_compound_shape() || !holds_reshaped_intertwine(symbols, n) {
+        return 0.0;
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { .. } => art_type_reach(symbols, n, true, true),
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            children.iter().map(|c| nested_bent_reach(symbols, c)).fold(0.0, f64::max)
+        }
+        _ => member_effects_reach(symbols, n, true, TypeArt::Bent),
+    }
+}
+
+/// `n` with each Intertwine group that has geometry effects and that an envelope around it bends
+/// ([`TypeArt::Bent`]) as the plain group the envelope makes of it, which those effects reshape.
+/// Outside an envelope an Intertwine group is drawn without them. The groups and layers in `n`
+/// without a clip are searched: an envelope leaves the effects out of a clipping path, and the clip
+/// hides what its other members draw past it. The members of a live object and the art of a symbol
+/// instance are measured one by one ([`member_reach`], [`nested_bent_reach`]).
+fn with_bent_intertwines<'a>(symbols: &SymbolBoxes, n: &'a Node, type_art: TypeArt) -> std::borrow::Cow<'a, Node> {
+    fn holds(n: &Node, type_art: TypeArt) -> bool {
+        if type_art != TypeArt::Bent {
+            return false;
+        }
+        is_reshaped_intertwine(n)
+            || matches!(n.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
+                && n.children().is_some_and(|c| c.iter().any(|c| holds(c, type_art.within(n))))
+    }
+    fn bend(symbols: &SymbolBoxes, n: &mut Node, type_art: TypeArt) {
+        if is_reshaped_intertwine(n) {
+            let mut group = effects::measuring_effects(|| effects::expanded_live_group(Some(symbols.document()), n));
+            group.appearance.effects.extend(n.appearance.effects.iter().cloned());
+            *n = group;
+        }
+        let inner = type_art.within(n);
+        for c in n.children_mut().into_iter().flatten() {
+            if holds(c, inner) {
+                bend(symbols, Arc::make_mut(c), inner);
+            }
+        }
+    }
+    if !holds(n, type_art) {
+        return std::borrow::Cow::Borrowed(n);
+    }
+    let mut bent = n.clone();
+    bend(symbols, &mut bent, type_art);
+    std::borrow::Cow::Owned(bent)
+}
+
 /// The box of what `n`, a member of a live object or a piece it places, draws on its own:
 /// [`painted_reach`] of `n`, with each type in it measured by its letters and, where `type_art`
 /// draws the type in `n` as outlines, with the effects on its own fills and strokes. Live type leaves
-/// those out ([`without_type_rows`]). Art that paints past its measured box
+/// those out ([`without_type_rows`]). An Intertwine group that an envelope bends is measured with
+/// the effects that reshape it ([`with_bent_intertwines`]). Art that paints past its measured box
 /// ([`paints_past_measure`]) is measured with the room it needs ([`unspiked_bounds`]).
 fn piece_bounds(symbols: &SymbolBoxes, n: &Node, type_art: TypeArt) -> Option<Rect> {
     if matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return painted_reach(symbols, n);
     }
     let n = &*without_type_rows(n, type_art);
+    let n = &*with_bent_intertwines(symbols, n, type_art);
     if node_holds(symbols, "art past its measure", n, paints_past_measure) {
         let rows = if type_art == TypeArt::Live { 0.0 } else { type_rows_reach(symbols, n, type_art == TypeArt::Bent, false) };
         return unspiked_bounds(symbols, n).map(|b| b.inflate(rows, rows));
@@ -2702,6 +2773,46 @@ mod tests {
         };
         let (with, without) = (outlined(true), outlined(false));
         assert!(near(with, without.inflate(20.0, 20.0)), "with a shadow of its own: {with:?} around {without:?}");
+    }
+
+    /// An envelope draws a Transform effect of an Intertwine group in it, so the art it moves counts,
+    /// also in a group with effects and in symbol art. A blend and a repeat leave the effect out, as
+    /// the Intertwine group does on its own.
+    #[test]
+    fn an_intertwine_group_that_an_envelope_moves_is_measured_where_it_is_drawn() {
+        let square = |id: u64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::default_art()));
+        let mut woven = Node::new(NodeId(3), NodeKind::Intertwine { children: vec![square(1), square(2)] });
+        woven.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 200}), visible: true });
+        let mut group = Node::group(NodeId(4), vec![Arc::new(woven.clone())]);
+        group.appearance.effects.push(shadow(5.0));
+        let mut doc = Document::new(200.0, 200.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Woven".into(), dynamic: false, art: Arc::new(woven.clone()) });
+        let symbols = doc.symbol_boxes();
+        let instance = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY });
+        let shadowed = |mut n: Node| {
+            n.appearance.effects.push(shadow(5.0));
+            n
+        };
+        let grouped_instance = shadowed(Node::group(NodeId(6), vec![Arc::new(instance.clone())]));
+        let blend = shadowed(Node::new(NodeId(7), NodeKind::Blend { children: vec![Arc::new(woven.clone())], spec: Default::default() }));
+        // An envelope leaves the effect out of a clipping path.
+        let clip = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(woven.clone()), square(9)], clip: true });
+        for (what, member, bent, plain) in [
+            ("an Intertwine group", woven, 200.0, 0.0),
+            ("a shadowed group", group, 205.0, 5.0),
+            ("a symbol instance", instance.clone(), 200.0, 0.0),
+            ("a shadowed instance", shadowed(instance), 205.0, 5.0),
+            ("a shadowed group of an instance", grouped_instance, 205.0, 5.0),
+            ("a shadowed blend", blend, 205.0, 5.0),
+            ("a clipping path", clip, 0.0, 0.0),
+        ] {
+            for (holder, live) in live_holders(&member) {
+                let want = if holder == "envelope" { bent } else { plain };
+                let (drawn, culled) = reaches(&symbols, &live);
+                assert!((drawn - want).abs() < 1e-6, "{what} in a {holder}: {drawn}, not {want}");
+                assert!(culled >= want - 1e-6, "{what} in a {holder}, culled: {culled}, less than {want}");
+            }
+        }
     }
 
     /// Letters above their path, a type frame's shadow, a clipping path that Offset Path grows and
