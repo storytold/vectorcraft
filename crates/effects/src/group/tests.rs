@@ -1107,27 +1107,267 @@ fn a_clipping_path_takes_its_own_effects_before_a_groups_effects() {
     assert!(matches!(ch[1].kind, NodeKind::Group { .. }) && crate::reshape::geometry_effects(&ch[1]).is_empty(), "the member is drawn as its art");
 }
 
-/// A member with a linked opacity mask keeps its own effects on it, so its mask moves with it
-/// under the group's Transform; so does a member with a 3D effect, whose later geometry effects
-/// apply to its 3D art.
+/// A member with a 3D effect keeps its own effects on it: its later geometry effects apply to its
+/// 3D art.
 #[test]
-fn members_with_linked_masks_or_3d_effects_keep_their_own_effects() {
-    let mut masked = with_effect(square_at_100(), offset_10());
-    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(
-        Node::path(NodeId(2), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), black()),
-        true,
-    )));
+fn members_with_3d_effects_keep_their_own_effects() {
     let mut solid = with_effect(square_at_100(), effect(crate::solids::EXTRUDE, serde_json::json!({})));
-    solid.id = NodeId(3);
     solid.appearance.effects.push(scaled(50.0));
     let moved = effect("distort.transform", serde_json::json!({"moveH": 50, "strokes": true}));
-    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(masked), Arc::new(solid)]), moved);
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(solid)]), moved);
     let art = evaluate_container(None, &g).unwrap();
-    let ch = art.children().unwrap();
-    assert!(matches!(ch[0].kind, NodeKind::Path { .. }) && crate::reshape::geometry_effects(&ch[0]).len() == 1, "{:?}", ch[0].kind);
-    let mask = ch[0].extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
-    assert!((mask.x0 - 150.0).abs() < 1e-6, "the mask moves with the square: {mask:?}");
-    assert!(matches!(ch[1].kind, NodeKind::Path { .. }) && ch[1].appearance.effects.len() == 2, "{:?}", ch[1].kind);
+    let [solid] = art.children().unwrap().as_slice() else { panic!("one member: {:?}", art.kind) };
+    assert!(matches!(solid.kind, NodeKind::Path { .. }) && solid.appearance.effects.len() == 2, "{:?}", solid.kind);
+}
+
+/// `n` masked by a white square where [`square_at_100`] is.
+fn masked_at_100(n: Node, linked: bool) -> Node {
+    let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    masked_by(n, Node::path(NodeId(4), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), white), linked)
+}
+
+/// The own geometry effects of a path or compound path with a linked opacity mask, or of its fill,
+/// run before its group's, in a nested plain group too: offset by 10 pt and then scaled by half it
+/// is 60 pt wide, and doubled and then offset by 10 pt it is 220 pt wide.
+#[test]
+fn a_masked_members_own_effects_run_before_its_groups() {
+    let mut compound = Node::new(NodeId(1), NodeKind::Compound { children: vec![Arc::new(square_at_100())], rule: FillRule::NonZero });
+    compound.appearance = black().into();
+    let mut filled = square_at_100();
+    filled.appearance.items[0].effects_mut().push(offset_10());
+    let nested = Node::group(NodeId(5), vec![Arc::new(masked_at_100(with_effect(square_at_100(), offset_10()), true))]);
+    for (what, member, e, want) in [
+        ("path, offset then scaled", masked_at_100(with_effect(square_at_100(), offset_10()), true), scaled(50.0), 60.0),
+        ("path, scaled then offset", masked_at_100(with_effect(square_at_100(), scaled(200.0)), true), offset_10(), 220.0),
+        ("compound path", masked_at_100(with_effect(compound, offset_10()), true), scaled(50.0), 60.0),
+        ("fill", masked_at_100(filled, true), scaled(50.0), 60.0),
+        ("nested group", nested, scaled(50.0), 60.0),
+    ] {
+        let w = drawn_width(member, e);
+        assert!((w - want).abs() < 1e-6, "{what}: {w}, not {want}");
+    }
+}
+
+/// A masked member's own effect leaves its mask where it is, as it does outside a group. The group's
+/// effect then moves a linked mask with the member and leaves an unlinked one in place.
+#[test]
+fn a_groups_transform_moves_a_masked_members_linked_mask_only_once() {
+    for (linked, mask_x) in [(true, 150.0), (false, 100.0)] {
+        let own = effect("distort.transform", serde_json::json!({"moveH": 7}));
+        let moved = effect("distort.transform", serde_json::json!({"moveH": 50}));
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(masked_at_100(with_effect(square_at_100(), own), linked))]), moved);
+        let art = evaluate_container(None, &g).unwrap();
+        let [member] = art.children().unwrap().as_slice() else { panic!("one member: {:?}", art.kind) };
+        assert!(crate::reshape::geometry_effects(member).is_empty(), "linked: {linked}: the member's own effect is applied");
+        assert!((member.geometric_bounds().unwrap().x0 - 157.0).abs() < 1e-6, "linked: {linked}: {:?}", member.geometric_bounds());
+        let mask = member.extras().mask.as_deref().unwrap();
+        assert_eq!(mask.linked, linked);
+        let x = mask.art.geometric_bounds().unwrap().x0;
+        assert!((x - mask_x).abs() < 1e-6, "linked: {linked}: the mask is at {x}");
+    }
+}
+
+/// A group's Transform copies of a masked path with an effect of its own, or of its fill, are objects
+/// of their own, each with the mask moved with it and the raster effects of the path. That holds for
+/// the only member of a group, and in a clip group for a path drawn as two pieces, its fill and its
+/// stroke.
+#[test]
+fn each_transform_copy_of_a_masked_member_with_its_own_effect_carries_its_mask() {
+    let moved_with_strokes = effect("distort.transform", serde_json::json!({"moveV": 5, "strokes": true}));
+    for (what, own, in_fill, clipped) in [
+        ("object", vec![offset_10()], vec![], false),
+        ("fill", vec![], vec![offset_10()], false),
+        ("fill moved with its strokes", vec![], vec![offset_10(), moved_with_strokes], false),
+        ("fill beside a stroke in a clip group", vec![], vec![offset_10()], true),
+    ] {
+        let mut member = square_at_100();
+        member.appearance.items[0].effects_mut().extend(in_fill);
+        member.appearance.effects.extend(own);
+        member.appearance.effects.push(effect("stylize.feather", serde_json::json!({"radius": 5})));
+        let mut members = vec![];
+        if clipped {
+            member.appearance.items.push(AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0)));
+            let mut clip = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 700.0, 300.0)), Appearance::default());
+            if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                *clipping = true;
+            }
+            members.push(Arc::new(clip));
+        }
+        members.push(Arc::new(masked_at_100(member, true)));
+        let g = Node::new(NodeId(10), NodeKind::Group { children: members, clip: clipped });
+        let g = with_effect(g, effect("distort.transform", serde_json::json!({"moveH": 300, "copies": 1})));
+        let art = evaluate_container(None, &g).unwrap();
+        let copies = art.children().unwrap().last().unwrap().children().expect("the member and its copy are objects of their own");
+        // The member is on top of its copy.
+        assert_eq!(copies.len(), 2, "{what}");
+        for (c, x) in copies.iter().zip([400.0, 100.0]) {
+            let mask = c.extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
+            assert!((mask.x0 - x).abs() < 1e-6 && (mask.width() - 100.0).abs() < 1e-6, "{what}: the mask is at {mask:?}");
+            let drawn = c.geometric_bounds().unwrap();
+            assert!((drawn.x0 - (x - 10.0)).abs() < 1e-6 && (drawn.width() - 120.0).abs() < 1e-6, "{what}: {drawn:?}");
+            let ids: Vec<&str> = c.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["stylize.feather"], "{what}");
+        }
+    }
+}
+
+/// The objects in a member's linked mask take their own effects before the group's effects reshape the
+/// mask with the member: a path, a member of a group and the source of a Repeat, 100 pt wide, are
+/// offset by 10 pt and then doubled to 240 pt, as the member is. The mask of an image, whose own
+/// effects run after the group's, keeps its objects' effects to run after them too.
+#[test]
+fn the_objects_in_a_masked_members_mask_take_their_own_effects_first() {
+    let offset = || with_effect(square_at_100(), offset_10());
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(offset())], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    for (what, mask_art) in
+        [("path", offset()), ("group", Node::group(NodeId(4), vec![Arc::new(offset())])), ("Repeat", Node::new(NodeId(4), NodeKind::Repeat(grid)))]
+    {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(masked_by(offset(), mask_art, true))]), scaled(200.0));
+        let art = evaluate_container(None, &g).unwrap();
+        let member = &art.children().unwrap()[0];
+        let mask = &member.extras().mask.as_deref().unwrap().art;
+        for (of, n) in [("member", member), ("mask", mask)] {
+            let w = n.geometric_bounds().unwrap().width();
+            assert!((w - 240.0).abs() < 1e-6, "{what}: the {of} is {w} pt wide");
+            let mut left = 0;
+            n.walk(&mut |c| left += crate::reshape::geometry_effects(c).len());
+            assert_eq!(left, 0, "{what}: the {of}'s own effects are applied");
+        }
+    }
+    let image = masked_by(with_effect(image_node(1), offset_10()), with_effect(white_square(4), offset_10()), true);
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(image)]), scaled(200.0));
+    let art = evaluate_container(None, &g).unwrap();
+    let mask = &art.children().unwrap()[0].extras().mask.as_deref().unwrap().art;
+    assert_eq!(crate::reshape::geometry_effects(mask).len(), 1, "the mask of the image");
+}
+
+/// The path in a linked mask that a group's Transform effect copies keeps a linked mask of its own on
+/// each copy when it has an Offset Path of its own.
+#[test]
+fn copies_of_a_mask_with_its_own_effect_each_carry_the_mask_on_it() {
+    let mut mask_art = with_effect(square_at_100(), offset_10());
+    mask_art.id = NodeId(4);
+    let half = Node::path(NodeId(5), shapes::rectangle(Rect::new(100.0, 100.0, 150.0, 200.0)), black());
+    let inner = Node::group(NodeId(6), vec![Arc::new(square_at_100())]);
+    let g = Node::group(NodeId(10), vec![Arc::new(masked_by(inner, masked_by(mask_art, half, true), true))]);
+    let g = with_effect(g, effect("distort.transform", serde_json::json!({"moveH": 300, "copies": 1})));
+    let art = evaluate_container(None, &g).unwrap();
+    let mask = &art.children().unwrap()[0].extras().mask.as_deref().unwrap().art;
+    let copies = mask.children().unwrap();
+    assert_eq!(copies.len(), 2, "the mask's path and its copy");
+    for (c, x) in copies.iter().zip([400.0, 100.0]) {
+        let half = c.extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
+        assert!((half.x0 - x).abs() < 1e-6 && (half.width() - 50.0).abs() < 1e-6, "{half:?}");
+        let drawn = c.geometric_bounds().unwrap();
+        assert!((drawn.x0 - (x - 10.0)).abs() < 1e-6 && (drawn.width() - 120.0).abs() < 1e-6, "{drawn:?}");
+    }
+}
+
+/// A group's Transform effect that only scales strokes and effects scales the Feather of a member
+/// with an effect of its own, as it scales that of a member without one.
+#[test]
+fn a_groups_transform_scales_the_feather_of_a_member_with_its_own_effect() {
+    for (own, masked) in [(false, false), (true, false), (true, true)] {
+        let mut member = square_at_100();
+        if own {
+            member = with_effect(member, offset_10());
+        }
+        member = with_effect(member, effect("stylize.feather", serde_json::json!({"radius": 10})));
+        if masked {
+            member = masked_at_100(member, true);
+        }
+        let params = serde_json::json!({"scaleH": 200, "scaleV": 200, "objects": false, "strokes": true});
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", params));
+        let art = evaluate_container(None, &g).unwrap();
+        let effects = &art.children().unwrap()[0].appearance.effects;
+        let feather = effects.iter().find(|e| e.id == "stylize.feather").unwrap();
+        assert_eq!(feather.params["radius"].as_f64(), Some(20.0), "own: {own}, masked: {masked}");
+    }
+}
+
+/// Export gives the pieces that the own effects of the objects in a mask draw ids of their own.
+#[test]
+fn the_pieces_of_a_masks_own_effects_have_ids_of_their_own_in_export() {
+    let mut mask_art = with_effect(square_at_100(), offset_10());
+    mask_art.id = NodeId(4);
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(masked_by(square_at_100(), mask_art, true))]), scaled(50.0));
+    let mut d = Document::new(800.0, 800.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, g).unwrap();
+    let baked = crate::bake_document(&d).unwrap();
+    let mask = &baked.node(NodeId(1)).unwrap().extras().mask.as_deref().unwrap().art;
+    let mut ids = vec![];
+    mask.walk(&mut |n| ids.push(n.id));
+    assert!(ids.first() == Some(&NodeId(4)) && ids.len() > 1, "{ids:?}");
+    let unique: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
+}
+
+/// In a clip group, each Transform copy of generated art (id 0) with a linked mask and an Offset Path
+/// of its own carries its mask, also beside a masked member that its own Offset Path shrinks to
+/// nothing.
+#[test]
+fn copies_of_generated_masked_art_carry_their_masks_beside_a_member_that_draws_nothing() {
+    let mut clip = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 700.0, 300.0)), Appearance::default());
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let mut generated = square_at_100();
+    generated.id = NodeId(0);
+    let mut shrunk = with_effect(square_at_100(), effect("path.offsetPath", serde_json::json!({"offset": -60})));
+    shrunk.id = NodeId(3);
+    let members = vec![Arc::new(clip), Arc::new(masked_at_100(with_effect(generated, offset_10()), true)), Arc::new(masked_at_100(shrunk, true))];
+    let g = Node::new(NodeId(10), NodeKind::Group { children: members, clip: true });
+    let g = with_effect(g, effect("distort.transform", serde_json::json!({"moveH": 300, "copies": 1})));
+    let art = evaluate_container(None, &g).unwrap();
+    let copies = art.children().unwrap()[1].children().unwrap();
+    assert_eq!(copies.len(), 2, "the member and its copy");
+    for (c, x) in copies.iter().zip([400.0, 100.0]) {
+        let mask = c.extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
+        assert!((mask.x0 - x).abs() < 1e-6 && (mask.width() - 100.0).abs() < 1e-6, "the mask is at {mask:?}");
+        let drawn = c.geometric_bounds().unwrap();
+        assert!((drawn.x0 - (x - 10.0)).abs() < 1e-6 && (drawn.width() - 120.0).abs() < 1e-6, "{drawn:?}");
+    }
+}
+
+/// A masked member with an effect of its own keeps the Transform copies that fit the budget, as one
+/// without does.
+#[test]
+fn a_masked_member_with_its_own_effect_keeps_the_copies_that_fit() {
+    let own = effect("distort.transform", serde_json::json!({"moveH": 5}));
+    let mut art = Node::group(NodeId(10), vec![Arc::new(masked_by(with_effect(white_square(1), own), white_square(4), true))]);
+    members_as_drawn(None, &mut art);
+    assert!(crate::reshape::geometry_effects(&art.children().unwrap()[0]).is_empty(), "the member's own effect is applied");
+    let one = crate::Budget::of(white_square(1).path_data().unwrap()).lines;
+    // Room for the path, its mask and one copy of both, not for a second copy.
+    let budget = crate::Budget { anchors: usize::MAX / 4, lines: 4 * one };
+    let copies = effect("distort.transform", serde_json::json!({"moveH": 30, "copies": 2}));
+    crate::reshape::reshape_leaves_within(&mut art, &[&copies], budget, None);
+    let copies = art.children().unwrap()[0].children().expect("the object and its copy are objects of their own");
+    assert_eq!(copies.len(), 2);
+    for (c, x) in copies.iter().zip([30.0, 0.0]) {
+        assert!((c.geometric_bounds().unwrap().x0 - (x + 5.0)).abs() < 1e-6, "{:?}", c.geometric_bounds());
+        let mask = c.extras().mask.as_deref().unwrap().art.geometric_bounds().unwrap();
+        assert!((mask.x0 - x).abs() < 1e-6, "the mask is at {mask:?}");
+    }
+}
+
+/// Export and the art that a Pathfinder operation takes apply a masked member's own effects first,
+/// as the canvas does.
+#[test]
+fn a_masked_members_own_effects_run_first_in_export_and_shape_art() {
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(masked_at_100(with_effect(square_at_100(), offset_10()), true))]), scaled(50.0));
+    let w = drawn_bounds(&shape_art(None, &g, None).unwrap()).unwrap().width();
+    assert!((w - 60.0).abs() < 1e-6, "shape art: {w}");
+    let mut d = Document::new(800.0, 800.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, g).unwrap();
+    let baked = crate::bake_document(&d).unwrap();
+    let w = baked.node(NodeId(10)).unwrap().geometric_bounds().unwrap().width();
+    assert!((w - 60.0).abs() < 1e-6, "export: {w}");
 }
 
 /// A nested group with a 3D effect stays as it is, with its members: the Transform listed after
@@ -1515,8 +1755,8 @@ fn a_groups_transform_with_scaled_strokes_moves_masks_of_members_with_their_own_
         let art = evaluate_container(None, &g).unwrap();
         let member = &art.children().unwrap()[0];
         let mask = member.extras().mask.as_deref().unwrap();
-        // The linked member keeps its own effect live, and the design copy applies its own effect
-        // inside the mask. Each mask's stored art takes the group's horizontal move only.
+        // The member's own effect leaves its mask where it is, linked or not, so each mask's stored
+        // art takes the group's horizontal move only.
         assert_eq!(mask.art.geometric_bounds(), Some(Rect::new(30.0, 0.0, 40.0, 10.0)), "linked: {linked}");
         assert_eq!(mask.linked, linked);
     }

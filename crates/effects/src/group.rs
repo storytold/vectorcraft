@@ -1211,15 +1211,17 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// Replace each visible member of `n` with geometry or Pathfinder effects of its own, at every
 /// depth of its groups and layers, by the art it draws ([`evaluate_container`],
 /// [`crate::reshape::own_effects_art`]), so the geometry effects of `n` reshape what its members
-/// draw. A clip group's clipping path only takes the geometry effects in it into its geometry
+/// draw. The art of a member's linked opacity mask that holds an object with such effects is
+/// replaced the same way ([`has_undrawn_mask`]), as the effects of `n` reshape the mask with the
+/// member. A clip group's clipping path only takes the geometry effects in it into its geometry
 /// ([`crate::clip::with_clip_effects_applied_while`]), and the members of a clipping group or
 /// compound path count toward the limit below. A group or layer in a clipping path that has
 /// geometry effects of its own is walked twice, once for its members' effects and once for its
 /// own, and its members count each time. Images, symbol instances and the other objects
 /// that `own_effects_art` leaves alone stay as they are, and so does a group or layer with a 3D
 /// effect with everything in it. Calls nested in one another, through the
-/// groups and layers it walks and the art it evaluates (symbol art and Pathfinder members
-/// included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
+/// groups and layers it walks and the art it evaluates (symbol art, Pathfinder members and mask
+/// art included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
 /// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are. One
 /// left with an effect this applies ([`is_undrawn`]) in an inline graphic makes that graphic
 /// incomplete ([`crate::reshape::note_inline_art_left`]).
@@ -1243,6 +1245,9 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
             crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
             return;
         }
+        if has_undrawn_mask(c) {
+            draw_mask(doc, Arc::make_mut(c));
+        }
         // A group or layer with a 3D effect stays whole: the geometry effects listed after its 3D
         // effect reshape its 3D art.
         if is_container(c) && (crate::has_solid(c) || crate::has_revolve(c)) {
@@ -1263,10 +1268,50 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     }
 }
 
+/// Does the art of the linked opacity mask of `n`, or of a mask inside it, hold a live object or an
+/// object with geometry or Pathfinder effects of its own? `false` when `n` itself keeps its own
+/// geometry effects past the effects around it (3D art, images and symbol instances), so that its
+/// mask keeps its effects as `n` does.
+fn has_undrawn_mask(n: &Node) -> bool {
+    let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked) else { return false };
+    let keeps = crate::has_solid(n)
+        || crate::has_revolve(n)
+        || (!is_container(n) && !crate::reshape::has_own_effects_art(n) && !crate::reshape::geometry_effects(n).is_empty());
+    if keeps {
+        return false;
+    }
+    let mut any = false;
+    vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |c| {
+        any |= if vectorcraft_doc::live::is_live(c) {
+            true
+        } else if is_container(c) {
+            has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty()
+        } else {
+            crate::reshape::has_own_effects_art(c)
+        };
+    });
+    any
+}
+
+/// Replace the art of the linked opacity mask of `n` by the art it draws, type and live objects
+/// outlined and evaluated, with the own effects of its objects applied ([`members_as_drawn`]).
+fn draw_mask(doc: Option<&Document>, n: &mut Node) {
+    let Some(mask) = n.extras_if_any().and_then(|x| x.mask.as_mut()) else { return };
+    let art = crate::reshape::outlined_mask_art(doc, &mask.art, None);
+    let mut holder = Node::group(art.id, vec![Arc::new(art)]);
+    members_as_drawn(doc, &mut holder);
+    if let Some([drawn]) = holder.children().map(Vec::as_slice) {
+        mask.art = drawn.clone();
+    }
+}
+
 /// Is `n`, a member of a group or layer, one that [`members_as_drawn`] replaces, or does it hold one?
 fn is_undrawn(n: &Node) -> bool {
     if !n.visible {
         return false;
+    }
+    if has_undrawn_mask(n) {
+        return true;
     }
     if !is_container(n) {
         return crate::reshape::has_own_effects_art(n);
