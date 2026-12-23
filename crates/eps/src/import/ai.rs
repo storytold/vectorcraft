@@ -77,7 +77,7 @@ pub use read::{
 pub(crate) use style::ART_STYLE_PARSES;
 
 pub(crate) use read::{clip_by_type, is_look_slot};
-pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, warp_number};
+pub(crate) use style::{MAX_LISTED, MAX_LISTED_NAME, pathfinder_command, warp_number};
 #[cfg(test)]
 pub(crate) use type_paint::{MAX_TYPE_PAINT, with_type_paint_limit};
 pub(crate) use type_paint::{TYPE_PAINTS_LEFT_OUT, TypePaint, gradient_size, type_paint_limit};

@@ -2,9 +2,7 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, non_printing_in, on_page, pixels_compared,
 };
-use super::plan::{
-    FlowedPathMatches, StoryReads, made_only, make_slots, only_empty_points_missing, plan, readable_all, same_page_characters, spelling,
-};
+use super::plan::{FlowedPathMatches, StoryReads, made_only, made_or_blank, make_slots, plan, readable_all, shows_made_words, spelling};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
@@ -1949,8 +1947,11 @@ fn reid_page_art_masks(doc: &mut Document, source: &Node) -> Node {
 
 /// What goes into each of `infos`' slots, and whether the type is all made from the file's text
 /// document. When the text document makes the type of every text object that shows and outlines
-/// aren't requested, each slot takes its own made type. The comparison uses `own` to get the
-/// shown page text outside placed files and visible symbol instances' type. Type laid out again
+/// aren't requested, each slot takes its own made type. A shown text object of a blank story has no
+/// type to make, so it doesn't stop that: it takes only page type that no made type takes
+/// ([`made_only`]). When there are blank stories, the type isn't all made if a blank story's slot
+/// takes page type or no made type has words. The comparison uses `own` to get the shown page text
+/// outside placed files and visible symbol instances' type. Type laid out again
 /// may differ from the page's, including when the file's font isn't installed. Otherwise see
 /// [`plan`], which matches slots by position using the supplied shown and hidden page lists.
 /// Returns an error before matching if the plan needs the shown list and it still contains type
@@ -1965,24 +1966,14 @@ fn slot_content(
     made: Vec<Option<super::plan::Made>>,
 ) -> Result<(Vec<Content>, bool, FlowedPathMatches), String> {
     instances.check_hidden(infos, &made, pages[1])?;
-    let all = readable_all(infos, &made);
-    if let Some(own) = own.filter(|_| all || only_empty_points_missing(infos, stories, &made)) {
+    if let Some(own) = own.filter(|_| made_or_blank(infos, stories, &made)) {
         let own = own()?;
-        if all {
-            let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], notes);
-            settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
-            return Ok((content, true, flowed));
-        }
-        // A blank point can take otherwise unclaimed page type. Only leave it empty
-        // when the made type accounts for the page both in spelling and in position.
-        if !own.is_empty() && infos.len().saturating_mul(own.len()) <= MAX_PAIRS && same_page_characters(infos, &made, &own) {
-            let mut checks = Vec::new();
-            let (mut content, flowed) = made_only(infos, stories, made.clone(), [&own, pages[1]], &mut checks);
-            if checks.is_empty() {
-                settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
-                return Ok((content, true, flowed));
-            }
-        }
+        let (all, words) = (readable_all(infos, &made), shows_made_words(infos, &made));
+        let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], notes);
+        let from_page = |(i, c): (&SlotInfo, &Content)| i.shown && i.look.is_none() && matches!(c, Content::Page(parts) if !parts.is_empty());
+        let all_made = all || (words && !infos.iter().zip(&content).any(from_page));
+        settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
+        return Ok((content, all_made, flowed));
     }
     // The page's type is matched with every text object whose type isn't made, and weighed against
     // where every made one draws: that has its limits (the slots of type that looks draw are within
