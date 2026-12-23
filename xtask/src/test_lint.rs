@@ -96,6 +96,8 @@
 //!   platform and runs locally there;
 //! * `exact-pixel`: in a file that uses egui, an assertion that a screen rect (an identifier `rect`,
 //!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
+//! * `default-swatch`: a test that adds a swatch under a name a new document already has, so a link
+//!   by that name finds the default one ([`default_swatch`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
 //!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
 //!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
@@ -183,6 +185,7 @@ use std::process::{Command, Stdio};
 
 mod clock_step;
 mod deep_stack;
+mod default_swatch;
 mod document_date;
 mod link_time;
 mod os_paths;
@@ -253,6 +256,7 @@ pub enum Rule {
     FixtureOnly,
     NeverRun,
     ExactPixel,
+    DefaultSwatch,
     PathText,
     PathFormat,
     VerbatimPath,
@@ -267,7 +271,7 @@ pub enum Rule {
 }
 
 impl Rule {
-    pub const ALL: [Rule; 28] = [
+    pub const ALL: [Rule; 29] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -285,6 +289,7 @@ impl Rule {
         Rule::FixtureOnly,
         Rule::NeverRun,
         Rule::ExactPixel,
+        Rule::DefaultSwatch,
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
@@ -317,6 +322,7 @@ impl Rule {
             Rule::FixtureOnly => "fixture-only",
             Rule::NeverRun => "never-run",
             Rule::ExactPixel => "exact-pixel",
+            Rule::DefaultSwatch => "default-swatch",
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
@@ -351,6 +357,9 @@ impl Rule {
             Rule::NeverRun => "make the test build on a target CI runs (Linux, FreeBSD), or run it in a CI leg for its target",
             Rule::ExactPixel => {
                 "assert relationships (inside its container, not overlapping, order, gap at least a spacing token), not a rect equal to numbers"
+            }
+            Rule::DefaultSwatch => {
+                "use a name the default palette lacks (crates/color/src/swatch.rs), or take the default swatch out before adding this one"
             }
             Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
@@ -2704,6 +2713,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(deep_stack::hits(&file));
     hits.extend(link_time::hits(&file));
     hits.extend(path_word::hits(&file));
+    hits.extend(default_swatch::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
     let allows = allows(src, &file.m);
