@@ -763,7 +763,7 @@ pub(super) fn build_weighing(
     }
     match frame {
         Some(frame) => {
-            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths);
+            let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths).with_reflow(reflow);
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
             // doesn't draw is weighed again with the images there, since an image that covered a

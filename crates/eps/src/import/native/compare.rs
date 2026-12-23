@@ -182,6 +182,11 @@ impl Difference {
         if reflow { self.art } else { self.any }
     }
 
+    /// Is it too much for the layers to be used? `reflow` as in [`Self::weighed`].
+    fn refused(&self, reflow: bool) -> bool {
+        self.weighed(reflow) > MAX_DIFFERENCE || self.solid > MAX_SOLID_DIFFERENCE
+    }
+
     /// The larger of each share of `self` and `other`: how two regions differ, the one that differs
     /// most for each.
     fn max(self, other: Self) -> Self {
@@ -573,6 +578,9 @@ pub(super) struct PageView {
     non_printing: bool,
     /// Is the page in CMYK?
     cmyk: bool,
+    /// Is the layers' type all laid out again ([`compare`]'s `type_reflow`)? Their colors are then
+    /// chosen by the art away from it ([`Self::choose_colors`]).
+    reflow: bool,
     /// The drawings of the last [`KEPT_DOCUMENTS`] documents weighed, the last one weighed last (the
     /// import weighs two readings of a file back and forth).
     drawn: Vec<Drawn>,
@@ -628,6 +636,7 @@ impl PageView {
             flowed_paths: FlowedPaths::default(),
             non_printing: frame.non_printing,
             cmyk: frame.page.color_mode == ColorMode::Cmyk,
+            reflow: false,
             drawn: vec![],
             without: vec![],
             draws: 0,
@@ -636,6 +645,12 @@ impl PageView {
 
     pub(super) fn with_flowed_paths(mut self, paths: FlowedPaths) -> Self {
         self.flowed_paths = paths;
+        self
+    }
+
+    /// The layers will be weighed with this `reflow`.
+    pub(super) fn with_reflow(mut self, reflow: bool) -> Self {
+        self.reflow = reflow;
         self
     }
 
@@ -649,9 +664,10 @@ impl PageView {
 
     /// The drawings of `b`, a document not drawn yet: none, unless its transparency can be blended
     /// both in screen colors and in inks on the pages ([`blends_in_either`]). Then it is drawn on every
-    /// page in screen colors and, when those differ notably from the pages, in inks: the ones that
-    /// draw closer to the pages, all of them together, are its drawings, and the others are kept for
-    /// [`compare`], which takes them when it refuses these.
+    /// page in screen colors and, when those differ notably from the pages, in inks. Its drawings are
+    /// the ones that [`compare`] doesn't refuse, else the ones closer to the pages, all of them together
+    /// ([`Self::off_the_pages`]). The others are kept for [`compare`], which also weighs the art past
+    /// the page and takes them when it refuses these.
     fn choose_colors(&mut self, b: &Document) -> Drawn {
         let none = |n: usize| (0..n).map(|_| None).collect::<Vec<Option<Layered>>>();
         let n = self.pages.len();
@@ -663,9 +679,9 @@ impl PageView {
         }
         let every: Vec<usize> = (0..n).collect();
         let on_screen = self.draw(b, &every);
-        let screen_off = self.off_the_pages(&on_screen);
-        let in_ink = if screen_off > NOTABLE_DIFFERENCE { self.draw(&in_inks(b), &every) } else { vec![] };
-        let inks_closer = !in_ink.is_empty() && self.off_the_pages(&in_ink) < screen_off;
+        let screen_off = self.off_the_pages(b, &on_screen);
+        let in_ink = if screen_off > (false, NOTABLE_DIFFERENCE) { self.draw(&in_inks(b), &every) } else { vec![] };
+        let inks_closer = !in_ink.is_empty() && self.off_the_pages(b, &in_ink) < screen_off;
         let mut other = none(n);
         for (drawings, slots) in [(on_screen, &mut chosen.pages), (in_ink, &mut other)] {
             for (i, pixels) in drawings {
@@ -681,9 +697,18 @@ impl PageView {
         chosen
     }
 
-    /// The shares (0 to 1) of the pixels where the drawings `drawn` differ from their pages, added up.
-    fn off_the_pages(&self, drawn: &[(usize, vectorcraft_render::Rendered)]) -> f64 {
-        drawn.iter().filter_map(|(i, d)| self.pages.get(*i).map(|p| compared(&p.drawn, d, &[], &p.skipped()).any)).sum()
+    /// How far the drawings `drawn` of `b` (as printed) are from their pages: whether [`compare`]
+    /// refuses one of them, and the shares that it can refuse them for, added up.
+    fn off_the_pages(&self, b: &Document, drawn: &[(usize, vectorcraft_render::Rendered)]) -> (bool, f64) {
+        let flowed = self.flowed_paths.regions(b, self.reflow);
+        let (mut refused, mut off) = (false, 0.0);
+        for (page, pixels) in drawn.iter().filter_map(|(i, d)| Some((self.pages.get(*i)?, d))) {
+            let areas = page.counted_type(b, page.region, self.reflow, &flowed);
+            let diff = compared(&page.drawn, pixels, &areas, &page.skipped());
+            refused |= diff.refused(self.reflow);
+            off += diff.weighed(self.reflow) + diff.solid;
+        }
+        (refused, off)
     }
 
     /// Weigh `b` in the other colors from now on: `false` when it can't be blended in either.
@@ -693,8 +718,8 @@ impl PageView {
     }
 
     /// The share (0 to 1) of the pixels that `b`, an RGB document whose layers are weighed drawn in
-    /// inks, draws differently in its own screen colors, on the page where that is the most: 0 when
-    /// they are weighed in the colors `b` draws in.
+    /// inks, draws in another color in its own screen colors ([`colour_share`]), on the page where that
+    /// is the most: 0 when they are weighed in the colors `b` draws in.
     fn screen_difference(&mut self, b: &Document) -> f64 {
         let all: Vec<usize> = (0..self.pages.len()).collect();
         self.layered(b, &all);
@@ -706,7 +731,7 @@ impl PageView {
         self.swap_colors(b);
         let Some(Drawn { pages, other: Some(on_screen), .. }) = self.drawn.last() else { return 0.0 };
         let both = pages.iter().flatten().zip(on_screen.iter().flatten());
-        both.map(|(inks, screen)| compared(&screen.pixels, &inks.pixels, &[], &[]).any).fold(0.0, f64::max)
+        both.map(|(inks, screen)| colour_share(&screen.pixels, &inks.pixels, &[])).fold(0.0, f64::max)
     }
 
     /// The areas in the layers' document that the pages are compared on: `rb` for the first page,
@@ -1411,23 +1436,19 @@ fn difference_from_page(frame: &Frame<'_>, view: &mut PageView, layered: &Docume
 /// which may show in another font), type that differs doesn't make them differ: only art away from
 /// type does, and the type's share is a note of its own. Layers whose transparency can be blended in
 /// screen colors or in inks are weighed in the ones that draw closer to the page, and in the others
-/// when they are refused in those; refused in both, they stay in the ones with the smaller of the
-/// shares that refuse them. RGB layers accepted in inks open in screen colors, and a last note
+/// when they are refused in those. RGB layers accepted in inks open in screen colors, and a last note
 /// gives the share of the pixels that look different for it when that is notable.
 pub(super) fn compare(frame: &Frame<'_>, view: &mut PageView, layered: &Document, type_reflow: bool) -> Result<Vec<String>, String> {
-    let refused = |d: &Difference| d.weighed(type_reflow) > MAX_DIFFERENCE || d.solid > MAX_SOLID_DIFFERENCE;
     let mut diff = difference_from_page(frame, view, layered, type_reflow);
-    if refused(&diff) && view.swap_colors(layered) {
+    if diff.refused(type_reflow) && view.swap_colors(layered) {
         let other = difference_from_page(frame, view, layered, type_reflow);
-        // Refused in both, the ones with less to replace with the page's art stay.
-        let off = |d: &Difference| d.weighed(type_reflow) + d.solid;
-        if refused(&other) && off(&other) >= off(&diff) {
+        if other.refused(type_reflow) {
             view.swap_colors(layered);
         } else {
             diff = other;
         }
     }
-    if refused(&diff) {
+    if diff.refused(type_reflow) {
         return Err(format!("the art on them differs from the page's in {:.1}% of it", diff.weighed(type_reflow) * 100.0));
     }
     let screen = view.screen_difference(layered);
@@ -1990,19 +2011,19 @@ mod tests {
 
     /// Layers refused in inks, which draw closer to the page, are used when screen colors pass the
     /// page check: the type, laid out again from the file's text, is not held against them, but a
-    /// square that only screen colors draw as the page is. Layers refused in both stay in the ones
-    /// with less art that differs away from type.
+    /// square that only screen colors draw as the page is. A view that is told so chooses screen
+    /// colors at once. Layers refused in both stay in the ones that were chosen.
     #[test]
     fn layers_refused_in_the_closer_colors_are_weighed_in_the_others() {
         use vectorcraft_color::{BlendMode, Color};
         let area = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let square = Rect::new(80.0, 84.0, 94.0, 98.0);
+        let square = Rect::new(83.0, 87.0, 91.0, 95.0);
         let made = |mode: ColorMode, type_color: Color, square_color: Color, blend: BlendMode| {
             let mut doc = Document::new_with_mode(100.0, 100.0, mode);
             let layer = doc.layers[0].id;
             filled(&mut doc, layer, area, 0.6);
             blended(&mut doc, layer, square, square_color, blend);
-            let style = vectorcraft_doc::CharStyle { size: 40.0, fill: vectorcraft_color::Paint::solid(type_color), ..Default::default() };
+            let style = vectorcraft_doc::CharStyle { size: 50.0, fill: vectorcraft_color::Paint::solid(type_color), ..Default::default() };
             let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 50.0), "MM", style);
             let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
             text.blend = blend;
@@ -2021,15 +2042,40 @@ mod tests {
         assert!(drawn_in_inks(&view), "inks draw closer to the page");
         assert!(compare(&frame, &mut view, &layers, true).is_ok());
         assert_eq!((view.draws, drawn_in_inks(&view)), (2, false), "both drawings are kept");
-        // With a square that the page doesn't draw, neither passes, and the other square still draws
-        // as the page.
+        let mut told = PageView::new(&frame).with_reflow(true);
+        assert!(compare(&frame, &mut told, &layers, true).is_ok());
+        assert_eq!((told.draws, drawn_in_inks(&told)), (1, false));
+        // With a square that the page doesn't draw, neither passes.
         let mut refused = layers.clone();
         let layer = refused.layers[0].id;
         blended(&mut refused, layer, Rect::new(4.0, 84.0, 16.0, 96.0), Color::BLACK, BlendMode::Normal);
-        view.layered(&refused, &[0]);
-        assert!(drawn_in_inks(&view), "inks draw closer to the page");
-        assert!(compare(&frame, &mut view, &refused, true).is_err());
-        assert!(!drawn_in_inks(&view));
+        for (view, inks) in [(&mut view, true), (&mut told, false)] {
+            assert!(compare(&frame, view, &refused, true).is_err());
+            assert_eq!(drawn_in_inks(view), inks);
+        }
+    }
+
+    /// The note counts a color that the inks draw duller and about as light: a strip of bright magenta,
+    /// beside the art that has the layers weighed in inks.
+    #[test]
+    fn the_note_counts_colors_of_about_the_same_lightness() {
+        let (mut page, area) = gray_page(GREEN, vectorcraft_color::BlendMode::Screen);
+        let layer = page.layers[0].id;
+        let share = |notes: &[String]| notes[0].rsplit_once("about ").unwrap().1.split_once('%').unwrap().0.parse::<f64>().unwrap();
+        let shown = |doc: &Document| {
+            let frame = frame_of(doc, &[area]);
+            let mut view = PageView::new(&frame);
+            share(&compare(&frame, &mut view, &as_rgb(doc), false).unwrap())
+        };
+        let before = shown(&page);
+        blended(
+            &mut page,
+            layer,
+            Rect::new(0.0, 0.0, 100.0, 15.0),
+            vectorcraft_color::Color::rgb(1.0, 0.0, 1.0),
+            vectorcraft_color::BlendMode::Normal,
+        );
+        assert!(shown(&page) > before + 10.0);
     }
 
     /// Taking an object out of layers drawn in inks draws what is left in inks too, and the note then
