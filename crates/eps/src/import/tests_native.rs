@@ -10642,12 +10642,21 @@ fn drawn_look() -> String {
     format!("u\n{}0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\nU\n", look_copy(1))
 }
 
-/// A layer of `body` read with `styles` and the stories Bang (0) and Side (1): each text object's
+/// The text document of the stories Bang (0) and Side (1).
+fn bang_and_side() -> String {
+    text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Side\r", 0, (8200.0, 8210.0), (0.0, 0.0), 0.0)])
+}
+
+/// A layer of `body` read with `styles` and the stories of [`bang_and_side`]: each text object's
 /// words and number of appearance items, the number of paths, whether type is noted as having lost
 /// its appearance, and the notes.
 fn open_styled_type(styles: &str, body: &str) -> (Vec<(String, usize)>, usize, bool, Vec<String>) {
-    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Side\r", 0, (8200.0, 8210.0), (0.0, 0.0), 0.0)]);
-    let art = native_with_text(&(styles.to_string() + &layer("Art", true, body)), &doc);
+    open_styled_type_in(&bang_and_side(), styles, body)
+}
+
+/// [`open_styled_type`] with the text document `doc`.
+fn open_styled_type_in(doc: &str, styles: &str, body: &str) -> (Vec<(String, usize)>, usize, bool, Vec<String>) {
+    let art = native_with_text(&(styles.to_string() + &layer("Art", true, body)), doc);
     let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
     let (mut found, mut paths) = (vec![], 0);
     d.walk(|n| match &n.kind {
@@ -10749,9 +10758,14 @@ fn type_in_a_styled_groups_contents_is_noted_when_the_contents_come_in() {
 /// Tag's art, or `None` when the symbol was left out.
 #[allow(clippy::type_complexity)]
 fn open_symbol_type(styles: &str, body: &str) -> (Option<(Vec<(String, usize)>, usize)>, bool, Vec<String>) {
-    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0), ("Side\r", 0, (8200.0, 8210.0), (0.0, 0.0), 0.0)]);
+    open_symbol_type_in(&bang_and_side(), styles, body)
+}
+
+/// [`open_symbol_type`] with the text document `doc`.
+#[allow(clippy::type_complexity)]
+fn open_symbol_type_in(doc: &str, styles: &str, body: &str) -> (Option<(Vec<(String, usize)>, usize)>, bool, Vec<String>) {
     let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", body, 5));
-    let art = native_with_text(&format!("{styles}{defs}{}", layer("Art", true, &square(10, 10))), &doc);
+    let art = native_with_text(&format!("{styles}{defs}{}", layer("Art", true, &square(10, 10))), doc);
     let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
     let tag = d.symbols.iter().find(|s| s.name == "Tag").map(|s| {
         let (mut found, mut paths) = (vec![], 0);
@@ -10823,6 +10837,64 @@ fn type_in_a_symbol_that_lost_its_look_is_not_noted_beside_other_type_that_comes
         came_in.sort_unstable();
         assert_eq!(came_in, texts, "{other} {notes:?}");
         assert_eq!(noted, expected, "{other} {notes:?}");
+    }
+}
+
+/// The styles of [`rim_style`] with an effect that isn't read, and a style named Clear: a red fill
+/// at `opacity`.
+fn rim_and_clear_styles(opacity: f64) -> String {
+    let basic = |name: &str, body: &str| {
+        format!("/BasicFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n{body}; /Dict ;\n /Part ,\n")
+    };
+    let compound = |name: &str, kids: &[String]| format!("/CompoundFilter :\n({name}) 0 0 /Filter ,\n1 /Visible ,\n{};\n /Part ,\n", kids.concat());
+    let fill = basic("Fill Style Filter", "/FillStyle : 0 O\n0 1 1 0 1 0 0 Xa\n0 1 0 0 0 Xy\n0 1 Xd\n/Def ;\n (FillStyle) ,\n");
+    let blend = basic("Blend Style Filter", &format!("/BlendStyle : 0 {opacity} 0 0 0 Xy\n/Def ;\n (BlendStyle) ,\n"));
+    let stack = compound("Stack Style Filter", &[compound("Chain Style Filter", &[fill, blend]), basic("Conduit Filter", "")]);
+    let clear = format!("/KnownStyle :\n(Clear) /Name ,\n/ActiveStyle :\n{}%AI9_EndArtStyles\n", compound("Chain Style Filter", &[stack]));
+    rim_style("Made Up Effect").replace("%AI9_EndArtStyles\n", &clear)
+}
+
+#[test]
+fn type_that_lost_its_look_is_noted_beside_type_whose_paints_are_all_transparent() {
+    // GUARDS: type beside the copy kept the note away when its style's fill was fully transparent
+    // and its characters had no paint. Characters with a paint of their own draw all the same.
+    let painted = bang_and_side();
+    let side = painted.rfind("/53 <<").unwrap();
+    let unpainted = format!("{}/56 false {}", &painted[..side], &painted[side..]);
+    let drawing = "0 1 1 0 1 0 0 Xa\n54 26 m\n100 26 L\n100 50 L\n54 50 L\nf";
+    let styled = format!("u\n{drawing}\nU\n9 () XW\n{}1 (Clear) XW\n", on_comment_lines(&text_object(1)));
+    let plain = text_object(1);
+    for (what, doc, opacity, other, items, expected) in [
+        ("no paint shows", &unpainted, 0.0, &styled, 1, true),
+        ("the fill shows", &unpainted, 0.5, &styled, 1, false),
+        ("the characters show", &painted, 0.0, &styled, 1, false),
+        ("no style and no paint", &unpainted, 0.0, &plain, 0, false),
+    ] {
+        let styles = rim_and_clear_styles(opacity);
+        let body = format!("u\n{}{other}U\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), on_comment_lines(&text_object(0)));
+        let (on_layer, _, layer_noted, layer_notes) = open_styled_type_in(doc, &styles, &body);
+        let (tag, symbol_noted, symbol_notes) = open_symbol_type_in(doc, &styles, &body);
+        let (in_symbol, _) = tag.unwrap_or_else(|| panic!("{what}: the symbol was left out: {symbol_notes:?}"));
+        for (place, mut found, noted, notes) in
+            [("layer", on_layer, layer_noted, layer_notes), ("symbol", in_symbol, symbol_noted, symbol_notes)]
+        {
+            found.sort_unstable();
+            assert!(matches!(found.as_slice(), [(a, _), (b, n)] if a == "Bang" && b == "Side" && *n >= items), "{what}, {place}: {found:?} {notes:?}");
+            assert_eq!(noted, expected, "{what}, {place}: {notes:?}");
+        }
+    }
+}
+
+#[test]
+fn type_that_lost_its_look_is_noted_beside_art_whose_fill_is_transparent() {
+    // GUARDS: a path beside the copy kept the note away when its style's fill was fully transparent.
+    let outline = "54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\n";
+    let path = format!("u\n0 1 1 0 1 0 0 Xa\n{outline}U\n9 () XW\n{}1 (Clear) XW\n", on_comment_lines(outline));
+    for (opacity, expected) in [(0.0, true), (0.5, false)] {
+        let body = format!("u\n{}{path}U\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), on_comment_lines(&text_object(0)));
+        let (found, paths, noted, notes) = open_styled_type(&rim_and_clear_styles(opacity), &body);
+        assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang") && paths == 1, "{opacity}: {found:?} {paths} {notes:?}");
+        assert_eq!(noted, expected, "{opacity}: {notes:?}");
     }
 }
 

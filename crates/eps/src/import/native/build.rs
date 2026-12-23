@@ -17,7 +17,7 @@ use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
-use vectorcraft_doc::{ImageBlob, PlacedDocument, Symbol};
+use vectorcraft_doc::{ImageBlob, PlacedDocument, Symbol, TextObject};
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
@@ -833,7 +833,7 @@ pub(super) fn build_weighing(
         // The symbols' type is made without the art's scale, which the styles are defined at.
         let scale = crate::import::ate::art_scale(to_doc);
         let in_symbols = symbol_text_objects(&doc);
-        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| Some((read.own_scale(*story, *frame)? / scale, *in_symbols.get(id)?)));
+        let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| Some((read.own_scale(*story, *frame)? / scale, in_symbols.get(id)?.1)));
         let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols));
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales).into();
     }
@@ -864,12 +864,35 @@ fn plain_type_note(
     }
     let in_symbols = symbol_text_objects(doc);
     let filled = |slot: &NodeId| layers.get(slot).or_else(|| symbols.get(slot));
-    let is_type = |id: &NodeId| in_symbols.contains_key(id) || doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
-    let came_in = |slot: &NodeId| filled(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)));
+    let type_of = |id: &NodeId| {
+        in_symbols.get(id).copied().or_else(|| {
+            let n = doc.node(*id)?;
+            let NodeKind::Text(t) = &n.kind else { return None };
+            Some((n, &**t))
+        })
+    };
+    let types = |f: &Filled| -> Vec<_> { f.text.iter().filter_map(|id| type_of(id).or_else(|| retyped.get(id).and_then(type_of))).collect() };
+    let came_in = |slot: &NodeId| filled(slot).is_some_and(|f| !types(f).is_empty());
     // Anything left of the type beside a copy draws there, as other art in the look does: warped type
     // as its drawn look (under its own id), the page's type as outlines, or its painted frame alone.
-    let drawn = |slot: &NodeId| came_in(slot) || filled(slot).is_some_and(|f| f.objects.iter().any(|id| doc.node(*id).is_some()));
+    // Type left as type draws there unless its paints are all hidden or fully transparent.
+    let drawn = |slot: &NodeId| {
+        filled(slot).is_some_and(|f| {
+            types(f).into_iter().any(|(n, t)| !paints_unseen(n, t)) || f.objects.iter().any(|id| type_of(id).is_none() && doc.node(*id).is_some())
+        })
+    };
     left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(drawn)).then(|| ai::TYPE_STYLE_UNREAD.to_string())
+}
+
+/// Does type `t` of node `n` have fills or strokes of its own, all of them hidden or fully
+/// transparent, as its frame's are, and characters with no paint? The characters' own paints draw
+/// beside the object's. Type with no paint at all isn't such type.
+fn paints_unseen(n: &Node, t: &TextObject) -> bool {
+    let frame = t.type_path_paint.as_deref().into_iter().flat_map(|a| &a.items);
+    let mut painted = n.appearance.items.iter().chain(frame).filter(|i| !i.paint().is_none()).peekable();
+    painted.peek().is_some()
+        && painted.all(|i| !i.visible() || i.opacity() <= 0.0)
+        && t.runs.iter().all(|r| r.text.is_empty() || (r.style.fill.is_none() && !r.style.has_stroke()))
 }
 
 /// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its
@@ -4389,6 +4412,32 @@ mod candidate_tests {
         });
         assert_eq!(texts.len(), 12, "{:?}", once.1);
         assert!(texts.iter().enumerate().all(|(i, t)| *t == format!("Story {i}")), "{texts:?}");
+    }
+
+    #[test]
+    fn type_with_a_paint_that_shows_on_its_object_frame_or_characters_is_seen() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer};
+        let fill = |visible: bool, opacity: f32| {
+            let layer = FillLayer { visible, opacity, ..FillLayer::new(Paint::solid(Color::BLACK)) };
+            Appearance { items: vec![AppearanceItem::Fill(layer)], ..Default::default() }
+        };
+        let (clear, hidden, shown) = (|| fill(true, 0.0), || fill(false, 1.0), || fill(true, 0.5));
+        for (what, object, frame, characters, unseen) in [
+            ("a transparent fill", clear(), None, Paint::None, true),
+            ("a hidden fill", hidden(), None, Paint::None, true),
+            ("a fill that shows", shown(), None, Paint::None, false),
+            ("a transparent frame", clear(), Some(clear()), Paint::None, true),
+            ("a frame that shows", clear(), Some(shown()), Paint::None, false),
+            ("characters that show", clear(), None, Paint::solid(Color::BLACK), false),
+            ("no paint at all", Appearance::default(), None, Paint::None, false),
+        ] {
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "Side", vectorcraft_doc::CharStyle { fill: characters, ..Default::default() });
+            text.type_path_paint = frame.map(Box::new);
+            let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
+            node.appearance = object.into();
+            assert_eq!(paints_unseen(&node, &text), unseen, "{what}");
+        }
     }
 
     /// The check and the build of layers that open without the page, 2,000 objects of point type in

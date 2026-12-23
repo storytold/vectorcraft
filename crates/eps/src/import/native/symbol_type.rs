@@ -212,11 +212,11 @@ fn node_spelling(n: &Node, out: &mut Spelling, depth: usize) {
     }
 }
 
-/// The text objects in the art of `doc`'s symbols, by their ids.
-pub(super) fn symbol_text_objects(doc: &Document) -> HashMap<NodeId, &TextObject> {
-    fn add<'a>(n: &'a Node, depth: usize, out: &mut HashMap<NodeId, &'a TextObject>) {
+/// The text objects in the art of `doc`'s symbols, by their ids, with their nodes.
+pub(super) fn symbol_text_objects(doc: &Document) -> HashMap<NodeId, (&Node, &TextObject)> {
+    fn add<'a>(n: &'a Node, depth: usize, out: &mut HashMap<NodeId, (&'a Node, &'a TextObject)>) {
         if let NodeKind::Text(t) = &n.kind {
-            out.insert(n.id, t);
+            out.insert(n.id, (n, &**t));
         }
         if depth < MAX_GROUP_DEPTH {
             n.children().into_iter().flatten().for_each(|c| add(c, depth + 1, out));

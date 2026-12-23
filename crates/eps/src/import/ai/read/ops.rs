@@ -1090,7 +1090,8 @@ fn holds_type(n: &Node) -> bool {
 }
 
 /// Add to `out` the ids of the text slots in `n` that show when `n` does: not hidden, nor fully
-/// transparent.
+/// transparent. The importer checks the paints of their type, which has its characters' own once
+/// the slots are filled.
 fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
     for c in n.children().into_iter().flatten().filter(|c| c.visible && c.opacity > 0.0) {
         if slot_of(c.name.as_deref()).is_some() {
@@ -2042,11 +2043,14 @@ pub(super) fn draws(n: &Node, hidden: &HashSet<NodeId>) -> bool {
     }
 }
 
-/// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups,
-/// regardless of `n`'s own opacity.
+/// Whether `n` draws when shown, skipping hidden or fully transparent children of its groups and
+/// fully transparent fills and strokes, regardless of `n`'s own opacity.
 fn draws_shown(n: &Node) -> bool {
     match (&n.kind, n.children()) {
         (NodeKind::Group { .. }, Some(children)) => children.iter().any(|c| c.visible && c.opacity > 0.0 && draws_shown(c)),
+        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => {
+            draws(n, &HashSet::new()) && n.appearance.items.iter().any(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none())
+        }
         _ => draws(n, &HashSet::new()),
     }
 }
