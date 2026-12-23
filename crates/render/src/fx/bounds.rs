@@ -559,7 +559,8 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
             // paint-generating effects still need their source geometry.
             if art.clips() {
                 let past = piece.map_or(0.0, |t| clip_type_past(symbols, n, t));
-                art.visual_bounds_with(symbols).map(|b| b.inflate(past, past))
+                let shown = art.visual_bounds_with(symbols).map(|b| b.inflate(past, past));
+                craft_geom::union_opt(shown, clip_paint_reach(symbols, art))
             } else {
                 union(art, effects::has_pathfinder(n) && !crate::bounds::needs_result_source(art))
             }
@@ -657,12 +658,18 @@ fn type_path_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
     past_box(drawn, n.visual_bounds_with(symbols))
 }
 
+/// The area that what the clipping path of clip group or clipping layer `n` paints outside the clip
+/// covers with its effects ([`effects::clip_paint_effects`]).
+fn clip_paint_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    effects::clip_paint_effects(n).iter().fold(None, |acc, part| craft_geom::union_opt(acc, painted_reach(symbols, part)))
+}
+
 /// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]) and those of
 /// its type path with effects ([`type_path_fx`]), grown by how far the effects in a symbol
 /// instance's art and a live object's content paint past them, and to hold a blend's steps and a
-/// repeat's copies where they are placed ([`placed_drawn_bounds`]). For a `piece`, type is
-/// measured by its letters as well ([`own_drawn_box`]), and other objects are grown by how far the
-/// letters in them draw past them.
+/// repeat's copies where they are placed ([`placed_drawn_bounds`]) and what a clipping path paints
+/// outside the clip ([`clip_paint_reach`]). For a `piece`, type is measured by its letters as well
+/// ([`own_drawn_box`]), and other objects are grown by how far the letters in them draw past them.
 fn plain_shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
     if piece.is_some() && matches!(n.kind, NodeKind::Text(_)) {
         return effects::measuring_effects(|| own_drawn_box(symbols, n));
@@ -671,7 +678,8 @@ fn plain_shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -
     let b = craft_geom::union_opt(n.visual_bounds_with(symbols), type_path_fx(n).and_then(|p| painted_reach(symbols, &p)))?;
     let a = outlined_art_effects_reach(symbols, n, false, type_art).max(live_content_reach(symbols, n, false, type_art));
     let a = if n.clips() { piece.map_or(a, |t| a + clip_type_past(symbols, n, t)) } else { a.max(letters_past(symbols, n, piece)) };
-    craft_geom::union_opt(Some(b.inflate(a, a)), placed_drawn_bounds(symbols, n, type_art))
+    let b = craft_geom::union_opt(Some(b.inflate(a, a)), placed_drawn_bounds(symbols, n, type_art));
+    craft_geom::union_opt(b, clip_paint_reach(symbols, n))
 }
 
 /// How far the letters of the type in `n`, a `piece` other than type and groups without a clip,
@@ -700,8 +708,9 @@ fn has_instance_row_effects(n: &Node) -> bool {
 /// effects of their fills and strokes, shadows and glows included, as drawn when `drawn`
 /// ([`visual_bounds_in`]), the symbol instances in it that took those effects by their own reshaped
 /// art in turn, its groups and layers with their own fills and strokes by the art those paint
-/// ([`effects::evaluate_container`]), its clip groups by their clipping paths and other objects as
-/// [`Node::visual_bounds_with`] measures them. Hidden objects are left out. An instance more than
+/// ([`effects::evaluate_container`]), its clip groups by their clipping paths and what those paint
+/// outside the clip ([`clip_paint_reach`]), and other objects as [`Node::visual_bounds_with`] measures
+/// them. Hidden objects are left out. An instance more than
 /// [`vectorcraft_doc::depth::MAX_DEPTH`] instances deep, or whose art would take the objects
 /// measured so far past [`effects::SYMBOL_ART_MAX_NODES`], is measured as
 /// [`Node::visual_bounds_with`] measures it.
@@ -721,7 +730,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
             let evaluated = effects::has_container_appearance(art).then(|| effects::evaluate_container(Some(symbols.document()), art)).flatten();
             let g = evaluated.as_ref().unwrap_or(art);
             if g.clips() {
-                return g.visual_bounds_with(symbols);
+                return craft_geom::union_opt(g.visual_bounds_with(symbols), clip_paint_reach(symbols, g));
             }
             g.children().into_iter().flatten().fold(None, |acc, c| craft_geom::union_opt(acc, pieces_within(symbols, c, depth, budget, drawn)))
         }
@@ -741,7 +750,7 @@ fn pieces_within(symbols: &SymbolBoxes, art: &Node, depth: usize, budget: &mut u
                 None => art.visual_bounds_with(symbols),
             }
         }
-        _ => art.visual_bounds_with(symbols),
+        _ => craft_geom::union_opt(art.visual_bounds_with(symbols), clip_paint_reach(symbols, art)),
     }
 }
 
@@ -1343,20 +1352,24 @@ fn plain_cull_bounds_in(symbols: &SymbolBoxes, n: &Node, drawn: bool) -> Option<
 
 /// `b`, the visual bounds of `n`, grown to the region a clip group's or clipping layer's clipping
 /// path clips to when geometry effects in it move or grow that region ([`effects::clip_outline`])
-/// past its plain shape, and to where its stroke and unclipped frame background paint, with room for
-/// the glyphs of clipping type and their strokes ([`type_reach_past`]), or with `drawn` to the
-/// letters it draws ([`letters_reach`]). Other objects keep `b`.
+/// past its plain shape, and to where its stroke with effects and unclipped frame background paint,
+/// with room for the glyphs of clipping type and their strokes ([`type_reach_past`]), or with `drawn`
+/// to the letters it draws ([`letters_reach`]). With `drawn` the stroke and the background have no
+/// room for miter spikes they do not draw ([`unspiked_bounds`]), unless brushes or live-effect
+/// plug-ins paint them. Other objects keep `b`.
 fn with_clip_region(symbols: &SymbolBoxes, n: &Node, b: Rect, drawn: bool) -> Rect {
     match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
             let Some(c) = children.first() else { return b };
             let past = if drawn { letters_reach(symbols, c) } else { type_reach_past(symbols, c) };
             let b = b.inflate(past, past);
-            let background = matches!(c.kind, NodeKind::Text(_))
-                .then(|| c.clip_paint().background)
-                .flatten()
-                .and_then(|n| crate::brush_fx::cull_bounds(symbols, &n));
-            let b = craft_geom::union_opt(Some(b), background).unwrap_or(b);
+            let background = matches!(c.kind, NodeKind::Text(_)).then(|| c.clip_paint().background).flatten();
+            let measure = |part: &Node| {
+                let mut brushed = false;
+                part.walk(&mut |c| brushed = brushed || vectorcraft_brush::has_brush(c) || effects::has_painted_effects(c));
+                if drawn && !brushed { unspiked_bounds(symbols, part) } else { crate::brush_fx::cull_bounds(symbols, part) }
+            };
+            let b = background.into_iter().chain(effects::clip_paint_effects(n)).filter_map(|part| measure(&part)).fold(b, |b, r| b.union(r));
             if effects::needs_bake(c) {
                 let s = match &c.kind {
                     NodeKind::Text(t) => c.appearance.outset().max(t.char_paint_reach()),

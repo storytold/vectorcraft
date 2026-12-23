@@ -152,6 +152,24 @@ pub fn clip_paints(clip: &Node) -> bool {
     paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
 }
 
+/// What the clipping path of clip group or clipping layer `n` paints outside the clip with visible
+/// effects on it ([`Node::clip_paint`]): the type path behind clipping type, and the clipping path's
+/// strokes. Empty for any other object, when the clipping path is hidden, and for a clipping layer with
+/// a Pathfinder effect, which draws the effect's result without its clip. The effects on type's own
+/// fills and strokes do not count, as live type does not draw them.
+pub fn clip_paint_effects(n: &Node) -> Vec<Node> {
+    fn effected(n: &Node) -> bool {
+        let visible = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
+        visible(&n.appearance.effects)
+            || !matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.iter().any(|i| i.visible() && visible(i.effects()))
+            || matches!(&n.kind, NodeKind::Group { children, .. } if children.iter().any(|c| c.visible && effected(c)))
+    }
+    let clip = n.children().filter(|_| n.clips() && !crate::has_pathfinder(n)).and_then(|c| c.first()).filter(|c| c.visible);
+    let Some(clip) = clip.filter(|c| effected(c) || c.type_path_shape().is_some_and(|p| effected(&p))) else { return Vec::new() };
+    let paint = clip.clip_paint();
+    [paint.background, paint.stroke].into_iter().flatten().filter(effected).collect()
+}
+
 /// Clip group or clipping layer `n` with its clipping path as Expand Appearance leaves it: clipping
 /// to the region the canvas clips to, without effects. What the clipping path paints, with its
 /// effects, becomes art beside that region for the caller to expand

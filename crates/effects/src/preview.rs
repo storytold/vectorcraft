@@ -1641,16 +1641,18 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 // The renderer gives an image the room of hidden objects' effects in symbol art too.
                 .filter(|c| c.visible || self.in_symbol_art.get())
                 .fold(None, |acc, c| union_opt(acc, self.member_extent(c))),
-            // In symbol art, the renderer's image also has the room of a clipping path that geometry
-            // effects reshape, with the path's own raster effects.
-            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. }
-                if self.in_symbol_art.get() && children.first().is_some_and(|c| needs_bake(c)) =>
-            {
-                let clip = children.first()?;
-                let outset = clip.appearance.outset();
-                let region = crate::clip_outline(clip).map(|(g, _)| g.bounding_box().inflate(outset, outset));
-                let painted = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }).then(|| self.member_extent(clip)).flatten();
-                union_opt(union_opt(self.visual_bounds(n), region), painted)
+            // The frame or path of clipping type and the clipping path's strokes paint outside the
+            // clip with their own effects. In symbol art, the renderer's image also has the room of a
+            // clipping path that geometry effects reshape, with the path's own raster effects.
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
+                let mut b = self.visual_bounds(n);
+                if let Some(clip) = children.first().filter(|c| self.in_symbol_art.get() && needs_bake(c)) {
+                    let outset = clip.appearance.outset();
+                    let region = crate::clip_outline(clip).map(|(g, _)| g.bounding_box().inflate(outset, outset));
+                    let painted = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }).then(|| self.member_extent(clip)).flatten();
+                    b = union_opt(union_opt(b, region), painted);
+                }
+                crate::clip_paint_effects(art).iter().fold(b, |b, part| union_opt(b, self.member_extent(part)))
             }
             NodeKind::Text(_) => {
                 let frame = type_path_with_effects(n);

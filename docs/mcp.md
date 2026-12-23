@@ -14664,7 +14664,8 @@ their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it
 with a white background. Inner Glow and Feather paint inside the object, and shadows and glows at 0% opacity add no
 reach. A symbol instance is measured with the raster effects in its symbol's art, which keep their offsets and blurs
 when the instance is scaled. A blend, envelope or repeat is measured with the raster effects on the steps, bent art
-and copies it draws, and area type and type on a path with those on the type's frame or path, also in a symbol's art.
+and copies it draws, and area type and type on a path with those on the type's frame or path, also
+when the type clips a group and in a symbol's art.
 A Repeater that clips its copies adds no reach past its boundary. In one object, evaluating blends, envelopes and
 repeats for this makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective of
 their own. An object that holds Rasterize images on white, SVG filters or Radial Blurs is measured in several passes,

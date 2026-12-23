@@ -862,8 +862,7 @@ fn a_live_object_leaves_out_the_shadows_on_its_types_own_fills() {
     let n = live_object(&mut d, "grid", &both);
     let editing = n.visual_bounds_with(&d.symbol_boxes()).unwrap();
     let n = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
-    let id = insert(&mut d, n);
-    let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
+    let measured = assert_measured_as_painted(d, n, 1.5, "an image on white of type with two shadows");
     assert!(near(measured, editing.inflate(5.0, 5.0), 1.5), "{measured:?} around {editing:?}");
 }
 
@@ -905,6 +904,99 @@ fn the_frame_of_clipping_type_is_measured_with_its_shadow() {
     g.set_clips(true);
     let measured = assert_measured_as_painted(d, g, 1e-6, "clipping type");
     assert!(near(measured, Rect::new(150.0, 150.0, 170.0, 230.0), 1e-6), "{measured:?}");
+}
+
+/// Asserts that a clip group with the clipping path `clip`, which has a shadow 60 pt below it, paints
+/// and measures as `plain`, the clipping path's box, with that shadow, and as an image on white with
+/// 60 pt of room on every side. The image is made by a group around the clip group, the clip group, a
+/// clipping layer in its place, or a group around a symbol instance of it.
+fn assert_images_hold_what_a_clipping_path_paints(clip: &dyn Fn(&mut Document) -> Node, plain: Rect, what: &str) {
+    let shadowed = Rect::new(plain.x0, plain.y0, plain.x1, plain.y1 + 60.0);
+    for white in [None, Some(false), Some(true)] {
+        let fx: Vec<Effect> = white.map(|white| rasterize(white, false, 0.0)).into_iter().collect();
+        let expected = if white == Some(true) { plain.inflate(60.0, 60.0) } else { shadowed };
+        for holder in ["a group", "the clip group", "a clipping layer", "a group with an instance"] {
+            let what = format!("{what}, image on white {white:?}, made by {holder}");
+            let mut d = doc();
+            let members = vec![clip(&mut d), square(&mut d, 150.0, 150.0, 20.0)];
+            let mut clipped = if holder == "a clipping layer" {
+                let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+                *layer.children_mut().unwrap() = members.into_iter().map(Arc::new).collect();
+                layer
+            } else {
+                group(&mut d, members)
+            };
+            clipped.set_clips(true);
+            let n = match holder {
+                "a group" => group(&mut d, vec![clipped]),
+                "a group with an instance" => {
+                    let n = instance(&mut d, clipped, Affine::IDENTITY);
+                    group(&mut d, vec![n])
+                }
+                _ => clipped,
+            };
+            let measured = assert_measured_as_painted(d, with(n, &fx), 1e-6, &what);
+            assert!(near(measured, expected, 1e-6), "{what}: {measured:?}, not {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn an_image_holds_the_shadow_of_the_frame_of_clipping_type() {
+    let fx = [shadow(0.0, 60.0)];
+    for fill in [false, true] {
+        let clip = |d: &mut Document| member_type(&fx, fill)(d, 0.0);
+        assert_images_hold_what_a_clipping_path_paints(&clip, Rect::new(150.0, 150.0, 170.0, 170.0), &format!("a frame, on its fill {fill}"));
+    }
+    // In a grid, alone and in a group with an effect.
+    for effected in [false, true] {
+        let clipped = |fx: &[Effect], d: &mut Document, dx: f64| {
+            let members = vec![member_type(fx, false)(d, dx), square(d, 150.0 + dx, 150.0, 20.0)];
+            let mut g = group(d, members);
+            g.set_clips(true);
+            if effected { with(group(d, vec![g]), &[rasterize(false, false, 0.0)]) } else { g }
+        };
+        assert_live_object_takes_in_shadows("grid", &|d, dx| clipped(&[], d, dx), &|d, dx| clipped(&fx, d, dx));
+    }
+}
+
+#[test]
+fn an_image_holds_the_shadow_of_a_clipping_paths_stroke() {
+    let fx = [shadow(0.0, 60.0)];
+    for on_stroke in [false, true] {
+        let clip = |d: &mut Document| {
+            let mut n = path(d, shapes::rectangle(Rect::new(150.0, 150.0, 170.0, 170.0)), Appearance::basic(Paint::None, black(), 4.0));
+            if on_stroke {
+                for item in n.appearance.items.iter_mut().filter(|i| !i.is_fill()) {
+                    *item.effects_mut() = fx.to_vec();
+                }
+                n
+            } else {
+                with(n, &fx)
+            }
+        };
+        assert_images_hold_what_a_clipping_path_paints(&clip, Rect::new(148.0, 148.0, 172.0, 172.0), &format!("a stroke, on itself {on_stroke}"));
+        // In the art of a symbol instance with a shadow on its own fill.
+        let mut d = doc();
+        let members = vec![clip(&mut d), square(&mut d, 150.0, 150.0, 20.0)];
+        let mut g = group(&mut d, members);
+        g.set_clips(true);
+        let mut n = instance(&mut d, g, Affine::IDENTITY);
+        n.appearance = Appearance::basic(black(), Paint::None, 0.0).into();
+        let n = with_fill(n, &[shadow(10.0, 0.0)]);
+        let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+        assert_measured_as_painted(d, outer, 1e-6, &format!("an instance with a shadow on its fill, on the stroke itself {on_stroke}"));
+    }
+    // A clipping layer with a Pathfinder effect draws the result, which has the top object's look, and
+    // no stroke beside it.
+    let mut d = doc();
+    let edge = path(&mut d, shapes::rectangle(Rect::new(150.0, 150.0, 170.0, 170.0)), Appearance::basic(Paint::None, black(), 4.0));
+    let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+    *layer.children_mut().unwrap() = vec![Arc::new(with(edge, &fx)), Arc::new(square(&mut d, 150.0, 150.0, 20.0))];
+    layer.set_clips(true);
+    let layer = with(layer, &[effect("pathfinder.add", json!({}))]);
+    let bounds = crate::drawn_bounds(&d, &layer).unwrap();
+    assert!(near(bounds, Rect::new(148.0, 148.0, 172.0, 172.0), 2.0), "{bounds:?}");
 }
 
 #[test]
