@@ -54,6 +54,15 @@ pub(crate) struct BorrowedHandleHover {
     point: Point,
 }
 
+/// The press under way ([`Session::press_drag`]).
+#[derive(Clone, Copy)]
+pub(crate) struct PressDrag {
+    /// The [`crate::Interaction::id`] of the interaction open when the press began.
+    before: Option<u64>,
+    /// The drag another press or a double-click cut off: its release never came.
+    cut_off: Option<u64>,
+}
+
 /// The tool whose radius is General › Corner Radius.
 const ROUNDED_RECTANGLE: &str = "roundedRectangle";
 
@@ -310,8 +319,9 @@ impl Session {
 
     /// Deactivate the tool and apply the actions it returns. In a batch, a Cancel is left out: the
     /// batch settled the tool's drag when it began, and the open interaction holds the batch's
-    /// steps, which the batch keeps or rolls back as a whole. A drag with the button still held that
-    /// the tool neither kept nor canceled is dropped ([`Self::drop_tool_press`]): left open, the
+    /// steps, which the batch keeps or rolls back as a whole. A drag with the button still held, or
+    /// one whose release never came, that the tool neither kept nor canceled is dropped
+    /// ([`Self::drop_tool_press`]): left open, the document would keep it with no undo step, and the
     /// next tool's drag would take it over and undo what it drew.
     pub(crate) fn deactivate_tool(&mut self, view: ViewInfo) -> Result<()> {
         let mut acts = self.with_tool_cx(view, |t, cx| t.deactivate(cx));
@@ -319,7 +329,7 @@ impl Session {
             acts.retain(|a| !matches!(a, Action::Cancel));
         }
         self.apply_actions(acts)?;
-        if self.pointer_held && self.batch_stash.is_none() {
+        if (self.pointer_held || self.open_press_drag().is_some()) && self.batch_stash.is_none() {
             self.put_back_interaction();
             if self.active().and_then(|st| st.interaction.as_ref()).is_some_and(|it| it.tool) {
                 self.drop_tool_press(view)?;
@@ -1289,6 +1299,11 @@ impl Session {
         if held {
             return Ok(());
         }
+        self.drop_taken_press(view)
+    }
+
+    /// [`Self::drop_tool_press`] of the press the tool has, leaving the held input alone.
+    fn drop_taken_press(&mut self, view: ViewInfo) -> Result<()> {
         // Nothing to roll back without a document; the tool still drops the press and gets the release.
         // An interaction the tool neither began nor joined stays.
         if self.tool_drag.is_some() && self.tool_drag == self.open_interaction() {
@@ -1374,6 +1389,8 @@ impl Session {
     /// stored and only the tool's `Cancel` and `Notify` actions run.
     fn pointer_event(&mut self, ev: &PointerEvent, view: ViewInfo, keep: bool) -> Result<Vec<UiRequest>> {
         self.last_view = view;
+        let lends = self.open_press_drag().is_some() && self.press_lends_tool(ev, view);
+        let unseen = if lends { self.end_unseen_drag(view)? } else { vec![] };
         match ev.kind {
             PointerKind::Down | PointerKind::Drag => self.pointer_held = true,
             PointerKind::Up | PointerKind::Move => self.pointer_held = false,
@@ -1383,7 +1400,11 @@ impl Session {
         if ev.kind == PointerKind::Down {
             self.press_left_dialog_preview = self.leave_dialog_preview()?;
         }
+        self.note_press_drag(ev.kind);
+        let cut_off = self.press_drag.and_then(|press| press.cut_off).is_some();
         match ev.kind {
+            // A press that cut off a drag goes back with it, to what the first press found.
+            PointerKind::Down if cut_off => self.ended_gesture = false,
             PointerKind::Down => {
                 self.ended_gesture = false;
                 self.press_options = Some((self.tool.id().to_string(), Self::persistent_options(self.tool.as_ref())));
@@ -1404,6 +1425,9 @@ impl Session {
         }
         // The Plane Switching Widget takes its clicks whatever the tool.
         if let Some(r) = self.plane_widget_pointer(ev, view) {
+            if ev.kind == PointerKind::Up {
+                self.press_drag = None;
+            }
             return r;
         }
         self.leave_draw_inside(ev, view)?;
@@ -1425,12 +1449,23 @@ impl Session {
         if !keep {
             acts.retain(|a| matches!(a, Action::Cancel | Action::Notify(_)));
         }
+        let ends = ev.kind == PointerKind::Up || (lent && matches!(ev.kind, PointerKind::DoubleClick | PointerKind::TripleClick));
         let r = self.take_tool_panic().and_then(|()| {
             // A gesture may change options (Alt-drag sizes a Liquify brush): keep them.
             if keep && ev.kind == PointerKind::Up {
                 self.keep_tool_settings();
             }
-            self.apply_actions(acts).map(|ui| with_status(ui, settled))
+            let mut ui = unseen;
+            if keep && self.follows_cut_off_drag(&acts, ev.kind, ends) {
+                ui.extend(self.keep_cut_off_drag()?);
+            }
+            ui.extend(self.apply_actions(acts)?);
+            Ok(with_status(ui, settled))
+        });
+        let kept = if keep && ends { self.keep_cut_off_drag() } else { Ok(vec![]) };
+        let r = r.and_then(|mut ui| {
+            ui.extend(kept?);
+            Ok(ui)
         });
         // The tool's own edits do not move the history for it. A selection tool that Cmd lends
         // edits for the lender, which hears of the edit at its next event.
@@ -1438,15 +1473,22 @@ impl Session {
             self.tool_step = self.history_step();
         }
         match ev.kind {
-            PointerKind::Down => self.press_point = Some(self.freeform_point),
+            PointerKind::Down if !cut_off => self.press_point = Some(self.freeform_point),
             PointerKind::Up => {
                 self.press_point = None;
                 self.ended_gesture = false;
             }
             _ => {}
         }
-        if ev.kind == PointerKind::Up || (lent && matches!(ev.kind, PointerKind::DoubleClick | PointerKind::TripleClick)) {
-            self.give_back_tool(view)?;
+        if ends {
+            let given_back = self.give_back_tool(view);
+            if ev.kind == PointerKind::Up {
+                // A cut-off drag that the tool goes on with stays the press's, so that a tool switch
+                // does not leave it open.
+                let open = self.open_press_drag();
+                self.press_drag = self.press_drag.filter(|press| press.cut_off.is_some() && press.cut_off == open);
+            }
+            given_back?;
         }
         r
     }
@@ -2695,8 +2737,85 @@ impl Session {
 
     /// The [`crate::Interaction::id`] of the open interaction, also while a command from outside it runs.
     fn open_interaction(&self) -> Option<u64> {
+        self.shown_or_held_interaction().map(|it| it.id)
+    }
+
+    /// The open interaction, also while a command from outside it runs.
+    fn shown_or_held_interaction(&self) -> Option<&crate::Interaction> {
         let shown = self.active().and_then(|st| st.interaction.as_ref());
-        shown.or(self.held_interaction.as_ref().map(|held| &held.interaction)).map(|it| it.id)
+        shown.or(self.held_interaction.as_ref().map(|held| &held.interaction))
+    }
+
+    /// The [`crate::Interaction::id`] of the interaction the tool began in the press under way and
+    /// has not closed. One open since before the press is not the press's to end, and typing, which
+    /// goes on across presses, is no drag.
+    fn open_press_drag(&self) -> Option<u64> {
+        let press = self.press_drag?;
+        let drag = self.shown_or_held_interaction().filter(|it| it.tool && it.label != "Typing")?.id;
+        (self.tool_drag == Some(drag) && press.before != Some(drag)).then_some(drag)
+    }
+
+    /// Follow the press under way before the tool gets `kind`. A press or a double-click while the
+    /// drag of the press before it is open cuts that drag off: its release never came.
+    fn note_press_drag(&mut self, kind: PointerKind) {
+        if !matches!(kind, PointerKind::Down | PointerKind::DoubleClick | PointerKind::TripleClick) {
+            return;
+        }
+        let (cut_off, before) = (self.open_press_drag(), self.open_interaction());
+        if cut_off.is_none() && kind == PointerKind::Down {
+            self.press_drag = Some(PressDrag { before, cut_off: None });
+        } else if let Some(press) = &mut self.press_drag {
+            press.cut_off = cut_off;
+        }
+    }
+
+    /// End the open drag whose release never came at a press the tool does not see: one that Cmd
+    /// lends a selection tool, or one on the Plane Switching Widget. The drag of a selection tool is
+    /// kept as an undo step, as at any other press. That of another tool goes back: the tool would
+    /// go on with it at its next press.
+    pub(crate) fn end_unseen_drag(&mut self, view: ViewInfo) -> Result<Vec<UiRequest>> {
+        if self.open_press_drag().is_none() {
+            return Ok(vec![]);
+        }
+        let mut ui = vec![];
+        if vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) {
+            ui = self.apply_actions(vec![Action::Commit])?;
+            self.press_point = None;
+        }
+        self.drop_taken_press(view)?;
+        Ok(ui)
+    }
+
+    /// Whether the tool's `acts` for the event `kind` follow a drag that the press under way cut
+    /// off, which is then kept first ([`Self::keep_cut_off_drag`]): what a release does next (a click
+    /// on nothing deselects), and what a selection tool edits or drags next. Actions for the open
+    /// interaction itself follow nothing.
+    fn follows_cut_off_drag(&self, acts: &[Action], kind: PointerKind, ends: bool) -> bool {
+        let selection_tool = vectorcraft_tools::catalog::is_selection_tool(self.tool.id());
+        let edits = acts.iter().any(|a| matches!(a, Action::Exec(..)));
+        let first = acts
+            .iter()
+            .find(|a| matches!(a, Action::Begin(_) | Action::Preview(..) | Action::Commit | Action::CommitMeshClick { .. } | Action::Cancel));
+        match first {
+            Some(Action::Begin(_)) => selection_tool && (edits || kind != PointerKind::Down),
+            Some(_) => false,
+            None => ends || (selection_tool && edits),
+        }
+    }
+
+    /// Keep the drag that the press under way cut off ([`PressDrag::cut_off`]) and the tool left open
+    /// as an undo step, as its release would have kept it. A tool still busy goes on with it (the
+    /// Flare tool's next click places the rings), except a selection tool, whose drag ends with its
+    /// press.
+    fn keep_cut_off_drag(&mut self) -> Result<Vec<UiRequest>> {
+        let cut_off = self.press_drag.and_then(|press| press.cut_off);
+        let goes_on = !vectorcraft_tools::catalog::is_selection_tool(self.tool.id()) && self.tool.busy();
+        if cut_off.is_none() || cut_off != self.open_press_drag() || goes_on {
+            return Ok(vec![]);
+        }
+        let ui = self.apply_actions(vec![Action::Commit])?;
+        self.ended_gesture = false;
+        Ok(ui)
     }
 
     /// Whether `a` is not applied, because the open interaction is not the tool's own: a preview, a
