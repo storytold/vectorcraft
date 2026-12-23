@@ -1,6 +1,7 @@
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::MASK_NOT_CLIPPED;
+use super::masks::fill_weight;
 use super::ops::{paints_apart, path_rule};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, PendingEnvelope};
 use super::{
@@ -195,11 +196,10 @@ impl<'a> Reader<'a> {
                 // differently, the fills of the filled clipping ones are a compound path of their own, under what it clips.
                 let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
                 if clipping && kids.windows(2).any(|w| look(&w[0]) != look(&w[1])) {
-                    let fills: Vec<Node> = kids
-                        .iter_mut()
-                        .filter(|k| matches!(k.kind, NodeKind::Path { clipping: true, .. }))
-                        .filter_map(|k| self.fill_apart(k))
-                        .collect();
+                    let mut fills = Vec::new();
+                    for k in kids.iter_mut().filter(|k| matches!(k.kind, NodeKind::Path { clipping: true, .. })) {
+                        fills.extend(self.fill_apart(k)?);
+                    }
                     painted = self.compound(fills, &gs);
                 }
                 let Some(n) = self.compound(kids, &gs) else {
@@ -302,7 +302,7 @@ impl<'a> Reader<'a> {
         let (kids, clips) = if union { (kids, clips.to_vec()) } else { self.group_linked_type(kids, clips, at) };
         let clips = clips.as_slice();
         if union || clips.len() < 2 {
-            return Ok(self.clip_union(kids, clips));
+            return self.clip_union(kids, clips);
         }
         let clips: std::collections::HashSet<usize> = clips.iter().copied().collect();
         let (clip, rest): (Vec<Indexed>, Vec<Indexed>) = kids.into_iter().enumerate().partition(|(i, _)| clips.contains(i));
@@ -552,7 +552,7 @@ impl<'a> Reader<'a> {
 
     /// `kids` with the clipping paths among them (indexes `clips`) first, several as one compound
     /// path → the children and whether they clip.
-    fn clip_union(&mut self, kids: Vec<Node>, clips: &[usize]) -> (Vec<Arc<Node>>, bool) {
+    fn clip_union(&mut self, kids: Vec<Node>, clips: &[usize]) -> Result<(Vec<Arc<Node>>, bool), String> {
         let clips: std::collections::HashSet<usize> = clips.iter().copied().collect();
         let (mut clip, rest): (Vec<Indexed>, Vec<Indexed>) = kids.into_iter().enumerate().partition(|(i, _)| clips.contains(i));
         let mut fills = Vec::new();
@@ -565,7 +565,7 @@ impl<'a> Reader<'a> {
                 // compound path keeps the clipping paths' stroke, opacity and blend mode when they all have the same ones,
                 // and the knockout shape flag when they all have it: it has one appearance for all its paths.
                 for (_, n) in &mut clip {
-                    fills.extend(self.fill_apart(n));
+                    fills.extend(self.fill_apart(n)?);
                 }
                 let shape = clip.iter().all(|(_, n)| n.knockout_shape);
                 let look = |n: &Node| (n.appearance.clone(), n.opacity, n.blend);
@@ -586,16 +586,18 @@ impl<'a> Reader<'a> {
         // A fill read apart paints under the art it clips.
         let (apart, rest): (Vec<Indexed>, Vec<Indexed>) = rest.into_iter().partition(|(_, n)| self.clip_fills.contains(&n.id));
         let children = clip_node.into_iter().chain(fills).chain(apart.into_iter().chain(rest).map(|(_, n)| n)).map(Arc::new).collect();
-        (children, clips)
+        Ok((children, clips))
     }
 
     /// Clipping path `n`'s fills as a path of their own, taken off `n`; `None` when it has no fill. The path keeps `n`'s
-    /// transparency, visibility, lock and opacity mask, and none of its other attributes.
-    pub(super) fn fill_apart(&mut self, n: &mut Node) -> Option<Node> {
+    /// transparency, visibility, lock and opacity mask, and none of its other attributes. The new path counts toward the
+    /// objects read ([`fill_weight`]) before it is made; an error past the limit.
+    pub(super) fn fill_apart(&mut self, n: &mut Node) -> Result<Option<Node>, String> {
         let is_fill = |i: &AppearanceItem| matches!(i, AppearanceItem::Fill(_));
         if !n.appearance.items.iter().any(is_fill) {
-            return None;
+            return Ok(None);
         }
+        self.count_copies(fill_weight(n))?;
         let mut kind = n.kind.clone();
         if let NodeKind::Path { clipping, .. } = &mut kind {
             *clipping = false;
@@ -632,15 +634,7 @@ impl<'a> Reader<'a> {
         rest.items.retain(|i| !is_fill(i));
         fill.appearance = fills.into();
         n.appearance = rest.into();
-        // The new path, its subpaths and their points count toward the objects read, as a multi-layer mask's copies do.
-        let mut weight = fill.count_with_masks();
-        fill.walk(&mut |p| {
-            if let NodeKind::Path { path, .. } = &p.kind {
-                weight = weight.saturating_add(path.anchor_count());
-            }
-        });
-        self.nodes = self.nodes.saturating_add(weight);
-        Some(fill)
+        Ok(Some(fill))
     }
 
     pub(super) fn end_layer(&mut self) -> Result<(), String> {
@@ -803,7 +797,7 @@ impl<'a> Reader<'a> {
         match o.ty.as_str() {
             "ArtDictionary" => {
                 let envelope = o.get("AIDeformOptionsKey").is_some();
-                self.art_dictionary(&o);
+                self.art_dictionary(&o)?;
                 let before = self.envelope_art.take();
                 if envelope {
                     let mut slots = vec![];

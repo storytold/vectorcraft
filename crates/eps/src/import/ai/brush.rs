@@ -539,7 +539,7 @@ fn byte_units(bytes: usize) -> usize {
 /// counted, as copies share it (an image's pixels, appearances) or it is small and bounded (a
 /// node's name and note, a symbol's name and overrides, swatch names, a warp's or a repeat's
 /// numbers, a placed document's link). Children and masks' art are nodes of their own.
-fn held(n: &Node) -> usize {
+pub(super) fn held(n: &Node) -> usize {
     let kind = match &n.kind {
         NodeKind::Path { path, .. } => path.anchor_count(),
         NodeKind::Text(t) => {

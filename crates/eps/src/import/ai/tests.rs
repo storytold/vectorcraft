@@ -7135,6 +7135,97 @@ fn the_dictionary_after_linked_area_type_applies_to_its_frames() {
     assert_eq!(names, [Some("Story"), None, None]);
 }
 
+/// Area type in `areas` linked areas, then the dictionary `dict` about it.
+fn linked_areas(areas: usize, dict: &str) -> String {
+    let area = format!("1 0 0 1 0 40 0 Tp\n{}n\nTP\n", rect_path(0.0, 0.0, 50.0, 40.0));
+    format!("1 To\n{}0 Tr\n0 0 0 1 k\n/_Helvetica 12 Tf\n(a) Tx\nTO\n{dict}", area.repeat(areas))
+}
+
+/// The dictionary of an object whose opacity mask's art is `art`.
+fn mask_dictionary(art: &str) -> String {
+    format!("/ArtDictionary :\n/Mask :\nX=\n{art}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,\n;\n")
+}
+
+/// What the dictionary after linked area type puts on its frames counts toward the objects read for each frame after the
+/// first: the opacity mask with its objects and their points, and the text wrap as one.
+#[test]
+fn the_dictionary_after_linked_area_type_counts_for_each_of_its_frames() {
+    let count = |areas: usize, dict: &str| objects_read(type_stream7(&linked_areas(areas, dict)).as_bytes()).unwrap();
+    // What reading the dictionary adds to the objects counted.
+    let added = |areas: usize, dict: &str| count(areas, dict) - count(areas, "");
+    let squares = format!("1 g\n{}f\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0), rect_path(5.0, 5.0, 9.0, 9.0));
+    let mask = on_hidden_lines(&mask_dictionary(&squares));
+    let doc = legacy_read(&linked_areas(3, &mask)).doc;
+    let ids: Vec<_> = art_frames(&doc).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), 3);
+    let mut held = 0;
+    for id in &ids {
+        let Some(m) = doc.node(*id).and_then(|n| n.extras().mask.as_ref()) else { panic!("{id:?} is masked") };
+        // The group, the two squares and their points.
+        let anchors = |n: &Arc<Node>| if let NodeKind::Path { path, .. } = &n.kind { path.anchor_count() } else { 0 };
+        let points: Vec<usize> = m.art.children().into_iter().flatten().map(anchors).collect();
+        assert!(matches!(points.as_slice(), [a, b] if *a >= 4 && *b >= 4), "{points:?}");
+        held = 3 + points.iter().sum::<usize>();
+    }
+    assert_eq!(added(3, &mask) - added(1, &mask), 2 * held);
+    let wrap = "%_/ArtDictionary :\n%_12.5 /Real (AI11TextWrapOffset) ,\n%_;\n";
+    assert_eq!((added(1, wrap), added(3, wrap)), (0, 2));
+}
+
+/// The opacity mask of linked areas goes on every one of them when its art holds linked areas too, whose own mask goes on
+/// each of those.
+#[test]
+fn an_opacity_mask_of_linked_areas_goes_on_the_linked_areas_it_masks() {
+    let inner = linked_areas(2, &mask_dictionary(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0))));
+    let doc = legacy_read(&linked_areas(3, &on_hidden_lines(&mask_dictionary(&inner)))).doc;
+    let outer = art(&doc);
+    assert_eq!(outer.len(), 3);
+    for n in outer {
+        let Some(m) = n.extras().mask.as_ref() else { panic!("{:?} is masked", n.id) };
+        let masked: Vec<bool> = m.art.children().into_iter().flatten().map(|c| c.extras().mask.is_some()).collect();
+        assert_eq!(masked, [true, true]);
+    }
+}
+
+/// The opacity mask that linked areas share passes the limit of objects when its art for every frame does, however few
+/// objects the file writes: a mask of one path of many points, on the layer and in a symbol's art, and masks of linked areas
+/// in one another's art. With few areas the same type opens.
+#[test]
+fn an_opacity_mask_on_many_linked_areas_stops_at_the_limit_of_objects() {
+    let outline: String = std::iter::once("0 0 m\n".to_string()).chain((1..20_000).map(|i| format!("{} {} L\n", i % 50, i % 40))).collect();
+    let square = format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0));
+    let one_path = |areas: usize| linked_areas(areas, &on_hidden_lines(&mask_dictionary(&format!("1 g\n{outline}f\n"))));
+    let masks_in_masks = |areas: usize| {
+        let inner = linked_areas(areas, &mask_dictionary(&square));
+        let middle = linked_areas(areas, &mask_dictionary(&inner));
+        linked_areas(areas, &on_hidden_lines(&mask_dictionary(&middle)))
+    };
+    let on_layer = |art: &str| layer(&format!("{art}{square}"));
+    let in_symbol = |art: &str| symbols(&symbol("Type", art, 5)) + &layer(&square);
+    for (what, few, many, defined) in [
+        ("one path", on_layer(&one_path(3)), on_layer(&one_path(250)), 0),
+        ("masks in masks", on_layer(&masks_in_masks(3)), on_layer(&masks_in_masks(200)), 0),
+        ("one path in a symbol", in_symbol(&one_path(3)), in_symbol(&one_path(250)), 1),
+    ] {
+        let opened = read_ok(&few).doc;
+        assert_eq!((opened.layers.len(), opened.symbols.len()), (1, defined), "{what}");
+        let refused = read(stream(&many).as_bytes()).err();
+        assert_eq!(refused, Some(format!("it has more than {} objects", crate::import::MAX_EDITING_OBJECTS)), "{what}");
+    }
+}
+
+/// The frames of linked area type in a symbol's art each have opacity mask art with ids of its own.
+#[test]
+fn the_frames_of_linked_area_type_in_a_symbol_have_mask_art_of_their_own() {
+    let mask = on_hidden_lines(&mask_dictionary(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0))));
+    let doc = read_ok(&(symbols(&symbol("Type", &linked_areas(3, &mask), 5)) + &layer(""))).doc;
+    assert_eq!(doc.symbols.len(), 1);
+    let mut arts = Vec::new();
+    doc.symbols[0].art.walk(&mut |n| arts.extend(n.extras().mask.as_ref().map(|m| m.art.id)));
+    let [a, b, c] = arts.as_slice() else { panic!("three masked frames: {arts:?}") };
+    assert!(a != b && b != c && a != c, "{arts:?}");
+}
+
 #[test]
 fn what_it_doesnt_read_is_an_error_where_it_shows() {
     let e = read(stream(&layer("1 2 frobnicate\n")).as_bytes()).unwrap_err();

@@ -5,7 +5,9 @@
 
 use super::types::{Frame, Kind, MAX_NODES};
 use super::{Arc, Node, NodeId, NodeKind, Reader};
-use vectorcraft_doc::TextKind;
+use crate::import::ai::brush::held;
+use vectorcraft_color::Paint;
+use vectorcraft_doc::Appearance;
 
 /// The note for a file with a multi-layer mask.
 pub(crate) const PER_LAYER: &str = "a mask that covers several layers comes in as a clipping group in each layer it covers";
@@ -28,29 +30,49 @@ pub(super) struct MultiMask {
     clips: usize,
 }
 
-/// What a copy of `mask` holds: its objects and those of their opacity masks, the points of paths and of type's frames and
-/// paths, and type's characters, runs, paragraph styles and tab stops. The story of linked type is laid out again through
-/// its `areas` frames in every copy: its characters count once for each. So does the opacity mask that its frames share,
-/// whose art is read once.
-fn copy_weight(mask: &Node, areas: usize) -> usize {
+/// How many stops the gradient `paint` has; 0 for other paints.
+fn gradient_stops(paint: &Paint) -> usize {
+    if let Paint::Gradient(g) = paint { g.gradient.stops.len() } else { 0 }
+}
+
+/// How many gradient stops the fills and strokes of `a` have.
+fn painted_stops(a: &Appearance) -> usize {
+    a.items.iter().map(|i| gradient_stops(i.paint())).sum()
+}
+
+/// What the fill of clipping path `n`, made a path of its own, adds to the objects read ([`Reader::fill_apart`]): what a copy
+/// of `n` holds ([`copy_weight`]), without the gradient stops in the fills and strokes of `n` and its subpaths. Those don't
+/// count where `n` itself is read either, and the writer of the editing data counts a clipping path's fill without them.
+/// The stops in the art of its opacity mask count.
+pub(super) fn fill_weight(n: &Node) -> usize {
+    let mut own = 0usize;
+    n.walk(&mut |p| own = own.saturating_add(painted_stops(&p.appearance)));
+    copy_weight(n, 1).saturating_sub(own)
+}
+
+/// What a copy of `art` holds: its objects and those of their opacity masks, what each holds of its own ([`held`]: the points
+/// of paths and of type's frames and paths, a gradient mesh's points and so on), and, beside the bytes of type's text that
+/// [`held`] counts, its characters, paragraph styles and tab stops. The stops of gradients in fills and strokes, type's and
+/// its frames' included, count too: a copy unlinks its paints from their swatches ([`Reader::reid`]), which copies them. The
+/// story of linked type is laid out again through its `areas` frames in every copy: its characters count once for each. So
+/// does the opacity mask that its frames share, whose art is read once.
+pub(super) fn copy_weight(art: &Node, areas: usize) -> usize {
     let mut weight = 0usize;
     let mut masks: std::collections::HashMap<*const Node, usize> = Default::default();
-    mask.walk(&mut |n| {
-        let own = match &n.kind {
-            NodeKind::Path { path, .. } => path.anchor_count(),
+    art.walk(&mut |n| {
+        let story = match &n.kind {
             NodeKind::Text(t) => {
-                let points = match &t.kind {
-                    TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => path.anchor_count(),
-                    TextKind::Point => 0,
-                };
                 let characters: usize = t.runs.iter().map(|r| r.text.chars().count()).sum();
-                let styles = t.paras.iter().chain([&t.para]).fold(t.runs.len(), |sum, p| sum.saturating_add(1 + p.tabs.len()));
-                points.saturating_add(characters.saturating_mul(areas)).saturating_add(styles)
+                let paints = t.runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]).map(gradient_stops).sum::<usize>();
+                let paints = paints.saturating_add(t.type_path_paint.as_deref().map_or(0, painted_stops));
+                let start = paints.saturating_add(characters.saturating_mul(areas));
+                t.paras.iter().chain([&t.para]).fold(start, |sum, p| sum.saturating_add(1 + p.tabs.len()))
             }
             _ => 0,
-        };
+        }
+        .saturating_add(painted_stops(&n.appearance));
         let masked = n.extras().mask.as_ref().map_or(0, |m| *masks.entry(Arc::as_ptr(&m.art)).or_insert_with(|| copy_weight(&m.art, 1)));
-        weight = weight.saturating_add(1).saturating_add(own).saturating_add(masked);
+        weight = weight.saturating_add(1).saturating_add(held(n)).saturating_add(story).saturating_add(masked);
     });
     weight
 }
@@ -63,6 +85,28 @@ fn masked_from(f: &Frame) -> (usize, usize) {
 }
 
 impl Reader<'_> {
+    /// Count what a dictionary puts on every frame of the linked type just read ([`Reader::each_linked_frame`]) toward the
+    /// objects read: `weight` for each frame after the first. The frames share an opacity mask's art, but whatever walks
+    /// the document reads it for each of them, and moving it or giving it new ids makes a copy for each, so it weighs what
+    /// a copy holds ([`copy_weight`]). An error past the limit of objects.
+    pub(super) fn count_linked_frames(&mut self, weight: impl FnOnce() -> usize) -> Result<(), String> {
+        let others = self.other_linked_frames().len();
+        if others == 0 {
+            return Ok(());
+        }
+        self.count_copies(weight().saturating_mul(others))
+    }
+
+    /// Count copies that hold `weight` ([`copy_weight`]) toward the objects read. An error past the limit of objects, where
+    /// the count stays just past it: a definition's reader hands its count on, and the next object's 1 can't overflow it.
+    pub(super) fn count_copies(&mut self, weight: usize) -> Result<(), String> {
+        self.nodes = self.nodes.saturating_add(weight).min(MAX_NODES + 1);
+        if self.nodes > MAX_NODES {
+            return Err(format!("it has more than {MAX_NODES} objects"));
+        }
+        Ok(())
+    }
+
     /// A multi-layer mask's operator `w`: `Mb` (or `Mv`) starts the mask, `Md` (or `ME`) defines
     /// it, `MB` ends it, and `Mi` changes nothing here.
     pub(super) fn multi_mask_op(&mut self, w: &str) -> Result<(), String> {
@@ -139,10 +183,7 @@ impl Reader<'_> {
         let linked = thread.is_some();
         // The mask's fill paints once, where its path is, under the objects masked after it: it stays a path of its own
         // among them, and the copies of the mask in each layer it covers have no fill.
-        if let Some(fill) = self.fill_apart(&mut mask) {
-            if self.nodes > MAX_NODES {
-                return Err(format!("it has more than {MAX_NODES} objects"));
-            }
+        if let Some(fill) = self.fill_apart(&mut mask)? {
             let Some(f) = self.frames.last_mut() else { return Err("a multi-layer mask's operators are out of order".into()) };
             f.children.insert(at, fill);
             for i in &mut clips {
@@ -245,10 +286,7 @@ impl Reader<'_> {
         // Text of an older format version with no art ([`Self::legacy_text`]) isn't masked: it goes.
         let kids: Vec<Node> = kids.into_iter().map(|(_, k)| k).filter(|k| !self.legacy_left_out.contains(&k.id)).collect();
         if !kids.is_empty() {
-            self.nodes = self.nodes.saturating_add(weight).saturating_add(1);
-            if self.nodes > MAX_NODES {
-                return Err(format!("it has more than {MAX_NODES} objects"));
-            }
+            self.count_copies(weight.saturating_add(1))?;
             // The copy is made once its weight is known to fit.
             let Some(mut mask) = self.multi_mask.as_ref().and_then(|m| m.mask.clone()) else {
                 return Err("a multi-layer mask's operators are out of order".into());
@@ -283,7 +321,15 @@ impl Reader<'_> {
 mod tests {
     use super::*;
     use craft_geom::PathData;
-    use vectorcraft_doc::OpacityMask;
+    use vectorcraft_color::{Color, Gradient, GradientPaint};
+    use vectorcraft_doc::live::{GradientMesh, MeshPoint};
+    use vectorcraft_doc::{OpacityMask, TextObject};
+
+    /// A gradient mesh of six points.
+    fn mesh(id: u64) -> Node {
+        let point = MeshPoint::new(kurbo::Point::ZERO, Color::BLACK, 1.0, [kurbo::Vec2::ZERO; 4]);
+        Node::new(NodeId(id), NodeKind::Mesh(GradientMesh { rows: 1, cols: 2, points: vec![point; 6] }))
+    }
 
     /// Opacity mask art that the objects of a mask share counts for each of them, as art of their own does: each copy of
     /// the mask holds it once for each.
@@ -301,5 +347,92 @@ mod tests {
         let shared = mask();
         assert_eq!(copy_weight(&group(vec![masked(1, &shared), masked(2, &shared)]), 1), 9);
         assert_eq!(copy_weight(&group(vec![masked(1, &mask()), masked(2, &mask())]), 1), 9);
+    }
+
+    /// A gradient mesh counts with its points, in the art and in its opacity masks' art.
+    #[test]
+    fn a_gradient_mesh_counts_with_its_points() {
+        let plain = copy_weight(&mesh(1), 1);
+        assert!(plain > 6, "the mesh and its six points: {plain}");
+        let mut masked = mesh(1);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mesh(2), true)));
+        assert_eq!(copy_weight(&masked, 1), 2 * plain);
+    }
+
+    /// A gradient of 100 stops.
+    fn gradient() -> Paint {
+        let mut g = GradientPaint::new(Gradient::default());
+        g.gradient.stops = vec![g.gradient.stops[0].clone(); 100];
+        Paint::Gradient(Box::new(g))
+    }
+
+    /// Each stop of a gradient counts, in a path's fill, a run of type and the paint of type's frame.
+    #[test]
+    fn gradient_stops_count_where_they_paint() {
+        let filled = |paint| Appearance::basic(paint, Paint::None, 1.0);
+        let path = |paint| Node::path(NodeId(1), PathData::default(), filled(paint));
+        // A path without points counts as the one object it is.
+        assert_eq!(copy_weight(&path(Paint::None), 1), 1);
+        assert_eq!(copy_weight(&path(gradient()), 1), 101);
+        let text = |run: Paint, frame: Paint| {
+            let mut t = TextObject::point(kurbo::Point::ZERO, "a", Default::default());
+            t.runs[0].style.fill = run;
+            t.type_path_paint = Some(Box::new(filled(frame)));
+            Node::new(NodeId(1), NodeKind::Text(Box::new(t)))
+        };
+        let plain = copy_weight(&text(Paint::None, Paint::None), 1);
+        assert_eq!(copy_weight(&text(gradient(), Paint::None), 1), plain + 100);
+        assert_eq!(copy_weight(&text(Paint::None, gradient()), 1), plain + 100);
+    }
+
+    /// The fill of a clipping path read as a path of its own counts with what its opacity mask's art holds, and past the
+    /// limit of objects it isn't made.
+    #[test]
+    fn a_clipping_paths_fill_counts_with_its_opacity_mask() {
+        let clip = || {
+            let mut n = Node::path(NodeId(1), PathData::default(), Appearance::default_art());
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(mesh(2), true)));
+            n
+        };
+        let mut r = Reader::new(&[]);
+        let Ok(Some(fill)) = r.fill_apart(&mut clip()) else { panic!("a fill of its own") };
+        assert!(fill.extras().mask.is_some());
+        assert!(r.nodes > copy_weight(&mesh(2), 1), "the path beside its mask's mesh: {}", r.nodes);
+        let next = r.doc.peek_next_id();
+        r.nodes = MAX_NODES + 1 - r.nodes;
+        assert_eq!(r.fill_apart(&mut clip()).err(), Some(format!("it has more than {MAX_NODES} objects")));
+        assert_eq!(r.doc.peek_next_id(), next, "no copy was made");
+    }
+
+    /// A clipping path's fill counts without the gradient stops of its own paint and of its subpaths', and with those in its
+    /// opacity mask's art.
+    #[test]
+    fn a_clipping_paths_fill_counts_without_its_own_gradient_stops() {
+        let path = |paint: Paint| Node::path(NodeId(1), PathData::default(), Appearance::basic(paint.clone(), paint, 1.0));
+        let counted = |paint: Paint, mask: Paint| {
+            let mut n = path(paint.clone());
+            n.kind = NodeKind::Compound { children: vec![Arc::new(path(paint))], rule: Default::default() };
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(path(mask), true)));
+            let mut r = Reader::new(&[]);
+            assert!(matches!(r.fill_apart(&mut n), Ok(Some(_))));
+            r.nodes
+        };
+        let solid = || Paint::solid(Color::BLACK);
+        let plain = counted(solid(), solid());
+        assert_eq!(counted(gradient(), solid()), plain);
+        assert_eq!(counted(solid(), gradient()), plain + 200);
+    }
+
+    /// A count of copies past the limit of objects stays just past it, so that the objects after it are refused too.
+    #[test]
+    fn copies_past_the_limit_of_objects_refuse_what_follows() {
+        let mut r = Reader::new(&[]);
+        let refused = Err(format!("it has more than {MAX_NODES} objects"));
+        assert_eq!(r.count_copies(MAX_NODES), Ok(()));
+        for weight in [1, usize::MAX, 1] {
+            assert_eq!(r.count_copies(weight), refused);
+            assert_eq!(r.nodes, MAX_NODES + 1);
+        }
+        assert_eq!(r.add(Node::path(NodeId(1), PathData::default(), Default::default()), false), refused);
     }
 }
