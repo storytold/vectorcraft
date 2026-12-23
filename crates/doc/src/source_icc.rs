@@ -247,4 +247,25 @@ mod tests {
         let out = out.as_rgb16().expect("still 16-bit RGB");
         assert!(out.as_raw() == &samples, "samples changed");
     }
+
+    /// #13965: an image tagged with the file a built-in space exports as is in that working space,
+    /// so its samples stay as they are. In another working space they convert to sRGB.
+    #[test]
+    fn an_image_in_the_builtin_working_space_keeps_its_samples() {
+        for name in [cms::DISPLAY_P3, cms::PROPHOTO_RGB, cms::WIDE_GAMUT_RGB] {
+            let icc = cms::icc_bytes(name).unwrap();
+            let sampled = |working: &str| {
+                let settings = cms::ColorSettings { rgb: working.into(), ..Default::default() };
+                cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+                    let profile = SampleProfile::resolve(Some(&icc), true);
+                    let mut px = [[200u8, 40, 90, 128]];
+                    profile.convert_rgba(&mut px, &mut Scratch::default());
+                    (profile.uses_working_rgb(), px)
+                })
+            };
+            assert_eq!(sampled(name), (true, [[200, 40, 90, 128]]), "{name}");
+            let (working, px) = sampled(cms::SRGB);
+            assert!(!working && px != [[200, 40, 90, 128]], "{name}: {px:?}");
+        }
+    }
 }
