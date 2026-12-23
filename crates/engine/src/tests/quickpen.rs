@@ -2,7 +2,7 @@
 
 use craft_geom::{ParamCurve, PathData, Point, SubPath};
 use serde_json::{Value, json};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_tools::{Cursor, Mods, Overlay, PointerEvent, PointerKind, ToolKey};
 
 use crate::tooling::ViewInfo;
@@ -884,6 +884,42 @@ fn a_guide_is_not_joined() {
     let p = json!({"id": drawn.0, "connect": {"id": guide.0, "end": "start"}});
     assert!(s.execute("path.quickPen", &p).unwrap_err().to_string().contains("is a guide"));
     assert_eq!((paths(&s), undo_steps(&s)), (before, undo));
+}
+
+/// The clipping path of a group is not joined, by a click on its end or by `connect`, also when it is a
+/// member of a compound clipping path. The join would remove it, and the group would clip to the art in it.
+#[test]
+fn a_clipping_path_is_not_joined() {
+    for compound in [false, true] {
+        let mut s = session();
+        let clip = unselected_path(&mut s, "M300 200 L400 200");
+        let art = unselected_path(&mut s, "M320 180 L380 220");
+        s.edit("Clip", |d, _| {
+            let layer = d.layers[0].id;
+            let mut mask = d.remove(clip)?;
+            if compound {
+                let look = mask.appearance.clone();
+                let mut whole = Node::new(d.alloc_id(), NodeKind::Compound { children: vec![mask], rule: Default::default() });
+                whole.appearance = look;
+                mask = std::sync::Arc::new(whole);
+            }
+            std::sync::Arc::make_mut(&mut mask).set_clipping_path(true);
+            let children = vec![mask, d.remove(art)?];
+            let group = d.alloc_id();
+            d.insert(Some(layer), 0, Node::new(group, NodeKind::Group { children, clip: true }))?;
+            Ok(())
+        })
+        .unwrap();
+        quick_pen(&mut s);
+        click(&mut s, 100.0, 100.0);
+        click(&mut s, 303.0, 200.0);
+        let drawn = s.doc().unwrap().selection.objects[0];
+        assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0), "compound: {compound}");
+        let (before, undo) = (paths(&s), undo_steps(&s));
+        let p = json!({"id": drawn.0, "connect": {"id": clip.0, "end": "start"}});
+        assert!(s.execute("path.quickPen", &p).unwrap_err().to_string().contains("is a clipping path"));
+        assert_eq!((paths(&s), undo_steps(&s)), (before, undo));
+    }
 }
 
 /// With Smart Guides on, a click near another path's anchor puts the point on that anchor; with

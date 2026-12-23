@@ -13465,7 +13465,8 @@ letting go there closes or joins. An arc to the end that would reach past the ca
 drawing goes on. Of several
 ends within reach the click takes the nearest, and it passes over an end of an unselected path that a fill, type, an
 image, a symbol or a placed file above it covers, locked art included, or that a clipping mask cuts off. An image covers
-by its whole frame, also where its pixels are transparent. A gradient fill or a gradient mesh covers no end when one of
+by its whole frame, also where its pixels are transparent, and a pattern fill covers also in the gaps of its tiles. The
+clipping path of a group or a layer is not joined. A gradient fill or a gradient mesh covers no end when one of
 its stops or points has an opacity below 100%. A group or a layer that holds both the end and the art above it fades
 the two together, so its own opacity and blend mode do not uncover the end. Art that shows
 what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
@@ -13560,7 +13561,7 @@ an unknown `action`, a `turn` outside 1 to 359, a `flip`, `closed` or `drawn` th
 the subpath's points, and for a closed subpath, a locked or hidden path or an `id` that is not a path. It also refuses a
 `connect` without the `id` of the path to draw on, with `closed: true`, without its own `id`, with an `end` other than
 `"start"` or `"end"`, or that names the subpath drawn on, a closed or missing subpath, a locked or hidden path, a
-guide or an object that is not a path.
+guide, a clipping path or an object that is not a path.
 
 Dragging the handle at the start or end of the path makes the line or arc there longer or shorter, as
 [Draw with the Quick Pen tool](https://helpx.adobe.com/illustrator/web/add-and-edit-artwork/draw-and-edit-paths/draw-with-quick-pen-tool.html)

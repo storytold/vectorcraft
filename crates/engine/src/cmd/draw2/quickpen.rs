@@ -6,7 +6,8 @@ use vectorcraft_tools::quickpen::{self as qp, Piece, Stroke};
 
 use super::common::{path_kind, path_mut, point_entry, usize_opt, within_input_bound};
 use super::{
-    Color, Document, NodeId, NodeKind, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param, switch_or,
+    Color, Document, Node, NodeId, NodeKind, Paint, PathData, Result, Session, SubPath, Value, add_look, bad, json, number_or, object_param,
+    switch_or,
 };
 use crate::cmd::f64_req;
 use crate::cmd::path::{compound_or_self, join_pair, join_step};
@@ -51,7 +52,8 @@ fn pieces(p: &Value) -> Result<Vec<Piece>> {
 type OpenEnd = (NodeId, usize, bool);
 
 /// The `connect` param of a request that draws on subpath `from.1` of path `from.0`: an end of
-/// another open subpath of an editable path that is not a guide. None when it is left out or null.
+/// another open subpath of an editable path that is no guide or clipping path. None when it is left out or
+/// null.
 fn connect(d: &Document, p: &Value, from: (NodeId, usize)) -> Result<Option<OpenEnd>> {
     let Some(v) = p.get("connect").filter(|v| !v.is_null()) else { return Ok(None) };
     let id = object_param(v, "id", C)?.ok_or_else(|| bad(C, "`connect` needs an `id`"))?;
@@ -69,6 +71,12 @@ fn connect(d: &Document, p: &Value, from: (NodeId, usize)) -> Result<Option<Open
     // The tool joins no guide either.
     if node.is_some_and(|n| matches!(n.kind, NodeKind::Path { guide: true, .. })) {
         return Err(bad(C, "the path to connect is a guide"));
+    }
+    // The join removes the other path, and a group without its clipping path would clip to other art.
+    let compound = |id| d.parent_of(id).filter(|up| d.node(*up).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })));
+    let whole = compound(id).filter(|up| compound(from.0) != Some(*up));
+    if id != from.0 && [Some(id), whole].into_iter().flatten().any(|id| d.node(id).is_some_and(Node::is_clipping_path)) {
+        return Err(bad(C, "the path to connect is a clipping path"));
     }
     if !d.is_editable(id) {
         return Err(bad(C, "the path to connect is locked or hidden"));
