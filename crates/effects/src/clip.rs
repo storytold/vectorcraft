@@ -5,6 +5,8 @@ use craft_geom::{BezPath, FillRule, PathData};
 use vectorcraft_doc::color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, InlineBounds, Node, NodeKind};
 
+use crate::warp_pieces::mask_dims;
+
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
 /// its members. The live geometry effects of the clipping path (and of the members it clips by)
@@ -514,9 +516,9 @@ impl PieceAlpha<'_> {
 }
 
 /// Whether any of `pieces`, pieces of a mesh-warped image ([`Node::warp_piece_image`]), paints less
-/// than opaque anywhere inside its triangle: it or its image is partly transparent, a color mask
-/// clears some of its colors, a colorize paint draws its light pixels partly transparent, or the
-/// pixels of its image (looked up in `doc`) are. Each distinct
+/// than opaque anywhere inside its triangle: it or its image is partly transparent, its opacity mask
+/// is not opaque white, a color mask clears some of its colors, a colorize paint draws its light
+/// pixels partly transparent, or the pixels of its image (looked up in `doc`) are. Each distinct
 /// image's pixels are scanned once. Pieces of an opaque image overlap without showing it, so the SVG
 /// and PDF writers draw them one over another without masks.
 pub fn warp_pieces_translucent(doc: &Document, pieces: &[&Node]) -> bool {
@@ -532,7 +534,7 @@ pub fn warp_pieces_translucent_under(doc: &Document, pieces: &[&Node], under: Op
         let Some(image) = n.warp_piece_image() else { continue };
         let NodeKind::Image(im) = &image.kind else { continue };
         let e = image.extras();
-        if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
+        if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() || mask_dims(n) {
             return true;
         }
         if under.is_some_and(|a| a.over(doc, image, im)) {
@@ -594,7 +596,7 @@ impl WarpSeams {
                 let image = n.warp_piece_image()?;
                 let NodeKind::Image(im) = &image.kind else { return None };
                 let e = image.extras();
-                if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() {
+                if n.opacity < 1.0 || image.opacity < 1.0 || e.color_mask.is_some() || e.colorize.is_some() || mask_dims(n) {
                     return None;
                 }
                 let shape = convex_corners(n.knockout_outline()?)?;
@@ -627,11 +629,11 @@ impl WarpSeams {
     }
 
     /// Whether piece `above` (an index into the pieces) drawn over piece `below` can show the
-    /// lower piece through where they overlap: either piece or its image is partly transparent, a
-    /// color mask or a colorize paint changes its alpha, or a pixel of either image within
-    /// [`SEAM_MARGIN`] of the overlap is less than opaque. `true` for a piece that is not a
-    /// convex, straight-sided part of an image that can be decoded; `false` when the parts do not
-    /// overlap.
+    /// lower piece through where they overlap: either piece or its image is partly transparent, an
+    /// opacity mask that is not opaque white, a color mask or a colorize paint changes its alpha, or
+    /// a pixel of either image within [`SEAM_MARGIN`] of the overlap is less than opaque. `true` for
+    /// a piece that is not a convex, straight-sided part of an image that can be decoded; `false`
+    /// when the parts do not overlap.
     pub fn shows_through(&self, below: usize, above: usize) -> bool {
         let (Some(Some(a)), Some(Some(b))) = (self.pieces.get(below), self.pieces.get(above)) else { return true };
         let overlap = convex_intersection(&a.shape, &b.shape);

@@ -1646,24 +1646,30 @@ impl Renderer {
             });
         }
         let images = self.warp_images(pieces);
-        let outline = images.as_ref().map(|i| &i.outline);
-        let mut edge_over = images.iter().flat_map(|i| &i.edge_over);
-        // The pieces of mesh-warped images that follow each other, as they are drawn.
-        let mut run: Vec<Arc<Node>> = vec![];
+        let edge_over = images.as_ref().and_then(|i| self.warp_edges(f, i));
+        let outline = |image: usize| images.as_ref().and_then(|i| i.outlines.get(image));
+        // Each piece's image and the sides it stops at, in the order of the pieces.
+        let mut places = images.iter().flat_map(|i| &i.image_of).zip(edge_over.iter().flat_map(|e| e.iter()));
+        // The pieces of one mesh-warped image that follow each other, as they are drawn.
+        let mut run: (usize, Vec<Arc<Node>>) = (0, vec![]);
         elements(f, children, &mut |c| {
-            let within = if c.extras().warp_piece { edge_over.next() } else { None };
+            let place = if c.extras().warp_piece { places.next() } else { None };
             if c.extras().warp_piece && painted_straight(c) {
                 if effects::collapsed_warp_piece(c) {
                     return;
                 }
-                if within.is_some()
-                    && let Some(drawn) = self.widened_piece(f, c, within.copied())
+                if let Some((&Some(image), sides)) = place
+                    && let Some(drawn) = self.widened_piece(f, c, Some(*sides))
                 {
-                    run.push(drawn);
+                    if image != run.0 {
+                        self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
+                        run.0 = image;
+                    }
+                    run.1.push(drawn);
                     return;
                 }
             }
-            self.draw_warp_pieces(ctx, f, outline, std::mem::take(&mut run));
+            self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
             // A piece over a backdrop, or given another look, reaches past its triangle too.
             let widened = self.widened_piece(f, c, None);
             let c = widened.as_ref().unwrap_or(c);
@@ -1692,15 +1698,15 @@ impl Renderer {
             }
             self.knockout_passes -= u32::from(nests);
         });
-        self.draw_warp_pieces(ctx, f, outline, run);
+        self.draw_warp_pieces(ctx, f, outline(run.0), run.1);
         self.backdrop = backdrop;
     }
 
-    /// Draw `pieces` of mesh-warped images ([`Self::widened_piece`]), which follow each other in a
+    /// Draw `pieces` of one mesh-warped image ([`Self::widened_piece`]), which follow each other in a
     /// knockout group, as one element. In a layer of their own they knock each other out and fill
     /// every pixel the image touches, so no seams show. `outline`, the area that all the pieces of
-    /// the group show, then clips the layer, which gives the image's outer edge its coverage once
-    /// however many pieces meet there.
+    /// the image show, then clips the layer. It keeps them out of the other images of the group and
+    /// gives the image's outer edge its coverage once however many pieces meet there.
     fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<&BezPath>, mut pieces: Vec<Arc<Node>>) {
         pieces.retain(|c| !self.skipped(f, c));
         if pieces.is_empty() || f.patch_rejected() {
