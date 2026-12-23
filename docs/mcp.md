@@ -5718,8 +5718,9 @@ through `$`:
   outline and the command removes it), `convertPointObjectToAreaObject()` and
   `convertAreaObjectToPointObject()`. A `TextRange` (https://ai-scripting.docsforadobe.dev/jsobjref/TextRange/) has
   `contents`, `start`, `end`, `characterOffset` (the same as `start`), `length`, `parent` (its frame), `characters`,
-  `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()` and
-  `remove()`, and the character and paragraph attributes themselves. `contents` takes a string, or a number as
+  `words`, `paragraphs`, `characterAttributes`, `paragraphAttributes`, `getParagraphLength()`, `getTextRunLength()`,
+  `remove()`, `changeCaseTo(type)`, `duplicate(relativeObject?, insertionLocation?)` and
+  `move(relativeObject, insertionLocation?)`, and the character and paragraph attributes themselves. `contents` takes a string, or a number as
   `String(number)` writes it. Setting `length` to a whole number from 0 to the units left in the frame moves the range's
   end and leaves the text as it is. The `characters`, `words` and `paragraphs` collections
   (https://ai-scripting.docsforadobe.dev/jsobjref/Words/) have `length`, `parent`, `[i]`,
@@ -5737,7 +5738,8 @@ through `$`:
   (https://ai-scripting.docsforadobe.dev/jsobjref/TextFonts/) lists every style of every family in the font menu, with
   `length`, `[i]`, `index(key)` and `getByName(name)`, which takes the PostScript name of a bundled or installed font, or
   the family and style joined by a space; a `TextFont` has `name` (its PostScript name), `family` and `style`. The enumerations `TextType`,
-  `TextOrientation` and `Justification` hold strings such as `"Justification.CENTER"`.
+  `TextOrientation`, `Justification` and `CaseChangeType` (`LOWERCASE`, `SENTENCECASE`, `TITLECASE`, `UPPERCASE`) hold
+  strings such as `"Justification.CENTER"`.
   VectorCraft's own rules: offsets and lengths count UTF-16 code units, as a JavaScript string does, and an offset
   inside a surrogate pair takes in its whole character; one item of `characters` is one code point. `contents` gives a
   paragraph break as `\r` and a forced line break as `\u0003`, and takes `\r`, `\n` or `\r\n` for a paragraph break. A
@@ -5745,7 +5747,8 @@ through `$`:
   paragraphs it touches, a paragraph's break belonging to it; the empty paragraph after a break at the end of the text
   belongs only to an empty range there. A range keeps its place while the script edits the frame
   through these objects: an edit before it moves it, an edit over one of its ends takes that end to the edge of the
-  edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it. When a
+  edit's new text, so a range the edit covers holds the new text, and an insertion at one of its ends joins it, except text
+  that `duplicate` or `move` puts there. When a
   member finds the frame's text different from the text these objects last saw, because `vc.run` or an undo changed
   it, a range made before throws `Stale text range`, and so does its `typename`; a change that was reversed before
   that read leaves the text as the range knew it, and the range keeps working. After `file.revert`, a range made
@@ -5766,8 +5769,19 @@ through `$`:
   `addBefore` before its first; with one, a text range or the text frame of the same frame, `PLACEBEFORE` and
   `PLACEATBEGINNING` insert at its start and `PLACEAFTER`, `PLACEATEND` or no location at its end. An added word is
   kept apart from the characters next to it by a space, and an added paragraph by a paragraph break; adding an empty
-  string runs no command. Members the help pages list that are not here, such as `TextFrame.lines`,
-  `TextFrame.textPath` and `TextRange.changeCaseTo`, throw an error that says they are not available yet, and `start`,
+  string runs no command. `changeCaseTo` runs `type.changeCase` on the range's characters; the words and sentences
+  around them decide the capitals of title and sentence case, and a range it leaves as it is makes no undo step.
+  `duplicate` and `move` put the range's text, with its character and paragraph attributes and its ruby, before or after
+  a text range or a text frame of the same document, the locations meaning what they mean for `add`, with no space or
+  paragraph break added. `duplicate` without a relative object puts the copy directly after the range. Both return the
+  range of the text in its new place, which is a range of the frame's story when the text flows out of the frame it was
+  put into. The range that is duplicated keeps its text, and the range that is moved is empty afterward, where its text
+  was; a range that starts or ends at the place, such as the relative object, does not take in the text put there. The
+  paragraph after the place, and the one after the text a move takes away, keep their own attributes. When an edit
+  makes text flow into or out of a threaded frame, the ranges made of that frame before throw `Stale text range`.
+  Moving a range to its own start or end changes nothing, and moving it to a place inside itself throws. Each call is one step for `app.undo()`, and one that throws changes nothing. Members
+  the help pages list that are not here, such as `TextFrame.lines`,
+  `TextFrame.textPath` and `TextRange.select`, throw an error that says they are not available yet, and `start`,
   `end`, `characterOffset` and `orientation` cannot be set yet.
 - `Document.characterStyles` and `Document.paragraphStyles`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyles/,
@@ -5818,10 +5832,12 @@ through `$`:
   the story of the frame it was read from, as that frame is threaded now, and throws `Stale story` once that frame is
   deleted. The text of a story of one frame is that frame's text, with its ranges. The text of a longer story is its
   frames' text in thread order, counted in UTF-16 units: its `textRange` reads and writes across the frames, and
-  writing it edits the frames from the last one it reaches back to the first, inside the run's one undo step, and the
+  writing it edits the frames from the last one it reaches back to the first, as one step for `app.undo()` inside the
+  run's one undo step, and the
   story then flows through its frames again. Such a range has `contents`, `start`, `end`, `characterOffset`,
-  `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`, `getParagraphLength()` and
-  `remove()`; its character and paragraph attributes and the other members are not available yet. It keeps its place
+  `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`, `getParagraphLength()`,
+  `remove()`, `changeCaseTo`, `duplicate` and `move`, which edit every frame they reach, a hidden or locked one too; its
+  character and paragraph attributes and the other members are not available yet. It keeps its place
   through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
   text and after `file.revert`.
 - A `Document` also has `variables`, `dataSets`, `activeDataset`, `variablesLocked`, `importVariables(file)` and

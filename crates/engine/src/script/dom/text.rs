@@ -21,11 +21,11 @@
 //! - A range keeps its place while the script edits the frame through the object model: an edit
 //!   before it moves it, an edit over one of its ends takes that end to the edge of the edit's new
 //!   text, so a range the edit covers holds the new text, and an insertion at one of its ends joins
-//!   it. When a member finds the frame's text different from the text the model last saw, because
-//!   `vc.run` or an undo changed it, every range made before is stale and throws
-//!   `Stale text range`; a change reversed before that read leaves the ranges as they were. After
-//!   File › Revert every range made before is stale, even when the file read back holds the same
-//!   text.
+//!   it, except text that `duplicate` or `move` puts there. When a member finds the frame's text
+//!   different from the text the model last saw, because `vc.run` or an undo changed it, every range
+//!   made before is stale and throws `Stale text range`; a change reversed before that read leaves
+//!   the ranges as they were. After File › Revert every range made before is stale, even when the
+//!   file read back holds the same text.
 //! - The model keeps the frame's last [`MAX_EDITS`] edits; a range made before an edit that is no
 //!   longer kept is stale.
 //! - Setting a range's `length` moves its end and leaves the text as it is; each read of a member
@@ -57,6 +57,7 @@ use super::{
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
+mod edits;
 pub(super) mod styles;
 pub(super) mod threads;
 
@@ -175,12 +176,60 @@ fn touched(spans: &[(usize, usize)], s: usize, e: usize) -> std::ops::Range<usiz
     a..b.max(a)
 }
 
+/// How an edit the model made changes the ranges made before it.
+#[derive(Clone, Copy)]
+enum How<'a> {
+    /// New text takes the place of the removed text.
+    Replaced,
+    /// `duplicate` or `move` put the text there: a range that starts or ends at the place does not
+    /// take it in.
+    Placed,
+    /// Every character stays, and only these change their length: the place of each in the new
+    /// text, and its length before and after.
+    Resized(&'a [(usize, usize, usize)]),
+}
+
 #[derive(Clone, Copy)]
 struct Edit {
     stamp: u64,
     at: usize,
     removed: usize,
     inserted: usize,
+    /// [`How::Placed`].
+    placed: bool,
+}
+
+impl Edit {
+    /// Where the edit takes the range `s..e`.
+    fn carry(&self, s: usize, e: usize) -> (usize, usize) {
+        if self.placed {
+            let shifted = |v: usize| v + self.inserted;
+            return if e <= self.at {
+                (s, e)
+            } else if s >= self.at {
+                (shifted(s), shifted(e))
+            } else {
+                (s, shifted(e))
+            };
+        }
+        let moved = |v: usize| v - self.removed + self.inserted;
+        let start = if s <= self.at {
+            s
+        } else if s >= self.at + self.removed {
+            moved(s)
+        } else {
+            self.at
+        };
+        // An end inside the removed text goes to the end of the new text.
+        let end = if e < self.at || (e == self.at && self.removed > 0) {
+            e
+        } else if e >= self.at + self.removed {
+            moved(e)
+        } else {
+            self.at + self.inserted
+        };
+        (start, end)
+    }
 }
 
 /// What the object model knows of one frame's text: the document it was read from and its revert
@@ -198,9 +247,19 @@ struct Log {
 impl Log {
     /// Records an edit the model made: `removed` units at `at` replaced by `inserted` units. Past
     /// [`MAX_EDITS`] the oldest edit is dropped, and ranges made before it go stale.
-    fn push(&mut self, at: usize, removed: usize, inserted: usize) {
+    fn push(&mut self, at: usize, removed: usize, inserted: usize, how: How<'_>) {
+        let placed = match how {
+            How::Resized(characters) => {
+                for &(place, before, after) in characters {
+                    self.push(at + place, before, after, How::Replaced);
+                }
+                return;
+            }
+            How::Placed => true,
+            How::Replaced => false,
+        };
         self.stamp += 1;
-        self.edits.push_back(Edit { stamp: self.stamp, at, removed, inserted });
+        self.edits.push_back(Edit { stamp: self.stamp, at, removed, inserted, placed });
         if self.edits.len() > MAX_EDITS
             && let Some(dropped) = self.edits.pop_front()
         {
@@ -356,22 +415,7 @@ fn resolve(h: &Host, r: Span) -> std::result::Result<(Rc<Index>, usize, usize, u
         let (mut s, mut e) = (r.start, r.end);
         let from = l.edits.partition_point(|x| x.stamp <= r.stamp);
         for x in l.edits.range(from..) {
-            let moved = |v: usize| v - x.removed + x.inserted;
-            s = if s <= x.at {
-                s
-            } else if s >= x.at + x.removed {
-                moved(s)
-            } else {
-                x.at
-            };
-            // An end inside the removed text goes to the end of the new text.
-            e = if e < x.at || (e == x.at && x.removed > 0) {
-                e
-            } else if e >= x.at + x.removed {
-                moved(e)
-            } else {
-                x.at + x.inserted
-            };
+            (s, e) = x.carry(s, e);
         }
         let len = index.len();
         let e = e.min(len);
@@ -402,7 +446,7 @@ fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result::Result<()
 
 /// Records an edit the model made to the frame: `removed` units at `at` replaced by `inserted`.
 /// When the text is not what that edit gives, every earlier range goes stale.
-fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inserted: &str) -> std::result::Result<(), HostError> {
+fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inserted: &str, how: How<'_>) -> std::result::Result<(), HostError> {
     with_doc(h, item.doc, |_, st| {
         let t = text_of(st, item.id).ok_or_else(|| HostError::Error(STALE_ITEM.into()))?;
         let now = t.plain_text();
@@ -414,7 +458,7 @@ fn record(h: &Host, item: Item, before: &Index, at: usize, removed: usize, inser
         let mut frames = h.dom.text.frames.borrow_mut();
         let l = frames.get_mut(&(st.uid, item.id.0)).ok_or_else(|| HostError::Error(STALE_RANGE.into()))?;
         if expected && l.reverts == st.reverts {
-            l.push(at, removed, inserted.encode_utf16().count());
+            l.push(at, removed, inserted.encode_utf16().count(), how);
         } else {
             l.stamp += 1;
             l.floor = l.stamp;
@@ -551,7 +595,7 @@ fn write_contents(h: &Host, r: Span, value: &Data) -> Answer {
     }
     let (s, e) = (index.text[..a].encode_utf16().count(), index.text[..b].encode_utf16().count());
     edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": a, "end": b, "insert": insert}))?;
-    record(h, r.item, &index, s, e - s, &insert)?;
+    record(h, r.item, &index, s, e - s, &insert, How::Replaced)?;
     Ok(Data::Undefined)
 }
 
@@ -883,7 +927,7 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     };
     let insert = format!("{lead}{contents}{trail}");
     edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": b, "end": b, "insert": insert}))?;
-    record(h, r.item, &index, at, 0, &insert)?;
+    record(h, r.item, &index, at, 0, &insert, How::Replaced)?;
     let (_, stamp) = with_doc(h, r.item.doc, |_, st| observe(h, st, r.item.id))?;
     let start = at + lead.encode_utf16().count();
     Ok(range_ref(h, r.item, start, start + contents.encode_utf16().count(), stamp, "TextRange"))
@@ -1832,6 +1876,7 @@ const ENUMS: &[(&str, &[&str])] = &[
         "Justification",
         &["CENTER", "FULLJUSTIFY", "FULLJUSTIFYLASTLINECENTER", "FULLJUSTIFYLASTLINELEFT", "FULLJUSTIFYLASTLINERIGHT", "LEFT", "RIGHT"],
     ),
+    ("CaseChangeType", &["LOWERCASE", "SENTENCECASE", "TITLECASE", "UPPERCASE"]),
 ];
 
 /// Adds the enumerations type uses to `realm`.
@@ -1899,6 +1944,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("remove", method(l, range_remove), returns("undefined", &[])),
     ]);
     range.extend(attr_members(l));
+    range.extend(edits::members(l));
     range.push(threads::range_member(l));
     range.extend(para_members(l));
     range.extend(styles::range_members(l));
@@ -1909,11 +1955,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "textRanges",
             "kerning",
             "textSelection",
-            "changeCaseTo",
             "select",
             "deSelect",
-            "duplicate",
-            "move",
             "getLocalCharOverridesJSON",
             "getLocalParaOverridesJSON",
         ]
@@ -2017,16 +2060,16 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Weak;
 
-    use super::{Index, Log, MAX_EDITS, touched};
+    use super::{How, Index, Log, MAX_EDITS, touched};
 
     #[test]
     fn the_edit_log_keeps_the_last_edits_and_drops_only_older_ones() {
         let mut l = Log { doc: Weak::new(), reverts: 0, index: Rc::new(Index::new(String::new())), stamp: 0, floor: 0, edits: VecDeque::new() };
         for _ in 0..MAX_EDITS {
-            l.push(0, 0, 1);
+            l.push(0, 0, 1, How::Replaced);
         }
         assert_eq!((l.edits.len(), l.floor), (MAX_EDITS, 0));
-        l.push(0, 0, 1);
+        l.push(0, 0, 1, How::Replaced);
         // Only the first edit is dropped: a range made after it still moves through every later edit.
         assert_eq!((l.edits.len(), l.floor), (MAX_EDITS, 1));
         assert_eq!(l.edits.front().map(|x| x.stamp), Some(2));

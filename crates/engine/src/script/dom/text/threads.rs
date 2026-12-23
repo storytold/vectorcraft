@@ -36,8 +36,9 @@ use super::super::{
     Answer, Described, Doc, Host, Item, Link, NOT_FOUND, arg, boolean, class, current, doc_of, doc_ref, edit_item, find_doc, float, function, get,
     handle_of, id_of, id_parts, in_compound, item_of, item_ref, method, named, num, property, returns, text, typed, whole, with_doc,
 };
+use super::edits::one_step;
 use super::{
-    ATTRS, Index, Log, Part, STALE_RANGE, frame_ids, from_script, part_spans, range_ref, read_only, text_of, this_frame, to_script, touched,
+    ATTRS, How, Index, Log, Part, STALE_RANGE, frame_ids, from_script, part_spans, range_ref, read_only, text_of, this_frame, to_script, touched,
     usize_of, whole_span,
 };
 use crate::cmd::threads::story_of;
@@ -66,7 +67,7 @@ fn frames_of(st: &DocState, id: NodeId) -> Vec<NodeId> {
 }
 
 /// The frames of the story `id` is a frame of, charged to the run.
-fn charged_frames(h: &Host, st: &DocState, id: NodeId) -> std::result::Result<Vec<NodeId>, HostError> {
+pub(super) fn charged_frames(h: &Host, st: &DocState, id: NodeId) -> std::result::Result<Vec<NodeId>, HostError> {
     h.charge_call(st.doc.text_threads.len() as u64)?;
     let frames = frames_of(st, id);
     h.charge_call(frames.len() as u64)?;
@@ -279,14 +280,25 @@ fn story_paragraphs(h: &Host, a: &[Data]) -> Answer {
 
 // ---- the text of a story of two or more frames ----
 
+/// Each of `frames`, in thread order, with the bytes of the story's text it holds.
+pub(super) fn frame_spans(st: &DocState, frames: &[NodeId]) -> Vec<(NodeId, usize, usize)> {
+    let mut at = 0;
+    let span = |f: &NodeId| {
+        let n: usize = text_of(st, *f).map_or(0, |t| t.runs.iter().map(|r| r.text.len()).sum());
+        at += n;
+        (*f, at - n, at)
+    };
+    frames.iter().map(span).collect()
+}
+
 /// The frames of the story and the text of each, in thread order.
-fn story_text(st: &DocState, frames: &[NodeId]) -> String {
+pub(super) fn story_text(st: &DocState, frames: &[NodeId]) -> String {
     frames.iter().filter_map(|f| text_of(st, *f)).flat_map(|t| t.runs.iter().map(|r| r.text.as_str())).collect()
 }
 
 /// The story's index and its generation now, read again when its document changed. The stories
 /// read from the frames of one story share one index of its text while the document is unchanged.
-fn observe(h: &Host, st: &DocState, anchor: NodeId) -> std::result::Result<(Rc<Index>, u64), HostError> {
+pub(super) fn observe(h: &Host, st: &DocState, anchor: NodeId) -> std::result::Result<(Rc<Index>, u64), HostError> {
     if text_of(st, anchor).is_none() {
         return Err(HostError::Error(STALE_STORY.into()));
     }
@@ -343,8 +355,8 @@ fn observe(h: &Host, st: &DocState, anchor: NodeId) -> std::result::Result<(Rc<I
 /// A range of a story: the frame the story was read from, its span in UTF-16 units and the
 /// generation it was made at.
 #[derive(Clone, Copy)]
-struct StorySpan {
-    story: Item,
+pub(super) struct StorySpan {
+    pub(super) story: Item,
     start: usize,
     end: usize,
     stamp: u64,
@@ -352,13 +364,13 @@ struct StorySpan {
 
 const STORY_PARTS: [(&str, Part); 3] = [("StoryCharacters", Part::Characters), ("StoryWords", Part::Words), ("StoryParagraphs", Part::Paragraphs)];
 
-fn span_ref(h: &Host, story: Item, s: usize, e: usize, stamp: u64, class: &str) -> Data {
+pub(super) fn span_ref(h: &Host, story: Item, s: usize, e: usize, stamp: u64, class: &str) -> Data {
     let [high, low] = id_parts(story.id);
     host_ref(class, &[float(h.run), float(story.doc.uid), high, low, float(s as u64), float(e as u64), float(stamp)])
 }
 
 /// The story span `d` names, when it is an object of one of `classes`.
-fn span_of(h: &Host, d: &Data, classes: &[&str]) -> std::result::Result<StorySpan, HostError> {
+pub(super) fn span_of(h: &Host, d: &Data, classes: &[&str]) -> std::result::Result<StorySpan, HostError> {
     let handle = classes.iter().find_map(|c| handle_of(d, c));
     let Some(&[run, uid, high, low, s, e, stamp]) = handle.as_deref() else {
         return Err(HostError::Type(format!("this is not a {}", classes.first().copied().unwrap_or("TextRange"))));
@@ -373,7 +385,7 @@ fn this_span(h: &Host, a: &[Data]) -> std::result::Result<StorySpan, HostError> 
 }
 
 /// The span and index of `r` now.
-fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>, usize, usize, u64), HostError> {
+pub(super) fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>, usize, usize, u64), HostError> {
     with_doc(h, r.story.doc, |_, st| {
         let (index, stamp) = observe(h, st, r.story.id)?;
         let logs = h.dom.text.stories.logs.borrow();
@@ -384,22 +396,7 @@ fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>, usize, usi
         let (mut s, mut e) = (r.start, r.end);
         let from = l.edits.partition_point(|x| x.stamp <= r.stamp);
         for x in l.edits.range(from..) {
-            let moved = |v: usize| v - x.removed + x.inserted;
-            s = if s <= x.at {
-                s
-            } else if s >= x.at + x.removed {
-                moved(s)
-            } else {
-                x.at
-            };
-            // An end inside the removed text goes to the end of the new text.
-            e = if e < x.at || (e == x.at && x.removed > 0) {
-                e
-            } else if e >= x.at + x.removed {
-                moved(e)
-            } else {
-                x.at + x.inserted
-            };
+            (s, e) = x.carry(s, e);
         }
         let e = e.min(index.len());
         Ok((index, s.min(e), e, stamp))
@@ -409,7 +406,15 @@ fn resolve(h: &Host, r: StorySpan) -> std::result::Result<(Rc<Index>, usize, usi
 /// Records an edit the model made to the story: `removed` units at `at` replaced by `inserted`.
 /// When the text is not what that edit gives, every earlier range goes stale. The ranges of the
 /// same story read from its other frames record the edit too, when they knew the text before it.
-fn record(h: &Host, story: Item, before: &Index, at: usize, removed: usize, inserted: &str) -> std::result::Result<(), HostError> {
+pub(super) fn record(
+    h: &Host,
+    story: Item,
+    before: &Index,
+    at: usize,
+    removed: usize,
+    inserted: &str,
+    how: How<'_>,
+) -> std::result::Result<(), HostError> {
     with_doc(h, story.doc, |_, st| {
         if text_of(st, story.id).is_none() {
             return Err(HostError::Error(STALE_STORY.into()));
@@ -440,7 +445,7 @@ fn record(h: &Host, story: Item, before: &Index, at: usize, removed: usize, inse
             }
             found |= own;
             if expected && current {
-                l.push(at, removed, inserted);
+                l.push(at, removed, inserted, how);
             } else {
                 l.stamp += 1;
                 l.floor = l.stamp;
@@ -457,22 +462,13 @@ fn record(h: &Host, story: Item, before: &Index, at: usize, removed: usize, inse
 /// Replaces bytes `a..b` of the story's text with `insert`, a frame at a time from the end, with
 /// `text.editRange`: the frames before the one an edit changes keep their text, so `a` stays in
 /// place while the frames after it flow again.
-fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::result::Result<(), HostError> {
+pub(super) fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::result::Result<(), HostError> {
     loop {
-        let spans: Vec<(NodeId, usize, usize)> = with_doc(h, story.doc, |_, st| {
+        let spans = with_doc(h, story.doc, |_, st| {
             if text_of(st, story.id).is_none() {
                 return Err(HostError::Error(STALE_STORY.into()));
             }
-            let mut at = 0;
-            let spans = charged_frames(h, st, story.id)?
-                .into_iter()
-                .map(|f| {
-                    let n: usize = text_of(st, f).map_or(0, |t| t.runs.iter().map(|r| r.text.len()).sum());
-                    at += n;
-                    (f, at - n, at)
-                })
-                .collect();
-            Ok(spans)
+            Ok(frame_spans(st, &charged_frames(h, st, story.id)?))
         })?;
         let target =
             if b > a { spans.iter().find(|(_, x, y)| *x < b && b <= *y) } else { spans.iter().find(|(_, x, y)| *x < a && a <= *y).or(spans.first()) };
@@ -496,8 +492,8 @@ fn write_contents(h: &Host, r: StorySpan, value: &Data) -> Answer {
         return Ok(Data::Undefined);
     }
     let (s, e) = (index.text[..a].encode_utf16().count(), index.text[..b].encode_utf16().count());
-    replace(h, r.story, a, b, &insert)?;
-    record(h, r.story, &index, s, e - s, &insert)?;
+    one_step(h, r.story, |h| replace(h, r.story, a, b, &insert))?;
+    record(h, r.story, &index, s, e - s, &insert, How::Replaced)?;
     Ok(Data::Undefined)
 }
 
@@ -772,6 +768,7 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
         ("getParagraphLength", method(l, span_paragraph_length), returns("number", &[])),
         ("remove", method(l, span_remove), returns("undefined", &[])),
     ]);
+    range.extend(super::edits::members(l));
     range.extend(
         [
             "lines",
@@ -783,11 +780,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             "characterStyles",
             "paragraphStyles",
             "textSelection",
-            "changeCaseTo",
             "select",
             "deSelect",
-            "duplicate",
-            "move",
             "getTextRunLength",
             "getLocalCharOverridesJSON",
             "getLocalParaOverridesJSON",
