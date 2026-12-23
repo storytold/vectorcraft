@@ -1084,8 +1084,8 @@ fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Optio
 /// symbol instances and live objects in it given as their art ([`inline_member_art`], the live
 /// objects reshaped by their own geometry effects), the type in it outlined and its members' own
 /// geometry effects applied. Remove cycle edges back to `symbol`, preserving clipping paths and
-/// the instances in them. Other unresolved instances may stay as they are. [`inline_member_art`] records visible
-/// unresolved instances it removes as dropped, except at cycle edges. Charge the source art to
+/// the instances in them. Other unresolved instances may stay as they are. [`inline_member_art`]
+/// records visible unresolved instances it removes as dropped, except at cycle edges. Charge the source art to
 /// `frame` before placement and deduct frame charges made during evaluation from the final growth.
 /// `None` when the art has more objects than `frame`, the placement limit
 /// ([`vectorcraft_doc::live::reserve_placement_work`]) or the symbol art limit

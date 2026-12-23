@@ -726,7 +726,7 @@ fn outline_text(n: &Node) -> Option<Node> {
 
 /// Text as one path of its glyph outlines, in document space. Inline symbols can affect
 /// layout through their bounds. Only the glyph contours supply clipping geometry.
-pub(crate) fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
+pub fn outline_clip_glyphs(n: &Node, inline_bounds: Option<&InlineBounds>) -> Option<Node> {
     let mut glyphs = flat_clip_glyphs(n, inline_bounds)?;
     if let Some(h) = n.projection() {
         crate::reshape::project_leaves(&mut glyphs, &h, None);
