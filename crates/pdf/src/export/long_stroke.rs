@@ -18,6 +18,7 @@ use krilla::paint::{LineCap, LineJoin};
 const CUT: (f64, f64) = (0.25, 0.75);
 
 /// What makes the outline of a stroke longer than its path, in the space of the path.
+#[derive(Clone)]
 struct Style {
     width: f64,
     cap: LineCap,
@@ -27,19 +28,38 @@ struct Style {
     dash: Option<Dash>,
 }
 
-/// The dashes of a stroke: the lengths they repeat over, how many dashes those hold, and the length
-/// into them the stroke starts at.
+/// The dashes of a stroke: the lengths of dashes and gaps in turn, and the length into them the stroke
+/// starts at.
+#[derive(Clone)]
 struct Dash {
-    period: f64,
-    dashes: usize,
+    array: Vec<f64>,
     offset: f64,
+}
+
+impl Dash {
+    /// The length the dashes repeat over.
+    fn period(&self) -> f64 {
+        self.array.iter().sum()
+    }
+
+    /// How far into a dash a stroke is `along` it, and how much of the dash is left. `None` in a gap.
+    fn at(&self, along: f64) -> Option<(f64, f64)> {
+        let mut into = (self.offset + along).rem_euclid(self.period());
+        for (i, length) in self.array.iter().enumerate() {
+            if into < *length {
+                return i.is_multiple_of(2).then_some((into, length - into));
+            }
+            into -= length;
+        }
+        None
+    }
 }
 
 impl Style {
     fn of(stroke: &Stroke) -> Self {
         let dash = |d: &StrokeDash| {
-            let period = d.array.iter().copied().map(f64::from).sum::<f64>();
-            (period > 0.0).then(|| Dash { period, dashes: d.array.len().div_ceil(2), offset: d.offset.into() })
+            let dash = Dash { array: d.array.iter().copied().map(f64::from).collect(), offset: d.offset.into() };
+            (dash.period() > 0.0).then_some(dash)
         };
         Self {
             width: stroke.width.into(),
@@ -58,7 +78,7 @@ impl Style {
     /// The outline of the stroke for each unit across and down of its path: both sides, and the ends of
     /// the dashes.
     fn along(&self) -> f64 {
-        2.0 + self.dash.as_ref().map_or(0.0, |d| 8.0 * self.width * d.dashes as f64 / d.period)
+        2.0 + self.dash.as_ref().map_or(0.0, |d| 8.0 * self.width * d.array.len().div_ceil(2) as f64 / d.period())
     }
 
     /// The outline of a join: `sharp` for one that turns by more than a right angle, where a miter can
@@ -84,8 +104,18 @@ struct Contour {
 struct Piece {
     path: BezPath,
     cap: LineCap,
-    /// The length into the dashes it starts at.
-    offset: Option<f64>,
+    dashes: Dashes,
+}
+
+/// The dashes of a [`Piece`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dashes {
+    /// Those of the whole stroke: the piece holds whole contours.
+    AsWritten,
+    /// Those of the whole stroke, from this length into them on.
+    From(f64),
+    /// None: the piece is in one dash, or the stroke has none.
+    Solid,
 }
 
 impl Exporter<'_> {
@@ -131,7 +161,12 @@ impl Exporter<'_> {
 /// Draws each of `pieces` with `stroke`.
 fn draw_pieces(s: &mut Surface, pieces: &[(Path, Piece)], stroke: &Stroke) {
     for (path, piece) in pieces {
-        let dash = stroke.dash.as_ref().map(|d| StrokeDash { array: d.array.clone(), offset: piece.offset.map_or(d.offset, |o| o as f32) });
+        let from = |offset: f64| stroke.dash.as_ref().map(|d| StrokeDash { array: d.array.clone(), offset: offset as f32 });
+        let dash = match piece.dashes {
+            Dashes::AsWritten => stroke.dash.clone(),
+            Dashes::From(offset) => from(offset),
+            Dashes::Solid => None,
+        };
         s.set_stroke(Some(Stroke { line_cap: piece.cap, dash, ..stroke.clone() }));
         s.draw_path(path);
     }
@@ -151,23 +186,28 @@ fn pieces(path: &BezPath, style: &Style, limits: Limits, page: Rect) -> Option<V
     let reach = style.reach() + 1.0;
     let shown = page.inflate(reach, reach);
     let contours = contours(path);
-    let lengths: Vec<Vec<f64>> = contours.iter().map(|c| lengths(c, style, shown)).collect();
+    let measured: Vec<Vec<f64>> = contours.iter().map(|c| lengths(c, style, shown)).collect();
     // A contour that is nowhere on the page paints nothing there.
     let total = |lengths: &[f64]| Some(lengths.iter().sum::<f64>()).filter(|l| *l > 0.0).map(|l| l + style.caps());
-    if lengths.iter().filter_map(|l| total(l)).sum::<f64>() <= longest {
+    if measured.iter().filter_map(|l| total(l)).sum::<f64>() <= longest {
         return None;
     }
     let mut out: Vec<Piece> = vec![];
     // The contours that are next to each other in one piece.
     let mut joined = (BezPath::new(), 0.0);
-    let whole = |path: BezPath| Piece { path, cap: style.cap, offset: None };
-    for (contour, lengths) in contours.into_iter().zip(lengths) {
-        let Some(length) = total(&lengths) else { continue };
+    let whole = |path: BezPath| Piece { path, cap: style.cap, dashes: Dashes::AsWritten };
+    for (contour, along) in contours.into_iter().zip(measured) {
+        let Some(length) = total(&along) else { continue };
         if joined.1 > 0.0 && joined.1 + length > longest {
             out.push(whole(std::mem::take(&mut joined).0));
         }
         if length > longest {
-            cut(contour, lengths, style, limits, &mut out)?;
+            for (contour, style) in at_dashes(contour, style) {
+                let along = lengths(&contour, &style, shown);
+                if total(&along).is_some() {
+                    cut(contour, along, &style, limits, &mut out)?;
+                }
+            }
         } else {
             joined.0.extend(contour.elements);
             joined.1 += length;
@@ -251,12 +291,59 @@ fn tangents(seg: &PathSeg) -> (Vec2, Vec2) {
     (first([c.p1 - c.p0, c.p2 - c.p0, c.p3 - c.p0]), first([c.p3 - c.p2, c.p3 - c.p1, c.p3 - c.p0]))
 }
 
+/// The contours to cut `contour` in, with the style of each. A dash that runs on through the start of a
+/// closed contour has a join there and no caps: it is a contour of its own, without dashes, and what is
+/// between its ends is the other one.
+fn at_dashes(contour: Contour, style: &Style) -> Vec<(Contour, Style)> {
+    let total: f64 = contour.segs.iter().map(|seg| seg.arclen(1e-6)).sum();
+    let ends = style.dash.as_ref().filter(|_| contour.closed).and_then(|d| Some((d, d.at(0.0)?.1, d.at(total)?.0)));
+    // `left` of the dash at the start is after it, and `run` of the dash at the end before it.
+    let Some((dash, left, run)) = ends else { return vec![(contour, style.clone())] };
+    let solid = Style { dash: None, ..style.clone() };
+    if left >= total {
+        return vec![(contour, solid)];
+    }
+    // A dash that starts where the contour ends paints nothing before it.
+    if run < 1e-4 {
+        return vec![(contour, style.clone())];
+    }
+    let open = |segs: Vec<PathSeg>| Contour { elements: vec![], segs, closed: false };
+    let mut joined = between(&contour.segs, total - run, total);
+    joined.extend(between(&contour.segs, 0.0, left));
+    let rest = Style { dash: Some(Dash { offset: dash.offset + left, ..dash.clone() }), ..style.clone() };
+    vec![(open(joined), solid), (open(between(&contour.segs, left, total - run)), rest)]
+}
+
+/// What of `segs`, which are joined, is from the length `from` to the length `to` along them.
+fn between(segs: &[PathSeg], from: f64, to: f64) -> Vec<PathSeg> {
+    let mut out = vec![];
+    let mut along = 0.0;
+    for seg in segs {
+        let length = seg.arclen(1e-6);
+        let (start, end) = ((from - along).max(0.0), (to - along).min(length));
+        along += length;
+        if end - start < 1e-9 {
+            continue;
+        }
+        let at = |v: f64| {
+            if v <= 0.0 {
+                0.0
+            } else if v >= length {
+                1.0
+            } else {
+                seg.inv_arclen(v, 1e-6)
+            }
+        };
+        out.push(if (start, end) == (0.0, length) { *seg } else { seg.subsegment(at(start)..at(end)) });
+    }
+    out
+}
+
 /// Adds the pieces of `contour`, whose segments have the outlines `lengths`, to `out`. Each piece runs
 /// over the one before it for at least `overlap`. `None` when a piece would be longer than `longest`.
 fn cut(contour: Contour, mut lengths: Vec<f64>, style: &Style, limits: Limits, out: &mut Vec<Piece>) -> Option<()> {
     let mut segs = contour.segs;
-    // Dashes start over at the start of a closed contour, where the pieces have caps in place of the
-    // join of two dashes that meet there. Without them it has no ends, so it is cut
+    // Dashes start over at the start of a closed contour. Without them it has no ends, so it is cut
     // where the first piece starts too, and the ends of its pieces need no caps.
     let ring = contour.closed && style.dash.is_none();
     let cap = if ring { LineCap::Butt } else { style.cap };
@@ -299,11 +386,11 @@ fn cut(contour: Contour, mut lengths: Vec<f64>, style: &Style, limits: Limits, o
             let end = if i == to && ends.1 { CUT.1 } else { 1.0 };
             if (start, end) == (0.0, 1.0) { segs[i] } else { segs[i].subsegment(start..end) }
         };
-        let offset = style.dash.as_ref().map(|d| {
+        let dashes = style.dash.as_ref().map_or(Dashes::Solid, |d| {
             let skipped = if ends.0 { segs[from].subsegment(0.0..CUT.0).arclen(1e-6) } else { 0.0 };
-            (d.offset + starts[from] + skipped).rem_euclid(d.period)
+            Dashes::From((d.offset + starts[from] + skipped).rem_euclid(d.period()))
         });
-        Piece { path: BezPath::from_path_segments((from..=to).map(part)), cap, offset }
+        Piece { path: BezPath::from_path_segments((from..=to).map(part)), cap, dashes }
     };
     let (mut from, mut length, mut start_cut) = (0, style.caps(), ring && long(&segs[0]));
     // The last segment after the first one of the piece that the piece can end in.
@@ -374,6 +461,15 @@ mod tests {
             path.line_to((x + 10.0, 0.0));
             path.line_to((x + 20.0, 0.0));
         }
+        path
+    }
+
+    /// A closed contour of 4810, which doesn't run over itself.
+    fn ring() -> BezPath {
+        let mut path = meander(20);
+        path.line_to((400.0, -5.0));
+        path.line_to((0.0, -5.0));
+        path.close_path();
         path
     }
 
@@ -472,12 +568,9 @@ mod tests {
 
     #[test]
     fn each_piece_starts_where_the_dashes_of_the_contour_are() {
-        let dash = |offset| Some(Dash { period: 7.0, dashes: 1, offset });
-        let mut path = meander(20);
-        path.line_to((400.0, -5.0));
-        path.line_to((0.0, -5.0));
-        path.close_path();
-        let style = Style { dash: dash(3.0), ..PLAIN };
+        let path = ring();
+        // The contour starts in a gap.
+        let style = Style { dash: Some(Dash { array: vec![4.0, 3.0], offset: 5.0 }), ..PLAIN };
         let found = pieces(&path, &style, 6000.0, PAGE).unwrap();
         assert!(found.len() > 1, "{} pieces", found.len());
         assert_eq!(found[0].path.elements()[0], path.elements()[0], "the dashes start where the contour does");
@@ -493,15 +586,43 @@ mod tests {
                 }
                 along += a.distance(b);
             }
-            let apart = (piece.offset.unwrap() - 3.0 - along).rem_euclid(7.0);
-            assert!(apart.min(7.0 - apart) < 1e-6, "{:?} at {along}", piece.offset);
+            let Dashes::From(offset) = piece.dashes else { panic!("{:?} at {along}", piece.dashes) };
+            let apart = (offset - 5.0 - along).rem_euclid(7.0);
+            assert!(apart.min(7.0 - apart) < 1e-6, "{offset} at {along}");
         }
+    }
+
+    /// A dash that runs through the start of a closed contour has a join there. One that is longer than
+    /// the contour leaves no gap in it.
+    #[test]
+    fn a_dash_through_the_start_of_a_closed_contour_is_one_piece() {
+        let path = ring();
+        let whole = Style { dash: Some(Dash { array: vec![1e6, 1.0], offset: 0.0 }), ..PLAIN };
+        let found = pieces(&path, &whole, 3000.0, PAGE).unwrap();
+        assert!(found.len() > 1 && found.iter().all(|p| p.dashes == Dashes::Solid && p.cap == LineCap::Butt));
+
+        // The contour is 37 times as long as a dash with its gap: the last dash starts 40 before its end,
+        // and the first one has 60 left.
+        let style = Style { dash: Some(Dash { array: vec![100.0, 30.0], offset: 40.0 }), cap: LineCap::Round, ..PLAIN };
+        let found = pieces(&path, &style, 6000.0, PAGE).unwrap();
+        let [joined, first, ..] = &found[..] else { panic!("{} pieces", found.len()) };
+        let ends = |piece: &Piece| {
+            let segs: Vec<PathSeg> = piece.path.segments().collect();
+            (segs[0].start(), segs[segs.len() - 1].end())
+        };
+        assert_eq!((joined.dashes, joined.cap), (Dashes::Solid, LineCap::Round));
+        let (start, end) = ends(joined);
+        assert!(start.distance(Point::new(35.0, -5.0)) < 1e-6 && end.distance(Point::new(0.0, 60.0)) < 1e-6, "{start:?}, {end:?}");
+        // The gap after it is next.
+        assert_eq!(first.dashes, Dashes::From(100.0));
+        assert!(ends(first).0.distance(end) < 1e-6);
+        assert!(ends(&found[found.len() - 1]).1.distance(start) < 1e-6);
     }
 
     #[test]
     fn dashes_and_sharp_miters_make_an_outline_longer() {
         let path = hatch(10);
-        let dashed = Style { dash: Some(Dash { period: 2.0, dashes: 1, offset: 0.0 }), ..PLAIN };
+        let dashed = Style { dash: Some(Dash { array: vec![1.0, 1.0], offset: 0.0 }), ..PLAIN };
         assert!(pieces(&path, &PLAIN, 3000.0, PAGE).is_none() && pieces(&path, &dashed, 3000.0, PAGE).is_some());
         let mut zigzag = BezPath::new();
         zigzag.move_to((0.0, 0.0));
