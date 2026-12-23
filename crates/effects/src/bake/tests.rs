@@ -1977,13 +1977,18 @@ fn baking_counts_the_groups_that_lose_their_effects() {
 }
 
 /// An evaluation that requires whole effects fails when a distorted Repeater does not fit, by itself
-/// or in an object whose own effect takes it in, and not when it does fit.
+/// or in an object whose own effect takes it in, a symbol instance among them, and not when it does
+/// fit.
 #[test]
 fn a_refused_repeater_is_an_incomplete_effect() {
     let shape = compound_shape(Node::group(NodeId(900), vec![Arc::new(distorted_repeater(901))]));
     let held = holders().map(|(what, wrap)| (what, wrap(900)));
-    for (what, n) in held.into_iter().chain([("a compound shape", shape), ("a Repeater", distorted_repeater(900))]) {
-        let whole = || crate::try_whole_effects(|| bake_art(&mut doc_with(n.clone()), &n).is_some());
+    let others = [("a compound shape", shape), ("a Repeater", distorted_repeater(900)), ("a symbol instance", offset_instance(900, "Copies"))];
+    let (_, group) = holders()[0];
+    for (what, n) in held.into_iter().chain(others) {
+        let mut d = doc_with(n.clone());
+        d.symbols.push(symbol("Copies", group(700)));
+        let whole = || crate::try_whole_effects(|| bake_art(&mut d.clone(), &n).is_some());
         assert_eq!(whole(), Ok(true), "{what}: the Repeater fits");
         assert_eq!(with_repeater_allowance(0, whole), Err(crate::IncompleteEffect), "{what}: the Repeater does not fit");
     }
@@ -2207,16 +2212,31 @@ fn the_repeater_in_the_art_of_an_instance_shares_the_allowance() {
     }
 }
 
-/// An instance that is hidden or at 0% opacity takes nothing from the objects of the export.
+/// An instance at 0% opacity takes nothing from the objects of the export, and neither does a hidden
+/// one that the export leaves out. A hidden one that it writes leaves no room for the shown one
+/// after it.
 #[test]
 fn the_repeater_in_an_instance_that_draws_nothing_costs_nothing() {
     let (_, group) = holders()[0];
-    let mut d = Document::new(400.0, 400.0);
+    let shown = offset_instance(910, "Copies");
+    let mut d = doc_with(Node { visible: false, ..offset_instance(900, "Copies") });
     d.symbols.push(symbol("Copies", group(700)));
-    let shown = offset_instance(900, "Copies");
-    assert!(repeater_cost(&d, &shown) > 0);
-    assert_eq!(repeater_cost(&d, &Node { opacity: 0.0, ..shown.clone() }), 0, "at 0% opacity");
-    assert_eq!(repeater_cost(&d, &Node { visible: false, ..shown }), 0, "hidden");
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, shown.clone()).unwrap();
+    // The copies in the first instance get new ids, which must not include 910.
+    d.fix_next_id();
+    let cost = repeater_cost(&d, &shown);
+    assert!(cost > 0);
+    assert_eq!(repeater_cost(&d, &Node { opacity: 0.0, ..shown }), 0, "at 0% opacity");
+    let placing = |hidden_objects| Some((true, u64::MAX, WrittenLayers { hidden_objects, ..WrittenLayers::default() }));
+    for (what, placing, live) in [
+        ("instances left in place", None, false),
+        ("hidden objects left out", placing(false), false),
+        ("hidden objects written", placing(true), true),
+    ] {
+        let out = with_repeater_allowance(cost, || bake(&d, placing)).unwrap();
+        assert_eq!(holds_live(out.node(NodeId(910)).unwrap()), live, "{what}");
+    }
 }
 
 /// The objects beside a distorted Repeater that does not fit, in the art of an instance with an

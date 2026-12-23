@@ -1002,8 +1002,10 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         }
         // The Repeaters of an instance are those in its symbol's art. An instance in perspective, or
         // with effects on its fill or stroke, is not charged here: its art cannot have them with the
-        // Repeaters in it live.
-        let charged = !instance || (n.visible && n.opacity > 0.0 && n.projection().is_none() && !has_item_geometry(n) && !has_instance_row_raster(n));
+        // Repeaters in it live. One at 0% opacity is not either, nor a hidden one unless the export
+        // writes hidden objects: [`unwritten`] tells while [`bake_document_placing_symbols`] bakes.
+        let written = n.visible || PLACING.with(|p| p.borrow().is_some());
+        let charged = !instance || (written && n.opacity > 0.0 && n.projection().is_none() && !has_item_geometry(n) && !has_instance_row_raster(n));
         let reshaped = if charged {
             with_repeaters_charged(d, symbol.as_ref().unwrap_or(n), || reshape(Some(d), n, symbol.as_ref()))
         } else {
@@ -1014,7 +1016,11 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(bake_around_repeaters(d, n));
         }
         // When they do not fit, its art is placed without the instance's own geometry effects, and
-        // the Repeaters in it stay live, where a writer finds them.
+        // the Repeaters in it stay live, where a writer finds them. The lost effects fail an
+        // evaluation that requires whole ones ([`crate::try_whole_effects`]).
+        if refused {
+            crate::note_incomplete_effect();
+        }
         let _live = refused.then(NoRepeaters::enter);
         let placed = || {
             let (NodeKind::SymbolInstance { symbol: name, xf }, Some(art)) = (&n.kind, &symbol) else { return None };

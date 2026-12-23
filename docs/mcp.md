@@ -11444,7 +11444,8 @@ not fit is written as its symbol's art without its own geometry effects. The lim
 instance expands while it is in perspective, has a color adjustment of its own or has effects on its fill or stroke. It
 also does not count what is expanded only to find the shapes that the fill or stroke of a group or layer paints, or for
 a 3D or Vector Halftone effect, or Repeaters that are only in a linked opacity mask. Print as Bitmap draws each Repeater
-with its distortion and effects, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each distorted Repeater that it includes undistorted, and other files hold those in the art of linked placed documents
+with its distortion and effects, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each distorted
+Repeater that it includes undistorted, and other files hold those in the art of linked placed documents
 that way, with the same warning. Outside placed documents, the art of an EPS file keeps the distortion, as an image when
 the Repeater does not fit. Flattened transparency and Print as Bitmap draw such a Repeater, but a group, layer or compound
 shape around it with a fill or stroke of its own still loses its geometry and Pathfinder effects. The reply then has a
