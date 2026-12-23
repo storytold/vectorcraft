@@ -1832,7 +1832,8 @@ fn coverage_document(doc: &Document, art: &[Node]) -> (Document, bool) {
         })
         .collect();
     if let Some(sc) = scratch {
-        if sc.effects_follow_axes {
+        // Art past the object limit stays live, where `opaque` does not reach the art inside it.
+        if sc.effects_follow_axes || sc.live_refused {
             return (isolated_doc(doc, art.to_vec()), true);
         }
         // Take prepared resources once, after all roots have shared the expansion budget.
@@ -2497,8 +2498,16 @@ pub(crate) fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) 
         return false;
     }
     let shown = doc.with_placed_art().into_owned();
-    let mut sc = Scratch::new(shown.clone(), o.clone());
-    let plain: Vec<Node> = shown.layers.iter().map(|l| sc.prepared_art(l, false)).collect();
+    layers_show_transparency(&mut Scratch::new(shown.clone(), o.clone()), &shown.layers)
+}
+
+/// Whether `layers`, prepared in `sc`, show transparency that its options flatten. Art past the object
+/// limit counts: it stays as it is, with the transparency inside it unseen.
+pub(super) fn layers_show_transparency(sc: &mut Scratch, layers: &[Arc<Node>]) -> bool {
+    let plain: Vec<Node> = layers.iter().map(|l| sc.prepared_art(l, false)).collect();
+    if sc.live_refused {
+        return true;
+    }
     sc.prepare_patterns();
     sc.refresh_image_alpha();
     plain

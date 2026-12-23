@@ -348,7 +348,15 @@ impl Scratch {
         let xf = self.placed_xf;
         let effect_scale = effects::effect_reach(xf);
         let in_file = art_in_file(placed, xf, effect_scale);
-        let n = in_file.as_ref().unwrap_or(placed);
+        let moved = in_file.is_some();
+        // What the object's own mask draws is counted with the art around the object. The caller
+        // carries the mask and the object's effects from the placed object.
+        let unmasked = self.in_placed.then(|| {
+            let mut n = in_file.unwrap_or_else(|| placed.clone());
+            n.extras_mut().mask = None;
+            n
+        });
+        let n = unmasked.as_ref().unwrap_or(placed);
         let before = generation_refusals();
         let doc = &self.doc;
         let mut left = usize::try_from(self.symbol_nodes_left).unwrap_or(usize::MAX);
@@ -358,8 +366,7 @@ impl Scratch {
             let art = expanded_group_charged(n, hooks, &mut left);
             self.symbol_nodes_left = left as u64;
             let (mut art, _) = art.filter(|_| generation_refusals() == before)?;
-            if in_file.is_some() {
-                art.extras_mut().mask = None;
+            if moved {
                 effects::place_from_file(&mut art, xf, effect_scale);
             }
             return Some((art, BTreeSet::new()));
@@ -388,14 +395,12 @@ impl Scratch {
         self.doc.raise_next_id(next_id.get());
         self.symbol_nodes_left = left as u64;
         let (mut art, _) = art.filter(|_| generation_refusals() == before)?;
-        if in_file.is_some() || self.in_placed {
+        if self.in_placed {
             let place = |art: &mut Node| {
-                if in_file.is_some() {
+                if moved {
                     effects::place_from_file(art, xf, effect_scale);
                 }
             };
-            // The caller carries the live object's own mask and effects from the placed object.
-            art.extras_mut().mask = None;
             // Only an envelope draws the instances in the masks it bends. Those in other masks are
             // still there, in every copy and step.
             let mut left = self.symbol_nodes_left;
@@ -587,17 +592,24 @@ impl Scratch {
                 let effect_scale = effects::effect_reach(self.placed_xf);
                 let in_file = art_in_file(n, self.placed_xf, effect_scale);
                 let mut art = instance_group_as_drawn(&self.doc, in_file.as_ref().unwrap_or(n));
-                if in_file.is_some()
+                let mut own_mask = None;
+                if self.in_placed
                     && let Some(group) = &mut art
                 {
                     // The count below takes the art of the masks from the budget with the rest.
                     let mut left = self.symbol_nodes_left;
-                    // The instance's own mask is drawn already.
-                    let own_mask = group.extras_mut().mask.take();
+                    // What the instance's own mask draws is counted with the art around the instance.
+                    own_mask = group.extras_mut().mask.take();
+                    let undrawn = group.count_with_masks() as u64;
                     let xf = self.placed_xf;
-                    let masks_fit = self.draw_mask_art(group, &mut left, false, output, &|art| effects::place_from_file(art, xf, effect_scale));
-                    group.extras_mut().mask = own_mask;
-                    if !masks_fit {
+                    let masks_fit = self.draw_mask_art(group, &mut left, false, output, &|art| {
+                        if in_file.is_some() {
+                            effects::place_from_file(art, xf, effect_scale);
+                        }
+                    });
+                    let limit = self.symbol_nodes_left;
+                    // Art that fits without what its masks draw is past the limit because of them.
+                    if !masks_fit || undrawn <= limit && group.count_with_masks() as u64 > limit {
                         self.symbol_nodes_left = left;
                         self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
                         return n.clone();
@@ -609,15 +621,18 @@ impl Scratch {
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
                     fits
                 });
-                if in_file.is_some()
+                if self.in_placed
                     && let Some(group) = &mut made
                 {
-                    if self.preparing && !vectorcraft_doc::node::keeps_gradient_fit(self.placed_xf) && holds_visible_effects(group) {
-                        self.effects_follow_axes = true;
+                    if in_file.is_some() {
+                        if self.preparing && !vectorcraft_doc::node::keeps_gradient_fit(self.placed_xf) && holds_visible_effects(group) {
+                            self.effects_follow_axes = true;
+                        }
+                        effects::place_from_file(group, self.placed_xf, effect_scale);
+                        // The instance's own mask is already placed.
+                        own_mask = n.extras().mask.clone();
                     }
-                    effects::place_from_file(group, self.placed_xf, effect_scale);
-                    // The instance's own mask is already placed.
-                    group.extras_mut().mask = n.extras().mask.clone();
+                    group.extras_mut().mask = own_mask;
                 }
                 made
             }
@@ -2620,7 +2635,7 @@ mod tests {
         let xf = Affine::scale(2.0);
         effects::place_from_file(&mut envelope, xf, 2.0);
         let mut sc = Scratch::new(d, Default::default());
-        sc.placed_xf = xf;
+        (sc.placed_xf, sc.in_placed) = (xf, true);
         let budget = sc.symbol_nodes_left;
 
         let plain = sc.plain(&envelope);
@@ -2701,27 +2716,116 @@ mod tests {
             let id = place(&mut s, &path);
             s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
             s.execute("object.scale", &json!({"sx": 160})).unwrap();
-            let d = s.doc().unwrap().doc.with_placed_art().into_owned();
-            let n = d.node(id).unwrap().clone();
-            let mut sc = Scratch::new(d, Default::default());
+            let scaled = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let mut in_place = scaled.clone();
+            place_at_file_origin(&mut in_place, id);
+            for (d, placement) in [(scaled, "scaled"), (in_place, "at the file's place")] {
+                let what = format!("case {case}, in a symbol: {symbol}, {placement}");
+                let n = d.node(id).unwrap().clone();
+                if counts {
+                    // Output looks for transparency first, to tell whether there is anything to flatten.
+                    let mut sc = Scratch::new(d.clone(), Default::default());
+                    sc.symbol_nodes_left = 6;
+                    assert!(super::super::apply::layers_show_transparency(&mut sc, &d.layers), "{what}");
+                }
+                let mut sc = Scratch::new(d, Default::default());
+                let budget = sc.symbol_nodes_left;
 
-            let plain = sc.plain(&n);
+                let plain = sc.plain(&n);
 
-            let mut instances = 0;
-            vectorcraft_doc::swatches::walk_with_masks(&plain, &mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
-            assert_eq!(instances, usize::from(!counts), "case {case}, in a symbol: {symbol}");
-            assert!(!sc.live_refused && sc.outline_error.is_none());
+                assert_eq!(instances_with_masks(&plain), usize::from(!counts), "{what}");
+                assert!(!sc.live_refused && sc.outline_error.is_none(), "{what}");
+                let used = budget - sc.symbol_nodes_left;
 
-            // The mask draws 11 objects.
-            sc.symbol_nodes_left = 6;
-            sc.plain(&n);
-            assert_eq!(sc.live_refused, counts, "case {case}, in a symbol: {symbol}");
-            assert_eq!(sc.outline_error.take().map(|e| e.to_string()).as_deref(), counts.then_some(TOO_MANY_MASK_OBJECTS));
+                // The mask draws 11 objects. In a symbol it fits by itself where it is one object past the
+                // limit with the rest of the art.
+                for limit in std::iter::once(6).chain(counts.then(|| used - 1)) {
+                    sc.symbol_nodes_left = limit;
+                    sc.plain(&n);
+                    assert_eq!(std::mem::take(&mut sc.live_refused), counts, "{what}, limit {limit}");
+                    let error = sc.outline_error.take().map(|e| e.to_string());
+                    assert_eq!(error.as_deref(), counts.then_some(TOO_MANY_MASK_OBJECTS), "{what}, limit {limit}");
+                }
+            }
+        }
+    }
+
+    /// Give placed document `id` of `d` the transform that leaves its art at the coordinates in the file.
+    fn place_at_file_origin(d: &mut Document, id: NodeId) {
+        let NodeKind::PlacedDocument(p) = &mut d.node_mut(id).unwrap().kind else { panic!("a placed document") };
+        let frame = vectorcraft_doc::placed_document::read_cached(p).unwrap().frame;
+        (p.width, p.height, p.xf) = (frame.width(), frame.height(), Affine::translate(frame.origin().to_vec2()));
+        assert_eq!(p.art_xf(frame), Some(Affine::IDENTITY));
+    }
+
+    /// The number of symbol instances in `n`, in its opacity masks included.
+    fn instances_with_masks(n: &Node) -> usize {
+        let mut instances = 0;
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+        instances
+    }
+
+    /// A symbol instance in a placed file, or in the art of a symbol there, and a repeat have an opacity
+    /// mask of their own that shows 50 squares. The squares take from the object limit once.
+    #[test]
+    fn the_own_opacity_masks_of_objects_in_a_placed_file_count_once() {
+        use crate::tests_links::{Folder, place, session, write};
+        use vectorcraft_doc::{OpacityMask, RepeatKind, RepeatSpec, Symbol};
+
+        let dir = Folder::new("flatten-placed-own-mask");
+        for (case, object) in ["an instance", "an instance in a symbol", "a repeat"].into_iter().enumerate() {
+            let mut source = Document::new(100.0, 100.0);
+            let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+            let squares = (0..50).map(|_| Arc::new(black_square(&mut source, rect))).collect();
+            let many = Node::group(source.alloc_id(), squares);
+            source.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            let one = black_square(&mut source, rect);
+            source.symbols.push(Symbol { name: "One".into(), art: Arc::new(one), dynamic: false });
+            let mut art = instance(&mut source, "One");
+            if object == "a repeat" {
+                let mut spec = RepeatSpec::grid(vec![Arc::new(black_square(&mut source, rect))], 16.0, 0.0);
+                if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+                    (*rows, *cols) = (1, 2);
+                }
+                art = Node::new(source.alloc_id(), NodeKind::Repeat(spec));
+            }
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(&mut source, "Many"), true)));
+            if object == "an instance in a symbol" {
+                let holder = Node::group(source.alloc_id(), vec![Arc::new(art)]);
+                source.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(holder), dynamic: false });
+                art = instance(&mut source, "Holder");
+            }
+            source.insert(Some(source.layers[0].id), 0, art).unwrap();
+            let path = dir.file(&format!("source-{case}.vectorcraft"));
+            write(&path, &vectorcraft_format::save_file(&source));
+
+            let mut s = session();
+            let id = place(&mut s, &path);
+            let moved = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let mut in_place = moved.clone();
+            place_at_file_origin(&mut in_place, id);
+            for (d, placement) in [(moved, "moved"), (in_place, "at the file's place")] {
+                let what = format!("{object}, {placement}");
+                let n = d.node(id).unwrap().clone();
+                let mut sc = Scratch::new(d, Default::default());
+                let budget = sc.symbol_nodes_left;
+
+                let plain = sc.plain(&n);
+
+                assert_eq!(instances_with_masks(&plain), 0, "{what}");
+                let used = budget - sc.symbol_nodes_left;
+                assert!((50..100).contains(&used), "{what}: {used} objects");
+
+                sc.symbol_nodes_left = used;
+                assert_eq!(instances_with_masks(&sc.plain(&n)), 0, "{what}: the art fits the limit exactly");
+                assert!(!sc.live_refused && sc.outline_error.is_none(), "{what}");
+            }
         }
     }
 
     /// A placed file has a small opacity mask on the left page and one past the object limit on the
-    /// right page, on objects of the file, in the art of a symbol, and in that art bent by an envelope.
+    /// right page, on objects of the file, in the art of a symbol, also where the placement leaves the
+    /// file's coordinates as they are, and in that art bent by an envelope.
     /// The copies of a repeat, which share their ids, have one past the limit on each page.
     #[test]
     fn opacity_masks_past_the_object_limit_stop_only_the_pages_that_show_them() {
@@ -2729,7 +2833,7 @@ mod tests {
         use vectorcraft_doc::{OpacityMask, RepeatKind, RepeatSpec, Symbol};
 
         let dir = Folder::new("flatten-placed-mask-pages");
-        for what in ["objects", "a symbol", "an envelope", "a repeat"] {
+        for what in ["objects", "a symbol", "a symbol at the file's place", "an envelope", "a repeat"] {
             let mut source = Document::new(100.0, 100.0);
             let repeats = what == "a repeat";
             let masked = [("Many", 50, if repeats { -20.0 } else { 8.0 }), ("Few", 1, -20.0)].map(|(name, squares, x)| {
@@ -2763,7 +2867,12 @@ mod tests {
             // The placed page is centered on (200, 150).
             let mut s = session();
             let id = place(&mut s, &path);
-            let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let mut d = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let mut center = craft_geom::Vec2::new(200.0, 150.0);
+            if what == "a symbol at the file's place" {
+                place_at_file_origin(&mut d, id);
+                center = craft_geom::Vec2::new(50.0, 50.0);
+            }
             let n = d.node(id).unwrap().clone();
             let mut sc = Scratch::new(d.clone(), Default::default());
             let budget = sc.symbol_nodes_left;
@@ -2772,7 +2881,8 @@ mod tests {
             assert!(used > 50 && !sc.live_refused, "{what}: {used} objects");
 
             // The repeat has a copy of the mask with 50 squares on each page.
-            for (region, refused) in [(Rect::new(100.0, 50.0, 200.0, 250.0), false), (Rect::new(200.0, 50.0, 300.0, 250.0), !repeats)] {
+            for (region, refused) in [(Rect::new(-100.0, -100.0, 0.0, 100.0), false), (Rect::new(0.0, -100.0, 100.0, 100.0), !repeats)] {
+                let region = region + center;
                 let output = OutlineOutput::new(std::slice::from_ref(&region), &d, id);
                 if !refused {
                     let mut sc = Scratch::new(d.clone(), Default::default());
