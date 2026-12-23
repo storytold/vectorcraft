@@ -186,6 +186,23 @@ fn expand_appearance_keeps_a_path_whose_scaled_copies_stop_short() {
     refuses(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}), APPEARANCE_ERROR, "scaled copies");
 }
 
+/// The image of a Rasterize effect placed on each copy stops short with the copies, alone and
+/// after another Transform effect with copies.
+#[test]
+fn expand_appearance_keeps_a_path_whose_rasterized_copies_stop_short() {
+    let twice = Effect { id: "distort.transform".into(), params: json!({"moveV": 30, "copies": 1}), visible: true };
+    for (case, before) in [("one Transform", None), ("two Transforms", Some(twice))] {
+        let mut s = session();
+        let id = rect(&mut s, 20);
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "rasterize", "params": {}, "item": null})).unwrap();
+        if let Some(e) = before {
+            add_effect(&mut s, id, e);
+        }
+        add_effect(&mut s, id, copies_out_of_reach(json!({"copies": 400})));
+        refuses(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}), APPEARANCE_ERROR, case);
+    }
+}
+
 #[test]
 fn expand_appearance_warns_about_an_incomplete_effect_when_another_object_expands() {
     let mut s = session();

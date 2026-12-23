@@ -432,21 +432,28 @@ fn expand_rasterize_then_copying_transform_places_the_image_on_each_copy() {
     let (w, h, xf, png, _) = rasterized(od, od.node(made).unwrap());
     let about = |m: craft_geom::Affine| craft_geom::Affine::translate((70.5, 65.25)) * m * craft_geom::Affine::translate((-70.5, -65.25));
     let turn = |deg: f64| about(craft_geom::Affine::rotate(-deg.to_radians()));
+    let moved = |x: f64, y: f64| craft_geom::Affine::translate((x, y));
+    // The Transform effects, and the maps of the copies, the lowest first.
     let cases = [
-        (json!({"moveH": 50, "copies": 2}), [craft_geom::Affine::translate((100.0, 0.0)), craft_geom::Affine::translate((50.0, 0.0))]),
-        (json!({"rotate": 30, "copies": 2}), [turn(60.0), turn(30.0)]),
+        (json!([{"moveH": 50, "copies": 2}]), vec![moved(100.0, 0.0), moved(50.0, 0.0)]),
+        (json!([{"rotate": 30, "copies": 2}]), vec![turn(60.0), turn(30.0)]),
+        // The second effect copies the first one's copies.
+        (json!([{"moveH": 50, "copies": 1}, {"moveV": 60, "copies": 1}]), vec![moved(50.0, 60.0), moved(0.0, 60.0), moved(50.0, 0.0)]),
     ];
-    for (params, [lowest, middle]) in cases {
+    for (params, mut maps) in cases {
+        maps.push(craft_geom::Affine::IDENTITY);
         let mut s = session();
         let r = red_rectangle(&mut s);
         let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white", "addAround": 2});
         s.execute("effect.apply", &json!({"effect": "rasterize", "params": raster, "ids": [r.0]})).unwrap();
-        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": params.clone(), "ids": [r.0]})).unwrap();
+        for p in params.as_array().unwrap() {
+            s.execute("effect.apply", &json!({"effect": "distort.transform", "params": p, "ids": [r.0]})).unwrap();
+        }
         let check = |d: &Document, n: &vectorcraft_doc::Node, what: &str| {
             let NodeKind::Group { children, clip: false } = &n.kind else { panic!("{what} {params}: a group, {:?}", n.kind_label()) };
-            assert_eq!(children.len(), 3, "{what} {params}");
+            assert_eq!(children.len(), maps.len(), "{what} {params}");
             let mut keys = std::collections::HashSet::new();
-            for (c, map) in children.iter().zip([lowest, middle, craft_geom::Affine::IDENTITY]) {
+            for (c, map) in children.iter().zip(maps.iter().copied()) {
                 let (w2, h2, xf2, png2, _) = rasterized(d, c);
                 assert_eq!((w2, h2), (w, h), "{what} {params}");
                 assert!(png2 == png, "{what} {params}: the same pixels");
@@ -458,7 +465,7 @@ fn expand_rasterize_then_copying_transform_places_the_image_on_each_copy() {
                     keys.insert(im.key.clone());
                 }
             }
-            assert_eq!(keys.len(), 1, "{what} {params}: one image for the three placements");
+            assert_eq!(keys.len(), 1, "{what} {params}: one image for all the placements");
             let mut ids = std::collections::HashSet::new();
             n.walk(&mut |c| assert!(ids.insert(c.id), "{what} {params}: id {:?} twice", c.id));
         };

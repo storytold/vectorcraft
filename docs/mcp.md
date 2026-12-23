@@ -16983,6 +16983,9 @@ only visible raster effect still on that object, and makes an image of at most 6
 32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects onto
 those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
 so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
+When only Transform effects follow a path's or compound path's own Rasterize and they make copies without
+Random, Expand Appearance makes a group with the image in each copy's place, copies of copies included. The
+original and its copies take up to 1,001 places in all. Past that, Rasterize makes one image of all the copies.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
 object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
 40% object opacity becomes opaque black in the image and is drawn at 40% opacity. If the effect is on a group
