@@ -844,9 +844,16 @@ fn art_that_paints_nothing_past_the_plotter_range_gives_no_warning() {
 }
 
 /// An image on the region asked for past the plotter's range is left out with the warning that any
-/// image gives, alone, in a group and in a symbol. One off that region gives none.
+/// image gives, alone, in a group and in a symbol, and a path that shows only the white background
+/// of its Rasterize effect with the warning of raster effects. Off that region they give none.
 #[test]
-fn an_image_past_the_plotter_range_is_left_out_with_its_warning() {
+fn art_without_lines_past_the_plotter_range_is_left_out_with_its_warning() {
+    let backed = |x: f64| {
+        let mut n = Node::path(vectorcraft_doc::NodeId(900), rect(x, 20.0, x + 20.0, 30.0), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let params = serde_json::json!({"background": "white"});
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: vectorcraft_effects::RASTERIZE.into(), params, visible: true });
+        n
+    };
     let image = |x: f64| {
         let image = vectorcraft_doc::ImageObject {
             key: "raster-1".into(),
@@ -859,10 +866,11 @@ fn an_image_past_the_plotter_range_is_left_out_with_its_warning() {
         };
         Node::new(vectorcraft_doc::NodeId(900), NodeKind::Image(Box::new(image)))
     };
-    for (x, warnings) in [(690_000.0, &[IMAGES][..]), (700_100.0, &[])] {
-        let alone = doc_with(|_| vec![image(x)]);
-        let group = doc_with(|d| vec![Node::group(d.alloc_id(), vec![Arc::new(image(x))])]);
-        for (holder, d) in [("image", alone), ("group", group), ("symbol", symbol_doc(image(x), |_| {}))] {
+    let (on, off) = (690_000.0, 700_100.0);
+    for (art, x, warnings) in [(image(on), on, &[IMAGES][..]), (image(off), off, &[]), (backed(on), on, &[RASTER_FX]), (backed(off), off, &[])] {
+        let alone = doc_with(|_| vec![art.clone()]);
+        let group = doc_with(|d| vec![Node::group(d.alloc_id(), vec![Arc::new(art.clone())])]);
+        for (holder, d) in [("alone", alone), ("group", group), ("symbol", symbol_doc(art, |_| {}))] {
             let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
             assert_eq!(out.warnings, warnings, "{holder} at {x}");
             assert_eq!(text(&out), "IN;PU;SP0;", "{holder} at {x}");

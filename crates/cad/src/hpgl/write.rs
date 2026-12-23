@@ -685,27 +685,35 @@ impl<'a> Walk<'a> {
         if n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(MASKS);
         }
-        // Asked until the first warning: it can take the art of brushes.
+        self.note_raster_effects(n, true);
+        self.art(n);
+    }
+
+    /// Warn when raster effects of `n` that draw are left out, `drawn` saying whether its art draws
+    /// ([`vectorcraft_effects::raster_effects_draw`]). Asked until the first warning: it can take the
+    /// art of brushes.
+    fn note_raster_effects(&mut self, n: &Node, drawn: bool) {
         if !self.warnings.iter().any(|w| w == RASTER_FX)
-            && vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut self.look_left, &mut |path, st, left| {
+            && vectorcraft_effects::raster_effects_draw(self.doc, n, drawn, &mut self.look_left, &mut |path, st, left| {
                 self.brushes.art_along(self.doc, path, st, left)
             })
         {
             self.warn(RASTER_FX);
         }
-        self.art(n);
     }
 
     /// Does the art of `n`, which lies off the plotted region, draw a line on the region asked for past
     /// the plotter's range? The box of `n` can touch that region where nothing is drawn: fills and
     /// strokes can paint nothing, and [`Walk::type_reaches`] measures an object that holds type by a
     /// box that can be larger than its glyphs. So the art itself is walked, and [`Walk::add`] warns of
-    /// a line that crosses. The plot draws none of this art: the walk keeps no lines, and of its
-    /// warnings only those of images and inline graphics, which a plot leaves out anywhere. It spends
-    /// limits of its own. Art that a limit keeps it from walking counts as crossing.
+    /// a line that crosses. The plot draws none of this art, so the walk keeps no lines. When no line
+    /// crosses, the plot takes the walk's warnings of what shows without one: images, inline graphics
+    /// and the raster effects that draw where the art does not. The walk spends limits of its own. Art
+    /// that a limit keeps it from walking counts as crossing.
     fn art_past_range(&mut self, n: &Node) -> bool {
         if self.range_walking {
             // Inside such a walk, the art gives its warnings to that walk.
+            self.note_raster_effects(n, false);
             self.art(n);
             return false;
         }
@@ -713,17 +721,20 @@ impl<'a> Walk<'a> {
         self.swap_spent();
         let kept = std::mem::take(&mut self.warnings);
         let drawn = self.runs.len();
+        self.note_raster_effects(n, false);
         self.art(n);
         self.runs.truncate(drawn);
         let walked = std::mem::replace(&mut self.warnings, kept);
         self.swap_spent();
         self.range_walking = false;
-        for w in [IMAGES, INLINE_GRAPHICS] {
-            if walked.iter().any(|walked| walked == w) {
+        let warned = |w: &str| walked.iter().any(|walked| walked == w);
+        let crosses = [OUT_OF_RANGE, TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT].into_iter().any(warned);
+        if !crosses {
+            for w in [IMAGES, INLINE_GRAPHICS, RASTER_FX].into_iter().filter(|w| warned(w)) {
                 self.warn(w);
             }
         }
-        walked.iter().any(|w| [OUT_OF_RANGE, TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT].contains(&w.as_str()))
+        crosses
     }
 
     /// Exchange what the plot has spent of its limits with [`Walk::range_walks`].
