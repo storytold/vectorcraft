@@ -11078,10 +11078,11 @@ given, the copy takes that size, and with both it fits inside them. Regular hexa
 and circles pack at their diameter plus the gap. Another `content` scales the copies in cells that keep their spacing,
 so a lower one widens the gaps that show and a higher one narrows or overlaps them. A shape longer than a regular hexagon along its corners keeps a step of
 three quarters of its length plus the gap times √3/2. A gap no larger than minus the cell's width by row, or minus its height by
-column, is refused, and so is `hexGrid` with a different `spaceX`, `spaceY`, `shiftX` or `shiftY` or with
+column, is refused, and so is a `hexGrid` other than `none` with a different `spaceX`, `spaceY`, `shiftX` or `shiftY` or with
 `fixedTileCount: true`. `hexGap` needs a hex grid. With a hex grid on, a call without `hexGrid` that gives a different
 space or shift, or `fixedTileCount: true`, turns the hex grid off and keeps the other values, as the panel's fields and
-the on-canvas handles do. `hexGrid: "none"` keeps the spacing as it is. After a hex grid is turned
+the on-canvas handles do. `hexGrid: "none"` keeps the spacing as it is, apart from the
+spaces, shifts and `fixedTileCount` that the same call gives. After a hex grid is turned
 off, the cell still fits symbol instances by their artwork, so the copies keep their size. Turning, mirroring or evenly scaling the
 Repeater keeps the hex grid, and a stretch or skew turns it off. `copyRotation` leaves the cells of a hex grid as they
 are, so hexagons turned by anything but a multiple of 60 degrees no longer have even gaps.
