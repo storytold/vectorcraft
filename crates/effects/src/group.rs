@@ -22,6 +22,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft_geom::{FillRule, PathData, Rect, SubPath};
@@ -214,7 +215,7 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
             && matches!(art.kind, NodeKind::Group { .. });
         let inside = crate::needs_outline(n) || pieces;
         if inside {
-            clear_group_transparency(&mut art);
+            without_transparency(&mut art);
         }
         let first = out.len();
         leaves(doc, &art, hook, nodes, paint, out);
@@ -258,8 +259,9 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
                     }
                     paint.order.set(order);
                 }
-                // The members, and the group's own fills and strokes, are drawn inside its opacity
-                // and blend mode.
+                // The members and the group's paint are drawn together inside the opacity and blend
+                // mode of the group, so those are on the path and not on each fill and stroke, which
+                // would show the ones below through.
                 for l in out.iter_mut().skip(first) {
                     within(l, n);
                 }
@@ -284,7 +286,7 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
                     NodeKind::SymbolInstance { .. } => return,
                     _ => art,
                 };
-                clear_group_transparency(&mut art);
+                without_transparency(&mut art);
                 let first = out.len();
                 leaves(doc, &art, None, nodes, paint, out);
                 for l in out.iter_mut().skip(first) {
@@ -292,6 +294,15 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
                 }
             }
         }
+    }
+}
+
+/// `art`, a group or layer whose paths [`leaves`] draws inside the object it is the art of
+/// ([`within`]), without the opacity and blend mode it has from that object, which its paths would
+/// take twice. Any other art keeps its own.
+fn without_transparency(art: &mut Node) {
+    if is_container(art) {
+        (art.opacity, art.blend) = (1.0, BlendMode::Normal);
     }
 }
 
@@ -337,6 +348,22 @@ struct OwnShape {
     leaves: Vec<usize>,
 }
 
+/// A hash of every anchor and handle of `p`, by which [`add_own_paint`] looks a path up: equal paths
+/// have equal keys, and different ones rarely do.
+fn shape_key(p: &PathData) -> u64 {
+    let mut h = DefaultHasher::new();
+    for sp in &p.subpaths {
+        (sp.anchors.len(), sp.closed).hash(&mut h);
+        for a in sp.anchors.iter() {
+            for v in [a.p, a.h_in, a.h_out].iter().flat_map(|q| [q.x, q.y]) {
+                // Adding 0 makes a negative zero positive.
+                (v + 0.0).to_bits().hash(&mut h);
+            }
+        }
+    }
+    h.finish()
+}
+
 /// `members`, the [`leaves`] of the members of `n`, a group or layer with fills and strokes of its
 /// own, with those fills and strokes, back to front. They paint the shapes that the canvas paints
 /// with them ([`member_shapes`]): the members' own paths, before the members' geometry and
@@ -369,13 +396,6 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     const BELOW: u8 = 0;
     const CONTENTS: u8 = 1;
     const ABOVE: u8 = 2;
-    // Equal paths have equal keys: the number of anchors, and the first and last one.
-    fn key(p: &PathData) -> (usize, [u64; 4]) {
-        let first = p.subpaths.first().and_then(|sp| sp.anchors.first()).map_or((0.0, 0.0), |a| (a.p.x, a.p.y));
-        let last = p.subpaths.last().and_then(|sp| sp.anchors.last()).map_or((0.0, 0.0), |a| (a.p.x, a.p.y));
-        // Adding 0 makes a negative zero positive.
-        (p.subpaths.iter().map(|sp| sp.anchors.len()).sum(), [first.0, first.1, last.0, last.1].map(|v| (v + 0.0).to_bits()))
-    }
     let mut own = Appearance { items: n.appearance.items.clone(), contents_index: n.appearance.contents_index, ..Default::default() };
     if let Some(b) = crate::reshape::clip_bounds(n) {
         own.pin_gradients(b);
@@ -385,12 +405,12 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     let (below, above) = (painting(below), painting(above));
 
     let mut shapes: Vec<OwnShape> = vec![];
-    let mut by_key: HashMap<(usize, [u64; 4]), Vec<usize>> = HashMap::new();
+    let mut by_key: HashMap<u64, Vec<usize>> = HashMap::new();
     for (path, rule) in shapes_in(doc, n, Some(nodes)) {
         if path.is_empty() {
             continue;
         }
-        let same = by_key.entry(key(&path)).or_default();
+        let same = by_key.entry(shape_key(&path)).or_default();
         match same.iter().copied().find(|&i| shapes[i].rule == rule && shapes[i].path == path) {
             Some(i) => shapes[i].times += 1,
             None => {
@@ -401,7 +421,7 @@ fn add_own_paint(doc: Option<&Document>, n: &Node, members: Vec<(usize, Node)>, 
     }
     let shape_of = |shapes: &[OwnShape], l: &Node| -> Option<usize> {
         let (path, rule) = geometry(l)?;
-        by_key.get(&key(&path))?.iter().copied().find(|&i| shapes[i].rule == rule && shapes[i].path == path)
+        by_key.get(&shape_key(&path))?.iter().copied().find(|&i| shapes[i].rule == rule && shapes[i].path == path)
     };
     let mut stack: Vec<Stacked> = Vec::with_capacity(members.len());
     for (order, mut l) in members {
@@ -536,14 +556,6 @@ fn shades(item: &AppearanceItem) -> bool {
     paints(item) && crate::raster_effects(item.effects()).iter().any(|fx| fx.mode().is_some_and(|m| m != BlendMode::Normal))
 }
 
-/// Give `art`, the art of an object whose opacity and blend mode [`leaves`] puts on each path of it,
-/// none of its own when it is a group, so that they are not applied twice.
-fn clear_group_transparency(art: &mut Node) {
-    if is_container(art) {
-        (art.opacity, art.blend) = (1.0, BlendMode::Normal);
-    }
-}
-
 /// `l` drawn inside a group of `opacity` and `blend`: its opacity multiplied by `opacity`, and
 /// `blend` when it is not Normal.
 fn drawn_in(l: &mut Node, opacity: f32, blend: BlendMode) {
@@ -567,49 +579,47 @@ fn item_drawn_in(item: &mut AppearanceItem, opacity: f32, blend: BlendMode) {
 
 /// Give `l`, one of the shapes a group or compound shape takes part as, the group's fills and
 /// strokes `below` and `above` the ones `l` has of its own that paint. The opacity and blend mode of
-/// `l` move onto its own fills and strokes, since the group's are not drawn with them, and a fill
-/// that another one hides goes, so that it does not show through. When `l` isolates its blending,
-/// its own get Normal mode where art below `l` can show through, since one path cannot isolate them
-/// alone: only a fill above an opaque solid fill of `l`, both without effects, keeps its mode. Their
-/// raster effects keep the blend modes of their own.
+/// `l` move onto its own fills and strokes, since the group's are not drawn with them. A fill that
+/// one in front of it hides ([`hides_fills_below`]) is left out then, or it would show through. When
+/// `l` isolates its blending, its own get Normal mode where art below `l` can show through, since one
+/// path cannot isolate them alone: only a fill above an opaque solid fill, both without visible
+/// effects, keeps its mode, when `l` is opaque in Normal mode. Their raster effects keep the blend
+/// modes of their own.
 fn add_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
     let mut own = std::mem::take(&mut l.appearance.items);
     own.retain(paints);
-    if (l.opacity < 1.0 || l.blend != BlendMode::Normal)
-        && let Some(top) = own.iter().rposition(hides_fills)
-    {
-        let mut at = 0..;
-        own.retain(|i| at.next() >= Some(top) || !i.is_fill() || !i.effects().is_empty());
-    }
-    let isolated = std::mem::take(&mut l.isolate);
-    let mut covered = false;
-    for i in &mut own {
-        if isolated {
-            match i {
-                AppearanceItem::Fill(f) => {
-                    let whole = f.effects.is_empty();
-                    if !(covered && whole) {
-                        f.blend = BlendMode::Normal;
-                    }
-                    covered |= l.opacity >= 1.0 && hides_fills(i);
-                }
-                AppearanceItem::Stroke(s) => s.blend = BlendMode::Normal,
+    if std::mem::take(&mut l.isolate) {
+        let mut covered = false;
+        for i in &mut own {
+            if !(covered && is_plain_fill(i)) {
+                in_normal_mode(i);
             }
+            covered |= (l.opacity, l.blend) == (1.0, BlendMode::Normal) && hides_fills_below(i);
         }
+    }
+    // After the modes above: a fill that is in Normal mode now hides those below it.
+    if (l.opacity, l.blend) != (1.0, BlendMode::Normal)
+        && let Some(front) = own.iter().rposition(hides_fills_below)
+    {
+        own = own.into_iter().enumerate().filter(|(at, i)| *at >= front || !is_plain_fill(i)).map(|(_, i)| i).collect();
+    }
+    for i in &mut own {
         item_drawn_in(i, l.opacity, l.blend);
     }
     (l.opacity, l.blend) = (1.0, BlendMode::Normal);
     l.appearance.items = below.iter().cloned().chain(own).chain(above.iter().cloned()).collect();
 }
 
-/// Is `item` an opaque solid fill in Normal mode, without effects or overprint? It hides the fills
-/// without effects below it on the same path.
-fn hides_fills(item: &AppearanceItem) -> bool {
-    matches!(item, AppearanceItem::Fill(f) if f.effects.is_empty()
-        && f.opacity >= 1.0
-        && f.blend == BlendMode::Normal
-        && !f.overprint
-        && matches!(f.paint, Paint::Solid { .. }))
+/// Is `item` a fill without visible effects, which paints just the inside of its path?
+fn is_plain_fill(item: &AppearanceItem) -> bool {
+    item.is_fill() && item.effects().iter().all(|e| !e.visible)
+}
+
+/// Is `item` a fill that covers the plain fills ([`is_plain_fill`]) behind it on the same path: one of
+/// an opaque solid color in Normal mode, without visible effects or overprint?
+fn hides_fills_below(item: &AppearanceItem) -> bool {
+    let AppearanceItem::Fill(f) = item else { return false };
+    is_plain_fill(item) && !f.overprint && f.opacity == 1.0 && f.blend == BlendMode::Normal && matches!(f.paint, Paint::Solid { .. })
 }
 
 /// [`add_paint`] with the fills and strokes `below` and `above` of a nested group. For a mix
@@ -1146,7 +1156,33 @@ fn styled(src: &Node, path: PathData, outline: bool) -> Node {
     let mut n = Node::path(src.id, path, appearance);
     // An outline has no effects of `src` to isolate.
     (n.opacity, n.blend, n.isolate) = (src.opacity, src.blend, src.isolate && (!outline || n.blends_through()));
+    if n.isolate {
+        isolate_in_paint(&mut n);
+    }
     n
+}
+
+/// Give the fill or stroke of `n`, a path that isolates its blending, Normal mode in place of the
+/// isolation when it is the only one that paints and has no visible effects, overprint or brush.
+/// Nothing inside `n` is below it, so it looks the same, and the canvas draws no offscreen picture
+/// for each piece of an operation.
+fn isolate_in_paint(n: &mut Node) {
+    let mut painting = n.appearance.items.iter_mut().filter(|i| paints(i));
+    let (Some(item), None) = (painting.next(), painting.next()) else { return };
+    let brush = matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
+    if brush || item.overprint() || item.effects().iter().any(|e| e.visible) {
+        return;
+    }
+    in_normal_mode(item);
+    n.isolate = false;
+}
+
+/// Set the blend mode of the fill or stroke `item` to Normal.
+fn in_normal_mode(item: &mut AppearanceItem) {
+    match item {
+        AppearanceItem::Fill(f) => f.blend = BlendMode::Normal,
+        AppearanceItem::Stroke(s) => s.blend = BlendMode::Normal,
+    }
 }
 
 /// Most segments a live Pathfinder effect takes in, as for the Shape Builder.
