@@ -666,7 +666,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- Ctrl/Cmd while dragging a smooth anchor with the Pen gives it collinear handles of unequal length;
+- Ctrl/Cmd while dragging a smooth anchor with the Pen gives it collinear handles of unequal length: written in the open pull request [#4259](https://github.com/storytold/vectorcraft/pull/4259), not in `main` yet;
 
 - the Shaper construction widget is done;
 
@@ -753,7 +753,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- the Eyedropper's Sampling Ring previews the sampled color while Shift is held;
+- the Eyedropper's Sampling Ring previews the sampled color while Shift is held: written in the open pull request [#1934](https://github.com/storytold/vectorcraft/pull/1934), not in `main` yet;
 
 - Picker Lab entry, picker libraries and Assign-row menus complete the deferred #4028 UI paths (#8031);
 
@@ -853,11 +853,11 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - the Middle Eastern & South Asian and Standard composers are done per paragraph (#4935);
 
-- new type takes the font, style and size last set on a selection;
+- new type takes the font, style and size last set on a selection: written in the open pull request [#2057](https://github.com/storytold/vectorcraft/pull/2057), not in `main` yet;
 
-- an area type frame edits as a path: direction handles, live corners, and anchors added or removed with the Pen;
+- an area type frame edits as a path: direction handles, live corners, and anchors added or removed with the Pen: written in the open pull request [#11453](https://github.com/storytold/vectorcraft/pull/11453), not in `main` yet;
 
-- type on a path has the Gravity effect and keeps joined Arabic words whole;
+- type on a path has the Gravity effect; pointing each glyph at the path's center and keeping joined Arabic words whole are written in the open pull request [#4879](https://github.com/storytold/vectorcraft/pull/4879), not in `main` yet;
 
 - keeping font sizes when a group is scaled is a request, not a documented feature, and is not counted;
 
@@ -975,7 +975,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- the Image Trace panel previews a selected image before it is traced on the desktop;
+- the Image Trace panel previews a selected image before it is traced on the desktop: written in the open pull request [#10319](https://github.com/storytold/vectorcraft/pull/10319), not in `main` yet;
 
 - Image Trace details (Create Object Mosaic is done; junction-returning piece survival has source-generated regressions in `image-trace-quality.md`; simpler contour walk, identical output; an edge's sub-pixel shift is the same from either side; notches read only their own piece; collapsed loops keep few segments, so Paths is monotone on the code-drawn sweep; large images trace with a warning or are downsampled, and images beyond the size and decode limits in `crates/trace/src/raster.rs` are rejected; Auto Color keeps rare distinct colors in coherent regions when the Automatic palette classifies the image as flat artwork);
 
@@ -1029,7 +1029,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- the built-in base materials and the material catalog are done, and the 3D and Materials panel deletes a mapped graphic with Delete Graphic;
+- the built-in base materials and the material catalog are done; Delete Graphic, which removes a graphic from the 3D and Materials panel, is written in the open pull request [#14031](https://github.com/storytold/vectorcraft/pull/14031), not in `main` yet (there, Remove Graphic takes a mapped graphic off the object);
 
 - Turntable is counted under [Generative AI](#parity-area-generative-ai-text-to-vector-generative-recolor-shape-fill-concept-to-vector-prompt-to-edit-rewrite-text);
 
@@ -1089,7 +1089,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - history prunes removed indices while preserving valid multiselection;
 
-- managing artboards from the canvas is done: artboard locking and colors (#2532, #2403), Layers row menus, blend spine row menus and guide row menus, click-to-fit objects (#1227), and resizing an artboard by dragging anywhere on its edge;
+- managing artboards from the canvas is done: artboard locking and colors (#2532, #2403), Layers row menus, blend spine row menus and guide row menus, and click-to-fit objects (#1227); resizing an artboard by dragging anywhere on its edge is written in the open pull request [#11626](https://github.com/storytold/vectorcraft/pull/11626), not in `main` yet, where a drag starts at one of the eight handles;
 
 - estimated;
 
@@ -1115,7 +1115,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- the drawing area is bounded at 16,383 pt (about 227 in) on a side;
+- a drawing area bounded at 16,383 pt (about 227 in) on a side is written in the open pull request [#2295](https://github.com/storytold/vectorcraft/pull/2295), not in `main` yet, where coordinates reach 4,000,000 pt from the origin, or 1,000,000,000 pt on an infinite canvas;
 
 - estimated;
 
@@ -1151,13 +1151,13 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- AVIF images open and place in native builds (the web app refuses them);
+- AVIF images open and place in native builds (the web app refuses them): written in the open pull request [#14072](https://github.com/storytold/vectorcraft/pull/14072), not in `main` yet;
 
-- the spot channels of opaque 8-bit RGB, grayscale and CMYK PSD and PSB files are kept;
+- the spot channels of opaque 8-bit RGB, grayscale and CMYK PSD and PSB files are kept: written in the open pull request [#11014](https://github.com/storytold/vectorcraft/pull/11014), not in `main` yet;
 
-- `.ai` saves can write the editing copy in the form of version 14;
+- `.ai` saves can write the editing copy in the form of version 14: written in the open pull request [#14025](https://github.com/storytold/vectorcraft/pull/14025), not in `main` yet;
 
-- `.ai` and EPS files open with simple Pattern brushes in the Brushes panel, and with Gaussian Blur, gradient strokes in art styles, and groups with their own fill or stroke live;
+- `.ai` and EPS files open with simple Pattern brushes in the Brushes panel, and with Gaussian Blur on objects other than type, gradient strokes in art styles, and groups with their own fill or stroke live: written in the open pull requests [#6009](https://github.com/storytold/vectorcraft/pull/6009), [#6071](https://github.com/storytold/vectorcraft/pull/6071), [#6063](https://github.com/storytold/vectorcraft/pull/6063) and [#6059](https://github.com/storytold/vectorcraft/pull/6059), not in `main` yet, which leaves Pattern brushes out with a note and opens the others as their drawn look;
 
 - faults reported in the issue tracker, such as a wrong layer structure in some `.ai` files (#951), do not lower the score;
 
@@ -1277,7 +1277,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- the Assets tab of Export for Screens holds 3D assets and exports them as mesh files with the pictures;
+- the Assets tab of Export for Screens holds 3D assets and exports them as mesh files with the pictures: written in the open pull request [#14035](https://github.com/storytold/vectorcraft/pull/14035), not in `main` yet, where the tab leaves them out and the Asset Export panel exports them;
 
 - TIFF choices and settings are implemented;
 
@@ -1437,7 +1437,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Assessment basis**
 
-- library items are colors, gradients, patterns, character styles, paragraph styles and graphics, and stored colors can be edited and renamed;
+- library items are colors, gradients, patterns, character styles, paragraph styles and graphics; Edit… and Rename… for stored colors in the panel are written in the open pull request [#12625](https://github.com/storytold/vectorcraft/pull/12625), not in `main` yet;
 
 - shared cloud libraries are left out by design and are not counted as a gap;
 
