@@ -476,6 +476,127 @@ fn a_pattern_item_defines_its_pattern_in_a_new_document() {
     assert_eq!(s.doc().unwrap().doc.patterns.len(), 2);
 }
 
+/// A library holding pattern "Dots", whose tile is painted with pattern "Checks", renamed `name` →
+/// the library, with the document that defines both patterns open.
+fn renamed_dots(s: &mut Session, name: &str) -> String {
+    let lib = run(s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    let square = run(s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 6, "height": 6}))["id"].clone();
+    make_pattern(s, &square, "Checks");
+    let dot = run(s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    run(s, "paint.setFill", json!({"swatch": "Checks", "ids": [dot]}));
+    make_pattern(s, &dot, "Dots");
+    run(s, "library.add", json!({"library": lib, "kind": "fillPattern", "swatch": "Dots"}));
+    run(s, "library.renameItem", json!({"library": lib, "kind": "fillPattern", "item": "Dots", "name": name}));
+    lib
+}
+
+/// The document's pattern names, in name order.
+fn pattern_names(s: &Session) -> Vec<String> {
+    let mut names: Vec<String> = s.doc().unwrap().doc.patterns.iter().map(|p| p.name.clone()).collect();
+    names.sort();
+    names
+}
+
+/// The pattern the fill of the first object of `pattern`'s tile paints with.
+fn tile_pattern(s: &Session, pattern: &str) -> String {
+    match s.doc().unwrap().doc.pattern(pattern).unwrap().art[0].appearance.fill_paint() {
+        vectorcraft_color::Paint::Pattern { pattern, .. } => pattern,
+        p => panic!("the tile is not painted with a pattern: {p:?}"),
+    }
+}
+
+/// A renamed pattern item comes into a new document under its new name, its swatch too, in one
+/// undo step, and is reused the next time; the document it was added from, which holds the pattern
+/// under its first name, keeps using that one.
+#[test]
+fn a_renamed_pattern_item_comes_in_under_its_new_name() {
+    let mut s = session();
+    let lib = renamed_dots(&mut s, "Spots");
+    let item = json!({"library": lib, "kind": "fillPattern", "item": "Spots"});
+    let b = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 40, "height": 40}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [b]}));
+    assert_eq!(run(&mut s, "library.use", item.clone())["pattern"], "Dots", "the pattern there is reused");
+    assert_eq!(pattern_names(&s), ["Checks", "Dots"]);
+
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    let c = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 80}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [c]}));
+    let undo = s.doc().unwrap().history.undo.len();
+    assert_eq!(run(&mut s, "library.use", item.clone())["pattern"], "Spots");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    assert_eq!(pattern_names(&s), ["Checks", "Spots"]);
+    let doc = &s.doc().unwrap().doc;
+    assert!(doc.swatch("Spots").is_some() && doc.swatch("Dots").is_none(), "its swatch has the new name");
+    assert!(matches!(paint_of(&s, &c, false), vectorcraft_color::Paint::Pattern { ref pattern, .. } if pattern == "Spots"));
+    assert_eq!(tile_pattern(&s, "Spots"), "Checks");
+    assert_eq!(run(&mut s, "library.use", item)["pattern"], "Spots");
+    assert_eq!(pattern_names(&s), ["Checks", "Spots"], "used again, the pattern is reused");
+
+    // Added back, it is the item the library has; another pattern is a new item.
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillPattern", "swatch": "Spots"}));
+    assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Spots"), Some(true)));
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillPattern", "swatch": "Checks"}));
+    assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Checks"), Some(false)));
+
+    // Renamed once more, the item still uses the pattern it brought before.
+    run(&mut s, "library.renameItem", json!({"library": lib, "kind": "fillPattern", "item": "Spots", "name": "Blobs"}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": "Blobs"}));
+    assert_eq!(r["pattern"], "Spots");
+    assert_eq!(pattern_names(&s), ["Checks", "Spots"]);
+}
+
+/// An item of a library file whose document also holds a pattern nothing paints with, under the
+/// item's name, paints with its own pattern, which comes in under a numbered name.
+#[test]
+fn a_pattern_item_is_not_mixed_up_with_an_unused_pattern_of_its_name() {
+    let mut s = session();
+    let id = renamed_dots(&mut s, "Spots");
+    let mut lib = s.libraries.get(&id).unwrap().clone();
+    let item = &mut lib.patterns[0];
+    let mut doc = vectorcraft_format::load(&vectorcraft_format::base64_decode(&item.data).unwrap()).unwrap();
+    doc.patterns.push(vectorcraft_doc::PatternDef::new("Spots", vec![]));
+    item.data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
+    let r = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}));
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    let r = run(&mut s, "library.use", json!({"library": r["id"], "kind": "fillPattern", "item": "Spots"}));
+    assert_eq!(r["pattern"], "Spots 2");
+    assert_eq!(pattern_names(&s), ["Checks", "Spots 2"]);
+    assert_eq!(tile_pattern(&s, "Spots 2"), "Checks");
+}
+
+/// A pattern item renamed to the name of a swatch every new document has keeps that name in a
+/// document without the swatch, and gets a number in one with it.
+#[test]
+fn a_pattern_item_named_like_a_default_swatch_keeps_its_name_where_it_is_free() {
+    let mut s = session();
+    let lib = renamed_dots(&mut s, "Sand");
+    for (free, want) in [(true, "Sand"), (false, "Sand 2")] {
+        run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+        assert!(s.doc().unwrap().doc.swatch("Sand").is_some(), "a new document has the swatch");
+        if free {
+            run(&mut s, "swatch.delete", json!({"names": ["Sand"]}));
+        }
+        let r = run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": "Sand"}));
+        assert_eq!(r["pattern"], want);
+        assert_eq!(pattern_names(&s), ["Checks", want]);
+    }
+}
+
+/// A pattern item renamed to the name of a pattern its own tile is painted with comes in under a
+/// numbered name, and its tile keeps that pattern.
+#[test]
+fn a_pattern_item_named_like_the_pattern_in_its_tile_gets_a_number() {
+    let mut s = session();
+    let lib = renamed_dots(&mut s, "Checks");
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    let c = run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 80}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [c]}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": "Checks"}));
+    assert_eq!(r["pattern"], "Checks 2");
+    assert_eq!(pattern_names(&s), ["Checks", "Checks 2"]);
+    assert_eq!(tile_pattern(&s, "Checks 2"), "Checks");
+}
+
 /// A pattern used in a document that already holds it paints with the pattern even when a color
 /// swatch there has the pattern's name (an imported SVG pattern can be named `White`).
 #[test]

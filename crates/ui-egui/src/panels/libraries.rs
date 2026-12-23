@@ -721,7 +721,7 @@ impl<'a> View<'a> {
     /// The context menu of `item`, hanging from its collection: Place for a graphic; Apply
     /// Character Style (with type selected) and Add to Character Styles (the document's, not
     /// applied) for a character style; Move to Group (No Group, the library's groups, New Group…);
-    /// Rename… for a character style; and Delete.
+    /// Rename… for every kind but a color; and Delete.
     fn item_menu(&self, ui: &mut Ui, opener: &Response, item: &Shown<'_>, acts: &RefCell<Vec<Act>>) {
         let (kind, key) = (item.kind, item.key);
         let this = json!({ "kind": kind_param(kind), "item": key });
@@ -753,7 +753,7 @@ impl<'a> View<'a> {
                     act = Some(Act::NewGroup(json!([this.clone()])));
                 }
             });
-            if kind == ItemKind::CharStyle && MenuItem::new(tl!("Rename…")).show(ui).ran {
+            if kind != ItemKind::Color && MenuItem::new(tl!("Rename…")).show(ui).ran {
                 act = Some(Act::RenameItem(kind, key.to_string()));
             }
             if MenuItem::new(tl!("Delete")).show(ui).ran {
@@ -957,6 +957,10 @@ fn paint_gradient(cx: &ContentPainterCx<'_>, rect: Rect, paint: &GradientPaint) 
 /// The largest side of a graphic or pattern thumbnail, in pixels.
 const MAX_THUMB_PX: u32 = 256;
 
+/// How many base64 characters at the end of a PNG hold its closing chunk (12 bytes) and, before it,
+/// the checksums of its pixels and of the chunk they are in (4 bytes each).
+const PNG_END: usize = 32;
+
 /// A graphic's or pattern's thumbnail: the library, the item's kind and key, and the side in pixels
 /// it is asked at, so a tile and a row of the same item each keep their own picture.
 type GraphicThumb = (String, String, u32);
@@ -967,9 +971,11 @@ struct GraphicPicture<'a> {
 }
 
 impl ThumbSource<GraphicThumb> for GraphicPicture<'_> {
-    /// A changed item has another thumbnail length.
+    /// The PNG's length and its last characters, which hold the checksums of its pixels: a pattern
+    /// that takes the name of another shows its own picture, also when the two PNGs are as long.
     fn revision(&self, _: &GraphicThumb, _: &ThumbRequest) -> Revision {
-        Revision::of(&self.png.len())
+        let png = self.png.as_bytes();
+        Revision::of(&(png.len(), png.get(png.len().saturating_sub(PNG_END)..)))
     }
 
     /// Decoded on the UI thread, which the store limits to a few decodes a pass.

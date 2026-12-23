@@ -904,7 +904,7 @@ fn swatch_name_clash(d: &Document, old: &str, new: &str) -> bool {
 
 /// Rename a pattern in swatches, paints and the edit record. Of the swatches named `old`, only the
 /// pattern's own take the new name. The paints are renamed wherever [`forget_pattern`] clears them.
-fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
+pub(crate) fn rename_pattern_uses(d: &mut Document, old: &str, new: &str) {
     for sw in d.swatches_iter_mut() {
         if sw.name == old && pattern_name(&sw.paint).is_some_and(|p| p == old) {
             sw.name = new.to_string();

@@ -195,6 +195,30 @@ pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved
     Some((imported_name(&imported, name), took))
 }
 
+/// Name pattern `old` of `d`, and what paints with it, `new`, a name no other pattern of `d` has.
+pub(crate) fn rename_pattern(d: &mut Document, old: &str, new: &str) {
+    if let Some(def) = d.pattern_mut(old) {
+        def.name = new.to_string();
+    }
+    super::patterncmds::rename_pattern_uses(d, old, new);
+}
+
+/// Whether pattern `held` of `d` is pattern `name` of `lib`, whatever ids the objects of each have:
+/// importing it into `d` under the name `held` uses that pattern, adds nothing and merges no color.
+pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &str) -> bool {
+    let (Some(ours), Some(def)) = (d.pattern(held), lib.pattern(name)) else { return false };
+    let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
+    if ours.art.len() != def.art.len() || bare(ours) != bare(def) || (held != name && lib.pattern(held).is_some()) {
+        return false;
+    }
+    let mut lib = lib.clone();
+    if held != name {
+        rename_pattern(&mut lib, name, held);
+    }
+    probe_import(d, &lib, held, &gather(&lib, held), &Reserved::default())
+        .is_ok_and(|(_, _, imported)| imported.added == 0 && imported.merged == 0 && imported_name(&imported, held) == held)
+}
+
 /// Whether `d` has a pattern that importing pattern `name` of `lib` can reuse: one under that name
 /// or a numbered copy of it with the same tile options and as many art objects.
 pub(crate) fn has_candidate(d: &Document, lib: &Document, name: &str) -> bool {
