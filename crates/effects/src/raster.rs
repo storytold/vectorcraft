@@ -837,6 +837,12 @@ impl LaterGroups {
         }
         LaterGroups(was)
     }
+
+    /// [`Self::enter`] for `fx`, visible effects picked from such an object's list, in order.
+    pub(crate) fn enter_listed(fx: &[&Effect]) -> Self {
+        let transforms: Vec<Effect> = fx.iter().copied().filter(|e| e.id == "distort.transform").cloned().collect();
+        Self::enter(&transforms)
+    }
 }
 
 impl Drop for LaterGroups {

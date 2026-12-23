@@ -1130,7 +1130,7 @@ fn a_live_members_light_is_rounded_for_the_nested_objects_around_it() {
         found
     };
     let plain = light(in_group(lit(Node::group(NodeId(20), vec![Arc::new(square_at_100())]))));
-    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(plain, ["topLeft"], "60° counterclockwise from the top");
     assert_eq!(light(in_group(lit(blend_of_squares()))), plain, "in a group");
     assert_eq!(light(in_repeat(lit(blend_of_squares()))), plain, "in a repeat");
 }
@@ -1164,8 +1164,55 @@ fn the_light_of_type_in_a_live_member_is_rounded_for_the_members_transform() {
         found
     };
     let plain = light(Node::group(NodeId(20), vec![text()]));
-    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(plain, ["topLeft"], "60° counterclockwise from the top");
     assert_eq!(light(Node::new(NodeId(20), NodeKind::Repeat(grid))), plain);
+}
+
+/// The light directions of the Rough Pastels effects in `n`.
+fn pastel_lights(n: &Node) -> Vec<serde_json::Value> {
+    let mut found = vec![];
+    n.walk(&mut |n| {
+        for e in n.appearance.effects.iter().filter(|e| e.id == "artistic.roughPastels") {
+            found.push(e.params["lightDirection"].clone());
+        }
+    });
+    found
+}
+
+/// Two turns of 30° that a member's light goes through are rounded once, to Top Left, in the art of
+/// a symbol instance and in the art a Pathfinder operation takes from a group or an instance, and
+/// also when one group makes both turns.
+#[test]
+fn a_members_light_is_rounded_once_for_two_turns() {
+    let turned = || effect("distort.transform", serde_json::json!({"rotate": 30}));
+    let lit = || with_effect(square_at_100(), effect("artistic.roughPastels", serde_json::json!({"lightDirection": "top"})));
+    let art = Node::group(NodeId(20), vec![Arc::new(with_effect(lit(), turned()))]);
+    let instance = with_effect(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY }), turned());
+    let drawn = crate::reshape(None, &instance, Some(&art)).unwrap();
+    assert_eq!(pastel_lights(&drawn), ["topLeft"], "a symbol instance");
+    let group = with_effect(art.clone(), turned());
+    assert_eq!(pastel_lights(&shape_art(None, &group, None).unwrap()), ["topLeft"], "the shape of a group");
+    let hook = move |_: &Node| Some(art.clone());
+    assert_eq!(pastel_lights(&shape_art(None, &instance, Some(&hook)).unwrap()), ["topLeft"], "the shape of an instance");
+    let twice = with_effect(with_effect(Node::group(NodeId(21), vec![Arc::new(lit())]), turned()), turned());
+    assert_eq!(pastel_lights(&evaluate_container(None, &twice).unwrap()), ["topLeft"], "one group");
+}
+
+/// The light of what a distorted Repeater copies is rounded once for the turn of the boundary's
+/// effects and that of the Repeater's own.
+#[test]
+fn the_light_in_a_distorted_repeater_is_rounded_once() {
+    let turned = || effect("distort.transform", serde_json::json!({"rotate": 30}));
+    let square = |id, side| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+    let lit = with_effect(square(31, 10.0), effect("artistic.roughPastels", serde_json::json!({"lightDirection": "top"})));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(lit)], Arc::new(square(32, 100.0)));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects: vec![turned()] }));
+    let repeater = with_effect(Node::new(NodeId(30), NodeKind::Repeat(spec)), turned());
+    let lights = pastel_lights(&crate::reshape(None, &repeater, None).unwrap());
+    assert!(!lights.is_empty());
+    assert!(lights.iter().all(|light| light == "topLeft"), "{lights:?}");
 }
 
 /// A 3D effect on a live object other than a blend draws nothing on its own, so the art of that

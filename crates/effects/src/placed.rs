@@ -232,8 +232,11 @@ fn members_as_art(
         if art.children().is_some_and(Vec::is_empty) || !nodes.charge_with_masks(&art) {
             return;
         }
+        // The raster effects in the art still go through the effects it keeps.
+        let later = crate::reshape::later_effects_of(&art);
         crate::group::members_as_drawn(Some(doc), &mut art);
         members_as_art(doc, &mut art, outline, nodes, shown, (depth + 1, knockout));
+        drop(later);
         *n = art;
     } else if let Some(children) = n.children_mut() {
         for (i, c) in children.iter_mut().enumerate().filter(|(_, c)| c.visible) {
