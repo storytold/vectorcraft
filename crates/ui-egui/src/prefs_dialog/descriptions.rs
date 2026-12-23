@@ -171,6 +171,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardUpdateWhileDragging",
         "With Fade Region Outside Artboard on, the area outside the artboards stays dark while you drag with the Artboard tool.",
     ),
+    (
+        "artboardsPanelSelectsTool",
+        "Clicking an unlocked artboard's row in the Artboards panel also chooses the Artboard tool; off, the click only makes the artboard active.",
+    ),
     // Type
     (
         "typeSizeIncrement",

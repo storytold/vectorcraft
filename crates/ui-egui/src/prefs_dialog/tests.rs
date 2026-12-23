@@ -2835,6 +2835,7 @@ fn search_finds_settings_by_section_title_and_other_words() {
         ("undo", "Performance", "historyStates"),
         ("Panels and Tools", "User Interface", "__taskBar"),
         ("Artboards", "General", "moveLockedWithArtboard"),
+        ("Artboards", "General", "artboardsPanelSelectsTool"),
     ] {
         let hits = found(&mut a, query);
         assert!(hits.contains(&(page.into(), key.into())), "{query}: {hits:?}");
