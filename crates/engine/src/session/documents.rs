@@ -295,6 +295,13 @@ impl Session {
         self.active
     }
 
+    /// The index of the open document whose own file ([`DocState::path`]) `is_file` accepts: the
+    /// active document when it is one of them, else the first.
+    pub fn index_of_file(&self, is_file: impl Fn(&str) -> bool) -> Option<usize> {
+        let from_file = |st: &DocState| st.path.as_deref().is_some_and(&is_file);
+        self.active.filter(|&i| self.docs.get(i).is_some_and(from_file)).or_else(|| self.docs.iter().position(from_file))
+    }
+
     pub fn active(&self) -> Option<&DocState> {
         self.active.and_then(|i| self.docs.get(i))
     }
