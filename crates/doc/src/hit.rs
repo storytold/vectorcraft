@@ -4240,10 +4240,10 @@ pub fn symbol_part_outline_in_view(doc: &Document, inst: &Node, path: &[u32], op
 }
 
 /// `limit` cut to the box that the art clipped by `clip` is drawn in: the bounds of the region the
-/// live geometry effects of `clip` give it ([`clip_region`]), or the bounds of `clip` when it has no
-/// such effects. `limit` itself with `outline`, where the canvas draws that art whole and a click
-/// reaches it outside `clip` ([`click_reaches_clipped`]). `None` when none of that art is drawn:
-/// the effects leave no region, or the box is outside `limit`.
+/// live geometry effects of `clip` give it ([`clip_region`]), or the box of its plain shapes
+/// ([`Node::clip_box`]) when it has no such effects. `limit` itself with `outline`, where the canvas
+/// draws that art whole and a click reaches it outside `clip` ([`click_reaches_clipped`]). `None`
+/// when none of that art is drawn: `clip` has no region, or the box is outside `limit`.
 fn limit_within(clip: &Node, limit: Option<Rect>, outline: bool) -> Option<Option<Rect>> {
     use craft_geom::kurbo::Shape;
     if outline && !(MASKS_KEPT.get() || TEMPLATE_MASKS.get()) {
@@ -4251,14 +4251,11 @@ fn limit_within(clip: &Node, limit: Option<Rect>, outline: bool) -> Option<Optio
     }
     let region = if mask_outline(outline) { None } else { clip_region(clip) };
     let bounds = match region.as_deref() {
-        Some(Some((bp, _))) if !bp.elements().is_empty() => Some(bp.bounding_box()),
+        Some(Some((bp, _))) if !bp.elements().is_empty() => bp.bounding_box(),
         Some(_) => return None,
-        None => clip.geometric_bounds(),
+        None => clip.clip_box(None)?,
     };
-    match bounds {
-        Some(b) => meet(Some(b), limit).map(Some),
-        None => Some(limit),
-    }
+    meet(Some(bounds), limit).map(Some)
 }
 
 /// [`symbol_part_outline_in_view`] for placed object `n`, cut to `limit` when there is one. A path

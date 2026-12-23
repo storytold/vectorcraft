@@ -54,6 +54,9 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
     let set = &opts.settings;
     let profiles = ActiveProfiles::default();
     set.check(&profiles)?;
+    if opts.tagged {
+        crate::tags::check_tagged(set)?;
+    }
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     // The pages come from the artboards, which baking leaves as they are. The version a long page
     // raises the file to decides whether the layers are written, so it is settled before baking.
@@ -126,6 +129,9 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         settings.push("PDF layers can't be written with a knockout page group: every layer is plain page content".into());
     }
     ex.overprint = set.advanced.overprint == crate::Overprint::Preserve;
+    if opts.tagged {
+        ex.tagging = crate::tags::Tagging::On;
+    }
     let bleed = page_bleed(&set.bleed, doc);
     let marks = printer_marks(&set.marks);
     let scales = writes_user_units(set);
@@ -184,12 +190,15 @@ fn export_with_report_inner(doc: &Document, opts: &PdfOptions, left_out: &mut Ha
         return Err(crate::pdfx::transparency_error(kind, "translucent contour gradients"));
     }
     let (layers, overprinted, invisible) = (ex.layers, ex.overprinted, ex.invisible);
+    let tags = std::mem::take(&mut ex.tags);
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {
         Ok(done) => done,
         Err(e) => return Err(writer_error(doc, opts, left_out, &long, e)),
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
+    // After the layers' forms are marked as optional content, which artifacts stay inside.
+    let bytes = if opts.tagged { crate::tags::finish(bytes, doc, set, &tags)? } else { bytes };
     // The writer gives the file its creation date as its modification date too.
     let bytes = match opts.modified.filter(|m| Some(*m) != created_at) {
         Some(modified) => crate::post::modification_date(bytes, modified)?,
@@ -238,7 +247,7 @@ const MIN_PAGE_SIDE: f64 = 3.0;
 
 /// The largest real number the writer puts in a PDF 1.3 or 1.4 file: past it, krilla fails the
 /// file with `Limit(TooLargeFloat)`.
-const MAX_PDF14_REAL: f64 = 32_767.0;
+pub(super) const MAX_PDF14_REAL: f64 = 32_767.0;
 
 /// Pages with a side longer than [`MAX_PAGE_SIDE`] are written with a `UserUnit`: in PDF 1.6 and
 /// later files that aren't PDF/X files, unless `long_pages_in_points` applies. Other files have
@@ -345,6 +354,7 @@ fn writer_error(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String
                     artboards: Some(vec![*i]),
                     title: opts.title.clone(),
                     display_doc_title: opts.display_doc_title,
+                    tagged: opts.tagged,
                     created: opts.created,
                     modified: opts.modified,
                     native: None,

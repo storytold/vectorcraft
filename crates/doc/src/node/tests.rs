@@ -472,7 +472,9 @@ const KEEP_CORNERS: Scaling = Scaling {
     symbol_art_strokes: false,
     keep_corners: true,
     patterns: false,
+    pattern_frame: None,
     keep_fit_when_flat: false,
+    repeater_extent: false,
 };
 
 #[test]
@@ -1820,6 +1822,60 @@ fn a_live_clipping_path_evaluates_only_the_live_art_it_clips_by() {
     }
 }
 
+/// `depth` Smooth Color blends, each one the first key of the blend around it. `wrap` makes the key
+/// from the blend inside it.
+fn nested_smooth_blends(depth: u64, wrap: fn(Node) -> Node) -> Node {
+    let square = |id: u64, x: f64| {
+        let art = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 4.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), art))
+    };
+    let blend = |level: u64, first: Arc<Node>| {
+        let children = vec![first, square(10 * level + 1, 100.0 * level as f64)];
+        Node::new(NodeId(10 * level), NodeKind::Blend { children, spec: Box::default() })
+    };
+    (2..=depth).fold(blend(1, square(1, 0.0)), |inner, level| blend(level, Arc::new(wrap(inner))))
+}
+
+/// `node` as a separation plate has it: its blends keep their source keys, and its paths lose their
+/// strokes.
+fn on_a_plate(node: &Node) -> Node {
+    let mut plate = node.clone();
+    if let NodeKind::Blend { children, spec } = &mut plate.kind {
+        crate::blend::retain_plate_sources(children, spec);
+    }
+    if matches!(plate.kind, NodeKind::Path { .. }) {
+        plate.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    }
+    for child in plate.children_mut().into_iter().flatten() {
+        *child = Arc::new(on_a_plate(child));
+    }
+    plate
+}
+
+/// Nested blends on a plate hold the same source keys, so a transform reaches the art drawn and
+/// the source art once each, however deep the blends are, and leaves the source keys shared.
+#[test]
+fn nested_plate_source_keys_are_transformed_once() {
+    let transformed = |node: &mut Node| {
+        let before = NODES_TRANSFORMED.with(std::cell::Cell::get);
+        node.transform(Affine::translate((5.0, 5.0)), false);
+        NODES_TRANSFORMED.with(std::cell::Cell::get) - before
+    };
+    let group = |inner| Node::group(NodeId(1000), vec![Arc::new(inner)]);
+    type Wrap = fn(Node) -> Node;
+    let wraps: [(&str, Wrap); 2] = [("a blend", |inner| inner), ("a group", group)];
+    for (key, wrap) in wraps {
+        for depth in [1, 2, 6] {
+            let mut composite = nested_smooth_blends(depth, wrap);
+            let mut plate = on_a_plate(&composite);
+            let nodes = transformed(&mut composite);
+            // The source art is every node except the outermost blend.
+            assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep");
+            assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep, transformed again");
+        }
+    }
+}
+
 /// An envelope that clips bends no live art of hidden members, of what a nested clip group clips or
 /// of opacity masks, and clips to the same region.
 #[test]
@@ -1934,60 +1990,6 @@ fn a_distorted_image_in_a_live_clipping_path_clips_by_its_corners() {
     let clip = Node::new(NodeId(1), NodeKind::Blend { children: vec![Arc::new(image.clone())], spec: Default::default() });
     let room = expanded_group(&clip, None).count();
     assert_eq!(with_generation_budget(room, || clip.clip_shapes(None)), image.clip_shapes(None));
-}
-
-/// `depth` Smooth Color blends, each one the first key of the blend around it. `wrap` makes the key
-/// from the blend inside it.
-fn nested_smooth_blends(depth: u64, wrap: fn(Node) -> Node) -> Node {
-    let square = |id: u64, x: f64| {
-        let art = Appearance::basic(Paint::solid(Color::rgb8(255, 0, 0)), Paint::solid(Color::BLACK), 4.0);
-        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), art))
-    };
-    let blend = |level: u64, first: Arc<Node>| {
-        let children = vec![first, square(10 * level + 1, 100.0 * level as f64)];
-        Node::new(NodeId(10 * level), NodeKind::Blend { children, spec: Box::default() })
-    };
-    (2..=depth).fold(blend(1, square(1, 0.0)), |inner, level| blend(level, Arc::new(wrap(inner))))
-}
-
-/// `node` as a separation plate has it: its blends keep their source keys, and its paths lose their
-/// strokes.
-fn on_a_plate(node: &Node) -> Node {
-    let mut plate = node.clone();
-    if let NodeKind::Blend { children, spec } = &mut plate.kind {
-        crate::blend::retain_plate_sources(children, spec);
-    }
-    if matches!(plate.kind, NodeKind::Path { .. }) {
-        plate.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
-    }
-    for child in plate.children_mut().into_iter().flatten() {
-        *child = Arc::new(on_a_plate(child));
-    }
-    plate
-}
-
-/// Nested blends on a plate hold the same source keys, so a transform reaches the art drawn and
-/// the source art once each, however deep the blends are, and leaves the source keys shared.
-#[test]
-fn nested_plate_source_keys_are_transformed_once() {
-    let transformed = |node: &mut Node| {
-        let before = NODES_TRANSFORMED.with(std::cell::Cell::get);
-        node.transform(Affine::translate((5.0, 5.0)), false);
-        NODES_TRANSFORMED.with(std::cell::Cell::get) - before
-    };
-    let group = |inner| Node::group(NodeId(1000), vec![Arc::new(inner)]);
-    type Wrap = fn(Node) -> Node;
-    let wraps: [(&str, Wrap); 2] = [("a blend", |inner| inner), ("a group", group)];
-    for (key, wrap) in wraps {
-        for depth in [1, 2, 6] {
-            let mut composite = nested_smooth_blends(depth, wrap);
-            let mut plate = on_a_plate(&composite);
-            let nodes = transformed(&mut composite);
-            // The source art is every node except the outermost blend.
-            assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep");
-            assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep, transformed again");
-        }
-    }
 }
 
 /// The blends of a transformed plate count their steps from the composite's keys under the same

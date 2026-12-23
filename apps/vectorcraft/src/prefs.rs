@@ -1041,6 +1041,57 @@ mod tests {
         serde_json::from_value(saved(dir).ui.engine_prefs).unwrap()
     }
 
+    /// The folder preferences that keep a record of who chose the folder, with the record's key.
+    const RECORDED: [(&str, &str); 2] = [("fontsFolder", "fontsFolderConfined"), ("pluginsFolder", "pluginsFolderConfined")];
+
+    /// Sets the folders in [`RECORDED`] to `folder` as a client confined to `root` does.
+    fn set_confined(app: &mut VectorcraftApp, root: &Path, folder: &Path) {
+        let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[root], &[]).unwrap();
+        vectorcraft_engine::file_access::confine(roots.as_ref(), || set_folders(app, folder));
+    }
+
+    fn set_folders(app: &mut VectorcraftApp, folder: &Path) {
+        for (key, _) in RECORDED {
+            app.run("prefs.set", serde_json::json!({"key": key, "value": folder})).unwrap();
+        }
+    }
+
+    /// A window that clears and sets its own folder again, between two samples, does not free the
+    /// folder a confined client set in another window meanwhile.
+    #[test]
+    fn a_window_does_not_lift_the_record_of_another_windows_folder() {
+        let (dir, work) = (temp(), temp());
+        let (first, second) = (work.path().join("first"), work.path().join("second"));
+        for folder in [&first, &second] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let mut start = Window::open(dir.path());
+        set_confined(&mut start.app, work.path(), &first);
+        start.save();
+        let open = || {
+            let mut window = Window::open(dir.path());
+            vectorcraft_ui_egui::prefs_dialog::restore(&mut window.app);
+            window
+        };
+        let (mut older, mut newer) = (open(), open());
+        let mut local = None;
+        submit(&mut older.store, &mut local, &from_app(&older.app)).unwrap();
+        set_confined(&mut newer.app, work.path(), &second);
+        newer.save();
+        set_folders(&mut older.app, Path::new(""));
+        set_folders(&mut older.app, &first);
+        submit(&mut older.store, &mut local, &from_app(&older.app)).unwrap();
+        older.store.flush().unwrap();
+
+        let mut back = open();
+        let prefs = back.app.session.prefs.to_json();
+        for (key, record) in RECORDED {
+            assert_eq!(prefs[key], serde_json::json!(second), "the newer window's {key}");
+            assert_eq!(prefs[record], serde_json::json!({"folder": second, "real": ""}), "{record} is not lifted, and its place is not known");
+        }
+        set_folders(&mut back.app, Path::new(""));
+    }
+
     /// Save for Web's settings, whose unset sizes and artboard are nulls in JSON, are saved and
     /// read back, and the preferences save after them (#11310).
     #[test]

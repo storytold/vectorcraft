@@ -231,9 +231,9 @@ fn a_warped_image_keeps_its_bend_in_png() {
 }
 
 /// A group the user made of two clip groups of the same image, each clipped by a rectangle, writes
-/// the image once for each: only the pieces of a warp share one.
+/// the image once, as the pieces of a warp do, and draws it for each.
 #[test]
-fn svg_writes_an_image_clipped_twice_in_a_users_group_twice() {
+fn svg_writes_an_image_clipped_twice_in_a_users_group_once() {
     let mut s = session();
     let im = quarters(&mut s);
     s.edit("Clip twice", |d, _| {
@@ -257,7 +257,7 @@ fn svg_writes_an_image_clipped_twice_in_a_users_group_twice() {
     .unwrap();
     let svg = s.execute("document.export", &json!({"format": "svg"})).unwrap();
     let text = String::from_utf8(decoded(&svg)).unwrap();
-    assert_eq!(text.matches("<image").count(), 2, "{text}");
+    assert_eq!((text.matches("<image").count(), text.matches("<use").count()), (1, 2), "{text}");
 }
 
 /// Expand Appearance of a warped image gives objects that draw as the canvas did, with ids of
