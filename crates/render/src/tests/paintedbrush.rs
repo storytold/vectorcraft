@@ -150,7 +150,9 @@ fn the_pieces_brush_width_is_measured_once_for_a_symbol() {
     let (a, b) = (instance(&mut d, 0.0), instance(&mut d, 30.0));
     let symbols = d.symbol_boxes();
     let room = crate::brush_fx::pad(&symbols, &a);
-    assert!(room >= 168.0 * 2f64.sqrt() - 1e-6, "16 × the piece's 10 pt + 8, out to the points of its corners: {room}");
+    // A plug-in can give the path any corner, so that is as far out as the sharpest one's point.
+    let sharpest = vectorcraft_doc::brush_room::point_at(-1.0);
+    assert!((room - 168.0 * sharpest).abs() < 1e-6, "16 × the piece's 10 pt + 8, times {sharpest}: {room}");
     let measured = symbols.art_measured();
     assert_eq!(crate::brush_fx::pad(&symbols, &b), room);
     assert_eq!(symbols.art_measured(), measured);
@@ -431,10 +433,15 @@ fn culling_leaves_room_for_the_corners_effects_around_a_brushed_line_make() {
         let culled = crate::painted_bounds(&d, &n).unwrap();
         assert!(culled.union(drawn) == culled, "{what}: {culled:?} holds {drawn:?}");
     }
+    // Zig Zag on type reshapes the frame its brushed stroke follows too.
+    let (d, _) = barred(&[]);
+    let n = zigzag(framed_type());
+    let room = |tip: f64| vectorcraft_doc::brush_room::room(1.0, tip);
+    let b = crate::painted_bounds(&d, &n).unwrap();
+    assert!(b.y0 < 40.0 - room(vectorcraft_doc::brush_room::point_at(-1.0)), "type: {b:?}");
     // An envelope can bend a line as sharply.
     let (mut d, line) = barred(&[(0.0, 100.0), (100.0, 110.0)]);
     let n = envelope_of(&mut d, line);
-    let room = |tip: f64| vectorcraft_doc::brush_room::room(1.0, tip);
     let b = crate::painted_bounds(&d, &n).unwrap();
     assert!(b.y0 < 110.0 - room(vectorcraft_doc::brush_room::point_at(-1.0)), "{b:?}");
 }
@@ -521,17 +528,35 @@ fn a_repeats_own_zig_zag_is_in_the_bounds_that_size_it() {
     }
 }
 
-/// Type's brushed frame counts in the bounds that size the type as far as its brush art is drawn.
-#[test]
-fn a_brushed_type_frame_is_sized_by_its_art() {
-    let (mut d, _) = barred(&[]);
-    let frame = square_at(100.0);
+/// Area type in the square at 100, 40, whose frame has a 1 pt stroke painted by the bar of [`barred`].
+fn framed_type() -> Node {
     let mut text = vectorcraft_doc::TextObject::point(Point::ZERO, "a", Default::default());
-    text.kind = vectorcraft_doc::TextKind::Area { frame };
+    text.kind = vectorcraft_doc::TextKind::Area { frame: square_at(100.0) };
     let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     ap.stroke_mut().unwrap().brush = Some("Bar".into());
     text.type_path_paint = Some(Box::new(ap));
-    let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    Node::new(vectorcraft_doc::NodeId(900), NodeKind::Text(Box::new(text)))
+}
+
+/// Hiding a brushed object leaves its thumbnail as it was: it is measured as if it showed.
+#[test]
+fn a_hidden_brushed_objects_thumbnail_holds_its_brush_art() {
+    let (mut d, corner) = barred(&[(0.0, 100.0), (60.0, 100.0), (6.0, 125.0)]);
+    let instance = symbol_of(&mut d, corner.clone());
+    for mut n in [corner, instance] {
+        let shown = Renderer::new().render_node_thumbnail(&d, &n, 60, None).unwrap();
+        n.visible = false;
+        let hidden = Renderer::new().render_node_thumbnail(&d, &n, 60, None).unwrap();
+        assert!(shown.pixels.iter().any(|&p| p > 0));
+        assert!(hidden.pixels == shown.pixels, "{:?}", n.kind);
+    }
+}
+
+/// Type's brushed frame counts in the bounds that size the type as far as its brush art is drawn.
+#[test]
+fn a_brushed_type_frame_is_sized_by_its_art() {
+    let (d, _) = barred(&[]);
+    let n = framed_type();
     let b = crate::painted_extent(&d, &n).unwrap();
     // The bar reaches 10 pt past the frame, and its points 14 pt diagonally: the room is 34 pt.
     assert!(b.x0 < 91.0 && b.x0 > 80.0 && b.x1 > 129.0 && b.x1 < 140.0, "{b:?}");

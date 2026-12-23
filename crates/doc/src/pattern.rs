@@ -2556,7 +2556,8 @@ impl RepeatSpec {
     /// [`Self::interrupted_repeater_bounds`]. Symbol boxes that do not measure exact geometry
     /// measure the fitted boxes.
     fn template_bounds_in_frame(&self, symbols: &SymbolBoxes<'_>, to_frame: Affine, visual: bool) -> Option<Rect> {
-        let pad = || if visual { crate::live::max_outset(self.repeated(), Some(symbols)) } else { 0.0 };
+        let pad =
+            || if visual { crate::live::max_outset_in(self.repeated(), Some(symbols), crate::brush_room::Reshaping::by_repeat(self)) } else { 0.0 };
         if !symbols.measures_exact_geometry() {
             return self.template_bounds(symbols, to_frame, pad());
         }
@@ -2772,7 +2773,8 @@ impl RepeatSpec {
         let count = NestedCount::with_charge(Some(symbols.document()), symbols.measures_exact_geometry().then_some(&charge))
             .with_template_symbols(Some(&layout));
         let (source, interrupted) = self.budget_source_bounds(count.geometry());
-        let outset = || if visual { crate::live::max_outset(self.repeated(), Some(symbols)) } else { 0.0 };
+        let outset =
+            || if visual { crate::live::max_outset_in(self.repeated(), Some(symbols), crate::brush_room::Reshaping::by_repeat(self)) } else { 0.0 };
         let clipped = matches!(&self.kind, RepeatKind::Repeater(g) if g.clipped);
         let estimate = |instances: &[RepeatInstance], choices: Option<&SourceChoices<'_>>| {
             let transforms: Vec<Affine> = instances.iter().map(|instance| instance.transform).collect();

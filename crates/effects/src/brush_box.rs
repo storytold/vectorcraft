@@ -16,12 +16,15 @@ pub type BrushBox<'a> = &'a mut dyn FnMut(&BezPath, &StrokeLayer, &mut usize) ->
 /// The box of the brush art that the brushed strokes of `n`, and of the objects in it and in the
 /// symbols it shows, draw: along the paths they follow once geometry effects and live objects have
 /// reshaped them. Hidden art, guides and template layers draw none, and a clip group or clipping
-/// layer only its clipping path's. Raster effects are not measured, and nor are gradient meshes and
+/// layer only its clipping path's. `n` itself counts as visible. Raster effects are not measured, and nor are gradient meshes and
 /// placed files. `Some(None)` when `n` draws no brush art, and `None` when it can't be told: past
 /// `left` objects and anchors, in art nested too deep, for 3D and halftone effects, and where the reshaped
 /// art can't be made.
 pub fn brush_art_box(doc: &Document, n: &Node, left: &mut usize, brush: BrushBox<'_>) -> Option<Option<Rect>> {
-    Measure { doc, left, brush, depth: 0 }.object(n)
+    if n.is_guide() || n.is_template() {
+        return Some(None);
+    }
+    Measure { doc, left, brush, depth: 0 }.drawn(n)
 }
 
 struct Measure<'a> {

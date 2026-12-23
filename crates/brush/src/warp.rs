@@ -252,15 +252,15 @@ fn mapped_chords(dense: &[(Point, usize)], f: Bend<'_>, closed: bool, warp: Warp
 /// The point ([`miter`]) an outline that ends part `from` at `a` and starts part `to` at `b` runs to
 /// at the corner between them. None where it is out of the room left for brush art, as where the
 /// art has a kink of its own at the corner: the canvas and the exports would cut it off. Art
-/// taller than that room is cut off already, and its points may be half as far again as its edges
-/// put them.
+/// taller than the room at that corner is cut off already, and its points may be half as far again as
+/// its edges put them.
 fn corner_point(warp: Warp<'_>, (from, to): (usize, usize), a: (Point, Vec2), b: (Point, Vec2)) -> Option<Point> {
     if from.abs_diff(to) != 1 {
         return None;
     }
     let &(at, factor) = warp.points.get(from.min(to))?;
     let edge = a.0.distance(at).max(b.0.distance(at));
-    let most = if edge > warp.room { 1.5 * edge } else { warp.room };
+    let most = if edge > warp.room * factor { 1.5 * edge } else { warp.room };
     miter(a, b).filter(|q| q.distance(at) <= most * factor * (1.0 + 1e-9))
 }
 

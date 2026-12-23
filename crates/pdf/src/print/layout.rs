@@ -7,6 +7,9 @@
 //! tiling, the whole printed area (the artboard grown by its bleed and marks) from its top-left
 //! corner, of which each page shows one tile.
 
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+
 use kurbo::{Affine, Rect, Vec2};
 use serde::Serialize;
 use vectorcraft_doc::marks::{PrinterMarks, outset};
@@ -74,6 +77,10 @@ pub struct TileGrid {
     pub edges: [f64; 4],
 }
 
+/// Most objects and anchors made to measure the brush art of one job. The objects past it are measured
+/// with the room for that art.
+const MAX_BRUSH_ART: usize = 20 * vectorcraft_effects::MAX_LOOKED_AT;
+
 /// What measures the art that prints.
 struct Measure<'a> {
     doc: &'a Document,
@@ -81,19 +88,38 @@ struct Measure<'a> {
     /// Symbol boxes with room for brush art ([`SymbolBoxes::with_brush_art`]).
     roomy: SymbolBoxes<'a>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// What is left of [`MAX_BRUSH_ART`].
+    left: Cell<usize>,
+    /// The brush art measured, by the object's address: each object is measured once for all the
+    /// artboards.
+    measured: RefCell<HashMap<*const Node, Option<Option<Rect>>>>,
 }
 
 impl<'a> Measure<'a> {
     fn new(doc: &'a Document) -> Self {
-        Self { doc, symbols: doc.symbol_boxes(), roomy: doc.symbol_boxes().with_brush_art(), brushes: Default::default() }
+        Self {
+            doc,
+            symbols: doc.symbol_boxes(),
+            roomy: doc.symbol_boxes().with_brush_art(),
+            brushes: Default::default(),
+            left: Cell::new(MAX_BRUSH_ART),
+            measured: Default::default(),
+        }
     }
 
     /// The box of the brush art that the brushed strokes of `n` and of the objects in it draw. `Some(None)`
-    /// when they draw none, and `None` when it can't be measured.
+    /// when they draw none, and `None` when it can't be measured. `n` is held in the document.
     fn brush_art(&self, n: &Node) -> Option<Option<Rect>> {
-        let mut left = vectorcraft_effects::MAX_LOOKED_AT;
+        if let Some(art) = self.measured.borrow().get(&std::ptr::from_ref(n)) {
+            return *art;
+        }
+        let most = self.left.get().min(vectorcraft_effects::MAX_LOOKED_AT);
+        let mut left = most;
         let mut brush = |path: &kurbo::BezPath, st: &StrokeLayer, left: &mut usize| self.brushes.box_along(&self.symbols, path, st, left);
-        vectorcraft_effects::brush_art_box(self.doc, n, &mut left, &mut brush)
+        let art = vectorcraft_effects::brush_art_box(self.doc, n, &mut left, &mut brush);
+        self.left.set(self.left.get().saturating_sub(most - left));
+        self.measured.borrow_mut().insert(n, art);
+        art
     }
 }
 
@@ -125,11 +151,14 @@ fn printed(n: &Node, measure: &Measure, f: &mut impl FnMut(&Node, Rect, Rect)) {
 /// Is there art that prints in `r`, the art brushes draw included? The room for brush art tells which
 /// objects to measure it for, and stands in for it where it can't be measured.
 pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
-    let measure = Measure::new(doc);
+    holds_art(&Measure::new(doc), r)
+}
+
+fn holds_art(measure: &Measure, r: Rect) -> bool {
     let hit = |b: Rect| b.intersect(r).area() > 0.0 || r.contains_rect(b);
     let mut any = false;
-    for l in &doc.layers {
-        printed(l, &measure, &mut |n, b, room| any = any || hit(b) || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit))));
+    for l in &measure.doc.layers {
+        printed(l, measure, &mut |n, b, room| any = any || hit(b) || (hit(room) && measure.brush_art(n).is_none_or(|art| art.is_some_and(hit))));
     }
     any
 }
@@ -165,7 +194,8 @@ pub(crate) fn regions(doc: &Document, set: &PrintSettings) -> Result<Vec<(Option
     };
     let mut out: Vec<(Option<usize>, Rect)> = picked.into_iter().filter_map(|i| Some((Some(i), doc.artboards.get(i)?.rect))).collect();
     if set.skip_blank {
-        out.retain(|(_, r)| has_art(doc, *r));
+        let measure = Measure::new(doc);
+        out.retain(|(_, r)| holds_art(&measure, *r));
         if out.is_empty() {
             return Err(PdfError::BadSetting("nothing to print: every artboard picked is blank".into()));
         }

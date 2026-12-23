@@ -218,8 +218,14 @@ fn a_mask_on_a_squeezed_9_slice_symbol_covers_its_brushs_point() {
     let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     appearance.stroke_mut().unwrap().brush = Some("Bar".into());
     let angle = craft_geom::SubPath::polyline(&[(-60.0, -60.0), (0.0, 0.0), (-60.0, 60.0)].map(Point::from), false);
-    let art = Node::path(d.alloc_id(), craft_geom::PathData::single(angle), appearance);
-    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Angle".into(), art: std::sync::Arc::new(art) });
+    let art = Node::path(d.alloc_id(), craft_geom::PathData::single(angle), appearance.clone());
+    // A thin stroke in the symbol that already turns as sharply as any leaves the wide one its room.
+    let mut thin = appearance;
+    thin.stroke_mut().unwrap().width = 0.1;
+    let hairpin = craft_geom::SubPath::polyline(&[(-60.0, -1.0), (-30.0, 0.0), (-60.0, 1.0)].map(Point::from), false);
+    let thin = Node::path(d.alloc_id(), craft_geom::PathData::single(hairpin), thin);
+    let arts = [art.clone(), Node::group(d.alloc_id(), vec![std::sync::Arc::new(art), std::sync::Arc::new(thin)])];
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Angle".into(), art: std::sync::Arc::new(arts[0].clone()) });
     d.set_symbol_nine_slice("Angle", vectorcraft_doc::SymbolNineSlice::new(0.05, 0.05, 0.05, 0.05));
     let xf = craft_geom::Affine::translate((80.0, 50.0)) * craft_geom::Affine::scale_non_uniform(1.0, 0.235);
     let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Angle".into(), xf });
@@ -228,10 +234,13 @@ fn a_mask_on_a_squeezed_9_slice_symbol_covers_its_brushs_point() {
     let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 45.0, 50.0, 55.0)), white);
     n.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
     d.insert(d.default_layer(), 0, n).unwrap();
-    let svg = export(&d, &ExportOptions::default());
     let near_the_tip = (141, 50);
-    for (name, image) in [("canvas", render_artboard(&d)), ("svg", resvg_render(&svg, 200, 100))] {
-        assert!(image.over_white(near_the_tip.0, near_the_tip.1)[0] < 100, "{name}: the point is drawn: {svg}");
+    for art in arts {
+        d.symbols[0].art = std::sync::Arc::new(art);
+        let svg = export(&d, &ExportOptions::default());
+        for (name, image) in [("canvas", render_artboard(&d)), ("svg", resvg_render(&svg, 200, 100))] {
+            assert!(image.over_white(near_the_tip.0, near_the_tip.1)[0] < 100, "{name}: the point is drawn: {svg}");
+        }
     }
 }
 

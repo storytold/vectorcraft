@@ -598,6 +598,11 @@ impl<'a> SymbolBoxes<'a> {
         self
     }
 
+    /// Whether these boxes were made by [`Self::with_brush_art`].
+    pub(crate) fn leaves_brush_room(&self) -> bool {
+        self.brush_art.get()
+    }
+
     /// Makes these boxes measure the visual box of each symbol instance without the strokes in
     /// its art: the art's geometric box placed by the instance's transform, grown by the
     /// instance's own strokes. The strokes in the art keep their weight when the instance scales,
@@ -4076,6 +4081,28 @@ mod tests {
         for (name, n, corners) in cases {
             let pad = n.visual_bounds_with(&boxes).unwrap().x0 - n.visual_bounds_with(&with_art).unwrap().x0;
             let want = brush_room::room(1.0, if corners { brush_room::most() } else { 1.0 });
+            assert!((pad - want).abs() < 1e-6, "{name}: {pad}, expected {want}");
+        }
+    }
+
+    /// The steps of a blend between two instances of a straight brushed line can turn it as sharply as
+    /// any corner. Boxes with brush art leave that room.
+    #[test]
+    fn boxes_with_brush_art_leave_room_for_the_steps_of_a_blend() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("Bar".into());
+        let line = Node::path(d.alloc_id(), shapes::line((0.0, 0.0).into(), (100.0, 0.0).into()), ap);
+        symbol(&mut d, "Line", vec![line]);
+        let keys = [1.0, -1.0].map(|y| Arc::new(instance(&mut d, "Line", Affine::scale_non_uniform(1.0, y))));
+        // A wide plain stroke next to the instances takes nothing from their room.
+        let wide = Arc::new(rect(&mut d, Rect::new(20.0, 0.0, 80.0, 60.0), 600.0));
+        let beside = keys.clone().map(|k| Arc::new(Node::group(d.alloc_id(), vec![k, wide.clone()])));
+        for (name, keys, own) in [("alone", keys, brush_room::room(1.0, 1.0)), ("next to a wide stroke", beside, 0.0)] {
+            let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Default::default() });
+            let (boxes, with_art) = (d.symbol_boxes(), d.symbol_boxes().with_brush_art());
+            let pad = blend.visual_bounds_with(&boxes).unwrap().x0 - blend.visual_bounds_with(&with_art).unwrap().x0;
+            let want = own + brush_room::room(1.0, brush_room::most()) - brush_room::room(1.0, 1.0);
             assert!((pad - want).abs() < 1e-6, "{name}: {pad}, expected {want}");
         }
     }

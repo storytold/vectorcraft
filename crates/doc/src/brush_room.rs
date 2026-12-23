@@ -12,8 +12,8 @@ pub const CORNER_DEG: f64 = 30.0;
 /// point at a corner of the path. The `.ai` files this was read from draw a point up to 168° and
 /// none from 173°; the figure between is ours.
 pub const MAX_MITER_DEG: f64 = 170.0;
-/// A [`tip`] below this is a joint that is smooth but for rounding (a turn of about 1°).
-const SMOOTH: f64 = 1.000_04;
+/// A [`tip`] below this is a joint that is smooth but for rounding (a turn of about 0.05°).
+const SMOOTH: f64 = 1.000_000_1;
 
 /// How many times as far from the path as its edges a point at a turn with cosine `cos` is, at most
 /// what [`MAX_MITER_DEG`] allows. Sharper turns count as that one: edges that taper can meet there.
@@ -35,8 +35,12 @@ pub fn art_width(st: &StrokeLayer) -> f64 {
 /// How far brush art along a stroke `width` wide ([`art_width`]) can paint past the stroke: `16 × width + 8`, with
 /// `width` at least 1, times `tip` ([`tip`]) when it is a corner's.
 pub fn room(width: f64, tip: f64) -> f64 {
-    let corner = tip > point_at(CORNER_DEG.to_radians().cos()) + 1e-12;
-    (16.0 * width.max(1.0) + 8.0) * if corner { tip } else { 1.0 }
+    (16.0 * width.max(1.0) + 8.0) * if is_corner(tip) { tip } else { 1.0 }
+}
+
+/// Is `tip` ([`tip`]) that of a turn sharp enough to be a corner to a brush ([`CORNER_DEG`])?
+pub fn is_corner(tip: f64) -> bool {
+    tip > point_at(CORNER_DEG.to_radians().cos()) + 1e-12
 }
 
 /// How many times as far as its edges brush art can reach at the sharpest turn of the paths `n`'s
@@ -47,7 +51,7 @@ pub fn tip(n: &Node) -> f64 {
     let own = if brushed(&n.appearance) { outline_tip(n) } else { 1.0 };
     let NodeKind::Text(t) = &n.kind else { return own };
     let frame = t.type_path_appearance().filter(|a| brushed(a) && n.extras().perspective.is_none());
-    let frame = frame.and_then(|a| Some(reshaped(path_tip(&t.type_path_outline()?), a)));
+    let frame = frame.and_then(|a| Some(Reshaping::of(n).tip(reshaped(path_tip(&t.type_path_outline()?), a))));
     frame.map_or(own, |f| f.max(own))
 }
 
@@ -107,10 +111,15 @@ impl Reshaping {
     pub fn of(n: &Node) -> Self {
         match &n.kind {
             NodeKind::Envelope { .. } | NodeKind::Blend { .. } => Self::Makes,
-            NodeKind::Repeat(r) if r.distorted() => Self::Makes,
+            NodeKind::Repeat(r) => Self::by_repeat(r).max(Self::by(&n.appearance)),
             _ if n.projection().is_some() => Self::Sharpens.max(Self::by(&n.appearance)),
             _ => Self::by(&n.appearance),
         }
+    }
+
+    /// What the layout of `r` does: nothing, unless its boundary distorts the copies.
+    pub(crate) fn by_repeat(r: &crate::RepeatSpec) -> Self {
+        if r.distorted() { Self::Makes } else { Self::Keeps }
     }
 
     /// The most that `n`, or an object in it that holds art, does to the corners of that art.

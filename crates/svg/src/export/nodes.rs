@@ -1286,11 +1286,14 @@ impl Writer<'_> {
             // Where the art is written placed (through 9-slice guides, or with a contour gradient),
             // placing it can make its corners sharper, so the points brush art runs to there reach
             // farther than in the symbol: the room for them goes on top of the art's reach, which
-            // holds its effects too.
-            let points = symbols.instance_brush_width(n, &s.name).map_or(0.0, |w| {
-                let tip = symbols.instance_brush_tip(n, &s.name);
-                let placed = symbols.placed_brush_tip(n, &s.name, tip, *xf);
-                if placed > tip { brush_room::room(w, placed) } else { 0.0 }
+            // holds its effects too. That reach is each stroke's own, so a sharper corner of a thinner
+            // stroke doesn't stand in for a wider one's.
+            // Placing that sharpens no corner adds none.
+            const PROBE: f64 = 1.1;
+            let sharpens = symbols.placed_brush_tip(n, &s.name, PROBE, *xf) > PROBE;
+            let points = symbols.instance_brush_width(n, &s.name).filter(|_| sharpens).map_or(0.0, |w| {
+                let placed = symbols.placed_brush_tip(n, &s.name, symbols.instance_brush_tip(n, &s.name), *xf);
+                if brush_room::is_corner(placed) { brush_room::room(w, placed) } else { 0.0 }
             });
             inner = inner.max(art + points);
         }

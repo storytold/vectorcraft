@@ -383,6 +383,31 @@ fn art_brush_runs_to_a_point_at_a_corner() {
     }
 }
 
+/// Curved art across a corner runs on in the direction its edge has there: an ellipse as tall as a
+/// bar is level at the corner, so its edges meet where the bar's do.
+#[test]
+fn curved_art_runs_to_a_point_at_a_corner() {
+    let ellipse = craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 4.0));
+    let art = Node::path(NodeId(0), ellipse, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let brush = art_brush(art, ArtScale::Stretch);
+    for turn in [60.0f64, -90.0, 150.0] {
+        let out = stroke_pieces(&Document::new(1.0, 1.0), &brush, &bent_line(turn, 100.0, 100.0), &stroke(1.0));
+        let (got, want) = (reach_outside(&out, turn), 2.0 / (turn / 2.0).to_radians().cos());
+        assert!(near(got, want, 2e-2 * want), "{turn}°: reaches {got}, the edges meet at {want}");
+    }
+}
+
+/// Art whose edges lie inside the room at a corner, and past the room of a path without one, gets no
+/// point outside that room.
+#[test]
+fn art_brush_points_of_tall_art_stay_within_the_room_at_the_corner() {
+    let bar = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0));
+    let art = Node::path(NodeId(0), bar, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let out = stroke_pieces(&Document::new(1.0, 1.0), &art_brush(art, ArtScale::Stretch), &bent_line(90.0, 100.0, 100.0), &stroke(1.0));
+    let room = vectorcraft_doc::brush_room::room(1.0, 2f64.sqrt());
+    assert!(reach_outside(&out, 90.0) <= room + 1e-6, "{} for a room of {room}", reach_outside(&out, 90.0));
+}
+
 /// Art with an edge of its own across the path right at the corner, where it steps to another
 /// height or one of its objects ends: that edge does not run on, so nothing reaches past the outer
 /// edges' meeting point, and the corner is still filled out to the straight line between them.

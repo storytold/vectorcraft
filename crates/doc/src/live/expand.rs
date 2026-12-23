@@ -1149,6 +1149,8 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
 pub(crate) fn max_outset_in(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, around: Reshaping) -> f64 {
     let mut o = 0.0f64;
     for n in nodes {
+        // Found once for all the instances in it, when one has brushed art.
+        let within = std::cell::OnceCell::new();
         n.walk_art(&mut |c| {
             o = o.max(c.appearance.outset());
             if let NodeKind::Text(t) = &c.kind {
@@ -1167,11 +1169,29 @@ pub(crate) fn max_outset_in(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolB
                 } else {
                     0.0
                 };
-                o = o.max(reach + s.scaled_brush_pad(c, symbol, *xf, || around.max(Reshaping::within(n))));
+                o = o.max(reach + s.scaled_brush_pad(c, symbol, *xf, || around.max(*within.get_or_init(|| Reshaping::within(n)))));
             }
         });
     }
     o
+}
+
+/// [`max_outset`] of the keys of a blend, and how much of it is only for the steps between them: the
+/// brushed art of an instance can turn more sharply at a step than at either key.
+pub(crate) fn blend_outset(keys: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> (f64, f64) {
+    let own = max_outset(keys, symbols);
+    let mut steps: f64 = 0.0;
+    if let Some(s) = symbols.filter(|s| s.leaves_brush_room()) {
+        for key in keys {
+            key.walk_art(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+                    let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
+                    steps = steps.max(pad(Reshaping::Makes) - pad(Reshaping::Keeps));
+                }
+            });
+        }
+    }
+    (own + steps, steps)
 }
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in
