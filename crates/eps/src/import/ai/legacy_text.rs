@@ -15,7 +15,7 @@
 //! (else `name`). Strings in a composite font named `base-CMap` (CJK type) whose `TZ` gives no
 //! encoding pairs are decoded by that predefined CMap instead, and the font is `base`. Strings in a
 //! plain Chinese system font (SimSun, MingLiU and their kin, [`chinese_font_encoding`]) whose
-//! `TZ` gives no encoding pairs are in that font's own encoding, GBK or Big5.
+//! `TZ` gives no encoding pairs and has `useDefault` 0 are in that font's own encoding, GBK or Big5.
 
 use std::sync::Arc;
 
@@ -285,7 +285,7 @@ pub(super) struct TypeState {
     /// How strings in that font decode, when it is a composite font ([`composite_font`]).
     cmap: Option<Arc<CMapCodes>>,
     /// The encoding strings in that font are in, when it is a plain Chinese font
-    /// ([`chinese_font_encoding`]).
+    /// ([`chinese_font_encoding`]) whose `TZ` leaves it in its own encoding.
     multibyte: Option<&'static encoding_rs::Encoding>,
     /// The predefined CMaps read so far, by name (`None` when one couldn't be read).
     cmaps: Vec<(String, Option<Arc<CMapCodes>>)>,
@@ -375,15 +375,17 @@ impl TypeState {
 /// Chinese families (SimSun, SimHei, Microsoft YaHei and their kin), Big5 for the Traditional ones
 /// (MingLiU, DFKaiShu, Microsoft JhengHei, LiGothic and their kin). Such a font sets the bytes of
 /// a string in its own encoding, two to a character outside ASCII, so they aren't one character
-/// each in `TE`'s encoding or Windows-1252 (#9375). `None` for any other font, and for SimSun's
-/// Extension B face, whose characters lie outside both encodings.
-pub(super) fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
+/// each in `TE`'s encoding or Windows-1252 (#9375). `None` for any other font, for the Extension B
+/// and G faces (`SimSun-ExtB`), whose characters lie outside both encodings, and for a name that
+/// ends in a CMap [`composite_font`] doesn't read (`SimSun-Identity-H`), whose codes are the CMap's.
+fn chinese_font_encoding(name: &str) -> Option<&'static encoding_rs::Encoding> {
     const GBK: [&str; 10] = ["simsun", "nsimsun", "simhei", "simkai", "kaiti", "simfang", "fangsong", "microsoftyahei", "dengxian", "stsong"];
-    const BIG5: [&str; 8] = ["mingliu", "pmingliu", "dfkaishu", "microsoftjhenghei", "ligothic", "lisung", "biaukai", "dfkai"];
-    let key: String = name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
-    if key.contains("extb") {
+    const BIG5: [&str; 7] = ["mingliu", "pmingliu", "dfkai", "microsoftjhenghei", "ligothic", "lisung", "biaukai"];
+    let extension = |part: &str| part.eq_ignore_ascii_case("ExtB") || part.eq_ignore_ascii_case("ExtG");
+    if name.split(|c: char| !c.is_ascii_alphanumeric()).any(extension) || name.ends_with("-H") || name.ends_with("-V") {
         return None;
     }
+    let key: String = name.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect();
     if GBK.iter().any(|f| key.starts_with(f)) {
         Some(encoding_rs::GBK)
     } else if BIG5.iter().any(|f| key.starts_with(f)) {
@@ -670,9 +672,12 @@ impl Reader<'_> {
                     // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
                     // can't be; a `TZ` without pairs only names the font.
                     let reencoded = st.paired_fonts.contains(name);
+                    // Only a `TZ` with `useDefault` 0 leaves the strings in the font's own encoding:
+                    // with 1, as this crate's writer gives fonts that aren't TrueType, they are in `TE`'s.
+                    let own_encoding = !reencoded && st.font_encodings.iter().any(|(n, _, te)| n == name && !te);
                     let (name, cmap, multibyte) = match composite_font(&full).filter(|_| !reencoded) {
                         Some((base, cmap)) => (base, st.cmap_codes(cmap), None),
-                        None => (full.as_str(), None, chinese_font_encoding(&full).filter(|_| !reencoded)),
+                        None => (full.as_str(), None, chinese_font_encoding(&full).filter(|_| own_encoding)),
                     };
                     st.cmap = cmap;
                     st.multibyte = multibyte;
