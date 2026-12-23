@@ -50,9 +50,10 @@
 //!   or end with white space, variables past 256, data sets past 1,000, bindings past 100,000 or to XML ids longer than
 //!   255 characters, names and values past 8,388,608 bytes in all), and values past 200,000 text
 //!   lines and values in all.
-//! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed 0 1 colorIndex r g b 0
-//!   dimPercent clipping Lb` (14 operands; a color that isn't one of the preset layer colors has the
-//!   index -1; `clipping` is 1 for a clipping layer), `(name) Ln`, the layer's name as an XML id in an
+//! - Layers: `%AI5_BeginLayer`, `visible preview unlocked printing dimmed 0 1 colorIndex r g b
+//!   template dimPercent clipping Lb` (14 operands; a color that isn't one of the preset layer colors
+//!   has the index -1; `template` is 1 for a template layer, which is written as not printing and
+//!   dimmed; `clipping` is 1 for a clipping layer), `(name) Ln`, the layer's name as an XML id in an
 //!   `/ArtDictionary`, its art and sublayers, `LB`, `%AI5_EndLayer--`.
 //! - Colors: `g` gray, `k` CMYK, `c m y k r g b Xa` RGB (Lab is written as RGB); a spot color
 //!   `c m y k (name) tint x` (CMYK) or `c m y k r g b|L a b (name) tint 1|2 Xx` (RGB or Lab); a
@@ -98,8 +99,16 @@
 //!   instead: `0 O` or `1 O` (its color's overprint), then `1 [c m y k /DeviceCMYK (name)
 //!   /Separation] XC` (`r g b /DeviceRGB` for an ink that isn't CMYK) in place of `XN`, the
 //!   samples the ink's tints (255 at 100 %, scaled by the paint's tint) and 3 for the `Xh` flag
-//!   and the number after the encoding, as in the files users sent whose samples are tints. One
-//!   colorized with another color, or linked, is written in its own gray, with a warning.
+//!   and the number after the encoding, as in the files users sent whose samples are tints; when
+//!   its white pixels knock out, an `/ArtDictionary` after it holds `VectorCraftOpaqueInk` (`/Int`,
+//!   1, or 2 when they are clear on the canvas), an entry of the format's own that others leave out. A
+//!   black-and-white one (each pixel shows all of the color or none of it, clear pixels included)
+//!   colorized with another color is an image mask (§8.1): that color as the
+//!   fill and `0 O` or `1 O` before it, 1 bit a pixel (0 where the color paints, each row padded to
+//!   a whole byte), 1 for the number after the encoding, and `F` in place of the last `N`. One that
+//!   shows part of the color anywhere is written in the color, how much of it each pixel shows as the alpha channel, and one
+//!   whose white pixels knock out in opaque tints of the color, each with a warning. A linked
+//!   one's preview keeps its file's colors, with a warning.
 //! - Linked images (version 7 specification §16, with the newer sections): `%AI5_BeginPlace`,
 //!   `%%FileType: 1`, `[matrix] llx lly urx ury 4 4 0` and `(path)` with `` ` ``, `%%IncludeFile:`,
 //!   the folder relative to the document's between `%AI28_BeginPlacedRelativePath` and its end,
@@ -223,19 +232,20 @@
 //! the version numbers of the newest files users sent ([`private_data`]). An image written
 //! several times, its copies at most 64 MB apart, mostly takes the space of its samples once.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
 use craft_geom::{Affine, Rect};
-use vectorcraft_doc::{Document, Node, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Unit};
 use vectorcraft_pdf::PrivateData;
 
 use crate::ps;
 
 mod writer;
 mod zstd;
-pub(crate) use writer::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
+pub(crate) use writer::{DYNAMIC_KEY, OPAQUE_INK_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 
 use writer::Writer;
 
@@ -264,6 +274,9 @@ const ART_FLAGS: &str = "0 0 0 1 0 0 1 0 0";
 const TARGET_RESOLUTION: u32 = 800;
 /// The gridlines' gray: VectorCraft's default grid color (200 of 255).
 const GRID_GRAY: f64 = 200.0 / 255.0;
+
+/// Private Boolean key in an AI9_Mask dictionary whose unlinked art uses the layer's units.
+pub(crate) const COMPACT_UNLINKED_MASK: &str = "VectorCraftCompactUnlinkedMask";
 
 /// `%%Creator`: the creator line VectorCraft writes in the header of the editing data. It names
 /// VectorCraft and the format's app, and holds no version number; the version is written on its
@@ -405,9 +418,11 @@ fn export_held_inner(
     } else if !styled.is_empty() || !symbol_styled.is_empty() || !pattern_styled.is_empty() || own_styles || links > 0 {
         w.warnings.push(writer::LARGE_CANVAS_STYLES.to_string());
     }
+    w.mask_canvas_scale = scale;
     for layer in &doc.layers {
         w.layer(layer);
     }
+    w.mask_canvas_scale = 1.0;
     if w.wrapped_type_cut() {
         return export_held_inner(source, o, max_objects, false, eps_page);
     }
@@ -490,13 +505,191 @@ fn splice(text: &[u8], payloads: &[Vec<u8>]) -> Vec<u8> {
 
 /// `doc` with its geometry effects and group paint baked ([`vectorcraft_effects::bake_document`]),
 /// in its symbols' art, its patterns' tile art (which instances and pattern fills are written as)
-/// and its opacity masks' art too ([`baked_masks`]); `None` when nothing changes.
+/// and its opacity masks' art too ([`baked_masks`]); `None` when nothing changes. The fills, strokes
+/// and effects of layers and groups are baked without their template sublayers
+/// ([`Document::without_template_sublayers`]), as the file's pages draw them, and the template
+/// sublayers are kept as the effects show them on the canvas, with the layers and groups in them baked
+/// the same way ([`with_outer_template_sublayers`]). Those that an effect joins into one shape with the
+/// other art, and those in a blend, envelope or repeat, are left out.
 fn baked(doc: &Document) -> Option<Document> {
+    let Cow::Owned(printed) = doc.without_template_sublayers() else { return baked_whole(doc) };
+    let mut full = baked_whole(doc)?;
+    // Each copy holds the template sublayers that the one before it leaves out.
+    let mut copies = vec![printed];
+    while let Some(next) = copies.last().and_then(|copy| with_outer_template_sublayers(copy, doc)) {
+        copies.push(next);
+    }
+    for copy in copies.into_iter().rev() {
+        let copy = baked_whole(&copy).unwrap_or(copy);
+        full = with_template_sublayers(full, copy, doc);
+    }
+    Some(full)
+}
+
+/// `copy`, which is `doc` with some of its template sublayers emptied, with the art of these layers
+/// back, but for the template sublayers in them that a fill, stroke or effect inside them reads; `None`
+/// when they hold none of those. A layer inside an object with an effect gets all its art back: the
+/// box of that art can decide where the effect puts it.
+fn with_outer_template_sublayers(copy: &Document, doc: &Document) -> Option<Document> {
+    // `placed`: an effect of an object that holds `whole` can move it.
+    fn filled(copy: &Arc<Node>, whole: &Arc<Node>, placed: bool, nested: &mut bool) -> Option<Arc<Node>> {
+        if Arc::ptr_eq(copy, whole) {
+            return None;
+        }
+        if Templates::emptied(copy) {
+            let mut layer = whole.clone();
+            if !placed {
+                Document::empty_template_sublayers(std::slice::from_mut(&mut layer));
+            }
+            *nested |= !Arc::ptr_eq(&layer, whole);
+            return Some(layer);
+        }
+        let placed = placed || whole.appearance.effects.iter().any(|e| e.visible);
+        let mut new = Node::clone(copy);
+        for (c, whole) in new.children_mut()?.iter_mut().zip(whole.children()?) {
+            if let Some(layer) = filled(c, whole, placed, nested) {
+                *c = layer;
+            }
+        }
+        Some(Arc::new(new))
+    }
+    let (mut next, mut nested) = (copy.clone(), false);
+    for (root, whole) in next.art_roots_mut().zip(doc.art_roots()) {
+        if let Some(new) = filled(root, whole, false, &mut nested) {
+            *root = new;
+        }
+    }
+    nested.then_some(next)
+}
+
+/// [`baked`], with what a layer's own fills, strokes and effects make of its template sublayers.
+fn baked_whole(doc: &Document) -> Option<Document> {
     let art = baked_art(doc);
     baked_masks(art.as_ref().unwrap_or(doc)).or(art)
 }
 
-/// [`baked`] for the layers, symbols and patterns, leaving opacity masks' art as it is.
+/// The template layers of an art tree before and after its baking, to put back into the tree baked
+/// without their art.
+struct Templates<'a> {
+    /// The document that gives new ids.
+    doc: &'a mut Document,
+    /// The template layers by id.
+    layers: HashMap<NodeId, Arc<Node>>,
+    /// The ids in use.
+    seen: HashSet<NodeId>,
+}
+
+impl Templates<'_> {
+    /// Is `n` a template layer without art, as [`Document::without_template_sublayers`] leaves one?
+    fn emptied(n: &Node) -> bool {
+        n.is_template() && !n.visible && n.children().is_none_or(|c| c.is_empty())
+    }
+
+    /// Keep the template layers in `n`, also inside others, that have an id under `end`: baking
+    /// gives the copies an effect makes ids from there on.
+    fn find(&mut self, n: &Arc<Node>, end: u64) {
+        if n.is_template() && n.id.0 < end {
+            self.layers.entry(n.id).or_insert_with(|| n.clone());
+        }
+        if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } = &n.kind {
+            for c in children {
+                self.find(c, end);
+            }
+        }
+    }
+
+    /// Note the ids in `n`, other than those of its emptied template layers.
+    fn note_ids(&mut self, n: &Node) {
+        if Self::emptied(n) {
+            return;
+        }
+        self.seen.insert(n.id);
+        for c in n.children().into_iter().flatten() {
+            self.note_ids(c);
+        }
+    }
+
+    /// `n` with each emptied template layer in it replaced by the layer kept under its id, and
+    /// without the others; `None` when it holds none. Another template layer keeps its art, which
+    /// can hold emptied ones. Those in a blend, envelope or repeat stay empty: with their art, the
+    /// object would place its steps and copies otherwise than the pages do.
+    fn put_back(&mut self, n: &Node) -> Option<Arc<Node>> {
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children }) = &n.kind else {
+            return None;
+        };
+        let mut any = false;
+        let mut held = Vec::with_capacity(children.len());
+        for c in children {
+            if Self::emptied(c) {
+                any = true;
+                if let Some(mut layer) = self.layers.remove(&c.id) {
+                    vectorcraft_effects::fresh_ids(self.doc, Arc::make_mut(&mut layer), &mut self.seen);
+                    held.push(layer);
+                }
+            } else if let Some(new) = self.put_back(c) {
+                any = true;
+                held.push(new);
+            } else {
+                held.push(c.clone());
+            }
+        }
+        if !any {
+            return None;
+        }
+        let mut new = n.clone();
+        if let Some(children) = new.children_mut() {
+            *children = held;
+        }
+        Some(Arc::new(new))
+    }
+}
+
+/// `printed`, which is `doc` without the art of its template sublayers, baked, with the template
+/// sublayers of `full`, which is `doc` baked with their art, in their places. Of the copies that an
+/// effect makes of a template layer, the lowest one is kept: the farthest from the original.
+fn with_template_sublayers(mut full: Document, mut printed: Document, doc: &Document) -> Document {
+    // `full` has the resources of all the placed art; the art of `printed` can add images.
+    for (key, image) in std::mem::take(&mut printed.images) {
+        full.images.entry(key).or_insert(image);
+    }
+    full.raise_next_id(printed.peek_next_id());
+    let end = doc.peek_next_id();
+    let put = |full: &mut Document, from: &[Arc<Node>], to: &mut [Arc<Node>]| {
+        let mut templates = Templates { doc: full, layers: HashMap::new(), seen: HashSet::new() };
+        from.iter().for_each(|n| templates.find(n, end));
+        if templates.layers.is_empty() {
+            return;
+        }
+        to.iter().for_each(|n| templates.note_ids(n));
+        for n in to {
+            if let Some(new) = templates.put_back(n) {
+                *n = new;
+            }
+        }
+    };
+    let from = std::mem::take(&mut full.layers);
+    let mut to = std::mem::take(&mut printed.layers);
+    put(&mut full, &from, &mut to);
+    full.layers = to;
+    // The symbols and patterns of placed art come after the document's own.
+    for (i, symbol) in printed.symbols.iter_mut().enumerate().take(doc.symbols.len()) {
+        let Some(from) = full.symbols.get(i).map(|s| s.art.clone()) else { break };
+        put(&mut full, std::slice::from_ref(&from), std::slice::from_mut(&mut symbol.art));
+        if let Some(s) = full.symbols.get_mut(i) {
+            s.art = symbol.art.clone();
+        }
+    }
+    for (i, pattern) in printed.patterns.iter_mut().enumerate().take(doc.patterns.len()) {
+        let Some(from) = full.patterns.get(i).map(|p| p.art.clone()) else { break };
+        put(&mut full, &from, &mut pattern.art);
+        if let Some(p) = full.patterns.get_mut(i) {
+            p.art = std::mem::take(&mut pattern.art);
+        }
+    }
+    full
+}
+
+/// [`baked_whole`] for the layers, symbols and patterns, leaving opacity masks' art as it is.
 fn baked_art(doc: &Document) -> Option<Document> {
     let baked = vectorcraft_effects::bake_document(doc);
     let d = baked.as_ref().unwrap_or(doc);
