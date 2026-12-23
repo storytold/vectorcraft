@@ -23438,6 +23438,8 @@ brush, as a path of its own over the clip group. An Outline Stroke effect on a c
 the path's own stroke, here and in Expand Appearance, unless the effect has a `width` of its own. On clipping type,
 such an effect makes the type clip to the outline of its characters' strokes, or of a 1 pt stroke when the type is
 scaled unevenly.
+When a clip group is itself inside a clipping path, its own clipping path gives only a region: the fill and strokes of
+that path do not paint, and Expand does not separate them.
 There is one exception to Distort Pattern Fills, in clipping paths and in other art. A composite print that flattens
 transparency with `advanced.overprints` set to `simulate` keeps the tiles straight in the envelopes inside a symbol's
 art, for an instance that has geometry or raster effects on its fill or stroke and shows type with overprinting
