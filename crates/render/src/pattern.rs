@@ -27,6 +27,7 @@ use vectorcraft_doc::{ColorMode, Document, Node};
 use vello_cpu::peniko::{Extend, ImageQuality, ImageSampler};
 use vello_cpu::{Pixmap, RenderContext};
 
+use crate::addons::halftone::{add_uncut_strokes, uncut_strokes};
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::BandPixels;
 use crate::ink::Ink;
@@ -40,15 +41,16 @@ const MAX_TILE_PX: f64 = 2048.0;
 /// A tile key includes the pattern's name, the bits of its raster scale ([`raster_scale`]), ink
 /// plane, document color mode, the undecoded-image mark, image smoothing, hard image mask
 /// ([`RenderOptions::hard_image_masks`]), Low-quality 3D ([`RenderOptions::three_d_draft`]) and
-/// Rasterize banding, coverage opacity, overprint preview settings, original mask source, document raster effects PPI, plate tables,
-/// neutral mark reference and visibility probe. A tile whose Rasterize images depended on the frame's band work also has
-/// the number of transparent Bitmap passes that hold it, so it never replaces a tile with all its bands.
+/// Rasterize banding, coverage opacity and coverage bands, overprint preview settings, original mask source, document raster
+/// effects PPI, plate tables, neutral mark reference and visibility probe. A tile whose Rasterize images depended on the
+/// frame's band work also has the number of transparent Bitmap passes that hold it, so it never replaces a tile with all
+/// its bands.
 type TileKey = (
     String,
     u64,
     Ink,
     std::mem::Discriminant<ColorMode>,
-    (bool, bool, bool, bool, bool, bool, Option<bool>, bool, u64),
+    (bool, bool, bool, bool, bool, (bool, bool), Option<bool>, bool, u64),
     Option<u64>,
     (bool, u8),
     Option<(u8, bool)>,
@@ -56,11 +58,12 @@ type TileKey = (
 );
 
 /// A tile hit includes the pixmap and its x and y scales, the decode failures, the contour fallback and Rasterize band
-/// fallback counts, whether its Rasterize images depended on the frame's band work, and the band pixels it charges.
+/// fallback counts, whether its Rasterize images depended on the frame's band work, the band pixels it charges, and
+/// the count of white strokes that Vector Halftone could not cut apart.
 /// Its flags indicate whether an image was left out, whether Low-quality 3D can change the tile, whether it holds
 /// editor marks, whether it fell back from the round lobe inside tight curves, and whether it holds the gray of a
 /// pattern nested too deep.
-type TileHit = (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, usize, u64, bool, BandPixels), bool, bool, bool, bool, bool);
+type TileHit = (Arc<Pixmap>, f64, f64, (crate::paint::DecodeFailures, usize, u64, bool, BandPixels, u64), bool, bool, bool, bool, bool);
 
 /// What a tile was drawn from besides its pattern's own art, for art that shows more than itself:
 /// the art of every pattern and symbol and the pixels of every image in the document, the
@@ -126,6 +129,7 @@ struct TileEntry {
     /// from the tile counts them again ([`crate::paint::DecodeFailures::count_again`]). The tile is
     /// drawn again when there is more room for them ([`crate::paint::DecodeFailures::has_more_room`]).
     failed: crate::paint::DecodeFailures,
+    uncut_strokes: u64,
     /// Whether a trimmed stroke fell back to keeping its lobes while drawing the tile.
     lobe_fallback: bool,
     rasterize_band_fallbacks: u64,
@@ -378,6 +382,7 @@ fn rasterize(
         editor_marks: f.plates.and_then(crate::proof::PlateLut::separation_proof).map(|_| &marks),
         band_pixels,
         coverage_opacity: f.opts.coverage_opacity,
+        coverage_bands: f.opts.coverage_bands,
     };
     #[cfg(test)]
     let before = crate::rasterize_band_fallbacks();
@@ -409,6 +414,8 @@ struct TileDraw<'a> {
     band_pixels: Option<BandPixels>,
     /// Draw positive art opacity at full strength.
     coverage_opacity: bool,
+    /// Plan Rasterize bands as a coverage draw does ([`RenderOptions::coverage_bands`]).
+    coverage_bands: bool,
 }
 
 /// [`rasterize`] of `region` into `size` pixels, with the pixels taken from the context by
@@ -436,6 +443,7 @@ fn rasterize_as<T>(
         three_d_draft,
         rasterize_bands: tile.band_pixels.is_some(),
         coverage_opacity: tile.coverage_opacity,
+        coverage_bands: tile.coverage_bands,
         overprint_preview: tile.overprint_preview,
         proof: proof.cloned(),
         skip_templates: proof.is_some(),
@@ -608,7 +616,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                 f.opts.hard_image_masks,
                 draft,
                 rasterize_bands,
-                f.opts.coverage_opacity,
+                (f.opts.coverage_opacity, f.opts.coverage_bands),
                 crate::proof::overprints(f.opts).then_some(doc.setup.discard_white_overprint),
                 f.mask_source.is_some(),
                 doc.raster_effects_ppi.to_bits(),
@@ -650,7 +658,14 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                         e.pixmap.clone(),
                         e.sx,
                         e.sy,
-                        (e.failed.clone(), e.contour_fallbacks, e.rasterize_band_fallbacks, e.band_work_fallback, e.band_pixels.clone()),
+                        (
+                            e.failed.clone(),
+                            e.contour_fallbacks,
+                            e.rasterize_band_fallbacks,
+                            e.band_work_fallback,
+                            e.band_pixels.clone(),
+                            e.uncut_strokes,
+                        ),
                         e.image_left_out,
                         e.draft_sensitive,
                         e.editor_marks,
@@ -680,11 +695,12 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
     let kept = |r: &mut Renderer, (pm, sx, sy, work, image_left_out, _, editor_marks, lobe_fallback, gray): TileHit| {
         #[cfg(test)]
         HITS.set(HITS.get() + 1);
-        let (failed, fallbacks, band_fallbacks, band_work_fallback, band_pixels) = work;
+        let (failed, fallbacks, band_fallbacks, band_work_fallback, band_pixels, uncut) = work;
         r.stats.contour_fallbacks += fallbacks;
         r.replay_band_pixels(&band_pixels);
         keep_marks(editor_marks);
         failed.count_again();
+        add_uncut_strokes(uncut);
         if lobe_fallback {
             note_lobe_fallback();
         }
@@ -704,6 +720,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
             let w = (pw * scale).ceil().clamp(1.0, 4096.0) as u16;
             let h = (ph * scale).ceil().clamp(1.0, 4096.0) as u16;
             let (before, raster_room) = (crate::paint::decode_failures(), crate::images::RasterRoom::start());
+            let uncut_before = uncut_strokes();
             let band_fallbacks = crate::rasterize_band_fallbacks();
             let still_in_draft = STILL_IN_DRAFT.with(std::cell::Cell::get);
             let work_fallbacks = crate::fx::band_work_fallbacks();
@@ -767,6 +784,7 @@ pub(crate) fn set_pattern_paint(ctx: &mut RenderContext, name: &str, xf: Affine,
                     sy,
                     pixmap: pm.clone(),
                     failed,
+                    uncut_strokes: uncut_strokes().wrapping_sub(uncut_before),
                     lobe_fallback,
                     rasterize_band_fallbacks: crate::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
                     band_work_fallback,
