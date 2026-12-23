@@ -565,8 +565,9 @@ impl Writer<'_> {
         Some(())
     }
 
-    /// Does the reader read the brushed strokes of style text `text` with their brushes on them?
-    pub(super) fn brushed_style_reads(&mut self, text: &str) -> bool {
+    /// Does the reader read the brushed strokes of style text `text` with their brushes on them, on an
+    /// object of `parts` subpaths ([`crate::import::BrushesRead::style_reads`])?
+    pub(super) fn brushed_style_reads(&mut self, text: &str, parts: usize) -> bool {
         self.brush_set();
         let Some(parsed) = self.styles.parsed.get(text) else { return false };
         let written = &self.brush_set.written;
@@ -575,7 +576,7 @@ impl Writer<'_> {
                 written.iter().map(|b| (b.plugin, b.brush.name.as_str(), b.params.as_str(), b.art.as_ref())).collect();
             crate::import::BrushesRead::new(&brushes)
         });
-        read.style_reads(parsed)
+        read.style_reads(parsed, parts)
     }
 
     /// The brushes' art in a non-printing block, then the brush manager's order and the brushes in

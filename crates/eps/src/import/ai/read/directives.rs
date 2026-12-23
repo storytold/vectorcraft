@@ -903,7 +903,8 @@ impl<'a> Reader<'a> {
     /// read whole isn't kept: the brushes that use it aren't read. Kept art's colors are kept with
     /// it, and count as the page's once a brush that is kept uses the art
     /// ([`Reader::count_brush_art_colors`]): each name's first definition in the art, at most
-    /// [`brush::MAX_BRUSH_ART_COLORS`] names.
+    /// [`brush::MAX_BRUSH_ART_COLORS`] names. Art defined again replaces the art, except in
+    /// brushes that a path has opened with ([`Reader::set_brush_art_aside`]).
     fn define_brush_art(&mut self, section: &[u8]) {
         if self.brush_art_sections >= brush::MAX_BRUSH_ART || self.subreader_depth >= MAX_SUBREADERS {
             return;
@@ -949,7 +950,6 @@ impl<'a> Reader<'a> {
             && sub.frames.len() == 1
             && sub.doc.images.is_empty();
         let Some(frame) = sub.frames.pop().filter(|f| whole && !f.children.is_empty()) else { return };
-        self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         let mut art: Vec<Arc<Node>> = frame
             .children
             .iter()
@@ -965,11 +965,37 @@ impl<'a> Reader<'a> {
         }
         .map(brush::without_frame);
         let Some(node) = node else { return };
+        self.set_brush_art_aside(&name);
+        self.brush_art_looks.insert(name.clone(), sub.drawn_looks);
         self.brush_art.insert(name.clone(), node);
+        self.brushes_kept.art.remove(&name);
         let mut colors =
             BrushArtColors { spots: sub.spots, stop_spots: sub.stop_spots, cmyk: sub.cmyk_colors, rgb: sub.rgb_colors, mixed_inks: sub.mixed_inks };
         colors.keep_first(brush::MAX_BRUSH_ART_COLORS);
         self.brush_art_colors.insert(name, colors);
+    }
+
+    /// Before the brush art `name` is defined again: when a path has opened with it, the art goes
+    /// under a name of its own, which the brushes read so far that use it then name, so they keep the
+    /// art the path was compared with.
+    fn set_brush_art_aside(&mut self, name: &str) {
+        if !self.brushes_kept.art.get(name).is_some_and(brush::BrushArt::taken) {
+            return;
+        }
+        // How many sections were read makes it one no other art was put under.
+        let aside = format!("{name}\0{}", self.brush_art_sections);
+        fn rename<T>(map: &mut HashMap<String, T>, name: &str, to: &str) {
+            if let Some(v) = map.remove(name) {
+                map.insert(to.to_string(), v);
+            }
+        }
+        rename(&mut self.brushes_kept.art, name, &aside);
+        rename(&mut self.brush_art, name, &aside);
+        rename(&mut self.brush_art_looks, name, &aside);
+        rename(&mut self.brush_art_colors, name, &aside);
+        for draft in &mut self.brush_drafts {
+            draft.kind.rename_art(name, &aside);
+        }
     }
 
     /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends

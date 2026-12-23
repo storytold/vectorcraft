@@ -14244,24 +14244,89 @@ fn an_art_brush_in_tints_and_shades_is_checked_up_to_a_number_of_colors() {
 }
 
 /// One import compares so many colors with drawn looks ([`brush::MAX_LOOK_COMPARISONS`]): the paths
-/// before that is spent come in brushed, and the ones after keep their drawn looks.
+/// before that is spent come in brushed, and the ones after keep their drawn looks. The colors of a
+/// brush's art are collected once, though the file defines another brush, with as many colors in its
+/// art, after each path; a brush in None has none collected.
 #[test]
 fn an_import_compares_the_colors_of_so_many_brushed_paths() {
     let n = brush::MAX_LOOK_COLORS;
     let grays: Vec<f64> = (0..n).map(|i| i as f64 / 1024.0).collect();
     let look = blocks(&grays.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
+    // The brush's art is a group of `n` paths, each path's color compared with those before it.
+    let once = 1 + n + n * (n - 1) / 2;
     // Each look is a group of `n` paths, each path's color compared with the brush's `n`.
     let each = n + 1 + n * (1 + n);
-    let live = brush::MAX_LOOK_COMPARISONS / each;
-    assert!(live > 0);
+    let live = (brush::MAX_LOOK_COMPARISONS - once) / each;
+    assert!(live >= 2 && live > brush::MAX_LOOK_COMPARISONS / (once + each), "collecting the colors for each path would leave fewer");
     let one = shaded_ribbon(&grays, &look, "0 0 0 0 k\n0 0 Xd");
     let (start, end) = (one.find("0 Ae\nu\n").unwrap(), one.rfind("\nLB\n").unwrap());
-    let path = one[start..end].to_owned();
-    let r = read_ok(&format!("{}{}", &one[..start], vec![path; live + 2].join("\n") + &one[end..]));
+    let gray_blocks = blocks(&grays.iter().map(|v| [*v; 3]).collect::<Vec<_>>());
+    let more = |i: usize| {
+        let params = format!("2 / More art {i}/ / / / / 0 0/ 5 0 0 0 /  1 0 1 0 1 0 0 0 1 1 0 0 0 0 1");
+        let section = format!("%AI8_BeginBrushPattern\n(More art {i})\n0 A\n{gray_blocks}%AI8_EndBrushPattern\n");
+        format!("{section}{}", plugin_object(ART_BRUSH, &format!("More {i}"), &params))
+    };
+    let paths: String = (0..live + 2).map(|i| format!("{}{}", &one[start..end], more(i))).collect();
+    let r = read_ok(&format!("{}{paths}{}", &one[..start], &one[end..]));
     let brushed: Vec<bool> = art(&r.doc).iter().map(|a| matches!(a.kind, NodeKind::Path { .. })).collect();
     let mut want = vec![true; live];
     want.extend([false, false]);
     assert_eq!(brushed, want);
+    let names: Vec<String> = vectorcraft_brush::library(&r.doc).into_iter().map(|b| b.name).collect();
+    let mut all = vec!["Ribbon".to_owned()];
+    all.extend((0..live + 2).map(|i| format!("More {i}")));
+    assert_eq!(names, all, "the brushes after the paths are read");
+}
+
+/// Collecting the colors of a brush's art is part of the work an import may do
+/// ([`brush::MAX_LOOK_COMPARISONS`]): a path in Tints and Shades keeps its drawn look when the art has
+/// so many objects that collecting their colors spends it.
+#[test]
+fn collecting_the_colors_of_a_brushs_art_counts_as_comparing() {
+    let n = brush::MAX_LOOK_COLORS;
+    let once: Vec<f64> = (0..n).map(|i| i as f64 / 1024.0).collect();
+    let look = blocks(&once.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
+    // Each color past the first `n` is one of them, compared with all `n`.
+    let past = |times: usize| (times - 1) * n * n;
+    let live = |times: usize| {
+        let r = read_ok(&shaded_ribbon(&once.repeat(times), &look, "0 0 0 0 k\n0 0 Xd"));
+        matches!(art(&r.doc)[0].kind, NodeKind::Path { .. })
+    };
+    // The first `n` and the look's comparisons take less than another `2 * n * n`.
+    assert!(past(2) + 2 * n * n < brush::MAX_LOOK_COMPARISONS && past(5) >= brush::MAX_LOOK_COMPARISONS);
+    assert!(live(2), "each color twice");
+    assert!(!live(5), "each color five times");
+}
+
+/// A brush's art section defined again replaces the art, and the paths after it are compared with the
+/// new colors, unless a path has opened with the brush: the brush then keeps the art that path was
+/// compared with, and a brush after the second definition gets the new art.
+#[test]
+fn brush_art_defined_again_replaces_only_art_no_path_opened_with() {
+    let look = |grays: &[f64]| blocks(&grays.iter().map(|v| shade_of_red(*v)).collect::<Vec<_>>());
+    let (first, second) = ([0.0, 0.25], [0.0, 0.75]);
+    let file = shaded_ribbon(&first, &look(&first), "0 0 0 0 k\n0 0 Xd");
+    let (start, end) = (file.find("0 Ae\nu\n").unwrap(), file.rfind("\nLB\n").unwrap());
+    let path = &file[start..end];
+    let again = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{}%AI8_EndBrushPattern\n", blocks(&second.map(|v| [v; 3])));
+    let after = path.replace(&look(&first), &look(&second));
+    // Which paths come in brushed, and the fills of the art the panel's brush `name` has.
+    let read = |name: &str, paths: &str| {
+        let r = read_ok(&format!("{}{paths}{}", &file[..start], &file[end..]));
+        let brushed: Vec<bool> = art(&r.doc).iter().map(|a| matches!(a.kind, NodeKind::Path { .. })).collect();
+        let lib = vectorcraft_brush::library(&r.doc);
+        let vectorcraft_brush::BrushKind::Art(brush) = brush_named(&lib, name) else { panic!("art") };
+        let mut fills = vec![];
+        brush.art.walk(&mut |n| fills.extend(n.appearance.fill().and_then(|f| f.paint.color())));
+        (brushed, fills)
+    };
+    let grays = |values: [f64; 2]| values.map(|v| Color::rgb(v as f32, v as f32, v as f32)).to_vec();
+    // The look in the second art's colors isn't the first art's, so no path opens before the second.
+    assert_eq!(read("Ribbon", &format!("{after}{again}{path}{after}")), (vec![false, false, true], grays(second)));
+    let later = plugin_object(ART_BRUSH, "Later", RIBBON);
+    let paths = format!("{path}{again}{later}{path}{after}");
+    assert_eq!(read("Ribbon", &paths), (vec![true, true, false], grays(first)));
+    assert_eq!(read("Later", &paths), (vec![true, true, false], grays(second)));
 }
 
 /// A hidden object in the art of a brush in Tints and Shades is in no look: a path whose look has the
@@ -14277,6 +14342,21 @@ fn hidden_art_of_a_brush_in_tints_and_shades_is_not_looked_for() {
     };
     assert!(brushed(1), "the third color is hidden");
     assert!(!brushed(0), "the third color is shown");
+    // In a hidden path's look everything is hidden, the brush's hidden art too.
+    let hidden_path = |look: &[f64]| {
+        let look: Vec<[f64; 3]> = look.iter().map(|v| shade_of_red(*v)).collect();
+        let file = shaded_ribbon(&grays, &blocks(&look), "0 0 0 0 k\n0 0 Xd");
+        let end = "%AI8_EndBrushPattern\n";
+        let file = file.replace(end, &format!("1 Xw\n{}0 Xw\n{end}", blocks(&[[0.25; 3]])));
+        let at = file.find("0 Ae\nu\n").unwrap();
+        let r = read_ok(&format!("{}1 Xw\n{}", &file[..at], &file[at..]));
+        let a = art(&r.doc);
+        assert!(!a[0].visible);
+        matches!(a[0].kind, NodeKind::Path { .. })
+    };
+    assert!(hidden_path(&[0.0, 0.75, 0.25]));
+    assert!(hidden_path(&[0.0, 0.75]), "the hidden color may be missing");
+    assert!(!hidden_path(&[0.0, 0.25]), "a shown color may not");
 }
 
 /// A path of no length, on which the brush draws nothing, comes in brushed in Tints and Shades with

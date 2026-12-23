@@ -5,9 +5,8 @@ use super::types::{
     BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, TypeLeftPlain, URL_TAG, line_width,
 };
 use super::{
-    Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
-    HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
-    obj, paint,
+    Affine, Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef, HashMap, HashSet,
+    Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V, obj, paint,
 };
 use craft_geom::PathData;
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
@@ -806,11 +805,9 @@ impl<'a> Reader<'a> {
         use super::super::brush;
         let read = (self.brush_drafts.len(), self.brush_art_sections);
         if self.brushes_kept.read != read {
-            self.brushes_kept = BrushesKept {
-                read,
-                kept: brush::kept(&self.brush_drafts, &self.brush_art),
-                bending: brush::bending_art(&self.brush_drafts, &self.brush_art),
-            };
+            brush::note_art(&self.brush_drafts, &self.brush_art, &mut self.brushes_kept.art);
+            self.brushes_kept.kept = brush::kept_noted(&self.brush_drafts, &self.brushes_kept.art);
+            self.brushes_kept.read = read;
         }
     }
 
@@ -911,7 +908,8 @@ impl<'a> Reader<'a> {
                 v7_patterns: &self.v7_patterns,
                 brushes: &self.brush_drafts,
                 kept: &self.brushes_kept.kept,
-                bending: &self.brushes_kept.bending,
+                sections: &self.brush_art,
+                art: &self.brushes_kept.art,
                 arrowheads: &self.arrowheads,
                 space,
             };
@@ -919,6 +917,9 @@ impl<'a> Reader<'a> {
             let copies = (!hidden).then_some(&self.hidden_ids);
             let appearance =
                 styled(object, look, st, &paints).filter(|_| shaded_as_look(object, look, st, &paints, copies, &mut self.look_comparisons));
+            if appearance.is_some() {
+                paints.take_art(st);
+            }
             appearance.map(|mut appearance| {
                 // Strokes and effects at the document's scale, as the art (a Large Canvas copy's is scaled up).
                 let k = space.determinant().abs().sqrt();
@@ -1213,8 +1214,10 @@ struct StylePaints<'a> {
     brushes: &'a [super::super::brush::BrushDraft],
     /// Which of [`Self::brushes`] are kept as brushes ([`super::super::brush::kept`]).
     kept: &'a [bool],
-    /// The art an Art brush draws as the file does ([`super::super::brush::bending_art`]).
-    bending: &'a HashMap<String, super::super::brush::BendingArt>,
+    /// The brushes' art, by section name ([`Reader::brush_art`]).
+    sections: &'a HashMap<String, Node>,
+    /// What is worked out about [`Self::sections`] ([`super::super::brush::note_art`]).
+    art: &'a HashMap<String, super::super::brush::BrushArt>,
     /// The heads of the arrowhead symbols strokes name ([`Reader::arrowheads`]).
     arrowheads: &'a HashMap<String, Option<Arc<CustomArrowhead>>>,
     space: Affine,
@@ -1224,6 +1227,20 @@ impl StylePaints<'_> {
     /// The brush the Brushes panel keeps under `name`.
     fn brush(&self, name: &str) -> Option<&super::super::brush::BrushDraft> {
         self.brushes.iter().zip(self.kept).find(|(d, kept)| **kept && d.name == name).map(|(d, _)| d)
+    }
+
+    /// Note that an object opens with style `st`, on the art of the Art brush its stroke has
+    /// ([`super::super::brush::BrushArt::take`]).
+    fn take_art(&self, st: &crate::import::ai::style::ArtStyle) {
+        use crate::import::ai::brush::DraftKind;
+        for item in &st.items {
+            if let crate::import::ai::style::StyleItem::Stroke { brush: Some((name, _)), .. } = item
+                && let Some(DraftKind::Art { art, .. }) = self.brush(name).map(|d| &d.kind)
+                && let Some(art) = self.art.get(art)
+            {
+                art.take();
+            }
+        }
     }
 }
 
@@ -1244,9 +1261,15 @@ fn shaded_as_look(
     copies: Option<&HashSet<NodeId>>,
     left: &mut usize,
 ) -> bool {
-    use crate::import::ai::brush::{PathBrush, drawn_paints, shades, walk_painted};
+    use crate::import::ai::brush::{PathBrush, drawn_paints, paint_work, shades, spend, walk_painted};
     use crate::import::ai::style::StyleItem;
     use std::ops::ControlFlow;
+    fn solid(p: &Paint) -> Option<([f32; 3], Option<&str>)> {
+        match p {
+            Paint::Solid { color, swatch, .. } => Some((color.to_rgb(), swatch.as_deref())),
+            _ => None,
+        }
+    }
     let shaded = |i: &StyleItem| matches!(i, StyleItem::Stroke { brush: Some((_, PathBrush::Art(s))), .. } if shades(s));
     if !st.items.iter().any(shaded) {
         return true;
@@ -1254,39 +1277,31 @@ fn shaded_as_look(
     if *left == 0 {
         return false;
     }
-    // Take `n` off what is left: with less than that left, nothing is.
-    let mut spend = |n: usize| {
-        let rest = left.checked_sub(n);
-        *left = rest.unwrap_or(0);
-        rest.is_some()
-    };
-    let solid = |p: &Paint| match p {
-        Paint::Solid { color, swatch, .. } => Some((color.to_rgb(), swatch.clone())),
-        _ => None,
-    };
     // Each color to look for, and whether the look must have it.
     let mut painted = vec![];
     for item in &st.items {
-        let own = match item {
+        let (mut own, shown) = match item {
             StyleItem::Stroke { paint, brush: Some((name, PathBrush::Art(s))), .. } if !paint.is_none() => {
-                let Some(own) = paints.brush(name).and_then(|d| drawn_paints(d, s, paint, paints.bending)) else { return false };
-                own
+                let own = paints.brush(name).and_then(|d| drawn_paints(d, s, paint, paints.sections, paints.art, left));
+                let Some(own) = own else { return false };
+                (own.paints, own.shown)
             }
-            StyleItem::Fill(paint) | StyleItem::Stroke { paint, .. } => vec![paint.clone()],
-            StyleItem::Gradient { .. } | StyleItem::Pattern { .. } => vec![],
+            StyleItem::Fill(paint) | StyleItem::Stroke { paint, .. } => (vec![paint.clone()], 1),
+            StyleItem::Gradient { .. } | StyleItem::Pattern { .. } => (vec![], 0),
         };
-        painted.extend(own.iter().filter_map(solid).map(|c| (c, shaded(item))));
+        // Everything in a hidden look is hidden, so the brush's own hidden art isn't told apart there.
+        if look.visible {
+            own.truncate(shown);
+        }
+        let own = own.iter().enumerate().filter_map(|(i, p)| Some((i, solid(p)?)));
+        painted.extend(own.map(|(i, (rgb, swatch))| ((rgb, swatch.map(str::to_owned)), i < shown && shaded(item))));
     }
     let has_length = object.geometric_bounds().is_some_and(|b| b.width().max(b.height()) > 1e-9);
     let swatched = st.items.iter().any(|i| matches!(i, StyleItem::Gradient { .. } | StyleItem::Pattern { .. }));
     let mut found = vec![false; painted.len()];
     let undrawn = |n: &Node| (look.visible && !n.visible) || copies.is_some_and(|c| c.contains(&n.id));
-    let painted_len = painted.len();
-    if !spend(painted_len) {
-        return false;
-    }
     let known = walk_painted(look, &mut |n| {
-        if !spend(1) {
+        if !spend(left, 1) {
             return ControlFlow::Break(());
         }
         if undrawn(n) {
@@ -1299,12 +1314,12 @@ fn shaded_as_look(
                 }
                 return ControlFlow::Break(());
             };
-            if !spend(painted_len) {
+            if !spend(left, painted.len().saturating_mul(paint_work(p))) {
                 return ControlFlow::Break(());
             }
             let mut any = false;
             for (((want, linked), _), found) in painted.iter().zip(&mut found) {
-                if swatch == *linked && rgb.iter().zip(want).all(|(a, b)| (a - b).abs() <= 0.02) {
+                if rgb.iter().zip(want).all(|(a, b)| (a - b).abs() <= 0.02) && swatch == linked.as_deref() {
                     (*found, any) = (true, true);
                 }
             }
@@ -1649,7 +1664,7 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                 // no effects.
                 if let Some((name, settings)) = brush {
                     let draft = paints.brush(name)?;
-                    if !super::super::brush::draws_as(draft, settings, paints.bending) {
+                    if !super::super::brush::draws_as(draft, settings, paints.art) {
                         return None;
                     }
                     let art = matches!(settings, super::super::brush::PathBrush::Art(_));
@@ -2374,8 +2389,7 @@ mod tests {
         let styles = crate::import::ai::style::art_styles(text.as_bytes());
         let st = &styles["Inked"];
         let brushes = [parse_tool_object(Tool::Calligraphic, "N", "1 4 8 30 50 -150 210 2 5 6 0").unwrap()];
-        let (gradients, patterns, names, v7_patterns, bending) =
-            (HashMap::new(), HashMap::new(), ShownNames::default(), HashSet::new(), HashMap::new());
+        let (gradients, patterns, names, v7_patterns) = (HashMap::new(), HashMap::new(), ShownNames::default(), HashSet::new());
         let paints = StylePaints {
             gradients: &gradients,
             patterns: &patterns,
@@ -2383,7 +2397,8 @@ mod tests {
             v7_patterns: &v7_patterns,
             brushes: &brushes,
             kept: &[true],
-            bending: &bending,
+            sections: &HashMap::new(),
+            art: &HashMap::new(),
             arrowheads: &HashMap::new(),
             space: Affine::IDENTITY,
         };
@@ -2421,8 +2436,7 @@ mod tests {
     fn an_image_takes_a_style_of_one_warp_alone() {
         // GUARDS: an image with a Warp in its art style came in as its drawn look.
         let warp = ("Adobe Deform", "1 /Int (DeformStyle) ,\n0.4 /Real (DeformValue) ,\n"); // brand-ok: the filter's name in the files
-        let (gradients, patterns, names, v7_patterns, bending) =
-            (HashMap::new(), HashMap::new(), ShownNames::default(), HashSet::new(), HashMap::new());
+        let (gradients, patterns, names, v7_patterns) = (HashMap::new(), HashMap::new(), ShownNames::default(), HashSet::new());
         let paints = StylePaints {
             gradients: &gradients,
             patterns: &patterns,
@@ -2430,7 +2444,8 @@ mod tests {
             v7_patterns: &v7_patterns,
             brushes: &[],
             kept: &[],
-            bending: &bending,
+            sections: &HashMap::new(),
+            art: &HashMap::new(),
             arrowheads: &HashMap::new(),
             space: Affine::IDENTITY,
         };
