@@ -310,6 +310,96 @@ fn a_linked_gradient_stop_goes_stale_when_an_unlinked_one_replaces_it() {
     assert_eq!(log(&mut s, &source), vec![json!(0), json!("Stale GradientStop"), json!(0)]);
 }
 
+/// A 400 × 300 pt document with the spots `Ink` and `Other` and the gradient `Duo`, whose first stop
+/// is linked to `Ink`. → it, and that gradient as `swatch.edit` takes it with the given first stop.
+fn duo() -> (Session, impl Fn(Value) -> Value) {
+    let (mut s, _) = doc();
+    for (name, color) in [("Ink", "#204080"), ("Other", "#c02040")] {
+        s.execute("swatch.new", &json!({"name": name, "color": color, "spot": true})).unwrap();
+    }
+    let gradient = |first: Value| json!({"kind": "linear", "stops": [first, {"offset": 1, "color": "#000000"}]});
+    s.execute("swatch.new", &json!({"name": "Duo", "gradient": gradient(json!({"offset": 0, "swatch": "Ink"}))})).unwrap();
+    (s, move |first| json!({"name": "Duo", "paint": {"gradient": gradient(first)}}))
+}
+
+/// The rampPoint of the held first stop of `Duo` after `change`, or the error it throws.
+fn held_stop_after(s: &mut Session, change: &str) -> Vec<Value> {
+    let source = format!(
+        "var d = app.activeDocument, a = d.gradients.getByName('Duo').gradientStops[0]; {change}\
+         try {{ vc.log(a.rampPoint); }} catch (e) {{ vc.log(e.message); }}"
+    );
+    log(s, &source)
+}
+
+#[test]
+fn a_linked_gradient_stop_goes_stale_when_a_stop_with_another_link_replaces_it() {
+    let (s, edit) = duo();
+    let ink = match &s.active().unwrap().doc.swatch("Ink").unwrap().paint {
+        vectorcraft_color::Paint::Solid { color, .. } => color.to_hex(),
+        p => panic!("Ink is not a color: {p:?}"),
+    };
+    let (other, back) = (edit(json!({"offset": 0, "swatch": "Other"})), edit(json!({"offset": 0, "swatch": "Ink"})));
+    let plain = edit(json!({"offset": 0, "color": ink}));
+    for change in [
+        format!("vc.run('swatch.edit', {other});"),
+        // The replaced link's spot goes away afterwards.
+        format!("vc.run('swatch.edit', {other}); vc.run('swatch.delete', {{name: 'Ink'}});"),
+        format!("vc.run('swatch.edit', {other}); d.spots.getByName('Ink').name = 'Brand';"),
+        // The stops are put back.
+        format!("vc.run('swatch.edit', {other}); vc.run('swatch.edit', {back});"),
+        format!("vc.run('command.batch', {{commands: [{{command: 'swatch.edit', params: {other}}}, {{command: 'swatch.edit', params: {back}}}]}});"),
+        // A stop of the same color, linked to nothing.
+        format!("vc.run('swatch.edit', {plain});"),
+        "vc.run('swatch.merge', {names: ['Other', 'Ink']});".to_string(),
+    ] {
+        let (mut s, _) = duo();
+        assert_eq!(held_stop_after(&mut s, &change), vec![json!("Stale GradientStop")], "{change}");
+    }
+}
+
+#[test]
+fn undoing_a_batch_that_linked_a_stop_to_a_new_spot_leaves_its_object_stale() {
+    let (mut s, edit) = duo();
+    let brand = edit(json!({"offset": 0, "swatch": "Brand"}));
+    let source = format!(
+        "var d = app.activeDocument; vc.run('command.batch', {{commands: [\
+         {{command: 'swatch.new', params: {{name: 'Brand', color: '#00ff00', spot: true}}}}, {{command: 'swatch.edit', params: {brand}}},\
+         {{command: 'swatch.delete', params: {{name: 'Ink'}}}}]}});\
+         var t = d.gradients.getByName('Duo').gradientStops, a = t[0]; vc.log(a.color.spot.name); app.undo(); vc.log(t[0].color.spot.name);\
+         try {{ vc.log(a.rampPoint); }} catch (e) {{ vc.log(e.message); }}"
+    );
+    assert_eq!(log(&mut s, &source), vec![json!("Brand"), json!("Ink"), json!("Stale GradientStop")]);
+}
+
+#[test]
+fn a_stop_object_names_the_first_gradient_of_its_name() {
+    let (mut s, _) = duo();
+    dawn(&mut s);
+    // A file can hold two swatches of one name.
+    s.edit("Same Name", |d, _| {
+        d.swatch_mut("Dawn").unwrap().name = "Duo".into();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(held_stop_after(&mut s, "vc.run('swatch.new', {name: 'Extra', color: '#112233'});"), vec![json!(0)]);
+}
+
+#[test]
+fn a_linked_gradient_stop_follows_what_happens_to_its_spot() {
+    for change in [
+        "vc.run('swatch.edit', {name: 'Ink', newName: 'Brand'});",
+        "vc.run('swatch.edit', {name: 'Ink', color: '#00ff00'});",
+        "vc.run('swatch.edit', {name: 'Ink', color: '#00ff00'}); vc.run('swatch.delete', {name: 'Ink'});",
+        "vc.run('swatch.edit', {name: 'Ink', newName: 'Brand', color: '#00ff00'}); d.spots.getByName('Brand').remove();",
+        "vc.run('command.batch', {commands: [{command: 'swatch.edit', params: {name: 'Ink', newName: 'Brand'}},\
+         {command: 'swatch.edit', params: {name: 'Brand', newName: 'Third'}}]});",
+        "vc.run('swatch.edit', {name: 'Ink', spot: false, global: false});",
+    ] {
+        let (mut s, _) = duo();
+        assert_eq!(held_stop_after(&mut s, change), vec![json!(0)], "{change}");
+    }
+}
+
 /// The stops that scripts read from a freeform gradient's points are the ones a path is painted
 /// with, also when the swatch was given no stops or others.
 #[test]

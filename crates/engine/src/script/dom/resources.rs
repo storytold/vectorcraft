@@ -70,7 +70,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::{self, Swatch};
-use vectorcraft_color::{Color, GradientStop, Paint};
+use vectorcraft_color::{Color, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::Shared;
 use vectorcraft_js::{Data, HostClass, HostError, HostFunction, HostItem, HostMember, MemberInfo, Realm, RunError, host_ref};
 
@@ -174,9 +174,9 @@ pub(super) struct Table {
     /// The names a collection read by index last listed, so reading every member by index lists
     /// them once ([`coll_at`]).
     listed: Option<Listed>,
-    /// For the slot of each Gradient whose stops the run read, the stops as last read and the id
-    /// of each ([`Table::stop_ids`]).
-    stops: HashMap<usize, (Vec<GradientStop>, Vec<u64>)>,
+    /// For the slot of each Gradient whose stops the run read, the id of each stop
+    /// ([`Table::stop_ids`]).
+    stops: HashMap<usize, Vec<u64>>,
     /// The last stop id given out.
     last_stop: u64,
 }
@@ -283,32 +283,34 @@ impl Table {
         }
     }
 
-    /// The ids of the stops of the Gradient of slot `slot`, which are `stops` now. Stops that
-    /// differ from the ones last read or kept get new ids, so that objects for the old ones are
-    /// stale. The color and link of a stop linked to a swatch follow that swatch, so they may
-    /// differ; a stop that lost its link keeps its color.
-    pub(super) fn stop_ids(&mut self, slot: usize, stops: &[GradientStop]) -> Vec<u64> {
-        let same = |a: &GradientStop, b: &GradientStop| {
-            let follows = || if b.swatch.is_some() { a.tint == b.tint } else { a.color == b.color };
-            a == b || (a.swatch.is_some() && (a.offset, a.opacity, a.midpoint) == (b.offset, b.opacity, b.midpoint) && follows())
-        };
-        if let Some((seen, ids)) = self.stops.get_mut(&slot)
-            && seen.len() == stops.len()
-            && seen.iter().zip(stops).all(|(a, b)| same(a, b))
+    /// The ids of the `count` stops of the Gradient of slot `slot`: new ones when it has none, as
+    /// after a change that [`stops_changed`] lists, so that objects for the stops it had are stale.
+    pub(super) fn stop_ids(&mut self, slot: usize, count: usize) -> Vec<u64> {
+        if let Some(ids) = self.stops.get(&slot)
+            && ids.len() == count
         {
-            if seen != stops {
-                *seen = stops.to_vec();
-            }
             return ids.clone();
         }
-        let ids: Vec<u64> = stops.iter().map(|_| self.new_stop()).collect();
-        self.stops.insert(slot, (stops.to_vec(), ids.clone()));
+        let ids: Vec<u64> = (0..count).map(|_| self.new_stop()).collect();
+        self.stops.insert(slot, ids.clone());
         ids
     }
 
-    /// Notes that the stops of the Gradient of slot `slot` are `stops` now, with these ids.
-    pub(super) fn keep_stop_ids(&mut self, slot: usize, stops: Vec<GradientStop>, ids: Vec<u64>) {
-        self.stops.insert(slot, (stops, ids));
+    /// Gives the stops of the Gradient of slot `slot` these ids.
+    pub(super) fn keep_stop_ids(&mut self, slot: usize, ids: Vec<u64>) {
+        self.stops.insert(slot, ids);
+    }
+
+    /// Applies what a command's step did to the resource `name` of the document `uid`.
+    fn apply(&mut self, uid: u64, what: Gone, name: &str) {
+        match what {
+            Gone::Resource(kind) => self.remove_kind(uid, kind, name),
+            Gone::Stops => {
+                if let Some(slot) = self.index.get(&uid).and_then(|held| held.get(&(Kind::Gradient, name.to_string()))) {
+                    self.stops.remove(slot);
+                }
+            }
+        }
     }
 
     /// An id for a new gradient stop.
@@ -330,10 +332,70 @@ impl Table {
     }
 }
 
+/// What a step of a command did that leaves objects stale ([`gone`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::script) enum Gone {
+    /// It removed or renamed a resource of this kind.
+    Resource(Kind),
+    /// It changed the stops of a gradient ([`stops_changed`]).
+    Stops,
+}
+
+/// The gradient swatches of `d`, each with its gradient.
+fn gradient_paints(d: &Document) -> impl Iterator<Item = (&str, &GradientPaint)> {
+    swatches_in_order(d).filter_map(|(w, _)| if let Paint::Gradient(g) = &w.paint { Some((w.name.as_str(), &**g)) } else { None })
+}
+
+/// The gradient swatches `old` and `new` both have whose stops the step from `old` to `new`
+/// changed, and how many stops and swatches were compared. The changes that follow the swatch a
+/// stop is linked to do not count: the color of a stop that keeps its link and inks, the new name
+/// in the link when the step renamed that swatch, which keeps its place in the panel's order, and
+/// the end of the link, the color kept, when the step deleted it or made it a swatch that art does
+/// not link to.
+fn stops_changed(old: &Document, new: &Document) -> (Vec<String>, u64) {
+    // The first swatch of a name is the one the name stands for.
+    let first = |d| {
+        let mut by_name: HashMap<&str, &GradientPaint> = HashMap::new();
+        gradient_paints(d).for_each(|(n, g)| _ = by_name.entry(n).or_insert(g));
+        by_name
+    };
+    let (was, now) = (first(old), first(new));
+    let mut work: usize = was.values().chain(now.values()).map(|g| g.gradient.stops.len()).sum();
+    let changed: Vec<_> = now.into_iter().filter_map(|(n, b)| was.get(n).filter(|a| **a != b).map(|a| (n, *a, b))).collect();
+    if changed.is_empty() {
+        return (Vec::new(), work as u64);
+    }
+    // Each swatch art can link to, with its place in the panel's order.
+    let linkable = |d| {
+        let places = swatches_in_order(d).enumerate().filter(|(_, (w, _))| w.global || w.spot);
+        places.map(|(i, (w, _))| (w.name.as_str(), i)).collect::<HashMap<&str, usize>>()
+    };
+    let (before, after) = (linkable(old), linkable(new));
+    work += before.len() + after.len();
+    let ended = |n: &str| before.contains_key(n) && !after.contains_key(n);
+    let renamed = |from: &str, to: &str| ended(from) && !before.contains_key(to) && before.get(from) == after.get(to);
+    let follows = |a: &GradientStop, b: &GradientStop| match (a.swatch.as_deref(), b.swatch.as_deref()) {
+        (Some(from), Some(to)) => (a.tint, a.plates) == (b.tint, b.plates) && (from == to || renamed(from, to)),
+        (Some(from), None) => a.color == b.color && ended(from),
+        _ => false,
+    };
+    let same =
+        |a: &GradientStop, b: &GradientStop| a == b || ((a.offset, a.opacity, a.midpoint) == (b.offset, b.opacity, b.midpoint) && follows(a, b));
+    let mut out = Vec::new();
+    for (name, a, b) in changed {
+        let (a, b) = (gradients::listed_stops(a).0, gradients::listed_stops(b).0);
+        if a.len() != b.len() || !a.iter().zip(&b).all(|(a, b)| same(a, b)) {
+            out.push(name.to_string());
+        }
+    }
+    (out, work as u64)
+}
+
 /// The swatches, spots, gradients, color groups, symbols, graphic styles and brushes `old` has and
-/// `new` does not, each with its kind, and how many names were compared. Only the lists that
-/// changed are compared. A swatch that stops being a spot or a gradient is listed as that alone.
-pub(in crate::script) fn gone(old: &Document, new: &Document) -> (Vec<(Kind, String)>, u64) {
+/// `new` does not, each with its kind, the gradients whose stops changed ([`stops_changed`]), and
+/// how many names and stops were compared. Only the lists that changed are compared. A swatch that
+/// stops being a spot or a gradient is listed as that alone.
+pub(in crate::script) fn gone(old: &Document, new: &Document) -> (Vec<(Gone, String)>, u64) {
     let changed = |kind: Kind| match kind {
         Kind::Swatch | Kind::Spot | Kind::Gradient => {
             !Shared::ptr_eq(&old.swatches, &new.swatches) || !Shared::ptr_eq(&old.swatch_groups, &new.swatch_groups)
@@ -352,7 +414,12 @@ pub(in crate::script) fn gone(old: &Document, new: &Document) -> (Vec<(Kind, Str
         let now: HashSet<String> = names(new, kind).into_iter().collect();
         let was = names(old, kind);
         work += scanned(Some(new), kind, now.len()) + scanned(Some(old), kind, was.len());
-        out.extend(was.into_iter().filter(|n| !now.contains(n)).map(|n| (kind, n)));
+        out.extend(was.into_iter().filter(|n| !now.contains(n)).map(|n| (Gone::Resource(kind), n)));
+    }
+    if changed(Kind::Gradient) {
+        let (stops, compared) = stops_changed(old, new);
+        work += compared;
+        out.extend(stops.into_iter().map(|n| (Gone::Stops, n)));
     }
     (out, work)
 }
@@ -371,8 +438,8 @@ pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
     let work = {
         let s = h.session.borrow();
         let mut table = h.dom.resources.borrow_mut();
-        for (uid, kind, name) in &gone {
-            table.remove_kind(*uid, *kind, name);
+        for (uid, what, name) in &gone {
+            table.apply(*uid, *what, name);
         }
         table.forget(s.documents()) + gone.len() as u64 + scanned
     };
@@ -382,17 +449,18 @@ pub(super) fn forget_removed(h: &Host) -> std::result::Result<(), HostError> {
     Ok(())
 }
 
-/// The objects whose resource a kept command removed or renamed go stale: an `app.undo()` that
-/// removes a swatch, for one, so that a later swatch given its name is not theirs. The object model
-/// applies these before it looks up an object and before each change it makes as one step.
+/// The objects whose resource a kept command removed or renamed go stale, and the objects for the
+/// stops of a gradient whose stops it changed: after an `app.undo()` that removes a swatch, for
+/// one, a later swatch given its name is not theirs. The object model applies these before it looks
+/// up an object and before each change it makes as one step.
 pub(super) fn settle_removed(h: &Host) {
     let gone = std::mem::take(&mut h.dom.resources_gone.borrow_mut().0);
     if gone.is_empty() {
         return;
     }
     let mut table = h.dom.resources.borrow_mut();
-    for (uid, kind, name) in &gone {
-        table.remove_kind(*uid, *kind, name);
+    for (uid, what, name) in &gone {
+        table.apply(*uid, *what, name);
     }
 }
 

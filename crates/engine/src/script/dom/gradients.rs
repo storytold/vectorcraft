@@ -16,8 +16,9 @@
 //!   with the same stops.
 //! - `gradientStops` lists the stops by `rampPoint`, stops at the same point in the order they came
 //!   there. A stop object keeps naming its stop when the stop or another one moves, is added or is
-//!   removed through these objects, and when the spot a stop is linked to is edited; any other
-//!   change to the gradient's stops leaves it stale.
+//!   removed through these objects, and when the spot a stop is linked to is recolored, renamed or
+//!   removed; any other change to the gradient's stops, merging that spot into another swatch
+//!   included, leaves it stale, also when a later command puts the stops back.
 //!   `gradientStops.add()` puts a stop halfway between the last two, with the color and opacity the
 //!   gradient has there. A gradient keeps at least two stops: removing one of two throws, and
 //!   `gradientStops.removeAll()` keeps the first and the last. The stops of a freeform gradient,
@@ -41,7 +42,7 @@ use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSt
 use vectorcraft_doc::inks::shown_gradient;
 use vectorcraft_js::{Data, HostClass, HostError, HostMember, MemberInfo, host_ref};
 
-use super::resources::{Kind, Res, assigned_spot, is_cmyk, paint_color, resource_at, run_on, stored_in, this_res};
+use super::resources::{Kind, Res, assigned_spot, is_cmyk, paint_color, resource_at, run_on, settle_removed, stored_in, this_res};
 use super::{
     Answer, Doc, Host, Link, NOT_FOUND, arg, class, colors, float, function, get, handle_of, method, named, num, number, property, returns, text,
     typed, typename_of, whole, with_doc,
@@ -114,25 +115,26 @@ struct Ramp {
     stored: Vec<usize>,
 }
 
-/// The gradient of `res`, its stops charged to the run. The stops of a freeform gradient that has
-/// points are the ones that stand for its points.
-fn ramp(h: &Host, res: Res) -> Outcome<Ramp> {
-    let mut paint = gradient_of(h, res.doc, &res.name).ok_or_else(|| Kind::Gradient.stale())?;
+/// The stops `gradientStops` lists for `paint`, by offset, and where `paint` holds each. A freeform
+/// gradient that has points lists the stops that stand for its points, which it does not hold, so
+/// the places are empty.
+pub(super) fn listed_stops(paint: &GradientPaint) -> (Vec<GradientStop>, Vec<usize>) {
     let points = paint.freeform.as_ref().filter(|f| paint.gradient.kind == GradientKind::Freeform && !f.points.is_empty());
     if let Some(points) = points {
-        let stops = points.stops();
-        h.charge_call(16 * stops.len() as u64)?;
-        let ids = h.dom.resources.borrow_mut().stop_ids(res.slot, &stops);
-        paint.gradient.stops = stops;
-        return Ok(Ramp { res, paint, ids, stored: vec![] });
+        return (points.stops(), vec![]);
     }
-    let stops = std::mem::take(&mut paint.gradient.stops);
+    let mut by_offset: Vec<(GradientStop, usize)> = paint.gradient.stops.iter().cloned().zip(0..).collect();
+    by_offset.sort_by(|(a, _), (b, _)| a.offset.total_cmp(&b.offset));
+    by_offset.into_iter().unzip()
+}
+
+/// The gradient of `res`, its stops charged to the run ([`listed_stops`]).
+fn ramp(h: &Host, res: Res) -> Outcome<Ramp> {
+    let mut paint = gradient_of(h, res.doc, &res.name).ok_or_else(|| Kind::Gradient.stale())?;
+    let (stops, stored) = listed_stops(&paint);
     h.charge_call(16 * stops.len() as u64)?;
-    let mut by_offset: Vec<(usize, GradientStop)> = stops.into_iter().enumerate().collect();
-    by_offset.sort_by(|(_, a), (_, b)| a.offset.total_cmp(&b.offset));
-    let stored;
-    (stored, paint.gradient.stops) = by_offset.into_iter().unzip();
-    let ids = h.dom.resources.borrow_mut().stop_ids(res.slot, &paint.gradient.stops);
+    let ids = h.dom.resources.borrow_mut().stop_ids(res.slot, stops.len());
+    paint.gradient.stops = stops;
     Ok(Ramp { res, paint, ids, stored })
 }
 
@@ -190,11 +192,13 @@ fn write_stops(h: &Host, mut r: Ramp, stops: Vec<GradientStop>, from: &[Option<u
     }
     r.paint.gradient.stops = stops;
     write(h, &r, from)?;
-    let stored = gradient_of(h, r.res.doc, &r.res.name).ok_or_else(|| Kind::Gradient.stale())?.gradient.stops;
+    let stored = gradient_of(h, r.res.doc, &r.res.name).ok_or_else(|| Kind::Gradient.stale())?.gradient.stops.len();
+    // The change this command noted is applied before the stops get their ids.
+    settle_removed(h);
     let mut table = h.dom.resources.borrow_mut();
     let ids: Vec<u64> = from.iter().map(|i| i.and_then(|i| r.ids.get(i).copied()).unwrap_or_else(|| table.new_stop())).collect();
-    if stored.len() == ids.len() {
-        table.keep_stop_ids(r.res.slot, stored, ids.clone());
+    if stored == ids.len() {
+        table.keep_stop_ids(r.res.slot, ids.clone());
     }
     drop(table);
     Ok((r.res, ids))
