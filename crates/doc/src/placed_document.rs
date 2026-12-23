@@ -442,12 +442,15 @@ impl Document {
                     images.insert(image.key.clone(), blob);
                     Arc::make_mut(n).kind = NodeKind::Image(Box::new(image));
                 } else {
-                    let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
+                    // Unlinked before it is placed: only a dimension without links moves its points.
+                    let unlinked = |file: &FileArt| {
+                        let read = file.read.unlinked()?;
+                        Some(p.art_node(n, &read, file.xf, file.prefix, file.scoped_brushes.then_some(p.key.as_str())))
+                    };
+                    let hooks = crate::live::Hooks { symbols: Some(doc), placed_art: Some(&unlinked), ..Default::default() };
+                    let mut g = crate::live::expanded_group_hooks(n, hooks);
                     g.appearance = n.appearance.clone();
                     designs.rename_in(&mut g, &p.key);
-                    for art in g.children_mut().into_iter().flatten() {
-                        crate::stored_art::unlink_placed_art(Arc::make_mut(art));
-                    }
                     *n = Arc::new(g);
                 }
             }
@@ -698,6 +701,17 @@ impl ReadDocument {
     /// The art to put in the document that shows the file, in place of the placed document.
     fn expanded_art(&self) -> &Node {
         self.linked.as_ref().unwrap_or(&self.art)
+    }
+
+    /// This read with the connectors and dimensions of [`Self::expanded_art`] unlinked from the
+    /// objects of the file that are not in the art; `None` when the art holds neither.
+    fn unlinked(&self) -> Option<ReadDocument> {
+        let art = self.expanded_art();
+        crate::stored_art::holds_link(art).then(|| {
+            let mut art = art.clone();
+            crate::stored_art::unlink_placed_art(&mut art);
+            ReadDocument { linked: Some(Arc::new(art)), ..self.clone() }
+        })
     }
 }
 
@@ -2181,7 +2195,10 @@ mod tests {
         assert_eq!(shown.len(), 3);
         let connector = shown[1].extras().connector.unwrap();
         assert_eq!((connector.start.map(|b| b.object), connector.end), (Some(NodeId(60)), None));
-        assert_eq!(shown[2].extras().dimension.as_ref().unwrap().source, None);
+        let measured = shown[2].extras().dimension.as_ref().unwrap();
+        assert_eq!(measured.source, None);
+        // The file is placed at twice its size, at (10, 10).
+        assert_eq!((measured.a, measured.b), ((10.0, 10.0).into(), (30.0, 10.0).into()), "the points move with the art");
     }
 
     /// The document's own symbols and patterns keep their ids before the art of a placed document,

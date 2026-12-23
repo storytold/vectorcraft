@@ -18118,7 +18118,8 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   more all the same, for example because a preview is missing, opening the saved file drops the design. The symbols,
   patterns and images that the art uses are saved under names that start with `placed:`. Later saves of the opened file
   keep them, in every version. The objects of the art keep the ids of their file, except those whose id another object
-  has: these get new ids, and the document's own objects, its ruler guides included, keep theirs. A connector or
+  has: these get new ids, and the document's own objects, its ruler guides included, keep theirs. An object with a
+  new id can show another result of a Transform effect with Random on, which its id seeds. A connector or
   dimension in the art that is linked to an object of its file outside the art is unlinked. Opening a file in which
   objects have the same id, or no id, does the same: one object keeps the id, the document's own before one in placed
   art, and the others and those without an id get new ones. Such art saved by an earlier version is unlinked from

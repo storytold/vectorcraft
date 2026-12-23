@@ -156,7 +156,7 @@ fn renumber(root: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, next: &mut imp
 }
 
 /// Whether `n`, anything below it or their opacity-mask art is a connector or a linked dimension.
-fn holds_link(n: &Node) -> bool {
+pub(crate) fn holds_link(n: &Node) -> bool {
     let extras = n.extras();
     extras.connector.is_some()
         || extras.dimension.as_ref().is_some_and(|d| d.source.is_some())
@@ -407,13 +407,9 @@ fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut 
     // Separated clipping paint can sit in a plain group below. A child comes before an object below
     // it that has the same id.
     if let Some(old) = clip_paint {
-        let mut previous = vec![];
-        let mut updated = vec![];
-        old.walk(&mut |node| previous.push(node.id));
-        node.walk(&mut |node| updated.push(node.id));
-        let below = || previous.iter().copied().zip(updated.iter().copied()).skip(1);
-        kept.extend(below().filter(|(old, new)| old == new).map(|(old, _)| old));
-        for (old, new) in below().filter(|(old, _)| !kept.contains(old)) {
+        let below = ids_below(&old, node);
+        kept.extend(below.iter().filter(|(old, new)| old == new).map(|(old, _)| *old));
+        for (old, new) in below.into_iter().filter(|(old, _)| !kept.contains(old)) {
             renamed.entry(old).or_insert(new);
         }
         if let Some(bounds) = node.extras_if_any().and_then(|e| e.clip_paint_bounds.as_mut()) {
@@ -421,14 +417,26 @@ fn renumber_from(n: &mut Arc<Node>, fresh: &impl Fn(usize) -> bool, count: &mut 
         }
     }
     if let Some((old, made)) = traced {
-        let mut previous = vec![];
-        let mut updated = vec![];
-        old.walk(&mut |node| previous.push(node.id));
-        node.walk(&mut |node| updated.push(node.id));
-        node.set_trace_made(&crate::TraceMade::of(
-            previous.into_iter().zip(updated).skip(1).filter(|(old, _)| made.contains(*old)).map(|(_, new)| new),
-        ));
+        let below = ids_below(&old, node);
+        node.set_trace_made(&crate::TraceMade::of(below.into_iter().filter(|(old, _)| made.contains(*old)).map(|(_, new)| new)));
     }
+}
+
+/// The ids of the nodes below `old`, each with the one it has in `new`, the same tree after its
+/// nodes took new ids. Without the art of the placed documents in it ([`shows_placed_art`]), whose
+/// ids are those of another file.
+fn ids_below(old: &Node, new: &Node) -> Vec<(NodeId, NodeId)> {
+    fn collect(old: &Node, new: &Node, ids: &mut Vec<(NodeId, NodeId)>) {
+        for (was, is) in old.children().into_iter().flatten().zip(new.children().into_iter().flatten()) {
+            ids.push((was.id, is.id));
+            if !shows_placed_art(was) {
+                collect(was, is, ids);
+            }
+        }
+    }
+    let mut ids = vec![];
+    collect(old, new, &mut ids);
+    ids
 }
 
 /// Fresh IDs for temporary copies of stored artwork.
@@ -1076,6 +1084,24 @@ mod tests {
         let bounds = holder.extras().clip_paint_bounds.as_ref().unwrap();
         assert_ne!(parts[0].id, NodeId(11));
         assert_eq!((bounds.clip, &bounds.paint), (parts[0].id, &kids(&parts[1])));
+    }
+
+    /// The clipping paint of a placed file stays named when an object of a document placed in that
+    /// file has its id and keeps it.
+    #[test]
+    fn renumbered_clipping_paint_is_not_an_object_of_a_nested_placed_document() {
+        let mut d = Document::new(100.0, 100.0);
+        let paint = Arc::new(Node::group(NodeId(12), vec![Arc::new(rect(10))]));
+        let mut holder = Node::group(NodeId(13), vec![Arc::new(rect(11)), placed_group(14, vec![Arc::new(rect(10))]), paint]);
+        holder.extras_mut().clip_paint_bounds = Some(Box::new(crate::ClipPaintBounds { clip: NodeId(11), paint: vec![NodeId(10)] }));
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![placed_group(20, vec![Arc::new(holder)])];
+        d.fix_next_id();
+        own_ids(&d);
+        let holder = &d.layers[0].children().unwrap()[0].children().unwrap()[0].children().unwrap()[0];
+        let parts = holder.children().unwrap();
+        assert_eq!(kids(&parts[1].children().unwrap()[0]), [NodeId(10)]);
+        let bounds = holder.extras().clip_paint_bounds.as_ref().unwrap();
+        assert_eq!((bounds.clip, &bounds.paint), (NodeId(11), &kids(&parts[2])));
     }
 
     /// Links in placed art to objects of its file that the art lacks are let go of: a connector with
