@@ -249,45 +249,46 @@ fn greedy_wrap_keeps_an_oversized_cluster_after_a_line_start_atomic() {
     assert_eq!(glyphs.get(second_end).map(|g| g.byte), Some(8));
 }
 
+/// An Arabic word longer than its line breaks between two letters, each kept with its mark, where
+/// the line's end falls inside a letter. Needs a font with Arabic (skipped without one).
 #[test]
 fn narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported() {
     let db = FontDb::global();
     let Some(face) = db.face_covering('ب').filter(|face| face.covers('َ')) else {
-        // Arabic integration coverage depends on an installed font; synthetic tests above are
-        // the font-independent regression oracle.
+        assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
+        eprintln!("SKIPPED: narrow_arabic_area_wrap_keeps_base_and_mark_together_when_supported; no font covers Arabic");
         return;
     };
-    let text = "بَت";
+    let text = &"بَ".repeat(30);
     let style = CharStyle { font_family: face.family.clone(), font_style: face.style.clone(), size: 20.0, ..CharStyle::default() };
     let bidi = para_bidi(text, None);
     let levels = bidi.as_ref().map_or(&[][..], |info| &info.levels);
     let mut shaped = Vec::new();
     shape_range(db, text, 0..text.len(), &[(0..text.len(), &style)], &[], &OtFeatures::default(), levels, &mut shaped);
-    let first = shaped.first().expect("the text shapes to glyphs");
-    let first_end = shaped.iter().take_while(|g| g.byte == first.byte).count();
-    assert_eq!(first.byte, 0, "{}: the first cluster starts the text: {shaped:?}", face.family);
-    assert!(first_end >= 2 && first_end < shaped.len(), "{}: the base and its mark are one cluster of two glyphs: {shaped:?}", face.family);
-    // Pick a narrow width that fits glyphs before one positive-advance glyph but not that next
-    // glyph. This ensures the old per-glyph loop would have returned inside the first cluster.
-    let mut prefix = shaped.first().map_or(0.0, |g| g.adv);
-    let width = (1..first_end).find_map(|k| {
-        let advance = shaped.get(k)?.adv;
-        if prefix > EPS && advance > EPS {
-            Some(prefix)
-        } else {
-            prefix += advance;
-            None
-        }
+    // Each letter's first byte, how many glyphs draw it with its mark, and their advance.
+    let letters: Vec<(usize, usize, f64)> =
+        shaped.chunk_by(|a, b| a.byte == b.byte).map(|c| (c[0].byte, c.len(), c.iter().map(|g| g.adv).sum())).collect();
+    assert_eq!(letters.len(), 30, "{}: a letter and its mark are one cluster: {letters:?}", face.family);
+    assert!(letters.iter().all(|&(_, glyphs, _)| glyphs >= 2), "{}: a letter and its mark are two glyphs: {letters:?}", face.family);
+    // A line that ends in the middle of the letter that takes the word past 60 points.
+    let mut width = 0.0;
+    let cut = letters.iter().position(|&(_, _, advance)| {
+        width += advance;
+        width > 60.0
     });
-    // A face whose mark has no advance gives no width that splits the cluster.
-    let Some(width) = width else { return };
+    let cut = cut.expect("the word is wider than 60 points");
+    let (cut_byte, _, cut_advance) = letters[cut];
+    width -= cut_advance / 2.0;
 
-    let mut object = TextObject::point(Point::ZERO, text, style);
+    let mut object = TextObject::point(Point::ZERO, text.as_str(), style);
     object.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, width, 100.0).to_path(0.1)) };
     let result = layout_with(db, &object, &LayoutOptions::default());
 
-    let next_cluster_byte = shaped.get(first_end).map(|g| g.byte);
-    assert_eq!(result.lines.first().map(|line| line.end), next_cluster_byte);
+    assert_eq!(result.lines.first().map(|line| line.end), Some(cut_byte), "{letters:?}");
+    // No glyph of the letter that is cut stays on the first line, its mark included.
+    let last = result.glyphs.iter().filter(|g| g.line == 0).map(|g| g.byte).max();
+    let next = result.glyphs.iter().filter(|g| g.line > 0).map(|g| g.byte).min();
+    assert_eq!((last, next), (Some(letters[cut - 1].0), Some(cut_byte)));
 }
 
 /// No Break keeps the marked characters on one line, including across a space, and moves a

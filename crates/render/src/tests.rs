@@ -83,10 +83,34 @@ fn raster_size_limits() {
     assert_eq!(raster_size(r, 0.001), Ok((1, 1)));
     assert_eq!(raster_size(Rect::new(0.0, 0.0, MAX_RASTER_SIDE as f64, 1.0), 1.0), Ok((MAX_RASTER_SIDE, 1)));
     assert!(raster_size(Rect::new(0.0, 0.0, MAX_RASTER_SIDE as f64 + 1.0, 1.0), 1.0).is_err());
-    assert!(raster_size(Rect::new(0.0, 0.0, 20_000.0, 20_000.0), 1.0).is_err(), "400 megapixels");
+    let side = f64::from(MAX_RASTER_SIDE);
+    assert!(raster_size(Rect::new(0.0, 0.0, side, side), 1.0).is_err(), "each side fits, the total does not");
     assert!(raster_size(r, f64::NAN).is_err());
     assert!(raster_size(r, f64::INFINITY).is_err());
     assert!(raster_size(r, 0.0).is_err());
+}
+
+/// The memory is given, so the outcome doesn't depend on the computer that runs the test.
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn a_raster_that_does_not_fit_the_memory_is_refused() {
+    use crate::options::{EXPORT_PEAK_BYTES, PSD_PEAK_BYTES, check_raster_memory};
+    let check = |(w, h), gib: Option<u64>, peak| check_raster_memory(w, h, peak, gib.map(|g| g << 30));
+    // A 60 inch print at 300 ppi, 452 megapixels.
+    let print = (25_106, 18_000);
+    assert!(check(print, Some(8), EXPORT_PEAK_BYTES).unwrap_err().contains("megapixels"));
+    assert!(check(print, None, EXPORT_PEAK_BYTES).is_err(), "unknown memory");
+    assert_eq!(check(print, Some(16), EXPORT_PEAK_BYTES), Ok(()));
+    assert!(check(print, Some(16), PSD_PEAK_BYTES).is_err(), "a PSD needs more");
+    assert_eq!(check(print, Some(32), PSD_PEAK_BYTES), Ok(()));
+    // No memory lifts the ceiling, and what every computer could export before still passes.
+    assert!(check((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024), EXPORT_PEAK_BYTES).is_err());
+    assert_eq!(check((16_384, 16_384), Some(2), PSD_PEAK_BYTES), Ok(()));
+    // A side too long is refused with the computer's limit, as a total too large is.
+    let limit = |size, gib| check(size, gib, EXPORT_PEAK_BYTES).unwrap_err().rsplit_once(" and ").map(|(_, limit)| limit.to_owned());
+    let long = (MAX_RASTER_SIDE + 1, 1);
+    assert_eq!(limit(long, Some(1024)), limit((MAX_RASTER_SIDE, MAX_RASTER_SIDE), Some(1024)));
+    assert_ne!(limit(long, Some(1024)), limit(long, None));
 }
 
 #[test]
