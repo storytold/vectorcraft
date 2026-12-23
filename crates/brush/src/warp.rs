@@ -774,6 +774,9 @@ fn outline_profile_art(
     let factor = || placed_box(node).or(masked).map_or(1.0, fallback);
     let mut out = node.clone();
     let outline_mask = |out: &mut Node, owners: &mut MaskOwners| {
+        if !out.extras().mask.as_deref().is_some_and(|m| scope.moves(m)) {
+            return;
+        }
         let bounds = node.geometric_bounds().unwrap_or_default();
         map_mask(out, scope, |art, scope| Some(outline_profile_art(art, fallback, cache, owners, scope, Some(bounds))));
         if let Some(m) = out.extras().mask.as_deref().filter(|m| scope.moves(m)) {
