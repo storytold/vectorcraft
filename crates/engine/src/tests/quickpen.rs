@@ -2438,7 +2438,7 @@ fn c_flips_an_arc_that_took_the_turn_of_its_key_away() {
 fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
     use std::sync::Arc;
     use vectorcraft_color::{BlendMode, Color, Paint};
-    use vectorcraft_doc::hit::{HitOptions, hit_test_hiding_art};
+    use vectorcraft_doc::hit::{HitOptions, hit_test_hiding_art, still_hides};
     use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Knockout, Node, OpacityMask};
 
     // The hit tests ask the renderer which images decode.
@@ -2502,6 +2502,43 @@ fn art_hides_what_is_below_it_as_the_canvas_draws_it() {
         }
         check(name, &d, hides);
     }
+
+    // The own fill of a group or a layer paints the shape of a member that alone shows the object.
+    let faded = {
+        let mut gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+        gradient.gradient.stops.iter_mut().for_each(|s| s.opacity = 0.5);
+        let mut n = square(sheet);
+        n.appearance = Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::None, 1.0).into();
+        n
+    };
+    check("a gradient that fades", &above(faded.clone()), false);
+    let own_fill = |n: &mut Node, opacity| {
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
+        fill.opacity = opacity;
+        n.appearance.insert_item(0, vectorcraft_doc::AppearanceItem::Fill(fill));
+    };
+    for (opacity, hides) in [(1.0, true), (0.5, false)] {
+        let mut group = Node::group(element, vec![Arc::new(faded.clone())]);
+        own_fill(&mut group, opacity);
+        let d = above(group.clone());
+        check(&format!("a group's own fill at {opacity}"), &d, hides);
+        assert_eq!(still_hides(&d, element, below, p, HitOptions::default()), hides, "asked again about the fill at {opacity}");
+        check(&format!("the same in another group, at {opacity}"), &above(Node::group(both, vec![Arc::new(group)])), hides);
+        let mut d = above(faded.clone());
+        own_fill(d.node_mut(layer).unwrap(), opacity);
+        check(&format!("a layer's own fill at {opacity}"), &d, hides);
+    }
+    // The fill of a group that holds the object paints the object's shape too, so it covers no end of it,
+    // and neither does that of a group with a member that is passed over.
+    let mut group = Node::group(element, vec![Arc::new(red.clone()), Arc::new(faded.clone())]);
+    own_fill(&mut group, 1.0);
+    let mut d = blank.clone();
+    d.insert(Some(layer), 0, group).unwrap();
+    assert!(hit_test_hiding_art(&d, below, p, HitOptions::default(), &|id| id == below).is_none(), "the group that holds the object");
+    let mut group = Node::group(element, vec![Arc::new(faded.clone())]);
+    own_fill(&mut group, 1.0);
+    let passed = |id: NodeId| id == below || id == sheet;
+    assert!(hit_test_hiding_art(&above(group), below, p, HitOptions::default(), &passed).is_none(), "a group with a member passed over");
 
     // In a knockout group with the object: `edit` changes the shape and the group that holds it.
     let knockout = |edit: &dyn Fn(&mut Node, &mut Node)| {

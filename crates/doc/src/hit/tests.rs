@@ -3220,7 +3220,8 @@ fn a_warped_image_hides_what_is_below_its_pieces() {
         d.insert(Some(layer), 1, crate::live::mesh_warp_image(&flat, &im, &fold, 1, false, masked)).unwrap();
         let hides = |x, y| hit_test_hiding_art(&d, below, Point::new(x, y), SELECTING, &|id| id == below).is_some();
         assert!(hides(70.0, 30.0), "the upper piece, masked {masked}");
-        assert!(hides(30.0, 50.0), "the folded piece, masked {masked}");
+        assert!(hides(40.0, 50.0), "the folded piece, masked {masked}");
+        assert!(!hides(30.0, 50.0), "just past the folded edge, masked {masked}");
         assert!(!hides(10.0, 90.0), "past the fold, masked {masked}");
     }
 }

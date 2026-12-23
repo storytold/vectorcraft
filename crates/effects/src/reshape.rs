@@ -810,14 +810,22 @@ fn traced_opaque_area(bytes: &[u8]) -> Traced {
 /// its opaque area ([`opaque_area`]), with each fill's or stroke's geometry effects applied as the
 /// renderer applies them. For a symbol instance whose active fill or stroke has a visible geometry
 /// effect ([`has_item_geometry`]), the shapes that the fills and strokes of the art it draws paint
-/// ([`instance_paint`]). Empty for anything else. The swatches and patterns that live-effect
-/// plug-ins painting their pieces name are looked up in `doc`, and the image's pixels in `doc` when
-/// the image does not hold them.
+/// ([`instance_paint`]). For a group or layer, the shapes of its members that its own fills and
+/// strokes paint ([`crate::member_shapes`]), without geometry effects. Empty for anything else. The
+/// swatches and patterns that live-effect plug-ins painting their pieces name are looked up in `doc`,
+/// and the image's pixels in `doc` when the image does not hold them.
 pub fn image_paint(doc: Option<&Document>, n: &Node) -> Vec<(BezPath, FillRule, AppearanceItem)> {
     let mut out = vec![];
     if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
         let mut budget = SYMBOL_ART_MAX_NODES;
         instance_paint(doc, n, 1, &mut budget, &mut out);
+        return out;
+    }
+    if crate::group::has_own_paint(n) {
+        let shapes: Vec<_> = crate::member_shapes(doc, n).into_iter().map(|(path, rule)| (path.to_bezpath(), rule)).collect();
+        for item in n.appearance.items.iter().filter(|i| crate::paints(i)) {
+            out.extend(shapes.iter().map(|(shape, rule)| (shape.clone(), *rule, item.clone())));
+        }
         return out;
     }
     if !matches!(n.kind, NodeKind::Image(_)) || !has_item_geometry(n) {

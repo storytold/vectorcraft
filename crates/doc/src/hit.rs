@@ -221,7 +221,8 @@ fn shows_pixels(doc: &Document, n: &Node, im: &ImageObject) -> bool {
 }
 
 /// The shapes that an image's own fills and strokes paint, or the fills and strokes of the art of a
-/// symbol instance whose own fill or stroke has a geometry effect, each with its fill rule and the
+/// symbol instance whose own fill or stroke has a geometry effect, or the shapes of its members that
+/// the own fills and strokes of a group or layer paint, each with its fill rule and the
 /// fill or stroke that paints it (none for fills and strokes that paint nothing). Effects are evaluated
 /// above this crate, so the engine registers one with [`set_image_paint`]. It looks up swatches and
 /// patterns in the document it is given.
@@ -283,17 +284,22 @@ pub fn set_instance_reshapes(f: InstanceReshapes) {
 /// The shapes that [`ImagePaint`] gives for one object.
 type Painted = Vec<(BezPath, FillRule, AppearanceItem)>;
 
-/// The shapes that the image or symbol instance `n` paints with its geometry effects
-/// ([`set_image_paint`]), none while nothing is registered. The shapes of a symbol instance of
-/// `doc` with an effect on a fill or stroke are kept on this thread ([`PAINT_KEPT`]) and measured
+/// The shapes that the image or symbol instance `n` paints with its geometry effects, or that the own
+/// fills and strokes of group or layer `n` paint ([`set_image_paint`]), none while nothing is
+/// registered. The shapes of a group or layer of `doc`, or of a symbol instance of
+/// `doc` with an effect on a fill or stroke, are kept on this thread ([`PAINT_KEPT`]) and measured
 /// again when `n`, a symbol of `doc` or its 9-slice guides or natural size, a pattern of `doc`,
 /// its swatches or color groups, or the
 /// [`LiveInputs`] have changed since, and on every call while `n` or the document's symbols or
 /// patterns hold a placed document or the symbols hold an image ([`symbols_hold_images`]).
 pub(crate) fn image_paint(doc: Option<&Document>, n: &Node) -> Rc<Painted> {
     let Some(f) = IMAGE_PAINT.get() else { return Rc::default() };
-    let row_effects = || n.appearance.items.iter().any(|i| !i.effects().is_empty());
-    let Some(d) = doc.filter(|_| matches!(n.kind, NodeKind::SymbolInstance { .. }) && row_effects()) else {
+    let keeps = match n.kind {
+        NodeKind::SymbolInstance { .. } => n.appearance.items.iter().any(|i| !i.effects().is_empty()),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => true,
+        _ => false,
+    };
+    let Some(d) = doc.filter(|_| keeps) else {
         return Rc::new(f(doc, n));
     };
     let inputs = live_inputs();
@@ -319,8 +325,9 @@ fn symbols_hold_images(doc: &Document) -> bool {
     image
 }
 
-/// How many symbol instances' shapes [`image_paint`] keeps on each thread: every click and every
-/// hover measures each instance whose fill or stroke has a geometry effect.
+/// How many objects' shapes [`image_paint`] keeps on each thread: every click and every
+/// hover measures each instance whose fill or stroke has a geometry effect, and the pens measure
+/// each group and layer with a fill of its own at the end of a path.
 const PAINT_KEPT: usize = 64;
 
 thread_local! {
@@ -1278,6 +1285,11 @@ impl AroundHidden {
 
     fn counts(id: NodeId) -> bool {
         AROUND_HIDDEN.with_borrow(|ids| ids.contains_key(&id))
+    }
+
+    /// Is `id` a container that holds the hidden object?
+    fn holds(id: NodeId) -> bool {
+        AROUND_HIDDEN.with_borrow(|ids| ids.get(&id) == Some(&false))
     }
 
     /// Is `id` an element that erases the hidden object?
@@ -3145,9 +3157,32 @@ fn hit_children(
         }
         chain.pop();
     }
+    if let Some(kind) = own_fill_hit(parent, p, opt, symbols)
+        && own_fill_counts(parent, skip)
+    {
+        return Some(Hit { leaf: parent.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 });
+    }
     let art = area.as_deref().filter(|_| !skip(parent.id))?;
     let kind = area_fallback_hit(parent, art, p, opt, symbols, editable_only)?;
     Some(Hit { leaf: parent.id, ancestry: chain.clone(), kind, contents_of: None, layers: 1 })
+}
+
+/// With [`HitOptions::hides_below`], what a click at `p` hits of the own fills of `n`, a group or
+/// layer, which paint the shapes of its members whatever those members paint ([`image_paint`]).
+/// `None` for other objects, for a compound shape, whose area its fills paint ([`compound_area`]),
+/// for a Shaper group, and for a container that holds the object looked at ([`AroundHidden`]).
+fn own_fill_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
+    let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape() && n.extras().shaper.is_none();
+    if !opt.hides_below || opt.outline || !container || !opt.hits_fill(&n.appearance) || AroundHidden::holds(n.id) {
+        return None;
+    }
+    hit_painted(n, p, opt, symbols)
+}
+
+/// Can the own fills of group or layer `n` hide the object looked at ([`AroundHidden`])? Not when `n`
+/// holds that object, or one that `skip` passes over, whose shape they paint too.
+fn own_fill_counts(n: &Node, skip: &dyn Fn(NodeId) -> bool) -> bool {
+    !AroundHidden::holds(n.id) && n.try_walk(&mut |c| if skip(c.id) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_continue()
 }
 
 /// Tests whether `p` lies on or inside the evaluated compound area. With Path Only the whole area,
@@ -3219,12 +3254,18 @@ fn drawn_hit(
 /// ([`may_reach`], and not passed over by `skip`); empty when `id` is `parent` itself, `parent` is
 /// not a layer and `skip` does not pass over it. `None` otherwise, and when `id` is not in `parent`.
 fn member_chain(parent: &Node, id: NodeId, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool, editable_only: bool) -> Option<Vec<NodeId>> {
-    // A layer's own fills and strokes are not an object to select.
+    // A layer's own fills and strokes are not an object to select, but its fills hide what is below.
     if id == parent.id {
-        return (!skip(id) && !parent.is_layer()).then(Vec::new);
+        let counts = if opt.hides_below { own_fill_counts(parent, skip) } else { !skip(id) && !parent.is_layer() };
+        return counts.then(Vec::new);
     }
     let mut steps = vec![];
     if !path_to(parent, id, &mut steps) {
+        return None;
+    }
+    // The own fills of a group or layer in it.
+    let container = steps.last().map(|(_, _, c)| *c).filter(|c| matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }));
+    if opt.hides_below && container.is_some_and(|c| !own_fill_counts(c, skip)) {
         return None;
     }
     // Each step with the options of the containers around it, as [`art_hit`] goes down.
@@ -3317,7 +3358,7 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
             hit_order(n, children, p).any(|i| {
                 let _mask = (i == 0 && n.clips()).then(InMask::set);
                 children.get(i).is_some_and(|c| !shaper_hides(n, i, None) && art_hit(c, p, opt, symbols, accept))
-            })
+            }) || own_fill_hit(n, p, opt, symbols).is_some_and(|kind| accept(n.id, kind))
         }
         _ => hit_leaf(n, p, opt, symbols).is_some_and(|kind| accept(n.id, kind)),
     }
@@ -3598,7 +3639,8 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
             }
             (!opt.path_only && fill_contains(&bp, craft_geom::FillRule::NonZero, p)).then_some(HitKind::Fill)
         }
-        _ => None,
+        // A group or layer that [`still_hides`] asks about hides by its own fills.
+        _ => own_fill_hit(n, p, opt, symbols),
     }
 }
 
@@ -3908,7 +3950,8 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
                     return None;
                 }
             }
-            children.iter().enumerate().rev().find_map(|(i, c)| plain(i == 0 && *clip, || hit_any(c, p, opt, symbols)))
+            let member = children.iter().enumerate().rev().find_map(|(i, c)| plain(i == 0 && *clip, || hit_any(c, p, opt, symbols)));
+            member.or_else(|| own_fill_hit(n, p, opt, symbols))
         }
         // An intertwine group hits by its members, as on the canvas.
         NodeKind::Intertwine { children } => children.iter().rev().find_map(|c| hit_any(c, p, opt, symbols)),
