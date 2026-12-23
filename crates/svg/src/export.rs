@@ -210,6 +210,7 @@ fn write(
         symbol_lookup: doc.symbol_boxes(),
         symbol_nest: 0,
         symbol_nodes: 0,
+        symbol_text: 0,
         inline_graphic: false,
         fonts: Vec::new(),
         images: ImageLog::default(),
@@ -482,6 +483,9 @@ struct Writer<'a> {
     /// The objects in the placed art of the 9-slice instances written so far (see
     /// [`vectorcraft_doc::charge_symbol_art`]).
     symbol_nodes: u64,
+    /// The text that copies of symbol art have added to the file
+    /// ([`Writer::start_symbol_copy`]).
+    symbol_text: usize,
     /// An inline graphic in type is being written: its symbol's 9-slice guides do not apply, as
     /// on the canvas.
     inline_graphic: bool,

@@ -646,6 +646,18 @@ impl Writer<'_> {
         name
     }
 
+    /// The `href` of `png`, a gradient drawn as pixels for one placement. A file written next to the
+    /// SVG for it counts as text of the art ([`Self::text_len`]); a `data:` URI counts when it is
+    /// drawn ([`Self::image_tag`]).
+    fn gradient_href(&mut self, png: Vec<u8>) -> String {
+        let (files, bytes) = (self.linked.len(), png.len());
+        let href = self.blob_href(&ImageBlob::new("image/png", png));
+        if self.linked.len() > files {
+            self.images.made += bytes;
+        }
+        href
+    }
+
     /// A gradient `g` painted over `bounds` (the space [`Self::xf`] maps into user space) that is
     /// drawn as pixels ([`GradientPaint::draws_as_pixels`]) when it paints a fill (`fill`) or a
     /// stroke: an `<image>` over its painted box and over `area` (a stroke's outline, whose miters,
@@ -731,7 +743,7 @@ impl Writer<'_> {
             } else {
                 "linear and radial gradients drawn as pixels are written as images clipped to their shapes"
             });
-            Some(self.blob_href(&ImageBlob::new("image/png", png)))
+            Some(self.gradient_href(png))
         };
         // Written as an image or as wedges: the gradient's colors reach the file in sRGB.
         self.note_gradient_paint(g);
@@ -882,7 +894,7 @@ impl Writer<'_> {
         .and_then(|img| craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).ok())?;
         self.warn("contour gradients are exported as raster images");
         self.note_gradient_paint(g);
-        let href = self.blob_href(&ImageBlob::new("image/png", png));
+        let href = self.gradient_href(png);
         let [x, y, w, h, tr] = self.contour_rect(raster.bounds);
         let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
         let attrs = self.attrs(props);
