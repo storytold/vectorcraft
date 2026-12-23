@@ -485,7 +485,8 @@ fn read_opened(
         let first_id = b.next;
         #[cfg(any(test, feature = "read-count"))]
         crate::import_scan::FORM_CONTENT_WALKED.set(0);
-        let scan = scan_page(page, &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream());
+        let ai = crate::pages::has_private_data(page);
+        let scan = scan_page(page, ai.then_some((xf, ab)), &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream());
         #[cfg(any(test, feature = "read-count"))]
         note_work(bytes, 0, crate::import_scan::FORM_CONTENT_WALKED.take());
         let mut scan = page_read_result(scan)?;
@@ -493,7 +494,8 @@ fn read_opened(
         // page keeps them only when it uses such an ink and the interpreter draws as many paths
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
-        if !(tied && drawn_paths(page, Context::new(xf, ab, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len())) {
+        let view = scan.ai_bounds.unwrap_or(ab);
+        if !(tied && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len())) {
             scan.inks.clear();
         }
         if route {
@@ -502,7 +504,7 @@ fn read_opened(
             merge_order(&mut order, &mut known, &marked);
         }
         scan.bind_type3_image_glyphs(pdf.xref(), &cache, &settings);
-        let mut ctx = Context::new(xf, ab, &cache, pdf.xref(), settings.clone());
+        let mut ctx = Context::new(xf, view, &cache, pdf.xref(), settings.clone());
         b.begin_page(scan);
         let drawn = craft::pdf::interpret_page(page, &mut ctx, &mut b);
         // The page's shadings take their evaluations while it is drawn: they count even when the
@@ -515,7 +517,6 @@ fn read_opened(
         }
         let mut parts = b.end_page();
         // A PDF-compatible `.ai` (the editor's private data next to the PDF art).
-        let ai = crate::pages::has_private_data(page);
         if ai {
             drop_page_fill(&mut parts, xf.transform_rect_bbox(crate::pages::page_box(page, CropTo::Crop)));
             b.warn(OFF_ARTBOARD_NOTE);
@@ -957,7 +958,8 @@ mod tests {
         let token = cancel::CancelToken::new();
         cancel::scope(&token, None, || {
             let pdf = &opened.pdf;
-            let read = || scan_page(&pdf.pages()[0], &mut Ocgs::read(pdf), false, &mut HashMap::new(), pdf.decode_limits().max_decoded_stream());
+            let read =
+                || scan_page(&pdf.pages()[0], None, &mut Ocgs::read(pdf), false, &mut HashMap::new(), pdf.decode_limits().max_decoded_stream());
             assert!(matches!(page_read_result(read()), Err(PdfError::Parse(_))));
 
             let failed = read();

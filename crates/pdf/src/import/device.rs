@@ -120,6 +120,16 @@ impl<'a> Device<'a> for Builder<'_> {
         // Patch and triangle meshes are gradient meshes; a stroke's, clipped to the stroke's outline
         // (as Illustrator writes a freeform gradient on a stroke).
         if let Some(sp) = shading {
+            // An unbounded `sh` fills the interpreter's view. Extra room for a clip
+            // elsewhere on the page must not enlarge this shading.
+            if let Some(super::Walked::Path(index)) = walked
+                && let Some(view) = self.scan.ai_bounds
+                && view != self.page
+                && self.scan.ai_shadings.binary_search(&index).is_ok()
+                && super::contains(bp.bounding_box().inflate(0.001, 0.001), view)
+            {
+                bp = self.page.to_path(0.1);
+            }
             let stroke = match draw_mode {
                 PathDrawMode::Stroke(p) => Some(p),
                 PathDrawMode::Fill(_) => None,
@@ -219,11 +229,7 @@ impl<'a> Device<'a> for Builder<'_> {
 
     fn push_clip_path(&mut self, clip_path: &ClipPath) {
         self.flush();
-        // Clips that contain the whole page do nothing visible; don't create groups for them. Only
-        // a polygon that really covers it counts: a diamond touching the page edges has the page
-        // as its bounding box but cuts its corners away (#1542).
-        let redundant =
-            clip_path.path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(&clip_path.path, self.page, 0.01);
+        let redundant = crate::import_scan::redundant_clip(&clip_path.path, self.page, self.nested == 0 && self.scan.ai_bounds.is_some());
         let kind = if redundant { FrameKind::Skip } else { FrameKind::Clip(Box::new(self.clip_node(&clip_path.path, fill_rule(clip_path.fill)))) };
         self.stack.push(Frame::new(kind));
     }

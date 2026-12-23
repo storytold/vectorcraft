@@ -902,6 +902,51 @@ fn art_past_the_page_is_clipped_in_a_pdf_but_not_in_an_ai_file() {
     }
 }
 
+/// Synthetic artwork from #14127. A form clips its background to a little bleed, while a
+/// separate square on the pasteboard stays outside the clip.
+#[test]
+fn ai_form_clip_can_extend_past_the_artboard() {
+    let bg = first_extra(1);
+    let page = PdfPage {
+        entries: format!("/PieceInfo << /Illustrator << /Private << /AIPrivateData1 {} 0 R /NumBlock 1 >> >> >>", bg + 1),
+        resources: format!("/XObject << /Bg {bg} 0 R >>"),
+        ..PdfPage::new(100.0, 100.0, "q /Bg Do Q 0 0 1 rg 125 45 10 10 re f")
+    };
+    for (rect, inset) in [("-5 -5 110 110", -5.0), ("5 5 90 90", 5.0)] {
+        let form = stream(
+            "/Type /XObject /Subtype /Form /BBox [-50 -50 150 150] /Resources << >>",
+            &format!("q {rect} re W n 1 0 0 rg -40 -40 180 180 re f Q"),
+        );
+        let bytes = pdf_with_catalog(std::slice::from_ref(&page), &[&form, &stream("", "%placeholder")], "", None);
+        let doc = import_with_report(&bytes, &ImportOptions::default()).unwrap().document;
+        let mut clips = Vec::new();
+        doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Path { clipping: true, .. }) {
+                clips.push(n.geometric_bounds().unwrap());
+            }
+        });
+        let [clip] = clips.as_slice() else { panic!("expected just the background clip: {clips:?}") };
+        assert!((clip.x0 - inset).abs() < 0.01 && (clip.x1 - (100.0 - inset)).abs() < 0.01, "{clip:?}");
+        let art = doc.art_bounds().unwrap();
+        assert!((art.x0 - inset).abs() < 0.01 && (art.y1 - (100.0 - inset)).abs() < 0.01, "background: {art:?}");
+        assert!((art.x1 - 135.0).abs() < 0.01, "separate square: {art:?}");
+    }
+}
+
+#[test]
+fn ai_clip_does_not_extend_an_unrelated_shading() {
+    let page = PdfPage {
+        entries: "/PieceInfo << /Illustrator << /Private << /AIPrivateData1 7 /NumBlock 1 >> >> >>".into(),
+        resources: "/Shading << /S << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] /Extend [true true] \
+                    /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >>"
+            .into(),
+        ..PdfPage::new(100.0, 100.0, "q -5 -5 110 110 re W n 10 10 20 20 re f Q /S sh")
+    };
+    let doc = import_with_report(&pdf_with_catalog(&[page], &[], "", None), &ImportOptions::default()).unwrap().document;
+    let bounds = doc.art_bounds().unwrap();
+    assert!(bounds.x0.abs() < 0.01 && (bounds.x1 - 100.0).abs() < 0.01, "{bounds:?}");
+}
+
 /// The editor's private data of a `.ai` is its `AIPrivateData` streams, joined in order.
 #[test]
 fn an_ai_files_private_data_is_its_streams_joined() {

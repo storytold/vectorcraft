@@ -23,7 +23,7 @@ use craft::pdf::syntax::content::TypedIter;
 use craft::pdf::syntax::content::ops::TypedInstruction;
 use craft::pdf::syntax::object::{Array, Dict, FromBytes, MaybeRef, Name, Object, ObjectIdentifier, Stream, dict_or_stream};
 use craft::pdf::syntax::page::{Page, Resources};
-use kurbo::{Affine, BezPath, Rect};
+use kurbo::{Affine, BezPath, Rect, Shape};
 
 use crate::PdfError;
 use crate::import_color::ink_names;
@@ -446,6 +446,12 @@ struct Type3ImageFont<'p> {
 /// One page as the interpreter walks it.
 #[derive(Default)]
 pub(crate) struct Scan<'p> {
+    /// The artboard of a PDF-compatible `.ai`, extended to include explicit clipping
+    /// rectangles that would otherwise be discarded by the interpreter (#14127).
+    pub ai_bounds: Option<Rect>,
+    /// Paint indices of `sh` on an `.ai` page. The interpreter fills its view for these,
+    /// unlike a path whose fill happens to be a shading pattern.
+    pub ai_shadings: Vec<usize>,
     /// Each marked-content sequence: its tag ([`tag_key`]) and the group (index into
     /// [`Ocgs::list`]) it marks.
     pub tags: Vec<(u64, Option<usize>)>,
@@ -866,11 +872,19 @@ impl PathShape {
     /// The path is painted and ended. For a clip, whether it covers `page`, as the builder decides
     /// whether to keep a group for it; `None` when it is no clip, or (an empty path) the
     /// interpreter sets none.
-    fn end(&mut self, page: Option<Rect>) -> Option<bool> {
+    fn end(&mut self, page: Option<Rect>, ai: bool) -> Option<bool> {
         let shape = std::mem::take(self);
-        (shape.clip && !shape.path.elements().is_empty())
-            .then(|| !shape.other && page.is_some_and(|page| page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(&shape.path, page, 0.01)))
+        (shape.clip && !shape.path.elements().is_empty()).then(|| !shape.other && page.is_some_and(|page| redundant_clip(&shape.path, page, ai)))
     }
+}
+
+/// A PDF shows only the page. An `.ai` keeps art past its edges, so only a page-sized
+/// crop can be dropped up front (#646). A larger rectangle may trim that art (#14127).
+pub(crate) fn redundant_clip(path: &BezPath, page: Rect, ai: bool) -> bool {
+    path.elements().len() <= 6
+        && page.area() > 0.0
+        && (!ai || crate::import_mask::contains(page.inflate(0.01, 0.01), path.bounding_box()))
+        && craft_geom::hit::polygon_covers_rect(path, page, 0.01)
 }
 
 /// Tracks whether an open text object has shown glyphs in a clipping mode.
@@ -1035,8 +1049,7 @@ pub(crate) struct Walker<'w, 'p> {
     check_reopen: bool,
     /// The clips and forms open, innermost last ([`Self::open_frame`]).
     frames: Vec<ReopenFrame>,
-    /// The page's transform into the builder's page space and the page there, for the reopen
-    /// check ([`Self::frame_clips`]).
+    /// Page transform and box for the reopen check and for `.ai` clipping ([`Self::frame_clips`]).
     page_frame: Option<(Affine, Rect)>,
     ops: usize,
     max_ops: usize,
@@ -1189,7 +1202,21 @@ impl<'p> Walker<'_, 'p> {
     /// covering.
     fn frame_clips(&self, shape: &mut PathShape) -> Option<bool> {
         let page = self.page_frame.filter(|_| !self.ctm_lost && self.unkept == 0).map(|(_, page)| page);
-        shape.end(page)
+        shape.end(page, self.out.ai_bounds.is_some())
+    }
+
+    // The interpreter omits a rectangle enclosing its entire view. Give it room beyond
+    // such clips without resizing the artboard. Form boxes go straight to the device.
+    fn include_ai_clip(&mut self, path: &BezPath) {
+        let (Some((_, page)), Some(view)) = (self.page_frame, &mut self.out.ai_bounds) else { return };
+        let rect = path.bounding_box();
+        if rect.is_finite()
+            && crate::import_mask::contains(rect, page)
+            && !crate::import_mask::contains(page.inflate(0.01, 0.01), rect)
+            && crate::import_mask::is_rectangle(path)
+        {
+            *view = view.union(rect.inflate(0.01, 0.01));
+        }
     }
 
     /// Map current user space to the builder's page space, or to a point if the transform is uncertain.
@@ -2325,11 +2352,14 @@ impl<'p> Walker<'_, 'p> {
                 self.out.cut = true;
                 return;
             }
-            if self.check_reopen {
+            if self.page_frame.is_some() {
                 shape.follow(&op, self.to_page(self.ctm()));
             }
             if let Some(sides) = path_paint(&op, has_path) {
                 self.follow_path_paint(sides, res);
+                if shape.clip && !shape.other && self.is_visible() {
+                    self.include_ai_clip(&shape.path);
+                }
                 if let Some(covers_page) = self.frame_clips(shape) {
                     self.open_state_frame(covers_page);
                 }
@@ -2420,6 +2450,9 @@ impl<'p> Walker<'_, 'p> {
                     if let Some(sh) = res.get_shading(s.0) {
                         self.reopen_drawn();
                         if self.is_visible() {
+                            if self.out.ai_bounds.is_some() {
+                                self.out.ai_shadings.push(self.out.paints.len());
+                            }
                             self.paint_mask(self.state().images.mask);
                         }
                         let ink = self.shading_ink(&sh);
@@ -2781,12 +2814,13 @@ fn embeds_glyphs(f: &Dict<'_>) -> bool {
 /// glyphs).
 pub(crate) fn scan_page<'p>(
     page: &Page<'p>,
+    ai_frame: Option<(Affine, Rect)>,
     ocgs: &mut Ocgs,
     all_on: bool,
     fonts: &mut FontNames,
     max_form_bytes: usize,
 ) -> Result<Scan<'p>, PdfError> {
-    let walked = walk_page(page, ocgs, all_on, None, fonts, max_form_bytes);
+    let walked = walk_page(page, ocgs, all_on, ai_frame, false, fonts, max_form_bytes);
     #[cfg(any(test, feature = "read-count"))]
     FORM_CONTENT_WALKED.with(|n| n.set(n.get().saturating_add(walked.form_content)));
     let scan = walked.out;
@@ -2806,13 +2840,13 @@ pub fn form_content_limit() -> usize {
 }
 
 /// Walk `page` as the interpreter will (`all_on` as for [`scan_page`]). `check_reopen`: also follow
-/// the art an all-on copy would draw where the file hides it ([`reopen_changes_visibility`]), on
-/// the page as the import crops it to this box.
+/// the art an all-on copy would draw where the file hides it ([`reopen_changes_visibility`]).
 pub(crate) fn walk_page<'w, 'p>(
     page: &Page<'p>,
     ocgs: &'w mut Ocgs,
     all_on: bool,
-    check_reopen: Option<crate::CropTo>,
+    page_frame: Option<(Affine, Rect)>,
+    check_reopen: bool,
     fonts: &'w mut FontNames,
     max_form_bytes: usize,
 ) -> Walker<'w, 'p> {
@@ -2828,9 +2862,9 @@ pub(crate) fn walk_page<'w, 'p>(
         reopen: vec![],
         hidden_ops: 0,
         hidden_content: 0,
-        check_reopen: check_reopen.is_some(),
+        check_reopen,
         frames: Vec::new(),
-        page_frame: check_reopen.map(|crop| crate::pages::frame(page, crop)),
+        page_frame,
         ops: 0,
         max_ops: max_ops(),
         max_form_bytes,
@@ -2847,7 +2881,7 @@ pub(crate) fn walk_page<'w, 'p>(
         type3_base_names: 0,
         mask_indices: HashMap::new(),
         masks: Vec::new(),
-        out: Scan::default(),
+        out: Scan { ai_bounds: page_frame.filter(|_| !check_reopen || crate::pages::has_private_data(page)).map(|(_, ab)| ab), ..Scan::default() },
         reopen_unsafe: false,
         states: vec![State::default()],
         unkept: 0,
@@ -2873,7 +2907,7 @@ pub(crate) fn walk_page<'w, 'p>(
 /// Would reopening change visibility that the builder cannot retain through layer routing?
 pub(crate) fn reopen_changes_visibility(page: &Page<'_>, ocgs: &mut Ocgs, crop: crate::CropTo, max_form_bytes: usize) -> Result<bool, PdfError> {
     let mut fonts = HashMap::new();
-    let walk = walk_page(page, ocgs, false, Some(crop), &mut fonts, max_form_bytes);
+    let walk = walk_page(page, ocgs, false, Some(crate::pages::frame(page, crop)), true, &mut fonts, max_form_bytes);
     if walk.out.cut { Err(incomplete_content()) } else { Ok(walk.reopen_unsafe) }
 }
 

@@ -2243,7 +2243,7 @@ endstream"
         let pdf = Pdf::new(Arc::new(bytes)).unwrap();
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
         let mut fonts = crate::import_scan::FontNames::new();
-        let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, 1024).unwrap();
+        let scan = crate::import_scan::scan_page(&pdf.pages()[0], None, &mut ocgs, false, &mut fonts, 1024).unwrap();
         assert_eq!(scan.image_spaces.len(), count, "optional content {listed}");
     }
 }
@@ -2443,7 +2443,7 @@ endstream",
         for (budget, bound) in [(1, 0), (1024, 1)] {
             let mut fonts = crate::import_scan::FontNames::new();
             let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
-            let mut scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, budget).unwrap();
+            let mut scan = crate::import_scan::scan_page(&pdf.pages()[0], None, &mut ocgs, false, &mut fonts, budget).unwrap();
             scan.bind_type3_image_glyphs(pdf.xref(), &InterpreterCache::new(), &InterpreterSettings::default());
             assert_eq!(scan.bound_type3_glyph_count(), bound, "width table {widths:?}, stream limit {budget}");
         }
@@ -2470,7 +2470,7 @@ fn pattern_ink_diagnostics_cache_cells_and_bound_failed_reads() {
     for (budget, found) in [(1, false), (1024, true)] {
         let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
         let mut fonts = crate::import_scan::FontNames::new();
-        let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, budget).unwrap();
+        let scan = crate::import_scan::scan_page(&pdf.pages()[0], None, &mut ocgs, false, &mut fonts, budget).unwrap();
         assert_eq!(scan.pattern_mixed_images.len(), 1, "repeated and recursive selections share one diagnostic entry");
         assert_eq!(scan.pattern_mixed_images.values().any(|read| !read.images.is_empty()), found);
         assert_eq!(scan.paints.len(), 2, "cell operations never change page alignment");
@@ -2498,7 +2498,7 @@ fn pattern_ink_diagnostics_bound_the_number_of_cached_cells() {
     let pdf = Pdf::new(Arc::new(pdf_with(&[page], &objects, None))).unwrap();
     let mut ocgs = crate::import_scan::Ocgs::read(&pdf);
     let mut fonts = crate::import_scan::FontNames::new();
-    let scan = crate::import_scan::scan_page(&pdf.pages()[0], &mut ocgs, false, &mut fonts, 1024).unwrap();
+    let scan = crate::import_scan::scan_page(&pdf.pages()[0], None, &mut ocgs, false, &mut fonts, 1024).unwrap();
     assert!(!scan.pattern_mixed_images.is_empty());
     assert!(scan.pattern_mixed_images.len() < count);
     assert_eq!(scan.paints.len(), count);
