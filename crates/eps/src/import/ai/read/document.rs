@@ -135,8 +135,8 @@ fn crop_area(entry: &[V], i: usize) -> Option<AiArtboard> {
 /// Does the creator line `creator` name a version before 14, whose crop areas are not its
 /// artboards?
 pub(super) fn crops_before_artboards(creator: &[u8]) -> bool {
-    let last = creator.rsplit(|b| *b == b' ').next().and_then(|v| std::str::from_utf8(v).ok()).and_then(|v| v.parse::<f64>().ok());
-    last.is_some_and(|v| v < 14.0)
+    let last = creator.rsplit(|b| *b == b' ').next().and_then(|v| std::str::from_utf8(v).ok());
+    last.and_then(|v| v.split('.').next()?.parse::<u32>().ok()).is_some_and(|major| major < 14)
 }
 
 /// The `AI Auto Rasterize` dictionary of the `/Document` (Document Raster Effects Settings) into
@@ -2443,6 +2443,7 @@ mod tests {
     #[test]
     fn crop_areas_are_artboards_from_version_14() {
         assert!(crops_before_artboards(b"Some App 13.0"));
+        assert!(crops_before_artboards(b"Some App 13.0.2"));
         assert!(!crops_before_artboards(b"Some App 14.0"));
         assert!(!crops_before_artboards(b"Some App"));
         // Read from the array alone, the creator is found after a long comment too.

@@ -73,6 +73,22 @@ fn type_symbols_and_blends_stay_live() {
     live(blend_doc(), &|n| matches!(n.kind, NodeKind::Blend { .. }));
 }
 
+/// An envelope's grid is a mesh without opacities, in the dictionary or before it, and the envelope
+/// comes back live with its shape.
+#[test]
+fn envelopes_stay_live_on_a_grid_without_opacities() {
+    use vectorcraft_doc::live::EnvelopeOptions;
+    for (name, kind) in live_envelope_kinds() {
+        for editing in [false, true] {
+            let (program, back, warnings) = written(&envelope_doc(kind.clone(), 50.0, editing, EnvelopeOptions::NEW));
+            assert!(!warnings.iter().any(|w| w == writer::ENVELOPES), "{name}: {warnings:?}");
+            assert!(program.contains("1 /Version X#") && !program.contains("2 /Version X#"), "{name}");
+            let NodeKind::Envelope { kind: got, .. } = &back.layers[0].children().unwrap()[0].kind else { panic!("{name}: {:#?}", back.layers) };
+            assert!(same_envelope_kind(&kind, got), "{name}: {got:?}");
+        }
+    }
+}
+
 /// A linked image is embedded, with a warning: every image comes back with its pixels and its place,
 /// and none as a link.
 #[test]

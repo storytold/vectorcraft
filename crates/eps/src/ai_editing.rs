@@ -243,8 +243,8 @@
 //!   holds no names.
 //! - The symbol list is `%AI10_BeginSymbolList`, and there is no `Ae`, `/TextAntialiasing` or
 //!   versioned content. Linked images, whose preview is versioned content, are embedded.
-//! - Mesh corners have no opacity (`1 /Version`): a mesh with a see-through point is written as its
-//!   drawn look.
+//! - Mesh corners have no opacity (`1 /Version`), in an envelope's grid too: a gradient mesh with a
+//!   see-through point is written as its drawn look.
 //! - Gradient strokes and strokes with a width profile are written as their filled outlines, and
 //!   Art brushes are left out, their strokes written as the brush's art.
 
