@@ -101,6 +101,37 @@ fn parse_transform(s: Option<&str>) -> Affine {
     s.and_then(|s| svgtypes::Transform::from_str(s).ok()).map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f])).unwrap_or(Affine::IDENTITY)
 }
 
+/// The longest language tag read from a file, in bytes: what BCP 47 asks readers with a limit to
+/// take at least (RFC 5646 §4.4.1, https://www.rfc-editor.org/rfc/rfc5646#section-4.4.1). Every
+/// character of a text holds its language while the text is read.
+const MAX_LANGUAGE_TAG: usize = 35;
+
+/// The language element `n` sets itself: its `xml:lang`, else its `lang` in no namespace, which an
+/// `xml:lang` on the same element overrides (SVG 2 §5.11.3,
+/// https://www.w3.org/TR/SVG2/struct.html#LangSpaceAttrs).
+fn own_language<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    // A lookup by local name alone also finds the `lang` of other namespaces.
+    let plain = || n.attributes().find(|a| a.namespace().is_none() && a.name() == "lang").map(|a| a.value());
+    n.attribute((roxmltree::NS_XML_URI, "lang")).or_else(plain)
+}
+
+/// Language tag `tag` of a file as [`CharStyle::language`] holds it: a language of the Character
+/// panel's list by its tag there (`None` for the default one, and for English with no region), and
+/// another tag as the file writes it. `None` for an empty tag, which names no language, and for one
+/// that isn't a language tag.
+fn char_language(tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    if tag.eq_ignore_ascii_case("en") {
+        return None;
+    }
+    if let Ok(listed) = vectorcraft_doc::setup::char_language(tag) {
+        return listed.map(str::to_string);
+    }
+    let subtag = |s: &str| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    let well_formed = tag.len() <= MAX_LANGUAGE_TAG && tag.starts_with(|c: char| c.is_ascii_alphabetic()) && tag.split('-').all(subtag);
+    well_formed.then(|| tag.to_string())
+}
+
 /// Character attributes an element gives its text.
 struct ElemStyle {
     style: CharStyle,
@@ -511,6 +542,7 @@ fn use_slot(
         .map(|a| (a.name().to_string(), a.value().to_string()))
         .collect();
     own.extend(cx.css.declared(style_u).iter().filter(|(k, _)| k.as_str() != "transform").map(|(k, v)| (format!("style {k}"), v.clone())));
+    own.extend(style_u.attribute((roxmltree::NS_XML_URI, "lang")).map(|l| ("xml:lang".to_string(), l.to_string())));
     own.sort();
     let key = (shared, style_u.parent_element().map(|p| p.id()), own);
     if let Some(slot) = inst.memo.get(&key) {
@@ -1014,6 +1046,7 @@ impl Ctx {
         st.baseline_shift = parent + own;
         let (char_direction, bidi_notes) = self.char_direction(n);
         st.char_direction = char_direction;
+        st.language = self.language(n);
         if self.prop(n, "visibility").is_some_and(|v| v == "hidden" || v == "collapse") {
             (st.fill, st.stroke, fill_url, stroke_url) = (Paint::None, Paint::None, None, None);
         }
@@ -1024,6 +1057,12 @@ impl Ctx {
         let e = Rc::new(ElemStyle { style: st, fill: fill_url, stroke: stroke_url, word_spacing, stroke_first, bidi_notes });
         self.elems.borrow_mut().insert(n.id(), e.clone());
         e
+    }
+
+    /// The language of element `n`'s characters: the nearest element that sets one decides, also
+    /// with a value that names none.
+    fn language(&self, n: XNode) -> Option<String> {
+        self.lineage(n).find_map(own_language).and_then(char_language)
     }
 
     /// The computed `unicode-bidi` of element `n`, in lowercase. It is not inherited: `normal`
@@ -1371,15 +1410,46 @@ impl Ctx {
         };
         let origin = Affine::translate((size(r, "x", vw).unwrap_or(0.0), size(r, "y", vh).unwrap_or(0.0)));
         let paras: Vec<XNode> = t.descendants().filter(|n| n.is_element() && n.tag_name().name() == "flowPara").collect();
-        let collapse = |n: XNode| {
-            n.descendants().filter(XNode::is_text).filter_map(|c| c.text()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
-        };
-        let text = paras.iter().map(|p| collapse(*p)).collect::<Vec<_>>().join("\n");
-        if text.trim().is_empty() {
+        // Every run takes the first paragraph's style, with the language of its own characters.
+        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
+        let mut runs = vec![TextRun::new("", style)];
+        let mut blank = true;
+        for (i, p) in paras.iter().enumerate() {
+            if i > 0
+                && let Some(r) = runs.last_mut()
+            {
+                r.text.push('\n');
+            }
+            // White space collapses to one space between words, across the paragraph's spans.
+            let (mut started, mut space) = (false, false);
+            for c in p.descendants().filter(XNode::is_text) {
+                let language = self.language(c.parent_element().unwrap_or(*p));
+                for ch in c.text().unwrap_or("").chars() {
+                    if ch.is_whitespace() {
+                        space = started;
+                        continue;
+                    }
+                    let Some(last) = runs.last_mut() else { continue };
+                    if std::mem::take(&mut blank) {
+                        last.style.language.clone_from(&language);
+                    }
+                    if std::mem::take(&mut space) {
+                        last.text.push(' ');
+                    }
+                    started = true;
+                    if last.style.language == language {
+                        last.text.push(ch);
+                    } else {
+                        let style = CharStyle { language: language.clone(), ..last.style.clone() };
+                        runs.push(TextRun::new(ch.to_string(), style));
+                    }
+                }
+            }
+        }
+        if blank {
             return None;
         }
-        let style = self.elem(paras.first().copied().unwrap_or(t)).style.clone();
-        let mut obj = TextObject::point(Point::ZERO, &text, style);
+        let mut obj = with_runs(runs);
         obj.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(frame) };
         obj.xf = parse_transform(r.attribute("transform")) * origin;
         let servers = vec![(None, None); obj.runs.len()];
