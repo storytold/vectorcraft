@@ -153,11 +153,12 @@ fn a_warped_image_is_written_once_for_all_its_pieces() {
 
 /// The pieces of a warped image reach far enough past their triangles that a viewer that draws the
 /// file at a pixel a point shows no page between them: an opaque image stays opaque, and a half
-/// transparent one keeps its alpha but for a little on the pieces' antialiased edges.
+/// transparent one keeps its alpha but for a little on the pieces' antialiased edges, and does not
+/// get darker where the pieces overlap.
 #[test]
 fn a_warped_images_pieces_are_drawn_without_seams() {
     for masked in [false, true] {
-        for (alpha, lightest) in [(255, 24), (128, 150)] {
+        for (alpha, darkest, lightest) in [(255, 0, 24), (128, 120, 150)] {
             let mut d = Document::new(100.0, 100.0);
             let black = image::RgbaImage::from_pixel(80, 80, image::Rgba([0, 0, 0, alpha]));
             place_image(&mut d, "img", ImageBlob::png(encoded(black.into(), ImageFormat::Png)), (80, 80));
@@ -169,16 +170,16 @@ fn a_warped_images_pieces_are_drawn_without_seams() {
             *d.node_mut(n.id).unwrap() = vectorcraft_doc::live::mesh_warp_image(&n, &im, &|p| p, 16, false, masked);
             let back = crate::import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
             let drawn = vectorcraft_testkit::raster::render_artboard(&back);
-            let mut light = vec![];
+            let mut off = vec![];
             for y in 12..88 {
                 for x in 12..88 {
                     let [r, ..] = drawn.over_white(x, y);
-                    if r > lightest && light.len() < 8 {
-                        light.push((x, y, r));
+                    if !(darkest..=lightest).contains(&r) && off.len() < 8 {
+                        off.push((x, y, r));
                     }
                 }
             }
-            assert_eq!(light, vec![], "masked {masked}, alpha {alpha}");
+            assert_eq!(off, vec![], "masked {masked}, alpha {alpha}");
         }
     }
 }

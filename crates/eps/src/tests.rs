@@ -1997,10 +1997,20 @@ fn a_warped_images_pieces_read_back_without_seams() {
     im.xf = Affine::translate((20.5, 10.5)) * Affine::scale(2.0);
     let im = im.clone();
     *d.node_mut(photo.id).unwrap() = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 16, false, false);
+    // A legacy file's page is the box of its art: white art over the artboard keeps the image where
+    // it is on the page.
+    let page = shapes::rectangle(d.artboards[0].rect);
+    let page = path(&mut d, page, Paint::solid(Color::rgb(1.0, 1.0, 1.0)), Paint::None, 0.0);
+    d.insert(d.default_layer(), 0, page).unwrap();
     let eps = export(&d, &opts(&d), None, None).unwrap().bytes;
     let legacy = export_legacy_ai(&d, &LegacyAiOptions::default()).unwrap().bytes;
     for (what, bytes) in [("EPS", eps), ("legacy .ai", legacy)] {
         let drawn = vectorcraft_testkit::raster::render_artboard(&import_with(&bytes, false).unwrap().document);
+        assert_eq!((drawn.width, drawn.height), (200, 200), "{what}");
+        for (x, y) in [(19, 74), (150, 74), (84, 9), (84, 140)] {
+            let beside = drawn.over_white(x, y);
+            assert!(beside[0] > 240, "{what}: {beside:?} beside the image at ({x}, {y})");
+        }
         let mut light = vec![];
         for y in 13..136 {
             for x in 23..146 {
