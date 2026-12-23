@@ -2783,7 +2783,8 @@ fn form_dialog_color_rows_draw_as_a_cmyk_document_prints() {
     use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 
     let picked = [3.0 / 255.0, 7.0 / 255.0, 250.0 / 255.0];
-    for (key, printed) in [("tintRows", true), (super::super::document_setup::KIND, false), ("jpgOptions", false)] {
+    let web = super::super::save_for_web::output_settings::KIND;
+    for (key, printed) in [("tintRows", true), (super::super::document_setup::KIND, false), (web, false), ("jpgOptions", false)] {
         let (app, _) = app();
         let mut panel = Panel::new(app, |app, ui| {
             if let Some(dialogs) = app.dialogs() {

@@ -1289,7 +1289,7 @@ impl Window {
     }
 
     /// Clicks the control of `role` named `label`.
-    fn press(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) {
+    pub(super) fn press(&mut self, app: &mut VectorcraftApp, label: &str, role: Role) {
         let at = self.at(app, label, role);
         for pressed in [true, false] {
             let button = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };

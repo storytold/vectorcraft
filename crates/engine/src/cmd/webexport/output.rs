@@ -1,0 +1,713 @@
+//! Save for Web's output settings ([`OutputSettings`]): how the HTML page is written, the names and the folder of the
+//! files beside it, and the page's background.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use vectorcraft_doc::{CellAlign, CellVAlign, Document, NodeKind, SliceKind};
+
+use super::{Cell, WebSettings, hex};
+use crate::cmd::fileio::imagemap::attr;
+use crate::cmd::fileio::{self, FileNameParts, render_file_name, safe_file_name};
+use crate::cmd::unique_name_from;
+
+/// The case of the tags or the attribute names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HtmlCase {
+    #[default]
+    Lower,
+    Upper,
+}
+
+/// What each level of nested tags is indented by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Indent {
+    #[default]
+    None,
+    Tab,
+    Spaces2,
+    Spaces4,
+    Spaces8,
+}
+
+impl Indent {
+    fn text(self) -> &'static str {
+        match self {
+            Indent::None => "",
+            Indent::Tab => "\t",
+            Indent::Spaces2 => "  ",
+            Indent::Spaces4 => "    ",
+            Indent::Spaces8 => "        ",
+        }
+    }
+}
+
+/// The page's line endings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LineEndings {
+    #[default]
+    Lf,
+    Crlf,
+    Cr,
+}
+
+/// The page's character encoding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PageEncoding {
+    #[default]
+    Utf8,
+    /// ISO 8859-1; the characters it has no byte for are numeric references.
+    Latin1,
+}
+
+impl PageEncoding {
+    fn charset(self) -> &'static str {
+        match self {
+            PageEncoding::Utf8 => "utf-8",
+            PageEncoding::Latin1 => "iso-8859-1",
+        }
+    }
+}
+
+/// How the page's CSS places the slices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlicePositions {
+    /// In each cell's `style` attribute.
+    #[default]
+    Inline,
+    /// In the style sheet, by the cell's `id`.
+    Id,
+    /// In the style sheet, by the cell's `class`.
+    Class,
+}
+
+/// How the page shows the art.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PageView {
+    /// The image, or the slices, over the page's background.
+    #[default]
+    Image,
+    /// The whole image is the page's repeated background.
+    Background,
+}
+
+/// The output settings: `outputSettings` of Save for Web's settings. The defaults write the page as it is written
+/// without them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OutputSettings {
+    /// XHTML 1.0 Transitional: lowercase, quoted, every tag closed and every image with an `alt`, whatever the fields
+    /// for those say.
+    pub xhtml: bool,
+    pub tag_case: HtmlCase,
+    pub attribute_case: HtmlCase,
+    pub indent: Indent,
+    pub line_endings: LineEndings,
+    pub encoding: PageEncoding,
+    /// Comments mark where the exported image or slices start and end.
+    pub comments: bool,
+    /// An image without alternative text gets an empty `alt`.
+    pub always_alt: bool,
+    /// Quote every attribute value; off, only the ones that need it.
+    pub always_quote: bool,
+    /// The body has no margins.
+    pub zero_margins: bool,
+    pub positions: SlicePositions,
+    /// The name pattern of slices without a name of their own; empty: `<document>_<number>`.
+    pub slice_name: String,
+    /// The name pattern of the slice images and the image beside a page; empty: the slice's name, or the page's.
+    pub file_name: String,
+    /// The folder of those images, beside the page; empty: the page's own folder.
+    pub images_folder: String,
+    pub page_view: PageView,
+    /// An image repeated behind the art: a file, or a URL. Not used while the art is the background.
+    pub background_image: String,
+    /// Copy a background file into the images folder; off, the page refers to it where it is.
+    pub copy_background: bool,
+    /// `none`, `matte`, `white`, `black` or `#rrggbb`.
+    pub background_color: String,
+}
+
+impl Default for OutputSettings {
+    fn default() -> Self {
+        Self {
+            xhtml: false,
+            tag_case: HtmlCase::Lower,
+            attribute_case: HtmlCase::Lower,
+            indent: Indent::None,
+            line_endings: LineEndings::Lf,
+            encoding: PageEncoding::Utf8,
+            comments: false,
+            always_alt: true,
+            always_quote: true,
+            zero_margins: true,
+            positions: SlicePositions::Inline,
+            slice_name: String::new(),
+            file_name: String::new(),
+            images_folder: "images".into(),
+            page_view: PageView::Image,
+            background_image: String::new(),
+            copy_background: true,
+            background_color: "none".into(),
+        }
+    }
+}
+
+/// The most characters a name pattern or a folder name holds.
+const MAX_NAME: usize = 100;
+/// The most bytes a pattern's tokens make a file name take: file systems hold 255, with the extension and the number of
+/// a name that is there twice.
+const MAX_RENDERED: usize = 200;
+/// The largest background file copied, in bytes.
+const MAX_BACKGROUND: usize = 64 * 1024 * 1024;
+/// The extensions of the background files a browser shows.
+pub const BACKGROUND_TYPES: [&str; 8] = ["gif", "jpg", "jpeg", "png", "svg", "webp", "avif", "bmp"];
+
+impl OutputSettings {
+    /// `over` (an object) with the keys it leaves out taken from `base` (these settings as JSON). A key these settings
+    /// do not have is refused.
+    pub(super) fn overlay(base: &Value, over: &Value) -> Result<Value, String> {
+        let (Some(base), Some(over)) = (base.as_object(), over.as_object()) else {
+            return Err("outputSettings must be an object".into());
+        };
+        let mut all = base.clone();
+        for (key, value) in over {
+            let slot = all.get_mut(key).ok_or_else(|| format!("outputSettings has no `{key}`"))?;
+            *slot = value.clone();
+        }
+        Ok(Value::Object(all))
+    }
+
+    /// Refuse names, a folder, a color and a background file that no export can use.
+    pub(super) fn check(&self) -> Result<(), String> {
+        for (key, text) in [("sliceName", &self.slice_name), ("fileName", &self.file_name), ("imagesFolder", &self.images_folder)] {
+            if text.chars().count() > MAX_NAME {
+                return Err(format!("outputSettings.{key}: at most {MAX_NAME} characters"));
+            }
+        }
+        if safe_file_name(&self.images_folder) != self.images_folder {
+            return Err(format!("outputSettings.imagesFolder `{}`: one folder name, or empty for the page's own folder", self.images_folder));
+        }
+        self.color([0; 3])?;
+        if let Some(path) = self.copied_background()
+            && background_type(path).is_none()
+        {
+            return Err(format!("outputSettings.backgroundImage `{path}`: a {} file, or a URL", BACKGROUND_TYPES.join(", ")));
+        }
+        Ok(())
+    }
+
+    /// The page's background color, with `matte` for [`Self::background_color`]'s `matte`.
+    fn color(&self, matte: [u8; 3]) -> Result<Option<[u8; 3]>, String> {
+        if self.background_color == "matte" {
+            return Ok(Some(matte));
+        }
+        fileio::background(&json!(self.background_color)).map_err(|_| {
+            format!("outputSettings.backgroundColor `{}`: none, matte, white, black or a color such as \"#ff8800\"", self.background_color)
+        })
+    }
+
+    /// The background image behind the art, when there is one.
+    fn background(&self) -> Option<&str> {
+        Some(self.background_image.trim()).filter(|b| !b.is_empty() && self.page_view == PageView::Image)
+    }
+
+    /// The background file an export copies beside the page.
+    fn copied_background(&self) -> Option<&str> {
+        self.background().filter(|b| self.copy_background && !is_url(b))
+    }
+
+    /// The background file an export copies, read: its file name and its bytes.
+    pub(super) fn read_background(&self) -> crate::Result<Option<(String, Vec<u8>)>> {
+        let Some(path) = self.copied_background() else {
+            // The page would name a file the request being served may not see.
+            return match self.background().filter(|b| hidden(b)) {
+                Some(path) => Err(crate::EngineError::Other(format!("{}: outside the read roots", fileio::shown_path(path)))),
+                None => Ok(None),
+            };
+        };
+        let bytes = fileio::read_file_head(path, MAX_BACKGROUND + 1).map_err(|e| fileio::naming_in_error(e, path))?;
+        if bytes.len() > MAX_BACKGROUND {
+            return Err(crate::EngineError::Other(format!("{path}: a background image is at most {} MB", MAX_BACKGROUND / (1024 * 1024))));
+        }
+        let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        Ok(Some((name.to_string(), bytes)))
+    }
+
+    /// Refuse an export whose page or images (`targets`, the background's copy last) would replace the background file
+    /// it copies. The copy itself may be that file.
+    pub(super) fn keep_background(&self, targets: &[String]) -> Result<(), String> {
+        let Some(source) = self.copied_background().and_then(|path| std::fs::canonicalize(path).ok()) else { return Ok(()) };
+        let images = targets.split_last().map_or(targets, |(_, images)| images);
+        match images.iter().find(|target| std::fs::canonicalize(target).is_ok_and(|target| target == source)) {
+            Some(target) => Err(format!("{target} is the background image: name the exported images or their folder another way")),
+            None => Ok(()),
+        }
+    }
+
+    /// Leave out a background file the request being served may not see.
+    pub(super) fn leave_out_unreadable_background(&mut self) {
+        if hidden(self.background_image.trim()) {
+            self.background_image.clear();
+        }
+    }
+
+    /// Refuse a cell's own HTML with characters the page's encoding has no byte for in a script or a style sheet, where a
+    /// numeric reference does not stand for its character.
+    pub(super) fn check_html(&self, html: &str) -> Result<(), String> {
+        if self.encoding == PageEncoding::Utf8 {
+            return Ok(());
+        }
+        let html = html.to_ascii_lowercase();
+        for element in ["script", "style"] {
+            let (start, end) = (format!("<{element}"), format!("</{element}"));
+            let mut rest = html.as_str();
+            while let Some((_, after)) = rest.split_once(&start) {
+                let (inside, next) = after.split_once(&end).unwrap_or((after, ""));
+                if let Some(c) = inside.chars().find(|c| latin1(*c).is_none()) {
+                    return Err(format!("a slice's {element} has `{c}`, which ISO 8859-1 cannot hold: set outputSettings.encoding to utf8"));
+                }
+                rest = next;
+            }
+        }
+        Ok(())
+    }
+
+    fn quotes(&self) -> bool {
+        self.xhtml || self.always_quote
+    }
+}
+
+/// Whether `s` is a URL rather than a path of this computer. A single letter before the colon is a drive.
+fn is_url(s: &str) -> bool {
+    s.starts_with("//")
+        || s.split_once(':').is_some_and(|(scheme, _)| {
+            scheme.len() > 1
+                && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b))
+        })
+}
+
+/// Whether the request being served may not see `background`: a path from a root, a drive, `.`, `..` or `~` that a
+/// reply does not name whole, or, for a request with read roots, any `file:` URL.
+fn hidden(background: &str) -> bool {
+    if is_url(background) {
+        return crate::file_access::current().is_some() && background.get(..5).is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"));
+    }
+    let placed = background.starts_with(['/', '\\', '.', '~']) || background.as_bytes().get(1) == Some(&b':');
+    placed && fileio::shown_path(background) != background
+}
+
+/// The byte of `c` in ISO 8859-1. Browsers read the bytes 0x80 to 0x9F of a page in it as other characters.
+fn latin1(c: char) -> Option<u8> {
+    u8::try_from(c).ok().filter(|b| !(0x80..0xA0).contains(b))
+}
+
+/// The extension of `path`, in lowercase, when a browser shows such files.
+fn background_type(path: &str) -> Option<String> {
+    let ext = path.rsplit(['/', '\\']).next()?.rsplit_once('.')?.1.to_ascii_lowercase();
+    BACKGROUND_TYPES.contains(&ext.as_str()).then_some(ext)
+}
+
+/// Gives the images of one export their names, relative to the page.
+pub(super) struct Names<'a> {
+    o: &'a OutputSettings,
+    /// The document's name, for the patterns.
+    document: String,
+    ext: &'static str,
+    /// The date and time the patterns' clock tokens write.
+    when: [i64; 6],
+    taken: HashSet<String>,
+    /// Per base, where the suffix search resumes, so many slices of one name don't each count up from 2.
+    next: HashMap<String, usize>,
+}
+
+impl<'a> Names<'a> {
+    pub(super) fn new(doc: &Document, s: &'a WebSettings, when: [i64; 6]) -> Self {
+        Self {
+            o: &s.output_settings,
+            document: fileio::file_stem(&doc.title),
+            ext: s.format.ext(),
+            when,
+            taken: HashSet::new(),
+            next: HashMap::new(),
+        }
+    }
+
+    /// What `pattern` makes of `name`, the `number`th image, cut to [`MAX_RENDERED`] bytes.
+    fn pattern(&self, pattern: &str, name: &str, number: usize) -> String {
+        let parts = FileNameParts {
+            filename: &self.document,
+            name,
+            index: number,
+            counter: number as u64,
+            format: self.ext,
+            when: self.when,
+            ..FileNameParts::default()
+        };
+        let mut name = render_file_name(pattern, &parts);
+        name.truncate(name.floor_char_boundary(MAX_RENDERED));
+        name
+    }
+
+    /// `file` in the images folder.
+    fn placed(&self, file: &str) -> String {
+        if self.o.images_folder.is_empty() { file.to_string() } else { format!("{}/{file}", self.o.images_folder) }
+    }
+
+    /// The first of `<base>.<ext>`, `<base> 2.<ext>`… no other file has.
+    fn unique(&mut self, base: &str, ext: &str) -> String {
+        // A name of a Windows device (`aux`, `NUL`…) gets a `-` after the device name.
+        let file = |base: &str| safe_file_name(&format!("{base}.{ext}"));
+        let taken = &self.taken;
+        let base = unique_name_from(base, &mut self.next, |n| taken.contains(&file(n).to_lowercase()));
+        let name = file(&base);
+        self.taken.insert(name.to_lowercase());
+        self.placed(&name)
+    }
+
+    /// The whole image beside the page `stem`.
+    pub(super) fn image(&mut self, stem: &str) -> String {
+        let named = Some(self.pattern(&self.o.file_name, stem, 1)).filter(|n| !self.o.file_name.trim().is_empty() && !dots(n));
+        match named {
+            Some(base) => self.unique(&base, self.ext),
+            // The page's own name, as it is.
+            None => {
+                let file = format!("{stem}.{}", self.ext);
+                self.taken.insert(file.to_lowercase());
+                self.placed(&file)
+            }
+        }
+    }
+
+    /// The image of slice `cell`.
+    pub(super) fn slice(&mut self, doc: &Document, cell: &Cell<'_>) -> String {
+        let number = cell.area.number;
+        let own = cell.area.id.and_then(|id| doc.slice_options(id)).is_some_and(|o| !o.name.is_empty());
+        let default = doc.slice_name(cell.area);
+        let mut name = default.clone();
+        if !own && !self.o.slice_name.trim().is_empty() {
+            name = self.pattern(&self.o.slice_name, &name, number);
+        }
+        if !self.o.file_name.trim().is_empty() {
+            name = self.pattern(&self.o.file_name, &name, number);
+        }
+        let name = if dots(&name) { default } else { name };
+        let base: String = name.chars().map(|ch| if ch.is_alphanumeric() || "-_.".contains(ch) { ch } else { '-' }).collect();
+        self.unique(&base, self.ext)
+    }
+
+    /// The copy of the background file `name`.
+    pub(super) fn background(&mut self, name: &str) -> String {
+        let (base, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+        self.unique(if dots(base) { "background" } else { base }, &ext.to_ascii_lowercase())
+    }
+}
+
+/// Whether `name` holds nothing but dots and spaces, which name no file.
+fn dots(name: &str) -> bool {
+    name.trim_matches(['.', ' ']).is_empty()
+}
+
+/// Writes tags with the case, the quotes and the endings of the settings.
+struct Html<'a> {
+    o: &'a OutputSettings,
+    out: String,
+    depth: usize,
+}
+
+impl Html<'_> {
+    fn name<'n>(&self, name: &'n str, case: HtmlCase) -> Cow<'n, str> {
+        if case == HtmlCase::Upper && !self.o.xhtml { name.to_ascii_uppercase().into() } else { name.into() }
+    }
+
+    /// The start tag `name` with `attributes`, closed by itself when it is `void`.
+    fn tag(&self, name: &str, attributes: &[(&str, &str)], void: bool) -> String {
+        let mut tag = format!("<{}", self.name(name, self.o.tag_case));
+        for (key, value) in attributes {
+            let bare = !self.o.quotes() && !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+            let quote = if bare { "" } else { "\"" };
+            let _ = write!(tag, " {}={quote}{}{quote}", self.name(key, self.o.attribute_case), attr(value));
+        }
+        tag.push_str(if void && self.o.xhtml { " />" } else { ">" });
+        tag
+    }
+
+    fn end(&self, name: &str) -> String {
+        format!("</{}>", self.name(name, self.o.tag_case))
+    }
+
+    /// `text` on a line of its own, at the present depth.
+    fn line(&mut self, text: &str) {
+        for _ in 0..self.depth {
+            self.out.push_str(self.o.indent.text());
+        }
+        self.out.push_str(text);
+        self.out.push('\n');
+    }
+
+    /// The start tag `name` on its own line; what follows is one level deeper until [`Self::close`].
+    fn open(&mut self, name: &str, attributes: &[(&str, &str)]) {
+        let tag = self.tag(name, attributes, false);
+        self.line(&tag);
+        self.depth += 1;
+    }
+
+    fn close(&mut self, name: &str) {
+        self.depth = self.depth.saturating_sub(1);
+        let tag = self.end(name);
+        self.line(&tag);
+    }
+
+    fn comment(&mut self, text: &str) {
+        if self.o.comments {
+            self.line(&format!("<!-- {text} -->"));
+        }
+    }
+
+    /// The page's bytes, with its line endings, in its encoding.
+    fn bytes(self) -> Vec<u8> {
+        let mut text = self.out.replace("\r\n", "\n").replace('\r', "\n");
+        match self.o.line_endings {
+            LineEndings::Lf => {}
+            LineEndings::Crlf => text = text.replace('\n', "\r\n"),
+            LineEndings::Cr => text = text.replace('\n', "\r"),
+        }
+        match self.o.encoding {
+            PageEncoding::Utf8 => text.into_bytes(),
+            PageEncoding::Latin1 => text.chars().fold(Vec::with_capacity(text.len()), |mut out, c| {
+                match latin1(c) {
+                    Some(b) => out.push(b),
+                    None => out.extend_from_slice(format!("&#{};", u32::from(c)).as_bytes()),
+                }
+                out
+            }),
+        }
+    }
+}
+
+/// The file `name`, relative to the page, as a URL: the characters that end or escape a path are encoded, and a name
+/// with a colon does not read as a scheme.
+fn relative_url(name: &str) -> String {
+    let url = name.replace('%', "%25").replace('#', "%23").replace('?', "%3F");
+    if url.split('/').next().is_some_and(|first| first.contains(':')) { format!("./{url}") } else { url }
+}
+
+/// The path or URL `s` as a URL. Paths of this computer are encoded; a URL keeps its own encoding.
+fn reference(s: &str) -> String {
+    if is_url(s) {
+        return s.to_string();
+    }
+    let path = s.replace('\\', "/");
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    if drive || path.starts_with('/') {
+        let root = if drive { "file:///" } else { "file://" };
+        return format!("{root}{}", path.replace('%', "%25").replace('#', "%23").replace('?', "%3F"));
+    }
+    relative_url(&path)
+}
+
+/// `url` as a CSS `url("…")`: only ASCII that no string, tag or character reference ends or changes.
+fn css_url(url: &str) -> String {
+    let mut out = String::from("url(\"");
+    for b in url.bytes() {
+        match b {
+            b'&' => out.push_str("\\26 "),
+            b'"' | b'\'' | b'\\' | b'<' | b'>' | b'(' | b')' | 0..=b' ' | 0x7F.. => {
+                let _ = write!(out, "%{b:02X}");
+            }
+            b => out.push(char::from(b)),
+        }
+    }
+    out.push_str("\")");
+    out
+}
+
+/// Whether `id` is a name XHTML accepts as an `id`.
+fn xml_name(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// What a page shows: the name it is titled by, the image size, each cell with its image file, and the copied
+/// background file.
+pub(super) struct Page<'a> {
+    pub(super) stem: &'a str,
+    pub(super) size: (u32, u32),
+    pub(super) placed: &'a [(Option<&'a Cell<'a>>, Option<String>)],
+    pub(super) background: Option<&'a str>,
+}
+
+/// A cell of the page: its `id` or `class`, the CSS that places it and its tags.
+struct Placed {
+    name: String,
+    css: String,
+    tag: &'static str,
+    /// The tag's attributes besides the ones that place it.
+    attributes: Vec<(&'static str, String)>,
+    content: String,
+}
+
+impl Page<'_> {
+    /// The page placing the image or the slices of `doc` (absolutely positioned, so overlapping slices stack as laid
+    /// out), or showing the image as its background.
+    pub(super) fn bytes(&self, doc: &Document, s: &WebSettings) -> Vec<u8> {
+        let o = &s.output_settings;
+        let mut html = Html { o, out: String::new(), depth: 0 };
+        let tiled = o.page_view == PageView::Background;
+        let cells: Vec<Placed> =
+            if tiled { vec![] } else { self.placed.iter().enumerate().map(|(i, c)| self.cell(&html, doc, s, i + 1, c)).collect() };
+        html.line(if o.xhtml {
+            "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">"
+        } else {
+            "<!DOCTYPE html>"
+        });
+        // The outer tags are not indented: only what they hold is.
+        let root: &[(&str, &str)] = if o.xhtml { &[("xmlns", "http://www.w3.org/1999/xhtml")] } else { &[] };
+        let tag = html.tag("html", root, false);
+        html.line(&tag);
+        html.open("head", &[]);
+        let charset = o.encoding.charset();
+        let content_type = format!("text/html; charset={charset}");
+        let meta = if o.xhtml {
+            html.tag("meta", &[("http-equiv", "Content-Type"), ("content", content_type.as_str())], true)
+        } else {
+            html.tag("meta", &[("charset", charset)], true)
+        };
+        html.line(&meta);
+        let title = format!("{}{}{}", html.tag("title", &[], false), attr(self.stem), html.end("title"));
+        html.line(&title);
+        self.style(&mut html, s, &cells);
+        html.close("head");
+        html.open("body", &[]);
+        html.comment("Start of the exported image");
+        if !tiled {
+            // The name is an `id` unless XHTML does not accept it or a cell has it.
+            let named = (!o.xhtml || xml_name(self.stem)) && !(o.positions == SlicePositions::Id && cells.iter().any(|c| c.name == self.stem));
+            let id = named.then_some(("id", self.stem));
+            html.open("div", &[("class", "slices")].into_iter().chain(id).collect::<Vec<_>>());
+            for cell in &cells {
+                let (key, value) = match o.positions {
+                    SlicePositions::Inline => ("style", &cell.css),
+                    SlicePositions::Id => ("id", &cell.name),
+                    SlicePositions::Class => ("class", &cell.name),
+                };
+                let attributes: Vec<(&str, &str)> = cell.attributes.iter().map(|(k, v)| (*k, v.as_str())).chain([(key, value.as_str())]).collect();
+                let line = format!("{}{}{}", html.tag(cell.tag, &attributes, false), cell.content, html.end(cell.tag));
+                html.line(&line);
+            }
+            html.close("div");
+        }
+        html.comment("End of the exported image");
+        html.close("body");
+        let tag = html.end("html");
+        html.line(&tag);
+        html.bytes()
+    }
+
+    /// The style sheet: the body, and the image or the slices.
+    fn style(&self, html: &mut Html<'_>, s: &WebSettings, cells: &[Placed]) {
+        let o = &s.output_settings;
+        let (w, h) = self.size;
+        let tiled = o.page_view == PageView::Background;
+        let type_of: &[(&str, &str)] = if o.xhtml { &[("type", "text/css")] } else { &[] };
+        html.open("style", type_of);
+        let image = match (tiled, self.background, o.background()) {
+            (true, ..) => self.placed.first().and_then(|(_, image)| image.as_deref()).map(relative_url),
+            (false, Some(copied), _) => Some(relative_url(copied)),
+            (false, None, given) => given.map(reference),
+        };
+        // The color was checked with the settings.
+        let color = o.color(s.matte_rgb().ok().flatten().unwrap_or([255; 3])).ok().flatten().map(hex);
+        let background: Vec<String> = color.into_iter().chain(image.map(|url| css_url(&url))).collect();
+        let mut body = String::new();
+        if o.zero_margins {
+            body.push_str(" margin: 0;");
+        }
+        if !background.is_empty() {
+            let _ = write!(body, " background: {};", background.join(" "));
+        }
+        if !body.is_empty() {
+            html.line(&format!("body {{{body} }}"));
+        }
+        if !tiled {
+            html.line(&format!(".slices {{ position: relative; width: {w}px; height: {h}px; }}"));
+            html.line(".slices > * { position: absolute; display: block; overflow: hidden; }");
+            html.line(".slices img { display: block; border: 0; }");
+            let sign = match o.positions {
+                SlicePositions::Inline => None,
+                SlicePositions::Id => Some("#"),
+                // More specific than `.slices > *`, whose display a text cell replaces.
+                SlicePositions::Class => Some(".slices > ."),
+            };
+            for (sign, cell) in sign.into_iter().flat_map(|sign| cells.iter().map(move |cell| (sign, cell))) {
+                html.line(&format!("{sign}{} {{ {} }}", cell.name, cell.css));
+            }
+        }
+        html.close("style");
+    }
+
+    /// The `number`th cell: the image, linked when its slice has a URL, or the text of a slice without one.
+    fn cell(&self, html: &Html<'_>, doc: &Document, s: &WebSettings, number: usize, (cell, image): &(Option<&Cell<'_>>, Option<String>)) -> Placed {
+        let (w, h) = self.size;
+        let [x0, y0, x1, y1] = cell.map_or([0, 0, w, h], |c| c.px);
+        let (cw, ch) = (x1 - x0, y1 - y0);
+        let mut css = format!("left: {x0}px; top: {y0}px; width: {cw}px; height: {ch}px;");
+        let name = format!("slice-{number}");
+        let o = cell.and_then(|c| c.area.id).and_then(|i| doc.slice_options(i)).cloned().unwrap_or_default();
+        if let Some(src) = image {
+            let (src, cw, ch) = (relative_url(src), cw.to_string(), ch.to_string());
+            let mut img = vec![("src", src.as_str()), ("width", cw.as_str()), ("height", ch.as_str())];
+            if s.output_settings.always_alt || s.output_settings.xhtml || !o.alt.is_empty() {
+                img.push(("alt", o.alt.as_str()));
+            }
+            let content = html.tag("img", &img, true);
+            if o.url.is_empty() {
+                return Placed { name, css, tag: "div", attributes: vec![], content };
+            }
+            let mut attributes = vec![("href", o.url)];
+            attributes.extend([("target", o.target), ("title", o.message)].into_iter().filter(|(_, v)| !v.is_empty()));
+            return Placed { name, css, tag: "a", attributes, content };
+        }
+        let background = match o.background.as_str() {
+            "matte" => s.matte_rgb().ok().flatten().map(hex),
+            c => c.strip_prefix('#').filter(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit())).map(|_| c.to_string()),
+        };
+        if let Some(background) = background {
+            let _ = write!(css, " background: {background};");
+        }
+        let justify = match o.h_align {
+            CellAlign::Center => "center",
+            CellAlign::Right => "flex-end",
+            _ => "flex-start",
+        };
+        let align = match o.v_align {
+            CellVAlign::Middle => "center",
+            CellVAlign::Bottom => "flex-end",
+            CellVAlign::Baseline => "baseline",
+            _ => "flex-start",
+        };
+        let _ = write!(css, " display: flex; justify-content: {justify}; align-items: {align};");
+        // No Image: the cell's text as it is (HTML allowed); HTML Text: the type's text.
+        let content = match o.kind {
+            SliceKind::HtmlText => {
+                let text = cell.and_then(|c| c.area.id).and_then(|i| doc.node(i)).and_then(|n| match &n.kind {
+                    NodeKind::Text(t) => Some(t.plain_text()),
+                    _ => None,
+                });
+                let lines: Vec<String> = text.unwrap_or_default().split(['\n', '\r', '\u{2029}']).map(attr).collect();
+                lines.join(&html.tag("br", &[], true))
+            }
+            _ => o.text,
+        };
+        Placed { name, css, tag: "div", attributes: vec![], content }
+    }
+}

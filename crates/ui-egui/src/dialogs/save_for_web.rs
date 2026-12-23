@@ -6,8 +6,8 @@
 //! [`webexport::preview_image`], decoded back, so the previews are what Save writes), the colour
 //! table edits ([`color_table`]), the preset list (`webExport.presets.*`), Optimize to File Size…
 //! (`webExport.optimizeToFileSize`), Preview in Browser (`file.saveForWeb.browser`) and the path
-//! of Save…. Save… remembers the settings and writes the files (`file.saveForWeb`); Done only
-//! remembers them (`webExport.settings`).
+//! of Save…. Output Settings… opens [`output_settings`]. Save… remembers the settings and writes the
+//! files (`file.saveForWeb`); Done only remembers them (`webExport.settings`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,6 +37,7 @@ use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
 pub(super) mod color_table;
+pub(super) mod output_settings;
 
 pub const KIND: &str = "saveForWeb";
 const WRONG_DOCUMENT: &str = "Save for Web belongs to the document that opened the dialog.";
@@ -192,6 +193,15 @@ fn settings_of(options: &SaveForWebOptions, table: &Value, path: Option<&str>) -
     v
 }
 
+/// [`settings_of`] with the output settings Output Settings… remembers, for what writes or measures the files.
+fn export_of(app: &VectorcraftApp, options: &SaveForWebOptions, table: &Value) -> Value {
+    let mut v = settings_of(options, table, None);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("outputSettings".into(), json!(app.session.last_web_settings().output_settings));
+    }
+    v
+}
+
 /// Open on the document's active artboard, keeping the other remembered settings.
 pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let active = app.session.active().ok_or("no document")?;
@@ -250,6 +260,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         .options(options_of(&s, Some(size)))
         .presets(dialog_presets(app))
         .optimize()
+        .output_settings()
         .browser_preview(if io::is_web(app) { BrowserPreview::Unavailable(tl!("Needs the desktop app").into()) } else { BrowserPreview::Available });
     if !slices.is_empty() {
         dialog = dialog.slices(slices);
@@ -486,6 +497,7 @@ struct Asked {
     optimize_open: bool,
     optimize: Option<OptimizeRequest>,
     browser: bool,
+    output_settings: bool,
     path: Option<PathRequest>,
 }
 
@@ -500,6 +512,7 @@ impl Asked {
             optimize_open: d.take_optimize_open(),
             optimize: d.take_optimize_request(),
             browser: d.take_browser_preview(),
+            output_settings: d.take_output_settings(),
             path: d.pick_path(),
         }
     }
@@ -533,6 +546,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         _ => {}
     }
     let Some(asked) = on_dialog(&host, Asked::take) else { return };
+    output_settings::pump(app);
+    // The output settings are remembered for every document, so a switched document does not refuse them.
+    if asked.output_settings {
+        output_settings::open(app, asked.id);
+    }
     if let Some(reason) = document_problem(app) {
         let restore = asked.tables.iter().any(|event| matches!(event.edit, ColorTableEdit::Restore));
         if restore {
@@ -573,7 +591,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         on_dialog(&host, |d| d.answer_optimize(answer.map_err(Into::into)));
     }
     if asked.browser {
-        let p = settings_of(&asked.options, &app.web_export.table, None);
+        let p = export_of(app, &asked.options, &app.web_export.table);
         if let Err(e) = browser_preview(app, &p) {
             app.status(e);
         }
@@ -735,7 +753,7 @@ fn has_slices(app: &VectorcraftApp) -> bool {
 
 /// The `webExport.optimizeToFileSize` params: `options`, the desired size and, with slices, what it covers.
 fn optimize_params(app: &VectorcraftApp, options: &SaveForWebOptions, desired_k: f64, start: Option<&str>, scope: &str) -> Value {
-    let mut p = settings_of(options, &app.web_export.table, None);
+    let mut p = export_of(app, options, &app.web_export.table);
     if let Some(o) = p.as_object_mut() {
         o.insert("desiredK".into(), json!(desired_k));
         if let Some(start) = start {
@@ -860,7 +878,7 @@ fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
     if let Some(reason) = problem {
         return app.status(reason);
     }
-    let params = settings_of(&result.options, &table, None);
+    let params = export_of(app, &result.options, &table);
     if let Err(e) = app.run("webExport.settings", params.clone()) {
         return app.status(e);
     }
@@ -884,5 +902,7 @@ fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_output;
 #[cfg(test)]
 mod tests_table;

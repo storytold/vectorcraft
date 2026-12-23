@@ -18728,6 +18728,41 @@ after a Windows device name such as `aux` (`slices: selected` writes the selecte
 Without `path` the files come back as `{name, dataBase64}`. As in the raster exports, `warnings` says when an image
 couldn't be decoded and is missing from the image; the files are written all the same.
 
+`outputSettings` holds the dialog's Output Settings: how the page is written, the names of the files and the page's
+background. The defaults write the page described above.
+
+- HTML: `xhtml` (default false) writes XHTML 1.0 Transitional, with lowercase, quoted and closed tags and an `alt` on
+  every image, whatever the next keys say. `tagCase` and `attributeCase` are `lower` (default) or `upper`.
+  `alwaysQuote: false` quotes only the attribute values that need it, and `alwaysAlt: false` leaves `alt` off images
+  without alternative text (both default to true). `indent` is `none` (default), `tab`, `spaces2`, `spaces4` or
+  `spaces8`; `lineEndings` is `lf` (default), `crlf` or `cr`; `encoding` is `utf8` (default) or `latin1`, which writes
+  the characters ISO 8859-1 has no byte for as numeric references. `comments: true` marks where the exported image
+  starts and ends (default false), and `zeroMargins: false` leaves the browser's own body margins (default true).
+- Slices: `positions` is where the CSS that places the slices is: `inline` (default, in each `style` attribute), `id` or
+  `class` (in the style sheet). `sliceName` is a name pattern for slices without a name of their own.
+- Background: `pageView: background` (default `image`) repeats the whole image behind an empty page, without slices.
+  `backgroundImage` is a GIF, JPEG, PNG, SVG, WebP, AVIF or BMP file, or a URL, repeated behind the art.
+  `copyBackground` (default true) copies a file of at most 64 MB into the images folder; false makes the page refer to
+  it where it is. An address that starts with `//` is a URL on every system, so a file on a Windows network share is
+  given with backslashes. `backgroundColor` is `none` (default), `matte`, `white`, `black` or `"#rrggbb"`.
+- Files: `fileName` is a name pattern for the slice images and the image beside a page, and `imagesFolder` (default
+  `images`) is the one folder they go to; an empty name puts them beside the page.
+
+The name patterns take the tokens Export for Screens' names take: `<document>`, `<name>`, `<index>`, `####`, `<format>`,
+`YYYYMMDD` and the others. An empty pattern keeps the names described above, and names that come out the same are
+numbered. A name a pattern makes is cut to 200 bytes. `sliceName`, `fileName` and `imagesFolder` also name sliced
+images without a page; the rest applies to the page. A key that is not in this list, a pattern or folder name over 100
+characters, a folder that is not one safe folder name, a color or file type that cannot be used, a background file
+that cannot be read or that an exported image would replace, and characters in a slice's own script or style sheet
+that `latin1` cannot hold are errors, and nothing is written. Automation confined to read roots gets settings without a
+`backgroundImage` file outside them or a `file:` URL, and an export that uses one is refused. `webExport.settings` remembers the keys given and keeps the others. The help page describes the
+dialog (https://help.adobe.com/archive/en_US/illustrator/cs3/illustrator_cs3_help.pdf#page=383); the names of the keys,
+their defaults and the limits are VectorCraft's own.
+
+```json
+{"name":"run_command","arguments":{"command":"document.exportForWeb","params":{"path":"/tmp/page.html","output":"html","outputSettings":{"xhtml":true,"indent":"spaces2","fileName":"<document>-##","imagesFolder":"art","backgroundColor":"#f4f4f4"}}}}
+```
+
 With `clipToArtboard`, the artboard's background color is drawn behind its art, in the transparent areas too, as
 `document.export` draws it; `includeArtboardFill: false` (default true) leaves it out. The dialog's
 Include Artboard Fill checkbox, under Clip to Artboard, is the same setting: it opens on the remembered value
