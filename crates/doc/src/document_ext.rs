@@ -659,6 +659,10 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
             held.clear();
             held.extend(guide);
         }
+        // A guide as the clipping path has no box.
+        if let NodeKind::Layer { clip, .. } = &mut empty.kind {
+            *clip = false;
+        }
         return Some(Arc::new(empty));
     }
     let (paint, effect) = visible_appearance(n);

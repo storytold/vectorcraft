@@ -1630,6 +1630,13 @@ fn template_sublayers_of_symbols_that_an_appearance_reads_are_emptied() {
         assert!(!out.symbols[0].art.children().unwrap()[0].visible, "shape {shape}: it stays hidden");
         assert_eq!(size(&out), Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "shape {shape}: the box with a hidden template layer");
         assert!(matches!(out.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "shape {shape}: the hidden layer is left as it is");
+        // So does one that clips to its first object.
+        let art = Arc::make_mut(&mut d.symbols[0].art).children_mut().unwrap();
+        if let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut art[0]).kind {
+            *clip = true;
+        }
+        let out = d.without_template_sublayers().into_owned();
+        assert_eq!(size(&out), Some(Rect::new(0.0, 0.0, 10.0, 10.0)), "shape {shape}: the box with a clipping template layer");
         // A caller that measures or counts art finds none, not even a guide path.
         let bare = d.without_template_layers();
         assert_eq!(held_in(&bare.symbols[0].art, notes), Some(0), "shape {shape}: every template layer is emptied");
