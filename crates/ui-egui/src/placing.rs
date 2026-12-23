@@ -768,9 +768,7 @@ fn made_again(read: Read, again: Again) -> Result<Read, String> {
             }
             Read::Paste(paste)
         }
-        (Read::Place(read, insertion), Again::Policies(now)) => {
-            Read::Place(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), insertion)
-        }
+        (Read::Place(read, insertion), Again::Policies(now)) => Read::Place(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), insertion),
         (Read::Embed(read, run), Again::Policies(now)) => Read::Embed(Box::new(read.with_policies(now).map_err(|e| e.to_string())?), run),
         (read, _) => read,
     })
