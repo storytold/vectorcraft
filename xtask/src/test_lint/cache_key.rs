@@ -43,6 +43,13 @@ struct Key {
     through: Vec<Span>,
 }
 
+/// Where a key goes to the cache: the offset whose tests count, and the locks that the functions
+/// between it and the cache hold.
+struct Use {
+    at: usize,
+    held: BTreeSet<String>,
+}
+
 struct Search<'a> {
     file: &'a File<'a>,
     all: Vec<Callable>,
@@ -62,7 +69,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             continue;
         }
         let Some(&placed) = arguments(m, at).first() else { continue };
-        for key in search.placed(placed, at, 0) {
+        for key in search.placed(placed, &Use { at, held: BTreeSet::new() }, 0) {
             keys.entry(key.text.clone()).or_default().push(key);
         }
     }
@@ -90,8 +97,8 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
 }
 
 impl Search<'_> {
-    /// The keys of the placed document that the expression gives. `at` is the use whose tests count.
-    fn placed(&self, span: Span, at: usize, steps: usize) -> Vec<Key> {
+    /// The keys of the placed document that the expression gives.
+    fn placed(&self, span: Span, at: &Use, steps: usize) -> Vec<Key> {
         let m = &self.file.m;
         let (from, to) = unborrowed(m, span);
         if steps > STEPS {
@@ -104,29 +111,34 @@ impl Search<'_> {
                 (None, None) => vec![],
             };
         }
-        let end = from + m[from..to].iter().take_while(|&&c| is_ident(c)).count();
-        let Ok(name) = std::str::from_utf8(&m[from..end]) else { return vec![] };
-        if end == to || m[end..to].trim_ascii() == b".clone()" {
+        // The last name of a path: the `file` of `kit::file("k")`.
+        let ident = |at: usize| at + m[at..to].iter().take_while(|&&c| is_ident(c)).count();
+        let (mut last, mut end) = (from, ident(from));
+        while m[end..to].starts_with(b"::") && ident(end + 2) > end + 2 {
+            (last, end) = (end + 2, ident(end + 2));
+        }
+        let Ok(name) = std::str::from_utf8(&m[last..end]) else { return vec![] };
+        if last == from && (end == to || m[end..to].trim_ascii() == b".clone()") {
             // Another key given to the local is not followed.
             let changed = |value: usize| {
-                words(m, name.as_bytes(), value, at).into_iter().any(|p| {
+                words(m, name.as_bytes(), value, at.at).into_iter().any(|p| {
                     let rest = m[p + name.len()..].trim_ascii_start();
                     rest.strip_prefix(b".key").is_some_and(|rest| rest.trim_ascii_start().starts_with(b"="))
                 })
             };
             return match source(m, &self.all, name, from) {
                 Some(Source::Let(value)) if !changed(value.1) => self.placed(value, at, steps + 1),
-                Some(Source::Param(callee, index)) => self.arguments(callee, index, |span, call| self.placed(span, call, steps + 1)),
+                Some(Source::Param(callee, index)) => self.arguments(callee, index, at, |span, call| self.placed(span, call, steps + 1)),
                 _ => vec![],
             };
         }
         // A function or a closure of the file that makes the placed document.
-        let Some(callee) = called(self.file, &self.all, name, from).pop() else { return vec![] };
+        let Some(callee) = called(self.file, &self.all, name, last).pop() else { return vec![] };
         let Some((Some(key), _)) = self.key_field(self.all[callee].body) else { return vec![] };
         let key = unborrowed(m, without_conversions(m, key));
         match std::str::from_utf8(&m[key.0..key.1]).ok().and_then(|name| source(m, &self.all, name, key.0)) {
             Some(Source::Param(owner, param)) if owner == callee => {
-                arguments(m, from).get(param).map_or(vec![], |&given| self.keys(given, at, steps + 1))
+                arguments(m, last).get(param).map_or(vec![], |&given| self.keys(given, at, steps + 1))
             }
             _ => self.keys(key, at, steps + 1),
         }
@@ -161,7 +173,7 @@ impl Search<'_> {
     }
 
     /// The literals that the expression of a key can be.
-    fn keys(&self, span: Span, at: usize, steps: usize) -> Vec<Key> {
+    fn keys(&self, span: Span, at: &Use, steps: usize) -> Vec<Key> {
         let m = &self.file.m;
         let (from, to) = unborrowed(m, without_conversions(m, span));
         if steps > STEPS || from >= to {
@@ -169,13 +181,13 @@ impl Search<'_> {
         }
         if let Some((text, _)) = literal(self.file, from).filter(|&(_, end)| end == to) {
             let mut through = vec![];
-            let tests = self.tests(at, &BTreeSet::new(), &mut vec![], &mut through);
+            let tests = self.tests(at.at, &at.held, &mut vec![], &mut through);
             return vec![Key { text, at: from, tests, through }];
         }
         let Some(name) = std::str::from_utf8(&m[from..to]).ok().filter(|name| name.bytes().all(is_ident)) else { return vec![] };
         match source(m, &self.all, name, from) {
             Some(Source::Let(value)) => self.keys(value, at, steps + 1),
-            Some(Source::Param(callee, index)) => self.arguments(callee, index, |span, call| self.keys(span, call, steps + 1)),
+            Some(Source::Param(callee, index)) => self.arguments(callee, index, at, |span, call| self.keys(span, call, steps + 1)),
             None => {
                 let constants = words(m, b"const", 0, m.len()).into_iter().filter_map(|c| {
                     let equals = let_pattern_end(m, c + "const".len());
@@ -191,11 +203,14 @@ impl Search<'_> {
         }
     }
 
-    /// What `follow` finds in the argument that each call of `callee` gives its parameter `index`.
-    fn arguments(&self, callee: usize, index: usize, follow: impl Fn(Span, usize) -> Vec<Key>) -> Vec<Key> {
+    /// What `follow` finds in the argument that each call of `callee` gives its parameter `index`,
+    /// for the use at `at`.
+    fn arguments(&self, callee: usize, index: usize, at: &Use, follow: impl Fn(Span, &Use) -> Vec<Key>) -> Vec<Key> {
+        let Some(own) = self.held(callee, at.at, &mut vec![]) else { return vec![] };
+        let held = &at.held | &own;
         let given = calls_of(self.file, &self.all, callee).into_iter().filter_map(|(call, args)| Some((call, *args.get(index)?)));
         given
-            .flat_map(|(call, span)| follow(span, call))
+            .flat_map(|(call, span)| follow(span, &Use { at: call, held: held.clone() }))
             .map(|mut key| {
                 key.through.push(self.all[callee].span);
                 key
@@ -203,16 +218,61 @@ impl Search<'_> {
             .collect()
     }
 
+    /// The locks that `callee` holds at `at` on every way through the closures in it. `None` when no
+    /// way leads there: nothing runs the closure around `at`. `route` holds the closures so far.
+    fn held(&self, callee: usize, at: usize, route: &mut Vec<usize>) -> Option<BTreeSet<String>> {
+        let body = self.all[callee].body;
+        if at < body.0 || body.1 < at {
+            return Some(BTreeSet::new());
+        }
+        let own = holder(&self.all, at).filter(|own| route.len() < STEPS && !route.contains(own))?;
+        let held = self.guards(&self.file.m, (self.all[own].body.0, at));
+        if own == callee {
+            return Some(held);
+        }
+        route.push(own);
+        let around = self.runs(own).into_iter().filter_map(|run| self.held(callee, run, route)).reduce(|a, b| &a & &b);
+        route.pop();
+        around.map(|around| &around | &held)
+    }
+
+    /// Where the function or the closure `own` runs: its calls, and for one in a function of the file
+    /// also where its name is a value (`list.iter().for_each(put)`).
+    fn runs(&self, own: usize) -> Vec<usize> {
+        let (m, Callable { name, span, body, scope, .. }) = (&self.file.m, &self.all[own]);
+        let nested = || self.all.iter().any(|c| c.body.0 < span.0 && span.1 < c.body.1);
+        let scope = scope.or_else(|| enclosing_open(m, span.0).filter(|_| nested()).map(|open| (open + 1, block_close(m, span.0))));
+        let value = |at: usize| match source(m, &self.all, name, at) {
+            Some(Source::Let((from, to))) => from <= body.0 && body.0 < to,
+            Some(Source::Param(..)) => false,
+            None => m[span.0..].starts_with(b"fn"),
+        };
+        // The name after `let` or `let mut`; `&mut put` is a value.
+        let bound = |at: usize| {
+            let head = m[..at].trim_ascii_end();
+            head.strip_suffix(b"mut").unwrap_or(head).trim_ascii_end().ends_with(b"let")
+        };
+        let values = scope.map_or(vec![], |scope| locals(m, scope)).into_iter().filter(|(at, own)| own == name && !bound(*at) && value(*at));
+        calls_of(self.file, &self.all, own).into_iter().map(|(at, _)| at).chain(values.map(|(at, _)| at)).collect()
+    }
+
     /// The tests that come to `at` with the locks `held`. `route` holds the functions between `at`
     /// and the key, and `through` those of every route.
     fn tests(&self, at: usize, held: &BTreeSet<String>, route: &mut Vec<usize>, through: &mut Vec<Span>) -> Tests {
         let file = self.file;
+        let own = holder(&self.all, at);
+        // Code in a closure or a function of the test counts where that runs.
+        let direct = |open: usize| own.is_none_or(|own| self.all[own].body.0 <= open);
         if let Some(index) = file.tests.iter().position(|t| t.open < at && at < t.close) {
             let t = &file.tests[index];
-            let alone = ignored(file, t) || isolated(file, t, at);
-            return if alone { Tests::new() } else { Tests::from([(index, held | &self.guards(&file.exec, (t.open, at)))]) };
+            if ignored(file, t) || isolated(file, t, at) {
+                return Tests::new();
+            }
+            if direct(t.open) {
+                return Tests::from([(index, held | &self.guards(&file.exec, (t.open, at)))]);
+            }
         }
-        let Some(own) = holder(&self.all, at).filter(|own| route.len() < STEPS && !route.contains(own)) else {
+        let Some(own) = own.filter(|own| route.len() < STEPS && !route.contains(own)) else {
             return Tests::new();
         };
         let Callable { span, body, .. } = self.all[own];
@@ -222,8 +282,8 @@ impl Search<'_> {
         let held = held | &self.guards(&file.m, (body.0, at));
         let mut found = Tests::new();
         route.push(own);
-        for (call, _) in calls_of(file, &self.all, own) {
-            add(&mut found, self.tests(call, &held, route, through));
+        for run in self.runs(own) {
+            add(&mut found, self.tests(run, &held, route, through));
         }
         route.pop();
         found
@@ -538,6 +598,52 @@ mod tests {
         assert_eq!(both("locked();\nopen();"), 1);
         assert_eq!(both("open();\nlocked();"), 1);
         assert_eq!(both("locked();\nif again {\nboth();\n}"), 0, "a function that calls itself ends");
+    }
+
+    /// `put` takes the key as a parameter, or has it as a literal.
+    #[test]
+    fn a_lock_that_the_function_with_the_key_as_a_parameter_holds_counts() {
+        let put = |body: &str, call: &str| pair(&format!("{LOCKS}fn put(key: &str) {{\n{body}\n}}\n"), call, call);
+        let (lock, cache) = ("let _turn = cache_lock();", "prime(&file(key), bytes, read);");
+        assert_eq!(put(cache, "put(\"k\");"), 1, "CONTROL: no lock");
+        assert_eq!(put(&format!("{lock}\n{cache}"), "put(\"k\");"), 0);
+        assert_eq!(put(&format!("{lock}\n{}", cache.replace("key", "\"k\"")), "put(\"k\");"), 0, "a literal key");
+        assert_eq!(put(&format!("{cache}\n{lock}"), "put(\"k\");"), 1, "locked after the use");
+        assert_eq!(put(&format!("let run = || {{\n{cache}\n}};\n{lock}\nrun();"), "put(\"k\");"), 0, "locked before the closure runs");
+        assert_eq!(put(&format!("let run = || {{\n{cache}\n}};\nrun();\n{lock}\nrun();"), "put(\"k\");"), 1, "one way has no lock");
+        let outer = format!("let outer = |key: &str| {{\n{lock}\nput(key);\n}};\nouter(\"k\");");
+        assert_eq!(put(cache, &outer), 0, "locked in the function around it");
+    }
+
+    #[test]
+    fn a_closure_or_a_nested_function_counts_where_it_runs() {
+        let k = "prime(&file(\"k\"), bytes, read);";
+        let with = |body: &str| pair(LOCKS, k, body);
+        for (run, found) in [
+            ("", 0),
+            ("put();", 1),
+            ("list.iter().for_each(put);", 1),
+            ("list.iter().for_each(&mut put);", 1),
+            ("let _turn = TURN.lock().unwrap();\nput();", 1),
+            ("let put = 1;\nuse_it(put);", 0),
+        ] {
+            assert_eq!(with(&format!("let put = || {{\n{k}\n}};\n{run}")), found, "a closure and {run:?}");
+            assert_eq!(with(&format!("fn put() {{\n{k}\n}}\n{run}")), found, "a function and {run:?}");
+        }
+        let own_process = format!("let put = || {{\nif in_own_process(\"tests::b\") {{\n{k}\n}}\n}};\nput();");
+        assert_eq!(with(&own_process), 0, "in a process of its own");
+        assert_eq!(with("let put = |key: &str| {\nlet late = || prime(&file(key), bytes, read);\n};\nput(\"k\");"), 0);
+        assert_eq!(with(&format!("list.iter().for_each(|_| {k});").replace(";)", ")")), 1, "a closure without a name");
+    }
+
+    #[test]
+    fn a_key_given_to_a_function_by_its_path_is_followed() {
+        let kit = LOCKS.split_once("static TURN").unwrap().0.replace("fn file", "pub fn file");
+        let kit = format!("mod kit {{\nuse super::*;\n{kit}}}\n");
+        let k = "prime(&kit::file(\"k\"), bytes, read);";
+        assert_eq!(pair(&kit, k, k), 1);
+        assert_eq!(pair(&kit, k, &k.replace("kit::file(", "self::kit::file::<u8>(")), 1);
+        assert_eq!(pair(&kit, k, &k.replace("\"k\"", "\"other\"")), 0);
     }
 
     #[test]

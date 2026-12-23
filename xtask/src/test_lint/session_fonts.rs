@@ -15,7 +15,7 @@
 use std::collections::BTreeSet;
 
 use super::flow::{Callable, Source, Span, arguments, callables, called, calls_of, holder, locals, source};
-use super::{File, Hit, Rule, TestFn, calls_at, contains, norm, statement_start};
+use super::{File, Hit, Rule, TestFn, calls_at, contains, is_ident, norm, statement_start, words};
 
 /// Ways to name composite fonts.
 const COMPOSITE: &[&[u8]] = &[b"composite_fonts", b"CompositeFont", b"compositeFonts"];
@@ -58,7 +58,10 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             if all[own].body == body {
                 laid_out.push((at, arguments(m, at)));
             } else if !lends(all[own].span) {
-                laid_out.extend(calls_of(file, &all, own).into_iter().filter(|(call, _)| t.open < *call && *call < t.close));
+                let calls = calls_of(file, &all, own).into_iter().filter(|(call, _)| t.open < *call && *call < t.close);
+                let from = laid_out_params(m, &all, own, at);
+                let given = |args: Vec<Span>| args.into_iter().enumerate().filter(|(i, _)| from.contains(i)).map(|(_, arg)| arg).collect();
+                laid_out.extend(calls.map(|(call, args)| (call, given(args))));
                 through.push(all[own].span);
             }
         }
@@ -79,6 +82,41 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         }
     }
     hits
+}
+
+/// The parameters of the function `own` that give what the layout at `at` in it lays out. Every one
+/// that the body names, when the locals do not lead to them or the function can change what they hold.
+fn laid_out_params(m: &[u8], all: &[Callable], own: usize, at: usize) -> BTreeSet<usize> {
+    let Callable { params, span, body, .. } = &all[own];
+    let traced = || {
+        if !words(m, b"mut", span.0, body.0).is_empty() {
+            return None;
+        }
+        // A closure can read any parameter.
+        let closure = |(from, to): Span| calls_at(m, from, to).iter().any(|(_, name, _)| all.iter().any(|c| c.scope.is_some() && c.name == *name));
+        let mut found = BTreeSet::new();
+        let mut open: Vec<Span> = arguments(m, at).into_iter().skip(1).collect();
+        for _ in 0..STEPS {
+            if open.iter().any(|&span| closure(span)) {
+                return None;
+            }
+            for (at, name) in open.drain(..).flat_map(|span| locals(m, span)).collect::<Vec<_>>() {
+                match source(m, all, &name, at)? {
+                    Source::Param(callee, index) if callee == own => {
+                        found.insert(index);
+                    }
+                    Source::Let(value) if body.0 <= value.0 && !norm(&m[statement_start(m, 0, value.0)..value.0]).starts_with("letmut") => {
+                        open.push(value);
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        (open.is_empty() && !found.is_empty()).then_some(found)
+    };
+    let plain = |name: &str| name.bytes().all(is_ident);
+    let named = || (0..params.len()).filter(|&i| !plain(&params[i]) || !words(m, params[i].as_bytes(), body.0, body.1).is_empty()).collect();
+    traced().unwrap_or_else(named)
 }
 
 /// Where the session that the expression reads is made: the value of the `let` it goes back to.
@@ -149,6 +187,36 @@ mod tests {
             let noted = TWO.replacen(line, &format!("        // lend_document_composite_fonts\n{line}"), 1);
             assert_ne!(noted, TWO);
             assert_eq!(hits(&noted).len(), 1, "a comment lends no fonts");
+        }
+    }
+
+    /// `laid` gets a part of each of two sessions.
+    #[test]
+    fn only_the_arguments_that_a_function_lays_out_count() {
+        let laid = |params: &str, body: &str| {
+            let body = body.replace("layout(", "vectorcraft_text::layout(FontDb::global(), ");
+            hits(&format!(
+                "fn laid({params}) -> f64 {{\n{body}\n}}\n#[test]\nfn t() {{\nlet fonts = CompositeFont::new(NAME, \"Mono\", \"Regular\");\n\
+                 let a = Session::new();\nlet b = Session::new();\nassert_eq!(laid(&text(&a, 1), &b), 1.0);\n}}\n"
+            ))
+            .len()
+        };
+        let two = "t: &Text, s: &Session";
+        for (params, body, found) in [
+            (two, "layout(t).width()", 0),
+            (two, "s.check();\nlayout(t).width()", 0),
+            (two, "let own = part(t);\nlayout(&own).width()", 0),
+            (two, "layout(&joined(t, s)).width()", 1),
+            (two, "let own = joined(t, s);\nlayout(&own).width()", 1),
+            (two, "let mut own = part(t);\nown.extend(s);\nlayout(&own).width()", 1),
+            (two, "t.walk(|t| own(layout(t)));\ns.width()", 1),
+            (two, "let make = || joined(t, s);\nlayout(&make()).width()", 1),
+            (two, "let add = |t| joined(t, s);\nlayout(&add(t)).width()", 1),
+            ("t: &mut Text, s: &Session", "t.paste(s);\nlayout(t).width()", 1),
+            ("mut t: Text, s: &Session", "t.paste(s);\nlayout(&t).width()", 1),
+            ("t: &Node, _s: &Session", "t.walk(|n| own(layout(n)))", 0),
+        ] {
+            assert_eq!(laid(params, body), found, "{params}: {body}");
         }
     }
 

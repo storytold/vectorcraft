@@ -20,13 +20,13 @@ const KEYWORDS: &[&str] = &[
 pub(super) struct Callable {
     pub(super) name: String,
     /// The name of each parameter; a pattern is kept as it is written.
-    params: Vec<String>,
+    pub(super) params: Vec<String>,
     /// From the `fn` or the `let` to the end of the body.
     pub(super) span: Span,
     /// The body.
     pub(super) body: Span,
     /// The code that can call a closure by its name. `None` for a function: see [`called`].
-    scope: Option<Span>,
+    pub(super) scope: Option<Span>,
 }
 
 /// Where the value of a name comes from.
@@ -90,8 +90,10 @@ pub(super) fn holder(all: &[Callable], at: usize) -> Option<usize> {
 }
 
 /// The index in `all` of what the call of `name` at `at` runs: the closure of that name in scope, or
-/// the function. When the file has several functions of the name, its modules and imports lead to the
-/// one, and a call that they do not lead to one is left out. Two that a `cfg` tells apart are both given.
+/// the function. The modules and imports of the file lead to the one of several functions of the name,
+/// and a call that they do not lead to one is left out. Two that a `cfg` tells apart are both given.
+/// The only function of the name also takes a call without a path, which can come through a `*` import
+/// of another file, and one whose path names its module or its type.
 pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Vec<usize> {
     let m = &file.m;
     let start = path_start(m, at);
@@ -101,7 +103,7 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
         return vec![nearest];
     }
     let functions: Vec<usize> = named.into_iter().filter(|&i| all[i].scope.is_none()).collect();
-    if functions.len() < 2 {
+    if functions.is_empty() || functions.len() == 1 && start == at {
         return functions;
     }
     let scope = Scope::of_functions(file, name);
@@ -111,6 +113,28 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
         functions.iter().copied().filter(|&i| led.as_ref().is_some_and(|led| scope.declared(file, name, all[i].span.0) == *led)).collect();
     if !found.is_empty() {
         return found;
+    }
+    if let [only] = functions[..] {
+        let from = all[only].span.0;
+        let module = path.rsplit("::").nth(1).unwrap_or_default();
+        let own = match type_head(m, from) {
+            // `T::put(…)`, `<Kit as Case>::put(…)` and a path with another name of the type
+            // (`use Kit as Tool`, `type Tool = Kit`) can run what a trait or an `impl` holds.
+            Some((head, open)) => {
+                let renames = |at: usize| {
+                    let head = m[..at].trim_ascii_end();
+                    [&b"as"[..], b"type"].iter().any(|word| head.strip_suffix(*word).is_some_and(|rest| !rest.last().copied().is_some_and(is_ident)))
+                };
+                module.is_empty()
+                    || !words(m, b"trait", head, open).is_empty()
+                    || !module.contains(|c: char| c.is_ascii_lowercase())
+                    || words(m, module.as_bytes(), 0, m.len()).into_iter().any(renames)
+            }
+            None => led.is_none() && scope.declared(file, name, from).iter().rev().nth(1).is_some_and(|own| own == module),
+        };
+        if own {
+            return functions;
+        }
     }
     // `Kit::put(…)`, or `Self::put(…)` in an `impl` or the `trait` of the type.
     let kind = match path.rsplit("::").nth(1) {
@@ -265,6 +289,24 @@ mod tests {
         assert_eq!(calls(of(29)), [43, 48, 59], "the one of the `impl` needs the name of its type");
         assert_eq!(calls(of(35)), [36], "the one in the function");
         assert_eq!(calls(of(38)), [39], "the closure");
+    }
+
+    #[test]
+    fn the_only_function_of_a_name_is_not_run_by_a_path_to_another_one() {
+        let lines = |src: &str| {
+            let file = File::new("src/kit.rs", src);
+            let all = callables(&file.m);
+            calls_of(&file, &all, 0).into_iter().map(|(at, _)| file.lines.of(at)).collect::<Vec<_>>()
+        };
+        let free = "fn make() {}\nuse crate::far;\nmod t {\n    use super::super::*;\n    fn t() {\n        make();\n        super::make();\n        \
+             kit::make();\n        make_a::make();\n        Kit::make();\n        super::far::make();\n        crate::kit::make();\n    }\n}\n";
+        assert_eq!(lines(free), [6, 7, 8, 12]);
+        let of_type = "impl Case for Kit {\n    fn make() {}\n}\nfn t() {\n    Kit::make();\n    <Kit as Case>::make();\n    make_a::make();\n    Other::make();\n}\n";
+        assert_eq!(lines(of_type), [5, 6]);
+        let renamed = "use kit::Kit as Tool;\ntype Thing = Kit;\nimpl Case for Kit {\n    fn make() {}\n}\nfn t<T: Case>() {\n    T::make();\n    Tool::make();\n    \
+             Thing::make();\n    Other::make();\n}\n";
+        assert_eq!(lines(renamed), [7, 8, 9]);
+        assert_eq!(lines("trait Case {\n    fn make() {}\n}\nfn t<T: Case>() {\n    T::make();\n}\n"), [5]);
     }
 
     #[test]

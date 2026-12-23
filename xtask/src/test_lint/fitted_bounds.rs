@@ -44,12 +44,17 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             let made = [(left, right), (right, left)]
                 .into_iter()
                 .filter(|&(measured, numbers)| exact(m, &all, numbers) && !exact(m, &all, measured))
-                .find_map(|(measured, _)| bounded(m, &all, measured).into_iter().find_map(|span| mapped(m, &all, t, span, 0)));
-            if let Some((name, at)) = made {
+                .find_map(|sides| bounded(m, &all, sides.0).into_iter().find_map(|span| Some((mapped(m, &all, t, span, 0)?, sides))));
+            if let Some(((name, at, through), (measured, numbers))) = made {
                 let note = format!("compares the bounds of art that `{name}` mapped with exact numbers");
                 let mut hit = file.hit(call.at, Rule::FittedBounds, &t.name, note);
                 hit.last = file.lines.of(right.1);
                 hit.gates.push(file.lines.of(at));
+                // The locals that lead to the numbers, the bounds and the art, not what the map is made from.
+                let bounds = values(m, &all, measured).into_iter().filter(|(_, value)| !words(m, BOUNDS, value.0, value.1).is_empty());
+                for (from, to) in values(m, &all, numbers).into_iter().chain(bounds).map(|(_, value)| value).chain(through) {
+                    hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
+                }
                 hits.push(hit);
             }
         }
@@ -134,11 +139,11 @@ fn receiver(m: &[u8], from: usize, end: usize) -> usize {
 }
 
 /// The function that mapped the art behind the expression before the expression reads it, and its
-/// call. A copy or bounds taken earlier keep what the art was.
-fn mapped(m: &[u8], all: &[Callable], t: &TestFn, span: Span, steps: usize) -> Option<(String, usize)> {
+/// call, with the values of the locals between them. A copy or bounds taken earlier keep what the art was.
+fn mapped(m: &[u8], all: &[Callable], t: &TestFn, span: Span, steps: usize) -> Option<(String, usize, Vec<Span>)> {
     let made = calls_at(m, span.0, span.1).into_iter().find(|(_, name, _)| MAPPED.contains(&name.as_str()));
     if let Some((at, name, _)) = made {
-        return Some((name, at));
+        return Some((name, at, vec![]));
     }
     if steps > STEPS {
         return None;
@@ -160,8 +165,12 @@ fn mapped(m: &[u8], all: &[Callable], t: &TestFn, span: Span, steps: usize) -> O
             && source(m, all, &name, *call) == Some(Source::Let(value))
     });
     match changes {
-        Some((call, own, _)) => Some((own, call)),
-        None => mapped(m, all, t, value, steps + 1),
+        Some((call, own, _)) => Some((own, call, vec![])),
+        None => {
+            let (own, call, mut through) = mapped(m, all, t, value, steps + 1)?;
+            through.push(value);
+            Some((own, call, through))
+        }
     }
 }
 
@@ -193,8 +202,15 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].line, found[0].note.as_str()), (10, "compares the bounds of art that `project_leaves` mapped with exact numbers"));
         assert!(finish(&found, 0, 1, "main").is_err());
-        for (line, changed) in [(5, true), (10, true), (4, false)] {
+        // The map, its input, the mask, the copy, the numbers and the comparison.
+        for (line, changed) in [(5, true), (4, false), (3, false), (6, true), (7, true), (9, true), (10, true)] {
             assert_eq!(touches(&found[0], Some(&BTreeSet::from([line]))), changed, "line {line}");
+        }
+        let local = "let b = image.geometric_bounds();\nlet other = 1;\nlet want = Some(Rect::new(0.0, 0.0, 1.0, 1.0));\nassert_eq!(want, b);";
+        let found = hits(&format!("#[test]\nfn t() {{\n{PROJECTED}{local}\n}}\n"));
+        assert_eq!(found.len(), 1);
+        for (line, changed) in [(6, true), (7, false), (8, true)] {
+            assert_eq!(touches(&found[0], Some(&BTreeSet::from([line]))), changed, "line {line} of the comparison of two locals");
         }
         let close = "for n in [copy, &design.art] {\nlet b = n.geometric_bounds().unwrap();\n\
              let off = (b.x0 - 30.0).abs() + b.y0.abs() + (b.x1 - 40.0).abs() + (b.y1 - 10.0).abs();\nassert!(off < 1e-9, \"{b:?}\");\n}";
