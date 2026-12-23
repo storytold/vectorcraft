@@ -426,8 +426,18 @@ struct PresetTarget {
 }
 
 impl PresetTarget {
+    /// `values` as the manifest takes them, without the file parameters: a preset holds no chosen file and leaves the
+    /// dialog's file rows as they are.
     fn resolved(&self, values: &Map<String, Value>) -> Result<Map<String, Value>, String> {
-        self.manifest.resolve_params(&Value::Object(values.clone())).map_err(|error| error.to_string())
+        let mut values = values.clone();
+        values.retain(|key, _| !self.is_file(key));
+        let mut resolved = self.manifest.resolve_params(&Value::Object(values)).map_err(|error| error.to_string())?;
+        resolved.retain(|key, _| !self.is_file(key));
+        Ok(resolved)
+    }
+
+    fn is_file(&self, key: &str) -> bool {
+        self.manifest.file_params().any(|file| file == key)
     }
 
     /// The color parameters that `values` holds as display sRGB hex, as the dialog has them. [`Self::resolved`] gives a
@@ -438,8 +448,9 @@ impl PresetTarget {
     }
 
     fn show(&self, saved: &SavedPresets, params: &[Param], dialog: &mut HostedParamDialog) {
+        // Without a parameter that is not a file, a preset would hold nothing.
         // The hosted control exposes its picker under "preset", also a valid legacy parameter name.
-        if params.is_empty() || params.iter().any(|param| param.key == "preset") {
+        if self.manifest.params.iter().all(|(key, _)| self.is_file(key)) || params.iter().any(|param| param.key == "preset") {
             return;
         }
         let mut rows = Vec::new();
