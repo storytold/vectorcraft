@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::PI;
 
-use kurbo::{Affine, Rect, Shape as _};
+use kurbo::{Affine, BezPath, Rect, Shape as _};
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeKind;
 use vectorcraft_text::FontDb;
@@ -29,7 +29,7 @@ pub(in crate::cmd) fn specs() -> Vec<CommandSpec> {
         "Scan for Words and Matching Fonts",
         [],
         None,
-        "{count?: 1..96 (default 10), installed?: bool, area?: [x0,y0,x1,y1] (document points)} where the words of the selected outlined text or of the lettering in selected readable placed images lie, and the fonts that match each: the shapes are compared as type.retypeFonts compares them, those close together on one line make a word, whose font is the one matching most of its shapes, words side by side in one font share an area, and the areas in one font make a group; words are found level or turned; a word is found when one of its shapes that is not a plain one (a rectangle, a triangle) matches a letter's or a digit's glyph, other matching shapes join the word beside them, and when no such word is found, any shapes that match a glyph count; with area, only the shapes whose middle lies in it are compared, as one group whose area it is, and the part of an image in it is traced at its own resolution and at a threshold of its own, light lettering on a dark ground included; the document does not change → {groups: [{areas: [[x0,y0,x1,y1]] (the largest first), shapes (in the group), fonts: [{family, style, matched}] (the first count, ranked by the group's shapes as type.retypeFonts ranks them), more (more fonts match than count)}] (the one with the largest area first; empty when no word is found; one group, whose fonts can be empty, with area), shapes (shapes compared), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, or an area that is not four numbers with x0 < x1 and y0 < y1, is an error",
+        "{count?: 1..96 (default 10), installed?: bool, area?: [x0,y0,x1,y1] (document points)} where the words of the selected outlined text or of the lettering in selected readable placed images lie, and the fonts that match each: the shapes are compared as type.retypeFonts compares them, those close together on one line make a word, whose font is the one matching most of its shapes, words side by side in one font share an area, and the areas in one font make a group; words are found level or turned; a word is found when one of its shapes that is not a plain one (a rectangle, a triangle) or a filled circle matches a letter's or a digit's glyph, other matching shapes join the word beside them, and when no such word is found, any shapes that match a glyph count; with area, only the shapes whose middle lies in it are compared, as one group whose area it is, and the part of an image in it is traced at its own resolution and at a threshold of its own, light lettering on a dark ground included; the document does not change → {groups: [{areas: [[x0,y0,x1,y1]] (the largest first), shapes (in the group), fonts: [{family, style, matched}] (the first count, ranked by the group's shapes as type.retypeFonts ranks them), more (more fonts match than count)}] (the one with the largest area first; empty when no word is found; one group, whose fonts can be empty, with area), shapes (shapes compared), truncated (shapes past the limits were left out), installed: {read, skipped} (as type.retype reports them)}; a count that is not a whole number from 1 to 96, an installed that is not true, false or null, or an area that is not four numbers with x0 < x1 and y0 < y1, is an error",
         super::fonts::has_searchable_text,
         retype_scan
     )]
@@ -83,8 +83,8 @@ struct Mark {
     level: Rect,
     /// A shape many fonts draw alike: a rectangle, a triangle ([`is_plain`]).
     plain: bool,
-    /// It matches a letter's or a digit's glyph and is not plain: it makes its shapes a word. A dot
-    /// matches a period, and is as likely a circle that is no text.
+    /// It matches a letter's or a digit's glyph and is neither plain nor a disc ([`is_disc`]): it
+    /// makes its shapes a word. A dot matches a period, and is as likely a circle that is no text.
     letter: bool,
     /// The fonts with a glyph for it that is not a combining mark, by rank, with the leftover distance.
     fonts: Vec<(usize, f64)>,
@@ -239,9 +239,17 @@ fn marks(pieces: &[Piece], ranked: &[Ranked]) -> Vec<Mark> {
             _ => bounds,
         };
         let plain = is_plain(&pc.path);
-        out.push(Mark { bounds, turn, level, plain, letter: letter && !plain, fonts });
+        out.push(Mark { bounds, turn, level, plain, letter: letter && !plain && !is_disc(&pc.path), fonts });
     }
     out
+}
+
+/// Is `path` a filled circle, or close to one: as wide as it is high to within a tenth, with the
+/// area of a circle in its box to within a twentieth? In some scripts a digit or a vowel is one.
+fn is_disc(path: &BezPath) -> bool {
+    let (b, area) = (path.bounding_box(), path.area().abs());
+    let round = 0.25 * PI * b.width() * b.height();
+    (b.width() - b.height()).abs() <= 0.1 * b.width().max(b.height()) && (area - round).abs() <= 0.05 * round
 }
 
 /// The font of a word: the one matching most of its shapes, and of those that match as many, the

@@ -21576,7 +21576,8 @@ and text; a search Find Matching Fonts started in the background stops and does 
 `type.retypeScan {count?, installed?, area?}` finds where the words of the selection lie and which fonts match each. It
 compares the shapes as `type.retypeFonts` does. Shapes close together on one line, level or turned, make a word, whose font
 is the one that matches most of its shapes. Words side by side in one font share an area, and all the areas in one font
-make a group. A word is found when one of its shapes matches a letter or a digit and is not a plain shape such as a rectangle. The other
+make a group. A word is found when one of its shapes matches a letter or a digit and is not a plain shape such as
+a rectangle, or a filled circle. The other
 shapes that match a glyph join the word beside them. When no such word is found, any shapes that match a glyph count. The
 reply is `{groups: [{areas: [[x0, y0, x1, y1]], shapes, fonts: [{family, style, matched}], more}], shapes, truncated,
 installed}`: the areas are in document points, the largest first, and the group with the largest area comes first.

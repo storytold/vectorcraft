@@ -220,6 +220,8 @@ fn on_canvas() -> (VectorcraftApp, impl FnMut(&mut VectorcraftApp, Vec<Vec<Event
         frame(vec![])
     };
     draw(&mut app, vec![vec![]]);
+    // The search shows the panel, which would open floating over the words.
+    app.run("window.panel.dock", json!({"panel": "retype"})).unwrap();
     find(&mut app);
     draw(&mut app, vec![vec![], vec![]]);
     (app, draw)
@@ -252,7 +254,7 @@ fn a_click_picks_a_word_a_drag_draws_a_marquee_and_escape_leaves() {
 
     let at = on_screen(&app, middle(&s, 1, 0));
     draw(&mut app, vec![vec![Event::PointerMoved(at)], button(at, true), button(at, false)]);
-    assert_eq!(state(&mut app)["picked"]["group"], json!(1), "the click picks the word under it");
+    assert_eq!(state(&mut app)["picked"]["group"], json!(1), "the click picks the word under it; status: {}", app.ui.status);
     assert_eq!(first_matched(&app, "Source Serif 4"), 3);
 
     let area = [20.0, 150.0, 300.0, 250.0];
