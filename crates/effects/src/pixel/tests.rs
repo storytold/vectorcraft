@@ -2503,14 +2503,13 @@ fn period(values: &[u8]) -> usize {
 
 #[test]
 fn graphic_pen_params_take_defaults_and_stay_in_range() {
-    use super::STROKE_DIRECTIONS;
     assert_eq!(fx("sketch.graphicPen", json!({})), PixelFx::GraphicPen { length: 15.0, balance: 50.0, direction: StrokeDirection::RightDiagonal });
     assert_eq!(
         fx("sketch.graphicPen", json!({"strokeLength": 0, "lightDarkBalance": 200, "strokeDirection": "VERTICAL"})),
         PixelFx::GraphicPen { length: 1.0, balance: 100.0, direction: StrokeDirection::Vertical }
     );
     let doc = crate::effect_info("sketch.graphicPen").unwrap().params;
-    assert!(STROKE_DIRECTIONS.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
+    assert!(doc.contains(r#""rightDiagonal"|"horizontal"|"leftDiagonal"|"vertical""#), "{doc}");
     let f = fx("sketch.graphicPen", json!({}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0, "no ink beyond the object");
     assert_eq!(f.reach(1.0), None);
@@ -2550,7 +2549,7 @@ fn halftone_pattern_params_take_defaults_and_stay_in_range() {
     let doc = crate::effect_info("sketch.halftonePattern").unwrap().params;
     let kinds: Vec<HalftonePattern> = HALFTONE_TYPES.iter().map(|(_, v)| HalftonePattern::parse(v)).collect();
     assert_eq!(kinds, [HalftonePattern::Circle, HalftonePattern::Dot, HalftonePattern::Line]);
-    assert!(HALFTONE_TYPES.iter().all(|(_, v)| doc.contains(&format!("\"{v}\""))), "{doc}");
+    assert!(doc.contains(r#""circle"|"dot"|"line""#), "{doc}");
     let f = fx("sketch.halftonePattern", json!({"size": 12}));
     assert_eq!(f.outset(Rect::new(0.0, 0.0, 100.0, 50.0)), 0.0);
     assert_eq!(f.reach(1.0), None, "its tones are stretched over the whole object");
@@ -2686,11 +2685,11 @@ fn halftone_draws_in_black_and_white_only() {
         }
         assert!(share(&out, |p| p[0] == 0) > 0.1 && share(&out, |p| p[0] == p[3]) > 0.1, "{kind}: ink and paper");
         let soft = halftone(json!({"size": 6, "contrast": 0, "patternType": kind}), &src, w, h, &space(w, h));
-        assert!(soft.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]), "{kind}: greys only");
+        assert_eq!(share(&soft, |p| p[0] == p[1] && p[1] == p[2]), 1.0, "{kind}: greys only");
         // Black prints solid; white is paper with a light screen on it.
         for (tone, expect) in [(0, 0..=0), (255, 160..=255)] {
             let out = halftone(json!({"size": 6, "contrast": 0, "patternType": kind}), &image(w, h, |_, _| grey(tone)), w, h, &space(w, h));
-            assert!(out.as_chunks::<4>().0.iter().all(|p| expect.contains(&p[0])), "{kind}: {tone}");
+            assert_eq!(share(&out, |p| expect.contains(&p[0])), 1.0, "{kind}: {tone}");
         }
     }
 }
