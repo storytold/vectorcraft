@@ -4784,6 +4784,20 @@ fn mesh_create_warns_when_the_cmyk_image_uses_a_different_profile() {
     let result = s.execute("object.mesh.create", &params).unwrap();
     assert!(result["warning"].as_str().is_some_and(|warning| warning.contains("CMYK profile")), "{result:?}");
     assert_eq!(mesh_of(&s, id).points[0].color, Color::cmyk(0.8, 0.0, 0.0, 0.0), "keep the source ink numbers");
+
+    // The document's press in a file with another creator signature: the inks look the same.
+    let mut same_press = cms::icc_bytes(cms::FOGRA51_CMYK).unwrap().to_vec();
+    same_press[80] ^= 1;
+    let blob = vectorcraft_doc::ImageBlob::cmyk_tiff_with_icc(&ink, Some(&same_press)).unwrap();
+    let id = embed_image(&mut s, blob, 1, 1);
+    s.edit("Use Embedded Profile", |d, _| {
+        d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+        Ok(())
+    })
+    .unwrap();
+    let result = s.execute("object.mesh.create", &params).unwrap();
+    assert!(result.get("warning").is_none(), "{result:?}");
+    assert_eq!(mesh_of(&s, id).points[0].color, Color::cmyk(0.8, 0.0, 0.0, 0.0));
 }
 
 /// A CMYK document with the #3232 rectangle filled C0 M40 Y60 K10, made a 4×4 mesh with `create`.

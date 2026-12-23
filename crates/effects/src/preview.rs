@@ -938,6 +938,8 @@ enum SymbolCheck {
     PagePaint,
     /// Whether type in the art has a raster effect on a fill or stroke of its own.
     TypeRows,
+    /// Whether the art holds an Intertwine group with geometry effects.
+    ReshapedIntertwine,
 }
 
 /// What is measured of the art that a symbol instance places ([`Drawn::measure_symbol_art`]).
@@ -988,7 +990,7 @@ impl InstanceCount {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 7]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 8]>>,
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
@@ -1846,11 +1848,36 @@ impl<'s, 'd> Drawn<'s, 'd> {
                             };
                             trimmable(c) || c.type_path_shape().as_ref().is_some_and(|frame| reshapes(frame) || trimmable(frame))
                         };
-                        reshapes(c) || (trim && (self.live_strokes_can_trim(c) || container_stroke_can_trim(c) || trims_leaf()))
+                        reshapes(c)
+                            || self.reshapes_intertwine(c)
+                            || (trim && (self.live_strokes_can_trim(c) || container_stroke_can_trim(c) || trims_leaf()))
                     }
                 };
         });
         found
+    }
+
+    /// Whether `n` is an envelope that bends an Intertwine group with geometry effects, which the
+    /// envelope draws and an Intertwine group on its own does not.
+    fn reshapes_intertwine(&self, n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Envelope { content, .. } if content.iter().any(|c| self.holds_reshaped_intertwine(c)))
+    }
+
+    /// Whether `n` is or holds an Intertwine group with geometry effects, in nested symbol art too.
+    fn holds_reshaped_intertwine(&self, n: &Node) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        n.try_walk(&mut |c| {
+            let found = match &c.kind {
+                NodeKind::Intertwine { .. } => !geometry_effects(c).is_empty(),
+                NodeKind::SymbolInstance { symbol, .. } => self.symbol_check(symbol, SymbolCheck::ReshapedIntertwine, || {
+                    self.symbols.has_effects(symbol) && self.symbols.measure_art(symbol, |art| self.holds_reshaped_intertwine(art)).unwrap_or(false)
+                }),
+                _ => false,
+            };
+            if found { Break(()) } else { Continue(()) }
+        })
+        .is_break()
     }
 
     /// Whether the symbol named `name` needs plain art, worked out once for each name.
@@ -2003,7 +2030,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// effects or when its own strokes can lose lobes. Its fills and strokes paint the members'
     /// geometry before their effects. A blend, envelope or repeat whose objects have
     /// geometry effects or potentially trimmed strokes is evaluated as the renderer evaluates it
-    /// ([`expanded_live_group`]). Its evaluated art keeps those objects' geometry effects.
+    /// ([`expanded_live_group`]), and so is an envelope that bends an Intertwine group with geometry
+    /// effects ([`Self::reshapes_intertwine`]). Its evaluated art keeps those objects' geometry effects.
     /// The flag is set when trimming is the only reason to use the evaluated art.
     /// `None` when no evaluation is needed, and for a symbol instance past [`MAX_INSTANCES`].
     fn own_art(&self, n: &Node) -> Option<(Node, bool)> {
@@ -2060,7 +2088,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
             _ if reshapes(n) => required(reshape(doc, n, None)),
             NodeKind::Text(_) if self.trim => self.trimmed_type_path_art(n).map(|art| (art, true)),
             NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => {
-                let needed = inner(false);
+                let needed = inner(false) || self.reshapes_intertwine(n);
                 (needed || (self.trim && (self.live_strokes_can_trim(n) || inner(true)))).then(|| (expanded_live_group(doc, n), !needed))
             }
             _ => None,
