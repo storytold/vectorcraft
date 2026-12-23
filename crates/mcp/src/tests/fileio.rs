@@ -75,6 +75,8 @@ fn headless_open_of_an_open_file_brings_it_to_the_front_with_its_edits() {
     let r = text(&call_tool(&mut h, "run_command", &json!({"command": "file.open", "params": {"path": path}})));
     assert_eq!(r["activated"], true, "{r}");
     assert_eq!(h.call("document.json", json!({})).unwrap(), edited);
+    assert_eq!(r["fileInfoTitle"], h.call("document.inspect", json!({})).unwrap()["fileInfoTitle"], "{r}");
+    assert!(r.get("restored").is_none(), "no file was read: {r}");
     text(&call_tool(&mut h, "run_command", &json!({"command": "document.open", "params": {"path": path}})));
     assert_eq!(h.session.documents().len(), 3);
     assert_ne!(h.call("document.json", json!({})).unwrap(), edited, "the file as it was saved");

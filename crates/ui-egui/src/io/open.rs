@@ -910,20 +910,14 @@ pub fn open_reporting(app: &mut VectorcraftApp, path: &str) -> Result<Value, Str
 /// A file already open in a tab is not opened again: its tab comes to the front, unsaved edits
 /// and all (#3455), without the questions asked after an open (missing links and fonts), and
 /// `path` goes to the top of the recent files as an open puts it there.
-/// → `{activated: true, …}` as `document.open`'s result, or None.
+/// → [`vectorcraft_engine::Session::activated_reply`], or None when no tab is open from the file.
 fn try_activate_open_document(app: &mut VectorcraftApp, path: &str, canonical: Option<&Path>) -> Result<Option<Value>, String> {
     let Some(index) = document_index_for_path(app, path, canonical) else {
         return Ok(None);
     };
-    let st = &app.session.documents()[index];
-    let r = json!({
-        "index": index,
-        "title": st.title(),
-        "format": st.format,
-        "warnings": [],
-        "restored": false,
-        "activated": true,
-    });
+    let Some(r) = app.session.activated_reply(index) else {
+        return Ok(None);
+    };
     app.run("document.activate", json!({ "index": index }))?;
     app.sync_views();
     // Home, shown over the document that was already active, gives way to it too.

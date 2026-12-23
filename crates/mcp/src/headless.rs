@@ -454,8 +454,8 @@ impl Headless {
         file_access::confine(roots.as_ref(), || self.session.execute("document.open", &params)).map_err(|e| e.to_string())
     }
 
-    /// The open document whose own file is `path`, made active → the app's reply for it
-    /// (`activated: true`), or `None` when there is none. A document that Save does not write
+    /// The open document whose own file is `path`, made active →
+    /// [`Session::activated_reply`], or `None` when there is none. A document that Save does not write
     /// back to the file it was read from has no file of its own.
     fn activate_open(&mut self, path: &str) -> Result<Option<Value>, String> {
         // A folder the agent may not read stays out of reach, open or not.
@@ -464,8 +464,9 @@ impl Headless {
         let Some(index) = self.session.index_of_file(|open| same_file(Path::new(open), Path::new(path), canonical.as_deref())) else {
             return Ok(None);
         };
-        let st = &self.session.documents()[index];
-        let r = json!({"index": index, "title": st.title(), "format": st.format, "warnings": [], "restored": false, "activated": true});
+        let Some(r) = self.session.activated_reply(index) else {
+            return Ok(None);
+        };
         self.session.execute("document.activate", &json!({"index": index})).map_err(|e| e.to_string())?;
         Ok(Some(r))
     }
