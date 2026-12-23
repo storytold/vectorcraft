@@ -295,6 +295,27 @@ fn reliefs_measure_the_object_by_its_paint() {
     }
 }
 
+/// Past the sides the outermost tones carry on, not the ones next to them.
+#[test]
+fn a_dark_first_row_carries_on_past_the_top() {
+    let (w, h) = (12, 12);
+    // Room above and below a light picture whose first row is black.
+    let src = image(w, h, |_, y| match y {
+        3 => gray(0),
+        4..9 => gray(220),
+        _ => [0; 4],
+    });
+    let s = PixelSpace { size: craft_geom::Vec2::new(12.0, 6.0), ..space(w, h) };
+    let mut out = src.clone();
+    fx("sketch.notePaper", json!({"graininess": 0, "relief": 11})).apply(&mut out, w, h, &s);
+    // The light sheet starts below the first row, so its lit edge shines there, dark above.
+    let (first, second, inside) = (at(&out, w, 6, 3), at(&out, w, 6, 4), at(&out, w, 6, 7));
+    assert!(second >= inside && inside > 200, "{first} {second} {inside}");
+    let tight = image(w, 6, |_, y| gray(if y == 0 { 0 } else { 220 }));
+    let alone = run("sketch.notePaper", json!({"graininess": 0, "relief": 11}), &tight, w, 6);
+    assert_eq!(first, at(&alone, w, 6, 0), "as without room around the picture");
+}
+
 /// Art that is see-through all over is as light at its sides as inside.
 #[test]
 fn a_see_through_picture_has_no_dark_frame() {
@@ -302,7 +323,8 @@ fn a_see_through_picture_has_no_dark_frame() {
     let src = image(w, h, |_, _| [0, 0, 0, 128]);
     for id in FILTERS {
         let out = run(id, json!({"lightDirection": "top", "graininess": 0, "imageBalance": 24, "contrast": 20}), &src, w, h);
-        assert!((0..h).all(|y| at(&out, w, 0, y) == at(&out, w, 15, y)), "{id}");
+        let column = |x: usize| (0..h).map(|y| at(&out, w, x, y)).collect::<Vec<_>>();
+        assert_eq!(column(0), column(15), "{id}");
     }
 }
 

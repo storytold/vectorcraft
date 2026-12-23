@@ -105,7 +105,8 @@ struct Field {
 
 impl Field {
     /// The object's tones: the mean of its red, green and blue over white. The pixels past
-    /// `bounds`, and those that their sides cut across, lie over the tone nearest them inside.
+    /// `bounds` repeat the outermost ones, and a pixel that the sides cut across lies over the tone
+    /// next to it inside.
     fn tones(px: &[[u8; 4]], w: usize, h: usize, place: &Place, bounds: &Bounds) -> Self {
         let mean = |p: [u8; 4]| (f32::from(p[0]) + f32::from(p[1]) + f32::from(p[2])) / 765.0;
         let on_white = |p: [u8; 4]| mean(p) + 1.0 - f32::from(p[3]) / 255.0;
@@ -117,16 +118,19 @@ impl Field {
                     return mean(*p);
                 }
                 let q = place.at(i % w, i / w);
-                let inner = if bounds.holds(q) { None } else { place.index(bounds.nearest(q, 1.0)).and_then(|k| px.get(k)) };
-                match inner {
-                    // Only the part of the pixel past the side takes the tone inside: art that is
-                    // see-through all over lies over white here too.
-                    Some(inner) if inner[3] > p[3] => {
-                        let share = f32::from(p[3]) / f32::from(inner[3]);
-                        mean(*p) + share * (1.0 - f32::from(inner[3]) / 255.0) + (1.0 - share) * on_white(*inner)
-                    }
-                    _ => on_white(*p),
+                if bounds.holds(q) {
+                    return on_white(*p);
                 }
+                // The outermost pixel here (`p` itself on the sides) and the one next to it inside.
+                let nearest = |inset: f64| place.index(bounds.nearest(q, inset)).and_then(|k| px.get(k)).unwrap_or(p);
+                let (edge, inner) = (nearest(0.0), nearest(1.0));
+                if inner[3] <= edge[3] {
+                    return on_white(*edge);
+                }
+                // The side cuts across the outermost pixel. Only the part of it past the side takes
+                // the tone inside: art that is see-through all over lies over white here too.
+                let share = f32::from(edge[3]) / f32::from(inner[3]);
+                mean(*edge) + share * (1.0 - f32::from(inner[3]) / 255.0) + (1.0 - share) * on_white(*inner)
             })
             .collect();
         Self { v, w, h }
