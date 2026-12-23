@@ -10,12 +10,12 @@ use super::{Appearance, AppearanceItem, Arc, BlendMode, HashMap, HashSet, Node, 
 use crate::import::ai::envelope::VariedStroke;
 
 /// The most work one import does to put looks back in groups, all its groups together: one for each
-/// object and each point of a path that is looked at, and [`CHECK_WORK`] for each group drawn. Past
-/// it a group with a live stroke, gradient or effect in it keeps its drawn look.
+/// object, subpath and point that is looked at, and [`CHECK_WORK`] for each group drawn. Past it a
+/// group with a live stroke, gradient or effect in it keeps its drawn look.
 pub(crate) const MAX_WORK: usize = 1 << 18;
 
 /// What drawing one group to check it against its drawn look takes from [`MAX_WORK`], apart from the
-/// objects and points of both.
+/// objects, subpaths and points of both.
 const CHECK_WORK: usize = 1 << 10;
 
 /// See the [module](self).
