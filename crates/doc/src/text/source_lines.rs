@@ -23,16 +23,13 @@ pub struct SourceLines {
 impl SourceLines {
     /// The lines of the plain text's bytes `from..to` (a paragraph without its `\n`): where each
     /// ends and whether a hyphen ends it. None when no line ends inside it.
-    pub fn within(&self, from: usize, to: usize) -> Option<Vec<(usize, bool)>> {
+    pub fn within(&self, from: usize, to: usize) -> Option<impl Iterator<Item = (usize, bool)> + '_> {
         let start = self.ends.partition_point(|&end| end <= from);
-        let mut lines = vec![];
-        for &end in self.ends.get(start..)? {
-            lines.push((end.min(to), self.hyphens.binary_search(&end).is_ok()));
-            if end >= to {
-                break;
-            }
-        }
-        lines.first().is_some_and(|&(end, _)| end < to).then_some(lines)
+        let ends = self.ends.get(start..)?;
+        ends.first().filter(|&&end| end < to)?;
+        let mut past = false;
+        let ends = ends.iter().take_while(move |&&end| !std::mem::replace(&mut past, end >= to));
+        Some(ends.map(move |&end| (end.min(to), self.hyphens.binary_search(&end).is_ok())))
     }
 }
 

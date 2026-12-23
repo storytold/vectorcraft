@@ -1653,6 +1653,36 @@ fn a_files_line_is_measured_as_it_is_set() {
     };
     assert!(tracked(Justify::Center) && tracked(Justify::Right));
     assert!(!tracked(Justify::Left));
+    // The half of an opening bracket that starts a line goes before a tab is measured: the tab
+    // grows by it, and the line ends as far right as without it.
+    let bracket = |text: &str, ends: &[usize], w| {
+        let tab = vectorcraft_doc::TabStop { position: 36.0, align: Default::default(), leader: String::new(), align_on: '.' };
+        let para = ParaStyle { mojikumi: Mojikumi::GyomatsuYakumonoHankaku, tabs: vec![tab], ..ParaStyle::default() };
+        // Only a bracket whose glyph is an em wide in its font has a half to take off.
+        let set = |g: &mut SGlyph| {
+            let em = g.face.units_per_em();
+            g.gid = (0..5000).find(|&gid| (g.face.advance(gid) - em).abs() <= em * 0.05).expect("a glyph an em wide in the bundled font");
+        };
+        checked_source(text, ends, room(w), &para, None, set).is_some()
+    };
+    // `「一二三四` is 45 pt wide, and `「一二` with a tab and `三四` after it 56 pt.
+    assert!(bracket("「一二三四 五", &[16, 19], 45.0));
+    assert!(bracket("「一二\t三四 五", &[17, 20], 56.0));
+    assert!(!bracket("「一二\t三四 五", &[17, 20], 54.0));
+    // Justification scales no mark that hangs past the line's end: `A B` closes from 21 to 18.9 pt.
+    let scaled = |w| {
+        let para = ParaStyle { burasagari: Burasagari::Forced, ..justify(Justify::JustifyLeft) };
+        let text = "A B。C";
+        let mut glyphs = full_width(text);
+        for (g, adv) in glyphs.iter_mut().zip([10.0, 1.0, 10.0, 20.0, 10.0]) {
+            (g.adv, g.leading) = (adv, 12.0);
+        }
+        let flex: Vec<Flex> = glyphs.iter().map(|g| Flex { glyph: (0.0, g.adv / 10.0), ..Flex::default() }).collect();
+        let regions = region::Region::cells(&Rect::new(0.0, 0.0, w, 100.0).to_path(0.1), &LayoutOptions::default(), &[]);
+        let lines = vectorcraft_doc::SourceLines { ends: vec![6, 7], hyphens: vec![], inputs: 0 };
+        flow::source_breaks(&lines, &(0..text.len()), 0, &glyphs, &[], &flex, None, &para, &source_pen(&regions)).is_some()
+    };
+    assert!(scaled(19.0) && !scaled(17.0));
 }
 
 /// What hangs outside the frame takes none of a file's line's room: a full stop burasagari hangs,

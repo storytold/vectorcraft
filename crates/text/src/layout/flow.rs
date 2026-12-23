@@ -200,7 +200,7 @@ const SOURCE_LINE_RAG: f64 = 1.0 / 6.0;
 /// word would have fit (an object it wraps round in the file is hidden or was moved). A line is as
 /// wide as it is set: a justified one with its spacing closed as far as `flex` lets it, an aligned
 /// one without the tracking after its last character, and each without what hangs outside it
-/// (`share`: how much of a glyph does at the margins).
+/// (`share`: how much of a glyph does at the margins). What hangs isn't closed either.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn source_breaks(
     lines: &vectorcraft_doc::SourceLines,
@@ -258,13 +258,18 @@ pub(super) fn source_breaks(
         let hang = last
             .filter(|g| hyphen.is_none() && trimmed > from + 1 && para.burasagari != Burasagari::None && hangs(g, kinsoku))
             .map(|g| g.adv - end_trim);
-        let (opt_l, opt_r) = share.map_or((0.0, 0.0), |share| {
-            let adv = |j: usize, g: &SGlyph| if j < marker { 0.0 } else { g.adv - if j + 1 == trimmed { end_trim } else { 0.0 } };
-            let mut visible: Vec<(&SGlyph, f64)> = (from..trimmed).filter_map(|j| sg.get(j).map(|g| (g, adv(j, g)))).collect();
+        let body = if hang.is_some() { trimmed - 1 } else { trimmed };
+        let (opt_l, opt_r, mut held, hung) = share.map_or_else(Default::default, |share| {
+            let credit = |j: usize| if j == from { start_credit } else { 0.0 } + if j + 1 == trimmed { end_trim } else { 0.0 };
+            let adv = |j: usize, g: &SGlyph| if j < marker { 0.0 } else { g.adv - credit(j) };
+            let mut visible: Vec<(&SGlyph, f64)> = (from..body).filter_map(|j| sg.get(j).map(|g| (g, adv(j, g)))).collect();
             visible.extend(hyphen.as_ref().map(|h| (h, h.adv)));
-            let (left, right, ..) = optical_hangs(&visible, share);
-            (left, if hang.is_some() { 0.0 } else { right })
+            let (left, right, left_count, right_count) = optical_hangs(&visible, share);
+            let (right, right_count) = if hang.is_some() { (0.0, 0) } else { (right, right_count) };
+            let (held, hung) = held_and_hung(drawn.get(..body - from).unwrap_or_default(), &visible, left_count, right_count);
+            (left, right, held, hung)
         });
+        held.extend(from..marker.min(body));
         let last_of_para = end >= sg.len() && !forced;
         let justified = match para.justify {
             Justify::JustifyAll => true,
@@ -278,15 +283,16 @@ pub(super) fn source_breaks(
             .filter(|g| aligned && hyphen.is_none() && hang.is_none() && opt_r == 0.0 && g.tracking.is_finite())
             .filter(|_| ends_as_drawn(tail, end < sg.len()))
             .map_or(0.0, |g| g.tracking);
-        let width = drawn_width(sg, &drawn, &para.tabs, para.tab_interval(), ind_l, trim) - start_credit - trailing;
+        // The start credit narrows the first glyph, which a tab after it may take up again.
+        let width = drawn_width(sg, &drawn, &para.tabs, para.tab_interval(), ind_l - start_credit, trim) - start_credit - trailing;
         // What justification may close of the line: nothing before its last tab or in a list
         // marker, and nothing at all without a word space, as `justify_flow_line` closes it.
         let closes = if justified {
-            let free = drawn.iter().rev().take_while(|&&j| j >= marker && sg.get(j).is_some_and(|g| g.ch != '\t'));
+            let free = drawn.iter().rev().skip(trimmed - body).take_while(|&&j| j >= marker && sg.get(j).is_some_and(|g| g.ch != '\t'));
             let (mut spaces, mut shrink) = (false, 0.0);
             for &j in free {
                 spaces |= sg.get(j).is_some_and(is_word_space);
-                shrink += flex.get(j).map_or(0.0, Flex::shrink);
+                shrink += flow_line_flex(j, flex, &held, &hung, false).shrink();
             }
             if spaces { shrink } else { 0.0 }
         } else {
@@ -1076,20 +1082,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
         let (left, right, left_count, right_count) =
             if paragraph.rtl && !cx.vertical { optical_hangs_rtl(&visible, share) } else { optical_hangs(&visible, share) };
         let (right, right_count) = if hang.is_some() { (0.0, 0) } else { (right, right_count) };
-        let visible_count = visible.len();
-        let punctuation = |k: usize| visible.get(k).is_some_and(|&(g, _)| optical_punct(g));
-        let held = drawn
-            .iter()
-            .enumerate()
-            .filter(|&(k, _)| (k < left_count && punctuation(k)) || (right_count > 0 && k + 1 + right_count >= visible_count && punctuation(k + 1)))
-            .map(|(_, &j)| j)
-            .collect();
-        let hung = drawn
-            .iter()
-            .enumerate()
-            .filter(|&(k, _)| k < left_count || (right_count > 0 && k + right_count >= visible_count))
-            .map(|(_, &j)| j)
-            .collect();
+        let (held, hung) = held_and_hung(&drawn, &visible, left_count, right_count);
         (left, right, held, hung)
     } else {
         (0.0, 0.0, Vec::new(), Vec::new())
@@ -1354,6 +1347,16 @@ fn may_squeeze(g: &SGlyph) -> bool {
 // How much a pushed-in line's `squeeze` adds to the CJK gap after `g`.
 fn squeeze_after(g: &SGlyph, squeeze: f64, vertical: bool) -> f64 {
     if may_squeeze(g) { squeeze * squeeze_em(g, vertical) } else { 0.0 }
+}
+
+// The glyphs of `drawn` that justification adds no space after, and those that hang at a margin,
+// where `left_count` and `right_count` of `visible` (they, and the hyphen after them) hang.
+fn held_and_hung(drawn: &[usize], visible: &[(&SGlyph, f64)], left_count: usize, right_count: usize) -> (Vec<usize>, Vec<usize>) {
+    let count = visible.len();
+    let punctuation = |k: usize| visible.get(k).is_some_and(|&(g, _)| optical_punct(g));
+    let pick = |takes: &dyn Fn(usize) -> bool| drawn.iter().enumerate().filter(|&(k, _)| takes(k)).map(|(_, &j)| j).collect();
+    let held = pick(&|k| (k < left_count && punctuation(k)) || (right_count > 0 && k + 1 + right_count >= count && punctuation(k + 1)));
+    (held, pick(&|k| k < left_count || (right_count > 0 && k + right_count >= count)))
 }
 
 // What justification may change of glyph `j`: nothing of a `held` glyph, and no glyph

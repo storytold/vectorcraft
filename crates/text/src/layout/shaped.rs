@@ -56,6 +56,9 @@ impl Budget {
     /// None when they ran out: the lines past that weren't checked.
     pub(super) fn check_source<'r, T>(pen: &Pen<'r>, check: impl FnOnce(&Pen<'r>) -> Option<T>) -> Option<T> {
         let left = pen.search.source_steps.get();
+        if left == 0 {
+            return None;
+        }
         let given = left.min(MAX_STEPS);
         let steps = Rc::new(Cell::new(given));
         let found = check(&Pen { steps_left: Rc::clone(&steps), ..pen.clone() });
