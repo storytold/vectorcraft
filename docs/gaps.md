@@ -205,7 +205,8 @@ may still require current-build or platform validation.
 ## Ranked
 
 The hours of G2, G3, G4 and G6 follow the [area table](target-app-parity.md#feature-areas) (estimated 2026-12-22).
-The other rows keep their earlier estimates.
+The other rows keep their earlier estimates. A feature listed as done can be one whose code is written but whose
+pull request is still open, so a build can lack it ([counting rule](target-app-parity.md#how-this-was-measured-2026-10-10)).
 
 | Rank | Gap | Hours | Beta | Doc |
 |---:|---|---:|:---:|---|

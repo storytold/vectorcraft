@@ -32,7 +32,9 @@ identifies each issue and its associated merged or open pull request. The
 the first-party PRs that were in review at that time.
 
 The headline percentages below come from the scored pass of 2026-12-23, which
-scored every feature area against the documentation. The hours to beta and the
+scored every feature area against the documentation. They count a feature as
+finished when its code is written, also while its pull request is open, so a
+build can lack it. The hours to beta and the
 hours per audience date from 2026-10-10. The nine-request closure count
 measures a different set of features.
 
