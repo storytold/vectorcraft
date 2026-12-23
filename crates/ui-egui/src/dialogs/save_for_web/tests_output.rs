@@ -117,10 +117,13 @@ fn a_refused_value_keeps_the_dialog_open() {
 fn browse_fills_the_background_image() {
     let dir = vectorcraft_testkit::TempDir::new("sfw-output-browse");
     let (mut app, _) = app(&dir, false);
+    // GIF's color table pushes the button out of the scrolled column.
+    app.run("webExport.settings", json!({"format": "png24"})).unwrap();
     app.run("file.saveForWeb", json!({})).unwrap();
     let picker = crate::tests_picks::scripted(&mut app);
     let mut window = Window::default();
     window.press(&mut app, "Output Settings…", Role::Button);
+    assert!(fields(&app).is_some(), "the button opens Output Settings");
     window.press(&mut app, "Background", Role::Tab);
     window.press(&mut app, "Browse…", Role::Button);
     assert_eq!(picker.requests().len(), 1);
