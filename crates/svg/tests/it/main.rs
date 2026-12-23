@@ -36,6 +36,7 @@ mod options;
 mod prop_svg;
 mod raster_paints;
 mod roundtrip;
+mod shared_images;
 mod spread;
 mod stroke_export;
 mod svg_glyphs;

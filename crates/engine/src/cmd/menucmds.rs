@@ -1782,9 +1782,11 @@ fn mask_image(s: &mut Session, _: &Value) -> Result<Value> {
         let pid = clip.id;
         let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         let gid = d.alloc_id();
-        d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
-        d.insert(Some(gid), 0, clip)?;
-        d.move_node(id, Some(gid), usize::MAX)?;
+        d.keep_template_sources(&[id], |d| {
+            d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+            d.insert(Some(gid), 0, clip)?;
+            d.move_node(id, Some(gid), usize::MAX)
+        })?;
         sel.set([pid]);
         Ok((gid, pid))
     })?;

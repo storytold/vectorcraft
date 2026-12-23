@@ -15,6 +15,7 @@ use super::form;
 use super::host::{HeldOptions, PreviewsOn as _, open_held_with, preview_canvas};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
+use crate::i18n::Lang;
 
 /// A document's place in its history: its uid, its revert count and its undo step (`History::step`).
 pub(crate) type UndoStep = (u64, u64, (u64, u64));
@@ -532,14 +533,26 @@ fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting)
     keys.into_iter().filter_map(|key| row(command, key, opening.get(key)?, setting)).collect()
 }
 
+/// The names of the rows of `command`'s dialog opened on `opening` (a menu item's own values), in their order, for a
+/// search: each as [`row_name`] gives it.
+pub(crate) fn row_names(app: &VectorcraftApp, lang: Lang, command: &str, opening: &Map<String, Value>) -> Vec<(String, String)> {
+    command_params(command, opening, Setting::of(app)).iter().map(|row| row_name(lang, command, &row.key)).collect()
+}
+
+/// The label of the row of parameter `key` in English and in `lang`.
+pub(crate) fn row_name(lang: Lang, command: &str, key: &str) -> (String, String) {
+    let english = if command == "text.areaOptions" && key == "flow" {
+        tl_later!("Text Flow").to_string()
+    } else {
+        form::humanize(key).trim_end_matches(':').to_string()
+    };
+    let shown = crate::i18n::tr(lang, &english).to_string();
+    (english, shown)
+}
+
 /// The row of parameter `key` that opens with `value`; none for a value no row edits.
 fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Param> {
-    let label = if command == "text.areaOptions" && key == "flow" {
-        tl!("Text Flow").to_string()
-    } else {
-        let humanized = form::humanize(key);
-        tl!(humanized.trim_end_matches(':')).to_string()
-    };
+    let (_, label) = row_name(crate::i18n::current(), command, key);
     if let Some(options) = rasterize_color_models(command, key, setting.cmyk).or_else(|| choices(command, key)) {
         let options = options.iter().map(|(l, v)| ((*v).to_string(), Label::from(form::choice_label(l)))).collect();
         return Some(Param::new(key, label, ParamKind::choice(options, value.as_str().map(str::to_string))));
@@ -599,7 +612,7 @@ fn heading_label(label: &str) -> String {
 /// `label` as a heading in `lang`. A menu item opens the dialog with its label less the "…", so
 /// the menu item's row (the label with "…") is looked up first, without its "…", and then the
 /// plain row, as the effect dialog's heading is (`effect.rs`, `heading_label`).
-fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
+pub(crate) fn heading_in(lang: crate::i18n::Lang, label: &str) -> String {
     use crate::i18n::{has, tr};
     let dotted = format!("{label}…");
     if has(lang, &dotted) {
@@ -669,7 +682,7 @@ fn call(command: &str, fixed: &Map<String, Value>, linked: Option<f64>, mut para
 }
 
 /// Does `command` take parameter `key` (its params description names it)?
-fn takes(command: &str, key: &str) -> bool {
+pub(crate) fn takes(command: &str, key: &str) -> bool {
     // An app command (Rotate View) is checked against its own params doc.
     let params = vectorcraft_engine::find_command(command)
         .map(|c| c.params)
