@@ -3279,7 +3279,8 @@ or a colorize color (except a colorized image of black and white pixels, which i
 its color with its white pixels clear),
 `hiddenObjects: "layer"` (default: a hidden layer of each layer's hidden objects), `"omit"` or `"visible"`, and
 `outlineText: true` to write type as outlines instead of text objects. A layer's or group's own fills, strokes and
-effects are written without the art of the template sublayers inside it, and that art is written on its own. With
+effects are written without the art of the template sublayers inside it, and that art is written on its own. The
+effects of a symbol instance are written without the template sublayers of its symbol, which are left out there. With
 `transparentImages: "flatten"`, the visible see-through images of template layers are left out; hidden ones are
 written as `hiddenObjects` says. Each file holds the objects that touch its page. The page of the art's bounds
 (`useArtboards: false`, and Full Document in `document.exportForScreens`) is measured without template layers, so

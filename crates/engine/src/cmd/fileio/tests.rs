@@ -1058,7 +1058,7 @@ fn a_legacy_file_keeps_the_clip_and_visibility_of_template_sublayers() {
     art.set_clips(true);
     let written = |doc: &vectorcraft_doc::Document| {
         let mut d = doc.clone();
-        super::legacy_ai::expand_appearances(&mut d);
+        super::legacy_ai::expand_appearances(&mut d, Default::default());
         d
     };
     let shown = written(&doc);
@@ -1124,7 +1124,7 @@ fn a_legacy_file_keeps_the_original_clip_of_template_sublayers() {
         }
         art.set_clips(true);
         let ancestry = doc.ancestry(blue).unwrap();
-        super::legacy_ai::expand_appearances(&mut doc);
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
 
         let NodeKind::Path { path, .. } = &doc.node(blue).unwrap().kind else { panic!("the blue square") };
         assert_bounds(path.bounds().unwrap(), Rect::new(60.0, 40.0, 80.0, 60.0));
@@ -1177,7 +1177,7 @@ fn a_legacy_file_paints_a_released_clip_once_around_template_sublayers() {
     art.children_mut().unwrap().insert(0, std::sync::Arc::new(clip));
     art.children_mut().unwrap().push(std::sync::Arc::new(red));
     art.set_clips(true);
-    super::legacy_ai::expand_appearances(&mut doc);
+    super::legacy_ai::expand_appearances(&mut doc, Default::default());
 
     let mut order = vec![];
     let mut fills = vec![];
@@ -1227,7 +1227,7 @@ fn a_legacy_file_clips_the_paint_of_a_nested_clip_around_template_sublayers() {
     sublayer.set_clips(true);
     children.extend([std::sync::Arc::new(outer_clip), std::sync::Arc::new(sublayer)]);
     art.set_clips(true);
-    super::legacy_ai::expand_appearances(&mut doc);
+    super::legacy_ai::expand_appearances(&mut doc, Default::default());
 
     let mut fills = vec![];
     doc.walk(|n| {
@@ -1277,7 +1277,7 @@ fn a_legacy_file_restores_template_sublayers_inside_surviving_layers() {
     for above in [false, true] {
         let (mut doc, layer, blue, inner_id) = feathered_template_container(above, false);
         let outer = Rect::new(0.0, 0.0, 70.0, 80.0);
-        super::legacy_ai::expand_appearances(&mut doc);
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
 
         assert_eq!(doc.ancestry(inner_id).unwrap(), vec![layer, inner_id]);
         let ancestry = doc.ancestry(blue).unwrap();
@@ -1317,7 +1317,7 @@ fn a_legacy_file_restores_template_sublayers_next_to_rasterized_groups() {
         let (before_id, after_id) = (before.id, after.id);
         doc.insert(Some(layer), 1, before).unwrap();
         doc.insert(Some(layer), usize::MAX, after).unwrap();
-        super::legacy_ai::expand_appearances(&mut doc);
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
 
         assert!(matches!(doc.node(image).unwrap().kind, NodeKind::Image(_)));
         let image_clips = clips(&doc, image);
@@ -1358,7 +1358,7 @@ fn a_legacy_file_leaves_out_template_art_hidden_by_an_empty_clip() {
     inner.set_clips(true);
     children.extend([std::sync::Arc::new(outer), std::sync::Arc::new(inner)]);
     art.set_clips(true);
-    super::legacy_ai::expand_appearances(&mut doc);
+    super::legacy_ai::expand_appearances(&mut doc, Default::default());
 
     assert!(doc.node(blue).is_none());
     let template = doc.node(template).unwrap();
@@ -1378,26 +1378,95 @@ fn a_legacy_file_keeps_template_sublayers_under_the_art_above_them() {
         let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
         let mut inner = Node::layer(doc.alloc_id(), "Inner", LayerColor::Preset(2));
         let art = doc.node_mut(layer).unwrap();
-        art.appearance = Default::default();
+        // The fill of a layer that holds only a template has no shape to paint.
+        inner.appearance = std::mem::take(&mut art.appearance);
         art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
         let children = art.children_mut().unwrap();
         *inner.children_mut().unwrap() = vec![children.pop().unwrap()];
         children.insert(if above { 0 } else { children.len() }, std::sync::Arc::new(inner));
         if !above {
-            // A group that holds only a template and hidden art are no art above the first one.
+            // A group that holds only a template, hidden art and a path without paint are no art
+            // above the first one.
+            let bare = Node::path(
+                doc.alloc_id(),
+                craft_geom::shapes::rectangle(craft_geom::Rect::new(60.0, 40.0, 70.0, 50.0)),
+                vectorcraft_doc::Appearance::default(),
+            );
             let template = doc.node(doc.parent_of(blue).unwrap()).unwrap().clone();
             let more = doc.reid(&template);
             let group = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(more)]);
             let green = doc.node(layer).unwrap().children().unwrap()[0].clone();
             let mut hidden = doc.reid(&green);
             hidden.visible = false;
-            doc.node_mut(layer).unwrap().children_mut().unwrap().extend([std::sync::Arc::new(group), std::sync::Arc::new(hidden)]);
+            let more = [group, hidden, bare].map(std::sync::Arc::new);
+            doc.node_mut(layer).unwrap().children_mut().unwrap().extend(more);
         }
-        super::legacy_ai::expand_appearances(&mut doc);
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
         let members = doc.node(layer).unwrap().children().unwrap();
         let notes = doc.ancestry(blue).unwrap()[1];
         let at = members.iter().position(|c| c.id == notes).unwrap();
         assert_eq!((members.len(), at), if above { (2, 0) } else { (3, 1) }, "art above: {above}");
+    }
+}
+
+/// The art of a template sublayer goes below the image that an effect makes of the layer around it
+/// when that layer paints a fill or the stroke of its clipping path over its contents.
+#[test]
+fn a_legacy_file_keeps_template_sublayers_under_the_paint_of_the_layer_around_them() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Effect, Node};
+
+    for (fill, stroke) in [(false, false), (true, false), (false, true)] {
+        let (mut doc, layer, blue) = dressed_layer("fill", Sublayer::Template);
+        let paint = if stroke { Paint::solid(Color::rgb(0.0, 0.0, 0.0)) } else { Paint::None };
+        let clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 70.0, 80.0)), Appearance::basic(Paint::None, paint, 2.0));
+        let art = doc.node_mut(layer).unwrap();
+        if !fill {
+            art.appearance = Default::default();
+        }
+        art.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+        art.children_mut().unwrap().insert(0, std::sync::Arc::new(clip));
+        art.set_clips(true);
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
+
+        let (mut order, mut images) = (vec![], vec![]);
+        doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Image(_)) {
+                images.push(order.len());
+            }
+            order.push(n.id);
+        });
+        let [image] = images.as_slice() else { panic!("one image: {images:?}") };
+        let at = order.iter().position(|id| *id == blue).unwrap();
+        assert_eq!(at < *image, fill || stroke, "fill {fill}, stroke {stroke}");
+    }
+}
+
+/// Copies of a layer keep its hidden art. A template sublayer goes below them when hidden art was
+/// above it and the file shows hidden art (`hiddenObjects`), and above them otherwise.
+#[test]
+fn a_legacy_file_keeps_template_sublayers_under_hidden_art_in_copies() {
+    use vectorcraft_eps::HiddenObjects;
+
+    for (above, shown) in [(false, HiddenObjects::Visible), (true, HiddenObjects::Visible), (true, HiddenObjects::Layer)] {
+        let (mut doc, layer, blue) = dressed_layer("distort.transform", Sublayer::Template);
+        let mut hidden = doc.reid(&doc.node(layer).unwrap().children().unwrap()[0].clone());
+        hidden.visible = false;
+        let art = doc.node_mut(layer).unwrap();
+        art.appearance.effects[0].params = json!({"moveH": 5, "copies": 1});
+        let children = art.children_mut().unwrap();
+        children.insert(if above { children.len() } else { 0 }, std::sync::Arc::new(hidden));
+        super::legacy_ai::expand_appearances(&mut doc, shown);
+
+        let members = doc.node(layer).unwrap().children().unwrap();
+        let notes = doc.ancestry(blue).unwrap()[1];
+        let at = members.iter().position(|c| c.id == notes).unwrap();
+        let below = above && shown == HiddenObjects::Visible;
+        assert_eq!(at, if below { 0 } else { members.len() - 1 }, "hidden art above: {above}, {shown:?}");
+        let mut kept = 0;
+        doc.walk(|n| kept += usize::from(!n.visible && !n.is_template()));
+        assert!(kept > 0, "the copies hold the hidden art");
     }
 }
 
@@ -1429,7 +1498,7 @@ fn a_legacy_file_keeps_template_sublayers_under_the_stroke_of_an_expanded_clip()
         art.children_mut().unwrap().insert(0, std::sync::Arc::new(clip));
         art.children_mut().unwrap().push(std::sync::Arc::new(red));
         art.set_clips(true);
-        super::legacy_ai::expand_appearances(&mut doc);
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
 
         let (mut order, mut strokes) = (vec![], vec![]);
         doc.walk(|n| {
@@ -1470,7 +1539,7 @@ fn a_legacy_file_keeps_the_transparency_of_a_group_around_template_sublayers() {
         children.push(std::sync::Arc::new(group));
         let file = super::encode::encode(&doc, "ai", &json!({"aiVersion": "7", "hiddenObjects": "visible"})).unwrap();
         assert_eq!(file_paths(&file).0.iter().any(is_blue), opacity > 0.0, "opacity {opacity}");
-        super::legacy_ai::expand_appearances(&mut doc);
+        super::legacy_ai::expand_appearances(&mut doc, Default::default());
         let kept = doc.node(template).unwrap();
         assert_eq!(kept.opacity, opacity);
         assert!(kept.extras().mask.is_some(), "opacity {opacity}");
