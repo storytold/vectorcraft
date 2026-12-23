@@ -22,6 +22,21 @@ fn keep_drawing_tool_during_selection_hold_defaults_off_and_round_trips() {
     assert_eq!(s.execute("prefs.get", &json!({"key": key})).unwrap(), json!(false));
 }
 
+/// The two settings that hide snapping controls are off in new and older saved preferences. Each is set on its own,
+/// and saved preferences keep it.
+#[test]
+fn settings_that_hide_snapping_controls_default_off_and_are_kept_apart() {
+    let (bar, properties) = ("hideStatusBarSnapping", "hidePropertiesSnapOptions");
+    let legacy: Prefs = serde_json::from_value(json!({"taskBarPaintPopover": true})).unwrap();
+    assert_eq!((&legacy.to_json()[bar], &legacy.to_json()[properties]), (&json!(false), &json!(false)));
+    for (on, off) in [(bar, properties), (properties, bar)] {
+        let mut s = Session::new();
+        set_pref(&mut s, on, json!(true));
+        let saved: Prefs = serde_json::from_value(s.prefs.to_json()).unwrap();
+        assert_eq!((&saved.to_json()[on], &saved.to_json()[off]), (&json!(true), &json!(false)), "only {on} is saved as on");
+    }
+}
+
 #[test]
 fn transparency_grid_appearance_preserves_document_setup_and_export() {
     let mut s = Session::new();
@@ -1266,6 +1281,18 @@ fn gesture(s: &mut Session, v: ViewInfo, events: &[(vectorcraft_tools::PointerKi
     }
 }
 
+/// Where the transform tool draws its reference point: the centre of its crosshair, a level and
+/// an upright line crossing at their midpoints.
+fn reference_point(s: &mut Session, v: ViewInfo) -> (f64, f64) {
+    use vectorcraft_tools::Overlay;
+    let lines: Vec<_> =
+        s.overlays(v).into_iter().filter_map(|o| if let Overlay::Line { a, b, dashed: false, .. } = o { Some((a, b)) } else { None }).collect();
+    let mid = |(a, b): &(craft_geom::Point, craft_geom::Point)| ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+    let level = lines.iter().filter(|(a, b)| a.y == b.y).map(mid);
+    let upright: Vec<_> = lines.iter().filter(|(a, b)| a.x == b.x).map(mid).collect();
+    level.into_iter().find(|p| upright.contains(p)).unwrap()
+}
+
 fn top_left(s: &Session, id: NodeId) -> (f64, f64) {
     let b = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
     (b.x0, b.y0)
@@ -1299,6 +1326,43 @@ fn marked_size_reference_snaps_selection_resize_only_when_enabled() {
     set_pref(&mut s, "allowSnapping", json!(true));
     s.execute("select.clearSizeReference", &json!({})).unwrap();
     assert_eq!(resize(&mut s), 62.0);
+}
+
+/// Snap to Slices: a moved object lines up with a user slice's edge only while the preference and
+/// Smart Guides are on, snapping is allowed and the slices are shown (locked ones count), and with
+/// Snap Only to the Active Artboard on, only while the slice touches that artboard.
+#[test]
+fn a_move_lines_up_with_a_slice_only_with_snap_to_slices_on() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+
+    let mut s = new_doc();
+    let id = square(&mut s, 100.0, 300.0);
+    s.execute("object.slice.create", &json!({"x": 260, "y": 20, "width": 30, "height": 60})).unwrap();
+    s.execute("select.set", &json!({ "ids": [id.0] })).unwrap();
+    let on = ViewInfo { smart_guides: true, snap_to_point: false, ..ViewInfo::default() };
+    s.select_tool("selection", on).unwrap();
+    // Grabbed by its center, clear of the corner widgets. The right edge, dragged to 257, is 3 pt left of the slice.
+    let moved = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 125.0, 325.0), (Drag, 190.0, 325.0), (Drag, 232.0, 325.0), (Up, 232.0, 325.0)]);
+        let x = top_left(s, id).0;
+        s.execute("edit.undo", &json!({})).unwrap();
+        x
+    };
+    assert_eq!(moved(&mut s, on), 207.0, "off by default");
+    set_pref(&mut s, "snapToSlices", json!(true));
+    assert_eq!(moved(&mut s, on), 210.0);
+    assert_eq!(moved(&mut s, ViewInfo { smart_guides: false, ..on }), 207.0, "Smart Guides off");
+    s.execute("view.slices.lock", &json!({"locked": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 210.0, "a locked slice is still shown");
+    s.execute("view.slices.hide", &json!({"hidden": true})).unwrap();
+    assert_eq!(moved(&mut s, on), 207.0, "hidden slices");
+    s.execute("view.slices.hide", &json!({"hidden": false})).unwrap();
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 400, "height": 400})).unwrap();
+    set_pref(&mut s, "snapActiveArtboardOnly", json!(true));
+    assert_eq!(moved(&mut s, on), 210.0, "the slice lies on the active artboard");
+    assert_eq!(moved(&mut s, ViewInfo { artboard: 1, ..on }), 207.0, "the other artboard is the active one");
+    set_pref(&mut s, "allowSnapping", json!(false));
+    assert_eq!(moved(&mut s, on), 207.0, "snapping suspended");
 }
 
 /// View › Snap to Point with Selection & Anchor Display › Snap to Point's distance (#394): with
@@ -1415,6 +1479,108 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
     let refused = s.execute("prefs.set", &json!({"key": "snapToLastLocation", "value": "yes"}));
     assert!(refused.is_err(), "{refused:?}");
     assert_eq!(s.execute("prefs.get", &json!({"key": "snapToLastLocation"})).unwrap(), json!(true), "unchanged");
+}
+
+/// Smart Guides › Snap Only to the Active Artboard (off by default): a square on the first
+/// artboard dragged with its edges 2 pt from those of a square on a second artboard lines up with
+/// it; with the option on it doesn't, unless the second artboard is the active one. A corner of a
+/// drawn rectangle and the Rotate tool's dragged reference point are left out the same way. A
+/// value that is not a boolean is refused.
+#[test]
+fn snap_only_to_the_active_artboard_leaves_out_art_on_the_others() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    s.execute("artboard.new", &json!({"x": 500, "y": 0, "width": 400, "height": 400})).unwrap();
+    // Its edges run at y 110, 135 and 160, out of reach of both artboards' (0, 200 and 400).
+    square(&mut s, 600.0, 110.0);
+    let m = square(&mut s, 100.0, 250.0);
+    let first = ViewInfo::default();
+    let second = ViewInfo { artboard: 1, ..first };
+    set_pref(&mut s, "snappingTolerance", json!(10));
+    // The square's top edge dragged to y 112.
+    let drag = |s: &mut Session, v: ViewInfo| {
+        s.select_tool("selection", v).unwrap();
+        gesture(s, v, &[(Down, 125.0, 275.0), (Drag, 125.0, 200.0), (Drag, 125.0, 137.0), (Up, 125.0, 137.0)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at.1
+    };
+    // A rectangle drawn from (300, 112) on the first artboard: where its top lands.
+    let draw = |s: &mut Session, v: ViewInfo| {
+        s.select_tool("rectangle", v).unwrap();
+        gesture(s, v, &[(Down, 300.0, 112.0), (Drag, 330.0, 150.0), (Drag, 350.0, 180.0), (Up, 350.0, 180.0)]);
+        let id = *s.doc().unwrap().selection.objects.first().unwrap();
+        let top = top_left(s, id).1;
+        s.execute("edit.undo", &json!({})).unwrap();
+        top
+    };
+    // The Rotate tool's reference point, dragged from where it is to y 112: where it lands.
+    let pivot = |s: &mut Session, v: ViewInfo| {
+        s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+        s.select_tool("rotate", v).unwrap();
+        let at = reference_point(s, v);
+        gesture(s, v, &[(Down, at.0, at.1), (Drag, 125.0, 200.0), (Drag, 125.0, 112.0), (Up, 125.0, 112.0)]);
+        let y = reference_point(s, v).1;
+        s.select_tool("selection", v).unwrap();
+        y
+    };
+    assert_eq!(drag(&mut s, first), 110.0, "off by default: lined up with the other artboard's square");
+    assert_eq!(draw(&mut s, first), 110.0, "off by default: drawn in line with it");
+    assert_eq!(pivot(&mut s, first), 110.0, "off by default: the reference point lands in line with it");
+    set_pref(&mut s, "snapActiveArtboardOnly", json!(true));
+    assert_eq!(drag(&mut s, first), 112.0, "on: the other artboard's square gives no guide");
+    assert_eq!(draw(&mut s, first), 112.0, "on: nor to a drawn point");
+    assert_eq!(pivot(&mut s, first), 112.0, "on: nor to the reference point");
+    assert_eq!(drag(&mut s, second), 110.0, "on, with that artboard active");
+    let refused = s.execute("prefs.set", &json!({"key": "snapActiveArtboardOnly", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+}
+
+/// Smart Guides › Snap Only Inside the Isolated Group (off by default): in an isolated group, a
+/// square dragged with its edges 2 pt from those of a square outside the group lines up with it;
+/// with the option on it doesn't, nor with the artboard's edge, and it still lines up with a square inside the group. A corner
+/// of a rectangle drawn in the group is left out the same way.
+#[test]
+fn snap_only_inside_the_isolated_group_leaves_out_the_art_outside() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    // Outside the group, edges at y 110, 135 and 160; inside it, at 320, 345 and 370.
+    square(&mut s, 300.0, 110.0);
+    let m = square(&mut s, 100.0, 220.0);
+    let inside = square(&mut s, 300.0, 320.0);
+    let g = NodeId(s.execute("object.group", &json!({"ids": [m.0, inside.0]})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.isolate", &json!({"id": g.0})).unwrap();
+    s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+    set_pref(&mut s, "snappingTolerance", json!(10));
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The square's top edge dragged to `top`.
+    let drag = |s: &mut Session, top: f64| {
+        let y = top + 25.0;
+        gesture(s, v, &[(Down, 125.0, 245.0), (Drag, 125.0, (245.0 + y) / 2.0), (Drag, 125.0, y), (Up, 125.0, y)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at.1
+    };
+    // A rectangle drawn from (200, 112) in the group: where its top lands.
+    let draw = |s: &mut Session| {
+        s.select_tool("rectangle", v).unwrap();
+        gesture(s, v, &[(Down, 200.0, 112.0), (Drag, 220.0, 150.0), (Drag, 240.0, 180.0), (Up, 240.0, 180.0)]);
+        let id = *s.doc().unwrap().selection.objects.first().unwrap();
+        let top = top_left(s, id).1;
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [m.0]})).unwrap();
+        s.select_tool("selection", v).unwrap();
+        top
+    };
+    assert_eq!(drag(&mut s, 112.0), 110.0, "off by default: lined up with the square outside");
+    assert_eq!(draw(&mut s), 110.0, "off by default: drawn in line with it");
+    assert_eq!(drag(&mut s, 2.0), 0.0, "off by default: lined up with the artboard's top edge");
+    set_pref(&mut s, "snapIsolatedGroupOnly", json!(true));
+    assert_eq!(drag(&mut s, 2.0), 2.0, "on: the artboard, outside the group, gives no guide");
+    assert_eq!(drag(&mut s, 112.0), 112.0, "on: the square outside gives no guide");
+    assert_eq!(draw(&mut s), 112.0, "on: nor to a drawn point");
+    assert_eq!(drag(&mut s, 322.0), 320.0, "on: the square inside still does");
 }
 
 /// Smart Guides › Angle Ticks While Rotating (off by default, #12272) reaches the tools' context,

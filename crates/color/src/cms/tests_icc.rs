@@ -485,6 +485,39 @@ fn forward_only_inks_reach_device_cmyk_with_the_chosen_intent() {
 }
 
 #[test]
+fn many_inks_of_one_carried_profile_compare_it_with_the_builtin_press_once() {
+    let dest = Cms::new(&ColorSettings::default()).unwrap();
+    let CmykSpace::Generic(press) = &dest.cmyk else { panic!("the default press is built in") };
+    let (intent, bpc) = (dest.settings().intent, dest.settings().bpc);
+    let builtin = icc_bytes(GENERIC_CMYK).unwrap();
+    // Another creator signature: the same description and tables in a different file.
+    let mut edited = builtin.to_vec();
+    edited[80] ^= 1;
+    let read = |bytes: &[u8]| IccProfile::from_bytes(None, bytes).unwrap();
+    let cases = [
+        ("the press's own file", read(&builtin), 1),
+        ("another file of the same name", read(&edited), 1),
+        ("a profile made in memory", IccProfile::from_profile(None, parse(&edited)).unwrap(), 1),
+        ("another press", read(&icc_bytes(DEVICE_CMYK).unwrap()), 0),
+    ];
+    for (case, profile, comparisons) in cases {
+        let keeps = profile.bytes().unwrap()[..] == builtin[..];
+        let profile = Arc::new(profile);
+        icc::SOURCE_COMPARISONS.set(0);
+        for inks in [[0.4, 0.3, 0.2, 0.8], [0.1, 0.6, 0.8, 0.0], [0.5, 0.1, 0.3, 0.1]] {
+            let [c, m, y, k] = if keeps {
+                inks
+            } else {
+                let (lab, bpc_skipped) = profile.to_d50_lab(&inks, intent, bpc).unwrap();
+                press.from_lab(lab, intent, bpc && !bpc_skipped)
+            };
+            assert_eq!(dest.tagged_cmyk(&profile, inks), Some(Color::cmyk(c, m, y, k)), "{case}: {inks:?}");
+        }
+        assert_eq!(icc::SOURCE_COMPARISONS.get(), comparisons, "{case}");
+    }
+}
+
+#[test]
 fn inks_whose_profile_lacks_the_intent_do_not_convert() {
     let mut profile = parse(&icc_bytes(FOGRA51_CMYK).unwrap());
     profile.lut_a_to_b_saturation = None;

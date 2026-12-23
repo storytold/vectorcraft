@@ -17,6 +17,9 @@ pub(super) struct Found {
     pub(super) hidden: HashSet<String>,
     /// The `<symbol>` id each `<use>` of a symbol shows, by the `<use>`'s id.
     pub(super) uses: HashMap<String, String>,
+    /// Ids of the `<use>`s of an `<image>` our export put in the `<defs>` for several of them
+    /// ([`SHARED_IMAGE`](crate::export::SHARED_IMAGE)).
+    pub(super) shared_images: HashSet<String>,
     /// The files `<image>` elements link to.
     pub(super) files: files::Files,
     /// Ids of the shapes whose strokes don't scale ([`vector_effect`]).
@@ -269,6 +272,14 @@ pub(super) fn prepass<'s>(
         if let Some(sym) = href(u).and_then(|h| h.strip_prefix('#')).filter(|s| symbols.contains(s)) {
             found.uses.insert(edits.id(svg, u), sym.to_string());
         }
+    }
+    if markers.contains(crate::export::SHARED_IMAGE) {
+        let images: HashSet<&str> = elements()
+            .filter(|n| n.tag_name().name() == "image" && n.has_attribute(crate::export::SHARED_IMAGE))
+            .filter_map(|n| n.attribute("id"))
+            .collect();
+        let shared = |u: &XNode| u.tag_name().name() == "use" && href(*u).and_then(|h| h.strip_prefix('#')).is_some_and(|h| images.contains(h));
+        found.shared_images = elements().filter(shared).filter_map(|u| u.attribute("id")).map(str::to_string).collect();
     }
     let (display, non_scaling) = (markers.contains("display"), markers.contains(vector_effect::NON_SCALING));
     if display || non_scaling || not {
