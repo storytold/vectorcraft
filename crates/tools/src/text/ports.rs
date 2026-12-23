@@ -149,9 +149,9 @@ pub fn ports_shown(d: &vectorcraft_doc::Document, selected: &[NodeId]) -> bool {
 }
 
 /// The selected area type or type on a path with a port under `p`, and which port: a click on the
-/// out port loads the Selection tool with its text to thread into another frame after it, a click
-/// on the in port to thread into one before it. Every such frame has both ports, threaded,
-/// overflowing or not, while their ports show ([`PORTS_MAX`]).
+/// out port loads the Selection tool or a Type tool with its text to thread into another frame
+/// after it, a click on the in port to thread into one before it. Every such frame has both ports,
+/// threaded, overflowing or not, while their ports show ([`PORTS_MAX`]).
 pub(crate) fn port_at(cx: &ToolContext, p: Point) -> Option<(NodeId, Port)> {
     port_near(cx, p).map(|(id, port, _)| (id, port))
 }
