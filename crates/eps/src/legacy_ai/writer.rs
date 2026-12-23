@@ -1,13 +1,13 @@
 use super::encoding::{
-    Ink, average, direct_fill, direct_stroke, finite, font_of, holds_as_text, invertible, latin_string, lost_attributes, rotated, segment_point,
-    unit, writable,
+    Ink, average, direct_fill, direct_stroke, finite, font_of, holds_as_text, in_japanese, invertible, latin_string, lost_attributes, rotated,
+    segment_point, shown_text, unit, writable,
 };
 use super::{
     Affine, AppearanceItem, Arc, BezPath, BlendMode, CharStyle, Cms, Color, DYNAMIC_TEXT, Document, ELLIPTICAL, FREEFORM, FillLayer, FillRule,
-    Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, Justify, LARGE_IMAGE,
-    LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaDirection, ParaStyle, PathData,
-    ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES, TextKind,
-    TextObject, UNDECODED, Vec2, Write, ai_ops, latin, ps, stroke,
+    Gradient, GradientKind, GradientPaint, HEX_LINE, HIDDEN, HIDDEN_LAYER, HIDDEN_SHOWN, HiddenObjects, IMAGE_ALPHA, ImageBlob, JAPANESE, Justify,
+    LARGE_IMAGE, LAYER_NAME, LIVE, LegacyAiOptions, MAX_IMAGE_PIXELS, MAX_NEST, NAMES, Node, NodeKind, PATTERNS, Paint, ParaDirection, ParaStyle,
+    PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES,
+    TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
 use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
 use crate::gradient_key::gradient_key;
@@ -78,6 +78,15 @@ fn valid_stroke_width(s: &StrokeLayer) -> bool {
 /// An image's coverage ([`ImageBlob::coverage`]): its width, its height and one byte a pixel.
 type Coverage = (u32, u32, Arc<Vec<u8>>);
 
+/// A font as the file names it.
+pub(super) struct Font {
+    /// The PostScript name, in the Japanese form followed by `-` and the encoding ([`JAPANESE`]).
+    pub(super) name: String,
+    pub(super) truetype: bool,
+    /// The Japanese form (§15.4.12), whose strings are in [`JAPANESE`] and not in Windows-1252.
+    pub(super) japanese: bool,
+}
+
 pub(super) struct Writer<'a> {
     doc: &'a Document,
     /// The document → art space.
@@ -106,8 +115,8 @@ pub(super) struct Writer<'a> {
     /// Writing a layer that is hidden (or the hidden layer of one's hidden objects): hidden objects
     /// are written where they are.
     in_hidden: bool,
-    /// The fonts type is set in: PostScript name, and whether it's TrueType.
-    pub(super) fonts: Vec<(String, bool)>,
+    /// The fonts type is set in.
+    pub(super) fonts: Vec<Font>,
     /// The Standard Vertical Roman Alignment the last `Tv` set (it lasts into later text objects).
     roman: bool,
     /// Inside a Kumi block `1 TY` began (Tate-chu-yoko in horizontal type).
@@ -132,7 +141,7 @@ pub(super) struct Writer<'a> {
     spot_written: Numbered,
     /// The names of [`Self::spots`].
     spot_set: std::collections::HashSet<String>,
-    /// The PostScript names of [`Self::fonts`].
+    /// The names of [`Self::fonts`].
     font_set: std::collections::HashSet<String>,
     /// The places in [`Self::gradients`] of the definitions, in order, by their gradient's key
     /// ([`gradient_key`]).
@@ -196,8 +205,8 @@ impl<'a> Writer<'a> {
 
     // ---------- layers and objects ----------
 
-    /// `name` with each character outside Windows-1252 (the encoding type and names are written
-    /// in) replaced by `?`; adds the warning `warning` when it replaces one.
+    /// `name` with each character outside Windows-1252 (the encoding names are written in)
+    /// replaced by `?`; adds the warning `warning` when it replaces one.
     pub(super) fn latin_name(&mut self, name: &str, warning: &str) -> String {
         let mut lost = false;
         let kept = name
@@ -217,7 +226,7 @@ impl<'a> Writer<'a> {
         kept
     }
 
-    /// A layer's name as a PostScript string in Windows-1252, like the type; a character outside it
+    /// A layer's name as a PostScript string in Windows-1252; a character outside it
     /// is written as `?`, with a warning.
     fn layer_name(&mut self, name: &str) -> String {
         latin_string(&self.latin_name(name, LAYER_NAME))
@@ -339,6 +348,10 @@ impl<'a> Writer<'a> {
         }
         // An object at opacity 0 draws nothing; the format has no opacity, so writing it would paint it.
         if n.opacity.is_nan() || n.opacity <= 0.0 {
+            return;
+        }
+        // A hidden sublayer with nothing in it leaves nothing out and needs no hidden layer.
+        if !n.visible && n.is_layer() && n.children().is_none_or(|c| c.is_empty()) {
             return;
         }
         if !n.visible && !self.in_hidden {
@@ -1053,7 +1066,9 @@ impl<'a> Writer<'a> {
         // No character of the current paragraph has been written.
         let mut line_start = true;
         for run in &t.runs {
-            let text = if run.style.all_caps { run.text.to_uppercase() } else { run.text.clone() };
+            let text = shown_text(run);
+            let run_japanese = in_japanese(&text);
+            let font = font_of(&run.style);
             let mut pieces = text.split('\n').peekable();
             while let Some(piece) = pieces.next() {
                 let ends_paragraph = pieces.peek().is_some();
@@ -1064,7 +1079,9 @@ impl<'a> Writer<'a> {
                     self.paragraph(t.para_at(para));
                     para_start = false;
                 }
-                self.char_style(&run.style, t.para_at(para));
+                self.char_style(&run.style, t.para_at(para), &font, run_japanese);
+                // Whether the font the last `Tf` set is the Japanese form.
+                let mut japanese = run_japanese;
                 // The space before a line's first character, kerning before it (§15.4.6.1).
                 if line_start && !piece.is_empty() && run.style.kerning_before != 0.0 {
                     self.kern(run.style.kerning_before);
@@ -1074,7 +1091,7 @@ impl<'a> Writer<'a> {
                 // kerning), a soft hyphen as a discretionary hyphen (§15.4.10.1).
                 let kerning = run.style.kerning;
                 let mut bytes = vec![];
-                for c in piece.chars() {
+                for (c, selector) in with_selectors(piece) {
                     if c == '\u{ad}' {
                         self.text_string(&mut bytes);
                         self.line("T+");
@@ -1083,8 +1100,20 @@ impl<'a> Writer<'a> {
                         }
                         continue;
                     }
-                    let Some(b) = latin::encode(c) else { continue };
-                    bytes.push(b);
+                    // In a run with Japanese characters, those its encoding lacks (é, €) are set in
+                    // the font's Windows-1252 form.
+                    let in_encoding = if run_japanese { japanese_code(c, selector) } else { None };
+                    let Some(code) = in_encoding.or_else(|| latin::encode(c).map(u16::from)) else { continue };
+                    if japanese != in_encoding.is_some() {
+                        self.text_string(&mut bytes);
+                        japanese = !japanese;
+                        self.font(&run.style, &font, japanese);
+                    }
+                    let [high, low] = code.to_be_bytes();
+                    if high != 0 {
+                        bytes.push(high);
+                    }
+                    bytes.push(low);
                     if let Some(k) = kerning {
                         self.text_string(&mut bytes);
                         self.kern(k);
@@ -1137,10 +1166,27 @@ impl<'a> Writer<'a> {
         self.line("Ti");
     }
 
+    /// The font `font` of style `st` ([`font_of`]) with its size, ascent and descent, `Tf`: in its
+    /// Japanese form (`name-83pv-RKSJ-H`, §15.4.12) when `japanese`, else in Windows-1252.
+    fn font(&mut self, st: &CharStyle, font: &(String, bool, f64, f64), japanese: bool) {
+        let (mut name, truetype, ascent, descent) = font.clone();
+        if japanese {
+            let _ = write!(name, "-{JAPANESE}");
+        }
+        let size = finite(st.size, 12.0);
+        let _ = write!(self.body, "/_{name} ");
+        ps::push_nums(&mut self.body, &[size, ascent * size, descent * size]);
+        self.line("Tf");
+        if self.font_set.insert(name.clone()) {
+            self.fonts.push(Font { name, truetype, japanese });
+        }
+    }
+
     /// A run's character attributes and paint style: `Tr`, its fill and stroke, `Tf`, `Ts`, `Tz`,
     /// `Tt`, `TA`, and the leading with the space before its paragraph, `Tl`; then `Tv` and `TY`
-    /// where Standard Vertical Roman Alignment or Tate-chu-yoko changes.
-    fn char_style(&mut self, st: &CharStyle, p: &ParaStyle) {
+    /// where Standard Vertical Roman Alignment or Tate-chu-yoko changes. `japanese`: the font
+    /// `font` ([`font_of`]) is set in its Japanese form.
+    fn char_style(&mut self, st: &CharStyle, p: &ParaStyle, font: &(String, bool, f64, f64), japanese: bool) {
         let fill = !st.fill.is_none();
         let stroke = st.has_stroke();
         let render = match (fill, stroke) {
@@ -1159,15 +1205,8 @@ impl<'a> Writer<'a> {
             self.line(if st.overprint_stroke { "1 R" } else { "0 R" });
             self.line_style(&st.stroke_layer());
         }
-        let (name, truetype, ascent, descent) = font_of(st);
-        if !self.font_set.contains(&name) {
-            self.font_set.insert(name.clone());
-            self.fonts.push((name.clone(), truetype));
-        }
+        self.font(st, font, japanese);
         let size = finite(st.size, 12.0);
-        let _ = write!(self.body, "/_{name} ");
-        ps::push_nums(&mut self.body, &[size, ascent * size, descent * size]);
-        self.line("Tf");
         ps::push_num(&mut self.body, finite(st.baseline_shift, 0.0));
         self.line(" Ts");
         ps::push_nums(&mut self.body, &[finite(st.h_scale, 100.0), finite(st.v_scale, 100.0)]);

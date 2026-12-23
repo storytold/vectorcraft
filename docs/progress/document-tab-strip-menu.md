@@ -1,0 +1,1 @@
+A right-click beside the tabs opens a menu with Consolidate All, Close, Close All, New Document and Open Document, in the main window and in floating document windows. The menu opens where the button came up, and a right-click on a tab leaves it closed. Close closes the view shown in that strip.
