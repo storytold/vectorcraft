@@ -17,6 +17,30 @@ use crate::util::{flag, num, text};
 /// Effect › Rasterize's id.
 pub const RASTERIZE: &str = "rasterize";
 
+/// The pixels effects run on, in document units (a point each by default).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PixelGrid {
+    /// The size of a pixel of the raster.
+    pub px: f64,
+    /// The height of a line of the document's raster grid ([`PixelSpace::line`]).
+    pub line: f64,
+}
+
+impl Default for PixelGrid {
+    fn default() -> Self {
+        Self { px: 1.0, line: 1.0 }
+    }
+}
+
+impl PixelGrid {
+    /// The largest pixels that what the effects `after` run on is drawn in: a Rasterize draws it in
+    /// its image's.
+    pub fn before(self, after: &[RasterFx]) -> Self {
+        let cells = after.iter().filter_map(|fx| if let RasterFx::Rasterize(r) = fx { Some(r.cell(self.line)) } else { None });
+        Self { px: cells.fold(self.px, f64::max), ..self }
+    }
+}
+
 /// A painted effect, in document units. `blur` is Illustrator's blur distance; the renderer uses
 /// a Gaussian with σ = blur / 2 (so the visible spread is about 1.5 × blur).
 #[derive(Clone, Debug, PartialEq)]
@@ -88,10 +112,11 @@ impl RasterFx {
         }
     }
     /// How far the art within `bounds` can show through this effect from where it lies: past what it
-    /// paints around ([`Self::outset`]), and inside it as far as the effect takes colors from.
-    pub fn carries(&self, bounds: Rect) -> f64 {
+    /// paints around ([`Self::outset`]), and inside it as far as the effect takes colors from when it
+    /// runs on `grid`, with a pixel more for the one the art's edge covers in part.
+    pub fn carries(&self, bounds: Rect, grid: PixelGrid) -> f64 {
         let within = match self {
-            RasterFx::Pixel(p) => p.reach(1.0).unwrap_or(0.0),
+            RasterFx::Pixel(p) => p.reach_in(grid.line, grid.px).filter(|r| *r > 0.0).map_or(0.0, |r| r + grid.px),
             _ => 0.0,
         };
         self.outset(bounds).max(within)

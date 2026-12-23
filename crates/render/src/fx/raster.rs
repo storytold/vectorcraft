@@ -38,6 +38,14 @@ pub(super) fn effect_paint(f: &Frame, color: vectorcraft_doc::color::Color) -> p
 /// cropped to the view when its effects only look nearby, else rendered at a lower resolution.
 pub(crate) const PIXEL_BUDGET: f64 = 8.4e6;
 
+/// The largest pixels (document units) that effects on art over `rect` run on when it is drawn in
+/// pixels `px` across: larger ones where theirs would be too many ([`PIXEL_BUDGET`],
+/// [`crate::MAX_RASTER_SIDE`]).
+pub fn effect_pixel(rect: Rect, px: f64) -> f64 {
+    let (w, h) = (rect.width(), rect.height());
+    px.max((w * h / PIXEL_BUDGET).sqrt()).max(w.max(h) / f64::from(crate::MAX_RASTER_SIDE))
+}
+
 /// Most Rasterize effects of one stack that [`Renderer::raster_fx`] draws (the last ones): each
 /// draws the content again inside the one after it.
 pub(super) const MAX_RASTERIZE: usize = 16;
@@ -601,11 +609,12 @@ pub(super) fn separate_bitmap(plane: Option<super::Ink>, pixels: &mut [u8]) {
 }
 
 /// How far (document units) from a pixel the content deciding it after `fx` lies, with the
-/// document's raster grid lines `line` apart; `None` when anywhere in the object.
-pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
+/// document's raster grid lines `line` apart and pixels `px` across; `None` when anywhere in the
+/// object.
+pub(super) fn looks_around(fx: &RasterFx, line: f64, px: f64) -> Option<f64> {
     match fx {
         RasterFx::Feather { radius } | RasterFx::GaussianBlur { radius, .. } => Some(1.5 * radius),
-        RasterFx::Pixel(p) => p.reach(line),
+        RasterFx::Pixel(p) => p.reach_in(line, px),
         RasterFx::Rasterize(r) => Some(r.reach()),
         _ => Some(0.0),
     }
@@ -613,9 +622,9 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
 
 /// The part of the content (document units) that the effects `after` it need to draw `visible`: an
 /// effect paints past the content, and may take colors from farther away than it paints.
-pub(super) fn read_window(visible: Rect, after: &[RasterFx], line: f64) -> Rect {
+pub(super) fn read_window(visible: Rect, after: &[RasterFx], line: f64, px: f64) -> Rect {
     after.iter().fold(visible, |w, fx| {
-        let o = fx.outset(w).max(looks_around(fx, line).unwrap_or(0.0));
+        let o = fx.outset(w).max(looks_around(fx, line, px).unwrap_or(0.0));
         w.inflate(o, o)
     })
 }

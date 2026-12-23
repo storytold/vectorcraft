@@ -83,7 +83,8 @@ fn glass_and_ripples_shift_colors_far_and_never_from_outside_the_object() {
                 assert_eq!(got[3], was[3], "{id} {p}: the shape keeps its coverage");
                 // Each color is the disc's or the rim's, at this pixel's coverage.
                 let known: [[u8; 4]; 5] = [[0; 4], [230, 100, 40, 255], [20, 60, 140, 255], [115, 50, 20, 128], [10, 30, 70, 128]];
-                assert!(known.iter().any(|k| k.iter().zip(got).all(|(a, b)| a.abs_diff(*b) <= 1)), "{id} {p}: {got:?} in the shape");
+                let off = known.map(|k| [0, 1, 2, 3].map(|c| k[c].abs_diff(got[c])).into_iter().max().unwrap()).into_iter().min().unwrap();
+                assert!(off <= 1, "{id} {p}: {got:?} in the shape");
             }
             assert!(bent.as_flattened() != shape.as_slice(), "{id} {p} shows on the shape");
         }
@@ -220,7 +221,7 @@ fn glowing_edges_draw_no_line_at_the_bounds_of_translucent_art() {
     let (w, h) = (40, 40);
     let p = json!({"edgeWidth": 2, "smoothness": 1, "edgeBrightness": 6});
     let d = run("stylize.glowingEdges", p.clone(), &image(w, h, |_, _| [0, 0, 0, 128]), (w, h));
-    assert!(d.iter().all(|p| *p == [0, 0, 0, 128]), "{:?} in the corner", d[0]);
+    assert_eq!(d, vec![[0, 0, 0, 128]; w * h]);
     // Black fading out over 20 pixels, the object's side in the middle of the fade.
     let fade = image(w, h, |x, _| [0, 0, 0, 255 - (x.clamp(10, 30) - 10) as u8 * 12]);
     let mut d = fade.clone();
@@ -230,6 +231,13 @@ fn glowing_edges_draw_no_line_at_the_bounds_of_translucent_art() {
     // The fade changes by 12 a pixel, over two pixels, 3 times as bright.
     let glows: Vec<f64> = (12..28).map(straight).collect();
     assert!(glows.iter().all(|v| (65.0..79.0).contains(v)), "the fade glows evenly: {glows:?}");
+}
+
+/// Diffuse Glow without a glow only adds grain, which no other pixel decides.
+#[test]
+fn diffuse_glow_without_a_glow_reads_nothing_around_a_pixel() {
+    assert_eq!(parsed("distort.diffuseGlow", json!({"glowAmount": 0})).reach(1.0), Some(0.0));
+    assert!(parsed("distort.diffuseGlow", json!({"glowAmount": 1})).reach(1.0) > Some(0.0));
 }
 
 /// Lines keep their width in points when the pixels are smaller.
@@ -245,8 +253,23 @@ fn glowing_edges_lines_are_as_wide_at_any_resolution() {
     assert_eq!(widths, [6, 6]);
 }
 
-/// The pixels a view of part of the object draws match the whole object's: [`PixelFx::reach`] is as
-/// far as each effect looks.
+/// In pixels 3 pt across a line 1 pt wide brightens the whole pixel beside an edge.
+/// [`PixelFx::reach_in`] counts that pixel.
+#[test]
+fn glowing_edges_reach_holds_the_pixel_a_thin_line_reads_in_a_coarse_raster() {
+    let (w, h) = (20usize, 10usize);
+    let coarse = PixelSpace { to_doc: Affine::scale(3.0), px: 3.0, center: Point::new(30.0, 15.0), size: Vec2::new(60.0, 30.0), ..space(w, h) };
+    let fx = parsed("stylize.glowingEdges", json!({"edgeWidth": 1, "smoothness": 1, "edgeBrightness": 20}));
+    let mut d = image(w, h, |x, _| if x < w / 2 { [0, 0, 0, 255] } else { [255; 4] });
+    fx.apply(&mut d, w, h, &coarse);
+    let row = &d.as_chunks::<4>().0[5 * w..6 * w];
+    assert!(row[w / 2 - 1][0] > 0 && row[w / 2 - 2][0] == 0, "one pixel beside the edge glows: {row:?}");
+    let reach = fx.reach_in(1.0, coarse.px).unwrap();
+    assert!(reach >= coarse.px, "a color {} pt away decides the pixel, past a reach of {reach} pt", coarse.px);
+}
+
+/// The pixels a view of part of the object draws match the whole object's: [`PixelFx::reach_in`] is
+/// as far as each effect looks.
 #[test]
 fn a_part_of_the_object_draws_as_in_the_whole() {
     let (w, h, cut) = (200usize, 60usize, 80usize);
@@ -259,7 +282,7 @@ fn a_part_of_the_object_draws_as_in_the_whole() {
         ("stylize.glowingEdges", json!({"edgeWidth": 6})),
     ] {
         let fx = parsed(id, p.clone());
-        let reach = fx.reach(1.0).unwrap().ceil() as usize;
+        let reach = fx.reach_in(1.0, 1.0).unwrap().ceil() as usize;
         let all = run(id, p, &whole, (w, h));
         // The raster starts `cut` pixels into the object.
         let mut part = image(w - cut, h, |x, y| art(x + cut, y));
@@ -269,7 +292,8 @@ fn a_part_of_the_object_draws_as_in_the_whole() {
             let (x, y) = (i % (w - cut), i / (w - cut));
             if x >= reach {
                 let q = all[y * w + x + cut];
-                assert!(p.iter().zip(&q).all(|(a, b)| a.abs_diff(*b) <= 2), "{id} at ({x}, {y}): {p:?}, in the whole {q:?}");
+                let off = [0, 1, 2, 3].map(|c| p[c].abs_diff(q[c])).into_iter().max().unwrap();
+                assert!(off <= 2, "{id} at ({x}, {y}): {p:?}, in the whole {q:?}");
             }
         }
     }

@@ -1918,7 +1918,8 @@ fn glass_bends_the_image_by_its_texture() {
         assert!(!seen.contains(&bent), "{texture} differs from the other textures");
         assert_ne!(run(json!({"texture": texture, "distortion": 12, "invert": true})), bent, "{texture} inverted");
         // A color moves; none is invented, up to the image's border.
-        assert!(bent.as_chunks::<4>().0.iter().all(|p| src.as_chunks::<4>().0.contains(p)), "{texture} draws the stripes' colors only");
+        let invented = bent.as_chunks::<4>().0.iter().find(|p| !src.as_chunks::<4>().0.contains(p));
+        assert_eq!(invented, None, "{texture} draws the stripes' colors only");
         seen.push(bent);
     }
     // Smoother glass bends the stripes differently (more gently).
@@ -1976,7 +1977,8 @@ fn glass_bends_the_image_by_a_loaded_texture() {
     }
     assert_ne!(run(json!({"texture": "loaded", "textureImage": rings, "distortion": 12, "invert": true})), bent, "inverted");
     assert_ne!(run(json!({"texture": "loaded", "textureImage": rings, "distortion": 12, "scaling": 200})), bent, "scaled");
-    assert!(bent.as_chunks::<4>().0.iter().all(|p| src.as_chunks::<4>().0.contains(p)), "the stripes' colors only");
+    let invented = bent.as_chunks::<4>().0.iter().find(|p| !src.as_chunks::<4>().0.contains(p));
+    assert_eq!(invented, None, "the stripes' colors only");
     assert_eq!(run(json!({"texture": "loaded", "textureImage": rings, "distortion": 0})), src, "no distortion, no change");
     // A flat texture bends nothing, whatever its gray; so does a transparent one (middle gray).
     for flat in [grey(0), grey(200), [0, 0, 0, 0]] {

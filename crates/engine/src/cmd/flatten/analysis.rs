@@ -1383,22 +1383,48 @@ pub(super) fn painted(n: &Node) -> Option<Rect> {
     craft_geom::union_opt(Some(b), vectorcraft_render::effect_bounds(&no_symbols.symbol_boxes(), n))
 }
 
+/// The largest pixels that the effects `fx` on art over `bounds` run on when it is drawn on `grid`:
+/// larger ones than its own on a large object.
+fn effects_pixels(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> effects::PixelGrid {
+    if fx.is_empty() {
+        return grid;
+    }
+    let around = fx.iter().map(|fx| fx.outset(bounds)).sum::<f64>();
+    effects::PixelGrid { px: vectorcraft_render::effect_pixel(bounds.inflate(around, around), grid.px), ..grid }
+}
+
+/// The largest pixels that art over `bounds` with the effects `fx` is drawn in on `grid`: a
+/// Rasterize image's too.
+pub(super) fn effects_grid(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> effects::PixelGrid {
+    effects_pixels(fx, bounds, grid).before(fx)
+}
+
+/// How far each of the effects `fx` on art over `bounds`, drawn on `grid`, carries what it runs on
+/// ([`effects::RasterFx::carries`]).
+pub(super) fn effects_carry(fx: &[effects::RasterFx], bounds: Rect, grid: effects::PixelGrid) -> Vec<f64> {
+    let grid = effects_pixels(fx, bounds, grid);
+    fx.iter().enumerate().map(|(i, one)| one.carries(bounds, grid.before(&fx[i + 1..]))).collect()
+}
+
 /// Where art in `n` can lie that `n` or its effects and those of its fills and strokes paint on
 /// `shown`. `bounds` is where `n` paints without its effects. A shadow is also cast by the effects
 /// before it in the list, and the effects of `n` apply to what its fills and strokes paint with
-/// theirs.
-pub(super) fn effects_source(n: &Node, shown: Rect, bounds: Rect) -> Rect {
-    let before = |shown: Rect, fx: &[Effect]| {
-        effects::raster_effects(fx).iter().rev().fold(shown, |shown, fx| {
+/// theirs. `n` is drawn on `grid`.
+pub(super) fn effects_source(n: &Node, shown: Rect, bounds: Rect, grid: effects::PixelGrid) -> Rect {
+    let own = effects_grid(&effects::raster_effects(&n.appearance.effects), bounds, grid);
+    let before = |shown: Rect, fx: &[Effect], grid: effects::PixelGrid| {
+        let fx = effects::raster_effects(fx);
+        let carries = effects_carry(&fx, bounds, grid);
+        fx.iter().zip(carries).rev().fold(shown, |shown, (fx, carries)| {
             shown.union(match fx {
                 effects::RasterFx::DropShadow { dx, dy, blur, .. } => (shown - craft_geom::Vec2::new(*dx, *dy)).inflate(1.5 * blur, 1.5 * blur),
-                fx => shown.inflate(fx.carries(bounds), fx.carries(bounds)),
+                _ => shown.inflate(carries, carries),
             })
         })
     };
-    let shown = before(shown, &n.appearance.effects);
+    let shown = before(shown, &n.appearance.effects, grid);
     let rows = n.appearance.items.iter().filter(|i| effects::draws_effects(n, i));
-    rows.map(|i| before(shown, i.effects())).fold(shown, |a, b| a.union(b))
+    rows.map(|i| before(shown, i.effects(), own)).fold(shown, |a, b| a.union(b))
 }
 
 /// Where `n` can paint: where it paints ([`painted`]) and a margin of 1 pt for antialiasing,
@@ -1801,7 +1827,13 @@ mod tests {
         let page = Rect::new(0.0, 0.0, 10.0, 10.0);
         let mut n = Node::group(vectorcraft_doc::NodeId(1), vec![]);
         n.appearance.effects = vec![Effect { id: "distort.glass".into(), params: serde_json::json!({"distortion": 20}), visible: true }];
-        assert_eq!(effects_source(&n, page, page), page.inflate(60.0, 60.0));
+        let source = effects_source(&n, page, page, effects::PixelGrid { px: 0.0, line: 1.0 });
+        // Its pixels are too small to add a hundredth of a point.
+        assert!((60.0..60.01).contains(&-source.x0) && (70.0..70.01).contains(&source.y1), "{source:?}");
+        // A thin line in pixels 3 pt across reads the whole pixel beside it, which art may cover in part.
+        n.appearance.effects =
+            vec![Effect { id: "stylize.glowingEdges".into(), params: serde_json::json!({"edgeWidth": 1, "smoothness": 1}), visible: true }];
+        assert_eq!(effects_source(&n, page, page, effects::PixelGrid { px: 3.0, line: 1.0 }), page.inflate(7.0, 7.0));
     }
 
     #[test]

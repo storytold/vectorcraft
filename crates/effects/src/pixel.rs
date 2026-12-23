@@ -695,7 +695,7 @@ impl PixelFx {
 
     /// How far (document units) from a pixel the content that decides it lies, with lines of the
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
-    /// (Radial Blur).
+    /// (Radial Blur). [`Self::reach_in`] adds what the raster's own pixels take.
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,
@@ -719,7 +719,7 @@ impl PixelFx {
             PixelFx::Spatter { radius, .. } => Some(brushstrokes::spatter_shift(radius)),
             PixelFx::SprayedStrokes { length, radius, .. } => Some(brushstrokes::stroke_reach(length) + brushstrokes::spray_shift(radius)),
             PixelFx::SumiE { width, .. } => Some(brushstrokes::sumi_reach(width)),
-            PixelFx::DiffuseGlow { .. } => Some(3.0 * distort::GLOW_SPREAD),
+            PixelFx::DiffuseGlow { glow, .. } => Some(if glow > 0.0 { 3.0 * distort::GLOW_SPREAD } else { 0.0 }),
             PixelFx::Glass { distortion, .. } => Some(distort::glass_shift(distortion)),
             // As far as the ripples shift each way at once.
             PixelFx::OceanRipple { size, magnitude } => Some(std::f64::consts::SQRT_2 * distort::ripple_shift(size, magnitude)),
@@ -773,6 +773,19 @@ impl PixelFx {
             // A filter's object bounding box is the whole object's.
             PixelFx::Svg(_) => None,
         }
+    }
+
+    /// [`Self::reach`] in a raster of pixels `px` across (document units), between the centers of
+    /// the two pixels: Glowing Edges' lines read a further pixel in part, and Glass and Ocean Ripple
+    /// take the pixel that holds a point, whose center lies up to half a pixel farther each way.
+    /// Glowing Edges reads at least a point farther, for a raster drawn with fewer pixels than asked.
+    pub fn reach_in(&self, line: f64, px: f64) -> Option<f64> {
+        let reach = self.reach(line)?;
+        Some(match self {
+            PixelFx::GlowingEdges { .. } => reach + px.max(1.0),
+            PixelFx::Glass { .. } | PixelFx::OceanRipple { .. } if reach > 0.0 => reach + std::f64::consts::FRAC_1_SQRT_2 * px,
+            _ => reach,
+        })
     }
 
     /// Run the effect on `data`, `w` × `h` premultiplied RGBA8 pixels lying in the document as

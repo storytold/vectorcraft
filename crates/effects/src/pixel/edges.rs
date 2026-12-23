@@ -6,9 +6,10 @@ use super::texture::premultiply;
 use super::{PixelSpace, dilate_plane};
 
 /// How far (points) from a pixel the content lies that decides Glowing Edges' color there: half of
-/// the line `width` and half of the square `smoothness` across, and a point for the pixels' size.
+/// the line `width` and half of the square `smoothness` across. A line whose half isn't a whole
+/// number of pixels reads one pixel more ([`super::PixelFx::reach_in`]).
 pub(super) fn glow_reach(width: f64, smoothness: f64) -> f64 {
-    0.5 * (width.max(0.0) + smoothness.max(0.0)) + 1.0
+    0.5 * (width.max(0.0) + smoothness.max(0.0))
 }
 
 /// Glowing Edges: each color channel of the object, on white paper ([`tones`]), is smoothed by the

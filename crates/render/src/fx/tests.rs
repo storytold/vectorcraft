@@ -7045,12 +7045,16 @@ fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
     let view = Rect::new(0.0, 0.0, 10.0, 10.0);
     let fx = |id: &str, params: serde_json::Value| vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params, visible: true }]);
     let glass = fx("distort.glass", json!({"distortion": 20}));
-    assert_eq!(super::raster::read_window(view, &glass, 1.0), view.inflate(60.0, 60.0));
+    let window = |fx: &[_], px: f64| super::raster::read_window(view, fx, 1.0, px);
+    assert_eq!(window(&glass, 0.0), view.inflate(60.0, 60.0));
     let shadow = fx("stylize.dropShadow", json!({}));
-    let past = super::raster::read_window(view, &shadow, 1.0).x1 - view.x1;
+    let past = window(&shadow, 0.0).x1 - view.x1;
     assert!(past > 0.0, "a shadow paints past the content");
-    let both = super::raster::read_window(view, &[glass, shadow].concat(), 1.0);
+    let both = window(&[glass, shadow].concat(), 0.0);
     assert_eq!(both, view.inflate(60.0 + past, 60.0 + past));
+    // Half of a 1 pt line and half of a 1 pt square, and a pixel of a coarse raster more.
+    let edges = fx("stylize.glowingEdges", json!({"edgeWidth": 1, "smoothness": 1}));
+    assert_eq!(window(&edges, 3.0), view.inflate(4.0, 4.0));
 }
 
 /// Glowing Edges draws an edge as bright as the change across it, so a zoomed-in frame draws a
