@@ -710,6 +710,11 @@ fn a_new_swatch_is_added_to_a_library_under_its_name() {
     assert_eq!((lib.gradients.len(), lib.gradients[0].name.as_str(), lib.gradients[0].gradient.geom), (1, "Dusk", None));
     assert_eq!((lib.patterns.len(), lib.patterns[0].name.as_str(), lib.patterns[0].pattern.as_str()), (1, "Spots", "Dots"));
     assert_eq!(run(&mut s, "library.get", json!({"library": "Client"}))["colors"], json!([]));
+
+    // Another drawing has the name free, the library doesn't: the item is numbered.
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    let r = run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#112233", "addToLibrary": brand}));
+    assert_eq!((r["name"].as_str(), &r["library"]["items"][0]), (Some("Sky"), &json!({"kind": "color", "name": "Sky 2", "existing": false})));
 }
 
 /// Several colors go into the library with the one undo step that makes their swatches. Undoing it
@@ -888,8 +893,7 @@ fn a_full_library_finds_the_items_it_has_and_refuses_new_ones() {
     others.graphics[9_999] = others.graphics[0].clone();
     others.char_styles[9_999] = others.char_styles[0].clone();
     others.para_styles[9_999] = others.para_styles[0].clone();
-    let [full, others] =
-        [full, others].map(|lib| run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone());
+    let [full, others] = [full, others].map(|lib| run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone());
 
     for step in &steps {
         assert_eq!(add_to(&mut s, &full, step).unwrap(), true, "{step:?}");

@@ -4,7 +4,8 @@
 //!
 //! Add To My Library also puts the swatch in a library of the Libraries panel, picked in the list below it: an
 //! existing one (the current library is picked) or a new one. The check box starts off each time the dialog opens. OK
-//! that can't save the library makes no swatch and leaves the dialog open with the reason.
+//! that can't save the library, or finds no library with the picked one's id and the name the list shows, makes no
+//! swatch and leaves the dialog open with the reason.
 //!
 //! Fields: `name`, `type`, `global`, `mode` and `color` as in Swatch Options; a gradient, pattern or tint has
 //! `name` of these only. Every kind has `addToLibrary`, `library` (a library's id, or [`NEW_LIBRARY`]) and
@@ -65,6 +66,7 @@ pub fn open(app: &mut VectorcraftApp, spot: bool, global: bool, group: Option<&s
     let ctx = app.ui_ctx.clone().ok_or(NO_WINDOW)?;
     let dialog = hosted(&ctx, KIND, tl!("New Swatch"), fields, rows, false, None);
     let group = group.unwrap_or_default().to_owned();
+    let listed: Vec<(String, String)> = app.session.libraries.all().iter().map(|(id, l)| (id.clone(), l.name.clone())).collect();
     let ok = move |app: &mut VectorcraftApp, answer: &ParamResult| -> Result<(), String> {
         let active =
             app.session.active().filter(|st| st.uid == document.0).ok_or_else(|| tl!("Return to the original drawing to create this swatch"))?;
@@ -72,6 +74,13 @@ pub fn open(app: &mut VectorcraftApp, spot: bool, global: bool, group: Option<&s
             return Err(tl!("The document was reverted. Reopen this dialog to continue.").into());
         }
         confirmation_context.validate(&active.doc)?;
+        // The library must still have the name the list shows: after a rename or a deletion its id can belong to a
+        // library with another name, or be another one's name.
+        if let Some(id) = picked_library(&answer.fields)
+            && app.session.libraries.get(id).is_none_or(|l| !listed.iter().any(|(i, name)| i == id && *name == l.name))
+        {
+            return Err(tl!("The library was renamed or deleted. Pick another library or reopen this dialog.").into());
+        }
         app.run("swatch.new", params(kept.as_ref(), &group, &answer.fields))?;
         app.ui.new_swatch = None;
         Ok(())
@@ -142,13 +151,18 @@ fn params(paint: Option<&Value>, group: &str, fields: &DialogFields) -> Value {
     if !group.is_empty() {
         p["group"] = json!(group);
     }
-    if fields.bool("addToLibrary") == Some(true) {
-        match fields.text("library") {
-            Some(NEW_LIBRARY) => p["newLibrary"] = json!(fields.text("newLibrary").unwrap_or_default()),
-            library => p["addToLibrary"] = json!(library.unwrap_or_default()),
-        }
+    if let Some(id) = picked_library(fields) {
+        p["addToLibrary"] = json!(id);
+    } else if fields.bool("addToLibrary") == Some(true) {
+        p["newLibrary"] = json!(fields.text("newLibrary").unwrap_or_default());
     }
     p
+}
+
+/// The id of the library the swatch goes into: none with Add To My Library off, or with Create New Library picked.
+fn picked_library(fields: &DialogFields) -> Option<&str> {
+    let library = fields.text("library").unwrap_or_default();
+    (fields.bool("addToLibrary") == Some(true) && library != NEW_LIBRARY).then_some(library)
 }
 
 #[cfg(test)]
@@ -443,6 +457,46 @@ mod tests {
         ok(&mut app, &ctx);
         assert!(app.session.doc().unwrap().doc.swatch("Sky").is_some());
         assert!(app.ui.new_swatch.is_none());
+    }
+
+    /// OK adds to a library with the id and the name the list shows, never to one that has only the id, or is named
+    /// like it.
+    #[test]
+    fn a_library_replaced_while_the_dialog_is_open_gets_no_swatch() {
+        for replace in ["renamed", "deleted", "named like its id", "with its id"] {
+            let (ctx, mut app) = setup();
+            // The id is a file name, so it is not the library's name.
+            let id = app.run("library.create", json!({"name": "A/B"})).unwrap()["id"].as_str().unwrap().to_owned();
+            assert_ne!(id, "A/B");
+            app.run("library.create", json!({"name": "Other"})).unwrap();
+            app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+            open_with(&mut app, "Sky", &[("addToLibrary", FieldValue::Bool(true)), ("library", FieldValue::Text(id.clone()))]);
+            let dialog = app.ui.new_swatch.as_ref().unwrap().id;
+            match replace {
+                "renamed" => drop(app.run("library.rename", json!({"library": id, "name": "Client"})).unwrap()),
+                "deleted" => drop(app.run("library.delete", json!({"library": id})).unwrap()),
+                "named like its id" => {
+                    app.run("library.delete", json!({"library": id})).unwrap();
+                    app.run("library.rename", json!({"library": "Other", "name": id})).unwrap();
+                }
+                _ => {
+                    app.run("library.delete", json!({"library": id})).unwrap();
+                    assert_eq!(app.run("library.create", json!({"name": id})).unwrap()["id"], json!(id));
+                }
+            }
+
+            ok(&mut app, &ctx);
+            assert!(app.session.doc().unwrap().doc.swatch("Sky").is_none(), "{replace}");
+            assert!(app.session.libraries.all().iter().all(|(_, l)| l.items().next().is_none()), "{replace}");
+            let state = app.dialogs().unwrap().with(|h| h.held_state(dialog));
+            assert!(matches!(state, Some(craft::ui::dialog::HeldOk::Refused(_))), "{replace}");
+
+            // The dialog is still open, and Create New Library works.
+            let fields = [("library", NEW_LIBRARY), ("newLibrary", "New")];
+            with_dialog(&app, dialog, |d| fields.map(|(key, value)| d.set_field(key, FieldValue::Text(value.to_owned())))).unwrap();
+            ok(&mut app, &ctx);
+            assert_eq!(library_items(&app, "New"), ["Sky"], "{replace}");
+        }
     }
 
     #[test]

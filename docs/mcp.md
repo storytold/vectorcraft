@@ -11021,7 +11021,9 @@ one; `newLibrary: name` makes a library and makes it the current one. Giving bot
 error. Each item is named after its swatch: a spot swatch and a tint of one keep the ink's name, a tint of a process
 color is added as the color it shows, a gradient has no placement, freeform points or swatch links, and a pattern
 brings the resources its art uses. The result's `library: {id, items: [{kind, name, existing}]}` lists them, `existing` marking an item with
-the same contents that was already there. The library is saved before the swatches are made: when it can't be saved, the
+the same contents that was already there. An item's `name` is its name in the library, which can differ from the
+swatch's: an item already there keeps its name, and a new one gets a number when the library has another item of its kind
+with that name. The library is saved before the swatches are made: when it can't be saved, the
 command is an error, no swatch is made and there is no undo step. The undo step of the swatches doesn't take the items
 out of the library, nor does a `command.batch` that rolls back after a later step fails. An action records and plays the
 swatches without the library; steps a client gives `command.batch` or `action.batch` itself use it, for `action.batch`
