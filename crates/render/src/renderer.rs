@@ -22,7 +22,7 @@ use super::{
 };
 
 #[cfg(test)]
-pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, anchors_moved, offset_between};
+pub(crate) use paint::{CONTROL_BOXES_MEASURED, SHAPES_CUT, SLICES_MADE, STROKES_OUTLINED, UNCACHED_DRAW_STROKES, anchors_moved, offset_between};
 
 mod images;
 pub(crate) use images::image_tint;
@@ -178,6 +178,10 @@ impl Renderer {
             twice_drawn: 0,
             knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
+            shared_masks: Default::default(),
+            masks_drawn: 0,
+            mask_art_depth: 0,
+            masks_retried: 0,
             stroke_slices: PtrMap::default(),
             moved_slices: PtrMap::default(),
             adjusts: HashMap::new(),
@@ -617,6 +621,9 @@ impl Renderer {
         }
         self.twice_drawn = 0;
         self.knockout_passes = 0;
+        self.shared_masks = Default::default();
+        self.mask_art_depth = 0;
+        self.masks_retried = 0;
         self.placed_frame = None;
         self.stack_work = self.stack_spent;
         // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.

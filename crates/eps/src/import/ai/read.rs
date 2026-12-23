@@ -185,12 +185,11 @@ pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_typ
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
-#[cfg(test)]
 pub(crate) use types::TYPE_STYLE_UNREAD;
 use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
-pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD};
+pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
 pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
@@ -275,11 +274,21 @@ pub struct Structure {
     /// The group of a styled text object and its look, by the text object's slot id. The group,
     /// not the type in it, is hidden or locked where the text object was.
     pub text_looks: HashMap<NodeId, NodeId>,
+    /// The type on the layers that comes in without its art style or the copies its look drew: the
+    /// importer notes it once it knows which of it came in. A symbol whose art has such copies is
+    /// left out (`Reader::text_slot`).
+    pub type_left_plain: Vec<TypeLeftPlain>,
     /// The objects the variable library binds to its variables, by their XML ids: the importer
     /// binds those it keeps.
     pub bindings: Vec<BindingRef>,
     /// How many objects the library binds that aren't in `bindings` ([`VariableRead::bindings_skipped`]).
     pub bindings_skipped: usize,
+    /// The art read loses or may lose inks that its colors mix: a gradient mesh that mixes a spot
+    /// ink with another ink (its points have plain colors), non-native art whose PDF import notes
+    /// mixed inks ([`vectorcraft_pdf::is_inks_note`]) or whose gradients mix a spot ink with another
+    /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
+    /// mixed inks. Only the notes of the file's own page report them.
+    pub mixed_inks: bool,
     pub warnings: Vec<String>,
 }
 
@@ -594,11 +603,13 @@ struct Reader<'a> {
     /// The last object read is the last child of the innermost frame, and nothing started since.
     after_object: bool,
     /// The last object read is an image, and only the operators that end its raster (`XH`, `Xr`,
-    /// `N`) came since: its name and opacity mask still follow.
+    /// `N`, or an image mask's `F`) came since: its name and opacity mask still follow.
     image_tail: bool,
     /// The image of [`Self::image_tail`] is a 1-bit image mask, colorized with the fill in effect
     /// until the operator after its `%AI5_EndRaster` says otherwise: `N` leaves it black.
     mask_tail: bool,
+    /// The images whose alpha channel became their opacity mask.
+    alpha_masked: HashSet<NodeId>,
     nodes: usize,
     /// What layers that show have that this reader doesn't read (errors).
     unsupported: BTreeSet<String>,
@@ -652,7 +663,8 @@ struct Reader<'a> {
     /// The objects read as their drawn look in the art of the patterns kept, by the name the document
     /// has the pattern by: a pattern defined again counts only its last definition.
     pattern_looks: HashMap<String, usize>,
-    /// Nodes read from `%_` lines.
+    /// Nodes read from `%_` lines, but for the objects that came in in place of their drawn look and
+    /// what those hold, apart from its text slots ([`Self::kept_type`]).
     hidden_ids: HashSet<NodeId>,
     /// The blend part each object's dictionary names (`ShapeBlendPathType`, `ShapeBlendPathID`).
     blend_roles: super::blend::Roles,
@@ -716,12 +728,22 @@ struct Reader<'a> {
     /// Groups of a text object and its look (see [`Self::style_marker`]), which aren't a look, each
     /// with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
+    /// [`Structure::type_left_plain`].
+    type_left_plain: Vec<TypeLeftPlain>,
+    /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
+    type_beside: usize,
+    /// The text slots in [`Self::hidden_ids`] that came in with an object that replaced or joined its
+    /// drawn look (see [`Self::style_marker`]): the look of an object around them keeps them. They
+    /// stay in `hidden_ids`, by which a story also written plainly loses its copy on `%_` lines.
+    kept_type: HashSet<NodeId>,
     /// Objects followed by samples of the pen (`(…) Xt n XD`), which aren't read: such an object
     /// whose style has a Calligraphic brush that varies with the pen keeps its drawn look (see
     /// [`Self::style_marker`]).
     pen_samples: HashSet<NodeId>,
     /// The gradient mesh being read (`/Mesh X!` … `/End X!`), and whether it started on a `%_` line.
     mesh: Option<(super::mesh::MeshReader, bool)>,
+    /// [`Structure::mixed_inks`].
+    mixed_inks: bool,
     /// The art styles (`%AI9_BeginArtStyles`), by name.
     styles: HashMap<String, super::style::ArtStyle>,
     /// The style list (`%AI9_BeginArtStyleList`): the Graphic Styles panel's names, in its order.
@@ -953,6 +975,7 @@ impl<'a> Reader<'a> {
             after_object: false,
             image_tail: false,
             mask_tail: false,
+            alpha_masked: HashSet::new(),
             nodes: 0,
             unsupported: BTreeSet::new(),
             unknown: BTreeSet::new(),
@@ -1001,6 +1024,9 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
+            type_left_plain: Vec::new(),
+            type_beside: types::MAX_NODES,
+            kept_type: HashSet::new(),
             pen_samples: HashSet::new(),
             group_ended: false,
             mesh_ended: false,
@@ -1020,6 +1046,7 @@ impl<'a> Reader<'a> {
             placed_tails: vec![],
             unread_elsewhere: vec![],
             mesh: None,
+            mixed_inks: false,
             cmyk_cache: HashMap::new(),
             done: false,
             obj_hidden: false,

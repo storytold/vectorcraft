@@ -47,6 +47,32 @@ fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Node {
     n
 }
 
+/// A symbol whose art's root is hidden is written shown, as the canvas draws its instances: in the
+/// shared definition of a plain instance and in the art of a stained one, with hidden layers left
+/// out or kept.
+#[test]
+fn a_symbol_whose_root_is_hidden_is_written_shown() {
+    let mut d = symbol_doc(0.0, &[Affine::translate((60.0, 60.0))]);
+    let mut stained = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::translate((140.0, 60.0)) });
+    stained.appearance.set_fill(Paint::solid(Color::rgb8(220, 30, 30)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, stained).unwrap();
+    Arc::make_mut(&mut d.symbols[0].art).visible = false;
+    let canvas = render_artboard(&d);
+    for hidden_layers in [false, true] {
+        let svg = export(&d, &ExportOptions { hidden_layers, ..Default::default() });
+        assert!(!svg.contains("display"), "{svg}");
+        let readback = resvg_render(&svg, 200, 120);
+        for x in [60, 140] {
+            let (got, want) = (readback.over_white(x, 60), canvas.over_white(x, 60));
+            assert!(want[1] < 128, "the canvas draws the instance at {x}: {want:?}");
+            for (a, b) in got.iter().zip(&want) {
+                assert!(a.abs_diff(*b) <= 2, "{x}: {got:?} vs {want:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     let transform = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
