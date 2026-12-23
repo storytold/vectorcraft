@@ -124,6 +124,39 @@ fn a_knockout_group_of_opaque_art_needs_no_masks() {
     );
 }
 
+/// Hidden members of a knockout group are written, not displayed and in their place, when hidden
+/// layers are kept, whether the group needs masks or not, and also in a plain group inside it. They
+/// knock out nothing.
+#[test]
+fn a_knockout_group_keeps_its_hidden_members_in_place() {
+    for opacity in [1.0, 0.5] {
+        let mut d = Document::new(20.0, 20.0);
+        let mut member = |name: &str, visible: bool| {
+            let mut n = rect(&mut d, Rect::new(2.0, 2.0, 18.0, 18.0), [0, 0, 200]);
+            (n.name, n.visible, n.opacity) = (Some(name.into()), visible, opacity);
+            std::sync::Arc::new(n)
+        };
+        let (first, low, mid) = (member("First", false), member("Low", true), member("Mid", false));
+        let nested = vec![member("Inner", false), member("Top", true)];
+        let last = member("Last", false);
+        let nested = Node::group(d.alloc_id(), nested);
+        let mut group = Node::group(d.alloc_id(), vec![first, low, mid, nested.into(), last]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let svg = |hidden_layers: bool| export(&d, &ExportOptions { hidden_layers, ..Default::default() });
+        let (left_out, kept) = (svg(false), svg(true));
+        let places = ["First", "Low", "Mid", "Inner", "Top", "Last"].map(|name| kept.find(&format!("id=\"{name}\"")));
+        assert!(places.iter().all(Option::is_some) && places.is_sorted(), "{places:?} {kept}");
+        assert_eq!(kept.matches("<mask").count(), left_out.matches("<mask").count(), "{kept}");
+        assert_eq!(kept.contains("<mask"), opacity < 1.0, "{kept}");
+        for name in ["First", "Mid", "Inner", "Last"] {
+            assert!(!left_out.contains(&format!("id=\"{name}\"")), "{left_out}");
+        }
+        let (a, b) = (resvg_render(&left_out, 20, 20), resvg_render(&kept, 20, 20));
+        assert_eq!(a.over_white(10, 10), b.over_white(10, 10));
+    }
+}
+
 /// A brushed stroke is no opaque art: its pieces carry their own opacity (a bristle brush's vary),
 /// so the knockout group keeps its masks.
 #[test]
