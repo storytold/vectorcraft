@@ -512,7 +512,7 @@ impl Renderer {
     /// `c` over the backdrop and its shape are drawn offscreen over `c`'s bounds, and `c` is drawn
     /// as in the other knockout passes (groups in it can't copy their backdrop).
     pub(crate) fn knockout_over(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: &Arc<Pixmap>) {
-        let bounds = self.frame_bounds_of(f, c);
+        let bounds = self.offscreen_bounds_of(f, c);
         if f.patch_rejected() {
             return;
         }
@@ -554,7 +554,7 @@ impl Renderer {
         if as_shape && backdrop.is_none() {
             return self.knockout_pass(ctx, f, c, Compose::SrcOver);
         }
-        let bounds = self.frame_bounds_of(f, c);
+        let bounds = self.offscreen_bounds_of(f, c);
         if f.patch_rejected() {
             return;
         }
