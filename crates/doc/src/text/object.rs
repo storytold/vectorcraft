@@ -66,6 +66,9 @@ impl TextObject {
     /// transform or contour distance). Pattern tiles, placed gradients and strokes on characters
     /// keep the size they are drawn at.
     ///
+    /// Vertical type keeps any stretch in `xf`: it is along the letters that lie on their side and
+    /// across the characters that stand upright, so no one Horizontal Scale gives both.
+    ///
     /// Type on a path bakes only the uniform part of the scale (the vertical one) and keeps any
     /// stretch in `xf`: its brackets and glyphs sit at fractions of the path's length, which a
     /// non-uniform scale of the path would move, and a uniform one keeps.
@@ -96,7 +99,7 @@ impl TextObject {
         if sx <= 1e-12 || sy <= 1e-12 {
             return Ok(false);
         }
-        if matches!(self.kind, TextKind::OnPath { .. }) {
+        if self.vertical || matches!(self.kind, TextKind::OnPath { .. }) {
             scale.horizontal = 1.0;
             sx = sy;
         }
