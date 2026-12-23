@@ -2472,7 +2472,7 @@ pub(crate) struct KnownFiles {
 
 impl KnownFiles {
     pub(crate) fn new<'a>(files: impl IntoIterator<Item = &'a str>) -> Self {
-        let paths: std::collections::HashSet<_> = files.into_iter().filter_map(|f| std::fs::canonicalize(f).ok()).collect();
+        let paths: std::collections::HashSet<_> = files.into_iter().filter_map(|f| real_file(f.as_ref())).collect();
         let ids = paths.iter().filter_map(|p| file_id(p)).collect();
         Self { paths, ids }
     }

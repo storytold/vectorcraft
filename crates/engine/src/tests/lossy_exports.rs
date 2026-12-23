@@ -162,3 +162,34 @@ fn a_prepared_export_makes_a_lossy_source_only_for_a_caller_that_asks() {
         assert_eq!(given, if writes { written.clone() } else { vec![] });
     }
 }
+
+/// A file that comes to lead to the source while the earlier files are encoded and written is
+/// refused when its turn comes.
+#[test]
+fn a_prepared_export_checks_each_file_right_before_writing_it() {
+    let dir = TempDir::new("lossy-exports-late");
+    let out = dir.join("out");
+    let mut s = session();
+    let p = json!({"folder": out.to_string_lossy(), "formats": [{"format": "svg"}, {"format": "png", "suffix": ""}]});
+    let written = run(&mut s, SCREENS, &p)["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let [first, second] = written.as_slice() else { panic!("a file per row: {written:?}") };
+    let source = dir.join("source.eps");
+    std::fs::write(&source, b"the original").unwrap();
+    read_with_losses(&mut s, &source);
+    std::fs::remove_file(second).unwrap();
+    let mut given = vec![];
+    let e = s
+        .prepare_screen_export(SCREENS, &p)
+        .unwrap()
+        .write(&mut |path, _| {
+            if given.is_empty() {
+                std::fs::hard_link(&source, second).unwrap();
+            }
+            given.push(path.to_string());
+            Ok(())
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("left things out") && e.contains(second.as_str()), "{e}");
+    assert_eq!(given, [first.as_str()]);
+}

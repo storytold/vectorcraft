@@ -330,6 +330,11 @@ fn a_package_never_replaces_the_file_an_import_left_things_out_of() {
     assert!(e.contains("would be overwritten"), "{e}");
     assert_eq!(std::fs::read(&source).unwrap(), b"the original");
     assert!(!dir.0.join("new").exists(), "no folder is made before the check");
+    // So is a file opened by a path through a folder that is gone by now.
+    s.doc_mut().unwrap().imported_from = Some(dir.0.join("new").join("..").join("handoff").join("poster.vectorcraft").to_string_lossy().into_owned());
+    let e = s.execute("file.package", &package).unwrap_err().to_string();
+    assert!(e.contains("would be overwritten"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original");
     // Read whole, the file is replaced as any other file there.
     s.doc_mut().unwrap().import_losses.clear();
     run(&mut s, "file.package", package);

@@ -187,6 +187,146 @@ fn a_file_that_became_the_source_while_asked_about_asks_again() {
     }
 }
 
+/// A file per artboard that comes to lead to the source file while the ones before it are written is
+/// asked about when its turn comes: Cancel keeps it, and OK writes the files that are left.
+#[test]
+fn an_artboard_file_that_became_the_source_while_writing_asks_first() {
+    for background in [false, true] {
+        let dir = TempDir::new("lossy-exports-artboards");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let p = json!({"format": "png", "useArtboards": true, "path": out.join("Art.png").to_string_lossy()});
+        let mut app = app(background);
+        export(&mut app, "file.exportAs", &p);
+        let files = files_under(&out);
+        let [first, second] = files.as_slice() else { panic!("a file per artboard: {files:?}") };
+        let source = dir.join("source.eps");
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+
+        // Writing the first file makes the second a link to the source.
+        let (at, link, original) = (first.clone(), second.clone(), source.clone());
+        let write = move |p: &str, b: &[u8]| {
+            std::fs::write(p, b).map_err(|e| e.to_string())?;
+            if Path::new(p) == at && !link.exists() { std::fs::hard_link(&original, &link).map_err(|e| e.to_string()) } else { Ok(()) }
+        };
+        app.services.write_shared = background.then(|| Arc::new(write.clone()) as crate::background::SharedWriteFn);
+        app.services.write = Some(Box::new(write));
+        for proceed in [false, true] {
+            files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+            app.status("");
+            export(&mut app, "file.exportAs", &p);
+            assert!(asks_about(&app, second) && names_the_loss(&app, second), "{:?}", open_replace_note(&app));
+            assert!(open_replace_note(&app).is_some_and(|note| note.contains("already been exported")), "{:?}", open_replace_note(&app));
+            assert!(first.exists());
+            assert_eq!(std::fs::read(second).unwrap(), b"the original", "nothing is written over it while it asks");
+            assert_eq!(app.ui.status, "", "it waits for the answer");
+            std::fs::write(first, b"edited since").unwrap();
+            answer_replace(&mut app, proceed);
+            crate::background::wait_all(&mut app);
+            assert!(open_replace_files(&app).is_none(), "asked once: {:?}", open_replace_files(&app));
+            let kept = std::fs::read(second).unwrap() == b"the original";
+            assert_eq!(kept, !proceed, "in the background: {background}, OK: {proceed}: {}", app.ui.status);
+            assert_eq!(std::fs::read(first).unwrap(), b"edited since", "a file that was written is not written again");
+            assert_eq!(app.ui.status == "Exported 2 files", proceed, "{}", app.ui.status);
+        }
+    }
+}
+
+/// A file that fails to write after the OK of that question is reported as any failed export is.
+#[test]
+fn a_failed_write_after_the_question_is_reported() {
+    let dir = TempDir::new("lossy-exports-failed");
+    let p = json!({"format": "png", "useArtboards": true, "path": dir.join("Art.png").to_string_lossy()});
+    let mut app = app(false);
+    export(&mut app, "file.exportAs", &p);
+    let files = files_under(&dir);
+    let [_, second] = files.as_slice() else { panic!("a file per artboard: {files:?}") };
+    files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+    let source = dir.join("source.eps");
+    std::fs::write(&source, b"the original").unwrap();
+    opened_with_losses(&mut app, &source);
+    let (link, original) = (second.clone(), source.clone());
+    app.services.write = Some(Box::new(move |p, b| {
+        if Path::new(p) == link {
+            return Err("the disk is full".into());
+        }
+        std::fs::hard_link(&original, &link).and_then(|()| std::fs::write(p, b)).map_err(|e| e.to_string())
+    }));
+    export(&mut app, "file.exportAs", &p);
+    assert!(names_the_loss(&app, second), "{:?}", open_replace_note(&app));
+    answer_replace(&mut app, true);
+    let (_, detail) = crate::dialogs::confirm::open_message(&app).expect("the failure is shown");
+    assert!(detail.contains("the disk is full"), "{detail}");
+}
+
+/// The file an export was asked to write comes to lead to the source while the export waits for the
+/// one before it: the question that says what is lost is the only one.
+#[test]
+fn a_file_that_became_the_source_while_the_export_waited_asks_once() {
+    let dir = TempDir::new("lossy-exports-waiting");
+    let mut app = app(true);
+    let (source, busy, target) = (dir.join("source.eps"), dir.join("Busy.png"), dir.join("Art.png"));
+    std::fs::write(&source, b"the original").unwrap();
+    opened_with_losses(&mut app, &source);
+    let (resume, waiting) = std::sync::mpsc::channel::<()>();
+    let (first, waiting) = (busy.clone(), std::sync::Mutex::new(waiting));
+    app.services.write_shared = Some(Arc::new(move |p, b| {
+        if Path::new(p) == first {
+            waiting.lock().unwrap().recv().map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    for path in [&busy, &target] {
+        app.run("file.exportAs", json!({"format": "png", "path": path.to_string_lossy()})).unwrap();
+    }
+    std::fs::hard_link(&source, &target).unwrap();
+    resume.send(()).unwrap();
+    crate::background::wait_all(&mut app);
+    assert!(asks_about(&app, &target) && names_the_loss(&app, &target), "{:?}", open_replace_note(&app));
+    assert_eq!(std::fs::read(&target).unwrap(), b"the original");
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(crate::dialogs::confirm::open_question(&app).is_none() && open_replace_files(&app).is_none(), "{}", app.ui.status);
+    assert_ne!(std::fs::read(&target).unwrap(), b"the original", "{}", app.ui.status);
+}
+
+/// Cancel while the first artboard's file is written ends the export: it doesn't ask about the
+/// second, which leads to the source file by then.
+#[test]
+fn a_canceled_artboard_export_does_not_ask_about_the_source() {
+    let dir = TempDir::new("lossy-exports-canceled");
+    let out = dir.join("out");
+    std::fs::create_dir(&out).unwrap();
+    let p = json!({"format": "png", "useArtboards": true, "path": out.join("Art.png").to_string_lossy()});
+    let mut app = app(true);
+    export(&mut app, "file.exportAs", &p);
+    let files = files_under(&out);
+    let [_, second] = files.as_slice() else { panic!("a file per artboard: {files:?}") };
+    let source = dir.join("source.eps");
+    std::fs::write(&source, b"the original").unwrap();
+    opened_with_losses(&mut app, &source);
+    files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+
+    let (writing, started) = std::sync::mpsc::channel();
+    let (resume, canceled) = std::sync::mpsc::channel::<()>();
+    let (link, original, canceled) = (second.clone(), source.clone(), std::sync::Mutex::new(canceled));
+    app.services.write_shared = Some(Arc::new(move |p, b| {
+        std::fs::write(p, b).map_err(|e| e.to_string())?;
+        std::fs::hard_link(&original, &link).map_err(|e| e.to_string())?;
+        writing.send(()).map_err(|e| e.to_string())?;
+        canceled.lock().unwrap().recv().map_err(|e| e.to_string())
+    }));
+    app.run("file.exportAs", p).unwrap();
+    started.recv().expect("the first file is written");
+    assert_eq!(crate::io::cancel_exports(&mut app)["cancelled"], 1);
+    resume.send(()).unwrap();
+    crate::background::wait_all(&mut app);
+    assert!(open_replace_files(&app).is_none(), "{:?}", open_replace_files(&app));
+    assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+    assert_eq!(std::fs::read(second).unwrap(), b"the original");
+}
+
 /// A request that acknowledges the loss is asked only about the other files that are there, and the
 /// OK of that question writes the source file too.
 #[test]

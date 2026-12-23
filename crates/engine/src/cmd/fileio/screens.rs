@@ -1588,10 +1588,18 @@ impl ScreenExport {
     /// ([`vectorcraft_doc::cancel::progress`]), and a cancel stops it before it encodes or writes
     /// another file. When a file would replace the one the document was read from and reading it
     /// left things out, it makes and writes nothing, unless the params had `acknowledgeLoss` or
-    /// the caller asks about that file itself ([`ScreenExport::keep_for_caller`]).
+    /// the caller asks about that file itself ([`ScreenExport::keep_for_caller`]). A path that comes
+    /// to lead to that file while the export is written stops it before `writer` gets that path.
     pub fn write(mut self, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
         let cmd = self.cmd;
         let hidden = self.hidden.take();
+        let lossy = self.lossy.clone();
+        let writer = &mut |path: &str, bytes: &[u8]| {
+            if let Some(source) = &lossy {
+                check_files_not_lossy_overwrite(source, [path], C)?;
+            }
+            writer(path, bytes)
+        };
         // A refusal names `assets.export` when that command prepared the export, as its reply does.
         let r = self
             .check_not_lossy_overwrite()

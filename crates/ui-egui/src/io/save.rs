@@ -1452,16 +1452,6 @@ fn with_picked_type(path: &str, suggested: &str, picked: Option<&str>, f: &Forma
     with_save_extension(path, g, mode)
 }
 
-/// Write every file of an export (one per artboard, linked images) for the destination `path`.
-/// → the export's own files (without the linked images).
-pub(super) fn write_encoded(write: Writer, doc: &vectorcraft_doc::Document, path: &str, enc: &fileio::Encoded) -> Result<Vec<String>, String> {
-    let named = enc.named(doc, path);
-    for (p, bytes) in &named {
-        write(p, bytes)?;
-    }
-    Ok(named.into_iter().take(enc.files.len()).map(|(p, _)| p).collect())
-}
-
 fn plan(app: &VectorcraftApp, mode: SaveMode, p: &Value) -> Result<SavePlan, String> {
     fileio::save_plan(&app.session, mode, p).map_err(|e| e.to_string())
 }
@@ -1854,6 +1844,12 @@ struct LosingOk {
     any: bool,
 }
 
+/// Whether the OK that runs an export again answered the question what replacing `path`, the file
+/// the document was read from, loses.
+pub(super) fn loss_allowed(app: &VectorcraftApp, path: &str) -> bool {
+    app.saves.replace_losing_ok.files.iter().any(|f| f == path)
+}
+
 impl Losing {
     /// For an export with params `p` of a document whose [`fileio::lossy_source`] is `source`, with
     /// what the OK that runs the export again allowed.
@@ -1867,11 +1863,23 @@ impl Losing {
     /// Whether to ask before the export writes `p`: the source file until a question said what that
     /// loses, any other file as [`replaced_files`] does.
     pub(super) fn asks(&self, exists: Option<&crate::ExistsFn>, path: &str, known: &[String], p: &str) -> bool {
-        if self.source.as_ref().is_some_and(|source| fileio::source_overwrite_losses(source, p).is_some()) {
-            !self.allowed.iter().any(|a| a == p)
-        } else {
-            !replaced_files(exists, path, known, [p]).is_empty()
-        }
+        if self.is_source(p) { !self.allows(p) } else { !replaced_files(exists, path, known, [p]).is_empty() }
+    }
+
+    /// Whether writing `p` would lose what no question allowed to lose. A file of the export may
+    /// have come to lead to the source file since [`Losing::asks`] checked them all.
+    pub(super) fn loses(&self, p: &str) -> bool {
+        self.is_source(p) && !self.allows(p)
+    }
+
+    /// Whether `p` leads to the source file.
+    fn is_source(&self, p: &str) -> bool {
+        self.source.as_ref().is_some_and(|source| fileio::source_overwrite_losses(source, p).is_some())
+    }
+
+    /// Whether the OK of a question that said what replacing `p` loses allowed it.
+    fn allows(&self, p: &str) -> bool {
+        self.allowed.iter().any(|a| a == p)
     }
 
     /// What the question about replacing `files` says of the source file (nothing when it is none of
@@ -1903,17 +1911,30 @@ impl ReplaceAsk {
     /// when it is the `path` the save panel approved: the panel doesn't say what replacing it loses.
     pub(crate) fn for_params(app: &mut VectorcraftApp, path: &str, p: &Value) -> Self {
         let (exists, known) = checks_replaced(app);
+        let source = app.session.active().and_then(|st| fileio::lossy_source(st, p));
+        let losing = Losing::new(app, source, p);
+        let doc = app.session.active().map(|st| (st.uid, st.reverts));
+        Self::with(app, doc, path, exists, known, losing)
+    }
+
+    /// [`ReplaceAsk::for_params`] for an export of the document `doc` (its uid and revert count)
+    /// that has taken what it may replace ([`checks_replaced`]) and lose ([`Losing::new`]).
+    pub(super) fn with(
+        app: &VectorcraftApp,
+        doc: Option<(u64, u64)>,
+        path: &str,
+        exists: Option<crate::ExistsFn>,
+        known: Vec<String>,
+        losing: Losing,
+    ) -> Self {
         let mut allowed = known.clone();
         if !path.is_empty() && !allowed.iter().any(|p| p == path) {
             allowed.push(path.to_string());
         }
-        let source = app.session.active().and_then(|st| fileio::lossy_source(st, p));
-        let losing = Losing::new(app, source, p);
         let (path, asks, creates) = (path.to_string(), losing.clone(), exists.is_some());
         // The source file is asked about without an `exists` service too.
         let check = (exists.is_some() || losing.source.is_some())
             .then(|| -> fileio::ReplaceCheck { Arc::new(move |p: &str| asks.asks(exists.as_ref(), &path, &known, p)) });
-        let doc = app.session.active().map(|st| (st.uid, st.reverts));
         let rules = ReplaceRules { check, allowed, creates };
         Self { rules, doc, scope: ScopeHandle::capture(), automated: app.automation_asked(), losing }
     }

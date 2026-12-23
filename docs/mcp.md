@@ -3953,7 +3953,8 @@ The reply is `{"pending": "replaceFiles"}`. A collision found before writing lea
 they would write is the file the document was read from, and reading it left things out, they are refused before they
 make a folder or write anything, unless `acknowledgeLoss: true` is given. Export for Screens doesn't remember
 `acknowledgeLoss`. In the desktop app, the question about that file says what replacing it loses, and Save for Web and
-CSS export ask it for a file confirmed by the save panel too. `file.package` never writes over that file.
+CSS export ask it for a file confirmed by the save panel too. With `acknowledgeLoss: true`, that file is asked about only
+as any other output file is. `file.package` never writes over that file.
 Screen exports and the Asset Export panel reject outputs that resolve to the same file before writing them.
 Export for Screens remembers settings after a successful write, including a background write; cancellation and write errors keep the last successful settings.
 Replacement confirmation retains prepared artwork and collected package files. OK resumes only unwritten outputs.
@@ -18997,7 +18998,7 @@ an error. Its `warnings` add the PNGs' notes to the CSS's, each once (an image t
 type written in the fallback font…). In the app, `css.copy` copies the CSS and `css.exportFile` writes it through a save panel (the web
 downloads it; it asks before replacing existing output files except the stylesheet confirmed by the save panel, with the reply
 `{"pending": "replaceFiles"}`; it also asks about that stylesheet when it is the file the document was read from and reading
-it left things out) and shows the first note in the status bar, with how many there are; resting the pointer on the
+it left things out, unless `acknowledgeLoss: true` is given) and shows the first note in the status bar, with how many there are; resting the pointer on the
 message lists up to 30 of them, fewer when the list would not fit in the window, with how many were left out.
 
 ```json
