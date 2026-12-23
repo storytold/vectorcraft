@@ -734,7 +734,7 @@ impl Node {
                 craft_geom::union_opt(b, spec.spine.as_ref().and_then(|s| s.bounds()).map(|r| r.inflate(o, o)))
             }
             NodeKind::Envelope { content, .. } => {
-                let o = crate::live::max_outset(content, symbols);
+                let o = crate::live::max_outset_enveloped(content, symbols);
                 self.geometric(symbols).map(|b| b.inflate(o, o))
             }
             NodeKind::Repeat(r) if symbols.is_some_and(SymbolBoxes::measures_exact_geometry) => r.bounds_in_frame(symbols?, Affine::IDENTITY, true),
@@ -775,7 +775,8 @@ impl Node {
                 // keep their length instead of scaling with the type.
                 let path_outset = if self.extras().perspective.is_none() { t.type_path_outset() } else { 0.0 };
                 let char_outset = if self.projection().is_some() { t.outlined_char_paint_outset() } else { t.char_fill_paint_outset() };
-                let object_outset = self.appearance.outset().max(path_outset).max(char_outset);
+                let inline_outset = symbols.map_or(0.0, |s| s.inline_outset(t));
+                let object_outset = self.appearance.outset().max(path_outset).max(char_outset).max(inline_outset);
                 let chars = self.char_stroke_outsets();
                 self.geometric(symbols).map(|b| b.inflate(object_outset.max(chars.x), object_outset.max(chars.y)))
             }
@@ -879,11 +880,11 @@ impl Node {
         }
     }
 
-    /// Scale this node's own strokes and effects by `k`, the mean scale of `a`, when `sc` scales strokes.
+    /// Scale this node's own strokes and effects under `a` as `sc` says ([`Scaling::stroke_factor`]).
     /// A Grid Repeater that resizes only its boundary keeps the size of its copies, and its own
     /// strokes and effects keep theirs, as an area type frame's do when only the frame resizes.
-    fn scale_strokes_and_effects(&mut self, a: Affine, k: Option<f64>, sc: &Scaling) {
-        let Some(k) = k.filter(|_| sc.strokes) else { return };
+    fn scale_strokes_and_effects(&mut self, a: Affine, sc: &Scaling) {
+        let Some(k) = sc.stroke_factor(a) else { return };
         if sc.repeater_extent && matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a)) {
             return;
         }
@@ -921,7 +922,7 @@ impl Node {
             self.pin_gradients();
         }
         let k = Scaling::factor(a);
-        self.scale_strokes_and_effects(a, k, sc);
+        self.scale_strokes_and_effects(a, sc);
         // Only through `DerefMut` when there is something to change: the appearance is shared
         // copy-on-write (`Shared`), and a move must not copy what it leaves as it is.
         if self.appearance.drawing_gradients().next().is_some() {
@@ -1534,7 +1535,6 @@ impl crate::TextObject {
         if self.type_path_paint.is_none() {
             return;
         }
-        let k = Scaling::factor(a);
         // The frame's bounds are measured only when a gradient is pinned to them.
         let pin = !keeps_gradient_fit(a)
             && !(sc.keep_fit_when_flat && flattens(a))
@@ -1544,9 +1544,7 @@ impl crate::TextObject {
         if let Some(b) = frame {
             ap.pin_gradients(b);
         }
-        if let Some(k) = k
-            && sc.strokes
-        {
+        if let Some(k) = sc.stroke_factor(a) {
             ap.scale_strokes(k);
             if let Some(f) = sc.effects {
                 ap.scale_effects(k, f);

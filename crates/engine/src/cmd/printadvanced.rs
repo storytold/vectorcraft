@@ -16,7 +16,8 @@ use vectorcraft_doc::marks::outset;
 use vectorcraft_doc::overprint::{DiscardWhite, clear_overprints, darken_overprints};
 use vectorcraft_doc::symbol_overrides::repaints;
 use vectorcraft_doc::{
-    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes, TextObject, live,
+    CharStyle, Document, ImageBlob, ImageObject, InlineBounds, InlinePlacement, Knockout, LayerColor, MAX_INLINE_DEPTH, Node, NodeKind, SymbolBoxes,
+    TextObject, live,
 };
 use vectorcraft_pdf::{OutputMode, PrintOverprints, PrintSettings};
 use vectorcraft_render::{AntiAlias, RenderOptions, effects};
@@ -516,7 +517,7 @@ impl<'a> CharacterOutlines<'a> {
                 node,
                 rows,
                 |nodes| self.charge(nodes),
-                |art, xf| self.place_inline(art, xf, depth, inline_depth, rows),
+                |art, placement| self.place_inline(art, placement, depth, inline_depth, rows),
             )?,
             NodeKind::SymbolInstance { symbol, xf } => self.place_instance(node, symbol, *xf, depth, inline_depth)?,
             NodeKind::Blend { .. } => {
@@ -556,7 +557,7 @@ impl<'a> CharacterOutlines<'a> {
     fn place_inline(
         &self,
         art: &Node,
-        xf: Affine,
+        placement: InlinePlacement,
         depth: OutlineDepth,
         inline_depth: u32,
         rows: &effects::InstanceRowEffects,
@@ -577,7 +578,7 @@ impl<'a> CharacterOutlines<'a> {
         let depth = OutlineDepth { clip_groups: None, ..depth };
         let mut placed = art.clone();
         placed.visible = true;
-        placed.transform(xf, true);
+        placement.place(&mut placed);
         self.with_row_transfer(depth, inline_depth + 1, |reserve, outline| {
             self.row_effects.transfer_inline(rows, &mut placed, reserve, outline).then_some(())
         })?;

@@ -56,6 +56,7 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     pattern_frame: None,
     keep_fit_when_flat: false,
     repeater_extent: false,
+    stroke_scale: None,
 };
 
 /// The page (`visible`, the file read as its page) and the place of its area in the layers'

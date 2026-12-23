@@ -190,6 +190,23 @@ fn export_writes_the_sheet_and_rasterized_art() {
     assert!(s.execute("css.export", &json!({})).is_err(), "nothing selected: nothing to export");
 }
 
+/// The rule of a rasterized symbol instance is as large as its picture, which holds the stroke
+/// around the symbol's art.
+#[test]
+fn the_box_of_a_rasterized_symbol_instance_is_its_pictures() {
+    let mut s = session();
+    run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 100, "height": 40}));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+    run(&mut s, "stroke.set", json!({"weight": 10}));
+    run(&mut s, "symbol.new", json!({"name": "Box"}));
+    let r = run(&mut s, "css.export", json!({"scope": "all", "rasterize": true}));
+    let png = vectorcraft_format::base64_decode(r["images"][0]["dataBase64"].as_str().unwrap()).unwrap();
+    let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+    assert_eq!((side(16), side(20)), (110, 50));
+    let data = r["data"].as_str().unwrap();
+    assert!(data.contains("width: 110px;") && data.contains("height: 50px;"), "{data}");
+}
+
 #[test]
 fn export_refuses_a_scope_or_path_that_is_not_a_string() {
     let mut s = session();

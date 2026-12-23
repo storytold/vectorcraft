@@ -212,7 +212,7 @@ impl Exporter<'_> {
                 let Some(sym) = self.symbols.symbol(&art.symbol) else { continue };
                 let mut node = (*sym.art).clone();
                 // Strokes scale with the art, as on the canvas.
-                node.transform(source_xf.unwrap_or(t.xf) * ig.xf * doc.symbol_natural_xf(&art.symbol), true);
+                doc.inline_placement(&art.symbol, source_xf.unwrap_or(t.xf) * ig.xf).place(&mut node);
                 if source_xf.is_some() {
                     vectorcraft_doc::placed_document::rebase_mounted_art(&mut node, self.mounted_origin);
                 } else {

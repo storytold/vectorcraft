@@ -1135,12 +1135,23 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// ([`crate::TextObject::char_paint_outset`]): in an envelope they paint at their own weight
 /// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). Strokes on
 /// type frames and baselines also count outside perspective, where the type path draws. With
-/// `symbols`, the outsets in the art of the symbols its instances show count too
-/// ([`crate::symbols::ArtBox::reach`]), those only their overrides show included
-/// ([`crate::SymbolBoxes::shown_art`]), grown by [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
+/// `symbols`, the strokes in inline graphics count ([`crate::SymbolBoxes::inline_outset`]), and so do
+/// the outsets in the art of the symbols its instances show ([`crate::symbols::ArtBox::reach`]), those
+/// only their overrides show included ([`crate::SymbolBoxes::shown_art`]), grown by
+/// [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
 /// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
+    outset_of(nodes, symbols, true)
+}
+
+/// [`max_outset`] of the content of an envelope, which draws its type without the inline graphics.
+pub(crate) fn max_outset_enveloped(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
+    outset_of(nodes, symbols, false)
+}
+
+/// [`max_outset`], with the strokes in the inline graphics of the type in `nodes` when `inlines`.
+fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, inlines: bool) -> f64 {
     let mut o = 0.0f64;
     for n in nodes {
         n.walk_art(&mut |c| {
@@ -1150,6 +1161,7 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
                 if c.extras().perspective.is_none() {
                     o = o.max(t.type_path_outset());
                 }
+                o = o.max(symbols.filter(|_| inlines).map_or(0.0, |s| s.inline_outset(t)));
             }
             if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
                 && let Some(art) = s.art(symbol)
@@ -1169,11 +1181,13 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
 }
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in
-/// any direction ([`crate::TextObject::char_paint_radius`]), those in the art of the symbols its
-/// instances show included, stretched as the instances and the cells of Repeaters place them.
+/// any direction ([`crate::TextObject::char_paint_radius`]), or the strokes in the type's inline
+/// graphics, which also scale with it, past their room ([`crate::SymbolBoxes::inline_outset`]). The
+/// art of the symbols its instances show counts too, stretched as the instances and the cells of
+/// Repeaters place it.
 pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
     match &art.kind {
-        NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()),
+        NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()).max(symbols.inline_outset(t)),
         NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |own| {
             let shown = symbols.shown_art(art, symbol).map_or(0.0, |shown| shown.char_reach);
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)

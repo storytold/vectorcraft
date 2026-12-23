@@ -1196,7 +1196,7 @@ pub(crate) fn plain_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect>
     let b = n.visual_bounds_with(symbols)?;
     let b = match &n.kind {
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
@@ -1296,7 +1296,7 @@ fn own_box(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     }?;
     Some(match &n.kind {
         NodeKind::Text(t) => {
-            let text = craft_geom::union_opt(Some(b), glyphs_box(t, n.appearance.outset()));
+            let text = craft_geom::union_opt(Some(b), glyphs_box(symbols, t, n.appearance.outset()));
             let path = n.type_path_shape().and_then(|p| crate::brush_fx::cull_bounds(symbols, &p));
             craft_geom::union_opt(text, path).unwrap_or(b)
         }
@@ -1355,12 +1355,13 @@ fn placed_live_effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 }
 
 /// The box of type `t`'s glyphs as laid out (its layout bounds, else laid out now), grown by its
-/// characters' strokes, miter spikes included, and by `outset`: on a path they stand above it and
-/// run past its ends, in an area they can hang past its frame, where its own box
-/// ([`Node::visual_bounds_with`]) doesn't.
-fn glyphs_box(t: &vectorcraft_doc::TextObject, outset: f64) -> Option<Rect> {
+/// characters' strokes, miter spikes included, the strokes in its inline graphics
+/// ([`SymbolBoxes::inline_outset`]), and by `outset`: on a path they stand above it and run past its
+/// ends, in an area they can hang past its frame, where its own box ([`Node::visual_bounds_with`])
+/// doesn't.
+fn glyphs_box(symbols: &SymbolBoxes, t: &vectorcraft_doc::TextObject, outset: f64) -> Option<Rect> {
     let b = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
-    let o = outset.max(t.char_paint_reach());
+    let o = outset.max(t.char_paint_reach()).max(symbols.inline_outset(t));
     (b.width() > 0.0 || b.height() > 0.0).then(|| t.xf.transform_rect_bbox(b).inflate(o, o))
 }
 
@@ -1378,7 +1379,7 @@ fn past_box(outer: Option<Rect>, inner: Option<Rect>) -> f64 {
 /// object.
 fn type_reach_past(symbols: &SymbolBoxes, n: &Node) -> f64 {
     let NodeKind::Text(t) = &n.kind else { return 0.0 };
-    let drawn = if n.projection().is_some() { cull_bounds(symbols, n) } else { glyphs_box(t, n.appearance.outset()) };
+    let drawn = if n.projection().is_some() { cull_bounds(symbols, n) } else { glyphs_box(symbols, t, n.appearance.outset()) };
     past_box(drawn, n.visual_bounds_with(symbols))
 }
 
