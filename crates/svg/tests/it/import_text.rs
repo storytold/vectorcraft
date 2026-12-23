@@ -266,6 +266,21 @@ fn language_tags_are_read_as_type_stores_them() {
         ("de--CH", None),
         ("1996", None),
         ("abcdefghi", None),
+        // A name in the language list is not its tag.
+        ("English: UK", None),
+        ("German", None),
+        ("en-GB-oed", Some("en-GB-oed")),
+        // Extended language, script, region, variants, extensions and private use, in that order.
+        ("zh-yue-Hant-HK", Some("zh-yue-Hant-HK")),
+        ("es-419", Some("es-419")),
+        ("sl-rozaj-1994", Some("sl-rozaj-1994")),
+        ("de-a-ab-cd-u-co-phonebk-x-y", Some("de-a-ab-cd-u-co-phonebk-x-y")),
+        ("i-klingon", Some("i-klingon")),
+        ("de-DE-Latn", None),
+        ("de-a", None),
+        ("de-a-b", None),
+        ("de-x", None),
+        ("x", None),
     ] {
         let d = open(&format!(r#"<text y="20" xml:lang="nl">Dutch <tspan xml:lang="{tag}">inner</tspan></text>"#));
         let t = only_text(&d);
