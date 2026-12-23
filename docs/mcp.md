@@ -7529,10 +7529,11 @@ the shape of an earlier merge, also after an original shape has moved.
 
 When a Shaper Group's own Transform effect makes copies, each copy holds the faces and strokes the group draws and
 carries the raster effects listed before that effect, such as Drop Shadow. A group with a fill or stroke of its own and a
-geometry effect listed after the copies keeps one set of raster effects around all of them instead. The group's
-Pathfinder effects combine those faces and strokes and leave the original shapes out. `effect.expandAppearance` on a
-group with a geometry or Pathfinder effect, or with a painted fill or stroke of its own, turns it into an ordinary group
-without its original shapes.
+geometry effect listed after the copies keeps one set of raster effects around all of them instead. So does a group with
+a linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints (also one on a fill
+or stroke of the group's own) or a perspective. The group's Pathfinder effects combine those faces and strokes and leave
+the original shapes out. `effect.expandAppearance` on a group with a geometry or Pathfinder effect, or with a painted
+fill or stroke of its own, turns it into an ordinary group without its original shapes.
 
 ## Intertwine
 
@@ -8477,8 +8478,9 @@ already walks Image Trace. Short agent entry points:
   the shape keeps it, still editable, when it has a painted fill or a painted stroke without a brush, even when
   that row is hidden. Hidden rows stay hidden. When a raster effect such as Drop Shadow is listed before a
   Transform effect of the shape that makes copies, each copy carries that effect and the shape is not kept:
-  the replacement holds one group per copy, with its effects, its painted paths and its brush art. A shape too
-  complex to evaluate
+  the replacement holds one group per copy, with its effects, its painted paths and its brush art. When no brushed
+  stroke paints, for want of a paint or a width, no copies are made: the shape stays editable with all its effects.
+  A shape too complex to evaluate
   is refused with "the compound shape is too complex to expand". A visible, painted brushed stroke of a compound
   shape with any visible Appearance row effect is refused before any artwork, selection or undo history changes;
   turn off those effects or use Expand Appearance first. Hidden effects, hidden or unpainted stroke rows, effects
