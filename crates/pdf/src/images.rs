@@ -755,6 +755,12 @@ pub(crate) fn is_grey(bytes: &[u8]) -> bool {
     recode_header(bytes).is_some_and(|h| !h.color.has_color())
 }
 
+/// Does the image in `bytes` hold samples without alpha, as every JPEG does? Reads only its header;
+/// `false` for one that can't be read.
+pub(crate) fn is_alpha_free(bytes: &[u8]) -> bool {
+    recode_header(bytes).is_some_and(|h| !h.color.has_alpha())
+}
+
 /// Does image `blob` hold see-through pixels, at the depth [`from_decoded`] writes its alpha in?
 /// For recognized headers with alpha, decode within the PDF image budget and release the raster.
 pub(crate) fn is_see_through(blob: &ImageBlob, sixteen_bit: bool) -> bool {

@@ -21,7 +21,7 @@ use super::Piece;
 pub(super) const DEFAULT_TOLERANCE: f64 = 0.03;
 
 /// Pixels darker than this are ink when `threshold` is left out (Image Trace's default).
-const DEFAULT_THRESHOLD: u8 = 128;
+pub(super) const DEFAULT_THRESHOLD: u8 = 128;
 
 /// Specks of ink smaller than this many pixels are merged into the paper: noise, not letters.
 const NOISE: u32 = 2;

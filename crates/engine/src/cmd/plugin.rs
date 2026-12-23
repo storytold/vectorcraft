@@ -115,6 +115,13 @@ pub fn describe(p: &Plugin) -> Value {
                 v["place"] = json!(true);
             }
         }
+        Kind::Tool => {
+            let shown = vectorcraft_tools::plugin_tool::info(p);
+            v["tool"] = json!(shown.map(|t| t.id));
+            v["toolGroup"] = json!(m.tool_group);
+            v["icon"] = json!(shown.map(|t| t.icon));
+            v["cursor"] = json!(m.cursor.as_deref().or_else(|| vectorcraft_plugins::tool::CURSORS.first().copied()));
+        }
         Kind::Filter | Kind::Generator | Kind::Panel => {}
     }
     if m.budget == Budget::Heavy {
@@ -309,6 +316,13 @@ impl FilterRun {
                 return Err(bad(C, format!("`{}` is a generator: draw its art with plugin.generate {{\"id\": \"{}\"}}", m.id, m.id)));
             }
             Kind::Panel => return Err(bad(C, format!("`{}` is a panel: send it its events with plugin.panelEvent", m.id))),
+            Kind::Tool => {
+                let tool = vectorcraft_tools::plugin_tool::tool_id(&m.id);
+                return Err(bad(
+                    C,
+                    format!("`{}` is a tool: choose it with tool.select {{\"tool\": \"{tool}\"}} and draw with it on the canvas", m.id),
+                ));
+            }
         }
         Self::prepare_with(s, plugin, None, C, p)
     }
@@ -699,7 +713,7 @@ impl FilterRun {
 }
 
 /// Whether layer lists `a` and `b` hold the same art: a layer that is shared is not compared again.
-fn same_art(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
+pub(super) fn same_art(a: &[Arc<Node>], b: &[Arc<Node>]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| Arc::ptr_eq(x, y) || x == y)
 }
 
@@ -1891,6 +1905,7 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
     }
     drop(turn);
     s.plugins_changed_for_events();
+    end_plugin_tool(s, installed.id())?;
     let mut v = describe_installed(&installed);
     if !unknown.is_empty() {
         v["unknownCommands"] = json!(unknown);
@@ -2354,8 +2369,28 @@ fn start_folder(s: &Session, folder: &str, record: Option<u64>) -> FolderPending
 
 /// [`start_folder`] for the one file `only` of `folder` when it is given, without listing the
 /// folder ([`registry::FolderLoad::list_file`]).
+///
+/// The Additional Plug-ins Folder, when a caller confined to automation roots chose it, loads only
+/// the files inside it, whoever loads it and however `folder` names it: at startup, when the person
+/// loads it again, and under roots that hold more than the folder. Under roots the saved folder is
+/// looked up only inside them ([`crate::ConfinedFolder::roots_within`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>, record: Option<u64>) -> FolderPending {
+    let saved = s.prefs.plugins_folder_confined.as_ref();
+    let roots = match crate::file_access::current() {
+        None => saved.and_then(|c| c.roots_for(folder)),
+        Some(here) => match here.check_resolved(folder, crate::file_access::Access::Read) {
+            Ok(given) => saved.and_then(|c| c.roots_within(folder, &given, &here)).map(|chosen| chosen.intersect(&here)),
+            // Roots that refuse the folder itself refuse it in their own words.
+            Err(_) => return start_folder_files_here(s, folder, only, record),
+        },
+    };
+    crate::file_access::confine(roots.as_ref(), || start_folder_files_here(s, folder, only, record))
+}
+
+/// [`start_folder_files`] in the scope in force on this thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_folder_files_here(s: &Session, folder: &str, only: Option<&std::path::Path>, record: Option<u64>) -> FolderPending {
     let pending =
         |load| FolderPending { folder: folder.to_string(), store: s.plugin_dir.clone(), record, reload: false, load: Some(load), canceled: false };
     if let Err(e) = crate::file_access::check_read(folder) {
@@ -3008,7 +3043,24 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.plugins_changed_for_events();
     s.panel_states.remove(id);
+    end_plugin_tool(s, id)?;
     Ok(json!({"removed": id}))
+}
+
+/// Ends what the tool of plug-in `id` was doing when it is the active tool, or the one behind a
+/// selection tool that Cmd lends, after the plug-in was removed or installed again. Its gesture keeps
+/// nothing, and the Selection tool is chosen when the plug-in adds no tool now.
+fn end_plugin_tool(s: &mut Session, id: &str) -> Result<()> {
+    let tool = s.lender.as_deref().map_or_else(|| s.tool_id(), |lender| lender.id());
+    if vectorcraft_tools::plugin_tool::plugin_id(tool) != Some(id) {
+        return Ok(());
+    }
+    if vectorcraft_tools::tool_info(tool).is_none() {
+        s.switch_tool("selection", s.last_view)?;
+    } else if s.plugin_tool_gesture() {
+        s.drop_plugin_tool_gesture();
+    }
+    Ok(())
 }
 
 /// `plugin.clearCache`: empties the cache of plug-in `id`, else of every installed plug-in →
@@ -3066,7 +3118,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plug-ins",
             [],
             None,
-            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), deleteInputs?: [\"type\"|\"image\"|\"symbolInstance\"] (typed input kinds a filter may explicitly delete), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
+            "{} → {plugins: [{id, name, version, kind: \"filter\"|\"effect\"|\"exporter\"|\"importer\"|\"generator\"|\"panel\"|\"tool\" (a generator draws art from its parameters, see plugin.generate; a panel has a panel of its own, see plugin.panelEvent; a tool adds a tool for the canvas), author, description, params (doc), paramsSchema, effect? (the effect id of a live effect: plugin.<id>), format? and extensions? (an exporter's or importer's format id, plugin.<id>, for document.export or document.open's importer, and its file extensions), place?: true (an importer whose files file.place also reads, see file.place's importer), outputKinds?: [\"type\"|\"image\"|\"layer\"|\"artboard\"] (what an importer at API level 4 returns besides paths, see docs/plugins.md), tool?, toolGroup?, icon? and cursor? (a tool's id, plugin.<id>, for tool.select and tool.setOption, the first tool of the toolbar group it joins, its toolbar icon and its pointer over the canvas), budget?: \"heavy\" (a filter that may compute for longer, see plugin.install's allowHeavy), inputs?: [\"type\"|\"image\"|\"symbolInstance\"] (the objects besides paths a filter reads, see plugin.run), writes?: [\"type\"|\"image\"|\"symbolInstance\"] (the kinds among inputs a filter may change, see plugin.run), deleteInputs?: [\"type\"|\"image\"|\"symbolInstance\"] (typed input kinds a filter may explicitly delete), context?: [\"settings\"|\"artboards\"|\"layers\"|\"swatches\"] (the parts of the active document a filter's runs and its or a live effect's commands are given in _context.document, with or without a selection, see docs/plugins.md), size, source, permissions: [name] (what it may do: the ones its manifest lists, else the ones its kind implies; progress: it may report its progress, see Cancel and write log lines; settings: it may keep settings of its own; cache: it may keep a cache of its own; commands: a filter may run the commands its commandAllowlist names, see docs/plugins.md; events: it reacts to the events it names, see events), commandAllowlist?: [command id] (the commands a filter with the commands permission may run while it runs, with vc_call), hash (the module's SHA-256), api (the plug-in API level it was built for, 1 to 9), runtime?: \"js\" and script?: its .js file name (a JavaScript filter, see docs/plugins.md), paintOutput?: true (a live effect whose pieces have paints of their own, see docs/plugins.md), appearanceOutput?: true (a live effect whose pieces, fills and strokes may also have opacity, a blending mode and effects), events?: [\"selection.changed\"|\"document.opened\"|\"document.saved\"|\"layer.changed\"|\"document.changed\"|\"document.activated\"|\"document.closed\"] (the events its vc_event handler is given after each change of that kind, see docs/plugins.md), cacheBytes (the bytes its cache holds; see plugin.clearCache), commands?: [{id, command (its command id, plugin.<id>.<command id>, which runs it), label, params (doc), paramsSchema, menu?: {path?: [menu label], after?: item label (escaped), placed?: false (it stays in its plug-in's submenu: its label reads like a built-in item or submenu of that menu or another plug-in command placed there), context?: [{menu: \"canvas\"|\"layers\", when?: \"selection\"|\"oneObject\"|\"typeObject\"|\"layerRow\"}] (the context menus that also list it)} (the menu its manifest places it in, see docs/plugins.md)}] (the menu commands a filter or live effect adds)}], folder: the Additional Plug-ins Folder load report {folder, loaded, failed: [{file, error}], leftOut} | null (under automation read roots, a folder outside them is null, and a failed file and a plug-in's source outside them are named by their file name), failed: [{file, error, from: \"store\"|\"folder\"}] (the plug-in files that didn't load in this process and that plugin.retry loads again: those of the plug-in store that didn't install, until they install or the store is loaded again, then those of the folder report's failed, without the disabled ones and ones skipped because another install or removal of their id came first), safeMode: bool (no plug-in loads or runs, see plugin.safeMode), disabled: [{id, file, name, label}] (turned off for the next launch, see plugin.setEnabled)}",
             always,
             list
         ),
