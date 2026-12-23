@@ -59,7 +59,6 @@ impl Document {
             canvas,
             artboards,
             layers: _,
-            action_studio,
             swatches,
             swatch_groups,
             graphic_styles,
@@ -143,7 +142,6 @@ impl Document {
             && *normal_char_default_color == other.normal_char_default_color
             && *canvas == other.canvas
             && *artboards == other.artboards
-            && *action_studio == other.action_studio
             && *swatches == other.swatches
             && *swatch_groups == other.swatch_groups
             && *graphic_styles == other.graphic_styles
@@ -313,7 +311,6 @@ impl Document {
                 guide_label: None,
             }],
             layers: vec![],
-            action_studio: crate::ActionStudio::default(),
             swatches: swatches.into(),
             swatch_groups: swatch_groups.into(),
             graphic_styles: default_graphic_styles(mode).into(),

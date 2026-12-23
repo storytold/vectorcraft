@@ -804,8 +804,7 @@ impl Session {
         if self.replaying || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
             return None;
         }
-        // A PDF password is never recorded: a locked entry is saved with the
-        // document, and an action does not keep PDF passwords either.
+        // A PDF password is never recorded: an action does not keep PDF passwords either.
         if Self::has_pdf_password(params) {
             return None;
         }

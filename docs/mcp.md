@@ -25934,9 +25934,9 @@ that length.
 
 The Action Studio panel records eligible journaled commands run on the active document (including direct `command.batch` runs, excluding PDF passwords, `text.editRange`, `object.setLiveShape`, `path.appendAnchor`, `path.curvature`, `path.curvatureEdit`, `path.split`, selection commands, `file.new`, `edit.undo`, `edit.redo`, `print.setup`, `file.print`, `paint.toggleActive`, and `*.options` / `*.objectOptions` / `*.settings`) into a per-document list of entries and groups. Recording starts paused unless the `actionStudioAutoRecord` preference (**Record on Start**) is enabled.
 
-- `actionStudio.list {}` → `{actionStudio}`: the active document's entries, groups, `limit`, `recordingPaused` and `persistLocked`.
+- `actionStudio.list {}` → `{actionStudio}`: the active document's entries, groups, `limit` and `recordingPaused`.
 - `actionStudio.rename {id, name}` → `{id, name}`: rename an entry or group (trimmed, non-empty).
-- `actionStudio.setLock {id, lock: none|history|full}` → `{id, lock}`: `history` protects from automatic history-limit eviction and persists when enabled; `full` also protects from clearing and manual deletion, moves, grouping and parameter edits.
+- `actionStudio.setLock {id, lock: none|history|full}` → `{id, lock}`: `history` protects from automatic history-limit eviction; `full` also protects from clearing and manual deletion, moves, grouping and parameter edits.
 - `actionStudio.setPauseType {id, paused?}` → `{id, paused}`: pause or resume recording commands of an entry's command type. If multiple entries of the same command type are paused, every pause flag for that type must be cleared (or run `actionStudio.clearPauseTypes`) before recording resumes for that type.
 - `actionStudio.clearPauseTypes {}` → `{cleared: true}`: resume recording every command type.
 - `actionStudio.delete {id}` → `{deleted}`: delete an entry or group (refuses items protected by `full` lock).
@@ -25948,7 +25948,6 @@ The Action Studio panel records eligible journaled commands run on the active do
 - `actionStudio.steps {id}` → `{name, steps}`: the flattened playback steps (`origin` on rotations and SVG filter origins are converted to/from object-relative `originRel`, and explicit effect `ids`/`id` are stripped so playback targets the current selection).
 - `actionStudio.setRecording {paused?}` → `{recordingPaused}`: pause or resume recording.
 - `actionStudio.setLimit {limit}` → `{limit}`: set the history limit (`0..=100000`).
-- `actionStudio.setPersistLocked {persist?}` → `{persistLocked}`: persist locked items with the document.
 - `actionStudio.setHotkey {id, hotkey?}` → `{id, hotkey}`: assign or clear a function key (`F2`, `F3`, `F4`, `F9`, `F10`, `F11`, `F12`; default shortcuts `F1` and `F5`..=`F8` are rejected).
 - `actionStudio.setParams {id, params}` → `{id}`: replace an entry's stored params in place (PDF passwords and `full`-locked entries are refused).
 

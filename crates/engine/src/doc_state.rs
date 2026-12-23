@@ -199,8 +199,7 @@ pub struct DocState {
     /// check of this document skips. Kept while the document is open: not saved, not undoable.
     pub spelling_ignored: std::collections::BTreeSet<String>,
     /// The document's Action Studio list: the commands recorded as they run, with the panel's
-    /// groups and locks. Kept while the document is open; only its saved form (locked
-    /// entries, when the persist setting allows) is written with the document. Not undoable.
+    /// groups and locks. Kept while the document is open: not saved, not undoable.
     pub action_studio: vectorcraft_doc::ActionStudio,
     /// View → Show Transparency Grid, per document (saved view state, not undoable).
     pub transparency_grid: bool,
@@ -645,8 +644,7 @@ impl DocState {
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
-        let mut action_studio = std::mem::take(&mut doc.action_studio);
-        action_studio.normalize();
+        let action_studio = vectorcraft_doc::ActionStudio::default();
         let transparency_grid = std::mem::take(&mut doc.transparency_grid);
         let saved_open = doc.layers_open.take();
         let layers_open = OpenRows::new(&doc, saved_open);

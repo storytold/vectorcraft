@@ -203,11 +203,7 @@ fn a_pdf_password_is_never_recorded() {
     assert_eq!(commands(&mut s).len(), before, "a password-bearing export is not recorded");
     s.record_action_studio("document.exportPdf", &json!({ "security": { "printing": "high" } }));
     assert_eq!(commands(&mut s).len(), before + 1, "an export without passwords is recorded");
-    // And so nothing with a password can reach the saved form.
-    let rect = entry_id(&mut s, "document.exportPdf");
-    s.execute("actionStudio.setLock", &json!({ "id": rect, "lock": "full" })).unwrap();
-    s.execute("actionStudio.setPersistLocked", &json!({ "persist": true })).unwrap();
-    let saved = serde_json::to_string(&s.active().unwrap().action_studio.saved_form()).unwrap();
+    let saved = serde_json::to_string(&list(&mut s)).unwrap();
     assert!(!saved.contains("secret") && !saved.contains("owner"), "{saved}");
 }
 
@@ -254,29 +250,6 @@ fn taking_back_a_provisional_entry_restores_the_limit_eviction() {
     assert!(s.take_back_journaled(at, "shape.rectangle").is_some());
     let live = list(&mut s);
     assert_eq!(live["nodes"][0]["params"]["x"], 20, "canceling brings the evicted entry back");
-}
-
-#[test]
-fn locked_entries_survive_a_document_round_trip_when_persisting() {
-    let mut s = session_with_doc();
-    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 60, "height": 60 })).unwrap();
-    s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
-    let rect = entry_id(&mut s, "shape.rectangle");
-    s.execute("actionStudio.setLock", &json!({ "id": rect, "lock": "history" })).unwrap();
-    // Persist off: the saved form holds nothing.
-    let saved = s.active().unwrap().action_studio.saved_form();
-    assert!(saved.nodes.is_empty());
-    s.execute("actionStudio.setPersistLocked", &json!({ "persist": true })).unwrap();
-    let saved = s.active().unwrap().action_studio.saved_form();
-    assert_eq!(saved.entry_count(), 1, "only the locked entry is saved");
-    // Through a document: written into it, read back into a fresh DocState.
-    let mut doc = (*s.active().unwrap().doc).clone();
-    doc.action_studio = saved;
-    let text = serde_json::to_string(&doc).unwrap();
-    let read: vectorcraft_doc::Document = serde_json::from_str(&text).unwrap();
-    let state = DocState::new(read, None);
-    assert_eq!(state.action_studio.entry_count(), 1);
-    assert_eq!(state.action_studio.find_entry(rect).map(|e| e.command.as_str()), Some("shape.rectangle"));
 }
 
 #[test]
@@ -331,7 +304,6 @@ fn non_boolean_switches_and_out_of_range_counts_are_rejected() {
         assert!(s.execute("actionStudio.setPauseType", &json!({ "id": rect, "paused": bad })).is_err());
         assert!(s.execute("actionStudio.setCollapsed", &json!({ "id": group, "collapsed": bad })).is_err());
         assert!(s.execute("actionStudio.setRecording", &json!({ "paused": bad })).is_err());
-        assert!(s.execute("actionStudio.setPersistLocked", &json!({ "persist": bad })).is_err());
     }
     assert!(s.execute("actionStudio.setLimit", &json!({ "limit": vectorcraft_doc::ActionStudio::MAX_LIMIT + 1 })).is_err());
     assert!(s.execute("actionStudio.setLimit", &json!({ "limit": u64::MAX })).is_err());
@@ -355,14 +327,13 @@ fn setting_a_hotkey_clears_the_previous_owner_and_normalizes_on_load() {
         assert!(s.execute("actionStudio.setHotkey", &json!({ "id": fill, "hotkey": reserved })).is_err(), "{reserved} must be rejected");
     }
 
-    // Simulate a loaded document with an over-limit value and duplicate hotkeys/ids.
-    let mut doc = (*s.active().unwrap().doc).clone();
-    doc.action_studio = s.active().unwrap().action_studio.clone();
-    doc.action_studio.limit = vectorcraft_doc::ActionStudio::MAX_LIMIT + 99;
-    doc.action_studio.next_id = 1;
-    let state = DocState::new(doc, None);
-    assert_eq!(state.action_studio.limit, vectorcraft_doc::ActionStudio::MAX_LIMIT);
-    assert!(state.action_studio.next_id > fill);
+    // Normalize clamps an over-limit value and advances next_id past existing ids.
+    let mut normalized = s.active().unwrap().action_studio.clone();
+    normalized.limit = vectorcraft_doc::ActionStudio::MAX_LIMIT + 99;
+    normalized.next_id = 1;
+    normalized.normalize();
+    assert_eq!(normalized.limit, vectorcraft_doc::ActionStudio::MAX_LIMIT);
+    assert!(normalized.next_id > fill);
 }
 
 #[test]

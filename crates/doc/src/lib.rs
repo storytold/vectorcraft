@@ -330,11 +330,6 @@ pub struct Document {
     pub artboards: Vec<Artboard>,
     /// Top-level layers, bottom first.
     pub layers: Vec<Arc<Node>>,
-    /// The document's saved Action Studio list (locked entries only, and only when the
-    /// persist setting allows). The working list lives with the session, not in this form.
-    /// Older files name it `live_action`.
-    #[serde(default, alias = "live_action", skip_serializing_if = "ActionStudio::is_empty")]
-    pub action_studio: ActionStudio,
     // The document-wide resources below are [`Shared`]: an edit copies the document (copy-on-write)
     // and the undo history keeps every version, so what an edit doesn't change stays one copy.
     // Reads, writes and the saved form are those of the value itself.

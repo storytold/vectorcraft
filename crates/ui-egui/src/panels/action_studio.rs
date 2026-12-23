@@ -1335,7 +1335,6 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
         PanelRow::Separator,
         PanelRow::Command(CommandRef::new("ui.actionStudio.pauseRecording")),
         PanelRow::Command(CommandRef::new("ui.actionStudio.recordOnStart")),
-        PanelRow::Command(CommandRef::new("ui.actionStudio.persistLocked")),
         PanelRow::Command(CommandRef::new("ui.actionStudio.playSelected")),
     ]
 }
@@ -1353,10 +1352,6 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(
         CommandRef::new("ui.actionStudio.recordOnStart"),
         state(tl!("Record on Start"), true).checked(app.session.prefs.action_studio_auto_record),
-    );
-    states.set(
-        CommandRef::new("ui.actionStudio.persistLocked"),
-        state(tl!("Persist Locked Entries"), live.is_some()).checked(live.is_some_and(|l| l.persist_locked)),
     );
     states.set(
         CommandRef::new("ui.actionStudio.playSelected"),
@@ -1379,10 +1374,6 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
         "ui.actionStudio.recordOnStart" => {
             let on = app.session.prefs.action_studio_auto_record;
             Some(app.run("prefs.set", json!({ "key": "actionStudioAutoRecord", "value": !on })))
-        }
-        "ui.actionStudio.persistLocked" => {
-            let on = app.session.active().is_some_and(|st| st.action_studio.persist_locked);
-            Some(app.run("actionStudio.setPersistLocked", json!({ "persist": !on })))
         }
         "ui.actionStudio.playSelected" => {
             let active = app.session.active()?;

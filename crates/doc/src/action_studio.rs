@@ -1,7 +1,7 @@
 //! Action Studio: the list of commands a document's Action Studio panel records as they run,
-//! with groups, locks and a history limit. The working list lives with the session
-//! ([`Document::action_studio`] holds only its saved form); everything here is plain data and
-//! list operations, so the rules are testable without a session.
+//! with groups, locks and a history limit. The list lives with the session and is not saved
+//! with the document; everything here is plain data and list operations, so the rules are
+//! testable without a session.
 
 use serde::{Deserialize, Serialize};
 
@@ -13,8 +13,8 @@ pub enum Lock {
     /// No lock: the item can be deleted, rearranged and removed by the history limit.
     #[default]
     None,
-    /// History lock: the list keeps the item when it is full (and saves it when persisting),
-    /// while manual deletion, rearrangement, grouping and editing remain allowed.
+    /// History lock: the list keeps the item when it is full, while manual deletion,
+    /// rearrangement, grouping and editing remain allowed.
     History,
     /// Lock: everything a history lock does, plus protection from clearing and manual
     /// deletion, rearrangement, grouping and parameter edits.
@@ -22,9 +22,8 @@ pub enum Lock {
 }
 
 impl Lock {
-    /// Whether an item with this lock survives the history limit and manual changes
-    /// (deletion, rearrangement, grouping): either lock protects it from automatic
-    /// eviction (and keeps it in the saved form) and from manual changes.
+    /// Whether an item with this lock survives the history limit: either lock protects it
+    /// from automatic eviction.
     pub fn survives_limit(self) -> bool {
         self != Lock::None
     }
@@ -131,10 +130,6 @@ pub struct ActionStudio {
     /// Recording is paused: new commands are not recorded.
     #[serde(default)]
     pub recording_paused: bool,
-    /// Whether locked entries are saved with the document and appear when it is
-    /// reopened, rather than being cleared when the file is closed.
-    #[serde(default)]
-    pub persist_locked: bool,
 }
 
 fn default_next_id() -> u64 {
@@ -149,7 +144,7 @@ impl Default for ActionStudio {
     fn default() -> Self {
         // Recording starts paused: the user resumes it from the panel when they want a
         // list. (`is_empty` treats this as the default, so a fresh document saves nothing.)
-        Self { nodes: Vec::new(), next_id: default_next_id(), limit: default_limit(), recording_paused: true, persist_locked: false }
+        Self { nodes: Vec::new(), next_id: default_next_id(), limit: default_limit(), recording_paused: true }
     }
 }
 
@@ -243,12 +238,9 @@ impl ActionStudio {
         }
         self.next_id = next_id;
     }
-    /// Whether nothing would be saved for this list: no entries, and no setting that
-    /// differs from the defaults (a changed limit or persist choice is saved even when
-    /// every entry went, so a reopened document keeps it). Paused recording is the
-    /// default, so a fresh document saves nothing.
+    /// Whether the list holds no entries and only default settings.
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.limit == default_limit() && !self.persist_locked && self.recording_paused
+        self.nodes.is_empty() && self.limit == default_limit() && self.recording_paused
     }
 
     /// Whether recording a command of this type is paused by any entry's ticked field.
@@ -795,28 +787,6 @@ impl ActionStudio {
             None => Vec::new(),
         }
     }
-
-    /// The form saved with the document: only locked entries (and the groups holding
-    /// them) when the persist setting allows, otherwise an empty list. Settings carry over.
-    pub fn saved_form(&self) -> ActionStudio {
-        let mut saved = self.clone();
-        if !self.persist_locked {
-            saved.nodes.clear();
-            return saved;
-        }
-        saved.nodes.retain(|node| match node {
-            LiveNode::Entry(e) => e.lock.survives_limit(),
-            LiveNode::Group(g) => g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()),
-        });
-        for node in &mut saved.nodes {
-            if let LiveNode::Group(g) = node
-                && !g.lock.survives_limit()
-            {
-                g.children.retain(|e| e.lock.survives_limit());
-            }
-        }
-        saved
-    }
 }
 
 #[cfg(test)]
@@ -1070,7 +1040,6 @@ mod tests {
             next_id: 1,
             limit: ActionStudio::MAX_LIMIT + 50,
             recording_paused: false,
-            persist_locked: false,
         };
         live.normalize();
         assert_eq!(live.limit, ActionStudio::MAX_LIMIT);
@@ -1137,17 +1106,6 @@ mod tests {
         live.set_lock(kept, Lock::Full);
         assert_eq!(live.record("b".into(), "b".into(), serde_json::json!({})), None);
         assert_eq!(commands(&live), ["a"]);
-    }
-
-    #[test]
-    fn saved_form_keeps_only_locked_entries_when_persisting() {
-        let mut live = recorded(&["a", "b"]);
-        let a = live.nodes[0].id();
-        live.set_lock(a, Lock::History);
-        assert!(live.saved_form().nodes.is_empty(), "persist off saves nothing");
-        live.persist_locked = true;
-        let saved = live.saved_form();
-        assert_eq!(commands(&saved), ["a"]);
     }
 
     #[test]

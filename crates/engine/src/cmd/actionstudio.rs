@@ -1,8 +1,7 @@
 //! Action Studio: the active document's list of commands recorded as they run, shown by the
 //! Action Studio panel ([`vectorcraft_doc::ActionStudio`]). The list lives with the session, is
-//! not an undo step and does not change the document; only locked entries are saved with
-//! it, when the persist setting allows. These commands are not journaled: an action or a
-//! replay naming entries by id would name another document's list.
+//! not an undo step, and is not saved with the document. These commands are not journaled: an
+//! action or a replay naming entries by id would name another document's list.
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Lock;
@@ -17,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Action Studio List",
             [],
             None,
-            "{} the active document's Action Studio list and its settings: the recorded entries and groups in order (each entry: {id, name, command, params, lock: none|history|full, pauseType, hotkey?}; each group: {id, name, lock, collapsed, hotkey?, children}), plus {limit, recordingPaused, persistLocked} → {actionStudio}",
+            "{} the active document's Action Studio list and its settings: the recorded entries and groups in order (each entry: {id, name, command, params, lock: none|history|full, pauseType, hotkey?}; each group: {id, name, lock, collapsed, hotkey?, children}), plus {limit, recordingPaused} → {actionStudio}",
             has_doc,
             list
         ),
@@ -35,7 +34,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Lock",
             [],
             None,
-            "{id: an entry's or a group's id, lock: none|history|full} set the item's lock: none leaves it removable; history keeps it when the list is full and saves it with the document while the persist setting is on, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing and manual changes. An unknown id or lock is an error → {id, lock}",
+            "{id: an entry's or a group's id, lock: none|history|full} set the item's lock: none leaves it removable; history keeps it when the list is full, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing and manual changes. An unknown id or lock is an error → {id, lock}",
             has_doc,
             set_lock
         ),
@@ -137,15 +136,6 @@ pub fn specs() -> Vec<CommandSpec> {
             "{limit: a count of entries (0..=100000; 0 keeps none)} set the history limit: at most this many entries are kept, the oldest removable ones going first; locked entries stay. A negative, out-of-range or non-numeric limit is an error → {limit}",
             has_doc,
             set_limit
-        ),
-        cmd!(
-            query "actionStudio.setPersistLocked",
-            "Persist Locked Action Studio Entries",
-            [],
-            None,
-            "{persist?: bool (default true)} whether locked entries are saved with the document and appear when it is reopened, instead of being cleared when the file is closed → {persistLocked}",
-            has_doc,
-            set_persist_locked
         ),
         cmd!(
             query "actionStudio.setHotkey",
@@ -559,13 +549,6 @@ fn set_limit(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(C, format!("`limit` must be a count between 0 and {}", vectorcraft_doc::ActionStudio::MAX_LIMIT)))?;
     live(s, C)?.set_limit(limit);
     Ok(json!({ "limit": limit }))
-}
-
-fn set_persist_locked(s: &mut Session, p: &Value) -> Result<Value> {
-    const C: &str = "actionStudio.setPersistLocked";
-    let persist = switch_or(p, "persist", true, C)?;
-    live(s, C)?.persist_locked = persist;
-    Ok(json!({ "persistLocked": persist }))
 }
 
 /// Validate and normalize an Action Studio function key (`F2`..=`F12`, rejecting default
