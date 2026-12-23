@@ -637,9 +637,10 @@ fn inks(h: &Header<'_>, cmyk: &impl Fn([f32; 4]) -> [f32; 3]) -> Vec<Ink> {
     let find = |id| resource(h.resources, id).ok().flatten();
     let [versioned, older] = DISPLAY_INFO.map(find);
     let records: Vec<_> = match (versioned, older) {
-        // Some writers pad the records after the version as the older form does.
-        (Some(data), _) => match data.get(4..).filter(|body| body.len() == h.channels * 14) {
-            Some(body) => display_info(body, false).collect(),
+        // Some writers pad the records after the version as the older form does, also when they
+        // describe fewer channels than the document has.
+        (Some(data), _) => match data.get(4..).filter(|b| b.len() == h.channels * 14 || (b.len() % 14 == 0 && b.len() % 13 != 0)) {
+            Some(body) => display_info(body, false).take(h.channels).collect(),
             None => display_info(data, true).take(h.channels).collect(),
         },
         (None, Some(data)) => display_info(data, false).take(h.channels).collect(),

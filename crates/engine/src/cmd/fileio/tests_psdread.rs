@@ -339,6 +339,10 @@ fn multichannel_saved_selections_stay_out_and_undescribed_channels_are_black_ink
     assert_eq!(pixels(&multichannel(&[], &[&[128], &[128]])), gray(64));
     // Display information that is cut short leaves the channels after it black inks.
     assert_eq!(pixels(&multichannel(&display_info(&[CYAN]), &[&[255], &[64]])), gray(64));
+    // The same with padded records.
+    let padded = [&1u32.to_be_bytes()[..], &display_records(&[CYAN, MAGENTA], 1)].concat();
+    let info = resource(1077, b"", &padded);
+    assert_eq!(pixels(&multichannel(&info, &[&[255], &[0], &[255]])), [[255, 0, 255, 255]]);
 }
 
 #[test]
