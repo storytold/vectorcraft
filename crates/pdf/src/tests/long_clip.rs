@@ -572,8 +572,14 @@ fn a_long_stroke_inside_or_outside_its_path_is_clipped_in_parts() {
 fn the_pieces_of_a_long_dashed_line_start_where_its_dashes_are() {
     let dash = Dash { pattern: vec![7.0, 4.0], offset: 0.0, align_corners: false };
     let pdf = pdf(&painted(lines(true), stroke(0.1, |st| st.dash = Some(dash))));
-    let tokens: Vec<&str> = pdf.split_ascii_whitespace().collect();
-    let offsets: Vec<f64> = tokens.windows(2).filter(|t| t[1] == "d").filter_map(|t| t[0].parse().ok()).collect();
+    // `[7 4]0 d`: no space has to follow the bracket.
+    let offset = |rest: &str| {
+        let mut operands = rest.split_ascii_whitespace();
+        let offset = operands.next().unwrap().parse().unwrap();
+        assert_eq!(operands.next(), Some("d"), "after {offset}");
+        offset
+    };
+    let offsets: Vec<f64> = pdf.split("[7 4]").skip(1).map(offset).collect();
     assert!(offsets.len() > 1 && offsets[0] == 0.0, "{offsets:?}");
     assert!(offsets[1..].iter().all(|o| (0.0..11.0).contains(o)) && offsets[1..].iter().any(|o| *o > 0.0), "{offsets:?}");
     assert_eq!(outlines(&pdf).too_long(), 0);
