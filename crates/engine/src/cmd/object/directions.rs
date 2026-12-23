@@ -28,15 +28,16 @@ pub(super) fn reversals(units: &[Vec<&SubPath>]) -> Vec<bool> {
     contours.sort_by(|a, b| b.area.abs().total_cmp(&a.area.abs()));
     let boxes = Boxes::new(contours.iter().map(|c| c.bounds).enumerate().collect());
     let mut links = Links::new(units.len());
-    // How often the contours around the area directly inside each one go around it, clockwise ones
-    // less the others, when its own unit is not reversed.
+    // How often the contours that each one lies in go around it, clockwise ones less the others,
+    // when its own unit is not reversed.
     let mut windings: Vec<i64> = Vec::with_capacity(contours.len());
     // The contours in no filled area, each with the one whose hole it is in, if any.
     let mut free: Vec<(Option<usize>, usize)> = vec![];
     for (k, c) in contours.iter().enumerate() {
         let container = boxes.last_before(k, |b| within(c.bounds, b), |j| c.lies_in(&contours[j]));
-        let mut around = 0;
-        if let Some(j) = container.filter(|&j| windings[j] != 0) {
+        // A container that crosses itself can go around this one the other way than its area says.
+        let mut around = container.map_or(0, |j| windings[j] + c.winding_in(&contours[j]));
+        if let Some(j) = container.filter(|_| around != 0) {
             let other = &contours[j];
             // Where a larger contour of this one's unit goes around it and crosses the container,
             // as a ring's outside does when only its hole is in the container, that crossing
@@ -47,13 +48,15 @@ pub(super) fn reversals(units: &[Vec<&SubPath>]) -> Vec<bool> {
             };
             let outer = (other.unit != c.unit && units[c.unit].len() > 1).then(|| boxes.last_before(j, |b| within(c.bounds, b), own)).flatten();
             let turn = outer.map_or(c.turn(), |i| contours[i].turn());
-            links.oppose((c.unit, turn), (other.unit, windings[j]));
-            around = if links.find(c.unit).1 == links.find(other.unit).1 { windings[j] } else { -windings[j] };
+            links.oppose((c.unit, turn), (other.unit, around));
+            if links.find(c.unit).1 != links.find(other.unit).1 {
+                around = -around;
+            }
             around += outer.map_or(0, |i| contours[i].turn());
         } else {
             free.push((container, k));
         }
-        windings.push(around + c.turn());
+        windings.push(around);
     }
     // The outermost contours first, then those in each hole, in paint order.
     free.sort_by_key(|&(hole, k)| (hole, contours[k].unit));
@@ -201,8 +204,22 @@ impl<'a> Contour<'a> {
         if self.area > 0.0 { 1 } else { -1 }
     }
 
+    /// How often `other`, which this contour lies in, goes around it.
+    fn winding_in(&self, other: &Self) -> i64 {
+        let near = slack(self.bounds).max(slack(other.bounds));
+        let middles = || self.outline().lines.iter().find_map(|l| other.winding(l.p0.midpoint(l.p1), near));
+        // One in the same place as `other` has no point off its outline.
+        other.winding(self.start, near).or_else(middles).unwrap_or(other.turn())
+    }
+
     /// Is `p` in the area the contour goes around (`None`: within `near` of its outline)?
     fn holds(&self, p: Point, near: f64) -> Option<bool> {
+        self.winding(p, near).map(|winding| winding != 0)
+    }
+
+    /// How often the contour goes around `p`, clockwise less the other way (`None`: `p` is within
+    /// `near` of its outline).
+    fn winding(&self, p: Point, near: f64) -> Option<i64> {
         let Outline { lines, boxes } = self.outline();
         let around = Rect::from_points(p, p).inflate(near, near);
         if boxes.any(|b| meet(b, around), |i| (nearest(lines[i], p) - p).hypot() <= near) {
@@ -219,7 +236,7 @@ impl<'a> Contour<'a> {
                 false
             },
         );
-        Some(winding != 0)
+        Some(winding)
     }
 
     /// Whether parts of this outline are inside and outside of `other`. Stops looking once `enough`
@@ -348,7 +365,8 @@ struct Boxes {
 
 struct BoxNode {
     bounds: Rect,
-    /// The highest number in the branch: a single box's own.
+    /// The lowest and the highest number in the branch: a single box's own.
+    first: usize,
     last: usize,
     /// Where the second half of the branch starts, `None` for a single box.
     second: Option<usize>,
@@ -362,10 +380,10 @@ impl Boxes {
     }
 
     fn add(&mut self, boxes: &mut [(usize, Rect)]) {
-        let Some(&(first, b)) = boxes.first() else { return };
-        let (last, bounds) = boxes.iter().fold((first, b), |(last, all), &(i, b)| (last.max(i), all.union(b)));
+        let Some(&(i, b)) = boxes.first() else { return };
+        let (first, last, bounds) = boxes.iter().fold((i, i, b), |(first, last, all), &(i, b)| (first.min(i), last.max(i), all.union(b)));
         let at = self.nodes.len();
-        self.nodes.push(BoxNode { bounds, last, second: None });
+        self.nodes.push(BoxNode { bounds, first, last, second: None });
         if boxes.len() == 1 {
             return;
         }
@@ -410,12 +428,12 @@ impl Boxes {
         }
         while let Some((_, at)) = open.pop() {
             let node = &self.nodes[at];
-            if !meets(node.bounds) {
+            if node.first >= end || !meets(node.bounds) {
                 continue;
             }
             match node.second {
                 Some(second) => open.extend([at + 1, second].map(|at| (self.nodes[at].last.min(end), at))),
-                None if node.last < end && found(node.last) => return Some(node.last),
+                None if found(node.last) => return Some(node.last),
                 None => {}
             }
         }
@@ -537,6 +555,20 @@ mod tests {
         assert_eq!(reversals(&[vec![sp(0), sp(1), sp(2)], vec![sp(3)], vec![sp(4)]]), [false, true, false]);
     }
 
+    /// The first contour has two loops that run opposite ways, the larger one clockwise: a contour
+    /// in each cuts a hole when it runs against that loop.
+    #[test]
+    fn a_contour_runs_against_the_loop_around_it() {
+        let loops = "M0 0H100V100H0V0L-10 -10V-90H-90V-10H-10Z ";
+        assert_eq!(alone(&format!("{loops}M40 40H60V60H40Z")), [false, true]);
+        for (small, turned) in [("M-60 -60H-40V-40H-60Z", false), ("M-60 -60V-40H-40V-60Z", true)] {
+            let path = contours(&format!("{loops}{small}"));
+            let [outer, inner] = [0, 1].map(|i| Contour::new(i, &path.subpaths[i]).unwrap());
+            assert_eq!((outer.turn(), inner.winding_in(&outer)), (1, -1));
+            assert_eq!(alone(&format!("{loops}{small}")), [false, turned]);
+        }
+    }
+
     /// A contour in a hole crosses the island there: only running against the island cuts a hole.
     #[test]
     fn contours_that_cross_in_a_hole_run_opposite_ways() {
@@ -611,5 +643,17 @@ mod tests {
         assert!(!tree.any(at(500.2), |i| i != 500));
         assert!(looked.get() < 200, "{} boxes looked at", looked.get());
         assert!(!Boxes::new(vec![]).any(|_| true, |_| true));
+    }
+
+    #[test]
+    fn a_box_tree_skips_the_later_boxes_in_one_place() {
+        let tree = Boxes::new((0..1000).map(|i| (i, Rect::new(0.0, 0.0, 1.0, 1.0))).collect());
+        let looked = std::cell::Cell::new(0);
+        let meets = |_: Rect| {
+            looked.set(looked.get() + 1);
+            true
+        };
+        assert_eq!(tree.last_before(10, meets, |_| true), Some(9));
+        assert!(looked.get() < 50, "{} boxes looked at", looked.get());
     }
 }
