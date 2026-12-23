@@ -3,6 +3,7 @@ use proptest::prelude::*;
 use crate::xmp::{self, Form, Registry, XmpError};
 use crate::{JsValue, LimitKind, Limits, Realm, RunErrorKind};
 
+mod layout;
 mod parts;
 
 fn realm() -> Realm {
@@ -419,7 +420,6 @@ fn bad_arguments_and_unbuilt_members_throw() {
         thrown(&format!("{untagged} m.setLocalizedText(XMPConst.NS_DC, 'title', null, 'en', 'c')")),
         "Error: XMPMeta.setLocalizedText: title is not a language alternative array"
     );
-    assert_eq!(thrown("new XMPMeta().serialize(0, 100)"), "Error: XMPMeta.serialize padding is not available yet");
     assert_eq!(thrown("new XMPMeta().getProperty(XMPConst.NS_DC, 'a/b')"), "Error: XMPMeta.getProperty: a/b is not a valid property name");
     assert_eq!(
         thrown("XMPMeta.prototype.getProperty.call({}, XMPConst.NS_DC, 'a')"),
