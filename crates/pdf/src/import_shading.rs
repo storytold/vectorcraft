@@ -80,9 +80,10 @@ pub(crate) fn shading_gradient(sp: &ShadingPattern, colors: &mut Colors<'_>, ink
         let decreasing = r0 > r1;
         let (inner_c, inner_r, outer_c, outer_r) = if decreasing { (c1, r1, c0, r0) } else { (c0, r0, c1, r1) };
         let outer_r_safe = outer_r.max(1e-6);
-        // The outer circle, mapped (as an ellipse) into the page. When the inner circle is off
-        // its centre, the single-focal radial gradient needs the cone apex (where radius reaches
-        // 0) so the level circle at `inner_r / outer_r` lands on `inner_c`.
+        // The outer circle, mapped (as an ellipse) into the page, is the extent. When the inner
+        // circle is off its center, the focal point is the apex of the cone the circles lie on
+        // (where the radius reaches 0), so the level circle at `inner_r / outer_r` lands on the
+        // inner circle.
         let apex = if outer_r - inner_r > 1e-6 { inner_c + (inner_c - outer_c) * (inner_r as f64 / (outer_r - inner_r) as f64) } else { inner_c };
         let mut geom = GradientGeom { start: outer_c, end: outer_c + Vec2::new(outer_r_safe as f64, 0.0), aspect: 1.0, focal: None };
         geom.set_focal(Some(apex));

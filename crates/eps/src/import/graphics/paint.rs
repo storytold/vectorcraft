@@ -326,6 +326,8 @@ impl Interp<'_> {
         ts.dedup_by(|a, b| (*a - *b).abs() < 1e-9);
         let radial = kind == 3.0;
         let c = |i: usize| coords.get(i).copied().unwrap_or(0.0);
+        // The circles of a radial shading (`[x0 y0 r0 x1 y1 r1]`); an axial one is `[x0 y0 x1 y1]`,
+        // of which only the start `c0` is read here.
         let (r0, r1) = (c(2).max(0.0), c(5).max(0.0));
         let (c0, c1) = (Point::new(c(0), c(1)), Point::new(c(3), c(4)));
         let decreasing = radial && r0 > r1;
@@ -339,16 +341,11 @@ impl Interp<'_> {
         for t in ts {
             let comps = self.eval(&f, &[d0 + (d1 - d0) * t], 0)?;
             let paint = self.paint_of(&space, &comps)?;
-            let offset = if radial {
-                let s = if decreasing { 1.0 - t } else { t };
-                (inner_r + (outer_r - inner_r) * s) / outer_r_safe
-            } else {
-                t
-            };
+            // Relative to the outer radius: an inner radius shifts the stops outwards.
+            let offset = if radial { (r0 + (r1 - r0) * t) / outer_r_safe } else { t };
             // At a bound of a stitched function the pieces need not meet (a hard colour change):
             // the colour just before the bound is a stop at the same offset, ahead of the one
-            // after it (and reversing `stops` for `decreasing` puts both stops in outer-going
-            // order too).
+            // after it.
             if stitched && t > 0.0 && t < 1.0 {
                 let comps = self.eval(&f, &[d0 + (d1 - d0) * (t - 1e-9)], 0)?;
                 let before = stop(self.paint_of(&space, &comps)?, offset);
@@ -358,20 +355,22 @@ impl Interp<'_> {
             }
             stops.push(stop(paint, offset));
         }
+        // A decreasing shading (`r0 > r1`) has its end at the inner circle: its stops, the pairs at
+        // hard color changes included, are turned around to run outwards.
         if decreasing {
             stops.reverse();
         }
         let (gk, geom) = if radial {
-            // When the inner circle is off the outer circle's centre, the single-focal radial
-            // gradient needs the cone apex (where radius reaches 0) so the level circle at
-            // `inner_r / outer_r` lands on `inner_c`.
+            // The outer circle is the extent. When the inner circle is off its center, the focal
+            // point is the apex of the cone the circles lie on (where the radius reaches 0), so
+            // the level circle at `inner_r / outer_r` lands on the inner circle.
             let apex = if outer_r - inner_r > 1e-6 { inner_c + (inner_c - outer_c) * (inner_r / (outer_r - inner_r)) } else { inner_c };
             let mut geom = GradientGeom { start: outer_c, end: outer_c + Vec2::new(outer_r_safe, 0.0), aspect: 1.0, focal: None };
             geom.set_focal(Some(apex));
             geom.transform(m, GradientKind::Radial);
             (GradientKind::Radial, geom)
         } else {
-            (GradientKind::Linear, GradientGeom { start: m * c0, end: m * c1, aspect: 1.0, focal: None })
+            (GradientKind::Linear, GradientGeom { start: m * c0, end: m * Point::new(c(2), c(3)), aspect: 1.0, focal: None })
         };
         let mut g = GradientPaint::new(Gradient::new(gk, stops));
         g.geom = Some(geom);
