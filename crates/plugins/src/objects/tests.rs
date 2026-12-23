@@ -1184,6 +1184,74 @@ fn writable() -> (Document, Vec<NodeId>, Vec<u8>, ReadOnlySpans, [NodeId; 5]) {
     (d, targets, bytes, read_only, extra)
 }
 
+#[test]
+fn typed_filter_deletion_requires_an_explicit_scoped_input_and_declared_kind() {
+    let (mut doc, targets, bytes, read_only, [text, embedded, linked, star, ghost]) = writable();
+    let retained = |id: NodeId| json!({"id": id.0});
+    let remove = |id: NodeId| json!({"id": id.0, "delete": true});
+    let decode =
+        |output: Value, deletes: &[InputKind]| decode_output_with_typed_edits(output.to_string().as_bytes(), &bytes, &read_only, &[], deletes);
+    let all = &InputKind::ALL;
+    for (entry, deletes, reason) in [
+        (Some(remove(text)), &[][..], "not listed in `deleteInputs`"),
+        (None, &all[..], "a read-only object was left out"),
+        (Some(remove(NodeId(u64::MAX))), &all[..], "id of a typed input object"),
+        (Some(remove(targets[0])), &all[..], "id of a typed input object"),
+        (Some(json!({"id": text.0, "delete": false})), &all[..], "`delete: true`"),
+        (Some(json!({"id": text.0, "delete": true, "name": "Both"})), &all[..], "`delete: true`"),
+    ] {
+        let mut objects = vec![retained(embedded), retained(linked), retained(star), retained(ghost)];
+        objects.extend(entry);
+        let err = decode(json!({"objects": objects}), deletes).unwrap_err().to_string();
+        assert!(err.contains(reason), "{err}");
+    }
+    let repeated = json!({"objects": [remove(text), retained(text), retained(embedded), retained(linked), retained(star), retained(ghost)]});
+    assert!(decode(repeated, all).unwrap_err().to_string().contains("listed twice"));
+
+    let output = json!({"objects": [remove(text), remove(embedded), retained(linked), remove(star), retained(ghost)]});
+    let out = decode(output, all).unwrap();
+    let mut changed = doc.clone();
+    changed.node_mut(text).unwrap().locked = true;
+    let before = changed.clone();
+    let err = apply_output(&mut changed, &targets, out.objects.clone(), None, &keep).unwrap_err().to_string();
+    assert!(err.contains("can no longer be deleted"), "{err}");
+    assert_eq!(changed, before);
+
+    assert_eq!(apply_output(&mut doc, &targets, out.objects, None, &keep).unwrap(), [linked, ghost]);
+    for removed in [text, embedded, star] {
+        assert!(doc.node(removed).is_none());
+    }
+    for kept in [linked, ghost] {
+        assert!(doc.node(kept).is_some());
+    }
+}
+
+#[test]
+fn explicitly_deleted_inputs_keep_their_position_for_new_output_objects() {
+    let (mut doc, ids, base_layer, [text, ..]) = mixed();
+    let layer = doc.add_layer(Some("Other"));
+    let mut anchor = doc.node(text).unwrap().clone();
+    anchor.id = doc.alloc_id();
+    let text = doc.insert(Some(layer), usize::MAX, anchor).unwrap();
+    let source = ids[0];
+    let targets = [source, text];
+    let (bytes, spans) = encode_input_with(&doc, &targets, &[InputKind::Type], usize::MAX).unwrap();
+
+    let out = json!({"objects": [
+        {"id": source.0},
+        {"id": text.0, "delete": true},
+        {"name": "Replacement", "path": square(0.0)}
+    ]});
+    let out = decode_output_with_typed_edits(out.to_string().as_bytes(), &bytes, &spans, &[], &[InputKind::Type]).unwrap();
+    let selected = apply_output(&mut doc, &targets, out.objects, None, &keep).unwrap();
+    assert_eq!(selected.len(), 2);
+    assert_eq!(selected[0], source);
+    assert!(doc.node(text).is_none());
+    assert_eq!(doc.layer_of(source), Some(base_layer));
+    assert_eq!(doc.layer_of(selected[1]), Some(layer));
+    assert_eq!(names(&doc, layer), ["Replacement"]);
+}
+
 /// Decodes `out` for [`writable`]'s input with `writes` and applies it to `d`.
 fn write_out(
     d: &mut Document,
