@@ -685,12 +685,12 @@ fn a_graphic_gradient_pattern_and_paragraph_style_rename_from_their_menu() {
         "paraStyles": [{"name": "Body", "attrs": {}}],
     });
     app.run("library.import", json!({"data": data.to_string()})).unwrap();
-    let sunset = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
-    app.run("swatch.new", json!({"name": "Sunset", "gradient": sunset})).unwrap();
-    app.run("library.add", json!({"kind": "fillGradient", "swatch": "Sunset"})).unwrap();
+    let glow = json!({"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]});
+    app.run("swatch.new", json!({"name": "Glow", "gradient": glow})).unwrap();
+    app.run("library.add", json!({"kind": "fillGradient", "swatch": "Glow"})).unwrap();
     let mut panel = Harness::new(app, show);
     panel.frame();
-    let mut names = ["Sunset", "Checks", "Body", "Logo"];
+    let mut names = ["Glow", "Checks", "Body", "Logo"];
     for (i, new) in ["Dusk", "Tiles", "Text", "Mark"].into_iter().enumerate() {
         let old = std::mem::replace(&mut names[i], new);
         panel.secondary_click(old);
