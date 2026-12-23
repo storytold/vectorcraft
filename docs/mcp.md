@@ -3194,7 +3194,11 @@ reader (see EPS and PostScript import). An `.ai` saved without PDF compatibility
 page) opens from its editing data alone: its type is made from the file's text document where it can be (point type,
 area type and type on a path), and what can't be is left out with a warning. Non-native art (the content of a placed
 PDF, which Illustrator shows but doesn't edit and keeps as a PDF inside the editing data) is drawn by the PDF importer,
-as a group named "Non-native art" fitted to the object's box; one whose PDF can't be read is left out with a warning.
+as a group named "Non-native art" fitted to the object's box, turned, slanted or mirrored as the object is placed; one
+whose PDF can't be read is left out with a warning. A symbol that holds such content is kept with its instances live
+unless the PDF can't be read whole or placed, draws nothing or past its page, holds type, a pattern or a spot ink, or
+takes more than an import's limit for symbols (a million objects and 256 MB of images in all, and a PDF that can't be
+read counts as a sixteenth of the objects): its instances then come in as the page draws them.
 Without editing data it says it can't be opened. `pages` that name every page of a file saved without PDF compatibility
 also open it from its editing data. `file.place` reads it from its editing data too and places the art of the layers
 that show on artboard `page`, clipped to that artboard unless `crop` is `bounding`. This also works for VectorCraft's

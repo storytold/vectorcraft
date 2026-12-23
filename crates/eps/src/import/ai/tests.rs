@@ -7990,7 +7990,7 @@ fn swatch_names_are_found_past_non_native_art_data() {
 }
 
 /// A PDF with one page of `size` points holding `content`.
-fn tiny_pdf(size: f64, content: &str) -> Vec<u8> {
+pub(crate) fn tiny_pdf(size: f64, content: &str) -> Vec<u8> {
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
@@ -8208,6 +8208,159 @@ fn non_native_art_placed_without_a_mirror_stays_upright() {
     let (blue, red) = (paths[0].geometric_bounds().unwrap(), paths[1].geometric_bounds().unwrap());
     assert!((red.y0 - 62.0).abs() < 1e-6 && (red.y1 - 65.0).abs() < 1e-6, "red {red:?}");
     assert!((blue.y0 - 65.0).abs() < 1e-6 && (blue.y1 - 68.0).abs() < 1e-6, "blue {blue:?}");
+}
+
+/// Non-native art of `pdf`, whose art is measured as 4 × 6 points. Its box is at 11..15 across and
+/// 12 to 18 below `ty`, moved by `tx` across.
+pub(crate) fn placed_pdf(pdf: &[u8], tx: f64, ty: f64) -> String {
+    let data = ascii85_comment_lines(pdf);
+    format!(
+        "/ForeignObject :\n1 /Version ,\n1 0 0 -1 {tx} {ty}  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n0 0 Xd\n6 () XW\n0 Ae\n"
+    )
+}
+
+/// The content of a placed PDF in a symbol's art stays in the symbol, under ids of the document and
+/// with its images, and the symbol's instances stay live. Its box is in the canvas's space turned y
+/// up about art space's origin, which the template box puts at canvas (8091, 8242): 11..15 moved by
+/// -8104 is -2..2 in the symbol, and 8239..8245 is -3..3, the PDF's top (red) at the top.
+#[test]
+fn a_placed_pdfs_content_in_a_symbol_stays_in_the_symbol() {
+    let image = "q 4 0 0 3 1 5 cm BI /W 2 /H 1 /BPC 8 /CS /RGB /F /AHx ID FF000000FF00> EI Q";
+    let pdf = tiny_pdf(10.0, &format!("0 0 1 rg 1 2 4 3 re f 1 0 0 rg 1 5 4 3 re f {image}"));
+    let defs = symbols(&symbol("Placed", &placed_pdf(&pdf, -8104.0, 8257.0), 5));
+    let shown = instance("Placed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]) + &instance("Placed", [2.0, 0.0, 0.0, -2.0, 100.0, 50.0]);
+    let r = read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{defs}{}", layer(&shown)));
+    assert!(r.warnings.is_empty() && r.unread.is_empty(), "{:?} {:?}", r.warnings, r.unread);
+    assert_eq!(r.doc.symbols.len(), 1);
+    let objects = art(&r.doc);
+    assert_eq!(objects.len(), 2);
+    for (n, want) in objects.iter().zip([Rect::new(18.0, 47.0, 22.0, 53.0), Rect::new(96.0, 44.0, 104.0, 56.0)]) {
+        assert!(matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Placed"), "{:?}", n.kind);
+        let got = instance_box(&r.doc, n);
+        assert!([got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().all(|d| d.abs() < 1e-6), "{got:?}, want {want:?}");
+    }
+
+    let (mut ids, mut paths, mut images) = (vec![], vec![], vec![]);
+    vectorcraft_doc::swatches::walk_with_masks(&r.doc.symbols[0].art, &mut |n| {
+        ids.push(n.id);
+        match &n.kind {
+            NodeKind::Path { .. } => paths.push(n),
+            NodeKind::Image(im) => images.push(im),
+            _ => {}
+        }
+    });
+    let unique: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(unique.len(), ids.len(), "{ids:?}");
+    let boxes: Vec<Rect> = paths.iter().filter_map(|n| n.geometric_bounds()).collect();
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+    let (blue, red) = (boxes[0], boxes[1]);
+    assert!(blue.y0.abs() < 1e-6 && (blue.y1 - 3.0).abs() < 1e-6, "blue {blue:?}");
+    assert!((red.y0 + 3.0).abs() < 1e-6 && red.y1.abs() < 1e-6, "red {red:?}");
+    assert_eq!(images.len(), 1);
+    assert!(r.doc.images.contains_key(&images[0].key), "the document has the image's data");
+}
+
+/// A placed PDF's content takes its placement's quarter turn, and the transparency set before it.
+/// Turned, its top (red) is at the left, and its 4 × 6 points are 6 across and 4 down.
+#[test]
+fn a_placed_pdfs_content_keeps_its_turn_and_transparency() {
+    let pdf = tiny_pdf(10.0, "0 0 1 rg 1 2 4 3 re f 1 0 0 rg 1 5 4 3 re f");
+    let placed = placed_pdf(&pdf, -8106.0, 8229.0).replacen("1 0 0 -1 ", "0 1 1 0 ", 1).replacen("0 0 Xd\n", "", 1);
+    let defs = symbols(&symbol("Turned", &format!("1 0.5 0 0 0 Xy\n{placed}"), 5));
+    let shown = layer(&instance("Turned", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0]));
+    let r = read_ok(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{defs}{shown}"));
+    assert_eq!(r.doc.symbols.len(), 1, "{:?}", r.warnings);
+    let (mut boxes, mut looks) = (vec![], vec![]);
+    vectorcraft_doc::swatches::walk_with_masks(&r.doc.symbols[0].art, &mut |n| match &n.kind {
+        NodeKind::Path { .. } => boxes.extend(n.geometric_bounds()),
+        NodeKind::Group { .. } if n.name.as_deref() == Some("Non-native art") => looks.push((n.opacity, n.blend)),
+        _ => {}
+    });
+    assert_eq!(looks, [(0.5, BlendMode::Multiply)]);
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+    for (got, want) in boxes.iter().zip([Rect::new(0.0, -2.0, 3.0, 2.0), Rect::new(-3.0, -2.0, 0.0, 2.0)]) {
+        assert!([got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().all(|d| d.abs() < 1e-6), "{got:?}, want {want:?}");
+    }
+}
+
+/// On a layer too: a quarter turn takes the box (11, 12)–(15, 18) to x 12..18 and y 11..15 in art
+/// space, y 85..89 in the document, with the PDF's top (red) at the left. The transparency set
+/// before it is its own, not its layer's.
+#[test]
+fn non_native_art_on_a_layer_keeps_its_turn_and_transparency() {
+    let pdf = tiny_pdf(10.0, "0 0 1 rg 1 2 4 3 re f 1 0 0 rg 1 5 4 3 re f");
+    let placed = placed_pdf(&pdf, 0.0, 0.0).replacen("1 0 0 -1 ", "0 1 1 0 ", 1).replacen("0 0 Xd\n6 () XW\n0 Ae\n", "", 1);
+    let r = read_ok(&layer(&format!("0 0.5 0 0 0 Xy\n{placed}")));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    assert_eq!(r.doc.layers[0].opacity, 1.0);
+    let objects = art(&r.doc);
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].opacity, 0.5);
+    let boxes: Vec<Rect> = objects[0].children().unwrap().iter().filter_map(|n| n.geometric_bounds()).collect();
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+    for (got, want) in boxes.iter().zip([Rect::new(15.0, 85.0, 18.0, 89.0), Rect::new(12.0, 85.0, 15.0, 89.0)]) {
+        assert!([got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1].iter().all(|d| d.abs() < 1e-6), "{got:?}, want {want:?}");
+    }
+}
+
+/// A symbol with a placed PDF that isn't read whole isn't kept, and its instance has the box of the
+/// rest of its art: a PDF with type, whose place in the instances the page's type isn't matched with;
+/// one with a pattern or a spot ink, which the document doesn't have; one with an image that isn't
+/// read; one with art past its page, whose box isn't known; one that draws nothing; and any PDF
+/// without the template box that gives the canvas's place.
+#[test]
+fn a_symbol_whose_placed_pdf_isnt_read_whole_isnt_kept() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf, pdf_with};
+
+    let square = "1 0 0 rg 1 2 4 6 re f";
+    let page = |resources: &str, content: &str| PdfPage { resources: resources.into(), ..PdfPage::new(10.0, 10.0, content) };
+    let font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let typed = pdf(&[page(font, &format!("{square} BT /F1 3 Tf 1 3 Td (Hi) Tj ET"))], None);
+    let tile = "0 0 1 rg 0 0 1 1 re f";
+    let tile = format!(
+        "<< /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 2 2] /XStep 2 /YStep 2 /Resources << >> /Length {} >>\nstream\n{tile}\nendstream",
+        tile.len()
+    );
+    let tiled = page(&format!("/Pattern << /P0 {} 0 R >>", first_extra(1)), "/Pattern cs /P0 scn 1 2 4 6 re f");
+    let tiled = pdf_with(&[tiled], &[&tile], None);
+    let tint = "<< /FunctionType 2 /Domain [0 1] /C0 [0 0 0 0] /C1 [0 1 0 0] /N 1 >>";
+    let ink = format!("/ColorSpace << /CS0 [/Separation /Harbor /DeviceCMYK {tint}] >>");
+    let spot = pdf(&[page(&ink, "/CS0 cs 1 scn 1 2 4 6 re f")], None);
+    // An image of more pixels than an import reads.
+    let huge = "<< /Type /XObject /Subtype /Image /Width 1000000 /Height 1000000 /BitsPerComponent 8 /ColorSpace /DeviceGray /Length 1 >>\nstream\n0\nendstream";
+    let unread = page(&format!("/XObject << /Im0 {} 0 R >>", first_extra(1)), &format!("{square} q 4 0 0 6 1 2 cm /Im0 Do Q"));
+    let unread = pdf_with(&[unread], &[huge], None);
+    // The PDFs hold what the cases say.
+    let report = |pdf: &[u8]| vectorcraft_pdf::import_with_report(pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap();
+    assert!(report(&unread).warnings.iter().any(|w| w == "an image could not be decoded and was skipped"));
+    let imported = |pdf: &[u8]| report(pdf).document;
+    assert!(imported(&spot).swatches.iter().any(|s| s.spot));
+    let (mut texts, mut tiles) = (0, 0);
+    imported(&typed).walk(|n| texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
+    imported(&tiled).walk(|n| {
+        let pattern = |it: &AppearanceItem| matches!(it, AppearanceItem::Fill(f) if matches!(f.paint, Paint::Pattern { .. }));
+        tiles += usize::from(n.appearance.items.iter().any(pattern));
+    });
+    assert_eq!((texts, tiles), (1, 1));
+
+    let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
+    for (what, pdf, head) in [
+        ("type", &typed, template),
+        ("a pattern", &tiled, template),
+        ("a spot ink", &spot, template),
+        ("an image that isn't read", &unread, template),
+        ("art past the page", &tiny_pdf(10.0, "1 0 0 rg 1 2 14 6 re f"), template),
+        ("nothing drawn", &tiny_pdf(10.0, "q Q"), template),
+        ("no template box", &tiny_pdf(10.0, square), ""),
+    ] {
+        let defs = symbols(&symbol("Mixed", &(dot() + &placed_pdf(pdf, -8104.0, 8257.0)), 5));
+        let body = format!("{head}{defs}{}", layer(&instance("Mixed", [1.0, 0.0, 0.0, -1.0, 20.0, 50.0])));
+        let r = read(stream(&body).as_bytes()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(r.doc.symbols.is_empty(), "{what}");
+        assert_unread(&r, "symbols");
+        let (id, _) = &r.unread[0];
+        assert_eq!(r.doc.node(*id).and_then(|n| n.geometric_bounds()), Some(Rect::new(18.0, 48.0, 22.0, 52.0)), "{what}");
+    }
 }
 
 #[test]

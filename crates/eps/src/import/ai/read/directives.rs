@@ -972,14 +972,15 @@ impl<'a> Reader<'a> {
         self.brush_art_colors.insert(name, colors);
     }
 
-    /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends
-    /// and checking envelopes and aligned dashes ([`Reader::take_back_budgets`] takes back what is
-    /// left).
+    /// Lend `sub`, a reader of a definition, what this import may still spend on laying out blends,
+    /// checking envelopes and aligned dashes, and keeping placed PDFs in symbols
+    /// ([`Reader::take_back_budgets`] takes back what is left).
     fn lend_budgets(&mut self, sub: &mut Reader<'_>) {
         sub.blend_budget = self.blend_budget;
         sub.envelope_checks = self.envelope_checks;
         sub.envelope_spent = std::mem::take(&mut self.envelope_spent);
         sub.dash_checks = self.dash_checks;
+        std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
 
     /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
@@ -988,6 +989,7 @@ impl<'a> Reader<'a> {
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);
         self.dash_checks = sub.dash_checks;
+        std::mem::swap(&mut sub.symbol_pdfs, &mut self.symbol_pdfs);
     }
 
     /// In a pattern's definition, the operands of its first operator start with its head,
@@ -1405,6 +1407,48 @@ mod tests {
         assert_eq!(reader.blend_budget, 0);
         let live: Vec<bool> = reader.doc.symbols.iter().map(|s| holds_blend(&s.art)).collect();
         assert_eq!(live, [true, false]);
+    }
+
+    /// Placed PDFs in symbols' definitions share the import's limits on their objects and on the
+    /// bytes of their images. The symbol whose PDF goes past what is left isn't kept, nor is one
+    /// with a PDF after it, while a symbol without one still is.
+    #[test]
+    fn placed_pdfs_in_symbol_definitions_share_the_imports_limits() {
+        use crate::import::ai::tests::{placed_pdf, tiny_pdf};
+        let squares = "0 0 1 rg 1 2 4 3 re f 1 0 0 rg 1 5 4 3 re f";
+        let image = "q 4 0 0 6 1 2 cm BI /W 2 /H 1 /BPC 8 /CS /RGB /F /AHx ID FF000000FF00> EI Q";
+        for (content, objects, bytes) in [(squares, 3, usize::MAX), (image, usize::MAX, 1)] {
+            let section = |name: &str| symbol_section(name, &placed_pdf(&tiny_pdf(10.0, content), -8104.0, 8257.0));
+            let mut reader = Reader::new(b"");
+            reader.template = Some([100.5, 50.5, 100.5, 50.5]);
+            reader.define_symbol(section("Default limits").as_bytes());
+            assert_eq!(reader.doc.symbols.len(), 1, "{content}");
+            // The document has an image once, whichever symbols show it, so it counts once.
+            let left = reader.symbol_pdfs.bytes;
+            reader.define_symbol(section("Again").as_bytes());
+            assert_eq!(reader.doc.symbols.len(), 2, "{content}");
+            assert_eq!(reader.symbol_pdfs.bytes, left, "{content}");
+
+            // Room for the two squares once, and for less than the image.
+            reader.symbol_pdfs = crate::import::ai::read::art::SymbolPdfs::default();
+            reader.symbol_pdfs.objects = objects;
+            reader.symbol_pdfs.bytes = bytes;
+            for name in ["One", "Two", "Three"] {
+                reader.define_symbol(section(name).as_bytes());
+            }
+            reader.define_symbol(symbol_section("Plain", "0 g\n0 0 m\n4 0 L\n4 4 L\nf\n").as_bytes());
+            let names: Vec<&str> = reader.doc.symbols.iter().map(|s| s.name.as_str()).collect();
+            let kept: &[&str] = if content == squares { &["One", "Plain"] } else { &["Plain"] };
+            assert_eq!(names[2..], *kept);
+            assert!(!reader.symbol_pdfs.has_room());
+        }
+        // Sixteen PDFs whose read fails take all of it.
+        let mut pdfs = crate::import::ai::read::art::SymbolPdfs::default();
+        for failed in 0..16 {
+            assert!(pdfs.has_room(), "{failed}");
+            pdfs.failed();
+        }
+        assert!(!pdfs.has_room());
     }
 
     /// Blends in patterns' and brushes' art spend from the same budget.

@@ -1,5 +1,5 @@
 use super::super::brush;
-use super::art::{element_name, join_and, sane};
+use super::art::{SymbolPdfs, element_name, join_and, sane};
 use super::containers::drop_commented_copies;
 use super::legacy_object::{is_legacy_text, name_legacy_slots};
 use super::ops::appearance_from_art_style;
@@ -354,6 +354,7 @@ fn repoint(n: &mut Node, renamed: &std::collections::BTreeMap<String, String>) {
 pub fn palette(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> Option<PaletteSwatches> {
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
+    r.symbol_pdfs = SymbolPdfs::none();
     // The palette, the gradients and the patterns it names come before the art, so an error in the
     // art leaves them read.
     let _ = r.run();
@@ -415,6 +416,7 @@ pub fn brushes(data: &[u8], patterns: &[PatternDef], names: &mut obj::Names) -> 
     memchr::memmem::find(data, b"BeginPluginObject")?;
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
+    r.symbol_pdfs = SymbolPdfs::none();
     // The brushes come before the art, so an error in the art leaves them read.
     let _ = r.run();
     let (mut lib, unread) = r.brush_library()?;
@@ -491,6 +493,7 @@ pub fn graphic_styles(
     let mut r = Reader::with_names(data, names.encoding);
     r.defs_only = true;
     r.large_canvas = large_canvas.then_some(1.0);
+    r.symbol_pdfs = SymbolPdfs::none();
     // The styles come before the art, so an error in the art leaves them read.
     let _ = r.run();
     // No layer checks the symbols here: the heads of those defined after the styles.
@@ -709,10 +712,11 @@ impl Reader<'_> {
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
 /// variable library): it checks no envelope and no stroke with aligned dashes against its drawn
 /// look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
-/// [`super::MAX_DASH_CHECKS`]), which are the layers' reader's.
+/// [`super::MAX_DASH_CHECKS`]), which are the layers' reader's. It reads no placed PDF in a symbol.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
     (r.envelope_checks, r.dash_checks) = (0, 0);
+    r.symbol_pdfs = SymbolPdfs::none();
     r
 }
 

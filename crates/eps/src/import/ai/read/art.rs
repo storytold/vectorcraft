@@ -18,6 +18,79 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
+/// The most objects that the placed PDFs in the symbols of one import make: fewer than the PDF
+/// importer reads of one PDF, so that a PDF whose art it cuts short isn't kept.
+const MAX_SYMBOL_PDF_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 4;
+
+/// The most bytes that the images of the placed PDFs in the symbols of one import take.
+const MAX_SYMBOL_PDF_BYTES: usize = 256 << 20;
+
+/// Is `note`, of a PDF's import, one that leaves none of the art its page shows out: art outside its
+/// artboards, glyphs read as outlines and the fonts they name? Art clipped to the page is not: its
+/// clip has the page's box, and the box of the art, which its placement measures, isn't known. Nor
+/// are colors that lose a mix of inks, which the page's art keeps where it can.
+fn keeps_art(note: &str) -> bool {
+    vectorcraft_pdf::is_outlines_note(note) || note == vectorcraft_pdf::OFF_ARTBOARD_NOTE || vectorcraft_text::UnavailableFonts::is_note(note)
+}
+
+/// What the placed PDFs in the symbols of an import may still take.
+#[derive(Debug)]
+pub(super) struct SymbolPdfs {
+    pub(super) objects: usize,
+    pub(super) bytes: usize,
+    /// The keys of the images counted, which the document has once.
+    images: BTreeSet<String>,
+}
+
+impl Default for SymbolPdfs {
+    fn default() -> Self {
+        Self { objects: MAX_SYMBOL_PDF_OBJECTS, bytes: MAX_SYMBOL_PDF_BYTES, images: BTreeSet::new() }
+    }
+}
+
+impl SymbolPdfs {
+    /// No room, for a reader whose symbols aren't used: it reads none of their PDFs.
+    pub(super) fn none() -> Self {
+        Self { objects: 0, bytes: 0, images: BTreeSet::new() }
+    }
+
+    /// Can another PDF be read? None is after one that took more than was left.
+    pub(super) fn has_room(&self) -> bool {
+        self.objects > 0
+    }
+
+    /// Takes a sixteenth of the objects for a PDF whose read failed, as it may have drawn that many
+    /// before it did.
+    pub(super) fn failed(&mut self) {
+        self.objects = self.objects.saturating_sub(MAX_SYMBOL_PDF_OBJECTS / 16);
+    }
+
+    /// Takes the art of `pdf`, read from a placed PDF, for a symbol. Returns whether the symbol can
+    /// keep it: it holds no type, no pattern and no spot ink, and there was room for it. Art that
+    /// isn't kept is taken off what is left too, as reading it took as long.
+    pub(super) fn takes(&mut self, pdf: &Document) -> bool {
+        let (mut objects, mut plain) = (0usize, !pdf.swatches.iter().any(|s| s.spot) && !gradients_mix_inks(pdf));
+        for n in pdf.layers.iter().filter_map(|l| l.children()).flatten() {
+            walk_with_masks(n, &mut |n| {
+                objects += 1;
+                plain &= !matches!(n.kind, NodeKind::Text(_))
+                    && !n.appearance.items.iter().any(|it| {
+                        let (AppearanceItem::Fill(FillLayer { paint, .. }) | AppearanceItem::Stroke(StrokeLayer { paint, .. })) = it;
+                        matches!(paint, Paint::Pattern { .. })
+                    });
+            });
+        }
+        let new = pdf.images.iter().filter(|(key, _)| self.images.insert((*key).clone()));
+        let bytes = new.fold(0usize, |sum, (_, b)| sum.saturating_add(b.bytes.len()));
+        let (Some(objects), Some(bytes)) = (self.objects.checked_sub(objects), self.bytes.checked_sub(bytes)) else {
+            *self = Self::none();
+            return false;
+        };
+        (self.objects, self.bytes) = (objects, bytes);
+        plain
+    }
+}
+
 /// Open-check results by content and nesting depth: the remaining depth changes their warnings.
 type EpsChecks = Vec<((String, usize), Option<Vec<String>>)>;
 
@@ -209,57 +282,82 @@ impl<'a> Reader<'a> {
     /// maps that space onto the art (both read off files: the box lands on the clipping paths
     /// around it). The PDF importer reads the PDF, and its art is fitted to the box, as one
     /// group. Without data, or with a PDF that can't be read, nothing is drawn.
+    ///
+    /// In a symbol's art `/RTransform` is taken as an image's matrix is ([`Self::image_space`]).
+    /// The symbol is left out when its PDF can't be read whole or placed, draws nothing or past its
+    /// page, holds type (the import matches the page's type with a symbol's text slots only), a
+    /// pattern or a spot ink (the document doesn't get the PDF's patterns and swatches), or is more
+    /// than [`SymbolPdfs`] has room for.
     pub(super) fn foreign_art(&mut self, o: &Obj) -> Result<(), String> {
         let Some(text) = self.foreign_data.take() else { return Ok(()) };
-        // Where a symbol's art puts it isn't known.
-        if self.symbol.is_some() {
-            self.left_out_of_symbol();
+        let in_symbol = self.symbol.is_some();
+        // A symbol left out already doesn't need the PDF.
+        if self.symbol.as_ref().is_some_and(|head| head.left_out) {
             return Ok(());
         }
+        let space = if in_symbol { self.image_space().filter(|_| self.symbol_pdfs.has_room()) } else { Some(self.space()) };
+        let Some(space) = space else {
+            self.left_out_of_symbol();
+            return Ok(());
+        };
         // One `%` starts each line; the rest, `_` included, is data.
         let mut encoded = String::with_capacity(text.len());
         for line in text.split(|b| matches!(b, b'\r' | b'\n')) {
             encoded.push_str(&String::from_utf8_lossy(line.strip_prefix(b"%").unwrap_or(line)));
         }
         let Some(pdf) = ps::ascii85_decode(&encoded) else {
-            self.warn(NON_NATIVE_ART_UNREAD);
+            self.foreign_left_out(NON_NATIVE_ART_UNREAD);
             return Ok(());
         };
         let (rt, origin, bounds) = (o.get("RTransform").map(Self::nums), o.get("Origin").map(Self::nums), o.get("Bounds").map(Self::nums));
         let (Some([a, b, c, d, tx, ty]), Some([ox, oy]), Some([x0, y0, x1, y1])) = (rt.as_deref(), origin.as_deref(), bounds.as_deref()) else {
-            self.warn(NON_NATIVE_ART_UNREAD);
+            self.foreign_left_out(NON_NATIVE_ART_UNREAD);
             return Ok(());
         };
         let place = Affine::new([*a, *b, *c, *d, *tx, *ty]) * Affine::new([1.0, 0.0, 0.0, -1.0, *ox, *oy]);
-        let art_box = place.transform_rect_bbox(Rect::new(*x0, *y0, *x1, *y1));
-        if !sane(art_box) || art_box.width() <= 0.0 || art_box.height() <= 0.0 {
-            self.warn(NON_NATIVE_ART_UNREAD);
+        let bounds = Rect::new(*x0, *y0, *x1, *y1).abs();
+        let art_box = place.transform_rect_bbox(bounds);
+        if !sane(art_box) || (place.determinant() * bounds.area()).abs() < 1e-9 {
+            self.foreign_left_out(NON_NATIVE_ART_UNREAD);
             return Ok(());
         }
-        let target = self.space().transform_rect_bbox(art_box);
         let opts = vectorcraft_pdf::ImportOptions { layers: false, ..Default::default() };
         let read = match cancel::quiet(|| vectorcraft_pdf::import_with_report(&pdf, &opts)) {
             Ok(r) => r,
             Err(e @ vectorcraft_pdf::PdfError::Cancelled) => return Err(e.to_string()),
             Err(e) => {
-                self.warn(&format!("{NON_NATIVE_ART_UNREAD} ({e})"));
+                // One that needs a password, or has no pages, drew nothing.
+                if in_symbol && matches!(e, vectorcraft_pdf::PdfError::Parse(_)) {
+                    self.symbol_pdfs.failed();
+                }
+                self.foreign_left_out(&format!("{NON_NATIVE_ART_UNREAD} ({e})"));
                 return Ok(());
             }
         };
-        let mut art: Vec<Node> = read.document.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
-        let Some(bbox) = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds())) else { return Ok(()) };
-        if bbox.width() <= 0.0 || bbox.height() <= 0.0 {
+        if in_symbol && !(self.symbol_pdfs.takes(&read.document) && read.warnings.iter().all(|w| keeps_art(w))) {
+            self.left_out_of_symbol();
             return Ok(());
         }
-        // The art's own box onto the object's box (its measure of the same art). The PDF importer
-        // hands the art back as the page shows it, and it keeps that orientation unless its
-        // placement mirrors it (a negative determinant): the usual `/RTransform` `1 0 0 -1 …` with
-        // the origin's flip doesn't, and the art then shows as the file's own PDF part draws it.
-        let fit = if place.determinant() < 0.0 {
-            Affine::translate((target.x0, target.y1)) * Affine::scale_non_uniform(target.width() / bbox.width(), -target.height() / bbox.height())
-        } else {
-            Affine::translate((target.x0, target.y0)) * Affine::scale_non_uniform(target.width() / bbox.width(), target.height() / bbox.height())
-        } * Affine::translate((-bbox.x0, -bbox.y0));
+        let mut art: Vec<Node> = read.document.layers.iter().filter_map(|l| l.children()).flatten().map(|n| n.as_ref().clone()).collect();
+        let bbox = art.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric_bounds()));
+        let Some(bbox) = bbox.filter(|b| b.width() > 0.0 && b.height() > 0.0) else {
+            self.left_out_of_symbol();
+            return Ok(());
+        };
+        // Art past the PDF's artboard, which a page with an editor's private data keeps unclipped.
+        if in_symbol && !read.document.artboards.first().is_some_and(|a| a.rect.inflate(0.01, 0.01).contains_rect(bbox)) {
+            self.left_out_of_symbol();
+            return Ok(());
+        }
+        // The art's own box onto the object's box (its measure of the same art), then its placement,
+        // which can turn, slant or mirror it. The PDF importer hands the art back as the page shows
+        // it, y down, and the greatest y of `/Bounds` is its top: with the usual `/RTransform`
+        // `1 0 0 -1 …` it shows as the file's own PDF part draws it.
+        let fit = space
+            * place
+            * Affine::translate((bounds.x0, bounds.y1))
+            * Affine::scale_non_uniform(bounds.width() / bbox.width(), -bounds.height() / bbox.height())
+            * Affine::translate((-bbox.x0, -bbox.y0));
         self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
         for n in &mut art {
             n.transform(fit, true);
@@ -272,7 +370,21 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let mut group = self.new_node(NodeKind::Group { children: art.into_iter().map(Arc::new).collect(), clip: false }, &gs);
         group.name = Some(NON_NATIVE_ART.into());
+        (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) =
+            (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
+        // An `Xy` before the object was the object's, not its layer's, when the layer's `LB` follows.
+        self.layer_state = None;
         self.add(group, self.obj_hidden)
+    }
+
+    /// Leave non-native art out with `warning`. In a symbol's art, the symbol is left out instead,
+    /// and its instances come in as the page draws them.
+    fn foreign_left_out(&mut self, warning: &str) {
+        if self.symbol.is_some() {
+            self.left_out_of_symbol();
+        } else {
+            self.warn(warning);
+        }
     }
 
     // ---- paths -----------------------------------------------------------------------------

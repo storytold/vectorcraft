@@ -114,13 +114,14 @@
 //!   have is the object's own appearance, not a link.
 //!
 //! - Symbols: `%AI14_BeginSymbol` (or `%AI10_`), `(name)`, `0 A 0 Xw 0 Ae`, the art (in the
-//!   symbol's space, y down; an image's matrix and a gradient mesh's corners in the canvas's space
-//!   turned y up about art space's origin there, an envelope's contents in its dictionary in the
-//!   canvas's space, y down), a dictionary whose `AI13PatternRegistrationType` is the registration
-//!   point (1 to 9, from the top left, row by row), `%AI10_EndSymbol`; each is read by a reader of
-//!   its own into the document's symbols. `%AI24_BeginSymbolList` (or `%AI10_`) lists their names
-//!   in the Symbols panel's order. An instance: `/SymbolInstance : (name) /SymbolRef , a b c d tx
-//!   ty /RTransformMatrix ;`, the matrix taking the symbol's art to art space; in a symbol's art,
+//!   symbol's space, y down; an image's matrix, a gradient mesh's corners and the space that a
+//!   `/ForeignObject`'s `/RTransform` maps onto in the canvas's space turned y up about art space's
+//!   origin there, an envelope's contents in its dictionary in the canvas's space, y down), a
+//!   dictionary whose `AI13PatternRegistrationType` is the registration point (1 to 9, from the top
+//!   left, row by row), `%AI10_EndSymbol`; each is read by a reader of its own into the document's
+//!   symbols. `%AI24_BeginSymbolList` (or `%AI10_`) lists their names in the Symbols
+//!   panel's order. An instance: `/SymbolInstance : (name) /SymbolRef , a b c d tx ty
+//!   /RTransformMatrix ;`, the matrix taking the symbol's art to art space; in a symbol's art,
 //!   it takes it to art space about the canvas point of art space's origin, as a pattern's
 //!   gradients are. Files of versions 10 to 13 write `a b c d tx ty /TransformMatrix` instead,
 //!   the matrix taking the symbol's art to the canvas (y down, art space's origin at the canvas
@@ -690,6 +691,8 @@ struct Reader<'a> {
     /// How many more strokes with dashes aligned to corners this import may draw to check
     /// ([`super::MAX_DASH_CHECKS`]).
     dash_checks: usize,
+    /// What the placed PDFs in this import's symbols may still take.
+    symbol_pdfs: art::SymbolPdfs,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1015,6 +1018,7 @@ impl<'a> Reader<'a> {
             envelope_spent: super::envelope::Spent::default(),
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
+            symbol_pdfs: art::SymbolPdfs::default(),
             defs_only: false,
             warped_type: Vec::new(),
             typed_envelopes: Vec::new(),
