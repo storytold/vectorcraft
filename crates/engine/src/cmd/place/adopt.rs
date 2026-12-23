@@ -1104,21 +1104,29 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
     }
 }
 
-/// The names that the graphs of `d` give for designs that `d` does not have.
-fn lacking_designs(d: &Document) -> BTreeSet<&str> {
+/// The names that the graphs of `d` and of the art `beside` give for designs that `d` does not have.
+fn lacking_designs(d: &Document, beside: &[&Node]) -> BTreeSet<String> {
     let held: BTreeSet<&str> = d.graph_designs.iter().map(|g| g.name.as_str()).collect();
     let mut names = BTreeSet::new();
-    d.visit_stored(|n, _| {
+    let mut note = |n: &Node| {
         if let Some(graph) = &n.extras().graph {
-            names.extend(graph.design_names().filter(|name| !held.contains(name)));
+            names.extend(graph.design_names().filter(|name| !held.contains(name)).map(str::to_owned));
         }
-    });
+    };
+    d.visit_stored(|n, _| note(n));
+    beside.iter().for_each(|n| vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| note(n)));
     names
 }
 
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
+    adopt_beside(dst, src, nodes, &[], cmd)
+}
+
+/// [`adopt`] for art shown with the art `beside`, which names the resources of `dst` and is not
+/// stored in it.
+pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node], beside: &[&Node], cmd: &str) -> Result<()> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
     let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites, true);
     // The source's type was measured without its composite fonts that fail their checks (the font
@@ -1206,7 +1214,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     // under it. The loop copies such a design under a free name too.
     let src_design = |n: &str| src.graph_designs.iter().find(|g| g.name == n);
     let dst_design = |n: &str| dst.graph_designs.iter().find(|g| g.name == n);
-    let lacking = if used.graph_designs.is_empty() { BTreeSet::new() } else { lacking_designs(dst) };
+    let lacking = if used.graph_designs.is_empty() { BTreeSet::new() } else { lacking_designs(dst, beside) };
     let mut designs = names(&used.graph_designs, src_design, dst_design, |_, _| true, |_| false);
     designs.iter_mut().filter(|(name, _)| lacking.contains(name.as_str())).for_each(|(_, (_, copy))| *copy = false);
     designs.extend(
