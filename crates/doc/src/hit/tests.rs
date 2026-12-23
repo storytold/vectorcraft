@@ -2405,6 +2405,7 @@ const SELECTING: HitOptions = HitOptions {
     path_only: false,
     fill_only: false,
     painted_coverage: false,
+    boxes_cover: false,
     hide_templates: false,
     type_path_only: false,
     skip_guides: false,
@@ -2889,6 +2890,67 @@ fn hit_covering_art_skips_zero_object_ancestor_and_fill_opacity() {
     assert_eq!(cover(&d), None, "zero fill opacity");
     d.node_mut(leaf).unwrap().appearance.fill_mut().unwrap().opacity = 0.25;
     assert_eq!(cover(&d), Some(leaf));
+}
+
+/// Art that hides what is below it: a fill, and type by its box, which [`hit_test_covering_art`]
+/// passes over. Outline view hides nothing, and neither do the nodes the caller skips.
+#[test]
+fn hit_hiding_art_counts_type_by_its_box() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let (sheet, words) = (d.alloc_id(), d.alloc_id());
+    d.insert(Some(layer), 0, Node::path(sheet, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
+    let text = crate::TextObject::point(Point::new(50.0, 100.0), "Some words", Default::default());
+    d.insert(Some(layer), 1, Node::new(words, NodeKind::Text(Box::new(text)))).unwrap();
+    d.node_mut(words).unwrap().locked = true;
+    let p = Point::new(60.0, 97.0);
+    let hides = |opt, skip: &dyn Fn(NodeId) -> bool| hit_test_hiding_art(&d, p, opt, skip).map(|h| h.leaf);
+    assert_eq!(hides(SELECTING, &|_| false), Some(words));
+    assert_eq!(hides(HitOptions { path_only: true, type_path_only: true, ..SELECTING }, &|_| false), Some(words));
+    assert_eq!(hides(SELECTING, &|id| id == words), Some(sheet));
+    assert_eq!(hides(HitOptions { outline: true, ..SELECTING }, &|_| false), None);
+    assert_eq!(hit_test_covering_art(&d, p, SELECTING).map(|h| h.leaf), Some(sheet));
+}
+
+/// Whether art hides another point is told from that art alone: by its fill, inside the masks that
+/// hold it.
+#[test]
+fn still_hides_follows_the_fill_and_its_masks() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let (clip, sheet) = (d.alloc_id(), d.alloc_id());
+    let mut mask = Node::path(clip, shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::default());
+    if let NodeKind::Path { clipping, .. } = &mut mask.kind {
+        *clipping = true;
+    }
+    d.insert(Some(layer), 0, mask).unwrap();
+    d.insert(Some(layer), 1, Node::path(sheet, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)), Appearance::default_art())).unwrap();
+    let points = [Point::new(20.0, 20.0), Point::new(70.0, 20.0), Point::new(20.0, 90.0)];
+    let hides = |d: &Document| points.map(|p| still_hides(d, sheet, p, SELECTING));
+    assert_eq!(hides(&d), [true, true, false]);
+    d.node_mut(layer).unwrap().set_clips(true);
+    assert_eq!(hides(&d), [true, false, false], "a mask cuts it");
+    assert!(!still_hides(&d, sheet, points[0], HitOptions { outline: true, ..SELECTING }));
+}
+
+/// A click reaches an object under any number of others, not one it misses, nor a locked one.
+#[test]
+fn click_reaches_an_object_under_others() {
+    let mut d = Document::new(200.0, 200.0);
+    let layer = d.layers[0].id;
+    let (group, low) = (d.alloc_id(), d.alloc_id());
+    let sheet = |id, x| Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::default_art());
+    d.insert(Some(layer), 0, Node::group(group, vec![Arc::new(sheet(low, 0.0))])).unwrap();
+    let mut beside = low;
+    for i in 1..=300 {
+        beside = d.alloc_id();
+        d.insert(Some(layer), i, sheet(beside, 20.0)).unwrap();
+    }
+    let p = Point::new(30.0, 25.0);
+    assert!(click_reaches(&d, low, p, SELECTING) && click_reaches(&d, beside, p, SELECTING));
+    assert!(!click_reaches(&d, beside, Point::new(10.0, 25.0), SELECTING), "the click misses it");
+    d.node_mut(group).unwrap().locked = true;
+    assert!(!click_reaches(&d, low, p, SELECTING), "in a locked group");
 }
 
 #[test]

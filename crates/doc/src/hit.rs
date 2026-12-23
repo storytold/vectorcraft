@@ -75,6 +75,9 @@ pub struct HitOptions {
     /// For [`hit_test_covering_art`], skip zero-opacity objects and fill rows. Include image
     /// frames by their geometry.
     pub painted_coverage: bool,
+    /// With [`Self::fill_only`], also find type and placed documents by their boxes
+    /// ([`hit_test_hiding_art`]).
+    pub boxes_cover: bool,
     /// Omit template layers from the point hit walk when the view hides them.
     pub hide_templates: bool,
     /// "Type Object Selection by Path Only" preference: type is picked on its type path only
@@ -112,6 +115,7 @@ impl Default for HitOptions {
             painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
+            boxes_cover: false,
             hide_templates: false,
             type_path_only: false,
             skip_guides: false,
@@ -1072,6 +1076,56 @@ pub fn hit_test_covering_art(doc: &Document, p: Point, opt: HitOptions) -> Optio
         ..opt
     };
     hit_test_visible(doc, p, opt)
+}
+
+/// Topmost visible art at `p` that hides what lies below it there, passing over the nodes `skip`
+/// names (and their contents): as [`hit_test_covering_art`], and type and placed documents by their
+/// boxes. Locked artwork participates. `None` in outline, which hides nothing.
+pub fn hit_test_hiding_art(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
+    if opt.outline {
+        return None;
+    }
+    hit_test_visible_skipping(doc, p, hiding(opt), skip)
+}
+
+/// `opt` for finding the art that hides what lies below it.
+fn hiding(opt: HitOptions) -> HitOptions {
+    HitOptions {
+        // Art near a point does not cover it.
+        tol: 0.0,
+        path_only: false,
+        type_path_only: false,
+        fill_only: true,
+        painted_coverage: true,
+        boxes_cover: true,
+        clip_outlines: false,
+        unfilled_interiors: false,
+        ..opt
+    }
+}
+
+/// Does `id`, a leaf that [`hit_test_hiding_art`] found at another point, hide what lies below it at
+/// `p` too? Looks at that object and the containers that hold it only. False also where one of them
+/// draws its art reshaped, which takes [`hit_test_hiding_art`] to tell.
+pub fn still_hides(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
+    if opt.outline {
+        return false;
+    }
+    let (Some(nodes), Some(shown)) = (lineage(doc, id), drawn_object(doc, id)) else { return false };
+    let symbols = doc.kept_symbol_boxes();
+    let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
+    if holders.iter().any(|n| n.is_compound_shape() || drawn_art(&symbols, n, false).is_some()) {
+        return false;
+    }
+    let _walk = ArtWalk::open();
+    hit_leaf(&shown, p, hiding(opt), &symbols).is_some() && ancestor_clips_contain(doc, id, p, opt)
+}
+
+/// Would a click at `p` hit path or compound path `id` if no other object lay above it? What
+/// [`hit_test`] finds passing over every object but `id` and the containers that hold it.
+pub fn click_reaches(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
+    let Some(chain) = doc.ancestry(id) else { return false };
+    hit_test_skipping(doc, p, opt, &|other| !chain.contains(&other), true).is_some_and(|h| h.leaf == id)
 }
 
 /// [`hit_test_visible`] passing over the nodes `skip` names (and their contents): what lies below
@@ -2215,6 +2269,18 @@ impl AncestorClips {
 
 /// Whether the clipping ancestors of `id` permit a point in document coordinates.
 pub fn ancestor_clips_contain(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
+    ancestor_clips_pass(doc, id, opt, |clips| clips.contains(p))
+}
+
+/// Whether the clipping ancestors of `id` show an anchor of it drawn at `p`, one on the edge of a
+/// mask included ([`AncestorClips::contains_inclusive`]).
+pub fn ancestor_clips_show_anchor(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
+    ancestor_clips_pass(doc, id, opt, |clips| clips.contains_inclusive(p))
+}
+
+/// Does `test` hold for the clipping ancestors of `id`, each where the blends around it draw it?
+/// True when none clips.
+fn ancestor_clips_pass(doc: &Document, id: NodeId, opt: HitOptions, test: impl Fn(&AncestorClips) -> bool) -> bool {
     let Some(nodes) = lineage(doc, id) else { return true };
     let Some((_, holders)) = nodes.split_last() else { return true };
     if holders.iter().all(|n| !n.clips()) {
@@ -2223,9 +2289,9 @@ pub fn ancestor_clips_contain(doc: &Document, id: NodeId, p: Point, opt: HitOpti
     if holders.iter().any(|n| places_keys(n)) {
         let placed = placed_chain(&nodes);
         let shown: Vec<_> = placed.iter().map(|(node, _)| node.as_ref()).collect();
-        AncestorClips::of_lineage(&shown, opt).contains(p)
+        test(&AncestorClips::of_lineage(&shown, opt))
     } else {
-        AncestorClips::of_lineage(&nodes, opt).contains(p)
+        test(&AncestorClips::of_lineage(&nodes, opt))
     }
 }
 
@@ -2807,7 +2873,12 @@ fn clip_outline_hit(parent: &Node, clip: &Node, p: Point, opt: HitOptions, symbo
 
 /// Frame paint is outside its own glyph clip, but remains inside ancestor clips.
 fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
-    if opt.fill_only || opt.outline || opt.type_path_only || !matches!(clip.kind, NodeKind::Text(_)) || clip_contains(clip, p, false) {
+    if opt.fill_only && !opt.boxes_cover
+        || opt.outline
+        || opt.type_path_only
+        || !matches!(clip.kind, NodeKind::Text(_))
+        || clip_contains(clip, p, false)
+    {
         return None;
     }
     let background = clip.clip_paint().background?;
@@ -3165,7 +3236,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
     if opt.fill_only && (opt.path_only || opt.outline || n.is_guide()) {
         return None;
     }
-    hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill)
+    hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill || opt.boxes_cover && *kind == HitKind::Bounds)
 }
 
 /// Whether `p` hits the trimmed outline of `s` on `path`, for a stroke whose whole outline `p` hits.

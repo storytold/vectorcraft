@@ -623,6 +623,87 @@ fn a_click_on_an_end_of_another_path_joins_the_two() {
     }
 }
 
+/// A press on an end of another path, or on the first point of the path being drawn, that drags adds a
+/// piece to where it is let go: nothing joins or closes, one undo step takes the piece back, and the
+/// drawing goes on. A release past the drag distance without a drag event before it does the same.
+#[test]
+fn a_drag_from_an_end_adds_a_piece_instead_of_joining() {
+    let to = pt(330.0, 300.0);
+    for at in [pt(300.0, 200.0), pt(100.0, 100.0)] {
+        for drags in [true, false] {
+            let mut s = session();
+            let other = unselected_path(&mut s, "M300 200 L400 200");
+            quick_pen(&mut s);
+            for (x, y) in [(100.0, 100.0), (200.0, 100.0), (200.0, 160.0)] {
+                click(&mut s, x, y);
+            }
+            let drawn = s.doc().unwrap().selection.objects[0];
+            let (before, untouched, undo) = (stored_path(&s, drawn), stored_path(&s, other), undo_steps(&s));
+            if drags {
+                press(&mut s, &[(at.x, at.y), (at.x + 10.0, at.y + 10.0), (to.x, to.y)]);
+            } else {
+                s.pointer(&PointerEvent::new(PointerKind::Down, at.x, at.y), view()).unwrap();
+                s.pointer(&PointerEvent::new(PointerKind::Up, to.x, to.y), view()).unwrap();
+            }
+            let sp = stored_path(&s, drawn);
+            assert_eq!((sp.closed, sp.anchors.len()), (false, before.anchors.len() + 1), "from {at:?}, drag events: {drags}");
+            assert_eq!(sp.anchors.last().unwrap().p, to);
+            assert_eq!(stored_path(&s, other), untouched);
+            assert_eq!(undo_steps(&s), undo + 1);
+            click(&mut s, 500.0, 400.0);
+            assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(500.0, 400.0), "the drawing goes on");
+            s.execute("edit.undo", &json!({})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(stored_path(&s, drawn), before);
+        }
+    }
+}
+
+/// A press on a path end that slips past the drag distance, but not off the end, is still a click
+/// there: it joins or closes, with Smart Guides on or off.
+#[test]
+fn a_slip_on_an_end_still_joins_or_closes() {
+    for (at, left) in [(pt(300.0, 200.0), 1), (pt(100.0, 100.0), 2)] {
+        for smart_guides in [false, true] {
+            let v = ViewInfo { smart_guides, ..view() };
+            let mut s = session();
+            unselected_path(&mut s, "M300 200 L400 200");
+            quick_pen(&mut s);
+            for (x, y) in [(100.0, 100.0), (200.0, 100.0), (200.0, 160.0)] {
+                click(&mut s, x, y);
+            }
+            let undo = undo_steps(&s);
+            press_in(&mut s, &[(at.x, at.y), (at.x + 4.0, at.y)], v);
+            let drawn = s.doc().unwrap().selection.objects[0];
+            assert_eq!((paths(&s).len(), stored_path(&s, drawn).closed), (left, left == 2), "at {at:?}, Smart Guides {smart_guides}");
+            assert_eq!(undo_steps(&s), undo + 1);
+        }
+    }
+}
+
+/// While the button is down on a path end, nothing has changed yet, and the cursor and the preview go
+/// on showing the join or the close. Escape then ends the drawing without it.
+#[test]
+fn a_press_on_an_end_waits_for_its_release() {
+    for (at, cursor) in [(pt(300.0, 200.0), Cursor::PenJoin), (pt(100.0, 100.0), Cursor::PenClose)] {
+        let mut s = session();
+        unselected_path(&mut s, "M300 200 L400 200");
+        quick_pen(&mut s);
+        for (x, y) in [(100.0, 100.0), (200.0, 100.0), (200.0, 160.0)] {
+            click(&mut s, x, y);
+        }
+        let (before, undo) = (paths(&s), undo_steps(&s));
+        s.pointer(&PointerEvent::new(PointerKind::Down, at.x + 1.0, at.y), view()).unwrap();
+        assert_eq!((paths(&s), undo_steps(&s)), (before.clone(), undo), "{cursor:?}");
+        assert_eq!(s.cursor(pt(at.x + 1.0, at.y), Mods::default(), view()), cursor);
+        let ends_there = |o: &Overlay| matches!(o, Overlay::Path { path, .. } if path.segments().last().map(|seg| seg.eval(1.0)) == Some(at));
+        assert!(s.overlays(view()).iter().any(ends_there), "the preview ends on {at:?}");
+        key(&mut s, ToolKey::Escape);
+        s.pointer(&PointerEvent::new(PointerKind::Up, at.x + 1.0, at.y), view()).unwrap();
+        assert_eq!((paths(&s), undo_steps(&s)), (before, undo), "{cursor:?}");
+    }
+}
+
 /// The fill of the path being drawn can cover the other path's end: a click there still joins the
 /// two, with the Quick Pen and with the Pen.
 #[test]

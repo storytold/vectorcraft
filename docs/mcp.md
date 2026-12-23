@@ -13304,9 +13304,11 @@ dragged, and Alt switches its action. A dragged piece ends where the press is le
 closes the path. While a path is being drawn, a click on an end of another open path that is not locked, hidden or a guide adds
 the piece up to that end and joins the two paths there, as one undo step (`connect` below), and the drawing ends; the
 cursor shows the join badge there, and the preview ends on that point. A click that only the snapping puts on the first
-point or on an end of another open path closes or joins it too, and a dragged piece let go there does not. Of several
+point or on an end of another open path closes or joins it too. The path closes or joins when the click is let go. A
+press there that drags off the end adds a piece to where it is let go instead, and a dragged piece let go there neither closes nor
+joins. Of several
 ends within reach the click takes the nearest, and it passes over an end of an unselected path that a fill, type, an
-image, a symbol or a placed file above it covers, or that a clipping mask cuts off. The joined
+image, a symbol or a placed file above it covers, locked art included, or that a clipping mask cuts off. The joined
 path keeps the look of the path being drawn. With no path being drawn, a click on an end of an open path goes on drawing
 from that end. Escape or Enter ends the path,
 and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit
@@ -13314,7 +13316,8 @@ stays, and the piece stays as last shown. With the `realTimeDrawing` preference 
 command edits the document adds no piece, and the edit stays. The path's points show as circles without handles, and a
 preview shows the piece the next click adds. Points snap to Smart Guides. Each piece is one undo step, together with the
 flips and size changes made during its drag, and each flip or size change made between presses is one undo step. The
-arc size of 180°, its 15° steps, the side an arc bulges to, joining another open path, what C, `[` `]` and the wheel do during a drag, Enter
+arc size of 180°, its 15° steps, the side an arc bulges to, joining another open path, adding a piece with a drag from
+a path end, what C, `[` `]` and the wheel do during a drag, Enter
 ending the path, the mouse wheel changing the arc size, and the wheel's step per net wheel line and its direction are
 VectorCraft's own rules. The tool keeps `action` and `turn` with the preferences
 (`tool.setOption {tool: "quickPen", key, value}`).

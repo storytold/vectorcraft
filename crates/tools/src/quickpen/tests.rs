@@ -517,7 +517,7 @@ fn pressed_piece(y: f64, stroke: Stroke, turn: f64) -> (Document, NodeId, QuickP
             before_press: Some(Seen { node: Arc::new(before), place: Affine::IDENTITY }),
             ..Default::default()
         }),
-        press: Some(Press { at: pc.to, dragged: false, begun: true, end: None }),
+        press: Some(Press { at: pc.to, dragged: false, begun: true, end: None, join: None }),
         ..Default::default()
     };
     (d, id, t)
@@ -533,7 +533,14 @@ fn drawing_line(a: Point, b: Point) -> (Document, NodeId, QuickPenTool) {
     (d, id, t)
 }
 
-/// A press too far from an open path to pick it, but which Smart Guides put on its end, joins the
+/// The actions of a click at `at`. Its press must do nothing yet, and leave the tool waiting.
+fn click_on_end(t: &mut QuickPenTool, cx: &ToolContext, at: Point) -> Vec<Action> {
+    assert!(t.pointer(cx, &PointerEvent::new(PointerKind::Down, at.x, at.y)).is_empty(), "the press waits");
+    assert!(t.busy());
+    t.pointer(cx, &PointerEvent::new(PointerKind::Up, at.x, at.y))
+}
+
+/// A click too far from an open path to pick it, but which Smart Guides put on its end, joins the
 /// two there, and the cursor and the preview show it. With Smart Guides and Snap to Point off, the
 /// press adds a point where it is.
 #[test]
@@ -560,7 +567,7 @@ fn a_press_smart_guides_land_on_another_paths_end_joins_it() {
         "pieces": [{"x": end.x, "y": end.y, "action": "line"}],
         "connect": {"id": other.0, "subpath": 0, "end": "start"},
     });
-    assert_eq!(t.pointer(&on, &PointerEvent::new(PointerKind::Down, raw.x, raw.y)), vec![Action::Exec(COMMAND.into(), want)]);
+    assert_eq!(click_on_end(&mut t, &on, raw), vec![Action::Exec(COMMAND.into(), want)]);
     assert!(t.drawing.is_none() && !t.busy());
 
     let off = ToolContext { smart_guides: false, snap_to_point: false, ..on };
@@ -583,15 +590,40 @@ fn a_join_past_the_canvas_keeps_the_drawing() {
     let paint = paint();
     let cx = cx(&d, &sel, &paint);
     let before = t.drawing.clone();
-    let press = PointerEvent::new(PointerKind::Down, first.x, first.y);
-    assert!(t.pointer(&cx, &press).is_empty());
+    assert!(click_on_end(&mut t, &cx, first).is_empty());
     assert_eq!(t.drawing, before);
     t.turn = DEFAULT_TURN;
-    assert!(matches!(t.pointer(&cx, &press).as_slice(), [Action::Exec(..)]), "an arc on the canvas closes the path");
+    assert!(matches!(click_on_end(&mut t, &cx, first).as_slice(), [Action::Exec(..)]), "an arc on the canvas closes the path");
 }
 
-/// A press that the snap puts on the first point of the path being drawn closes the path, as a
-/// press on that point does.
+/// A click whose path end moved or was locked while the button was down adds nothing, and the
+/// drawing goes on.
+#[test]
+fn a_click_whose_end_changed_during_the_press_joins_nothing() {
+    let end = pt(300.0, 400.0);
+    let (mut d, id, t) = drawing_line(pt(10.0, 300.0), pt(60.0, 340.0));
+    let other = d.alloc_id();
+    let line = |a: Point| PathData::single(SubPath::polyline(&[a, pt(380.0, 340.0)], false));
+    d.insert(Some(d.layers[0].id), 1, Node::path(other, line(end), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let paint = paint();
+    let mut locked = d.clone();
+    locked.node_mut(other).unwrap().locked = true;
+    let mut moved = d.clone();
+    let NodeKind::Path { path, .. } = &mut moved.node_mut(other).unwrap().kind else { panic!("path fixture") };
+    *path = line(end + Vec2::new(0.5, 0.0));
+    for (after, joins) in [(&d, true), (&locked, false), (&moved, false)] {
+        let mut t = QuickPenTool { drawing: t.drawing.clone(), ..Default::default() };
+        assert!(t.pointer(&cx(&d, &sel, &paint), &PointerEvent::new(PointerKind::Down, end.x, end.y)).is_empty());
+        let out = t.pointer(&cx(after, &sel, &paint), &PointerEvent::new(PointerKind::Up, end.x, end.y));
+        assert_eq!(matches!(out.as_slice(), [Action::Exec(..)]), joins, "{out:?}");
+        assert_eq!((out.is_empty(), t.drawing.is_some()), (!joins, !joins));
+    }
+}
+
+/// A click that the snap puts on the first point of the path being drawn closes the path, as a
+/// click on that point does.
 #[test]
 fn a_press_the_grid_puts_on_the_first_point_closes_the_path() {
     let first = pt(100.0, 300.0);
@@ -602,9 +634,16 @@ fn a_press_the_grid_puts_on_the_first_point_closes_the_path() {
     sel.set([id]);
     let paint = paint();
     let cx = ToolContext { smart_guides: false, snap_to_point: false, snap_to_grid: true, ..cx(&d, &sel, &paint) };
-    let pressed = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 63.0, 303.0));
+    // The press still waits after a move past the drag distance that the grid keeps on the point.
+    let drawing = t.drawing.clone();
+    for (kind, x) in [(PointerKind::Down, 63.0), (PointerKind::Drag, 73.0)] {
+        assert!(t.pointer(&cx, &PointerEvent::new(kind, x, 303.0)).is_empty(), "{kind:?}");
+        assert!(t.waiting_end().is_some_and(|end| end.at == first), "{kind:?}");
+    }
+    assert_eq!(t.drawing, drawing);
+    let clicked = t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 73.0, 303.0));
     let want = json!({"id": id.0, "subpath": 0, "keep": 2, "closed": true, "pieces": [{"x": first.x, "y": first.y, "action": "line"}]});
-    assert_eq!(pressed, vec![Action::Exec(COMMAND.into(), want)]);
+    assert_eq!(clicked, vec![Action::Exec(COMMAND.into(), want)]);
     assert!(t.drawing.is_none());
 
     // The grid point beside a first point that is off the grid is a new point, not the first one.
@@ -639,8 +678,8 @@ fn a_press_takes_the_nearest_of_the_ends_within_reach() {
         assert_eq!(t.join_end_at(&cx, &sp, near, tol), joins);
         let closes = (own == first).then_some(JoinEnd { at: first, other: None });
         assert_eq!(t.join_end_at(&cx, &sp, own, tol), closes);
-        let pressed = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, near.x, near.y));
-        assert!(matches!(pressed.as_slice(), [Action::Exec(_, p)] if p["connect"]["id"] == json!(other.0)), "{pressed:?}");
+        let clicked = click_on_end(&mut t, &cx, near);
+        assert!(matches!(clicked.as_slice(), [Action::Exec(_, p)] if p["connect"]["id"] == json!(other.0)), "{clicked:?}");
     }
 }
 

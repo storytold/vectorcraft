@@ -313,6 +313,129 @@ fn a_join_leaves_a_hidden_end() {
     }
 }
 
+/// Art above an end covers it when it is locked too, itself or by its layer, and a line crossing above
+/// that art does not uncover the end. Hidden art and art of no opacity cover nothing.
+#[test]
+fn a_join_leaves_an_end_under_locked_art() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+    let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+    let (other, sheet, crossing) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    d.insert(Some(d.layers[0].id), 2, node(other, line(end, Point::new(380.0, 400.0)))).unwrap();
+    let above = d.add_layer(Some("Above"));
+    d.insert(Some(above), 0, node(sheet, craft_geom::shapes::rectangle(craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0)))).unwrap();
+    d.insert(Some(above), 1, node(crossing, line(Point::new(250.0, 351.0), Point::new(350.0, 451.0)))).unwrap();
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document| {
+        let c = cx(d, &s, &paint);
+        open_end_at(&c, end, c.point_tol(), Some((id, 0)))
+    };
+    assert_eq!(found(&d), None, "the sheet covers the end");
+    for locked in [sheet, above] {
+        let mut d = d.clone();
+        d.node_mut(locked).unwrap().locked = true;
+        assert_eq!(found(&d), None, "locked: {locked:?}");
+    }
+    let mut hidden = d.clone();
+    hidden.node_mut(sheet).unwrap().visible = false;
+    assert_eq!(found(&hidden), Some((other, 0, true)), "hidden art");
+    let mut clear = d.clone();
+    clear.node_mut(sheet).unwrap().opacity = 0.0;
+    assert_eq!(found(&clear), Some((other, 0, true)), "art of no opacity");
+}
+
+/// However many objects lie over an end, a join finds it under lines that cross it, and leaves it
+/// where the art just above it covers it.
+#[test]
+fn a_join_looks_through_every_object_above_an_end() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+    for covered in [false, true] {
+        let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+        let layer = d.layers[0].id;
+        let other = d.alloc_id();
+        d.insert(Some(layer), 2, node(other, line(end, Point::new(380.0, 400.0)))).unwrap();
+        if covered {
+            let sheet = d.alloc_id();
+            d.insert(Some(layer), 3, node(sheet, craft_geom::shapes::rectangle(craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0)))).unwrap();
+        }
+        for _ in 0..300 {
+            let crossing = d.alloc_id();
+            d.insert(Some(layer), usize::MAX, node(crossing, line(Point::new(250.0, 351.0), Point::new(350.0, 451.0)))).unwrap();
+        }
+        let paint = paint();
+        let c = cx(&d, &s, &paint);
+        let want = if covered { None } else { Some((other, 0, true)) };
+        assert_eq!(open_end_at(&c, end, c.point_tol(), Some((id, 0))), want, "covered: {covered}");
+    }
+}
+
+/// While one member of a compound path is drawn on, an end of another member that other art covers is
+/// passed over, for a visible end a little farther away.
+#[test]
+fn a_join_leaves_a_covered_end_of_the_compound_path() {
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+    let (drawn, member, whole, sheet, outside) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let children = vec![
+        std::sync::Arc::new(node(drawn, line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)))),
+        std::sync::Arc::new(node(member, line(end, Point::new(380.0, 340.0)))),
+    ];
+    d.insert(Some(layer), 1, vectorcraft_doc::Node::new(whole, NodeKind::Compound { children, rule: Default::default() })).unwrap();
+    let mut s = Selection::default();
+    s.set([drawn]);
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document| {
+        let c = cx(d, &s, &paint);
+        open_end_at(&c, end, c.point_tol(), Some((drawn, 0)))
+    };
+    assert_eq!(found(&d), Some((member, 0, true)), "nothing covers the member's end");
+    d.insert(Some(layer), 2, node(sheet, craft_geom::shapes::rectangle(craft_geom::Rect::new(250.0, 350.0, 301.0, 450.0)))).unwrap();
+    assert_eq!(found(&d), None, "the sheet covers it");
+    d.insert(Some(layer), 3, node(outside, line(end + Vec2::new(2.0, 0.0), Point::new(302.0, 480.0)))).unwrap();
+    assert_eq!(found(&d), Some((outside, 0, true)), "a visible end is taken instead");
+}
+
+/// In isolation mode the art outside the isolated group, which clicks pass through, covers no end, and
+/// its own ends are not joined. An end on the edge of a clipping mask still shows, and is joined.
+#[test]
+fn a_join_heeds_isolation_and_the_edge_of_a_mask() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+    let node = |id, path| vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art());
+    let (mut d, _) = doc_with_rect();
+    let layer = d.layers[0].id;
+    let (drawn, other, group, sheet) = (d.alloc_id(), d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let children = vec![
+        std::sync::Arc::new(node(drawn, line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)))),
+        std::sync::Arc::new(node(other, line(end, Point::new(380.0, 340.0)))),
+    ];
+    d.insert(Some(layer), 1, vectorcraft_doc::Node::group(group, children)).unwrap();
+    d.insert(Some(layer), 2, node(sheet, craft_geom::shapes::rectangle(craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0)))).unwrap();
+    let mut s = Selection::default();
+    s.set([drawn]);
+    let paint = paint();
+    let found = |isolation| {
+        let c = ToolContext { isolation, ..cx(&d, &s, &paint) };
+        open_end_at(&c, end, c.point_tol(), Some((drawn, 0)))
+    };
+    assert_eq!(found(None), None, "the sheet covers the end");
+    assert_eq!(found(Some(group)), Some((other, 0, true)), "the sheet is outside the isolated group");
+    assert_eq!(found(Some(drawn)), None, "the other path is outside the isolated one");
+
+    let (mut d, id, s) = drawing(craft_geom::SubPath::polyline(&[Point::new(10.0, 300.0), Point::new(60.0, 340.0)], false));
+    let other = d.alloc_id();
+    add_masked_layer(&mut d, craft_geom::Rect::new(300.0, 350.0, 395.0, 450.0), node(other, line(end, Point::new(380.0, 400.0))));
+    let c = cx(&d, &s, &paint);
+    let inside = end + Vec2::new(1.0, 0.0);
+    assert_eq!(open_end_at(&c, inside, c.point_tol(), Some((id, 0))), Some((other, 0, true)), "the end is on the mask's edge");
+}
+
 /// A press too far from an open path to pick it, but within the snapping tolerance of its end, lands
 /// on the end: with nothing drawn yet the Pen goes on from it, and a path being drawn joins the
 /// other there. With Smart Guides and Snap to Point off, the press places an anchor where it is.
