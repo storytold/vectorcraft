@@ -50,12 +50,7 @@ impl TypeFragment {
         if scale == (TextStyleScale { points: 1.0, horizontal: 1.0 }) && stroke_scale == 1.0 {
             return Some(self);
         }
-        // Remove ordinary rounding noise only when it is negligible relative to the dimension.
-        let round_near = |v: f64, tolerance: f64| {
-            let rounded = if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
-            if (rounded - v).abs() <= v.abs() * tolerance { rounded } else { v }
-        };
-        let near = |v| round_near(v, 1e-9);
+        let near = round_drawn_length;
         let near_placement = |v| round_near(v, 16.0 * f64::EPSILON);
         let across = scale.points * scale.horizontal;
         let paint_scale = Affine::scale_non_uniform(across, scale.points);
@@ -113,6 +108,19 @@ impl TypeFragment {
         }
         Some(self)
     }
+}
+
+/// `v` rounded to a millionth when that moves it by `tolerance` of it at most: this removes ordinary
+/// rounding noise and nothing else.
+fn round_near(v: f64, tolerance: f64) -> f64 {
+    let rounded = if v.abs() < 1e9 { (v * 1e6).round() / 1e6 } else { v };
+    if (rounded - v).abs() <= v.abs() * tolerance { rounded } else { v }
+}
+
+/// A length multiplied by the scale of its type, without the noise of the multiplication: 0.1 pt
+/// at 150% is 0.15.
+pub fn round_drawn_length(v: f64) -> f64 {
+    round_near(v, 1e-9)
 }
 
 /// Put every number that places `paint` (a pattern's matrix, a placed gradient's geometry and

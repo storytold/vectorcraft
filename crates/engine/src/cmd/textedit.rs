@@ -423,10 +423,17 @@ fn get_range(s: &mut Session, p: &Value) -> Result<Value> {
 /// `runs` of `t` as `text.getRange {effective: true}` reports them: sizes, strokes, paint placement
 /// and the raise of inline graphics at the size `t`'s transform draws them.
 fn effective_runs(t: &TextObject, runs: Vec<TextRun>) -> Result<Vec<TextRun>> {
-    if runs.iter().any(|r| t.effective_char_style(&r.style).is_none()) {
-        return Err(bad("text.getRange", "text transform is collapsed or unrepresentable"));
+    let sizes: Option<Vec<CharStyle>> = runs.iter().map(|r| t.effective_char_style(&r.style)).collect();
+    let sizes = sizes.ok_or_else(|| bad("text.getRange", "text transform is collapsed or unrepresentable"))?;
+    let mut shown = t.fragment_to_document(TypeFragment { runs, ..Default::default() }).runs;
+    // The fragment rounds the sizes. `text.setRangeStyle` divides a size by the scale, which gives the
+    // stored one back more often from the product as it is.
+    for (run, exact) in shown.iter_mut().zip(sizes) {
+        let st = &mut run.style;
+        (st.size, st.leading, st.h_scale) = (exact.size, exact.leading, exact.h_scale);
+        (st.baseline_shift, st.warichu_gap) = (exact.baseline_shift, exact.warichu_gap);
+        (st.tcy_up_down, st.tcy_left_right) = (exact.tcy_up_down, exact.tcy_left_right);
     }
-    let shown = t.fragment_to_document(TypeFragment { runs, ..Default::default() }).runs;
     if !shown.iter().all(lengths_finite) {
         return Err(bad("text.getRange", "a stroke, dash, gradient or pattern length is too large at the size it is drawn at"));
     }

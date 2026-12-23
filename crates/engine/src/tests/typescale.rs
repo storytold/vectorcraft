@@ -249,6 +249,46 @@ fn an_effective_stroke_given_back_is_no_undo_step() {
     }
 }
 
+/// 12 pt type at 110%: the size read with `effective` and given back is no undo step.
+#[test]
+fn an_effective_size_given_back_is_no_undo_step() {
+    use craft_geom::Affine;
+
+    let mut s = session();
+    let id = create(&mut s, 12.0);
+    let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+    t.xf = Affine::scale(1.1);
+    let stored = text(&s, id).runs;
+    let shown = s.execute("text.getRange", &json!({"id": id.0, "effective": true})).unwrap()["runs"][0]["style"]["size"].clone();
+    near(shown.as_f64().unwrap(), 13.2);
+    let steps = s.doc().unwrap().history.undo.len();
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "size": shown})).unwrap();
+    assert_eq!(text(&s, id).runs, stored);
+    assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+}
+
+/// One weight given to type at 150% and to a path shows as one weight, also when the type keeps its
+/// stored 0.1 pt, which is drawn at 0.15000000000000002 pt.
+#[test]
+fn a_weight_given_to_scaled_type_and_a_path_is_not_mixed() {
+    use craft_geom::Affine;
+    use vectorcraft_color::{Color, Paint};
+
+    let mut s = session();
+    let id = create(&mut s, 12.0);
+    let path = s.execute("shape.rectangle", &json!({"x": 200, "y": 10, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap();
+    let node = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap();
+    let NodeKind::Text(t) = &mut node.kind else { panic!("expected text") };
+    t.xf = Affine::scale(1.5);
+    (t.runs[0].style.stroke, t.runs[0].style.stroke_width) = (Paint::solid(Color::BLACK), 0.1);
+    s.execute("select.set", &json!({"ids": [id.0, path]})).unwrap();
+    assert!(s.stroke_mixed().weight, "the path has another weight before the edit");
+    s.execute("stroke.set", &json!({"weight": 0.15})).unwrap();
+    assert_eq!(text(&s, id).runs[0].style.stroke_width, 0.1);
+    assert!(!s.stroke_mixed().weight);
+}
+
 /// An edit of 1 pt of a dash offset of 1e15 pt is made, on type at 100% and at 150%: it moves the
 /// dashes by its remainder. The offset read with `effective` and given back is no undo step.
 #[test]

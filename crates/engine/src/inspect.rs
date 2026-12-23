@@ -521,11 +521,18 @@ pub(crate) fn char_stroke_scale(t: &TextObject) -> f64 {
 }
 
 fn scaled_text_strokes<'a>(t: &TextObject, styles: impl Iterator<Item = &'a CharStyle>) -> impl Iterator<Item = StrokeLayer> {
-    let scale = t.stroke_scale().or_else(|| vectorcraft_doc::Scaling::factor(t.xf)).filter(|k| k.is_finite());
+    let scale = t.stroke_scale().or_else(|| vectorcraft_doc::Scaling::factor(t.xf)).filter(|k| k.is_finite() && *k != 1.0);
     styles.map(move |style| {
         let mut st = style.stroke_layer();
         if let Some(k) = scale {
             scale_layer(&mut st, k);
+            // Rounded as `text.getRange {effective: true}` does, so a weight given to type and to a
+            // path is the same weight on both.
+            let round = vectorcraft_doc::text::round_drawn_length;
+            st.width = round(st.width);
+            if let Some(d) = &mut st.dash {
+                d.pattern.iter_mut().chain([&mut d.offset]).for_each(|v| *v = round(*v));
+            }
         }
         st
     })
