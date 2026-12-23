@@ -455,6 +455,10 @@ pub(crate) enum Opened {
 }
 
 impl PluginDialog {
+    pub(crate) fn id(&self) -> DialogId {
+        self.id
+    }
+
     pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
         let uid = match &self.kind {
             Opened::Filter { doc, .. } => *doc,

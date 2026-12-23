@@ -1081,7 +1081,11 @@ the suite) keep the agent to the folders you give it:
   (also when the request confirms the dialog) do not count as files the request wrote. A path param (`path`, `file`,
   `destinationFolder` and the like, each file `dxf.xrefPaths` gives, and the `value` of a dialog field with such a
   name) counts with a relative path too; a URL other than a `file:` one in a dialog's `file` field, or in the `file` of
-  `svgInteractivity.addFile` and `svgInteractivity.removeFile`, is not a path. The hidden libraries' ids and paths are
+  `svgInteractivity.addFile` and `svgInteractivity.removeFile`, is not a path. A URL there has `//` after its scheme or
+  a well-known scheme (`data:`, `javascript:`): any other name before a `:` reads as a disk's, so `Disk:menu.js` is a
+  path. The dialog fields `devicePath`, `searchFolder`, `texturePath`, `ppd.path`, `picks` and `chosen` and the scratch
+  disk preferences (`scratchPrimary`, `scratchSecondary`) are paths in the app's own dialogs; in a plug-in's dialog a
+  parameter of such a name is text, while one with a path param's name (`path`, `file`, `fontsFolder`) stays a path. The hidden libraries' ids and paths are
   matched before the paths the request sent, so a sent path written over part of a hidden library's path does not
   keep that path in the reply. A relative path is not replaced where it ends a longer path (`/work/data/icon.svg`
   keeps `data/icon.svg`), and the absolute path it reads as from the app's working folder is replaced too. Encoded file data, a base64 string under `dataBase64`,

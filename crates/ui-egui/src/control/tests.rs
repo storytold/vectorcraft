@@ -54,7 +54,7 @@ fn a_reply_keeps_a_relative_path_it_was_given() {
 fn hiding(hidden: &[(&str, &str)], readable: &[&str]) -> super::Hiding {
     let mut hidden: Vec<(String, String)> = hidden.iter().map(|(id, shown)| (id.to_string(), shown.to_string())).collect();
     hidden.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
-    super::Hiding { hidden, readable: readable.iter().map(|id| id.to_string()).collect(), sent: Vec::new(), folders: Vec::new() }
+    super::Hiding { hidden, readable: readable.iter().map(|id| id.to_string()).collect(), ..Default::default() }
 }
 
 /// [`super::hide_library_ids`] on `reply`, under a read root made for `tag`.
@@ -508,6 +508,9 @@ fn recorded_steps_keep_a_web_link_where_links_are_taken() {
         ("svgInteractivity.addFile", json!({"file": "file:///outside/root/a.js"}), json!({})),
         ("svgInteractivity.addFile", json!({"file": "Studio:Clients:menu.js"}), json!({})),
         ("svgInteractivity.addFile", json!({"file": "Studio:Clients/menu.js"}), json!({})),
+        // A listed scheme needs no `//`; an unlisted name before a colon may be a disk's.
+        ("svgInteractivity.addFile", json!({"file": "data:text/javascript,go()"}), json!({"file": "data:text/javascript,go()"})),
+        ("svgInteractivity.addFile", json!({"file": "acme:menu.js"}), json!({})),
         ("document.open", json!({"path": "private://plans/f.dxf"}), json!({})),
     ];
     let batch = |params: fn(&(&str, Value, Value)) -> Value| {
@@ -580,6 +583,53 @@ fn a_dialog_fields_value_is_read_as_the_field_it_sets() {
     });
     assert_eq!(sent, [("loaded/private/log.txt".to_string(), "loaded/log.txt".to_string())]);
     assert_eq!(reply["result"]["dialog"]["fields"]["xrefPaths"], json!({"Plan": "plan.dxf"}));
+}
+
+/// A plug-in's text param named as a path field of the app's own dialogs is text in a reply, in the plug-in
+/// effect's dialog and in a filter's own dialog. The Glass effect's `texturePath` is a path, and so is a
+/// plug-in's `path`.
+#[test]
+fn a_plug_ins_param_named_as_a_dialogs_path_field_is_text_in_a_reply() {
+    use vectorcraft_plugins::wat as tpl;
+    let base = crate::tests_folder::Folder::new("plug-in-fields");
+    let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[base.as_path()], &[]).unwrap();
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let text = r#"{"type":"string","default":"","label":"Text"}"#;
+    let params = format!(r#"{{"texturePath":{text},"searchFolder":{text},"path":{text}}}"#);
+    for (id, kind) in [("test.ui.replyeffect", "effect"), ("test.ui.replyfilter", "filter")] {
+        let wasm = wat::parse_str(tpl::module(&tpl::manifest(id, kind, &params), tpl::ECHO, "", 1)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    }
+    let mut shown = |command: &str, params: Value, fields: &[&str]| {
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap();
+        app.run(command, params).unwrap();
+        let sets: Vec<Value> = fields.iter().map(|field| json!({"field": field, "value": format!("private/{field}")})).collect();
+        let request = json!({"fields": sets, "action": "cancel"});
+        let ctx = app.ui_ctx.clone().expect("a window");
+        let (request, _) = ControlRequest::new("ui.dialog.set", request);
+        let reply = vectorcraft_engine::file_access::confine(roots.as_ref(), || handle(&mut app, &ctx, &request));
+        let Reply::Done(reply) = reply else { panic!("expected immediate reply") };
+        crate::dialogs::host::pump(&mut app, &ctx);
+        let set = &reply["result"]["dialog"]["fields"];
+        fields.iter().map(|field| set[*field].as_str().unwrap_or_else(|| panic!("{field}: {reply}")).to_owned()).collect::<Vec<_>>()
+    };
+    let all = ["texturePath", "searchFolder", "path"];
+    let effect = shown("effect.dialog", json!({"effect": "plugin.test.ui.replyeffect", "item": null}), &all);
+    let filter = shown("plugin.dialog", json!({"id": "test.ui.replyfilter"}), &all);
+    let glass = shown("effect.dialog", json!({"effect": "distort.glass", "item": null}), &["texturePath"]);
+    for id in ["test.ui.replyeffect", "test.ui.replyfilter"] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
+    assert_eq!(effect, ["private/texturePath", "private/searchFolder", "path"]);
+    assert_eq!(filter, ["private/texturePath", "private/searchFolder", "path"]);
+    assert_eq!(glass, ["texturePath"]);
+    // A path sent as a field's name is still hidden, since a refusal may repeat it.
+    let outside = std::path::absolute("private/secret.svg").unwrap().to_string_lossy().into_owned();
+    let sent = super::without_own_fields(&json!({"fields": [{"field": outside, "value": 1}]}));
+    let mut paths = Vec::new();
+    vectorcraft_engine::file_access::confine(roots.as_ref(), || super::sent_paths(&sent, &mut paths));
+    assert_eq!(paths, [(format!("loaded/{outside}"), "loaded/secret.svg".to_string())]);
 }
 
 /// A URL of any scheme but `file:` in a dialog's `file` field or in the `file` param of a command that

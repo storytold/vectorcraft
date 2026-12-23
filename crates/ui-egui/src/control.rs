@@ -333,7 +333,7 @@ fn unreadable_library_ids(app: &VectorcraftApp) -> Hiding {
         .collect();
     // The longest first, so that an id that begins another one does not replace part of it.
     hidden.sort_by_key(|(id, _)| std::cmp::Reverse(id.len()));
-    Hiding { hidden, readable: readable_ids, sent: Vec::new(), folders: Vec::new() }
+    Hiding { hidden, readable: readable_ids, sent: Vec::new(), folders: Vec::new(), plug_in_params: false }
 }
 
 /// What a reply hides ([`hide_library_ids`]).
@@ -351,6 +351,8 @@ pub(crate) struct Hiding {
     /// The recovery folders in use and those a failure message named: a reply hides each, and each folder on the way
     /// to one that it writes as a whole path ([`Hiding::hide`]).
     folders: Vec<String>,
+    /// The request sets fields of a dialog whose fields are a plug-in's params ([`sets_plug_in_params`]).
+    plug_in_params: bool,
 }
 
 impl Hiding {
@@ -363,7 +365,11 @@ impl Hiding {
         written_paths(sent, ParamsPlace::top(None), false, &mut given);
         let kept = kept_written_paths(reply, &given);
         let mut paths = Vec::new();
-        sent_paths(sent, &mut paths);
+        if self.plug_in_params {
+            sent_paths(&without_own_fields(sent), &mut paths);
+        } else {
+            sent_paths(sent, &mut paths);
+        }
         for folder in &self.folders {
             collect_sent_paths(&json!(folder), ParamsPlace::top(None), true, &mut paths);
             for on_the_way in std::path::Path::new(folder).ancestors().skip(1).map(|p| p.to_string_lossy()) {
@@ -389,10 +395,12 @@ impl Hiding {
         reply["error"].as_str().map_or_else(|| error.to_owned(), str::to_owned)
     }
 
-    /// Adds the hidden and readable ids of `other` that this one does not hold.
+    /// Adds the hidden and readable ids of `other` that this one does not hold, and whether its request sets a
+    /// plug-in's params.
     fn merge(&mut self, other: Hiding) {
         self.add_hidden(other.hidden);
         self.readable.extend(other.readable);
+        self.plug_in_params |= other.plug_in_params;
     }
 
     /// Adds the hidden ids of `pairs` that this one does not hold, each with the id shown.
@@ -466,6 +474,36 @@ fn path_member(place: ParamsPlace, field: Option<&str>, key: &str, v: &Value, ca
 /// or device, the folder searched for missing links or fonts, the files picked for them, an effect's
 /// texture file and the Print dialog's PPD file.
 const DIALOG_PATHS: [&str; 6] = ["chosen", "devicePath", "picks", "ppd.path", "searchFolder", "texturePath"];
+
+/// Does a `ui.dialog.set` with `params` set the fields of a dialog whose fields are a plug-in's params: a plug-in's
+/// own dialog, or the dialog of an effect without Load Texture… ([`crate::dialogs::effect_params::loads_texture`])?
+fn sets_plug_in_params(app: &VectorcraftApp, params: &Value) -> bool {
+    let effect = app.effect_dialogs.effect.as_ref().filter(|open| !crate::dialogs::effect_params::loads_texture(&open.cx.id));
+    let own = [effect.map(|open| open.id), app.plugin_dialog.as_ref().map(|open| open.id())];
+    if own == [None, None] {
+        return false;
+    }
+    let dialog = params.get("dialog").filter(|d| !d.is_null()).cloned().unwrap_or_else(|| json!("top"));
+    let target = app.dialogs().and_then(|d| d.with(|host| craft::automation::dialogs::dialog_id(host, &json!({ "dialog": dialog })).ok()));
+    target.is_some_and(|id| own.contains(&Some(id)))
+}
+
+/// `sent`, a `ui.dialog.set` on a plug-in's params, without the names of the fields that hold a path only in the
+/// app's own dialogs ([`DIALOG_PATHS`], a scratch disk preference): under such a name a plug-in's param holds any text. A
+/// field with a path param's name keeps it, as `effect.apply` reads a plug-in effect's `path` as a path too.
+fn without_own_fields(sent: &Value) -> Value {
+    let mut sent = sent.clone();
+    let unname = |set: &mut Value| {
+        let own = |f: &str| DIALOG_PATHS.contains(&f) || vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS.contains(&f);
+        let names_path = |f: &str| ParamsPlace::top(None).member(f, None).1.is_some();
+        if set.get("field").and_then(Value::as_str).is_some_and(|f| own(f) && !names_path(f)) {
+            set["field"] = Value::Null;
+        }
+    };
+    unname(&mut sent);
+    sent.get_mut("fields").and_then(Value::as_array_mut).into_iter().flatten().for_each(unname);
+    sent
+}
 
 /// [`sent_paths`] on `v`, found at `place`, which a path param holds when `path_param` is set.
 fn collect_sent_paths(v: &Value, place: ParamsPlace, path_param: bool, out: &mut Vec<(String, String)>) {
@@ -1323,7 +1361,9 @@ fn handle_observed(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlR
     }
     // Pointer, key and text input does not load, close or rename a library: the libraries hidden after
     // it ran are the ones hidden before, so frequent input does not read the UI state twice.
-    let before = if INPUT_METHODS.contains(&method) { Hiding::default() } else { unreadable_library_ids(app) };
+    let mut before = if INPUT_METHODS.contains(&method) { Hiding::default() } else { unreadable_library_ids(app) };
+    // Read before the request runs: its `action` may close the dialog it sets.
+    before.plug_in_params = method == "ui.dialog.set" && sets_plug_in_params(app, &req.params);
     let shown: Vec<_> = before.hidden.iter().map(|(id, shown)| (shown.as_str(), id.as_str())).collect();
     let mut params = req.params.clone();
     let swapped = !shown.is_empty() && names_a_loaded_library(&req.params) && swap_library_params(&mut params, &shown);

@@ -2641,7 +2641,8 @@ pub(crate) fn file_hidden(path: &str, doc_path: Option<&str>) -> bool {
 /// Is `link`, a file a document links as a request gives it, a URL and not a file, on every system? A
 /// `file:` URL names a file, and so does a path whose first name is a disk's (`Disk:Work:a.js`,
 /// `Disk:Work/a.js`), which [`craft_docpath::classify`] calls a URL on Windows: a URL has `//` after its
-/// scheme or a known scheme ([`names_url_scheme`]).
+/// scheme or a known scheme ([`names_url_scheme`]). An unlisted name without `//` (`acme:menu.js`) can't be
+/// told from a disk's, so it counts as a file.
 pub fn is_url(link: &str) -> bool {
     let link = link.trim();
     let scheme = link.split_once(':').is_some_and(|(_, rest)| rest.starts_with("//")) || names_url_scheme(link);
