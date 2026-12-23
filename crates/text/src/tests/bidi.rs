@@ -557,6 +557,29 @@ fn paragraph_direction_is_per_paragraph() {
     assert!(l.lines[1].x0.abs() < 1e-6, "…and the left-to-right one left: {}", l.lines[1].x0);
 }
 
+/// A line of vertical type reads down the column (`rtl` false) and still tells that its paragraph
+/// runs right to left, in point type, area type and type on a path, one without a length included.
+#[test]
+fn vertical_lines_tell_their_paragraphs_direction() {
+    let on_path = |to: f64| {
+        let mut line = BezPath::new();
+        line.move_to((0.0, 0.0));
+        line.line_to((to, 0.0));
+        TextKind::OnPath { path: craft_geom::PathData::from_bezpath(&line), start: 0.0, end: None }
+    };
+    let area = TextKind::Area { frame: craft_geom::PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 200.0).to_path(0.1)) };
+    for (case, kind) in [("point", TextKind::Point), ("area", area), ("path", on_path(300.0)), ("path without a length", on_path(0.0))] {
+        for (vertical, direction) in [(true, ParaDirection::RightToLeft), (true, ParaDirection::LeftToRight), (false, ParaDirection::RightToLeft)] {
+            let mut t = TextObject::point(Point::ZERO, "Wave", CharStyle::default());
+            (t.kind, t.vertical, t.para.direction) = (kind.clone(), vertical, Some(direction));
+            let l = layout(FontDb::global(), &t);
+            let right_to_left = direction == ParaDirection::RightToLeft;
+            let told: Vec<_> = l.lines.iter().map(|line| (line.para_rtl, line.rtl)).collect();
+            assert_eq!(told, [(right_to_left, right_to_left && !vertical)], "{case}, vertical {vertical}, {direction:?}");
+        }
+    }
+}
+
 #[test]
 fn craft_arabic_fonts_load_and_noto_sans_arabic_is_the_arabic_fallback() {
     let arabic: Vec<_> = crate::CRAFT_FONTS.iter().filter(|f| f.scripts.contains(&"Arab")).collect();

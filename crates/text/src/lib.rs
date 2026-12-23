@@ -358,7 +358,8 @@ pub struct LineInfo {
     /// Automatically detected paragraph base direction.
     pub rtl: bool,
     /// Whether the line's paragraph runs right to left, in vertical type too, where `rtl` is
-    /// false: the direction an Auto paragraph is aligned by.
+    /// false: the direction an Auto paragraph of point and area type is aligned by. For type on a
+    /// path it is the first paragraph's, and `rtl` aligns the line.
     pub para_rtl: bool,
     pub baseline: f64,
     /// Left edge of the line content (after alignment).
