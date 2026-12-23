@@ -66,7 +66,7 @@ struct KnockoutShape<'a> {
     /// ([`Exporter::knockout_mask_art`]). 0 when the mask hides all that the shape covers, as it does
     /// under an element that blends with or overprints what is below it.
     level: u8,
-    /// The element's opacity mask, which `level` is drawn through.
+    /// The element's opacity mask, which `level` is drawn through. `None` when `level` is 0.
     mask: Option<&'a OpacityMask>,
 }
 
@@ -76,18 +76,18 @@ impl KnockoutShape<'_> {
     /// draw a brushed stroke or holds more objects than `search` may still visit.
     fn shown(self, search: &mut BrushSearch) -> Option<Self> {
         let node = self.node;
-        let (opacity, mask) = if node.knockout_outline().is_some() {
-            (0.0, None)
-        } else if paints_as_shape(node) {
-            (1.0, None)
-        } else {
-            match node.extras().mask.as_deref().filter(|m| !m.disabled) {
-                None => (node.opacity, None),
-                Some(m) if search.node(&m.art, true, 0) => return None,
-                mask => (node.opacity, mask),
-            }
+        let whole = paints_as_shape(node);
+        let opacity = match node.knockout_outline() {
+            Some(_) => 0.0,
+            None if whole => 1.0,
+            None => node.opacity,
         };
-        Some(Self { level: (opacity * 255.0).round().clamp(0.0, 254.0) as u8, mask, ..self })
+        let level = (opacity * 255.0).round().clamp(0.0, 254.0) as u8;
+        let mask = node.extras().mask.as_deref().filter(|m| level > 0 && !whole && !m.disabled);
+        if mask.is_some_and(|m| search.node(&m.art, true, 0)) {
+            return None;
+        }
+        Some(Self { level, mask, ..self })
     }
 }
 
@@ -329,19 +329,8 @@ impl Exporter<'_> {
             plate: self.brush_plate.is_some(),
             ..BrushSearch::new(&self.symbols, &self.brushes)
         };
-        let (above, mixes) = match knockout_masks(search(), elements) {
-            Ok(MaskedElements { above, mixes, objects }) => {
-                // A group inside art a mask draws is drawn again with each of its copies.
-                let outer = if self.in_knockout_mask { self.mask_objects } else { 0 };
-                self.mask_objects = outer.saturating_add(objects);
-                if self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS {
-                    // The mask this group is drawn in no longer matches what it masks.
-                    self.mask_art_left_out |= self.in_knockout_mask;
-                    self.warn(KNOCKOUT_SHAPES);
-                    return None;
-                }
-                (above, mixes)
-            }
+        let MaskedElements { above, mixes, mut objects } = match knockout_masks(search(), elements) {
+            Ok(masks) => masks,
             Err(warning) => {
                 self.warn(warning);
                 return None;
@@ -349,6 +338,7 @@ impl Exporter<'_> {
         };
         let mut search = search();
         let mut held: Vec<Option<KnockoutShape>> = vec![None; elements.len()];
+        let mut mask_art = vec![0; elements.len()];
         let mut hides = false;
         for &j in above.iter().flatten() {
             let (node, measured) = &elements[j];
@@ -356,8 +346,20 @@ impl Exporter<'_> {
                 let whole = KnockoutShape { node, measured, level: 0, mask: None };
                 let shown = if mixes[j] { None } else { whole.shown(&mut search) };
                 hides |= shown.is_none() && node.opacity > 0.0 && !shape_is_coverage(node);
-                shown.unwrap_or(whole)
+                let shape = shown.unwrap_or(whole);
+                mask_art[j] = shape.mask.map_or(0, |m| m.art.count_with_masks());
+                shape
             });
+            objects = objects.saturating_add(mask_art[j]);
+        }
+        // A group inside art a mask draws is drawn again with each of its copies.
+        let outer = if self.in_knockout_mask { self.mask_objects } else { 0 };
+        self.mask_objects = outer.saturating_add(objects);
+        if self.mask_objects > MAX_KNOCKOUT_MASK_OBJECTS {
+            // The mask this group is drawn in no longer matches what it masks.
+            self.mask_art_left_out |= self.in_knockout_mask;
+            self.warn(KNOCKOUT_SHAPES);
+            return None;
         }
         // Every mask is made before anything is drawn: when the objects the masks may hold run out,
         // one would leave out or change art its element covers, and the group is written as a PDF
@@ -565,7 +567,7 @@ impl Exporter<'_> {
         cover(s, page, 0, 1.0);
         for (element, alpha) in elements {
             s.push_mask(krilla::mask::Mask::new(alpha, krilla::mask::MaskType::Alpha));
-            match element.mask.filter(|_| element.level > 0) {
+            match element.mask {
                 None => cover(s, page, element.level, 1.0),
                 Some(m) => {
                     cover(s, page, 0, 1.0);
@@ -1589,7 +1591,9 @@ struct MaskedElements {
     above: Vec<Vec<usize>>,
     /// Whether each element a mask holds can blend with or overprint what is below it.
     mixes: Vec<bool>,
-    /// How many objects the masks draw.
+    /// How many objects the copies of the elements in the masks hold. An element's own opacity mask
+    /// counts only where it defines the knockout shape: [`Exporter::element_masks`] adds the ones
+    /// that [`KnockoutShape::mask`] draws.
     objects: usize,
 }
 
@@ -1605,7 +1609,11 @@ fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Re
     if elements.len() > MAX_MASKED_ELEMENTS {
         return Err(KNOCKOUT_SHAPES);
     }
-    let counts: Vec<usize> = elements.iter().map(|(c, _)| c.count_with_masks()).collect();
+    let count = |c: &Node| {
+        let left_out = c.extras().mask.as_deref().filter(|m| m.disabled || !c.knockout_shape);
+        c.count_with_masks() - left_out.map_or(0, |m| m.art.count_with_masks())
+    };
+    let counts: Vec<usize> = elements.iter().map(|(c, _)| count(c)).collect();
     let (mut searched, mut mixes) = (vec![false; elements.len()], vec![false; elements.len()]);
     let mut objects = 0usize;
     let mut out = Vec::with_capacity(elements.len());
@@ -1639,13 +1647,27 @@ fn knockout_masks(mut search: BrushSearch, elements: &[(&Node, Measured)]) -> Re
 }
 
 /// The art a [`BrushSearch`] looks through once: a symbol's or a pattern's, by name, or a
-/// symbol's with one instance's appearance changes, by the symbol's name and the changes.
+/// symbol's as one instance changes it, by the symbol's name and the changes.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum SharedArt {
     Symbol,
     Pattern,
     Dynamic,
     SampledSolid,
+}
+
+/// The name of the stain instance `n` puts on its symbol's art
+/// ([`vectorcraft_doc::symbol_overrides::stain`]), as far as it decides which of the symbol's paints
+/// are white: one name for every stain that leaves no white, nor a color close to white, and the
+/// color and amount of another one. A color close to white can round to white where an instance in
+/// the symbol's art stains with it in turn.
+fn stain_name(n: &Node) -> Option<String> {
+    use vectorcraft_color::Color;
+    let (color, amount) = vectorcraft_doc::symbol_overrides::stain(n)?;
+    let amount = amount.clamp(0.0, 1.0);
+    let whites = [Color::WHITE, Color::cmyk(0.0, 0.0, 0.0, 0.0), Color::gray(0.0), Color::lab(100.0, 0.0, 0.0)];
+    let stays = whites.iter().any(|w| w.lerp(&color, amount).to_rgb().iter().all(|&v| v > 0.99));
+    Some(if stays { format!("{color:?} {amount}") } else { "tints".into() })
 }
 
 /// A search for the brushed strokes drawing an object draws, whose brush art can hold many more
@@ -1657,11 +1679,10 @@ struct BrushSearch<'a, 'd> {
     /// The brushes the export draws strokes with ([`Exporter::brush_art`]); a stroke whose brush
     /// is not among them is drawn as a plain stroke.
     brushes: &'a vectorcraft_brush::BrushLookup,
-    /// The answer for each symbol's and pattern's art, and each symbol's art with an instance's
-    /// appearance changes, once found (with and without [`Self::recolored`]), and [`Self::mixes`]
-    /// for that art: false while it is being looked through, so that art that uses itself ends the
-    /// search.
-    seen: HashMap<(SharedArt, bool, String), (bool, bool)>,
+    /// The answer for each symbol's and pattern's art, and each symbol's art as an instance
+    /// changes it, once found, and [`Self::mixes`] for that art: false while it is being looked
+    /// through, so that art that uses itself ends the search.
+    seen: HashMap<(SharedArt, String), (bool, bool)>,
     /// Whether something the search looked through can blend with or overprint what is below the
     /// art, from outside opacity-mask art and isolated groups, which keep it to themselves.
     mixes: bool,
@@ -1669,9 +1690,6 @@ struct BrushSearch<'a, 'd> {
     overprints: bool,
     /// Whether a plate is drawn, where Discard White Overprint was applied to characters before.
     plate: bool,
-    /// Whether the art of a symbol instance that changes its colors is looked through: its whites
-    /// can be another color, which overprints.
-    recolored: bool,
     /// Discard White Overprint as the document sets it, once a white is found overprinting.
     discard_white: Option<vectorcraft_doc::overprint::DiscardWhite>,
     /// The objects the search may still visit or copy: [`MAX_KNOCKOUT_MASK_OBJECTS`] at the start.
@@ -1691,7 +1709,6 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
             mixes: false,
             overprints: false,
             plate: false,
-            recolored: false,
             discard_white: None,
             left: MAX_KNOCKOUT_MASK_OBJECTS,
             exhausted: false,
@@ -1700,14 +1717,15 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
 
     /// Whether paint `p`, set to overprint, can do so in the file (as [`Exporter::overprinting`]).
     fn overprinted(&mut self, p: &Paint) -> bool {
-        if !self.overprints || p.is_none() {
-            return false;
-        }
-        if self.recolored || !vectorcraft_doc::overprint::is_white(p) {
-            return true;
-        }
+        self.overprints && !p.is_none() && !self.discards_white(p)
+    }
+
+    /// Whether paint `p` loses its overprint to Discard White Overprint
+    /// (as [`Exporter::discards_white`]).
+    fn discards_white(&mut self, p: &Paint) -> bool {
         let doc = self.doc;
-        !self.discard_white.get_or_insert_with(|| vectorcraft_doc::overprint::DiscardWhite::of(doc)).discards(p)
+        vectorcraft_doc::overprint::is_white(p)
+            && self.discard_white.get_or_insert_with(|| vectorcraft_doc::overprint::DiscardWhite::of(doc)).discards(p)
     }
 
     /// [`Self::overprinted`] for a character's fill or stroke ([`Exporter::char_overprinting`]).
@@ -1816,26 +1834,29 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
     fn members(&mut self, n: &Node, depth: usize) -> bool {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
-                // Instances can replace pattern paints through overrides or a sampled color.
+                // Instances can replace pattern paints through overrides or a sampled color. A stain
+                // changes only colors, which matter where white does not overprint.
                 // Count the art before copying it, once for each set of changes.
-                let recolored = self.recolored;
-                self.recolored |= vectorcraft_doc::symbol_overrides::repaints(n) || n.extras().repeater_color.is_some();
-                let brush = match self.symbols.symbol(symbol) {
-                    Some(s) if !n.extras().symbol_overrides.is_empty() || n.extras().repeater_color.is_some() => {
-                        let e = n.extras();
+                let e = n.extras();
+                let discards = self.overprints && self.doc.setup.discard_white_overprint;
+                let stain = discards.then(|| stain_name(n)).flatten();
+                match self.symbols.symbol(symbol) {
+                    Some(s) if !e.symbol_overrides.is_empty() || e.repeater_color.is_some() || stain.is_some() => {
                         let (kind, key) = match e.repeater_color.as_deref() {
-                            // A solid sample replaces the same paints at every shade.
-                            Some(Paint::Solid { .. }) => (SharedArt::SampledSolid, format!("{symbol}\u{0}{:?}", e.symbol_overrides)),
-                            paint => (SharedArt::Dynamic, format!("{symbol}\u{0}{:?}\u{0}{paint:?}", e.symbol_overrides)),
+                            // A solid sample replaces the same paints at every shade, and only
+                            // paper white can lose its overprint.
+                            Some(paint @ Paint::Solid { .. }) => {
+                                let white = discards && self.discards_white(paint);
+                                (SharedArt::SampledSolid, format!("{symbol}\u{0}{:?}\u{0}{white}", e.symbol_overrides))
+                            }
+                            paint => (SharedArt::Dynamic, format!("{symbol}\u{0}{:?}\u{0}{stain:?}\u{0}{paint:?}", e.symbol_overrides)),
                         };
                         self.shared(kind, &key, |search| {
                             !search.spend_tree(&s.art) || search.node(&vectorcraft_doc::symbol_overrides::instance_art(&s.art, n), true, depth)
                         })
                     }
                     _ => self.symbol(symbol, depth),
-                };
-                self.recolored = recolored;
-                brush
+                }
             }
             NodeKind::Text(t) => t.runs.iter().any(|r| {
                 let stroke = r.style.stroke_width > 0.0 && self.paint(&r.style.stroke, depth);
@@ -1874,7 +1895,7 @@ impl<'a, 'd> BrushSearch<'a, 'd> {
 
     /// The answer of `search` for the shared art `kind` named `name`, found once.
     fn shared(&mut self, kind: SharedArt, name: &str, search: impl FnOnce(&mut Self) -> bool) -> bool {
-        let key = (kind, self.recolored, name.to_string());
+        let key = (kind, name.to_string());
         if let Some(&(b, mixes)) = self.seen.get(&key) {
             self.mixes |= mixes;
             return b;
@@ -2126,6 +2147,64 @@ mod tests {
         assert!(!search.exhausted);
         // The group, the 1,000 instances, and one copy of the art counted and looked through.
         assert_eq!(MAX_KNOCKOUT_MASK_OBJECTS - search.left, 1 + 1000 + 101 + 101);
+    }
+
+    /// Whether an overprinting white in a symbol mixes with the art below under Discard White
+    /// Overprint depends on the color each instance gives it, also when one search looks through
+    /// instances of both kinds.
+    #[test]
+    fn a_symbols_overprinting_white_mixes_only_in_instances_that_recolor_it() {
+        use vectorcraft_color::Color;
+
+        let mut d = Document::new(20.0, 20.0);
+        assert!(d.setup.discard_white_overprint);
+        let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), white);
+        art.appearance.fill_mut().unwrap().overprint = true;
+        d.symbols.push(Symbol { dynamic: true, name: "White".into(), art: Arc::new(art) });
+        let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "White".into(), xf: Affine::IDENTITY });
+        let stained = |color: Color, amount: f32| {
+            let mut n = instance();
+            let stain = vectorcraft_doc::FillLayer { opacity: amount, ..vectorcraft_doc::FillLayer::new(Paint::solid(color)) };
+            n.appearance.items = vec![AppearanceItem::Fill(stain)];
+            n
+        };
+        let sampled = |color: Color| {
+            let mut n = instance();
+            n.extras_mut().repeater_color = Some(Box::new(Paint::solid(color)));
+            n
+        };
+        let changed = |mut n: Node| {
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], opacity: Some(1.0), ..Default::default() }];
+            n
+        };
+        let painted = |color: Color| {
+            let mut n = instance();
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill: Some(Paint::solid(color)), ..Default::default() }];
+            n
+        };
+        let blue = Color::rgb(0.0, 0.0, 1.0);
+        let cases = [
+            ("unchanged", instance(), false),
+            ("stained blue", stained(blue, 1.0), true),
+            ("stained white", stained(Color::WHITE, 1.0), false),
+            ("tinted blue", stained(blue, 0.5), true),
+            ("tinted white", stained(Color::WHITE, 0.5), false),
+            ("sampled blue", sampled(blue), true),
+            ("sampled white", sampled(Color::WHITE), false),
+            ("painted blue", painted(blue), true),
+            ("painted white", painted(Color::WHITE), false),
+            ("changed and stained blue", changed(stained(blue, 1.0)), true),
+            ("changed and stained white", changed(stained(Color::WHITE, 1.0)), false),
+        ];
+        let symbols = d.symbol_boxes();
+        let brushes = vectorcraft_brush::BrushLookup::default();
+        let mut search = BrushSearch { overprints: true, ..BrushSearch::new(&symbols, &brushes) };
+        for (case, n, mixes) in &cases {
+            search.mixes = false;
+            assert!(!search.node(n, true, 0), "{case}");
+            assert_eq!(search.mixes, *mixes, "{case}");
+        }
     }
 
     #[test]

@@ -7049,9 +7049,10 @@ mask below it unless it blends or overprints. Under an element with a partly tra
 or overprints the art below it, or whose opacity mask has a brushed stroke or too many objects, the PDF hides too much of
 that art, and the export reports a warning. In a CMYK document the groups inside these masks and inside opacity masks
 blend in RGB, as the masks do on screen, unless the page draws an identical group. SVG draws each element of a knockout
-group of translucent art that has overlapping elements above it through one mask of them. A group whose masks would hold more than 65,536 objects (PDF) or shapes (SVG), or that
-has more than 2,048 elements, is written as a PDF knockout group or a plain SVG group instead, and the export reports a
-warning.
+group of translucent art that has overlapping elements above it through one mask of them. A group whose masks would hold
+more than 65,536 objects (PDF) or shapes (SVG), or that has more than 2,048 elements, is written as a PDF knockout group
+or a plain SVG group instead, and the export reports a warning. In PDF, the masks of the knockout groups inside the art
+that a group's masks draw count toward that group's 65,536 objects.
 
 Groups are not isolated unless Isolate Blending is on: a blend mode inside a group with opacity, a blend mode, an
 opacity mask, knockout or a clip reaches the art below the group, on screen and in PDF (a knockout group's elements
