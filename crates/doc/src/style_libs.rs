@@ -838,7 +838,8 @@ mod tests {
                 "sketch.graphicPen"
             ]
         );
-        assert!(lib.styles.iter().all(|g| g.appearance.items.iter().all(|i| i.effects().is_empty())), "no effects on a fill or stroke");
+        let on_items = lib.styles.iter().flat_map(|g| &g.appearance.items).filter(|i| !i.effects().is_empty()).count();
+        assert_eq!(on_items, 0, "no effects on a fill or stroke");
         // No other built-in library holds a style of the same name.
         for b in STYLE_LIBRARIES.iter().filter(|b| b.id != "painted-sketched") {
             let other = builtin_style_library(b.id).unwrap();
