@@ -5862,16 +5862,21 @@ through `$`:
   or group, or on a locked artboard, it throws `Cannot edit` with nothing changed. Such a range has `contents`,
   `start`, `end`, `characterOffset`, `length`, `parent` and `story` (its story), `characters`, `words`, `paragraphs`,
   `lines`, `insertionPoints`, `textRanges`, `getParagraphLength()` and `remove()`; its character and paragraph
-  attributes and the other members are not available yet. It keeps its place through edits made through
-  the story's ranges and throws `Stale text range` after any other change to the story's text and after `file.revert`.
+  attributes and the other members are not available yet. `add` and `addBefore` on its `characters`, `words` and
+  `paragraphs` insert text as on a frame's; `relativeObject` is then a text range of the story, or a frame of it or
+  text of that frame. Text added where one frame's text ends and the next one's starts goes into the first of the two,
+  or into the second after a paragraph break, and takes the character attributes of the character before it. An edit
+  of a longer story's text makes the ranges read from its frames themselves stale. A range of the story keeps its place
+  through edits made through the story's ranges and throws `Stale text range` after any other change to the story's
+  text and after `file.revert`.
 - A `TextFrame`, a `TextRange` and a `Story` list their `lines`, `insertionPoints` and `textRanges`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Lines/,
   https://ai-scripting.docsforadobe.dev/jsobjref/InsertionPoints/,
   https://ai-scripting.docsforadobe.dev/jsobjref/TextRanges/) with `length`, `parent`, `[i]` and `index(key)`;
   `lines` and `textRanges` have `removeAll()`. An item of `lines` or `textRanges` is a `TextRange`, and an item of
   `insertionPoints` is an `InsertionPoint` (https://ai-scripting.docsforadobe.dev/jsobjref/InsertionPoint/) with
-  `parent`, `story`, `characters`, `words`, `lines`, `paragraphs` and `textRanges`; in a story of one frame or a
-  frame's own text, `characters.add(contents)` on it inserts text there.
+  `parent`, `story`, `characters`, `words`, `lines`, `paragraphs` and `textRanges`; `characters.add(contents)` on it
+  inserts text there.
   VectorCraft's own rules: `lines` are the whole lines a range touches as the text is laid out at that moment, a
   story's from its first frame to its last. Text that does not fit its frame is in no line. A line keeps the spaces at
   its end and leaves out the paragraph break or forced line break that ends it; the parts of a line on two sides of an
@@ -5881,11 +5886,12 @@ through `$`:
   there, and its `parent` is the text range of its whole frame or story. `textRanges` has one range for each
   character. The items of these lists have no names: `index` with a number gives that item, and with a number past the
   end or a string it throws `Not found`. `removeAll()` on `characters`, `paragraphs`, `lines` or `textRanges` deletes
-  the text from the start of the first item to the end of the last one inside the run's one undo step; for `lines`, the
-  break after the last line goes too when the first one follows a break or starts the text. A run lays a frame out
-  again for `lines` only after the frame, the fonts or the hyphenation exceptions changed, or when the lines it keeps
-  would hold more than 64 MB; it lays a threaded frame out once for its own lines and once for its story's. Each byte
-  laid out counts as 64 bytes of the data the run passes.
+  the text from the start of the first item to the end of the last one inside the run's one undo step, with any text
+  between two lines of a story that does not fit its frame; for `lines`, the break after the last line goes too when
+  the first one follows a break or starts the text. A run lays a frame out again for `lines` only after the frame, the
+  fonts or the hyphenation exceptions changed, or when the lines it keeps would hold more than 64 MB; it lays a
+  threaded frame out once for its own lines and once for its story's. Each byte laid out counts as 64 bytes of the data
+  the run passes.
 - A `Document` also has `variables`, `dataSets`, `activeDataset`, `variablesLocked`, `importVariables(file)` and
   `exportVariables(file)` (https://ai-scripting.docsforadobe.dev/jsobjref/Document/). `variables`
   (https://ai-scripting.docsforadobe.dev/jsobjref/Variables/) and `dataSets`

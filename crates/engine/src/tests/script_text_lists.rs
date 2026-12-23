@@ -2,6 +2,7 @@
 //! script object model.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::TextObject;
 use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, steady_fonts};
 
@@ -161,6 +162,28 @@ fn a_style_applies_to_whole_lines_and_to_text_ranges() {
 }
 
 #[test]
+fn a_paragraph_style_applies_to_the_paragraphs_of_lines() {
+    let mut s = new_doc();
+    area(&mut s, 10.0, 28.0, 200.0, "one\ntwo six\nten");
+    let out = log(
+        &mut s,
+        &format!(
+            "{HELPERS} var p = app.activeDocument.paragraphStyles.add('P'); p.paragraphAttributes.justification = Justification.CENTER;\
+             p.applyTo(f.words[2].lines); var m = []; for (var i = 0; i < 3; i++) m.push(f.paragraphs[i].justification); vc.log(m);"
+        ),
+    );
+    assert_eq!(out, [json!(["Justification.LEFT", "Justification.CENTER", "Justification.LEFT"])]);
+}
+
+#[test]
+fn a_style_is_not_applied_to_the_lines_of_a_locked_frame() {
+    let (mut s, id) = doc_with("one\ntwo");
+    let out = log(&mut s, &format!("{HELPERS} {BIG} f.locked = true; vc.log(thrown(function () {{ big.applyTo(f.lines); }}));"));
+    assert!(out[0].as_str().is_some_and(|m| m.contains("Cannot edit TextFrame")), "{out:?}");
+    assert_eq!(sized(&s, id), ("one\ntwo".into(), String::new()));
+}
+
+#[test]
 fn type_on_a_path_is_one_line() {
     let mut s = new_doc();
     s.execute("path.create", &json!({"anchors": [{"x": 20, "y": 200}, {"x": 500, "y": 220}], "closed": false})).unwrap();
@@ -311,6 +334,47 @@ fn reading_each_line_does_not_lay_the_text_out_again() {
     assert_eq!((between - drawn, out), (1, vec![json!(80)]));
 }
 
+/// Renaming one frame of a story leaves the other as it is, so only the renamed one is laid out
+/// again for the story's lines.
+#[test]
+fn a_change_of_one_frame_lays_out_that_frame_of_the_story_alone() {
+    let _steady = steady_fonts(FontDb::global());
+    let (mut s, _, _) = threaded("one two six\nten");
+    let mut layouts = |name: &str, again: &str| {
+        let before = layouts_on_this_thread();
+        let source = format!("{HELPERS} var st = f.story, n = st.lines.length; st.textFrames[1].name = '{name}'; {again} vc.log(n);");
+        let out = log(&mut s, &source);
+        (layouts_on_this_thread() - before, out)
+    };
+    layouts("first", "");
+    let (renamed, out) = layouts("second", "");
+    assert_eq!(out, [json!(4)]);
+    let (read_again, out) = layouts("third", "n += st.lines.length;");
+    assert_eq!((read_again - renamed, out), (1, vec![json!(8)]));
+}
+
+/// A composite font defined in another document changes the fonts of the whole app, and leaves the
+/// frame's own document as it is.
+#[test]
+fn lines_are_laid_out_again_after_the_fonts_change() {
+    let _steady = steady_fonts(FontDb::global());
+    let layouts = |font: &str, again: &str| {
+        let (mut s, _) = doc_with("one\ntwo");
+        let before = layouts_on_this_thread();
+        let source = format!(
+            "{HELPERS} var n = f.lines.length; app.documents.add();\
+             vc.run('type.compositeFonts.set', {{fonts: [{{name: '{font}', parts: {{kanji: {{font: 'Source Sans 3'}}}}}}]}}); {again} vc.log(n);"
+        );
+        let out = log(&mut s, &source);
+        (layouts_on_this_thread() - before, out)
+    };
+    // Each font has a name of its own, so that defining it changes the fonts.
+    let (read_once, out) = layouts("CF Script Lines A", "");
+    assert_eq!(out, [json!(2)]);
+    let (read_again, out) = layouts("CF Script Lines B", "n += f.lines.length;");
+    assert_eq!((read_again - read_once, out), (1, vec![json!(4)]));
+}
+
 /// Laying the text out counts toward the data a run passes, as reading the text does.
 #[test]
 fn laying_out_lines_counts_toward_the_data_a_run_passes() {
@@ -400,6 +464,149 @@ fn a_storys_insertion_points_and_text_ranges_cross_its_frames() {
     assert_eq!(out[2], json!([["two"], ["two "], 1, "InsertionPoints", "TextRanges"]));
     assert_eq!(out[3], json!(["six", "one", "Not found"]));
     assert_eq!(plain(&s, a) + &plain(&s, b), "one Two six\nten");
+}
+
+/// The example of the `InsertionPoints` help page, on a story of two frames.
+#[test]
+fn a_storys_insertion_points_take_new_text() {
+    let (mut s, a, b) = threaded("one two");
+    let before = undo_steps(&s);
+    run(
+        &mut s,
+        &format!(
+            "{HELPERS} var r = f.story.textRange;\
+             for (var i = 0; i < r.insertionPoints.length; i += 2) {{ var ip = r.insertionPoints[i]; ip.characters.add(' '); r = f.story.textRange; }}"
+        ),
+    )
+    .unwrap();
+    assert_eq!(plain(&s, a) + &plain(&s, b), " o n e   t w o ");
+    assert_eq!(undo_steps(&s), before + 1);
+    // The point between the two frames stays after the text inserted at it.
+    let (mut s, a, b) = threaded("one two");
+    let out = log(
+        &mut s,
+        &format!(
+            "{HELPERS} var p = f.story.insertionPoints[4]; p.characters.add('x'); p.characters.add('y ');\
+             vc.log([p.parent.contents, all(p.words)]);"
+        ),
+    );
+    assert_eq!(out, [json!(["one xy two", ["two"]])]);
+    assert_eq!(plain(&s, a) + &plain(&s, b), "one xy two");
+}
+
+#[test]
+fn a_storys_collections_add_characters_words_and_paragraphs() {
+    let cases = [
+        ("st.words.add('x')", "one two six\nten x", "x"),
+        ("st.words.addBefore('x')", "x one two six\nten", "x"),
+        ("st.words[0].words.add('x')", "one x two six\nten", "x"),
+        ("st.words.add('x', st.words[2], ElementPlacement.PLACEBEFORE)", "one two x six\nten", "x"),
+        // A frame of the story, and text of it, are found where they are in the story.
+        ("st.words.add('x', st.textFrames[1], ElementPlacement.PLACEATBEGINNING)", "one x two six\nten", "x"),
+        ("st.words.add('x', st.textFrames[1].words[0])", "one two x six\nten", "x"),
+        ("st.characters.add(7)", "one two six\nten7", "7"),
+        ("st.characters.addBefore('')", "one two six\nten", ""),
+        ("st.paragraphs.add('end')", "one two six\nten\nend", "end"),
+        ("st.paragraphs[0].paragraphs.add('mid')", "one two six\nmid\nten", "mid"),
+        ("st.paragraphs.addBefore('top')", "top\none two six\nten", "top"),
+        // The break after "six" ends the paragraph added there.
+        ("st.paragraphs.add('mid', st.words[2])", "one two six\nmid\nten", "mid"),
+    ];
+    for (call, after, added) in cases {
+        let (mut s, a, b) = threaded("one two six\nten");
+        let out = log(&mut s, &format!("{HELPERS} var st = f.story, n = {call}; vc.log([n.typename, n.contents, n.length]);"));
+        assert_eq!(out, [json!(["TextRange", added, added.len()])], "{call}");
+        assert_eq!(plain(&s, a) + &plain(&s, b), after, "{call}");
+    }
+}
+
+/// A locked first frame that ends at a paragraph break does not take the text added after it; one
+/// that ends inside a paragraph does.
+#[test]
+fn text_added_after_a_break_that_ends_a_frame_goes_into_the_next_frame() {
+    let (mut s, a, b) = threaded("one\ntwo");
+    let source = "var st = f.story; st.textFrames[0].locked = true;";
+    let out = log(&mut s, &format!("{HELPERS} {source} vc.log(st.paragraphs[0].paragraphs.add('mid').contents);"));
+    assert_eq!(out, [json!("mid")]);
+    assert_eq!((plain(&s, a), plain(&s, b)), ("one\n".into(), "mid\ntwo".into()));
+    let (mut s, a, b) = threaded("one two");
+    let out = log(&mut s, &format!("{HELPERS} {source} vc.log(thrown(function () {{ st.words[1].characters.addBefore('x'); }}));"));
+    assert!(out[0].as_str().is_some_and(|m| m.contains("Cannot edit TextFrame")), "{out:?}");
+    assert_eq!((plain(&s, a), plain(&s, b)), ("one ".into(), "two".into()));
+}
+
+/// A paragraph added before one that starts a frame takes the type of the text before it, and the
+/// number a list starts at stays with its paragraph, as within one frame.
+#[test]
+fn a_paragraph_added_between_frames_is_styled_as_within_one_frame() {
+    let styled = |s: &mut Session, id: NodeId, from: usize| {
+        let len = plain(s, id).len();
+        s.execute("text.setFormat", &json!({"ids": [id.0], "start": from, "end": len, "number": "arabic", "startNumber": 5})).unwrap();
+    };
+    let numbers = |t: &TextObject| (0..t.paragraph_count()).map(|i| t.para_at(i).list.map(|l| l.start)).collect::<Vec<_>>();
+    let sizes = |t: &TextObject| t.runs.iter().map(|r| (r.text.clone(), r.style.size)).collect::<Vec<_>>();
+    let text = |s: &Session, id: NodeId| match &s.active().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::Text(t) => (**t).clone(),
+        _ => panic!("not text"),
+    };
+    let add = format!("{HELPERS} f.story.paragraphs[0].paragraphs.add('mid');");
+
+    let (mut s, a, b) = threaded("one\ntwo");
+    s.execute("text.setRangeStyle", &json!({"id": a.0, "size": 10})).unwrap();
+    styled(&mut s, b, 0);
+    run(&mut s, &add).unwrap();
+    let t = text(&s, b);
+    assert_eq!(sizes(&t), [("mid\n".to_string(), 10.0), ("two".to_string(), 12.0)]);
+    assert_eq!(numbers(&t), [Some(None), Some(Some(5))]);
+
+    let (mut s, id) = doc_with("one\ntwo");
+    s.execute("text.setRangeStyle", &json!({"id": id.0, "start": 0, "end": 4, "size": 10})).unwrap();
+    styled(&mut s, id, 4);
+    run(&mut s, &add).unwrap();
+    let t = text(&s, id);
+    assert_eq!(sizes(&t), [("one\nmid\n".to_string(), 10.0), ("two".to_string(), 12.0)]);
+    assert_eq!(numbers(&t), [None, Some(None), Some(Some(5))]);
+}
+
+/// A range read from a frame itself is stale after its story's text changes; one of the story is
+/// not.
+#[test]
+fn a_storys_add_leaves_the_storys_ranges_and_not_its_frames_ranges() {
+    let (mut s, a, b) = threaded("one two six\nten");
+    let out = log(
+        &mut s,
+        &format!(
+            "{HELPERS} var st = f.story, kept = st.words[1], own = st.textFrames[1].words[0];\
+             st.words.add('a', kept); st.words.add('b', kept); vc.log(kept.contents); vc.log(thrown(function () {{ own.contents; }}));"
+        ),
+    );
+    // Text added at the end of a range joins it.
+    assert_eq!(out, [json!("two a b"), json!("Stale text range")]);
+    assert_eq!(plain(&s, a) + &plain(&s, b), "one two a b six\nten");
+}
+
+#[test]
+fn a_storys_add_refuses_other_text_and_a_locked_frame() {
+    let (mut s, a, b) = threaded("one two six\nten");
+    area(&mut s, 300.0, 28.0, 200.0, "who");
+    let before = undo_steps(&s);
+    // The newest frame is the first of `textFrames`.
+    let refused = [
+        ("st.words.add('x', f)", "text of the same story"),
+        ("st.words.add('x', f.words[0])", "text of the same story"),
+        ("st.words.add('x', 5)", "relativeObject must be a TextRange or a TextFrame"),
+        ("st.words.add('x', st.words[0], ElementPlacement.INSIDE)", "insertionLocation must be"),
+        ("st.words.add(null)", "contents must be a string or a number"),
+    ];
+    for (call, want) in refused {
+        let e = failure(&mut s, &format!("{HELPERS} var st = app.activeDocument.textFrames[1].story; {call};"));
+        assert!(e.contains(want), "{call}: {e}");
+    }
+    assert_eq!(undo_steps(&s), before);
+    let source = "var st = app.activeDocument.textFrames[1].story; st.textFrames[1].locked = true;";
+    let out = log(&mut s, &format!("{HELPERS} {source} vc.log(thrown(function () {{ st.words.add('x'); }}));"));
+    assert!(out[0].as_str().is_some_and(|m| m.contains("Cannot edit TextFrame")), "{out:?}");
+    assert_eq!((plain(&s, a), plain(&s, b)), ("one ".into(), "two six\nten".into()));
 }
 
 #[test]

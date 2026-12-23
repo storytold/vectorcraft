@@ -10,15 +10,17 @@
 //!   break or forced line break that ends it. The parts of a line on two sides of an object the
 //!   text wraps around are two lines, and type on a path is one line.
 //! - The empty line after a break at the end of the text belongs only to an empty range there, as
-//!   the empty paragraph there does. The end of a frame whose text flows on is not a line.
+//!   the empty paragraph there does. In a story, the end of a frame whose text flows on is not a
+//!   line.
 //! - `insertionPoints` has one point before each character of the range and one after the last. An
 //!   insertion point stays after text that is inserted at it, and its `characters`, `words`,
 //!   `lines`, `paragraphs` and `textRanges` are those of an empty range there.
 //! - `textRanges` has one text range for each character.
 //! - `index` takes a number; the items have no names, so a string finds nothing.
 //! - `removeAll` deletes the text from the start of the first item to the end of the last one, as
-//!   one edit. For `lines`, the break after the last line goes too when the first one follows a
-//!   break or starts the text.
+//!   one edit; text between two lines of a story that does not fit its frame goes with them. For
+//!   `lines`, the break after the last line goes too when the first one follows a break or starts
+//!   the text.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -82,6 +84,18 @@ pub(super) fn items(
             (lines.touched(s, e, index.len()), List::Lines(lines))
         }
     })
+}
+
+/// Where `add` puts text without a `relativeObject`: the start of the first item with `before`, the
+/// end of the last one otherwise, or that end of the range `s..e` when it has no items. Also whether
+/// the place is the end of a range.
+pub(super) fn edge(index: &Index, items: &Range<usize>, list: &List<'_>, (s, e): (usize, usize), before: bool) -> (usize, bool) {
+    let span = |k: usize| list.span(index, k);
+    if before {
+        (items.clone().next().and_then(span).map_or(s, |(x, _)| x), false)
+    } else {
+        (items.clone().next_back().and_then(span).map_or(e, |(_, y)| y), true)
+    }
 }
 
 /// The text `removeAll` deletes: from the start of the first item to the end of the last one, and
@@ -247,9 +261,12 @@ fn lines_of(h: &Host, doc: Doc, ids: &[NodeId], index: &Index) -> std::result::R
         let stamp = LayoutStamp::now();
         let key = (st.uid, first.0, ids.len() > 1);
         let mut state = h.dom.text.lines.borrow_mut();
+        // Lines laid out in other fonts, or with other hyphenation exceptions, are given up.
+        if state.kept.get(&key).is_some_and(|k| k.stamp != stamp) {
+            state.take(key);
+        }
         if let Some(k) = state.kept.get(&key)
             && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&st.doc))
-            && k.stamp == stamp
             && k.ids == ids
         {
             return Ok(k.lines.clone());
@@ -258,10 +275,9 @@ fn lines_of(h: &Host, doc: Doc, ids: &[NodeId], index: &Index) -> std::result::R
         if nodes.len() != ids.len() {
             return Err(HostError::Error(STALE_ITEM.into()));
         }
-        let old = state.take(key).filter(|k| k.stamp == stamp);
         let mut known: HashMap<*const Node, FrameLines> = HashMap::new();
         let mut lines = None;
-        if let Some(k) = old {
+        if let Some(k) = state.take(key) {
             let same = k.frames.iter().map(|f| f.node.as_ptr()).eq(nodes.iter().map(|n| Arc::as_ptr(n)));
             lines = same.then_some(k.lines);
             known = k.frames.into_iter().map(|f| (f.node.as_ptr(), f)).collect();

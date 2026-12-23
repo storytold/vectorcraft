@@ -784,6 +784,9 @@ fn collections_of_text_add_words_characters_and_paragraphs() {
         ("t.paragraphs.add('end')", "one\ntwo", "one\ntwo\nend", "end"),
         ("t.paragraphs[0].paragraphs.add('mid')", "one\ntwo", "one\nmid\ntwo", "mid"),
         ("t.paragraphs.addBefore('top')", "one", "top\none", "top"),
+        // The break after "one" ends the paragraph added there, and an empty paragraph stays.
+        ("t.paragraphs.add('mid', t.words[0])", "one\ntwo", "one\nmid\ntwo", "mid"),
+        ("t.paragraphs[1].paragraphs.addBefore('mid')", "one\n\ntwo", "one\nmid\n\ntwo", "mid"),
     ];
     for (call, text, after, added) in cases {
         let (mut s, id) = doc_with(text);

@@ -463,8 +463,11 @@ fn record(h: &Host, story: Item, before: &Index, at: usize, removed: usize, inse
 
 /// Replaces bytes `a..b` of the story's text with `insert`, a frame at a time from the end, with
 /// `text.editRange`: the frames before the one an edit changes keep their text, so `a` stays in
-/// place while the frames after it flow again. Throws `Cannot edit`, with nothing changed, when a
-/// frame that holds some of the text is protected as for an edit of its own text.
+/// place while the frames after it flow again. New text at the place where one frame's text ends and
+/// the next one's starts goes into the first, or into the next when a paragraph break ends the
+/// first; it takes the character style of the character before it in both. Throws `Cannot edit`,
+/// with nothing changed, when a frame that holds some of the text is protected as for an edit of
+/// its own text.
 fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::result::Result<(), HostError> {
     let mut checked = false;
     loop {
@@ -483,8 +486,23 @@ fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::
                 .collect();
             Ok(spans)
         })?;
-        let target =
-            if b > a { spans.iter().find(|(_, x, y)| *x < b && b <= *y) } else { spans.iter().find(|(_, x, y)| *x < a && a <= *y).or(spans.first()) };
+        // The style of the character before new text that goes into the frame after it.
+        let mut style = None;
+        let target = if b > a {
+            spans.iter().find(|(_, x, y)| *x < b && b <= *y)
+        } else {
+            let ending = spans.iter().find(|(_, x, y)| *x < a && a <= *y);
+            let next = spans.iter().find(|(_, x, y)| *x == a && a < *y);
+            if let (Some(&(id, _, _)), Some(_)) = (ending, next) {
+                style = with_doc(h, story.doc, |_, st| {
+                    let t = text_of(st, id)?;
+                    let last = t.runs.iter().rfind(|r| !r.text.is_empty())?;
+                    let len = vectorcraft_text::edit::runs_len(&t.runs);
+                    last.text.ends_with('\n').then(|| vectorcraft_text::edit::insertion_style(&t.runs, len, len))
+                });
+            }
+            next.filter(|_| style.is_some()).or(ending).or(spans.first())
+        };
         let Some(&(f, x, _)) = target else { return Err(HostError::Error(STALE_RANGE.into())) };
         if !checked {
             for &(id, _, _) in spans.iter().filter(|&&(id, x, y)| id == f || (x < y && x < b && a < y)) {
@@ -494,7 +512,11 @@ fn replace(h: &Host, story: Item, a: usize, mut b: usize, insert: &str) -> std::
         }
         let item = Item { doc: story.doc, id: f };
         if x <= a {
-            edit_item(h, item, "text.editRange", &json!({"id": f.0, "start": a - x, "end": b - x, "insert": insert}))?;
+            let mut params = json!({"id": f.0, "start": a - x, "end": b - x, "insert": insert});
+            if let Some(style) = style {
+                params["runs"] = json!([{"text": insert, "style": style}]);
+            }
+            edit_item(h, item, "text.editRange", &params)?;
             return Ok(());
         }
         edit_item(h, item, "text.editRange", &json!({"id": f.0, "start": 0, "end": b - x, "insert": ""}))?;
@@ -635,6 +657,73 @@ pub(super) fn part_remove_all(h: &Host, a: &[Data]) -> Answer {
         Some((start, end)) => write_contents(h, StorySpan { start, end, stamp, ..r }, &text("")),
         None => Ok(Data::Undefined),
     }
+}
+
+/// Where the text `rel`, `add`'s `relativeObject`, is in the story of `r`, whose index is `index`:
+/// a range of the story, or a text range or text frame of one of its frames.
+fn relative(h: &Host, r: StorySpan, index: &Index, rel: &Data) -> std::result::Result<(usize, usize), HostError> {
+    let other = || HostError::Error("relativeObject must be text of the same story".into());
+    if handle_of(rel, "StoryRange").is_some() {
+        let t = span_of(h, rel, &["StoryRange"])?;
+        if t.story.doc.uid != r.story.doc.uid {
+            return Err(other());
+        }
+        with_doc(h, r.story.doc, |_, st| {
+            let same = charged_frames(h, st, r.story.id)? == charged_frames(h, st, t.story.id)?;
+            if same { Ok(()) } else { Err(other()) }
+        })?;
+        let (_, s, e, _) = resolve(h, t)?;
+        return Ok((s, e));
+    }
+    let t = super::relative_span(h, rel)?;
+    if t.item.doc.uid != r.story.doc.uid {
+        return Err(other());
+    }
+    let (_, s, e, _) = super::resolve(h, t)?;
+    let start = with_doc(h, r.story.doc, |_, st| {
+        let frames = charged_frames(h, st, r.story.id)?;
+        let i = frames.iter().position(|f| *f == t.item.id).ok_or_else(other)?;
+        Ok::<_, HostError>(story_text(st, &frames[..i]).len())
+    })?;
+    let start = index.text[..start].encode_utf16().count();
+    Ok((start + s, start + e))
+}
+
+/// `add(contents, relativeObject?, insertionLocation?)` and, with `before`, `addBefore(contents)`,
+/// as [`super::part_add`] adds them to a frame's text. [`replace`] chooses the frame it goes into.
+/// → the range of `contents`.
+fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
+    let (r, part) = this_part(h, a)?;
+    let contents = super::contents_of(arg(a, 1))?;
+    let (index, s, e, _) = resolve(h, r)?;
+    let (at, after) = if before || matches!(arg(a, 2), Data::Undefined) {
+        let (items, list) = lists::items(&index, part, s, e, || lists::story_lines(h, r, &index))?;
+        lists::edge(&index, &items, &list, (s, e), before)
+    } else {
+        let (x, y) = relative(h, r, &index, arg(a, 2))?;
+        if super::text_placement(arg(a, 3))? { (y, true) } else { (x, false) }
+    };
+    // A place inside a character (between the two halves of a surrogate pair) moves to its edge.
+    let b = index.byte(at, after);
+    let at = index.text[..b].encode_utf16().count();
+    let mut start = at;
+    if !contents.is_empty() {
+        let (lead, trail) = super::kept_apart(part, &index.text, b, &contents);
+        let insert = format!("{lead}{contents}{trail}");
+        replace(h, r.story, b, b, &insert)?;
+        record(h, r.story, &index, at, 0, &insert)?;
+        start += lead.encode_utf16().count();
+    }
+    let (_, stamp) = with_doc(h, r.story.doc, |_, st| observe(h, st, r.story.id))?;
+    Ok(span_ref(h, r.story, start, start + contents.encode_utf16().count(), stamp, "StoryRange"))
+}
+
+fn part_add_after(h: &Host, a: &[Data]) -> Answer {
+    part_add(h, a, false)
+}
+
+fn part_add_before(h: &Host, a: &[Data]) -> Answer {
+    part_add(h, a, true)
 }
 
 // ---- Stories ----
@@ -826,6 +915,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
             ("length", get(l, part_length), typed("number")),
             ("parent", get(l, part_parent), typed("StoryRange")),
             ("index", method(l, part_index), returns("StoryRange", &[("itemKey", "*")])),
+            ("add", method(l, part_add_after), returns("StoryRange", &[("contents", "string"), ("relativeObject", "*")])),
+            ("addBefore", method(l, part_add_before), returns("StoryRange", &[("contents", "string")])),
         ]);
         if remove_all {
             members.extend(named(vec![("removeAll", method(l, part_remove_all), returns("undefined", &[]))]));

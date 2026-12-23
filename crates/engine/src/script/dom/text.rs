@@ -839,12 +839,46 @@ fn text_placement(d: &Data) -> std::result::Result<bool, HostError> {
     }
 }
 
+/// The text `add`'s `relativeObject` names: a text range, or the whole text of a text frame.
+fn relative_span(h: &Host, rel: &Data) -> std::result::Result<Span, HostError> {
+    if handle_of(rel, "TextFrame").is_some() {
+        Ok(whole_span(h, item_of(h, rel)?)?.1)
+    } else if handle_of(rel, "TextRange").is_some() {
+        span_of(h, rel, &["TextRange"])
+    } else {
+        // A range of a removed frame keeps its own error.
+        span_of(h, rel, &["TextRange"]).map_err(|e| match e {
+            HostError::Error(m) if m == STALE_RANGE => HostError::Error(m),
+            _ => HostError::Type("relativeObject must be a TextRange or a TextFrame".into()),
+        })
+    }
+}
+
+/// What goes before and after `contents`, added to a collection of `part` at byte `b` of `text`: a
+/// space on each side of a word that touches another character that is not white space, and a
+/// paragraph break on each side of a paragraph that touches another paragraph.
+fn kept_apart(part: Part, text: &str, b: usize, contents: &str) -> (&'static str, &'static str) {
+    let (prev, next) = (text[..b].chars().next_back(), text[b..].chars().next());
+    match part {
+        Part::Characters | Part::Lines | Part::InsertionPoints | Part::TextRanges => ("", ""),
+        Part::Words => {
+            let apart = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
+            let lead = if apart(prev) && !contents.starts_with(char::is_whitespace) { " " } else { "" };
+            let trail = if apart(next) && !contents.ends_with(char::is_whitespace) { " " } else { "" };
+            (lead, trail)
+        }
+        Part::Paragraphs => (
+            if prev.is_some_and(|c| c != '\n') && !contents.starts_with('\n') { "\n" } else { "" },
+            // At the end of a paragraph's text, the break after that text ends the added paragraph.
+            if next.is_some() && !contents.ends_with('\n') && !(next == Some('\n') && prev.is_some_and(|c| c != '\n')) { "\n" } else { "" },
+        ),
+    }
+}
+
 /// `add(contents, relativeObject?, insertionLocation?)` and, with `before`, `addBefore(contents)`:
 /// inserts `contents` after the collection's last item (`addBefore`: before its first item), or
 /// before or after `relativeObject`, a text range or text frame of the same frame, as one
-/// `text.editRange`. A word gets a space on each side that touches another character that is not
-/// white space; a paragraph gets a paragraph break on each side that touches another paragraph.
-/// → the range of `contents`.
+/// `text.editRange`, with the space or break [`kept_apart`] gives. → the range of `contents`.
 fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     let (r, part) = this_part(h, a)?;
     let contents = contents_of(arg(a, 1))?;
@@ -852,25 +886,9 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
     // The place, and whether it is the end of a range, which rounds up to a character boundary.
     let (at, after) = if before || matches!(arg(a, 2), Data::Undefined) {
         let (items, list) = lists::items(&index, part, s, e, || lists::frame_lines(h, r, &index))?;
-        let span = |k: usize| list.span(&index, k);
-        if before {
-            (items.clone().next().and_then(span).map_or(s, |(x, _)| x), false)
-        } else {
-            (items.clone().next_back().and_then(span).map_or(e, |(_, y)| y), true)
-        }
+        lists::edge(&index, &items, &list, (s, e), before)
     } else {
-        let rel = arg(a, 2);
-        let target = if handle_of(rel, "TextFrame").is_some() {
-            whole_span(h, item_of(h, rel)?)?.1
-        } else if handle_of(rel, "TextRange").is_some() {
-            span_of(h, rel, &["TextRange"])?
-        } else {
-            // A range of a removed frame keeps its own error.
-            span_of(h, rel, &["TextRange"]).map_err(|e| match e {
-                HostError::Error(m) if m == STALE_RANGE => HostError::Error(m),
-                _ => HostError::Type("relativeObject must be a TextRange or a TextFrame".into()),
-            })?
-        };
+        let target = relative_span(h, arg(a, 2))?;
         if target.item.doc.uid != r.item.doc.uid || target.item.id != r.item.id {
             return Err(HostError::Error("relativeObject must be text of the same text frame".into()));
         }
@@ -884,20 +902,7 @@ fn part_add(h: &Host, a: &[Data], before: bool) -> Answer {
         let (_, stamp) = with_doc(h, r.item.doc, |_, st| observe(h, st, r.item.id))?;
         return Ok(range_ref(h, r.item, at, at, stamp, "TextRange"));
     }
-    let (prev, next) = (index.text[..b].chars().next_back(), index.text[b..].chars().next());
-    let (lead, trail) = match part {
-        Part::Characters | Part::Lines | Part::InsertionPoints | Part::TextRanges => ("", ""),
-        Part::Words => {
-            let apart = |c: Option<char>| c.is_some_and(|c| !c.is_whitespace());
-            let lead = if apart(prev) && !contents.starts_with(char::is_whitespace) { " " } else { "" };
-            let trail = if apart(next) && !contents.ends_with(char::is_whitespace) { " " } else { "" };
-            (lead, trail)
-        }
-        Part::Paragraphs => (
-            if prev.is_some_and(|c| c != '\n') && !contents.starts_with('\n') { "\n" } else { "" },
-            if next.is_some() && !contents.ends_with('\n') { "\n" } else { "" },
-        ),
-    };
+    let (lead, trail) = kept_apart(part, &index.text, b, &contents);
     let insert = format!("{lead}{contents}{trail}");
     edit_text(h, r.item, "text.editRange", &json!({"id": r.item.id.0, "start": b, "end": b, "insert": insert}))?;
     record(h, r.item, &index, at, 0, &insert)?;
