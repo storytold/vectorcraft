@@ -1200,39 +1200,143 @@ fn undrawn(node: &Node, non_printing: bool) -> bool {
 
 /// The art in the group `node` that the page leaves out ([`undrawn`]), in groups and layers inside it
 /// too: what goes under the group's drawn objects, and what goes over them. A layer between drawn
-/// objects goes under them: the canvas shows a template layer, which would cover them. An object in
-/// a locked group or layer inside `node` is locked itself. A clipping path isn't art. `non_printing`
+/// objects goes under them: the canvas shows a template layer, which would cover them. Art that
+/// `node`, or a group or layer inside it, clips, fades, blends or masks comes in a group with that
+/// look ([`look_of`]), one for each side it has art on. An object in a locked group or layer inside
+/// `node` is locked itself, or by such a group around it. A clipping path isn't art. `non_printing`
 /// as in [`Frame`] for a layer ([`non_printing_in`]).
-fn undrawn_in(node: &Node, non_printing: bool) -> [Vec<Arc<Node>>; 2] {
-    #[derive(Default)]
-    struct Sides {
-        under: Vec<Arc<Node>>,
-        over: Vec<Arc<Node>>,
-        drawn: bool,
+fn undrawn_in(doc: &mut Document, node: &Node, non_printing: bool) -> [Vec<Arc<Node>>; 2] {
+    struct Walk<'a> {
+        doc: &'a mut Document,
+        /// How many objects the page draws of the whole group, and of the part already walked.
+        drawn: usize,
+        passed: usize,
     }
-    fn collect(node: &Node, non_printing: bool, locked: bool, sides: &mut Sides) {
-        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &node.kind else {
-            sides.drawn = true;
-            sides.under.extend(sides.over.extract_if(.., |n| n.is_layer()));
+    /// The art in a group or layer, `None` for another object.
+    fn art_in(node: &Node) -> Option<impl Iterator<Item = &Arc<Node>>> {
+        let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &node.kind else { return None };
+        Some(children.iter().skip(usize::from(node.clips())).filter(|child| !child.is_clipping_path()))
+    }
+    fn count_drawn(node: &Node, non_printing: bool) -> usize {
+        let Some(art) = art_in(node) else { return 1 };
+        let non_printing = non_printing_in(node, non_printing);
+        let mut drawn = 0;
+        for child in art {
+            #[cfg(test)]
+            UNDRAWN_WALKED.with(|n| n.set(n.get() + 1));
+            if !undrawn(child, non_printing) {
+                drawn += count_drawn(child, non_printing);
+            }
+        }
+        drawn
+    }
+    fn collect(node: &Node, non_printing: bool, locked: bool, walk: &mut Walk<'_>, sides: &mut [Vec<Arc<Node>>; 2]) {
+        let Some(art) = art_in(node) else {
+            walk.passed += 1;
             return;
         };
         let non_printing = non_printing_in(node, non_printing);
-        for child in children.iter().skip(usize::from(node.clips())).filter(|child| !child.is_clipping_path()) {
+        let look = look_of(node);
+        let mut held = [vec![], vec![]];
+        let out = if look.is_some() { &mut held } else { &mut *sides };
+        // The group with the look of `node` is locked for the art in it.
+        let art_locked = locked && look.is_none();
+        for child in art {
+            #[cfg(test)]
+            UNDRAWN_WALKED.with(|n| n.set(n.get() + 1));
             if undrawn(child, non_printing) {
                 let mut art = Arc::clone(child);
-                if locked && !art.locked {
+                if art_locked && !art.locked {
                     Arc::make_mut(&mut art).locked = true;
                 }
-                let side = if sides.drawn { &mut sides.over } else { &mut sides.under };
-                side.push(art);
+                let below = walk.passed == 0 || (art.is_layer() && walk.passed < walk.drawn);
+                let [under, over] = &mut *out;
+                if below { under.push(art) } else { over.push(art) }
             } else {
-                collect(child, non_printing, locked || child.locked, sides);
+                collect(child, non_printing, art_locked || child.locked, walk, out);
+            }
+        }
+        let Some(look) = look else { return };
+        for (side, art) in sides.iter_mut().zip(held) {
+            if !art.is_empty() {
+                side.push(Arc::new(with_look(walk.doc, node, look.clone(), art, locked)));
             }
         }
     }
-    let mut sides = Sides::default();
-    collect(node, non_printing, false, &mut sides);
-    [sides.under, sides.over]
+    let mut walk = Walk { drawn: count_drawn(node, non_printing), passed: 0, doc };
+    let mut sides = [vec![], vec![]];
+    collect(node, non_printing, false, &mut walk, &mut sides);
+    sides
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`undrawn_in`] looked at on this thread, one looked at twice counted twice.
+    static UNDRAWN_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// An empty group that draws what is put in it as the group or layer `node` does: at its opacity,
+/// with its blending and opacity mask. Its own fills and strokes are left out, since the page's art
+/// has them, and so are its effects: a Transform, for one, scales about the center of all the art in
+/// `node`. `None` when `node` has none of this and doesn't clip. [`with_look`] adds the clipping path.
+fn look_of(node: &Node) -> Option<Node> {
+    let mut look = Node::group(node.id, vec![]);
+    look.opacity = node.opacity;
+    look.blend = node.blend;
+    look.isolate = node.isolate;
+    look.knockout = node.knockout;
+    look.knockout_shape = node.knockout_shape;
+    if let Some(mask) = &node.extras().mask {
+        look.extras_mut().mask = Some(mask.clone());
+    }
+    (node.clips() || page_node_has_drawing_state(&look)).then_some(look)
+}
+
+/// `art` in the group `look` made from `node` ([`look_of`]), clipped as `node` clips it. The group,
+/// its clipping path and its mask's art get ids of their own: `node` can need two such groups.
+fn with_look(doc: &mut Document, node: &Node, mut look: Node, mut art: Vec<Arc<Node>>, locked: bool) -> Node {
+    look.id = doc.alloc_id();
+    look.name = node.name.clone();
+    look.locked = locked;
+    if look.extras().mask.is_some()
+        && let Some(mask) = &mut look.extras_mut().mask
+    {
+        mask.art = Arc::new(reid_page_art(doc, &mask.art));
+    }
+    let clip = node.clips();
+    if clip && let Some(path) = node.children().and_then(|children| children.first()) {
+        let mut path = doc.reid(path);
+        unpaint(&mut path);
+        art.insert(0, Arc::new(path));
+    }
+    look.kind = NodeKind::Group { children: art, clip };
+    look
+}
+
+/// Take the paint of the clipping path `node` out and keep the shape it clips to: the page's art has
+/// the fills and strokes it draws. Type in it is no longer marked as type to weigh against the page
+/// ([`MADE`]).
+fn unpaint(node: &mut Node) {
+    use vectorcraft_color::Paint;
+    for item in &mut node.appearance.items {
+        *item.paint_mut() = Paint::None;
+    }
+    if node.extras().mask.is_some() || node.extras().wrap.is_some() {
+        node.extras_mut().mask = None;
+        node.extras_mut().wrap = None;
+    }
+    if let NodeKind::Text(text) = &mut node.kind {
+        text.type_path_paint = None;
+        for run in &mut text.runs {
+            (run.style.fill, run.style.stroke) = (Paint::None, Paint::None);
+        }
+    }
+    if let Some(name) = node.name.as_deref().and_then(|name| name.strip_prefix(MADE)) {
+        node.name = (!name.is_empty()).then(|| name.to_string());
+    }
+    for child in node.children_mut().into_iter().flatten() {
+        unpaint(Arc::make_mut(child));
+    }
 }
 
 /// The bounds of what the page draws of `node`, the objects in `unread` left out. Art the page
@@ -1564,7 +1668,7 @@ fn replace_unread(
             return Err("an unread object holds a frame of threaded type".into());
         }
         copy_page_resources(doc, frame.page, &selected.iter().map(|&i| art[i].node.as_ref()).collect::<Vec<_>>())?;
-        let [mut found, over] = undrawn_in(&editing, frame.non_printing);
+        let [mut found, over] = undrawn_in(doc, &editing, frame.non_printing);
         for &i in &selected {
             let mut copy = Node::clone(&art[i].node);
             if let Some(shift) = moves.get(page) {
@@ -4463,7 +4567,8 @@ mod candidate_tests {
     /// A group on a layer that doesn't print, replaced by the art of a page that draws the layer,
     /// keeps what the page leaves out of it: a guide under that art, a template layer between the
     /// group's objects under it too, an object at 0% opacity over it, and so a hidden object in a
-    /// locked group, locked. Its clipping path doesn't stay.
+    /// locked group, locked. When the group clips, that art stays clipped, in a clipping group under
+    /// the page's art and one over it.
     #[test]
     fn a_group_replaced_by_the_page_art_keeps_what_the_page_leaves_out() {
         let black = vectorcraft_color::Color::BLACK;
@@ -4506,12 +4611,111 @@ mod candidate_tests {
             for n in &left_out {
                 assert_eq!(doc.node(n.id), Some(n), "clips {clips}: what the page leaves out stays as it was");
             }
-            assert!(doc.node(clip_id).is_none(), "clips {clips}: the clipping path goes with the art it clipped");
+            assert!(doc.node(clip_id).is_none(), "clips {clips}: the clipping path stays as copies with ids of their own");
             let children = doc.node(group).unwrap().children().unwrap();
-            let places = left_out.each_ref().map(|n| children.iter().position(|c| c.id == n.id));
-            // Between them: the page's two rectangles and its dot.
-            assert_eq!(places, [Some(0), Some(1), Some(5), Some(6)], "clips {clips}: {children:?}");
+            let ids = left_out.each_ref().map(|n| n.id);
+            if clips {
+                // Between the two groups: the page's two rectangles and its dot.
+                assert_eq!(children.len(), 5, "the art the page leaves out is in two clipping groups: {children:?}");
+                assert_eq!(held_ids(&children[0]), ids[..2], "under the page's art");
+                assert_eq!(held_ids(&children[4]), ids[2..], "over the page's art");
+                assert!(children[0].clips() && children[4].clips(), "both groups clip: {children:?}");
+            } else {
+                let places = ids.map(|id| children.iter().position(|c| c.id == id));
+                // Between them: the page's two rectangles and its dot.
+                assert_eq!(places, [Some(0), Some(1), Some(5), Some(6)], "{children:?}");
+            }
         }
+    }
+
+    /// The ids of what a group holds, its clipping path left out.
+    fn held_ids(group: &Node) -> Vec<NodeId> {
+        group.children().unwrap().iter().skip(usize::from(group.clips())).map(|n| n.id).collect()
+    }
+
+    /// Art the page leaves out of a group inside the replaced one stays clipped, faded and masked as
+    /// that group did it: a template layer in such a group under the page's art, and a guide, an
+    /// object at 0% opacity and a hidden object in one over it. The page's art isn't faded or
+    /// clipped again, and the clipping path's fill, which that art has, isn't painted again.
+    #[test]
+    fn art_kept_from_a_group_in_a_replaced_one_stays_clipped_faded_and_masked() {
+        let black = vectorcraft_color::Color::BLACK;
+        let (page, mut doc, over, _) = page_with_a_dot_under_a_square();
+        doc.node_mut(over).unwrap().visible = false;
+        let first = doc.layers[0].id;
+        let group = doc.node(first).unwrap().children().unwrap().iter().find(|c| matches!(c.kind, NodeKind::Group { .. })).unwrap().id;
+        let place = Rect::new(40.0, 10.0, 50.0, 20.0);
+        let [mut guide, traced, mut clear, mut hidden] = std::array::from_fn(|_| filled_rect(&mut doc, place, black));
+        let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("the fixture must be a path") };
+        *is_guide = true;
+        clear.opacity = 0.0;
+        hidden.visible = false;
+        let mut tracing = Node::layer(doc.alloc_id(), "Tracing", vectorcraft_doc::LayerColor::Preset(0));
+        let NodeKind::Layer { template, children, .. } = &mut tracing.kind else { panic!("the fixture must be a layer") };
+        (*template, *children) = (true, vec![Arc::new(traced)]);
+        let mut clip = filled_rect(&mut doc, place, black);
+        clip.set_clipping_path(true);
+        let mask = filled_rect(&mut doc, place, vectorcraft_color::Color::WHITE);
+        let left_out = [&tracing, &guide, &clear, &hidden].map(Node::clone);
+
+        let nested = doc.alloc_id();
+        let NodeKind::Group { children, .. } = &mut doc.node_mut(group).unwrap().kind else { panic!("the fixture must be a group") };
+        let last = children.pop().unwrap();
+        let art = [clip.clone(), guide, tracing].map(Arc::new).into_iter().chain([last]).chain([clear, hidden].map(Arc::new)).collect();
+        let mut nested = Node::new(nested, NodeKind::Group { children: art, clip: true });
+        (nested.opacity, nested.locked) = (0.5, true);
+        nested.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask.clone(), true)));
+        children.push(Arc::new(nested));
+
+        let frame = frame_of(&page, false);
+        replace_unread(&mut doc, &frame, &[(group, vec![])], &[], &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        let children = doc.node(group).unwrap().children().unwrap();
+        assert_eq!(children.len(), 5, "a group under the page's three objects and one over them: {children:?}");
+        let [under, page_art @ .., over] = children.as_slice() else { panic!("the group must hold art") };
+        assert_eq!(held_ids(under), [left_out[0].id]);
+        assert_eq!(held_ids(over), [left_out[1].id, left_out[2].id, left_out[3].id]);
+        for n in &left_out {
+            assert_eq!(doc.node(n.id), Some(n), "what the page leaves out stays as it was");
+        }
+        assert_eq!(page_art.len(), 3, "the page's two rectangles and its dot");
+        assert!(page_art.iter().all(|n| n.opacity == 1.0 && !n.clips() && n.extras().mask.is_none()), "the page's art stays as the page has it");
+        for held in [under, over] {
+            assert_eq!((held.opacity, held.clips(), held.locked), (0.5, true, true), "the nested group's look: {held:?}");
+            let path = &held.children().unwrap()[0];
+            assert!(path.is_clipping_path(), "{path:?}");
+            assert_eq!(path.geometric_bounds(), clip.geometric_bounds(), "the shape it clips to");
+            assert!(path.clip_paint().fill.is_none(), "the page's art has the clipping path's fill");
+            assert_eq!(held.extras().mask.as_ref().unwrap().art.kind, mask.kind, "the opacity mask");
+        }
+        let mask_ids = [under, over].map(|held| held.extras().mask.as_ref().unwrap().art.id);
+        assert_ne!(mask_ids[0], mask_ids[1], "each group's mask art has an id of its own");
+    }
+
+    /// The template layers between a group's drawn objects go under the page's art in their order,
+    /// each object of the group looked at twice however many of them there are.
+    #[test]
+    fn layers_between_drawn_objects_are_sorted_in_two_walks() {
+        const LAYERS: usize = 200;
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Rect::new(10.0, 10.0, 20.0, 20.0);
+        let mut children = vec![Arc::new(filled_rect(&mut doc, square, vectorcraft_color::Color::BLACK))];
+        let mut layers = vec![];
+        for _ in 0..LAYERS {
+            let mut layer = Node::layer(doc.alloc_id(), "Tracing", vectorcraft_doc::LayerColor::Preset(0));
+            let NodeKind::Layer { template, .. } = &mut layer.kind else { panic!("the fixture must be a layer") };
+            *template = true;
+            layers.push(layer.id);
+            children.push(Arc::new(layer));
+            children.push(Arc::new(filled_rect(&mut doc, square, vectorcraft_color::Color::BLACK)));
+        }
+        let objects = children.len();
+        let group = Node::group(doc.alloc_id(), children);
+
+        UNDRAWN_WALKED.with(|n| n.set(0));
+        let [under, over] = undrawn_in(&mut doc, &group, false);
+        assert_eq!(UNDRAWN_WALKED.with(std::cell::Cell::get), 2 * objects, "each object is looked at once to count and once to sort");
+        assert_eq!(under.iter().map(|n| n.id).collect::<Vec<_>>(), layers, "the layers go under the drawn objects, in order");
+        assert!(over.is_empty(), "{over:?}");
     }
 
     /// The page draws a layer in a group whose Print option is off, so its art counts as art the page

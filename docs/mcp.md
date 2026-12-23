@@ -2984,7 +2984,8 @@ different from its page, opens as before: an EPS as its printed page, on a layer
 empty (left out when they can't be read), and a `.ai` file from its PDF content (where plain groups open ungrouped), with a warning saying why. Where only
 some objects look different, the import first tries to replace each of them with the page's art in its place. When the
 layers then look like the page, the file opens with its layers, and a warning counts the replaced objects on each layer.
-A replaced group keeps the art in it that the page leaves out, such as guides and hidden objects.
+A replaced group keeps the art in it that the page leaves out, such as guides and hidden objects, still with the
+clipping path, opacity, blending mode and opacity mask of the groups it was in, but without those groups' effects.
 Layers look different when they draw an object the page doesn't (or miss one it draws), and, for an EPS whose page
 is the box of its art, when they print art outside it. When the PDF
 content of a `.ai` has a page for each artboard, the layers are compared with each page on its artboard, until the
