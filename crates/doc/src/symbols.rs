@@ -663,15 +663,22 @@ impl<'a> SymbolBoxes<'a> {
     /// are measured both upright and turned with a column. For type on a path, whose layout turns each
     /// graphic by the path, this is an estimate that holds their corners at any angle.
     pub fn inline_outset(&self, t: &crate::TextObject) -> f64 {
+        self.inline_outset_in(t, Affine::IDENTITY)
+    }
+
+    /// [`Self::inline_outset`] along the axes of the frame `frame` maps document coordinates to,
+    /// past the box of the room measured in that frame.
+    pub fn inline_outset_in(&self, t: &crate::TextObject, frame: Affine) -> f64 {
         use std::f64::consts::{FRAC_PI_2, SQRT_2};
+        let xf = frame * t.xf;
         let past = t.runs.iter().filter_map(|r| {
             let graphic = r.inline.as_ref()?;
             let room = graphic.bounds?;
             let size = Affine::scale(graphic.safe_scale() * r.style.size / room.height());
             let past = |placed: Affine| self.inline_past(&graphic.symbol, room, placed);
-            let mut outset = past(t.xf * size);
+            let mut outset = past(xf * size);
             if t.vertical {
-                outset = outset.max(past(t.xf * Affine::rotate(FRAC_PI_2) * size));
+                outset = outset.max(past(xf * Affine::rotate(FRAC_PI_2) * size));
             }
             if matches!(t.kind, crate::TextKind::OnPath { .. }) {
                 // The corners of a square turned by an eighth reach this much farther, and those of
@@ -680,11 +687,28 @@ impl<'a> SymbolBoxes<'a> {
                     crate::PathEffect::Rainbow | crate::PathEffect::StairStep => SQRT_2,
                     crate::PathEffect::Skew | crate::PathEffect::Ribbon3d | crate::PathEffect::Gravity => 2.0,
                 };
-                outset = outset.max(past(size) * max_stretch(t.xf) * turned);
+                // The strokes of symbol instances in the art do not grow with the type, and a room that
+                // holds them upright can be too small for their corners, so both sizes count.
+                let stretch = max_stretch(xf);
+                outset = outset.max(past(Affine::scale(stretch) * size).max(past(size) * stretch) * turned);
             }
             Some(outset)
         });
         past.filter(|o| o.is_finite()).fold(0.0, f64::max)
+    }
+
+    /// The farthest [`Self::inline_outset`] of `t` once it is turned by any angle and not enlarged, as
+    /// the copies of a Repeat and the instances of a symbol that shows `t` can draw it. A box that
+    /// holds the paint of an upright graphic holds it at any angle when it is grown by √2 times as
+    /// much. The strokes of symbol instances in the art keep their weight in shrunk type, and reach
+    /// farther past the smaller room.
+    pub(crate) fn inline_reach(&self, t: &crate::TextObject) -> f64 {
+        const SHRUNK: f64 = 1e-3;
+        let [a, b, ..] = t.xf.as_coeffs();
+        // The frame that shows the type upright.
+        let upright = Affine::rotate(-b.atan2(a));
+        let most = self.inline_outset_in(t, upright).max(self.inline_outset_in(t, Affine::scale(SHRUNK) * upright));
+        (most * std::f64::consts::SQRT_2).max(self.inline_outset(t))
     }
 
     /// How far the art of the symbol named `name` paints past `room`, its room at its natural size,
@@ -695,14 +719,17 @@ impl<'a> SymbolBoxes<'a> {
         if !(k.is_finite() && k > 0.0) {
             return 0.0;
         }
-        // The room and the drawn art grow evenly with the type, so all its sizes share a measure.
-        let unit = [a, b, c, d].map(|v| (v / k * 1e9).round() / 1e9);
-        let Some(drawn) = self.inline_drawn(name, unit) else { return 0.0 };
-        let [a, b, c, d] = unit;
+        // The room and the drawn art grow evenly with the type, so all its sizes share a measure. The
+        // strokes of symbol instances in the art keep their weight, so that art is measured at each
+        // size.
+        let shared = if self.depth(name).is_some_and(|nested| nested > 0) { 1.0 } else { k };
+        let linear = [a, b, c, d].map(|v| (v / shared * 1e9).round() / 1e9);
+        let Some(drawn) = self.inline_drawn(name, linear) else { return 0.0 };
+        let [a, b, c, d] = linear;
         let room = Affine::new([a, b, c, d, 0.0, 0.0]).transform_rect_bbox(room);
         let past = (room.x0 - drawn.x0).max(room.y0 - drawn.y0).max(drawn.x1 - room.x1).max(drawn.y1 - room.y1);
         // What rounding leaves is not past the room.
-        if past > 1e-6 { k * past } else { 0.0 }
+        if past > 1e-6 { shared * past } else { 0.0 }
     }
 
     /// The box of what type drawn through the linear map `linear` paints of the art of the symbol
@@ -723,7 +750,9 @@ impl<'a> SymbolBoxes<'a> {
             self.expand_instances(&mut placed, &mut work);
             placed.visual(None)
         });
-        self.inline_drawn.borrow_mut().insert(key, drawn);
+        if self.inline_drawn.borrow().len() < MAX_MEASURED_PLACEMENTS {
+            self.inline_drawn.borrow_mut().insert(key, drawn);
+        }
         drawn
     }
 
@@ -1055,7 +1084,7 @@ impl<'a> SymbolBoxes<'a> {
             return *known;
         }
         let measured = self.in_art(|| {
-            let outset = crate::live::max_outset(std::slice::from_ref(art), Some(self));
+            let outset = crate::live::max_outset_turned(std::slice::from_ref(art), Some(self), true);
             // The paint of nested groups adds up in the visual box.
             let past = art.visual(Some(self)).map_or(0.0, |v| (frame.x0 - v.x0).max(frame.y0 - v.y0).max(v.x1 - frame.x1).max(v.y1 - frame.y1));
             WholeReach {
@@ -2119,7 +2148,7 @@ fn art_box(art: &Arc<Node>, shown: &Arc<Node>, symbols: &SymbolBoxes) -> Option<
     let frame = symbols.measuring_frames(|| art.geometric(Some(symbols))).filter(finite)?;
     let geometric = shown.geometric(Some(symbols)).filter(finite).unwrap_or(frame);
     let visual = shown.visual(Some(symbols)).filter(finite).map_or(geometric, |v| v.union(geometric));
-    let reach = crate::live::max_outset(std::slice::from_ref(shown), Some(symbols));
+    let reach = crate::live::max_outset_turned(std::slice::from_ref(shown), Some(symbols), true);
     let char_reach = crate::live::max_char_reach(shown, symbols);
     let brush = widest_brush(shown, symbols);
     let mut effects = false;
@@ -3731,15 +3760,45 @@ mod tests {
         let holder = instance(&mut d, "Square", Affine::IDENTITY);
         symbol(&mut d, "Holder", vec![holder]);
         let boxes = d.symbol_boxes();
-        // The 3 pt outside the path is 0.6 pt in the art's box at the natural size.
-        for (name, want) in [("Square", 2.4), ("Holder", 2.4), ("Letter", 0.0), ("Nested", 0.0)] {
-            let got = boxes.inline_outset(&showing(&d, name));
-            assert!((got - want).abs() < 1e-6, "{name}: {got}");
-            let mut turned = showing(&d, name);
-            turned.xf = Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(3.0);
-            let got = boxes.inline_outset(&turned);
-            assert!((got - 3.0 * want).abs() < 1e-6, "{name} at three times the size: {got}");
+        // The 3 pt outside the path is 0.6 pt in the art's box at the natural size. The instance in
+        // "Holder" keeps its 6 pt stroke at every size: at half the size, it draws a 2 pt square 8 pt
+        // wide in a room of 2.6 pt.
+        for (name, wants) in [("Square", [2.4, 7.2, 1.2]), ("Holder", [2.4, 1.2, 2.7]), ("Letter", [0.0; 3]), ("Nested", [0.0; 3])] {
+            for (scale, want) in [1.0, 3.0, 0.5].into_iter().zip(wants) {
+                let mut turned = showing(&d, name);
+                turned.xf = Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(scale);
+                let got = boxes.inline_outset(&turned);
+                assert!((got - want).abs() < 1e-6, "{name} at {scale} times the size: {got}");
+            }
         }
+        // Copies of the type turn it and shrink it.
+        for name in ["Square", "Holder"] {
+            let reach = boxes.inline_reach(&showing(&d, name));
+            for (angle, scale) in [(0.0, 1.0), (0.0, 0.5), (0.5, 0.5), (std::f64::consts::FRAC_PI_4, 1.0), (std::f64::consts::FRAC_PI_4, 0.1)] {
+                let mut copy = showing(&d, name);
+                copy.xf = Affine::rotate(angle) * Affine::scale(scale);
+                let got = boxes.inline_outset(&copy);
+                assert!(got <= reach + 1e-6, "{name} turned by {angle} at {scale} times the size: {got} past {reach}");
+            }
+        }
+    }
+
+    /// The reach that estimated boxes of symbol instances grow by holds the strokes of the inline
+    /// graphics in the art's type when an instance turns it.
+    #[test]
+    fn a_turned_instance_has_room_for_the_strokes_of_inline_graphics_in_its_type() {
+        use crate::{CharStyle, InlineArt, TextObject, TextRun};
+        let mut d = Document::new(100.0, 100.0);
+        d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "Square": [4.0, 4.0] }));
+        let square = rect(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0), 6.0);
+        symbol(&mut d, "Square", vec![square]);
+        let style = CharStyle { size: 5.2, ..Default::default() };
+        let mut t = TextObject::point(Point::ZERO, "", style.clone());
+        t.runs = vec![TextRun::inline(InlineArt { bounds: d.symbol_art_bounds("Square"), ..InlineArt::new("Square") }, style)];
+        let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        symbol(&mut d, "Card", vec![text]);
+        let reach = d.symbol_boxes().art("Card").unwrap().placed_reach(1.0, 1.0);
+        assert!(reach >= 2.4 * std::f64::consts::SQRT_2 - 1e-6, "{reach}");
     }
 
     /// Type stretched unevenly squeezes the room of a graphic, stroke included, where the stroke
@@ -3766,6 +3825,16 @@ mod tests {
         t.kind = crate::TextKind::OnPath { path: line, start: 0.0, end: None };
         let got = d.symbol_boxes().inline_outset(&t);
         assert!(got >= 2.4 * std::f64::consts::SQRT_2 - 1e-6, "{got}");
+        // A slanted room five times as large holds the sides of a stroke that does not grow, and not
+        // its corners, which reach 2 pt past it.
+        let holder = instance(&mut d, "Square", Affine::IDENTITY);
+        symbol(&mut d, "Holder", vec![holder]);
+        d.unknown.insert(SYMBOL_SIZES.into(), serde_json::json!({ "Square": [4.0, 4.0], "Holder": [4.0, 4.0] }));
+        t.runs[0].inline = Some(InlineArt { bounds: d.symbol_art_bounds("Holder"), ..InlineArt::new("Holder") });
+        t.path_effect = crate::PathEffect::Skew;
+        t.xf = Affine::scale(5.0);
+        let got = d.symbol_boxes().inline_outset(&t);
+        assert!(got >= 2.0, "{got}");
     }
 
     /// A Repeat of an instance in the art of an inline graphic is measured by the art the instance
@@ -3804,6 +3873,12 @@ mod tests {
         let boxes = d.symbol_boxes();
         let outset = crate::live::max_outset(std::slice::from_ref(&text), Some(&boxes));
         assert!((outset - 24.0).abs() < 1e-6, "{outset}");
+        // The copies of a grid lie as their source does, and those of a Radial Repeat at every angle.
+        let repeat = |spec| crate::live::max_outset(&[Arc::new(Node::new(crate::NodeId(90), NodeKind::Repeat(spec)))], Some(&boxes));
+        let grid = repeat(crate::pattern::RepeatSpec::grid(vec![text.clone()], 5.0, 5.0));
+        assert!((grid - 24.0).abs() < 1e-6, "{grid}");
+        let radial = repeat(crate::pattern::RepeatSpec::radial(vec![text.clone()], 8, Some(100.0)));
+        assert!(radial >= 24.0 * std::f64::consts::SQRT_2 - 1e-6, "{radial}");
         assert_eq!(crate::live::max_outset_enveloped(&[text], Some(&boxes)), 0.0);
     }
 

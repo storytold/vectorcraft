@@ -215,13 +215,19 @@ fn the_visual_box_of_type_holds_the_strokes_of_its_inline_graphics() {
 /// counts the strokes of its inline graphics with Use Preview Bounds.
 #[test]
 fn glyph_bounds_with_preview_bounds_hold_the_strokes_of_inline_graphics() {
-    use vectorcraft_render::effects::preview::{Measure, bounds_of_with};
+    use vectorcraft_render::effects::preview::{Measure, bounds_in_with, bounds_of_with};
 
     let (mut s, id) = boxed(4.0, 4.0, 52.0, false);
     // The 60 pt stroke along the sides of a 40 pt box reaches 50 pt from its center.
     let left = |s: &vectorcraft_engine::Session| art_rect(&doc(s), id).center().x - 50.0;
     let measured = bounds_of_with(&doc(&s), &[id], Measure { preview: true, glyphs: true }).unwrap();
     assert!(measured.x0 <= left(&s) + 0.5, "{measured:?}");
+    // In a frame turned by an eighth, the corners of the stroke reach farthest.
+    let d = doc(&s);
+    let frame = craft_geom::Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let turned = bounds_in_with(&d.symbol_boxes(), d.node(id).unwrap(), frame, Measure { preview: true, glyphs: true }).unwrap();
+    let corner = (frame * art_rect(&d, id).center()).x - 50.0 * std::f64::consts::SQRT_2;
+    assert!(turned.x0 <= corner + 0.5, "{turned:?}, drawn left to {corner}");
     exec(&mut s, "prefs.set", json!({"values": {"usePreviewBounds": true, "alignGlyphBoundsPoint": true}}));
     exec(&mut s, "object.align", json!({"horizontal": "left", "to": "artboard"}));
     assert!(left(&s) >= -0.5, "the stroke is inside the artboard: {}", left(&s));
