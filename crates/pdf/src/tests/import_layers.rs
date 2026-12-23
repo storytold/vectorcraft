@@ -1065,8 +1065,9 @@ fn type_with_only_its_stroke_on_an_ai_files_artboard_stays_in_the_clip() {
     let [((width, _), _)] = clips.as_slice() else { panic!("one clip group: {clips:?}") };
     assert!(*width > 5.0, "the clip takes in the stroke on the artboard: {clips:?}");
 
-    // Glyphs within the clip, and a stroke past it.
-    let cut = "q -5 -5 110 110 re W n BT /F1 20 Tf 2 Tr 60 w 1 0 0 RG 85 40 Td (I) Tj ET Q";
+    // Glyphs within the clip, and a stroke past it. The square after it: a page of type alone reads
+    // as the notice of a file saved without a PDF.
+    let cut = "q -5 -5 110 110 re W n BT /F1 20 Tf 2 Tr 60 w 1 0 0 RG 85 40 Td (I) Tj ET Q 20 20 10 10 re f";
     assert_eq!(document_clips(&open_trimmed(&[page(cut)], &[], "")).len(), 1, "the clip cuts the stroke");
 }
 
@@ -1137,7 +1138,8 @@ fn a_wide_gradient_rectangle_in_a_mask_of_an_ai_file_keeps_its_size() {
 #[test]
 fn type_reaching_past_a_larger_clip_of_an_ai_file_is_clipped() {
     let long = "W".repeat(20);
-    let content = format!("q -5 -5 150 110 re W n BT /F1 10 Tf 0 80 Td (Up) Tj 0 -30 Td ({long}) Tj 0 -30 Td (Down) Tj ET Q");
+    // The square after it: a page of type alone reads as the notice of a file saved without a PDF.
+    let content = format!("q -5 -5 150 110 re W n BT /F1 10 Tf 0 80 Td (Up) Tj 0 -30 Td ({long}) Tj 0 -30 Td (Down) Tj ET Q 60 5 5 5 re f");
     let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
     let d = open_trimmed(&[PdfPage { resources: resources.into(), ..ai_page(&content) }], &[], "");
     assert_eq!(document_clips(&d).iter().map(|(size, _)| *size).collect::<Vec<_>>(), [(150.0, 110.0)]);
