@@ -51,6 +51,9 @@ fn font_selection_id() -> egui::Id {
 /// Builds the shell's initial font configuration and keeps its language and font fetcher with
 /// this context so they can be reused when the interface language changes.
 pub fn configure_ui_fonts(ctx: &egui::Context, language: Lang, fetcher: Option<Arc<dyn FontFetcher>>) -> UiFonts<'static> {
+    if fetcher.is_some() {
+        crate::i18n::new_face_context();
+    }
     let selection = FontSelection { language, fetcher };
     let fonts = selection.fonts();
     ctx.data_mut(|data| data.insert_temp(font_selection_id(), Some(selection)));
@@ -279,6 +282,71 @@ mod tests {
             .collect();
         assert!(!served.is_empty(), "the web serves a Hebrew face (a `demand` line of web-fonts.txt)");
         assert_covers(&UiFonts::new(&I18nScripts).craft_faces(&served).stack(), [Sample::new("he", "Hebrew", HEBREW)]);
+    }
+
+    /// The web's faces, BIZ UDPGothic Regular (compiled in) and the faces that
+    /// `crates/text/web-fonts.txt` serves to the interface, draw every Chinese character and
+    /// full-width mark of the two Chinese catalogs.
+    #[test]
+    fn web_faces_cover_the_chinese_catalogs() {
+        if !embeds("Hans") || !embeds("Jpan") {
+            eprintln!("skipped: built without craft-fonts, or one without a Simplified Chinese face");
+            return;
+        }
+        let web: Vec<_> = vectorcraft_text::CRAFT_FONTS
+            .iter()
+            .filter(|f| {
+                (f.family == "BIZ UDPGothic" && f.style == "Regular")
+                    || vectorcraft_text::WEB_FONTS.iter().any(|w| (w.startup || w.demand) && w.family == f.family && w.style == f.style)
+            })
+            .copied()
+            .collect();
+        for (code, catalog) in [("zh-hans", include_str!("i18n/zh-hans.tsv")), ("zh-hant", include_str!("i18n/zh-hant.tsv"))] {
+            let used: std::collections::BTreeSet<char> = catalog
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .filter_map(|line| line.rsplit('\t').next())
+                .flat_map(str::chars)
+                .filter(|c| *c >= '\u{2E80}')
+                .collect();
+            let used: String = used.into_iter().collect();
+            assert!(used.contains('文'), "{code}: {used}");
+            assert_covers(&UiFonts::new(&I18nScripts).ui_language(code).craft_faces(&web).stack(), [Sample::new(code, "catalog", &used)]);
+        }
+    }
+
+    /// Beside the compiled-in Japanese face, a Chinese interface fetches the served Chinese face at
+    /// once. A Japanese or an English one does not, and asks for it only when its text has a
+    /// character that the Japanese face lacks.
+    #[test]
+    fn the_served_chinese_face_is_fetched_for_a_chinese_interface_only() {
+        use craft::ui::fonts::{EmbeddedFace, ServedFace};
+        // U+4E00 to U+9FFF: the start, then the length less one, each as unsigned LEB128.
+        const CJK_IDEOGRAPHS: &[u8] = &[0x80, 0x9C, 0x01, 0xFF, 0xA3, 0x01];
+        let japanese = EmbeddedFace::new("Test Gothic", "Regular", &["Jpan", "Latn"], &[]);
+        let served = [ServedFace {
+            family: "Test CJK SC",
+            style: "Regular",
+            scripts: &["Hans", "Latn"],
+            index: 0,
+            url: "test://chinese",
+            size: 0,
+            integrity: "",
+            coverage: CJK_IDEOGRAPHS,
+        }];
+        let at_once = |code: &str| {
+            let stack = UiFonts::new(&I18nScripts).ui_language(code).craft_faces(&[japanese]).served_faces(&served).stack();
+            stack.ui_downloads().iter().map(|f| f.url).collect::<Vec<_>>()
+        };
+        for code in ["zh-hans", "zh-hant"] {
+            assert_eq!(at_once(code), ["test://chinese"], "{code}");
+        }
+        for code in ["ja", "en"] {
+            assert!(at_once(code).is_empty(), "{code}");
+        }
+        let english = UiFonts::new(&I18nScripts).ui_language("en").craft_faces(&[japanese]).served_faces(&served).stack();
+        let for_char = |c| english.downloads_for(&FontRef::proportional(), c).len();
+        assert_eq!((for_char('简'), for_char('A')), (1, 0));
     }
 
     #[test]

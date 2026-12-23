@@ -293,7 +293,8 @@ Desktop builds load craft-fonts' Arabic families into the document font database
 Arabic first, the fallback for Arabic text; the others are picked by name).
 
 The web build doesn't embed them (wasm size). Instead `crates/text/web-fonts.txt` lists the faces
-it fetches from beside the wasm, `startup` (before the app starts) or `background` (after):
+it fetches from beside the wasm, `startup` (before the app starts), `background` (after) or `demand`
+(only when the interface's text needs the face's script):
 
 - `crates/text/build.rs` turns the list into `vectorcraft_text::WEB_FONTS` (URL
   `fonts/<sha16>/<file>` and the SRI hash, from the craft-fonts manifest).
@@ -399,10 +400,13 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   rows.
 - Not translated on purpose: names that are user data (layers, swatches, fonts, documents), the tab
   title's colour mode, command ids and parameter names inside messages. Not done yet: locale-aware number
-  and date formats, right-to-left layout. Chinese and Japanese UI text
-  is drawn with craft-fonts' BIZ UDPGothic when the build embeds it (see Fonts above), else with an installed
+  and date formats, right-to-left layout. Japanese UI text is drawn with craft-fonts' BIZ UDPGothic and
+  Chinese UI text with its Noto Sans CJK SC when the build has them (see Fonts above), else with an installed
   system font; the glyph test checks Latin and Cyrillic catalogs always and the CJK ones only with craft-fonts.
-  A Traditional Chinese UI font is still to be added to craft-fonts for the web build.
+  The web build compiles in BIZ UDPGothic Regular and fetches Noto Sans CJK SC (16.4 MB) for either Chinese
+  interface, or when interface text has a character that BIZ UDPGothic lacks: a layer name, or 简体中文 in the
+  language choices of Preferences › User Interface and the Language menu, which fetch it whatever the interface
+  language. Traditional Chinese then shows the mainland forms of its characters. The web does not offer Chinese without that face.
 
 ## Cursors
 

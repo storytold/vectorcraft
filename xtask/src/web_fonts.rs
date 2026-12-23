@@ -248,8 +248,9 @@ mod tests {
             assert_eq!(sha256::hex(&bytes), row[6], "{SERVED_URL}{file} differs from the manifest");
             checked.push(e.family.to_owned());
         }
-        // An older craft-fonts without the Gujarati, Lao, Hebrew or Tamil face stays valid; one that has it must publish it.
-        for family in ["Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil"] {
+        // An older craft-fonts without the Gujarati, Lao, Hebrew, Tamil or Chinese face stays valid; one that has it must
+        // publish it.
+        for family in ["Noto Sans Gujarati", "Noto Sans Lao", "Noto Sans Hebrew", "Noto Sans Tamil", "Noto Sans CJK SC"] {
             if manifest.lines().any(|l| l.starts_with(&format!("{family} | Regular |"))) {
                 assert!(checked.iter().any(|f| f == family), "{family} was not published: {checked:?}");
             }
