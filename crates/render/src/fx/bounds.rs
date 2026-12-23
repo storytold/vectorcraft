@@ -643,17 +643,32 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
     }
 }
 
-/// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]), grown by
-/// how far the effects in a symbol instance's art and a live object's content paint past them, and
-/// to hold a blend's steps and a repeat's copies where they are placed ([`placed_drawn_bounds`]).
-/// For a `piece`, type is measured by its letters as well ([`own_drawn_box`]), and other objects
-/// are grown by how far the letters in them draw past them.
+/// The type path of type `n` as the path it draws ([`Node::type_path_shape`]) when it, or a fill or
+/// stroke of it, has a visible effect.
+fn type_path_fx(n: &Node) -> Option<Node> {
+    n.type_path_shape().filter(has_fx)
+}
+
+/// How far the effects of the type path of type `n` ([`type_path_fx`]) paint past the visual bounds
+/// of `n`, on the farthest side, with the room culling leaves when `culls`. 0 for any other object.
+fn type_path_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
+    let Some(p) = type_path_fx(n) else { return 0.0 };
+    let drawn = if culls { crate::brush_fx::cull_bounds(symbols, &p) } else { painted_reach(symbols, &p) };
+    past_box(drawn, n.visual_bounds_with(symbols))
+}
+
+/// [`shape_bounds`] of `n` measured by its visual bounds ([`Node::visual_bounds_with`]) and those of
+/// its type path with effects ([`type_path_fx`]), grown by how far the effects in a symbol
+/// instance's art and a live object's content paint past them, and to hold a blend's steps and a
+/// repeat's copies where they are placed ([`placed_drawn_bounds`]). For a `piece`, type is
+/// measured by its letters as well ([`own_drawn_box`]), and other objects are grown by how far the
+/// letters in them draw past them.
 fn plain_shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Option<Rect> {
     if piece.is_some() && matches!(n.kind, NodeKind::Text(_)) {
         return effects::measuring_effects(|| own_drawn_box(symbols, n));
     }
     let type_art = piece.unwrap_or(TypeArt::Live);
-    let b = n.visual_bounds_with(symbols)?;
+    let b = craft_geom::union_opt(n.visual_bounds_with(symbols), type_path_fx(n).and_then(|p| painted_reach(symbols, &p)))?;
     let a = outlined_art_effects_reach(symbols, n, false, type_art).max(live_content_reach(symbols, n, false, type_art));
     let a = if n.clips() { piece.map_or(a, |t| a + clip_type_past(symbols, n, t)) } else { a.max(letters_past(symbols, n, piece)) };
     craft_geom::union_opt(Some(b.inflate(a, a)), placed_drawn_bounds(symbols, n, type_art))
@@ -1616,6 +1631,7 @@ fn holds_effects(symbols: &SymbolBoxes, n: &Node) -> bool {
         holds |= !std::ptr::eq(c, n)
             && (has_fx(c)
                 || has_object_fx(c)
+                || type_path_fx(c).is_some()
                 || match &c.kind {
                     NodeKind::SymbolInstance { symbol, .. } => symbols.has_effects(symbol),
                     _ => false,
@@ -1869,10 +1885,11 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: 
 /// with visible effects is measured with everything in it, so only the outermost ones are: by what
 /// it draws ([`piece_bounds`]), the effects on the own fills and strokes of the type in it included
 /// where `type_art` draws that type as outlines. Type without effects of its own is measured the
-/// same way for those of its fills and strokes, and a symbol instance in an envelope by its art
-/// ([`art_type_reach`]). When `culls`, the object is measured with the room culling leaves
-/// ([`cull_bounds`], [`placed_type_reach_in`]), and the farthest that the effects on its type's own
-/// fills and strokes reach is added to that ([`type_rows_reach`]).
+/// same way for those of its fills and strokes, or by its type path for the effects on that
+/// ([`type_path_reach`]), and a symbol instance in an envelope by its art ([`art_type_reach`]).
+/// When `culls`, the object is measured with the room culling leaves ([`cull_bounds`],
+/// [`placed_type_reach_in`]), and the farthest that the effects on its type's own fills and strokes
+/// reach is added to that ([`type_rows_reach`]).
 fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt) -> f64 {
     if matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
         return 0.0;
@@ -1885,15 +1902,19 @@ fn member_reach(symbols: &SymbolBoxes, c: &Node, culls: bool, type_art: TypeArt)
     }
     if !culls {
         let reaches = effected || type_art != TypeArt::Live && has_row_raster(c);
-        return if reaches { past_box(piece_bounds(symbols, c, type_art), c.visual_bounds_with(symbols)) } else { 0.0 };
+        return if reaches {
+            past_box(piece_bounds(symbols, c, type_art), c.visual_bounds_with(symbols))
+        } else {
+            type_path_reach(symbols, c, culls)
+        };
     }
     let rows = if type_art == TypeArt::Live { 0.0 } else { type_rows_reach(symbols, c, type_art == TypeArt::Bent, false) };
     if effected {
         past_box(cull_bounds(symbols, c), c.visual_bounds_with(symbols)) + rows
     } else if rows > 0.0 {
-        placed_type_reach_in(symbols, c, culls) + rows
+        (placed_type_reach_in(symbols, c, culls) + rows).max(type_path_reach(symbols, c, culls))
     } else {
-        0.0
+        type_path_reach(symbols, c, culls)
     }
 }
 

@@ -24,8 +24,9 @@
 //! [`oriented_bounds`], [`anchor_bounds`] and the `_with` forms below also take in what raster
 //! effects paint past the art. The measured reach includes Drop Shadow, Outer Glow, Gaussian
 //! Blur, pixel filters, and Rasterize images. These effects are measured for each painted fill
-//! and stroke, the members of unclipped groups, the strokes of clipping paths, and the art that
-//! symbol instances place. The measurement
+//! and stroke, the members of unclipped groups, the strokes of clipping paths, the frames of area
+//! type and the paths of type on a path, the art that symbol instances place, and the pieces that
+//! blends, envelopes and repeats draw ([`Drawn::live_art`]). The measurement
 //! evaluates container appearance rows and Transform copies before measuring their effects. Rasterize with Create
 //! Clipping Mask clips the effects before it to the outline, which moves with any later Transform
 //! placement, or to the image of an earlier Rasterize on white; an outline that fills nothing
@@ -37,6 +38,10 @@
 //! In one object, the art of at most 4,096 symbol instances is measured with its geometry, 3D and
 //! raster effects and trimmed strokes, and the other instances in it are measured without them.
 //! Instances that place the same art alike count once for its raster effects ([`Drawn::shares_symbol_paint`]).
+//! Evaluating the blends, envelopes and repeats in one object for the raster effects in them makes at
+//! most 131,072 objects, and past that the others are measured without those effects. Those with a
+//! geometry or 3D effect or a perspective of their own do not count. The passes that measure an
+//! object once more, for the images in it, have allowances of their own and share [`MAX_WORK`].
 //! [`bounds_of_with`], [`oriented_bounds_with`] and [`anchor_bounds_with`] measure as these do and,
 //! for selection controls. They omit hidden group members and, with [`Measure::glyphs`], take
 //! point type by the ink of its glyphs (Measure Type by Glyph Bounds).
@@ -49,21 +54,37 @@ use craft_geom::{Affine, BezPath, FillRule, Line, PathData, PathEl, Point, Rect,
 use vectorcraft_doc::appearance::FillLayer;
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::hit::placed_within;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, OrientedBox, Selection, StrokeLayer, SymbolBoxes};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, BlendOrientation, Document, Node, NodeId, NodeKind, OrientedBox, RepeatKind, Selection, StrokeLayer, SymbolBoxes,
+};
 
 use crate::group::has_own_paint;
 use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
     GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, crop_marks_art, evaluate_container, expanded_live_group,
-    has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve,
-    has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, raster_effects, rasterize_stage,
-    reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
+    expanded_live_group_charged, has_adjustment, has_container_appearance, has_copied_row_raster, has_crop_marks, has_geometry,
+    has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake,
+    needs_outline, outer_effects, outline_art, paints, raster_effects, rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps,
+    staged_effects,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
 /// or trimmed strokes: past it, the other instances in the object are measured without those.
 const MAX_INSTANCES: usize = 4096;
+
+/// Most objects that evaluating the blends, envelopes and repeats in one object can make to measure
+/// the raster effects in them: past it, the others are measured without those effects. Those with a
+/// geometry or 3D effect or a perspective of their own do not count.
+const MAX_LIVE_OBJECTS: usize = 1 << 17;
+
+/// Most work in measuring one object, over all the passes that have allowances of their own
+/// ([`Drawn::apart`]): each pass counts as 1, each object that a live object makes as 1, and each
+/// symbol instance as [`INSTANCE_WORK`]. Past it, the rest is measured without the effects in it.
+const MAX_WORK: usize = 16 * MAX_LIVE_OBJECTS;
+
+/// What one symbol instance takes from [`MAX_WORK`].
+const INSTANCE_WORK: usize = MAX_LIVE_OBJECTS / MAX_INSTANCES;
 
 /// The bounds of `ids`: with `preview`, their visual bounds as drawn ([`visual_bounds`]), else
 /// their geometric bounds ([`Document::bounds_of`]).
@@ -443,6 +464,121 @@ fn needs_raster_page(fx: &[RasterFx], a: Affine, clipped: bool) -> bool {
         })
 }
 
+/// Whether path or compound path `n`, or a fill or stroke of it, has a visible effect.
+fn has_leaf_effects(n: &Node) -> bool {
+    let visible = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
+    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+        && (visible(&n.appearance.effects) || n.appearance.items.iter().any(|i| visible(i.effects())))
+}
+
+/// Whether `n` has a visible effect of its own, or draws art that only its own fills, strokes or
+/// perspective make.
+fn has_object_effects(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|e| e.visible)
+        || needs_outline(n) && n.projection().is_some()
+        || has_item_geometry(n)
+        || has_instance_row_raster(n)
+        || has_container_appearance(n)
+}
+
+/// The type path of type `n` as the path it draws ([`Node::type_path_shape`]) when it, or a fill or
+/// stroke of it, has a visible effect.
+fn type_path_with_effects(n: &Node) -> Option<Node> {
+    n.type_path_shape().filter(has_leaf_effects)
+}
+
+/// Whether `n` is a blend, envelope or repeat, or an intertwine group.
+fn is_live_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. })
+}
+
+/// Whether `n` is a Repeater that clips its copies to its boundary.
+fn is_clipped_repeater(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, RepeatKind::Repeater(grid) if grid.clipped))
+}
+
+/// The members of `n` that its art is made from: a Repeater's without its boundary, and none of a
+/// clipped Repeater, whose boundary holds what its copies paint.
+fn art_members(n: &Node) -> &[Arc<Node>] {
+    match &n.kind {
+        _ if is_clipped_repeater(n) => &[],
+        NodeKind::Repeat(r) => r.repeated(),
+        _ => n.children().map_or(&[][..], |c| c.as_slice()),
+    }
+}
+
+/// Whether `n` is a blend with a stored spine or Align to Path, which can turn or move its keys and
+/// steps.
+fn is_blend_on_spine(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Blend { spec, .. }
+        if (spec.spine.is_some() && !spec.no_spine) || spec.orientation == BlendOrientation::AlignToPath)
+}
+
+/// Whether `n` is a blend that holds both a stroke and an effect: a step can draw a longer miter
+/// spike than either of its keys, with the effect around it.
+fn steps_pass_keys(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        return false;
+    }
+    let (mut stroked, mut effected) = (is_blend_on_spine(n), false);
+    n.walk_art(&mut |c| {
+        stroked |=
+            c.appearance.painted_strokes().next().is_some() || matches!(&c.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke()));
+        effected |= !std::ptr::eq(c, n) && (has_leaf_effects(c) || has_object_effects(c) || has_row_raster(c));
+    });
+    stroked && effected
+}
+
+/// Whether blend, envelope, repeat or symbol instance `n` draws the type in it as outlines: an
+/// envelope, and an object with a perspective or an effect other than Crop Marks and Vector
+/// Halftone, which draw the object itself. An instance's fill or stroke with effects outlines the
+/// type too. Outlines paint the raster effects on the type's own fills and strokes, and live
+/// type leaves them out.
+fn outlines_type(n: &Node) -> bool {
+    let object_itself = |id: &str| id == crate::CROP_MARKS || id == crate::addons::halftone::HALFTONE;
+    let own = || n.projection().is_some() || n.appearance.effects.iter().any(|e| e.visible && !object_itself(&e.id));
+    match &n.kind {
+        NodeKind::Envelope { .. } => true,
+        NodeKind::Blend { .. } | NodeKind::Repeat(_) => own(),
+        NodeKind::SymbolInstance { .. } => own() || has_item_geometry(n) || has_instance_row_raster(n),
+        _ => false,
+    }
+}
+
+/// Clears the effects on the own fills and strokes of the live type in `n`. Type and groups that a
+/// geometry, 3D or cutting Pathfinder effect outlines keep them, and so do type with a perspective
+/// and the blends, envelopes and repeats in `n`, which are evaluated on their own.
+fn clear_type_rows(n: &mut Node) {
+    let holds = |c: &Node| matches!(c.kind, NodeKind::Text(_)) && has_row_raster(c);
+    let own = &n.appearance.effects;
+    let outlined = match &n.kind {
+        // Revolve builds no art from type.
+        NodeKind::Text(_) => has_geometry(own) || n.projection().is_some() || has_item_geometry(n) || has_solid(n),
+        // A 3D effect on a group's own fill or stroke leaves its members as they are, and so does Trap.
+        _ => {
+            !n.is_compound_shape()
+                && (has_geometry(own) || crate::group::cuts_members(n) || own.iter().any(|e| e.visible && crate::is_three_d(&e.id)))
+        }
+    };
+    if outlined || n.try_walk(&mut |c| if holds(c) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_continue() {
+        return;
+    }
+    if matches!(n.kind, NodeKind::Text(_)) {
+        for item in &mut n.appearance.items {
+            item.effects_mut().clear();
+        }
+    } else if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Intertwine { .. }) {
+        for c in n.children_mut().into_iter().flatten() {
+            clear_type_rows(Arc::make_mut(c));
+        }
+    }
+}
+
+/// Whether `n` has a raster effect on a fill or stroke of its own that paints.
+fn has_row_raster(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| paints(i) && !raster_effects(i.effects()).is_empty())
+}
+
 /// The box of outline `g` in the frame `a` and, with `with_page`, on the document's grid.
 fn outline_bounds(g: &BezPath, a: Affine, with_page: bool) -> RasterBounds {
     let mut outline = g.clone();
@@ -800,6 +936,8 @@ enum SymbolCheck {
     RasterReach,
     /// Whether a raster effect paints on the page's pixel grid or in an area of the page.
     PagePaint,
+    /// Whether type in the art has a raster effect on a fill or stroke of its own.
+    TypeRows,
 }
 
 /// What is measured of the art that a symbol instance places ([`Drawn::measure_symbol_art`]).
@@ -813,8 +951,9 @@ enum SymbolPass {
     Extent,
 }
 
-/// A symbol's name, and the scale and turn of an instance and of the measurement frame.
-type SymbolPaintKey = (String, [u64; 8]);
+/// A symbol's name, the scale and turn of an instance and of the measurement frame, and whether the
+/// instance outlines the type in the art ([`Drawn::outlines_symbol_type`]).
+type SymbolPaintKey = (String, [u64; 8], bool);
 
 /// The measurements of art that a symbol instance places alike for a [`SymbolPaintKey`].
 #[derive(Clone, Copy, Default)]
@@ -823,6 +962,8 @@ struct SymbolPaint {
     passes: [Option<Painted>; 3],
     /// The most instances that one of the passes counted ([`InstanceCount::counted`]).
     counted: usize,
+    /// The most objects that one of the passes took from [`Drawn::live_objects`].
+    live: usize,
 }
 
 /// The count of the instances measured by their art.
@@ -847,15 +988,23 @@ impl InstanceCount {
 struct Drawn<'s, 'd> {
     symbols: &'s SymbolBoxes<'d>,
     /// Results indexed by `SymbolCheck` for each symbol name.
-    symbol_checks: RefCell<HashMap<String, [Option<bool>; 6]>>,
+    symbol_checks: RefCell<HashMap<String, [Option<bool>; 7]>>,
     /// What the art of a symbol paints, with the instance and the frame at the origin
     /// ([`Self::measure_symbol_art`]).
     symbol_paint: RefCell<HashMap<SymbolPaintKey, SymbolPaint>>,
     instances: Cell<InstanceCount>,
-    /// Whether an instance was refused because none were left.
+    /// How many more objects evaluating live objects can make in the current object
+    /// ([`MAX_LIVE_OBJECTS`]).
+    live_objects: Cell<usize>,
+    /// How much of [`MAX_WORK`] is left for the current object. 0 once too little was left.
+    work: Cell<usize>,
+    /// Whether an instance or a live object was refused because none were left.
     ran_out: Cell<bool>,
     /// Whether [`Self::raster_extent`] is measuring the art that a symbol instance places.
     in_symbol_art: Cell<bool>,
+    /// Whether a live object around the art being measured draws the type in it as outlines
+    /// ([`outlines_type`]).
+    outlined_type: Cell<bool>,
     three_d: bool,
     /// Whether to measure strokes that lose lobes by their outlines.
     trim: bool,
@@ -868,8 +1017,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
             symbol_checks: RefCell::default(),
             symbol_paint: RefCell::default(),
             instances: Cell::new(InstanceCount::FULL),
+            live_objects: Cell::new(MAX_LIVE_OBJECTS),
+            work: Cell::new(MAX_WORK),
             ran_out: Cell::new(false),
             in_symbol_art: Cell::new(false),
+            outlined_type: Cell::new(false),
             three_d: true,
             trim: stroke::trims_inner_lobes(),
         }
@@ -885,20 +1037,68 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self.three_d && (has_revolve(n) || has_solid(n))
     }
 
-    /// Sets the count of instances left back to [`MAX_INSTANCES`], for the next object.
+    /// Sets the counts of instances, objects and work left back to [`MAX_INSTANCES`],
+    /// [`MAX_LIVE_OBJECTS`] and [`MAX_WORK`], for the next object.
     fn next(&self) -> &Self {
         self.instances.set(InstanceCount::FULL);
+        self.live_objects.set(MAX_LIVE_OBJECTS);
+        self.work.set(MAX_WORK);
         self
     }
 
-    /// `pass`, which measures an object once more, with an allowance of [`MAX_INSTANCES`] of its own.
-    fn apart<T>(&self, pass: impl FnOnce() -> T) -> T {
+    /// Takes `amount` from the work left for the current object. `None` when less is left.
+    fn charge_work(&self, amount: usize) -> Option<()> {
+        let left = self.work.get().checked_sub(amount).filter(|_| self.work.get() > 0);
+        self.work.set(left.unwrap_or(0));
+        if left.is_none() {
+            self.refuse();
+        }
+        left.map(|_| ())
+    }
+
+    /// Notes that something in the current object is measured without its effects.
+    fn refuse(&self) {
+        self.symbols.mark_preview_work_limit();
+        self.ran_out.set(true);
+    }
+
+    /// `pass`, which measures an object once more, with allowances of [`MAX_INSTANCES`] and
+    /// [`MAX_LIVE_OBJECTS`] of its own. `None` when no work is left for the current object
+    /// ([`MAX_WORK`]), which the passes share.
+    fn apart<T>(&self, pass: impl FnOnce() -> T) -> Option<T> {
+        self.charge_work(1)?;
         let (instances, ran_out) = (self.instances.replace(InstanceCount::FULL), self.ran_out.get());
+        let live_objects = self.live_objects.replace(MAX_LIVE_OBJECTS);
         let out = pass();
         self.instances.set(instances);
-        // The pass runs out at the same instance wherever the object is measured.
-        self.ran_out.set(ran_out);
+        self.live_objects.set(live_objects);
+        // The pass runs out of its own allowances at the same object wherever the object is measured.
+        self.ran_out.set(ran_out || self.work.get() == 0);
+        Some(out)
+    }
+
+    /// `measure`, for art whose type is drawn as outlines when `outlined` ([`Self::outlined_type`]).
+    fn drawing_type<T>(&self, outlined: bool, measure: impl FnOnce() -> T) -> T {
+        let outer = self.outlined_type.replace(outlined);
+        let out = measure();
+        self.outlined_type.set(outer);
         out
+    }
+
+    /// Whether live object `n`, or one around it, draws the type in it as outlines. The boundary of a
+    /// distorted Repeater reshapes them.
+    fn outlines_type_in(&self, n: &Node) -> bool {
+        self.outlined_type.get() || outlines_type(n) || matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
+    }
+
+    /// Whether symbol instance `n` of `symbol` outlines type in the art that has raster effects on its
+    /// own fills and strokes.
+    fn outlines_symbol_type(&self, n: &Node, symbol: &str) -> bool {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        let holds = |c: &Node| matches!(c.kind, NodeKind::Text(_)) && has_row_raster(c);
+        let walk = |art: &Arc<Node>| art.try_walk(&mut |c| if holds(c) { Break(()) } else { Continue(()) }).is_break();
+        outlines_type(n) && self.symbol_check(symbol, SymbolCheck::TypeRows, || self.symbols.measure_art(symbol, walk).unwrap_or(false))
     }
 
     fn charge_instance(&self) -> Option<()> {
@@ -908,10 +1108,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
             None => (left.checked_sub(1), 0),
         };
         let Some(left) = left else {
-            self.symbols.mark_preview_work_limit();
-            self.ran_out.set(true);
+            self.refuse();
             return None;
         };
+        // An instance that is refused is not built, so it takes no work.
+        self.charge_work(INSTANCE_WORK)?;
         self.instances.set(InstanceCount { left, paid, counted: counted + 1 });
         Some(())
     }
@@ -928,7 +1129,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// effects in `n` paint past it ([`Self::paint`]). `measure` gives the box of a member of `n`
     /// without that reach.
     fn with_raster_reach(&self, n: &Node, a: Affine, r: Option<Rect>, measure: &dyn Fn(&Node) -> Option<Rect>) -> Option<Rect> {
-        let paint = self.apart(|| self.paint(n, a, &mut || r, measure, false));
+        let Some(paint) = self.apart(|| self.paint(n, a, &mut || r, measure, false)) else { return r };
         union_opt(r, paint.bounds.filter(|_| paint.raster))
     }
 
@@ -977,8 +1178,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let clip = self.raster_clip(n, None, &own.object);
         let on_page = || self.paint_before_stack(n, Affine::IDENTITY, &mut || self.visual_bounds(n), &|c| self.visual_bounds(c), &own, true).bounds;
-        let page = needs_raster_page(&own.object, a, clip.is_some()).then(|| self.apart(on_page)).flatten();
-        let extent = needs_extent(&own.object).then(|| self.apart(|| self.raster_extent(n))).flatten();
+        let page = needs_raster_page(&own.object, a, clip.is_some()).then(|| self.apart(on_page)).flatten().flatten();
+        let extent = needs_extent(&own.object).then(|| self.apart(|| self.raster_extent(n))).flatten().flatten();
         let Some(base) = RasterBounds::painted(content.bounds, page, extent, a) else { return Painted { bounds: None, raster: true } };
         let clip = clip.map(|g| outline_bounds(&g, a, base.page.is_some()));
         Painted { bounds: spread_stack(&own.object, base, clip, a, doc.raster_ppi()).reach(), raster: true }
@@ -1000,7 +1201,31 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let mut out = Painted::default();
         let paint = |c: &Node| self.paint(c, a, &mut || measure(c), measure, whole);
+        let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+        let frame = n.type_path_shape().filter(|frame| self.has_raster_reach(frame));
+        let outlined = self.outlined_type.get() || live && self.outlines_type_in(n);
+        let holds_effects = frame.is_some() || live && self.live_reaches_past(n, outlined);
+        let placed = |art: &Node| {
+            let measure = |c: &Node| self.bounds_in(c, a);
+            self.drawing_type(outlined, || self.paint(art, a, &mut || measure(art), &measure, whole))
+        };
         match &n.kind {
+            _ if holds_effects => {
+                if let Some(art) = self.live_art(n) {
+                    out.add(placed(&art));
+                    // The outlines of type carry the effects of its fills and strokes.
+                    if !live {
+                        return out;
+                    }
+                } else {
+                    if whole {
+                        out.bounds = own_box();
+                    }
+                    if let Some(frame) = &frame {
+                        out.add(placed(frame));
+                    }
+                }
+            }
             NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } | NodeKind::Intertwine { children } => {
                 // A Shaper group's source art draws nothing.
                 for c in children.iter().skip(usize::from(n.extras().shaper.is_some())) {
@@ -1017,9 +1242,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
                         let limited = || self.symbols.mark_preview_work_limit();
                         let shown = region.and_then(|r| inside.filter_map(|c| r.shown(paint(c).bounds?, limited)).reduce(|x, y| x.union(y)));
                         out.add(Painted { bounds: shown, raster: false });
-                        if let Some(b) = &parts.background {
-                            out.add(paint(b));
-                        }
+                    }
+                    // The frame or path of clipping type paints outside the clip.
+                    if let Some(b) = &parts.background {
+                        out.add(paint(b));
                     }
                     // The path's separate stroke can extend past the clip.
                     if let Some(s) = parts.stroke.filter(|_| clip.visible) {
@@ -1078,23 +1304,24 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if !reach && !has_instance_row_raster(n) {
             return None;
         }
+        let outlined = self.outlines_symbol_type(n, symbol);
         let paint = |n: &Node, a: Affine| {
             let art = self.raster_art(n)?;
             if pass == SymbolPass::Extent {
                 let outer = self.in_symbol_art.replace(true);
-                let bounds = self.symbol_art_extent(n, &art);
+                let bounds = self.drawing_type(outlined, || self.symbol_art_extent(n, &art));
                 self.in_symbol_art.set(outer);
                 return Some(Painted { bounds, raster: true });
             }
             let measure = |c: &Node| self.bounds_in(c, a);
-            Some(self.paint(&art, a, &mut || measure(&art), &measure, pass == SymbolPass::WholePaint))
+            Some(self.drawing_type(outlined, || self.paint(&art, a, &mut || measure(&art), &measure, pass == SymbolPass::WholePaint)))
         };
         if !self.shares_symbol_paint(n, symbol) {
             return paint(n, a);
         }
         let [p, q, r, s, e, f] = xf.as_coeffs();
         let [i, j, k, l, ..] = a.as_coeffs();
-        let key = (symbol.clone(), [p, q, r, s, i, j, k, l].map(f64::to_bits));
+        let key = (symbol.clone(), [p, q, r, s, i, j, k, l].map(f64::to_bits), outlined);
         let cached = self.symbol_paint.borrow().get(&key).copied().unwrap_or_default();
         let painted = match cached.passes[pass as usize] {
             Some(painted) => painted,
@@ -1104,7 +1331,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 // The instances that another pass over this art counted are not counted again.
                 let around = self.instances.get();
                 self.instances.set(InstanceCount { paid: cached.counted, counted: 0, ..around });
+                let live_left = self.live_objects.get();
+                let live_credit = live_left + cached.live;
+                self.live_objects.set(live_credit);
                 let painted = paint(&at_origin, a.with_translation(Vec2::ZERO));
+                let live = live_credit - self.live_objects.get();
+                self.live_objects.set(self.live_objects.get().min(live_left));
                 let InstanceCount { left, counted, .. } = self.instances.get();
                 self.instances.set(InstanceCount { left, ..around });
                 // Past the limit, some instances in the art were measured without their effects.
@@ -1116,6 +1348,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                     let result = results.entry(key).or_default();
                     result.passes[pass as usize] = Some(painted);
                     result.counted = result.counted.max(counted);
+                    result.live = result.live.max(live);
                 }
                 painted
             }
@@ -1161,6 +1394,202 @@ impl<'s, 'd> Drawn<'s, 'd> {
         art.visible = true;
         art.opacity = 1.0;
         Some(art)
+    }
+
+    /// The art that blend, envelope or repeat `n`, or type that geometry effects reshape, is drawn as
+    /// before its own raster stack, with the raster effects in it. `None` for other type and past
+    /// [`MAX_LIVE_OBJECTS`].
+    fn live_art(&self, n: &Node) -> Option<Node> {
+        let mut art = if self.projects(n) {
+            self.own_art(n)?.0
+        } else if !geometry_effects(n).is_empty() || has_item_geometry(n) || n.projection().is_some() {
+            reshape(Some(self.symbols.document()), n, None)?
+        } else {
+            // A distorted Repeater's group carries the geometry effects of its boundary.
+            return if matches!(n.kind, NodeKind::Text(_)) { None } else { self.live_group(n) };
+        };
+        art.appearance.effects.clear();
+        art.visible = true;
+        art.opacity = 1.0;
+        Some(art)
+    }
+
+    /// Live object `n` evaluated without its own effects ([`expanded_live_group`]), and without the
+    /// raster effects that its live type leaves out ([`clear_type_rows`]). `None` past
+    /// [`MAX_LIVE_OBJECTS`].
+    fn live_group(&self, n: &Node) -> Option<Node> {
+        self.charge_work(1)?;
+        let (live_objects, work) = (self.live_objects.get(), self.work.get());
+        let allowed = live_objects.min(work);
+        let mut left = allowed;
+        let group = expanded_live_group_charged(Some(self.symbols.document()), n, &mut left);
+        let used = allowed - left;
+        self.live_objects.set(live_objects - used);
+        // The group is refused for the work left when the pass still had objects.
+        self.work.set(if group.is_none() && work < live_objects { 0 } else { work - used });
+        if group.is_none() {
+            self.refuse();
+        }
+        let mut group = group?.0;
+        if !self.outlines_type_in(n) {
+            clear_type_rows(&mut group);
+        }
+        Some(group)
+    }
+
+    /// [`Self::raster_extent`] of blend, envelope, repeat or intertwine `n`: its box, grown on every
+    /// side by the farthest reach of the effects in it, with the keys, steps and copies that it turns
+    /// or moves where it places them.
+    fn live_extent(&self, n: &Node) -> Option<Rect> {
+        if self.projects(n) {
+            return self.live_art(n).and_then(|art| self.raster_extent(&art)).or_else(|| self.visual_bounds(n));
+        }
+        let reshaped =
+            (!geometry_effects(n).is_empty() || n.projection().is_some()).then(|| reshape(Some(self.symbols.document()), n, None)).flatten();
+        let b = reshaped.as_ref().unwrap_or(n).visual_bounds_with(self.symbols)?;
+        let reach = self.live_reach(n);
+        let placed = if reshaped.is_none() { self.placed_extent(n) } else { None };
+        union_opt(Some(b.inflate(reach, reach)), placed)
+    }
+
+    /// How far the effects in live object `n` reach past its box on the farthest side: each object is
+    /// measured in the source art, and the steps of blends as they are drawn. 0 for a clipped
+    /// Repeater, whose boundary holds what its copies paint.
+    fn live_reach(&self, n: &Node) -> f64 {
+        if is_clipped_repeater(n) {
+            return 0.0;
+        }
+        let mut reach = 0.0_f64;
+        n.walk_art(&mut |c| {
+            let extent = match &c.kind {
+                NodeKind::SymbolInstance { .. } => self.measure_symbol_art(c, Affine::IDENTITY, SymbolPass::Extent).and_then(|p| p.bounds),
+                _ if has_leaf_effects(c) => {
+                    let outer = self.in_symbol_art.replace(true);
+                    let extent = self.member_extent(c);
+                    self.in_symbol_art.set(outer);
+                    extent
+                }
+                _ => None,
+            };
+            reach = reach.max(self.reach_past(extent, c));
+        });
+        reach.max(self.members_reach(n, self.outlined_type.get())).max(self.steps_reach(n))
+    }
+
+    /// How far `extent` goes past the visual bounds of `n` on the farthest side.
+    fn reach_past(&self, extent: Option<Rect>, n: &Node) -> f64 {
+        extent.zip(n.visual_bounds_with(self.symbols)).map_or(0.0, |(e, b)| farthest_side(e, b))
+    }
+
+    /// How far the visible groups, type, images, instances and live objects in `n` with effects of
+    /// their own reach past their boxes, on the farthest side. An object with effects is measured with
+    /// everything in it. `outlined` says that the art around `n` draws its type as outlines, which
+    /// carry the raster effects of the type's own fills and strokes.
+    fn members_reach(&self, n: &Node, outlined: bool) -> f64 {
+        let outlined = !n.is_compound_shape() && (outlined || outlines_type(n));
+        let members = art_members(n).iter().enumerate().filter(|(_, c)| c.visible);
+        members
+            .map(|(i, c)| match &c.kind {
+                NodeKind::Path { .. } | NodeKind::Compound { .. } => 0.0,
+                _ if has_object_effects(c) && outlined && !(i > 0 && n.clips()) => {
+                    self.reach_past(self.drawing_type(true, || self.member_extent(c)), c)
+                }
+                _ if has_object_effects(c) => {
+                    let mut drawn = (**c).clone();
+                    clear_type_rows(&mut drawn);
+                    self.reach_past(self.drawing_type(false, || self.member_extent(&drawn)), c)
+                }
+                NodeKind::SymbolInstance { .. } => 0.0,
+                // A clip hides what the effects on the fills and strokes of the type in it paint past it.
+                NodeKind::Text(_) if outlined && has_row_raster(c) && !(i > 0 && n.clips()) => self.reach_past(self.member_extent(c), c),
+                NodeKind::Text(_) => self.reach_past(type_path_with_effects(c).and_then(|frame| self.member_extent(&frame)), c),
+                _ => self.members_reach(c, outlined && !(i > 0 && n.clips())),
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// The area of the keys and steps of a blend on a spine, and of the copies of a radial, mirror or
+    /// Repeater repeat that holds effects, each with its own effects where `n` places it. `None` for
+    /// any other live object.
+    fn placed_extent(&self, n: &Node) -> Option<Rect> {
+        let placed = match &n.kind {
+            NodeKind::Repeat(r) if is_clipped_repeater(n) => {
+                if !r.distorted() {
+                    return None;
+                }
+                // The boundary, filled and with the effects that distort it, holds the clipped copies.
+                let RepeatKind::Repeater(grid) = &r.kind else { return None };
+                let mut filled = (**r.boundary()?).clone();
+                filled.appearance = Appearance::default_art().into();
+                let mut group = Node::group(n.id, vec![Arc::new(filled)]);
+                group.appearance.effects.clone_from(&grid.boundary_distortion.as_ref()?.effects);
+                return self.member_extent(&group);
+            }
+            NodeKind::Repeat(r) => !matches!(r.kind, RepeatKind::Grid { .. }) && (r.distorted() || self.holds_effects(n)),
+            _ => is_blend_on_spine(n),
+        };
+        let art = placed.then(|| self.live_group(n)).flatten()?;
+        self.drawing_type(self.outlines_type_in(n), || self.member_extent(&art))
+    }
+
+    /// Whether an object in live object `n`, or the art of a symbol instance in it, has effects.
+    fn holds_effects(&self, n: &Node) -> bool {
+        let mut holds = false;
+        n.walk_art(&mut |c| {
+            holds = holds
+                || !std::ptr::eq(c, n)
+                    && (has_leaf_effects(c)
+                        || has_object_effects(c)
+                        || type_path_with_effects(c).is_some()
+                        || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if self.symbols.has_effects(symbol)));
+        });
+        holds
+    }
+
+    /// How far the keys, steps and copies of live object `n` reach past its box, on the farthest side,
+    /// when `n` is or holds a blend whose steps can draw past its keys ([`steps_pass_keys`]). A Grid
+    /// Repeat is measured by one copy. 0 when [`Self::placed_extent`] measures them.
+    fn steps_reach(&self, n: &Node) -> f64 {
+        let mut passes = false;
+        n.walk_art(&mut |c| passes = passes || steps_pass_keys(c));
+        if !passes || is_blend_on_spine(n) {
+            return 0.0;
+        }
+        let mut one = n.clone();
+        if let NodeKind::Repeat(r) = &mut one.kind {
+            if let RepeatKind::Grid { rows, cols, .. } = &mut r.kind {
+                (*rows, *cols) = (1, 1);
+            } else if self.holds_effects(n) {
+                return 0.0;
+            }
+        }
+        self.reach_past(self.evaluated_live_extent(&one), &one)
+    }
+
+    /// The [`Self::evaluated_extent`] of the art that live object `n` draws, or its
+    /// [`Self::member_extent`] when a Repeater's boundary clips or distorts that art.
+    fn evaluated_live_extent(&self, n: &Node) -> Option<Rect> {
+        let art = self.live_group(n)?;
+        self.drawing_type(self.outlines_type_in(n), || {
+            if art.clips() || has_object_effects(&art) { self.member_extent(&art) } else { self.evaluated_members_extent(&art) }
+        })
+    }
+
+    /// The [`Self::evaluated_extent`] of the visible members of `art` together.
+    fn evaluated_members_extent(&self, art: &Node) -> Option<Rect> {
+        art.children()?.iter().filter(|c| c.visible).fold(None, |acc, c| union_opt(acc, self.evaluated_extent(c)))
+    }
+
+    /// [`Self::member_extent`] of `n`, with the blends, envelopes and repeats without effects of their
+    /// own in it measured by the art they draw, not by their own boxes, which leave room for the
+    /// longest miter spikes that their strokes could have.
+    fn evaluated_extent(&self, n: &Node) -> Option<Rect> {
+        match &n.kind {
+            _ if has_object_effects(n) || n.is_compound_shape() || n.extras().shaper.is_some() => self.member_extent(n),
+            NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => self.evaluated_members_extent(n),
+            NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) => self.evaluated_live_extent(n),
+            _ => self.member_extent(n),
+        }
     }
 
     /// [`Self::raster_extent`] of symbol instance `n`, which places `art` ([`Self::raster_art`]).
@@ -1223,6 +1652,17 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 let painted = matches!(clip.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }).then(|| self.member_extent(clip)).flatten();
                 union_opt(union_opt(self.visual_bounds(n), region), painted)
             }
+            NodeKind::Text(_) => {
+                let frame = type_path_with_effects(n);
+                // The outlines of reshaped type carry the effects of its frame, fills and strokes.
+                if frame.is_some()
+                    && let Some(art) = self.live_art(n)
+                {
+                    return self.raster_extent(&art);
+                }
+                union_opt(self.visual_bounds(n), frame.and_then(|frame| self.member_extent(&frame)))
+            }
+            _ if is_live_art(n) => self.live_extent(n),
             _ => self.visual_bounds(n),
         }?;
         let owner = &n.appearance.effects;
@@ -1481,17 +1921,36 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// it: a visible Drop Shadow, Outer Glow, Gaussian Blur, Rasterize or pixel filter of a visible
     /// object or of a fill or stroke that paints.
     fn has_raster_reach(&self, n: &Node) -> bool {
-        use std::ops::ControlFlow::{Break, Continue};
+        n.visible && n.opacity > 0.0 && self.reaches_within(n, true)
+    }
 
-        n.visible
-            && n.opacity > 0.0
-            && n.try_walk(&mut |c| {
-                let in_art = || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if self.art_has_raster_reach(c, symbol));
-                // An instance's fill or stroke without paint passes its effects on too.
-                let reach = c.visible && c.opacity > 0.0 && (own_raster(c).iter().any(reaches) || has_instance_row_raster(c) || in_art());
-                if reach { Break(()) } else { Continue(()) }
-            })
-            .is_break()
+    /// [`Self::has_raster_reach`] of the visible objects in `n`, or of hidden ones and those at 0%
+    /// opacity too unless `shown`. The steps of a blend can show the effects of a key that is hidden
+    /// or at 0% opacity. A clipped Repeater's boundary holds what the effects in it paint.
+    fn reaches_within(&self, n: &Node, shown: bool) -> bool {
+        // An instance's fill or stroke without paint passes its effects on too.
+        let own = || own_raster(n).iter().any(reaches) || has_instance_row_raster(n);
+        let in_frame = || n.type_path_shape().is_some_and(|frame| own_raster(&frame).iter().any(reaches));
+        let in_art = || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if self.art_has_raster_reach(n, symbol));
+        (!shown || n.visible && n.opacity > 0.0) && (own() || in_frame() || in_art()) || self.members_reach_past(n, shown)
+    }
+
+    /// Whether a raster effect in live object `n` can paint past it, without those that live type
+    /// leaves out unless `outlined` ([`clear_type_rows`]). The steps of a blend from type to a path
+    /// take the effects on the type's fills and strokes.
+    fn live_reaches_past(&self, n: &Node, outlined: bool) -> bool {
+        let drawn = |c: &Node| {
+            let mut c = c.clone();
+            clear_type_rows(&mut c);
+            self.reaches_within(&c, true)
+        };
+        self.members_reach_past(n, true) && (outlined || matches!(n.kind, NodeKind::Blend { .. }) || art_members(n).iter().any(|c| drawn(c)))
+    }
+
+    /// Whether a member that the art of `n` is made from has [`Self::reaches_within`].
+    fn members_reach_past(&self, n: &Node, shown: bool) -> bool {
+        let shown = shown && !matches!(n.kind, NodeKind::Blend { .. });
+        art_members(n).iter().any(|c| self.reaches_within(c, shown))
     }
 
     /// [`Self::has_raster_reach`] of the art of `symbol`, as instance `n` shows it. An instance with
@@ -1513,12 +1972,17 @@ impl<'s, 'd> Drawn<'s, 'd> {
         use std::ops::ControlFlow::{Break, Continue};
 
         self.symbol_check(symbol, SymbolCheck::PagePaint, || {
-            let on_page = |c: &Node| {
+            let paints_on_page = |c: &Node| {
                 own_raster(c).iter().any(|fx| match fx {
                     RasterFx::Rasterize(_) => true,
                     RasterFx::Pixel(px) => !px.needs_paint(),
                     _ => false,
-                }) || has_instance_row_raster(c)
+                })
+            };
+            let on_page = |c: &Node| {
+                paints_on_page(c)
+                    || c.type_path_shape().as_ref().is_some_and(paints_on_page)
+                    || has_instance_row_raster(c)
                     || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if self.art_paints_on_page(symbol))
             };
             let walk = |art: &Arc<Node>| art.try_walk(&mut |c| if on_page(c) { Break(()) } else { Continue(()) }).is_break();
@@ -1805,6 +2269,42 @@ fn path_art(n: &Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Rasterize on white in each copy of nested repeats is measured in passes with allowances of
+    /// their own, which share the work left for the whole object.
+    #[test]
+    fn the_passes_over_nested_repeats_share_the_work_of_one_object() {
+        use craft_geom::shapes;
+        use vectorcraft_doc::color::Color;
+        use vectorcraft_doc::{Effect, RepeatSpec};
+
+        let doc = Document::new(400.0, 300.0);
+        let frame = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let mut art = Node::path(NodeId(1), shapes::rectangle(frame), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.effects.push(effect("stylize.dropShadow", serde_json::json!({"x": 0, "y": 5, "blur": 0})));
+        for id in [2, 4, 6] {
+            let grid = Node::new(NodeId(id), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(art)], 10.0, 10.0)));
+            art = Node::group(NodeId(id + 1), vec![Arc::new(grid)]);
+            art.appearance.effects.push(effect("rasterize", serde_json::json!({"background": "white", "addAround": 1})));
+        }
+        // The box that work `left` for the object gives, the work it takes, and whether it was enough.
+        let measured = |left: usize| {
+            let symbols = doc.symbol_boxes();
+            let drawn = Drawn::new(&symbols);
+            drawn.work.set(left);
+            let b = drawn.visual_bounds(&art);
+            let r = drawn.with_raster_reach(&art, Affine::IDENTITY, b, &|c| drawn.visual_bounds(c)).unwrap();
+            (r, left - drawn.work.get(), !drawn.ran_out.get())
+        };
+        let (whole, used, enough) = measured(MAX_WORK);
+        // The innermost of three levels of 9 copies alone make more objects than this.
+        assert!(enough && used > 9 * 9 * 9, "{used}");
+        assert_eq!(measured(used + 1), (whole, used, true));
+        let (short, taken, enough) = measured(used / 2);
+        assert!(!enough && taken == used / 2, "{taken} of {used}");
+        assert!(whole.contains(craft_geom::Point::new(short.x0, short.y0)) && short.y1 <= whole.y1, "{short:?}, {whole:?}");
+    }
 
     #[test]
     fn symbol_instance_fill_effect_changes_preview_bounds() {

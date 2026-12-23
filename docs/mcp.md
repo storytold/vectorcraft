@@ -14663,8 +14663,15 @@ layer clips the effects of its own fills and strokes as well as those of its mem
 their editing bounds, and a fill or stroke at 0% opacity adds no reach unless it has an SVG filter or a Rasterize
 with a white background. Inner Glow and Feather paint inside the object, and shadows and glows at 0% opacity add no
 reach. A symbol instance is measured with the raster effects in its symbol's art, which keep their offsets and blurs
-when the instance is scaled. Raster effects in the source art of a repeat, blend or envelope, and on the fills and
-strokes of an area type's frame, are not measured, also in a symbol's art. Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
+when the instance is scaled. A blend, envelope or repeat is measured with the raster effects on the steps, bent art
+and copies it draws, and area type and type on a path with those on the type's frame or path, also in a symbol's art.
+A Repeater that clips its copies adds no reach past its boundary. In one object, evaluating blends, envelopes and
+repeats for this makes at most 131,072 objects, not counting those with a geometry or 3D effect or a perspective of
+their own. An object that holds Rasterize images on white, SVG filters or Radial Blurs is measured in several passes,
+and all of them together make at most 16 times as many. In that total a symbol instance whose art is measured counts
+as 32 objects and a pass as 1. Past either limit the others are measured without the raster
+effects in them, and `object.setBounds` returns an error.
+Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
 the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
 a Drop Shadow at X and Y Offset 7 pt and Blur 5 pt measures 112 pt. The Blur distance is VectorCraft's measure of how far the blur reaches; the
