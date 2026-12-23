@@ -520,6 +520,39 @@ fn pdfx_1a_flattening_keeps_the_inks_behind_an_image_in_a_cmyk_document() {
     assert!(ink.iter().zip(teal).all(|(a, b)| (a - b).abs() <= 1.5 / 255.0), "{ink:?} is not {teal:?}");
 }
 
+/// The bleed check measures clipped art inside the shapes that clip it: a symbol instance at the
+/// trim edge in the clipping path of a clip group or a clipping layer shows no art there.
+#[test]
+fn the_bleed_check_leaves_an_instance_in_a_clipping_path_out() {
+    use craft_geom::Rect;
+    use std::sync::Arc;
+    use vectorcraft_doc::{LayerColor, Node, NodeKind};
+    for layer in [false, true] {
+        let mut d = vectorcraft_doc::Document::new(200.0, 200.0);
+        let path = |d: &mut vectorcraft_doc::Document, r: Rect| {
+            Arc::new(Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art()))
+        };
+        let square = path(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0));
+        let xf = craft_geom::Affine::translate((195.0, 75.0));
+        let edge = Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf }));
+        let mask = Arc::new(Node::group(d.alloc_id(), vec![square, edge]));
+        // The art ends at the trim's right edge, short of the bleed.
+        let art = path(&mut d, Rect::new(20.0, 20.0, 200.0, 180.0));
+        let mut clip = if layer { Node::layer(d.alloc_id(), "Clipped", LayerColor::Preset(2)) } else { Node::group(d.alloc_id(), vec![]) };
+        *clip.children_mut().unwrap() = vec![mask, art.clone()];
+        clip.set_clips(true);
+        let count = |d: &vectorcraft_doc::Document| super::pdf::short_of_bleed(d, [9.0; 4], None, false);
+        if layer {
+            d.layers.push(Arc::new(clip));
+        } else {
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(clip));
+        }
+        assert_eq!(count(&d), 0, "clipping layer: {layer}");
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(art);
+        assert_eq!(count(&d), 1, "the same art unclipped, clipping layer: {layer}");
+    }
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
