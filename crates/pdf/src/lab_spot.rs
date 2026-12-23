@@ -12,7 +12,7 @@ use vectorcraft_color::cms::lab::D50;
 use crate::patch::{Patch, Xref};
 
 /// `name` as the PDF writer writes a name object (`/` then the bytes, irregular ones as `#XX`).
-fn pdf_name(name: &str) -> Vec<u8> {
+pub(crate) fn pdf_name(name: &str) -> Vec<u8> {
     let mut out = vec![b'/'];
     for &b in name.as_bytes() {
         let regular = !b"\0\t\n\x0C\r ()<>[]{}/%".contains(&b);

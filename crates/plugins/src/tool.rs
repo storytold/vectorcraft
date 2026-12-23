@@ -1,0 +1,591 @@
+//! Tool plug-ins: a plug-in of kind `tool` is a tool in the toolbar. The host hands it each press,
+//! drag, release and step key made on the canvas while the tool is chosen, and it answers with
+//! guides to show and, when its manifest lists `doc.write`, with the objects to add or change.
+//!
+//! A tool never runs a host command. What it returns is what a filter returns
+//! ([`crate::objects`]): new paths, and changes to the ones it was given. The host previews the
+//! objects while the button is held and keeps the ones of the release as one undo step.
+//!
+//! A plug-in still keeps nothing between runs: each event runs a fresh instance. The host keeps the
+//! tool's `state` (at most [`MAX_STATE`] bytes of JSON) and hands it back with the next event. It
+//! runs a tool only for an event, never to draw a frame. A run gets a small budget of its own
+//! ([`limits`]), since the user waits for each answer. These limits are the host's own choice.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use craft_geom::Point;
+use serde_json::{Map, Value, json};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+
+use crate::generate::strict;
+use crate::objects::{OutObject, check_point, declined, decode_value, out_err, printable};
+use crate::permissions::Permission;
+use crate::{Error, Kind, Limits, Plugin, Result};
+
+/// The toolbar groups a tool may join, each by the id of its first tool. The groups of the
+/// selection, artboard, hand and zoom tools are not among them.
+pub const GROUPS: &[&str] = &[
+    "pen",
+    "curvature",
+    "type",
+    "lineSegment",
+    "rectangle",
+    "circle",
+    "paintbrush",
+    "shaper",
+    "eraser",
+    "rotate",
+    "scale",
+    "width",
+    "freeTransform",
+    "shapeBuilder",
+    "perspectiveGrid",
+    "mesh",
+    "gradient",
+    "eyedropper",
+    "blend",
+    "dimension",
+    "symbolSprayer",
+    "columnGraph",
+];
+
+/// The icons a tool may have, from the app's icon set; the first is a tool's that names none.
+pub const ICONS: &[&str] = &[
+    "wrench", "brush", "circle", "compass", "diamond", "droplet", "flag", "flame", "gauge", "grid", "network", "pencil", "pentagon", "ruler", "scan",
+    "sparkles", "spline", "square", "stamp", "star", "target", "triangle", "wand", "zigzag",
+];
+
+/// The pointers a tool may show; the first is a tool's that names none.
+pub const CURSORS: &[&str] = &["crosshair", "arrow", "pen", "move"];
+
+/// Instructions one event may use, besides [`FUEL_PER_BYTE`] for each byte of input: the module's
+/// start function, `vc_alloc` and `vc_run` share them.
+pub const FUEL: u64 = 20_000_000;
+
+/// Instructions one event may use for each byte of its input.
+pub const FUEL_PER_BYTE: u64 = 200;
+
+/// Wall-clock budget of one event, in milliseconds.
+pub const WALL_TIME_MS: u64 = 200;
+
+/// Cap on a tool's linear memory, in bytes.
+pub const MAX_MEMORY: usize = 64 << 20;
+
+/// Largest answer to one event, in bytes of JSON.
+pub const MAX_OUTPUT: usize = 1 << 20;
+
+/// Largest state a tool keeps between its events, in bytes of JSON.
+pub const MAX_STATE: usize = 64 << 10;
+
+/// Largest parameters a tool keeps as its options, in bytes of JSON.
+pub const MAX_PARAMS_BYTES: usize = 64 << 10;
+
+/// Most objects near the pointer one event is given.
+pub const MAX_INPUT_OBJECTS: usize = 64;
+
+/// Most bytes of JSON those objects take together; one that doesn't fit is left out.
+pub const MAX_INPUT_OBJECT_BYTES: usize = 64 << 10;
+
+/// The fewest bytes an anchor point takes in an object's JSON: an object with more anchors than
+/// fit at this size is left out without being written.
+const MIN_ANCHOR_BYTES: usize = 8;
+
+/// Most objects one answer holds.
+pub const MAX_OUTPUT_OBJECTS: usize = 1_000;
+
+/// Most guides one answer shows.
+pub const MAX_GUIDES: usize = 256;
+
+/// Most points the guides of one answer have together.
+pub const MAX_GUIDE_POINTS: usize = 10_000;
+
+/// Failed gestures in a row after which a tool isn't run again until it is chosen again.
+pub const MAX_FAILURES: u32 = 3;
+
+/// The keys a tool's output may have.
+const OUTPUT_KEYS: &[&str] = &["objects", "guides", "state", "error"];
+
+/// The keys an object of a tool's output may have: the ones an object it is given has, `bounds`
+/// (which changes nothing) included, and the ones only an output has.
+const OBJECT_KEYS: &[&str] = &["id", "type", "name", "path", "fillRule", "fills", "strokes", "effects", "opacity", "guide", "locked", "bounds"];
+
+/// The keys a guide may have.
+const GUIDE_KEYS: &[&str] = &["points", "closed", "dashed"];
+
+/// What happened on the canvas.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventKind {
+    /// The button was pressed.
+    Down,
+    /// The pointer moved with the button held, or a modifier key changed.
+    Drag,
+    /// The button was released: the objects of the answer are kept.
+    Up,
+    /// An arrow key was pressed with the button held ([`Gesture::steps`]).
+    Key,
+    /// A double click, after the press and the release of its second click: the objects of the
+    /// answer are kept.
+    DoubleClick,
+}
+
+impl EventKind {
+    /// Its name in the input's `event.type`.
+    pub fn name(self) -> &'static str {
+        match self {
+            EventKind::Down => "down",
+            EventKind::Drag => "drag",
+            EventKind::Up => "up",
+            EventKind::Key => "key",
+            EventKind::DoubleClick => "doubleClick",
+        }
+    }
+}
+
+/// The gesture an event is part of, as it is now. Positions are in document points, y down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Gesture {
+    pub kind: EventKind,
+    /// Where the button was pressed.
+    pub press: Point,
+    /// Where the pointer is.
+    pub pos: Point,
+    pub shift: bool,
+    /// Alt, or Option on macOS.
+    pub alt: bool,
+    /// Ctrl, or Command on macOS.
+    pub cmd: bool,
+    /// The pen's pressure, 0 to 1 (1 for a mouse).
+    pub pressure: f64,
+    /// Arrow keys pressed since the press: right less left, and up less down.
+    pub steps: [i32; 2],
+    /// How near the pointer counts as on something, in document points: the selection tolerance
+    /// at the current zoom.
+    pub tolerance: f64,
+    /// Whether the pointer has moved past the tolerance since the press.
+    pub moved: bool,
+}
+
+impl Gesture {
+    /// The input's `event`.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "type": self.kind.name(),
+            "press": [self.press.x, self.press.y],
+            "pos": [self.pos.x, self.pos.y],
+            "modifiers": {"shift": self.shift, "alt": self.alt, "cmd": self.cmd},
+            "pressure": self.pressure,
+            "steps": self.steps,
+            "tolerance": self.tolerance,
+            "moved": self.moved,
+        })
+    }
+}
+
+/// What a tool is given with an event.
+pub struct Given<'a> {
+    pub gesture: Gesture,
+    /// What it kept at its last event (`null` before it keeps anything).
+    pub state: &'a Value,
+    /// Its parameters ([`resolve`]d).
+    pub params: &'a Map<String, Value>,
+    /// The document as it was at the press and the objects near the pointer in paint order, which
+    /// a tool with `doc.read` is given.
+    pub objects: Option<(&'a Document, &'a [NodeId])>,
+}
+
+/// One line a tool shows on the canvas while its gesture lasts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Guide {
+    /// At least two points.
+    pub points: Vec<Point>,
+    pub closed: bool,
+    pub dashed: bool,
+}
+
+/// What a tool answered, checked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Answer {
+    /// The objects to add or change, as the tool wrote them: JSON that [`decode_objects`]
+    /// takes.
+    pub objects: Vec<Value>,
+    /// The ids of the objects among them that were in the document.
+    pub ids: Vec<NodeId>,
+    pub guides: Vec<Guide>,
+    /// What it keeps until its next event: `None` keeps what it kept, `Some(null)` forgets it.
+    pub state: Option<Value>,
+    /// The ids of the objects the event's input held.
+    pub handed: Vec<NodeId>,
+}
+
+/// The installed tool with plug-in id `id`. A plug-in of another kind, and one that isn't
+/// installed, are errors that say so.
+pub fn named(id: &str) -> Result<Arc<Plugin>> {
+    let plugin = crate::registry::get(id).ok_or_else(|| Error::NotFound(id.into()))?;
+    match plugin.manifest().kind {
+        Kind::Tool => Ok(plugin),
+        _ => Err(not_tool(plugin.manifest())),
+    }
+}
+
+/// The error of plug-in `m`, which is not a tool, asked to act as one.
+fn not_tool(m: &crate::Manifest) -> Error {
+    Error::Params(format!("`{}` is a plug-in of kind `{}`, not a tool", m.id, m.kind.name()))
+}
+
+/// What each event of a tool may use, of the host's `limits`: never more than they give.
+pub(crate) fn limits(limits: &Limits) -> Limits {
+    Limits {
+        max_memory_bytes: limits.max_memory_bytes.min(MAX_MEMORY),
+        max_output_bytes: limits.max_output_bytes.min(MAX_OUTPUT),
+        fuel_base: limits.fuel_base.min(FUEL),
+        fuel_per_byte: limits.fuel_per_byte.min(FUEL_PER_BYTE),
+        wall_time_ms: limits.wall_time_ms.min(WALL_TIME_MS),
+        ..limits.clone()
+    }
+}
+
+/// The options of tool `plugin` with `params` set over the `saved` ones: `params` is checked
+/// strictly (a name the manifest doesn't declare, `null`, a value of the wrong type and a number
+/// outside its range are errors), the saved values it still declares fill in the rest, brought into range,
+/// and the others take their defaults.
+pub fn resolve(plugin: &Plugin, saved: &Map<String, Value>, params: &Value) -> Result<Map<String, Value>> {
+    let m = plugin.manifest();
+    if m.kind != Kind::Tool {
+        return Err(not_tool(m));
+    }
+    let Value::Object(given) = params else { return Err(Error::Params("plug-in parameters must be a JSON object".into())) };
+    strict(m, given)?;
+    if let Some((k, _)) = given.iter().find(|(_, v)| v.is_null()) {
+        return Err(Error::Params(format!("`{k}` must have a value; leave it out to keep the one it has")));
+    }
+    let mut merged: Map<String, Value> =
+        saved.iter().filter(|(k, _)| m.params.iter().any(|(name, _)| name == *k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    merged.extend(given.iter().map(|(k, v)| (k.clone(), v.clone())));
+    let resolved = m.resolve_params(&Value::Object(merged))?;
+    if serde_json::to_vec(&resolved).map_or(usize::MAX, |b| b.len()) > MAX_PARAMS_BYTES {
+        return Err(Error::Params(format!("the parameters are larger than the {MAX_PARAMS_BYTES} bytes a tool keeps")));
+    }
+    Ok(resolved)
+}
+
+/// Runs tool `plugin` on the event `given` describes → its answer, checked: objects only with
+/// `doc.write`, in the form and range a filter's are.
+pub fn run(plugin: &Plugin, given: &Given) -> Result<Answer> {
+    let m = plugin.manifest();
+    if m.kind != Kind::Tool {
+        return Err(not_tool(m));
+    }
+    let permissions = m.permissions();
+    let mut params = Value::Object(given.params.clone());
+    params["_context"] = json!({"mode": "tool"});
+    let params = serde_json::to_vec(&params).map_err(|e| Error::Params(e.to_string()))?;
+    let objects = given.objects.filter(|_| permissions.contains(&Permission::DocRead));
+    let (input, handed) = input(given, objects)?;
+    let answer = Answer { handed, ..decode(&plugin.run(&input, &params)?)? };
+    if !answer.objects.is_empty() && !permissions.contains(&Permission::DocWrite) {
+        return Err(Error::Output("the tool returned `objects` without the permission `doc.write`".into()));
+    }
+    Ok(answer)
+}
+
+/// The input of an event, `{"event", "state"}`, and the ids of the objects in it. With `objects` it
+/// also has `objects`, the topmost of them that fit [`MAX_INPUT_OBJECTS`] and
+/// [`MAX_INPUT_OBJECT_BYTES`] in paint order, and `objectsOmitted`, true when any was left out.
+fn input(given: &Given, objects: Option<(&Document, &[NodeId])>) -> Result<(Vec<u8>, Vec<NodeId>)> {
+    let mut input = json!({"event": given.gesture.to_json(), "state": given.state});
+    let mut handed: Vec<NodeId> = Vec::new();
+    if let Some((doc, ids)) = objects {
+        let mut list: Vec<Value> = Vec::new();
+        let mut omitted = false;
+        let mut left = MAX_INPUT_OBJECT_BYTES;
+        for n in ids.iter().rev().filter_map(|id| doc.node(*id)) {
+            if list.len() >= MAX_INPUT_OBJECTS {
+                omitted = true;
+                break;
+            }
+            let fits = anchors_within(n, left / MIN_ANCHOR_BYTES);
+            let Some(o) = fits.then(|| crate::objects::encode(n)).flatten() else {
+                omitted |= !fits;
+                continue;
+            };
+            let size = serde_json::to_vec(&o).map_or(usize::MAX, |b| b.len()).saturating_add(1);
+            if size > left {
+                omitted = true;
+                continue;
+            }
+            left -= size;
+            list.push(o);
+            handed.push(n.id);
+        }
+        list.reverse();
+        input["objects"] = Value::Array(list);
+        input["objectsOmitted"] = Value::Bool(omitted);
+    }
+    Ok((serde_json::to_vec(&input).map_err(|e| Error::Params(e.to_string()))?, handed))
+}
+
+/// Does path or compound path `n` have at most `most` anchor points?
+fn anchors_within(n: &Node, most: usize) -> bool {
+    fn count(n: &Node, left: &mut Option<usize>) {
+        let Some(l) = *left else { return };
+        match &n.kind {
+            NodeKind::Path { path, .. } => *left = l.checked_sub(path.anchor_count()),
+            NodeKind::Compound { children, .. } => children.iter().for_each(|c| count(c, left)),
+            _ => {}
+        }
+    }
+    let mut left = Some(most);
+    count(n, &mut left);
+    left.is_some()
+}
+
+/// A tool's output: `{"objects"?: [...], "guides"?: [{"points": [[x, y], …], "closed"?, "dashed"?}],
+/// "state"?: …}`, or `{"error": "…"}` to stop the gesture with a message for the user. A key the
+/// host doesn't read is refused.
+pub fn decode(bytes: &[u8]) -> Result<Answer> {
+    let mut v: Value = serde_json::from_slice(bytes).map_err(|e| Error::Output(format!("not JSON: {e}")))?;
+    if let Some(e) = declined(&v) {
+        return Err(e);
+    }
+    let Some(o) = v.as_object() else { return Err(Error::Output("expected a JSON object".into())) };
+    if let Some(key) = o.keys().find(|k| !OUTPUT_KEYS.contains(&k.as_str())) {
+        return Err(Error::Output(format!("a tool returns `objects`, `guides` and `state`, not `{}`", printable(&json!(key), 64))));
+    }
+    let ids = if v.get("objects").is_some_and(|o| !o.is_null()) {
+        // The limit comes first, so that a list past it isn't read.
+        if v.get("objects").and_then(Value::as_array).is_some_and(|l| l.len() > MAX_OUTPUT_OBJECTS) {
+            return Err(Error::Output(format!("at most {MAX_OUTPUT_OBJECTS} `objects`")));
+        }
+        let objects = decode_objects(&v)?;
+        let mut ids: Vec<NodeId> = Vec::new();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        for (i, o) in objects.iter().enumerate() {
+            match o.id {
+                Some(id) if !seen.insert(id) => return Err(out_err(&format!("objects[{i}]"), format!("{} is listed twice", id.0))),
+                Some(id) => ids.push(id),
+                None if o.path.is_none() => return Err(out_err(&format!("objects[{i}]"), "a new object needs a `path`")),
+                None => {}
+            }
+        }
+        ids
+    } else {
+        Vec::new()
+    };
+    let guides = guides(v.get("guides"))?;
+    let state = match v.get_mut("state").map(Value::take) {
+        None => None,
+        Some(s) => {
+            let size = serde_json::to_vec(&s).map_or(usize::MAX, |b| b.len());
+            if size > MAX_STATE {
+                return Err(Error::Output(format!("`state` is {size} bytes of JSON; at most {MAX_STATE}")));
+            }
+            Some(s)
+        }
+    };
+    let objects = match v.get_mut("objects").map(Value::take) {
+        Some(Value::Array(list)) => list,
+        _ => Vec::new(),
+    };
+    Ok(Answer { objects, ids, guides, state, handed: Vec::new() })
+}
+
+/// The `objects` of `v`, a tool's output or the params of the command that applies one: read as a
+/// filter's are, and refused when one has a key that isn't among [`OBJECT_KEYS`].
+pub fn decode_objects(v: &Value) -> Result<Vec<OutObject>> {
+    for (i, o) in v.get("objects").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        if let Some(key) = o.as_object().and_then(|o| o.keys().find(|k| !OBJECT_KEYS.contains(&k.as_str()))) {
+            return Err(out_err(&format!("objects[{i}]"), format!("an object has no `{}`", printable(&json!(key), 64))));
+        }
+    }
+    decode_value(v)
+}
+
+/// The `guides` of a tool's output.
+fn guides(v: Option<&Value>) -> Result<Vec<Guide>> {
+    let list = match v {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(list)) if list.len() <= MAX_GUIDES => list,
+        Some(Value::Array(_)) => return Err(Error::Output(format!("at most {MAX_GUIDES} `guides`"))),
+        Some(_) => return Err(Error::Output("`guides` must be a list".into())),
+    };
+    let mut total = 0usize;
+    list.iter()
+        .enumerate()
+        .map(|(i, g)| {
+            let at = format!("guides[{i}]");
+            let Some(o) = g.as_object() else { return Err(out_err(&at, "expected {\"points\": [[x, y], …]}")) };
+            if let Some(key) = o.keys().find(|k| !GUIDE_KEYS.contains(&k.as_str())) {
+                return Err(out_err(&at, format!("a guide has `points`, `closed` and `dashed`, not `{}`", printable(&json!(key), 64))));
+            }
+            let Some(points) = o.get("points").and_then(Value::as_array).filter(|p| p.len() >= 2) else {
+                return Err(out_err(&at, "`points` must be a list of at least 2 points"));
+            };
+            total = total.saturating_add(points.len());
+            if total > MAX_GUIDE_POINTS {
+                return Err(Error::Output(format!("`guides` have at most {MAX_GUIDE_POINTS} points together")));
+            }
+            let points = points
+                .iter()
+                .map(|p| {
+                    let [x, y]: [f64; 2] = serde_json::from_value(p.clone()).map_err(|_| out_err(&at, "a point is [x, y]"))?;
+                    let p = Point::new(x, y);
+                    check_point(p, &at).map(|()| p)
+                })
+                .collect::<Result<Vec<Point>>>()?;
+            let flag = |key: &str| match o.get(key) {
+                None => Ok(false),
+                Some(v) => v.as_bool().ok_or_else(|| out_err(&at, format!("`{key}` must be true or false"))),
+            };
+            Ok(Guide { points, closed: flag("closed")?, dashed: flag("dashed")? })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::PathData;
+    use vectorcraft_doc::Appearance;
+
+    use super::*;
+
+    const SQUARE: &str = r#"{"path":{"subpaths":[{"closed":true,"anchors":[{"p":[0,0]},{"p":[10,0]},{"p":[10,10]}]}]}}"#;
+
+    fn gesture(kind: EventKind) -> Gesture {
+        Gesture {
+            kind,
+            press: Point::new(1.0, 2.0),
+            pos: Point::new(30.0, 40.5),
+            shift: true,
+            alt: false,
+            cmd: false,
+            pressure: 0.5,
+            steps: [2, -1],
+            tolerance: 3.0,
+            moved: true,
+        }
+    }
+
+    /// A document of `n` squares side by side on one layer, and their ids in paint order.
+    fn squares(n: usize, anchors: usize) -> (Document, Vec<NodeId>) {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.default_layer();
+        let ids = (0..n)
+            .map(|i| {
+                let points: Vec<Value> = (0..anchors).map(|a| json!({"p": [i as f64, a as f64]})).collect();
+                let path: PathData = serde_json::from_value(json!({"subpaths": [{"closed": true, "anchors": points}]})).unwrap();
+                let id = doc.alloc_id();
+                doc.insert(layer, i, Node::path(id, path, Appearance::default())).unwrap()
+            })
+            .collect();
+        (doc, ids)
+    }
+
+    /// The input with `objects`, whose ids are the ones [`input`] returns.
+    fn input_of(objects: Option<(&Document, &[NodeId])>) -> Value {
+        let given = Given { gesture: gesture(EventKind::Drag), state: &json!({"n": 1}), params: &Map::new(), objects: None };
+        let (bytes, handed) = input(&given, objects).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        let listed = v["objects"].as_array().into_iter().flatten().rev().map(|o| o["id"].as_u64().unwrap());
+        assert_eq!(handed.iter().map(|id| id.0).collect::<Vec<_>>(), listed.collect::<Vec<_>>(), "topmost first");
+        v
+    }
+
+    /// The input is what `docs/plugins.md` says: the gesture, the state and the objects near it.
+    #[test]
+    fn the_input_holds_the_gesture_the_state_and_the_objects() {
+        let (doc, ids) = squares(2, 3);
+        let unread = input_of(None);
+        assert_eq!(unread.as_object().unwrap().keys().collect::<Vec<_>>(), ["event", "state"], "no object keys without `doc.read`");
+        let v = input_of(Some((&doc, &ids)));
+        assert_eq!(
+            v["event"],
+            json!({
+                "type": "drag", "press": [1.0, 2.0], "pos": [30.0, 40.5], "modifiers": {"shift": true, "alt": false, "cmd": false},
+                "pressure": 0.5, "steps": [2, -1], "tolerance": 3.0, "moved": true
+            })
+        );
+        assert_eq!(v["state"], json!({"n": 1}));
+        let listed: Vec<u64> = v["objects"].as_array().unwrap().iter().map(|o| o["id"].as_u64().unwrap()).collect();
+        assert_eq!(listed, ids.iter().map(|i| i.0).collect::<Vec<_>>(), "paint order");
+        assert_eq!(v["objectsOmitted"], json!(false));
+        for (kind, name) in [(EventKind::Down, "down"), (EventKind::Up, "up"), (EventKind::Key, "key"), (EventKind::DoubleClick, "doubleClick")] {
+            assert_eq!(gesture(kind).to_json()["type"], json!(name));
+        }
+    }
+
+    /// Past the limits the topmost objects stay, an object too large is left out, and the input
+    /// says that some are missing.
+    #[test]
+    fn objects_past_the_limits_are_left_out() {
+        let (doc, ids) = squares(MAX_INPUT_OBJECTS + 5, 3);
+        let v = input_of(Some((&doc, &ids)));
+        let listed: Vec<u64> = v["objects"].as_array().unwrap().iter().map(|o| o["id"].as_u64().unwrap()).collect();
+        assert_eq!(listed, ids.iter().skip(5).map(|i| i.0).collect::<Vec<_>>(), "the topmost ones");
+        assert_eq!(v["objectsOmitted"], json!(true));
+        let (doc, ids) = squares(1, MAX_INPUT_OBJECT_BYTES / 10);
+        let v = input_of(Some((&doc, &ids)));
+        assert_eq!((&v["objects"], &v["objectsOmitted"]), (&json!([]), &json!(true)), "too large when written");
+        assert!(!anchors_within(doc.node(ids[0]).unwrap(), 10), "counted without writing it");
+    }
+
+    #[test]
+    fn output_is_objects_guides_and_state_or_a_decline() {
+        let new =
+            decode(format!(r#"{{"objects":[{SQUARE}],"guides":[{{"points":[[0,0],[5,5]],"dashed":true}}],"state":{{"a":1}}}}"#).as_bytes()).unwrap();
+        assert_eq!((new.objects.len(), new.ids.len()), (1, 0));
+        assert_eq!(new.guides, [Guide { points: vec![Point::new(0.0, 0.0), Point::new(5.0, 5.0)], closed: false, dashed: true }]);
+        assert_eq!(new.state, Some(json!({"a": 1})));
+        assert_eq!(decode(b"{}").unwrap(), Answer::default(), "an event may change nothing");
+        assert_eq!(decode(br#"{"objects":null,"guides":null,"state":null}"#).unwrap(), Answer { state: Some(Value::Null), ..Answer::default() });
+        let changed = decode(br#"{"objects":[{"id":7,"opacity":0.5}]}"#).unwrap();
+        assert_eq!(changed.ids, [NodeId(7)]);
+        assert_eq!(decode(br#"{"error": "Draw\nlarger."}"#), Err(Error::Failed("Drawlarger.".into())));
+    }
+
+    /// Nothing a tool returns reaches the document or the canvas unchecked.
+    #[test]
+    fn bad_output_is_refused() {
+        let many_objects = format!(r#"{{"objects":[{}]}}"#, vec![SQUARE; MAX_OUTPUT_OBJECTS + 1].join(","));
+        let many_guides = json!({"guides": vec![json!({"points": [[0, 0], [1, 1]]}); MAX_GUIDES + 1]}).to_string();
+        let many_points = json!({"guides": [{"points": vec![[0, 0]; MAX_GUIDE_POINTS + 1]}]}).to_string();
+        let big_state = json!({"state": "x".repeat(MAX_STATE)}).to_string();
+        for (bad, says) in [
+            ("not json", "not JSON"),
+            ("[]", "expected a JSON object"),
+            ("null", "expected a JSON object"),
+            (r#"{"commands":[{"command":"edit.selectAll"}]}"#, "not `commands`"),
+            (r#"{"objects":[],"documentData":{}}"#, "not `documentData`"),
+            (r#"{"objects":{}}"#, "objects"),
+            (r#"{"objects":[1]}"#, "JSON object"),
+            (r#"{"objects":[{"opacity":1}]}"#, "a new object needs a `path`"),
+            (r#"{"objects":[{"id":7},{"id":8,"opactiy":0.5}]}"#, "objects[1]: an object has no `opactiy`"),
+            (r#"{"objects":[{"id":7},{"id":7}]}"#, "7 is listed twice"),
+            (r#"{"objects":[{"path":{"subpaths":[{"closed":false,"anchors":[{"p":[0,0]},{"p":[1e9,0]}]}]}}]}"#, "out of range"),
+            (r#"{"guides":{}}"#, "`guides` must be a list"),
+            (r#"{"guides":[{"points":[[0,0]]}]}"#, "at least 2 points"),
+            (r#"{"guides":[{"points":[[0,0],[1]]}]}"#, "a point is [x, y]"),
+            (r#"{"guides":[{"points":[[0,0],[1e9,0]]}]}"#, "out of range"),
+            (r#"{"guides":[{"points":[[0,0],[1,1]],"color":"red"}]}"#, "not `color`"),
+            (r#"{"guides":[{"points":[[0,0],[1,1]],"closed":1}]}"#, "`closed` must be true or false"),
+            (many_objects.as_str(), "at most 1000 `objects`"),
+            (many_guides.as_str(), "at most 256 `guides`"),
+            (many_points.as_str(), "at most 10000 points"),
+            (big_state.as_str(), "`state` is"),
+        ] {
+            let e = decode(bad.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains(says), "{}: {e}", bad.chars().take(80).collect::<String>());
+        }
+    }
+
+    /// A tool's budget is its own: never more than the host gives any run.
+    #[test]
+    fn a_tools_limits_are_small_and_never_raise_the_hosts() {
+        let usual = limits(&Limits::default());
+        assert_eq!((usual.fuel_base, usual.wall_time_ms, usual.max_memory_bytes), (FUEL, WALL_TIME_MS, MAX_MEMORY));
+        assert_eq!(usual.max_output_bytes, MAX_OUTPUT);
+        let tight =
+            Limits { fuel_base: 10, wall_time_ms: 5, max_memory_bytes: 1 << 20, max_output_bytes: 100, fuel_per_byte: 1, ..Limits::default() };
+        assert_eq!(limits(&tight), tight);
+    }
+}

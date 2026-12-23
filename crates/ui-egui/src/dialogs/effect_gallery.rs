@@ -1398,17 +1398,36 @@ mod tests {
     /// The gallery over a window, with two Neon Glow layers in their default color and the lower one selected. Returns
     /// the square's id too.
     fn two_neon_glows() -> (crate::tests::panel_harness::Panel, u64) {
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let node = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        two_neon_glows_in(vectorcraft_color::cms::SRGB)
+    }
+
+    /// [`two_neon_glows`] over a drawing in the RGB space `profile`.
+    fn two_neon_glows_in(profile: &str) -> (crate::tests::panel_harness::Panel, u64) {
+        let app = VectorcraftApp::new(Session::new(), Default::default());
         let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
         panel.room(egui::vec2(1000.0, 700.0));
-        super::open(&mut panel.app(), &json!({})).unwrap();
-        set_in(&mut panel, "filter", json!("artistic.neonGlow"));
-        set_in(&mut panel, "add", json!(true));
-        set_in(&mut panel, "select", json!(0));
-        panel.frame();
+        let node = open_over_new_drawing(&mut panel, profile);
         (panel, node)
+    }
+
+    /// Opens the gallery with two Neon Glow layers over a rectangle of a new drawing in the RGB space `profile`, and gives
+    /// the rectangle's id.
+    fn open_over_new_drawing(panel: &mut crate::tests::panel_harness::Panel, profile: &str) -> u64 {
+        let node = {
+            let mut app = panel.app();
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            if profile != vectorcraft_color::cms::SRGB {
+                app.run("edit.assignProfile", json!({"rgb": profile})).unwrap();
+            }
+            let node = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+            super::open(&mut app, &json!({})).unwrap();
+            node["id"].as_u64().unwrap()
+        };
+        set_in(panel, "filter", json!("artistic.neonGlow"));
+        set_in(panel, "add", json!(true));
+        set_in(panel, "select", json!(0));
+        panel.frame();
+        node
     }
 
     /// [`set`] on the gallery of `panel`, then a frame.
@@ -1479,6 +1498,46 @@ mod tests {
         assert!(crate::tests::picks::open_dialogs(&panel.app()).is_empty(), "OK closes the gallery");
         assert_eq!(effects(&panel.app(), node)[0].params["color"], "#204060");
         assert_eq!(panel.app().session.active().unwrap().history.undo.len(), steps + 1);
+    }
+
+    /// A color picker opened over the gallery once its drawing has closed gives a color the RGB numbers of that drawing's
+    /// profile, as one opened before did.
+    #[test]
+    fn the_color_picker_keeps_the_closed_drawings_profile() {
+        use craft::ui::contract::Role;
+        use vectorcraft_color::{Color, cms};
+
+        if !crate::testing::in_own_process("dialogs::effect_gallery::tests::the_color_picker_keeps_the_closed_drawings_profile") {
+            return;
+        }
+        let (mut panel, _) = two_neon_glows_in(cms::DISPLAY_P3);
+        let numbers = |panel: &mut crate::tests::panel_harness::Panel| {
+            let picker = press_swatch(panel);
+            let (ctx, dialogs) = (panel.ctx().clone(), panel.app().dialogs().unwrap());
+            dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#2a7b9d"))).unwrap();
+            panel.frame();
+            panel.frame();
+            let numbers = ["Red", "Green", "Blue"].map(|name| panel.value_role(name, Role::SPIN_BUTTON).expect("an RGB field"));
+            dialogs.with(|host| host.cancel_by_id(&ctx, picker));
+            panel.frame();
+            panel.frame();
+            numbers
+        };
+        let own = numbers(&mut panel);
+        assert_ne!(own, ["42", "123", "157"], "the drawing's space gives the color other numbers than sRGB");
+        crate::tests::panel_harness::behind_an_srgb_drawing(&mut panel.app(), Color::from_hex("#2a7b9d").unwrap());
+        panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+        panel.frame();
+        assert_eq!(numbers(&mut panel), own);
+
+        // Opened again over another drawing, the gallery keeps that one's profile, not that of its first drawing.
+        let (mut panel, _) = two_neon_glows();
+        open_over_new_drawing(&mut panel, cms::DISPLAY_P3);
+        panel.app().run("file.new", json!({"width": 100, "height": 100, "colorMode": "rgb"})).unwrap();
+        panel.frame();
+        panel.app().session.execute("file.close", &json!({"index": 1})).unwrap();
+        panel.frame();
+        assert_eq!(numbers(&mut panel), own, "opened again");
     }
 
     /// A stack set whole with color text opens the picker at the layer's color. Hex text with alpha stays as it is.

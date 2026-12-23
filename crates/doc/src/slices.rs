@@ -220,14 +220,23 @@ impl Document {
     pub fn slice_clip(&self) -> Option<Rect> {
         self.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b))
     }
-    /// The user and object slices with their rectangles as laid out (clipped to [`Self::slice_clip`]
-    /// when Clip to Artboard is on; one wholly outside stays as it is).
-    fn cut_slices(&self) -> Vec<(NodeId, SliceSource, Rect)> {
+    /// A slice's rectangle as laid out: clipped to [`Self::slice_clip`] when Clip to Artboard is on;
+    /// one wholly outside stays as it is.
+    fn laid_out(&self) -> impl Fn(Rect) -> Rect + use<> {
         let clip = self.slices_clip_to_artboard.then(|| self.slice_clip()).flatten();
-        let clipped = |r: Rect| clip.map(|c| c.intersect(r)).filter(|c| valid_rect(*c)).unwrap_or(r);
-        let users = self.slices.iter().map(|s| (s.id, SliceSource::User, s.rect));
-        let objects = self.object_slices().into_iter().map(|(id, r)| (id, SliceSource::Object, r));
-        users.chain(objects).map(|(id, src, r)| (id, src, clipped(r))).collect()
+        move |r| clip.map(|c| c.intersect(r)).filter(|c| valid_rect(*c)).unwrap_or(r)
+    }
+    /// The user slices with their rectangles as laid out, which is how the canvas draws them.
+    pub fn user_slices_laid_out(&self) -> impl Iterator<Item = (NodeId, Rect)> + '_ {
+        let laid_out = self.laid_out();
+        self.slices.iter().map(move |s| (s.id, laid_out(s.rect)))
+    }
+    /// The user and object slices with their rectangles as laid out.
+    fn cut_slices(&self) -> Vec<(NodeId, SliceSource, Rect)> {
+        let laid_out = self.laid_out();
+        let users = self.user_slices_laid_out().map(|(id, r)| (id, SliceSource::User, r));
+        let objects = self.object_slices().into_iter().map(|(id, r)| (id, SliceSource::Object, laid_out(r)));
+        users.chain(objects).collect()
     }
     /// The slices as laid out, numbered left to right, top to bottom: the user and object slices
     /// and the auto slices filling the rest of the region (the artboards with Clip to Artboard on,

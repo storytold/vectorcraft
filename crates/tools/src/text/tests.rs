@@ -719,7 +719,7 @@ fn drag_selects_and_overlay_highlights() {
     tool.pointer(&c, &PointerEvent::new(PointerKind::Up, b.x + 0.1, b.y));
     assert_eq!(tool.sel(), (7, 9));
     let o = tool.overlays(&c);
-    assert!(o.iter().any(|o| matches!(o, Overlay::Highlight { .. })));
+    assert!(o.iter().any(|o| matches!(o, Overlay::TextSelection { .. })));
     let opts = tool.options();
     assert_eq!((opts["start"].as_u64(), opts["end"].as_u64()), (Some(7), Some(9)));
 }
@@ -2009,7 +2009,7 @@ fn type_overlays_keep_a_selected_storys_layouts() {
     tool.start_editing(ids[0], 0);
     tool.set_option("selectAll", &story);
     assert_eq!(tool.story_others(&c).len(), 3);
-    let highlights = |o: &[Overlay]| o.iter().filter(|o| matches!(o, Overlay::Highlight { color: [60, 120, 255, 90], .. })).count();
+    let highlights = |o: &[Overlay]| o.iter().filter(|o| matches!(o, Overlay::TextSelection { .. })).count();
     let (first, n) = counted(|| tool.overlays(&c));
     assert!(n > 0);
     let (second, n) = counted(|| tool.overlays(&c));
