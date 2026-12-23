@@ -315,8 +315,9 @@ impl<'a> Reader<'a> {
             if let Some(wrap) = of.wrap {
                 slot.extras_mut().wrap = Some(wrap);
             }
-            // The type's URL stays, and both objects' tags: the type's all, and as many of the group's
-            // first ones as one object can have beside them.
+            // The type's URL stays, and both objects' tags: the type's all, and after them as many of the
+            // group's first ones as one object can have. The first of two with one name is the one that
+            // counts where a name is written once, as in SVG.
             if let Some(attrs) = &of.attrs {
                 let own = slot.clone();
                 let room = MAX_TAGS.saturating_sub(own.extras().attrs.as_ref().map_or(0, |a| a.data.len()));
@@ -326,6 +327,7 @@ impl<'a> Reader<'a> {
                 slot.extras_mut().attrs = of.attrs.clone();
                 slot.edit_attrs(|a| a.data.truncate(room));
                 take_attributes(&mut slot, &own);
+                slot.edit_attrs(|a| a.data.rotate_left(attrs.data.len().min(room)));
             }
             if let Some(name) = &g.name {
                 self.slot_names.entry(slot.id).or_insert_with(|| name.clone());

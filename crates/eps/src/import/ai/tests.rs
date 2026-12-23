@@ -5166,11 +5166,13 @@ fn clipping_type_keeps_what_its_group_had() {
         assert_eq!((slot.blend, slot.isolate, slot.knockout_shape), (blend, isolate, shape), "{state}");
         assert_eq!(r.warnings.iter().any(|w| w.contains("the type keeps the group's only")), noted, "{state}: {:?}", r.warnings);
     }
-    // With tags on both, the type has them all, and its own URL.
+    // With tags on both, the type has them all, its own first, and its own URL.
     let url = |u: &str| format!("/AdobeURL (https://example.com/{u}) XT\n");
-    let r = read_ok(&layer(&format!("q\n{square}u\n{text}/Role (type) XT\n{}U\n/Kind (group) XT\n{}Q\n", url("type"), url("group"))));
+    let both = "/Kind (group) XT\n/Role (group) XT\n";
+    let r = read_ok(&layer(&format!("q\n{square}u\n{text}/Role (type) XT\n{}U\n{both}{}Q\n", url("type"), url("group"))));
     let slot = clipped(&r);
-    assert_eq!(tags(&slot), ("https://example.com/type".to_string(), vec![tag("Kind", "group"), tag("Role", "type")]));
+    let want = vec![tag("Role", "type"), tag("Kind", "group"), tag("Role", "group")];
+    assert_eq!(tags(&slot), ("https://example.com/type".to_string(), want));
     // One object has at most 64: the type's all stay, and the group's last ones go, with a note.
     let noted = |r: &Structure| r.warnings.iter().any(|w| w.contains("more object tags than it can take on"));
     assert!(!noted(&r), "{:?}", r.warnings);
@@ -5178,7 +5180,7 @@ fn clipping_type_keeps_what_its_group_had() {
     let r = read_ok(&layer(&format!("q\n{square}u\n{text}/Role (type) XT\nU\n{many}Q\n")));
     assert!(noted(&r), "{:?}", r.warnings);
     let (_, data) = tags(&clipped(&r));
-    assert_eq!((data.len(), data.get(62), data.last()), (64, Some(&tag("t62", "62")), Some(&tag("Role", "type"))));
+    assert_eq!((data.len(), data.first(), data.last()), (64, Some(&tag("Role", "type")), Some(&tag("t62", "62"))));
     let wrap = "%_/ArtDictionary :\n%_6 /Real (AI11TextWrapOffset) ,\n%_;\n";
     let r = read_ok(&layer(&format!("q\n{square}u\n{text}U\n{wrap}Q\n")));
     assert_eq!(clipped(&r).extras().wrap.map(|w| w.offset), Some(6.0));
