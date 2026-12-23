@@ -632,20 +632,21 @@ fn arb_input() -> impl Strategy<Value = Input> {
     prop_oneof![5 => (kind, at(), at(), mods).prop_map(|(k, x, y, m)| Input::Pointer(k, x, y, m)), 1 => key.prop_map(Input::Key)]
 }
 
-/// Sends `inputs` to a plug-in's tool that answers its events (down, drag, up, key, double-click)
-/// with `texts`, then chooses the Selection tool: the gesture ends as undo steps of its own or as
-/// nothing. → the undo steps it made.
-fn tool_gesture(mut s: Session, texts: &[String], inputs: &[Input]) -> Result<usize, TestCaseError> {
+/// Sends `inputs` to the tool of the plug-in `id`, which answers its events (down, drag, up, key,
+/// double-click) with `texts`, then chooses the Selection tool: the gesture ends as undo steps of
+/// its own or as nothing. → the undo steps it made. Every session shares the installed plug-ins, so
+/// each test has its own `id`.
+fn tool_gesture(mut s: Session, id: &str, texts: &[String], inputs: &[Input]) -> Result<usize, TestCaseError> {
     s.allow_plugin_grants_from_requests();
     let permissions = json!(["doc.read", "doc.write", "ui.tool"]);
     let manifest = json!({
-        "id": "fuzz.tool", "name": "Fuzz", "version": "1", "abi": 1, "api": 8, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
+        "id": id, "name": "Fuzz", "version": "1", "abi": 1, "api": 8, "kind": "tool", "toolGroup": "rectangle", "permissions": permissions,
     });
     let events: Vec<(&str, &str)> = ["down", "drag", "up", "key", "doubleClick"].into_iter().zip(texts.iter().map(String::as_str)).collect();
     let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::tool(&manifest.to_string(), &events)).unwrap());
     s.execute("plugin.install", &json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
     let view = ViewInfo::default();
-    s.select_tool("plugin.fuzz.tool", view).unwrap();
+    s.select_tool(&format!("plugin.{id}"), view).unwrap();
     let before = s.doc().unwrap().doc.clone();
     let steps = s.doc().unwrap().history.undo.len();
     let r = catch_quiet(|| {
@@ -689,14 +690,14 @@ fn a_lent_selection_drag_without_its_release_is_taken_back_or_one_step() {
         Input::Pointer(PointerKind::Drag, 0.0, 0.0, plain),
         Input::Pointer(PointerKind::Move, 0.0, 0.0, plain),
     ];
-    assert_eq!(tool_gesture(rich_session(), &texts, &moved_on).unwrap(), 0);
+    assert_eq!(tool_gesture(rich_session(), "fuzz.lent", &texts, &moved_on).unwrap(), 0);
     let pressed_again = [
         Input::Pointer(PointerKind::Down, 351.9753386341207, 243.0471066402857, cmd),
         Input::Pointer(PointerKind::Drag, 15.37913580826255, 0.0, plain),
         Input::Pointer(PointerKind::Down, 0.0, 0.0, plain),
         Input::Pointer(PointerKind::Up, 0.0, 0.0, plain),
     ];
-    assert_eq!(tool_gesture(rich_session(), &texts, &pressed_again).unwrap(), 1);
+    assert_eq!(tool_gesture(rich_session(), "fuzz.lent", &texts, &pressed_again).unwrap(), 1);
 }
 
 proptest! {
@@ -719,7 +720,7 @@ proptest! {
             }
             out.to_string()
         }).collect();
-        tool_gesture(s, &texts, &inputs)?;
+        tool_gesture(s, "fuzz.tool", &texts, &inputs)?;
     }
 
     #[test]
