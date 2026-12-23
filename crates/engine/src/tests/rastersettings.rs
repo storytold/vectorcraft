@@ -805,7 +805,7 @@ fn preserve_spot_colors_keeps_a_fine_1_bit_images_ink() {
         d.node(img).unwrap().walk(&mut |n| {
             let NodeKind::Image(im) = &n.kind else { return };
             let (w, h, rgba) = d.images[&im.key].rgba().unwrap();
-            for (i, px) in rgba.chunks_exact(4).enumerate() {
+            for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
                 let at = im.xf * craft_geom::Point::new((i as u32 % w) as f64 + 0.5, (i as u32 / w) as f64 + 0.5);
                 if (i as u32) < w * h && inside(at) {
                     covered.0 += px[3] as f64 / 255.0 * (1.0 - px[0] as f64 / 255.0);
