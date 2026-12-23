@@ -7718,6 +7718,7 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
 
 /// The art of the opacity masks in a design counts among the objects its copies add: a marker design, a column design's
 /// legend swatch and its totals are each past the budget by their mask's art alone, and the graph draws its default marks.
+/// The groups the copies are drawn in count as well.
 #[test]
 fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
     use std::sync::Arc;
@@ -7746,7 +7747,7 @@ fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
         }
         drawn
     };
-    // One marker for each value: 150 copies of 1,501 objects are past 200,000.
+    // One marker for each value: 150 copies of 1,502 objects, the group of the single path included, are past 200,000.
     let line = |values: usize| GraphSpec {
         kind: GraphKind::Line,
         rows: vec![vec![1.0]; values],
@@ -7755,14 +7756,18 @@ fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
     };
     assert_eq!(copies(line(3), 1_500, false), 3, "markers within the budget");
     assert_eq!(copies(line(150), 1_500, false), 0, "markers past it");
-    // 100 copies of 1,990 objects are within the budget; the legend's swatch, when the graph draws one, is a copy more
+    // 100 copies of 1,991 objects are within the budget; the legend's swatch, when the graph draws one, is a copy more
     // and takes them past it.
     let named = |label: &str, legend: bool| GraphSpec { series: vec![label.into()], legend, ..line(100) };
     assert_eq!(copies(line(100), 1_989, false), 100, "no labels, so no legend");
     assert_eq!(copies(named("A", false), 1_989, false), 100, "the legend is off");
     assert_eq!(copies(named("", true), 1_989, false), 100, "a blank label has no swatch");
     assert_eq!(copies(named("A", true), 1_989, false), 0, "a swatch past the budget");
-    assert_eq!(copies(named("A", true), 1_979, false), 101, "a swatch within it");
+    assert_eq!(copies(named("A", true), 1_978, false), 101, "a swatch within it");
+    // The group each copy of a single path gets counts too: 101 copies of 1,981 objects are 200,081, and would be
+    // 199,980 without it.
+    assert_eq!(copies(line(101), 1_979, false), 0, "markers past the budget with their groups");
+    assert_eq!(copies(line(100), 1_998, false), 100, "markers of exactly 200,000 objects");
     let column = |value: f64, series: Vec<String>| GraphSpec {
         rows: vec![vec![value]],
         axis_min: Some(0.0),
@@ -7777,6 +7782,11 @@ fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
     assert_eq!(copies(swatch(), 200_000, false), 0, "a legend swatch past it");
     assert_eq!(copies(column(35.0, vec![]), 100, true), 1, "a total within the budget");
     assert_eq!(copies(column(35.0, vec![]), 200_000, true), 0, "a total past it");
+    // A swatch of a single path and a column are each a group too: the square and its mask alone are 200,000 objects.
+    for (graph, what) in [(swatch(), "a legend swatch"), (column(35.0, vec![]), "a column")] {
+        assert_eq!(copies(graph.clone(), 199_998, false), 1, "{what} of exactly 200,000 objects with its group");
+        assert_eq!(copies(graph, 199_999, false), 0, "{what} past the budget with its group");
+    }
 }
 
 /// A column design with totals: a 10 × 10 rectangle at the back, type "%31" set from 2 points above its top, and a
