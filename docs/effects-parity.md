@@ -137,7 +137,7 @@ image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not assert
 - Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
   larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
   the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
-  object of a single tone keeps its colour.
+  object of a single color keeps it.
 
 Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
@@ -169,7 +169,7 @@ image in SVG and PDF. Ranges and defaults are chosen for VectorCraft, not assert
 - Watercolor (Brush Detail 1–14, Shadow Intensity 0–10, Texture 1–3): flat, round washes with darker borders,
   larger as Brush Detail falls, the object's tones spread from black to white. Shadow Intensity turns more of
   the dark tones black. Texture above 1 draws tide lines beside the edges and brightens the paper there. An
-  object of a single tone keeps its colour.
+  object of a single color keeps it.
 
 Tests: `pixel::tests_paint::*`, `tests_rasterfilters`, `dialogs::tests::raster_filter_dialogs_*`,
 `tests_labels::effect_menu_lists_the_artistic_filters_*` and the `command_sweep` structured junk.
