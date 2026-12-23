@@ -590,7 +590,10 @@ fn the_icons_are_the_apps() {
     assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("align-start-vertical"));
     assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
     assert_eq!(icon("panel:layers", ToolIcons::Current), crate::state::rail_panel("layers").map(|p| p.2));
-    assert_eq!(icon("effect:stylize.dropShadow", ToolIcons::Current), None, "no placeholder");
+    // Type › Size › 12 pt.
+    let without = r#"text.setStyle {"size":12}"#;
+    assert!(can_hold(without), "{without}");
+    assert_eq!(icon(without, ToolIcons::Current), None, "no placeholder");
     for by in ["lines", "words", "glyphs", "paragraphs"] {
         let id = format!(r#"addon.cleanup.breakText {{"by":"{by}"}}"#);
         let drawing = format!("dc-break-text-{by}");

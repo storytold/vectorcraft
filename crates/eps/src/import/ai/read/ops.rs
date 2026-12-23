@@ -2,7 +2,7 @@ use super::containers::close;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, legacy_data_end};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, TYPE_STYLE_UNREAD, URL_TAG, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, TypeLeftPlain, URL_TAG, line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -330,6 +330,11 @@ impl<'a> Reader<'a> {
                 self.uncolorized_mask();
                 self.paint(w, hidden, false)?
             }
+            // Ends an image mask that keeps the fill color.
+            "F" if self.mask_tail => {
+                self.mask_tail = false;
+                self.paint(w, hidden, false)?
+            }
             "N" | "n" | "F" | "f" | "S" | "s" | "B" | "b" => self.paint(w, hidden, false)?,
             "*" => {
                 let op = vals.iter().rev().find_map(V::text).unwrap_or_else(|| "N".into());
@@ -647,9 +652,10 @@ impl<'a> Reader<'a> {
     /// `LB`, and can have the stroke style between its `Xy` and `Xd`: that keeps the layer's state,
     /// and what a mesh or blend before it had (`mesh_undo`).
     /// After an image, the operators that end its raster (`XH`, `Xr` and the `N` after
-    /// `%AI5_EndRaster`) keep it the object its name and opacity mask go to.
+    /// `%AI5_EndRaster`, or the `F` after an image mask's) keep it the object its name and opacity
+    /// mask go to.
     fn state_block_continues(&mut self, w: &str) {
-        if self.image_tail && matches!(w, "XH" | "XT" | "Xr" | "N") {
+        if self.image_tail && (matches!(w, "XH" | "XT" | "Xr" | "N") || (w == "F" && self.mask_tail)) {
             return;
         }
         self.image_tail = false;
@@ -939,7 +945,7 @@ impl<'a> Reader<'a> {
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let shown = !hidden && object.visible && look.visible;
                     let on: &[Rect] = if shown { &pages } else { &[] };
-                    look_alike(object, &ap, look, &self.hidden_ids, hidden, layer, &shared, on, &mut self.envelope_spent)
+                    look_alike(object, &ap, look, (&self.hidden_ids, &self.kept_type), hidden, layer, &shared, on, &mut self.envelope_spent)
                 };
                 alike.then_some(ap)
             }
@@ -951,7 +957,7 @@ impl<'a> Reader<'a> {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let mut spent = crate::import::ai::envelope::Spent::default();
-                    look_alike(object, &ap, look, &self.hidden_ids, hidden, layer, &shared, &[], &mut spent)
+                    look_alike(object, &ap, look, (&self.hidden_ids, &self.kept_type), hidden, layer, &shared, &[], &mut spent)
                 };
                 alike.then_some(ap)
             }
@@ -972,7 +978,7 @@ impl<'a> Reader<'a> {
                 // When the object itself is on `%_` lines, every child of its look is too, so the
                 // look's own copies can't be told apart from the rest.
                 if !hidden {
-                    strip(&mut saved, &self.hidden_ids);
+                    strip(&mut saved, &self.hidden_ids, &self.kept_type);
                 }
                 if type_copies == 0 && !holds_type(&saved) && saved.visual_bounds().is_some() && draws_art(&saved, 0) {
                     take_attributes(&mut saved, &object);
@@ -983,8 +989,12 @@ impl<'a> Reader<'a> {
             // The object's transparency is written on its look, after the look's group ends.
             (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                 (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
-            // Now the object itself, not a copy an enclosing look's `strip` would remove.
+            // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
+            // what it holds.
             self.hidden_ids.remove(&object.id);
+            if !hidden {
+                keep_contents(&object, &mut self.hidden_ids, &mut self.kept_type);
+            }
             // Linked to the style when the style list has its name ([`Reader::finish`]).
             if self.style_links.len() < MAX_NODES {
                 self.style_links.push((object.id, style.clone()));
@@ -997,7 +1007,11 @@ impl<'a> Reader<'a> {
         let Some(look) = f.children.last_mut() else { return };
         // Inside a copy on `%_` lines everything is, so nothing tells the look's own copies apart.
         if !hidden {
-            strip(look, &self.hidden_ids);
+            strip(look, &self.hidden_ids, &self.kept_type);
+            // The type stays too when the look of an object around it is stripped.
+            if is_text {
+                self.kept_type.insert(object.id);
+            }
         }
         if is_text {
             // A text object stays the type it is: over what else its look draws, or in place of a
@@ -1005,11 +1019,23 @@ impl<'a> Reader<'a> {
             let empty = look.children().is_some_and(|c| c.is_empty());
             // The copies of the type its look drew went. One copy beside other art is the
             // characters themselves, under the style's drawing that stays; more copies, or a look
-            // that draws nothing else (the groups the copy was in may stay, empty) and holds no
-            // other type, carried the style's fills, strokes or effects, now left out.
-            let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &self.hidden_ids) && !holds_type(look));
-            if lost && !hidden && !self.warnings.iter().any(|w| w == TYPE_STYLE_UNREAD) && self.warnings.len() < 64 {
-                self.warnings.push(TYPE_STYLE_UNREAD.to_string());
+            // that draws nothing else (the groups the copy was in may stay, empty) and shows no
+            // other type, carried the style's fills, strokes or effects, now left out. Which type
+            // comes in is known once the slots are filled: an object around this one may still go
+            // or stay, and a slot's story may be missing.
+            let lost = type_copies > 1 || (type_copies == 1 && !draws(look, &HashSet::new()));
+            if lost {
+                let mut beside = vec![];
+                if type_copies == 1 {
+                    shown_type(look, &mut beside);
+                }
+                // Looks inside looks list the same slots again. Past the budget the type is kept
+                // without its list, and so is noted whatever is beside it.
+                match self.type_beside.checked_sub(beside.len()) {
+                    Some(left) => self.type_beside = left,
+                    None => beside = vec![],
+                }
+                self.type_left_plain.push(TypeLeftPlain { slot: object.id, beside });
             }
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
@@ -1061,6 +1087,17 @@ fn draws_art(n: &Node, depth: usize) -> bool {
 /// Is `n` or anything in it a text slot?
 fn holds_type(n: &Node) -> bool {
     slot_of(n.name.as_deref()).is_some() || n.children().into_iter().flatten().any(|c| holds_type(c))
+}
+
+/// Add to `out` the ids of the text slots in `n` that show when `n` does.
+fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
+    for c in n.children().into_iter().flatten().filter(|c| c.visible) {
+        if slot_of(c.name.as_deref()).is_some() {
+            out.push(c.id);
+        } else {
+            shown_type(c, out);
+        }
+    }
 }
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands
@@ -1383,13 +1420,14 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
 /// ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no other node has? Both
 /// are drawn shown, opaque and in the Normal mode; a hidden look is drawn with every object in it
 /// shown, as the hidden object's look holds them. Unless the look is on `%_` lines itself
-/// (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`) are left out.
+/// (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`) are left out, but not the
+/// text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
     appearance: &Appearance,
     look: &Node,
-    hidden_ids: &HashSet<NodeId>,
+    (hidden_ids, kept_type): (&HashSet<NodeId>, &HashSet<NodeId>),
     hidden: bool,
     layer: NodeId,
     shared: &crate::import::ai::envelope::Shared<'_>,
@@ -1400,7 +1438,7 @@ fn look_alike(
     live.appearance = appearance.clone().into();
     let mut plain = look.clone();
     if !hidden {
-        strip(&mut plain, hidden_ids);
+        strip(&mut plain, hidden_ids, kept_type);
     }
     if !plain.visible {
         show_members(&mut plain);
@@ -1417,7 +1455,7 @@ fn aligns_dashes(appearance: &Appearance) -> bool {
 }
 
 /// Show every object in container `n`, at any depth.
-fn show_members(n: &mut Node) {
+pub(super) fn show_members(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         let c = Arc::make_mut(c);
         c.visible = true;
@@ -1963,13 +2001,28 @@ fn strip_look_type(n: &mut Node) -> usize {
     count
 }
 
-/// Remove from `n` the children read from `%_` lines (`hidden`: the object itself, not its look).
-fn strip(n: &mut Node, hidden: &HashSet<NodeId>) {
+/// Remove from `n` the children read from `%_` lines (`hidden`: the object itself, not its look),
+/// apart from the text slots in `kept_type` ([`Reader::kept_type`]).
+fn strip(n: &mut Node, hidden: &HashSet<NodeId>, kept_type: &HashSet<NodeId>) {
     if let Some(children) = n.children_mut() {
-        children.retain(|c| !hidden.contains(&c.id));
+        children.retain(|c| !hidden.contains(&c.id) || kept_type.contains(&c.id));
         for c in children.iter_mut() {
-            strip(Arc::make_mut(c), hidden);
+            strip(Arc::make_mut(c), hidden, kept_type);
         }
+    }
+}
+
+/// `n`, read from `%_` lines, came in in place of its drawn look: what it holds is art of its own
+/// now, so it leaves `hidden`. Its text slots stay there and go into `kept_type`
+/// ([`Reader::kept_type`]).
+fn keep_contents(n: &Node, hidden: &mut HashSet<NodeId>, kept_type: &mut HashSet<NodeId>) {
+    for c in n.children().into_iter().flatten() {
+        if slot_of(c.name.as_deref()).is_none() {
+            hidden.remove(&c.id);
+        } else if hidden.contains(&c.id) {
+            kept_type.insert(c.id);
+        }
+        keep_contents(c, hidden, kept_type);
     }
 }
 

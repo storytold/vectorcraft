@@ -2343,18 +2343,18 @@ fn an_opened_plugin_file_is_checked_in_the_scope_the_load_began_in() {
     assert_eq!(std::thread::spawn(move || unconfined(None)).join().unwrap(), Ok(()));
 }
 
-/// The system names an open plug-in file by the real path `std::fs::canonicalize` gives its path,
-/// the form the automation roots are kept in, on Linux, Android, Apple platforms and Windows.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows))]
+/// An open plug-in file is named by the real path `std::fs::canonicalize` gives its path, the form
+/// the automation roots are kept in.
+#[cfg(any(unix, windows))]
 #[test]
 fn an_open_plugin_file_is_named_by_its_real_path() {
     let base = crate::tests_links::Folder::new("plugin-opened-path");
     let file = base.0.join("a.wasm");
     std::fs::write(&file, b"\0asm").unwrap();
     let open = std::fs::File::open(&file).unwrap();
-    let named = vectorcraft_plugins::registry::opened_path(&open).ok();
+    let named = vectorcraft_plugins::registry::opened_path(&open, &file).ok();
     drop(open);
-    assert_eq!(named, Some(Some(std::fs::canonicalize(&file).unwrap())));
+    assert_eq!(named, Some(std::fs::canonicalize(&file).unwrap()));
 }
 
 /// Under automation read roots, a plug-in file inside them installs by its path, as the real path
@@ -2583,7 +2583,7 @@ fn a_stored_plugin_whose_load_panicked_is_listed_and_loads_on_retry() {
 /// the file names no path or read root, also when the link changed the file's stamp. When the file
 /// goes away after its module loaded, the retry reports that it changed or went away, not a
 /// refusal. The file itself installs.
-#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[cfg(unix)]
 #[test]
 fn a_retried_stored_plugin_is_checked_where_a_link_put_in_its_place_leads() {
     use crate::file_access::{AutomationRoots, confine};
@@ -3885,7 +3885,7 @@ fn a_module_without_permissions_ends_the_grant_kept_in_the_store() {
     assert!(vectorcraft_plugins::registry::get(other).is_some());
 
     // So does an entry this version can't read, and a grant held only by the process.
-    let future = json!({"id": id, "hash": "00", "permissions": ["doc.read", "ui.tool"]});
+    let future = json!({"id": id, "hash": "00", "permissions": ["doc.read", "ui.future"]});
     std::fs::write(&grants, crate::store::signed_grants_file(&folder.0, &json!([future, other_entry]).to_string())).unwrap();
     vectorcraft_plugins::registry::remove(id);
     vectorcraft_plugins::registry::grant(GrantToken::after_engine_approval(Grant {
@@ -6173,7 +6173,7 @@ fn grants_this_version_cant_read_are_kept() {
     let kept_wasm = asking(kept, r#"["doc.read"]"#, &empty);
     let added_wasm = asking(added, r#"["doc.read"]"#, &empty);
     let later_wasm = asking(later, r#"["doc.read"]"#, &empty);
-    let future = json!({"id": later, "hash": "00", "permissions": ["doc.read", "ui.tool"]});
+    let future = json!({"id": later, "hash": "00", "permissions": ["doc.read", "ui.future"]});
     let invalid = json!({"id": "bad id/", "hash": "00", "permissions": ["doc.read"]});
     let grant = json!({"id": kept, "hash": vectorcraft_plugins::permissions::sha256_hex(&kept_wasm), "permissions": ["doc.read"]});
     let grants = folder.0.join("grants.json");
@@ -6212,7 +6212,7 @@ fn grants_this_version_cant_read_are_kept() {
     // The file stays within the 1 MiB it is read up to: compact when pretty-printing would pass it,
     // and left as it is when even compact would.
     let cap = 1 << 20;
-    let many: Vec<Value> = (0..14_000).map(|i| json!({"id": format!("x.{i}"), "hash": "00", "permissions": ["ui.tool"]})).collect();
+    let many: Vec<Value> = (0..14_000).map(|i| json!({"id": format!("x.{i}"), "hash": "00", "permissions": ["ui.future"]})).collect();
     let compact = crate::store::signed_grants_file(&folder.0, &serde_json::to_string(&many).unwrap());
     assert!(compact.len() < cap && serde_json::to_vec_pretty(&many).unwrap().len() > cap);
     std::fs::write(&grants, &compact).unwrap();
@@ -6225,7 +6225,7 @@ fn grants_this_version_cant_read_are_kept() {
     run(&mut s, "plugin.remove", json!({"id": added}));
     let full = crate::store::signed_grants_file(
         &folder.0,
-        &json!([{"id": "x.full", "hash": "0".repeat(cap - 250), "permissions": ["ui.tool"]}]).to_string(),
+        &json!([{"id": "x.full", "hash": "0".repeat(cap - 250), "permissions": ["ui.future"]}]).to_string(),
     );
     assert!(full.len() < cap);
     std::fs::write(&grants, &full).unwrap();
@@ -8008,6 +8008,27 @@ fn plugins_keep_settings_and_a_cache_of_their_own_in_the_store() {
     run(&mut next, "plugin.remove", json!({"id": other}));
     plugin_storage_is_capped_and_survives_a_damaged_settings_file();
     plugin_storage_calls_are_charged_the_files_they_read_and_write();
+}
+
+/// What a filter a script ran wrote to its settings and cache stays when the script fails, as it
+/// does when a `plugin.run` is undone; the documents are put back.
+#[test]
+fn storage_a_filter_wrote_in_a_script_stays_when_the_script_fails() {
+    let folder = crate::tests_links::Folder::new("plugin-storage-script");
+    let id = "test.engine.storing.script";
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    install_storing(&mut s, id, WRITES);
+    let undo = s.doc().unwrap().history.undo.len();
+    let source =
+        format!("vc.run('shape.rectangle', {{x: 0, y: 0, width: 5, height: 5}}); vc.run('plugin.run', {{id: '{id}', ids: []}}); throw 'after';");
+    let e = s.execute("script.run", &json!({"source": source})).unwrap_err().to_string();
+    assert!(e.contains("after"), "the filter ran: {e}");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    assert_eq!(run(&mut s, "plugin.info", json!({"id": id}))["cacheBytes"], json!(3));
+    replace_storing(&mut s, id, READS);
+    run(&mut s, "plugin.run", json!({"id": id, "ids": []}));
+    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A `storage` folder in the plug-in store that is a link leads out of the store: the plug-in
