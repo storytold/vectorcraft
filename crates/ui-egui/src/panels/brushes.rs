@@ -35,7 +35,7 @@ use craft::ui::tile_grid::GroupHeads;
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_brush::Brush;
-use vectorcraft_doc::{AngleProfile, Appearance, AppearanceItem, Document, Node, PressureProfile, color::Color, color::Paint};
+use vectorcraft_doc::{AngleProfile, Appearance, AppearanceItem, Document, Node, PressureProfile, StrokeLayer, color::Color, color::Paint};
 use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::brushlib::{self, BrushLibrary};
 use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
@@ -254,9 +254,6 @@ pub(crate) fn sample_definition(doc: &Document, def: &Value, rect: Rect, at: egu
 /// rotation, and from one end of an airbrush pen's finger wheel to the other and back, so brushes
 /// that vary with the pen show how they vary.
 fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Document> {
-    let mut doc = resources.clone();
-    let layer = doc.alloc_id();
-    doc.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
     let brush = Brush::from_json(def.clone()).ok()?;
     let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
     let st = ap.stroke_mut()?;
@@ -271,16 +268,29 @@ fn preview_doc(resources: &Document, def: &Value, w: f64, h: f64) -> Option<Docu
     let (x0, x1) = (margin, w - margin);
     bp.move_to((x0, h * 0.5));
     bp.curve_to((x0 + (x1 - x0) * 0.35, h * 0.1), (x0 + (x1 - x0) * 0.65, h * 0.9), (x1, h * 0.5));
+    art_page(resources, &brushed_art(resources, &brush, &bp, st))
+}
+
+/// What path `bp`, stroked with `stroke` and `brush`, paints with the patterns, symbols and brushes of `resources`.
+pub(crate) fn brushed_art(resources: &Document, brush: &Brush, bp: &craft_geom::BezPath, stroke: &StrokeLayer) -> Node {
     // Expand directly with the original resources. A temporary library entry could shadow
     // a brush name in the source artwork, including one that is intentionally unresolved.
-    let mut pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &bp, st);
+    let mut pieces = vectorcraft_brush::stroke_pieces(resources, brush, bp, stroke);
     // The renderer forces generated roots to draw. Ordinary group children must be visible here,
     // while each root's descendants keep their own visibility.
     for piece in &mut pieces {
         piece.visible = true;
     }
-    let art = Node::group(vectorcraft_doc::NodeId(0), pieces.into_iter().map(Arc::new).collect());
-    let art = doc.reid(&art);
+    Node::group(vectorcraft_doc::NodeId(0), pieces.into_iter().map(Arc::new).collect())
+}
+
+/// A copy of `resources` (a document whose patterns, symbols, swatches and images `art` may use) with `art` in place of
+/// its own art.
+pub(crate) fn art_page(resources: &Document, art: &Node) -> Option<Document> {
+    let mut doc = resources.clone();
+    let layer = doc.alloc_id();
+    doc.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
+    let art = doc.reid(art);
     doc.insert(Some(layer), 0, art).ok()?;
     Some(doc)
 }
