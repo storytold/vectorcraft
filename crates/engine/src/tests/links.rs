@@ -2433,6 +2433,11 @@ fn imported_link_placeholder_notice_follows_the_art_that_remains() {
 /// `poster.ai` in `dir`, a `.ai` file another app wrote, placing `src/photo.png` (relative to it)
 /// under a path that no longer exists → its path.
 fn imported_with_placed_file(dir: &Folder) -> String {
+    imported_with_placed_file_on(dir, "0.56 0.56 0.87 rg 20 50 60 30 re f")
+}
+
+/// [`imported_with_placed_file`] whose PDF part draws `page`.
+fn imported_with_placed_file_on(dir: &Folder, page: &str) -> String {
     use vectorcraft_testkit::ai;
     std::fs::create_dir_all(dir.0.join("src")).unwrap();
     let place = "%AI5_BeginPlace\n%%FileType: 1\n[0.1 0 0 -0.1 20 80] 0 0 600 300 4 4 0\n(/no/such/folder/src/photo.png)`\n\
@@ -2441,8 +2446,50 @@ fn imported_with_placed_file(dir: &Folder) -> String {
          2 1 8 32 17 \x7f\x10\x10\x60\x7f\x10\x10\x60\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n";
     let doc_path = dir.file("poster.ai");
     let data = ai::editing_data(200.0, 100.0, &ai::layer("Art", place));
-    write(&doc_path, &ai::ai(data.as_bytes(), "0.56 0.56 0.87 rg 20 50 60 30 re f"));
+    write(&doc_path, &ai::ai(data.as_bytes(), page));
     doc_path
+}
+
+/// A picture an imported `.ai` file links to shows its PDF part's copy while the file is missing,
+/// also after the document is saved and opened again. Once the file is found its pixels show, and
+/// the document keeps a preview of the usual size, not the copy.
+#[test]
+fn a_missing_link_of_an_imported_file_shows_the_pdf_parts_copy_until_it_is_found() {
+    let dir = Folder::new("imported-page-copy");
+    // The PDF part draws 300 × 150 pixels where the picture is.
+    let samples = "0f".repeat(38 * 150);
+    let page = format!("q 60 0 0 30 20 50 cm BI /W 300 /H 150 /CS /G /BPC 1 /F /AHx ID {samples}> EI Q");
+    let doc_path = imported_with_placed_file_on(&dir, &page);
+    let shown = |s: &Session| {
+        let doc = &s.doc().unwrap().doc;
+        let mut found = vec![];
+        doc.visit_images(|n, im| found.push((im.clone(), n.visual_bounds().unwrap())));
+        let [(im, bounds)] = &found[..] else { panic!("one image: {found:?}") };
+        (im.clone(), *bounds, doc.images[&im.key].clone())
+    };
+    let noted = |r: &Value| r["warnings"].as_array().unwrap().iter().any(|w| w == vectorcraft_eps::LINKED_PAGE_PICTURES);
+    let mut s = session();
+    let r = open(&mut s, &doc_path);
+    assert_eq!(r["missingLinks"].as_array().unwrap().len(), 1, "{r}");
+    assert!(noted(&r), "{r}");
+    let (im, place, blob) = shown(&s);
+    assert!((im.width, im.height) == (300, 150) && blob.is_proxy(), "{im:?}");
+    let saved = dir.file("poster.vectorcraft");
+    save(&mut s, &saved);
+    let r = open(&mut s, &saved);
+    assert_eq!(r["missingLinks"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(shown(&s).0.width, 300, "the copy is saved with the document");
+
+    write(&dir.file("src/photo.png"), &png(600, 300, RED));
+    for path in [&doc_path, &saved] {
+        let r = open(&mut s, path);
+        assert!(r["missingLinks"].as_array().unwrap().is_empty() && !noted(&r), "{r}");
+        let (im, bounds, blob) = shown(&s);
+        assert!(im.width == 600 && !blob.is_proxy(), "the file's pixels: {im:?}");
+        assert!((bounds.origin() - place.origin()).hypot() < 1e-6 && (bounds.width() - place.width()).abs() < 1e-6, "{bounds:?} {place:?}");
+        let (w, h) = vectorcraft_doc::header_size(blob.proxy.as_ref().unwrap()).unwrap();
+        assert!(w.max(h) <= vectorcraft_doc::links::PROXY_SIZE, "{w} × {h}");
+    }
 }
 
 /// A placed file of a `.ai` file whose folder moved with the document is found by the folder the

@@ -2,6 +2,7 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, pixels_compared,
 };
+use super::page_pictures::take_page_pictures;
 use super::plan::{
     FlowedPathMatches, StoryReads, made_only, make_slots, only_empty_points_missing, plan, readable_all, same_page_characters, spelling,
 };
@@ -233,14 +234,15 @@ fn take_type_proportions(setup: &mut vectorcraft_doc::DocSetup, texts: Option<&T
 
 /// Is nothing in `structure` waiting on the page: no object unread (the page's art takes its
 /// place), no placed file with another placement, no live envelope with the drawn art it replaced
-/// (the comparison with the page chooses between them), no linked image showing a placeholder
-/// where the page has its pixels?
+/// (the comparison with the page chooses between them), no linked image showing a placeholder or a
+/// preview where the page may have its pixels?
 fn nothing_waits_on_page(structure: &Structure) -> bool {
     structure.placeholders.is_empty()
         && structure.unread.is_empty()
         && structure.unread_elsewhere.is_empty()
         && structure.placed_elsewhere.is_empty()
         && structure.envelopes_drawn.is_empty()
+        && !structure.warnings.iter().any(|w| w == ai::LINKED_PREVIEWS)
 }
 
 /// Does the text document of `data` (read as `structure`) make the type of every text object, those
@@ -464,7 +466,7 @@ pub(super) fn build_weighing(
         type_clips,
         restyled,
         placeholders,
-        placed_elsewhere,
+        mut placed_elsewhere,
         placed_pages,
         placed_eps,
         envelopes_drawn,
@@ -744,6 +746,8 @@ pub(super) fn build_weighing(
     }
     match frame {
         Some(frame) => {
+            let documents = placed_pages.iter().map(|p| p.id).chain(placed_eps.iter().map(|p| p.id)).collect();
+            take_page_pictures(&mut doc, &frame, &mut placed_elsewhere, &documents, &mut notes);
             let mut view = PageView::new(&frame).with_flowed_paths(flowed_paths);
             view.restyled(&restyled, frame.rect);
             // The placed files' other placement starts from the layers as read: which text the page
@@ -1184,7 +1188,7 @@ fn inside(art: Rect, bounds: Rect) -> bool {
 }
 
 /// Pick the page holding the most of a box. The first page wins a tie.
-fn page_for(bounds: Rect, pages: &[Rect]) -> usize {
+pub(super) fn page_for(bounds: Rect, pages: &[Rect]) -> usize {
     let mut best = (0, 0.0);
     for (i, page) in pages.iter().enumerate() {
         let area = page.intersect(bounds).area().max(0.0);

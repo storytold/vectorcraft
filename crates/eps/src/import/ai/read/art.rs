@@ -1488,7 +1488,7 @@ pub(super) fn relative_path(folder: &str, name: &str) -> Option<String> {
 /// The image key of a linked image of the file at `path` that shows `blob` (its preview or a
 /// placeholder): the blob's own key and the path's. Images of other files that show the same pixels
 /// have keys of their own, and reading one file's pixels in changes that file's images only.
-fn linked_key(blob: &ImageBlob, path: &str) -> String {
+pub(crate) fn linked_key(blob: &ImageBlob, path: &str) -> String {
     format!("{}-{}", blob.content_key(), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 

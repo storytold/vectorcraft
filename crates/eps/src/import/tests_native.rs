@@ -1586,6 +1586,113 @@ fn type_of_the_page_inside_a_placed_file_needs_no_text_object() {
     assert!(!warnings.iter().any(|w| w.contains("left out")), "{warnings:?}");
 }
 
+const LIGHT_BLUE: [u8; 3] = [128, 128, 255];
+
+/// Editing data whose layer `Photo` has a linked picture on (30, 30)–(70, 70), and `more` after it. Its
+/// preview is 2 × 2 pixels of half-transparent blue.
+fn linked_picture(more: &str) -> String {
+    let row = "\x7f\0\0\x7f".repeat(2);
+    let place = format!(
+        "%AI5_BeginPlace\n%%FileType: 1\n[1 0 0 -1 -7970 8070] 8000 8000 8040 8040 4 4 0\n(/files/photo.png)`\n\
+         %AI26_BeginPlacedObjectPreview\n2 2 8 32 17 {row}{row}\n%AI26_EndPlacedObjectPreview\n~\n%AI5_EndPlace\n"
+    );
+    native(&layer("Photo", true, &format!("{place}{more}")))
+}
+
+/// A page of 100 × 100 with a picture of 20 × 20 pixels, `left` on its left and light blue (the
+/// look of [`linked_picture`]'s preview) on its right, on the square of 40 points at each of `at`; with `mask`, its left half is clear under a soft mask
+/// of 10 × 10 pixels.
+fn page_with_pictures(left: [u8; 3], at: &[(f64, f64)], mask: bool) -> Document {
+    use vectorcraft_doc::{ImageBlob, ImageObject, OpacityMask};
+    let mut d = Document::new(100.0, 100.0);
+    let mut picture = |side: u32, color: &dyn Fn(u32) -> [u8; 3]| {
+        let mut png = vec![];
+        image::RgbImage::from_fn(side, side, |x, _| image::Rgb(color(x)))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let key = blob.content_key();
+        d.images.insert(key.clone(), blob);
+        move |(x, y): (f64, f64)| {
+            let xf = craft_geom::Affine::translate((x, y)) * craft_geom::Affine::scale(40.0 / f64::from(side));
+            NodeKind::Image(Box::new(ImageObject {
+                key: key.clone(),
+                width: side,
+                height: side,
+                xf,
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            }))
+        }
+    };
+    let photo = picture(20, &|x| if x < 10 { left } else { LIGHT_BLUE });
+    let alpha = picture(10, &|x| [if x < 5 { 0 } else { 255 }; 3]);
+    let layer = d.layers[0].id;
+    for (i, at) in at.iter().enumerate() {
+        let mut n = Node::new(d.alloc_id(), photo(*at));
+        if mask {
+            n.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::new(d.alloc_id(), alpha(*at)), true)));
+        }
+        d.insert(Some(layer), i, n).unwrap();
+    }
+    d
+}
+
+/// The images of `d`: the path each is linked to, its width in pixels and its bounds.
+fn pictures(d: &Document) -> Vec<(Option<String>, u32, craft_geom::Rect)> {
+    let mut found = vec![];
+    d.visit_images(|n, im| found.push((im.link.as_ref().map(|l| l.path.clone()), im.width, n.visual_bounds().unwrap())));
+    found
+}
+
+/// A linked picture whose file isn't there shows the picture its page has at its place, and stays
+/// linked: it came in as its low-resolution preview, or, when that differed enough from the page,
+/// as the page's art without its link.
+#[test]
+fn a_missing_linked_picture_shows_the_pages_copy_and_stays_linked() {
+    let place = craft_geom::Rect::new(30.0, 30.0, 70.0, 70.0);
+    // With the template box, the picture is at its box's corner, the other place its data gives.
+    let at_origin = linked_picture("");
+    let at_corner = at_origin.replace("%AI5_NumLayers", "%AI3_TemplateBox: 100 50 100 50\n%AI5_NumLayers");
+    for data in [&at_origin, &at_corner] {
+        for mask in [false, true] {
+            let page = page_with_pictures([255, 0, 0], &[(30.0, 30.0)], mask);
+            let (d, warnings, read) = crate::layered_ai(&private(data), page, vec![], false, false, 1.0).unwrap();
+            assert!(read, "{warnings:?}");
+            let found = pictures(&d);
+            let [(Some(path), 20, bounds)] = &found[..] else { panic!("the page's pixels, linked: {found:?} {warnings:?}") };
+            assert_eq!(path, "/files/photo.png");
+            assert!((bounds.origin() - place.origin()).hypot() < 1e-6 && (bounds.width() - 40.0).abs() < 1e-6, "{bounds:?}");
+            assert!(warnings.iter().any(|w| w == crate::LINKED_PAGE_PICTURES), "{warnings:?}");
+            assert!(!warnings.iter().any(|w| w == crate::LINKED_PREVIEWS), "{warnings:?}");
+            let mut shown = vec![];
+            d.visit_images(|_, im| shown.push(d.images[&im.key].clone()));
+            assert!(shown[0].is_proxy(), "its file is still missing");
+            let px = image::load_from_memory(&shown[0].bytes).unwrap().to_rgba8();
+            assert_eq!(px.get_pixel(15, 10).0, [128, 128, 255, 255]);
+            assert_eq!(px.get_pixel(5, 10).0[3], if mask { 0 } else { 255 }, "the page's soft mask is its alpha");
+        }
+    }
+}
+
+/// A linked picture keeps its preview when it isn't clear which picture of the page is its own:
+/// none is at its place, several are, or the layers have another image there.
+#[test]
+fn a_missing_linked_picture_keeps_its_preview_without_one_picture_of_its_own_on_the_page() {
+    let raster = "%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceRGB XN\n[ 20 0 0 40 30 70 ] 2 1 0 Xh\n\
+         [ 20 0 0 40 30 70 ] 0 0 2 1 2 1 8 3 0 0 0 0 4 4 0 0\n%%BeginData: 12\nXI\n8080ff8080ff\n%%EndData\nXH\n%AI5_EndRaster\nN\n";
+    for (data, at) in
+        [(linked_picture(""), &[(30.5, 30.0)][..]), (linked_picture(""), &[(30.0, 30.0), (30.0, 30.0)]), (linked_picture(raster), &[(30.0, 30.0)])]
+    {
+        let (d, warnings, read) = crate::layered_ai(&private(&data), page_with_pictures(LIGHT_BLUE, at, false), vec![], false, false, 1.0).unwrap();
+        assert!(read, "{warnings:?}");
+        let found = pictures(&d);
+        assert!(found.iter().any(|(link, w, _)| link.is_some() && *w == 2), "{at:?}: {found:?} {warnings:?}");
+        assert!(warnings.iter().any(|w| w == crate::LINKED_PREVIEWS) && !warnings.iter().any(|w| w == crate::LINKED_PAGE_PICTURES), "{warnings:?}");
+    }
+}
+
 /// A palette of `[None]` and White, and a color group `Inks` holding a spot color, Red ink.
 const PALETTE: &str =
     "%AI5_BeginPalette\n0 0 Pb\n0 0 0 0 1 1 1 Xa\n(White)\nPc\n1 (Inks) 1 Pg\n0.06 0.98 1 0 (Red ink) 0 x\n(Red ink)\nPc\nPB\n%AI5_EndPalette\n";

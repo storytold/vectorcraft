@@ -1355,14 +1355,14 @@ struct Rest {
 /// Import reads linked previews and placeholders before resolving their files. Keep each notice
 /// only while some linked artwork still shows that kind of preview, after the files have been read.
 fn clear_resolved_link_warnings(loaded: &mut Loaded) {
-    use vectorcraft_eps::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
-    if !loaded.warnings.iter().any(|w| matches!(w.as_str(), LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
+    use vectorcraft_eps::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS};
+    if !loaded.warnings.iter().any(|w| matches!(w.as_str(), LINKED_PAGE_PICTURES | LINKED_PLACEHOLDERS | LINKED_PREVIEWS)) {
         return;
     }
     let (shows_placeholder, shows_preview) = crate::cmd::links::linked_import_previews(&loaded.doc);
     loaded.warnings.retain(|w| match w.as_str() {
         LINKED_PLACEHOLDERS => shows_placeholder,
-        LINKED_PREVIEWS => shows_preview,
+        LINKED_PAGE_PICTURES | LINKED_PREVIEWS => shows_preview,
         _ => true,
     });
 }
