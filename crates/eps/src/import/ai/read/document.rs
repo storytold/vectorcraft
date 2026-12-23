@@ -707,12 +707,12 @@ impl Reader<'_> {
 }
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
-/// variable library): it checks no envelope and no stroke with aligned dashes against its drawn
-/// look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
-/// [`super::MAX_DASH_CHECKS`]), which are the layers' reader's.
+/// variable library): it checks no envelope, no stroke with aligned dashes and no Transform's copies
+/// against its drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
+/// [`super::MAX_DASH_CHECKS`], [`super::CopyChecks`]), which are the layers' reader's.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
-    (r.envelope_checks, r.dash_checks) = (0, 0);
+    (r.envelope_checks, r.dash_checks, r.copy_checks) = Default::default();
     r
 }
 

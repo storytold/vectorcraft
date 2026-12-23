@@ -935,7 +935,10 @@ impl<'a> Reader<'a> {
         // with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, within
         // checks of its own ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page:
         // the envelopes' checks and share of the page check stay theirs alone. Type with such
-        // dashes keeps its drawn look, as before.
+        // dashes keeps its drawn look, as before. An object other than type whose Transform makes
+        // copies is checked the same way, within [`crate::import::ai::CopyChecks`]; its dashes are
+        // compared with it.
+        let copied = |ap: &Appearance| slot_of(object.name.as_deref()).is_none() && crate::import::ai::transform_copies(ap) > 0;
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => None,
             Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(|e| e.id.starts_with("warp.")) => {
@@ -949,11 +952,17 @@ impl<'a> Reader<'a> {
                 };
                 alike.then_some(ap)
             }
-            Some(ap) if aligns_dashes(&ap) => {
-                let alike = self.dash_checks > 0 && {
-                    self.dash_checks -= 1;
+            Some(ap) if copied(&ap) || aligns_dashes(&ap) => {
+                let left = if copied(&ap) {
+                    self.copy_checks.take(object, &ap)
+                } else {
+                    let left = self.dash_checks > 0;
+                    self.dash_checks = self.dash_checks.saturating_sub(1);
                     #[cfg(test)]
-                    crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
+                    crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + u64::from(left));
+                    left
+                };
+                let alike = left && {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let mut spent = crate::import::ai::envelope::Spent::default();
@@ -1415,13 +1424,14 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     matches!(object.kind, NodeKind::Image(_)) && object.extras().mask.is_none() && st.image_warp
 }
 
-/// Does `object` with `appearance` (an image's Warp, or a stroke with dashes aligned to corners)
-/// draw as `look`, its drawn look, compared over all that it draws, effects included
-/// ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no other node has? Both
-/// are drawn shown, opaque and in the Normal mode; a hidden look is drawn with every object in it
-/// shown, as the hidden object's look holds them. Unless the look is on `%_` lines itself
-/// (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`) are left out, but not the
-/// text slots of `kept_type` ([`strip`]).
+/// Does `object` with `appearance` (an image's Warp, a stroke with dashes aligned to corners, or a
+/// Transform that makes copies) draw as `look`, its drawn look, compared over all that it draws,
+/// effects included ([`crate::import::ai::envelope::warped_alike`], or for copies
+/// [`crate::import::ai::envelope::copied_alike`], which compares with no page), on `layer`, a layer
+/// id no other node has? Both are drawn shown, opaque and in the Normal mode; a hidden look and its
+/// object are drawn with every object in them shown, as the hidden object's look holds them. Unless
+/// the look is on `%_` lines itself (`hidden`), the copies in it that are on `%_` lines
+/// (`hidden_ids`) are left out, but not the text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
 fn look_alike(
     object: &Node,
@@ -1442,11 +1452,15 @@ fn look_alike(
     }
     if !plain.visible {
         show_members(&mut plain);
+        show_members(&mut live);
     }
     for n in [&mut live, &mut plain] {
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
-    crate::import::ai::envelope::warped_alike(&live, &plain, layer, shared, pages, spent)
+    match crate::import::ai::transform_copies(appearance) {
+        0 => crate::import::ai::envelope::warped_alike(&live, &plain, layer, shared, pages, spent),
+        copies => crate::import::ai::envelope::copied_alike(&live, &plain, copies, layer, shared),
+    }
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?

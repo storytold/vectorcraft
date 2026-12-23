@@ -690,6 +690,9 @@ struct Reader<'a> {
     /// How many more strokes with dashes aligned to corners this import may draw to check
     /// ([`super::MAX_DASH_CHECKS`]).
     dash_checks: usize,
+    /// How many more objects with a Transform that makes copies this import may draw to check, and
+    /// how much those may hold ([`super::CopyChecks`]).
+    copy_checks: super::CopyChecks,
     /// Whether this reader reads only what comes before the first layer (swatches, brushes, styles,
     /// symbols) for a file whose layers another reader reads: it makes no more checks once it
     /// reaches the layers, so it spends none of theirs.
@@ -1015,6 +1018,7 @@ impl<'a> Reader<'a> {
             envelope_spent: super::envelope::Spent::default(),
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
+            copy_checks: super::CopyChecks::ALL,
             defs_only: false,
             warped_type: Vec::new(),
             typed_envelopes: Vec::new(),

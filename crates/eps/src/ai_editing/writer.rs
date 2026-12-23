@@ -368,6 +368,9 @@ pub(super) struct Writer<'a> {
     /// How many more envelopes and images with a Warp may be written live: as many as the reader
     /// checks in one file ([`crate::import::ENVELOPE_CHECKS`]), which it spends on both.
     checks_left: usize,
+    /// How many more objects with a Transform that makes copies may be written live, and how much
+    /// those may hold: as much as the reader checks in one file.
+    copies_left: crate::import::CopyChecks,
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
     read_samples: images::SampleCache,
@@ -485,6 +488,7 @@ impl<'a> Writer<'a> {
             meshes_live: true,
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
+            copies_left: crate::import::CopyChecks::ALL,
             objects: 0,
             painted: 0,
             undistorted: 0,
@@ -848,6 +852,7 @@ impl<'a> Writer<'a> {
             && let Some(orig) = self.styled.get(&n.id).cloned()
             && self.check_left(&orig)
             && let Some(name) = self.object_style(n, &orig)
+            && self.copies_fit(&orig)
         {
             return self.styled_object(n, &orig, &name);
         }

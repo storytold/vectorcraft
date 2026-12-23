@@ -890,6 +890,14 @@ impl Writer<'_> {
         false
     }
 
+    /// Whether `orig`, which has a style the reader reads, may be written with it as far as the
+    /// reader's checks of Transform's copies go, which it takes from what is left of them
+    /// ([`crate::import::CopyChecks`]). When they don't fit, it is written as its drawn look, and its
+    /// link to a graphic style counts as left out ([`STYLE_LINKS`]).
+    pub(super) fn copies_fit(&mut self, orig: &Node) -> bool {
+        crate::import::transform_copies(&orig.appearance) == 0 || self.copies_left.take(orig, &orig.appearance)
+    }
+
     /// Object `n` (as baking left it; `orig` before baking) with the style `name`: its lock and
     /// hidden state; its drawn look (a group of its vector art as baking left it, without shadows,
     /// glows or feathers, the object's transparency
