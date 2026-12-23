@@ -137,7 +137,12 @@ pub(super) fn halftone_pattern(px: &mut [[u8; 4]], w: usize, h: usize, space: &P
     }
     let Some((place, _, tones)) = start(px, w, h, space) else { return };
     let contrast = contrast.clamp(0.0, 50.0);
-    let tones = tones.blur(halftone_soft(size) / place.px);
+    let mut tones = tones.blur(halftone_soft(size) / place.px);
+    // Faint art is drawn from the tones it would have if it covered fully.
+    let cover = f32::from(px.iter().map(|p| p[3]).max().unwrap_or(255)) / 255.0;
+    for v in &mut tones.v {
+        *v = (1.0 - (1.0 - *v) / cover).max(0.0);
+    }
     let (mut low, mut high) = range(px, &tones);
     // The tones along a shape's outline run into white, whatever its own.
     if spread(px).min(high - low) < LEAST_SPREAD {

@@ -81,11 +81,10 @@ fn halftone_stretches_the_tones_to_black_and_white() {
     assert!(dark < 40.0 && light > 200.0, "{dark} {light}");
     // The screen is a soft one: it shades the paper, without holes or solid dots.
     assert!((58..88).all(|x| at(&out, 96, x, 24) > 128));
-    // So does a faint one.
-    let faint = image(96, 48, |x, _| if x < 48 { [0, 0, 0, 60] } else { [60; 4] });
-    let out = run("sketch.halftonePattern", json!({}), &faint, 96, 48);
-    let (dark, light) = (mean(&out, 96, 8..38, 6..42), mean(&out, 96, 58..88, 6..42));
-    assert!(dark < 10.0 && light > 46.0, "{dark} {light}");
+    // A faint object's tones stretch alike.
+    let faint = image(96, 48, |x, _| if x < 48 { [0, 0, 0, 20] } else { [20; 4] });
+    let out = run("sketch.halftonePattern", json!({"contrast": 50}), &faint, 96, 48);
+    assert_eq!((mean(&out, 96, 8..38, 6..42), mean(&out, 96, 58..88, 6..42)), (0.0, 20.0));
     // An object of a single tone has nothing to stretch, whatever its shape.
     let disk = |x: usize, y: usize| if x.abs_diff(48).pow(2) + y.abs_diff(24).pow(2) < 400 { gray(128) } else { [0; 4] };
     for src in [image(96, 48, |_, _| gray(128)), image(96, 48, disk)] {
