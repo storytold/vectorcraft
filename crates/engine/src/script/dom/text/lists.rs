@@ -302,13 +302,16 @@ fn lines_of(h: &Host, doc: Doc, ids: &[NodeId], index: &Index) -> std::result::R
 }
 
 /// The text of the lines that `r`, a frame's `Lines` collection, holds, from the start of the first
-/// to the end of the last. `None` when it holds none.
-pub(super) fn whole_lines(h: &Host, r: Span) -> std::result::Result<Option<Span>, HostError> {
+/// to the end of the last, with `breaks` past the break that ends the last. `None` when it holds
+/// none.
+pub(super) fn whole_lines(h: &Host, r: Span, breaks: bool) -> std::result::Result<Option<Span>, HostError> {
     let (index, s, e, stamp) = resolve(h, r)?;
-    let (items, list) = items(&index, Part::Lines, s, e, || frame_lines(h, r, &index))?;
+    let lines = frame_lines(h, r, &index)?;
+    let items = lines.touched(s, e, index.len());
     let Some(last) = items.end.checked_sub(1).filter(|k| *k >= items.start) else { return Ok(None) };
-    let ends = list.span(&index, items.start).zip(list.span(&index, last));
-    Ok(ends.map(|((start, _), (_, end))| Span { item: r.item, start, end, stamp }))
+    let end = if breaks { lines.spans.get(last).map(|&(_, reach)| reach) } else { lines.ends.get(last).copied() };
+    let ends = lines.spans.get(items.start).zip(end);
+    Ok(ends.map(|(&(start, _), end)| Span { item: r.item, start, end, stamp }))
 }
 
 /// The lines of the text of the frame of `r`.

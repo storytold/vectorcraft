@@ -355,8 +355,9 @@ fn style_apply_to(h: &Host, a: &[Data]) -> Answer {
     if target.item.doc.uid != style.doc.uid {
         return Err(HostError::Error("the text is in another document than the style".into()));
     }
-    // Lines take the style whole, whatever part of them the range they are of touches.
-    let whole = if handle_of(arg(a, 1), "Lines").is_some() { super::lists::whole_lines(h, target)? } else { Some(target) };
+    // Lines take the style whole, whatever part of them the range they are of touches. The break
+    // that ends the last line puts an empty line's paragraph in the range a paragraph style takes.
+    let whole = if handle_of(arg(a, 1), "Lines").is_some() { super::lists::whole_lines(h, target, style.para)? } else { Some(target) };
     super::refuse_protected(h, target.item, "TextFrame")?;
     let Some(target) = whole else { return Ok(Data::Undefined) };
     let (index, s, e, _) = resolve(h, target)?;

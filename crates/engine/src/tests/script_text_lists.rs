@@ -2,7 +2,7 @@
 //! script object model.
 
 use serde_json::{Value, json};
-use vectorcraft_doc::TextObject;
+use vectorcraft_doc::{Justify, TextObject};
 use vectorcraft_text::FontDb;
 use vectorcraft_text::test_fonts::{layouts_on_this_thread, steady_fonts};
 
@@ -173,6 +173,14 @@ fn a_paragraph_style_applies_to_the_paragraphs_of_lines() {
         ),
     );
     assert_eq!(out, [json!(["Justification.LEFT", "Justification.CENTER", "Justification.LEFT"])]);
+    // An empty line that comes last is in the list, and so is its paragraph.
+    let (mut s, id) = doc_with("one\n\n");
+    let source = "var p = app.activeDocument.paragraphStyles.add('P'); p.paragraphAttributes.justification = Justification.CENTER;";
+    let out = log(&mut s, &format!("{HELPERS} {source} vc.log(all(f.lines)); p.applyTo(f.lines);"));
+    assert_eq!(out, [json!(["one", ""])]);
+    let NodeKind::Text(t) = &s.active().unwrap().doc.node(id).unwrap().kind else { panic!("not text") };
+    let centered: Vec<bool> = (0..t.paragraph_count()).map(|i| t.para_at(i).justify == Justify::Center).collect();
+    assert_eq!(centered, [true, true, false]);
 }
 
 #[test]
