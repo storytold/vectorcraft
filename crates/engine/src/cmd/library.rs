@@ -982,8 +982,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             }
             Item::Pattern(mut pat, doc) => {
                 full(lib.patterns.len())?;
-                let picture = picture_data(&pat.thumbnail);
-                if let Some(old) = lib.patterns.iter().find(|o| same_pattern(o, &pat, &doc, picture.as_deref())) {
+                if let Some(old) = lib.patterns.iter().find(|o| same_pattern(o, &pat, &doc)) {
                     return Ok(json!({ "name": old.name, "existing": true }));
                 }
                 pat.name = unique(&given.clone().unwrap_or(pat.name), |n| lib.patterns.iter().any(|o| o.name == n));
@@ -1378,40 +1377,22 @@ fn to_stroke(p: &Value, kind: Kind) -> Result<bool> {
     }
 }
 
-/// Whether library pattern `old` is `new`, whose document is `doc` and whose thumbnail holds
-/// `picture` ([`picture_data`]), whatever name each has and whatever ids their art has: a renamed
-/// item keeps its pattern's first name in its data, and the document it is used in holds the
-/// pattern under the item's name.
-fn same_pattern(old: &LibraryPattern, new: &LibraryPattern, doc: &vectorcraft_doc::Document, picture: Option<&[u8]>) -> bool {
+/// Whether library pattern `old` is `new`, whose document is `doc`, whatever name each has and
+/// whatever ids their art has: a renamed item keeps its pattern's first name in its data, and the
+/// document it is used in holds the pattern under the item's name.
+fn same_pattern(old: &LibraryPattern, new: &LibraryPattern, doc: &vectorcraft_doc::Document) -> bool {
     if old.data == new.data {
         return true;
     }
-    // The same art has the same picture, so an item with another one is not read. An item without a
-    // picture is.
-    let likely = old.thumbnail == new.thumbnail || picture.is_none_or(|p| picture_data(&old.thumbnail).is_none_or(|o| o == p));
+    // The same art has a thumbnail of the same size, so an item with one of another size is not
+    // read. The rest of the PNG doesn't tell: a library file can hold the picture written another
+    // way. As in `thumbnail_ok`, 32 base64 characters hold the size.
+    let size = |p: &LibraryPattern| p.thumbnail.get(..32).map(str::to_string);
+    let likely = size(old).zip(size(new)).is_none_or(|(old, new)| old == new);
     likely
         && vectorcraft_format::base64_decode(&old.data)
             .and_then(|bytes| vectorcraft_format::load(&bytes).ok())
             .is_some_and(|stored| super::patternlib::holds_pattern_as(doc, &stored, &old.pattern, &new.pattern))
-}
-
-/// The header, palette, transparency and compressed pixels of the PNG `b64` (base64), without what
-/// else the file holds, such as a comment. `None` when it has no pixels.
-fn picture_data(b64: &str) -> Option<Vec<u8>> {
-    let png = vectorcraft_format::base64_decode(b64)?;
-    let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
-    let (mut data, mut pixels) = (vec![], false);
-    // A chunk is its length, type, data and a checksum of 4 bytes.
-    while let Some((&[a, b, c, d, ref kind @ ..], tail)) = rest.split_first_chunk::<8>() {
-        let len = u32::from_be_bytes([a, b, c, d]) as usize;
-        let Some(chunk) = tail.get(..len) else { break };
-        if matches!(kind, b"IHDR" | b"PLTE" | b"tRNS" | b"IDAT") {
-            data.extend_from_slice(chunk);
-            pixels |= kind == b"IDAT";
-        }
-        rest = tail.get(len.saturating_add(4)..).unwrap_or_default();
-    }
-    pixels.then_some(data)
 }
 
 /// Add library pattern `data` (`{name, pattern, data}`) to the document under the item's `name`,

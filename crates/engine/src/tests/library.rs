@@ -541,17 +541,18 @@ fn a_renamed_pattern_item_comes_in_under_its_new_name() {
     assert_eq!(pattern_names(&s), ["Checks", "Spots"]);
 }
 
-/// A renamed pattern item without a thumbnail, or with a comment in its thumbnail's PNG, as a
-/// library file can hold, is found when its pattern is added back.
+/// A renamed pattern item without a thumbnail, or with one of the same size whose other bytes
+/// differ, as a library file can hold, is found when its pattern is added back.
 #[test]
-fn a_renamed_pattern_item_with_no_thumbnail_or_a_commented_one_is_found_when_added_back() {
+fn a_renamed_pattern_item_with_no_thumbnail_or_one_written_another_way_is_found_when_added_back() {
     let mut s = session();
     let id = renamed_dots(&mut s, "Spots");
     let lib = s.libraries.get(&id).unwrap().clone();
-    // A comment after the signature and the header chunk: its length, type, text and checksum.
-    let mut commented = vectorcraft_format::base64_decode(&lib.patterns[0].thumbnail).unwrap();
-    commented.splice(33..33, *b"\0\0\0\x07tEXtTitle\0A\0\0\0\0");
-    for thumbnail in [String::new(), vectorcraft_format::base64_encode(&commented)] {
+    // The signature and the header chunk stay.
+    let mut rewritten = vectorcraft_format::base64_decode(&lib.patterns[0].thumbnail).unwrap();
+    rewritten.truncate(33);
+    rewritten.extend(b"the pixels, compressed another way");
+    for thumbnail in [String::new(), vectorcraft_format::base64_encode(&rewritten)] {
         let mut lib = lib.clone();
         lib.patterns[0].thumbnail = thumbnail.clone();
         let id = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].as_str().unwrap().to_string();
