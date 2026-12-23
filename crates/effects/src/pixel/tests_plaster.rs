@@ -352,6 +352,30 @@ fn patchwork_keeps_its_brightness_when_scaled_down() {
     }
 }
 
+/// Tiles scaled below the smallest the dialog offers look like those made smaller: at half the size
+/// and twice the zoom, the middle of the object shows the same relief.
+#[test]
+fn mosaic_tiles_keep_their_relief_when_scaled_down() {
+    let smallest = json!({"tileSize": 2, "groutWidth": 1, "lightenGrout": 0});
+    let (own, n) = run_zoomed("texture.mosaicTiles", scaled("texture.mosaicTiles", smallest.clone(), 1.0), grey(200), 4);
+    let (half, wide) = run_zoomed("texture.mosaicTiles", scaled("texture.mosaicTiles", smallest, 0.5), grey(200), 8);
+    let tone = |d: &[u8], n: usize, x: usize, y: usize| f64::from(d[(y * n + x) * 4]);
+    // Well inside the outline, where only the tiles shade the art.
+    let middle = 20..n - 20;
+    let off = (wide - n) / 2;
+    let pairs: Vec<(f64, f64)> = middle
+        .clone()
+        .flat_map(|y| middle.clone().map(move |x| (x, y)))
+        .map(|(x, y)| (tone(&own, n, x, y), tone(&half, wide, x + off, y + off)))
+        .collect();
+    let mean = |f: &dyn Fn(&(f64, f64)) -> f64| pairs.iter().map(f).sum::<f64>() / pairs.len() as f64;
+    let tones = mean(&|p| p.0);
+    let relief = mean(&|p| (p.0 - tones).abs());
+    let apart = mean(&|p| (p.0 - p.1).abs());
+    assert!(relief > 5.0, "no relief to compare: {relief}");
+    assert!(apart < 0.1 * relief, "{apart} apart, with relief of {relief}");
+}
+
 /// Only scaling takes sizes past their documented ranges, and tiles as far as their grout.
 #[test]
 fn scaling_widens_the_ranges_of_scaled_sizes_only() {

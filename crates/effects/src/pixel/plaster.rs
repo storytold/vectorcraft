@@ -180,17 +180,19 @@ fn whole_means(src: &[f32], out: &mut [f32], len: usize, r: usize) {
 
 /// Light a surface `high` over the pixels (0..1 each, as high as white where there is no art) from
 /// the top of the page as strongly as `gain` says, and give each pixel the value it shows in its
-/// own hue. Alpha stays.
-fn light_from_above(px: &mut [[u8; 4]], w: usize, h: usize, place: &Place, value: &[f32], high: &[f32], gain: f64) {
-    // The box each side of the slope covers: `ACROSS` along the page's x, `STEP` along its y.
+/// own hue. Alpha stays. `point` is how long a point of the light's reach is: less than 1 for a
+/// pattern scaled below the smallest the dialog offers.
+fn light_from_above(px: &mut [[u8; 4]], w: usize, h: usize, place: &Place, value: &[f32], high: &[f32], (gain, point): (f64, f64)) {
+    let (across, step) = (ACROSS * point, STEP * point);
+    // The box each side of the slope covers: `across` along the page's x, `step` along its y.
     let [a, b, c, d, _, _] = place.to_px.as_coeffs();
-    let half = |x: f64, y: f64| (0.5 * (x.abs() * ACROSS + y.abs() * STEP - 1.0)).round();
+    let half = |x: f64, y: f64| (0.5 * (x.abs() * across + y.abs() * step - 1.0)).round();
     let mean = means(high, w, h, (half(a, c), half(b, d)));
     // One step down the page, at least a pixel.
-    let k = STEP.max(place.px);
+    let k = step.max(place.px);
     let (dx, dy) = ((c * k).round() as i64, (d * k).round() as i64);
     // Three points across add up, as three pixels do at 72 ppi.
-    let gain = ACROSS * gain * STEP / k;
+    let gain = ACROSS * gain * step / k;
     let at = |x: i64, y: i64| {
         // White lies past the raster's edge too.
         let inside = usize::try_from(x).ok().filter(|x| *x < w).zip(usize::try_from(y).ok().filter(|y| *y < h));
@@ -290,7 +292,16 @@ pub(super) fn craquelure(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
             (m + (top * m.powf(power) - m) * crack * takes(space, m)) as f32
         })
         .collect();
-    light_from_above(px, w, h, &place, &value, &high, relief);
+    light_from_above(px, w, h, &place, &value, &high, (relief, 1.0));
+}
+
+/// The distance between the grout lines of the smallest tiles and grout the dialog offers, in points.
+const SMALLEST_PITCH: f64 = 3.0;
+
+/// How long a point of the grout's raggedness and of the tiles' light is: tiles scaled below the
+/// smallest the dialog offers keep the look of those.
+fn tile_point(tile: f64, grout: f64) -> f64 {
+    ((tile + grout) / SMALLEST_PITCH).min(1.0)
 }
 
 /// How much of the pixel at `b` across and `a` along the grout lines of pattern `salt` is grout:
@@ -300,6 +311,7 @@ pub(super) fn grout_along(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: 
     let Some(j0) = cell(b / pitch + 0.5) else { return 0.0 };
     // The raggedness leaves a fifth of thin grout at least, so its lines don't break off.
     let (bite, rag) = (0.24 * tile, (0.4 * (tile / 6.0).min(1.0)).min(0.2 * grout));
+    let ragged = 2.2 * tile_point(tile, grout);
     let mut cover: f64 = 0.0;
     for j in [j0, j0.wrapping_sub(1), j0.wrapping_add(1)] {
         // Each line runs a little beside its place on the grid, and wanders.
@@ -309,7 +321,7 @@ pub(super) fn grout_along(salt: u64, a: f64, b: f64, tile: f64, grout: f64, px: 
         }
         let side = if off >= 0.0 { 1 } else { 2 };
         let edge =
-            0.45 * grout + bite * drift(salt + side, a / (0.42 * pitch), j).max(0.0) + rag * (drift(salt + 2 + side, a / 2.2, j).round() - 0.8);
+            0.45 * grout + bite * drift(salt + side, a / (0.42 * pitch), j).max(0.0) + rag * (drift(salt + 2 + side, a / ragged, j).round() - 0.8);
         if grout < px {
             // Lines thinner than a pixel shade every pixel they cross, by their share of it. A pixel
             // that spans several lines holds as large a share of grout as one pitch does.
@@ -348,7 +360,7 @@ pub(super) fn mosaic_tiles(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
             (v + (top * v.powf(1.45) - v) * sunk * takes(space, v)) as f32
         })
         .collect();
-    light_from_above(px, w, h, &place, &value, &high, 1.0);
+    light_from_above(px, w, h, &place, &value, &high, (1.0, tile_point(tile, grout)));
 }
 
 /// One of Patchwork's squares: its colour (0..1) and how high it stands (0 black..1 white, a little
