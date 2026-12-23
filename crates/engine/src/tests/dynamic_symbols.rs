@@ -1300,7 +1300,7 @@ fn overprint_of_a_picked_object_is_its_own() {
     s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1]})).unwrap();
     assert_eq!(overprint(&mut s), (json!(false), json!(false)), "the other object does not overprint");
 
-    // Two fills, the lower one overprinting.
+    // Two fills, the lower one overprinting. The art of a symbol of one object is that object, at the empty path.
     let c = square(&mut s, 110.0);
     s.execute("appearance.addFill", &json!({"ids": [c.0]})).unwrap();
     let items = node(&s, c).appearance.items.clone();
@@ -1308,7 +1308,7 @@ fn overprint_of_a_picked_object_is_its_own() {
     s.execute("object.setOverprint", &json!({"fill": false, "ids": [c.0]})).unwrap();
     s.execute("object.setOverprint", &json!({"fill": true, "item": fills[0], "ids": [c.0]})).unwrap();
     let inst = id(&s.execute("symbol.new", &json!({"name": "Fills", "ids": [c.0], "type": "dynamic"})).unwrap());
-    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [0]})).unwrap();
+    s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": []})).unwrap();
     assert_eq!(overprint(&mut s).0, Value::Null, "its fills differ");
     assert!(s.attributes_info().overprint_fill_differs);
     let mut of = |item: usize| s.execute("attributes.info", &json!({"item": item})).unwrap()["overprintFill"].clone();
