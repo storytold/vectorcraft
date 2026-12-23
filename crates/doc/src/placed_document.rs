@@ -1483,12 +1483,15 @@ fn relinked(read: Arc<ReadDocument>, links: &PlacedSwatchLinks) -> Arc<ReadDocum
     }
 }
 
-/// The colors of the symbols and patterns `d` holds under `prefix` linked by `links`. Those of a
-/// document placed in that file are under `placed:<prefix><key>/`, which does not start with
-/// `prefix`: they take the links of their own file.
+/// The colors of the symbols and patterns that mounting added to `d` under `prefix` linked by
+/// `links`. Those of a document placed in that file are under `placed:<prefix><key>/`, which does
+/// not start with `prefix`: they take the links of their own file. The document's own resources
+/// keep their links, those under such names included.
 pub fn relink_resources(d: &mut Document, prefix: &str, links: &PlacedSwatchLinks) {
-    let symbols = d.symbols.iter_mut().filter(|s| s.name.starts_with(prefix)).map(|s| &mut s.art);
-    let tiles = d.patterns.iter_mut().filter(|p| p.name.starts_with(prefix)).flat_map(|p| &mut p.art);
+    let mounted = d.placed_reads.mounted.clone();
+    let added = |names: &BTreeSet<String>, name: &String| name.starts_with(prefix) && names.contains(name);
+    let symbols = d.symbols.iter_mut().filter(|s| added(&mounted.symbols, &s.name)).map(|s| &mut s.art);
+    let tiles = d.patterns.iter_mut().filter(|p| added(&mounted.patterns, &p.name)).flat_map(|p| &mut p.art);
     for art in symbols.chain(tiles) {
         crate::swatches::map_shared_solid_paints(art, &mut |_, link, _| links.relink(link));
     }
@@ -1676,6 +1679,10 @@ mod tests {
         prime(&p, blob.bytes.clone(), (file, art, frame));
         let mut host = Document::new(200.0, 200.0);
         host.swatches.extend([spot("Clash", white), spot("Same", black), spot("Lost", white)]);
+        // Resources of the document, under names that the file's could have.
+        let kept = "placed:separated-swatches/Kept";
+        host.symbols.push(Symbol { name: kept.into(), art: filled("Clash"), dynamic: false });
+        host.patterns.push(PatternDef::new(kept, vec![filled("Clash")]));
         host.images.insert(p.key.clone(), blob);
         let n = Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(p.clone())));
         host.insert(Some(host.layers[0].id), 0, n.clone()).unwrap();
@@ -1701,6 +1708,10 @@ mod tests {
             assert_eq!(links(&badge.art), [Some(own.to_owned())]);
             let ghost = d.symbols.iter().find(|s| s.name == "placed:separated-swatches/Ghost").unwrap();
             assert_eq!(links(&ghost.art), [None]);
+            let symbol = d.symbols.iter().find(|s| s.name == kept).unwrap();
+            for art in [&symbol.art, &d.pattern(kept).unwrap().art[0]] {
+                assert_eq!(links(art), [Some("Clash".to_owned())], "the document's own keeps its link");
+            }
             let private: Vec<_> = d.private_placed_swatches().iter().map(|(key, w)| (key.as_str(), w.name.as_str())).collect();
             assert_eq!(private, [(own, "Own")]);
             assert_eq!(d.swatch(own), Some(&spot(own, black)));

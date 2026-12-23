@@ -16,18 +16,18 @@ pub(super) struct PlacedDesigns(BTreeMap<String, Names>);
 
 impl PlacedDesigns {
     /// Copy the designs that the graphs of the files read for `d` name into `d`, which
-    /// [`Document::with_placed_art`] prepared, and rename those that the graphs in the files' symbols
-    /// and patterns name. A design that differs from the one `d` has under its name gets a free name
+    /// [`Document::with_placed_art`] prepared, and rename those that the graphs in the symbols and
+    /// patterns that the files added to `d` name. A design that differs from the one `d` has under its name gets a free name
     /// (`Coin 2`), as does one whose name a graph of `d` gives for a design that `d` lacks. A graph lets
     /// go of a design that is not copied when `d` has another under its name.
     pub(super) fn join(d: &mut Document) -> Self {
         let files = d.placed_reads.files.clone();
-        let reads = || files.iter().filter_map(|(key, read)| Some((key, read.as_deref()?)));
-        let used: Vec<_> = reads().map(|(key, read)| (key, read, named(read))).filter(|(_, _, names)| !names.is_empty()).collect();
+        let reads = files.iter().filter_map(|(key, read)| Some((key, read.as_deref()?)));
+        let used: Vec<_> = reads.map(|(key, read)| (key, read, named(read))).filter(|(_, _, names)| !names.is_empty()).collect();
         if used.is_empty() {
             return Self(BTreeMap::new());
         }
-        let lacking = lacking(d, reads());
+        let lacking = lacking(d);
         let mut all = BTreeMap::new();
         let mut left = vec![];
         for (key, read, used) in used {
@@ -86,26 +86,25 @@ fn designs_in<'a>(n: &'a Node, f: &mut impl FnMut(&'a str)) {
     });
 }
 
-/// The names that the symbols and the patterns of the placed file of `key` have in prepared document `d`.
+/// The names of the symbols and the patterns that the placed file of `key` added to prepared document
+/// `d`. Not those of the file that `d` already had one of its own for.
 fn resources(d: &Document, key: &str, read: &ReadDocument) -> [BTreeSet<String>; 2] {
     let prefix = d.placed_prefix(key);
-    let symbols = read.doc.symbols.iter().map(|s| format!("{prefix}{}", s.name)).collect();
-    [symbols, read.doc.patterns.iter().map(|p| format!("{prefix}{}", p.name)).collect()]
+    let mounted = &d.placed_reads.mounted;
+    let symbols = read.doc.symbols.iter().map(|s| format!("{prefix}{}", s.name)).filter(|name| mounted.symbols.contains(name)).collect();
+    let patterns = read.doc.patterns.iter().map(|p| format!("{prefix}{}", p.name)).filter(|name| mounted.patterns.contains(name)).collect();
+    [symbols, patterns]
 }
 
-/// The designs that graphs of `d` itself, not those of the placed `files`, name and `d` does not have.
-fn lacking<'a>(d: &Document, files: impl Iterator<Item = (&'a String, &'a ReadDocument)>) -> BTreeSet<String> {
-    let [mut symbols, mut patterns] = [BTreeSet::new(), BTreeSet::new()];
-    for (key, read) in files {
-        let [s, p] = resources(d, key, read);
-        symbols.extend(s);
-        patterns.extend(p);
-    }
+/// The designs that graphs of prepared document `d` itself, not those of the placed files, name and
+/// `d` does not have.
+fn lacking(d: &Document) -> BTreeSet<String> {
+    let mounted = &d.placed_reads.mounted;
     let own = d
         .layers
         .iter()
-        .chain(d.symbols.iter().filter(|s| !symbols.contains(&s.name)).map(|s| &s.art))
-        .chain(d.patterns.iter().filter(|p| !patterns.contains(&p.name)).flat_map(|p| &p.art))
+        .chain(d.symbols.iter().filter(|s| !mounted.symbols.contains(&s.name)).map(|s| &s.art))
+        .chain(d.patterns.iter().filter(|p| !mounted.patterns.contains(&p.name)).flat_map(|p| &p.art))
         .chain(d.mounted_art.iter().map(|(n, _)| n));
     let mut names = BTreeSet::new();
     for art in own {
@@ -367,6 +366,41 @@ mod tests {
         let d = older(d, vec![placed_node(10, "older-lacking")]);
         assert_eq!(held(&d), ["Coin 2"]);
         assert_eq!(designs(&d.layers[0]), ["Coin 2", "Coin 2", "Coin", "Coin"]);
+    }
+
+    /// A symbol and a pattern of the document whose names a placed file's would take, as a file saved
+    /// for an older version holds them, keep naming the document's designs, also one it lacks. Those
+    /// that the file adds name the file's.
+    #[test]
+    fn graphs_in_the_documents_own_placed_resources_keep_their_designs() {
+        let chart = |name: &str| Symbol { dynamic: false, name: name.into(), art: Arc::new(graph("Coin", "Gone")) };
+        let tile = |name: &str| PatternDef::new(name, vec![Arc::new(graph("Coin", "Gone"))]);
+        let mut file = Document::new(40.0, 20.0);
+        file.graph_designs = ["Coin", "Gone"].map(|name| design(name, square(Color::BLACK))).to_vec();
+        file.symbols = ["Chart", "Added"].map(chart).to_vec();
+        file.patterns = ["Tile", "Added"].map(tile).to_vec();
+        for in_symbol in [true, false] {
+            let mut d = Document::new(200.0, 200.0);
+            d.graph_designs.push(design("Coin", square(Color::WHITE)));
+            let own = if in_symbol {
+                d.symbols.push(chart("placed:older-own/Chart"));
+                "Chart"
+            } else {
+                d.patterns.push(tile("placed:older-own/Tile"));
+                "Tile"
+            };
+            give(&mut d, ["older-own"; 2], file.clone(), vec![graph("Coin", "Gone")]);
+            let d = older(d, vec![placed_node(10, "older-own")]);
+            assert_eq!(held(&d), ["Coin", "Coin 2", "Gone 2"], "{own}");
+            assert_eq!(designs(&d.layers[0]), ["Coin 2", "Gone 2"], "{own}");
+            let symbols = d.symbols.iter().map(|s| (&s.name, &s.art));
+            let named = symbols.chain(d.patterns.iter().map(|p| (&p.name, &p.art[0]))).map(|(name, art)| (name.clone(), designs(art)));
+            let want = ["Chart", "Added", "Tile", "Added"].map(|name| {
+                let names = if name == own { ["Coin", "Gone"] } else { ["Coin 2", "Gone 2"] };
+                (format!("placed:older-own/{name}"), names.map(str::to_owned).to_vec())
+            });
+            assert_eq!(named.collect::<Vec<_>>(), want, "{own}");
+        }
     }
 
     /// The free name of a design is no longer than a design's name can be.

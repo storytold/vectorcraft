@@ -435,7 +435,7 @@ fn pending_dependencies(key: &ResourceKey, src: &Document, brushes: &[Brush], pe
 
 /// Prefer the original name, then only canonical numbered variants from `unique_name`, which
 /// start with `stem`.
-/// A free original name keeps its planned copy; another incoming name is never stolen.
+/// Another incoming name is never stolen.
 fn matching_name<T>(
     base: &str,
     stem: &str,
@@ -444,8 +444,7 @@ fn matching_name<T>(
     name: impl Fn(&T) -> &str,
     same: impl Fn(&T) -> bool,
 ) -> Option<String> {
-    let original = definitions.iter().find(|definition| name(definition) == base)?;
-    if same(original) {
+    if definitions.iter().find(|definition| name(definition) == base).is_some_and(&same) {
         return Some(base.to_string());
     }
     let prefix = format!("{stem} ");
@@ -485,6 +484,7 @@ fn reuse_image_copies(dst: &Document, src: &Document, used: &[String], images: &
 }
 
 /// Compare final incoming content, not the original references or destination's resource name.
+/// A copy planned under its original name keeps that name.
 fn reusable_name(
     key: &ResourceKey,
     dst: &Document,
@@ -494,6 +494,15 @@ fn reusable_name(
     used: &Used,
     maps: ResourceNames<'_>,
 ) -> Option<String> {
+    let planned = match key.0 {
+        ResourceKind::Symbol => maps[1],
+        ResourceKind::Pattern => maps[2],
+        ResourceKind::Brush => maps[3],
+        ResourceKind::GraphDesign => maps[6],
+    };
+    if planned.get(&key.1).is_some_and(|(name, _)| name.as_deref() == Some(key.1.as_str())) {
+        return None;
+    }
     match key.0 {
         ResourceKind::Symbol => {
             let source = src.symbols.iter().find(|symbol| symbol.name == key.1)?;
@@ -1088,6 +1097,18 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
     }
 }
 
+/// The names that the graphs of `d` give for designs that `d` does not have.
+fn lacking_designs(d: &Document) -> BTreeSet<&str> {
+    let held: BTreeSet<&str> = d.graph_designs.iter().map(|g| g.name.as_str()).collect();
+    let mut names = BTreeSet::new();
+    d.visit_stored(|n, _| {
+        if let Some(graph) = &n.extras().graph {
+            names.extend(graph.design_names().filter(|name| !held.contains(name)));
+        }
+    });
+    names
+}
+
 /// Bring the resources `nodes` (art from `src`) use into `dst`, renaming on conflict, and point
 /// `nodes` at the names they got.
 pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) -> Result<()> {
@@ -1173,10 +1194,14 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     );
     // The document's graph designs are shared here, and the loop below copies those that draw
     // otherwise. A graph that names a design its file lacks draws without one: it lets go of the
-    // name when the document has a design under it.
+    // name when the document has a design under it. A name that a graph of the document gives for a
+    // design that the document lacks is not free: the graph would draw with the design copied in
+    // under it. The loop copies such a design under a free name too.
     let src_design = |n: &str| src.graph_designs.iter().find(|g| g.name == n);
     let dst_design = |n: &str| dst.graph_designs.iter().find(|g| g.name == n);
+    let lacking = if used.graph_designs.is_empty() { BTreeSet::new() } else { lacking_designs(dst) };
     let mut designs = names(&used.graph_designs, src_design, dst_design, |_, _| true, |_| false);
+    designs.iter_mut().filter(|(name, _)| lacking.contains(name.as_str())).for_each(|(_, (_, copy))| *copy = false);
     designs.extend(
         used.graph_designs
             .iter()
@@ -1186,7 +1211,9 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     let differing: BTreeSet<&String> = used
         .graph_designs
         .iter()
-        .filter(|n| matches!((dst_design(n.as_str()), src_design(n.as_str())), (Some(a), Some(b)) if !same_design(dst, a, b)))
+        .filter(|n| {
+            lacking.contains(n.as_str()) || matches!((dst_design(n.as_str()), src_design(n.as_str())), (Some(a), Some(b)) if !same_design(dst, a, b))
+        })
         .collect();
     // Likewise a symbol, pattern, brush or graph design whose art uses a resource that moves isn't
     // the document's of that name: it is copied under a free name, which can move what uses it in
@@ -1217,6 +1244,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             let free = unique_name(stem, |c| {
                 c == stem
                     || dst_design(c).is_some()
+                    || lacking.contains(c)
                     || used.graph_designs.iter().any(|u| u == c)
                     || designs.values().any(|(new, _)| new.as_deref() == Some(c))
             });
@@ -2021,6 +2049,32 @@ mod reference_tests {
             adopt(&mut target, &source, &mut art, "file.place").unwrap();
             assert_eq!(designs_in(&art[0]), want);
             assert_eq!(target.graph_designs.len(), usize::from(held));
+        }
+    }
+
+    /// A design whose name a graph of the document gives for one that the document lacks comes in
+    /// under another name, so that graph does not draw with it. It is shared when the file is
+    /// placed again. The numbered names that such graphs give are not free either.
+    #[test]
+    fn a_placed_design_does_not_take_the_name_of_one_the_documents_graphs_lack() {
+        let mut source = Document::new(10.0, 10.0);
+        source.graph_designs.push(design("Coin", square(900, Color::WHITE)));
+        for (own, want) in [(["Coin", "Coin"], "Coin 2"), (["Coin", "Coin 2"], "Coin 3"), (["Coin 2", "Gone"], "Coin")] {
+            for in_symbol in [false, true] {
+                let mut target = Document::new(10.0, 10.0);
+                let own_graph = graph(own[0], own[1]);
+                if in_symbol {
+                    target.symbols.push(Symbol { dynamic: false, name: "Chart".into(), art: Arc::new(own_graph) });
+                } else {
+                    target.insert(Some(target.layers[0].id), 0, own_graph).unwrap();
+                }
+                for _ in 0..2 {
+                    let mut art = [graph("Coin", "Coin")];
+                    adopt(&mut target, &source, &mut art, "file.place").unwrap();
+                    assert_eq!(designs_in(&art[0]), [want, want], "{own:?}, in a symbol: {in_symbol}");
+                    assert_eq!(held(&target).0, [want], "{own:?}, in a symbol: {in_symbol}");
+                }
+            }
         }
     }
 

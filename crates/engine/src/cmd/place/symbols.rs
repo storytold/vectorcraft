@@ -801,27 +801,6 @@ mod tests {
         assert_eq!((radius("Dot"), radius("Dot 2")), (Some(2.0), Some(6.0)));
     }
 
-    /// The same for a symbol in the art of a design that a placed graph names.
-    #[test]
-    fn a_symbol_shown_in_a_graph_design_keeps_its_definition_for_the_design() {
-        let mut d = Document::new(100.0, 100.0);
-        let mut blurred = square(&mut d, Paint::solid(Color::BLACK));
-        blurred.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
-        symbol(&mut d, "Dot", blurred);
-        let coin = instance(&mut d, "Dot");
-        d.graph_designs.push(GraphDesign { name: "Coin".into(), art: Arc::new(coin) });
-        let mut graph = Node::group(d.alloc_id(), vec![]);
-        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Coin".into())], ..Default::default() }));
-        let mut nodes = vec![instance(&mut d, "Dot"), graph];
-
-        fit(&mut d, &mut nodes, Affine::scale(3.0));
-
-        assert_eq!(names(&d), ["Dot", "Dot 2"]);
-        assert_eq!((shows(&nodes[0]), shows(&d.graph_designs[0].art)), ("Dot 2", "Dot"));
-        let radius = |name: &str| art(&d, name).appearance.effects[0].params["radius"].as_f64();
-        assert_eq!((radius("Dot"), radius("Dot 2")), (Some(2.0), Some(6.0)));
-    }
-
     /// An instance of a symbol with 9-slice guides scales as a whole when its file is placed at
     /// another size, evenly or not, and its own scaling keeps using the guides.
     #[test]

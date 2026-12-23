@@ -17141,9 +17141,10 @@ file, when those extra definitions hold more objects or path anchors than a file
 and other object data counted as the anchors they take the memory of, or when the symbols are drawn in over 65,536
 turns and sizes, or in fewer when their art holds many instances (VectorCraft's own limits).
 The designs that the copy's graphs name for their columns, bars and markers join the document too, with what their art
-uses. A design that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. A
-graph that names a design its file does not hold keeps its marks as they are drawn, and drops the name when the document
-has a design under it.
+uses. A design that differs from the document's of that name gets a free name (`Coin 2`), and the graphs name it so. So
+does one whose name a graph of the document gives for a design that the document does not hold. A graph that names a
+design its file does not hold keeps its marks as they are drawn, and drops the name when the document has a design under
+it.
 
 `links.info {metadataOnly: true}` returns a placed document's stored `id`, `fileName`, `format`,
 `document: true`, `pageWidth`, `pageHeight`, and optional `page`. It does not read or check the source file,
