@@ -273,21 +273,23 @@ fn middle(data: &[u8], w: usize) -> (Point, f64) {
 }
 
 /// #14051: in a user space that is turned, skewed or scaled unevenly, a filter that runs on pixels
-/// ten times as coarse as the view's leaves the art in its place and as large as it was, wherever
-/// the art's edges fall between them.
+/// ten times as coarse as the view's moves the art by its offset, no further, and leaves it as large
+/// as it was, wherever the art's edges fall between them.
 #[test]
-fn a_coarse_filter_in_a_stretched_user_space_leaves_the_art_in_place() {
+fn a_coarse_filter_in_a_stretched_user_space_draws_the_art_in_its_place() {
     let w = 200;
-    let keep = r#"<filter id="Keep" x="-1" y="-1" width="3" height="3"><feOffset/></filter>"#;
+    // Two units: resvg moves by whole pixels, rounded down.
+    let shift = r#"<filter id="Shift" x="-1" y="-1" width="3" height="3"><feOffset dx="2.1"/></filter>"#;
     let (sin, cos) = 0.5f64.sin_cos();
     for axes in [[1.0, 0.0, 0.0, 1.25], [0.5, 0.0, 0.0, 1.0], [cos, sin, -sin, cos], [1.0, 0.0, 0.4, 1.0]] {
         for at in 60..70 {
             let mut data = image(w, w, |x, y| if (at..at + 40).contains(&x) && (at + 3..at + 53).contains(&y) { [0, 0, 255, 255] } else { [0; 4] });
             let (before, area) = middle(&data, w);
-            filter(json!({ "xml": keep, "axes": axes })).apply(&mut data, w, w, &space(w, w, 0.1, 1.0));
+            filter(json!({ "xml": shift, "axes": axes })).apply(&mut data, w, w, &space(w, w, 0.1, 1.0));
             let (after, drawn) = middle(&data, w);
-            // A coarse pixel is ten of these.
-            assert!(after.distance(before) < 1.0, "{axes:?}, edge at {at}: {before:?} drawn at {after:?}");
+            // Two units along the x axis, ten pixels a point. A coarse pixel is ten of these too.
+            let place = before + craft_geom::Vec2::new(axes[0], axes[1]) * 20.0;
+            assert!(after.distance(place) < 1.0, "{axes:?}, edge at {at}: drawn at {after:?}, not {place:?}");
             assert!((drawn / area - 1.0).abs() < 0.05, "{axes:?}, edge at {at}: {area} pixels drawn as {drawn}");
         }
     }
