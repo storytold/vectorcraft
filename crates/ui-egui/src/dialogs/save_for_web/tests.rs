@@ -78,14 +78,15 @@ pub(super) fn set(app: &mut VectorcraftApp, key: &str, value: Value) {
     host(app).with(|h| h.set_json_field(&ctx, id, key, value)).unwrap();
 }
 
+/// The dialog's options and its colour table give every setting the engine has: Save and Done lose none.
 #[test]
-fn visible_dialog_options_take_precedence_over_remembered_engine_values() {
-    let options = SaveForWebOptions::default();
-    let shown = serde_json::to_value(&options).unwrap();
-    let kept = json!({"dither": "noise", "engineOnlyOption": true});
-    let settings = settings_of(&options, &Value::Null, &kept, None);
-    assert_eq!(settings["dither"], shown["dither"]);
-    assert_eq!(settings["engineOnlyOption"], kept["engineOnlyOption"]);
+fn the_dialog_gives_every_engine_setting() {
+    let engine = WebSettings { include_artboard_fill: false, ..WebSettings::default() };
+    let given = settings_of(&options_of(&engine, None), &serde_json::to_value(&engine.color_table).unwrap(), None);
+    let settings = engine.to_json();
+    let missing: Vec<&String> = settings.as_object().unwrap().keys().filter(|key| given.get(key.as_str()).is_none()).collect();
+    assert_eq!(missing, Vec::<&String>::new(), "missing from {given}");
+    assert_eq!(given["includeArtboardFill"], false, "the value is the engine's, not the dialog's default");
 }
 
 /// One frame of the host and the pump; returns what the frame asked the platform to open.
@@ -482,7 +483,7 @@ fn save_keeps_the_remembered_transparency_dither() {
 }
 
 /// The panes and the saved file show the artboard's background color, and the remembered
-/// `includeArtboardFill: false`, which the dialog has no field for, leaves it out of both.
+/// `includeArtboardFill: false` leaves it out of both.
 #[test]
 fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
     let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill");
@@ -502,6 +503,158 @@ fn the_panes_and_the_file_follow_the_remembered_artboard_fill() {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(app.session.last_web_settings().include_artboard_fill, include, "remembered");
     }
+}
+
+/// Include Artboard Fill, under Clip to Artboard, opens on the remembered value and Done remembers
+/// the one it shows. It is disabled while Clip to Artboard is off, and keeps its value.
+#[test]
+fn the_include_artboard_fill_checkbox_sets_the_remembered_value() {
+    use craft::behavior::Mixed;
+
+    const FILL: &str = "Include Artboard Fill";
+    const CLIP: &str = "Clip to Artboard";
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-checkbox");
+    let (app, _) = app(&dir, false);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(1400.0, 1000.0));
+    panel.app().run("webExport.settings", json!({"format": "png24", "includeArtboardFill": true})).unwrap();
+    panel.app().run("file.saveForWeb", json!({})).unwrap();
+    panel.frame();
+    panel.reveal(FILL);
+    assert_eq!(panel.toggled(FILL), Some(Mixed::Same(true)), "the remembered value");
+    panel.click(FILL);
+    assert_eq!(panel.toggled(FILL), Some(Mixed::Same(false)));
+    assert_eq!(fields(&panel.app())["includeArtboardFill"], false);
+    panel.click(CLIP);
+    assert!(!panel.enabled(FILL), "the art's own bounds have no artboard");
+    panel.click(CLIP);
+    assert!(panel.enabled(FILL));
+    assert_eq!(panel.toggled(FILL), Some(Mixed::Same(false)), "Clip to Artboard keeps the value");
+    panel.click("Done");
+    panel.frame();
+    assert!(!is_open(&panel.app()), "Done closes the dialog");
+    assert!(!panel.app().session.last_web_settings().include_artboard_fill, "remembered");
+}
+
+/// The Original view asks for no encodes, and its picture still follows Include Artboard Fill.
+#[test]
+fn the_original_view_follows_the_artboard_fill() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-original");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    app.run("webExport.settings", json!({"format": "png24", "includeArtboardFill": true})).unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "view", json!("original"));
+    settle(&mut app);
+    for (include, corner) in [(false, [0, 0, 0, 0]), (true, [0, 0, 255, 255])] {
+        set(&mut app, "includeArtboardFill", json!(include));
+        settle(&mut app);
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        assert_eq!(render.as_ref().unwrap().rgba[..4], corner, "includeArtboardFill {include}");
+        assert!(app.web_export.original.is_some(), "the Original pane has the new picture");
+    }
+}
+
+/// A preset picked in the dialog puts its own artboard fill and transparency dither in the panes, the
+/// saved file and the remembered settings: the file is the one `document.exportForWeb` writes with
+/// the preset.
+#[test]
+fn a_picked_preset_exports_its_artboard_fill_and_transparency_dither() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-preset");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    app.run("webExport.settings", json!({"format": "gif", "transparencyDither": "none", "includeArtboardFill": true})).unwrap();
+    app.run(
+        "webExport.presets.save",
+        json!({"name": "No fill", "transparencyDither": "diffusion", "transparencyDitherAmount": 42, "includeArtboardFill": false}),
+    )
+    .unwrap();
+    app.run("file.saveForWeb", json!({})).unwrap();
+    assert_eq!(fields(&app)["includeArtboardFill"], true, "the dialog opens on the remembered value");
+    set(&mut app, "preset", json!("No fill"));
+    let picked = fields(&app);
+    assert_eq!(picked["includeArtboardFill"], false);
+    assert_eq!(picked["transparencyDither"], "diffusion");
+    assert_eq!(picked["transparencyDitherAmount"], 42);
+    set(&mut app, "view", json!("twoUp"));
+    settle(&mut app);
+    let (_, render) = app.web_export.render.as_ref().unwrap();
+    assert_eq!(render.as_ref().unwrap().rgba[..4], [0, 0, 0, 0], "the panes have no background color");
+    save(&mut app);
+    let written = std::fs::read(dir.join("Untitled-1.gif")).unwrap();
+    let expected = app.session.execute("document.exportForWeb", &json!({"preset": "No fill"})).unwrap();
+    assert_eq!(expected["files"][0]["dataBase64"].as_str().and_then(vectorcraft_format::base64_decode), Some(written));
+    let remembered = app.session.last_web_settings();
+    assert!(!remembered.include_artboard_fill, "remembered");
+    assert_eq!((remembered.transparency_dither.id(), remembered.transparency_dither_amount), ("diffusion", 42));
+}
+
+/// A preset saved without `includeArtboardFill` includes the fill when it is picked, as it does in
+/// `document.exportForWeb`, whatever the dialog holds. `ui.dialog.set` changes the value, alone or in a list.
+#[test]
+fn a_preset_saved_without_the_artboard_fill_setting_includes_the_fill() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-artboard-fill-older-preset");
+    let (mut app, _) = app(&dir, false);
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0000ff"})).unwrap();
+    app.run("webExport.settings", json!({"format": "gif", "includeArtboardFill": false})).unwrap();
+    let older = serde_json::from_value(json!({"name": "Older", "settings": {"format": "png24"}})).unwrap();
+    app.session.prefs.web_export_presets.push(older);
+    app.run("file.saveForWeb", json!({})).unwrap();
+    for (params, include) in [
+        (json!({"field": "includeArtboardFill", "value": true}), true),
+        (json!({"fields": [{"field": "quality", "value": 40}, {"field": "includeArtboardFill", "value": false}]}), false),
+    ] {
+        let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", params);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(fields(&app)["includeArtboardFill"], include);
+    }
+    set(&mut app, "preset", json!("Older"));
+    assert_eq!(fields(&app)["includeArtboardFill"], true);
+    settle(&mut app);
+    save(&mut app);
+    assert_eq!(pixels(dir.join("Untitled-1.png")).get_pixel(0, 0).0, [0, 0, 255, 255], "the file has the background color");
+    assert!(app.session.last_web_settings().include_artboard_fill, "remembered");
+}
+
+/// The panes and the saved file draw pure CMYK black as Appearance of Black › Printing / Exporting
+/// says. A change of that preference while the dialog is open draws the panes and the Original
+/// picture again and drops the Optimize to File Size result.
+#[test]
+fn the_panes_and_the_file_follow_the_black_output_preference() {
+    let dir = vectorcraft_testkit::temp_dir("sfw-black-output");
+    let (mut app, _) = app(&dir, false);
+    app.run("file.new", json!({"width": 60, "height": 40, "colorMode": "cmyk", "name": "Black"})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})).unwrap();
+    app.run("webExport.settings", json!({"format": "png24"})).unwrap();
+    let pane = |app: &VectorcraftApp| {
+        let (_, render) = app.web_export.render.as_ref().unwrap();
+        render.as_ref().unwrap().rgba[..3] == [0, 0, 0]
+    };
+    for (value, rich) in [("accurate", false), ("rich", true)] {
+        app.run("prefs.set", json!({"key": "blackOutput", "value": value})).unwrap();
+        app.run("file.saveForWeb", json!({})).unwrap();
+        set(&mut app, "view", json!("twoUp"));
+        settle(&mut app);
+        assert_eq!(pane(&app), rich, "panes, {value}");
+        save(&mut app);
+        let path = dir.join("Black.png");
+        assert_eq!(pixels(&path).get_pixel(30, 20).0[..3] == [0, 0, 0], rich, "file, {value}");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    app.run("file.saveForWeb", json!({})).unwrap();
+    set(&mut app, "view", json!("twoUp"));
+    settle(&mut app);
+    assert!(pane(&app));
+    app.web_export.optimized = Some(json!({"art": art_key(&app)}));
+    frame(&mut app);
+    assert!(app.web_export.optimized.is_some(), "the result holds for the art it measured");
+    app.run("prefs.set", json!({"key": "blackOutput", "value": "accurate"})).unwrap();
+    frame(&mut app);
+    assert!(!pane(&app), "the open dialog's panes follow the preference");
+    assert!(app.web_export.original.is_some(), "the Original pane has the new picture");
+    assert!(app.web_export.optimized.is_none(), "the size measured with the other black is dropped");
 }
 
 #[test]

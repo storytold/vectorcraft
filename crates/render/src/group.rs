@@ -55,25 +55,17 @@ pub(crate) struct Region {
 /// nested in each other before deeper ones are drawn isolated, once.
 const MAX_TWICE_DRAWN: u32 = 4;
 
+/// Knockout elements drawn once per pass ([`Renderer::draw_knockout`]) that may be nested in each
+/// other before deeper ones are drawn once in all ([`Renderer::knockout_once`]).
+pub(crate) const MAX_KNOCKOUT_PASSES: u32 = 4;
+
 impl Renderer {
     /// Draw a group's content with `draw` and composite it as `c` says. Blending content is drawn
     /// offscreen: over a copy of the backdrop when the group isn't isolated (possible only with
     /// no layer open around it, else it is drawn isolated), from transparency when it is (so
     /// non-isolated groups inside can copy their backdrop).
     pub(crate) fn group(&mut self, ctx: &mut RenderContext, f: &Frame, mut c: Composite, draw: &mut Content) {
-        // An outer no-op boundary must continue omitting the mark through nested blends.
-        // Other boundaries keep the inner blend's reference for artwork inside that group.
-        let editor_reference = if f.blending_editor_marks && f.editor_reference == 0 {
-            f.editor_reference
-        } else {
-            match c.blend {
-                Blend::Normal => f.editor_reference,
-                Blend::Screen | Blend::Lighten | Blend::ColorDodge | Blend::Difference | Blend::Exclusion => 0,
-                Blend::Overlay | Blend::SoftLight | Blend::HardLight => 128,
-                _ => 255,
-            }
-        };
-        let frame = Frame { editor_reference, blending_editor_marks: f.blending_editor_marks || c.blend != Blend::Normal, ..*f };
+        let frame = f.blended(c.blend);
         if f.editor_probe.is_some() && c.editor_marks {
             c.blend = Blend::Normal;
         }
@@ -136,6 +128,16 @@ impl Renderer {
         self.offscreen_live.saturating_add(offscreen_cost(r, isolated)) <= budget
     }
 
+    /// Charge the pixels kept alive by an offscreen drawing and return its cost.
+    fn begin_offscreen(&mut self, ctx: &RenderContext, r: Region, isolated: bool) -> u64 {
+        if self.offscreen_live == 0 {
+            self.offscreen_budget = OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height());
+        }
+        let cost = offscreen_cost(r, isolated);
+        self.offscreen_live = self.offscreen_live.saturating_add(cost);
+        cost
+    }
+
     fn group_offscreen(&mut self, ctx: &mut RenderContext, f: &Frame, c: Composite, r: Region, draw: &mut Content) {
         if f.reject_patch() {
             return;
@@ -147,11 +149,7 @@ impl Renderer {
         let twice = !isolated && blend != Blend::Normal;
         let isolated = isolated || twice && self.twice_drawn >= MAX_TWICE_DRAWN;
         let twice = twice && !isolated;
-        if self.offscreen_live == 0 {
-            self.offscreen_budget = OFFSCREEN_FRAMES * u64::from(ctx.width()) * u64::from(ctx.height());
-        }
-        let cost = offscreen_cost(r, isolated);
-        self.offscreen_live = self.offscreen_live.saturating_add(cost);
+        let cost = self.begin_offscreen(ctx, r, isolated);
         let sub = frame_over(f, r);
         let backdrop = (!isolated).then(|| self.flatten(ctx, r));
         self.twice_drawn += u32::from(twice);
@@ -286,6 +284,20 @@ impl Renderer {
         Node::children_blend(children, &mut |c| self.blends_of(c))
     }
 
+    /// Drop the answers of [`Self::blends_of`] unused for a few frames, however few they are: each
+    /// keeps its container alive. Called once a frame, never for each new answer: a frame can ask
+    /// about thousands of new containers (the copies of a Repeater that moved), and walking the
+    /// kept answers for each of them takes time that grows with the square of their number.
+    pub(crate) fn sweep_blends(&mut self) {
+        #[cfg(test)]
+        {
+            self.blends_swept += self.blends.len();
+        }
+        let g = self.stamp;
+        self.blends.retain(|_, e| g - e.2 <= 3);
+    }
+
+    /// [`Node::blends_through`] of `a`, kept for a container ([`Self::sweep_blends`]).
     fn blends_of(&mut self, a: &Arc<Node>) -> bool {
         if !a.is_container() {
             return a.blends_through();
@@ -298,10 +310,6 @@ impl Renderer {
             return e.1;
         }
         let v = a.blends_through_with(&mut |c| self.blends_of(c));
-        if self.blends.len() > 1024 {
-            let g = self.stamp;
-            self.blends.retain(|_, e| g - e.2 <= 3);
-        }
         self.blends.insert(key, (a.clone(), v, self.stamp));
         v
     }
@@ -355,6 +363,75 @@ impl Renderer {
         ctx.push_layer(None, Some(BlendMode::new(Mix::Normal, Compose::Plus)), None, None, None);
         draw_pixmap(ctx, Arc::new(inside_shape(over, &shape, &below)), (r.x as f64, r.y as f64));
         ctx.pop_layer();
+    }
+
+    /// Draw knockout element `c` as [`Self::knockout_pass`] and [`Self::knockout_over`] do
+    /// together, drawing its content once. Each of those draws the content again, and so everything
+    /// in it, so knockout groups nested in each other cost 2ⁿ or more.
+    ///
+    /// Without a `backdrop`, an element that shows as its knockout shape replaces what is below it
+    /// by that shape's alpha, which is source-over. For the others the shape is drawn offscreen,
+    /// and the element is that picture at its own opacity, mask and blend mode. What blends inside
+    /// `c` (a fill, a stroke, an effect, the art of a symbol, a member of a plain group) blends with
+    /// the art of `c` alone and doesn't reach `backdrop`.
+    #[inline(never)]
+    pub(crate) fn knockout_once(&mut self, ctx: &mut RenderContext, f: &Frame, c: &Arc<Node>, backdrop: Option<&Arc<Pixmap>>) {
+        let (opacity, blend) = if self.outline_for(f, c) { (1.0, Blend::Normal) } else { self.object_composite(f, c) };
+        let mask = c.extras().mask.as_deref().filter(|m| !m.disabled && !f.opts.outline);
+        // Inside a layer a masked object is an isolated group in Normal mode ([`Self::group`]).
+        // Editor visibility probes also composite elements that can hold editor marks in Normal mode.
+        let blend =
+            if mask.is_some() || f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, c) { Blend::Normal } else { blend };
+        let as_shape = c.knockout_shape || opacity >= 1.0 && mask.is_none();
+        if as_shape && backdrop.is_none() {
+            return self.knockout_pass(ctx, f, c, Compose::SrcOver);
+        }
+        let bounds = self.frame_bounds_of(f, c);
+        if f.patch_rejected() {
+            return;
+        }
+        let Some((r, sub)) = area(ctx, f, bounds) else { return };
+        let cost = self.begin_offscreen(ctx, r, backdrop.is_none());
+        let shape = Arc::new(self.offscreen(r, &sub, None, &mut |s, cx, fr| {
+            if as_shape || mask.is_none() {
+                return s.knockout_pass(cx, fr, c, Compose::SrcOver);
+            }
+            // A masked object has no layer around its content: groups in it can copy their backdrop.
+            s.shape_of = Arc::as_ptr(c) as usize;
+            s.draw_arc(cx, fr, c);
+            s.shape_of = 0;
+        }));
+        // `c` itself, still to be composited with `opacity` and its blend mode; `None` draws nothing.
+        let (own, opacity) = match mask {
+            _ if as_shape => (Some(shape.clone()), 1.0),
+            _ if opacity <= 0.0 => (None, 0.0),
+            None => (Some(shape.clone()), opacity),
+            Some(m) => (self.object_mask_values(&sub, m, r.w, r.h).map(|v| Arc::new(apply_mask(Pixmap::clone(&shape), &v))), opacity),
+        };
+        let layer = |ctx: &mut RenderContext, mode: BlendMode, opacity: f32, pm: Arc<Pixmap>, at: (f64, f64)| {
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.push_layer(None, Some(mode), Some(opacity), None, None);
+            draw_pixmap(ctx, pm, at);
+            ctx.pop_layer();
+        };
+        let at = (r.x as f64, r.y as f64);
+        layer(ctx, BlendMode::new(Mix::Normal, Compose::DestOut), 1.0, shape.clone(), at);
+        let plus = BlendMode::new(Mix::Normal, Compose::Plus);
+        match (backdrop, own) {
+            (Some(b), own) => {
+                let whole = (r.x, r.y, r.w, r.h) == (0, 0, b.width(), b.height());
+                let below = if whole { b.clone() } else { Arc::new(cropped(b, r)) };
+                let over = self.offscreen(r, &sub, Some(below.clone()), &mut |_, cx, _| {
+                    if let Some(own) = &own {
+                        layer(cx, blend_mode(blend), opacity, own.clone(), (0.0, 0.0));
+                    }
+                });
+                layer(ctx, plus, 1.0, Arc::new(inside_shape(over, &shape, &below)), at);
+            }
+            (None, Some(own)) => layer(ctx, plus, opacity, own, at),
+            (None, None) => {}
+        }
+        self.offscreen_live = self.offscreen_live.saturating_sub(cost);
     }
 }
 

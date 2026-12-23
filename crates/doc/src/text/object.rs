@@ -4,7 +4,7 @@ use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
 use super::para_style::{JustificationOptions, ParaStyle};
 use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, move_anchors, reverse_from_end};
 use super::tabs_lists::{ListCounts, ParaList};
-use super::{Affine, PathData, Point, Rect, TextObject, TextStyleScale, Vec2};
+use super::{Affine, Paint, PathData, Point, Rect, TextObject, TextStyleScale, Vec2};
 
 impl TextObject {
     /// None for collapsed or unrepresentable transforms, whose type dimensions cannot
@@ -61,7 +61,8 @@ impl TextObject {
     /// Bakes the object's scale ([`style_scale`]) into character attributes and removes that
     /// scale from `xf`, so panels show document-point sizes without a separate transform factor.
     /// Returns `false` when there is nothing to bake (identity scale or an unrepresentable
-    /// transform or contour distance).
+    /// transform or contour distance). Pattern tiles, placed gradients and strokes on characters
+    /// keep the size they are drawn at.
     ///
     /// Type on a path bakes only the uniform part of the scale (the vertical one) and keeps any
     /// stretch in `xf`: its brackets and glyphs sit at fractions of the path's length, which a
@@ -86,13 +87,22 @@ impl TextObject {
         if (scale.points - 1.0).abs() <= 1e-12 && (scale.horizontal - 1.0).abs() <= 1e-12 {
             return Ok(false);
         }
+        // Character paints and strokes, an area's frame and a path type's path are drawn through
+        // `xf`: give them the scale `xf` loses, so they look the same, and the frame (and so the
+        // line breaks) and the path stay where they were.
+        let grow = Affine::scale_non_uniform(sx, sy);
+        // One weight can't follow an uneven scale: it takes the mean, `Scaling::factor` of `grow`,
+        // written so that an even scale stays exact and `sx * sy` can't overflow.
+        let stroke_scale = sy * (sx / sy).sqrt();
         let mut baked = Vec::with_capacity(self.runs.len());
         for run in &self.runs {
             let Some(mut style) = Self::scaled_char_style(&run.style, scale) else { return Ok(false) };
             scale_contour(&mut style.fill, sx, sy)?;
-            let contour_stroke = if style.has_stroke() { scale_contour(&mut style.stroke, sx, sy)? } else { false };
-            // The contour follows the local stroke outline, so scale its width and dashes with its distance.
-            let stroke_scale = if contour_stroke { sy } else { 1.0 / sy };
+            if style.has_stroke() {
+                scale_contour(&mut style.stroke, sx, sy)?;
+            }
+            transform_placed_paint(&mut style.fill, grow);
+            transform_placed_paint(&mut style.stroke, grow);
             style.stroke_width *= stroke_scale;
             if let Some(dash) = &mut style.stroke_dash {
                 dash.scale(stroke_scale);
@@ -103,9 +113,6 @@ impl TextObject {
             run.style = style;
         }
         self.xf *= Affine::scale_non_uniform(1.0 / sx, 1.0 / sy);
-        // An area's frame and a path type's path are drawn through `xf` too: give them the scale
-        // `xf` loses, so the frame (and so the line breaks) and the path stay where they were.
-        let grow = Affine::scale_non_uniform(sx, sy);
         match &mut self.kind {
             TextKind::Area { frame } => frame.transform(grow),
             TextKind::OnPath { path, .. } => path.transform(grow),
@@ -828,12 +835,24 @@ impl crate::Document {
     }
 }
 
+/// Map a pattern's tiles or a placed gradient through `a`. A gradient fitted to the type stays
+/// fitted, and a contour gradient's distance stays as it is ([`scale_contour`]). Under an uneven
+/// `a` a conic, diamond or freeform gradient takes the nearest placement, as an object's own paints
+/// do ([`crate::Appearance::transform_gradients`]).
+fn transform_placed_paint(paint: &mut Paint, a: Affine) {
+    match paint {
+        Paint::Gradient(g) => g.transform(a),
+        Paint::Pattern { xf, .. } => *xf = a * *xf,
+        Paint::None | Paint::Solid { .. } => {}
+    }
+}
+
 /// A distance remains uniform only when the scale taken out of the transform is uniform.
-fn scale_contour(paint: &mut crate::color::Paint, sx: f64, sy: f64) -> Result<bool, &'static str> {
-    let crate::color::Paint::Gradient(g) = paint else { return Ok(false) };
-    let Some(mut contour) = g.contour() else { return Ok(false) };
+fn scale_contour(paint: &mut Paint, sx: f64, sy: f64) -> Result<(), &'static str> {
+    let Paint::Gradient(g) = paint else { return Ok(()) };
+    let Some(mut contour) = g.contour() else { return Ok(()) };
     if g.has_only_transparent_stops() {
-        return Ok(false);
+        return Ok(());
     }
     if (sx / sy - 1.0).abs() > 1e-12 {
         return Err("Uneven scaling would change the appearance of a character contour.");
@@ -846,7 +865,7 @@ fn scale_contour(paint: &mut crate::color::Paint, sx: f64, sy: f64) -> Result<bo
         return Err("The scaled character contour distance would be outside the supported range.");
     }
     g.contour = Some(contour);
-    Ok(true)
+    Ok(())
 }
 
 /// `path.transformed(xf).bounds()`, measured segment by segment without copying the path. As there, a

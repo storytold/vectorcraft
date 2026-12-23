@@ -2,10 +2,11 @@
 //! defaults in `data-vectorcraft-mask`, and import restores them and the original mask art (without
 //! the backdrop rectangle and inverting filter that draw the options in SVG).
 
-use craft_geom::{Rect, shapes};
+use craft_geom::{Point, Rect, shapes};
 use craft_svg::tree::draw::resvg;
+use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, OpacityMask};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, OpacityMask, TextKind, TextObject};
 use vectorcraft_svg::{ExportOptions, export, import_with_report};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
@@ -56,6 +57,107 @@ fn an_inverted_unclipped_mask_round_trips() {
     }
 }
 
+/// A clip group whose clipping path `clip` has a mask, whose art is a clip group like it, and so
+/// on for `levels` clipping paths. The art of the innermost mask is a white rectangle.
+fn nested_clip_masks(d: &mut Document, clip: &Node, levels: usize) -> Node {
+    let white = |d: &mut Document| {
+        let fill = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 80.0)), fill)
+    };
+    let mut art = white(d);
+    for _ in 0..levels {
+        let mut masked = clip.clone().with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        masked.id = d.alloc_id();
+        let content = white(d);
+        art = Node::group(d.alloc_id(), vec![masked.into(), content.into()]);
+        art.set_clips(true);
+    }
+    art
+}
+
+/// The painted parts of a clipping path (its fill and its stroke, and the frame of area type) use
+/// one `<mask>`, so masks nested through painted clipping paths are written once each.
+#[test]
+fn masks_nested_through_painted_clipping_paths_are_written_once_each() {
+    let square = shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0));
+    let fill_and_stroke = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 10.0);
+    let path = Node::path(NodeId(0), square.clone(), fill_and_stroke.clone());
+    let mut type_ = TextObject::point(Point::ZERO, "HI", CharStyle::default());
+    type_.kind = TextKind::Area { frame: square };
+    type_.type_path_paint = Some(Box::new(fill_and_stroke));
+    for run in &mut type_.runs {
+        run.style.fill = Paint::solid(Color::WHITE);
+        run.style.stroke = Paint::solid(Color::BLACK);
+        run.style.stroke_width = 1.0;
+    }
+    let type_ = Node::new(NodeId(0), NodeKind::Text(Box::new(type_)));
+    for (what, clip, parts) in [("path", path, 2), ("type", type_, 3)] {
+        for levels in 1..=4 {
+            let mut d = Document::new(100.0, 100.0);
+            let art = nested_clip_masks(&mut d, &clip, levels);
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, art).unwrap();
+            let s = export(&d, &ExportOptions::default());
+            assert_eq!(s.matches("<mask ").count(), levels, "{what}, {levels} levels: {s}");
+            assert_eq!(s.matches("mask=\"url(").count(), parts * levels, "{what}, {levels} levels: {s}");
+        }
+    }
+}
+
+/// The region of the mask that the parts of a clipping path use covers every part: the stroke
+/// paints 5 past the path, and the region is at least 2 larger than that on each side.
+#[test]
+fn the_mask_of_a_clipping_path_covers_its_fill_and_its_stroke() {
+    let mut d = Document::new(100.0, 100.0);
+    let fill_and_stroke = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 10.0);
+    let clip = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), fill_and_stroke);
+    let art = nested_clip_masks(&mut d, &clip, 1);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, art).unwrap();
+    let s = export(&d, &ExportOptions::default());
+    let [x, y, w, h] = mask_region(&s);
+    assert!(x <= 13.0 && y <= 13.0 && x + w >= 87.0 && y + h >= 87.0, "{:?}: {s}", [x, y, w, h]);
+}
+
+/// The `x`, `y`, `width` and `height` of the one `<mask>` in `svg`.
+fn mask_region(svg: &str) -> [f64; 4] {
+    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let regions: Vec<[f64; 4]> = xml
+        .descendants()
+        .filter(|n| n.has_tag_name("mask"))
+        .map(|n| ["x", "y", "width", "height"].map(|a| n.attribute(a).and_then(|v| v.parse().ok()).unwrap_or(f64::NAN)))
+        .collect();
+    let [region] = regions[..] else { panic!("one mask: {svg}") };
+    region
+}
+
+/// The region of the mask that area type and its painted frame use is a large one, since a reader
+/// can set the type wider than it measures. It also covers the frame and the type past the edge of
+/// that region: the frame's stroke paints 10 past the type's box.
+#[test]
+fn the_mask_of_area_type_covers_a_frame_far_from_the_origin() {
+    let fill = |color| Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+    let bounds = Rect::new(150_000.0, 20.0, 150_060.0, 80.0);
+    for (painted_frame, right) in [(true, bounds.x1 + 10.0), (false, bounds.x1)] {
+        let mut d = Document::new(200_000.0, 100.0);
+        let mut type_ = TextObject::point(Point::ZERO, "HI", CharStyle::default());
+        type_.kind = TextKind::Area { frame: shapes::rectangle(bounds) };
+        type_.type_path_paint = painted_frame.then(|| Box::new(Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0)));
+        let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 50.0, 80.0)), fill(Color::WHITE));
+        let clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(type_))).with_mask(Some(Box::new(OpacityMask::new(art, true))));
+        let content = Node::path(d.alloc_id(), shapes::rectangle(bounds), fill(Color::WHITE));
+        let mut group = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+        group.set_clips(true);
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, group).unwrap();
+        let s = export(&d, &ExportOptions::default());
+        let [x, y, w, h] = mask_region(&s);
+        let what = format!("painted frame {painted_frame}: {:?}: {s}", [x, y, w, h]);
+        assert!(x <= -100_000.0 && y <= -100_000.0 && y + h >= 100_000.0, "{what}");
+        assert!(x + w >= right, "{what}");
+    }
+}
+
 /// Mask art that reaches past the masked object comes back whole: the mask's region covers the art
 /// as well as the object, so import does not clip the art to the region.
 #[test]
@@ -96,6 +198,41 @@ fn resvg_render(svg: &str, w: u32, h: u32) -> Image {
     pm.fill(resvg::tiny_skia::Color::WHITE);
     resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pm.as_mut());
     Image { width: w, height: h, rgba: pm.data().to_vec() }
+}
+
+/// A symbol with 9-slice guides is written as its placed art, so squeezing an instance one way makes
+/// a corner in it sharper and an Art brush runs to a longer point there than in the symbol. The
+/// region of an opacity mask on the instance holds that point, past the mask's own art.
+#[test]
+fn a_mask_on_a_squeezed_9_slice_symbol_covers_its_brushs_point() {
+    use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization};
+
+    let mut d = Document::new(200.0, 100.0);
+    let bar =
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 20.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let kind = BrushKind::Art(ArtBrush { art: bar, scale: ArtScale::Stretch, colorization: Colorization::None, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Bar".into(), kind }]);
+    // A right angle that points right. The guides sit 6 pt in from the top and bottom and keep those
+    // strips as they are, so the rest is 0.15 times as tall and the corner turns by 163°: the 20 pt
+    // bar's edges, which meet 14 pt from the corner in the symbol, then meet 67 pt from it.
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    appearance.stroke_mut().unwrap().brush = Some("Bar".into());
+    let angle = craft_geom::SubPath::polyline(&[(-60.0, -60.0), (0.0, 0.0), (-60.0, 60.0)].map(Point::from), false);
+    let art = Node::path(d.alloc_id(), craft_geom::PathData::single(angle), appearance);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Angle".into(), art: std::sync::Arc::new(art) });
+    d.set_symbol_nine_slice("Angle", vectorcraft_doc::SymbolNineSlice::new(0.05, 0.05, 0.05, 0.05));
+    let xf = craft_geom::Affine::translate((80.0, 50.0)) * craft_geom::Affine::scale_non_uniform(1.0, 0.235);
+    let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Angle".into(), xf });
+    let white = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+    // The mask does not clip, so the object shows whole outside this small rectangle.
+    let mask = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(30.0, 45.0, 50.0, 55.0)), white);
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    d.insert(d.default_layer(), 0, n).unwrap();
+    let svg = export(&d, &ExportOptions::default());
+    let near_the_tip = (141, 50);
+    for (name, image) in [("canvas", render_artboard(&d)), ("svg", resvg_render(&svg, 200, 100))] {
+        assert!(image.over_white(near_the_tip.0, near_the_tip.1)[0] < 100, "{name}: the point is drawn: {svg}");
+    }
 }
 
 #[test]

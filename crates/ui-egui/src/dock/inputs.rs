@@ -181,6 +181,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 vectorcraft_color::cms::working_settings(),
                 vectorcraft_color::cms::profiles_generation(),
                 app.host.files().can_pick(),
+                app.hover_doc,
             ),
         ),
         "stroke" => {
@@ -226,7 +227,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                 alignment(app),
                 transform(app),
                 (ui.view.snap_to_point, ui.view.snap_to_grid, ui.view.rulers, ui.view.grid, ui.view.guides, ui.view.smart_guides),
-                prefs.keyboard_increment,
+                (prefs.keyboard_increment, prefs.hide_properties_snap_options),
                 ui.open_panel.clone(),
                 ui.paint_popover,
                 (
@@ -237,6 +238,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
                     prefs.override_char_color,
                     prefs.fade_region_outside_artboard,
                     prefs.artboard_update_while_dragging,
+                    (session.tool_id() == "eyedropper").then_some(prefs.eyedropper),
                 ),
                 (character(app, ctx), stroke_profiles(app, ctx), length_format(app)),
                 (file_capabilities(app), crate::place::selection_can_edit_original(app)),
@@ -277,7 +279,7 @@ pub(super) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
             .is_some_and(|doc| doc.saving.is_some() && (doc.reveal_save.0 || doc.reveal_save.1)),
         "character" => app.character_focus.is_some() || (ui.snap_to_glyph_options && ui.snap_to_glyph_reveal),
         "gradient" => panels::gradient::memo_pending(app),
-        "separations" => ui.color_settings_scroll,
+        "separations" => ui.color_settings_scroll || panels::separations::ink_readout_pending(app, ctx),
         "transform" => panels::transform::memo_pending(app, ctx),
         "properties" => {
             ui.properties_panel.memo_pending()

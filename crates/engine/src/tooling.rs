@@ -32,6 +32,7 @@ pub(crate) struct HoverKey {
     last_tools: (Option<&'static str>, Option<&'static str>),
     ctrl_click_selects_behind: bool,
     object_selection_by_path_only: bool,
+    select_blends_and_envelopes_by_art: bool,
     select_inside_unfilled_shapes: bool,
     type_selection_by_path_only: bool,
     selection_tolerance: f64,
@@ -465,6 +466,7 @@ impl Session {
             last_tools: (self.last_selection_tool, self.last_part_selection_tool),
             ctrl_click_selects_behind: p.ctrl_click_selects_behind,
             object_selection_by_path_only: p.object_selection_by_path_only,
+            select_blends_and_envelopes_by_art: p.select_blends_and_envelopes_by_art,
             select_inside_unfilled_shapes: p.select_inside_unfilled_shapes,
             type_selection_by_path_only: p.type_selection_by_path_only,
             selection_tolerance: p.selection_tolerance,
@@ -811,6 +813,11 @@ impl Session {
             paint: &self.paint,
             outline: view.outline,
             smart_guides,
+            snap_size_reference: if allow_snapping && self.prefs.snap_to_size_reference && !view.pixel_preview {
+                st.snap_size_reference
+            } else {
+                None
+            },
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
             hide_templates: view.hide_templates,
@@ -838,6 +845,7 @@ impl Session {
             raster_sample: self.prefs.eyedropper.sample_size,
             preview_bounds: self.prefs.use_preview_bounds,
             scale_strokes: self.prefs.scale_strokes,
+            scale_symbol_art_strokes: self.prefs.scale_symbol_art_strokes,
             glyph_bounds: self.prefs.type_glyph_bounds,
             preview_memo: Some(&self.preview_memo),
             unit,
@@ -861,6 +869,7 @@ impl Session {
             anchor_size: self.prefs.anchor_size,
             theme_handle_side: view.theme_handle_side,
             path_only: self.prefs.object_selection_by_path_only,
+            painted_live_art_only: self.prefs.select_blends_and_envelopes_by_art,
             unfilled_interiors: self.prefs.select_inside_unfilled_shapes,
             type_path_only: self.prefs.type_selection_by_path_only,
             double_click_isolate: self.prefs.double_click_to_isolate,
@@ -891,6 +900,17 @@ impl Session {
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
             rotation_level_guides: self.prefs.rotation_level_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
+            snap_scope: vectorcraft_tools::guides::SnapScope {
+                // Pattern, opacity mask and symbol editing draw on a layer of their own, which may
+                // lie off every artboard: the artboard limit leaves them alone.
+                artboard: (self.prefs.snap_active_artboard_only
+                    && view.artboard < st.doc.artboards.len()
+                    && st.doc.pattern_edit.is_none()
+                    && st.doc.mask_edit.is_none()
+                    && st.doc.symbol_edit.is_none())
+                .then_some(view.artboard),
+                isolated: if self.prefs.snap_isolated_group_only { vectorcraft_tools::ordinary_isolation(&st.doc, st.isolation) } else { None },
+            },
             force_snap_to_grid: self.prefs.force_snap_to_grid,
             prefer_snap_targets_over_grid: self.prefs.prefer_snap_targets_over_grid,
             snapping_tolerance: self.prefs.snapping_tolerance,
@@ -2884,6 +2904,7 @@ impl Session {
             it.preview_warn_on_snap = false;
             it.preview_queued = true;
             it.clear_preview_commands();
+            it.repeater_last = None;
             crate::deselect_hidden(&menu, &st.doc, &mut st.selection);
             st.restore_isolation(isolation, &undone, isolation_changes);
             crate::cmd::globaledit::follow_history(st);
@@ -2991,6 +3012,7 @@ impl Session {
                 it.preview_warn_on_snap,
                 it.text_place,
                 it.text_place_on_baseline.clone(),
+                it.repeater_last.clone(),
             );
             (st.doc.clone(), st.selection.clone(), st.isolation, st.revision, self.pending_paint.clone(), interaction_fields)
         };
@@ -3025,6 +3047,7 @@ impl Session {
                 it.preview_warn_on_snap = interaction_fields.7;
                 it.text_place = interaction_fields.8;
                 it.text_place_on_baseline = interaction_fields.9;
+                it.repeater_last = interaction_fields.10;
             }
             let uid = st.uid;
             self.restore_interaction_mesh_picks(uid);

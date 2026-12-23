@@ -114,11 +114,13 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let in_units = |r: Option<Rect>, k: f64| k.is_finite() && k > 1.0 && fits(r, k) && !fits(r, 1.0);
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let (mut doc, notes) = build_from(structure, data, None, Page::Artboard, false, false, 1.0)?;
+    let (mut doc, notes) =
+        build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false)?;
     if let Some(k) = scale {
         // The graphic styles read from the file are drawn in its units too.
         scale_read_document(&mut doc, k, styles, own_size);
     }
+    clear_compact_masks(&mut doc);
     Ok((doc, notes))
 }
 
@@ -135,7 +137,7 @@ pub(super) type Built = Result<(Document, Vec<String>), String>;
 /// [`build_from`] with the page. `text` keeps what was read of the text of `data` for the check and
 /// the build, and for any later build of `data`.
 pub(super) fn build_without_page(
-    structure: Structure,
+    structure: Box<Structure>,
     data: &[u8],
     pages: &[(f64, f64)],
     unit: f64,
@@ -143,16 +145,18 @@ pub(super) fn build_without_page(
     fonts: Option<&PageFonts>,
 ) -> Result<Built, Box<Structure>> {
     let Some(scale) = alone_scale(&structure, data, pages, unit, text) else {
-        return Err(Box::new(structure));
+        return Err(structure);
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text).map(|(mut doc, notes)| {
-        if scale != 1.0 {
-            // The graphic styles read from the file are drawn in its units too.
-            scale_read_document(&mut doc, scale, styles, own_size);
-        }
-        (doc, notes)
-    });
+    let built =
+        build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false).map(|(mut doc, notes)| {
+            if scale != 1.0 {
+                // The graphic styles read from the file are drawn in its units too.
+                scale_read_document(&mut doc, scale, styles, own_size);
+            }
+            clear_compact_masks(&mut doc);
+            (doc, notes)
+        });
     Ok(built)
 }
 
@@ -336,7 +340,7 @@ fn compared_page_rect(
 
 /// [`build`] from `structure`, the editing copy `data` already read.
 pub(super) fn build_from(
-    structure: Structure,
+    structure: Box<Structure>,
     data: &[u8],
     visible: Option<&Document>,
     page: Page,
@@ -344,7 +348,12 @@ pub(super) fn build_from(
     trust: bool,
     unit: f64,
 ) -> Result<(Document, Vec<String>), String> {
-    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default())
+    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false).map(
+        |(mut doc, notes)| {
+            clear_compact_masks(&mut doc);
+            (doc, notes)
+        },
+    )
 }
 
 /// Report page sizes in points and their ratio when both dimensions are proportional.
@@ -421,10 +430,13 @@ impl<'a> SlotFonts<'a> {
 /// them ([`held_back`]), whether or not the layers are then used, and however. The text of `data`
 /// is taken from `text`, and read into it when it doesn't have it yet. Its type in fonts that
 /// aren't available is set in the fonts `fonts` keeps for them, or else in those the page
-/// `visible` carries (see [`SlotFonts::make`]).
+/// `visible` carries (see [`SlotFonts::make`]). `page_inks` is set when the page's notes on mixed
+/// inks can hold for the document: some of it is the page's type or art, the layers' own art
+/// loses inks that its colors mix ([`Structure::mixed_inks`]), or a placed file shows only its
+/// preview, which may lack mixed inks.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_weighing(
-    structure: Structure,
+    structure: Box<Structure>,
     data: &[u8],
     visible: Option<&Document>,
     fonts: Option<&PageFonts>,
@@ -434,6 +446,7 @@ pub(super) fn build_weighing(
     unit: f64,
     free: &mut Option<Vec<usize>>,
     text: &mut ReadText,
+    page_inks: &mut bool,
 ) -> Result<(Document, Vec<String>), String> {
     let Structure {
         mut doc,
@@ -463,8 +476,10 @@ pub(super) fn build_weighing(
         bindings,
         bindings_skipped,
         warped_type,
+        mixed_inks,
         mut warnings,
-    } = structure;
+    } = *structure;
+    *page_inks |= mixed_inks;
     let mut restyled = left_out_of_comparisons(page, restyled, placeholders);
     // Editing data in the units of the page's user space ([`in_units`]), or at its declared large
     // canvas scale ([`page_scale`]), is compared with the page scaled down to those units, and the
@@ -476,11 +491,11 @@ pub(super) fn build_weighing(
     let scaled = page_scale(board, art, visible.filter(|_| !page.of_art()), unit, canvas_scale);
     let unit = scaled.unwrap_or(unit);
     let small = visible.filter(|_| scaled.is_some()).map(|v| {
-        let mut v = v.clone();
+        let mut v = Box::new(v.clone());
         scale_document(&mut v, 1.0 / unit, false);
         v
     });
-    let visible = small.as_ref().or(visible);
+    let visible = small.as_deref().or(visible);
     let (mut shown, mut hidden) = (vec![], vec![]);
     // The glyphs the page kept as outlines that no text object of it takes in, one by one.
     let mut lone: Vec<Vec<Arc<Node>>> = vec![];
@@ -638,6 +653,7 @@ pub(super) fn build_weighing(
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
     let (mut content, reflow, flowed_paths) =
         slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances), &mut notes, made)?;
+    *page_inks |= content.iter().any(|c| matches!(c, Content::Page(parts) if !parts.is_empty()));
     // Where the symbols' instances draw the page's type and no layer slot shows, the page's type is
     // all laid out again too (`symbol_shown` is empty while a layer slot shows).
     let reflow = reflow || !symbol_shown.is_empty();
@@ -676,6 +692,7 @@ pub(super) fn build_weighing(
         if !unread_type.iter().all(all_copied) || shown.iter().chain(&symbol_shown).any(all_copied) {
             return Err("the page's type in an unread object's box isn't in its page art".into());
         }
+        *page_inks = true;
         notes.push(format!("{}: they came in as the page's art", kinds.join(", ")));
     }
     // The frames still threaded: a blank story's frame an unread object left alone isn't.
@@ -744,7 +761,7 @@ pub(super) fn build_weighing(
                     });
                     match closer {
                         Some((other, unseen, note)) => {
-                            doc = other;
+                            doc = *other;
                             notes.extend(unseen_note(unseen).into_iter().chain(note));
                         }
                         None => notes.extend(unseen_note(unseen).into_iter().chain(note)),
@@ -756,7 +773,7 @@ pub(super) fn build_weighing(
                     (compare(&frame, &mut view, &other, reflow), other, unseen)
                 }) {
                     Some((Ok(note), other, unseen)) => {
-                        doc = other;
+                        doc = *other;
                         notes.extend(unseen_note(unseen).into_iter().chain(note));
                     }
                     other => match drawn_or_trusted(&frame, &mut view, &mut doc, &envelopes_drawn, &notes, unseen, trust, why, reflow) {
@@ -771,14 +788,16 @@ pub(super) fn build_weighing(
                         // page's art (an object that holds type isn't replaced), every envelope of type
                         // keeps its drawn art, and that is tried again.
                         Err(why) => {
-                            let other = other.map(|(_, other, unseen)| (other, unseen));
-                            let layers = Placements { doc: &doc, unseen, other: other.as_ref(), drawn: &envelopes_drawn, places: &places };
+                            let other = other.as_ref().map(|(_, other, unseen)| (&**other, *unseen));
+                            let layers = Placements { doc: &doc, unseen, other, drawn: &envelopes_drawn, places: &places };
                             shown.extend(symbol_shown);
                             let found = keep_differing_typed(&frame, &mut view, &layers, &threaded_frames, &shown, reflow, free);
                             let Some((kept, unseen, kept_notes, typed)) = found else {
                                 return Err(why);
                             };
-                            doc = kept;
+                            doc = *kept;
+                            // A placement that only had envelopes' drawn art put back holds no page art.
+                            *page_inks |= kept_notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY));
                             let typed = typed.then(|| ai::ENVELOPE_TYPE_DRAWN.to_string()).filter(|n| !notes.contains(n));
                             notes.extend(typed.into_iter().chain(unseen_note(unseen)).chain(kept_notes));
                         }
@@ -790,8 +809,11 @@ pub(super) fn build_weighing(
     }
     doc.limit_depth_noting(&mut notes);
     bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
-    if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
-        notes.push(ai::LINKED_PREVIEWS.to_string());
+    if placed_documents(&mut doc, &placed_pages, &placed_eps) {
+        *page_inks = true;
+        if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
+            notes.push(ai::LINKED_PREVIEWS.to_string());
+        }
     }
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
@@ -1645,7 +1667,7 @@ fn free_places(places: &[(NodeId, usize)], held: &BTreeSet<NodeId>) -> Vec<usize
 struct Placements<'a> {
     doc: &'a Document,
     unseen: usize,
-    other: Option<&'a (Document, usize)>,
+    other: Option<(&'a Document, usize)>,
     drawn: &'a [(NodeId, Vec<Node>, &'a str)],
     places: &'a [(NodeId, usize)],
 }
@@ -1669,7 +1691,7 @@ fn keep_differing_typed(
     shown: &[Vec<Arc<Node>>],
     reflow: bool,
     free: &mut Option<Vec<usize>>,
-) -> Option<(Document, usize, Vec<String>, bool)> {
+) -> Option<(Box<Document>, usize, Vec<String>, bool)> {
     let held = held_back(frame, view, layers.doc, layers.drawn, reflow);
     *free = Some(free_places(layers.places, &held));
     let held_other = layers.other.map(|(other, _)| held_back(frame, view, other, layers.drawn, reflow));
@@ -1687,14 +1709,14 @@ fn keep_differing_typed(
         let other = layers.other.map(|(other, unseen)| {
             let (mut other, held) = (other.clone(), held_other.as_ref().unwrap_or(&held));
             let typed = (type_drawn(&mut other, layers.drawn, held), held.len() < all.len());
-            (other, *unseen, typed)
+            (other, unseen, typed)
         });
         let placements = closer_first(frame, view, (base, layers.unseen, typed), other, reflow);
         placements.into_iter().find_map(|(base, unseen, (typed, some))| {
             if some && let Ok(notes) = compare(frame, view, &base, reflow) {
-                return Some((base, unseen, notes, typed));
+                return Some((Box::new(base), unseen, notes, typed));
             }
-            keep_differing(&base, frame, view, threaded_frames, shown, reflow).map(|(kept, notes)| (kept, unseen, notes, typed))
+            keep_differing(&base, frame, view, threaded_frames, shown, reflow).map(|(kept, notes)| (Box::new(kept), unseen, notes, typed))
         })
     })
 }
@@ -2068,11 +2090,12 @@ fn type_drawn(doc: &mut Document, drawn: &[(NodeId, Vec<Node>, &str)], held: &BT
 /// `doc` with the placed files `placed` lists at their other placement (see
 /// [`ai::Structure::placed_elsewhere`]): each image's transform followed by its move. `None` when
 /// no listed image survives replacement.
-fn elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Document> {
+#[inline(never)]
+fn elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Box<Document>> {
     if placed.is_empty() {
         return None;
     }
-    let mut doc = doc.clone();
+    let mut doc = Box::new(doc.clone());
     let mut moved = false;
     for (id, shift) in placed {
         if let Some(NodeKind::Image(im)) = doc.node_mut(*id).map(|n| &mut n.kind) {
@@ -2411,11 +2434,12 @@ fn document_scaling() -> Scaling {
 /// layers and its symbols ([`scale_symbols`]).
 fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) {
     scale_document(doc, k, styles);
-    if !own_size {
-        let a = Affine::scale(k);
+    if !own_size || compact_masks_present(doc) {
         for layer in &mut doc.layers {
-            transform_unlinked_masks(Arc::make_mut(layer), a, document_scaling());
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(), own_size);
         }
+    }
+    if !own_size {
         scale_symbols(doc, k);
     }
     relayout_wrapped(doc);
@@ -2447,7 +2471,7 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     for s in symbols {
         let art = Arc::make_mut(&mut s.art);
         art.transform(a, document_scaling());
-        transform_unlinked_masks(art, a, document_scaling());
+        transform_unlinked_masks(art, a, document_scaling(), false);
         scale_wrap_offsets(art, k);
         place_instances_by(&mut s.art, back);
     }
@@ -2456,18 +2480,34 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
 /// The art of the opacity masks in `n` that don't move with their object, which
 /// [`Node::transform`] leaves where it is, transformed by `a` with `scaling` as `n` was: a change of
 /// units moves them too.
-fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling) {
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        let linked = m.linked;
-        let art = Arc::make_mut(&mut m.art);
-        if !linked {
+fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_only: bool) {
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        let art = Arc::make_mut(&mut mask.art);
+        let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
+        if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
             art.transform(a, scaling);
         }
-        transform_unlinked_masks(art, a, scaling);
+        transform_unlinked_masks(art, a, scaling, compact_only);
     }
     if let Some(children) = n.children_mut() {
-        for c in children {
-            transform_unlinked_masks(Arc::make_mut(c), a, scaling);
+        for child in children {
+            transform_unlinked_masks(Arc::make_mut(child), a, scaling, compact_only);
+        }
+    }
+}
+
+fn compact_masks_present(doc: &Document) -> bool {
+    let mut found = false;
+    for layer in &doc.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |node| found |= node.extras().compact_unlinked_mask);
+    }
+    found
+}
+
+pub(super) fn clear_compact_masks(doc: &mut Document) {
+    if compact_masks_present(doc) {
+        for layer in &mut doc.layers {
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::IDENTITY, document_scaling(), true);
         }
     }
 }
@@ -4247,8 +4287,7 @@ mod candidate_tests {
         let mut view = PageView::new(&frame);
         assert!(held_back(&frame, &mut view, &doc, &drawn, false).is_empty());
         assert_eq!(held_back(&frame, &mut view, &other, &drawn, false), BTreeSet::from([drawn[0].0]));
-        let other = (other, 0);
-        let layers = Placements { doc: &doc, unseen: 0, other: Some(&other), drawn: &drawn, places: &[(drawn[0].0, 0)] };
+        let layers = Placements { doc: &doc, unseen: 0, other: Some((&other, 0)), drawn: &drawn, places: &[(drawn[0].0, 0)] };
         let mut free = None;
         let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut free);
         assert_eq!(free, Some(vec![0]), "the layers as read don't hold the envelope");
@@ -4297,7 +4336,7 @@ mod candidate_tests {
 
     /// The check and the build of layers that open without the page, each reading the text of the
     /// editing copy afresh, as [`build_without_page`] did before it read it once for both.
-    fn alone_reading_twice(structure: Structure, data: &[u8], pages: &[(f64, f64)]) -> Option<Built> {
+    fn alone_reading_twice(structure: Box<Structure>, data: &[u8], pages: &[(f64, f64)]) -> Option<Built> {
         let scale = alone_scale(&structure, data, pages, 1.0, &mut ReadText::default())?;
         assert_eq!(scale, 1.0);
         Some(build_from(structure, data, None, Page::Artboard, false, false, 1.0))

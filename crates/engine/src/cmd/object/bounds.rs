@@ -1,8 +1,9 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use vectorcraft_doc::hit::placed_within;
+use vectorcraft_doc::AnchorRef;
+use vectorcraft_doc::hit::{HeldKeys, drawn_transforms, placed_within};
 
 use super::align::choice;
 use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_aligned_at};
@@ -11,8 +12,8 @@ use super::transform::{
     TRANSFORM_SWITCHES, about, apply_bounds_transform, check_origin, resize_type_area, scaling, scaling_options, transform_node, transforms_objects,
 };
 use super::{
-    Affine, Document, EngineError, NodeId, OrientedBox, Point, Rect, Result, Scaling, Session, Value, bad, bool_or, check_numbers, check_switches,
-    effects, f64_or, json, point_param, selected_roots_to_transform, snaps_after_edit,
+    Affine, Document, EngineError, Node, NodeId, NodeKind, OrientedBox, PathData, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, bool_or,
+    check_numbers, check_switches, effects, f64_or, json, outermost, point_param, selected_roots_to_transform, snaps_after_edit,
 };
 use crate::cmd::oncanvas::{is_drawn, measured_doc};
 use crate::session::finish_snap_candidate;
@@ -209,7 +210,7 @@ fn snapped_anchor_box(s: &Session, p: &Value, xf: Affine, required_partners: Opt
     if xf != Affine::IDENTITY {
         crate::cmd::path::transform_selected(Arc::make_mut(&mut after), &st.selection, &mut selection, &Default::default(), xf, sc, interpolate)
             .ok()?;
-        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners).ok()? {
+        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
     } else if required_partners.is_some() {
@@ -237,6 +238,93 @@ fn pixel_aligned_art(st: &crate::DocState, paths: &HashMap<NodeId, Vec<usize>>) 
         d.index_paths(ge.members.iter().map(|&(id, _)| id)).into_iter().filter_map(|(id, q)| snaps(&q).then_some(id)).collect()
     });
     (false, members)
+}
+
+impl Session {
+    /// Whether the pixel grid would hold pixel-aligned art of the selection back when an arrow nudge moves it by
+    /// `delta` on the canvas: the snap after the move leaves an anchor or a symbol instance no farther along than it
+    /// was. The nudge is tried on a copy of the document, and only when the selection can snap.
+    pub fn pixel_grid_holds_nudge(&self, delta: Vec2) -> bool {
+        self.nudge_held(delta).unwrap_or(false)
+    }
+
+    fn nudge_held(&self, delta: Vec2) -> Option<bool> {
+        let st = self.active()?;
+        let ids = outermost(&st.doc, st.selection.objects.clone());
+        let paths = st.doc.index_paths(ids.iter().copied());
+        if !pixel_aligned_art(st, &paths).0 {
+            return Some(false);
+        }
+        let mut after = st.doc.clone();
+        let mut selection = st.selection.clone();
+        crate::cmd::path::move_drawn(Arc::make_mut(&mut after), &mut selection, delta, self.prefs.interpolate_control_points).ok()?;
+        let keys = HeldKeys::of(&st.doc, ids.iter().copied());
+        finish_snap_candidate(st, &mut after, &mut selection, None, Some(&keys)).ok()?;
+        let symbols = aligned_symbols(&st.doc);
+        let editing = st.doc.symbol_edit.as_ref().filter(|edit| st.doc.symbol_pixel_aligned(&edit.symbol)).map(|edit| edit.layer);
+        // The points are compared where the canvas draws them: a blend can draw a key turned or away from where it is stored.
+        let frames = |doc: &Document| drawn_transforms(doc, ids.iter().copied()).into_iter().collect::<HashMap<_, _>>();
+        let (drawn_from, drawn_to) = (frames(&st.doc), frames(&after));
+        Some(ids.iter().any(|id| {
+            let Some(path) = paths.get(id) else { return false };
+            let (Some(was), Some(now)) = (st.doc.node_at(path), after.node_at(path)) else { return false };
+            let frame = |frames: &HashMap<NodeId, Affine>| frames.get(id).copied().unwrap_or(Affine::IDENTITY);
+            let in_symbol = editing.is_some_and(|layer| st.doc.layer_of(*id) == Some(layer));
+            let trial = Trial { from: frame(&drawn_from), to: frame(&drawn_to), by: delta, in_symbol };
+            if let Some(anchors) = st.selection.anchors.get(id) {
+                let (Some(from), Some(to), Some(moved)) = (was.path_data(), now.path_data(), selection.anchors.get(id)) else { return false };
+                let points = |path: &PathData, at: &BTreeSet<AnchorRef>| -> Vec<Point> {
+                    at.iter().filter_map(|&(si, ai)| Some(path.subpaths.get(si)?.anchors.get(ai)?.p)).collect()
+                };
+                return trial.held_back(&points(from, anchors), &points(to, moved));
+            }
+            trial.art_held_back(was, now, in_aligned_compound(&st.doc, path), &symbols)
+        }))
+    }
+}
+
+/// A move by `by` on the canvas tried on an object, with what draws the object's stored points before and after it.
+struct Trial {
+    from: Affine,
+    to: Affine,
+    by: Vec2,
+    /// The object is art of a pixel-aligned symbol being edited, whose paths and masks all snap.
+    in_symbol: bool,
+}
+
+impl Trial {
+    /// Whether the move that took `was` to `now` left pixel-aligned art in it behind ([`Trial::held_back`]): an anchor
+    /// of a pixel-aligned path, or of any path when `aligned`, or an instance of one of `symbols`. The art of linked
+    /// opacity masks moves with the object, so it counts too.
+    fn art_held_back(&self, was: &Node, now: &Node, aligned: bool, symbols: &HashMap<String, Affine>) -> bool {
+        let aligned = aligned || self.in_symbol || was.extras().pixel_aligned;
+        if let (Some(from), Some(to)) = (&was.extras().mask, &now.extras().mask)
+            && from.linked
+            && self.art_held_back(&from.art, &to.art, false, symbols)
+        {
+            return true;
+        }
+        match (&was.kind, &now.kind) {
+            (NodeKind::Path { path: from, .. }, NodeKind::Path { path: to, .. }) => {
+                let points = |path: &PathData| path.anchors().map(|(_, _, a)| a.p).collect::<Vec<_>>();
+                aligned && self.held_back(&points(from), &points(to))
+            }
+            (NodeKind::SymbolInstance { symbol, xf: from, .. }, NodeKind::SymbolInstance { xf: to, .. }) => {
+                symbols.contains_key(symbol) && self.held_back(&[from.translation().to_point()], &[to.translation().to_point()])
+            }
+            _ => {
+                let (from, to) = (was.children().map_or(&[][..], Vec::as_slice), now.children().map_or(&[][..], Vec::as_slice));
+                from.len() == to.len() && from.iter().zip(to).any(|(was, now)| self.art_held_back(was, now, aligned, symbols))
+            }
+        }
+    }
+
+    /// Whether a point of `from` got nowhere along the move on its way to its counterpart in `to`, within a millionth of
+    /// a point. The pixel grid either puts a coordinate back or takes it to a pixel.
+    fn held_back(&self, from: &[Point], to: &[Point]) -> bool {
+        let gone = |a: &Point, b: &Point| (self.to * *b - self.from * *a).dot(self.by);
+        from.len() == to.len() && from.iter().zip(to).any(|(a, b)| gone(a, b) <= 1e-6 * self.by.hypot())
+    }
 }
 
 /// A requested page reference or explicit origin is used before snapping. The actual edit
@@ -275,7 +363,7 @@ fn snapped_box(
     let at = || ids.iter().filter_map(|id| paths.get(id)).map(Vec::as_slice);
     if xf != Affine::IDENTITY || copy {
         transform_and_snap(Arc::make_mut(&mut after), at(), xf, sc, bool_or(p, "typeAreas", false));
-        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners).ok()? {
+        if !finish_snap_candidate(st, &mut after, &mut selection, required_partners, None).ok()? {
             return None;
         }
     } else if required_partners.is_some() {
@@ -368,6 +456,18 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
     Ok(Bounds { ids, xf, anchors: false, sizing: Some(fit) })
 }
 
+/// The flat registration point for a singular size transform, when the requested origin is the
+/// drawn registration of one projected symbol. Arbitrary origins retain their ordinary meaning.
+fn singular_registration_origin(d: &Document, ids: &[NodeId], point: Point) -> Option<Point> {
+    let [id] = ids else { return None };
+    let node = d.node(*id)?;
+    if !matches!(node.kind, vectorcraft_doc::NodeKind::SymbolInstance { .. }) || node.projection().is_none() {
+        return None;
+    }
+    let (flat, projected) = d.instance_registration_points(node, &d.symbol_boxes())?;
+    (projected == Some(point)).then_some(flat)
+}
+
 /// Fit whole objects and, for a mixed Page selection, the selected anchor coordinates.
 fn fitted_size(
     s: &Session,
@@ -437,7 +537,15 @@ fn fitted_size(
     let resize_areas = anchors.is_none() && transforms_objects(p) && bool_or(p, "typeAreas", false);
     let areas = || roots().filter_map(area_text);
     let reflows_area = resize_areas && areas().next().is_some();
-    let keep_origin = |xf: Affine| origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf);
+    // A singular affine leaves a perspective attachment's projection in place. When the
+    // origin is the selected symbol's drawn registration point, keep its flat point instead.
+    // The decision uses the fitted transform, since even a zero request can fit a nonzero scale.
+    let singular_registration =
+        origin.filter(|_| s.prefs.use_registration_point_for_symbol).and_then(|point| singular_registration_origin(d, ids, point));
+    let keep_origin = |xf: Affine| {
+        let origin = singular_registration.filter(|_| !craft_geom::Homography::affine_is_invertible(xf)).or(origin);
+        origin.map_or(xf, |o| Affine::translate(o - xf * o) * xf)
+    };
     let recuts_corners = |keep| keep && roots().any(has_live_corners) || roots().any(|n| symbols.has_legacy_corners(n));
     // A blend places its keys along its path again after a scale, which can turn them further.
     let places_keys = roots().any(|n| placed_within(n).is_some());

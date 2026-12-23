@@ -410,6 +410,7 @@ impl Writer<'_> {
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
+        let masks = std::mem::take(&mut self.masks);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
@@ -420,6 +421,7 @@ impl Writer<'_> {
             }
         }
         self.pattern_nest -= 1;
+        self.masks = masks;
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
         let content = std::mem::replace(&mut self.body, saved_body);
@@ -991,7 +993,15 @@ impl Writer<'_> {
             self.line(&format!("<g transform=\"{}\">", exact_matrix(space)));
             self.depth += 1;
         }
-        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects);
+        // The object's opacity and blend mode apply to it with its effects: SVG applies those of an
+        // element after its filter, so they go on the outermost filter's group. Without one they
+        // stay on the object.
+        let mut fade = Some(css::transparency(n).into_iter().filter(|(k, _)| matches!(*k, "opacity" | "mix-blend-mode")).collect());
+        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade);
+        if fade.is_none() {
+            inner.opacity = 1.0;
+            inner.blend = BlendMode::Normal;
+        }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
         self.node_body(&inner);
@@ -1014,9 +1024,10 @@ impl Writer<'_> {
     }
 
     /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
-    /// stroke's) on `n`, outermost last effect. Returns how many groups to close and whether
-    /// a live SVG filter was written.
-    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect]) -> (usize, bool) {
+    /// stroke's) on `n`, outermost last effect. The outermost one takes `fade`, the opacity and
+    /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Returns how
+    /// many groups to close and whether a live SVG filter was written.
+    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
         let fx = vectorcraft_effects::raster_effects(effects);
         if self.tiny() {
@@ -1069,9 +1080,8 @@ impl Writer<'_> {
                 let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
-                    self.line(&format!("<g filter=\"url(#{fid})\">"));
+                    self.open_filter(n, &fid, fade.take());
                     live_filter_written = true;
-                    self.depth += 1;
                     opened += 1;
                 }
                 // Inside the group of a turned user space ([`Self::filtered`]), the object and its
@@ -1179,11 +1189,24 @@ impl Writer<'_> {
                 _ => String::new(),
             };
             self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode} color-interpolation-filters=\"sRGB\">{body}</filter>"));
-            self.line(&format!("<g filter=\"url(#{fid})\">"));
-            self.depth += 1;
+            self.open_filter(n, &fid, fade.take());
             opened += 1;
         }
         (opened, live_filter_written)
+    }
+
+    /// Open the group of filter `fid` on `n`. `fade` is the opacity and blend mode of `n` when this
+    /// group holds them; SVG Source finds the object's opacity by the marker on it.
+    fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>) {
+        let mut attrs = String::new();
+        if let Some(props) = fade {
+            if self.opts.editor_markers && !self.anonymous && !self.suppress_identity {
+                attrs = format!(" {}=\"{}\"", crate::source::OPACITY_KEY, n.id.0);
+            }
+            attrs.push_str(&self.attrs(&props));
+        }
+        self.line(&format!("<g filter=\"url(#{fid})\"{attrs}>"));
+        self.depth += 1;
     }
 
     pub(super) fn close_filters(&mut self, opened: usize) {

@@ -2397,6 +2397,35 @@ fn selecting_art_scrolls_to_its_swatch() {
     app.ui.swatches_panel = model;
 }
 
+/// The tiles scroll to the selected art's swatch where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_scrolls_to_the_arts_swatch() {
+    let mut app = app();
+    let colors: Vec<String> = (0..400).map(|i| format!("#{:02x}{:02x}{:02x}", i % 256, (i / 2) % 256, 128)).collect();
+    app.run("swatch.new", json!({ "colors": colors })).unwrap();
+    app.run("swatch.new", json!({"name": "Last Ink", "color": "#123456", "spot": true})).unwrap();
+    let id = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("paint.setFill", json!({"ids": [id], "swatch": "Last Ink"})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "White"})).unwrap();
+    let mut panel = Panel::measured(app, show);
+    panel.exact_window(vec2(280.0, 400.0));
+    panel.frame();
+    let tile = "Last Ink, #123456";
+    assert!(!panel.shows(tile) || !panel.in_view(tile), "the swatch starts outside the tiles' view");
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(panel.shows(tile) && panel.in_view(tile), "the tiles scroll to the art's swatch");
+    let swatch = panel.rect(tile).center();
+    panel.scroll_at(swatch, 2000.0);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(!panel.shows(tile) || !panel.in_view(tile), "scrolling away is kept while the selection stays");
+}
+
 #[test]
 fn unchanged_art_selection_keeps_the_panels_selection() {
     let mut app = app();
@@ -2823,6 +2852,90 @@ fn a_library_panels_tiles_show_printable_colors_for_a_cmyk_document() {
     panel.frame();
     let after = assert_shown_printable(&mut panel, blue, 1);
     assert_ne!(after.to_hex(), before.to_hex(), "the other profile prints the blue differently");
+}
+
+/// A swatch library's tile of a gradient between two spot inks shows them printed over each other. The inks are the
+/// library's own or, for a gradient saved without them, the active document's, and the tile follows a change of those.
+#[test]
+fn a_library_panels_gradient_tile_shows_its_spot_inks_overprinted() {
+    use crate::tests::panel_harness::{Panel, duotone, duotones_overprint};
+
+    let mut app = app();
+    Arc::make_mut(&mut app.session.active_mut().unwrap().doc).swatches.extend(duotone("Duotone"));
+    let library = |app: &mut VectorcraftApp, name: &str, names: &[&str]| {
+        let data = app.run("swatch.library.save", json!({"names": names, "name": name})).unwrap()["data"].as_str().unwrap().to_owned();
+        app.run("swatch.library.load", json!({"data": data, "name": format!("{name}.vcswatches")})).unwrap()["library"].clone()
+    };
+    let with_inks = library(&mut app, "inks", &["Warm", "Ink", "Duotone"]);
+    let alone = library(&mut app, "alone", &["Duotone"]);
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.swatches.iter_mut().filter(|w| w.name == "Ink").for_each(|w| (w.global, w.spot) = (false, false));
+    let with_process = library(&mut app, "process", &["Warm", "Ink", "Duotone"]);
+    // A document without the two inks.
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.run("window.swatchLibrary", json!({"library": with_inks})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        let panel = library_panel::last_open(&app.ui).expect("a library panel is open").panel();
+        library_panel::show(app, ui, &panel);
+    });
+    assert_eq!(duotones_overprint(&mut panel), [true], "the library holds both inks");
+
+    panel.app().run("window.swatchLibrary", json!({"library": alone})).unwrap();
+    panel.frame();
+    assert_eq!(duotones_overprint(&mut panel), [false], "neither the library nor the document holds the inks");
+
+    let set_inks = |panel: &Panel, spot: bool| {
+        let mut app = panel.app();
+        let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+        doc.swatches.retain(|w| !matches!(w.name.as_str(), "Warm" | "Ink"));
+        doc.swatches.extend(duotone("Duotone").into_iter().filter(|w| w.global).map(|w| Swatch { spot, ..w }));
+    };
+    // A gradient added from either library links to the document's "Ink", not to a process color of that name.
+    for library in [alone, with_process] {
+        panel.app().run("window.swatchLibrary", json!({"library": library})).unwrap();
+        for spot in [true, false] {
+            set_inks(&panel, spot);
+            panel.frame();
+            assert_eq!(duotones_overprint(&mut panel), [spot], "{library}: the document's two swatches are spot inks: {spot}");
+        }
+    }
+
+    // The library's own inks count before the document's swatches of their names, which are process colors here.
+    panel.app().run("window.swatchLibrary", json!({"library": with_inks})).unwrap();
+    panel.frame();
+    assert_eq!(duotones_overprint(&mut panel), [true], "the library's own inks");
+}
+
+/// A library's spot color named like a process plate overprints when adding it gives it a numbered name.
+#[test]
+fn a_library_panels_gradient_tile_overprints_a_renamed_process_plate_ink() {
+    use crate::tests::panel_harness::{Panel, duotone, duotones_overprint};
+
+    let mut app = app();
+    let [warm, mut black, mut ramp] = duotone("Duotone");
+    black.name = "Black".into();
+    if let Paint::Gradient(g) = &mut ramp.paint {
+        g.gradient.stops[1].swatch = Some(black.name.clone());
+    }
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.swatches.retain(|w| w.name != "Black");
+    doc.swatches.extend([warm, black, ramp]);
+    let data =
+        app.run("swatch.library.save", json!({"names": ["Warm", "Black", "Duotone"], "name": "Inks"})).unwrap()["data"].as_str().unwrap().to_owned();
+    let id = app.run("swatch.library.load", json!({"data": data, "name": "inks.vcswatches"})).unwrap()["library"].clone();
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.swatches.retain(|w| w.name != "Black");
+    app.run("window.swatchLibrary", json!({"library": id})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        let panel = library_panel::last_open(&app.ui).expect("a library panel is open").panel();
+        library_panel::show(app, ui, &panel);
+    });
+    assert_eq!(duotones_overprint(&mut panel), [false], "Black keeps its process plate name");
+
+    panel.app().run("swatch.new", json!({"name": "Black", "color": "#000000"})).unwrap();
+    panel.frame();
+    assert_eq!(duotones_overprint(&mut panel), [true], "the spot ink takes a numbered name");
 }
 
 /// The Swatches panel keeps a pattern swatch's image across idle frames and renders it again when the document's

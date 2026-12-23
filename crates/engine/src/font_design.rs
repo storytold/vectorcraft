@@ -135,6 +135,47 @@ pub(crate) fn matching_master_winding(base: &BezPath, master: &BezPath) -> bool 
     !base.subpaths().zip(master.subpaths()).any(|(a, b)| a.area() * b.area() <= 0.)
 }
 
+/// Whether a contour of `before` runs the other way in `after`. A crossing contour with lobes in both directions
+/// has no single direction, so the sign of its area alone does not count as a reversal.
+pub(crate) fn contours_reverse(before: &BezPath, after: &BezPath) -> Result<bool, String> {
+    for (before, after) in before.subpaths().zip(after.subpaths()) {
+        if before.area() * after.area() < 0.
+            && runs_one_way(&BezPath::from_vec(before.to_vec()))?
+            && runs_one_way(&BezPath::from_vec(after.to_vec()))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether every filled part of `contour` winds the way its signed area does. The winding is read on both sides of
+/// each drawn edge, because normalizing drops thin lobes, and of each edge of the fill, which splits edges where they
+/// cross. At most `MAX_PROBES` edges are read because each reading scans the contour.
+fn runs_one_way(contour: &BezPath) -> Result<bool, String> {
+    use craft_geom::{FillRule, ParamCurve, PathData};
+    const MAX_PROBES: usize = 4096;
+    let fill = craft_pathops::try_normalize(&PathData::from_bezpath(contour), FillRule::NonZero)
+        .map_err(|e| format!("The rounded outline could not be checked.\n{e}"))?
+        .to_bezpath();
+    let forward = contour.area() > 0.;
+    let step = (contour.elements().len() + fill.elements().len()).div_ceil(MAX_PROBES).max(1);
+    for edge in contour.segments().chain(fill.segments()).step_by(step) {
+        let along = edge.eval(0.501) - edge.eval(0.499);
+        if along.hypot() == 0. {
+            continue;
+        }
+        let across = along.turn_90().normalize() * 1e-5;
+        for point in [edge.eval(0.5) + across, edge.eval(0.5) - across] {
+            let winding = contour.winding(point);
+            if winding != 0 && (winding > 0) != forward {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(crate) fn selected_master_outlines(sources: &[&BezPath], include: impl Fn(usize) -> bool) -> Result<Vec<(usize, SimpleGlyph)>, String> {
     converted_masters(sources)?
         .into_iter()

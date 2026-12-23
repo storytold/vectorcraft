@@ -32,8 +32,8 @@ pub struct PropertiesUi {
     pub edited_profiled: Option<(ProfiledKey, bool)>,
     /// The Quick Actions last listed, with the [`quick_actions_key`] they were listed at.
     quick_actions: Option<(u64, Arc<[quick_actions::Shown]>)>,
-    /// The content and icon preferences the sections were last measured for.
-    measured: Option<(u64, crate::icons::ToolIcons)>,
+    /// The content, the icon preferences and whether Snap Options is hidden, as the sections were last measured for them.
+    measured: Option<(u64, crate::icons::ToolIcons, bool)>,
     /// The document (uid, revision) the sections were last shown for.
     revision: Option<(u64, u64)>,
     /// An edit made during a drag whose sections are not measured yet.
@@ -213,7 +213,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.properties_panel.focus_selection = None;
     }
     let revision = app.session.active().map(|st| (st.uid, st.revision));
-    let measured = (content, crate::icons::ToolIcons::of(&app.session.prefs));
+    let prefs = &app.session.prefs;
+    let measured = (content, crate::icons::ToolIcons::of(prefs), prefs.hide_properties_snap_options);
     let content_changed = app.ui.properties_panel.measured.replace(measured) != Some(measured);
     let edited = std::mem::replace(&mut app.ui.properties_panel.revision, revision) != revision;
     // A drag on the canvas, or a scrubbed field, moves the revision on every pointer move without changing which
@@ -354,14 +355,19 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
     // Several images and nothing else: Embed and Unembed… for them, first.
     let images = crate::place::SeveralImages::selected(app);
     let actions = shown_quick_actions(app);
-    crate::custom_toolbars::icons::register_for(actions.iter().map(|action| action.id.as_str()).chain(["object.path.outlineStroke"]));
+    crate::custom_toolbars::icons::register_for(actions.iter().map(|action| action.id.as_str()).chain(["object.path.outlineStroke", "links.embed"]));
     let rtl = app.ui_direction().is_rtl();
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let mut unite = None;
     Row::new().wrap(true).show(ui, |ui, _| {
         if let Some(images) = &images {
             for action in images.shown(app) {
-                if Button::new(action.label()).show(ui).clicked() {
+                let icon = match action {
+                    crate::place::LinkAction::Embed => "dc-embed-link",
+                    crate::place::LinkAction::Unembed => "link",
+                    crate::place::LinkAction::EditOriginal => "external-link",
+                };
+                if Button::new(action.label()).icon(IconId::new(icon)).show(ui).clicked() {
                     images.run(app, action);
                 }
             }

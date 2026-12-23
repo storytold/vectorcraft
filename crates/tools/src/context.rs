@@ -1,4 +1,4 @@
-use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, select, xform};
+use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, guides, select, xform};
 
 /// Which objects a Selection-tool marquee reaches before E reverses its rule for this drag.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -240,6 +240,8 @@ pub struct ToolContext<'a> {
     pub paint: &'a PaintDefaults,
     pub outline: bool,
     pub smart_guides: bool,
+    /// A marked width and height used by selection resize snapping.
+    pub snap_size_reference: Option<[f64; 2]>,
     /// View → Show Guides with Lock Guides off: the selection tools pick and drag ruler guides.
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
@@ -314,6 +316,9 @@ pub struct ToolContext<'a> {
     pub preview_bounds: bool,
     /// General → Scale Strokes & Effects: a scale scales the strokes and effects with the art.
     pub scale_strokes: bool,
+    /// General → Scale Symbol Art Strokes: with [`Self::scale_strokes`], a scale of a symbol
+    /// instance scales the strokes in its art too.
+    pub scale_symbol_art_strokes: bool,
     /// Type › Measure Type by Glyph Bounds: the bounding box measures each point type object
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
@@ -367,6 +372,8 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Object Selection by Path Only: a click inside a filled path
     /// doesn't pick it, only one on its path does.
     pub path_only: bool,
+    /// Selection hits blends and envelopes on their evaluated artwork.
+    pub painted_live_art_only: bool,
     /// Selection & Anchor Display → Select Inside Unfilled Shapes (off by default): a selection
     /// tool click inside a closed path with no fill picks it where nothing else is hit, instead of
     /// starting a marquee.
@@ -455,6 +462,9 @@ pub struct ToolContext<'a> {
     /// Smart Guides → Snap to Last Location: a selection moved by dragging goes back to where the
     /// move began while it is within Snapping Tolerance of it ([`guides::Targets::snap_back`]).
     pub snap_to_last_location: bool,
+    /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
+    /// snap targets ([`Self::snap_art`]); the whole document by default.
+    pub snap_scope: guides::SnapScope,
     /// Smart Guides → Snapping Tolerance (screen pixels): how near a smart guide target pulls the
     /// pointer, a dragged edge or a drawn point.
     pub snapping_tolerance: f64,
@@ -482,6 +492,14 @@ pub struct ToolContext<'a> {
     /// which each preview of the interaction replaces the document with before it applies. None
     /// outside an interaction.
     pub interaction_doc: Option<&'a Document>,
+}
+
+impl<'a> ToolContext<'a> {
+    /// The art snap targets are gathered from: the document, limited as Smart Guides › Snapping
+    /// Scope asks ([`Self::snap_scope`]).
+    pub fn snap_art(&self) -> guides::SnapArt<'a> {
+        guides::SnapArt { doc: self.doc, scope: self.snap_scope }
+    }
 }
 
 impl ToolContext<'_> {
@@ -621,6 +639,7 @@ impl ToolContext<'_> {
             tol: self.pick_tol(),
             outline: self.outline,
             path_only: self.path_only,
+            painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
             hide_templates: false,
@@ -639,13 +658,26 @@ impl ToolContext<'_> {
     /// with Select Inside Unfilled Shapes on ([`Self::unfilled_interiors`]), an unfilled closed path
     /// is hit inside where nothing else is hit, unless Object Selection by Path Only is on
     /// ([`HitOptions::unfilled_interiors`]).
-    /// Only for what a press or a hover selects: a double-click, loaded text or a guide's release
-    /// acts on what is drawn and takes [`Self::hit_options`].
+    /// Only for what a press or a hover selects: loaded text acts on what is drawn and takes
+    /// [`Self::hit_options`], and a double-click or a guide's release takes
+    /// [`Self::double_click_hit_options`].
     ///
     /// [`HitOptions::clip_outlines`]: vectorcraft_doc::hit::HitOptions::clip_outlines
     /// [`HitOptions::unfilled_interiors`]: vectorcraft_doc::hit::HitOptions::unfilled_interiors
     pub fn selection_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
-        vectorcraft_doc::hit::HitOptions { clip_outlines: true, unfilled_interiors: self.unfilled_interiors, ..self.hit_options() }
+        vectorcraft_doc::hit::HitOptions {
+            clip_outlines: true,
+            unfilled_interiors: self.unfilled_interiors,
+            painted_live_art_only: self.painted_live_art_only,
+            ..self.hit_options()
+        }
+    }
+
+    /// [`Self::hit_options`] for a double-click with a selection tool: it acts on what is drawn, not
+    /// on a clipping path's outline, and passes through the gaps of a blend or an envelope where a
+    /// press does ([`Self::painted_live_art_only`]).
+    pub fn double_click_hit_options(&self) -> vectorcraft_doc::hit::HitOptions {
+        vectorcraft_doc::hit::HitOptions { painted_live_art_only: self.painted_live_art_only, ..self.hit_options() }
     }
 }
 

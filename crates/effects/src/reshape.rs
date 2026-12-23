@@ -24,8 +24,10 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, shapes};
 use vectorcraft_doc::live::{DepthOutliner, Hooks};
 use vectorcraft_doc::overprint::{DiscardWhite, image_rows_overprint};
+use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, PerspectiveAttachment, SymbolBoxes, TextObject,
+    Appearance, AppearanceItem, Document, Effect, ImageObject, InlineBounds, Node, NodeId, NodeKind, ObjectAttributes, PerspectiveAttachment,
+    SymbolBoxes, TextObject,
 };
 
 use crate::{Budget, GeomContext, OutlineHook, apply_one, is_geometry, merged_params};
@@ -1051,52 +1053,54 @@ pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<N
 fn outline_text_as_drawn(doc: &Document, n: &Node, frame: &InlineFrame) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let symbols = doc.symbol_boxes().quick();
-    let place = |art: &Node, xf| Ok(placed_inline(&symbols, n.id, art, xf, frame).map(Arc::new));
+    let place = |symbol: &vectorcraft_doc::Symbol, xf| Ok(placed_inline(&symbols, n.id, symbol, xf, frame).map(Arc::new));
     let rows = InstanceRowEffects::default();
     outline_text_art(Some(&symbols), n, &doc.inline_resolved(t), (true, false), &rows, |_| Ok::<_, Infallible>(()), place).ok().flatten()
 }
 
-/// `art`, the art of the symbol that an inline graphic of type `id` shows, placed by `xf` with its
+/// The art of `symbol` that an inline graphic of type `id` shows, placed by `xf` with its
 /// strokes scaled, as a group of plain art marked [`vectorcraft_doc::NodeExtras::inline_art`]: the
-/// symbol instances and live objects in it given as their art, the type in it outlined and its
-/// members' own geometry effects applied. An instance of a missing symbol, or of one that holds an
-/// instance of itself, stays as it is. Nested placements charge `frame` for their own art.
+/// symbol instances and live objects in it given as their art ([`inline_member_art`], the live
+/// objects reshaped by their own geometry effects), the type in it outlined and its members' own
+/// geometry effects applied. Remove cycle edges back to `symbol`, preserving clipping paths.
+/// Other unresolved instances may stay as they are. [`inline_member_art`] records visible
+/// unresolved instances it removes as dropped, except at cycle edges. Charge the source art to
+/// `frame` before placement and deduct frame charges made during evaluation from the final growth.
 /// `None` when the art has more objects than `frame`, the placement limit
 /// ([`vectorcraft_doc::live::reserve_placement_work`]) or the symbol art limit
 /// ([`SYMBOL_ART_MAX_NODES`]) takes; the placement limit, for the art of a symbol instance in it,
 /// leaves the instance's art out. A live object that would make more objects than live evaluation
-/// takes ([`vectorcraft_doc::live::generation_refusals`]) is drawn empty. Each of these records a
-/// dropped graphic ([`INLINES_DROPPED`]).
-fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, frame: &InlineFrame) -> Option<Node> {
+/// takes ([`vectorcraft_doc::live::generation_refusals`]) is drawn empty. An instance whose art its
+/// symbol's 9-slice guides would cut into more than [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects
+/// is not given as its art, and neither is one nested more than
+/// [`vectorcraft_doc::depth::MAX_DEPTH`] symbols deep below `symbol`. Type at the inline depth limit
+/// keeps its glyph outlines. Artwork left out by any of these limits records a dropped graphic
+/// ([`INLINES_DROPPED`]).
+fn placed_inline(symbols: &SymbolBoxes, id: NodeId, symbol: &vectorcraft_doc::Symbol, xf: Affine, frame: &InlineFrame) -> Option<Node> {
     let doc = Some(symbols.document());
+    let art = &*symbol.art;
     // A spent frame takes nothing more, so the art is not counted for it.
     let source = if frame.take(0) { art.count_with_masks() } else { usize::MAX };
     if !frame.take(source as u64) || !vectorcraft_doc::live::reserve_placement_work(|| source) {
         INLINES_DROPPED.set(true);
         return None;
     }
-    let before_nested = INLINES.get().1;
+    let before_expansion = INLINES.get().1;
     let mut placed = art.clone();
     // The canvas draws an inline graphic whatever the visibility of its symbol's art.
     placed.visible = true;
     placed.transform(xf, true);
-    let instance = |m: &Node| match &m.kind {
-        NodeKind::SymbolInstance { symbol, .. } => {
-            let art = &*symbols.symbol(symbol)?.art;
-            if !vectorcraft_doc::live::reserve_placement_work(|| art.count_with_masks()) {
-                INLINES_DROPPED.set(true);
-                return None;
-            }
-            instance_as_art(doc, m, Some(&vectorcraft_doc::symbol_overrides::instance_art(art, m)))
-        }
-        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => match InlineFrame::enter() {
-            Some(nested) => outline_text_as_drawn(symbols.document(), m, &nested),
-            None => outline_text(m),
-        },
-        _ => outline_text(m),
-    };
     let nodes = SymbolNodes::default();
-    let mut graphic = noting_refusals(true, || evaluated_with(doc, &Node::group(id, vec![Arc::new(placed)]), &instance, &nodes));
+    // `shown` starts with the graphic's own symbol, which finds the cycles back to it. The depth
+    // limit counts the symbols nested in it, so the names given to `resolved` leave it out.
+    let inside = std::slice::from_ref(&symbol.name);
+    let shown = RefCell::new(inside.to_vec());
+    let member = |m: &Node| inline_member_art(symbols, m, &nodes, &shown, frame);
+    let mut graphic = Node::group(id, vec![Arc::new(placed)]);
+    let graphic = noting_refusals(true, || {
+        let prepass = live_effects_as_drawn(doc, &mut graphic, &member, &nodes, frame, true);
+        (prepass && !nodes.spent()).then(|| resolved(doc, &graphic, &member, &nodes, &[]))
+    });
     // Symbol art past its limit stays a live instance, which the type's effects do not reach. The
     // frame is spent too, so the type's other graphics are not built only to be left out.
     if nodes.spent() {
@@ -1104,19 +1108,413 @@ fn placed_inline(symbols: &SymbolBoxes, id: NodeId, art: &Node, xf: Affine, fram
         INLINES_DROPPED.set(true);
         return None;
     }
+    let mut graphic = graphic?;
+    if !frame.take(0) || !vectorcraft_doc::live::reserve_placement_work(|| 0) {
+        INLINES_DROPPED.set(true);
+        return None;
+    }
+    remove_unresolved_instances(&mut graphic, inside, false, true);
     noting_refusals(true, || {
         outline_nested_text(doc, &mut graphic, false);
         crate::group::members_as_drawn(doc, &mut graphic);
     });
-    // Nested graphics have already charged this frame for their art.
-    let nested = INLINES.get().1.saturating_sub(before_nested);
+    // Nested graphics and the prepass have already charged this frame for their art.
+    let charged = INLINES.get().1.saturating_sub(before_expansion);
     let growth = graphic.count_with_masks().saturating_sub(source) as u64;
-    if !frame.take(growth.saturating_sub(nested)) {
+    if !frame.take(growth.saturating_sub(charged)) {
         INLINES_DROPPED.set(true);
         return None;
     }
     graphic.extras_mut().inline_art = true;
     Some(graphic)
+}
+
+/// Give `m` as art when evaluating an inline graphic ([`placed_inline`]). Outline type, including
+/// its inline graphics as deep as [`InlineFrame`] allows. For a symbol instance that passes fill
+/// or stroke effects to art with nested instances, use [`instance_as_art`] so the instance's own
+/// effects run before nested resolution. Use the same order for copied raster effects
+/// ([`copied_raster_at`]) or when neither a live object with visible geometry effects nor early
+/// nested resolution calls for placing first.
+/// On this path, visible live objects with geometry effects are evaluated without their own
+/// effects. Record incomplete artwork ([`INLINES_DROPPED`]) for these objects when the instance
+/// is visible. The instance draws the symbol regardless of the definition root's visibility.
+/// When nested resolution follows geometry effects other than Transform, record incomplete
+/// artwork only if a visible nested instance refers to a symbol outside `shown`. Transform
+/// passes to nested instances through [`transform_placed`].
+///
+/// When placing first, apply live objects' geometry effects ([`live_effects_as_drawn`]). Resolve
+/// nested instances early only when `m` has a geometry effect other than Transform, has no
+/// visible Transform effect that makes copies, and passes the dependency scan
+/// ([`eager_symbol_depth`]). Then apply `m`'s effects in place. Keeping nested instances
+/// through a copying Transform lets [`copy_placed`] give each copy its own compositing.
+/// If the geometry check fails, record incomplete artwork and use unchecked art.
+/// Both paths keep the current symbol in `shown` during nested resolution. Remove cycle edges,
+/// including at the root. Early resolution also removes other unresolved instances and records
+/// visible removals as dropped. Preserve instances used as clipping paths on both paths.
+///
+/// Use a local counter for the prepass and nested resolution so [`art_of`] charges the returned
+/// art to `nodes` once. If the local counter is spent, mark `nodes` spent and return `None`.
+/// On both paths, charge the source art, including masks, to `frame` when it holds a nested
+/// instance or a live object with geometry effects. This bounds the work even if little art
+/// remains after evaluation. When placing first, reserve any additional 9-slice work against
+/// the shared placement budget before building the pieces.
+/// `shown` holds the graphic's own symbol and the symbols around `m` in it, outermost first.
+/// Return `None` for a missing symbol or a symbol already in `shown`.
+/// A symbol nested more than [`vectorcraft_doc::depth::MAX_DEPTH`] deep below the graphic's own
+/// ([`note_inline_instance_past_depth`]), or a refusal by `frame`, the shared placement work limit,
+/// or the 9-slice placement limit also returns `None` and records a dropped graphic
+/// ([`INLINES_DROPPED`]).
+fn inline_member_art(symbols: &SymbolBoxes, m: &Node, nodes: &SymbolNodes, shown: &RefCell<Vec<String>>, frame: &InlineFrame) -> Option<Node> {
+    if nodes.spent() || !frame.take(0) {
+        return None;
+    }
+    let doc = Some(symbols.document());
+    match &m.kind {
+        NodeKind::SymbolInstance { symbol, xf } => {
+            if shown.borrow().contains(symbol) {
+                return None;
+            }
+            // The graphic's own symbol, the first in `shown`, does not count.
+            if shown.borrow().len() > vectorcraft_doc::depth::MAX_DEPTH {
+                note_inline_instance_past_depth();
+                return None;
+            }
+            let art = &*symbols.symbol(symbol)?.art;
+            let mut source_count = 0;
+            if !vectorcraft_doc::live::reserve_placement_work(|| {
+                source_count = art.count_with_masks();
+                source_count
+            }) {
+                INLINES_DROPPED.set(true);
+                return None;
+            }
+            let art = vectorcraft_doc::symbol_overrides::instance_art(art, m);
+            let mut holds_nested_instance = false;
+            let mut holds_live_effects = false;
+            let transfers_rows = has_item_geometry(m) || has_instance_row_raster(m);
+            art.walk(&mut |c| {
+                holds_nested_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. });
+                holds_live_effects = holds_live_effects || has_live_geometry_effects(c);
+            });
+            if (holds_nested_instance || holds_live_effects) && !frame.take(art.count_with_masks() as u64) {
+                INLINES_DROPPED.set(true);
+                return None;
+            }
+            let resolve_nested = holds_nested_instance
+                && !transfers_rows
+                && geometry_effects(m).iter().any(|e| e.id != "distort.transform")
+                && !geometry_makes_copies(&m.appearance.effects)
+                && eager_symbol_depth(symbols, symbol, &shown.borrow(), 0, &mut HashMap::new(), &mut 0).is_some();
+            let place_first = !(transfers_rows && holds_nested_instance) && (holds_live_effects || resolve_nested) && copied_raster_at(m).is_none();
+            let own = SymbolNodes::default();
+            let member = |c: &Node| inline_member_art(symbols, c, &own, shown, frame);
+            if !place_first {
+                if m.visible
+                    && holds_live_effects
+                    && (has_live_geometry_effects(&art) || art.children().into_iter().flatten().any(|c| visible_live_geometry_effects(c)))
+                {
+                    INLINES_DROPPED.set(true);
+                }
+                shown.borrow_mut().push(symbol.clone());
+                let art = instance_as_art(doc, m, Some(&art));
+                if art.is_none() {
+                    // The 9-slice guides would cut the art into too many objects.
+                    INLINES_DROPPED.set(true);
+                }
+                let art = art.map(|art| {
+                    let mut holds_instance = false;
+                    art.walk(&mut |c| holds_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+                    if !holds_instance {
+                        return art;
+                    }
+                    let inside = shown.borrow().clone();
+                    if geometry_effects(m).iter().any(|e| e.id != "distort.transform") && has_visible_non_cycle_instance(&art, &inside) {
+                        INLINES_DROPPED.set(true);
+                    }
+                    // Wrap the result so resolution and removal can reach an instance at its root.
+                    let (id, name, visible) = (art.id, art.name.clone(), art.visible);
+                    let (opacity, blend, isolate) = (art.opacity, art.blend, art.isolate);
+                    let wrapped = Node::group(id, vec![Arc::new(art)]);
+                    let mut wrapped = resolved(doc, &wrapped, &member, &own, &inside[1..]);
+                    remove_unresolved_instances(&mut wrapped, &inside, false, m.visible);
+                    let child = match &mut wrapped.kind {
+                        NodeKind::Group { children, .. } if children.len() == 1 => children.pop(),
+                        _ => None,
+                    };
+                    let mut art = child.map_or(wrapped, Arc::unwrap_or_clone);
+                    (art.id, art.name, art.visible) = (id, name, visible);
+                    (art.opacity, art.blend, art.isolate) = (opacity, blend, isolate);
+                    art
+                });
+                shown.borrow_mut().pop();
+                if own.spent() {
+                    nodes.spend();
+                    return None;
+                }
+                return art;
+            }
+            let Some(mut art) = symbols.document().place_symbol_art_reserving(symbol, &art, *xf, |most| {
+                vectorcraft_doc::live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
+            }) else {
+                INLINES_DROPPED.set(true);
+                return None;
+            };
+            art.visible = true;
+            shown.borrow_mut().push(symbol.clone());
+            // A 9-slice placement can create pieces beyond those already charged as source art.
+            let source_charged = symbols.document().symbol_nine_slice(symbol).is_none();
+            let prepass = live_effects_as_drawn(doc, &mut art, &member, &own, frame, source_charged);
+            if !prepass || own.spent() {
+                shown.borrow_mut().pop();
+                if own.spent() {
+                    nodes.spend();
+                }
+                return None;
+            }
+            let mut holds_instance = false;
+            art.walk(&mut |c| holds_instance |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
+            let art = if holds_instance {
+                // Wrap the art so resolution and removal can reach an instance at its root.
+                let (id, visible) = (art.id, art.visible);
+                let mut wrapped = Node::group(art.id, vec![Arc::new(art)]);
+                let inside = shown.borrow().clone();
+                if resolve_nested {
+                    wrapped = resolved(doc, &wrapped, &member, &own, &inside[1..]);
+                }
+                remove_unresolved_instances(&mut wrapped, &inside, resolve_nested, m.visible);
+                if !resolve_nested
+                    && geometry_effects(m).iter().any(|e| e.id != "distort.transform")
+                    && has_visible_non_cycle_instance(&wrapped, &inside)
+                {
+                    INLINES_DROPPED.set(true);
+                }
+                // Resolution replaces the group's child in place, and removal may empty it.
+                wrapped.children_mut().and_then(Vec::pop).map(|child| {
+                    let mut child = Arc::unwrap_or_clone(child);
+                    (child.id, child.visible) = (id, visible);
+                    child
+                })
+            } else {
+                Some(art)
+            };
+            shown.borrow_mut().pop();
+            if own.spent() {
+                nodes.spend();
+                return None;
+            }
+            let Some(art) = art else {
+                // Return empty art so the removed root instance is not left live.
+                return Some(dressed(Node::group(m.id, vec![]), m));
+            };
+            // The instance's own effects then reshape the placed art where it is.
+            let mut in_place = m.clone();
+            if let NodeKind::SymbolInstance { xf, .. } = &mut in_place.kind {
+                *xf = Affine::IDENTITY;
+            }
+            let mut complete = true;
+            let result = as_art_opts(None, doc, &in_place, Some(&art), &outline_text, nodes, (false, Some(&mut complete)));
+            if complete {
+                return result;
+            }
+            INLINES_DROPPED.set(true);
+            as_art_with(None, doc, &in_place, Some(&art), &outline_text, nodes)
+        }
+        NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some()) => match InlineFrame::enter() {
+            Some(nested) => outline_text_as_drawn(symbols.document(), m, &nested),
+            None => {
+                note_inlines_past_depth(symbols.document(), t);
+                outline_text(m)
+            }
+        },
+        _ => outline_text(m),
+    }
+}
+
+/// The deepest nesting below `symbol`. Treat a symbol in `shown` as a leaf of depth 0 without
+/// scanning its definition because resolution stops at that cycle edge.
+/// Return `None` for cycles on the current scan path, 9-slice scaling, excessive depth, or more
+/// than [`SYMBOL_ART_MAX_NODES`] nodes visited. Count nodes walked across symbol definitions in
+/// `visited`, scanning each definition at most once using `depths`. An entry of `None` in
+/// `depths` marks a symbol on the current scan path.
+fn eager_symbol_depth<'a>(
+    symbols: &SymbolBoxes<'a>,
+    symbol: &str,
+    shown: &[String],
+    depth: usize,
+    depths: &mut HashMap<&'a str, Option<usize>>,
+    visited: &mut u64,
+) -> Option<usize> {
+    use std::ops::ControlFlow::{Break, Continue};
+    use vectorcraft_doc::depth::MAX_DEPTH;
+
+    if depth >= MAX_DEPTH {
+        return None;
+    }
+    if shown.iter().any(|ancestor| ancestor == symbol) {
+        return Some(0);
+    }
+    if let Some(&nested) = depths.get(symbol) {
+        return nested.filter(|nested| depth + nested < MAX_DEPTH);
+    }
+    if symbols.document().symbol_nine_slice(symbol).is_some() {
+        return None;
+    }
+    let Some(definition) = symbols.symbol(symbol) else { return Some(0) };
+    depths.insert(definition.name.as_str(), None);
+    let mut names = vec![];
+    if let Break(()) = definition.art.try_walk(&mut |c| {
+        *visited += 1;
+        if *visited > SYMBOL_ART_MAX_NODES {
+            return Break(());
+        }
+        if let NodeKind::SymbolInstance { symbol, .. } = &c.kind {
+            names.push(symbol.as_str());
+        }
+        Continue(())
+    }) {
+        return None;
+    }
+    let mut deepest = 0;
+    for name in names {
+        deepest = deepest.max(1 + eager_symbol_depth(symbols, name, shown, depth + 1, depths, visited)?);
+    }
+    depths.insert(definition.name.as_str(), Some(deepest));
+    Some(deepest)
+}
+
+/// Does `art` contain a visible instance of a symbol outside `inside`, with no hidden ancestor in `art`?
+fn has_visible_non_cycle_instance(art: &Node, inside: &[String]) -> bool {
+    art.visible
+        && (matches!(&art.kind, NodeKind::SymbolInstance { symbol, .. } if !inside.contains(symbol))
+            || art.children().into_iter().flatten().any(|c| has_visible_non_cycle_instance(c, inside)))
+}
+
+/// Remove instances of symbols in `inside` under `art`. The canvas also leaves out these cycle
+/// edges. If `remove_all` is true, remove other unresolved instances too and record visible ones
+/// as dropped artwork ([`INLINES_DROPPED`]). Preserve instances used as clipping paths, including
+/// the first child of a clipping group or layer and any child marked as a clipping path.
+/// `visible` starts with the instance's visibility and tracks visibility through enclosing members.
+fn remove_unresolved_instances(art: &mut Node, inside: &[String], remove_all: bool, visible: bool) {
+    let mut first_clips = art.clips();
+    let Some(children) = art.children_mut() else { return };
+    children.retain(|c| {
+        if std::mem::take(&mut first_clips) || c.is_clipping_path() {
+            return true;
+        }
+        let NodeKind::SymbolInstance { symbol, .. } = &c.kind else { return true };
+        if inside.contains(symbol) {
+            return false;
+        }
+        if remove_all && visible && c.visible {
+            INLINES_DROPPED.set(true);
+        }
+        !remove_all
+    });
+    for c in children.iter_mut().filter(|c| c.children().is_some()) {
+        let visible = visible && c.visible;
+        remove_unresolved_instances(Arc::make_mut(c), inside, remove_all, visible);
+    }
+}
+
+fn has_live_geometry_effects(n: &Node) -> bool {
+    vectorcraft_doc::live::is_live(n) && !geometry_effects(n).is_empty()
+}
+
+/// Does this visible subtree contain a live object with geometry effects?
+fn visible_live_geometry_effects(n: &Node) -> bool {
+    n.visible && (has_live_geometry_effects(n) || n.children().into_iter().flatten().any(|c| visible_live_geometry_effects(c)))
+}
+
+/// Check `n` itself and recurse through visible members of groups and layers. Use [`as_art_opts`]
+/// to replace live objects that have visible geometry effects of their own with their reshaped
+/// art. Give symbol instances and type as their art through `outline` and charge symbol art to
+/// `nodes`. The result keeps the live object's knockout setting, except
+/// that a blend's Knockout On becomes Off if its steps show no knockout. Before building another
+/// replacement, charge `frame` for the replacement's node count, including masks. If
+/// `source_charged` is true, count only growth over the source subtree for a replacement.
+/// A bending Warp on a live object whose expanded art contains a masked image records incomplete
+/// inline artwork ([`INLINES_DROPPED`]).
+/// Keep live objects with visible 3D effects intact and record incomplete artwork when they also
+/// have visible geometry effects, so the prepass preserves the original effect order.
+/// Record incomplete artwork when a visible live object has a visible live descendant with
+/// geometry effects, whether or not the outer object has effects of its own. The descendant
+/// is evaluated without its own effects.
+/// When the checked effect pass reports incomplete artwork, record it to prevent Expand
+/// Appearance. Before rebuilding with [`as_art_with`], restore the previous symbol art count
+/// if it was within the limit and restore the previous object count for `frame`. Any limit
+/// refusal recorded in [`INLINES_DROPPED`] stays recorded. If the unchecked pass returns `None`,
+/// keep the live object and charge for its source subtree, including masks. Deduct the frame
+/// charges from the pass used for drawing from the final count.
+/// Returns `false` and records incomplete inline artwork when a limit stops the prepass.
+fn live_effects_as_drawn(
+    doc: Option<&Document>,
+    n: &mut Node,
+    outline: OutlineHook,
+    nodes: &SymbolNodes,
+    frame: &InlineFrame,
+    source_charged: bool,
+) -> bool {
+    if n.visible && vectorcraft_doc::live::is_live(n) && n.children().into_iter().flatten().any(|c| visible_live_geometry_effects(c)) {
+        INLINES_DROPPED.set(true);
+    }
+    if has_live_geometry_effects(n) {
+        if crate::has_solid(n) || crate::has_revolve(n) {
+            INLINES_DROPPED.set(true);
+            return true;
+        }
+        let before_expansion = INLINES.get().1;
+        let before_nodes = nodes.count();
+        let mut complete = true;
+        let art = as_art_opts(doc, doc, n, None, outline, nodes, (false, Some(&mut complete)));
+        let art = if complete {
+            art
+        } else {
+            nodes.restore(before_nodes);
+            let (frames, _) = INLINES.get();
+            INLINES.set((frames, before_expansion));
+            INLINES_DROPPED.set(true);
+            as_art_with(doc, doc, n, None, outline, nodes)
+        };
+        let charged = INLINES.get().1.saturating_sub(before_expansion);
+        let count = match art.as_ref() {
+            Some(art) => {
+                let source = if source_charged { n.count_with_masks() } else { 0 };
+                art.count_with_masks().saturating_sub(source)
+            }
+            None if !complete => n.count_with_masks(),
+            None => 0,
+        } as u64;
+        if !frame.take(count.saturating_sub(charged)) || !vectorcraft_doc::live::reserve_placement_work(|| 0) || nodes.spent() {
+            INLINES_DROPPED.set(true);
+            return false;
+        }
+        if let Some(mut art) = art {
+            if geometry_effects(n).iter().any(|e| {
+                e.id.strip_prefix("warp.").and_then(crate::warp::WarpStyle::from_id).is_some()
+                    && crate::warp::bends(&e.id, &merged_params(&e.id, &e.params))
+            }) && has_masked_image(&art)
+            {
+                INLINES_DROPPED.set(true);
+            }
+            // Keep the live object's knockout setting, as in expanded art. A blend only needs
+            // Knockout On when its steps show it.
+            art.knockout = n.knockout;
+            if matches!(n.kind, NodeKind::Blend { .. })
+                && art.knockout == vectorcraft_doc::Knockout::On
+                && !vectorcraft_doc::blend::knockout_shows(&art)
+            {
+                art.knockout = vectorcraft_doc::Knockout::Off;
+            }
+            *n = art;
+        }
+        return true;
+    }
+    let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut n.kind else { return true };
+    children.iter_mut().filter(|c| c.visible).all(|c| {
+        let mut holds = false;
+        c.walk(&mut |m| holds |= has_live_geometry_effects(m));
+        !holds || live_effects_as_drawn(doc, Arc::make_mut(c), outline, nodes, frame, source_charged)
+    })
 }
 
 /// Run `f`, which evaluates art that is in an inline graphic when `inline` is set, and record a
@@ -1136,9 +1534,42 @@ thread_local! {
     /// graphics they have taken since the outermost one was entered.
     static INLINES: Cell<(u32, u64)> = const { Cell::new((0, 0)) };
     /// Whether a limit left the art of an inline graphic, or of a symbol instance or linked opacity
-    /// mask in one, out ([`placed_inline`], [`noting_refusals`]) since [`with_complete_inlines`]
-    /// last cleared it.
+    /// mask in one, out ([`placed_inline`], [`inline_member_art`], [`noting_refusals`],
+    /// [`note_inlines_past_depth`], [`note_inline_instance_past_depth`], [`note_inline_art_left`]),
+    /// visible unresolved symbol artwork was removed ([`remove_unresolved_instances`]), or a
+    /// geometry effect on inline artwork was skipped, unchecked or incomplete ([`Step::run`],
+    /// [`inline_member_art`], [`live_effects_as_drawn`]), since [`with_complete_inlines`] last
+    /// cleared it.
     static INLINES_DROPPED: Cell<bool> = const { Cell::new(false) };
+    /// How many times the depth limit of nested symbols left a symbol instance in an inline graphic
+    /// as it was ([`note_inline_instance_past_depth`]).
+    static INSTANCES_PAST_DEPTH: Cell<u64> = const { Cell::new(0) };
+}
+
+/// At the depth limit, only graphics that would have been placed count as dropped.
+fn note_inlines_past_depth(doc: &Document, t: &TextObject) {
+    let t = doc.inline_resolved(t);
+    if !vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).inlines.is_empty() {
+        INLINES_DROPPED.set(true);
+    }
+}
+
+/// Record a dropped graphic ([`INLINES_DROPPED`]) for a symbol instance at the depth limit of nested
+/// symbols, when it is in an inline graphic being placed ([`InlineFrame`]), and count it
+/// ([`INSTANCES_PAST_DEPTH`]).
+fn note_inline_instance_past_depth() {
+    if INLINES.get().0 > 0 {
+        INSTANCES_PAST_DEPTH.set(INSTANCES_PAST_DEPTH.get().wrapping_add(1));
+    }
+    note_inline_art_left(|| true);
+}
+
+/// Record a dropped graphic ([`INLINES_DROPPED`]) when an inline graphic is being placed
+/// ([`InlineFrame`]) and `left` finds art in it that a limit left as it was.
+pub(crate) fn note_inline_art_left(left: impl FnOnce() -> bool) {
+    if INLINES.get().0 > 0 && !INLINES_DROPPED.get() && left() {
+        INLINES_DROPPED.set(true);
+    }
 }
 
 /// The inline graphics of one type object being placed ([`placed_inline`]). Type in the art of an
@@ -1185,10 +1616,10 @@ pub fn outline_text_with_inlines<E>(
     n: &Node,
     rows: &InstanceRowEffects,
     reserve: impl Fn(usize) -> Result<(), E>,
-    place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
+    mut place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     let NodeKind::Text(t) = &n.kind else { return Ok(None) };
-    outline_text_art(Some(symbols), n, &bounds.resolve(t), (true, true), rows, reserve, place_inline)
+    outline_text_art(Some(symbols), n, &bounds.resolve(t), (true, true), rows, reserve, |symbol, xf| place_inline(&symbol.art, xf))
 }
 
 /// The outlines of type `n`, laid out as `t`, with its inline graphics from `place_inline` when
@@ -1202,7 +1633,7 @@ fn outline_text_art<E>(
     (include_frame, print): (bool, bool),
     rows: &InstanceRowEffects,
     reserve: impl Fn(usize) -> Result<(), E>,
-    mut place_inline: impl FnMut(&Node, Affine) -> Result<Option<Arc<Node>>, E>,
+    mut place_inline: impl FnMut(&vectorcraft_doc::Symbol, Affine) -> Result<Option<Arc<Node>>, E>,
 ) -> Result<Option<Node>, E> {
     reserve(1)?;
     let doc = symbols.map(SymbolBoxes::document);
@@ -1258,10 +1689,10 @@ fn outline_text_art<E>(
         let placements = layout.inlines.iter().filter_map(|inline| {
             let art = t.runs.get(inline.run)?.inline.as_ref()?;
             let symbol = symbols.symbol(&art.symbol)?;
-            Some((&symbol.art, t.xf * inline.xf * doc.symbol_natural_xf(&art.symbol)))
+            Some((symbol, t.xf * inline.xf * doc.symbol_natural_xf(&art.symbol)))
         });
-        for (art, xf) in placements {
-            children.extend(place_inline(art, xf)?);
+        for (symbol, xf) in placements {
+            children.extend(place_inline(symbol, xf)?);
         }
     }
     if !all.elements().is_empty() && !above.is_empty() {
@@ -1324,7 +1755,13 @@ fn outline_art_with(
     // Held until the type in the art is outlined, which places the inline graphics of that type.
     let inlines = match &n.kind {
         NodeKind::Text(t) if symbol_art.is_none() && t.runs.iter().any(|r| r.inline.is_some()) => {
-            symbols.or(paint_doc).and_then(|d| Some((d, InlineFrame::enter()?)))
+            symbols.or(paint_doc).and_then(|d| match InlineFrame::enter() {
+                Some(frame) => Some((d, frame)),
+                None => {
+                    note_inlines_past_depth(d, t);
+                    None
+                }
+            })
         }
         _ => None,
     };
@@ -1398,17 +1835,47 @@ pub(crate) fn evaluated(doc: Option<&Document>, n: &Node) -> Node {
 /// ([`crate::group::PATHFINDER_MAX_SEGMENTS`]).
 pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS as u64;
 
-/// The objects of symbol art given to one compound shape or live Pathfinder operation so far,
-/// counted against [`SYMBOL_ART_MAX_NODES`]. Instances of symbols that hold several instances of
-/// others multiply at each level, which the depth limit does not stop.
+/// The budget for expanded art, counted against [`SYMBOL_ART_MAX_NODES`]. Instances of symbols
+/// that hold several instances of others multiply at each level, which the depth limit does not stop.
 #[derive(Debug, Default)]
 pub(crate) struct SymbolNodes(std::cell::Cell<u64>);
 
 impl SymbolNodes {
+    /// Starts with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
+    pub(crate) fn with_left(left: u64) -> Self {
+        Self(std::cell::Cell::new(SYMBOL_ART_MAX_NODES.saturating_sub(left)))
+    }
+
+    /// The number of objects the count still takes, or zero after it refuses art.
+    pub(crate) fn left(&self) -> u64 {
+        SYMBOL_ART_MAX_NODES.saturating_sub(self.0.get())
+    }
+
+    /// Save the current symbol art count before an attempt that may be discarded.
+    fn count(&self) -> u64 {
+        self.0.get()
+    }
+
+    /// Restore a saved count from before a discarded attempt if it was within the allowance.
+    fn restore(&self, count: u64) {
+        if count <= SYMBOL_ART_MAX_NODES {
+            self.0.set(count);
+        }
+    }
+
     /// Count `art`'s objects: `false` once they would pass [`SYMBOL_ART_MAX_NODES`], and from then
     /// on for all art.
     pub(crate) fn charge(&self, art: &Node) -> bool {
-        let total = self.0.get().saturating_add(art.count() as u64);
+        self.charge_count(art.count() as u64)
+    }
+
+    /// Counts the objects of `art`, including its opacity mask art.
+    pub(crate) fn charge_with_masks(&self, art: &Node) -> bool {
+        self.charge_count(art.count_with_masks() as u64)
+    }
+
+    fn charge_count(&self, count: u64) -> bool {
+        let total = self.0.get().saturating_add(count);
         let fits = total <= SYMBOL_ART_MAX_NODES;
         self.0.set(if fits { total } else { u64::MAX });
         fits
@@ -1417,6 +1884,11 @@ impl SymbolNodes {
     /// Has some symbol art been left out for passing [`SYMBOL_ART_MAX_NODES`]?
     pub(crate) fn spent(&self) -> bool {
         self.0.get() > SYMBOL_ART_MAX_NODES
+    }
+
+    /// Mark the symbol art allowance as exceeded so this counter refuses further art.
+    fn spend(&self) {
+        self.0.set(u64::MAX);
     }
 }
 
@@ -1439,7 +1911,9 @@ pub(crate) fn symbol_art_with(art: &Node, outline: OutlineHook, nodes: &SymbolNo
     resolved(None, art, outline, nodes, &[symbol.to_string()])
 }
 
-/// [`evaluated_with`] inside the art of the symbols named in `shown`, outermost first.
+/// [`evaluated_with`] inside the art of the symbols named in `shown`, outermost first. A placed
+/// document whose file shows symbol instances or effects gives the art they draw at the file's
+/// size, placed ([`crate::placed::file_art`]), and expansion continues on its remaining live art.
 fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Node {
     let inner = |m: &Node, _: usize, clipping: bool| match &m.kind {
         // The letters keep the room their inline graphics take at the current size of the symbols.
@@ -1449,7 +1923,8 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
         },
         _ => art_of(doc, m, outline, nodes, shown),
     };
-    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, ..Default::default() };
+    let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
+    let hooks = Hooks { outline_at_depth: Some(DepthOutliner::new(&inner)), symbols: doc, placed_art: Some(&placed), ..Default::default() };
     let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
     instances_as_art(doc, &mut art, outline, nodes, shown);
     art
@@ -1459,15 +1934,28 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
 /// it is the symbol's art with the live objects and instances inside it given as their art in turn
 /// ([`resolved`]); `None` for an instance of a symbol in `shown` (one that holds an instance of
 /// itself), for every instance once `shown` holds [`vectorcraft_doc::depth::MAX_DEPTH`] symbols,
-/// and for an instance whose symbol's art `nodes` cannot take ([`SymbolNodes::charge`]).
+/// and for an instance whose symbol's art, opacity masks included, `nodes` cannot take
+/// ([`SymbolNodes::charge_with_masks`]). In an inline graphic, the depth limit records a dropped
+/// graphic ([`note_inline_instance_past_depth`]). When `outline` itself gives nested instances as
+/// their art ([`inline_member_art`]) and stops at that limit, the instances left in its art stay as
+/// they are.
 fn art_of(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return outline(n) };
-    if shown.len() >= vectorcraft_doc::depth::MAX_DEPTH || shown.contains(symbol) {
+    if shown.contains(symbol) {
         return None;
     }
-    let art = outline(n).filter(|art| nodes.charge(art))?;
+    if shown.len() >= vectorcraft_doc::depth::MAX_DEPTH {
+        note_inline_instance_past_depth();
+        return None;
+    }
+    let past_depth = INSTANCES_PAST_DEPTH.get();
+    let art = outline(n).filter(|art| nodes.charge_with_masks(art))?;
     let mut inside = shown.to_vec();
     inside.push(symbol.clone());
+    if INSTANCES_PAST_DEPTH.get() != past_depth {
+        // An instance the limit left in `art` is nearer the top here than where it was refused.
+        inside.resize(vectorcraft_doc::depth::MAX_DEPTH, symbol.clone());
+    }
     Some(resolved(doc, &art, outline, nodes, &inside))
 }
 
@@ -1801,10 +2289,11 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     if !matches!(first.kind, NodeKind::Text(_)) || !first.visible {
         return;
     }
-    let paint = first.clip_paint();
+    let mut paint = first.clip_paint();
     if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
         return;
     }
+    keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     let background = paint.background.map(|p| Arc::new(own_effects_art(doc, &p).unwrap_or(p)));
     let Some(clip) = clip_region_path(first) else {
         if let Some(children) = n.children_mut() {
@@ -1841,8 +2330,8 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
 /// fills and strokes that paint a shape ([`image_rows`]) become paths below and above it, along
 /// its frame or, from Outline Object, along the outline of its opaque area ([`opaque_area`]),
 /// reshaped with it, and keep their effects from their first Convert to Shape or Outline Object
-/// on. The result is a group with `n`'s id, name, visibility, lock, transparency, opacity mask
-/// and remaining (raster) effects. For type, `symbol_art` is a group of its flat outlines to use in
+/// on. The result is a group with `n`'s id, name, visibility, lock, transparency, opacity mask,
+/// attributes and remaining (raster) effects. For type, `symbol_art` is a group of its flat outlines to use in
 /// place of [`outline_text`]'s: its pieces take `n`'s id, which seeds their random effects. The
 /// symbol instances among them (type's inline graphics) take its Transform effects using the
 /// letters' bounds when available, and are drawn through its projection. Their presence can
@@ -1860,7 +2349,8 @@ pub fn reshape(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> O
     as_art(doc, n, symbol_art)
 }
 
-/// [`reshape`], returning `None` if a placement limit left inline artwork out.
+/// [`reshape`], returning `None` if a limit left inline artwork out ([`placed_inline`]) or its
+/// geometry effects were incomplete ([`INLINES_DROPPED`]).
 pub fn reshape_with_complete_inlines(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     with_complete_inlines(|| reshape(doc, n, symbol_art))
 }
@@ -1870,12 +2360,27 @@ pub fn reshape_with_complete_inlines(doc: Option<&Document>, n: &Node, symbol_ar
 /// ([`crate::try_whole_effects`]). Returns `None` when reshaping fails, exceeds its geometry budget
 /// or meets a stroke too complex to outline completely ([`crate::try_live_outlines`]).
 pub fn reshape_type_checked(doc: Option<&Document>, n: &Node, outlines: &Node) -> Option<Node> {
+    checked_type_art(doc, n, Some(outlines))
+}
+
+/// Projected type `n` reshaped with the art of its inline graphics, as the canvas draws it
+/// ([`reshape`]), when its object geometry effects can be applied in full. The art of each graphic
+/// is a group marked [`vectorcraft_doc::NodeExtras::inline_art`] ([`unmark_inlines`] takes the
+/// marks off). Returns `None` as [`reshape_type_checked`] does, and when a limit leaves inline
+/// artwork out ([`placed_inline`]), including in the art of a linked opacity mask.
+pub fn reshape_type_with_inline_art_checked(doc: &Document, n: &Node) -> Option<Node> {
+    with_complete_inlines(|| checked_type_art(Some(doc), n, None))
+}
+
+/// [`reshape_type_checked`] of `symbol_art` as the outlines of `n`, or of the outlines with inline
+/// graphics that `doc` gives when it is `None` ([`outline_art_with`]).
+fn checked_type_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     if !matches!(n.kind, NodeKind::Text(_)) || n.projection().is_none() {
         return None;
     }
     let mut complete = true;
     let flags = (false, Some(&mut complete));
-    let art = || as_art_opts(doc, doc, n, Some(outlines), &outline_text, &SymbolNodes::default(), flags);
+    let art = || as_art_opts(doc, doc, n, symbol_art, &outline_text, &SymbolNodes::default(), flags);
     crate::try_whole_effects(|| crate::try_live_outlines(art)).ok()?.ok()?
 }
 
@@ -1884,21 +2389,26 @@ pub fn reshape_type_checked(doc: Option<&Document>, n: &Node, outlines: &Node) -
 /// geometry effects, else type with fills or strokes of its own outlined, an image with fills or
 /// strokes of its own that paint a shape, or a symbol instance's art reshaped by the geometry
 /// effects of its active fill or stroke ([`has_item_geometry`]), in the same form. `None` when it
-/// has none of these, and when a limit leaves the art of an inline graphic of its type out
-/// ([`placed_inline`]): the object then stays as it is.
+/// has none of these or when inline artwork or its geometry effects are incomplete
+/// ([`INLINES_DROPPED`]): the object then stays as it is.
 pub fn expand_outlined(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     with_complete_inlines(|| expanded_art(doc, n, symbol_art))
 }
 
-/// Reject art that a placement limit left incomplete.
+/// Reject art when a limit left inline artwork out or its geometry effects were incomplete
+/// ([`INLINES_DROPPED`]). A geometry effect left incomplete also fails the enclosing evaluation
+/// that requires whole effects ([`crate::try_whole_effects`]).
 fn with_complete_inlines(build: impl FnOnce() -> Option<Node>) -> Option<Node> {
     let outer = INLINES_DROPPED.replace(false);
-    let art = build();
+    let art = crate::try_whole_effects(build);
     let dropped = INLINES_DROPPED.replace(outer);
-    art.filter(|_| !dropped)
+    if art.is_err() {
+        crate::note_incomplete_effect();
+    }
+    art.ok()?.filter(|_| !dropped)
 }
 
-/// [`expand_outlined`] whatever the limits left out.
+/// [`expand_outlined`] whatever happened to the inline graphics.
 fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> Option<Node> {
     // A path whose Transform effect copies it, or scales its strokes or moves its patterns: each
     // copy an object of its own with the path's fills and strokes, the copies of each Transform
@@ -1921,12 +2431,19 @@ fn expanded_art(doc: Option<&Document>, n: &Node, symbol_art: Option<&Node>) -> 
     Some(art)
 }
 
-/// Take [`vectorcraft_doc::NodeExtras::inline_art`] off the groups in `n`.
-fn unmark_inlines(n: &mut Node) {
-    each_inline_mut(n, &mut |inline| {
-        inline.extras_mut().inline_art = false;
-        unmark_inlines(inline);
-    });
+/// Take [`vectorcraft_doc::NodeExtras::inline_art`] off the groups in `n` and its opacity masks.
+pub fn unmark_inlines(n: &mut Node) {
+    if n.extras().inline_art {
+        n.extras_mut().inline_art = false;
+    }
+    for c in n.children_mut().into_iter().flatten() {
+        if c.extras().inline_art || c.children().is_some() || c.extras().mask.is_some() {
+            unmark_inlines(Arc::make_mut(c));
+        }
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        unmark_inlines(Arc::make_mut(&mut mask.art));
+    }
 }
 
 /// Symbol instance `n` as plain art for Expand Appearance, with or without geometry effects: the
@@ -1960,7 +2477,8 @@ pub(crate) fn as_art_with(
 
 /// [`as_art_with`]; with `apart`, a path's or compound path's Transform effects make each copy an
 /// object of its own ([`copy_leaf`]) rather than one path of every copy. With `complete`,
-/// report incomplete object geometry effects on supplied outlines of projected type.
+/// report incomplete object geometry effects and return `None` when they are incomplete.
+/// Callers supply `complete` only when [`copied_raster_at`] returns `None` for `n`.
 fn as_art_opts(
     symbols: Option<&Document>,
     paint_doc: Option<&Document>,
@@ -1971,10 +2489,9 @@ fn as_art_opts(
     (apart, mut complete): (bool, Option<&mut bool>),
 ) -> Option<Node> {
     let is_type = matches!(n.kind, NodeKind::Text(_));
-    // The checked caller supplies projected type, excluded by copied_raster_at.
     if let Some(t) = copied_raster_at(n) {
         let outlined = |s: &Node| as_art_opts(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, None));
-        return copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None).map(|art| dressed_keeping_effects(art, n));
+        return copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None).map(|art| with_attributes(dressed_keeping_effects(art, n), n));
     }
     let fx = geometry_effects(n);
     let mut art = match &n.kind {
@@ -2082,7 +2599,26 @@ fn as_art_opts(
     }
     // The art is a group with `n`'s id (for an image without fills or strokes that paint, a clip
     // group).
-    Some(dressed(art, n))
+    Some(with_attributes(dressed(art, n), n))
+}
+
+/// `art`, the art made of `n`, with `n`'s attributes (its URL, SVG id, classes, data and events
+/// among them) when `n` is drawn through its outlines ([`needs_outline`]). The pieces of a path or
+/// compound path are copies of it that have its attributes already.
+fn with_attributes(mut art: Node, n: &Node) -> Node {
+    if needs_outline(n) && n.extras().attrs.is_some() {
+        art.extras_mut().attrs = n.extras().attrs.clone();
+    }
+    art
+}
+
+/// Leaves `stroke`, the strokes of a clipping path ([`Node::clip_paint`]), only the link of its
+/// attributes when `fills`: the clipping path's fills then have all of them, and the SVG id, data
+/// and events go on one element.
+pub(crate) fn keep_stroke_link(stroke: &mut Option<Node>, fills: bool) {
+    if let Some(stroke) = stroke.as_mut().filter(|s| fills && s.extras().attrs.is_some()) {
+        stroke.edit_attrs(|a| *a = ObjectAttributes { url: std::mem::take(&mut a.url), image_map: a.image_map, ..Default::default() });
+    }
 }
 
 /// `art`, the art made of `n`, with `n`'s name, visibility, lock, transparency, opacity mask and
@@ -2114,7 +2650,8 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
 /// Transform effect, each copy an object of its own carrying those raster effects moved, turned,
 /// reflected and scaled with it ([`follow_art`]), and then reshaped by the geometry effects after
 /// it. The art keeps `n`'s id and carries the raster effects from `t` on, without `n`'s name,
-/// visibility, lock, transparency and opacity mask. The copies stop where [`copy_art`]'s do, each with
+/// visibility, lock, transparency and opacity mask, and the copies of type, an image or a symbol
+/// instance are without its attributes. The copies stop where [`copy_art`]'s do, each with
 /// its raster effects. With `apart`, the Transform effects before `t` make each copy of a path an
 /// object of its own ([`copy_leaf`]). Type, an image or a symbol instance becomes its art through
 /// `outlined` ([`as_art_opts`]) before it is copied: type as its outlines, an image in its frame
@@ -2148,7 +2685,9 @@ fn copied_raster_art(
             art.name = None;
             (art.visible, art.locked) = (true, false);
             (art.opacity, art.blend, art.isolate, art.knockout_shape) = (1.0, Default::default(), false, false);
-            art.extras_mut().mask = None;
+            let mut extras = art.extras_mut();
+            (extras.mask, extras.attrs) = (None, None);
+            drop(extras);
             art
         }
         None => {
@@ -2242,19 +2781,26 @@ fn one_piece(n: &Node) -> Node {
     Node::group(n.id, vec![Arc::new(one)])
 }
 
+/// Is `n` a path or compound path whose visible geometry effects, its own or those of a fill or
+/// stroke that paints, [`own_effects_art`] applies?
+pub(crate) fn has_own_effects_art(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+        && (crate::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects())))
+        && !n.extras().mask.as_ref().is_some_and(|m| m.linked)
+        && !crate::has_solid(n)
+        && !crate::has_revolve(n)
+}
+
 /// Path or compound path `n` with its own geometry effects applied, as the art it draws: with
 /// geometry effects in a visible fill or stroke of its own, a group of one path for each fill and
 /// stroke, its effects and that fill's or stroke's applied ([`crate::bake_type_appearance`]);
 /// otherwise a group with `n`'s id holding the path reshaped by its effects ([`reshape_leaves`]).
 /// The art keeps `n`'s id, name, visibility, transparency, opacity mask and raster effects. `None`
 /// for a guide, for other kinds of objects, for a path with a linked opacity mask or a 3D effect,
-/// and when `n` has no visible geometry effect of its own or in a visible fill or stroke.
+/// and when `n` has no visible geometry effect of its own or in a visible fill or stroke
+/// ([`has_own_effects_art`]).
 pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
-    if !matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
-        || n.extras().mask.as_ref().is_some_and(|m| m.linked)
-        || crate::has_solid(n)
-        || crate::has_revolve(n)
-    {
+    if !has_own_effects_art(n) {
         return None;
     }
     if let Some(t) = copied_raster_at(n) {
@@ -2265,9 +2811,6 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
         return crate::bake_type_appearance(doc, n).map(|art| Node { knockout: vectorcraft_doc::Knockout::Off, ..art });
     }
     let fx = geometry_effects(n);
-    if fx.is_empty() {
-        return None;
-    }
     let mut art = one_piece(n);
     let carry = reshape_leaves_carrying(&mut art, &fx, &n.appearance.effects, doc);
     transform_items(&mut art, doc);
@@ -2420,10 +2963,25 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
 
 /// The paths of [`project_leaves`] outside the art of masks.
 fn project_paths(art: &mut Node, h: &craft_geom::Homography) {
+    project_path_leaves(art, h, 0.0);
+    project_images(art, h);
+}
+
+/// Split the curves of the paths and compound paths of [`project_paths`] using a piece size of
+/// one 64th of the size of `art`, floored at 0.25 and `least`. Use 1.0 before applying `least`
+/// if bounds are unavailable. When `art` holds inline graphic groups or symbol instance
+/// placeholders, use the bounds of the letters and painted frame if available ([`letter_bounds`]).
+/// Split each inline graphic group's paths by its own size, with the letter piece size as a
+/// minimum when there are letter bounds. Symbol instances are not paths and are left to
+/// [`project_instances`].
+fn project_path_leaves(art: &mut Node, h: &craft_geom::Homography, least: f64) {
     let f = |p: craft_geom::Point| h.apply(p).unwrap_or(p);
-    let piece = art.geometric_bounds().map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25));
+    let letters = letter_bounds(art, Node::geometric_bounds);
+    let mut holds_inlines = false;
+    each_inline(art, &mut |_| holds_inlines = true);
+    let piece = letters.or_else(|| art.geometric_bounds()).map_or(1.0, |b| (b.width().max(b.height()) / 64.0).max(0.25)).max(least);
     let project = |path: &mut PathData| *path = vectorcraft_doc::live::map_nonlinear(path, piece, f);
-    for_each_leaf(art, &mut |leaf| {
+    let mut each_path = |leaf: &mut Node| {
         leaf.pin_gradients();
         leaf.appearance.warp_gradients(&|p| h.affine_at(p).unwrap_or(craft_geom::Affine::IDENTITY));
         match &mut leaf.kind {
@@ -2441,8 +2999,14 @@ fn project_paths(art: &mut Node, h: &craft_geom::Homography) {
             }
             _ => {}
         }
-    });
-    project_images(art, h);
+    };
+    if !holds_inlines {
+        for_each_leaf(art, &mut each_path);
+        return;
+    }
+    for_each_letter(art, &mut each_path);
+    let least = if letters.is_some() { piece } else { least };
+    each_inline_mut(art, &mut |graphic| project_path_leaves(graphic, h, least));
 }
 
 /// Place the corners of every image under `art` (in groups and layers, as [`for_each_leaf`] reaches
@@ -2577,7 +3141,7 @@ fn each_inline<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     }
 }
 
-/// [`each_inline`] to change the art.
+/// [`each_inline`] to change the placed art. Plain symbol instance placeholders are skipped.
 fn each_inline_mut(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
     for c in n.children_mut().into_iter().flatten() {
         if c.extras().inline_art {
@@ -2758,7 +3322,12 @@ impl Step<'_> {
     /// live-effect plug-in that paints its pieces leaves a mask's art, and art that holds objects
     /// with linked masks, as they are and reports the masks as stayed: a mask can't take the
     /// pieces as the art it masks does. So does a Warp effect that bends an image with a linked
-    /// mask.
+    /// mask. An inline graphic of type that holds such an image can keep its shape on its own.
+    /// An ancestor's linked mask or clipping path that would take the Warp, or an ancestor's
+    /// own fill or stroke, keeps the whole art as it is.
+    /// Both cases record a graphic left as it was ([`INLINES_DROPPED`]). A graphic held on its own
+    /// also reports a path that kept its shape. If a masked image still prevents Warp while an
+    /// [`InlineFrame`] is held, record the skipped Warp as incomplete inline artwork too.
     #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
@@ -2793,9 +3362,50 @@ impl Step<'_> {
         // A Warp effect that bends images ([`mark_warped_images`]) bends an image's pixels, not the
         // art of its linked mask.
         let warp = e.id.strip_prefix("warp.").and_then(crate::warp::WarpStyle::from_id).filter(|_| crate::warp::bends(&e.id, params));
-        if warp.is_some() && has_masked_image(art) {
+        if warp.is_some() && !own && has_masked_inline_under_mask_clip_or_paint(art, false) {
+            INLINES_DROPPED.set(true);
             return stayed;
         }
+        // Reserve the temporary image-key prefix while held graphics are still in the tree.
+        if warp.is_some()
+            && let Some(warped) = warped.as_deref_mut()
+        {
+            warped.reserve(art);
+        }
+        // In type's outlines, an inline graphic that holds such an image keeps its shape, with its
+        // mask, while the letters and the other graphics take the effect.
+        let held_inlines = if warp.is_some() && !own { take_masked_inlines(art) } else { vec![] };
+        if warp.is_some() && has_masked_image(art) {
+            if !held_inlines.is_empty() || INLINES.get().0 > 0 {
+                INLINES_DROPPED.set(true);
+            }
+            put_back_inlines(art, held_inlines);
+            return stayed;
+        }
+        let mut ran = self.run_effect(art, max, used, copy_whole, warped, own, depth, warp);
+        if !held_inlines.is_empty() {
+            put_back_inlines(art, held_inlines);
+            ran.kept = true;
+            INLINES_DROPPED.set(true);
+        }
+        ran
+    }
+
+    /// [`Step::run`] of an effect other than a painted plug-in, with `warp` the style of a Warp
+    /// effect that bends the art.
+    #[allow(clippy::too_many_arguments)]
+    fn run_effect(
+        &self,
+        art: &mut Node,
+        max: Budget,
+        used: &mut Budget,
+        copy_whole: bool,
+        mut warped: Option<&mut WarpedImages>,
+        own: bool,
+        depth: usize,
+        warp: Option<crate::warp::WarpStyle>,
+    ) -> Ran {
+        let (e, params, bounds, seed) = (self.e, self.params, self.bounds, self.seed);
         // Placed gradients follow a Transform effect, Free Distort and the Warp effects
         // ([`crate::Carry`]): under Free Distort and Warp (`boxes`) each path's move and scale from
         // its bounds before the effect to its bounds after it. Under those and the other effects,
@@ -2972,7 +3582,6 @@ impl Step<'_> {
             && let Some(warped) = warped.as_deref_mut()
         {
             let f: WarpMap = Rc::from(crate::warp::warp_map(bounds, style, params));
-            warped.reserve(art);
             mark_warped_images(art, &f, &kept_leaves, false, &mut 0, warped);
         }
         if let Some((m, copies, options, _)) = transform
@@ -3216,6 +3825,56 @@ fn has_masked_image(n: &Node) -> bool {
         NodeKind::Image(_) => c.extras().mask.as_ref().is_some_and(|m| m.linked),
         _ => has_masked_image(c),
     })
+}
+
+/// Does an inline graphic among the members of `n` that holds a masked image
+/// ([`has_masked_image`]) sit under a linked opacity mask or clipping path that would take
+/// the Warp, or under a container with a fill or stroke of its own? Holding the graphic apart
+/// would exclude it from the bounds used to warp the container's paint. `under` records any of
+/// these conditions above `n`, or a linked mask on `n` itself when it is a member. The starting
+/// node's linked mask stays as it is ([`Step::run`]), and its clipping and paint are checked.
+fn has_masked_inline_under_mask_clip_or_paint(n: &Node, under: bool) -> bool {
+    let under = under || n.clips() || n.appearance.items.iter().any(crate::paints);
+    n.children().into_iter().flatten().any(|c| {
+        if c.extras().inline_art {
+            under && has_masked_image(c)
+        } else {
+            has_masked_inline_under_mask_clip_or_paint(c, under || has_own_linked_mask(c))
+        }
+    })
+}
+
+/// Take the art of each inline graphic in `art`, type's outlines, that holds an image with a linked
+/// opacity mask ([`has_masked_image`]) out of it, leaving an empty group marked as inline art in
+/// its place. Returns each graphic taken with its place among the graphics [`each_inline_mut`]
+/// visits, for [`put_back_inlines`].
+fn take_masked_inlines(art: &mut Node) -> Vec<(usize, Node)> {
+    let mut held = vec![];
+    let mut at = 0;
+    each_inline_mut(art, &mut |graphic| {
+        if has_masked_image(graphic) {
+            let mut empty = Node::group(graphic.id, vec![]);
+            empty.extras_mut().inline_art = true;
+            held.push((at, std::mem::replace(graphic, empty)));
+        }
+        at += 1;
+    });
+    held
+}
+
+/// Put the graphics that [`take_masked_inlines`] took back in their places in `art`.
+fn put_back_inlines(art: &mut Node, held: Vec<(usize, Node)>) {
+    if held.is_empty() {
+        return;
+    }
+    let mut held = held.into_iter().peekable();
+    let mut at = 0;
+    each_inline_mut(art, &mut |graphic| {
+        if let Some((_, back)) = held.next_if(|(place, _)| *place == at) {
+            *graphic = back;
+        }
+        at += 1;
+    });
 }
 
 /// Largest factor a Transform effect's Scale Strokes & Effects scales one object's strokes by
@@ -4624,13 +5283,13 @@ fn rebase_type_outlines(n: &mut Node, before: &mut std::vec::IntoIter<Option<Rec
     each_inline_mut(n, &mut |inline| rebase_type_outlines(inline, before));
 }
 
-/// Run `f` on every path and compound path under `n` (guides skipped), outside the art of type's
-/// inline graphics.
+/// Run `f` on every path and compound path under `n` (guides skipped), skipping inline graphic
+/// groups and symbol instance placeholders among its members.
 fn for_each_letter(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
     match &mut n.kind {
         NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => f(n),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            for c in children.iter_mut().filter(|c| !c.extras().inline_art) {
+            for c in children.iter_mut().filter(|c| !is_inline_graphic(c)) {
                 for_each_letter(Arc::make_mut(c), f);
             }
         }
@@ -5243,6 +5902,21 @@ mod review11_marks {
     use super::*;
 
     #[test]
+    fn unmark_inlines_clears_marks_in_opacity_mask_art() {
+        let mut inline = Node::group(NodeId(4), vec![]);
+        inline.extras_mut().inline_art = true;
+        let outlines = Node::group(NodeId(3), vec![Arc::new(inline)]);
+        let mut masked = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(outlines, true)));
+        let mut art = Node::group(NodeId(1), vec![Arc::new(masked)]);
+
+        unmark_inlines(&mut art);
+
+        let mask = art.children().unwrap()[0].extras().mask.as_ref().unwrap();
+        assert!(!mask.art.children().unwrap()[0].extras().inline_art);
+    }
+
+    #[test]
     fn painted_plugin_work_counts_all_compound_members() {
         let single = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
         let mut compound = single.clone();
@@ -5573,6 +6247,135 @@ mod inline_frame_tests {
         complete_within_the_generation_limit(&doc, &n, "envelope");
     }
 
+    /// An instance in an inline graphic whose symbol's 9-slice guides would cut its art into more
+    /// than [`vectorcraft_doc::MAX_SYMBOL_NODES`] objects is not placed, so the art is not complete.
+    #[test]
+    fn an_inline_instance_past_the_nine_slice_limit_is_incomplete() {
+        use vectorcraft_doc::color::{Gradient, GradientPaint, Paint};
+        // Drawn in nine cells, each with its own copy of the mask's `side * side` squares.
+        for (side, complete) in [(1, true), (1_400, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square =
+                |doc: &mut Document| Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            let leaf = Arc::new(square(&mut doc));
+            let row = Arc::new(Node::group(doc.alloc_id(), vec![leaf; side]));
+            let mut mask = vectorcraft_doc::OpacityMask::new(Node::group(doc.alloc_id(), vec![row; side]), true);
+            mask.linked = false;
+            let mut sliced = square(&mut doc);
+            let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
+            sliced.appearance = Appearance::basic(gradient, Paint::None, 0.0).into();
+            sliced.extras_mut().mask = Some(Box::new(mask));
+            doc.symbols.push(Symbol { name: "Sliced".into(), art: Arc::new(sliced), dynamic: false });
+            doc.set_symbol_nine_slice("Sliced", Some(vectorcraft_doc::SymbolNineSlice::default()));
+            let xf = Affine::scale_non_uniform(2.0, 1.5);
+            assert_eq!(doc.place_symbol_art("Sliced", &doc.symbols[0].art, xf).is_some(), complete, "side {side}");
+            let holder = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Sliced".into(), xf });
+            doc.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(holder), dynamic: false });
+            let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new("Holder"), CharStyle::default()));
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+            assert!(reshape(Some(&doc), &n, None).is_some(), "side {side}");
+            assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "side {side}");
+        }
+    }
+
+    /// Symbols nested past [`vectorcraft_doc::depth::MAX_DEPTH`] in an inline graphic leave a live
+    /// instance that the type's effects do not reshape, so the art is not complete.
+    #[test]
+    fn an_inline_instance_past_the_symbol_depth_limit_is_incomplete() {
+        let depth = vectorcraft_doc::depth::MAX_DEPTH;
+        for (nested, complete) in [(depth, true), (depth + 1, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            doc.symbols.push(Symbol { name: "S0".into(), art: Arc::new(square), dynamic: false });
+            for i in 0..nested {
+                let kind = NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY };
+                let art = Arc::new(Node::new(doc.alloc_id(), kind));
+                doc.symbols.push(Symbol { name: format!("S{}", i + 1), art, dynamic: false });
+            }
+            let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new(format!("S{nested}")), CharStyle::default()));
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+            let mut live = 0;
+            reshape(Some(&doc), &n, None).unwrap().walk(&mut |c| live += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!(live, usize::from(!complete), "{nested} nested");
+            assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "{nested} nested");
+            assert_eq!(expand_outlined(Some(&doc), &n, None).is_some(), complete, "{nested} nested");
+        }
+    }
+
+    /// An object in an inline graphic nested too deep for its geometry effect to be applied before
+    /// the type's makes the art incomplete.
+    #[test]
+    fn an_inline_effect_past_the_nesting_limit_is_incomplete() {
+        // The graphic and each instance in it are a group, so the last depth leaves the square out.
+        let depth = vectorcraft_doc::depth::MAX_DEPTH;
+        for (nested, turned, complete) in [(depth - 1, true, true), (depth, false, true), (depth, true, false)] {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut square = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            if turned {
+                square.appearance.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 30.0}), visible: true });
+            }
+            doc.symbols.push(Symbol { name: "S0".into(), art: Arc::new(square), dynamic: false });
+            for i in 0..nested {
+                let kind = NodeKind::SymbolInstance { symbol: format!("S{i}"), xf: Affine::IDENTITY };
+                let art = Arc::new(Node::new(doc.alloc_id(), kind));
+                doc.symbols.push(Symbol { name: format!("S{}", i + 1), art, dynamic: false });
+            }
+            let mut text = TextObject::point(Point::new(10.0, 28.0), "H", CharStyle::default());
+            text.runs.push(TextRun::inline(InlineArt::new(format!("S{nested}")), CharStyle::default()));
+            let mut n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(text)));
+            n.appearance.effects.push(Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 20}), visible: true });
+            assert!(reshape(Some(&doc), &n, None).is_some(), "{nested} nested, turned: {turned}");
+            assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), complete, "{nested} nested, turned: {turned}");
+            assert_eq!(expand_outlined(Some(&doc), &n, None).is_some(), complete, "{nested} nested, turned: {turned}");
+        }
+    }
+
+    /// An object in an inline graphic, or in a clipping path in it, that the member limit leaves with
+    /// its geometry effect makes the art incomplete; one without an effect, a hidden one or a guide
+    /// does not.
+    #[test]
+    fn an_inline_effect_past_the_member_limit_is_incomplete() {
+        let turn = || Effect { id: "distort.transform".into(), params: serde_json::json!({"rotate": 30.0}), visible: true };
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        for turned in [false, true] {
+            for (case, clips, skipped) in
+                [("member", false, false), ("clipping path", true, false), ("hidden member", false, true), ("guide in a clipping path", true, true)]
+            {
+                let mut changed = square(1);
+                match &mut changed.kind {
+                    NodeKind::Path { guide, .. } if clips => *guide = skipped,
+                    _ => changed.visible = !skipped,
+                }
+                if turned {
+                    changed.appearance.effects.push(turn());
+                }
+                // The limit stops the walk at the member before `changed`.
+                let mut art = if clips {
+                    let clip = Node::group(NodeId(2), vec![Arc::new(square(3)), Arc::new(changed)]);
+                    let mut clipped = Node::group(NodeId(4), vec![Arc::new(clip), Arc::new(square(5))]);
+                    clipped.set_clips(true);
+                    clipped
+                } else {
+                    Node::group(NodeId(4), vec![Arc::new(square(3)), Arc::new(changed)])
+                };
+                let mut spent = |inline: bool| {
+                    let _frame = inline.then(|| InlineFrame::enter().unwrap());
+                    with_complete_inlines(|| {
+                        crate::group::with_members_spent(|| crate::group::members_as_drawn(None, &mut art));
+                        Some(square(6))
+                    })
+                    .is_some()
+                };
+                assert_eq!(spent(true), !turned || skipped, "{case}, turned: {turned}");
+                assert!(spent(false), "{case}, turned: {turned}, outside an inline graphic");
+            }
+        }
+    }
+
     /// The art of type `n` is made whatever the generation limit, and is complete only when the limit
     /// takes its live art.
     fn complete_within_the_generation_limit(doc: &Document, n: &Node, case: &str) {
@@ -5618,6 +6421,305 @@ mod inline_frame_tests {
             }
             complete_within_the_generation_limit(&doc, &n, case);
         }
+    }
+}
+
+#[cfg(test)]
+mod inline_member_tests {
+    use super::*;
+    use vectorcraft_doc::{CharStyle, InlineArt, OpacityMask, Symbol, TextRun};
+
+    fn square(doc: &mut Document, left: f64) -> Arc<Node> {
+        Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(left, 0.0, left + 10.0, 10.0)), Appearance::default_art()))
+    }
+
+    fn add_symbol(doc: &mut Document, name: &str, art: Node) {
+        doc.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+
+    fn instance(doc: &mut Document, symbol: &str) -> Node {
+        Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+    }
+
+    /// Point type `text` followed by the inline graphics `inlines`.
+    fn typed(doc: &mut Document, text: &str, inlines: Vec<InlineArt>) -> Node {
+        let mut t = TextObject::point(Point::new(10.0, 28.0), text, CharStyle::default());
+        t.runs.extend(inlines.into_iter().map(|inline| TextRun::inline(inline, CharStyle::default())));
+        Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)))
+    }
+
+    fn arc() -> Effect {
+        Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 50}), visible: true }
+    }
+
+    /// The art of the only inline graphic in `art`, type's outlines.
+    fn graphic(art: &Node) -> Node {
+        let mut found = None;
+        each_inline(art, &mut |g| found = Some(g.clone()));
+        found.expect("the graphic is drawn")
+    }
+
+    /// The most anchors of one path in `n`.
+    fn most_anchors(n: &Node) -> usize {
+        let mut most = 0;
+        n.walk(&mut |c| {
+            if let NodeKind::Path { path, .. } = &c.kind {
+                most = most.max(path.anchor_count());
+            }
+        });
+        most
+    }
+
+    /// A Warp effect on type bends its letters and the graphics it can bend. A graphic with an
+    /// image whose linked mask the Warp cannot bend keeps its shape and its mask, and Expand
+    /// Appearance leaves that type as it is. A linked mask, clipping path, or fill on an
+    /// ancestor keeps the whole art in its original shape.
+    #[test]
+    fn a_graphic_with_a_masked_image_keeps_its_shape_while_the_letters_warp() {
+        let mut doc = Document::new(100.0, 100.0);
+        let pixels =
+            ImageObject { key: "k".into(), width: 10, height: 10, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let mut image = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(pixels)));
+        let mask = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        image.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let masked = Node::group(doc.alloc_id(), vec![Arc::new(image)]);
+        add_symbol(&mut doc, "Masked", masked);
+        let plain = (*square(&mut doc, 0.0)).clone();
+        add_symbol(&mut doc, "Plain", plain);
+        for (symbol, expands) in [("Plain", true), ("Masked", false)] {
+            let mut n = typed(&mut doc, "O", vec![InlineArt::new(symbol)]);
+            let flat = outline_art(Some(&doc), &n, None).unwrap();
+            n.appearance.effects.push(arc());
+            let art = reshape(Some(&doc), &n, None).unwrap();
+            let letters = |art: &Node| letter_bounds(art, Node::geometric_bounds);
+            assert!(letters(&flat).is_some());
+            assert_ne!(letters(&art), letters(&flat), "{symbol}: the letters warp");
+            assert_eq!(expand_outlined(Some(&doc), &n, None).is_some(), expands, "{symbol}");
+            assert_eq!(reshape_with_complete_inlines(Some(&doc), &n, None).is_some(), expands, "{symbol}");
+            if !expands {
+                let (kept, was) = (graphic(&art), graphic(&flat));
+                assert_eq!(kept.geometric_bounds(), was.geometric_bounds());
+                let mut masks = 0;
+                kept.walk(&mut |c| masks += usize::from(c.extras().mask.as_ref().is_some_and(|m| m.linked)));
+                assert_eq!(masks, 1, "the image keeps its mask");
+                // Under a linked mask of a group around the type, which the Warp would bend, the
+                // whole art keeps its shape, so the mask stays on the graphic.
+                let mut masked = flat.clone();
+                let mask = square(&mut doc, 0.0);
+                masked.extras_mut().mask = Some(Box::new(OpacityMask::new((*mask).clone(), true)));
+                let mut outlines = Node::group(doc.alloc_id(), vec![Arc::new(masked)]);
+                let warp = arc();
+                INLINES_DROPPED.set(false);
+                reshape_leaves_checked(&mut outlines, &[&warp], &[], Budget::EFFECTS, (false, false, true), Some(&doc), None);
+                assert!(INLINES_DROPPED.get(), "the graphic is reported as left as it was");
+                assert_eq!(letters(&outlines), letters(&flat), "the letters keep their shape");
+                assert_eq!(graphic(&outlines).geometric_bounds(), was.geometric_bounds());
+                let kept_mask = &outlines.children().unwrap()[0].extras().mask.as_ref().unwrap().art;
+                assert_eq!(kept_mask.geometric_bounds(), mask.geometric_bounds());
+
+                let mut painted = flat.clone();
+                painted.appearance = Appearance::default_art().into();
+                let wrapped = Node::group(doc.alloc_id(), vec![Arc::new(painted.clone())]);
+                for mut outlines in [painted, wrapped] {
+                    INLINES_DROPPED.set(false);
+                    reshape_leaves_checked(&mut outlines, &[&warp], &[], Budget::EFFECTS, (false, false, true), Some(&doc), None);
+                    assert!(INLINES_DROPPED.get(), "the graphic is reported as left as it was");
+                    assert_eq!(letters(&outlines), letters(&flat), "the letters under a painted group keep their shape");
+                    assert_eq!(graphic(&outlines).geometric_bounds(), was.geometric_bounds());
+                }
+
+                let mut clip = square(&mut doc, 0.0);
+                Arc::make_mut(&mut clip).set_clipping_path(true);
+                let mut outlines = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clip.clone(), Arc::new(flat)], clip: true });
+                INLINES_DROPPED.set(false);
+                reshape_leaves_checked(&mut outlines, &[&warp], &[], Budget::EFFECTS, (false, false, true), Some(&doc), None);
+                assert!(INLINES_DROPPED.get(), "the graphic is reported as left as it was");
+                assert_eq!(graphic(&outlines).geometric_bounds(), was.geometric_bounds(), "the graphic keeps its shape");
+                let kept_clip = &outlines.children().unwrap()[0];
+                assert_eq!(most_anchors(kept_clip), most_anchors(&clip), "the clipping path keeps its shape");
+                assert_eq!(kept_clip.geometric_bounds(), clip.geometric_bounds());
+            }
+        }
+    }
+
+    /// A live object in an inline graphic keeps the geometry effects of its own when the graphic
+    /// is drawn with the type.
+    #[test]
+    fn a_live_object_in_a_graphic_keeps_its_own_effects() {
+        let mut doc = Document::new(100.0, 100.0);
+        let keys = vec![square(&mut doc, 0.0), square(&mut doc, 30.0)];
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Default::default() });
+        let mut bent = blend.clone();
+        bent.appearance.effects.push(arc());
+        add_symbol(&mut doc, "Blend", blend);
+        add_symbol(&mut doc, "Bent blend", bent);
+        let anchors = |doc: &mut Document, symbol: &str| {
+            let n = typed(doc, "H", vec![InlineArt::new(symbol)]);
+            most_anchors(&graphic(&outline_art(Some(doc), &n, None).unwrap()))
+        };
+        let (plain, bent) = (anchors(&mut doc, "Blend"), anchors(&mut doc, "Bent blend"));
+        assert!(plain > 0);
+        assert!(bent > plain, "the Warp bends the blend's paths: {bent} anchors, {plain} without it");
+    }
+
+    /// The geometry effects of a symbol instance in an inline graphic reshape the art of the
+    /// instances in its symbol as they reshape the symbol's own paths.
+    #[test]
+    fn an_instance_effect_in_a_graphic_reaches_nested_instances() {
+        let mut doc = Document::new(100.0, 100.0);
+        let inner = (*square(&mut doc, 0.0)).clone();
+        add_symbol(&mut doc, "Inner", inner);
+        let nested = instance(&mut doc, "Inner");
+        let nested = Node::group(doc.alloc_id(), vec![Arc::new(nested)]);
+        add_symbol(&mut doc, "Outer nested", nested);
+        // A symbol whose art is an instance of another, with no group around it.
+        let root = instance(&mut doc, "Inner");
+        add_symbol(&mut doc, "Outer root", root);
+        let flat = Node::group(doc.alloc_id(), vec![square(&mut doc, 0.0)]);
+        add_symbol(&mut doc, "Outer flat", flat);
+        for (holder, outer) in [("Holder nested", "Outer nested"), ("Holder root", "Outer root"), ("Holder flat", "Outer flat")] {
+            let mut bent = instance(&mut doc, outer);
+            bent.appearance.effects.push(arc());
+            add_symbol(&mut doc, holder, bent);
+        }
+        let drawn = |doc: &mut Document, symbol: &str| {
+            let n = typed(doc, "H", vec![InlineArt::new(symbol)]);
+            graphic(&outline_art(Some(doc), &n, None).unwrap())
+        };
+        let flat = drawn(&mut doc, "Holder flat");
+        assert!(most_anchors(&flat) > 4, "the Warp bends the square");
+        for holder in ["Holder nested", "Holder root"] {
+            let nested = drawn(&mut doc, holder);
+            assert_eq!(most_anchors(&nested), most_anchors(&flat), "{holder}");
+            assert_eq!(nested.geometric_bounds(), flat.geometric_bounds(), "{holder}");
+            let mut instances = 0;
+            nested.walk(&mut |c| instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
+            assert_eq!(instances, 0, "{holder}");
+        }
+    }
+
+    /// A nested symbol taking just over half the symbol art allowance still draws through a
+    /// wrapper with a Warp effect on its instance.
+    #[test]
+    fn nested_symbol_art_in_a_graphic_counts_once() {
+        let mut doc = Document::new(100.0, 100.0);
+        let squares = SYMBOL_ART_MAX_NODES as usize / 2 + 1;
+        let many = (0..squares).map(|_| square(&mut doc, 0.0)).collect();
+        let many = Node::group(doc.alloc_id(), many);
+        add_symbol(&mut doc, "Many", many);
+        let nested = instance(&mut doc, "Many");
+        let wrapper = Node::group(doc.alloc_id(), vec![Arc::new(nested)]);
+        add_symbol(&mut doc, "Wrapper", wrapper);
+        let mut holder = instance(&mut doc, "Wrapper");
+        holder.appearance.effects.push(arc());
+        add_symbol(&mut doc, "Holder", holder);
+
+        let n = typed(&mut doc, "H", vec![InlineArt::new("Holder")]);
+        let art = outline_art(Some(&doc), &n, None).unwrap();
+        let mut graphics = 0;
+        each_inline(&art, &mut |_| graphics += 1);
+        assert_eq!(graphics, 1);
+        let mut instances = 0;
+        art.walk(&mut |c| instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
+        assert_eq!(instances, 0);
+        let mut paths = 0;
+        graphic(&art).walk(&mut |c| paths += usize::from(matches!(c.kind, NodeKind::Path { .. })));
+        assert_eq!(paths, squares);
+    }
+
+    /// The opacity mask art of a nested symbol counts against the allowance of the graphic that
+    /// holds it, so copies of the symbol share one limit.
+    #[test]
+    fn nested_mask_art_in_a_graphic_counts_against_the_graphic() {
+        let mut doc = Document::new(100.0, 100.0);
+        let squares = (0..3).map(|_| square(&mut doc, 0.0)).collect();
+        let mask = Node::group(doc.alloc_id(), squares);
+        let mut masked = (*square(&mut doc, 0.0)).clone();
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        add_symbol(&mut doc, "Masked", masked);
+        let nested = instance(&mut doc, "Masked");
+        let holder = Node::group(doc.alloc_id(), vec![Arc::new(nested)]);
+        add_symbol(&mut doc, "Holder", holder);
+        let holder = instance(&mut doc, "Holder");
+
+        let symbols = doc.symbol_boxes();
+        let (nodes, shown) = (SymbolNodes::default(), RefCell::new(vec![]));
+        let frame = InlineFrame::enter().unwrap();
+        let member = |m: &Node| inline_member_art(&symbols, m, &nodes, &shown, &frame);
+        let art = art_of(Some(&doc), &holder, &member, &nodes, &[]).unwrap();
+        let masks = art.count_with_masks() - art.count();
+        assert!(masks >= 4, "the group and its three squares are in the drawn mask, not {masks} objects");
+        assert_eq!(nodes.count(), art.count_with_masks() as u64);
+    }
+
+    /// Expand Appearance leaves type as it is when a nested symbol in an inline graphic cannot
+    /// be resolved before the enclosing instance's effects run.
+    #[test]
+    fn a_missing_nested_symbol_in_a_graphic_prevents_expansion() {
+        let mut doc = Document::new(100.0, 100.0);
+        let missing = instance(&mut doc, "Missing");
+        let children = vec![square(&mut doc, 0.0), Arc::new(missing)];
+        let outer = Node::group(doc.alloc_id(), children);
+        add_symbol(&mut doc, "Outer", outer);
+        let mut holder = instance(&mut doc, "Outer");
+        holder.appearance.effects.push(arc());
+        add_symbol(&mut doc, "Holder", holder);
+        let mut n = typed(&mut doc, "H", vec![InlineArt::new("Holder")]);
+        n.appearance.effects.push(arc());
+        let art = reshape(Some(&doc), &n, None).unwrap();
+        assert!(graphic(&art).geometric_bounds().is_some(), "the available artwork is drawn");
+        assert!(expand_outlined(Some(&doc), &n, None).is_none());
+        assert!(reshape_with_complete_inlines(Some(&doc), &n, None).is_none());
+    }
+
+    /// A symbol whose art is a live object with geometry effects of its own that holds an instance
+    /// of the same symbol is drawn once in an inline graphic, with the recursive instance removed.
+    #[test]
+    fn a_live_object_holding_its_own_symbol_in_a_graphic_is_drawn_once() {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = square(&mut doc, 30.0);
+        let square_id = square.id;
+        let keys = vec![Arc::new(instance(&mut doc, "Loop")), square];
+        let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys, spec: Default::default() });
+        blend.appearance.effects.push(arc());
+        add_symbol(&mut doc, "Loop", blend);
+        let looped = instance(&mut doc, "Loop");
+        add_symbol(&mut doc, "Holder", looped);
+        for symbol in ["Holder", "Loop"] {
+            let n = typed(&mut doc, "H", vec![InlineArt::new(symbol)]);
+            let art = outline_art(Some(&doc), &n, None).unwrap();
+            let graphic = graphic(&art);
+            assert!(graphic.geometric_bounds().is_some(), "{symbol}: the available artwork is drawn");
+            let (mut instances, mut paths) = (0, 0);
+            graphic.walk(&mut |c| {
+                instances += usize::from(matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Loop"));
+                paths += usize::from(c.id == square_id && matches!(c.kind, NodeKind::Path { .. }));
+            });
+            assert_eq!(instances, 0, "{symbol}: the recursive instance is removed");
+            assert_eq!(paths, 1, "{symbol}: the square is drawn once");
+        }
+    }
+
+    /// Projecting type's outlines splits the letters' curves by the letters' size, however large or
+    /// raised its inline graphics are.
+    #[test]
+    fn a_raised_graphic_does_not_coarsen_projected_letters() {
+        let mut doc = Document::new(100.0, 100.0);
+        let plain = (*square(&mut doc, 0.0)).clone();
+        add_symbol(&mut doc, "Plain", plain);
+        let h = craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.002, 0.0, 1.0]]);
+        let letter_anchors = |doc: &mut Document, inline: InlineArt| {
+            let n = typed(doc, "O", vec![inline]);
+            let mut art = outline_art(Some(doc), &n, None).unwrap();
+            project_leaves(&mut art, &h, None);
+            let mut anchors = 0;
+            for_each_letter(&mut art, &mut |leaf| anchors += leaf_geometry(leaf).map_or(0, |(path, _)| path.anchor_count()));
+            anchors
+        };
+        let low = letter_anchors(&mut doc, InlineArt::new("Plain"));
+        let raised = letter_anchors(&mut doc, InlineArt { baseline_shift: 2000.0, ..InlineArt::new("Plain") });
+        assert!(low > 0);
+        assert_eq!(raised, low);
     }
 }
 

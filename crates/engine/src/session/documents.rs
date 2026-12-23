@@ -32,14 +32,14 @@ impl Session {
         });
         // Clicks find an image's own fills and strokes where their effects draw them.
         vectorcraft_doc::hit::set_image_paint(vectorcraft_render::effects::image_paint);
-        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve| {
+        vectorcraft_doc::hit::set_text_outline(|symbols, text, reserve, place_inline| {
             vectorcraft_render::effects::outline_text_with_inlines(
                 symbols,
                 &symbols.document().inline_bounds(),
                 text,
                 &vectorcraft_render::effects::InstanceRowEffects::default(),
                 |count| reserve(count).then_some(()).ok_or(()),
-                |_, _| Ok(None),
+                |art, xf| Ok(place_inline(art, xf)),
             )
             .ok()
             .flatten()
@@ -85,6 +85,7 @@ impl Session {
             fill_active: true,
             clipboard: Clipboard::default(),
             repeater_geometry_clipboard: None,
+            repeater_last: None,
             copies: 0,
             clipboard_copied: false,
             clipboard_metafile: false,
@@ -202,6 +203,7 @@ impl Session {
             place_queue_loads: 0,
             image_hand_off: None,
             trace_hand_off: None,
+            centerline_hand_off: None,
             concept: Default::default(),
             retype_hand_off: None,
             place_cursor_requests: false,
@@ -765,6 +767,7 @@ impl Session {
             // Pending tool work (typing, a drag) belongs to the content being thrown away.
             self.reset_tool_for_doc_switch();
         }
+        cmd::repeater::last::refresh(self);
         let old = &self.docs[index];
         let mut st = DocState::new(doc, old.path.clone());
         st.history.limit = old.history.limit;
@@ -866,6 +869,7 @@ impl Session {
         if front.is_none() {
             self.reset_tool_for_doc_switch();
         }
+        cmd::repeater::last::refresh(self);
         // Closed (saved or discarded): nothing left to recover.
         let uid = self.docs[index].uid;
         self.preflight_print_art.forget_document(uid);

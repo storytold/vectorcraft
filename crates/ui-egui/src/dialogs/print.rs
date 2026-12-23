@@ -44,7 +44,7 @@ use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
-use vectorcraft_engine::cmd::print::PAPER;
+use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, preview_with_art};
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
     Choice, Emulsion, FontDownload, Media, Orientation, Origin, OutputMode, PostScriptLevel, PrintArtboards, PrintDataFormat, PrintImage,
@@ -140,9 +140,10 @@ struct Open {
     /// The live top-left of the artwork in paper points, independent of the picture cache.
     drag_position: Option<egui::Pos2>,
     marks_warning: bool,
+    image_warning: bool,
     /// The sheet layout and shared artwork for these settings and document.
     preview: Option<(Stamp, ShownPreview)>,
-    preview_art: vectorcraft_engine::cmd::print::PreviewArtCache,
+    preview_art: PreviewArtCache,
     links_checked: Option<crate::print::PpdInstant>,
     submission: Option<SubmissionCheck>,
     /// Last failed preview with a PPD, retried independently of the metadata read.
@@ -645,6 +646,7 @@ fn start(
         marked: None,
         drag_position: None,
         marks_warning: false,
+        image_warning: false,
         preview: None,
         preview_art: Default::default(),
         links_checked: None,
@@ -1038,6 +1040,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         let submitting = open.submission.take().is_some();
         open.drag_position = None;
         open.marks_warning = false;
+        open.image_warning = false;
         let message = tl!("Return to the original drawing to print it");
         on(dialogs, |p| {
             p.set_sheet(None);
@@ -1102,6 +1105,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
     }
     let Some(current) = open.preview.as_ref().map(|(_, preview)| preview.clone()) else { return true };
     let pv = current.as_ref().as_ref().map(|(layout, _)| layout);
+    announce_image_warning(ctx, open, pv.ok(), submitting);
     let tiling = serde_json::from_value::<PrintScaling>(d.settings["scaling"].clone()).is_ok_and(PrintScaling::tiles);
     if let (Ok(v), false) = (pv.as_ref(), tiling)
         && let Some(sheet) = v["sheets"].as_array().and_then(|s| s.get(d.sheet.min(s.len().saturating_sub(1))))
@@ -1119,6 +1123,7 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         open.drag_position = None;
     }
     announce_marks_warning(ctx, open, sheet.is_some());
+    check_images(app, ctx, open);
     let message = match &pv {
         _ if sheet.is_some() => None,
         _ if !has_doc => Some(tl!("Open a document to preview its pages")),
@@ -1203,9 +1208,9 @@ fn finish_dialog(
         }
         if !matches!(answer.finish, PrintFinish::Print) {
             let settings = with_dropped_cleared(app, open, settings);
-            let result = app
-                .session
-                .execute("print.preview", &json!({ "settings": settings }))
+            // A cache leaves the images that nothing has tried to decode alone. With one of its own, a
+            // refused check keeps the images that the dialog's preview still has to check.
+            let result = preview_with_art(&app.session, &json!({ "settings": settings }), &mut PreviewArtCache::default())
                 .map_err(|e| e.to_string())
                 .and_then(|_| app.run("print.setup", json!({ "settings": settings })).map(|_| ()));
             return reply(result);
@@ -1259,6 +1264,11 @@ fn marks_warning() -> &'static str {
     tl!("Printer marks are temporarily unavailable in the preview.")
 }
 
+/// Announced when the preview starts warning that an image can't be decoded.
+fn image_warning() -> &'static str {
+    tl!("An image can't be decoded and won't print.")
+}
+
 fn announce_marks_warning(ctx: &egui::Context, open: &mut Open, shows_sheet: bool) {
     let visible = shows_sheet && marked_preview::failed(open);
     if visible != std::mem::replace(&mut open.marks_warning, visible) {
@@ -1267,6 +1277,21 @@ fn announce_marks_warning(ctx: &egui::Context, open: &mut Open, shows_sheet: boo
         if visible {
             announce(ctx, marks_warning(), Politeness::Polite);
         }
+    }
+}
+
+/// Announce the image warning once when it appears. While Print is `submitting`, a new warning waits for the
+/// next pass: Print can be refused, and the dialog then stays open.
+fn announce_image_warning(ctx: &egui::Context, open: &mut Open, preview: Option<&Value>, submitting: bool) {
+    let visible = preview
+        .and_then(|v| v["warnings"].as_array())
+        .is_some_and(|warnings| warnings.iter().any(|w| w.as_str() == Some(vectorcraft_engine::cmd::rasterfx::UNDECODED)));
+    if visible && submitting && !open.image_warning {
+        ctx.request_repaint();
+        return;
+    }
+    if visible != std::mem::replace(&mut open.image_warning, visible) && visible {
+        announce(ctx, image_warning(), Politeness::Polite);
     }
 }
 
@@ -1334,15 +1359,16 @@ fn load_preview(
         trim,
     };
     let has_ppd = settings["ppd"]["path"].as_str().is_some_and(|path| !path.trim().is_empty());
-    let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp) || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now));
+    let changed = open.preview.as_ref().is_none_or(|(s, _)| *s != stamp)
+        || (has_ppd && crate::print::ppd_retry_due(open.preview_failed, now))
+        || open.preview_art.found_undecodable();
     if changed {
         app.session.poll_fonts();
         let format = if postscript { "postscript" } else { "pdf" };
         // The prepared preview is what prints, so a driver option the dialog took back is cleared in it too.
         let params = json!({ "settings": with_dropped_cleared(app, open, settings.clone()), "format": format });
         let result =
-            with_trim_inner_lobes(trim & 1 != 0, || vectorcraft_engine::cmd::print::preview_with_art(&app.session, &params, &mut open.preview_art))
-                .map_err(|e| e.to_string());
+            with_trim_inner_lobes(trim & 1 != 0, || preview_with_art(&app.session, &params, &mut open.preview_art)).map_err(|e| e.to_string());
         let previous_art = open.preview.as_ref().and_then(|(_, p)| p.as_ref().as_ref().ok()).map(|(_, art)| art);
         if !previous_art.zip(result.as_ref().ok()).is_some_and(|(previous, (_, art))| Arc::ptr_eq(previous, art)) {
             clear_preview_textures(open);
@@ -1351,6 +1377,26 @@ fn load_preview(
         open.preview = Some((stamp, Arc::new(result)));
     }
     changed
+}
+
+/// Decode the images that print and that drawing the sheet left untried on a background job. The
+/// next pass makes the preview again when one of them can't be decoded, so that the Summary says so.
+/// Retry images whose results are still unknown after a delay.
+fn check_images(app: &VectorcraftApp, ctx: &egui::Context, open: &mut Open) {
+    if open.preview_art.found_undecodable() {
+        ctx.request_repaint();
+    } else if let Some(check) = open.preview_art.start_image_check(ctx.input(|i| i.time)) {
+        let repaint = ctx.clone();
+        app.jobs().spawn(
+            "print-image-check",
+            Box::new(move || {
+                check();
+                repaint.request_repaint();
+            }),
+        );
+    } else if open.preview_art.needs_image_check() {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(IMAGE_CHECK_RETRY));
+    }
 }
 
 /// Refresh external PPD metadata and normalize fields even when its path is unchanged.
@@ -1850,6 +1896,10 @@ pub(super) fn art_image(
 ) -> egui::ColorImage {
     let mut doc = doc.with_artboard_fills(0..doc.artboards.len()).unwrap_or_else(|| doc.clone());
     vectorcraft_pdf::keep_layers(&mut doc.layers, layers);
+    // Appearances throughout the document print without their template sublayers.
+    if let std::borrow::Cow::Owned(filtered) = doc.without_template_sublayers() {
+        doc = filtered;
+    }
     if let Some((set, ink)) = plate {
         // Printing renders raster effects before applying print settings and separating inks.
         doc = vectorcraft_engine::flatten_raster_effects(&doc).unwrap_or(doc);
@@ -2406,6 +2456,142 @@ mod plate_cache_tests {
         let stamp = (st.uid, st.revision);
         load_preview(app, open, settings, false, stamp, crate::print::PpdInstant::now());
         open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap().0.clone()
+    }
+
+    /// Place a `width` × `height` PNG in the document. Every test shares the decoded images, so each needs a size of its own.
+    fn place_png(app: &mut VectorcraftApp, width: u32, height: u32) -> (vectorcraft_doc::NodeId, Vec<u8>) {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(width, height, image::Rgba([200, 30, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let placed = app.session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+        (vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap()), png)
+    }
+
+    /// Give the image `id` the start of `png` in place of its data, without a new document revision.
+    fn cut_png(app: &mut VectorcraftApp, id: vectorcraft_doc::NodeId, mut png: Vec<u8>) -> vectorcraft_doc::ImageBlob {
+        png.truncate(png.windows(4).position(|w| w == b"IDAT").unwrap() + 8);
+        let cut = vectorcraft_doc::ImageBlob::new("image/png", png);
+        let key = cut.content_key();
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        doc.images.insert(key.clone(), cut.clone());
+        let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("{id:?} is not an image") };
+        im.key = key;
+        cut
+    }
+
+    fn names_undecoded(layout: &Value) -> bool {
+        layout["warnings"].to_string().contains("couldn't be decoded")
+    }
+
+    /// How many times the next three frames announce the image warning in a live region. The frames are a second
+    /// apart, longer than the live region holds an announcement, so each announcement counts once.
+    fn image_warning_announcements(app: &mut VectorcraftApp) -> usize {
+        use egui::accesskit::{Live, Role};
+
+        let ctx = app.ui_ctx.clone().unwrap();
+        let start = ctx.input(|i| i.time);
+        (0..3)
+            .map(|frame| {
+                let raw = egui::RawInput { time: Some(start + f64::from(frame)), ..Default::default() };
+                let update = crate::testing::app_frame(app, &ctx, raw).platform_output.accesskit_update.unwrap();
+                let announces = |node: &egui::accesskit::Node| {
+                    node.role() == Role::Status
+                        && node.live() == Some(Live::Polite)
+                        && node.label().is_some_and(|label| label.contains(image_warning()))
+                };
+                update.nodes.iter().filter(|(_, node)| announces(node)).count()
+            })
+            .sum()
+    }
+
+    /// Done checks the settings without decoding the images that nothing has tried to decode.
+    #[test]
+    fn done_keeps_the_settings_without_decoding_the_images() {
+        use super::super::tests_print::{hold_confirmation, print_with_manual_jobs, pump, set};
+
+        let (mut app, _jobs) = print_with_manual_jobs(Services::default());
+        app.session.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        let (id, png) = place_png(&mut app, 29, 13);
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        // The sheet shown keeps the picture of the whole image, so only Done reads the cut one.
+        let cut = cut_png(&mut app, id, png);
+        set(&mut app, "choice", json!("done"));
+        hold_confirmation(&mut app);
+        assert!(app.session.active().unwrap().doc.print_setup.is_none());
+        serve_print_at(&mut app, crate::print::PpdInstant::now());
+        assert!(app.session.active().unwrap().doc.print_setup.is_some(), "Done keeps the settings");
+        assert_eq!(vectorcraft_render::image_known_decodable(&cut), None, "Done decodes nothing");
+        let preview = app.session.execute("print.preview", &json!({})).unwrap();
+        assert!(names_undecoded(&preview), "the image prints: {preview}");
+    }
+
+    /// The dialog's preview decodes no images itself. Once the background check finds one that
+    /// can't be decoded, a live region says so and the preview is made again and names it.
+    #[test]
+    fn print_dialog_names_a_damaged_image_after_checking_it_in_the_background() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.session.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+        let (id, png) = place_png(&mut app, 23, 11);
+        cut_png(&mut app, id, png);
+        app.run("file.print", json!({})).unwrap();
+        let mut open = app.print_dialog.open.take().unwrap();
+        let settings = json!({});
+        let named = |layout: Value| names_undecoded(&layout);
+        assert!(!named(dialog_preview(&mut app, &mut open, &settings)), "nothing has decoded the image yet");
+        let check = open.preview_art.start_image_check(0.0).unwrap();
+        assert!(open.preview_art.start_image_check(IMAGE_CHECK_RETRY).is_none(), "one check at a time");
+        check();
+        app.print_dialog.open = Some(open);
+        assert_eq!(image_warning_announcements(&mut app), 1, "the finding enters the live region once");
+        let mut open = app.print_dialog.open.take().unwrap();
+        assert!(named(dialog_preview(&mut app, &mut open, &settings)));
+        assert!(
+            !open.preview_art.found_undecodable() && open.preview_art.start_image_check(IMAGE_CHECK_RETRY).is_none(),
+            "the preview has the answer"
+        );
+    }
+
+    /// An image check that finishes in the frame of a refused Print is announced once the dialog stays open.
+    #[test]
+    fn print_dialog_announces_a_damaged_image_after_print_is_refused() {
+        use super::super::tests_print::{hold_confirmation, is_open, print_with_manual_jobs, pump, reopen_linked_print_preview};
+
+        let downloads = std::rc::Rc::new(std::cell::Cell::new(0));
+        let captured = downloads.clone();
+        let services = Services {
+            download: Some(Box::new(move |_, _| {
+                captured.set(captured.get() + 1);
+                Ok(())
+            })),
+            ..Default::default()
+        };
+        let (mut app, _jobs) = print_with_manual_jobs(services);
+        let dir = vectorcraft_testkit::TempDir::new("print-refused-damaged-image");
+        // The preview watches a linked file only when the document holds a reduced copy of its image.
+        reopen_linked_print_preview(&mut app, &dir);
+        let (id, png) = place_png(&mut app, 31, 17);
+        app.run("file.print", json!({})).unwrap();
+        pump(&mut app);
+        cut_png(&mut app, id, png);
+        // The preview shown leaves the cut image unchecked, and the check ends just before Print is served.
+        let mut open = app.print_dialog.open.take().unwrap();
+        let settings = open.preview.take().unwrap().0.settings;
+        open.preview_art.clear();
+        assert!(!names_undecoded(&dialog_preview(&mut app, &mut open, &settings)), "nothing has decoded the cut image yet");
+        open.preview_art.start_image_check(0.0).unwrap()();
+        assert!(open.preview_art.found_undecodable() && open.preview_art.watches_links());
+        let now = open.links_checked.unwrap();
+        app.print_dialog.open = Some(open);
+
+        hold_confirmation(&mut app);
+        serve_print_at(&mut app, now);
+        assert_eq!(downloads.get(), 0, "the new preview needs review before it prints");
+        assert!(is_open(&app));
+        let open = app.print_dialog.open.as_ref().unwrap();
+        assert!(names_undecoded(&open.preview.as_ref().unwrap().1.as_ref().as_ref().unwrap().0));
+        assert_eq!(image_warning_announcements(&mut app), 1, "the warning held back by Print is announced once");
     }
 
     #[test]

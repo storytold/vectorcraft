@@ -1,17 +1,22 @@
 //! Paint conversion (solid, gradients, patterns) and image decoding.
 
+use std::collections::BTreeMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use craft_geom::{Rect, Vec2};
 use vectorcraft_color::{GradientKind, Paint};
+use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::resample::{Resample, resized};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko::{self, ColorStop};
 
 use super::{BlendMode, Compose, FillRule, Mix, vello_cpu};
-use crate::Frame;
+use crate::{Frame, Renderer};
 
 /// Set the context paint (colours as frame `f` paints them). Returns false if nothing should be
-/// drawn.
-pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, contour_fallbacks: &mut usize) -> bool {
+/// drawn. `r` is charged for the work of a pattern's tile.
+pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, r: &mut Renderer) -> bool {
     match p {
         Paint::None => false,
         Paint::Solid { color: c, .. } => {
@@ -19,6 +24,11 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             true
         }
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform => crate::freeform::set_freeform_paint(ctx, g, bounds, f.ink),
+        // Diamond gradients are painted as pixels. Every original stop appears in the expanded
+        // stops, so an empty source can be rejected here without preparing unused vector stops.
+        Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond => {
+            !g.gradient.stops.is_empty() && crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f, false)
+        }
         Paint::Gradient(g) => {
             // A gradient that repeats or reflects: one run of its stops over its period, which
             // the renderer extends past both ends.
@@ -29,7 +39,7 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
                 vectorcraft_color::GradientSpread::Reflect => peniko::Extend::Reflect,
                 _ => peniko::Extend::Repeat,
             };
-            let adjusted = f.ink.gradient(&g.gradient);
+            let adjusted = f.gradient(&g.gradient);
             let gradient = adjusted.as_ref().unwrap_or(&g.gradient);
             let ink = if adjusted.is_some() { f.ink.base() } else { f.ink };
             let stops: Vec<ColorStop> = gradient.expanded_stops().iter().map(|(o, c, a)| ColorStop::from((*o, ink.color(c, *a)))).collect();
@@ -57,8 +67,6 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
                     let turn = if spread { std::f32::consts::TAU / g.gradient.repeat_count() as f32 } else { std::f32::consts::TAU };
                     peniko::Gradient::new_sweep((0.0, 0.0), 0.0, turn).with_stops(stops.as_slice())
                 }
-                // peniko has no diamond gradient: it is drawn as pixels, as a dithered fill is.
-                GradientKind::Diamond => return crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, false),
                 _ => {
                     ctx.reset_paint_transform();
                     let (s, e) =
@@ -71,37 +79,30 @@ pub(crate) fn set_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Fr
             ctx.set_paint(grad.with_extend(extend).with_interpolation_alpha_space(peniko::InterpolationAlphaSpace::Unpremultiplied));
             true
         }
-        Paint::Pattern { pattern, xf } => crate::pattern::set_pattern_paint(ctx, pattern, *xf, f, contour_fallbacks),
+        Paint::Pattern { pattern, xf } => crate::pattern::set_pattern_paint(ctx, pattern, *xf, f, r),
     }
 }
 
 /// [`set_paint`] for a fill: a dithered gradient (dither applies to fills only) with stops is
 /// drawn as pixels with fine noise ([`crate::dither`]).
-pub(crate) fn set_fill_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, contour_fallbacks: &mut usize) -> bool {
+pub(crate) fn set_fill_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, f: &Frame, r: &mut Renderer) -> bool {
     match p {
         Paint::Gradient(g) if g.gradient.dither && g.gradient.kind != GradientKind::Freeform && !g.gradient.stops.is_empty() => {
-            crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f.ink, true)
+            crate::dither::set_dithered_paint(ctx, g, bounds, bounds, f, true)
         }
-        _ => set_paint(ctx, p, bounds, f, contour_fallbacks),
+        _ => set_paint(ctx, p, bounds, f, r),
     }
 }
 
 /// [`set_paint`] for a stroke whose outline (miters, caps and arrowheads included) fits the box
 /// `area` gives: a diamond gradient, drawn as pixels, is sampled over that box too, so the parts
 /// of the outline past `bounds` get the diamond's colors there. `area` runs only for a diamond.
-pub(crate) fn set_stroke_paint(
-    ctx: &mut RenderContext,
-    p: &Paint,
-    bounds: Rect,
-    area: impl FnOnce() -> Rect,
-    f: &Frame,
-    contour_fallbacks: &mut usize,
-) -> bool {
+pub(crate) fn set_stroke_paint(ctx: &mut RenderContext, p: &Paint, bounds: Rect, area: impl FnOnce() -> Rect, f: &Frame, r: &mut Renderer) -> bool {
     match p {
         Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond && !g.gradient.stops.is_empty() => {
-            crate::dither::set_dithered_paint(ctx, g, bounds, area(), f.ink, false)
+            crate::dither::set_dithered_paint(ctx, g, bounds, area(), f, false)
         }
-        _ => set_paint(ctx, p, bounds, f, contour_fallbacks),
+        _ => set_paint(ctx, p, bounds, f, r),
     }
 }
 
@@ -109,12 +110,22 @@ pub(crate) fn set_stroke_paint(
 /// 6614 x 59055 px, is 1.56 GB as RGBA), past the decoder's 512 MB default. The web keeps it.
 const MAX_DECODE_ALLOC: u64 = if cfg!(target_arch = "wasm32") { 512 << 20 } else { 2 << 30 };
 
+/// The most images a thread names as ones there was no room to decode.
+const MAX_NO_ROOM: usize = 4096;
+
 thread_local! {
     /// Images that couldn't be decoded (and so drew nothing) on this thread, counted for exports to
     /// report.
     static DECODE_FAILURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Images decoded, or tried, on this thread ([`image_decodes`]).
     static DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The content keys of the images there was no room to decode on this thread
+    /// ([`Undecoded::NoRoom`]), each with [`decode_failures`] as its last failure was counted: the
+    /// [`MAX_NO_ROOM`] that failed last. Shared, so that a [`DecodeMark`] copies them only when one
+    /// is added before it is dropped.
+    static NO_ROOM: std::cell::RefCell<Rc<BTreeMap<Arc<str>, u64>>> = std::cell::RefCell::default();
+    /// The room [`with_decode_room`] leaves on this thread.
+    static DECODE_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -122,9 +133,6 @@ thread_local! {
     /// The decode allowance of one image on this thread in place of [`MAX_DECODE_ALLOC`], so a
     /// test can draw an image past it without decoding gigabytes.
     pub(crate) static TEST_ALLOWANCE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
-    /// The bytes [`fits_beside_pinned`] finds room for on this thread, in place of what the images
-    /// paints hold in the shared store leave.
-    pub(crate) static TEST_ROOM: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     /// The images [`decode_or_reduction`] has tried to decode on this thread.
     pub(crate) static DECODE_ATTEMPTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -219,8 +227,16 @@ fn decode_in_room(bytes: &[u8]) -> Result<image::DynamicImage, (DecodeError, Und
         }
     };
     let rgba = (u64::from(w) * u64::from(h)).saturating_mul(4);
-    let pinned = crate::images::store().pinned_bytes() as u64;
-    if let Err(why) = room_for(rgba, pinned) {
+    let room = {
+        let store = crate::images::store();
+        let pinned = store.pinned_bytes() as u64;
+        room_for(rgba, pinned).inspect_err(|why| {
+            if *why == Undecoded::NoRoom {
+                store.note_refused(pinned, room_beside);
+            }
+        })
+    };
+    if let Err(why) = room {
         return Err((DecodeError::Limit(format!("{w} × {h} pixels take {rgba} bytes as RGBA")), why));
     }
     // Within the allowance as RGBA and as decoded, a limit the decoder meets is a file that can't
@@ -239,11 +255,41 @@ fn decode_in_room(bytes: &[u8]) -> Result<image::DynamicImage, (DecodeError, Und
 fn room_for(rgba: u64, pinned: u64) -> Result<(), Undecoded> {
     if rgba > allowance() {
         Err(Undecoded::Unreadable)
-    } else if rgba.saturating_add(pinned) > 2 * MAX_DECODE_ALLOC {
+    } else if !fits_beside(rgba, pinned) {
         Err(Undecoded::NoRoom)
     } else {
         Ok(())
     }
+}
+
+/// Whether `bytes` of decoded pixels fit twice [`MAX_DECODE_ALLOC`] beside `pinned` bytes, or fit
+/// the room [`with_decode_room`] leaves.
+fn fits_beside(bytes: u64, pinned: u64) -> bool {
+    DECODE_ROOM.with(std::cell::Cell::get).map_or(bytes.saturating_add(pinned) <= 2 * MAX_DECODE_ALLOC, |room| bytes <= room)
+}
+
+/// How many bytes of decoded pixels there is room for beside `pinned` bytes ([`fits_beside`]).
+fn room_beside(pinned: u64) -> u64 {
+    DECODE_ROOM.with(std::cell::Cell::get).unwrap_or_else(|| (2 * MAX_DECODE_ALLOC).saturating_sub(pinned))
+}
+
+/// How many bytes of decoded pixels there is room for now, beside the images paints hold.
+fn decode_room() -> u64 {
+    room_beside(crate::images::store().pinned_bytes() as u64)
+}
+
+/// Runs `f` with room for `bytes` of decoded pixels on this thread, in place of what the images
+/// paints hold leave, for tests of what a draw does with the images that do not fit.
+#[doc(hidden)]
+pub fn with_decode_room<T>(bytes: u64, f: impl FnOnce() -> T) -> T {
+    struct Outer(Option<u64>);
+    impl Drop for Outer {
+        fn drop(&mut self) {
+            DECODE_ROOM.with(|c| c.set(self.0));
+        }
+    }
+    let _outer = Outer(DECODE_ROOM.with(|c| c.replace(Some(bytes))));
+    f()
 }
 
 /// Whether `w`×`h` pixels may be decoded whole ([`room_for`]) beside the images paints hold now.
@@ -253,14 +299,16 @@ pub(crate) fn within_allowance(w: u32, h: u32) -> bool {
 }
 
 /// Whether `bytes` of decoded pixels fit beside the images paints hold, which can't be evicted from
-/// the cache: a new image is decoded only while those and it fit twice [`MAX_DECODE_ALLOC`].
+/// the cache: a new image is decoded only while those and it fit twice [`MAX_DECODE_ALLOC`]. When
+/// they don't, the rasters being drawn note the room there was ([`crate::images::RasterRoom`]).
 fn fits_beside_pinned(bytes: u64) -> bool {
-    #[cfg(test)]
-    if let Some(room) = TEST_ROOM.with(std::cell::Cell::get) {
-        return bytes <= room;
+    let store = crate::images::store();
+    let pinned = store.pinned_bytes() as u64;
+    let fits = fits_beside(bytes, pinned);
+    if !fits {
+        store.note_refused(pinned, room_beside);
     }
-    let pinned = crate::images::store().pinned_bytes() as u64;
-    bytes.saturating_add(pinned) <= 2 * MAX_DECODE_ALLOC
+    fits
 }
 
 /// The size at which [`decode_pixmap_or_why`] decodes encoded image `bytes` that take more than
@@ -720,14 +768,144 @@ pub fn decode_pixmap_fit(bytes: &[u8], w: u16, h: u16) -> Option<vello_cpu::Pixm
 
 /// Count `n` images that couldn't be decoded on this thread ([`decode_failures`]).
 /// [`decode_pixmap_or_why`] and [`decode_pixmap_fit`] count each failure, and a raster kept in a cache
-/// counts the failures it was drawn with again each time it is drawn.
+/// counts the failures it was drawn with again each time it is drawn ([`DecodeFailures::count_again`]).
 pub(crate) fn add_decode_failures(n: u64) {
     DECODE_FAILURES.with(|c| c.set(c.get() + n));
 }
 
-/// Restore the failure count before a discarded draw.
-pub(crate) fn restore_decode_failures(n: u64) {
-    DECODE_FAILURES.set(n);
+/// Note why the image with content key `content`, whose failure was just counted, has no pixels:
+/// the shared store keeps it from being decoded again when it can't be read, and
+/// [`DecodeFailures`] names it when there was no room for it.
+pub(crate) fn note_undecoded(content: &Arc<str>, why: Undecoded) {
+    match why {
+        Undecoded::Unreadable => crate::images::store().set_undecodable(content.clone()),
+        Undecoded::NoRoom => name_no_room(std::slice::from_ref(content)),
+    }
+}
+
+/// Record that there was no room for the images with content keys `names`, whose failures were just
+/// counted, and drop the oldest names over [`MAX_NO_ROOM`].
+fn name_no_room(names: &[Arc<str>]) {
+    let at = decode_failures();
+    NO_ROOM.with(|c| {
+        let mut c = c.borrow_mut();
+        let all = Rc::make_mut(&mut *c);
+        all.extend(names.iter().map(|name| (name.clone(), at)));
+        while all.len() > MAX_NO_ROOM
+            && let Some(oldest) = all.iter().min_by_key(|(_, at)| **at).map(|(name, _)| name.clone())
+        {
+            all.remove(&oldest);
+        }
+    });
+}
+
+/// The images that failed to decode on this thread in part of a draw: how many
+/// ([`decode_failures`]), and which of them there was no room for. The shared store doesn't note
+/// those, so [`image_decodable`](crate::image_decodable) doesn't tell that they were left out.
+#[derive(Clone, Debug, Default)]
+pub struct DecodeFailures {
+    count: u64,
+    /// The content keys of the images there was no room for.
+    no_room: Vec<Arc<str>>,
+    /// For a raster kept in a cache without an image there was no room for, the room there was when
+    /// the image was refused ([`Self::in_raster`]).
+    room: Option<u64>,
+}
+
+impl DecodeFailures {
+    /// The failures counted on this thread since [`decode_failures`] was `before`.
+    pub fn since(before: u64) -> Self {
+        let count = decode_failures().saturating_sub(before);
+        if count == 0 {
+            return Self::default();
+        }
+        let no_room = NO_ROOM.with(|c| c.borrow().iter().filter(|(_, at)| **at > before).map(|(name, _)| name.clone()).collect());
+        Self { count, no_room, room: None }
+    }
+
+    /// These failures, of a raster drawn under `raster` whose render context is dropped, with the
+    /// room there was for the images it left out.
+    pub(crate) fn in_raster(self, raster: crate::images::RasterRoom) -> Self {
+        let room = self.any_no_room().then(|| raster.least()).flatten();
+        Self { room, ..self }
+    }
+
+    /// Whether a kept raster made with these failures has to be drawn again: there was no room for
+    /// an image in it, and there is more room now than when it was refused. With the same room or
+    /// less the raster is kept, so one whose images never fit together is not drawn each frame.
+    pub(crate) fn has_more_room(&self) -> bool {
+        self.any_no_room() && self.room.is_some_and(|room| decode_room() > room)
+    }
+
+    /// Whether an image failed to decode.
+    pub fn any(&self) -> bool {
+        self.count > 0
+    }
+
+    /// Whether there was no room to decode one of the images.
+    pub fn any_no_room(&self) -> bool {
+        !self.no_room.is_empty()
+    }
+
+    /// Whether there was no room to decode `blob`.
+    pub fn no_room_for(&self, blob: &ImageBlob) -> bool {
+        !self.no_room.is_empty() && self.no_room.contains(&crate::images::blob_id(blob).content)
+    }
+
+    /// Whether there was no room to decode an image that is none of `blobs`.
+    pub fn no_room_outside<'a>(&self, blobs: impl IntoIterator<Item = &'a ImageBlob>) -> bool {
+        if self.no_room.is_empty() {
+            return false;
+        }
+        let mut left: Vec<&Arc<str>> = self.no_room.iter().collect();
+        for blob in blobs {
+            let content = crate::images::blob_id(blob).content;
+            left.retain(|name| **name != content);
+            if left.is_empty() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Count these failures again, for a draw of a raster that was made with them. A raster being
+    /// drawn with it leaves the same images out, and notes the room there is for them now.
+    pub(crate) fn count_again(&self) {
+        add_decode_failures(self.count);
+        if !self.no_room.is_empty() {
+            name_no_room(&self.no_room);
+            if crate::images::drawing_raster() {
+                let store = crate::images::store();
+                store.note_refused(store.pinned_bytes() as u64, room_beside);
+            }
+        }
+    }
+}
+
+/// The failures counted on this thread when a draw that may be discarded starts.
+pub(crate) struct DecodeMark {
+    count: u64,
+    no_room: Rc<BTreeMap<Arc<str>, u64>>,
+}
+
+impl DecodeMark {
+    pub(crate) fn now() -> Self {
+        Self { count: decode_failures(), no_room: NO_ROOM.with(|c| c.borrow().clone()) }
+    }
+
+    /// Take back the failures counted since, for a draw that is discarded.
+    pub(crate) fn restore(self) {
+        DECODE_FAILURES.set(self.count);
+        NO_ROOM.set(self.no_room);
+    }
+
+    /// The failures counted since, taken back: the draw that shows them counts them
+    /// ([`DecodeFailures::count_again`]).
+    pub(crate) fn take(self) -> DecodeFailures {
+        let failed = DecodeFailures::since(self.count);
+        self.restore();
+        failed
+    }
 }
 
 /// An RGBA image as a premultiplied pixmap.
@@ -814,6 +992,24 @@ mod tests {
         assert_eq!(room_for(MAX_DECODE_ALLOC + 1, 2 * MAX_DECODE_ALLOC), Err(Undecoded::Unreadable));
         assert_eq!(room_for(MAX_DECODE_ALLOC, MAX_DECODE_ALLOC + 1), Err(Undecoded::NoRoom));
         assert_eq!(room_for(MAX_DECODE_ALLOC, MAX_DECODE_ALLOC), Ok(()));
+    }
+
+    /// An image is refused during the draw of a raster, and there is room again before the draw is
+    /// done: the raster is drawn again when there is more room than the image was refused with.
+    #[test]
+    fn a_raster_keeps_the_room_an_image_was_refused_with() {
+        let mut png = vec![];
+        image::RgbaImage::from_pixel(9, 8, image::Rgba([143, 201, 58, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let blob = ImageBlob::new("image/png", png);
+        let failed = with_decode_room(1_000, || {
+            let (raster, before) = (crate::images::RasterRoom::start(), decode_failures());
+            assert!(with_decode_room(10, || crate::blobs::blob_pixmap(&blob, false)).is_none());
+            DecodeFailures::since(before).in_raster(raster)
+        });
+        assert!(failed.no_room_for(&blob));
+        assert_eq!([10, 11].map(|room| with_decode_room(room, || failed.has_more_room())), [false, true]);
     }
 
     /// A PNG read only a row at a time whose reader's buffers fit the allowance is still read when

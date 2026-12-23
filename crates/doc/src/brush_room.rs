@@ -4,7 +4,7 @@
 
 use craft_geom::{Affine, PathData, PathEl, Point, Vec2};
 
-use crate::{Appearance, AppearanceItem, Effect, Node, NodeKind, overprint};
+use crate::{Appearance, AppearanceItem, Effect, Node, NodeKind, StrokeLayer, overprint};
 
 /// Turn (degrees) above which an anchor of a path is a corner to a brush.
 pub const CORNER_DEG: f64 = 30.0;
@@ -26,7 +26,13 @@ pub(crate) fn most() -> f64 {
     1.0 / (MAX_MITER_DEG / 2.0).to_radians().cos()
 }
 
-/// How far brush art along a stroke `width` wide can paint past the stroke: `16 × width + 8`, with
+/// The width brush art along `st` is sized by at its widest: the stroke's weight, times the most its
+/// width profile grows it when the art follows the profile.
+pub fn art_width(st: &StrokeLayer) -> f64 {
+    st.width * if st.brush_uses_width_profile { st.profile_max().max(1.0) } else { 1.0 }
+}
+
+/// How far brush art along a stroke `width` wide ([`art_width`]) can paint past the stroke: `16 × width + 8`, with
 /// `width` at least 1, times `tip` ([`tip`]) when it is a corner's.
 pub fn room(width: f64, tip: f64) -> f64 {
     let corner = tip > point_at(CORNER_DEG.to_radians().cos()) + 1e-12;

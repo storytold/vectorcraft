@@ -31,6 +31,7 @@ pub(crate) mod contour_bar;
 mod cursor;
 mod drops;
 mod fill;
+pub(crate) mod font_comparison;
 mod grid;
 mod guides;
 mod hide_grid;
@@ -85,6 +86,14 @@ pub(crate) fn animated_zoom(p: &vectorcraft_engine::Prefs) -> bool {
 /// Whether a 3D effect is edited in its dialog: the selection's marks and widgets give way to the dialog's gizmo.
 pub(crate) fn revolve_editing(app: &VectorcraftApp) -> bool {
     crate::dialogs::three_d::editing_current_drawing(app)
+}
+
+/// Whether `tool`'s widgets include a Repeater's handles for the selection. The Home screen shows no widgets.
+pub(crate) fn repeater_handles_shown(app: &VectorcraftApp, tool: &str) -> bool {
+    !crate::menus::home_showing(app)
+        && app.ui.view.bounding_box
+        && selection_widgets::shown(app, tool).selecting
+        && app.session.active().is_some_and(|st| vectorcraft_tools::repeater::RepeaterHandles::offered(&st.doc, &st.selection))
 }
 
 /// The arrows the canvas takes with nothing in the window focused, as it takes every arrow while it has the focus:
@@ -569,14 +578,17 @@ fn show_body(
         selection_widgets::show(app, ui, space, win, kind);
         out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space, win));
         let mut task_bar_visible = false;
-        if app.ui.screen_mode < 3 {
+        if !app.ui.presenting() {
             let strip = crate::dialogs::simplify_slider::showing(app) || crate::dialogs::smooth_slider::showing(app);
             // The bars give way to a drag, not to a click.
             let dragging = in_gesture(app, ui.ctx()) && ui.input(|i| i.pointer.is_decidedly_dragging());
-            let task_bar = (app.ui.task_bar && !revolve_editing(app) && !strip && !dragging).then(|| task_bar::task_bar(app, ui, space)).flatten();
+            let comparing = font_comparison::active(app);
+            let task_bar = app.ui.task_bar && !revolve_editing(app) && !strip && !comparing && !dragging;
+            let task_bar = task_bar.then(|| task_bar::task_bar(app, ui, space)).flatten();
             task_bar_visible = task_bar.is_some();
             PaintSlot::reserve(ui.painter()).extend(ui.ctx(), bar_shapes);
             contour_bar::contour_bar(app, ui, space);
+            font_comparison::show(app, ui, space);
             // After the task bar, which the row of character alternates keeps clear of.
             alternates_bar::alternates_bar(app, ui, space, task_bar);
             crate::free_transform::show(app, ui, space);
@@ -627,7 +639,10 @@ fn show_body(
         }
     }
     paint_into(ui, hollow, |ui| widgets::show_hollow_corners(app, ui, space, kind));
-    paint_into(ui, marks, |ui| selection::show(app, ui, space, win, kind));
+    paint_into(ui, marks, |ui| {
+        selection::show_outline_registrations(app, ui, space);
+        selection::show(app, ui, space, win, kind);
+    });
     paint_into(ui, shown_widgets, |ui| widgets::show(app, ui, space, win, kind));
     drops::show(app, ui, win, kind);
     raster::picture(app, ui, space, win, kind);
@@ -757,5 +772,7 @@ pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
 mod tests;
 #[cfg(test)]
 mod tests_edge_scroll;
+#[cfg(test)]
+mod tests_path_ends;
 #[cfg(test)]
 mod tests_ui_scaling;

@@ -1989,6 +1989,165 @@ fn a_drag_leaves_guide_objects_hidden_during_it_alone() {
     assert!((right(&hidden, &snap) - 312.0).abs() < 1e-9);
 }
 
+/// A corner whose width or height is at the marked size keeps it there while the other side lines
+/// up with the art, in whichever corner, and from the center.
+#[test]
+fn a_marked_size_on_one_axis_leaves_the_other_to_the_smart_guides() {
+    use crate::bbox::scale_for_drag;
+    // The guide triangle's left edge is at x = 310, and its top at y = 320.
+    let (mut d, rect) = doc_with_rect();
+    add_guide_object(&mut d, guide_triangle());
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let shown = cx(&d, &s, &p);
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let resize = |size: [f64; 2], handle: Handle, to: Point, from_center: bool| {
+        let c = ToolContext { snap_size_reference: Some(size), ..shown };
+        let a = scale_for_drag(bx.rect, handle, to, false, from_center);
+        PointSnap::scaling_selection(&c).snap_scale(&c, &bx, handle, a, false, from_center).0.transform_rect_bbox(bx.rect)
+    };
+    let near = |got: Rect, want: Rect| {
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 1e-6), "{got:?}, not {want:?}");
+    };
+    // The width is marked, and the bottom goes to y = 320.
+    near(resize([160.0, 40.0], Handle::BottomRight, Point::new(261.0, 318.5), false), Rect::new(100.0, 100.0, 260.0, 320.0));
+    near(resize([160.0, 40.0], Handle::BottomLeft, Point::new(41.0, 318.5), false), Rect::new(40.0, 100.0, 200.0, 320.0));
+    // The height is marked, and the right side goes to x = 310.
+    near(resize([40.0, 130.0], Handle::BottomRight, Point::new(308.5, 231.0), false), Rect::new(100.0, 100.0, 310.0, 230.0));
+    // From the center, the top mirrors the bottom.
+    near(resize([160.0, 40.0], Handle::BottomRight, Point::new(231.0, 318.5), true), Rect::new(70.0, -20.0, 230.0, 320.0));
+    // With no art near, the other side stays at the pointer.
+    near(resize([160.0, 40.0], Handle::BottomRight, Point::new(261.0, 283.0), false), Rect::new(100.0, 100.0, 260.0, 283.0));
+}
+
+/// A side dragged in proportion resizes both dimensions, so it lands on a marked width as on a
+/// marked height.
+#[test]
+fn a_proportional_side_drag_reaches_the_marked_size_of_either_dimension() {
+    use crate::bbox::scale_for_drag;
+    let (d, rect) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let shown = cx(&d, &s, &p);
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    // The size of a horizontal line, and of a vertical one.
+    for size in [[160.0, 0.0], [0.0, 160.0]] {
+        let c = ToolContext { snap_size_reference: Some(size), ..shown };
+        let a = scale_for_drag(bx.rect, Handle::Bottom, Point::new(150.0, 261.5), true, false);
+        let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, Handle::Bottom, a, true, false).0.transform_rect_bbox(bx.rect);
+        assert!((got.width() - 160.0).abs() < 1e-6 && (got.height() - 160.0).abs() < 1e-6, "{size:?}: {got:?}");
+    }
+    // A flat box's bottom handle has nowhere to scale it to, however far the marked size is.
+    let flat = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 100.0));
+    let c = ToolContext { snap_size_reference: Some([400.0, 0.0]), smart_guides: false, ..shown };
+    let a = scale_for_drag(flat.rect, Handle::Bottom, Point::new(150.0, 130.0), true, false);
+    let got = PointSnap::scaling_selection(&c).snap_scale(&c, &flat, Handle::Bottom, a, true, false).0.transform_rect_bbox(flat.rect);
+    assert!((got.width() - 100.0).abs() < 1e-6, "{got:?}");
+}
+
+/// A drag past the opposite edge lands on the marked size, but not with Use Preview Bounds on,
+/// where the strokes of the flipped art leave the box off it.
+#[test]
+fn a_flipped_visual_box_takes_no_marked_size() {
+    use crate::bbox::scale_for_drag;
+    let (d, rect) = doc_with_rect();
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let bx = OrientedBox::aligned(Rect::new(200.0, 100.0, 300.0, 200.0));
+    for (preview_bounds, width) in [(false, 160.0), (true, 161.0)] {
+        let c = ToolContext { preview_bounds, snap_size_reference: Some([160.0, 0.0]), smart_guides: false, ..cx(&d, &s, &p) };
+        let a = scale_for_drag(bx.rect, Handle::Right, Point::new(39.0, 150.0), false, false);
+        let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, Handle::Right, a, false, false).0.transform_rect_bbox(bx.rect);
+        assert!((got.width() - width).abs() < 1e-6 && (got.x1 - 200.0).abs() < 1e-6, "preview {preview_bounds}: {got:?}");
+    }
+}
+
+/// With Use Preview Bounds and Scale Strokes & Effects on, the margins of the visual box grow by
+/// the mean scale of the path, so the path's own edge lands on the art when a side, a corner, or
+/// the side a marked size leaves free snaps.
+#[test]
+fn a_stroke_that_scales_leaves_the_paths_edge_on_the_art() {
+    use crate::bbox::scale_for_drag;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::Appearance;
+    // A 100 pt square with a 20 pt stroke, drawn from 90 to 210. At each size wanted, the stroke is
+    // 1.5 times as wide, which puts the path 15 pt inside the visual box.
+    for (art, marked, handle, to, want) in [
+        // The path gets 0.9 of its width and 2.5 times its height, and its bottom goes to y = 355.
+        (Rect::new(700.0, 355.0, 800.0, 455.0), None, Handle::Bottom, Point::new(150.0, 369.0), Rect::new(90.0, 90.0, 210.0, 370.0)),
+        // It gets 2.25 times its height, and its bottom right corner goes to (205, 330).
+        (Rect::new(205.0, 330.0, 305.0, 430.0), None, Handle::BottomRight, Point::new(221.0, 344.0), Rect::new(90.0, 90.0, 220.0, 345.0)),
+        // The same size from a marked width, with only y = 330 in reach.
+        (
+            Rect::new(700.0, 330.0, 800.0, 430.0),
+            Some([130.0, 0.0]),
+            Handle::BottomRight,
+            Point::new(221.0, 344.0),
+            Rect::new(90.0, 90.0, 220.0, 345.0),
+        ),
+    ] {
+        let mut d = vectorcraft_doc::Document::new(1000.0, 1000.0);
+        let l = d.layers[0].id;
+        let mut add = |r: Rect| {
+            let id = d.alloc_id();
+            let wide = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 20.0);
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), wide)).unwrap();
+            id
+        };
+        let square = add(Rect::new(100.0, 100.0, 200.0, 200.0));
+        add(art);
+        let s = Selection { objects: vec![square], ..Default::default() };
+        let p = paint();
+        let shown = ToolContext { preview_bounds: true, scale_strokes: true, snap_size_reference: marked, ..cx(&d, &s, &p) };
+        let bx = OrientedBox::aligned(Rect::new(90.0, 90.0, 210.0, 210.0));
+        let a = scale_for_drag(bx.rect, handle, to, false, false);
+        // The same with Snap to Grid on and the snap targets going first.
+        for grid in [false, true] {
+            let c = ToolContext { snap_to_grid: grid, prefer_snap_targets_over_grid: grid, ..shown };
+            let got = PointSnap::scaling_selection(&c).snap_scale(&c, &bx, handle, a, false, false).0.transform_rect_bbox(bx.rect);
+            let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+            assert!(off.iter().all(|d| d.abs() < 1e-6), "{handle:?}, marked {marked:?}, grid {grid}: {got:?}, not {want:?}");
+        }
+    }
+}
+
+/// With Snap to Grid on, a resize lands on a marked size in reach only when snap targets go before
+/// the grid, also with Smart Guides and Snap to Point off, and on the grid when none is in reach.
+#[test]
+fn a_marked_size_goes_before_the_grid_when_snap_targets_do() {
+    use crate::bbox::scale_for_drag;
+    // The guide triangle's left edge is at x = 310, and its top at y = 320.
+    let (mut d, rect) = doc_with_rect();
+    add_guide_object(&mut d, guide_triangle());
+    d.grid = vectorcraft_doc::GridPrefs { spacing: 30.0, subdivisions: 1 };
+    let mut s = Selection::default();
+    s.set([rect]);
+    let p = paint();
+    let grid = ToolContext { snap_to_grid: true, snap_size_reference: Some([160.0, 0.0]), ..cx(&d, &s, &p) };
+    let preferred = ToolContext { prefer_snap_targets_over_grid: true, ..grid };
+    let alone = ToolContext { smart_guides: false, snap_to_point: false, ..preferred };
+    let bx = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+    let side = |x: f64| (Handle::Right, Point::new(x, 150.0));
+    let corner = |y: f64| (Handle::BottomRight, Point::new(261.0, y));
+    for (name, c, (handle, to), want) in [
+        ("grid", &grid, side(261.0), Point::new(270.0, 200.0)),
+        ("marked", &preferred, side(261.0), Point::new(260.0, 200.0)),
+        ("marked, no targets", &alone, side(261.0), Point::new(260.0, 200.0)),
+        ("out of reach", &preferred, side(236.0), Point::new(240.0, 200.0)),
+        // The side a marked width leaves free goes to the art, or stays at the pointer.
+        ("marked and art", &preferred, corner(318.5), Point::new(260.0, 320.0)),
+        ("marked, no art", &preferred, corner(283.0), Point::new(260.0, 283.0)),
+    ] {
+        let a = scale_for_drag(bx.rect, handle, to, false, false);
+        let got = PointSnap::scaling_selection(c).snap_scale(c, &bx, handle, a, false, false).0.transform_rect_bbox(bx.rect);
+        assert!((got.x1 - want.x).abs() < 1e-6 && (got.y1 - want.y).abs() < 1e-6, "{name}: {got:?}, not {want:?}");
+    }
+}
+
 /// Locking the guides during a drag stops the ruler guides from pulling and leaves the guide
 /// objects; hiding them stops both.
 #[test]
@@ -2389,4 +2548,127 @@ fn drawing_angle_guides_refresh_effect_masks_when_isolation_changes() {
         snap.hover(&context, a, &[], None);
         assert_effect_mask_angle(snap.parallel_edge(&context, a, b).unwrap(), isolation.is_none());
     }
+}
+
+/// Snap Only to the Active Artboard leaves out the parallel edge guide of a slanted edge on
+/// another artboard, for a drawn line and a rotation alike, and keeps it once that artboard is
+/// the active one.
+#[test]
+fn parallel_edge_guides_keep_to_the_active_artboard() {
+    let (mut doc, _) = doc_with_rect();
+    let mut second = doc.artboards[0].clone();
+    second.rect = Rect::new(1000.0, 0.0, 1500.0, 500.0);
+    doc.artboards.push(second);
+    let mut edge = BezPath::new();
+    edge.move_to((1100.0, 100.0));
+    edge.line_to((1180.0, 140.0));
+    angle_guide_path(&mut doc, &edge, false);
+    let selection = Selection::default();
+    let paint = paint();
+    let (a, b) = (Point::new(300.0, 300.0), Point::new(380.0, 340.0));
+    let scoped = |artboard: Option<usize>| ToolContext { snap_scope: SnapScope { artboard, isolated: None }, ..cx(&doc, &selection, &paint) };
+    let shown = |context: &ToolContext| {
+        let mut snap = DrawSnap::default();
+        snap.hover(context, a, &[], None);
+        (Targets::for_angle_guides(context, &[]).parallel_edge(context, a, b).is_some(), snap.parallel_edge(context, a, b).is_some())
+    };
+    assert_eq!(shown(&scoped(None)), (true, true), "off: the other artboard's edge gives the guide");
+    assert_eq!(shown(&scoped(Some(0))), (false, false), "on: it doesn't");
+    assert_eq!(shown(&scoped(Some(1))), (true, true), "on, with that artboard active");
+}
+
+/// A reference point set by a click snaps to a corner on another artboard only while Snap Only to
+/// the Active Artboard is off, and to a corner outside the isolated group only while Snap Only
+/// Inside the Isolated Group is off.
+#[test]
+fn a_clicked_reference_point_keeps_to_the_snapping_scope() {
+    let (mut doc, rect) = doc_with_rect();
+    let mut second = doc.artboards[0].clone();
+    second.rect = Rect::new(1000.0, 0.0, 1500.0, 500.0);
+    doc.artboards.push(second);
+    let mut edge = BezPath::new();
+    edge.move_to((1100.0, 100.0));
+    edge.line_to((1200.0, 100.0));
+    edge.line_to((1200.0, 200.0));
+    let other = angle_guide_path(&mut doc, &edge, false);
+    let selection = Selection::default();
+    let paint = paint();
+    let pick = |scope: SnapScope, p: Point| snap_pick(&ToolContext { snap_scope: scope, ..cx(&doc, &selection, &paint) }, p).0;
+    let near_other = Point::new(1102.0, 102.0);
+    assert_eq!(pick(SnapScope::default(), near_other), Point::new(1100.0, 100.0), "off: onto the other artboard's corner");
+    assert_eq!(pick(SnapScope { artboard: Some(0), isolated: None }, near_other), near_other, "on: left where clicked");
+    assert_eq!(pick(SnapScope { artboard: Some(1), isolated: None }, near_other), Point::new(1100.0, 100.0), "on, with that artboard active");
+    let near_rect = Point::new(102.0, 102.0);
+    assert_eq!(
+        pick(SnapScope { artboard: None, isolated: Some(other) }, near_rect),
+        near_rect,
+        "isolated elsewhere: the rectangle's corner is left out"
+    );
+    assert_eq!(pick(SnapScope { artboard: None, isolated: Some(rect) }, near_rect), Point::new(100.0, 100.0), "isolated in it: kept");
+}
+
+/// With Smart Guides off, View → Snap to Point keeps to the active artboard too: a dragged or
+/// drawn point near an anchor on another artboard snaps to it only while Snap Only to the Active
+/// Artboard is off.
+#[test]
+fn snap_to_point_keeps_to_the_active_artboard() {
+    let (mut d, _) = doc_with_rect();
+    let mut second = d.artboards[0].clone();
+    second.rect = Rect::new(1000.0, 0.0, 1500.0, 500.0);
+    d.artboards.push(second);
+    let mut edge = BezPath::new();
+    edge.move_to((1100.0, 100.0));
+    edge.line_to((1200.0, 200.0));
+    angle_guide_path(&mut d, &edge, false);
+    let (s, p) = (Selection::default(), paint());
+    // Within Snap to Point's 2 px of the anchor at (1200, 200).
+    let at = Point::new(1201.0, 199.0);
+    let snapped = |artboard: Option<usize>| {
+        let off = ToolContext { smart_guides: false, snap_to_point: true, snap_scope: SnapScope { artboard, isolated: None }, ..cx(&d, &s, &p) };
+        let dragged = Targets::snap_to_point(&off, &[]).unwrap().snap_point(at, 4.0).0;
+        let drawn = DrawSnap::default().hover(&off, at, &[], None);
+        (dragged, drawn)
+    };
+    let anchor = Point::new(1200.0, 200.0);
+    assert_eq!(snapped(None), (anchor, anchor), "off: onto the other artboard's anchor");
+    assert_eq!(snapped(Some(0)), (at, at), "on: left where it is");
+    assert_eq!(snapped(Some(1)), (anchor, anchor), "on, with that artboard active");
+}
+
+/// With Snap Only Inside the Isolated Group on, a selection holding the isolated node moves it
+/// along, so the node gives that move no targets and no spacing box; a selection beside it still
+/// snaps to it.
+#[test]
+fn an_isolated_node_inside_the_moved_selection_gives_it_no_targets() {
+    use std::sync::Arc;
+    let mut doc = Document::new(500.0, 500.0);
+    let (rect, group) = (doc.alloc_id(), doc.alloc_id());
+    let r = Node::path(rect, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), vectorcraft_doc::Appearance::default_art());
+    let g = Node::new(group, NodeKind::Group { children: vec![Arc::new(r)], clip: false });
+    doc.insert(Some(doc.layers[0].id), 0, g).unwrap();
+    let art = SnapArt { doc: &doc, scope: SnapScope { artboard: None, isolated: Some(rect) } };
+    let near = Point::new(101.0, 101.0);
+    let corner = Point::new(100.0, 100.0);
+    assert_eq!(Targets::collect(art, &[group], None).snap_point(near, 4.0).0, near, "the moved group carries the isolated rectangle");
+    assert!(object_boxes(art, &[group], false).is_empty());
+    assert_eq!(Targets::collect(art, &[], None).snap_point(near, 4.0).0, corner, "moved beside it, its corner is a target");
+    assert!(!object_boxes(art, &[], false).is_empty());
+}
+
+/// With Snap Only Inside the Isolated Group on, an isolated blend key gives targets where the blend
+/// draws it, and the blend that holds it gives none.
+#[test]
+fn an_isolated_blend_key_gives_targets_where_it_is_drawn() {
+    let (mut d, _) = doc_with_rect();
+    let key = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(60.0, 90.0, 140.0, 110.0)), Default::default());
+    let id = key.id;
+    let m = add_turned_blend_key(&mut d, key);
+    let drawn = m.transform_rect_bbox(Rect::new(60.0, 90.0, 140.0, 110.0));
+    let art = SnapArt { doc: &d, scope: SnapScope { artboard: None, isolated: Some(id) } };
+    let same = |b: &Rect| (b.origin() - drawn.origin()).hypot() < 1e-6 && (b.size() - drawn.size()).to_vec2().hypot() < 1e-6;
+    let boxes = object_boxes(art, &[], false);
+    assert!(matches!(&boxes[..], [b] if same(b)), "{boxes:?}");
+    let t = Targets::collect(art, &[], None);
+    let inside = drawn.inflate(1e-6, 1e-6);
+    assert!(!t.points.is_empty() && t.points.iter().all(|(p, _)| inside.contains(*p)), "only the key's own points, as drawn");
 }

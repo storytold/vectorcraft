@@ -58,6 +58,8 @@ pub struct Hooks<'a> {
     /// Mark the groups that hold the copies of distorted Repeaters
     /// ([`crate::NodeExtras::repeater_copies`]).
     pub mark_repeater_copies: bool,
+    /// A placed document's art evaluated in its file's coordinates, then placed.
+    pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
 }
 
 impl Hooks<'_> {
@@ -688,7 +690,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
             }
             art
         }
-        NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve).into_iter().collect(),
+        NodeKind::PlacedDocument(p) => p.art_in_budget(n, hooks.symbols, hooks.reserve, hooks.placed_art).into_iter().collect(),
         NodeKind::Intertwine { children } if PlacementBudget::active() => {
             crate::intertwine::expand_bounded(children, PlacementBudget::reserve, hooks.reserve).unwrap_or_default()
         }
@@ -1058,7 +1060,8 @@ fn subtree_has_drawn_live(n: &Node) -> bool {
 /// around the bent glyphs, past its grid where the glyphs reach its edge (#6644). Strokes on
 /// type frames and baselines also count outside perspective, where the type path draws. With
 /// `symbols`, the outsets in the art of the symbols its instances show count too
-/// ([`crate::symbols::ArtBox::reach`]), grown by [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
+/// ([`crate::symbols::ArtBox::reach`]), those only their overrides show included
+/// ([`crate::SymbolBoxes::shown_art`]), grown by [`crate::SymbolBoxes::scaled_brush_pad`]. In boxes made
 /// by [`crate::SymbolBoxes::without_art_strokes`], the outsets in the art do not count, and the pad
 /// does. Unpainted Repeater boundary subtrees are excluded.
 pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
@@ -1075,9 +1078,14 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
             if let (Some(s), NodeKind::SymbolInstance { symbol, xf }) = (symbols, &c.kind)
                 && let Some(art) = s.art(symbol)
             {
-                let k = c.art_stroke_scale();
-                let reach = if s.art_strokes() { art.placed_reach(s.placed_stretch(symbol, *xf), k) } else { 0.0 };
-                o = o.max(reach + s.scaled_brush_pad(symbol, *xf, k));
+                let reach = if s.art_strokes() {
+                    let (stretch, k) = (s.placed_stretch(symbol, *xf), c.art_stroke_scale());
+                    let shown = s.shown_art(c, symbol).map_or(0.0, |shown| shown.placed_reach(stretch, k));
+                    art.placed_reach(stretch, k).max(shown)
+                } else {
+                    0.0
+                };
+                o = o.max(reach + s.scaled_brush_pad(c, symbol, *xf));
             }
         });
     }
@@ -1090,7 +1098,10 @@ pub(crate) fn max_outset(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxe
 pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
     match &art.kind {
         NodeKind::Text(t) => t.char_paint_radius(art.projection().as_ref()),
-        NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |art| art.char_reach * symbols.placed_stretch(symbol, *xf)),
+        NodeKind::SymbolInstance { symbol, xf } => symbols.art(symbol).map_or(0.0, |own| {
+            let shown = symbols.shown_art(art, symbol).map_or(0.0, |shown| shown.char_reach);
+            own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
+        }),
         NodeKind::Repeat(r) => {
             let reach: Vec<f64> = r.repeated().iter().map(|n| max_char_reach(n, symbols)).collect();
             r.reach_of_copies(symbols, &reach)
