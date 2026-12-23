@@ -1048,6 +1048,30 @@ fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
     }
 }
 
+/// The crop of an exported instance that has an effect leaves the template sublayer of its symbol out,
+/// as the file does, also when an instance without one, which isn't exported, shows the symbol.
+#[test]
+fn a_symbol_instance_crop_leaves_out_template_art_that_another_instance_keeps() {
+    let crop = |sublayer, beside: bool| {
+        let (mut doc, id, _) = dressed_instance("fill", sublayer);
+        // Nothing in the symbol's art reads its template sublayer.
+        std::sync::Arc::make_mut(&mut doc.symbols[0].art).appearance = Default::default();
+        let effect = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+        doc.node_mut(id).unwrap().appearance.effects.push(effect);
+        if beside {
+            let other = vectorcraft_doc::Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf: Default::default() });
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, other).unwrap();
+        }
+        super::export::export_crop(&doc, &[id]).unwrap()
+    };
+    let empty = crop(Sublayer::EmptyTemplate, false);
+    assert_ne!(crop(Sublayer::Art, false), empty, "an ordinary sublayer counts");
+    for beside in [false, true] {
+        assert_eq!(crop(Sublayer::Template, beside), empty, "another instance beside it: {beside}");
+    }
+}
+
 /// A PDF of the art's bounds draws a layer's own appearance without its template sublayers, as the
 /// bounds measure it.
 #[test]
