@@ -948,8 +948,15 @@ impl Rasterized {
 /// ([`vectorcraft_render::drawn_bounds_with_brush_art`]) and the room around them, in whole pixels.
 /// With `inks`, a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise
 /// images are PNGs, greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is
-/// a 1-bit TIFF).
-pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str, inks: bool) -> Result<Rasterized> {
+/// a 1-bit TIFF). `fine_images` draws it as finely as its images need ([`RenderOptions::fine_images`]).
+pub(crate) fn rasterize_art(
+    doc: &vectorcraft_doc::Document,
+    nodes: Vec<Node>,
+    p: &Value,
+    cmd: &str,
+    inks: bool,
+    fine_images: bool,
+) -> Result<Rasterized> {
     check_numbers(p, &["ppi"], cmd)?;
     let ppi = f64_or(p, "ppi", doc.raster_effects_ppi);
     if !(1.0..=2400.0).contains(&ppi) {
@@ -1051,7 +1058,7 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
             children.push(Arc::new(art));
         }
     }
-    let opts = raster.render_options(RasterFormat::Png);
+    let opts = vectorcraft_render::RenderOptions { fine_images, ..raster.render_options(RasterFormat::Png) };
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
@@ -1162,7 +1169,7 @@ fn rasterize_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let roots = if given { rasterize_sources(s, p, C)? } else { selected_roots(s)? };
     let st = s.doc()?;
     let nodes: Vec<Node> = roots.iter().filter_map(|id| st.doc.node(*id).cloned()).collect();
-    let mut image = rasterize_art(&st.doc, nodes, p, C, true)?;
+    let mut image = rasterize_art(&st.doc, nodes, p, C, true, false)?;
     let (w, h, warnings) = (image.width, image.height, std::mem::take(&mut image.warnings));
     if roots.is_empty() {
         return Err(bad(C, "nothing selected"));
