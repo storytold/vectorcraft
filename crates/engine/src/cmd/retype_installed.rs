@@ -15,7 +15,7 @@ use kurbo::BezPath;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Document, NodeId};
 use vectorcraft_text::retype::{MAX_FACES, NearKey, RetypeIndex, encoded_glyphs, is_plain, shape_key};
-use vectorcraft_text::{FontDb, FontFace};
+use vectorcraft_text::{FontDb, FontFace, InstalledFace};
 
 use super::super::{EngineError, Result, Session, bad};
 
@@ -218,8 +218,8 @@ type LoadedRest = (Vec<Arc<FontFace>>, Vec<bool>, Vec<RetypeIndex>);
 /// complete a split shape's glyphs with, at most: the latest ones.
 const MAX_KEPT_GROUPS: usize = 4;
 
-/// An installed font file: its path, its length and the (family, style) of the faces wanted from it.
-type File = (std::path::PathBuf, u64, Vec<(String, String)>);
+/// An installed font file: its path, its length and the faces wanted from it.
+type File = (std::path::PathBuf, u64, Vec<InstalledFace>);
 
 /// [`search`] within `limits`, keeping in its faces only those `listed` accepts.
 #[cfg(test)]
@@ -255,10 +255,10 @@ fn search_sought(
     let mut at: std::collections::HashMap<std::path::PathBuf, usize> = std::collections::HashMap::new();
     for f in db.unloaded_installed_faces() {
         match at.get(&f.path).and_then(|i| files.get_mut(*i)) {
-            Some(file) => file.2.push((f.family, f.style)),
+            Some(file) => file.2.push(f),
             None => {
                 at.insert(f.path.clone(), files.len());
-                files.push((f.path, f.len, vec![(f.family, f.style)]));
+                files.push((f.path.clone(), f.len, vec![f]));
             }
         }
     }
@@ -268,7 +268,7 @@ fn search_sought(
     let open = |matched: &[bool]| shapes.iter().zip(matched).any(|(s, m)| !*m && !s.groups.is_empty());
     let (mut bytes_left, mut glyphs_left) = (limits.read, limits.glyphs);
     let total = files.len() as u64;
-    for (i, (path, len, styles)) in files.iter().enumerate() {
+    for (i, (_, len, styles)) in files.iter().enumerate() {
         vectorcraft_doc::cancel::check()?;
         vectorcraft_doc::cancel::progress(i as u64, total, "Retype: reading installed fonts");
         // A file too long for what is left, or read when no glyph is left to draw, is not read.
@@ -277,14 +277,14 @@ fn search_sought(
             continue;
         }
         // A file that grew since the scan is read only within what is left.
-        let file = db.read_unloaded_file(path, limits.file.min(bytes_left));
+        let file = db.read_unloaded_faces(styles, limits.file.min(bytes_left));
         // The bytes read, those of a file that grew past the limits too.
         bytes_left = bytes_left.saturating_sub(file.bytes);
         if file.too_long {
             out.skipped += styles.len();
             continue;
         }
-        let wanted = |f: &FontFace| styles.iter().any(|(family, style)| f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style));
+        let wanted = |f: &FontFace| styles.iter().any(|s| f.family.eq_ignore_ascii_case(&s.family) && f.style.eq_ignore_ascii_case(&s.style));
         let faces: Vec<Arc<FontFace>> = file.faces.into_iter().filter(|f| wanted(f)).collect();
         'face: for (j, face) in faces.iter().enumerate() {
             if out.faces.len() >= limits.faces {

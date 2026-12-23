@@ -2629,7 +2629,32 @@ fn click_reach(c: &Node, symbols: &SymbolBoxes, opt: HitOptions) -> Option<Rect>
             craft_geom::union_opt(base, placed)
         }
         _ if opt.outline => plain_reach(c, symbols),
-        _ => with_outlined(c, symbols, opt, cull_reach(c, symbols)),
+        _ => {
+            let reach = with_outlined(c, symbols, opt, cull_reach(c, symbols));
+            if opt.clip_outlines && !opt.skip_guides { craft_geom::union_opt(reach, guide_clip_box(c, symbols)) } else { reach }
+        }
+    }
+}
+
+/// The box of the guide that `n` is clipped by when `n` is a clip group or a layer with a clipping
+/// mask whose clipping path is a guide, or the boxes of such guides in the art that symbol instance
+/// `n` shows when that art has no bounds. A guide clips to nothing, so these have no box of their
+/// own, but the selection tools pick them by the guide's edge ([`HitOptions::clip_outlines`]).
+fn guide_clip_box(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    fn in_art(n: &Node) -> Option<Rect> {
+        let children = n.children()?;
+        if n.clips() {
+            return children.first().filter(|c| matches!(c.kind, NodeKind::Path { guide: true, .. }))?.geometric_bounds();
+        }
+        children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, in_art(c)))
+    }
+    match &n.kind {
+        NodeKind::SymbolInstance { symbol, xf } if symbols.places_art(symbol) && symbols.art(symbol).is_none() => {
+            let guides = in_art(symbols.symbol_art(symbol)?)?;
+            Some(symbols.slice_map(symbol, *xf).map_or_else(|| xf.transform_rect_bbox(guides), |m| m.placement_bounds(guides)))
+        }
+        _ if n.clips() => in_art(n),
+        _ => None,
     }
 }
 
@@ -3279,11 +3304,22 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
         // ([`instance_art_hit`]) or where the geometry effects of its active fill or stroke reshape
         // the art it draws ([`image_paint`]) except in outline mode. In the art of another instance
         // walked outside that instance's bounds, it is hit only where its own art paints
-        // ([`ArtOnly`]).
+        // ([`ArtOnly`]). An instance that shows nothing because guides clip its art is hit by the
+        // selection tools on the edge of such a guide, as such a clip group is outside symbols.
         NodeKind::SymbolInstance { .. } if opt.painted_coverage => hit_instance_coverage(n, p, opt, symbols),
         NodeKind::SymbolInstance { .. } => {
-            if !opt.fill_only && !ArtOnly::on() && n.geometric_bounds_with(symbols).is_some_and(|b| b.inflate(opt.tol, opt.tol).contains(p)) {
-                return Some(HitKind::Bounds);
+            if !opt.fill_only && !ArtOnly::on() {
+                let near = |b: Rect| b.inflate(opt.tol, opt.tol).contains(p);
+                if n.geometric_bounds_with(symbols).is_some_and(near) {
+                    return Some(HitKind::Bounds);
+                }
+                if opt.clip_outlines
+                    && !opt.skip_guides
+                    && guide_clip_box(n, symbols).is_some_and(near)
+                    && symbol_part_at(symbols.document(), n, p, opt).is_some()
+                {
+                    return Some(HitKind::Outline);
+                }
             }
             instance_art_hit(n, p, opt, symbols).or_else(|| if opt.outline { None } else { hit_painted(n, p, opt, symbols) })
         }
