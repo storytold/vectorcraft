@@ -2482,9 +2482,7 @@ fn missing_glyph_protection_keeps_the_variable_font_settings_of_the_font_kept() 
     let (to, c) = ("JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     db.add_font(two_axis_font().unwrap());
-    if !db.face(FROM, "Regular").is_some_and(|f| f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // An installed font of that name covers the character.
-    }
+    assert!(db.face(FROM, "Regular").unwrap().covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": FROM})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -2507,10 +2505,9 @@ fn missing_glyph_protection_keeps_the_version_of_the_font_kept() {
     let (to, c) = ("JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     db.add_font(twin_font(false).unwrap());
-    let older = db.face_version(FROM, "Regular", Some(TWIN_VERSIONS[0]));
-    if !older.is_some_and(|f| f.version == TWIN_VERSIONS[0] && f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // An installed font of that name covers the character.
-    }
+    let older = db.face_version(FROM, "Regular", Some(TWIN_VERSIONS[0])).unwrap();
+    assert_eq!(older.version, TWIN_VERSIONS[0]);
+    assert!(older.covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": FROM})).unwrap()["id"].as_u64().unwrap());
     if let Some(NodeKind::Text(t)) = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).map(|n| &mut n.kind) {
@@ -2530,10 +2527,8 @@ fn missing_glyph_protection_leaves_the_font_kept_out_of_the_warning() {
     let (from, to, c) = ("No Such Font Family", "JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     // The unavailable family is drawn in the fallback font, which has the character; the new font is installed and lacks it.
-    let installed = db.resolve(to, "Regular").is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
-    if !installed || !db.face(from, "Regular").is_some_and(|f| f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // The fonts installed here cover other characters.
-    }
+    assert!(db.resolve(to, "Regular").is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact), "{to} is bundled");
+    assert!(db.face(from, "Regular").unwrap().covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": from})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();

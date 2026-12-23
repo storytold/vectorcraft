@@ -163,6 +163,12 @@
 //!   settings, without a lock or a process of its own ([`shared_state`]).
 //! - `render-origin`: a part of a view drawn from an origin of its own, compared exactly with the
 //!   whole view ([`render_origin`]).
+//! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
+//!   which passes when an item is there twice ([`set_compare`]).
+//! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
+//!   anything ([`font_skip`]).
+//! - `dialog-before-panel`: a dialog opened on an app before the app goes into the panel fixture,
+//!   whose window does not hold it ([`panel_dialog`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -197,11 +203,14 @@ mod default_swatch;
 mod document_date;
 mod export_date;
 mod font_scan;
+mod font_skip;
 mod link_time;
 mod os_paths;
+mod panel_dialog;
 mod path_word;
 mod reach;
 mod render_origin;
+mod set_compare;
 mod shared_process;
 mod shared_state;
 
@@ -284,10 +293,13 @@ pub enum Rule {
     FontScan,
     SharedState,
     RenderOrigin,
+    SetCompare,
+    SilentFontSkip,
+    DialogBeforePanel,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 33] = [
+    pub const ALL: [Rule; 36] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -321,6 +333,9 @@ impl Rule {
         Rule::FontScan,
         Rule::SharedState,
         Rule::RenderOrigin,
+        Rule::SetCompare,
+        Rule::SilentFontSkip,
+        Rule::DialogBeforePanel,
     ];
 
     pub fn id(self) -> &'static str {
@@ -358,6 +373,9 @@ impl Rule {
             Rule::FontScan => "font-scan",
             Rule::SharedState => "shared-state",
             Rule::RenderOrigin => "render-origin",
+            Rule::SetCompare => "set-compare",
+            Rule::SilentFontSkip => "silent-font-skip",
+            Rule::DialogBeforePanel => "dialog-before-panel",
         }
     }
 
@@ -423,6 +441,13 @@ impl Rule {
             }
             Rule::RenderOrigin => {
                 "compare within one level where a pixel differs from its neighbors, or draw both views from one origin: coordinates round differently from another origin"
+            }
+            Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
+            Rule::SilentFontSkip => {
+                "use a bundled font and require it, or print `SKIPPED: …` before the return, after an assertion that `CRAFT_FONTS_REQUIRED` is not 1 when craft-fonts supplies the font"
+            }
+            Rule::DialogBeforePanel => {
+                "make the panel first, open the dialog through `&mut panel.app()`, then draw a frame: the panel gives the app a window of its own"
             }
         }
     }
@@ -2756,6 +2781,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(font_scan::hits(&file));
     hits.extend(shared_state::hits(&file));
     hits.extend(render_origin::hits(&file));
+    hits.extend(set_compare::hits(&file));
+    hits.extend(font_skip::hits(&file));
+    hits.extend(panel_dialog::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
