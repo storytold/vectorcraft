@@ -159,9 +159,9 @@ mod decoder {
         // bit depth, and for PQ and HLG images one of them with an 8-bit one, when the file has 8
         // bits, and two in 32-bit floating point. A deeper file counts the 8-bit one too, since its
         // boxes can declare another bit depth than its AV1 data has. The 8-bit RGBA pixels made
-        // here take less than what the decoder has let go by then. Without an `nclx` box only the AV1 data says whether
-        // an image is PQ or HLG, so it counts as one. The AV1 decoder keeps to a memory budget of
-        // its own, which holds a dozen pictures.
+        // here take less than what the decoder has let go by then. Without an `nclx` box only the
+        // AV1 data says whether an image is PQ or HLG, so it counts as one. The AV1 decoder keeps
+        // to a memory budget of its own, which holds a dozen pictures.
         let bytes_per_sample = match container.transfer(container.primary) {
             Some(16 | 18) | None => 2 + 1 + 4 + 4,
             Some(_) => 2 + 2,
