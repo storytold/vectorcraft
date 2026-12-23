@@ -1819,7 +1819,7 @@ fn a_ready_bitmap_draws_again_where_its_file_shows() {
         let (from, to, n) = ((y * (x1 - x0) * 4) as usize, (((y0 + y) * 100 + x0) * 4) as usize, ((x1 - x0) * 4) as usize);
         let (drawn, expected) = (&part.pixels[from..from + n], (y * (100 - x0) * 4) as usize);
         assert!(drawn == &cornered.pixels[expected..expected + n], "drawn again in {area:?}, row {y} differs from the whole from its corner");
-        super::changed::assert_drawn_alike(drawn, &after, [x0, y0 + y], &format!("drawn again in {area:?}"));
+        super::changed::assert_drawn_alike(drawn, &after, &after, [x0, y0 + y], &format!("drawn again in {area:?}"));
         patched[to..to + n].copy_from_slice(&after.pixels[to..to + n]);
     }
     assert!(patched == after.pixels, "around {area:?}, nothing changed");
