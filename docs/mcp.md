@@ -17388,10 +17388,11 @@ justified with `both` has none. Table cells
 are separated by tabs and each row is a paragraph. A paragraph in a list, or in a style that puts it in one, takes the
 list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
 or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
-where the list would count to another number); every other marker, such as `1)` or `2.1`, places as text at the start of
-the paragraph, and so do all markers inside a table, where a list doesn't indent its row. A marker placed as text keeps
-the formatting its list level gives the number; a list draws its marker in the formatting of the paragraph's first
-character. A tab after a marker placed as text is a space in a table and in a right-aligned or right-to-left paragraph.
+where the list would count to another number) when a tab follows them, as it does unless the level's `w:suff` says
+otherwise; every other marker, such as `1)` or `2.1`, and one followed by a space or by nothing, places as text at the
+start of the paragraph, without `list`, and so do all markers inside a table, where a list doesn't indent its row. A
+marker placed as text keeps the formatting its list level gives the number; a list draws its marker in the formatting of
+the paragraph's first character. A tab after a marker placed as text is a space in a table and in a right-aligned or right-to-left paragraph.
 The marker of a paragraph that starts with a line break is on the first line with text. A right-aligned marker followed
 by a tab, as a third level's often is, ends where the document starts the first line. With a hanging indent it starts at
 least 18 pt before the text, which is at the start indent; without one the text is at the next tab stop. A marker too
@@ -17414,18 +17415,19 @@ Each picture in a Word document, inline or anchored, is an inline graphic (see
 [Inline graphics in type](#inline-graphics-in-type)) where the picture or its anchor is in the text, and shows a symbol
 named `Picture`, `Picture 2` and so on. The symbol holds the image, embedded, at the size the document gives it, with its
 crop, turn and flip; its outline, effects and recoloring are not read. The picture stands on the baseline, its line's
-leading makes room for it, and a picture larger than the frame has room for is scaled down. A picture shown several times
-is one symbol, and pictures of one file share its image. PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images
-File › Place reads whose header gives their size are placed, and so are EMF, WMF and PICT pictures, as vector art. These
-pictures are left out, each kind with a warning: one linked to a file outside the document, which is never read; one in
+leading makes room for it, and a picture larger than the frame, or the largest leading (5,000 pt), has room for is
+scaled down. A drawing with several frames shows the last one's picture. A picture shown several times is one symbol,
+and pictures of one file share its image. PNG, JPEG, GIF, WebP, BMP, TIFF and the other raster images File › Place reads
+whose header gives their size are placed, and so are EMF, WMF and PICT pictures, as vector art. These pictures are left out, each kind with a warning: one linked to a file outside the document, which is never read; one in
 another format; one that is missing or damaged; and one inside a shape, a group or a drawing canvas. So are pictures past
 the limits: 1,000 pictures, 64 MB in a picture's file, and for all of them together (the files, their decoded pixels and
-the objects of vector art) 2 GB on the desktop and 512 MB on the web. A photo's camera orientation is not applied: the
-size, crop and turn in the document are those of its pixels as they are stored.
+the objects of vector art) 2 GB on the desktop and 512 MB on the web. Hidden and deleted pictures, and ones whose crop
+leaves less than a thousandth of the image's width or height, are left out without a warning. A photo's camera
+orientation is not applied: the size, crop and turn in the document are those of its pixels as they are stored.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
-`.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
-font, the paragraph style and the character style (and the styles each is based on) and direct formatting. Its main
+`.doc` is placed as RTF) is placed the same way and keeps the same formatting except list numbers and
+bullets, taken from the style sheet's default font, the paragraph style and the character style (and the styles each is based on) and direct formatting. Its main
 text is read; table cells are separated by tabs and each row is a paragraph, and a field places as its result. Hidden
 and deleted text, field instructions, pictures and embedded objects, headers, footers, notes, comments and text boxes
 are left out, and `warnings` names each kind of content left out or changed once (pictures and objects, fields,

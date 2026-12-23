@@ -103,6 +103,16 @@ fn place(s: &mut Session, docx: &[u8]) -> (TextObject, Vec<String>) {
     (*t, warnings)
 }
 
+/// The type `docx` places in a square frame with sides of `side` points.
+fn place_in(s: &mut Session, docx: &[u8], side: u32) -> TextObject {
+    let params = json!({"name": "letter.docx", "dataBase64": vectorcraft_format::base64_encode(docx), "rect": [0, 0, side, side]});
+    let r = s.execute("file.place", &params).unwrap();
+    assert_eq!(r["warnings"], json!([]));
+    let node = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = node.kind else { panic!("not type") };
+    *t
+}
+
 /// The symbol each inline graphic of `t` shows.
 fn shown(t: &TextObject) -> Vec<&str> {
     t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str()).collect()
@@ -223,6 +233,38 @@ fn a_picture_is_cropped_turned_and_flipped() {
     assert_near((turned * craft_geom::Point::new(0.0, 5.0)).y, -30.0);
     let flipped = image("Picture 3").xf;
     assert_near((flipped * craft_geom::Point::new(0.0, 5.0)).x, 30.0);
+}
+
+/// A drawing with several frames, inline or anchored, shows the picture of the last one.
+#[test]
+fn a_drawing_of_several_frames_shows_the_last() {
+    let mut s = session();
+    let [first, last] = ["inline", "anchor"].map(|kind| {
+        let size = if kind == "inline" { (60, 30) } else { (40, 20) };
+        frame(kind, &pic("rId1", size, "", ""), size)
+    });
+    let both = format!("{}{}", first.trim_end_matches("</w:drawing>"), last.trim_start_matches("<w:drawing>"));
+    let (t, warnings) = place(&mut s, &with_picture(&paragraph(&run(&both))));
+    assert_eq!(warnings, Vec::<String>::new());
+    let art = drawn(&t);
+    let [(bounds, _)] = art[..] else { panic!("one graphic: {art:?}") };
+    assert_size(bounds, (40.0, 20.0));
+}
+
+/// A picture that shows a sliver of its image keeps the rest of it within the canvas: its symbol is
+/// smaller, and the picture has the document's size in the text.
+#[test]
+fn a_sliver_of_an_image_keeps_the_rest_within_the_canvas() {
+    let mut s = session();
+    let size = (9_000, 4_500);
+    let sliver = frame("inline", &pic("rId1", size, r#"<a:srcRect l="99800"/>"#, ""), size);
+    let docx = with_picture(&paragraph(&run(&sliver)));
+    let t = place_in(&mut s, &docx, 12_000);
+    let image = images(&symbol(&s, "Picture"))[0].clone();
+    // At the document's size the image's left side is 4,495,500 pt from the symbol's origin.
+    let whole = image.xf.transform_rect_bbox(Rect::new(0.0, 0.0, f64::from(image.width), f64::from(image.height)));
+    assert!(whole.x0 >= -MAX_COORD && whole.x1 <= MAX_COORD, "{whole:?}");
+    assert_size(drawn(&t)[0].0, (9_000.0, 4_500.0));
 }
 
 /// A photo that says its camera was turned is shown as its pixels are stored: the document has the
@@ -475,6 +517,20 @@ fn a_picture_has_room_in_the_frame() {
         assert!(bounds.width() < f64::from(size.0) - 1.0, "scaled down");
         assert_near(bounds.width() / bounds.height(), f64::from(size.0) / f64::from(size.1));
     }
+}
+
+/// A picture taller than the largest leading is scaled down to it, so that it stays below the line
+/// above it in a frame that has room for more.
+#[test]
+fn a_picture_is_no_taller_than_the_largest_leading() {
+    let mut s = session();
+    let body = [paragraph(&words("First")), paragraph(&run(&inline("rId1", (9_000, 9_000))))].concat();
+    let t = place_in(&mut s, &with_picture(&body), 12_000);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let [art] = &layout.inlines[..] else { panic!("the picture isn't in the frame") };
+    let first = layout.glyphs[0].origin.y;
+    assert!(art.bounds.y0 >= first, "the picture starts at {} and the line above it is at {first}", art.bounds.y0);
+    assert!(art.bounds.height() > 4_900.0, "{:?}", art.bounds);
 }
 
 /// The bounds of area type's frame, in the type's own space.

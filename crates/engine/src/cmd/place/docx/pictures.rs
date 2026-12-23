@@ -153,7 +153,8 @@ impl<'a> Drawings<'a> {
 
     /// The picture of a `w:drawing`.
     fn drawing(&mut self, n: &El) -> Option<std::result::Result<usize, LeftOut>> {
-        let frame = n.elements().find(|c| matches!(c.name.as_str(), "wp:inline" | "wp:anchor"))?;
+        // Of several frames, Word shows the last one ([MS-OI29500] §2.1, on Part 1 §17.3.3.9).
+        let frame = n.elements().filter(|c| matches!(c.name.as_str(), "wp:inline" | "wp:anchor")).last()?;
         if get(frame, "wp:docPr").and_then(|p| p.attr("hidden")).is_some_and(|v| matches!(v, "1" | "true" | "on")) {
             return None;
         }
