@@ -1018,6 +1018,47 @@ fn a_live_members_own_effects_run_before_its_groups() {
     }
 }
 
+/// The effects of the objects a live object shows run before its own: a 100 pt square with Offset
+/// Path 10 in a repeat scaled by half is 60 pt wide, and a 300 pt blend of such squares 160 pt, as
+/// each is on the page, in a group and baked. The light of an object in it is rounded once.
+#[test]
+fn the_effects_inside_a_live_object_run_before_its_own() {
+    let one_cell = |n: Node| {
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        Node::new(NodeId(20), NodeKind::Repeat(grid))
+    };
+    let mut blend = blend_of_squares();
+    for key in blend.children_mut().unwrap() {
+        Arc::make_mut(key).appearance.effects.push(offset_10());
+    }
+    let cases = [
+        ("repeat", one_cell(with_effect(square_at_100(), offset_10())), 60.0),
+        ("repeat without effects inside", one_cell(square_at_100()), 50.0),
+        ("blend", blend, 160.0),
+    ];
+    for (what, live, expected) in cases {
+        let live = with_effect(live, scaled(50.0));
+        let near = |w: f64| (w - expected).abs() < 1e-6;
+        let w = drawn_bounds(&crate::reshape(None, &live, None).unwrap()).unwrap().width();
+        assert!(near(w), "{what} on the page: {w}");
+        let w = drawn_width(live.clone(), effect("distort.transform", serde_json::json!({"moveH": 50})));
+        assert!(near(w), "{what} in a group: {w}");
+        let mut d = Document::new(800.0, 800.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, live).unwrap();
+        let baked = crate::bake_document(&d).unwrap();
+        let w = baked.node(NodeId(20)).unwrap().geometric_bounds().unwrap().width();
+        assert!(near(w), "{what} baked: {w}");
+    }
+    let turned = || effect("distort.transform", serde_json::json!({"rotate": 30}));
+    let lit = with_effect(square_at_100(), effect("artistic.roughPastels", serde_json::json!({"lightDirection": "top"})));
+    let repeat = with_effect(one_cell(with_effect(lit, turned())), turned());
+    assert_eq!(pastel_lights(&crate::reshape(None, &repeat, None).unwrap()), ["topLeft"]);
+}
+
 /// A live object inside a live member takes its own effects first as well.
 #[test]
 fn a_live_object_in_a_live_member_takes_its_own_effects_first() {
@@ -1130,7 +1171,7 @@ fn a_live_members_light_is_rounded_for_the_nested_objects_around_it() {
         found
     };
     let plain = light(in_group(lit(Node::group(NodeId(20), vec![Arc::new(square_at_100())]))));
-    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(plain, ["topLeft"], "60° counterclockwise from the top");
     assert_eq!(light(in_group(lit(blend_of_squares()))), plain, "in a group");
     assert_eq!(light(in_repeat(lit(blend_of_squares()))), plain, "in a repeat");
 }
@@ -1164,8 +1205,55 @@ fn the_light_of_type_in_a_live_member_is_rounded_for_the_members_transform() {
         found
     };
     let plain = light(Node::group(NodeId(20), vec![text()]));
-    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(plain, ["topLeft"], "60° counterclockwise from the top");
     assert_eq!(light(Node::new(NodeId(20), NodeKind::Repeat(grid))), plain);
+}
+
+/// The light directions of the Rough Pastels effects in `n`.
+fn pastel_lights(n: &Node) -> Vec<serde_json::Value> {
+    let mut found = vec![];
+    n.walk(&mut |n| {
+        for e in n.appearance.effects.iter().filter(|e| e.id == "artistic.roughPastels") {
+            found.push(e.params["lightDirection"].clone());
+        }
+    });
+    found
+}
+
+/// Two turns of 30° that a member's light goes through are rounded once, to Top Left, in the art of
+/// a symbol instance and in the art a Pathfinder operation takes from a group or an instance, and
+/// also when one group makes both turns.
+#[test]
+fn a_members_light_is_rounded_once_for_two_turns() {
+    let turned = || effect("distort.transform", serde_json::json!({"rotate": 30}));
+    let lit = || with_effect(square_at_100(), effect("artistic.roughPastels", serde_json::json!({"lightDirection": "top"})));
+    let art = Node::group(NodeId(20), vec![Arc::new(with_effect(lit(), turned()))]);
+    let instance = with_effect(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY }), turned());
+    let drawn = crate::reshape(None, &instance, Some(&art)).unwrap();
+    assert_eq!(pastel_lights(&drawn), ["topLeft"], "a symbol instance");
+    let group = with_effect(art.clone(), turned());
+    assert_eq!(pastel_lights(&shape_art(None, &group, None).unwrap()), ["topLeft"], "the shape of a group");
+    let hook = move |_: &Node| Some(art.clone());
+    assert_eq!(pastel_lights(&shape_art(None, &instance, Some(&hook)).unwrap()), ["topLeft"], "the shape of an instance");
+    let twice = with_effect(with_effect(Node::group(NodeId(21), vec![Arc::new(lit())]), turned()), turned());
+    assert_eq!(pastel_lights(&evaluate_container(None, &twice).unwrap()), ["topLeft"], "one group");
+}
+
+/// The light of what a distorted Repeater copies is rounded once for the turn of the boundary's
+/// effects and that of the Repeater's own.
+#[test]
+fn the_light_in_a_distorted_repeater_is_rounded_once() {
+    let turned = || effect("distort.transform", serde_json::json!({"rotate": 30}));
+    let square = |id, side| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+    let lit = with_effect(square(31, 10.0), effect("artistic.roughPastels", serde_json::json!({"lightDirection": "top"})));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(lit)], Arc::new(square(32, 100.0)));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects: vec![turned()] }));
+    let repeater = with_effect(Node::new(NodeId(30), NodeKind::Repeat(spec)), turned());
+    let lights = pastel_lights(&crate::reshape(None, &repeater, None).unwrap());
+    assert!(!lights.is_empty());
+    assert!(lights.iter().all(|light| light == "topLeft"), "{lights:?}");
 }
 
 /// A 3D effect on a live object other than a blend draws nothing on its own, so the art of that
