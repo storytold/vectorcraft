@@ -1334,6 +1334,221 @@ fn a_move_from_inside_lands_on_nothing_hidden_or_switched_off() {
     assert_eq!(label, None);
 }
 
+/// Circles, each given as its center and radius; the first is the one to move. The edges and the
+/// center of the artboard are out of reach.
+fn doc_with_circles(circles: &[(f64, f64, f64)]) -> (Document, NodeId) {
+    let mut d = Document::new(1100.0, 1100.0);
+    let l = d.layers[0].id;
+    let mut ids = vec![];
+    for (i, &(x, y, r)) in circles.iter().enumerate() {
+        let id = d.alloc_id();
+        let path = craft_geom::shapes::ellipse(Rect::new(x - r, y - r, x + r, y + r));
+        d.insert(Some(l), i, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        ids.push(id);
+    }
+    (d, ids[0])
+}
+
+/// Is the move `d` the one by `want`? A circle of four curves strays a little from a true one.
+fn about(d: Vec2, want: (f64, f64)) -> bool {
+    (d - Vec2::from(want)).hypot() < 0.1
+}
+
+/// The circle to move, and one it touches from the top left when it goes by (162, 184).
+const TWO_CIRCLES: [(f64, f64, f64); 2] = [(150.0, 150.0, 50.0), (400.0, 400.0, 60.0)];
+
+/// A move that leaves those two 2 pt apart, where no bounds line up.
+const TWO_APART: (f64, f64) = (160.4, 182.8);
+
+/// Changes a setting.
+type Change = fn(&mut ToolContext);
+
+/// The circle `id` of `d` pressed at `press` and dragged by `by`, with the settings `set` changes.
+fn circle_moved(d: &Document, id: NodeId, press: (f64, f64), by: (f64, f64), mods: Mods, set: impl Fn(&mut ToolContext)) -> (Vec2, Option<String>) {
+    let (none, mut picked, p) = (Selection::default(), Selection::default(), paint());
+    picked.add(id);
+    let (mut down, mut drag) = (cx(d, &none, &p), cx(d, &picked, &p));
+    set(&mut down);
+    set(&mut drag);
+    moved_with(&down, &drag, press, by, mods)
+}
+
+/// Snap Moved Objects Tangent to Paths: a circle grabbed inside, by its edge or by an anchor, each far
+/// from the other circle, lands where the two touch, across a gap or a slight overlap within Snapping
+/// Tolerance. It does not with the option, Snap to Tangent or Smart Guides off.
+#[test]
+fn a_moved_circle_lands_tangent_to_another_wherever_it_is_grabbed() {
+    let (d, id) = doc_with_circles(&TWO_CIRCLES);
+    let none = Mods::default();
+    for press in [(130.0, 160.0), (110.0, 120.0), (100.0, 150.0)] {
+        let (m, label) = circle_moved(&d, id, press, TWO_APART, none, |_| {});
+        assert!(about(m, (162.0, 184.0)), "{m:?}: pressed at {press:?}");
+        assert_eq!(label.as_deref(), Some("tangent"), "pressed at {press:?}");
+        let off: [(&str, Change); 3] = [
+            ("the option", |c| c.snap_moved_tangent = false),
+            ("Snap to Tangent", |c| c.snap_tangent = false),
+            ("Smart Guides", |c| c.smart_guides = false),
+        ];
+        for (what, set) in off {
+            let (m, label) = circle_moved(&d, id, press, TWO_APART, none, set);
+            assert!(about(m, TWO_APART), "{m:?}: pressed at {press:?} with {what} off");
+            assert_eq!(label, None, "pressed at {press:?} with {what} off");
+        }
+        // Snap Moved Objects by Nearest Point does not have to be on.
+        let (m, _) = circle_moved(&d, id, press, TWO_APART, none, |c| c.snap_moved_nearest = false);
+        assert!(about(m, (162.0, 184.0)), "{m:?}: pressed at {press:?} with Nearest Point off");
+    }
+    // The gap along the line between the centers; below zero they overlap.
+    for (gap, lands) in [(3.9, true), (4.1, false), (-3.0, true)] {
+        let by = (162.0 - 0.8 * gap, 184.0 - 0.6 * gap);
+        let (m, _) = circle_moved(&d, id, (130.0, 160.0), by, none, |_| {});
+        assert!(about(m, if lands { (162.0, 184.0) } else { by }), "{m:?} from {gap} pt away");
+    }
+}
+
+/// Snap Moved Objects Tangent to Paths: an Alt copy lands tangent to the original it leaves behind,
+/// which a move has none of. Locked art counts and hidden art does not.
+#[test]
+fn a_moved_circle_lands_tangent_to_its_original_and_to_shown_art() {
+    let (alone, id) = doc_with_circles(&TWO_CIRCLES[..1]);
+    let (press, by) = ((130.0, 160.0), (81.6, 61.2));
+    let (m, label) = circle_moved(&alone, id, press, by, Mods { alt: true, ..Mods::default() }, |_| {});
+    assert!(about(m, (80.0, 60.0)), "{m:?}");
+    assert_eq!(label.as_deref(), Some("tangent"));
+    let (m, label) = circle_moved(&alone, id, press, by, Mods::default(), |_| {});
+    assert!(moved_by(m, by), "{m:?}: a move");
+    assert_eq!(label, None);
+
+    let (mut d, id) = doc_with_circles(&TWO_CIRCLES);
+    let other = d.layers[0].children().unwrap()[1].id;
+    d.node_mut(other).unwrap().locked = true;
+    let (m, _) = circle_moved(&d, id, press, TWO_APART, Mods::default(), |_| {});
+    assert!(about(m, (162.0, 184.0)), "{m:?}: to locked art");
+    d.node_mut(other).unwrap().visible = false;
+    let (m, _) = circle_moved(&d, id, press, TWO_APART, Mods::default(), |_| {});
+    assert!(moved_by(m, TWO_APART), "{m:?}: to hidden art");
+}
+
+/// Snap Moved Objects Tangent to Paths: the bounds line up instead when that is nearer. In line on one
+/// axis alone, the circle also slides along the other until it touches.
+#[test]
+fn a_moved_circle_lines_up_or_touches_whichever_is_nearer() {
+    let (circles, id) = doc_with_circles(&TWO_CIRCLES);
+    // The left side comes to x 260.4 and the top to y 282.8.
+    let upright = |x: f64| ((x, 900.0), (x, 950.0));
+    let level = |y: f64| ((900.0, y), (950.0, y));
+    let slid = 250.0 - (110.0_f64.powi(2) - 66.2 * 66.2).sqrt();
+    for (lines, want, label, what) in [
+        (vec![upright(261.2), level(283.4)], (161.2, 183.4), None, "in line 1 pt away"),
+        (vec![upright(263.4), level(285.8)], (162.0, 184.0), Some("tangent"), "in line 4.2 pt away"),
+        (vec![level(283.8)], (slid, 183.8), Some("tangent"), "in line 1 pt away, then along it"),
+    ] {
+        let d = with_lines(circles.clone(), &lines);
+        for press in [(130.0, 160.0), (110.0, 120.0)] {
+            let (m, shown) = circle_moved(&d, id, press, TWO_APART, Mods::default(), |_| {});
+            assert!(about(m, want), "{m:?}: {what}, pressed at {press:?}");
+            assert_eq!(shown.as_deref(), label, "{what}, pressed at {press:?}");
+        }
+    }
+}
+
+/// Snap Moved Objects Tangent to Paths: the grabbed point stays on an anchor or a crossing it comes
+/// near. A grabbed anchor also stays on a path nearer than the touch, and a point of the edge does not.
+#[test]
+fn a_grabbed_point_on_an_anchor_or_a_crossing_wins_over_a_touch() {
+    let (circles, id) = doc_with_circles(&TWO_CIRCLES);
+    let (inside, edge, anchor) = ((130.0, 160.0), (110.0, 120.0), (100.0, 150.0));
+    let crossing = vec![((241.4, 323.8), (301.4, 353.8)), ((241.4, 343.8), (291.4, 318.8))];
+    let touch = (162.0, 184.0);
+    for (press, lines, want, label) in [
+        // They come to (290.4, 342.8), (270.4, 302.8) and (260.4, 332.8).
+        (inside, vec![((291.4, 342.8), (270.0, 335.0))], (161.4, 182.8), "anchor"),
+        (edge, vec![((271.4, 302.8), (285.0, 320.0))], (161.4, 182.8), "anchor"),
+        (anchor, vec![((261.4, 332.8), (285.0, 325.0))], (161.4, 182.8), "anchor"),
+        (anchor, crossing, (161.4, 183.8), "intersect"),
+        (anchor, vec![((200.0, 333.8), (275.0, 333.8))], (160.4, 183.8), "path"),
+        (anchor, vec![((200.0, 335.8), (275.0, 335.8))], touch, "tangent"),
+        (edge, vec![((230.4, 274.0), (278.4, 310.0))], touch, "tangent"),
+    ] {
+        let d = with_lines(circles.clone(), &lines);
+        let (m, shown) = circle_moved(&d, id, press, TWO_APART, Mods::default(), |_| {});
+        assert!(about(m, want), "{m:?}: pressed at {press:?} with {lines:?}");
+        assert_eq!(shown.as_deref(), Some(label), "pressed at {press:?} with {lines:?}");
+    }
+}
+
+/// Snap Moved Objects Tangent to Paths gives way to Snap to Last Location and to Snap to Pixel.
+#[test]
+fn a_touch_gives_way_to_the_last_location_and_to_pixels() {
+    // They touch when the first goes by (1.6, 1.2).
+    let (d, id) = doc_with_circles(&[(150.0, 150.0, 50.0), (239.6, 217.2, 60.0)]);
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    for (back, want, text) in [(false, (1.6, 1.2), "tangent"), (true, (0.0, 0.0), "last location")] {
+        let c = ToolContext { snap_to_last_location: back, ..cx(&d, &s, &p) };
+        let (m, guides) = MoveSnap::new(&c).snap(&c, Point::new(130.0, 160.0), Vec2::new(0.8, 0.6), false);
+        assert!(about(m, want), "{m:?}, last location {back}");
+        assert!(guides.iter().any(|o| matches!(o, Overlay::Label { text: t, .. } if t == text)), "{guides:?}");
+    }
+    let (d, id) = doc_with_circles(&TWO_CIRCLES);
+    let (m, label) = circle_moved(&d, id, (130.0, 160.0), TWO_APART, Mods::default(), |c| c.snap_to_pixel = true);
+    assert!(moved_by(m, (160.0, 183.0)), "{m:?}: on whole pixels");
+    assert_eq!(label, None);
+}
+
+/// Snap Moved Objects Tangent to Paths: a level Shift move slides on until the circles touch, but a
+/// grabbed anchor that comes near another anchor lands on it.
+#[test]
+fn a_shift_move_slides_until_the_outlines_touch() {
+    // The centers are 66 apart in height, so 88 apart in x where the circles touch: 162 pt on.
+    let (circles, id) = doc_with_circles(&[(150.0, 150.0, 50.0), (400.0, 216.0, 60.0)]);
+    let shift = Mods { shift: true, ..Mods::default() };
+    let ended = with_lines(circles.clone(), &[((362.5, 150.0), (420.0, 100.0))]);
+    for (d, press, on, want, label) in [
+        (&circles, (130.0, 160.0), true, 162.0, Some("tangent")),
+        (&circles, (130.0, 160.0), false, 159.0, None),
+        (&circles, (200.0, 150.0), true, 162.0, Some("tangent")),
+        (&ended, (200.0, 150.0), true, 162.5, Some("anchor")),
+    ] {
+        let (m, shown) = circle_moved(d, id, press, (159.0, 0.0), shift, |c| c.snap_moved_tangent = on);
+        assert!(about(m, (want, 0.0)) && m.y == 0.0, "{m:?}: pressed at {press:?}, the option {on}");
+        assert_eq!(shown.as_deref(), label, "pressed at {press:?}, the option {on}");
+    }
+}
+
+/// Snap Moved Objects Tangent to Paths: a circle dragged into the notch between two others touches both
+/// at once. A line along each tangent shows unless Alignment Guides are off, and a label at each touch
+/// unless Anchor/Path Labels are.
+#[test]
+fn a_moved_circle_touches_two_circles_at_once() {
+    let (d, id) = doc_with_circles(&[(150.0, 150.0, 50.0), (540.0, 700.0, 50.0), (700.0, 700.0, 50.0)]);
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let landed = |lines: bool, labels: bool| {
+        let c = ToolContext { alignment_guides: lines, anchor_path_labels: labels, spacing_guides: false, ..cx(&d, &s, &p) };
+        // It touches both with its center at (620, 760).
+        let (m, guides) = MoveSnap::new(&c).snap(&c, Point::new(130.0, 160.0), Vec2::new(471.5, 611.0), false);
+        assert!(about(m, (470.0, 610.0)), "{m:?}, lines {lines}, labels {labels}");
+        guides
+    };
+    let shown = |guides: &[Overlay]| {
+        let lines = guides.iter().filter(|o| matches!(o, Overlay::Line { .. })).count();
+        let labels = guides.iter().filter(|o| matches!(o, Overlay::Label { text, .. } if text == "tangent")).count();
+        (lines, labels)
+    };
+    assert_eq!(shown(&landed(false, true)), (0, 2));
+    assert_eq!(shown(&landed(true, false)), (2, 0));
+    let guides = landed(true, true);
+    assert_eq!(shown(&guides), (2, 2));
+    for o in &guides {
+        let Overlay::Line { a, b, .. } = o else { continue };
+        // Along the tangent: its middle is on the circle at (620, 760), square to the radius there.
+        let radius = a.midpoint(*b) - Point::new(620.0, 760.0);
+        assert!((radius.hypot() - 50.0).abs() < 0.2, "{a:?} {b:?}");
+        assert!((*b - *a).normalize().dot(radius.normalize()).abs() < 0.01, "{a:?} {b:?}");
+    }
+}
+
 /// #3716: a press a few pixels from an anchor grabs the object by that anchor, but the drag
 /// threshold counts from where the pointer went down. A click that wobbles by a pixel selects
 /// the object without moving it, instead of jumping the anchor onto the pointer.

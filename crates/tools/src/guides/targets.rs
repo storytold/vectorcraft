@@ -708,8 +708,8 @@ impl Targets {
     /// [`Self::for_move`]'s targets for a selection moved by one of its anchors (#7411) or by a
     /// point of a path's stroke or outline (#8568): the path segments of the art but `exclude` too,
     /// which that point lands on ([`Self::snap_onto_path`]), as a dragged anchor does with Direct
-    /// Selection. With Smart Guides › Snap Moved Objects by Nearest Point, also for a selection
-    /// grabbed inside its art ([`Self::snap_moved_art`]).
+    /// Selection. With Smart Guides › Snap Moved Objects by Nearest Point or Snap Moved Objects Tangent
+    /// to Paths, also for a selection grabbed inside its art ([`Self::snap_moved_art`]).
     pub fn for_move_by_anchor(cx: &ToolContext, exclude: &[NodeId]) -> Self {
         Self::moving(cx, exclude, Gather::Segments)
     }
@@ -1029,7 +1029,7 @@ impl Targets {
     }
 
     /// An alignment line from `a` to `b`, unless Alignment Guides are off.
-    fn line(&self, a: Point, b: Point) -> Option<Overlay> {
+    pub(super) fn line(&self, a: Point, b: Point) -> Option<Overlay> {
         self.style.lines.then_some(Overlay::Line { a, b, color: self.style.color, dashed: false })
     }
 
@@ -1882,6 +1882,14 @@ impl Targets {
             .or_else(|| rulers.map(|t| t.slide_moved_along_to_rulers(q, r, u, tol, within)).filter(|(.., hit)| *hit))?;
         ov.retain(|o| !matches!(o, Overlay::Label { .. }));
         Some((s, ov))
+    }
+
+    /// Does `q`, where a point within `tol` of a path landed ([`Self::snap_onto_path`],
+    /// [`Self::snap_held_onto_path`]), sit where paths or the ruler guides of `rulers` cross, or on the
+    /// middle of a segment, rather than somewhere along a path?
+    pub(crate) fn is_crossing_or_midpoint(&self, q: Point, tol: f64, rulers: Option<&Targets>) -> bool {
+        let near = 1e-3 * tol;
+        self.midpoint(q, near).is_some() || self.crossing_with(q, near, rulers.unwrap_or(self)).is_some()
     }
 
     /// The middle of a target segment ([`halfway`]) nearest `p`, within `tol`. Of the path segments a

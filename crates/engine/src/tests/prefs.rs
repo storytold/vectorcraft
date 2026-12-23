@@ -1521,6 +1521,51 @@ fn snap_moved_nearest_lands_a_dragged_squares_corner_on_a_path() {
     assert!(older.snap_moved_nearest, "preferences saved without it");
 }
 
+/// Smart Guides › Snap Moved Objects Tangent to Paths (on by default): a circle dragged beside another
+/// one lands where they touch; with the option, Snap to Tangent or View › Smart Guides off, it lands
+/// where it is dragged. Preferences saved without the option get it on. A value that is not a boolean
+/// is refused.
+#[test]
+fn snap_moved_tangent_lands_a_dragged_circle_against_another() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    s.execute("shape.ellipse", &json!({"x": 280, "y": 300, "width": 120, "height": 120})).unwrap();
+    let made = s.execute("shape.ellipse", &json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+    let m = NodeId(made["id"].as_u64().unwrap());
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The circles, 2 pt apart, touch with the top left of the dragged one's box at (247, 284).
+    let drag = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 115.0, 130.0), (Drag, 200.0, 250.0), (Drag, 260.4, 312.8), (Up, 260.4, 312.8)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at
+    };
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.1 && (a.1 - b.1).abs() < 0.1;
+    let (touching, dragged) = ((247.0, 284.0), (245.4, 282.8));
+    let on = drag(&mut s, v);
+    assert!(near(on, touching), "on by default: {on:?}");
+    let no_guides = drag(&mut s, ViewInfo { smart_guides: false, ..v });
+    assert!(near(no_guides, dragged), "View › Smart Guides off: {no_guides:?}");
+    set_pref(&mut s, "snapTangent", json!(false));
+    let no_tangent = drag(&mut s, v);
+    assert!(near(no_tangent, dragged), "Snap to Tangent off: {no_tangent:?}");
+    set_pref(&mut s, "snapTangent", json!(true));
+    set_pref(&mut s, "snapMovedTangent", json!(false));
+    let off = drag(&mut s, v);
+    assert!(near(off, dragged), "the option off: {off:?}");
+    let refused = s.execute("prefs.set", &json!({"key": "snapMovedTangent", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "snapMovedTangent"})).unwrap(), json!(false), "unchanged");
+
+    let mut saved = s.prefs.to_json();
+    let kept: Prefs = serde_json::from_value(saved.clone()).unwrap();
+    assert!(!kept.snap_moved_tangent, "a saved choice is kept");
+    assert_eq!(saved.as_object_mut().unwrap().remove("snapMovedTangent"), Some(json!(false)));
+    let older: Prefs = serde_json::from_value(saved).unwrap();
+    assert!(older.snap_moved_tangent, "preferences saved without it");
+}
+
 /// Smart Guides › Snap Only to the Active Artboard (off by default): a square on the first
 /// artboard dragged with its edges 2 pt from those of a square on a second artboard lines up with
 /// it; with the option on it doesn't, unless the second artboard is the active one. A corner of a
