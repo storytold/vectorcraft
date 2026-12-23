@@ -1012,6 +1012,56 @@ fn patterns_inside_pattern_tiles_share_one_tile_budget() {
     assert!(ops.len() < 300_000, "{} operations", ops.len());
 }
 
+/// The tile of "tile" spans x = 33 to 53 and its art is painted with "stripe", red from x = 0 to 4
+/// in every 10: a path, an instance of a symbol, a live Grid Repeat of that instance's one copy, and
+/// the one copy a scatter brush places on a line. The canvas draws the stripes at x = 7 to 11 and 17
+/// to 21 of each tile.
+#[test]
+fn a_pattern_in_a_tile_is_written_where_the_canvas_draws_it() {
+    use craft_geom::kurbo::Shape;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol};
+    let striped = |x: f64| path(shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), pattern("stripe"), Paint::None, 0.0);
+    let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "art".into(), xf: Affine::translate((33.0, 0.0)) });
+    let mut repeat = RepeatSpec::grid(vec![Arc::new(instance())], 0.0, 0.0);
+    let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid") };
+    (*rows, *cols) = (1, 1);
+    let mut line = path(shapes::line(Point::new(33.0, 10.0), Point::new(53.0, 10.0)), Paint::None, blue(), 1.0);
+    line.appearance.stroke_mut().unwrap().brush = Some("stamp".into());
+    let arts = [("path", striped(33.0)), ("symbol", instance()), ("live", Node::new(NodeId(0), NodeKind::Repeat(repeat))), ("brush", line)];
+    for (name, art) in arts {
+        let mut d = doc_with(40.0, 20.0, vec![path(shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 20.0)), pattern("tile"), Paint::None, 0.0)]);
+        d.symbols.push(Symbol { dynamic: false, name: "art".into(), art: Arc::new(striped(0.0)) });
+        let stamp = Scatter { art: striped(0.0), ..Default::default() };
+        vectorcraft_brush::store(&mut d, &[Brush { name: "stamp".into(), kind: BrushKind::Scatter(stamp) }]);
+        let mut stripe = PatternDef::new("stripe", vec![Arc::new(path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 10.0)), red(), Paint::None, 0.0))]);
+        stripe.tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let mut tile = PatternDef::new("tile", vec![Arc::new(art)]);
+        tile.tile = Rect::new(33.0, 0.0, 53.0, 20.0);
+        d.patterns.extend([stripe, tile]);
+        let (ops, _) = crate::scene::Scene::new(&d, d.artboards[0].rect, true).run();
+        // Is `p` drawn: in a fill and in the clips around it?
+        let drawn = |p: Point| {
+            let (mut clips, mut hit) = (vec![], false);
+            for op in &ops {
+                match op {
+                    crate::scene::Op::Clip { path, .. } => clips.push(path.contains(p)),
+                    crate::scene::Op::Unclip => {
+                        clips.pop();
+                    }
+                    crate::scene::Op::Fill { path, .. } => hit |= path.contains(p) && clips.iter().all(|&inside| inside),
+                    _ => {}
+                }
+            }
+            hit
+        };
+        for tile in [0.0, 20.0] {
+            let row = [2.0, 5.0, 9.0, 13.0, 15.0, 18.0].map(|x| drawn(Point::new(tile + x, 5.0)));
+            assert_eq!(row, [false, false, true, false, false, true], "{name}, the tile at x = {tile}");
+        }
+    }
+}
+
 /// A 24 pt tile clipped to itself, red on its left half and white on its right: the striped
 /// pattern of #3911.
 fn stripes(name: &str, extra: Option<Node>) -> PatternDef {

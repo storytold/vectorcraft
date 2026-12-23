@@ -13,7 +13,7 @@ use vectorcraft_doc::symbol_overrides::{instance_art, scales_art_strokes, stain}
 use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef};
 
 use super::exporter::address;
-use super::paint::writes_tiling;
+use super::paint::{tile_origin, writes_tiling};
 use super::{
     AppearanceItem, BezPath, BlendMode, Exporter, MAX_INLINE_DEPTH, Node, NodeKind, Paint, Rect, Shape, StrokeLayer, TextLayout, TextObject,
 };
@@ -176,6 +176,10 @@ impl At {
 
 type Images = HashMap<(usize, bool), Arc<ImageBlob>>;
 
+/// Source art searched in one context: its address, inline depth, pattern depth, brush context, the
+/// mounted origin's bits and whether a pattern is written as tile instances.
+type ArtKey = (usize, u32, u32, bool, [u64; 2], bool);
+
 enum Answer {
     Searching,
     Found,
@@ -191,9 +195,8 @@ struct Search<'s, 'a> {
     sought: Sought,
     mounted_origin: Vec2,
     pattern_depth: u32,
-    /// Answers for source art, keyed by address, inline depth, pattern depth, brush context,
-    /// whether the mounted origin rebases it and whether a pattern is written as tile instances.
-    seen: HashMap<(usize, u32, u32, bool, bool, bool), Answer>,
+    /// Answers for source art.
+    seen: HashMap<ArtKey, Answer>,
     /// Recursive uses skipped so far, which can make a negative answer incomplete.
     recursive_uses: usize,
     /// Objects, and cached searches that left some out, skipped so far for being drawn too deep.
@@ -539,11 +542,12 @@ impl<'s, 'a> Search<'s, 'a> {
     }
 
     /// Search named art once at the same inline and pattern depths and brush context. Art drawn
-    /// under a mounted origin is searched separately, because symbols and brushes in it can be
+    /// under another mounted origin is searched separately, because symbols and brushes in it can be
     /// rebased, and so is a pattern written as tile instances (`expanded`).
     fn named(&mut self, address: usize, at: At, expanded: bool, search: impl FnOnce(&mut Self) -> bool) -> bool {
-        let rebased = self.mounted_origin != Vec2::ZERO;
-        let key = (address, at.inline_depth, self.pattern_depth, at.in_brush, rebased, expanded);
+        // Adding 0 makes a negative zero positive.
+        let origin = [self.mounted_origin.x, self.mounted_origin.y].map(|v| (v + 0.0).to_bits());
+        let key = (address, at.inline_depth, self.pattern_depth, at.in_brush, origin, expanded);
         match self.seen.get(&key) {
             Some(Answer::Searching) => {
                 self.recursive_uses += 1;
@@ -830,17 +834,18 @@ impl<'s, 'a> Search<'s, 'a> {
     /// Whether the tiles of `def` show what is sought, written as tile instances (`expanded`) or
     /// as a tiling pattern, which is one level of pattern nesting.
     fn tiles(&mut self, def: &PatternDef, expanded: bool, at: At) -> bool {
-        let page = Some(TILE_PAGE);
-        // Placing a tile leaves the transforms of the pattern paints in its art as they are.
-        let at = At { placed: true, ..at };
         self.named(std::ptr::from_ref(def).addr(), at, expanded, |search| {
-            if expanded {
-                // Expanded tiles are placed with the paint's transform.
-                return def.art.iter().any(|art| !search.charge(art) || search.root(art, None, at));
-            }
-            search.pattern_depth += 1;
-            let found = search.with_origin(Vec2::ZERO, |search| def.art.iter().any(|art| !search.charge(art) || search.root(art, page, at)));
-            search.pattern_depth -= 1;
+            search.pattern_depth += u32::from(!expanded);
+            let found = def.art.iter().any(|art| {
+                // Each object of a tile is drawn about its own origin, whatever origin the art around
+                // the tile is rebased to: its pattern paints keep their transforms unless it is moved.
+                let origin = tile_origin(art);
+                let at = At { placed: origin == Vec2::ZERO, ..at };
+                // Expanded tiles are placed with the paint's transform, and rebased art is moved.
+                let page = if expanded || origin != Vec2::ZERO { None } else { Some(TILE_PAGE) };
+                search.with_origin(origin, |search| !search.charge(art) || search.root(art, page, at))
+            });
+            search.pattern_depth -= u32::from(!expanded);
             found
         })
     }
@@ -938,8 +943,9 @@ mod tests {
         }
     }
 
-    /// A mounted origin can change whether a pattern in a symbol or tile instance is written as
-    /// tile instances when its transform crosses the PDF number limits.
+    /// A mounted origin can change whether a pattern in a symbol is written as tile instances when
+    /// its transform crosses the PDF number limits. A pattern in a tile instance, which is drawn in
+    /// the tile's own space, keeps its transform.
     #[test]
     fn art_under_a_mounted_origin_is_searched_apart() {
         for (x, moved) in [(-1e9, true), (0.0, false)] {
@@ -956,8 +962,20 @@ mod tests {
             assert!(!search.paint(&tiles, 1.0, placed), "tile instances at {x}");
             let origin = Vec2::new(10.0, 0.0);
             assert_eq!(search.with_origin(origin, |search| search.symbol("Art", None, At::default())), moved, "symbol at {x} under a mounted origin");
-            assert_eq!(search.with_origin(origin, |search| search.paint(&tiles, 1.0, placed)), moved, "tile instances at {x} under a mounted origin");
+            assert!(!search.with_origin(origin, |search| search.paint(&tiles, 1.0, placed)), "tile instances at {x} under a mounted origin");
         }
+    }
+
+    /// Two mounted origins can put a pattern in a symbol on either side of the PDF number limits.
+    #[test]
+    fn art_is_searched_apart_under_each_mounted_origin() {
+        let mut d = Document::new(200.0, 200.0);
+        nested_patterns(&mut d, Affine::translate((-1e9 + 7.0, 0.0)));
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
+        let blends = [5.0, 10.0].map(|x| search.with_origin(Vec2::new(x, 0.0), |search| search.symbol("Art", None, At::default())));
+        assert_eq!(blends, [false, true]);
     }
 
     /// A placed file is drawn as the art read from it, whose transparency and blending count.

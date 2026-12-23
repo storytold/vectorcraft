@@ -471,8 +471,10 @@ pub enum UndistortedCopies {
 }
 
 /// Live object `n` expanded ([`crate::expand_live_deep`]), and where that art has the copies of
-/// distorted Repeaters. The copies that the expansion had no room for are not in it.
-pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: WrittenArt) -> (Node, UndistortedCopies) {
+/// distorted Repeaters. The copies that the expansion had no room for are not in it. `frame` is the
+/// transform that has already placed `n` in a pattern's tile, the identity outside one
+/// ([`crate::expand_live_deep_framed`]).
+pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: WrittenArt, frame: Affine) -> (Node, UndistortedCopies) {
     fn in_groups(n: &Node, written: WrittenArt) -> bool {
         (written.hidden || n.visible)
             && (written.clear || n.opacity > 0.0)
@@ -480,7 +482,7 @@ pub fn expand_with_undistorted_copies(doc: &Document, n: &Node, written: Written
                 || n.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written)))
                 || (written.masks && n.extras().mask.as_ref().is_some_and(|m| in_groups(&m.art, written))))
     }
-    let art = crate::live::expand_live_deep_marked(doc, n);
+    let art = crate::live::expand_live_deep_marked(doc, n, frame);
     let copies = if is_undistorted_group(&art) {
         UndistortedCopies::All
     } else if art.children().is_some_and(|c| c.iter().any(|c| in_groups(c, written))) {

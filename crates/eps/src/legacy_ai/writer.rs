@@ -106,6 +106,9 @@ pub(super) struct Writer<'a> {
     locked: bool,
     /// Symbols and live objects being written inside one another.
     nest: u32,
+    /// The transform that placed the tile of the innermost pattern fill being written (the
+    /// identity outside one). Symbol and live art takes its patterns through it.
+    frame: Affine,
     /// What to do with hidden objects.
     hidden: HiddenObjects,
     /// Type as outlines.
@@ -162,6 +165,7 @@ impl<'a> Writer<'a> {
             setting_notes: vec![],
             locked: false,
             nest: 0,
+            frame: Affine::IDENTITY,
             hidden: o.hidden,
             outline_text: o.outline_text,
             hidden_art: vec![],
@@ -436,6 +440,7 @@ impl<'a> Writer<'a> {
                     && self.nest < MAX_NEST
                     && let Some(mut art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
                 {
+                    vectorcraft_doc::placed_document::place_materialized_art(&mut art, self.frame);
                     art.visible = true;
                     self.nest += 1;
                     self.node(&art, locked);
@@ -456,7 +461,7 @@ impl<'a> Writer<'a> {
                     if vectorcraft_effects::holds_distorted_repeater(self.doc, n, written) {
                         self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                     }
-                    let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                    let g = vectorcraft_effects::expand_live_deep_framed(self.doc, n, self.frame);
                     self.nest += 1;
                     if let Some(children) = g.children() {
                         self.group(children, false, locked);
@@ -645,7 +650,7 @@ impl<'a> Writer<'a> {
             return self.path_object(path, rule, Some(&flat), None);
         };
         let area = path.to_bezpath().bounding_box();
-        let tiles = def.instances_in(*xf, area);
+        let tiles = def.framed_instances_in(*xf, area);
         self.line("q");
         self.fill_rule(rule);
         let several = path.subpaths.len() > 1;
@@ -659,9 +664,12 @@ impl<'a> Writer<'a> {
             self.line("*U");
         }
         let locked = self.locked;
-        for t in &tiles {
+        let outer = self.frame;
+        for (frame, t) in &tiles {
+            self.frame = *frame;
             self.node(t, locked);
         }
+        self.frame = outer;
         self.lock(locked);
         self.line("Q");
     }

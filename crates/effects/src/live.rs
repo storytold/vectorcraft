@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::live::{self, Hooks, Outliner};
-use vectorcraft_doc::placed_document::rebase_materialized_art;
+use vectorcraft_doc::placed_document::place_materialized_art;
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use crate::{bake_appearance, bake_type_appearance, outline_text};
@@ -67,13 +67,19 @@ pub(crate) fn bake_clip_appearance(n: &Node) -> Option<Node> {
 
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
 /// document, symbol instances and pattern tiles stay as they are).
-fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
+fn with_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {
+    with_framed_hooks(doc, Affine::IDENTITY, f)
+}
+
+/// [`with_hooks`] for an object that `frame` has already placed: the patterns and unlinked masks of
+/// its symbol instances' art move by `frame` too ([`place_materialized_art`]).
+fn with_framed_hooks<R>(doc: Option<&Document>, frame: Affine, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
     let outline = |n: &Node| {
         let mut placed = outline_object(doc, n)?;
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
-            rebase_materialized_art(&mut placed, origin);
+            place_materialized_art(&mut placed, frame);
         }
         Some(placed)
     };
@@ -92,12 +98,12 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
 }
 
 fn with_drawing_hooks<R>(doc: Option<&Document>, f: impl FnOnce(Hooks) -> R) -> R {
-    with_hooks(doc, Vec2::ZERO, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
+    with_hooks(doc, |h| f(Hooks { visible_appearance_only: crate::requires_complete_outlines(), ..h }))
 }
 
 /// One level of evaluation of live object `n` ([`live::expand_live_hooks`]).
 pub fn expand_live(doc: Option<&Document>, n: &Node) -> Vec<Node> {
-    with_hooks(doc, Vec2::ZERO, |h| live::expand_live_hooks(n, h))
+    with_hooks(doc, |h| live::expand_live_hooks(n, h))
 }
 
 /// One level of live evaluation for drawing, checking only drawn appearance when outlines must be complete.
@@ -107,17 +113,17 @@ pub fn expand_live_for_drawing(doc: Option<&Document>, n: &Node) -> Vec<Node> {
 
 /// Live object `n` evaluated into a plain group ([`live::expanded_group_hooks`]): Expand.
 pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
-    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_hooks(n, h))
+    with_hooks(doc, |h| live::expanded_group_hooks(n, h))
 }
 
 /// Expand for placement, charging generated copies and image pieces before allocating them.
 pub fn expanded_live_group_bounded(doc: Option<&Document>, n: &Node, limit: usize) -> Option<(Node, usize)> {
-    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_bounded(n, h, limit))
+    with_hooks(doc, |h| live::expanded_group_bounded(n, h, limit))
 }
 
 /// Expand for placement and debit generation work even if the expansion is refused.
 pub fn expanded_live_group_charged(doc: Option<&Document>, n: &Node, left: &mut usize) -> Option<(Node, usize)> {
-    with_hooks(doc, Vec2::ZERO, |h| live::expanded_group_charged(n, h, left))
+    with_hooks(doc, |h| live::expanded_group_charged(n, h, left))
 }
 
 /// [`expanded_live_group_charged`] with `appearance` in place of [`bake_appearance`] for the paths
@@ -128,7 +134,7 @@ pub fn expanded_live_group_charged_with(
     appearance: &dyn Fn(&Node) -> Option<Node>,
     left: &mut usize,
 ) -> Option<(Node, usize)> {
-    with_hooks(doc, Vec2::ZERO, |h| {
+    with_hooks(doc, |h| {
         let hooks = Hooks { appearance: Some(appearance), visible_appearance_only: true, ..h };
         live::expanded_group_charged(n, hooks, left)
     })
@@ -142,13 +148,13 @@ pub fn expanded_live_group_for_drawing(doc: Option<&Document>, n: &Node) -> Node
 /// `n` with every live object in it replaced by its evaluated art ([`live::expand_deep_hooks`]):
 /// what the exporters write for live objects.
 pub fn expand_live_deep(doc: Option<&Document>, n: &Node) -> Node {
-    with_hooks(doc, Vec2::ZERO, |h| live::expand_deep_hooks(n, h))
+    with_hooks(doc, |h| live::expand_deep_hooks(n, h))
 }
 
-/// [`expand_live_deep`], with the groups that hold the copies of distorted Repeaters marked
+/// [`expand_live_deep_framed`], with the groups that hold the copies of distorted Repeaters marked
 /// ([`vectorcraft_doc::NodeExtras::repeater_copies`]).
-pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node) -> Node {
-    with_hooks(Some(doc), Vec2::ZERO, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, ..h }))
+pub(crate) fn expand_live_deep_marked(doc: &Document, n: &Node, frame: Affine) -> Node {
+    with_framed_hooks(Some(doc), frame, |h| live::expand_deep_hooks(n, Hooks { mark_repeater_copies: true, ..h }))
 }
 
 /// Recursively evaluate live objects for drawing, checking only drawn appearance when outlines must be complete.
@@ -158,7 +164,13 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
 
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.
 pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node {
-    with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, h))
+    with_framed_hooks(Some(doc), Affine::translate(-origin), |h| live::expand_deep_mounted_hooks(n, h))
+}
+
+/// [`expand_live_deep`] for an object that `frame` has already placed with its pattern paints, as
+/// the art of a pattern's tile is ([`vectorcraft_doc::PatternDef::framed_instances_in`]).
+pub fn expand_live_deep_framed(doc: &Document, n: &Node, frame: Affine) -> Node {
+    with_framed_hooks(Some(doc), frame, |h| live::expand_deep_hooks(n, h))
 }
 
 #[cfg(test)]

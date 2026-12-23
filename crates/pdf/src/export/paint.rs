@@ -31,6 +31,56 @@ pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine, depth
     depth < MAX_PATTERN_DEPTH && in_range(&[pw, ph]) && in_range(&at.as_coeffs()) && at.determinant().abs() > 1e-12
 }
 
+/// The farthest from pattern space's origin that a tile's art can start and be drawn at the
+/// coordinates it is stored at: an `f32` holds them to 1/128 pt there.
+const MAX_NEAR_ART: f64 = 65_536.0;
+
+/// The point of pattern space that object `n` of a tile's art is drawn about ([`tile_art`]): the
+/// origin, or on an axis along which all of `n` is farther from it than [`MAX_NEAR_ART`], the
+/// nearest edge of `n`.
+pub(super) fn tile_origin(n: &vectorcraft_doc::Node) -> Vec2 {
+    let Some(b) = n.visual_bounds() else { return Vec2::ZERO };
+    let near = |lo: f64, hi: f64| {
+        let edge = 0.0f64.max(lo).min(hi);
+        if edge.is_finite() && edge.abs() > MAX_NEAR_ART { edge } else { 0.0 }
+    };
+    Vec2::new(near(b.x0, b.x1), near(b.y0, b.y1))
+}
+
+/// Objects of a pattern's tile that lie next to each other in the stacking order and are drawn
+/// about the same point ([`tile_art`]).
+pub(super) struct TileRun {
+    /// The point, which the objects are moved to 0 from. It is the origin they are drawn mounted at
+    /// ([`Exporter`]'s `mounted_origin`): the patterns in the symbol, brush and live art they draw
+    /// move by it too.
+    pub(super) origin: Vec2,
+    pub(super) art: Vec<vectorcraft_doc::Node>,
+}
+
+impl TileRun {
+    /// The boxes the objects draw in, moved with them.
+    pub(super) fn boxes(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.art.iter().filter_map(|n| n.visual_bounds())
+    }
+}
+
+/// The art of `def`'s tile from the back to the front, each object about its [`tile_origin`].
+pub(super) fn tile_art(def: &vectorcraft_doc::PatternDef) -> Vec<TileRun> {
+    let mut runs: Vec<TileRun> = vec![];
+    for mut n in def.tile_art() {
+        let origin = tile_origin(&n);
+        if origin != Vec2::ZERO {
+            let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
+            vectorcraft_doc::pattern::place_art(&mut n, Affine::translate(-origin), scaling);
+        }
+        match runs.last_mut() {
+            Some(run) if run.origin == origin => run.art.push(n),
+            _ => runs.push(TileRun { origin, art: vec![n] }),
+        }
+    }
+    runs
+}
+
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
 fn average_color(g: &vectorcraft_color::Gradient) -> Color {
     let n = g.stops.len().max(1) as f32;
@@ -497,24 +547,47 @@ impl Exporter<'_> {
         }
         let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
-        let tiles = def.instances_in(Affine::IDENTITY, cell);
+        let (runs, offsets) = (tile_art(def), def.offsets_covering(cell));
         let mut sb = s.stream_builder();
         let mut cs = Surface::stream(sb.surface());
-        let reaches_out = tiles.iter().any(|t| t.visual_bounds().is_some_and(|b| cell.intersect(b) != b));
+        let shift = |o: Vec2, run: &TileRun| def.instance_xf(o).translation() + run.origin;
+        let boxes: Vec<(&TileRun, Rect)> = runs.iter().flat_map(|run| run.boxes().map(move |b| (run, b))).collect();
+        let reaches_out = offsets.iter().any(|&o| {
+            boxes.iter().any(|&(run, b)| {
+                let b = b + shift(o, run);
+                cell.intersect(b) != b
+            })
+        });
         let clip = reaches_out.then(|| to_path(&cs, &cell.to_path(0.1))).flatten();
         if let Some(c) = &clip {
             cs.push_clip_path(c, &krilla::paint::FillRule::NonZero);
         }
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
-        let mounted_origin = std::mem::replace(&mut self.mounted_origin, craft_geom::Vec2::ZERO);
+        let mounted_origin = self.mounted_origin;
+        let placement = std::mem::replace(&mut self.tile_placement, Affine::IDENTITY);
         let tagging = std::mem::take(&mut self.tagging);
         self.pattern_depth += 1;
-        for t in &tiles {
-            self.node(&mut cs, t, cell, true);
+        // Each tile is drawn in the space its art is stored in, as the canvas draws it: the patterns
+        // in that art, and in the symbol, brush and live art it draws, are placed there.
+        for o in offsets {
+            for run in &runs {
+                let shift = shift(o, run);
+                self.mounted_origin = run.origin;
+                if shift != Vec2::ZERO {
+                    cs.push_transform(&xf(Affine::translate(shift)));
+                }
+                for n in &run.art {
+                    self.node(&mut cs, n, cell - shift, true);
+                }
+                if shift != Vec2::ZERO {
+                    cs.pop();
+                }
+            }
         }
         self.pattern_depth -= 1;
         self.tagging = tagging;
+        self.tile_placement = placement;
         self.mounted_origin = mounted_origin;
         self.knockout = knockout;
         if clip.is_some() {
@@ -942,6 +1015,20 @@ fn paper(c: &Color) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each object of a tile is drawn about a point near it, whatever else the tile holds, so one
+    /// left near the origin doesn't keep a far one at coordinates an `f32` rounds.
+    #[test]
+    fn far_objects_in_a_tile_are_drawn_near_zero_beside_a_near_one() {
+        use vectorcraft_doc::{Appearance, Node, NodeId, PatternDef};
+        let square = |x: f64| {
+            let r = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
+            std::sync::Arc::new(Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+        };
+        let def = PatternDef::new("Tile", vec![square(3.0), square(1e7), square(-1e7), square(5.0)]);
+        let runs: Vec<_> = tile_art(&def).iter().map(|run| (run.origin.x, run.boxes().map(|b| b.x0).collect::<Vec<_>>())).collect();
+        assert_eq!(runs, [(0.0, vec![3.0]), (1e7, vec![0.0]), (-1e7 + 20.0, vec![-20.0]), (0.0, vec![5.0])]);
+    }
 
     /// Under a working RGB space other than sRGB, the color that stands in for a gradient shows as
     /// the average of the colors its stops show.

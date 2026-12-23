@@ -308,6 +308,10 @@ pub(crate) struct Scene<'a> {
     max_body: usize,
     /// Symbols and brush art being written inside one another.
     nest: u32,
+    /// The transform that placed the tile of the innermost pattern fill being written, in the space
+    /// being drawn in (the identity outside one). Symbol, brush and live art takes its patterns
+    /// through it.
+    frame: Affine,
     /// How many paths, compound paths, type objects and images the page holds so far, a clipping
     /// path's region not counted.
     painted: usize,
@@ -360,6 +364,7 @@ impl<'a> Scene<'a> {
             pending: 0,
             max_body: MAX_BODY,
             nest: 0,
+            frame: Affine::IDENTITY,
             painted: 0,
             undistorted_groups: false,
             plate: false,
@@ -688,8 +693,9 @@ impl<'a> Scene<'a> {
             NodeKind::SymbolInstance { symbol, xf } => {
                 if let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
                     && self.nest < MAX_NEST
-                    && let Some(art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
+                    && let Some(mut art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf)
                 {
+                    vectorcraft_doc::placed_document::place_materialized_art(&mut art, self.frame);
                     self.nest += 1;
                     self.node(&art, true);
                     self.nest -= 1;
@@ -705,7 +711,7 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
                 let written = vectorcraft_effects::WrittenArt { clear: false, masks: false, ..Default::default() };
-                let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
+                let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written, self.frame);
                 let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
@@ -936,9 +942,12 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => self.gradient(g, bounds, area),
             Paint::Pattern { pattern, xf } => match doc.pattern(pattern) {
                 Some(def) => {
-                    for inst in def.instances_in(*xf, area) {
+                    let outer = self.frame;
+                    for (frame, inst) in def.framed_instances_in(*xf, area) {
+                        self.frame = frame;
                         self.node(&inst, true);
                     }
+                    self.frame = outer;
                 }
                 None => {
                     self.warn(MISSING_PATTERN);
@@ -1098,7 +1107,8 @@ impl<'a> Scene<'a> {
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
         budget.depth_limit = (MAX_NEST - self.nest - 1) as usize;
-        let (art, _) = vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, plate, Default::default(), &mut budget);
+        let (mut art, _) = vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, st, plate, Default::default(), &mut budget);
+        vectorcraft_brush::place_pieces(&b, &mut art, self.frame);
         if budget.left_out {
             self.warn(BRUSH_ART_LEFT_OUT);
         }

@@ -1467,6 +1467,18 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
+/// Move the patterns and unlinked masks of `brush`'s own art in `pieces` by `frame`, which had
+/// already placed the stroked path with its pattern paints, as it places the art of a pattern's
+/// tile ([`vectorcraft_doc::PatternDef::framed_instances_in`]). Calligraphic and bristle pieces
+/// copy the stroke's paint, which `frame` has moved.
+pub fn place_pieces(brush: &Brush, pieces: &mut [Node], frame: craft_geom::Affine) {
+    if brush.has_art() {
+        for piece in pieces {
+            vectorcraft_doc::placed_document::place_materialized_art(piece, frame);
+        }
+    }
+}
+
 /// [`stroke_pieces`] of a brush with art of its own ([`Brush::has_art`]) for a caller that looks at
 /// no more than `left` objects and anchors: the pieces come off it as they are made, and none is
 /// made once it is 0. The last piece can hold more than was left.
