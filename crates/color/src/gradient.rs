@@ -385,7 +385,7 @@ fn curve_stops(a: &GradientStop, b: &GradientStop, mixes: Vec<f32>) -> Vec<(f32,
     if a.offset >= b.offset {
         return mixes.into_iter().map(|v| (curve_offset(a, b, v), v, v == 0.5)).collect();
     }
-    let one = mixes.len() == 1 && (a.midpoint == 0.5 || (a.color == b.color && a.opacity == b.opacity));
+    let one = mixes.len() == 1 && (a.half_mix() == 0.5 || (a.color == b.color && a.opacity == b.opacity));
     let mut stops: Vec<(f32, f32, bool)> = Vec::with_capacity(mixes.len());
     let mut add = |t: f32, v: f32, mid: bool| {
         if !apart_from_ends(a, b, t) {
@@ -455,9 +455,9 @@ impl GradientStop {
     }
     /// How far to the next stop (as a fraction of the way) the two stops mix half and half: the
     /// [`Self::midpoint`], held to 0.01..=0.99 so that a value outside it, which a file can store,
-    /// still leaves room for the mix on both sides.
+    /// still leaves room for the mix on both sides. A midpoint that is not a number is centered.
     pub fn half_mix(&self) -> f32 {
-        self.midpoint.clamp(0.01, 0.99)
+        if self.midpoint.is_nan() { 0.5 } else { self.midpoint.clamp(0.01, 0.99) }
     }
     /// The offset at which this stop and `next`, the stop after it, mix half and half
     /// ([`Self::half_mix`]).

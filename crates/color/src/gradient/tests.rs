@@ -614,6 +614,23 @@ fn expanded_stops_stay_in_order_for_a_midpoint_out_of_range() {
     }
 }
 
+/// A stored midpoint that is not a number draws as a centered one, in samples and in stops.
+#[test]
+fn a_midpoint_that_is_not_a_number_is_centered() {
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    for method in [GradientMethod::Classic, GradientMethod::Perceptual, GradientMethod::HueClockwise, GradientMethod::HueCounterclockwise] {
+        let mut centered = two_stops(red, blue, method);
+        centered.stops[1].opacity = 0.0;
+        let mut g = centered.clone();
+        g.stops[0].midpoint = f32::NAN;
+        for t in [0.25, 0.5, 0.75] {
+            assert_eq!(g.sample(t), centered.sample(t), "{method:?} at {t}");
+        }
+        assert_eq!(g.expanded().collect::<Vec<_>>(), centered.expanded().collect::<Vec<_>>(), "{method:?}");
+        assert_eq!(midpoint_pos(&g.stops, 0), Some(0.5), "{method:?}: the diamond");
+    }
+}
+
 /// The curves in inks keep their stops in order too.
 #[test]
 fn ink_curves_stay_in_order_for_a_midpoint_out_of_range() {
