@@ -1,6 +1,6 @@
 use super::document::{BindingRef, slot_of};
 use super::legacy_object::{LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
-use super::ops::{paints_apart, path_rule, take_attributes};
+use super::ops::{paints_apart, path_rule, show_look_members, take_attributes};
 use super::types::{Frame, GState, Kind, MAX_DEPTH, MAX_NODES, MAX_TAGS, PendingEnvelope, SetFor};
 use super::{
     AppearanceItem, Arc, BezPath, BlendMode, FillRule, HashMap, HashSet, LayerColor, Node, NodeId, NodeKind, Obj, Paint, PathData, PathEl, Rc,
@@ -101,6 +101,15 @@ impl<'a> Reader<'a> {
         n
     }
 
+    /// A shown object the file doesn't have, made of clipping paths and what they clip.
+    pub(super) fn joined(&mut self, kind: NodeKind) -> Node {
+        let n = Node::new(self.doc.alloc_id(), kind);
+        if !n.children().into_iter().flatten().any(|c| c.visible && !self.joined_hidden.contains(&c.id)) {
+            self.joined_hidden.insert(n.id);
+        }
+        n
+    }
+
     pub(super) fn end_container(&mut self, what: &str, hidden: bool) -> Result<(), String> {
         self.multi_mask_container_ends()?;
         let f = match what {
@@ -189,7 +198,9 @@ impl<'a> Reader<'a> {
             // paint for all its paths keeps it one compound path, its holes cut.
             Kind::Compound if kids.iter().any(|k| self.looks.contains(&k.id) && paints_apart(k)) => {
                 let (children, clip) = self.clip_first(kids, &clips, true, self.nesting() + 1)?;
-                self.new_node(NodeKind::Group { children, clip }, &gs)
+                let mut look = self.new_node(NodeKind::Group { children, clip }, &gs);
+                show_look_members(&mut look, &self.own_states, &self.joined_hidden);
+                look
             }
             Kind::Compound => {
                 // A group in a compound path (`*u u … U *U`) only holds its paths.
@@ -519,7 +530,7 @@ impl<'a> Reader<'a> {
             if levels.peek().is_none() {
                 return Ok((inner, true));
             }
-            children = vec![Arc::new(Node::new(self.doc.alloc_id(), NodeKind::Group { children: inner, clip: true }))];
+            children = vec![Arc::new(self.joined(NodeKind::Group { children: inner, clip: true }))];
         }
         Ok((children, false))
     }
@@ -579,8 +590,8 @@ impl<'a> Reader<'a> {
         let mut first = clips.next()?;
         let common = NodeKind::Path { path: area, rule: FillRule::NonZero, live: None, clipping: true, guide: false };
         if painted {
-            let inner = std::iter::once(Node::new(self.doc.alloc_id(), common)).chain(rest.into_iter().map(|(_, n)| n)).map(Arc::new).collect();
-            let group = Node::new(self.doc.alloc_id(), NodeKind::Group { children: inner, clip: true });
+            let inner = std::iter::once(self.joined(common)).chain(rest.into_iter().map(|(_, n)| n)).map(Arc::new).collect();
+            let group = self.joined(NodeKind::Group { children: inner, clip: true });
             if let NodeKind::Path { clipping, .. } = &mut first.kind {
                 *clipping = true;
             }
@@ -614,7 +625,7 @@ impl<'a> Reader<'a> {
                 let shared =
                     clip.split_first().and_then(|((_, first), others)| others.iter().all(|(_, n)| look(n) == look(first)).then(|| look(first)));
                 let children = clip.into_iter().map(|(_, n)| Arc::new(n)).collect();
-                let mut n = Node::new(self.doc.alloc_id(), NodeKind::Compound { children, rule });
+                let mut n = self.joined(NodeKind::Compound { children, rule });
                 if let Some((appearance, opacity, blend)) = shared {
                     n.appearance = appearance;
                     n.opacity = opacity;
@@ -857,6 +868,7 @@ impl<'a> Reader<'a> {
                         // The editing data keeps the source text inside the envelope's options;
                         // its visible result is the outlined art the PDF page carries.
                         slot.visible = false;
+                        self.own_states.insert(slot.id, false);
                         self.add(slot, false)?;
                     }
                     // An envelope of type keeps its drawn art and its type, hidden, as above, until
@@ -1162,6 +1174,7 @@ impl<'a> Reader<'a> {
             envelope_text_slots(&group, &mut slots);
             for mut slot in slots {
                 slot.visible = false;
+                self.own_states.insert(slot.id, false);
                 f.children.push(slot);
             }
             self.envelope_art = Some(group);

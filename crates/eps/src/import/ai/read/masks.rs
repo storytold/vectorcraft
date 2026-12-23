@@ -186,7 +186,7 @@ impl Reader<'_> {
             }
             self.reid(&mut mask);
             let children = std::iter::once(mask).chain(kids).map(Arc::new).collect();
-            let group = Node::new(self.doc.alloc_id(), NodeKind::Group { children, clip: true });
+            let group = self.joined(NodeKind::Group { children, clip: true });
             if let Some(f) = self.frames.last_mut() {
                 f.children.push(group);
             }

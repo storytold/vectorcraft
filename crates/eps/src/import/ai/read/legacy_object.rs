@@ -181,6 +181,8 @@ impl Reader<'_> {
             }
         }
         for n in &mut art {
+            // The state around the object is not the one its art was read with.
+            self.own_states.insert(n.id, n.visible);
             n.visible &= !self.gs.hidden;
             n.locked |= self.gs.locked;
         }

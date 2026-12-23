@@ -69,7 +69,8 @@
 //! - Art with an appearance the format can't write as plain art (several fills or strokes,
 //!   effects, brushes) comes first as that look, drawn (a group, or an image where an effect
 //!   rasterizes it), then the object itself on `%_`
-//!   lines and `1 (style) XW`: the drawn look is kept, named after the object.
+//!   lines and `1 (style) XW`: the drawn look is kept, named after the object. Of a hidden object's
+//!   look, the group is hidden and what it draws isn't.
 //! - Patterns: `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, in the pattern's
 //!   space, y up), the tile's art (on `%_` lines in newer files), `E`, `%AI3_EndPattern`; each is
 //!   read by a reader of its own and becomes a pattern swatch. An unpainted path whose dictionary
@@ -677,6 +678,13 @@ struct Reader<'a> {
     blend_budget: usize,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
     envelope_art: Option<Node>,
+    /// Whether an object shows where the `Xw` state around it doesn't say: an envelope's source type,
+    /// hidden beside the envelope's drawn art, and the art of text that was never updated, which is
+    /// read with a state of its own ([`ops::show_look_members`]).
+    own_states: HashMap<NodeId, bool>,
+    /// The objects the reader makes where the file has none ([`Reader::joined`]) that hold nothing
+    /// shown: that they show says nothing of the `Xw` state around them.
+    joined_hidden: HashSet<NodeId>,
     /// The envelope dictionaries whose `AIDeformArtKey` block (`X=` … `X+`) is being read, as how
     /// many frames were open with each one innermost, innermost last. The block's art is art: a
     /// dictionary in it is read as it is in a container ([`Reader::end_obj`]).
@@ -1025,6 +1033,8 @@ impl<'a> Reader<'a> {
             blend_record: None,
             blend_budget: BLEND_BUDGET,
             envelope_art: None,
+            own_states: HashMap::new(),
+            joined_hidden: HashSet::new(),
             envelope_blocks: Vec::new(),
             envelopes: Vec::new(),
             envelope_checks: super::envelope::MAX_CHECKED,

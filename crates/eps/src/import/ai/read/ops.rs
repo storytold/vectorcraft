@@ -1026,6 +1026,7 @@ impl<'a> Reader<'a> {
             // A text object stays the type it is: over what else its look draws, or in place of a
             // look that was only its type. Its transparency is written on its look.
             let empty = look.children().is_some_and(|c| c.is_empty());
+            show_look_members(look, &self.own_states, &self.joined_hidden);
             // The copies of the type its look drew went. One copy beside other art is the
             // characters themselves, under the style's drawing that stays; more copies, or a look
             // that draws nothing else (the groups the copy was in may stay, empty) and shows no
@@ -1062,6 +1063,8 @@ impl<'a> Reader<'a> {
             (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) = (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
             let (visible, locked, slot) = (object.visible, object.locked, object.id);
             (object.opacity, object.blend, object.isolate, object.knockout_shape) = (1.0, BlendMode::Normal, false, false);
+            // The group has the hidden state and the lock, not the look or the type in it.
+            (look.visible, look.locked) = (true, false);
             object.visible = true;
             object.locked = false;
             let mut group = Node::group(self.doc.alloc_id(), vec![Arc::new(look), Arc::new(object)]);
@@ -1075,6 +1078,7 @@ impl<'a> Reader<'a> {
             return;
         }
         look.name = object.name.clone().or(look.name.take());
+        show_look_members(look, &self.own_states, &self.joined_hidden);
         look.visible = object.visible;
         look.locked = object.locked;
         take_attributes(look, &object);
@@ -1469,6 +1473,33 @@ pub(super) fn show_members(n: &mut Node) {
         let c = Arc::make_mut(c);
         c.visible = true;
         show_members(c);
+    }
+}
+
+/// Show what `look`, a hidden object's drawn look, holds where the state that hides the object hides
+/// that too, so that showing the look shows what it draws. `1 Xw` before a group lasts through the
+/// group until another `Xw`: a group whose members are all hidden has them hidden by it, and in one
+/// with a member that shows, the members have states of their own, which stay. Members in `own`
+/// ([`Reader::own_states`]) get the state there, and what they hold stays as it is; those in
+/// `joined` ([`Reader::joined_hidden`]) count as hidden. The groups and envelopes in `look` are
+/// looked into while all beside them are hidden too, to the depth the reader nests them.
+pub(super) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
+    let hidden = |n: &Node| !n.visible || joined.contains(&n.id);
+    if !hidden(look) || own.contains_key(&look.id) {
+        return;
+    }
+    // Clipping paths made one are a compound path; those of the file hold shown subpaths.
+    let (NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } | NodeKind::Envelope { content: children, .. }) = &mut look.kind
+    else {
+        return;
+    };
+    if !children.iter().all(|c| hidden(c)) {
+        return;
+    }
+    for c in children {
+        let c = Arc::make_mut(c);
+        show_look_members(c, own, joined);
+        c.visible = own.get(&c.id).copied().unwrap_or(true);
     }
 }
 
