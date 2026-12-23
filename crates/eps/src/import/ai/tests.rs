@@ -7148,10 +7148,12 @@ fn legacy_linked_area_type_used_as_a_mask_past_the_depth_limit_is_left_unclipped
         assert_eq!(r.warnings, if clips { vec![] } else { vec![MASK_NOT_CLIPPED] }, "{groups} groups");
     }
     // It fits in the art of text that was never updated, and not once a clipping path before that adds a level: the path
-    // clips.
+    // clips. The name of the type, its XML id and its id in Asset Export go to its last frame, as they do after other
+    // linked type.
     let path = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 30.0, 30.0));
-    let nested = format!("{}q\n{path}{}{square}Q\n{}", "u\n".repeat(most), never_updated(&linked_type("7")), "U\n".repeat(most));
-    let r = read_ok(&layer(&nested));
+    let ids = "%_/ArtDictionary :\n%_5 /Real (artId) ,\n%_(Heading) /String (AIArtName) ,\n%_/XMLUID : (heading) ; (AI10_ArtUID) ,\n%_;\n";
+    let nested = format!("{}q\n{path}{}{ids}{square}Q\n{}", "u\n".repeat(most), never_updated(&linked_type("7")), "U\n".repeat(most));
+    let r = read_ok(&format!("{}{}", asset_record(&[("1", "Type", &[5])]), layer(&nested)));
     let mut node = art(&r.doc)[0].clone();
     for _ in 0..most {
         let only = node.children().unwrap()[0].clone();
@@ -7159,7 +7161,9 @@ fn legacy_linked_area_type_used_as_a_mask_past_the_depth_limit_is_left_unclipped
     }
     let NodeKind::Group { children, clip: true } = &node.kind else { panic!("{:?}", node.kind) };
     assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }), "{children:?}");
-    assert_eq!(children.len(), 4);
+    assert_eq!(children.iter().map(|n| n.name.as_deref()).collect::<Vec<_>>(), [None, None, Some("Heading"), None]);
+    assert_eq!(r.xml_ids.get("heading"), Some(&Some(children[2].id)));
+    assert_eq!(r.doc.assets.iter().map(|a| a.nodes.clone()).collect::<Vec<_>>(), [vec![children[2].id]]);
     assert_eq!(r.warnings, [MASK_NOT_CLIPPED]);
     // Written before the path, the type is a level less deep, and fits.
     let r = legacy_read(&format!("{}q\n{}{path}{square}Q\n{}", "u\n".repeat(most), linked_type("7"), "U\n".repeat(most)));

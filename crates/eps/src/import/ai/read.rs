@@ -805,7 +805,8 @@ struct Reader<'a> {
     ungrouped_hidden: HashMap<NodeId, Vec<NodeId>>,
     /// Groups made around one legacy text slot with its own state.
     legacy_slot_groups: HashSet<NodeId>,
-    /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
+    /// Groups replaced by their clipping text slots, or by the frames of linked type that doesn't clip (the last frame),
+    /// for remapping XML ids and asset members in one pass each.
     legacy_slot_ids: HashMap<NodeId, NodeId>,
     /// The empty groups that stand for legacy text with no art until the container they are in closes
     /// ([`Reader::pop_frame`]), and the empty groups in them.
