@@ -1523,10 +1523,13 @@ impl<'a> Reader<'a> {
     /// Drops what was read after the first `spans` runs, with `last` bytes of the last of them, and
     /// the first `paras` paragraphs.
     fn keep(&mut self, spans: usize, last: usize, paras: usize) {
+        let mut dropped: usize = self.spans.iter().skip(spans).map(|(s, _)| s.len()).sum();
         self.spans.truncate(spans);
         if let Some((s, _)) = self.spans.last_mut() {
+            dropped += s.len().saturating_sub(last);
             s.truncate(last);
         }
+        self.len = self.len.saturating_sub(dropped);
         self.spans.pop_if(|(s, _)| s.is_empty());
         self.paras.truncate(paras);
     }
@@ -1827,5 +1830,22 @@ mod tests {
         let grpprl = [0x35, 0x08, 0x01, 0x43, 0x4A, 24, 0, 0x70, 0x68, 1, 2, 3, 0, 0x2A, 0xC6, 2, 9, 9, 0x43, 0x4A, 1];
         each_prl(&grpprl, |sprm, op| seen.push((sprm, op.to_vec())));
         assert_eq!(seen, [(0x0835, vec![1]), (0x4A43, vec![24, 0]), (0x6870, vec![1, 2, 3, 0]), (0xC62A, vec![9, 9])]);
+    }
+
+    #[test]
+    fn blank_text_dropped_at_the_end_of_a_story_does_not_count_toward_the_limit() {
+        let sheet = Sheet::default();
+        let mut r = Reader::new(&sheet, &[], &[]);
+        let bold = Chars { bold: true, ..Chars::default() };
+        let mut sizes = vec![];
+        // Blank paragraphs after text, a blank story in two runs, then text.
+        for story in [&[("a\r\r\r", bold)][..], &[("\u{3000}\r", bold), (" \r\r", Chars::default())], &[("é\r", bold)]] {
+            for (text, chars) in story {
+                text.chars().for_each(|c| r.character(c, *chars, false));
+            }
+            r.end_story(true);
+            sizes.push((r.spans.iter().map(|(s, _)| s.as_str()).collect::<String>(), r.len));
+        }
+        assert_eq!(sizes, [("a".to_string(), 1), ("a".to_string(), 1), ("a\né".to_string(), 4)]);
     }
 }
