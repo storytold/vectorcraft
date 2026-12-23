@@ -1179,8 +1179,12 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
 }
 
 /// Takes out of `prefs` the folder preferences
-/// ([`vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS`]) the request may not read ([`shows_folder`]).
+/// ([`vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS`]) the request may not read ([`shows_folder`]), and
+/// the records of who chose a folder ([`vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS`]) for every request.
 fn leave_out_unreadable_folders(prefs: &mut serde_json::Map<String, Value>) {
+    for key in vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS {
+        prefs.remove(key);
+    }
     for key in vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS {
         if prefs.get(key).and_then(Value::as_str).is_some_and(|written| !shows_folder(key, written)) {
             prefs.remove(key);
@@ -1624,10 +1628,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.contextMenu.list" => ok(serde_json::to_value(crate::menus::context_entries(app)).unwrap_or_default()),
         "ui.tool.select" => wrap(app.run("tool.select", json!({"tool": s("tool").unwrap_or("")}))),
-        "ui.tool.list" => {
-            let groups: Vec<_> = vectorcraft_tools::TOOL_GROUPS.iter().chain(vectorcraft_tools::addons::GROUPS).copied().collect();
-            ok(serde_json::to_value(groups).unwrap_or_default())
-        }
+        "ui.tool.list" => ok(serde_json::to_value(vectorcraft_tools::catalog::groups()).unwrap_or_default()),
         "ui.pointer" => pointer_events(app, ctx, p),
         "ui.text" => synthetic_input(app, ctx, "ui.type", p),
         "ui.drag" => match queue_drag(app, ctx, &input_params(method, p)) {

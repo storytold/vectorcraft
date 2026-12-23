@@ -122,6 +122,9 @@ pub struct Session {
     /// Whether a `view.capsLock` call has set [`Session::caps_lock`]. The desktop app keeps a state set before its
     /// first reading of the host's Caps Lock, and takes the host's state at that reading when none was set.
     pub caps_lock_set: bool,
+    /// Whether the window that shows this session can invert the colors under selected text
+    /// ([`Prefs::invert_text_selection`]), as the UI reports it; false without a window.
+    pub can_invert_text_selection: bool,
     pub artboard_deletion_guard: Option<ArtboardDeletionGuard>,
     /// Fill/stroke for new art (the toolbar proxy).
     pub paint: PaintDefaults,
@@ -730,7 +733,7 @@ pub use history::{
 };
 pub(crate) use interaction::{HeldInteraction, PreviewCopies};
 pub use interaction::{Interaction, LastTransform, UndoGroup, UndoScope};
-pub use prefs::{DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
+pub use prefs::{ConfinedFolder, DrawMode, KEY_HOLD_DELAY, KEY_HOLD_DELAY_RANGE, PluginBudget, Prefs, ScriptPreference};
 pub use sanity::TOO_DEEP;
 pub(crate) use sanity::{deselect_hidden, is_guide_path};
 pub(crate) use vectorcraft_doc::canvas::coord_limit;

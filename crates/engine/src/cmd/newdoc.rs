@@ -535,6 +535,8 @@ impl DocSettings {
         d.transparency_grid = profile.transparency_grid;
         d.print_setup = profile.print_setup;
         d.color_profiles = profile.color_profiles;
+        // The profiles the profile document's file carried stay registered while the new document lives.
+        d.profile_owners = profile.profile_owners;
         // The resolution stays the preset's (raster_effects_ppi); the other raster effects settings
         // are the profile's.
         d.raster_effects = profile.raster_effects;

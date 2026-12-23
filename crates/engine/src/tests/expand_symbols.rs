@@ -209,6 +209,39 @@ fn hidden_and_locked_instances_expand_into_hidden_and_locked_art() {
     assert!(d.node(locked).unwrap().locked, "the locked instance's art stays locked");
 }
 
+/// Break Link and Expand give visible art for an instance of a symbol whose art's root is hidden,
+/// which the canvas draws, and hidden art for a hidden instance of it. A hidden object inside the
+/// art stays hidden.
+#[test]
+fn an_instance_of_a_symbol_whose_root_is_hidden_becomes_visible_art() {
+    for command in ["symbol.breakLink", "object.expand"] {
+        for shown in [true, false] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+            let pair = [rect(&mut s, 50.0, 50.0, 20.0, 20.0), rect(&mut s, 80.0, 50.0, 20.0, 20.0)];
+            s.select(|_, sel| sel.set(pair)).unwrap();
+            let id = NodeId(s.execute("symbol.new", &json!({"name": "Pair"})).unwrap()["id"].as_u64().unwrap());
+            let other = rect(&mut s, 150.0, 150.0, 20.0, 20.0);
+            s.select(|_, sel| sel.set([id, other])).unwrap();
+            let group = NodeId(s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap());
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let art = std::sync::Arc::make_mut(&mut doc.symbols[0].art);
+            art.visible = false;
+            std::sync::Arc::make_mut(&mut art.children_mut().unwrap()[1]).visible = false;
+            doc.node_mut(id).unwrap().visible = shown;
+            s.select(|_, sel| sel.set([group])).unwrap();
+            let params = if command == "symbol.breakLink" { json!({"ids": [id.0]}) } else { json!({"fill": false, "stroke": false}) };
+            s.execute(command, &params).unwrap();
+            let d = &s.doc().unwrap().doc;
+            let art = d.node(group).unwrap().children().unwrap().iter().find(|c| c.id != other).unwrap();
+            assert!(!matches!(art.kind, NodeKind::SymbolInstance { .. }), "{command}: the instance becomes art");
+            assert_eq!(art.visible, shown, "{command}: the art shows as its instance does");
+            let inside: Vec<bool> = art.children().unwrap().iter().map(|c| c.visible).collect();
+            assert_eq!(inside, [true, false], "{command}: objects inside keep their visibility");
+        }
+    }
+}
+
 /// An instance with an opacity mask expands into art that keeps the mask, as Break Link gives it.
 #[test]
 fn an_instance_with_an_opacity_mask_keeps_it_on_its_art() {

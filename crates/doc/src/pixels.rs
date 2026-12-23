@@ -516,6 +516,12 @@ impl ImageBlob {
         self.decoded(false).is_some_and(|img| img.pixels().any(|p| p.0[3] < 255))
     }
 
+    /// Whether every pixel of the image is fully opaque at the depth its file holds, where
+    /// [`Self::has_transparency`] rounds alpha to 8 bits. `false` when the image can't be decoded.
+    pub fn is_opaque(&self) -> bool {
+        matches!(crate::decode::decode_within(&self.bytes, MAX_RASTER_ALLOC), Ok(Some((img, _))) if crate::resample::opaque(&img))
+    }
+
     /// The alpha of each pixel, row by row from the top: the width, the height and one byte a
     /// pixel. `None` when the image can't be decoded. The last image decoded is kept, as for
     /// [`Self::sample`].
@@ -743,6 +749,21 @@ mod tests {
 
     fn pixels(b: &ImageBlob) -> Vec<[u8; 4]> {
         image::load_from_memory(&b.bytes).unwrap().to_rgba8().pixels().map(|p| p.0).collect()
+    }
+
+    /// A 16-bit alpha just below the largest rounds to 255, and is still not opaque.
+    #[test]
+    fn an_image_is_opaque_only_at_the_depth_of_its_file() {
+        let deep = |alpha: u16| {
+            let img = image::ImageBuffer::from_pixel(2, 1, image::Rgba([9_u16, 9, 9, alpha]));
+            let mut png = Vec::new();
+            image::DynamicImage::ImageRgba16(img).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            ImageBlob::png(png)
+        };
+        assert!(deep(u16::MAX).is_opaque() && blob(&[[1, 2, 3, 255]], 1, 1).is_opaque());
+        assert!(!deep(65_500).is_opaque() && !deep(65_500).has_transparency());
+        assert!(!blob(&[[1, 2, 3, 254]], 1, 1).is_opaque());
+        assert!(!ImageBlob::png(b"not an image".to_vec()).is_opaque());
     }
 
     /// Sampling reads the pixels of a box of the image, spread to about the budget, and only those
