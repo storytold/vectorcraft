@@ -736,8 +736,10 @@ impl<'a> Reader<'a> {
         let gs = self.gs.clone();
         let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
         let clip = self.legacy_clip;
+        // The drawn steps of a blend that waits for its type take the blend's state.
+        let waits = self.last_object().map(|n| n.id).is_some_and(|id| self.waits_as_blend(id));
         if let Some(n) =
-            self.last_object().filter(|n| (mesh_ended && matches!(n.kind, NodeKind::Mesh(_))) || matches!(n.kind, NodeKind::Blend { .. }))
+            self.last_object().filter(|n| (mesh_ended && matches!(n.kind, NodeKind::Mesh(_))) || matches!(n.kind, NodeKind::Blend { .. }) || waits)
         {
             // The mesh's or blend's, or the layer's when it is the layer's last object: kept for either.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
@@ -861,6 +863,9 @@ impl<'a> Reader<'a> {
         if code != 1.0 || style.is_empty() || !after {
             return;
         }
+        // A styled blend of type doesn't wait for it: its own art would lie between its look and
+        // its steps.
+        self.drop_styled_waiting_blend();
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();

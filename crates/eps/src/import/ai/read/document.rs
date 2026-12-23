@@ -1731,6 +1731,7 @@ impl<'a> Reader<'a> {
                 alone: None,
                 type_clips: self.type_clips,
             },
+            typed_blends: super::super::blend::TypedBlends { blends: self.typed_blends, budget: self.blend_budget },
             styles_read,
             text_paints,
             page_widths: Default::default(),

@@ -25,7 +25,7 @@ use vectorcraft_doc::live::{
 use vectorcraft_doc::{Document, Node, NodeKind};
 
 use super::{EnvelopeContents, MAX_NEST, Writer, Xy, hide};
-use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, warp_number};
+use crate::import::{DEFORM_PLUGIN, EnvelopeGridPoint as GridPoint, envelope_outline, envelope_upright, holds_type, warp_number};
 use crate::ps;
 
 pub(in crate::ai_editing) const ENVELOPES: &str = "envelopes whose type is threaded, has text wrap options or is written as its outlines, envelopes without contents, envelopes in opacity masks, pattern tiles, art cut to a clipping object or other envelopes' contents, envelopes in a turned or mirrored frame, warps drawn without their style's net, meshes and top objects that the data would open in another shape, envelopes with a Fidelity that isn't a whole number, envelopes that map from a box other than their contents' bounds with or without strokes or keep bounds margins with Distort Appearance off, envelopes after the first 256 envelopes and images with a Warp, and envelopes nested more than 8 deep are written as their art in the editing data for other apps";
@@ -52,11 +52,6 @@ struct Record {
 /// The `XP` that ends an envelope, after its distorted art.
 pub(super) fn plugin_line() -> String {
     format!("{} 1 0 0 XP", ps::bytes(DEFORM_PLUGIN.as_bytes()))
-}
-
-/// Does `n`, or anything in it, hold type?
-fn holds_type(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Text(_)) || n.children().is_some_and(|c| c.iter().any(|k| holds_type(k)))
 }
 
 /// Is all the type in `n`, and in anything in it, type the reader can make an envelope's contents

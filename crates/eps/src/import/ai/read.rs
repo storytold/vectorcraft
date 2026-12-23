@@ -251,6 +251,8 @@ pub struct Structure {
     pub envelopes_drawn: Vec<(NodeId, Node)>,
     /// The warped text objects, checked against their drawn looks once their type is laid out.
     pub warped_type: super::envelope::WarpedType,
+    /// The blends whose key objects hold type, made live once their type is in its slots.
+    pub typed_blends: super::blend::TypedBlends,
     /// The document's graphic styles are those of the file's style list, in place of the defaults.
     pub styles_read: bool,
     /// The paints the text document's characters take in place of their own colors, by the name
@@ -675,6 +677,8 @@ struct Reader<'a> {
     blend_record: Option<(usize, Vec<u8>)>,
     /// How many more objects blends may lay out in this import ([`super::blend::live_blend`]).
     blend_budget: usize,
+    /// The blends that wait for the type of their key objects ([`super::blend::TypedBlend`]).
+    typed_blends: Vec<super::blend::TypedBlend>,
     /// The group on `%_` lines an envelope's dictionary just took (see [`Reader::drop_envelope_art`]).
     envelope_art: Option<Node>,
     /// The envelope dictionaries whose `AIDeformArtKey` block (`X=` … `X+`) is being read, as how
@@ -1024,6 +1028,7 @@ impl<'a> Reader<'a> {
             blend_roles: HashMap::new(),
             blend_record: None,
             blend_budget: BLEND_BUDGET,
+            typed_blends: Vec::new(),
             envelope_art: None,
             envelope_blocks: Vec::new(),
             envelopes: Vec::new(),

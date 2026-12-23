@@ -24,15 +24,20 @@
 //! with no spine part whose record names its keys in their order has no spine of its own: it runs
 //! straight between its keys' centers. A blend whose parts don't agree, whose spacing isn't one of
 //! these, or that doesn't come out as drawn, keeps its drawn steps.
+//!
+//! Type is a text object that names a story of the text document, which is read after the layers. A
+//! blend whose keys hold type waits for it ([`TypedBlend`]) and is then checked against its drawn
+//! steps in the same way, with the characters, font, size and paint of its type compared too
+//! ([`same_type`]). It is only live where its steps also have the sizes and turns drawn.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{ParamCurve, PathData, Point, SubPath};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::blend::{blend_expand, blend_steps};
+use vectorcraft_doc::blend::{blend_expand, blend_steps, member_pairs_of};
 use vectorcraft_doc::live::{BlendOrientation, BlendSpacing, BlendSpec};
-use vectorcraft_doc::{AppearanceItem, Node, NodeId, NodeKind};
+use vectorcraft_doc::{AppearanceItem, AreaOptions, CharStyle, Dash, Document, Node, NodeId, NodeKind, ParaStyle, PathEffect, TextKind, TextObject};
 
 /// The plugin that writes blends.
 pub(crate) const PLUGIN: &str = "Adobe Path Blends"; // brand-ok: the plugin name the files use
@@ -50,13 +55,21 @@ const PLACE_TOLERANCE: f64 = 0.5;
 /// How far a step's colour (each channel, 0 to 1) may be from the drawn one.
 const COLOR_TOLERANCE: f32 = 0.02;
 /// The note for a blend that keeps its drawn steps.
-pub(super) const DRAWN: &str = "a blend VectorCraft couldn't read as a live blend comes in as its drawn steps";
+pub(crate) const DRAWN: &str = "a blend VectorCraft couldn't read as a live blend comes in as its drawn steps";
 
 #[cfg(any(test, feature = "work-count"))]
 thread_local! {
     /// The work blends took on this thread (tests): the objects laid out to be checked, and the laid
     /// objects the check measured against a drawn step.
     static BLEND_WORK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The text objects of blends measured on this thread.
+    static TYPE_MEASURED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The entries of text threads and variable bindings [`forget`] looked at on this thread.
+    static FORGET_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// The objects blends laid out to be checked and made live on this thread, and the laid objects
@@ -146,8 +159,11 @@ fn record_ids(words: &[u32]) -> Option<Vec<String>> {
 ///
 /// `budget`: how many more objects blends may lay out in this import; a blend that would lay out
 /// more isn't made live (each blend is laid out twice, once per orientation, and checked against
-/// its drawn steps, so a file of huge blends mustn't stall the import). What it lays out is taken
-/// from it.
+/// its drawn steps, so a file of huge blends mustn't stall the import). In a blend of type an object
+/// counts as more than one by the type, members and anchors in it ([`blend_cost`]). What it lays out
+/// is taken from it.
+///
+/// The text objects hold their type: a blend read before its type is waits for it ([`TypedBlend`]).
 pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Roles, budget: &mut usize) -> Option<NodeKind> {
     let ids = &record.ids;
     let parts = edit.children()?;
@@ -169,11 +185,12 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     if named != listed || named.windows(2).any(|w| w.first() == w.get(1)) {
         return None;
     }
-    let drawn: Vec<&Arc<Node>> = drawn.children()?.iter().collect();
+    let mut drawn: Vec<Arc<Node>> = drawn.children()?.clone();
     if drawn.len() < keys.len() || drawn.len() > MAX_BLEND_OBJECTS {
         return None;
     }
-    let keys: Vec<Arc<Node>> = keys
+    let cost = blend_cost(&keys, &drawn, *budget)?;
+    let mut keys: Vec<Arc<Node>> = keys
         .into_iter()
         .map(|k| {
             let mut k = (*k).clone();
@@ -181,6 +198,9 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
             Arc::new(k)
         })
         .collect();
+    // Type is measured before the keys' centers are taken, and the steps' type with it.
+    keys.iter_mut().chain(&mut drawn).for_each(measure_type);
+    share_type_paths(&mut keys);
     // A blend whose spine was never edited has none written: its spine is the straight lines
     // between the keys' centers, in the record's order. With the keys in that order it is the
     // spine of a blend that has none of its own.
@@ -205,11 +225,6 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         }
         Some(spacing) => spacing,
     };
-    // Both orientations are laid out, as many objects as are drawn each.
-    let cost = drawn.len().saturating_mul(2);
-    if cost > *budget {
-        return None;
-    }
     let spec = BlendSpec { spacing, spine, key_anchors, ..BlendSpec::default() };
     // As many objects as the spacing lays out between each pair of keys (the orientation doesn't
     // change how many), counted before anything is laid out: as many as are drawn.
@@ -222,12 +237,15 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
     // The orientations that lay the steps out as drawn (the check compares the steps' centers, which
     // turning the steps along the spine leaves in place). Of those that also lay them out at their
     // drawn sizes and turned as drawn, the record's, else the closest; when none does, the closest
-    // of them all.
+    // of them all, but for a blend of type, whose steps stay as drawn: it takes their place after
+    // the layers are compared with the page.
+    let typed = drawn.iter().any(|d| !d.texts.is_empty());
     let fits: Vec<(f64, BlendSpec, Vec<Node>)> = [BlendOrientation::AlignToPage, BlendOrientation::AlignToPath]
         .into_iter()
         .filter_map(|orientation| {
             let spec = BlendSpec { orientation, ..spec.clone() };
-            let laid = blend_expand(&keys, &spec);
+            let mut laid = blend_expand(&keys, &spec);
+            laid.iter_mut().for_each(measure_type_in);
             #[cfg(any(test, feature = "work-count"))]
             BLEND_WORK.with(|w| w.set((w.get().0.saturating_add(laid.len()), w.get().1)));
             let off = how_far(&laid, &drawn, false)?;
@@ -240,8 +258,414 @@ pub(super) fn live_blend(edit: &Node, drawn: &Node, record: &Record, roles: &Rol
         .copied()
         .find(|(_, s, _)| Some(s.orientation) == record.orientation)
         .or_else(|| as_drawn.iter().copied().min_by(|a, b| a.0.total_cmp(&b.0)))
-        .or_else(|| fits.iter().min_by(|a, b| a.0.total_cmp(&b.0)))
+        .or_else(|| fits.iter().filter(|_| !typed).min_by(|a, b| a.0.total_cmp(&b.0)))
         .map(|(_, spec, _)| NodeKind::Blend { children: keys, spec: Box::new(spec.clone()) })
+}
+
+/// The most blends of an import that wait for their type.
+pub(crate) const MAX_TYPED_BLENDS: usize = 256;
+/// The most text objects in the keys of all the blends that wait for their type.
+pub(crate) const MAX_KEY_SLOTS: usize = 1_000;
+
+/// A blend whose key objects hold type. The text document's type goes into the text slots after the
+/// layers are read, so the blend waits for that ([`TypedBlends::settle`]): its own art stays in the
+/// document, hidden, before its drawn steps.
+#[derive(Debug)]
+pub(crate) struct TypedBlend {
+    /// The group of its key objects and spine.
+    pub(super) edit: NodeId,
+    /// The group of its drawn steps.
+    pub(super) drawn: NodeId,
+    pub(super) record: Record,
+    /// The parts of `edit`, by the ids they were read with.
+    pub(super) roles: Roles,
+    /// The text slots in `edit`.
+    pub(super) slots: Vec<NodeId>,
+}
+
+/// The blends of the layers that wait for their type, and how many more objects blends may lay out
+/// in this import.
+#[derive(Debug, Default)]
+pub struct TypedBlends {
+    pub(super) blends: Vec<TypedBlend>,
+    pub(super) budget: usize,
+}
+
+impl TypedBlends {
+    /// The text slots of the waiting blends' key objects.
+    pub(crate) fn slots(&self) -> HashSet<NodeId> {
+        self.blends.iter().flat_map(|b| &b.slots).copied().collect()
+    }
+
+    /// Does no blend wait?
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blends.is_empty()
+    }
+
+    /// The waiting blends, each of which [`Self::settle`] leaves as its drawn steps.
+    pub(crate) fn left_as_drawn(self) -> Self {
+        Self { budget: 0, ..self }
+    }
+
+    /// Make each blend live where it comes out as its drawn steps ([`live_blend`]), now that its text
+    /// slots hold their type: `part_of` gives the one object that a part of a blend became (a part
+    /// that isn't a text slot is itself), if it is one. The live blend takes the place of the drawn
+    /// steps under their id, with all they carry. A blend keeps its drawn steps where its keys or its
+    /// steps hold threaded type, its steps an object bound to a variable, or area type wraps around
+    /// it ([`wrapped_around`]). The blend's own art leaves the document either way. Returns how many
+    /// kept their drawn steps.
+    pub(crate) fn settle(self, doc: &mut Document, part_of: impl Fn(NodeId) -> Option<NodeId>) -> usize {
+        let Self { blends, mut budget } = self;
+        if blends.is_empty() {
+            return 0;
+        }
+        // The blends' own art leaves in one walk of the layers.
+        let edits: HashSet<NodeId> = blends.iter().map(|b| b.edit).collect();
+        let mut taken = HashMap::with_capacity(edits.len());
+        for layer in &mut doc.layers {
+            take_out(Arc::make_mut(layer), &edits, &mut taken);
+        }
+        doc.drop_lookup_cache();
+        let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+        let steps_of: HashSet<NodeId> = blends.iter().map(|b| b.drawn).collect();
+        let wrapped = wrapped_around(doc, &|n| steps_of.contains(&n.id));
+        // The ids of the blends' own art that is no part of a live blend.
+        let mut gone: HashSet<NodeId> = HashSet::new();
+        let mut kept = 0;
+        for TypedBlend { edit, drawn, record, roles, .. } in blends {
+            let own = taken.remove(&edit);
+            let any_in = |n: &Node, found: &dyn Fn(NodeId) -> bool| n.children().into_iter().flatten().any(|c| any_node(c, &|n| found(n.id)));
+            let live = own.as_deref().zip(doc.node(drawn)).and_then(|(own, steps)| {
+                if wrapped.contains(&drawn)
+                    || any_in(own, &|id| threaded.contains(&id))
+                    || any_in(steps, &|id| threaded.contains(&id) || doc.variables.bindings.contains_key(&id))
+                {
+                    return None;
+                }
+                let roles = roles.into_iter().filter_map(|(id, role)| Some((part_of(id)?, role))).collect();
+                live_blend(own, steps, &record, &roles, &mut budget)
+            });
+            if let Some(own) = &own {
+                own.walk(&mut |n| {
+                    gone.insert(n.id);
+                });
+            }
+            let Some(steps) = doc.node_mut(drawn) else { continue };
+            let Some(kind) = live else {
+                kept += 1;
+                continue;
+            };
+            steps.kind = kind;
+            for key in steps.children().into_iter().flatten() {
+                key.walk(&mut |n| {
+                    gone.remove(&n.id);
+                });
+            }
+        }
+        forget(doc, &gone);
+        kept
+    }
+}
+
+/// The objects of `doc`'s layers that `is` picks and that have text wrap options or are in a group
+/// that has, when the layers also hold area type to wrap around them. Area type keeps out of the
+/// outline of each step of a blend read as drawn, and out of the bounds of a live blend.
+pub(crate) fn wrapped_around(doc: &Document, is: &dyn Fn(&Node) -> bool) -> HashSet<NodeId> {
+    fn find(n: &Node, wrapped: bool, is: &dyn Fn(&Node) -> bool, out: &mut (HashSet<NodeId>, bool)) {
+        let wrapped = wrapped || (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. }));
+        if wrapped && is(n) {
+            out.0.insert(n.id);
+        }
+        out.1 |= !wrapped && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }));
+        n.children().into_iter().flatten().for_each(|c| find(c, wrapped, is, out));
+    }
+    let mut out = (HashSet::new(), false);
+    doc.layers.iter().for_each(|l| find(l, false, is, &mut out));
+    if out.1 { out.0 } else { HashSet::new() }
+}
+
+/// Take the objects `ids` out of `n`, at any depth, into `taken`.
+pub(super) fn take_out(n: &mut Node, ids: &HashSet<NodeId>, taken: &mut HashMap<NodeId, Arc<Node>>) {
+    let Some(children) = n.children_mut() else { return };
+    for c in children.extract_if(.., |c| ids.contains(&c.id)) {
+        taken.insert(c.id, c);
+    }
+    for c in children.iter_mut().filter(|c| c.children().is_some_and(|c| !c.is_empty())) {
+        take_out(Arc::make_mut(c), ids, taken);
+    }
+}
+
+/// Take the ids `gone` out of the text threads and variable bindings of `doc`, looking at each
+/// entry once. A thread left with one frame goes too.
+fn forget(doc: &mut Document, gone: &HashSet<NodeId>) {
+    let is_gone = |id: &NodeId| {
+        #[cfg(test)]
+        FORGET_LOOKUPS.with(|c| c.set(c.get() + 1));
+        gone.contains(id)
+    };
+    doc.text_threads.retain_mut(|thread| {
+        let frames = thread.len();
+        thread.retain(|id| !is_gone(id));
+        thread.len() == frames || thread.len() > 1
+    });
+    doc.variables.bindings.retain(|id, _| !is_gone(id));
+}
+
+/// Is `found` true of `n` or anything in it?
+fn any_node(n: &Node, found: &dyn Fn(&Node) -> bool) -> bool {
+    found(n) || n.children().into_iter().flatten().any(|c| any_node(c, found))
+}
+
+/// The text objects of `n`, in order.
+pub(crate) fn texts_in<'a>(n: &'a Node, out: &mut Vec<&'a TextObject>) {
+    match &n.kind {
+        NodeKind::Text(t) => out.push(t),
+        _ => n.children().into_iter().flatten().for_each(|c| texts_in(c, out)),
+    }
+}
+
+/// The work of laying out one object, the least an object of a blend counts as; a text object
+/// anywhere in it counts as much again.
+const OBJECT_WORK: usize = 1_000;
+/// The work of an object that isn't type, in a group or an opacity mask or by itself.
+const MEMBER_WORK: usize = 100;
+/// The work of each anchor of a path and each point of a mesh.
+const ANCHOR_WORK: usize = 5;
+/// The work of each run of a text object.
+const RUN_WORK: usize = 100;
+/// The work of each paragraph style a text object keeps of its own paragraphs.
+const PARAGRAPH_WORK: usize = 100;
+/// The work of each tab stop of a paragraph style.
+const TAB_WORK: usize = 10;
+/// The work of each byte of type.
+const BYTE_WORK: usize = 10;
+/// How many bytes of type are read in one unit of work, without being laid out.
+const READ_BYTES: usize = 500;
+/// How many bytes one more run counts as when type is read.
+const READ_RUN_BYTES: usize = 20;
+
+/// How many bytes of type `t` holds.
+fn type_bytes(t: &TextObject) -> usize {
+    t.runs.iter().map(|r| r.text.len()).fold(0, usize::saturating_add)
+}
+
+/// The work of the anchors of `path`.
+fn path_work(path: &PathData) -> usize {
+    path.subpaths.iter().map(|s| s.anchors.len()).fold(0, usize::saturating_add).saturating_mul(ANCHOR_WORK)
+}
+
+/// The work of the paragraph styles text object `t` keeps, the tab stops of each included.
+fn paragraph_work(t: &TextObject) -> usize {
+    let tabs = |p: &ParaStyle| p.tabs.len().saturating_mul(TAB_WORK);
+    t.paras.iter().map(|p| tabs(p).saturating_add(PARAGRAPH_WORK)).fold(tabs(&t.para), usize::saturating_add)
+}
+
+/// The work of text object `t`: its characters, runs, paragraph styles and frame or path.
+fn text_work(t: &TextObject) -> usize {
+    let outline = match &t.kind {
+        TextKind::Point => 0,
+        TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => path_work(path),
+    };
+    let parts = [t.runs.len().saturating_mul(RUN_WORK), type_bytes(t).saturating_mul(BYTE_WORK), paragraph_work(t), outline];
+    parts.into_iter().fold(OBJECT_WORK, usize::saturating_add)
+}
+
+/// The work of `n` without its members: its anchors, its type and its opacity mask.
+fn own_work(n: &Node) -> usize {
+    let own = match &n.kind {
+        NodeKind::Path { path, .. } => MEMBER_WORK.saturating_add(path_work(path)),
+        NodeKind::Mesh(m) => MEMBER_WORK.saturating_add(m.points.len().saturating_mul(ANCHOR_WORK)),
+        NodeKind::Text(t) => text_work(t),
+        _ => MEMBER_WORK,
+    };
+    own.saturating_add(n.extras().mask.as_ref().map_or(0, |m| object_work(&m.art)))
+}
+
+/// The work of laying out `n` once: its own and that of everything in it.
+fn object_work(n: &Node) -> usize {
+    let mut work = 0usize;
+    n.walk(&mut |n| work = work.saturating_add(own_work(n)));
+    work
+}
+
+/// The most work a step between key objects `a` and `b` takes: that of the members it draws, which
+/// [`member_pairs_of`] pairs (a member paired with several is drawn once for each), a member that
+/// doesn't pair further being the heavier of its two. For each run of a step between two text
+/// objects, the runs and bytes of both are gone through too ([`READ_BYTES`]).
+fn step_work(a: &Node, b: &Node) -> usize {
+    let Some(pairs) = member_pairs_of(a, b) else {
+        let runs = match (&a.kind, &b.kind) {
+            (NodeKind::Text(a), NodeKind::Text(b)) => {
+                let [x, y] = [a, b].map(|t| t.runs.len().saturating_mul(READ_RUN_BYTES).saturating_add(type_bytes(t)));
+                a.runs.len().max(b.runs.len()).saturating_mul(x.saturating_add(y)) / READ_BYTES
+            }
+            _ => 0,
+        };
+        return object_work(a).max(object_work(b)).saturating_add(runs);
+    };
+    let group = own_work(a).max(own_work(b));
+    pairs
+        .into_iter()
+        .map(|pair| match pair {
+            (Some(a), Some(b)) => step_work(a, b),
+            (Some(one), None) | (None, Some(one)) => object_work(one),
+            (None, None) => 0,
+        })
+        .fold(group, usize::saturating_add)
+}
+
+/// How many objects a blend of `keys` drawn as the steps `drawn` lays out, counted before anything
+/// of it is laid out or measured: once per orientation, each key and as many steps as are drawn, each
+/// as the heaviest step between two keys ([`step_work`]), and the drawn steps that hold type, which
+/// is measured. An object counts as one and more by what is in it ([`OBJECT_WORK`]); in a blend
+/// without type, as one. `None` when it is more than `budget`.
+fn blend_cost(keys: &[Arc<Node>], drawn: &[Arc<Node>], budget: usize) -> Option<usize> {
+    if !keys.iter().chain(drawn).any(|n| holds_type(n)) {
+        return Some(drawn.len().saturating_mul(2)).filter(|cost| *cost <= budget);
+    }
+    let add = usize::saturating_add;
+    let laid = |work: usize| work.max(OBJECT_WORK);
+    let within = |work: usize| Some(work.div_ceil(OBJECT_WORK)).filter(|cost| *cost <= budget);
+    let own = keys.iter().map(|k| laid(object_work(k))).fold(0, add).saturating_mul(2);
+    let type_drawn = drawn.iter().filter(|d| holds_type(d)).map(|d| object_work(d)).fold(own, add);
+    // The pairs of heavy keys aren't gone through when the keys alone take too much.
+    within(type_drawn)?;
+    let step = keys.windows(2).filter_map(|w| <&[Arc<Node>; 2]>::try_from(w).ok()).map(|[a, b]| laid(step_work(a, b))).max().unwrap_or(0);
+    within(type_drawn.saturating_add(step.saturating_mul(drawn.len().saturating_sub(keys.len())).saturating_mul(2)))
+}
+
+/// Does `n` hold type?
+pub(crate) fn holds_type(n: &Node) -> bool {
+    any_node(n, &|n| matches!(n.kind, NodeKind::Text(_)))
+}
+
+/// [`measure_type_in`] for a shared object, copied only when it holds type.
+fn measure_type(n: &mut Arc<Node>) {
+    if holds_type(n) {
+        measure_type_in(Arc::make_mut(n));
+    }
+}
+
+/// Measure the point type in `n` that has no bounds yet: the bounds of other type are its frame's or
+/// its path's.
+fn measure_type_in(n: &mut Node) {
+    match &mut n.kind {
+        NodeKind::Text(t) => {
+            if matches!(t.kind, TextKind::Point) && t.cached_bounds.is_none() {
+                #[cfg(test)]
+                TYPE_MEASURED.with(|c| c.set(c.get() + 1));
+                crate::import::file_fonts::remeasure(t);
+            }
+        }
+        _ => n.children_mut().into_iter().flatten().for_each(measure_type),
+    }
+}
+
+/// Scale the lengths of type `t` that aren't its characters': the indents, spacing, tab stops and
+/// hyphenation zone of its paragraphs, its Area Type Options and its spacing on a path.
+fn scale_line_lengths(t: &mut TextObject, by: f64) {
+    if !by.is_finite() || (by - 1.0).abs() <= 1e-12 {
+        return;
+    }
+    for p in t.para_styles_mut() {
+        let own =
+            [&mut p.left_indent, &mut p.right_indent, &mut p.first_line_indent, &mut p.space_before, &mut p.space_after, &mut p.hyphenation.zone];
+        let stops = p.tabs.iter_mut().map(|s| &mut s.position);
+        own.into_iter().chain(stops).chain(&mut p.default_tab_interval).for_each(|v| *v *= by);
+    }
+    let area = &mut t.area;
+    let own = [&mut area.gutter, &mut area.inset, &mut area.first_baseline_min, &mut area.line_gap, &mut t.path_spacing];
+    own.into_iter().chain(&mut area.row_gutter).for_each(|v| *v *= by);
+}
+
+/// Key object `k` with its type as the reader makes it of what is written: an even scale of a
+/// matrix put into the characters and the other lengths ([`scale_line_lengths`]), the matrix of area
+/// type and type on a path into its frame or path, and point type measured. The same object when it
+/// holds no type.
+pub(crate) fn type_as_read(k: &Arc<Node>) -> Arc<Node> {
+    fn read(n: &mut Node) {
+        let NodeKind::Text(t) = &mut n.kind else {
+            for c in n.children_mut().into_iter().flatten().filter(|c| holds_type(c)) {
+                read(Arc::make_mut(c));
+            }
+            return;
+        };
+        let scale = |t: &TextObject| t.xf.determinant().abs().sqrt();
+        let before = scale(t);
+        t.scale_text_attributes();
+        scale_line_lengths(t, before / scale(t));
+        let xf = t.xf;
+        match &mut t.kind {
+            TextKind::Point => {}
+            TextKind::Area { frame } => frame.transform(xf),
+            TextKind::OnPath { path, .. } => path.transform(xf),
+        }
+        if !matches!(t.kind, TextKind::Point) {
+            t.xf = kurbo::Affine::IDENTITY;
+        }
+        crate::import::file_fonts::remeasure(t);
+    }
+    let mut k = k.clone();
+    if holds_type(&k) {
+        read(Arc::make_mut(&mut k));
+    }
+    k
+}
+
+/// How far (pt) the points of two paths of type may be from being one path moved.
+const SAME_PATH: f64 = 1e-3;
+
+/// Give type on a path in each key object the path of the type at the same place in the key before
+/// it, where its own is that path moved, with the move in its matrix. The text document holds each
+/// path where it lies on the canvas, and the steps of a blend keep the path of the nearer key and
+/// blend the matrices.
+fn share_type_paths(keys: &mut [Arc<Node>]) {
+    fn texts_mut<'a>(n: &'a mut Node, out: &mut Vec<&'a mut TextObject>) {
+        if matches!(n.kind, NodeKind::Text(_)) {
+            if let NodeKind::Text(t) = &mut n.kind {
+                out.push(t);
+            }
+            return;
+        }
+        for c in n.children_mut().into_iter().flatten().filter(|c| holds_type(c)) {
+            texts_mut(Arc::make_mut(c), out);
+        }
+    }
+    for i in 1..keys.len() {
+        let (before, rest) = keys.split_at_mut(i);
+        let (Some(before), Some(key)) = (before.last(), rest.first_mut()) else { continue };
+        let mut from = vec![];
+        texts_in(before, &mut from);
+        if from.is_empty() || !holds_type(key) {
+            continue;
+        }
+        let mut texts = vec![];
+        texts_mut(Arc::make_mut(key), &mut texts);
+        for (from, t) in from.into_iter().zip(texts) {
+            if let (TextKind::OnPath { path: shared, .. }, TextKind::OnPath { path, .. }) = (&from.kind, &mut t.kind)
+                && let Some(moved) = moved_by(shared, path)
+            {
+                path.clone_from(shared);
+                t.xf *= kurbo::Affine::translate(moved);
+                // Its measured lines lay on its own path.
+                crate::import::file_fonts::remeasure(t);
+            }
+        }
+    }
+}
+
+/// The move that takes path `from` to `to`, if one does ([`SAME_PATH`]).
+fn moved_by(from: &PathData, to: &PathData) -> Option<kurbo::Vec2> {
+    let first = |p: &PathData| p.subpaths.first().and_then(|s| s.anchors.first()).map(|a| a.p);
+    let by = first(to)? - first(from)?;
+    let near = |a: Point, b: Point| (a + by - b).hypot() <= SAME_PATH;
+    let same = from.subpaths.len() == to.subpaths.len()
+        && from.subpaths.iter().zip(&to.subpaths).all(|(a, b)| {
+            a.closed == b.closed
+                && a.anchors.len() == b.anchors.len()
+                && a.anchors.iter().zip(&b.anchors).all(|(a, b)| near(a.p, b.p) && near(a.h_in, b.h_in) && near(a.h_out, b.h_out))
+        });
+    same.then_some(by)
 }
 
 /// What the reader makes of a blend written as the key objects `keys`, named by `ids` in their
@@ -322,8 +746,13 @@ const MAX_OUTLINE_CHECKS: usize = 16;
 /// none.
 const MAX_OUTLINE_COMPARISONS: usize = 4 * MAX_OUTLINE_CHECKS;
 
+/// The most type one check compares, as the work of the type of both objects ([`text_work`]) in each
+/// comparison; past it, a drawn object that holds type matches none. All the type of a blend within
+/// the import's budget is compared once within a quarter of it.
+const MAX_TYPE_COMPARED: usize = 4 * super::BLEND_BUDGET * OBJECT_WORK;
+
 /// An object as the check compares it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Drawn<'a> {
     centre: Point,
     fill: Fill,
@@ -331,12 +760,245 @@ struct Drawn<'a> {
     size: Point,
     /// The object, for its paths' outline ([`outline`]), which turning it moves.
     node: &'a Node,
+    /// The text objects in it, in order.
+    texts: Vec<&'a TextObject>,
+    /// The work of those text objects ([`text_work`]).
+    type_work: usize,
 }
 
 /// `n` as the check compares it, or `None` when it has no finite bounds.
 fn drawn_as(n: &Node) -> Option<Drawn<'_>> {
     let size = n.geometric_bounds().map(|b| Point::new(b.width(), b.height())).filter(|p| p.x.is_finite() && p.y.is_finite())?;
-    Some(Drawn { centre: centre(n)?, fill: fill(n), size, node: n })
+    let mut texts = vec![];
+    texts_in(n, &mut texts);
+    let type_work = texts.iter().map(|t| text_work(t)).fold(0, usize::saturating_add);
+    Some(Drawn { centre: centre(n)?, fill: fill(n), size, node: n, texts, type_work })
+}
+
+/// How far (pt; percent for scales) the size, leading and other lengths of two text objects may be
+/// apart and still count as the same.
+const TYPE_TOLERANCE: f64 = 0.05;
+/// How far the turns of two text objects (the parts of a matrix without its scale) may be apart.
+const TURN_TOLERANCE: f64 = 0.01;
+
+/// Do two text objects hold the same type: the same characters, of one kind (point type, area type
+/// or type on a path at the same brackets), its paragraphs set alike ([`same_paragraphs`]), its Area
+/// Type Options alike ([`same_area`]), its frame or path painted alike ([`same_frame_paint`]), each
+/// character in the same font, size and paint ([`same_char_style`]), and with `turned` turned alike,
+/// area type in a frame of the same outline? Type that wraps around other objects is the same as no
+/// other.
+fn same_type(a: &TextObject, b: &TextObject, turned: bool) -> bool {
+    let kinds = match (&a.kind, &b.kind) {
+        (TextKind::Point, TextKind::Point) | (TextKind::Area { .. }, TextKind::Area { .. }) => true,
+        (TextKind::OnPath { .. }, TextKind::OnPath { .. }) => match (a.kind.path_span(), b.kind.path_span()) {
+            (Some((s, e)), Some((t, f))) => (s - t).abs() <= SAME_PATH && (e - f).abs() <= SAME_PATH,
+            _ => false,
+        },
+        _ => false,
+    };
+    // The scale a matrix gives the lengths of its type.
+    let scale = |t: &TextObject| t.xf.determinant().abs().sqrt();
+    let turn = |t: &TextObject| {
+        let [a, b, c, d, ..] = t.xf.as_coeffs();
+        [a, b, c, d].map(|v| v / scale(t))
+    };
+    let alike = kinds
+        && a.vertical == b.vertical
+        && a.wrap.is_empty()
+        && b.wrap.is_empty()
+        && a.plain_text() == b.plain_text()
+        && same_paragraphs((a, scale(a)), (b, scale(b)))
+        && (!matches!(a.kind, TextKind::Area { .. }) || same_area((&a.area, scale(a)), (&b.area, scale(b))))
+        && a.path_effect == b.path_effect
+        && a.path_align == b.path_align
+        && (a.path_spacing * scale(a) - b.path_spacing * scale(b)).abs() <= TYPE_TOLERANCE
+        && same_frame_paint(a, b)
+        && (!turned
+            || match (&a.kind, &b.kind) {
+                // The glyphs follow the path, whether the path or the matrix holds its turn.
+                (TextKind::OnPath { path: p, .. }, TextKind::OnPath { path: q, .. }) if a.path_effect == PathEffect::Rainbow => {
+                    a.xf.determinant().is_sign_positive() == b.xf.determinant().is_sign_positive() && same_path((p, a.xf), (q, b.xf))
+                }
+                (kind, other) => {
+                    let framed = match (kind, other) {
+                        (TextKind::Area { frame: p }, TextKind::Area { frame: q }) => same_path((p, a.xf), (q, b.xf)),
+                        _ => true,
+                    };
+                    framed && turn(a).iter().zip(turn(b)).all(|(x, y)| (x - y).abs() <= TURN_TOLERANCE)
+                }
+            });
+    if !alike {
+        return false;
+    }
+    // The runs of the two can end at different characters: each stretch with one style in both.
+    let (ka, kb) = (scale(a), scale(b));
+    let [mut a, mut b] = [a, b].map(|t| t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| (r.text.len(), &r.style)));
+    let (mut x, mut y) = (a.next(), b.next());
+    while let (Some((n, s)), Some((m, t))) = (x, y) {
+        if !same_char_style((s, ka), (t, kb)) {
+            return false;
+        }
+        let stretch = n.min(m);
+        x = if n > stretch { Some((n - stretch, s)) } else { a.next() };
+        y = if m > stretch { Some((m - stretch, t)) } else { b.next() };
+    }
+    x.is_none() && y.is_none()
+}
+
+/// Are the paragraphs of two text objects of the same characters, each at the scale it is drawn at,
+/// set alike? Styles that all the paragraphs of both share are compared once.
+fn same_paragraphs((a, ka): (&TextObject, f64), (b, kb): (&TextObject, f64)) -> bool {
+    (0..a.paras.len().max(b.paras.len()).max(1)).all(|i| same_para_style((a.para_at(i), ka), (b.para_at(i), kb)))
+}
+
+/// Do two paragraph styles, each at the scale its type is drawn at, lay lines out alike? Their names
+/// don't count.
+fn same_para_style((a, ka): (&ParaStyle, f64), (b, kb): (&ParaStyle, f64)) -> bool {
+    let near = |x: f64, y: f64| (x * ka - y * kb).abs() <= TYPE_TOLERANCE;
+    let near_or_none = |x: Option<f64>, y: Option<f64>| match (x, y) {
+        (Some(x), Some(y)) => near(x, y),
+        (x, y) => x == y,
+    };
+    let hyphenated = || {
+        let (x, y) = (&a.hyphenation, &b.hyphenation);
+        near(x.zone, y.zone)
+            && (x.words_longer_than, x.after_first, x.before_last, x.hyphen_limit, x.capitalized)
+                == (y.words_longer_than, y.after_first, y.before_last, y.hyphen_limit, y.capitalized)
+    };
+    a.justify == b.justify
+        && near(a.left_indent, b.left_indent)
+        && near(a.right_indent, b.right_indent)
+        && near(a.first_line_indent, b.first_line_indent)
+        && near(a.space_before, b.space_before)
+        && near(a.space_after, b.space_after)
+        && a.hyphenate == b.hyphenate
+        && (!a.hyphenate || hyphenated())
+        && a.justification == b.justification
+        && a.composer == b.composer
+        && a.tabs.len() == b.tabs.len()
+        && a.tabs
+            .iter()
+            .zip(&b.tabs)
+            .all(|(x, y)| near(x.position, y.position) && (x.align, &x.leader, x.align_on) == (y.align, &y.leader, y.align_on))
+        && near_or_none(a.default_tab_interval, b.default_tab_interval)
+        && a.list == b.list
+        && a.mojikumi == b.mojikumi
+        && a.mojikumi_set == b.mojikumi_set
+        && a.mojikumi_before_roman == b.mojikumi_before_roman
+        && a.mojikumi_after_roman == b.mojikumi_after_roman
+        && a.direction == b.direction
+        && a.leading_model == b.leading_model
+        && a.burasagari == b.burasagari
+        && a.kinsoku == b.kinsoku
+        && a.kinsoku_set == b.kinsoku_set
+        && a.kinsoku_type == b.kinsoku_type
+        && a.bunri_kinshi == b.bunri_kinshi
+        && a.kurikaeshi_moji_shori == b.kurikaeshi_moji_shori
+        && a.roman_hanging == b.roman_hanging
+        && a.kashida == b.kashida
+        && a.korean_line_break_anywhere == b.korean_line_break_anywhere
+}
+
+/// Are the frames or paths of two text objects painted alike: as many fills and strokes with paint, in
+/// one order, each the same solid color ([`same_fill`]), strokes of one weight?
+fn same_frame_paint(a: &TextObject, b: &TextObject) -> bool {
+    let painted = |t: &TextObject| {
+        let items = t.type_path_appearance().into_iter().flat_map(|a| &a.items).filter(|i| !i.paint().is_none());
+        let weight = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None };
+        items.map(|i| (paint(i.paint()), weight(i))).collect::<Vec<_>>()
+    };
+    let (a, b) = (painted(a), painted(b));
+    a.len() == b.len()
+        && a.into_iter().zip(b).all(|((p, x), (q, y))| {
+            same_fill(p, q)
+                && match (x, y) {
+                    (Some(x), Some(y)) => (x - y).abs() <= TYPE_TOLERANCE,
+                    (x, y) => x == y,
+                }
+        })
+}
+
+/// Do two Area Type Options, each at the scale its type is drawn at, lay lines out alike? A gutter
+/// counts where there are columns or rows for it to part.
+fn same_area((a, ka): (&AreaOptions, f64), (b, kb): (&AreaOptions, f64)) -> bool {
+    let near = |x: f64, y: f64| (x * ka - y * kb).abs() <= TYPE_TOLERANCE;
+    a.rows == b.rows
+        && a.columns == b.columns
+        && (a.columns <= 1 || near(a.gutter, b.gutter))
+        && (a.rows <= 1 || near(a.row_gutter.unwrap_or(a.gutter), b.row_gutter.unwrap_or(b.gutter)))
+        && near(a.inset, b.inset)
+        && a.first_baseline == b.first_baseline
+        && (a.first_baseline_min * ka - b.first_baseline_min * kb).abs() <= PLACE_TOLERANCE
+        && a.vertical_align == b.vertical_align
+        && a.flow == b.flow
+        && a.fit == b.fit
+        && a.word_gap == b.word_gap
+        && near(a.line_gap, b.line_gap)
+}
+
+/// Are two paths, each under its matrix, one path moved, each point of the one within
+/// [`PLACE_TOLERANCE`] of its place in the other, measured from their first points?
+fn same_path((p, a): (&PathData, kurbo::Affine), (q, b): (&PathData, kurbo::Affine)) -> bool {
+    let first = |p: &PathData| p.subpaths.first().and_then(|s| s.anchors.first()).map(|a| a.p);
+    let (Some(p0), Some(q0)) = (first(p), first(q)) else { return p.subpaths.is_empty() && q.subpaths.is_empty() };
+    let (p0, q0) = (a * p0, b * q0);
+    let near = |x: Point, y: Point| ((a * x - p0) - (b * y - q0)).hypot() <= PLACE_TOLERANCE;
+    p.subpaths.len() == q.subpaths.len()
+        && p.subpaths.iter().zip(&q.subpaths).all(|(s, t)| {
+            s.closed == t.closed
+                && s.anchors.len() == t.anchors.len()
+                && s.anchors.iter().zip(&t.anchors).all(|(x, y)| near(x.p, y.p) && near(x.h_in, y.h_in) && near(x.h_out, y.h_out))
+        })
+}
+
+/// Do two character styles, each at the scale its type is drawn at, set the same characters in the
+/// same font, size, place and paint?
+fn same_char_style((a, ka): (&CharStyle, f64), (b, kb): (&CharStyle, f64)) -> bool {
+    let near = |x: f64, y: f64| (x - y).abs() <= TYPE_TOLERANCE;
+    a.font_family == b.font_family
+        && a.font_style == b.font_style
+        && near(a.size * ka, b.size * kb)
+        && near(a.effective_leading() * ka, b.effective_leading() * kb)
+        && near(a.baseline_shift * ka, b.baseline_shift * kb)
+        && near(a.tracking, b.tracking)
+        && near(a.h_scale, b.h_scale)
+        && near(a.v_scale, b.v_scale)
+        && near(a.rotation, b.rotation)
+        && near(a.aki_left, b.aki_left)
+        && near(a.aki_right, b.aki_right)
+        && a.tate_chu_yoko == b.tate_chu_yoko
+        && a.standard_vertical_roman == b.standard_vertical_roman
+        && a.kerning == b.kerning
+        && a.optical_kerning == b.optical_kerning
+        && a.underline == b.underline
+        && a.strikethrough == b.strikethrough
+        && a.small_caps == b.small_caps
+        && a.all_caps == b.all_caps
+        && a.position == b.position
+        && same_fill(paint(&a.fill), paint(&b.fill))
+        && a.has_stroke() == b.has_stroke()
+        && (!a.has_stroke()
+            || (same_fill(paint(&a.stroke), paint(&b.stroke))
+                && near(a.stroke_width * ka, b.stroke_width * kb)
+                && a.stroke_cap == b.stroke_cap
+                && a.stroke_join == b.stroke_join
+                && near(a.stroke_miter_limit, b.stroke_miter_limit)
+                && a.overprint_stroke == b.overprint_stroke
+                && same_dashes((a.stroke_dash.as_ref(), ka), (b.stroke_dash.as_ref(), kb))))
+}
+
+/// Are two strokes, each at the scale it is drawn at, dashed alike?
+fn same_dashes((a, ka): (Option<&Dash>, f64), (b, kb): (Option<&Dash>, f64)) -> bool {
+    let near = |x: f64, y: f64| (x * ka - y * kb).abs() <= TYPE_TOLERANCE;
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.pattern.len() == b.pattern.len()
+                && a.pattern.iter().zip(&b.pattern).all(|(x, y)| near(*x, *y))
+                && near(a.offset, b.offset)
+                && a.align_corners == b.align_corners
+        }
+        (a, b) => a.is_none() && b.is_none(),
+    }
 }
 
 /// How the check compares an object's turn.
@@ -390,6 +1052,8 @@ fn outline(n: &Node) -> Outline {
                     add(c, depth + 1, Some(f), w);
                 }
             }
+            // Type is compared by its characters ([`same_type`]).
+            NodeKind::Text(_) => {}
             _ => w.size_only = true,
         }
     }
@@ -439,14 +1103,19 @@ fn fill(n: &Node) -> Fill {
         .items
         .iter()
         .find_map(|i| match i {
-            AppearanceItem::Fill(f) => Some(match &f.paint {
-                Paint::None => Fill::None,
-                Paint::Solid { color, .. } => Fill::Solid(Color::to_rgb(color)),
-                _ => Fill::Other,
-            }),
+            AppearanceItem::Fill(f) => Some(paint(&f.paint)),
             _ => None,
         })
         .unwrap_or(Fill::None)
+}
+
+/// Paint `p` as the check compares it.
+fn paint(p: &Paint) -> Fill {
+    match p {
+        Paint::None => Fill::None,
+        Paint::Solid { color, .. } => Fill::Solid(Color::to_rgb(color)),
+        _ => Fill::Other,
+    }
 }
 
 /// Do two fills match: both none, or solid colours within the tolerance?
@@ -508,6 +1177,14 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
             _ => true,
         }
     };
+    let type_compared = std::cell::Cell::new(0usize);
+    let same_types = |l: &Drawn, d: &Drawn| {
+        if d.texts.is_empty() {
+            return true;
+        }
+        type_compared.set(type_compared.get().saturating_add(l.type_work).saturating_add(d.type_work));
+        type_compared.get() <= MAX_TYPE_COMPARED && l.texts.iter().zip(&d.texts).all(|(a, b)| same_type(a, b, turned))
+    };
     let mut used = vec![false; laid.len()];
     let mut worst: f64 = 0.0;
     for (k, d) in drawn.iter().enumerate() {
@@ -524,15 +1201,15 @@ fn how_far(laid: &[Node], drawn: &[Drawn], turned: bool) -> Option<f64> {
             .filter(|(_, l)| {
                 #[cfg(any(test, feature = "work-count"))]
                 BLEND_WORK.with(|w| w.set((w.get().0, w.get().1.saturating_add(1))));
-                (l.centre - c).hypot() <= PLACE_TOLERANCE && same_fill(l.fill, f)
+                (l.centre - c).hypot() <= PLACE_TOLERANCE && same_fill(l.fill, f) && l.texts.len() == d.texts.len()
             });
-        let (i, near) = if turned && compare {
-            // Outlines are tried nearest first, so that steps crowded in one place don't spend the
-            // outline comparisons on candidates farther off.
+        let (i, near) = if (turned && compare) || !d.texts.is_empty() {
+            // Outlines and type are tried nearest first, so that steps crowded in one place don't
+            // spend the comparisons on candidates farther off.
             let mut nearest: Vec<(usize, f64)> =
-                candidates.filter(|(_, l)| close(l.size, d.size)).map(|(i, l)| (i, (l.centre - c).hypot())).collect();
+                candidates.filter(|(_, l)| !turned || close(l.size, d.size)).map(|(i, l)| (i, (l.centre - c).hypot())).collect();
             nearest.sort_by(|a, b| a.1.total_cmp(&b.1));
-            nearest.into_iter().find(|(i, _)| laid.get(*i).is_some_and(|l| same_turn(l, d, true)))?
+            nearest.into_iter().find(|(i, _)| laid.get(*i).is_some_and(|l| same_types(l, d) && same_turn(l, d, compare)))?
         } else {
             candidates.filter(|(_, l)| same_turn(l, d, false)).map(|(i, l)| (i, (l.centre - c).hypot())).min_by(|a, b| a.1.total_cmp(&b.1))?
         };
@@ -651,6 +1328,371 @@ mod tests {
         let mut budget = 10;
         assert!(live_blend(&edit, &drawn, &nine, &roles, &mut budget).is_none());
         assert_eq!(budget, 10, "a spacing that lays out nine steps where three are drawn takes nothing");
+    }
+
+    /// [`two_keys`] with its keys and steps as point type "Word", and one step reading `odd`.
+    fn two_type_keys(odd: &str) -> (Node, Node, Roles) {
+        let typed = |n: &mut Node, text: &str| {
+            let NodeKind::Group { children, .. } = &mut n.kind else { panic!("a group") };
+            for (i, c) in children.iter_mut().enumerate().filter(|(_, c)| c.id != NodeId(3)) {
+                let at = c.geometric_bounds().map(|b| b.center()).unwrap_or_default();
+                let mut t = TextObject::point(at, if i == 2 { text } else { "Word" }, CharStyle::default());
+                crate::import::file_fonts::remeasure(&mut t);
+                *c = Arc::new(Node::new(c.id, NodeKind::Text(Box::new(t))));
+            }
+        };
+        let (mut edit, mut drawn, mut roles) = two_keys();
+        typed(&mut edit, "Word");
+        typed(&mut drawn, odd);
+        // The spine goes: type's centers lie beside the squares' ones.
+        if let NodeKind::Group { children, .. } = &mut edit.kind {
+            children.truncate(2);
+        }
+        roles.remove(&NodeId(3));
+        (edit, drawn, roles)
+    }
+
+    /// A blend of type is made live when its drawn steps hold the same type, and keeps them when
+    /// one of them reads otherwise. Its type counts against the budget: "Word" as 1.14 objects
+    /// (one text object, one run and four bytes), in two layouts of five and in the five drawn.
+    #[test]
+    fn a_blend_of_type_is_checked_by_its_characters_and_counts_them() {
+        let steps = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        let (edit, drawn, roles) = two_type_keys("Word");
+        let mut budget = 18;
+        let Some(NodeKind::Blend { children, .. }) = live_blend(&edit, &drawn, &steps, &roles, &mut budget) else { panic!("a live blend") };
+        assert_eq!((children.len(), children.iter().filter(|k| holds_type(k)).count(), budget), (2, 2, 0));
+        let mut budget = 17;
+        assert!(live_blend(&edit, &drawn, &steps, &roles, &mut budget).is_none(), "the characters count");
+        let (edit, drawn, roles) = two_type_keys("Drow");
+        assert!(live_blend(&edit, &drawn, &steps, &roles, &mut 1000).is_none(), "a step of other characters");
+        let (edit, mut drawn, roles) = two_type_keys("Word");
+        let step = drawn.children_mut().and_then(|c| c.get_mut(2)).map(Arc::make_mut).unwrap();
+        let NodeKind::Text(t) = &mut step.kind else { panic!("type") };
+        t.runs[0].style.underline = true;
+        assert!(live_blend(&edit, &drawn, &steps, &roles, &mut 1000).is_none(), "an underlined step");
+    }
+
+    /// A blend of type keeps its drawn steps when one of them is turned as neither orientation lays it
+    /// out, though every step lies in its place.
+    #[test]
+    fn a_blend_of_type_with_a_step_turned_otherwise_keeps_its_steps() {
+        let steps = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: Some(BlendOrientation::AlignToPath) };
+        let (edit, mut drawn, roles) = two_type_keys("Word");
+        assert!(live_blend(&edit, &drawn, &steps, &roles, &mut 1000).is_some());
+        let step = drawn.children_mut().and_then(|c| c.get_mut(2)).map(Arc::make_mut).unwrap();
+        let at = centre(step).unwrap();
+        let NodeKind::Text(t) = &mut step.kind else { panic!("type") };
+        t.xf = kurbo::Affine::rotate_about(std::f64::consts::PI, at) * t.xf;
+        assert!((centre(step).unwrap() - at).hypot() < 1e-6, "the turned step stays in its place");
+        assert!(live_blend(&edit, &drawn, &steps, &roles, &mut 1000).is_none());
+    }
+
+    /// Rainbow type on a path is turned alike whether its path or its matrix holds the turn, and not
+    /// alike when only one of the two is turned; the other effects keep the axes of the type's own
+    /// space, so there the matrix counts.
+    #[test]
+    fn type_on_a_path_is_turned_as_its_path_lies() {
+        let on = |from: Point, to: Point, xf: kurbo::Affine, effect: PathEffect| {
+            let mut t = TextObject::point(Point::ZERO, "Word", CharStyle::default());
+            t.kind = TextKind::OnPath { path: PathData::single(SubPath::polyline(&[from, to], false)), start: 0.0, end: None };
+            (t.xf, t.path_effect) = (xf, effect);
+            t
+        };
+        let (a, b, middle) = (Point::new(0.0, 0.0), Point::new(100.0, 0.0), Point::new(50.0, 0.0));
+        let turn = kurbo::Affine::rotate_about(0.5, middle);
+        for (effect, alike) in [(PathEffect::Rainbow, true), (PathEffect::Skew, false)] {
+            let in_matrix = on(a, b, turn, effect);
+            let in_path = on(turn * a, turn * b, kurbo::Affine::IDENTITY, effect);
+            let level = on(a, b, kurbo::Affine::IDENTITY, effect);
+            assert_eq!(same_type(&in_matrix, &in_path, true), alike, "{effect:?}");
+            assert!(!same_type(&in_matrix, &level, true), "{effect:?}");
+            assert!(same_type(&in_matrix, &level, false), "{effect:?}");
+        }
+    }
+
+    /// Type whose paragraphs, Area Type Options or frame lay its lines out otherwise isn't the same,
+    /// though its characters are; the name of a paragraph style doesn't count, and lengths count at
+    /// the scale they are drawn at.
+    #[test]
+    fn type_whose_lines_are_laid_out_otherwise_is_not_the_same() {
+        type Change = fn(&mut TextObject);
+        let area = |change: Change| {
+            let mut t = TextObject::point(Point::ZERO, "One word\nand more", CharStyle::default());
+            t.xf = kurbo::Affine::IDENTITY;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)) };
+            t.para.left_indent = 10.0;
+            change(&mut t);
+            t
+        };
+        let plain = area(|_| {});
+        let changes: [(&str, bool, Change); 14] = [
+            ("nothing", true, |_| {}),
+            ("the gutter of one column", true, |t| t.area.gutter = 30.0),
+            ("the paint of the frame", false, |t| {
+                let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+                t.type_path_paint = Some(Box::new(vectorcraft_doc::Appearance::basic(red, Paint::None, 1.0)));
+            }),
+            ("Insert Aki", false, |t| t.runs[0].style.aki_left = 250.0),
+            ("a dashed stroke", false, |t| stroke_type(t, Some(3.0))),
+            ("a stroke", false, |t| stroke_type(t, None)),
+            ("the name of the paragraph style", true, |t| t.para.style_name = Some("Body".into())),
+            ("a left indent", false, |t| t.para.left_indent = 40.0),
+            ("the space after", false, |t| t.para.space_after = 6.0),
+            ("the second paragraph", false, |t| t.edit_paras(Some(1..2), |p| p.first_line_indent = 12.0)),
+            ("a tab stop", false, |t| t.para.tabs = vec![tab(36.0)]),
+            ("the inset", false, |t| t.area.inset = 5.0),
+            ("the columns", false, |t| t.area.columns = 2),
+            ("the frame", false, |t| {
+                t.kind = TextKind::Area { frame: craft_geom::shapes::ellipse(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)) };
+            }),
+        ];
+        for (what, alike, change) in changes {
+            assert_eq!(same_type(&plain, &area(change), true), alike, "{what}");
+            assert_eq!(same_type(&area(change), &plain, true), alike, "{what}, the other way");
+        }
+        let dashes = [Some(3.0), Some(9.0), None].map(|dash| {
+            let mut t = plain.clone();
+            stroke_type(&mut t, dash);
+            t
+        });
+        assert_eq!([0, 1, 2].map(|i| same_type(&dashes[0], &dashes[i], true)), [true, false, false], "the dashes");
+        let columns = [18.0, 30.0].map(|gutter| {
+            let mut t = plain.clone();
+            (t.area.columns, t.area.gutter) = (2, gutter);
+            t
+        });
+        assert_eq!([0, 1].map(|i| same_type(&columns[0], &columns[i], true)), [true, false], "the gutter of two columns");
+        let mut half = area(|t| {
+            t.para.left_indent = 5.0;
+            t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 25.0)) };
+        });
+        half.xf = kurbo::Affine::scale(2.0);
+        for r in &mut half.runs {
+            r.style.size /= 2.0;
+        }
+        assert_eq!(half.runs[0].style.leading, plain.runs[0].style.leading, "leading follows the size");
+        assert!(same_type(&plain, &half, true), "half the lengths at twice the scale");
+    }
+
+    /// Give the characters of `t` a 1 pt blue stroke, with dashes of `dash` pt.
+    fn stroke_type(t: &mut TextObject, dash: Option<f64>) {
+        let style = &mut t.runs[0].style;
+        (style.stroke, style.stroke_width) = (Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 1.0);
+        style.stroke_dash = dash.map(|dash| Dash { pattern: vec![dash], offset: 0.0, align_corners: false });
+    }
+
+    /// Type is read with the scale of its matrix in every length, those of its paragraphs, its Area
+    /// Type Options and its spacing on a path included.
+    #[test]
+    fn the_scale_of_type_goes_into_all_its_lengths() {
+        let mut t = TextObject::point(Point::ZERO, "Word", CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 50.0)) };
+        t.xf = kurbo::Affine::scale(2.0);
+        (t.para.left_indent, t.para.space_after, t.para.tabs) = (5.0, 3.0, vec![tab(36.0)]);
+        (t.area.gutter, t.path_spacing) = (18.0, 4.0);
+        let size = t.runs[0].style.size;
+        let read = type_as_read(&Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t)))));
+        let NodeKind::Text(t) = &read.kind else { panic!("type") };
+        assert_eq!(t.xf, kurbo::Affine::IDENTITY);
+        assert!((t.runs[0].style.size - 2.0 * size).abs() < 1e-9);
+        let lengths = [t.para.left_indent, t.para.space_after, t.para.tabs[0].position, t.area.gutter, t.path_spacing];
+        for (got, want) in lengths.into_iter().zip([10.0, 6.0, 72.0, 36.0, 8.0]) {
+            assert!((got - want).abs() < 1e-9, "{got} for {want}");
+        }
+    }
+
+    /// A left tab stop at `position`.
+    fn tab(position: f64) -> vectorcraft_doc::TabStop {
+        vectorcraft_doc::TabStop { position, align: Default::default(), leader: String::new(), align_on: '.' }
+    }
+
+    /// The paragraph styles a text object keeps count, and the tab stops of each.
+    #[test]
+    fn paragraph_styles_and_their_tab_stops_count() {
+        let mut t = TextObject::point(Point::ZERO, "a\nb\nc", CharStyle::default());
+        let plain = text_work(&t);
+        t.para.tabs = vec![tab(10.0); 7];
+        assert_eq!(text_work(&t), plain + 7 * TAB_WORK, "one style for all");
+        t.edit_paras(Some(1..2), |p| p.tabs.truncate(2));
+        assert_eq!(t.paras.len(), 3);
+        assert_eq!(text_work(&t), plain + 3 * PARAGRAPH_WORK + (7 + 7 + 2 + 7) * TAB_WORK);
+    }
+
+    /// Point type `text` in the default style.
+    fn words(id: u64, text: &str) -> Arc<Node> {
+        Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 50.0), text, CharStyle::default())))))
+    }
+
+    /// Every text object in a key counts, empty ones too, in every step and both orientations, before
+    /// any of them is laid out or measured: two keys of 200 empty text objects drawn as five
+    /// squares count as 2,201 objects, and with a budget of one less nothing is laid out.
+    #[test]
+    fn keys_of_many_empty_text_objects_are_counted_before_they_are_laid_out() {
+        let (mut edit, drawn, mut roles) = two_keys();
+        if let NodeKind::Group { children, .. } = &mut edit.kind {
+            children.truncate(2);
+            for (key, id) in children.iter_mut().zip([1u64, 2]) {
+                *key = Arc::new(Node::group(NodeId(id), (0..200).map(|i| words(1_000 * id + i, "")).collect()));
+            }
+        }
+        roles.remove(&NodeId(3));
+        let children = |n: &Node| n.children().cloned().unwrap_or_default();
+        assert_eq!(blend_cost(&children(&edit), &children(&drawn), 2_201), Some(2_201));
+        let steps = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+        let before = (blend_work(), TYPE_MEASURED.get());
+        let mut budget = 2_200;
+        assert!(live_blend(&edit, &drawn, &steps, &roles, &mut budget).is_none());
+        assert_eq!((budget, blend_work(), TYPE_MEASURED.get()), (2_200, before.0, before.1), "nothing is laid out or measured");
+    }
+
+    /// An object of a blend without type counts as one however many anchors it has, twice.
+    #[test]
+    fn a_blend_of_paths_counts_its_objects_alone() {
+        let points: Vec<Point> = (0..10_000u32).map(|i| Point::new(f64::from(i), f64::from(i % 7))).collect();
+        let path = |id: u64| Arc::new(Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, false)), Default::default()));
+        let (keys, drawn) = ([path(1), path(2)], [3, 4, 5, 6, 7].map(path));
+        assert_eq!((blend_cost(&keys, &drawn, 10), blend_cost(&keys, &drawn, 9)), (Some(10), None));
+    }
+
+    /// A step counts as at least as much as it holds, whatever its keys pair: groups of as many
+    /// members, one member of long type shared by ten, a square against a group with type, and
+    /// groups in groups. The member shared by ten counts ten times.
+    #[test]
+    fn a_step_counts_as_all_that_it_draws() {
+        let square = |id: u64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(100.0, 40.0, 120.0, 60.0));
+            Arc::new(Node::path(NodeId(id), path, Default::default()))
+        };
+        let group = |id: u64, members: Vec<Arc<Node>>| Arc::new(Node::group(NodeId(id), members));
+        let long = "W".repeat(100);
+        let short = |from: u64, n: u64| (from..from + n).map(|id| words(id, "A")).collect::<Vec<_>>();
+        let shared = [group(1, short(100, 10)), group(2, vec![words(200, &long)])];
+        assert_eq!(step_work(&shared[0], &shared[1]), MEMBER_WORK + 10 * (OBJECT_WORK + RUN_WORK + 100 * BYTE_WORK));
+        let pairs = [
+            shared,
+            [group(1, short(100, 3)), group(2, vec![words(200, &long), square(201), words(202, "")])],
+            [group(1, vec![words(100, &long), square(101)]), square(2)],
+            [words(1, &long), square(2)],
+            [group(1, vec![group(10, short(100, 4)), square(11)]), group(2, vec![group(20, vec![words(200, &long)]), words(21, "A")])],
+        ];
+        for (i, [a, b]) in pairs.into_iter().enumerate() {
+            let counted = step_work(&a, &b);
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(4), ..BlendSpec::default() };
+            let laid = blend_expand(&[a, b], &spec);
+            assert_eq!(laid.len(), 6, "pair {i}");
+            for (j, n) in laid.iter().enumerate() {
+                assert!(object_work(n) <= counted, "pair {i}, object {j}: {} of {counted}", object_work(n));
+            }
+        }
+    }
+
+    /// A blend that waited for its type takes the place of its drawn steps, under their id and
+    /// name, when they agree; when they don't, the steps stay. Its own hidden art goes either way,
+    /// and so do the bindings of its key objects.
+    #[test]
+    fn a_waiting_blend_settles_without_its_own_art() {
+        for (odd, live) in [("Word", true), ("Drow", false)] {
+            let (mut edit, mut drawn, roles) = two_type_keys(odd);
+            edit.visible = false;
+            drawn.name = Some("Words".into());
+            let mut doc = Document::new(200.0, 100.0);
+            let layer = doc.layers[0].id;
+            // The parts' ids are past those the document gave out.
+            let [edit, drawn] = [edit, drawn].map(|n| doc.insert(Some(layer), usize::MAX, n).map(|_| ()));
+            assert_eq!((edit.is_ok(), drawn.is_ok()), (true, true));
+            doc.variables.bindings.insert(NodeId(1), Default::default());
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
+            let kept = TypedBlends { blends: vec![waiting], budget: 1000 }.settle(&mut doc, Some);
+            assert_eq!(kept, usize::from(!live), "{odd}");
+            let art = doc.layers[0].children().cloned().unwrap_or_default();
+            let [only] = art.as_slice() else { panic!("{odd}: {art:#?}") };
+            assert_eq!((only.id, only.name.as_deref(), only.visible), (NodeId(11), Some("Words"), true), "{odd}");
+            assert_eq!(matches!(only.kind, NodeKind::Blend { .. }), live, "{odd}");
+            assert_eq!(doc.variables.bindings.contains_key(&NodeId(1)), live, "{odd}");
+        }
+    }
+
+    /// A waiting blend keeps its drawn steps, without its own art, where area type wraps around it (its
+    /// steps, or a group round them, have text wrap options), and when it is to stay as drawn. Text
+    /// wrap options without area type leave it live.
+    #[test]
+    fn a_waiting_blend_that_area_type_wraps_around_keeps_its_steps() {
+        for (wrap, area, as_drawn, live) in
+            [(true, true, false, false), (true, false, false, true), (false, true, false, true), (false, false, true, false)]
+        {
+            for in_group in [false, true] {
+                let what = format!("wrap {wrap}, area type {area}, as drawn {as_drawn}, in a group {in_group}");
+                let (edit, mut drawn, roles) = two_type_keys("Word");
+                let options = wrap.then(Default::default);
+                if !in_group {
+                    drawn.extras_mut().wrap = options;
+                }
+                let mut doc = Document::new(200.0, 100.0);
+                let layer = doc.layers[0].id;
+                if area {
+                    let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+                    t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0)) };
+                    doc.insert(Some(layer), usize::MAX, Node::new(NodeId(40), NodeKind::Text(Box::new(t)))).unwrap();
+                }
+                let mut art = vec![edit, drawn];
+                if in_group {
+                    let mut group = Node::group(NodeId(41), art.into_iter().map(Arc::new).collect());
+                    group.extras_mut().wrap = options;
+                    art = vec![group];
+                }
+                for n in art {
+                    doc.insert(Some(layer), usize::MAX, n).unwrap();
+                }
+                let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+                let waiting = TypedBlend { edit: NodeId(10), drawn: NodeId(11), record, roles, slots: vec![NodeId(1), NodeId(2)] };
+                let waiting = TypedBlends { blends: vec![waiting], budget: 1000 };
+                let waiting = if as_drawn { waiting.left_as_drawn() } else { waiting };
+                assert_eq!(waiting.settle(&mut doc, Some), usize::from(!live), "{what}");
+                assert!(doc.node(NodeId(10)).is_none(), "{what}");
+                assert_eq!(doc.node(NodeId(11)).map(|n| matches!(n.kind, NodeKind::Blend { .. })), Some(live), "{what}");
+            }
+        }
+    }
+
+    /// The ids of the own art of blends that keep their steps leave the text threads and bindings,
+    /// each entry of which is looked at once for all the blends together.
+    #[test]
+    fn threads_and_bindings_are_looked_at_once_for_all_blends() {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let mut blends = vec![];
+        for base in (1..=8u64).map(|i| 1_000 * i) {
+            let (edit, drawn, roles) = two_type_keys("Drow");
+            let [edit, drawn] = [edit, drawn].map(|mut n| {
+                n.id.0 += base;
+                for c in n.children_mut().into_iter().flatten() {
+                    Arc::make_mut(c).id.0 += base;
+                }
+                doc.insert(Some(layer), usize::MAX, n).unwrap()
+            });
+            let roles = roles.into_iter().map(|(id, role)| (NodeId(id.0 + base), role)).collect();
+            let record = Record { ids: vec!["A".into(), "B".into()], spacing: None, orientation: None };
+            blends.push(TypedBlend { edit, drawn, record, roles, slots: vec![NodeId(base + 1), NodeId(base + 2)] });
+            doc.variables.bindings.insert(NodeId(base + 1), Default::default());
+        }
+        for i in 0..20 {
+            doc.text_threads.push(vec![NodeId(50_000 + 2 * i), NodeId(50_001 + 2 * i)]);
+            doc.variables.bindings.insert(NodeId(60_000 + i), Default::default());
+        }
+        let others = doc.text_threads.clone();
+        // A key object threaded with one frame elsewhere, and one threaded with two.
+        doc.text_threads.push(vec![NodeId(1_001), NodeId(70_000)]);
+        doc.text_threads.push(vec![NodeId(2_001), NodeId(70_001), NodeId(70_002)]);
+        let entries = doc.text_threads.iter().map(Vec::len).sum::<usize>() + doc.variables.bindings.len();
+        assert_eq!(entries, 73);
+        let before = FORGET_LOOKUPS.get();
+        assert_eq!(TypedBlends { blends, budget: 1_000 }.settle(&mut doc, Some), 8);
+        assert_eq!(FORGET_LOOKUPS.get() - before, entries);
+        assert_eq!(doc.layers[0].children().map(Vec::len), Some(8), "the drawn steps alone");
+        assert_eq!(doc.text_threads, [others, vec![vec![NodeId(70_001), NodeId(70_002)]]].concat());
+        assert_eq!(doc.variables.bindings.keys().map(|id| id.0).collect::<Vec<_>>(), (60_000..60_020).collect::<Vec<u64>>());
     }
 
     /// A distance longer than the keys are apart lays out no steps: a blend drawn as its two keys

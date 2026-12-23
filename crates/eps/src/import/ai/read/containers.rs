@@ -693,7 +693,8 @@ impl<'a> Reader<'a> {
         self.container_undo = None;
         // An `Xy` right after the layer's last mesh or blend, then `LB`: the layer's, not theirs.
         if let (Some(_), Some(before)) = (state, self.mesh_undo.take())
-            && let Some(mesh) = f.children.last_mut().filter(|n| matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. }))
+            && let Some(mesh) =
+                f.children.last_mut().filter(|n| matches!(n.kind, NodeKind::Mesh(_) | NodeKind::Blend { .. }) || self.waits_as_blend(n.id))
         {
             (mesh.opacity, mesh.blend, mesh.isolate, mesh.knockout, mesh.knockout_shape) = before;
         }
@@ -1156,15 +1157,21 @@ impl<'a> Reader<'a> {
             return false;
         }
         let mut slots = vec![];
+        let mut kept_steps = 0;
         if let Some(f) = self.frames.last_mut()
-            && let Some(group) = f.children.pop()
+            && let Some(mut group) = f.children.pop()
         {
+            // The type of a blend among the contents stays with them, as the type of its steps.
+            kept_steps = drop_waiting_blends(&mut group, &mut self.typed_blends);
             envelope_text_slots(&group, &mut slots);
             for mut slot in slots {
                 slot.visible = false;
                 f.children.push(slot);
             }
             self.envelope_art = Some(group);
+        }
+        for _ in 0..kept_steps {
+            self.warn(crate::import::ai::blend::DRAWN);
         }
         self.hidden_ids.remove(&id);
         self.after_object = false;
@@ -1188,9 +1195,15 @@ impl<'a> Reader<'a> {
     /// A blend's record read: the blend's own art (the group of its key objects and spine, on `%_`
     /// lines) and its drawn steps (the group after it) become one live blend, or, where they can't,
     /// the drawn steps stay, without the blend's own art drawn over them (see [`super::blend`]).
+    /// A blend whose key objects hold type waits for the type ([`Self::wait_for_key_type`]).
     pub(super) fn end_blend(&mut self) {
         let Some((_, hex)) = self.blend_record.take() else { return };
-        let record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
+        let mut record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
+        if self.wait_for_key_type(&mut record) {
+            // The state block that follows is the drawn steps', which the live blend takes over.
+            self.after_object = true;
+            return;
+        }
         let roles = &self.blend_roles;
         let Some(f) = self.frames.last_mut() else { return };
         // Text of an older format version with no art is neither: it leaves the document.
@@ -1209,8 +1222,13 @@ impl<'a> Reader<'a> {
             self.warn(crate::import::ai::blend::DRAWN);
             return;
         }
+        // Type that isn't waited for can't be compared: the drawn steps stay, with theirs.
+        let mut slots = vec![];
+        envelope_text_slots(edit, &mut slots);
+        envelope_text_slots(steps, &mut slots);
         let mut budget = self.blend_budget;
-        let live = record.and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
+        let live =
+            record.filter(|_| slots.is_empty()).and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
         self.blend_budget = budget;
         let mut steps = f.children.remove(drawn);
         f.children.remove(at);
@@ -1233,6 +1251,89 @@ impl<'a> Reader<'a> {
         }
         // The blend's own state block follows its record, as a group's follows its end.
         self.after_object = true;
+    }
+
+    /// The blend whose record was just read waits for the text document's type when its key objects
+    /// hold text slots ([`crate::import::ai::blend::TypedBlend`]): its own art stays, hidden, before
+    /// its drawn steps, and its record is taken. It waits on a layer, outside opacity masks, compound
+    /// paths, wraparound text and dictionaries, when it holds no other blend that waits and no object
+    /// the reader couldn't read, and while no more wait than the limits allow. Whether it waits.
+    fn wait_for_key_type(&mut self, record: &mut Option<crate::import::ai::blend::Record>) -> bool {
+        use crate::import::ai::blend::{MAX_KEY_SLOTS, MAX_TYPED_BLENDS, TypedBlend};
+        let on_layer = self.frames.iter().all(|f| matches!(f.kind, Kind::Layer(_) | Kind::Group | Kind::Clip))
+            && self.frames.iter().any(|f| matches!(f.kind, Kind::Layer(_)))
+            && self.symbol.is_none()
+            && self.pattern.is_none()
+            && self.graph.is_none();
+        let Some(f) = self.frames.last_mut() else { return false };
+        let before = |end: usize| f.children.get(..end).and_then(|c| last_kept(c, &self.legacy_left_out));
+        let Some(drawn) = before(f.children.len()) else { return false };
+        let Some(at) = before(drawn) else { return false };
+        // Without art of the blend's own before its steps, the objects there aren't its.
+        let own_art = |n: &Node| n.children().is_some_and(|c| c.iter().any(|k| self.blend_roles.contains_key(&k.id)));
+        if !f.children.get(at).is_some_and(own_art) {
+            return false;
+        }
+        // A blend in this one's art is part of what this one draws: it keeps its drawn steps.
+        let mut nested = 0;
+        for i in [at, drawn] {
+            if let Some(n) = f.children.get_mut(i) {
+                nested += drop_waiting_blends(n, &mut self.typed_blends);
+            }
+        }
+        let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return false };
+        let roles: HashMap<_, _> = edit.children().into_iter().flatten().filter_map(|c| Some((c.id, self.blend_roles.get(&c.id)?.clone()))).collect();
+        let mut slots = vec![];
+        envelope_text_slots(edit, &mut slots);
+        let slots: Vec<NodeId> = slots.into_iter().map(|s| s.id).collect();
+        let waiting = self.typed_blends.iter().map(|b| b.slots.len()).sum::<usize>();
+        let waits = on_layer
+            && nested == 0
+            && !roles.is_empty()
+            && !slots.is_empty()
+            && matches!(edit.kind, NodeKind::Group { clip: false, .. })
+            && matches!(steps.kind, NodeKind::Group { clip: false, .. })
+            && self.typed_blends.len() < MAX_TYPED_BLENDS
+            && waiting.saturating_add(slots.len()) <= MAX_KEY_SLOTS
+            && {
+                let mut ids = HashSet::new();
+                node_ids(edit, &mut ids);
+                node_ids(steps, &mut ids);
+                !self.unread.iter().any(|(id, _)| ids.contains(id))
+            };
+        let (edit, drawn) = (edit.id, steps.id);
+        if waits
+            && let Some(record) = record.take()
+            && let Some(own) = f.children.get_mut(at)
+        {
+            own.visible = false;
+            self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots });
+            return true;
+        }
+        for _ in 0..nested {
+            self.warn(crate::import::ai::blend::DRAWN);
+        }
+        false
+    }
+
+    /// The object read last, on `%_` lines before the marker of its style, no longer waits as a blend
+    /// for its type and keeps its drawn steps.
+    pub(super) fn drop_styled_waiting_blend(&mut self) {
+        let Some(id) = self.frames.last().and_then(|f| f.children.last()).map(|n| n.id) else { return };
+        if !self.hidden_ids.contains(&id) || !self.waits_as_blend(id) {
+            return;
+        }
+        if let Some(blend) = self.typed_blends.pop()
+            && let Some(f) = self.frames.last_mut()
+        {
+            f.children.retain(|n| n.id != blend.edit);
+            self.warn(crate::import::ai::blend::DRAWN);
+        }
+    }
+
+    /// Is `id` the drawn steps of the blend that was last to wait for its type?
+    pub(super) fn waits_as_blend(&self, id: NodeId) -> bool {
+        self.typed_blends.last().is_some_and(|b| b.drawn == id)
     }
 
     /// An envelope's plugin `XP`: the envelope whose dictionary was read last in this container
@@ -1405,6 +1506,30 @@ fn look_of(n: &Node) -> (f32, BlendMode, bool, bool) {
 fn is_type_slot(n: &Node) -> bool {
     let name = n.name.as_deref();
     slot_of(name).is_some() && !super::is_look_slot(name)
+}
+
+/// The ids of `n` and everything in it, into `ids`.
+fn node_ids(n: &Node, ids: &mut HashSet<NodeId>) {
+    ids.insert(n.id);
+    for c in n.children().into_iter().flatten() {
+        node_ids(c, ids);
+    }
+}
+
+/// The blends in `n` that wait for their type no longer do and keep their drawn steps: their own
+/// art goes. Returns how many there were.
+fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import::ai::blend::TypedBlend>) -> usize {
+    if waiting.is_empty() {
+        return 0;
+    }
+    let mut ids = HashSet::new();
+    node_ids(n, &mut ids);
+    let gone: HashSet<NodeId> = waiting.iter().filter(|b| ids.contains(&b.drawn)).map(|b| b.edit).collect();
+    if !gone.is_empty() {
+        waiting.retain(|b| !gone.contains(&b.edit));
+        crate::import::ai::blend::take_out(n, &gone, &mut HashMap::new());
+    }
+    gone.len()
 }
 
 /// Does `node` hold a text slot?

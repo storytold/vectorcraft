@@ -496,6 +496,7 @@ pub(super) fn build_weighing(
         bindings,
         bindings_skipped,
         warped_type,
+        typed_blends,
         mixed_inks,
         mut warnings,
     } = *structure;
@@ -630,6 +631,8 @@ pub(super) fn build_weighing(
     }
     let mut infos = vec![];
     collect_slots(&doc.layers, true, &mut infos);
+    let of_keys = typed_blends.slots();
+    infos.iter_mut().for_each(|i| i.key = of_keys.contains(&i.id));
     super::slots::limit_look_slots(&mut doc.layers, &mut infos, shown.len(), outlined);
     place_frames(&mut infos, &slot_frames, text.frames(data), to_doc);
     let in_symbols = symbols_hold_type(&doc);
@@ -643,6 +646,7 @@ pub(super) fn build_weighing(
     // Match shown page text to symbol instances when no layer slot shows. Match hidden page text
     // to instances when the layers have no slots.
     let none_shown = !infos.iter().any(|i| i.shown);
+    let no_slots = infos.iter().all(|i| i.key);
     // Each story is read once, however many text objects name it.
     let mut read = StoryReads::of(texts);
     let mut derived = None;
@@ -652,7 +656,7 @@ pub(super) fn build_weighing(
         &mut read,
         (&slot_frames, center),
         &slot_names,
-        [(&mut shown, none_shown), (&mut hidden, infos.is_empty())],
+        [(&mut shown, none_shown), (&mut hidden, no_slots)],
         &mut page_fonts,
         &mut warnings,
     )?;
@@ -661,15 +665,13 @@ pub(super) fn build_weighing(
     let unread_type = take_unread_type(&doc, frame.as_ref(), &unread, &unread_elsewhere, &mut shown);
     // The page's type that needs no text object of the layers: the layers' own legacy text, or
     // placed files that show it.
-    let as_outlines = page_type_elsewhere(infos.is_empty(), none_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
+    let as_outlines = page_type_elsewhere(no_slots, none_shown, &mut shown, &mut hidden, &doc, &placed_elsewhere)?;
     take_type_proportions(&mut doc.setup, texts);
-    // The stories' sizes are held to the limit before any is decoded.
-    if read.size_of_all(&infos).saturating_add(symbol_text) > MAX_TEXT {
-        return Err("it has too much text".into());
-    }
-    let stories = read.stories(&infos);
     let template = center;
     let mut notes = warnings;
+    // The stories' sizes are held to the limit before any is decoded.
+    let typed_blends = slots_within_limits(typed_blends, &mut doc, &mut infos, &mut read, (symbol_text, shown.len()), &mut notes)?;
+    let stories = read.stories(&infos);
     let made = page_fonts.make(&mut doc, &infos, &stories, (template, to_doc), &mut notes);
     // The page's type that shows outside placed files and visible symbol instances' type.
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
@@ -689,6 +691,9 @@ pub(super) fn build_weighing(
     };
     let short = content.iter().filter(|c| matches!(c, Content::Page(p) if p.iter().any(next_to_missing))).count();
     let framed = place_frame_paint(&mut doc, &infos, &mut content, &type_clips, &mut notes);
+    // The text slots of blends' key objects that aren't merged away. One left without type isn't
+    // counted as text left out: its blend keeps the steps that are drawn.
+    let key_slots: Vec<NodeId> = infos.iter().zip(&content).filter(|(i, c)| i.key && !matches!(c, Content::Merged)).map(|(i, _)| i.id).collect();
     let mut empty = 0;
     let mut layers = std::mem::take(&mut doc.layers);
     let mut made = vec![];
@@ -749,6 +754,7 @@ pub(super) fn build_weighing(
         .map(|(id, art)| (id, vec![art], ai::ENVELOPE_DRAWN))
         .chain(typed.into_iter().map(|(_, id, nodes)| (id, nodes, ai::ENVELOPE_TYPE_DRAWN)))
         .collect();
+    empty = empty.saturating_sub(key_slots.iter().filter(|id| !filled.contains_key(id)).count());
     if empty > 0 {
         notes.push(format!("{empty} {}", if frame.is_some() { TEXT_LEFT_OUT } else { TYPE_LEFT_OUT }));
     }
@@ -830,8 +836,10 @@ pub(super) fn build_weighing(
         }
         None => unmark(&mut doc.layers, true, true, false, &mut vec![]),
     }
+    let typed_blends = blends_left_waiting(typed_blends, &mut doc, &filled, &mut notes);
     doc.limit_depth_noting(&mut notes);
     bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
+    settle_typed_blends(typed_blends, &mut doc, &filled, &mut notes);
     if placed_documents(&mut doc, &placed_pages, &placed_eps) {
         *page_inks = true;
         if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
@@ -869,6 +877,63 @@ pub(super) fn build_weighing(
     keep_copied_page_fonts(&mut doc, visible);
     page_fonts.prune_unused(&mut doc);
     Ok((doc, notes))
+}
+
+/// Make the blends of type of `doc` live where they come out as their drawn steps
+/// ([`ai::TypedBlends::settle`]), which are what was compared with the page, with a note when
+/// one keeps its steps. A key object that is a text slot is the one text object the slot became.
+fn settle_typed_blends(blends: ai::TypedBlends, doc: &mut Document, filled: &std::collections::HashMap<NodeId, Filled>, notes: &mut Vec<String>) {
+    let part_of = |slot: NodeId| match filled.get(&slot) {
+        Some(f) if f.text != f.objects => None,
+        Some(f) => <[NodeId; 1]>::try_from(f.text.as_slice()).ok().map(|[one]| one),
+        None => Some(slot),
+    };
+    if blends.settle(doc, part_of) > 0 && !notes.iter().any(|n| n == ai::BLEND_DRAWN) {
+        notes.push(ai::BLEND_DRAWN.to_string());
+    }
+}
+
+/// The blends of type of `doc` that still wait once the text slots `infos` are held to the limits on
+/// text objects and their text (`symbol_text` bytes of it in symbols, `shown` pieces of the page's
+/// type). Where the slots of the blends' own key objects take them past a limit, the blends keep their
+/// drawn steps and those slots go. An error when the other slots hold too much text.
+fn slots_within_limits(
+    blends: ai::TypedBlends,
+    doc: &mut Document,
+    infos: &mut Vec<SlotInfo>,
+    read: &mut StoryReads,
+    (symbol_text, shown): (usize, usize),
+    notes: &mut Vec<String>,
+) -> Result<ai::TypedBlends, String> {
+    let mut too_much_text = |infos: &[SlotInfo]| read.size_of_all(infos).saturating_add(symbol_text) > MAX_TEXT;
+    let too_many = infos.len().saturating_mul(shown) > MAX_PLACE_PAIRS;
+    let blends = if infos.iter().any(|i| i.key) && (too_many || too_much_text(infos)) {
+        settle_typed_blends(blends.left_as_drawn(), doc, &std::collections::HashMap::new(), notes);
+        infos.retain(|i| !i.key);
+        ai::TypedBlends::default()
+    } else {
+        blends
+    };
+    if too_much_text(infos) {
+        return Err("it has too much text".into());
+    }
+    Ok(blends)
+}
+
+/// The blends of type of `doc` that still wait once it is about to be brought within the depth limit:
+/// all of them, or none when it is too deep. Merging objects would leave a blend's own art, hidden,
+/// among the art round it, so that art leaves first and the blends keep their drawn steps.
+fn blends_left_waiting(
+    blends: ai::TypedBlends,
+    doc: &mut Document,
+    filled: &std::collections::HashMap<NodeId, Filled>,
+    notes: &mut Vec<String>,
+) -> ai::TypedBlends {
+    if blends.is_empty() || !doc.too_deep(None) {
+        return blends;
+    }
+    settle_typed_blends(blends.left_as_drawn(), doc, filled, notes);
+    ai::TypedBlends::default()
 }
 
 /// The note ([`ai::TYPE_STYLE_UNREAD`]) when `doc` holds type of `left`, which lost the drawing of its
@@ -1979,7 +2044,8 @@ fn slot_content(
     // where every made one draws: that has its limits (the slots of type that looks draw are within
     // them, see `build_from`). A file whose text document makes all but a few text objects is
     // matched only with those few (#9176).
-    let open = infos.iter().zip(&made).filter(|(i, m)| i.look.is_none() && m.is_none()).count();
+    // The page draws no type of a blend's key objects.
+    let open = infos.iter().zip(&made).filter(|(i, m)| i.look.is_none() && !i.key && m.is_none()).count();
     let shown = pages[0].len();
     if open > MAX_SLOTS || open.saturating_mul(shown) > MAX_PAIRS || infos.len().saturating_mul(shown) > MAX_PLACE_PAIRS {
         return Err("it has too many text objects".into());
@@ -3396,6 +3462,34 @@ mod candidate_tests {
     use super::*;
 
     use vectorcraft_doc::ImageObject;
+
+    /// The text slots of blends' key objects go where they take the slots past the limit on text or on
+    /// pieces of the page's type, and the other slots stay; those are refused only for their own text.
+    #[test]
+    fn key_slots_past_a_limit_leave_the_other_slots() {
+        let slot = |id: u64, key: bool| SlotInfo {
+            id: NodeId(id),
+            story: u32::try_from(id).ok(),
+            frame: 0,
+            shown: !key,
+            art_path: None,
+            look: None,
+            group: None,
+            key,
+        };
+        let held = |key_text: usize, own_text: usize, pieces: usize| {
+            let (mut doc, mut notes) = (Document::new(100.0, 100.0), vec![]);
+            let mut infos = vec![slot(1, true), slot(2, false)];
+            let mut read = StoryReads::of_sizes(&[(1, key_text), (2, own_text)]);
+            slots_within_limits(ai::TypedBlends::default(), &mut doc, &mut infos, &mut read, (10, pieces), &mut notes)?;
+            Ok::<_, String>(infos.iter().map(|i| i.id.0).collect::<Vec<_>>())
+        };
+        assert_eq!(held(MAX_TEXT - 30, 20, 1), Ok(vec![1, 2]), "within the limits");
+        assert_eq!(held(MAX_TEXT - 29, 20, 1), Ok(vec![2]), "too much text");
+        assert_eq!(held(5, 5, MAX_PLACE_PAIRS / 2), Ok(vec![1, 2]));
+        assert_eq!(held(5, 5, MAX_PLACE_PAIRS / 2 + 1), Ok(vec![2]), "too many pieces of the page's type");
+        assert_eq!(held(5, MAX_TEXT, 1), Err("it has too much text".to_string()), "its own text");
+    }
 
     /// The pages compared stop where their drawings would take more than the pixels allowed.
     #[test]

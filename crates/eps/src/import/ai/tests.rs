@@ -12840,6 +12840,26 @@ fn a_blend_comes_in_as_a_live_blend() {
     assert!(!s.warnings.iter().any(|w| w == super::blend::DRAWN), "{:?}", s.warnings);
 }
 
+/// A blend whose keys are type waits for the text document, but not when a style's marker follows it:
+/// written on `%_` lines after its look, it leaves with its own art when the look stays.
+#[test]
+fn a_styled_blend_of_type_leaves_only_its_look() {
+    let slot = |story: u32| format!("%_/AI11Text :\n%_0 /FreeUndo ,\n%_0 /FrameIndex ,\n%_{story} /StoryIndex ,\n%_;\n");
+    let body = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']))
+        .replacen(&square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), &slot(0), 1)
+        .replacen(&square(100.0, 40.0, 20.0, [0.0, 0.0, 1.0], true), &slot(1), 1);
+    assert_eq!(body.matches("/StoryIndex").count(), 2, "{body}");
+    let hidden: String = body.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+    let look = format!("0 Ae\nu\n{}U\n9 () XW\n", square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], false));
+    let waits = read_ok(&layer(&format!("{look}{hidden}")));
+    assert!(!waits.typed_blends.is_empty(), "{:?}", waits.warnings);
+    let styled = read_ok(&layer(&format!("{look}{hidden}1 (Gone style) XW\n")));
+    assert!(styled.typed_blends.is_empty());
+    let objects = art(&styled.doc);
+    let [only] = objects.as_slice() else { panic!("the look alone: {objects:#?}") };
+    assert_eq!((only.visible, only.children().map(Vec::len)), (true, Some(1)), "{only:#?}");
+}
+
 /// A blend in an opacity mask's art is written on `%_` lines, its record's hex digits on `%_%`
 /// lines: it comes in live there too.
 #[test]
@@ -12854,6 +12874,35 @@ fn a_blend_in_an_opacity_mask_comes_in_live() {
     let NodeKind::Blend { children, spec } = &blend.kind else { panic!("a live blend: {:?} {:?}", blend.kind, s.warnings) };
     assert_eq!((children.len(), spec.spacing), (2, vectorcraft_doc::live::BlendSpacing::Steps(3)));
     assert!(!s.warnings.iter().any(|w| w == super::blend::DRAWN), "{:?}", s.warnings);
+}
+
+/// A blend of groups with type in an opacity mask, where no blend waits for its type, keeps its drawn
+/// steps, though its squares alone would lay out as drawn; without the type it comes in live.
+#[test]
+fn a_blend_with_type_that_does_not_wait_keeps_its_steps() {
+    let slot = |story: u32| format!("%_/AI11Text :\n%_0 /FreeUndo ,\n%_0 /FrameIndex ,\n%_{story} /StoryIndex ,\n%_;\n");
+    let (red, blue) = (square(0.0, 40.0, 20.0, [1.0, 0.0, 0.0], true), square(100.0, 40.0, 20.0, [0.0, 0.0, 1.0], true));
+    for typed in [false, true] {
+        let group = |square: &str, story: u32| format!("%_u\n{square}{}%_U\n", if typed { slot(story) } else { String::new() });
+        let body = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']))
+            .replacen(&red, &group(&red, 0), 1)
+            .replacen(&blue, &group(&blue, 1), 1);
+        // The steps are drawn as groups of a square, as such keys blend.
+        let body = (0..5).fold(body, |body, i| {
+            let t = f64::from(i) / 4.0;
+            let step = square(t * 100.0, 40.0, 20.0, [1.0 - t, 0.0, t], false);
+            assert_eq!(body.matches(&step).count(), 1, "step {i}: {body}");
+            body.replacen(&step, &format!("u\n{step}U\n"), 1)
+        });
+        let mask_art: String = body.lines().map(|l| if l.starts_with("%_") { format!("{l}\n") } else { format!("%_{l}\n") }).collect();
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_u\n{mask_art}%_U\n%_X+\n%_(Art) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        let s = read_ok(&layer(&format!("{RED}0 0 m\n0 80 L\n80 80 L\n80 0 L\nf\n{mask}")));
+        let m = art(&s.doc)[0].extras().mask.clone().expect("a mask");
+        let mut live = 0;
+        m.art.walk(&mut |n| live += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
+        let drawn = s.warnings.iter().any(|w| w == super::blend::DRAWN);
+        assert_eq!((live, drawn), (usize::from(!typed), typed), "with type {typed}: {:?}", s.warnings);
+    }
 }
 
 /// A blend whose spine was never edited has no spine written, only its keys: its spine is the
