@@ -28,6 +28,15 @@ fn uneven_strokes_are_counted_and_named() {
     let many = notes(200.0, &many);
     assert!(many.len() == 1 && many[0].starts_with("50 strokes") && many[0].contains("'r0'"), "{many:?}");
     assert!(!many[0].contains("'r49'") && many[0].len() < 200, "{many:?}");
+    // A name listed stands for all its strokes, and the ellipsis only for others.
+    let twice = |more: &str| {
+        let ring = |id: &str| ring(id, "scale(1 .3)", r#"stroke-width="20" data-name="ring""#);
+        notes(200.0, &format!("{}{}{more}", ring("r1"), ring("r2")))
+    };
+    let listed = twice("");
+    assert!(listed.len() == 1 && listed[0].starts_with("2 strokes") && listed[0].ends_with(": 'ring'"), "{listed:?}");
+    let other = twice(r#"<path transform="scale(1 .3)" d="M10 10H110V80" fill="none" stroke="red" stroke-width="20"/>"#);
+    assert!(other.len() == 1 && other[0].starts_with("3 strokes") && other[0].ends_with(": 'ring', …"), "{other:?}");
     // An object without an id is counted, and no made-up id shows.
     let unnamed = notes(200.0, r#"<circle transform="scale(1 .3)" cx="100" cy="100" r="50" stroke="red" stroke-width="20"/>"#);
     assert!(unnamed.len() == 1 && !unnamed[0].contains('\''), "{unnamed:?}");
@@ -99,6 +108,13 @@ fn a_dash_that_ends_on_its_path_is_measured() {
         (r#"stroke-dasharray="1000" stroke-dashoffset="950""#, true),
         (r#"stroke-dasharray="1000" stroke-dashoffset="-50""#, true),
         (r#"stroke-dasharray="60 20""#, true),
+        // Only a short dash is drawn, before a gap longer than the path.
+        (r#"stroke-dasharray=".1 1000""#, false),
+        // Whole in the file, and cut as it comes in: the dash is shorter there.
+        (r#"stroke-dasharray="110 110""#, true),
+        (r#"stroke-dasharray="130 130""#, false),
+        // usvg reads this offset as infinite.
+        (r#"stroke-dasharray="5" stroke-dashoffset="1e39""#, false),
     ] {
         assert_eq!(!notes(200.0, &line(dashes)).is_empty(), noted, "{dashes}");
     }
@@ -148,4 +164,14 @@ fn uneven_strokes_in_patterns_and_symbols_are_measured_where_they_are_placed() {
     };
     assert!(twice("scale(2)").is_empty());
     assert_eq!(twice("scale(100)").len(), 1);
+}
+
+/// A saved guide in a layer with a filter has the art read once before the import: its strokes count
+/// once all the same.
+#[test]
+fn art_read_before_the_import_counts_once() {
+    let settings = r#"<metadata><vc:settings xmlns:vc="urn:vectorcraft:editing"><vc:guide orientation="vertical" position="12" layer="Destination"/></vc:settings></metadata>"#;
+    let layers = r##"<defs><filter id="Blur" filterUnits="userSpaceOnUse" x="0" y="0" width="10" height="10"><feGaussianBlur stdDeviation="2"/></filter></defs><g id="Parent"><g id="First" data-name="Destination" data-vc-layer="sublayer" filter="url(#Blur)"><rect width="20" height="20"/></g><g id="Second" data-name="Destination" data-vc-layer="sublayer"/></g>"##;
+    let found = notes(200.0, &format!("{settings}{layers}{}", ring("ring", "scale(1 .3)", r#"stroke-width="20""#)));
+    assert!(found.len() == 1 && found[0].starts_with("a stroke"), "{found:?}");
 }

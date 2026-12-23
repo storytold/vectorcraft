@@ -266,6 +266,7 @@ impl Importer {
         // so the real import charges each object once and retains its original finding order.
         self.doc = doc;
         self.warnings.truncate(warnings);
+        self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.patterns.clear();
         self.symbols.clear();
@@ -940,7 +941,7 @@ impl Importer {
                 // One that asked not to scale has a warning of its own ([`vector_effect::find`]). Rounding
                 // alone makes no scale uneven.
                 if !self.non_scaling_lost.contains(p.id()) && uneven_stroke::off_by(m, 2.0, 0.0) > 1e-6 * uneven_stroke::mean(m) {
-                    let dash = if s.dasharray().is_some() { uneven_stroke::longest_dash(s, &bezpath(p.data(), Affine::IDENTITY)) } else { 0.0 };
+                    let dash = if s.dasharray().is_some() { uneven_stroke::longest_dash(s, &bezpath(p.data(), Affine::IDENTITY), m) } else { 0.0 };
                     self.note_uneven(uneven_stroke::off_by(m, s.width().get().into(), dash), p.id());
                 }
                 m.determinant().abs().sqrt()
