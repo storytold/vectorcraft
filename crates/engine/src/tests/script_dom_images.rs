@@ -1006,6 +1006,16 @@ fn colorants_name_the_inks_of_the_image() {
     let paint = colorize_of(&s, id);
     assert!(matches!(&paint, Some(vectorcraft_color::Paint::Solid { swatch: Some(name), .. }) if name == "Dock Red"), "{paint:?}");
     assert_eq!(log(&mut s, &base, read), [json!([])]);
+
+    // Colorizing in the components of the linked swatch takes the link off once, and then changes nothing.
+    s.execute("paint.setFill", &json!({"ids": [id.0], "swatch": "Harbor Blue"})).unwrap();
+    let before = undo_steps(&s);
+    let same = "var c = new CMYKColor(); c.cyan = 100; c.magenta = 40; app.activeDocument.rasterItems[0].colorize(c);";
+    for _ in 0..2 {
+        assert_eq!(log(&mut s, &base, &format!("{same} {read}")), [json!([])]);
+        assert_eq!(colorize_of(&s, id), Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::Cmyk { c: 1.0, m: 0.4, y: 0.0, k: 0.0 })));
+        assert_eq!(undo_steps(&s), before + 1);
+    }
     let _ = std::fs::remove_dir_all(base);
 }
 

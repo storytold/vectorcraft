@@ -5369,17 +5369,20 @@ through `$`:
   `RasterItem.colorize(color)` colors the image with an `RGBColor` or a `CMYKColor`, and any other color throws a
   `TypeError`. It runs `paint.setFill` on the image and leaves the paint for new art as it is. Only a grayscale or
   1-bit image can be colorized. One with an alpha channel takes only black or white, and any other image throws
-  `only a grayscale or 1-bit image can be colorized`. In a CMYK document an `RGBColor` is stored as CMYK, so
-  black for an image with an alpha channel is there a `CMYKColor` with `black` at 100 and no other ink.
+  `only a grayscale or 1-bit image can be colorized`. In a CMYK document an `RGBColor` is
+  converted to CMYK before the alpha channel is checked, so an image with one refuses an RGB black that converts to a
+  mix of inks, and takes a `CMYKColor` with `black` at 100 and no other ink.
   `RasterItem.overprint` is whether the color of a colorized image overprints, together with every fill added to the
   image. Assigning it runs `object.setOverprint` with `fill`, which changes the color and those fills. It is `false`
   for every other image, where assigning `true` throws
-  `only a colorized grayscale image can overprint`. Colorizing the image in the color it has, and assigning the
-  `overprint` it has, run no command. Either change to an image that is locked or hidden, in a locked or hidden layer
-  or group, or on a locked artboard throws an error with nothing changed. `RasterItem.colorants` is a list of ink
-  names. An image saved with a plate for each ink gives the names of its plates in their order, another CMYK image gives
-  `Cyan`, `Magenta`, `Yellow` and `Black`, a colorized image whose color is linked to a spot swatch gives the swatch's
-  name, and any other image gives an empty list.
+  `only a colorized grayscale image can overprint`. Colorizing the image in the color it has runs no command when that
+  color is not linked to a swatch; a linked color is replaced by the unlinked one, even with the same components.
+  Assigning `overprint` runs no command when the color and every added fill already have that value, so assigning
+  `false` where they differ turns overprinting off for all of them. Either change to an image that is locked or
+  hidden, in a locked or hidden layer or group, or on a locked artboard throws an error with nothing changed.
+  `RasterItem.colorants` is a list of ink names. An image saved with a plate for each ink gives the names of its
+  plates in their order, another CMYK image gives `Cyan`, `Magenta`, `Yellow` and `Black`, a colorized image whose
+  color is linked to a spot swatch gives the swatch's name, and any other image gives an empty list.
 - `PlacedItem.trace()` and `RasterItem.trace()` trace the image with `imageTrace.make` and the Default preset and
   return the Image Trace object as a `PluginItem` (https://ai-scripting.docsforadobe.dev/jsobjref/PluginItem/), whose
   `isTracing` is `true` and whose `tracing` is its `TracingObject`
