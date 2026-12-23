@@ -292,11 +292,7 @@ fn a_gradient_goes_into_a_library_and_paints_another_object() {
     run(&mut s, "library.use", json!({"library": lib, "kind": "fillGradient", "item": "Gradient", "to": "stroke"}));
     assert_eq!(gradient(&paint_of(&s, &b, true)).gradient, source.gradient);
     // A gradient swatch adds under its name.
-    run(
-        &mut s,
-        "swatch.new",
-        json!({"name": "Dusk", "gradient": {"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]}}),
-    );
+    run(&mut s, "swatch.new", json!({"name": "Dusk", "gradient": {"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]}}));
     assert_eq!(run(&mut s, "library.add", json!({"library": lib, "kind": "fillGradient", "swatch": "Dusk"}))["name"], "Dusk");
     assert!(s.execute("library.add", &json!({"library": lib, "kind": "fillGradient", "swatch": "White"})).is_err(), "not a gradient swatch");
     let got = run(&mut s, "library.get", json!({"library": lib}));
@@ -626,11 +622,7 @@ fn library_gradients_and_patterns_round_trip_and_damaged_ones_fail_cleanly() {
     run(&mut s, "library.create", json!({"name": "Brand"}));
     let a = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
     make_pattern(&mut s, &a, "Squares");
-    run(
-        &mut s,
-        "swatch.new",
-        json!({"name": "Dusk", "gradient": {"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]}}),
-    );
+    run(&mut s, "swatch.new", json!({"name": "Dusk", "gradient": {"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]}}));
     run(&mut s, "library.add", json!({"kind": "fillPattern", "swatch": "Squares"}));
     run(&mut s, "library.add", json!({"kind": "fillGradient", "swatch": "Dusk"}));
     run(
