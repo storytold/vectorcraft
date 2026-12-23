@@ -802,6 +802,31 @@ fn a_library_that_cannot_be_saved_makes_no_swatch() {
     assert_eq!(names, ["Gray"]);
 }
 
+/// When the document refuses the edit, no library is changed or made for the swatch.
+#[test]
+fn a_document_that_refuses_the_swatch_leaves_the_libraries() {
+    let mut s = session();
+    let brand = run(&mut s, "library.create", json!({"name": "Brand"}))["id"].clone();
+    // A ruler origin off the canvas: every edit of the document is refused.
+    let far = crate::coord_limit() * 2.0;
+    let origin = std::mem::replace(&mut std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).ruler_origin, (far, 0.0).into());
+    for library in [json!({"addToLibrary": brand}), json!({"newLibrary": "New"})] {
+        let mut p = json!({"name": "Sky", "color": "#336699"});
+        p.as_object_mut().unwrap().extend(library.as_object().unwrap().clone());
+        let e = s.execute("swatch.new", &p).unwrap_err().to_string();
+        assert!(e.contains("result would exceed the canvas"), "{library}: {e}");
+        assert!(s.doc().unwrap().doc.swatch("Sky").is_none(), "{library}");
+        let libraries: Vec<(&str, usize)> = s.libraries.all().iter().map(|(_, l)| (l.name.as_str(), l.items().count())).collect();
+        assert_eq!(libraries, [("Brand", 0)], "{library}");
+    }
+
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).ruler_origin = origin;
+    let undo = s.doc().unwrap().history.undo.len();
+    let r = run(&mut s, "swatch.new", json!({"name": "Sky", "color": "#336699", "addToLibrary": brand}));
+    assert_eq!((r["name"].as_str(), &r["library"]["items"][0]["name"]), (Some("Sky"), &json!("Sky")));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1);
+}
+
 /// A library file that is in place is saved, also when its folder can't be flushed afterwards: the
 /// swatch is made, and the session's libraries are those the files hold.
 #[cfg(unix)]

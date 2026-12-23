@@ -14,6 +14,7 @@ use super::{
     CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc, index, ok, str_param, switch_or, text_param,
 };
 use crate::EngineError;
+use crate::session::EditValidation;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -240,16 +241,30 @@ fn swatch_new(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let names: Vec<String> = swatches.iter().map(|w| w.name.clone()).collect();
-    // The library is saved first: one that can't be leaves the document without the swatches and
-    // without an undo step.
-    let added = library.map(|to| add_swatches(s, &to, &swatches, C)).transpose()?;
-    s.edit("New Swatch", |d, _| {
+    let put = |d: &mut Document, swatches: Vec<Swatch>| {
         match group {
             Some(g) => d.swatch_groups.iter_mut().find(|x| x.name == g).ok_or_else(|| no_group(g))?.swatches.extend(swatches),
             None => d.swatches.extend(swatches),
         }
         Ok(())
-    })?;
+    };
+    // The library is saved first: one that can't be leaves the document without the swatches and
+    // without an undo step. Before that, the same edit is tried and not kept, so that one the
+    // document refuses leaves the library as it is.
+    let added = match library {
+        None => None,
+        Some(to) => {
+            let drop_edit = |stage: EditValidation<'_>| {
+                if let EditValidation::BeforeCommit { commit, .. } = stage {
+                    *commit = false;
+                }
+                Ok(())
+            };
+            s.edit_validated("New Swatch", |d, _| put(d, swatches.clone()), drop_edit)?;
+            Some(add_swatches(s, &to, &swatches, C)?)
+        }
+    };
+    s.edit("New Swatch", |d, _| put(d, swatches))?;
     let mut r = json!({ "name": names[0], "names": names });
     if let Some(added) = added {
         r["library"] = added;
