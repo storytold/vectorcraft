@@ -104,7 +104,7 @@ const fn live(name: &'static str, make: fn(&mut Harness)) -> Change {
 }
 
 /// What the Tools rail shows that can change with no input at the dock, one thing at a time.
-const CHANGES: [Change; 35] = [
+const CHANGES: [Change; 37] = [
     once("the tool", |h| h.app.select_tool("pencil")),
     once("a tool of a group that shows another", |h| h.app.select_tool("star")),
     once("the tool a slot showed last", |h| h.app.ui.tools_last_used.set(slot_id("pen"), "addAnchor".into())),
@@ -126,6 +126,8 @@ const CHANGES: [Change; 35] = [
     once("the group labels", |h| pref(h, "toolGroupLabels", json!(true))),
     once("the density", |h| run(h, "window.toolbarCompact", json!({"on": true}))),
     once("the tool icons", |h| pref(h, "uiToolIcons", json!("current"))),
+    moving("the tool icon size", |h| pref(h, "toolIconSize", json!("large"))),
+    moving("the tool icon size set back", |h| pref(h, "toolIconSize", json!("regular"))),
     once("the language", |h| pref(h, "interfaceLanguage", json!("de"))),
     once("the language set back", |h| pref(h, "interfaceLanguage", json!("en"))),
     once("a tool taken off the toolbar", |h| run(h, "toolbar.removeTool", json!({"tool": "curvature"}))),
@@ -179,6 +181,26 @@ fn each_change_of_what_the_rail_shows_runs_it() {
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// At each Tool Icon Size, in one and two columns, a rail that ran for new colors replays as a fresh run shows it. The
+/// run lays the wells and the color chips out anew and the fresh run replays them, and the enlarged buttons under them
+/// keep their ids in both.
+#[test]
+fn a_replayed_rail_of_enlarged_tools_shows_what_a_fresh_run_shows() {
+    let mut h = settled();
+    for double in [false, true] {
+        run(&mut h, "window.toolbarColumns", json!({"double": double}));
+        for (size, color) in [("large", "#20c040"), ("extraLarge", "#c02080"), ("regular", "#3050f0")] {
+            pref(&mut h, "toolIconSize", json!(size));
+            h.frames(12);
+            run(&mut h, "paint.setFill", json!({"color": color}));
+            assert!(rail_runs_in(&mut h, |h| h.frames(1)) > 0, "{size}, double {double}: the new fill runs the rail");
+            h.frames(12);
+            assert_eq!(rail_runs_in(&mut h, |h| h.frames(3)), 0, "{size}, double {double}: the rail replays");
+            compare_with_a_fresh_run(&mut h);
+        }
+    }
 }
 
 /// Holding Space or Cmd/Ctrl over the canvas borrows a tool for the canvas only: the rail goes on marking the active
@@ -516,7 +538,7 @@ fn a_replayed_rail_shows_what_a_fresh_run_shows_after_mixed_changes() {
     for step in 0..80 {
         for _ in 0..=pick(2) {
             let on = pick(2) == 1;
-            let change = pick(16);
+            let change = pick(17);
             match change {
                 0 | 1 => h.app.select_tool(["pencil", "star", "rectangle", "pen", "zoom", "selection", "eyedropper"][pick(7)]),
                 2 => run(&mut h, "paint.setFill", json!({"color": (["#20c040", "#c02080", "#3050f0"][pick(3)])})),
@@ -532,6 +554,7 @@ fn a_replayed_rail_shows_what_a_fresh_run_shows_after_mixed_changes() {
                 12 => pref(&mut h, "interfaceLanguage", json!(["de", "en", "fr"][pick(3)])),
                 13 => h.app.session.last_solid = vectorcraft_color::Color::rgb(pick(10) as f32 / 10.0, 0.6, 0.9),
                 14 => pref(&mut h, "uiToolIcons", json!(["current", "classic"][pick(2)])),
+                15 => pref(&mut h, "toolIconSize", json!(["regular", "large", "extraLarge"][pick(3)])),
                 _ => h.app.ui.tools_last_used.set(slot_id("pen"), ["pen", "addAnchor", "deleteAnchor"][pick(3)].into()),
             }
         }
