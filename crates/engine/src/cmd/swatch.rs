@@ -803,7 +803,7 @@ pub(super) fn map_default_paints(s: &mut Session, f: &mut LinkFn) -> Result<()> 
 }
 
 /// [`map_default_paints`] with `f` applied to each whole paint; `f` returns true when it changed it.
-fn map_default_paints_by(s: &mut Session, f: &mut dyn FnMut(&mut Paint) -> bool) -> Result<()> {
+pub(super) fn map_default_paints_by(s: &mut Session, f: &mut dyn FnMut(&mut Paint) -> bool) -> Result<()> {
     if s.in_interaction() && s.batch_stash.is_none() {
         return Ok(());
     }
@@ -869,7 +869,7 @@ pub(super) fn map_swatch_links(d: &mut Document, f: &mut LinkFn) -> usize {
 
 /// Give the gradient paint `p` the gradient swatch link `to` when it is linked to one that `from`
 /// takes; true when it did.
-fn relink_ramp(p: &mut Paint, from: &dyn Fn(&str) -> bool, to: Option<&str>) -> bool {
+pub(super) fn relink_ramp(p: &mut Paint, from: &dyn Fn(&str) -> bool, to: Option<&str>) -> bool {
     let Paint::Gradient(g) = p else { return false };
     let named = g.swatch.as_deref().is_some_and(from);
     if named {
@@ -880,7 +880,7 @@ fn relink_ramp(p: &mut Paint, from: &dyn Fn(&str) -> bool, to: Option<&str>) -> 
 
 /// [`relink_ramp`] on every paint of the document and of the brushes in its library. Returns the
 /// number of changed paints.
-fn relink_ramps(d: &mut Document, from: &dyn Fn(&str) -> bool, to: Option<&str>) -> usize {
+pub(super) fn relink_ramps(d: &mut Document, from: &dyn Fn(&str) -> bool, to: Option<&str>) -> usize {
     map_all_paints(d, &mut |p| {
         let mut p = matches!(p, Paint::Gradient(g) if g.swatch.as_deref().is_some_and(from)).then(|| p.clone())?;
         relink_ramp(&mut p, from, to).then_some(p)

@@ -10586,7 +10586,8 @@ New art takes no pattern that the document in front lacks. After an `edit.undo` 
 a document without it, the fill or stroke for new art is the last one before it that the document can draw (no paint
 when there was none). VectorCraft looks back over up to 30 patterns, then takes the paint from before them. `edit.redo` of that step, or a switch back, restores the pattern unless another fill or stroke was
 chosen, or taken from a selected object, in the meantime.
-`swatch.resetDefaults {replace?}` brings back the missing default swatches.
+`swatch.resetDefaults {replace?}` brings back the missing default swatches. `replace: true` leaves exactly the default swatches, and
+art linked to a removed global or gradient swatch keeps its color or gradient, unlinked.
 
 ```json
 {"name":"run_command","arguments":{"command":"swatch.library.get","params":{"library":"earth-tones"}}}

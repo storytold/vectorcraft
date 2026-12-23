@@ -1309,7 +1309,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- script object model: members that report "not available yet", such as `Document.gradients`, `Document.patterns`, assigning some color classes, `loadAction`, and members of the page item, text and layer classes;
+- script object model: members that report "not available yet", such as `Document.patterns`, assigning some color classes, `loadAction`, and members of the page item, text and layer classes;
 
 - AppleScript and VBScript hosts;
 
