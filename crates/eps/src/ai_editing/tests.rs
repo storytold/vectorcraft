@@ -11648,6 +11648,66 @@ fn the_pieces_of_an_opaque_warped_image_read_back_without_seams() {
     }
 }
 
+/// The pieces of an opaque warped image that follow each other are written in one clipping group cut
+/// by the image's outline. A piece whose clipping path was reshaped is written between two of them,
+/// and the pieces of an image whose pixels are small beside their reach are written each on its own.
+#[test]
+fn the_pieces_of_an_opaque_warped_image_are_cut_by_its_outline_as_one() {
+    // GUARDS: each piece written on its own added its share of a pixel on the image's outer edge, and
+    // the pieces after a hidden one, in a locked image, read back in a hidden and locked group.
+    for (scale, reshaped, members) in [(2.0, true, vec![14, 2, 19]), (0.2, false, vec![2; 32])] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let im = ImageObject { xf: Affine::new([scale, 0.0, 0.0, scale, 20.0, 10.0]), ..(**im).clone() };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 4, false, false);
+            warped.locked = true;
+            if reshaped {
+                let piece = Arc::make_mut(&mut warped.children_mut().unwrap()[13]);
+                piece.visible = false;
+                let path = Arc::make_mut(&mut piece.children_mut().unwrap()[0]).path_data_mut().unwrap();
+                let mut corners: Vec<_> = path.subpaths[0].anchors.iter().map(|a| a.p).collect();
+                corners.push(corners[2].midpoint(corners[0]));
+                *path = PathData::single(craft_geom::SubPath::polyline(&corners, true));
+            }
+            warped
+        });
+        let back = read_back(&doc);
+        let group = &back.layers[0].children().unwrap()[0];
+        let parts: Vec<usize> = group.children().unwrap().iter().map(|c| c.children().map_or(0, Vec::len)).collect();
+        assert_eq!(parts, members, "scale {scale}");
+        assert!(group.children().unwrap().iter().all(|c| c.clips()), "scale {scale}");
+        let hidden: Vec<usize> = group.children().unwrap().iter().enumerate().filter(|(_, c)| !c.visible).map(|(i, _)| i).collect();
+        assert_eq!(hidden, if reshaped { vec![1] } else { vec![] }, "scale {scale}");
+        assert!(group.locked && group.children().unwrap().iter().all(|c| !c.locked), "scale {scale}");
+    }
+}
+
+/// Where the clipping group around the pieces of an opaque warped image would put their clipping
+/// paths too deep for the document that reads them, the pieces are written without it.
+#[test]
+fn the_pieces_of_a_deep_warped_image_keep_their_clipping_paths() {
+    // GUARDS: with one more group around them, the pieces read back without their clipping paths.
+    // Inside 28 groups on a layer, the clipping paths of the pieces are as deep as they may be.
+    for (around, members) in [(27, 33), (28, 32)] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut group = &back.layers[0];
+        while let Some([only]) = group.children().map(Vec::as_slice) {
+            group = only;
+        }
+        let parts = group.children().unwrap();
+        assert_eq!(parts.len(), members, "inside {around} groups");
+        let pieces = parts.iter().filter(|c| c.clips() && c.children().is_some_and(|c| c.len() == 2)).count();
+        assert_eq!(pieces, 32, "inside {around} groups");
+    }
+}
+
 /// The pieces of an opaque warped image, written wider than they are stored, keep their visibility
 /// variables, and a piece's clipping path keeps its own. Pieces that share the id of their group, as
 /// the art of a live object does, are not taken for the object bound by that id.

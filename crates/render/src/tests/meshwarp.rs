@@ -237,17 +237,34 @@ fn no_seams_show_in_an_image_a_live_envelope_bends() {
 /// The pieces reach into each other and not past the image's own edges.
 #[test]
 fn the_warp_pieces_do_not_widen_the_image() {
+    // GUARDS: with the clip of one piece larger than the image, the pieces beside it showed past the
+    // image's edges.
     let same = |p: Point| p;
-    for masked in [false, true] {
-        let d = warped(&same, masked, false, |_| {});
+    for (masked, large_clip) in [(false, false), (true, false), (false, true), (true, true)] {
+        let d = warped(&same, masked, false, |g| {
+            if !large_clip {
+                return;
+            }
+            // The first piece, so the others are drawn over it.
+            let piece = Arc::make_mut(&mut g.children_mut().unwrap()[0]);
+            let widen = |clip: &mut Arc<Node>| {
+                *Arc::make_mut(clip).path_data_mut().unwrap() = craft_geom::shapes::rectangle(Rect::new(-50.0, -50.0, 150.0, 150.0));
+            };
+            if masked {
+                widen(&mut piece.extras_mut().mask.as_deref_mut().unwrap().art);
+            } else {
+                widen(&mut piece.children_mut().unwrap()[0]);
+            }
+        });
+        let case = format!("masked {masked}, large clip {large_clip}");
         // The image covers (2.5, 2.5) to (22.5, 22.5).
         let r = Renderer::new().render(&d, 25, 25, Affine::scale(0.25), &RenderOptions { background: None, ..Default::default() });
         for i in 0..25 {
             for (x, y) in [(1, i), (23, i), (i, 1), (i, 23)] {
-                assert_eq!(r.pixel(x, y)[3], 0, "masked {masked}: ({x}, {y})");
+                assert_eq!(r.pixel(x, y)[3], 0, "{case}: ({x}, {y})");
             }
         }
-        assert!(r.pixel(12, 12)[3] > 120, "masked {masked}: the image draws");
+        assert!(r.pixel(12, 12)[3] > 120, "{case}: the image draws");
     }
 }
 
