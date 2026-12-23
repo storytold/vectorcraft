@@ -12,6 +12,7 @@ use super::analysis::{
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
 };
+use super::files::{Files, Holds};
 use super::options::FlattenOptions;
 use super::underlap::{image_underlap, underlap};
 use super::{
@@ -453,7 +454,8 @@ fn plan_keeping(
             });
         }
     }
-    out.work = out.kept.iter().map(|id| Kept::of(src, *id, o)).collect();
+    let mut files = Files::new();
+    out.work = out.kept.iter().map(|id| Kept::of(src, *id, o, &mut files)).collect();
     Ok((out, backdrops))
 }
 
@@ -583,7 +585,8 @@ pub(super) struct Kept {
     /// Whether the options change it.
     pub(super) changes: bool,
     /// The type the text option outlines and the stroked paths the stroke option outlines, those
-    /// that show and are not pieces of a compound path: what the Flattener Preview highlights.
+    /// that show and are not pieces of a compound path: what the Flattener Preview highlights. A
+    /// placed document whose file holds some is listed for it.
     pub(super) shown_text: Vec<NodeId>,
     pub(super) shown_strokes: Vec<NodeId>,
     /// In paint order: the type the text option outlines and the leaf shapes ([`leaves`]) other
@@ -599,6 +602,12 @@ pub(super) struct Kept {
     /// The colorized images that Preserve Overprints keeps ([`FlattenOptions::overprinting_colorize`]),
     /// which become opaque.
     opaque: Vec<NodeId>,
+    /// The placed documents whose files hold what the outline options outline, and the symbol
+    /// instances in the art of files already opened that do, each with the opened file it is in.
+    linked: Vec<(NodeId, Option<NodeId>)>,
+    /// How many placed documents show a file that can't be read, or hold one, while an outline
+    /// option is on.
+    pub(super) unread: usize,
 }
 
 /// One object [`apply`] outlines.
@@ -623,11 +632,13 @@ struct At {
     repeat: Option<NodeId>,
     /// Whether the type belongs to artwork that serves as a clipping path.
     clipping: bool,
+    /// The innermost opened file whose art holds the node ([`Files`]).
+    file: Option<NodeId>,
 }
 
 impl Kept {
     /// What the options `o` do to `root` of `d`: nothing when `d` doesn't hold it.
-    fn of(d: &Document, root: NodeId, o: &FlattenOptions) -> Kept {
+    fn of(d: &Document, root: NodeId, o: &FlattenOptions, files: &mut Files) -> Kept {
         let mut k = Kept {
             id: root,
             changes: false,
@@ -638,40 +649,93 @@ impl Kept {
             outlines_unclipped_text: false,
             overprinted: vec![],
             opaque: vec![],
+            linked: vec![],
+            unread: 0,
         };
         if let Some(n) = d.node(root) {
-            k.visit(n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false });
+            k.visit(d, n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false, file: None }, files);
         }
         k
     }
 
-    /// Place geometry-dependent repetitions before outlining their source type. Nested repeats
-    /// receive new IDs when the outer copies are placed, so find the affected IDs again, using
-    /// the same bounded expansion for the whole edit.
-    fn place_outline_repeats(
+    /// Place geometry-dependent repetitions before outlining their source type, and replace the
+    /// placed documents that hold what the options outline by their files' art. Nested repeats
+    /// receive new IDs when the outer copies are placed, and a file's art can hold repeats, symbol
+    /// instances and placed documents of its own, so find the affected IDs again after each round,
+    /// using the same bounded expansion for the whole edit.
+    fn place_outline_sources(
         mut self,
         d: &mut Document,
         o: &FlattenOptions,
         expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
+        files: &mut Files,
     ) -> Result<Self> {
         // Only the original planner knows which images can become opaque without hiding ink.
         // Rediscover the text steps after placing copies, retaining that earlier decision.
         let opaque = std::mem::take(&mut self.opaque);
-        while !self.outline_repeats.is_empty() {
+        while !self.outline_repeats.is_empty() || !self.linked.is_empty() {
+            let _fonts = lend_opened_fonts(d, files);
             for repeat in &self.outline_repeats {
                 // Keep nested repeats live until their own placement is needed. In particular a
                 // clipping Repeat must remain a clipping holder for the outline step.
                 expansion.replace(d, *repeat, false)?;
             }
-            self = Self::of(d, self.id, o);
+            // Placing copies gives the placed documents in them new IDs: they are found again.
+            if self.outline_repeats.is_empty() {
+                for (id, file) in std::mem::take(&mut self.linked) {
+                    match d.node(id).map(|n| &n.kind) {
+                        Some(NodeKind::PlacedDocument(_)) => files.open(d, id, file)?,
+                        Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id)?,
+                        _ => {}
+                    }
+                }
+            }
+            self = Self::of(d, self.id, o, files);
         }
         self.opaque = opaque;
         Ok(self)
     }
 
+    /// Note placed document `n`, or symbol instance `n` in the art of an opened file, when what it
+    /// shows holds what the options `o` outline. `shown`: whether it shows; `repeat`: the Repeat to
+    /// place first.
+    fn note_linked(&mut self, d: &Document, n: &Node, o: &FlattenOptions, at: At, (shown, repeat): (bool, Option<NodeId>), files: &mut Files) {
+        let holds = match &n.kind {
+            NodeKind::PlacedDocument(p) if files.opens(at.file, n.id, &p.key) => files.placed(d, p),
+            NodeKind::SymbolInstance { symbol, .. } if at.file.is_some() && !files.stays(n.id) => files.symbol(d, symbol),
+            _ => return,
+        };
+        // In a clipping path it clips by its box, which its art would change.
+        if holds == Holds::default() || super::in_clipping_path(d, n.id) {
+            return;
+        }
+        self.unread += usize::from(holds.unread);
+        let text = o.text_to_outlines && holds.text;
+        let strokes = o.strokes_to_outlines && at.leaf && holds.strokes;
+        if !text && !strokes {
+            return;
+        }
+        self.changes = true;
+        if shown && text {
+            self.shown_text.push(n.id);
+        }
+        if shown && strokes {
+            self.shown_strokes.push(n.id);
+        }
+        self.linked.push((n.id, at.file));
+        // The art can have other bounds than the box of the placed document.
+        self.outlines_unclipped_text |= text;
+        if let Some(repeat) = repeat
+            && self.outline_repeats.last() != Some(&repeat)
+        {
+            self.outline_repeats.push(repeat);
+        }
+    }
+
     /// Note what the options `o` do to `n` and to everything under it.
-    fn visit(&mut self, n: &Node, o: &FlattenOptions, at: At) {
+    fn visit(&mut self, d: &Document, n: &Node, o: &FlattenOptions, at: At, files: &mut Files) {
         kept_seen(n);
+        let file = if files.is_opened(n.id) { Some(n.id) } else { at.file };
         let shown = at.shown && n.visible;
         let mut holder = at.holder;
         let clipping = at.clipping || n.is_clipping_path();
@@ -718,6 +782,9 @@ impl Kept {
             self.changes = true;
             self.opaque.push(n.id);
         }
+        if !clipping && (o.text_to_outlines || o.strokes_to_outlines) {
+            self.note_linked(d, n, o, at, (shown, repeat), files);
+        }
         let Some(children) = n.children() else { return };
         let inside = At {
             shown: shown && !matches!(n.kind, NodeKind::Compound { .. }),
@@ -725,11 +792,19 @@ impl Kept {
             holder,
             repeat,
             clipping,
+            file,
         };
         for c in children {
-            self.visit(c, o, inside);
+            self.visit(d, c, o, inside, files);
         }
     }
+}
+
+/// Lend the composite fonts of `d` while the type of files opened in it is measured and outlined:
+/// the fonts those files define joined `d` in this edit. Nothing is lent before a file is opened.
+fn lend_opened_fonts(d: &Document, files: &Files) -> Option<vectorcraft_text::LentCompositeFonts<'static>> {
+    (files.opened() > 0 && !d.composite_fonts.is_empty())
+        .then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts))
 }
 
 /// The outer geometry-dependent Repeat containing a selected source object, if any. A Mirror
@@ -748,7 +823,7 @@ pub(super) fn needs_selected_repeat_placement(d: &Document, roots: &[NodeId], o:
 }
 
 fn source_text_changes_repeat(d: &Document, id: NodeId, o: &FlattenOptions) -> bool {
-    !super::in_clipping_path(d, id) && Kept::of(d, id, o).outlines_unclipped_text
+    !super::in_clipping_path(d, id) && Kept::of(d, id, o, &mut Files::new()).outlines_unclipped_text
 }
 
 /// Place Repeats holding selected source roots before planning any geometry changes. Selected
@@ -3101,12 +3176,19 @@ pub(super) fn apply_with_repeat_placement(
     for (layer, guide) in guides {
         d.insert(Some(layer), usize::MAX, guide)?;
     }
-    let brushes = if o.strokes_to_outlines { vectorcraft_brush::library(d) } else { vec![] };
+    let mut brushes = if o.strokes_to_outlines { vectorcraft_brush::library(d) } else { vec![] };
     // Grid, Radial and Repeater place copies using their source geometry. Outlining their
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
+    let mut files = Files::new();
     for k in plan.work {
-        let k = k.place_outline_repeats(d, o, expansion)?;
+        let opened = files.opened();
+        let k = k.place_outline_sources(d, o, expansion, &mut files)?;
+        if o.strokes_to_outlines && files.opened() > opened {
+            // The files' brushes joined the document's.
+            brushes = vectorcraft_brush::library(d);
+        }
+        let _fonts = lend_opened_fonts(d, &files);
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref())?);
     }
     // One object of a live object in a clipping path can take the place of them all.

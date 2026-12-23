@@ -1,0 +1,485 @@
+//! Object › Flatten Transparency with Convert All Text to Outlines or Convert All Strokes to
+//! Outlines on placed documents without transparency: their type and strokes become outlines of
+//! editable art, and a placed document that holds none, or whose file can't be read, stays linked.
+
+use std::sync::{Arc, MutexGuard};
+
+use craft_geom::{Affine, Point, Rect, shapes};
+use serde_json::{Value, json};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, CharStyle, Document, Effect, ImageObject, Node, NodeKind, Symbol, TextObject};
+
+use crate::tests_links::{BLUE, Folder, RED, open, png, save, session, write};
+use crate::*;
+
+const FLATTEN: &str = "object.flattenTransparency";
+
+/// The colors of a picture go through the process-wide color settings, which other tests change.
+fn settings_lock() -> MutexGuard<'static, ()> {
+    crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn solid([r, g, b]: [u8; 3]) -> Paint {
+    Paint::solid(Color::rgb8(r, g, b))
+}
+
+/// Large black type on the baseline y = 90.
+fn letters(d: &mut Document) -> Node {
+    let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 90.0, ..Default::default() };
+    Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 90.0), "HH", style))))
+}
+
+/// A filled and unstroked rectangle.
+fn filled(d: &mut Document, r: Rect, paint: Paint) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(paint, Paint::None, 0.0))
+}
+
+/// A stroked and unfilled rectangle.
+fn frame(d: &mut Document) -> Node {
+    Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0)), Appearance::basic(Paint::None, solid(RED), 8.0))
+}
+
+/// An instance of a new symbol `name` that holds `art`.
+fn instance(d: &mut Document, name: &str, art: Node) -> Node {
+    d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+}
+
+/// Write a 200×100 document titled `title` that holds what `art` makes. Files read are kept by
+/// content for the whole process, so each test gives its files titles of their own.
+fn source(path: &str, title: &str, art: impl FnOnce(&mut Document) -> Vec<Node>) {
+    let mut d = Document::new(200.0, 100.0);
+    d.title = title.into();
+    let layer = d.layers[0].id;
+    for n in art(&mut d) {
+        d.insert(Some(layer), usize::MAX, n).unwrap();
+    }
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// Place the file at `path` linked, with `params` more → its id.
+fn place_with(s: &mut Session, path: &str, params: &Value) -> NodeId {
+    let mut p = json!({"path": path, "at": [200, 150]});
+    p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    let r = s.execute("file.place", &p).unwrap();
+    assert_eq!(r["linked"], true, "{r}");
+    NodeId(r["ids"][0].as_u64().unwrap())
+}
+
+fn place(s: &mut Session, path: &str) -> NodeId {
+    place_with(s, path, &json!({}))
+}
+
+fn doc(s: &Session) -> &Document {
+    &s.doc().unwrap().doc
+}
+
+fn steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+/// What a document's object tree holds.
+#[derive(Debug, Default, PartialEq)]
+struct Tally {
+    placed: usize,
+    text: usize,
+    symbols: usize,
+    strokes: usize,
+    images: usize,
+    gradients: usize,
+}
+
+fn tally(d: &Document) -> Tally {
+    let mut t = Tally::default();
+    d.walk(|n| {
+        match &n.kind {
+            NodeKind::PlacedDocument(_) => t.placed += 1,
+            NodeKind::Text(_) => t.text += 1,
+            NodeKind::SymbolInstance { .. } => t.symbols += 1,
+            NodeKind::Image(_) => t.images += 1,
+            _ => {}
+        }
+        t.strokes += usize::from(n.appearance.stroke().is_some_and(|s| s.visible && !s.paint.is_none()));
+        t.gradients += usize::from(n.appearance.fill().is_some_and(|f| matches!(f.paint, Paint::Gradient(_))));
+    });
+    t
+}
+
+/// The page over white, one pixel a point.
+fn picture(s: &Session) -> Vec<u8> {
+    vectorcraft_render::Renderer::new().render_region(doc(s), Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels
+}
+
+/// The page shows what it showed in `before`. The letters cover about 4% of it.
+fn assert_looks_like(s: &Session, before: &[u8], case: &str) {
+    let after = picture(s);
+    let differ = after.iter().zip(before).filter(|(a, b)| a.abs_diff(**b) > 8).count() as f64 / after.len() as f64;
+    assert!(before.chunks(4).any(|px| px[..3] != [255; 3]), "{case}: the page shows the art before");
+    assert!(differ < 0.005, "{case}: {differ} of the picture changed");
+}
+
+#[test]
+fn flattening_outlines_the_type_of_a_linked_file_without_transparency() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-type");
+    let src = dir.file("sign.vectorcraft");
+    source(&src, "flatten-type", |d| vec![letters(d)]);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let before = picture(&s);
+    let start = steps(&s);
+
+    // Without the outline options, and with the one that finds nothing, the link stays.
+    for options in [json!({}), json!({"strokesToOutlines": true})] {
+        let mut p = options.clone();
+        p["ids"] = json!([id.0]);
+        let r = s.execute(FLATTEN, &p).unwrap();
+        assert_eq!((&r["ids"], &r["warning"]), (&json!([id.0]), &Value::Null), "{r}");
+        assert_eq!((tally(doc(&s)).placed, steps(&s)), (1, start), "{options}");
+    }
+
+    // The Flattener Preview lists the placed document for its type.
+    let p = json!({"ids": [id.0], "textToOutlines": true, "highlight": "outlinedText"});
+    let preview = s.execute("flattener.preview", &p).unwrap();
+    assert_eq!((&preview["counts"]["outlinedText"], &preview["regions"][0]["id"]), (&json!(1), &json!(id.0)), "{preview}");
+
+    let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!((r["vector"].as_u64(), r["rasterized"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!(tally(doc(&s)), Tally::default(), "outlines alone");
+    assert_looks_like(&s, &before, "type");
+    assert_eq!(steps(&s), start + 1);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(doc(&s).node(id).unwrap().kind, NodeKind::PlacedDocument(_)), "one undo step brings the link back");
+}
+
+#[test]
+fn flattening_outlines_the_strokes_of_a_linked_file_without_transparency() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-strokes");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "flatten-strokes", |d| vec![frame(d)]);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let before = picture(&s);
+    s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)).placed, 1, "a file without type stays linked");
+    let preview = s.execute("flattener.preview", &json!({"ids": [id.0], "strokesToOutlines": true})).unwrap();
+    assert_eq!(preview["counts"]["outlinedStrokes"], 1, "{preview}");
+    s.execute(FLATTEN, &json!({"ids": [id.0], "strokesToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally::default());
+    assert_looks_like(&s, &before, "strokes");
+}
+
+/// The file's own brush draws the stroke that is outlined, not a brush of the document's with its
+/// name.
+#[test]
+fn flattening_outlines_a_linked_files_brushed_stroke_with_the_files_brush() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-brush");
+    let src = dir.file("brushed.vectorcraft");
+    let nib = |s: &mut Session, size: f64| {
+        let p = json!({"type": "calligraphic", "name": "Nib", "params": {"angle": 0, "roundness": 100, "size": size}});
+        s.execute("brush.new", &p).unwrap();
+    };
+    let mut file = session();
+    nib(&mut file, 40.0);
+    let line = file.execute("shape.line", &json!({"x1": 80, "y1": 150, "x2": 320, "y2": 150})).unwrap()["id"].clone();
+    file.execute("brush.apply", &json!({"name": "Nib", "ids": [line]})).unwrap();
+    save(&mut file, &src);
+
+    let mut s = session();
+    nib(&mut s, 4.0);
+    let id = place(&mut s, &src);
+    let before = picture(&s);
+    s.execute(FLATTEN, &json!({"ids": [id.0], "strokesToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally::default());
+    assert_looks_like(&s, &before, "brushed stroke");
+}
+
+/// Type is outlined wherever the file holds it, and keeps its place, clipping and paint.
+#[test]
+fn flattening_outlines_type_in_groups_symbols_and_clips_of_a_linked_file() {
+    let _g = settings_lock();
+    type Art = fn(&mut Document) -> Vec<Node>;
+    let cases: [(&str, Art); 5] = [
+        ("clip group", |d| {
+            let clip = filled(d, Rect::new(0.0, 0.0, 70.0, 100.0), Paint::None);
+            let art = letters(d);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+            group.set_clips(true);
+            vec![group]
+        }),
+        ("type that clips", |d| {
+            let clip = letters(d);
+            let art = filled(d, Rect::new(0.0, 0.0, 200.0, 100.0), solid(BLUE));
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+            group.set_clips(true);
+            vec![group]
+        }),
+        ("symbol", |d| {
+            let art = letters(d);
+            vec![instance(d, "Sign", art)]
+        }),
+        ("symbol in a symbol", |d| {
+            let art = letters(d);
+            let inner = instance(d, "Sign", art);
+            let art = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+            vec![instance(d, "Outer", art)]
+        }),
+        ("symbol with a fill effect", |d| {
+            let art = letters(d);
+            let mut n = instance(d, "Sign", art);
+            *n.appearance = Appearance::basic(solid(RED), Paint::None, 0.0);
+            let effect = Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true };
+            n.appearance.items[0].effects_mut().push(effect);
+            vec![n]
+        }),
+    ];
+    let dir = Folder::new("flatten-type-in");
+    for (case, art) in cases {
+        let src = dir.file(&format!("{case}.vectorcraft"));
+        source(&src, &format!("flatten-type-in-{case}"), art);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        let before = picture(&s);
+        s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+        assert_eq!(tally(doc(&s)), Tally::default(), "{case}");
+        assert_looks_like(&s, &before, case);
+    }
+}
+
+/// Only what holds type is taken apart: a symbol and a file without it stay linked in the art.
+#[test]
+fn flattening_keeps_the_images_gradients_and_other_links_of_a_linked_files_art() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-kinds");
+    let (plain, card, src) = (dir.file("plain.vectorcraft"), dir.file("card.vectorcraft"), dir.file("poster.vectorcraft"));
+    source(&plain, "flatten-kinds-plain", |d| vec![filled(d, Rect::new(0.0, 0.0, 20.0, 20.0), solid(BLUE))]);
+    source(&card, "flatten-kinds-card", |d| {
+        d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", png(20, 20, RED)));
+        let image =
+            ImageObject { key: "photo".into(), width: 20, height: 20, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Default::default())));
+        let star = filled(d, Rect::new(160.0, 0.0, 200.0, 20.0), solid(BLUE));
+        vec![
+            Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))),
+            filled(d, Rect::new(40.0, 0.0, 150.0, 15.0), gradient),
+            instance(d, "Star", star),
+            letters(d),
+        ]
+    });
+    let mut file = session();
+    place(&mut file, &card);
+    place(&mut file, &plain);
+    save(&mut file, &src);
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let before = picture(&s);
+    s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally { placed: 1, symbols: 1, images: 1, gradients: 1, ..Default::default() });
+    assert_looks_like(&s, &before, "nested file");
+}
+
+/// The page a PDF placement shows is the one outlined, in the font the file carries.
+#[test]
+fn flattening_outlines_the_shown_page_of_a_pdf_in_the_font_it_carries() {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts, ImageBlob};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    const FAMILY: &str = "Flatten Placed Page Font";
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-pdf");
+    let src = dir.file("pages.pdf");
+    let mut d = Document::new(200.0, 100.0);
+    d.title = "flatten-pdf".into();
+    let mut second = d.artboards[0].clone();
+    (second.id, second.rect) = (1, Rect::new(300.0, 0.0, 500.0, 100.0));
+    d.artboards.push(second);
+    // `x` is a bar 0.8 em wide and 0.7 em high.
+    let info = FileFontInfo { family: FAMILY.into(), style: "Regular".into(), ..Default::default() };
+    let glyph = FileGlyph { ch: 'x', outline: craft_geom::Shape::to_path(&Rect::new(0.0, 0.0, 800.0, 700.0), 0.1), advance: 900.0 };
+    d.images.insert("font".into(), ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph]).unwrap()));
+    let mut t = TextObject::point(Point::new(340.0, 90.0), "x", CharStyle { font_family: FAMILY.into(), size: 100.0, ..Default::default() });
+    let font = FileFont { family: FAMILY.into(), style: "Regular".into(), key: "font".into() };
+    t.file_fonts = Some(Box::new(FileFonts::new(vec![font], "x")));
+    let layer = d.layers[0].id;
+    let first = filled(&mut d, Rect::new(0.0, 0.0, 200.0, 100.0), solid(RED));
+    d.insert(Some(layer), usize::MAX, first).unwrap();
+    let bar = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    d.insert(Some(layer), usize::MAX, bar).unwrap();
+    let p = json!({"range": "all", "preserveEditing": false, "advanced": {"outlineText": false}});
+    write(&src, &cmd::fileio::encode_all(&d, "pdf", &p).unwrap().files[0].1);
+
+    let mut s = session();
+    let id = place_with(&mut s, &src, &json!({"page": 2}));
+    let before = picture(&s);
+    let preview = s.execute("flattener.preview", &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!(preview["counts"]["outlinedText"], 1, "the page is read with its type: {preview}");
+    s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally::default());
+    assert_looks_like(&s, &before, "page 2");
+    let mut ink: Option<Rect> = None;
+    doc(&s).walk(|n| {
+        if n.appearance.fill().is_some_and(|f| !f.paint.is_none())
+            && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+            && let Some(b) = n.geometric_bounds()
+        {
+            ink = Some(ink.map_or(b, |r| r.union(b)));
+        }
+    });
+    let ink = ink.expect("the outlined letter");
+    assert!((ink.width() - 80.0).abs() < 1.0 && (ink.height() - 70.0).abs() < 1.0, "the bar of the file's font: {ink:?}");
+}
+
+/// A file that can't be read stays linked, with a warning and no undo step.
+#[test]
+fn flattening_keeps_a_missing_file_linked_and_warns() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-missing");
+    let (src, saved) = (dir.file("sign.vectorcraft"), dir.file("parent.vectorcraft"));
+    source(&src, "flatten-missing", |d| vec![letters(d)]);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    save(&mut s, &saved);
+    std::fs::remove_file(&src).unwrap();
+    open(&mut s, &saved);
+    for changed in [false, true] {
+        if changed {
+            source(&src, "flatten-missing-changed", |d| vec![letters(d), frame(d)]);
+        }
+        let start = steps(&s);
+        let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+        assert!(r["warning"].as_str().unwrap().starts_with("1 placed document can still hold type or strokes"), "{r}");
+        assert_eq!(r["warningDetails"], json!([r["warning"]]), "{r}");
+        assert_eq!((tally(doc(&s)).placed, steps(&s)), (1, start), "changed: {changed}");
+        let r = s.execute(FLATTEN, &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(r["warning"], Value::Null, "without the options the file isn't looked for: {r}");
+    }
+}
+
+/// A file placed in the placed file that can't be read stays linked in the outlined art.
+#[test]
+fn flattening_warns_for_a_missing_file_in_a_linked_file() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-missing-child");
+    let (child, card) = (dir.file("child.vectorcraft"), dir.file("card.vectorcraft"));
+    source(&child, "flatten-missing-child", |d| vec![letters(d)]);
+    let mut file = session();
+    place(&mut file, &child);
+    let p = json!({"x": 20, "y": 80, "text": "HH", "size": 60, "font": vectorcraft_text::FALLBACK_FAMILY});
+    file.execute("text.create", &p).unwrap();
+    save(&mut file, &card);
+    std::fs::remove_file(&child).unwrap();
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert!(r["warning"].as_str().unwrap().contains("1 placed document can still hold"), "{r}");
+    assert_eq!(tally(doc(&s)), Tally { placed: 1, ..Default::default() });
+}
+
+/// A placed document's own fill and stroke, which paint its box over its art, stay over it.
+#[test]
+fn flattening_keeps_the_paint_of_a_linked_file_over_its_art() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-painted");
+    let src = dir.file("sign.vectorcraft");
+    source(&src, "flatten-painted", |d| vec![letters(d)]);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.edit("Paint the placed document", |d, _| {
+        *d.node_mut(id).unwrap().appearance = Appearance::basic(Paint::None, solid(RED), 10.0);
+        Ok(())
+    })
+    .unwrap();
+    let before = picture(&s);
+    s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally { strokes: 1, ..Default::default() });
+    assert_looks_like(&s, &before, "painted");
+}
+
+/// In a Repeat, every copy becomes outlines; as a clipping path, the link clips by its box as before.
+#[test]
+fn flattening_places_repeats_of_linked_files_and_leaves_those_that_clip() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-holders");
+    let src = dir.file("sign.vectorcraft");
+    source(&src, "flatten-holders", |d| vec![letters(d)]);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 50, "sy": 50, "ids": [id.0]})).unwrap();
+    let repeat = s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 2, "cols": 2})).unwrap()["id"].clone();
+    let before = picture(&s);
+    s.execute(FLATTEN, &json!({"ids": [repeat], "textToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally::default());
+    assert_looks_like(&s, &before, "repeat");
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let group = s
+        .edit("Clip by the placed document", |d, _| {
+            let art = filled(d, Rect::new(0.0, 0.0, 400.0, 300.0), solid(BLUE));
+            let (layer, at, _) = d.position(id).unwrap();
+            let clip = d.remove(id)?;
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(Node::clone(&clip)), Arc::new(art)]);
+            group.set_clips(true);
+            let group_id = group.id;
+            d.insert(layer, at, group)?;
+            Ok(group_id)
+        })
+        .unwrap();
+    let start = steps(&s);
+    let r = s.execute(FLATTEN, &json!({"ids": [group.0], "textToOutlines": true})).unwrap();
+    assert_eq!((tally(doc(&s)).placed, steps(&s), &r["warning"]), (1, start, &Value::Null), "{r}");
+}
+
+/// What a PDF 1.3 file of `s` holds on its page, with the flattener options `flattener`.
+fn exported(s: &mut Session, flattener: Value) -> Tally {
+    let p = json!({"compatibility": "1.3", "preserveEditing": false, "advanced": {"outlineText": false}, "flattener": flattener});
+    let r = s.execute("document.exportPdf", &p).unwrap();
+    let bytes = vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap();
+    tally(&cmd::fileio::page_document(&bytes, 0, &Default::default()).unwrap().0)
+}
+
+/// An export with the option outlines the type of linked files in the exported file alone.
+#[test]
+fn exports_that_flatten_outline_the_type_of_linked_files_and_keep_the_link() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-export");
+    let src = dir.file("sign.vectorcraft");
+    source(&src, "flatten-export", |d| vec![letters(d)]);
+    let mut s = session();
+    place(&mut s, &src);
+    let start = steps(&s);
+    assert!(exported(&mut s, json!({})).text > 0, "type stays type without the option");
+    let flat = exported(&mut s, json!({"textToOutlines": true}));
+    assert_eq!((flat.text, flat.images), (0, 0), "{flat:?}");
+    assert_eq!((tally(doc(&s)).placed, steps(&s)), (1, start), "the open document keeps its link");
+}
+
+/// An export finds a nested file beside the copy of the placed file it reads, and outlines its type.
+#[test]
+fn exports_outline_a_nested_file_found_beside_a_moved_copy() {
+    let _g = settings_lock();
+    let primary = Folder::new("flatten-nested-primary");
+    let backup = Folder::new("flatten-nested-backup");
+    let (child, card) = (primary.file("child.vectorcraft"), primary.file("card.vectorcraft"));
+    let (child_copy, card_copy) = (backup.file("child.vectorcraft"), backup.file("card.vectorcraft"));
+    source(&child, "flatten-nested", |d| vec![letters(d)]);
+    let mut file = session();
+    place(&mut file, &child);
+    save(&mut file, &card);
+    write(&child_copy, &std::fs::read(&child).unwrap());
+    write(&card_copy, &std::fs::read(&card).unwrap());
+    let saved = primary.file("parent.vectorcraft");
+    let mut s = session();
+    place(&mut s, &card_copy);
+    save(&mut s, &saved);
+    // The path the card gives for its link now has another file.
+    source(&child, "flatten-nested-changed", |d| vec![frame(d)]);
+    open(&mut s, &saved);
+    assert!(exported(&mut s, json!({})).text > 0);
+    let flat = exported(&mut s, json!({"textToOutlines": true}));
+    assert_eq!((flat.text, flat.images), (0, 0), "{flat:?}");
+}

@@ -691,6 +691,40 @@ impl Document {
         });
         PlacedReadScope(PREPARED.with(|reads| reads.replace(Some(prepared))), std::marker::PhantomData)
     }
+
+    /// The art of placed document `p` of this document read from its file: the read this output
+    /// document keeps, else the file's bytes read now. `None` when only the preview can be had.
+    pub fn read_placed_file(&self, p: &PlacedDocument) -> Option<Arc<ReadDocument>> {
+        if let Some((read, _)) = self.placed_reads.get(&p.key) {
+            return read.clone().filter(|e| !e.preview);
+        }
+        if let Some(read) = prepared_read(p, None).or_else(|| self.prepared_placed.get(&p.key).cloned()) {
+            return (!read.preview).then_some(read);
+        }
+        read(p, &full_bytes(p, self.images.get(&p.key)?)?)
+    }
+
+    /// Keep the reads that the file of `read` has for the placed documents in its art, which joined
+    /// this document, here and in the scope in use ([`Self::use_prepared_placed_reads`]). Reads of
+    /// the same key that are there already stay.
+    pub fn keep_placed_reads_of(&mut self, read: &ReadDocument) {
+        let inner = &read.doc.prepared_placed;
+        if inner.is_empty() {
+            return;
+        }
+        let add = |reads: &mut PreparedReads| {
+            let reads = Arc::make_mut(reads);
+            for (key, e) in inner.iter() {
+                reads.entry(key.clone()).or_insert_with(|| e.clone());
+            }
+        };
+        add(&mut self.prepared_placed);
+        PREPARED.with_borrow_mut(|scope| {
+            if let Some(scope) = scope {
+                add(&mut scope.verified);
+            }
+        });
+    }
 }
 
 fn prepared_read(p: &PlacedDocument, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocument>> {

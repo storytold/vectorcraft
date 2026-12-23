@@ -10997,7 +10997,19 @@ and preview do not count image pixel alpha alone, so a placed
 page containing only a semi-transparent image stays linked and has no affected art in preview. PDF/X-1a and PDF/X-3
 output also count image pixel alpha. Spot and global swatches that its regions link to
 join the document, and a color whose swatch the document defines differently is unlinked. A placed document that
-overlaps no transparency stays linked.
+overlaps no transparency stays linked, except with `textToOutlines` when its file holds type, or with
+`strokesToOutlines` when its file holds strokes that only groups and layers hold. The command then replaces the placed
+document with an editable copy of the art it shows (for a PDF, the placed page) and outlines the type or strokes in it.
+Type takes the fonts the file carries. Images and gradients in the art keep their kind. A placed document or a symbol
+instance in the art is replaced the same way when it holds such type or strokes, and stays as it is when it does not. A
+fill or stroke of the placed document's own becomes a path in front of the art. A placed document that is or is in a
+clipping path stays linked. A placed document whose file is missing or changed also stays linked, and the result
+carries a `warning` that counts the placed documents that can still hold type or strokes. The command fails without
+changes when the files' art and symbols come to more than 1,000,000 objects. The Flattener Preview counts a placed
+document in `outlinedText` or `outlinedStrokes`, and PDF 1.3, EPS and print output with these options write the
+outlines while the open document keeps its links. The options are described in
+[Transparency Flattener options](https://helpx.adobe.com/illustrator/desktop/manage-colors/apply-transparency-and-blending/transparency-flattener-options.html);
+that they also reach a linked file without transparency is VectorCraft's own rule.
 The image leaves out the part of such art that the clipping path of a clip group or clipping layer hides, so art under
 the hidden part of a cropped picture stays as it is. Transparent art that such a clipping path hides entirely is
 removed. A group that holds art from inside and outside a clipping layer goes in the place of the topmost art outside

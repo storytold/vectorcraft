@@ -1,0 +1,259 @@
+//! Placed documents among the objects without transparency: what Convert All Text to Outlines and
+//! Convert All Strokes to Outlines find in the files they show, and those files' art put in the
+//! document as editable art so that [`super::apply`] can outline it.
+
+use std::collections::{HashMap, HashSet};
+
+use vectorcraft_doc::placed_document::MAX_DEPTH;
+
+use super::apply::stroked;
+use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result};
+use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance};
+use crate::cmd::place::document::expand_read;
+
+const C: &str = "object.flattenTransparency";
+
+/// What the visible art of a placed document or a symbol holds, the symbols and placed documents
+/// in it included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Holds {
+    /// Type.
+    pub(super) text: bool,
+    /// Stroked shapes that only groups and layers hold, which the stroke option outlines.
+    pub(super) strokes: bool,
+    /// Art of a file that can't be read, or changed since it was read: only its preview shows.
+    pub(super) unread: bool,
+}
+
+/// The placed documents one flattening looks at and replaces by their art.
+pub(super) struct Files {
+    /// What each file read holds, by its key.
+    placed: HashMap<String, Holds>,
+    /// What each of the document's symbols that a file's art shows holds, by name.
+    symbols: HashMap<String, Holds>,
+    /// How many files are being looked at inside one another.
+    depth: usize,
+    /// The placed documents replaced by their art, each with the keys of the files it was in and
+    /// its own.
+    opened: HashMap<NodeId, Vec<String>>,
+    /// Placed documents and symbol instances that could not be replaced.
+    stay: HashSet<NodeId>,
+    /// How many more objects the files' art may make.
+    left: u64,
+}
+
+impl Files {
+    pub(super) fn new() -> Self {
+        Self {
+            placed: HashMap::new(),
+            symbols: HashMap::new(),
+            depth: 0,
+            opened: HashMap::new(),
+            stay: HashSet::new(),
+            left: MAX_EXPAND_NODES as u64,
+        }
+    }
+
+    /// Whether `id` is art of a file that took the place of its placed document.
+    pub(super) fn is_opened(&self, id: NodeId) -> bool {
+        self.opened.contains_key(&id)
+    }
+
+    /// How many placed documents were replaced.
+    pub(super) fn opened(&self) -> usize {
+        self.opened.len()
+    }
+
+    /// Whether placed document `id` showing the file `key`, in the art of the opened `file`, can be
+    /// replaced: not when that art is in the same file, or in [`MAX_DEPTH`] files.
+    pub(super) fn opens(&self, file: Option<NodeId>, id: NodeId, key: &str) -> bool {
+        let within = file.and_then(|f| self.opened.get(&f)).map_or(&[][..], Vec::as_slice);
+        !self.stay.contains(&id) && within.len() < MAX_DEPTH && !within.iter().any(|k| k == key)
+    }
+
+    /// Whether symbol instance `id` could not be replaced.
+    pub(super) fn stays(&self, id: NodeId) -> bool {
+        self.stay.contains(&id)
+    }
+
+    /// What the file `p` of `d` shows holds.
+    pub(super) fn placed(&mut self, d: &Document, p: &PlacedDocument) -> Holds {
+        if let Some(h) = self.placed.get(&p.key) {
+            return *h;
+        }
+        if self.depth >= MAX_DEPTH {
+            return Holds::default();
+        }
+        // A file that places itself adds nothing to what it holds.
+        self.placed.insert(p.key.clone(), Holds::default());
+        let mut h = Holds::default();
+        match d.read_placed_file(p) {
+            Some(read) => {
+                self.depth += 1;
+                self.art(&read.doc, &read.art, (true, false), &mut HashMap::new(), &mut h);
+                self.depth -= 1;
+            }
+            None => h.unread = true,
+        }
+        self.placed.insert(p.key.clone(), h);
+        h
+    }
+
+    /// What the art of symbol `name` of `d` holds.
+    pub(super) fn symbol(&mut self, d: &Document, name: &str) -> Holds {
+        let mut known = std::mem::take(&mut self.symbols);
+        let h = self.symbol_in(d, name, &mut known);
+        self.symbols = known;
+        h
+    }
+
+    fn symbol_in(&mut self, d: &Document, name: &str, known: &mut HashMap<String, Holds>) -> Holds {
+        if let Some(h) = known.get(name) {
+            return *h;
+        }
+        known.insert(name.to_owned(), Holds::default());
+        let mut h = Holds::default();
+        if let Some(s) = d.symbols.iter().find(|s| s.name == name) {
+            // An instance draws its symbol's art also when that art is marked hidden.
+            self.shown_art(d, &s.art, (true, false), known, &mut h);
+        }
+        known.insert(name.to_owned(), h);
+        h
+    }
+
+    /// Add what `n`, art with the resources of `d`, holds to `h`. `at`: whether only groups and
+    /// layers hold it, and whether it is in a clipping path. `symbols`: what the symbols of `d` hold.
+    fn art(&mut self, d: &Document, n: &Node, at: (bool, bool), symbols: &mut HashMap<String, Holds>, h: &mut Holds) {
+        if n.visible {
+            self.shown_art(d, n, at, symbols, h);
+        }
+    }
+
+    fn shown_art(&mut self, d: &Document, n: &Node, (leaf, clipping): (bool, bool), symbols: &mut HashMap<String, Holds>, h: &mut Holds) {
+        let clipping = clipping || n.is_clipping_path();
+        let inner = match &n.kind {
+            NodeKind::Text(_) => {
+                h.text = true;
+                return;
+            }
+            NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } => {
+                h.strokes |= leaf && stroked(n);
+                return;
+            }
+            // In a clipping path, these stay as they are.
+            NodeKind::SymbolInstance { symbol, .. } if !clipping => self.symbol_in(d, symbol, symbols),
+            NodeKind::PlacedDocument(p) if !clipping => self.placed(d, p),
+            _ => Holds::default(),
+        };
+        h.text |= inner.text;
+        h.strokes |= leaf && inner.strokes;
+        h.unread |= inner.unread;
+        let leaf = leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+        for (i, c) in n.children().into_iter().flatten().enumerate() {
+            self.art(d, c, (leaf, clipping || (i == 0 && n.clips())), symbols, h);
+        }
+    }
+
+    /// Replace placed document `id` of `d`, in the art of the opened `file` if any, by its art.
+    pub(super) fn open(&mut self, d: &mut Document, id: NodeId, file: Option<NodeId>) -> Result<()> {
+        vectorcraft_doc::cancel::check()?;
+        let Some(NodeKind::PlacedDocument(p)) = d.node(id).map(|n| n.kind.clone()) else { return Ok(()) };
+        let Some(read) = d.read_placed_file(&p) else {
+            self.stay.insert(id);
+            return Ok(());
+        };
+        self.left = self.left.checked_sub(read.art.count_with_masks() as u64).ok_or_else(too_many)?;
+        if expand_read(d, id, &read, C)? {
+            let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
+            within.push(p.key);
+            self.opened.insert(id, within);
+        } else {
+            self.stay.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Replace symbol instance `id` of `d`, in a file's art, by the art it draws.
+    pub(super) fn open_symbol(&mut self, d: &mut Document, id: NodeId) -> Result<()> {
+        vectorcraft_doc::cancel::check()?;
+        if !expand_drawn_instance(d, id, &mut self.left)?.ok_or_else(too_many)? {
+            self.stay.insert(id);
+        }
+        Ok(())
+    }
+}
+
+fn too_many() -> EngineError {
+    EngineError::Other("Flatten Transparency: outlining the type and strokes of placed files makes too many objects".into())
+}
+
+/// The warning for `count` placed documents whose files, or files placed in them, can't be read:
+/// what those files hold is not known, and they stay linked.
+pub(super) fn unread_warning(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(
+            "1 placed document can still hold type or strokes: its file, or a file placed in it, can't be found, or changed since it was read (relink or update it)"
+                .into(),
+        ),
+        n => Some(format!(
+            "{n} placed documents can still hold type or strokes: their files, or files placed in them, can't be found, or changed since they were read (relink or update them)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect, shapes};
+    use serde_json::json;
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    use super::*;
+    use crate::tests_links::{Folder, session, write};
+
+    /// Art past the limit of one flattening is refused before the document changes.
+    #[test]
+    fn files_and_symbols_that_make_too_many_objects_are_refused() {
+        let dir = Folder::new("flatten-files-limit");
+        let src = dir.file("two.vectorcraft");
+        let mut file = Document::new(100.0, 50.0);
+        file.title = "flatten-files-limit".into();
+        for _ in 0..2 {
+            let n = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), Appearance::default());
+            file.insert(Some(file.layers[0].id), 0, n).unwrap();
+        }
+        write(&src, &vectorcraft_format::save_file(&file));
+        let mut s = session();
+        let placed = s.execute("file.place", &json!({"path": src, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+        let art = Node::group(
+            d.alloc_id(),
+            vec![Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default()))],
+        );
+        d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(art) });
+        let mark = d.alloc_id();
+        d.insert(Some(d.layers[0].id), 0, Node::new(mark, NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY })).unwrap();
+
+        let before = d.clone();
+        for id in [NodeId(placed), mark] {
+            let mut files = Files { left: 1, ..Files::new() };
+            let open = |d: &mut Document, files: &mut Files| if id == mark { files.open_symbol(d, id) } else { files.open(d, id, None) };
+            assert!(open(&mut d, &mut files).unwrap_err().to_string().contains("too many objects"), "{id:?}");
+            assert!(d == before, "a refused file or symbol changes nothing: {id:?}");
+            files.left = 100;
+            open(&mut d, &mut files).unwrap();
+            assert!(matches!(d.node(id).unwrap().kind, NodeKind::Group { .. }), "{id:?}");
+            assert!(files.left < 100, "the art counts: {id:?}");
+            d = before.clone();
+        }
+    }
+
+    #[test]
+    fn the_unread_warning_counts_placed_documents() {
+        assert_eq!(unread_warning(0), None);
+        assert!(unread_warning(1).unwrap().starts_with("1 placed document can"));
+        assert!(unread_warning(3).unwrap().starts_with("3 placed documents can"));
+    }
+}
