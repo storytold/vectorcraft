@@ -774,6 +774,8 @@ impl Session {
         let old = &self.docs[index];
         let mut st = DocState::new(doc, old.path.clone());
         st.history.limit = old.history.limit;
+        st.action_studio.limit = old.action_studio.limit;
+        st.action_studio.recording_paused = old.action_studio.recording_paused;
         // Same open document (caches keyed by uid stay valid); a new revision redraws it.
         st.uid = old.uid;
         st.activated = old.activated;

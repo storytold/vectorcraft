@@ -467,15 +467,14 @@ fn group_detail(count: usize, hotkey: &Option<String>, lock: Lock) -> String {
 /// with the chain icon at its middle, so grouped entries read as one. Collapsed
 /// groups show no children, so they draw no link. The line keeps to the indent
 /// gutter between the header's and the child's name column, falling back to just
-/// past the header's name when the list draws no indent.
-fn paint_group_links(ui: &mut Ui, live: &ActionStudio, rows: &[(u64, Rect)]) {
+/// Past the header's name when the list draws no indent.
+fn paint_group_links(ui: &mut Ui, groups: &[(u64, Vec<u64>)], rows: &[(u64, Rect)]) {
     use std::collections::HashMap;
     let rects: HashMap<u64, Rect> = rows.iter().copied().collect();
     let color = ui.visuals().text_color().gamma_multiply(0.5);
-    for node in &live.nodes {
-        let LiveNode::Group(group) = node else { continue };
-        let Some(&head) = rects.get(&group.id) else { continue };
-        let mut shown = group.children.iter().filter_map(|child| rects.get(&child.id));
+    for (group_id, children) in groups {
+        let Some(&head) = rects.get(group_id) else { continue };
+        let mut shown = children.iter().filter_map(|child_id| rects.get(child_id));
         let Some(first) = shown.next() else { continue };
         let last = shown.next_back().unwrap_or(first);
         let bottom = last.center().y;
@@ -574,10 +573,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if notice_display.is_none() {
         app.ui.action_studio_ui.played_notice = None;
     }
-    let live = active.action_studio.clone();
+    let recording_paused = active.action_studio.recording_paused;
+    let group_links: Vec<(u64, Vec<u64>)> = active
+        .action_studio
+        .nodes
+        .iter()
+        .filter_map(|n| match n {
+            LiveNode::Group(g) => Some((g.id, g.children.iter().map(|e| e.id).collect())),
+            _ => None,
+        })
+        .collect();
+    let group_ids: std::collections::HashSet<u64> = group_links.iter().map(|(id, _)| *id).collect();
     // Swatch colours resolve against this document; the rows own their strings, so the
-    // borrow ends here.
-    let rows = flatten(&live, &active.doc);
+    // borrow ends after layout without cloning the recorded command list.
+    let rows = flatten(&active.action_studio, &active.doc);
     let mut selection = std::mem::take(&mut app.ui.action_studio_ui.selection);
     let mut manual = app.ui.action_studio_ui.manual;
     let mut seen = app.ui.action_studio_ui.seen;
@@ -606,8 +615,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut rename_row = None;
     let picked = selection.lead;
     let selected = ordered_selection(&rows, &selection);
-    let group_count = selected.iter().filter(|id| live.find_group(**id).is_some()).count();
+    let group_count = selected.iter().filter(|id| group_ids.contains(id)).count();
     let can_group = group_count > 0 || selected.len() - group_count >= 2;
+    let live_ref = &active.action_studio;
     Stack::new()
         .fill()
         .footer(|ui, _| {
@@ -615,7 +625,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 FooterAction::new(IconId::new("trash-2"), tl!("Clear Action Studio List")),
                 FooterAction::new(IconId::new("x"), tl!("Delete Selected Entries")).enabled(!selected.is_empty()),
                 FooterAction::new(IconId::new("save"), tl!("Save Selected as Action")).enabled(picked.is_some()),
-                if live.recording_paused {
+                if recording_paused {
                     FooterAction::new(IconId::new("circle"), tl!("Resume Recording"))
                 } else {
                     FooterAction::new(IconId::new("pause"), tl!("Pause Recording"))
@@ -704,10 +714,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
                 if row.effect.is_some() {
                     let row_key = *key;
+                    let editable = row.lock != Lock::Full;
                     let gear_acts = Rc::clone(&gear_acts);
-                    let gear = IconButton::new(IconId::new("settings")).label(tl!("Effect Settings…")).tooltip(tl!("Effect Settings…"));
+                    let gear =
+                        IconButton::new(IconId::new("settings")).label(tl!("Effect Settings…")).tooltip(tl!("Effect Settings…")).enabled(editable);
                     item = item.trailing_field(gear, move |out| {
-                        if out.clicks == 1 {
+                        if editable && out.clicks == 1 {
                             gear_acts.borrow_mut().push(Act::EffectSettings(row_key));
                         }
                     });
@@ -751,7 +763,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     CollectionEvent::Activate(key) => acts.push(Act::Play(*key)),
                     CollectionEvent::Reorder(edit) => {
                         if let Some(mv) = edit.value() {
-                            pending.extend(move_commands(&live, &rows, mv));
+                            pending.extend(move_commands(live_ref, &rows, mv));
                         }
                     }
                     _ => {}
@@ -793,7 +805,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         if MenuItem::new(tl!("None")).show(ui).ran {
                             acts.push(Act::Hotkey(key, None));
                         }
-                        for n in [2, 3, 4, 9, 10, 11, 12] {
+                        for n in [9, 10, 11, 12] {
                             if MenuItem::new(format!("F{n}")).show(ui).ran {
                                 acts.push(Act::Hotkey(key, Some(format!("F{n}"))));
                             }
@@ -818,7 +830,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                                 acts.push(Act::ColorEdit(key));
                             }
                         }
-                        if row.effect.is_some() && MenuItem::new(tl!("Effect Settings…")).show(ui).ran {
+                        if row.effect.is_some() && MenuItem::new(tl!("Effect Settings…")).enabled(!locked).show(ui).ran {
                             acts.push(Act::EffectSettings(key));
                         }
                     }
@@ -828,7 +840,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if let Some(key) = rename_row {
                 request_rename(ui.ctx(), out.response.id, &key);
             }
-            paint_group_links(ui, &live, &row_rects);
+            paint_group_links(ui, &group_links, &row_rects);
         });
     for (command, params) in pending {
         if app.session.active().map(|st| (st.uid, st.reverts)) != Some(doc_key) {
@@ -838,9 +850,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
     // Hotkeys play their entry or group while the panel is open and no text field takes
     // the keys. Require unmodified function keys and stop at the first match so
-    // shortcuts like Shift+F5 / Cmd+F5 never fire a hotkey and duplicates never double-run.
-    if !ui.ctx().egui_wants_keyboard_input() {
-        'hotkeys: for node in &live.nodes {
+    // shortcuts like Shift+F9 / Cmd+F9 never fire a hotkey and duplicates never double-run.
+    if !ui.ctx().egui_wants_keyboard_input()
+        && let Some(active) = app.session.active().filter(|st| (st.uid, st.reverts) == doc_key)
+    {
+        'hotkeys: for node in &active.action_studio.nodes {
             let keyed: Vec<(u64, &Option<String>)> = match node {
                 LiveNode::Entry(e) => vec![(e.id, &e.hotkey)],
                 LiveNode::Group(g) => std::iter::once((g.id, &g.hotkey)).chain(g.children.iter().map(|e| (e.id, &e.hotkey))).collect(),
@@ -866,7 +880,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let _ = app.run("actionStudio.clear", json!({}));
         }
         Some(1) => {
-            delete_selected(app, &live, &selected);
+            delete_selected(app, &selected);
         }
         Some(2) => {
             if let Some(id) = picked {
@@ -874,16 +888,16 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
         }
         Some(3) => {
-            let _ = app.run("actionStudio.setRecording", json!({ "paused": !live.recording_paused }));
+            let _ = app.run("actionStudio.setRecording", json!({ "paused": !recording_paused }));
         }
         Some(4) => {
             lock_selected(app, &rows, &selected);
         }
         Some(5) => {
-            group_or_ungroup(app, &live, &selected, &mut selection);
+            group_or_ungroup(app, &selected, &mut selection);
         }
         Some(6) => {
-            play_all(app, &live, &selected, now);
+            play_all(app, &selected, now);
         }
         _ => {}
     }
@@ -897,12 +911,20 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             break;
         }
         match act {
-            Act::Play(id) => play(app, &live, id, now),
+            Act::Play(id) => play(app, id, now),
             Act::Delete(id) => {
                 let _ = app.run("actionStudio.delete", json!({ "id": id }));
             }
             Act::Hotkey(id, hotkey) => {
-                let _ = app.run("actionStudio.setHotkey", json!({ "id": id, "hotkey": hotkey }));
+                if let Some(ref key) = hotkey
+                    && let Some(msg) = hotkey_conflict(app, key)
+                {
+                    app.status(msg);
+                    continue;
+                }
+                if let Err(e) = app.run("actionStudio.setHotkey", json!({ "id": id, "hotkey": hotkey })) {
+                    app.status(e);
+                }
             }
             Act::SetLock(id, lock) => {
                 let name = match lock {
@@ -921,14 +943,18 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             Act::ColorEdit(id) => open_color_editor(app, id),
             Act::EffectSettings(id) => {
-                // Deselect everything before opening Effect Settings so no selection is modified
-                // or recorded (`select.none` is in `ACTION_STUDIO_SILENT`).
-                let _ = app.session.execute("select.none", &json!({}));
-                if let Some(entry) = live.find_entry(id) {
-                    let result = if entry.command == "object.vectorHalftone" {
-                        crate::dialogs::halftone::open_for_action_studio(app, id, entry.params.clone())
-                    } else if let Some(effect) = entry.params.get("effect").and_then(Value::as_str) {
-                        crate::dialogs::effect::open_for_action_studio(app, id, effect, entry.params.clone())
+                let open_target = app.session.active().and_then(|st| {
+                    if entry_is_full_locked(&st.action_studio, id) {
+                        return None;
+                    }
+                    let entry = st.action_studio.find_entry(id)?;
+                    Some((entry.command.clone(), entry.params.clone()))
+                });
+                if let Some((command, params)) = open_target {
+                    let result = if command == "object.vectorHalftone" {
+                        crate::dialogs::halftone::open_for_action_studio(app, id, params)
+                    } else if let Some(effect) = params.get("effect").or_else(|| params.get("id")).and_then(Value::as_str) {
+                        crate::dialogs::effect::open_for_action_studio(app, id, effect, params)
                     } else {
                         Ok(Value::Null)
                     };
@@ -1068,13 +1094,29 @@ fn ordered_selection(rows: &[Row], selection: &Selection<u64>) -> Vec<u64> {
     out
 }
 
+/// Whether entry `id` or its containing group has a full lock.
+fn entry_is_full_locked(live: &ActionStudio, id: u64) -> bool {
+    live.nodes.iter().any(|node| match node {
+        LiveNode::Entry(e) if e.id == id => e.lock == Lock::Full,
+        LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => {
+            g.lock == Lock::Full || g.children.iter().any(|e| e.id == id && e.lock == Lock::Full)
+        }
+        _ => false,
+    })
+}
+
 /// Play an entry or a group: at once with Accelerated, stepped with the other speeds.
-fn play(app: &mut VectorcraftApp, live: &ActionStudio, id: u64, now: f64) {
-    let count = if live.find_entry(id).is_some() {
-        1
-    } else if let Some(group) = live.find_group(id) {
-        group.children.len()
-    } else {
+fn play(app: &mut VectorcraftApp, id: u64, now: f64) {
+    let Some((count, entries)) = app.session.active().and_then(|st| {
+        let live = &st.action_studio;
+        if live.find_entry(id).is_some() {
+            Some((1, vec![id]))
+        } else {
+            let group = live.find_group(id)?;
+            let ids: Vec<u64> = group.children.iter().map(|e| e.id).collect();
+            Some((ids.len(), ids))
+        }
+    }) else {
         return;
     };
     match app.ui.action_playback.speed {
@@ -1087,13 +1129,6 @@ fn play(app: &mut VectorcraftApp, live: &ActionStudio, id: u64, now: f64) {
             Err(e) => app.status(e),
         },
         _ => {
-            let entries: Vec<u64> = if live.find_entry(id).is_some() {
-                vec![id]
-            } else if let Some(group) = live.find_group(id) {
-                group.children.iter().map(|e| e.id).collect()
-            } else {
-                return;
-            };
             let Some(document) = app.session.active().map(|st| (st.uid, st.reverts)) else { return };
             if entries.is_empty() {
                 return;
@@ -1104,12 +1139,15 @@ fn play(app: &mut VectorcraftApp, live: &ActionStudio, id: u64, now: f64) {
 }
 
 /// Delete every selected entry or group in list order; locked ones stay behind.
-fn delete_selected(app: &mut VectorcraftApp, live: &ActionStudio, ids: &[u64]) {
-    let mut kept = false;
-    for id in ids {
-        if live.find_entry(*id).is_none() && live.find_group(*id).is_none() {
-            continue;
+fn delete_selected(app: &mut VectorcraftApp, ids: &[u64]) {
+    let existing: Vec<u64> = match app.session.active() {
+        Some(st) => {
+            ids.iter().copied().filter(|id| st.action_studio.find_entry(*id).is_some() || st.action_studio.find_group(*id).is_some()).collect()
         }
+        None => return,
+    };
+    let mut kept = false;
+    for id in existing {
         match app.run("actionStudio.delete", json!({ "id": id })) {
             Ok(out) => kept = kept || !out["deleted"].as_bool().unwrap_or(true),
             Err(e) => {
@@ -1137,13 +1175,18 @@ fn lock_selected(app: &mut VectorcraftApp, rows: &[Row], ids: &[u64]) {
 }
 
 /// Group the selected entries, or ungroup the selected groups: whichever fits.
-fn group_or_ungroup(app: &mut VectorcraftApp, live: &ActionStudio, selected: &[u64], selection: &mut Selection<u64>) {
-    let groups: Vec<u64> = selected.iter().copied().filter(|id| live.find_group(*id).is_some()).collect();
+fn group_or_ungroup(app: &mut VectorcraftApp, selected: &[u64], selection: &mut Selection<u64>) {
+    let (groups, entries): (Vec<u64>, Vec<u64>) = match app.session.active() {
+        Some(st) => (
+            selected.iter().copied().filter(|id| st.action_studio.find_group(*id).is_some()).collect(),
+            selected.iter().copied().filter(|id| st.action_studio.find_entry(*id).is_some()).collect(),
+        ),
+        None => return,
+    };
     if !groups.is_empty() {
         ungroup_groups(app, &groups);
         return;
     }
-    let entries: Vec<u64> = selected.iter().copied().filter(|id| live.find_entry(*id).is_some()).collect();
     if entries.len() < 2 {
         app.status(tl!("Select two or more entries to group"));
         return;
@@ -1195,19 +1238,32 @@ fn ungroup_groups(app: &mut VectorcraftApp, groups: &[u64]) {
 
 /// Play the selected entries and groups one by one in list order: each at once with
 /// Accelerated, their steps queued back to back with the other speeds.
-fn play_all(app: &mut VectorcraftApp, live: &ActionStudio, ids: &[u64], now: f64) {
+fn play_all(app: &mut VectorcraftApp, ids: &[u64], now: f64) {
+    let Some(items): Option<Vec<(u64, Vec<u64>)>> = app.session.active().map(|st| {
+        let live = &st.action_studio;
+        ids.iter()
+            .filter_map(|&id| {
+                if live.find_entry(id).is_some() {
+                    Some((id, vec![id]))
+                } else {
+                    let group = live.find_group(id)?;
+                    Some((id, group.children.iter().map(|e| e.id).collect()))
+                }
+            })
+            .collect()
+    }) else {
+        return;
+    };
     match app.ui.action_playback.speed {
         PlaybackSpeed::Accelerated => {
             let doc_key = app.session.active().map(|st| (st.uid, st.reverts));
             let mut played = 0usize;
-            for id in ids {
+            for (id, entries) in items {
                 if app.session.active().map(|st| (st.uid, st.reverts)) != doc_key {
                     break;
                 }
                 match app.run("actionStudio.play", json!({ "id": id })) {
-                    Ok(_) => {
-                        played += if live.find_entry(*id).is_some() { 1 } else { live.find_group(*id).map_or(0, |g| g.children.len()) };
-                    }
+                    Ok(_) => played += entries.len(),
                     Err(e) => {
                         app.status(e);
                         break;
@@ -1219,14 +1275,7 @@ fn play_all(app: &mut VectorcraftApp, live: &ActionStudio, ids: &[u64], now: f64
             }
         }
         _ => {
-            let mut entries = Vec::new();
-            for id in ids {
-                if live.find_entry(*id).is_some() {
-                    entries.push(*id);
-                } else if let Some(group) = live.find_group(*id) {
-                    entries.extend(group.children.iter().map(|e| e.id));
-                }
-            }
+            let entries: Vec<u64> = items.into_iter().flat_map(|(_, children)| children).collect();
             if entries.is_empty() {
                 return;
             }
@@ -1313,16 +1362,31 @@ fn save_as_action(app: &mut VectorcraftApp, id: u64) {
     }
 }
 
-/// The egui key an eligible stored hotkey name (`F2`..=`F4`, `F9`..=`F12`) names.
+/// Check whether `hotkey` is already used by an Action's function key or the live keymap.
+fn hotkey_conflict(app: &VectorcraftApp, hotkey: &str) -> Option<String> {
+    let chord = craft::keymap::Chord::parse(hotkey).ok()?;
+    for (name, action_chord) in crate::panels::actions::function_keys(&app.ui.actions) {
+        if action_chord == chord {
+            return Some(crate::i18n::fmt(tl!("{key} is already assigned to action {name}"), &[("key", hotkey), ("name", &name)]));
+        }
+    }
+    if let Some(keymap) = app.ui_ctx.as_ref().and_then(craft::ui::runtime::commands::keymap) {
+        for def in keymap.catalog() {
+            if keymap.bindings(&def.command).iter().any(|b| b.trigger.single_chord() == Some(chord)) {
+                return Some(crate::i18n::fmt(tl!("{key} is already assigned to {name}"), &[("key", hotkey), ("name", &def.label)]));
+            }
+        }
+    }
+    None
+}
+
+/// The egui key an eligible stored hotkey name (`F9`..=`F12`) names.
 fn fkey(name: &str) -> Option<egui::Key> {
     if !ActionStudio::is_allowed_hotkey(name) {
         return None;
     }
     use egui::Key::*;
     Some(match name {
-        "F2" => F2,
-        "F3" => F3,
-        "F4" => F4,
         "F9" => F9,
         "F10" => F10,
         "F11" => F11,
@@ -1380,17 +1444,18 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
             Some(app.run("prefs.set", json!({ "key": "actionStudioAutoRecord", "value": !on })))
         }
         "ui.actionStudio.playSelected" => {
-            let active = app.session.active()?;
-            let live = active.action_studio.clone();
-            // The selection belongs to its document (see `show`); another document's
-            // selection plays nothing here.
-            if app.ui.action_studio_ui.doc != Some((active.uid, active.reverts)) {
-                return Some(Ok(Value::Null));
-            }
-            let rows = flatten(&live, &active.doc);
-            let selected = ordered_selection(&rows, &app.ui.action_studio_ui.selection);
+            let selected = {
+                let active = app.session.active()?;
+                // The selection belongs to its document (see `show`); another document's
+                // selection plays nothing here.
+                if app.ui.action_studio_ui.doc != Some((active.uid, active.reverts)) {
+                    return Some(Ok(Value::Null));
+                }
+                let rows = flatten(&active.action_studio, &active.doc);
+                ordered_selection(&rows, &app.ui.action_studio_ui.selection)
+            };
             let now = app.ui_ctx.as_ref().map_or(0.0, |ctx| ctx.input(|i| i.time));
-            play_all(app, &live, &selected, now);
+            play_all(app, &selected, now);
             Some(Ok(Value::Null))
         }
         _ => None,
@@ -1714,8 +1779,7 @@ mod tests {
         assert_eq!(first_two.len(), 2);
         let group = run(&mut app, "actionStudio.group", json!({ "id": first_two[1], "target": first_two[0] }))["group"].as_u64().unwrap();
         app.ui.action_playback.speed = PlaybackSpeed::Step;
-        let live = app.session.active().unwrap().action_studio.clone();
-        play_all(&mut app, &live, &[group], 0.0);
+        play_all(&mut app, &[group], 0.0);
         let playing = app.ui.action_studio_ui.playing.as_ref().expect("a stepped group play queues its entries");
         assert_eq!(playing.entries, first_two, "a played group starts from its first entry, in list order");
     }
@@ -1840,22 +1904,44 @@ mod tests {
     }
 
     #[test]
-    fn effect_gear_button_deselects_and_opens_settings() {
+    fn hotkey_refuses_key_held_by_an_action() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        crate::panels::actions::tests_support::push_set(&mut app, "Test", Vec::new());
+        let mut action = craft::automation::actions::Action::new("Hold F9".into(), Vec::new());
+        action.set = Some("Test".into());
+        crate::panels::actions::model::set_function_key(&mut action, Some(crate::panels::actions::FunctionKey { key: 9, cmd: false, shift: false }));
+        app.ui.actions.push(action).unwrap();
+        assert!(hotkey_conflict(&app, "F9").is_some(), "F9 held by an Action must be refused");
+        assert!(hotkey_conflict(&app, "F10").is_none(), "free F10 is allowed");
+    }
+
+    #[test]
+    fn effect_gear_button_keeps_selection_and_blocks_locked_entries() {
         let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
         run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
         run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
         let drawn = run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }))["id"].as_u64().unwrap();
         run(&mut app, "effect.apply", json!({ "ids": [drawn], "effect": "stylize.dropShadow", "params": {} }));
-        assert!(!app.session.active().unwrap().selection.is_empty());
+        let fx_id = entry_ids(&app, "effect.apply")[0];
+        let sel_before = app.session.active().unwrap().selection.clone();
         let before = entries(&app);
         let mut panel = Panel::new(app, show);
         panel.frame();
         panel.click("Effect Settings…");
         panel.frame();
-        let app = panel.app();
-        assert!(app.session.active().unwrap().selection.is_empty(), "clicking the gear deselects everything");
-        assert_eq!(entries(&app), before, "deselecting before Effect Settings is not recorded");
-        assert!(app.effect_dialogs.effect.is_some(), "clicking the gear opens the effect settings dialog");
+        {
+            let app = panel.app();
+            assert_eq!(app.session.active().unwrap().selection, sel_before, "clicking the gear preserves the selection");
+            assert_eq!(entries(&app), before, "opening Effect Settings is not recorded");
+            assert!(app.effect_dialogs.effect.is_some(), "clicking the gear opens the effect settings dialog");
+        }
+        // Fully locked effect entries refuse Effect Settings.
+        {
+            let mut app = panel.app();
+            app.effect_dialogs.effect = None;
+            run(&mut app, "actionStudio.setLock", json!({ "id": fx_id, "lock": "full" }));
+            assert!(entry_is_full_locked(&app.session.active().unwrap().action_studio, fx_id));
+        }
     }
 
     #[test]

@@ -149,12 +149,15 @@ impl Default for ActionStudio {
 }
 
 impl ActionStudio {
-    /// Maximum history limit allowed by commands, dialogs, and loaded documents.
+    /// Maximum history limit allowed by commands and dialogs.
     pub const MAX_LIMIT: usize = 100_000;
 
-    /// Function keys eligible for Action Studio bindings (excluding reserved default shortcuts
-    /// `F1` and `F5`..=`F8`).
-    pub const ALLOWED_HOTKEYS: [&'static str; 7] = ["F2", "F3", "F4", "F9", "F10", "F11", "F12"];
+    /// Approximate maximum heap memory retained for recorded entries (matches `Journal::MAX_BYTES`).
+    pub const MAX_BYTES: usize = 32 << 20;
+
+    /// Function keys eligible for Action Studio bindings (excluding default shortcuts
+    /// `F1`..=`F8`; `F2`..=`F4` are Cut/Copy/Paste outside macOS and `F5`..=`F8` are panels).
+    pub const ALLOWED_HOTKEYS: [&'static str; 4] = ["F9", "F10", "F11", "F12"];
 
     /// Whether `key` is an eligible Action Studio hotkey name.
     pub fn is_allowed_hotkey(key: &str) -> bool {
@@ -167,89 +170,6 @@ impl ActionStudio {
         let next = id.checked_add(1)?;
         self.next_id = next;
         Some(id)
-    }
-
-    /// Repair invariants on a list loaded from a document: clamp the history limit,
-    /// ensure unique non-zero ids, advance `next_id` past every existing id, and drop
-    /// duplicate function-key assignments (keeping the first).
-    pub fn normalize(&mut self) {
-        self.limit = self.limit.min(Self::MAX_LIMIT);
-        let mut seen_ids = std::collections::HashSet::new();
-        let mut max_id = 0u64;
-        for node in &self.nodes {
-            match node {
-                LiveNode::Entry(e) => {
-                    max_id = max_id.max(e.id);
-                    if e.id != 0 {
-                        seen_ids.insert(e.id);
-                    }
-                }
-                LiveNode::Group(g) => {
-                    max_id = max_id.max(g.id);
-                    if g.id != 0 {
-                        seen_ids.insert(g.id);
-                    }
-                    for e in &g.children {
-                        max_id = max_id.max(e.id);
-                        if e.id != 0 {
-                            seen_ids.insert(e.id);
-                        }
-                    }
-                }
-            }
-        }
-        self.next_id = self.next_id.max(max_id.saturating_add(1)).max(1);
-        let mut used_ids = std::collections::HashSet::new();
-        let mut used_hotkeys = std::collections::HashSet::new();
-        let mut next_id = self.next_id;
-        let mut assign_id = |id: &mut u64| {
-            if *id == 0 || !used_ids.insert(*id) {
-                while next_id == 0 || seen_ids.contains(&next_id) || used_ids.contains(&next_id) {
-                    if let Some(n) = next_id.checked_add(1) {
-                        next_id = n;
-                    } else {
-                        // Counter hit u64::MAX: find the first unused non-zero id below it.
-                        next_id = 1;
-                        while seen_ids.contains(&next_id) || used_ids.contains(&next_id) {
-                            let Some(n) = next_id.checked_add(1) else { return };
-                            next_id = n;
-                        }
-                        break;
-                    }
-                }
-                *id = next_id;
-                used_ids.insert(next_id);
-                next_id = next_id.saturating_add(1);
-            }
-        };
-        let mut dedup_hotkey = |hotkey: &mut Option<String>| {
-            if let Some(k) = hotkey.as_ref()
-                && (!Self::is_allowed_hotkey(k) || !used_hotkeys.insert(k.clone()))
-            {
-                *hotkey = None;
-            }
-        };
-        for node in &mut self.nodes {
-            match node {
-                LiveNode::Entry(e) => {
-                    assign_id(&mut e.id);
-                    dedup_hotkey(&mut e.hotkey);
-                }
-                LiveNode::Group(g) => {
-                    assign_id(&mut g.id);
-                    dedup_hotkey(&mut g.hotkey);
-                    for e in &mut g.children {
-                        assign_id(&mut e.id);
-                        dedup_hotkey(&mut e.hotkey);
-                    }
-                }
-            }
-        }
-        self.next_id = next_id;
-    }
-    /// Whether the list holds no entries and only default settings.
-    pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.limit == default_limit() && self.recording_paused
     }
 
     /// Whether recording a command of this type is paused by any entry's ticked field.
@@ -271,9 +191,21 @@ impl ActionStudio {
             .sum()
     }
 
+    /// Estimated heap size of all retained entries (mirrors `Journal` byte accounting).
+    pub fn estimated_bytes(&self) -> usize {
+        self.nodes
+            .iter()
+            .map(|node| match node {
+                LiveNode::Entry(e) => entry_bytes(e),
+                LiveNode::Group(g) => std::mem::size_of::<LiveGroup>() + g.name.capacity() + g.children.iter().map(entry_bytes).sum::<usize>(),
+            })
+            .sum()
+    }
+
     /// Record a command as a new entry at the end of the list. Returns the entry's id, or
     /// nothing when recording is paused, the command's type is paused, the limit is 0, or
-    /// ids are exhausted. Reaching the limit removes the oldest removable entries first.
+    /// ids are exhausted. Reaching the count or byte limit removes the oldest removable
+    /// entries first.
     pub fn record(&mut self, name: String, command: String, params: serde_json::Value) -> Option<u64> {
         self.record_tracked(name, command, params)?.id
     }
@@ -287,7 +219,7 @@ impl ActionStudio {
         let id = self.alloc_id()?;
         self.nodes.push(LiveNode::Entry(LiveEntry { id, name, command, params, lock: Lock::None, pause_type: false, hotkey: None }));
         let mut evicted = Vec::new();
-        while self.entry_count() > self.limit {
+        while self.entry_count() > self.limit || self.estimated_bytes() > Self::MAX_BYTES {
             let Some(item) = self.remove_oldest_removable_tracked() else { break };
             // The provisional entry itself evicted when everything older is locked: nothing to restore.
             let is_self = matches!(&item, EvictedItem::Top { entry, .. } if entry.id == id);
@@ -344,10 +276,10 @@ impl ActionStudio {
         removed
     }
 
-    /// Remove the oldest removable entries until the list fits the limit. Entries and
-    /// groups with either lock stay; an emptied unlocked group goes with its children.
+    /// Remove the oldest removable entries until the list fits the count and byte limits.
+    /// Entries and groups with either lock stay; an emptied unlocked group goes with its children.
     fn enforce_limit(&mut self) {
-        while self.entry_count() > self.limit {
+        while self.entry_count() > self.limit || self.estimated_bytes() > Self::MAX_BYTES {
             if self.remove_oldest_removable_tracked().is_none() {
                 break;
             }
@@ -798,6 +730,21 @@ impl ActionStudio {
     }
 }
 
+fn entry_bytes(e: &LiveEntry) -> usize {
+    std::mem::size_of::<LiveEntry>() + e.name.capacity() + e.command.capacity() + json_heap_bytes(&e.params)
+}
+
+fn json_heap_bytes(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::String(s) => s.capacity(),
+        serde_json::Value::Array(a) => 16 + a.capacity() * std::mem::size_of::<serde_json::Value>() + a.iter().map(json_heap_bytes).sum::<usize>(),
+        serde_json::Value::Object(m) => {
+            m.iter().map(|(k, v)| 48 + k.capacity() + std::mem::size_of::<serde_json::Value>() + json_heap_bytes(v)).sum()
+        }
+        _ => 0,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1015,60 +962,6 @@ mod tests {
     }
 
     #[test]
-    fn normalize_repairs_ids_limits_and_duplicate_hotkeys() {
-        let mut live = ActionStudio {
-            nodes: vec![
-                LiveNode::Entry(LiveEntry {
-                    id: 0,
-                    name: "Zero".into(),
-                    command: "a".into(),
-                    params: serde_json::json!({}),
-                    lock: Lock::None,
-                    pause_type: false,
-                    hotkey: Some("F9".into()),
-                }),
-                LiveNode::Entry(LiveEntry {
-                    id: 5,
-                    name: "First".into(),
-                    command: "b".into(),
-                    params: serde_json::json!({}),
-                    lock: Lock::None,
-                    pause_type: false,
-                    hotkey: Some("F9".into()),
-                }),
-                LiveNode::Entry(LiveEntry {
-                    id: 5,
-                    name: "Dup".into(),
-                    command: "c".into(),
-                    params: serde_json::json!({}),
-                    lock: Lock::None,
-                    pause_type: false,
-                    hotkey: Some("F5".into()),
-                }),
-            ],
-            next_id: 1,
-            limit: ActionStudio::MAX_LIMIT + 50,
-            recording_paused: false,
-        };
-        live.normalize();
-        assert_eq!(live.limit, ActionStudio::MAX_LIMIT);
-        let ids: Vec<u64> = live.nodes.iter().map(LiveNode::id).collect();
-        assert!(ids.iter().all(|&id| id > 0));
-        let unique: std::collections::HashSet<u64> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), ids.len(), "all ids must be unique: {ids:?}");
-        assert!(live.next_id > *ids.iter().max().unwrap());
-        let hotkeys: Vec<Option<&str>> = live
-            .nodes
-            .iter()
-            .map(|n| match n {
-                LiveNode::Entry(e) => e.hotkey.as_deref(),
-                LiveNode::Group(g) => g.hotkey.as_deref(),
-            })
-            .collect();
-        assert_eq!(hotkeys, [Some("F9"), None, None]);
-    }
-
-    #[test]
     fn set_hotkey_replaces_conflicting_assignment() {
         let mut live = recorded(&["a", "b"]);
         let (a, b) = (live.nodes[0].id(), live.nodes[1].id());
@@ -1127,6 +1020,20 @@ mod tests {
         assert!(live.find_group(group).is_some_and(|g| g.children.iter().all(|e| e.lock == Lock::Full)));
         assert!(live.set_lock(group, Lock::None));
         assert!(live.find_group(group).is_some_and(|g| g.children.iter().all(|e| e.lock == Lock::None)));
+    }
+
+    #[test]
+    fn large_entries_evict_oldest_unlocked_by_byte_budget() {
+        let mut live = ActionStudio { limit: 100, recording_paused: false, ..ActionStudio::default() };
+        let big = serde_json::json!({ "data": "x".repeat(12 << 20) });
+        let first = live.record("first".into(), "first".into(), big.clone()).unwrap();
+        let locked = live.record("locked".into(), "locked".into(), big.clone()).unwrap();
+        live.set_lock(locked, Lock::History);
+        let third = live.record("third".into(), "third".into(), big).unwrap();
+        assert!(live.find_entry(first).is_none(), "oldest unlocked large entry is evicted");
+        assert!(live.find_entry(locked).is_some(), "locked large entry stays");
+        assert!(live.find_entry(third).is_some(), "newest large entry stays");
+        assert!(live.estimated_bytes() <= ActionStudio::MAX_BYTES);
     }
 
     #[test]

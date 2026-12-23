@@ -142,7 +142,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Function Key",
             [],
             None,
-            "{id: an entry's or a group's id, hotkey?: a function key such as F5 (empty or omitted clears it)} assign the key that plays the entry or group. An unknown id is an error → {id, hotkey}",
+            "{id: an entry's or a group's id, hotkey?: a function key in F9..=F12 (empty or omitted clears it)} assign the key that plays the entry or group. An unknown id is an error → {id, hotkey}",
             has_doc,
             set_hotkey
         ),
@@ -405,7 +405,12 @@ fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
                 // the step runs, so earlier steps (move/scale) are reflected in the target bounds.
                 if let Some(obj) = params.as_object_mut() {
                     obj.remove("ids");
-                    obj.remove("id");
+                    if !(matches!(command.as_str(), "effect.apply" | "appearance.addEffect")
+                        && obj.get("effect").is_none()
+                        && obj.get("id").is_some_and(Value::is_string))
+                    {
+                        obj.remove("id");
+                    }
                 }
                 if let Some(inner) = params.get_mut("params").and_then(Value::as_object_mut) {
                     inner.remove("origin");
@@ -551,14 +556,14 @@ fn set_limit(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "limit": limit }))
 }
 
-/// Validate and normalize an Action Studio function key (`F2`..=`F12`, rejecting default
-/// panel/help shortcuts `F1` and `F5`..=`F8` that are already in use).
+/// Validate and normalize an Action Studio function key (`F9`..=`F12`, rejecting default
+/// shortcuts `F1`..=`F8` that are already in use).
 fn parse_hotkey(raw: &str, cmd: &str) -> Result<String> {
     let key = raw.trim().to_ascii_uppercase();
     if vectorcraft_doc::ActionStudio::is_allowed_hotkey(&key) {
         return Ok(key);
     }
-    if matches!(key.as_str(), "F1" | "F5" | "F6" | "F7" | "F8") {
+    if matches!(key.as_str(), "F1" | "F2" | "F3" | "F4" | "F5" | "F6" | "F7" | "F8") {
         return Err(bad(cmd, format!("function key `{key}` is already reserved by a default shortcut")));
     }
     Err(bad(cmd, format!("`hotkey` must be one of {} (got `{raw}`)", vectorcraft_doc::ActionStudio::ALLOWED_HOTKEYS.join(", "))))

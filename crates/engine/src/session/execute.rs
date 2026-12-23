@@ -796,12 +796,22 @@ impl Session {
         Self::ACTION_STUDIO_SILENT.contains(&id) || id.ends_with(".options") || id.ends_with(".objectOptions") || id.ends_with(".settings")
     }
 
+    /// Whether the active document is currently recording into Action Studio (not replaying
+    /// saved steps and not paused).
+    pub(crate) fn action_studio_recording(&self) -> bool {
+        !self.replaying && self.active().is_some_and(|st| !st.action_studio.recording_paused)
+    }
+
     /// Record a journaled command in the active document's Action Studio list, named by its
     /// command's label: what the journal block above and the preview commit both do.
-    /// Nothing is recorded while saved steps play, or for the Action Studio commands, which
-    /// are not journaled anyway. Returns the take-back target bound to the journal slot.
+    /// Nothing is recorded while saved steps play, while paused, or for the Action Studio
+    /// commands, which are not journaled anyway. Returns the take-back target bound to the
+    /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
-        if self.replaying || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
+        if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
+            if matches!(id, "object.rotate" | "object.transform" | "command.batch") {
+                self.rotate_pivot_rel = None;
+            }
             return None;
         }
         // A PDF password is never recorded: an action does not keep PDF passwords either.
@@ -845,7 +855,7 @@ impl Session {
                     && rot_indices.next().is_none()
                     && let Some(step) = steps.get_mut(idx)
                 {
-                    let cmd = step.get("command").and_then(Value::as_str).unwrap_or("");
+                    let cmd = step.get("command").and_then(Value::as_str).unwrap_or("").to_string();
                     let step_p = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| serde_json::json!({}));
                     if cmd == "object.transform"
                         && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_p, Some([rx, ry]))

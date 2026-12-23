@@ -237,7 +237,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let opens = s.plugin_events_mark();
     s.batch_stash = Some(BatchStash::default());
     let mut grouped = Vec::new();
-    let mut live_cmds = (!s.previewing && !keep_shape_selection && !s.replaying()).then(Vec::new);
+    let mut live_cmds = (!s.previewing && !keep_shape_selection && s.action_studio_recording()).then(Vec::new);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
     let options = StepOptions { artboard, require_save_path, keep_shape_selection };
@@ -393,16 +393,15 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry.clone()));
-        let live_entry = if let Some(live_cmds) = live_cmds {
-            let mut e = entry.clone();
+        let live = if let Some(live_cmds) = live_cmds {
+            let mut e = entry;
             if let Some(o) = e.as_object_mut() {
                 o.insert("commands".into(), Value::Array(live_cmds));
             }
-            e
+            s.record_action_studio("command.batch", &e)
         } else {
-            entry
+            None
         };
-        let live = s.record_action_studio("command.batch", &live_entry);
         if let Some(slot) = s.journal.len().checked_sub(1) {
             s.journal.set_live(slot, live);
         }

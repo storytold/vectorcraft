@@ -313,7 +313,7 @@ fn non_boolean_switches_and_out_of_range_counts_are_rejected() {
 }
 
 #[test]
-fn setting_a_hotkey_clears_the_previous_owner_and_normalizes_on_load() {
+fn setting_a_hotkey_clears_the_previous_owner_and_rejects_reserved_keys() {
     let mut s = session_with_doc();
     s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap();
     s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
@@ -323,17 +323,9 @@ fn setting_a_hotkey_clears_the_previous_owner_and_normalizes_on_load() {
     s.execute("actionStudio.setHotkey", &json!({ "id": fill, "hotkey": "F9" })).unwrap();
     assert_eq!(s.active().unwrap().action_studio.find_entry(rect).unwrap().hotkey, None);
     assert_eq!(s.active().unwrap().action_studio.find_entry(fill).unwrap().hotkey.as_deref(), Some("F9"));
-    for reserved in ["F1", "F5", "F6", "F7", "F8", "F13", "Ctrl+A"] {
+    for reserved in ["F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F13", "Ctrl+A"] {
         assert!(s.execute("actionStudio.setHotkey", &json!({ "id": fill, "hotkey": reserved })).is_err(), "{reserved} must be rejected");
     }
-
-    // Normalize clamps an over-limit value and advances next_id past existing ids.
-    let mut normalized = s.active().unwrap().action_studio.clone();
-    normalized.limit = vectorcraft_doc::ActionStudio::MAX_LIMIT + 99;
-    normalized.next_id = 1;
-    normalized.normalize();
-    assert_eq!(normalized.limit, vectorcraft_doc::ActionStudio::MAX_LIMIT);
-    assert!(normalized.next_id > fill);
 }
 
 #[test]
@@ -528,4 +520,45 @@ fn playing_inside_a_batch_is_refused_and_direct_batches_are_recorded() {
     let stored = s.active().unwrap().action_studio.find_entry(batch_id).unwrap().params.clone();
     assert!(stored["commands"][0]["params"].get("origin").is_none(), "direct batch drops absolute origin: {stored}");
     assert!(stored["commands"][0]["params"].get("originRel").is_some(), "direct batch keeps originRel: {stored}");
+}
+
+#[test]
+fn committed_preview_batch_with_single_rotation_records_origin_rel() {
+    let mut s = session_with_doc();
+    s.execute("shape.rectangle", &json!({ "x": 20, "y": 20, "width": 40, "height": 20 })).unwrap();
+    s.preview("command.batch", &json!({ "commands": [{ "command": "object.rotate", "params": { "angle": 30, "origin": [20, 20] } }] })).unwrap();
+    s.commit_interaction().unwrap();
+    let batch_id = entry_id(&mut s, "command.batch");
+    let stored = s.active().unwrap().action_studio.find_entry(batch_id).unwrap().params.clone();
+    assert!(stored["commands"][0]["params"].get("origin").is_none(), "preview batch drops absolute origin: {stored}");
+    assert!(stored["commands"][0]["params"].get("originRel").is_some(), "preview batch keeps originRel: {stored}");
+}
+
+#[test]
+fn effect_apply_with_string_id_plays_back_without_dropping_effect_id() {
+    let mut s = session_with_doc();
+    let first = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    let rec = s.record_action_studio("effect.apply", &json!({ "id": "stylize.dropShadow", "ids": [first], "params": { "x": 4.0, "y": 4.0 } }));
+    let fx_id = rec.unwrap().recorded.id.unwrap();
+    let steps = s.execute("actionStudio.steps", &json!({ "id": fx_id })).unwrap();
+    assert_eq!(steps["steps"][0]["params"]["id"], "stylize.dropShadow", "string effect id is kept: {steps}");
+    assert!(steps["steps"][0]["params"].get("ids").is_none(), "target ids are stripped: {steps}");
+    let second = s.execute("shape.rectangle", &json!({ "x": 100, "y": 10, "width": 40, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    let before = s.doc().unwrap().doc.node(NodeId(second)).unwrap().appearance.effects.len();
+    s.execute("actionStudio.play", &json!({ "id": fx_id })).unwrap();
+    let after = s.doc().unwrap().doc.node(NodeId(second)).unwrap().appearance.effects.len();
+    assert_eq!(after, before + 1, "playing effect.apply with string id succeeds");
+}
+
+#[test]
+fn revert_preserves_recording_paused_and_limit() {
+    let mut s = session_with_doc();
+    s.execute("actionStudio.setLimit", &json!({ "limit": 42 })).unwrap();
+    s.execute("actionStudio.setRecording", &json!({ "paused": false })).unwrap();
+    let doc = (*s.active().unwrap().doc).clone();
+    let idx = s.active_index().unwrap();
+    s.replace_document(idx, doc);
+    assert_eq!(s.active().unwrap().action_studio.limit, 42);
+    assert!(!s.active().unwrap().action_studio.recording_paused);
 }
