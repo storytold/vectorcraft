@@ -33,7 +33,7 @@ The summary percentages come from the scored pass of 2026-12-23, by the rule in 
 
 - The Retype panel shows favorite matches and a favorites filter (#13462). For outline-only selections, individual non-plain shapes without an exact match can contribute near matches from loaded fonts (#13520). Compound outlined word ranking and near matching against unloaded installed fonts remain gaps. Character and Properties font-family menus use a remembered sample-text choice with Selected Text when available, Sample, Alphabet and Numbers (#13449). The remembered family-dropdown size remains in open PR #13443.
 - PR #3458 remains open for Ruby panel behavior. The split caret at mixed-direction text boundaries is implemented (#13321), with its remaining limitations described below. Custom Mojikumi settings (#8593) and Retype matching gaps (#4934) remain open. The isolated right-to-left point-type placement fix is merged (#10454). Retype does not rebuild joined Arabic forms or ligatures (#10380).
-- Also missing: character settings chosen with nothing selected do not become the settings of new type; automatic hyphenation for many languages, French, Spanish, Dutch, Czech and Croatian among them; import and export of `.mjk` files and the TsumeGumi and BetaGumi mojikumi presets; and the Retype panel's scan mode and its Roman or Japanese script menu.
+- Also missing: character settings chosen with nothing selected do not become the settings of new type; automatic hyphenation for some languages, Catalan, Swedish, Norwegian, Czech, Croatian and Serbian among them; import and export of `.mjk` files and the TsumeGumi and BetaGumi mojikumi presets; and the Retype panel's scan mode and its Roman or Japanese script menu.
 
 ## Checklist
 

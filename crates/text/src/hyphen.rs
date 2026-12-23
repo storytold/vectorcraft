@@ -486,9 +486,25 @@ mod tests {
                 assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
             }
         }
-        // A letter of the language that no pattern names, and one the language doesn't use.
-        assert_eq!(hyphen_points_for_language("capharnaüm", &open(), Some("fr")), vec![2, 6]);
-        assert_eq!(hyphen_points_for_language("lingüística", &open(), Some("es")), vec![3, 7, 9]);
+        // Letters of the languages that no pattern names, and ones the languages don't use.
+        for (tag, word, points) in [
+            ("fr", "capharnaüm", vec![2, 6]),
+            ("fr", "israëlien", vec![2, 5]),
+            ("fr", "haÿssien", vec![4]),
+            ("fr", "præsidium", vec![3, 5]),
+            ("es", "lingüística", vec![3, 7, 9]),
+            ("nl", "áltijd", vec![2]),
+            ("nl", "àpropos", vec![4]),
+            ("nl", "château", vec![3]),
+            ("nl", "níemand", vec![3]),
+            ("nl", "vóórkomen", vec![4, 6]),
+            ("nl", "dépôthouder", vec![2, 5, 8]),
+            ("nl", "búitengewoon", vec![3, 6, 8]),
+            ("da", "allé", vec![2]),
+            ("fi", "ålandilainen", vec![4, 6, 9]),
+        ] {
+            assert_eq!(hyphen_points_for_language(word, &open(), Some(tag)), points, "{tag}: {word}");
+        }
         for tag in bundled::TAGS {
             for word in ["Łódzkaliano", "родина", "typo\u{200d}graphy", "", "a", "'", "’’"] {
                 assert!(hyphen_points_for_language(word, &open(), Some(tag)).is_empty(), "{tag}: {word}");
@@ -559,6 +575,13 @@ mod tests {
         with_exceptions("argentine, typo-graphie", || {
             assert!(hyphen_points_for_language("l’argentine", &d, Some("fr")).is_empty());
             assert_eq!(hyphen_points_for_language("l’Typographie", &d, Some("fr")), vec![6]);
+        });
+        // A point an exception marks between a letter and its combining accent is dropped.
+        with_exceptions("hyphe-\u{301}-nation", || {
+            for tag in bundled::TAGS {
+                assert_eq!(hyphen_points_for_language("hyphe\u{301}nation", &d, Some(tag)), vec![6], "{tag}");
+                assert_eq!(hyphen_points_for_language("l’hyphe\u{301}nation", &d, Some(tag)), vec![8], "{tag}");
+            }
         });
         assert!(hyphen_points_for_language("l’UNICEF", &d, Some("fr")).is_empty());
         assert!(hyphen_points_for_language("d'INTERPOL", &d, Some("fr")).is_empty());
