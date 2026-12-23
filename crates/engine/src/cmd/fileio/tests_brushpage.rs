@@ -4,11 +4,12 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect, Vec2, shapes};
+use craft_geom::{PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, Arrowhead, Document, Effect, LayerColor, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, Arrowhead, BlendOrientation, BlendSpec, Document, Effect, LayerColor, Node, NodeId, NodeKind, StrokeAlign,
+    StrokeLayer, WidthProfile,
 };
 
 use super::*;
@@ -317,8 +318,12 @@ fn an_artboard_fits_selected_members_and_guides() {
     let members = vec![line(doc, 50.0, plain.clone()), line(doc, 150.0, plain.clone())];
     let (left_member, right_member) = (members[0].id, members[1].id);
     let mut compound = Node::new(doc.alloc_id(), NodeKind::Compound { children: members, rule: craft_geom::FillRule::NonZero });
-    // Brushed strokes that are turned off, have no paint or are fully transparent do not count.
+    // Brushed strokes that are turned off, have no paint or are fully transparent do not count, nor do
+    // effects that are turned off.
+    let shadow = |x: f64, visible: bool| Effect { id: "stylize.dropShadow".into(), params: json!({"x": x, "y": 0, "blur": 0}), visible };
     let mut stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    stroked.effects.push(shadow(30.0, false));
+    stroked.stroke_mut().unwrap().effects.push(shadow(30.0, false));
     let [mut hidden, mut blank, mut clear] = [(); 3].map(|()| look.stroke().unwrap().clone());
     hidden.visible = false;
     blank.paint = Paint::None;
@@ -364,14 +369,14 @@ fn an_artboard_fits_selected_members_and_guides() {
 
     // A stroke of the compound path with one of these goes by the outline of the whole.
     s.doc_mut().unwrap().selection.objects = vec![right_member];
-    let changes: [(&str, fn(&mut StrokeLayer)); 5] = [
-        ("aligned outside", |stroke| stroke.align = StrokeAlign::Outside),
-        ("a start arrowhead", |stroke| stroke.start_arrow = Some(Arrowhead::Triangle)),
-        ("an end arrowhead", |stroke| stroke.end_arrow = Some(Arrowhead::Triangle)),
-        ("a width profile", |stroke| stroke.profile = Some(WidthProfile::lens())),
-        ("an effect on the stroke", |stroke| {
-            stroke.effects.push(Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 0, "blur": 0}), visible: true });
-        }),
+    type Change<'a> = &'a dyn Fn(&mut StrokeLayer);
+    let changes: [(&str, Change); 6] = [
+        ("aligned inside", &|stroke| stroke.align = StrokeAlign::Inside),
+        ("aligned outside", &|stroke| stroke.align = StrokeAlign::Outside),
+        ("a start arrowhead", &|stroke| stroke.start_arrow = Some(Arrowhead::Triangle)),
+        ("an end arrowhead", &|stroke| stroke.end_arrow = Some(Arrowhead::Triangle)),
+        ("a width profile", &|stroke| stroke.profile = Some(WidthProfile::lens())),
+        ("an effect on the stroke", &|stroke| stroke.effects.push(shadow(0.0, true))),
     ];
     for (what, change) in changes {
         let mut look = stroked.clone();
@@ -387,7 +392,7 @@ fn an_artboard_fits_selected_members_and_guides() {
     // Turned a quarter about its center by an effect, the compound path with its plain stroke lies
     // above and below that center.
     let mut turned = stroked;
-    turned.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true });
+    turned.effects = vec![Effect { id: "distort.transform".into(), params: json!({"rotate": 90}), visible: true }];
     let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     doc.node_mut(compound_id).unwrap().appearance = turned.into();
     s.execute("artboard.fitToSelection", &json!({"index": 0})).unwrap();
@@ -400,6 +405,81 @@ fn an_artboard_fits_selected_members_and_guides() {
     s.execute("artboard.fitToSelection", &json!({"index": 0})).unwrap();
     let fitted = s.doc().unwrap().doc.artboards[0].rect;
     assert!(near(fitted, nib.union(nib + Vec2::new(100.0, 0.0)), 0.5), "{fitted:?}");
+}
+
+/// A selected member of a compound path inside another goes by the outer one's plain stroke, which
+/// draws it. A template layer in a selected group with an effect does not count. A blend's key counts
+/// where the blend draws it, a quarter turn from where it is stored.
+#[test]
+fn an_artboard_fits_nested_members_and_turned_keys() {
+    let (mut s, top, at) = nib_session();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let layer = doc.layers[0].id;
+    let brushed = Appearance::clone(&doc.node(top).unwrap().appearance);
+    let stroked = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0);
+    let line = |doc: &mut Document, x: f64, look: &Appearance| {
+        let along = shapes::line(Point::new(at.x + x, at.y + 40.0), Point::new(at.x + x, at.y + 60.0));
+        Arc::new(Node::path(doc.alloc_id(), along, look.clone()))
+    };
+
+    let plain = Appearance::basic(Paint::None, Paint::None, 0.0);
+    let inner = vec![line(doc, 150.0, &plain), line(doc, 250.0, &plain)];
+    let member = inner[0].id;
+    let mut inner = Node::new(doc.alloc_id(), NodeKind::Compound { children: inner, rule: craft_geom::FillRule::NonZero });
+    inner.appearance = brushed.into();
+    let parts = vec![line(doc, 50.0, &plain), Arc::new(inner)];
+    let mut outer = Node::new(doc.alloc_id(), NodeKind::Compound { children: parts, rule: craft_geom::FillRule::NonZero });
+    outer.appearance = stroked.clone().into();
+    doc.insert(Some(layer), 1, outer).unwrap();
+
+    let far = line(doc, 350.0, &stroked);
+    let mut template = Node::layer(doc.alloc_id(), "Template", LayerColor::Preset(1));
+    if let NodeKind::Layer { template, children, .. } = &mut template.kind {
+        *template = true;
+        children.push(far);
+    }
+    let members = vec![line(doc, 50.0, &stroked), Arc::new(template)];
+    let mut group = Node::group(doc.alloc_id(), members);
+    // Half a turn about the center of the group's art.
+    group.appearance = Appearance {
+        effects: vec![Effect { id: "distort.transform".into(), params: json!({"rotate": 180}), visible: true }],
+        ..Appearance::basic(Paint::None, Paint::None, 0.0)
+    }
+    .into();
+    let group_id = group.id;
+    doc.insert(Some(layer), 2, group).unwrap();
+
+    // Both keys lie on the first anchor of a closed square spine, so the second one, a lap on, is
+    // turned to the direction of the side that closes the square.
+    let corner = Point::new(at.x + 50.0, at.y + 50.0);
+    let square = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)].map(|(x, y)| corner + Vec2::new(x, y));
+    let filled = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let keys = [(); 2].map(|()| {
+        let tall = Rect::from_center_size(corner, (10.0, 20.0));
+        Arc::new(Node::path(doc.alloc_id(), shapes::rectangle(tall), filled.clone()))
+    });
+    let key = keys[1].id;
+    let spec = BlendSpec {
+        orientation: BlendOrientation::AlignToPath,
+        spine: Some(PathData::single(SubPath::polyline(&square, true))),
+        key_anchors: vec![0, 0],
+        ..Default::default()
+    };
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) });
+    doc.insert(Some(layer), 3, blend).unwrap();
+
+    let ten = |x: f64| Rect::new(at.x + x - 5.0, at.y + 40.0, at.x + x + 5.0, at.y + 60.0);
+    let mut fitted = |id: NodeId| {
+        s.doc_mut().unwrap().selection.objects = vec![id];
+        s.execute("artboard.fitToSelection", &json!({"index": 0})).unwrap();
+        s.doc().unwrap().doc.artboards[0].rect
+    };
+    let nested = fitted(member);
+    assert!(near(nested, ten(150.0), 0.5), "a member of a nested compound path: {nested:?}");
+    let grouped = fitted(group_id);
+    assert!(grouped.contains(corner) && grouped.x1 < at.x + 150.0, "a group with a template layer: {grouped:?}");
+    let turned = fitted(key);
+    assert!(near(turned, Rect::from_center_size(corner, (20.0, 10.0)), 0.5), "a turned key: {turned:?}");
 }
 
 /// A click of the Artboard tool on an object fits a new artboard to its brush art as Fit to Selected
