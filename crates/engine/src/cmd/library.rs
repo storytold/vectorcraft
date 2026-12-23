@@ -593,9 +593,11 @@ struct Merged {
 }
 
 /// Add `items`, whose names differ, to the end of `list`, whose items `name` names. One whose name
-/// is taken by an item `list` holds and it is the `same` as is that item, and is not added; one
-/// whose name another item has gets the first number (`Blue 2`) that neither list uses. A list
-/// past [`MAX_ITEMS`] is an error of `cmd`.
+/// is taken by an item `list` holds and it is the `same` as is that item, and is not added. One
+/// whose name another item has gets the first number (`Blue 2`) that neither list uses, or is the
+/// item `list` holds under a lower number when that one is the `same`. No two of `items` are one
+/// item of `list`: one with the name goes before one that needs a number. A list past
+/// [`MAX_ITEMS`] is an error of `cmd`.
 fn merge<T>(
     list: &mut Vec<T>,
     mut items: Vec<T>,
@@ -604,8 +606,18 @@ fn merge<T>(
     cmd: &str,
 ) -> Result<Vec<Merged>> {
     let mut held: HashMap<String, usize> = list.iter_mut().enumerate().map(|(at, item)| (name(item).clone(), at)).collect();
-    let before = list.len();
-    let coming: HashSet<String> = items.iter_mut().map(|item| name(item).clone()).collect();
+    let mut coming: HashSet<String> = HashSet::with_capacity(items.len());
+    // The places in `list` that are one of `items`: first those with its name.
+    let mut used: HashSet<usize> = HashSet::new();
+    for item in &mut items {
+        let own = name(item).clone();
+        if let Some(&at) = held.get(&own)
+            && list.get(at).is_some_and(|other| same(other, item))
+        {
+            used.insert(at);
+        }
+        coming.insert(own);
+    }
     let mut merged = Vec::with_capacity(items.len());
     for mut item in items {
         let base = name(&mut item).clone();
@@ -613,12 +625,13 @@ fn merge<T>(
         let (free, existing) = loop {
             let candidate = numbered(&base, n);
             match held.get(&candidate) {
-                Some(&at) if at < before && list.get(at).is_some_and(|other| same(other, &item)) => break (candidate, Some(at)),
+                Some(&at) if (n == 1 || !used.contains(&at)) && list.get(at).is_some_and(|other| same(other, &item)) => break (candidate, Some(at)),
                 None if n == 1 || !coming.contains(&candidate) => break (candidate, None),
                 _ => n += 1,
             }
         };
         let at = existing.unwrap_or(list.len());
+        used.insert(at);
         if existing.is_none() {
             if at >= MAX_ITEMS {
                 return Err(bad(cmd, format!("the library holds {MAX_ITEMS} items of this kind already")));
@@ -904,7 +917,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again, and a name another item of its kind has there gets a number (`Blue 2`); all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             copy_items
         ),

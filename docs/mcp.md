@@ -10865,8 +10865,8 @@ style is one undo step. With either command, a character style's color linked to
 swatch of the document keeps the color it shows without the link. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
 an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. A right-click on a
-character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Move to Group,
-Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Copy To, Move To,
+Move to Group, Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
 
 Gradients and patterns are kinds of their own (the panel's + button lists Fill Gradient, Stroke Gradient, Fill Pattern
 and Stroke Pattern, and a gradient or pattern swatch dragged from the Swatches panel onto the list is added).
@@ -10899,9 +10899,11 @@ items in the order the panel shows them.
 `library.moveItems` with the same params moves them there: they leave the library they were in, and its groups. In `to`
 they follow its items of their kinds, in no group. An item `to` has already, of the same kind, name and contents, is
 not added again (`existing: true`). A name another item of its kind has there gets a number (`Blue 2`), and a graphic
-whose id is taken there gets another. Both return `{library, to, items: [{kind, item, name, existing}]}` with each
-item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
-change neither library; so is a library file that can't be written. Like the other library edits, they are not document undo
+whose id is taken there gets another. When `to` has an item under such a numbered name with the same contents, that one
+is reused too (`existing: true`), unless another of `items` is that one: two of `items` never become one item. Both
+return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
+change neither library; so is a library file that can't be written, except that when the file of the library the items
+leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Like the other library edits, they are not document undo
 steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
 and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
 panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers

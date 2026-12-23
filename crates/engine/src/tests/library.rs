@@ -1393,6 +1393,62 @@ fn items_with_the_same_contents_are_not_joined() {
     assert_eq!(names, ["Blue", "Blue 2", "Blue 3"]);
 }
 
+/// They also stay two when the other library has one of them already: `Blue 2` there is the
+/// `Blue 2` that moves, not the `Blue` that needs a number. Alone, `Blue` is that item.
+#[test]
+fn an_item_there_already_stands_for_one_moved_item() {
+    let mut s = session();
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("Blue", 1.0), ("Blue 2", 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("Blue", 9.0), ("Blue 2", 1.0)])}));
+    let blue = json!({"kind": "charStyle", "item": "Blue"});
+    let r = run(&mut s, "library.copyItems", json!({"library": from, "items": [blue], "to": to}));
+    assert_eq!(r["items"], json!([{"kind": "charStyle", "item": "Blue 2", "name": "Blue 2", "existing": true}]));
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["Blue", "Blue 2"]);
+    let r = run(&mut s, "library.moveItems", json!({"library": from, "items": [blue, {"kind": "charStyle", "item": "Blue 2"}], "to": to}));
+    assert_eq!(
+        r["items"],
+        json!([
+            {"kind": "charStyle", "item": "Blue 3", "name": "Blue 3", "existing": false},
+            {"kind": "charStyle", "item": "Blue 2", "name": "Blue 2", "existing": true}
+        ])
+    );
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["Blue", "Blue 2", "Blue 3"]);
+    assert!(names_in(&mut s, &from, "charStyles").is_empty());
+}
+
+/// The numbered copy of an item is found again when a different item of that name comes with it.
+#[test]
+fn a_numbered_copy_is_found_beside_a_different_item_of_its_name() {
+    let mut s = session();
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("Blue", 1.0), ("Blue 2", 2.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("Blue", 9.0), ("Blue 2", 1.0)])}));
+    let items = json!([{"kind": "charStyle", "item": "Blue"}, {"kind": "charStyle", "item": "Blue 2"}]);
+    for existing in [false, true] {
+        let r = run(&mut s, "library.copyItems", json!({"library": from, "items": items, "to": to}));
+        assert_eq!(
+            r["items"],
+            json!([
+                {"kind": "charStyle", "item": "Blue 2", "name": "Blue 2", "existing": true},
+                {"kind": "charStyle", "item": "Blue 2 2", "name": "Blue 2 2", "existing": existing}
+            ])
+        );
+        assert_eq!(names_in(&mut s, &to, "charStyles"), ["Blue", "Blue 2", "Blue 2 2"]);
+    }
+}
+
+/// Two long names that are cut to one numbered name are not joined there either.
+#[test]
+fn long_names_cut_to_one_name_stay_two_items() {
+    let mut s = session();
+    let cut = "é".repeat(254);
+    let (a, b, two) = (format!("{cut}aa"), format!("{cut}bb"), format!("{cut} 2"));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[(&a, 1.0), (&b, 1.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[(&a, 9.0), (&b, 9.0), (&two, 1.0)])}));
+    let items = json!([{"kind": "charStyle", "item": a}, {"kind": "charStyle", "item": b}]);
+    run(&mut s, "library.moveItems", json!({"library": from, "items": items, "to": to}));
+    assert_eq!(names_in(&mut s, &to, "charStyles"), [a, b, two, format!("{cut} 3")]);
+}
+
 /// `items` takes the place of `kind` and `item`: either beside it is an error.
 #[test]
 fn items_beside_a_kind_or_an_item_are_an_error() {
