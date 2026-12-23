@@ -172,6 +172,7 @@ fn type_in_a_named_font_is_not_kerned() {
     let style = &t[0].runs[0].style;
     assert_eq!((t[0].runs.len(), style.tracking, style.kerning), (1, 0.0, Some(0.0)));
     let o = origins(&t[0]);
+    assert_eq!(o.len(), widths.len());
     assert!(o.windows(2).zip(&widths).all(|(o, w)| (o[1] - o[0] - w).abs() < 0.05), "{o:?} {widths:?}");
 
     let one_by_one = "(AVAToYo) { 1 string dup 0 4 -1 roll put";
@@ -200,6 +201,7 @@ fn hand_spaced_letters_take_the_kerning_they_follow() {
         let r = read(&format!("{set} (AVAToYo) [{list}] xshow"));
         let t = texts(&r)[0].clone();
         let o = origins(&t);
+        assert_eq!(o.len(), moves.len());
         assert!(o.windows(2).zip(moves).all(|(o, m)| (o[1] - o[0] - m).abs() < 0.05), "{o:?} {moves:?}");
         t
     };
@@ -208,16 +210,17 @@ fn hand_spaced_letters_take_the_kerning_they_follow() {
     // One letter moved from where the font's kerning, then its widths, would put it.
     let mut some = kerned.clone();
     some[1] += 5.0;
-    assert!(spaced(&some).runs.iter().all(|r| r.style.kerning.is_none()));
+    assert_eq!(spaced(&some).runs[0].style.kerning, None);
     let widths: Vec<f64> = "AVAToYo".chars().map(|c| 50.0 * glyph(c).1).collect();
     let mut odd = widths.clone();
     odd[3] += 5.0;
-    assert!(spaced(&odd).runs.iter().all(|r| r.style.kerning == Some(0.0)));
+    assert_eq!(spaced(&odd).runs[0].style.kerning, Some(0.0));
 
     let r = read(&format!("{set} 6 0 (AVAToYo) ashow"));
     let t = texts(&r);
     assert_eq!((t[0].runs.len(), t[0].runs[0].style.kerning), (1, Some(0.0)), "{:?}", t[0].runs);
     let o = origins(&t[0]);
+    assert_eq!(o.len(), widths.len());
     assert!(o.windows(2).zip(&widths).all(|(o, w)| (o[1] - o[0] - w - 6.0).abs() < 0.05), "{o:?} {widths:?}");
 }
 
