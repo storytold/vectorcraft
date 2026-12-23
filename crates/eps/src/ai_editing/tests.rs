@@ -17224,6 +17224,32 @@ fn a_graph_with_a_translucent_or_stacked_legend_swatch_opens_live() {
     }
 }
 
+/// A graph is its art, with the warning, when a legend swatch with two opaque fills also has a drop
+/// shadow or is linked to a graphic style.
+#[test]
+fn a_graph_with_effects_or_a_graphic_style_on_a_legend_stack_is_its_art() {
+    use crate::ai_graph::sample;
+    let full = |c: Color| clear_fill(solid(c), 1.0, BlendMode::Normal);
+    for (what, effects, linked) in [("a drop shadow", vec![drop_shadow()], false), ("a graphic style", vec![], true)] {
+        let ap = Appearance { items: vec![full(LEAF), full(Color::WHITE)], effects, ..Appearance::default() };
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        let swatch = {
+            let legend = doc.layers[0].children().unwrap()[0].children().unwrap().last().unwrap();
+            legend.children().unwrap()[0].id
+        };
+        if linked {
+            let mut style = vectorcraft_doc::GraphicStyle::new("Legend Stack", ap.clone());
+            style.id = 7;
+            doc.graphic_styles.push(style);
+            doc.node_mut(swatch).unwrap().extras_mut().graphic_style = Some(7);
+        }
+        doc.node_mut(swatch).unwrap().appearance = ap.into();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        assert!(sample::graphs(&read_back(&doc)).is_empty(), "{what}");
+    }
+}
+
 /// A graph whose records wouldn't read back as it is is written as its art, without records, with
 /// the warning.
 #[test]
