@@ -517,8 +517,9 @@ pub struct ArtResources {
 }
 
 /// The resources `art` uses in `doc`, through the definitions they lead to as Copy follows them
-/// ([`Used`]): images, symbols, patterns (tile type, overlap and spacing too), swatches (linked
-/// colours, tints, gradient swatches; colour groups' included), character and paragraph styles,
+/// ([`Used`]): images, symbols (their 9-slice guides and natural size too), patterns (tile type,
+/// overlap and spacing too), swatches (linked colours, tints, gradient swatches; colour groups'
+/// included), character and paragraph styles,
 /// brushes, graph designs and graphic styles, and the document's Spot Colors option. Art and image bytes count
 /// by identity, the other definitions by their saved form: working the key out walks `art` and
 /// the definitions it leads to, and reads separated image directories for their spot swatch dependencies.
@@ -541,6 +542,7 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
         (Arc::as_ptr(a) as usize).hash(h);
         kept.push(Arc::downgrade(a));
     }
+    let ix = &defs.index;
     for (res, names) in &used.names {
         for name in names {
             (*res as u8, name).hash(&mut h);
@@ -554,17 +556,22 @@ pub fn art_resources<'a>(doc: &'a Document, art: impl IntoIterator<Item = &'a No
                         }
                     }
                 }
-                Res::Symbol => doc.symbols.iter().filter(|s| s.name == *name).for_each(|s| node(&mut h, &mut kept.0, &s.art)),
+                Res::Symbol => {
+                    named(&ix.symbols, defs.symbols, |s| &s.name, name).for_each(|s| node(&mut h, &mut kept.0, &s.art));
+                    // The document keeps these beside the symbol, so its art stays as it is when they change.
+                    doc.symbol_nine_slice(name).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(&mut h);
+                    doc.symbol_natural_xf(name).as_coeffs().map(f64::to_bits).hash(&mut h);
+                }
                 Res::Pattern => {
-                    for p in doc.patterns.iter().filter(|p| p.name == *name) {
+                    for p in named(&ix.patterns, defs.patterns, |p| &p.name, name) {
                         saved(&mut h, &PatternDef { art: vec![], ..p.clone() });
                         p.art.iter().for_each(|a| node(&mut h, &mut kept.0, a));
                     }
                 }
-                Res::CharStyle => doc.char_styles.iter().filter(|s| s.name == *name).for_each(|s| saved(&mut h, s)),
-                Res::ParaStyle => doc.para_styles.iter().filter(|s| s.name == *name).for_each(|s| saved(&mut h, s)),
-                Res::Brush => defs.brushes.get().iter().filter(|b| b.name == *name).for_each(|b| saved(&mut h, b)),
-                Res::GraphDesign => doc.graph_designs.iter().filter(|g| g.name == *name).for_each(|g| node(&mut h, &mut kept.0, &g.art)),
+                Res::CharStyle => named(&ix.char_styles, defs.char_styles, |s| &s.name, name).for_each(|s| saved(&mut h, s)),
+                Res::ParaStyle => named(&ix.para_styles, defs.para_styles, |s| &s.name, name).for_each(|s| saved(&mut h, s)),
+                Res::Brush => named(&ix.brushes, defs.brushes.get(), |b| &b.name, name).for_each(|b| saved(&mut h, b)),
+                Res::GraphDesign => named(&ix.graph_designs, defs.graph_designs, |g| &g.name, name).for_each(|g| node(&mut h, &mut kept.0, &g.art)),
                 // Swatches below (tints count too); graphic styles go by id.
                 Res::Swatch | Res::GraphicStyle => {}
             }
@@ -773,6 +780,9 @@ struct Relink {
     /// The families the pasted art names → the composite fonts of the document they are, or free
     /// names ([`Clipboard::import_composite_fonts`]).
     fonts: CompositeImport,
+    /// The families (lowercased) that the document defines as composite fonts otherwise than the
+    /// clipboard does: type set in one is measured again ([`Clipboard::redefined_families`]).
+    redefined: BTreeSet<String>,
     /// Leave graphic style links as they are ([`Clipboard::show_merged_colors`]).
     keep_styles: bool,
 }
@@ -954,9 +964,11 @@ impl Relink {
                         self.name(Res::Symbol, &mut inline.symbol);
                     }
                 }
-                // Lines break anew when a paragraph's set takes other characters or Hard, and when
-                // a family takes another name, which can set the type in another font.
-                let mut relaid = reset;
+                // Lines break anew when a paragraph's set takes other characters or Hard, when a
+                // family takes another name, which can set the type in another font, and when the
+                // document's composite font of the family's name is another one.
+                let mut relaid =
+                    reset || (!self.redefined.is_empty() && t.runs.iter().any(|r| self.redefined.contains(&r.style.font_family.to_lowercase())));
                 for pa in t.para_styles_mut() {
                     if let Some(s) = &mut pa.style_name {
                         self.name(Res::ParaStyle, s);
@@ -1558,6 +1570,7 @@ impl Clipboard {
         }
         if same_doc_images {
             self.restore_composite_fonts(d, used, same_doc, &mut out)?;
+            out.relink.redefined = self.redefined_families(d, used);
         } else {
             self.import_composite_fonts(d, used, false, &mut out)?;
         }
@@ -1753,6 +1766,7 @@ impl Clipboard {
             && out.relink.colors.is_empty()
             && out.relink.kinsoku.is_empty()
             && out.relink.fonts.is_empty()
+            && out.relink.redefined.is_empty()
             && used.styles.is_empty());
         out.warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(d));
         Ok(out)
@@ -1805,6 +1819,16 @@ impl Clipboard {
         let lacking = |families: &BTreeSet<String>| families.iter().filter(|f| !held(&d.composite_fonts, f)).cloned().collect();
         let wanted = Used { families: lacking(&used.families), dimension_families: lacking(&used.dimension_families), ..Used::default() };
         self.import_composite_fonts(d, &wanted, true, out)
+    }
+
+    /// The families of `used` (lowercased) that `d`, the document the objects were copied from, now
+    /// defines as composite fonts otherwise than it did then, or defines only now. The copied
+    /// type's saved measurements are not those of `d`'s font.
+    fn redefined_families(&self, d: &Document, used: &Used) -> BTreeSet<String> {
+        let redefined = |family: &&String| {
+            CompositeFont::named(&d.composite_fonts, family).is_some_and(|now| CompositeFont::named(&self.composite_fonts, family) != Some(now))
+        };
+        used.families.iter().filter(redefined).cloned().collect()
     }
 
     /// The clipboard without the text styles, graphic styles, symbols, patterns and brushes that

@@ -22,7 +22,8 @@
 //! system to move or resize. A window the system stops redrawing while it is hidden can still look
 //! like a stall after a frame with input; the report's stage says so. A system file dialog shown in
 //! line (on Windows and Linux) and an open menu of the macOS menu bar wait for the user and are not
-//! timed.
+//! timed. On macOS the time the system takes to open a file dialog is timed, and the open dialog is
+//! not.
 
 use std::fs::File;
 use std::io::{Read as _, Write as _};

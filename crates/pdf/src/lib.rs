@@ -72,6 +72,7 @@ mod pdfx;
 mod piece_info;
 mod post;
 mod print;
+mod rgb_spot;
 mod settings;
 mod streams;
 mod surface;
@@ -79,7 +80,7 @@ mod syntax;
 mod tags;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
-pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
+pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
 pub use file_info::{FileInfo, MAX_TEMPLATE_BYTES, file_info, metadata_template, read_template};
 pub use import::{
     CONFLICTING_GLYPHS_NOTE, INVISIBLE_TEXT_NOTE, MIXED_INKS_NOTE, OFF_ARTBOARD_NOTE, OUTLINED_TEXT_NOTE, PAGE_STEP, PAST_PAGE_NOTE,

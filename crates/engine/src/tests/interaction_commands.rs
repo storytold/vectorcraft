@@ -907,14 +907,14 @@ fn a_rebased_color_mode_preview_replays_without_changing_the_earlier_steps_paint
 #[test]
 fn a_rebased_dialog_preview_replays_without_its_swatch_rename() {
     let (mut s, _, other) = two_squares(true);
-    s.execute("swatch.new", &json!({"name": "Teal", "color": "#008080"})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Lagoon", "color": "#008080"})).unwrap();
     let mut replayed = Session::new();
     replay_from(&s, 0, &mut replayed);
     assert_eq!(s.take_swatch_renames(), replayed.take_swatch_renames());
     let start = s.journal.len();
     s.begin_interaction("Swatch Options").unwrap();
     s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
-    s.preview("swatch.edit", &json!({"name": "Teal", "newName": "Preview teal"})).unwrap();
+    s.preview("swatch.edit", &json!({"name": "Lagoon", "newName": "Preview teal"})).unwrap();
     s.execute("edit.copy", &json!({})).unwrap();
     s.execute("object.move", &json!({"ids": [other.0], "dx": 10, "dy": 5})).unwrap();
     s.cancel_interaction().unwrap();
