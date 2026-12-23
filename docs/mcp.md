@@ -16190,7 +16190,7 @@ Variables and Layer Options show and edit object names: Object Name keeps free t
 (`My Rect #2` as `My_Rect__x23_2`) and `layer.setProps` / rename require a valid XML ID (letter, underscore or colon
 first; no spaces), stored back as the object name.
 `prefs.list` marks the length preferences (`keyboardIncrement`, `cornerRadius`, `pasteOffset`, `gridlineEvery`,
-`typeSizeIncrement`, `baselineShiftIncrement`) with `measure: "general"|"type"`; they are kept in points and also take
+`typeSizeIncrement`, `baselineShiftIncrement`, `convertToArtboardsOffset`) with `measure: "general"|"type"`; they are kept in points and also take
 a string with a unit. Unit names: `Points`, `Picas`, `Inches`, `Millimeters`, `Centimeters`, `Pixels`, `Feet & Inches`,
 `Meters`, `Yards`, `Feet` (the preferences use `points`, `picas`, … `feetInches`, `meters`, `yards`, `feet`).
 `renderThreads` is -1 for automatic (one worker thread for each processor thread VectorCraft may use, at most 64 and
@@ -17050,6 +17050,14 @@ corner and the rules for locked artboards and art on other artboards are VectorC
 Rearrange All Artboards…, the Artboards panel's Rearrange All Artboards… and the Properties panel's Rearrange All still
 lay out every artboard at once.
 
+The Rearrange All Artboards dialog (key `artboard.rearrange` without `indices`) has a Preview checkbox, field `preview`,
+off when the dialog opens. While it is on, the artboards, and their art with `moveArtwork`, follow the fields on the
+canvas. Cancel or turning it off puts them back without a history step, and OK keeps them as one undo step, or records
+none when nothing moved. While it is off, the fields apply on OK only. Another document in front or File › Revert ends
+the preview. It starts again when the document the dialog opened on is in front; after a revert it does not, and OK asks
+for the dialog to be reopened. Rearrange for the selected artboards has no Preview checkbox. The checkbox is
+VectorCraft's own.
+
 Locked artboards: `artboard.setProps {index, locked: true}` locks an artboard and `{index, locked: false}` unlocks it,
 each in one undo step. The Artboards panel's lock column, left of a row's options icon, shows a lock on a locked
 artboard, and a click there runs this command. A locked artboard keeps its place and size. `artboard.setProps` with a
@@ -17129,10 +17137,22 @@ artboards would leave more than 4,096 separate rectangles in view, only the area
 artboards draws darker. Presentation Mode, exports and print do not change. The user guide describes both checkboxes under Artboard options
 (https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf).
 
+Convert to Artboards Offset, below those checkboxes and in Edit › Preferences › General › Artboards, is the preference
+`convertToArtboardsOffset`: 0 by default, from -1296 to 1296 pt, shown in the General unit. The setting and its range are
+VectorCraft's own. `artboard.convertToArtboards {offset?}` (Object › Artboards › Convert to Artboards) makes an artboard of
+each selected object's bounds, with every edge moved out by `offset` points, or in when it is negative, and removes the
+objects, in one undo step. Left out, `offset` is the preference; the journal records the value used, and a step saved
+without one plays back with 0. A step that `ui.action.insertMenuItem` inserts holds the preference at insertion. An
+object with no area, or that a negative offset leaves no width or height, makes no artboard and stays in the document.
+The reply is `{artboards, warning?}`: how many were made, and, when objects were too small for a negative offset, how
+many were kept; those stay selected. When no artboard can be made, the command fails and changes nothing: with
+`selection has no area`, or with `the negative offset is too large for the selected objects`. An `offset` that is not a
+number, or a positive one that makes an artboard larger than `artboard.new` takes, is refused.
+
 With the Artboard tool, the Properties panel has the same controls for these settings: Guide Label, the marks, Show Video
 Safe Areas and the Video Ruler Pixel Aspect Ratio change the active artboard and the other selected ones in one undo
-step, and the two Global checkboxes set the preferences. A mark or a ratio that differs between the selected artboards
-shows as mixed. The panel's Preset menu, and the Control bar's, also has Fit to Artwork Bounds (`artboard.fitToArt` for
+step, and the two Global checkboxes and the Convert to Artboards Offset set the preferences. A mark or a ratio that
+differs between the selected artboards shows as mixed. The panel's Preset menu, and the Control bar's, also has Fit to Artwork Bounds (`artboard.fitToArt` for
 the selected artboards: each one that is not locked and has art fits that art) and Fit to Selected Art
 (`artboard.fitToSelection` for the active artboard).
 
