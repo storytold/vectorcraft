@@ -1770,6 +1770,13 @@ fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
     let between_steps = Point::new(25.0, 30.0);
     let on_step_fill = Point::new(60.0, 30.0);
     let on_step_outline = Point::new(60.0, 20.5);
+    let painted = HitOptions { painted_live_art_only: true, ..Default::default() };
+    let evaluated = LIVE_EVALUATED.with(std::cell::Cell::get);
+    assert_eq!(hit_test(&d, between_steps, painted), None);
+    for _ in 0..3 {
+        assert_eq!(hit_test(&d, on_step_fill, painted).map(|hit| hit.leaf), Some(blend));
+    }
+    assert_eq!(LIVE_EVALUATED.with(std::cell::Cell::get), evaluated + 1);
     assert_eq!(hit_test(&d, between_steps, HitOptions::default()).map(|h| h.leaf), Some(blend), "default retains bounding-box selection");
     for options in [HitOptions { path_only: true, ..Default::default() }, HitOptions { outline: true, ..Default::default() }] {
         assert_eq!(hit_test(&d, between_steps, options), None, "no evaluated step at this point");
@@ -1809,9 +1816,38 @@ fn path_only_and_outline_hit_blend_art_instead_of_its_bounds() {
     )
     .unwrap();
     let envelope_interior = Point::new(200.0, 30.0);
+    assert_eq!(hit_test(&d, envelope_interior, painted), None);
+    assert_eq!(hit_test(&d, envelope_interior, HitOptions { unfilled_interiors: true, ..painted }), None, "nor by its unfilled interior");
+    assert_eq!(hit_test(&d, Point::new(150.5, 30.0), painted).map(|hit| hit.leaf), Some(envelope));
     assert_eq!(hit_test(&d, envelope_interior, HitOptions::default()).map(|h| h.leaf), Some(envelope));
     assert_eq!(hit_test(&d, envelope_interior, HitOptions { path_only: true, ..Default::default() }), None);
     assert_eq!(hit_test(&d, Point::new(150.5, 30.0), HitOptions { outline: true, ..Default::default() }).map(|h| h.leaf), Some(envelope));
+}
+
+/// Inside an isolated blend, a click, the list of overlapping objects and the list of locked objects
+/// all find a symbol key by its artwork with `painted_live_art_only`, and not in the gap in its art.
+#[test]
+fn an_isolated_blends_keys_hit_by_artwork_in_every_walk() {
+    let mut d = Document::new(300.0, 300.0);
+    let l = d.layers[0].id;
+    let bar = |x: f64| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 40.0)), Appearance::default_art()));
+    d.symbols.push(crate::Symbol { name: "Bars".into(), art: Arc::new(Node::group(NodeId(0), vec![bar(0.0), bar(50.0)])), dynamic: false });
+    let (blend, first, second) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let key = |id, x| Arc::new(Node::new(id, NodeKind::SymbolInstance { symbol: "Bars".into(), xf: craft_geom::Affine::translate((x, 0.0)) }));
+    let spec = crate::live::BlendSpec { spacing: crate::live::BlendSpacing::Steps(1), ..Default::default() };
+    d.insert(Some(l), 0, Node::new(blend, NodeKind::Blend { children: vec![key(first, 0.0), key(second, 200.0)], spec: Box::new(spec) })).unwrap();
+    let (gap, on_bar) = (Point::new(30.0, 20.0), Point::new(5.0, 20.0));
+    let bounds = HitOptions { scope: Some(blend), ..Default::default() };
+    let by_art = HitOptions { painted_live_art_only: true, ..bounds };
+    let click = |d: &Document, p, opt| hit_test(d, p, opt).map(|hit| hit.leaf);
+    let listed = |d: &Document, p, opt| leaves_at(d, p, opt).iter().map(|hit| hit.leaf).collect::<Vec<_>>();
+    assert_eq!((click(&d, gap, bounds), listed(&d, gap, bounds)), (Some(first), vec![first]));
+    assert_eq!((click(&d, gap, by_art), listed(&d, gap, by_art)), (None, vec![]));
+    assert_eq!((click(&d, on_bar, by_art), listed(&d, on_bar, by_art)), (Some(first), vec![first]));
+    d.node_mut(first).unwrap().locked = true;
+    assert_eq!(locked_objects_at(&d, gap, bounds), [first]);
+    assert!(locked_objects_at(&d, gap, by_art).is_empty());
+    assert_eq!(locked_objects_at(&d, on_bar, by_art), [first]);
 }
 
 /// The leading key `id` of a blend, off to the upper left, and the options of the blend: its spine
@@ -2363,6 +2399,7 @@ fn masked_square(layer: bool) -> (Document, NodeId, NodeId, NodeId) {
 }
 
 const SELECTING: HitOptions = HitOptions {
+    painted_live_art_only: false,
     tol: 3.0,
     outline: false,
     path_only: false,
@@ -2927,8 +2964,14 @@ fn hit_covering_art_tests_painted_instance_shapes_past_the_walked_art() {
     Arc::make_mut(&mut d.symbols[0].art).opacity = 0.0;
     assert_eq!(cover(&d), None, "a transparent object in a nested symbol");
     Arc::make_mut(&mut d.symbols[0].art).opacity = 1.0;
-    Arc::make_mut(&mut d.symbols[1].art).visible = false;
+    let hide_square = |d: &mut Document, hide: bool| {
+        Arc::make_mut(&mut Arc::make_mut(&mut d.symbols[1].art).children_mut().unwrap()[0]).visible = !hide;
+    };
+    hide_square(&mut d, true);
     assert_eq!(cover(&d), None, "a hidden object in the art");
+    hide_square(&mut d, false);
+    Arc::make_mut(&mut d.symbols[1].art).visible = false;
+    assert_eq!(cover(&d), Some(id), "an instance draws its symbol's art whatever the root's visibility");
     Arc::make_mut(&mut d.symbols[1].art).visible = true;
 
     // A second instance of the same symbol is looked into with its own overrides.
@@ -4080,6 +4123,35 @@ fn an_object_a_clipping_layer_in_symbol_art_hides_is_not_picked_there() {
     assert!((b.x1 - 100.0).abs() < 1e-6, "the layer's outline is cut to the mask: {b:?}");
 }
 
+/// In a dynamic symbol's art, the outline of a clipped object is cut to the shapes that clip it,
+/// without a symbol instance in the clipping path, and a clipping path of such an instance alone
+/// leaves no outline.
+#[test]
+fn a_symbol_parts_outline_leaves_an_instance_in_its_clipping_path_out() {
+    for square in [true, false] {
+        let mut d = Document::new(300.0, 200.0);
+        let l = d.layers[0].id;
+        let (mask, art) = half_clipped(&mut d);
+        let xf = craft_geom::Affine::translate((150.0, 50.0));
+        let far = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+        let members = [square.then_some(mask), Some(far)].into_iter().flatten().map(Arc::new).collect();
+        let mask = Node::group(d.alloc_id(), members);
+        let mut clip = Node::group(d.alloc_id(), vec![Arc::new(mask), Arc::new(art)]);
+        clip.set_clips(true);
+        let root = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+        d.symbols.push(crate::Symbol { dynamic: true, name: "Clipped".into(), art: Arc::new(root) });
+        let inst = d.alloc_id();
+        d.insert(Some(l), 0, Node::new(inst, NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: craft_geom::Affine::IDENTITY })).unwrap();
+        let outline = symbol_part_outline(&d, d.node(inst).unwrap(), &[0, 1]).unwrap();
+        if square {
+            let b = craft_geom::kurbo::Shape::bounding_box(&outline);
+            assert!((b.x1 - 100.0).abs() < 1e-6, "the outline is cut to the square: {b:?}");
+        } else {
+            assert!(outline.elements().is_empty(), "nothing is drawn, so nothing is outlined");
+        }
+    }
+}
+
 /// In a dynamic symbol's art, an object in a clipping layer whose clipping path has a live effect
 /// is picked and outlined in the region the effect gives the clipping path. In Outline view, and
 /// when Preview is off for the layer in the art or for the layer the instance is on, the plain
@@ -4775,6 +4847,28 @@ fn hovers_past_plain_paths_read_each_paths_effects_once() {
     let read = reads() - before;
     assert_eq!(read, paths + 1, "each path's effects and the layer's are read once");
     assert!(hit_at(&d, 25.0, 25.0, HitOptions::default()).is_some(), "a square is still hit");
+}
+
+/// A compound shape in a clipping path needs its area measured though nothing has an effect; one
+/// that is hidden, or that a clip group clips, does not.
+#[test]
+fn a_compound_shape_in_a_clipping_path_needs_its_region_measured() {
+    let mut d = Document::new(300.0, 300.0);
+    let members = vec![Arc::new(square(&mut d, 0.0, 0.0)), Arc::new(square(&mut d, 20.0, 0.0))];
+    let mut shape = Node::group(d.alloc_id(), members);
+    assert!(!needs_region(&shape), "a plain group");
+    shape.extras_mut().compound_shape = true;
+    assert!(needs_region(&shape));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(shape.clone())]);
+    assert!(needs_region(&group), "a member of a group");
+    if let Some(ch) = group.children_mut() {
+        Arc::make_mut(&mut ch[0]).visible = false;
+    }
+    assert!(!needs_region(&group), "a hidden member");
+    let mask = Arc::new(square(&mut d, 0.0, 0.0));
+    let mut nested = Node::group(d.alloc_id(), vec![mask, Arc::new(shape)]);
+    nested.set_clips(true);
+    assert!(!needs_region(&nested), "art that a clip group clips");
 }
 
 /// Whether a compound clipping path, or a compound path, has a live effect is settled by the first
@@ -5998,6 +6092,132 @@ fn review13_clipping_frame_outer_stroke_hit() {
             locked_children(&d.layers[0].children().unwrap()[0], Point::new(205.0, 150.0), opt, &d.symbol_boxes(), &mut full);
             assert_eq!(full, before, "a full result list stays within its limit");
         }
+    }
+}
+
+/// An inline graphic turned with its type is not passed over for a click on a copy of a Grid Repeat:
+/// the copies stay in rows along the document's axes, outside the turned box of the graphic. Art
+/// without a Repeat, and art only scaled evenly, is passed over away from its box.
+#[test]
+fn a_turned_grid_repeat_may_reach_its_copies_outside_its_turned_box() {
+    use craft_geom::Affine;
+    let mut d = Document::new(300.0, 300.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let mut spec = crate::pattern::RepeatSpec::grid(vec![Arc::new(square.clone())], 20.0, 20.0);
+    let crate::pattern::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (1, 2);
+    let tiles = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    group_symbol(&mut d, "Tiles", vec![Arc::new(tiles.clone())]);
+    let instance = instance_of(&mut d, "Tiles");
+    let symbols = d.symbol_boxes();
+    let opt = HitOptions::default();
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    // The turned square is 20√2 wide, so the center of the second copy is that and the spacing
+    // to the right of the first copy's.
+    let second = turn * Point::new(10.0, 10.0) + craft_geom::Vec2::new(20.0 * 2.0_f64.sqrt() + 20.0, 0.0);
+    for art in [&tiles, &*instance] {
+        let mut placed = art.clone();
+        placed.transform(turn, true);
+        assert!(hit_any(&placed, second, opt, &symbols).is_some(), "the second copy is drawn there");
+        assert!(placed_may_reach(art, turn, second, opt, &symbols), "the click is on the second copy");
+        for even in [Affine::translate((5.0, 5.0)), Affine::scale(2.0)] {
+            assert!(!placed_may_reach(art, even, Point::new(250.0, 250.0), opt, &symbols), "away from the copies");
+        }
+    }
+    // Turning an instance back lays its copies out along the axes of the art again. A quarter turn
+    // and its inverse give the exact identity.
+    let quarter = Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]);
+    let mut turned = (*instance).clone();
+    turned.transform(quarter, true);
+    let mut back = turned.clone();
+    back.transform(quarter.inverse(), true);
+    let unturned = Point::new(59.0, 1.0);
+    assert!(hit_any(&back, unturned, opt, &symbols).is_some(), "the corner of the second copy is drawn there");
+    assert!(symbols.lays_out_repeats_again(&turned, quarter.inverse()), "the instance turned back");
+    assert!(placed_may_reach(&turned, quarter.inverse(), unturned, opt, &symbols), "the click is on the copy turned back");
+    assert!(!placed_may_reach(&square, turn, second, opt, &symbols), "art without a Repeat");
+}
+
+/// With Select Blends and Envelopes by Artwork on, a copy of a Grid Repeat in an inline graphic of
+/// turned type is hit outside the box of the type: in the type itself, in type nested in another
+/// inline graphic, in a symbol instance that shows the type, and in type turned inside a symbol.
+#[test]
+fn a_repeat_copy_in_nested_inline_graphics_is_hit_outside_the_type_box() {
+    use crate::text::{InlineArt, TextRun};
+    use craft_geom::Affine;
+    // Each inline graphic where the type is, without the shaping that the engine registers.
+    set_text_outline(|symbols, n, _, place| {
+        let NodeKind::Text(t) = &n.kind else { return None };
+        let graphics = t.runs.iter().filter_map(|r| place(symbols.symbol_art(&r.inline.as_ref()?.symbol)?, t.xf));
+        Some(Node::group(n.id, graphics.collect()))
+    });
+    let mut d = Document::new(300.0, 300.0);
+    let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let mut spec = crate::pattern::RepeatSpec::grid(vec![Arc::new(square.clone())], 60.0, 60.0);
+    let crate::pattern::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid") };
+    (*rows, *cols) = (1, 2);
+    let tiles = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    group_symbol(&mut d, "Tiles", vec![Arc::new(tiles)]);
+    group_symbol(&mut d, "Square", vec![Arc::new(square)]);
+    // Type as wide as the two copies in a row.
+    let mut inline_type = |symbol: &str| {
+        let mut text = crate::TextObject::point(Point::ZERO, "", crate::CharStyle::default());
+        text.runs = vec![TextRun::inline(InlineArt::new(symbol), crate::CharStyle::default())];
+        text.cached_bounds = Some(Rect::new(0.0, 0.0, 100.0, 20.0));
+        Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)))
+    };
+    let turn = Affine::rotate(std::f64::consts::FRAC_PI_4);
+    let [text, nested, cycle, plain] = ["Tiles", "Type", "Cycle", "Square"].map(&mut inline_type);
+    let mut turned_inside = text.clone();
+    turned_inside.transform(turn, true);
+    let mut shows_turned = inline_type("Turned");
+    shows_turned.transform(turn.inverse(), true);
+    group_symbol(&mut d, "Type", vec![Arc::new(text.clone())]);
+    group_symbol(&mut d, "Turned", vec![Arc::new(turned_inside)]);
+    group_symbol(&mut d, "Cycle", vec![Arc::new(cycle.clone())]);
+    let instance = instance_of(&mut d, "Type");
+    let turned_instance = instance_of(&mut d, "Turned");
+    group_symbol(&mut d, "Holder", vec![instance.clone()]);
+    let holder = instance_of(&mut d, "Holder");
+    let symbols = d.symbol_boxes();
+    let opt = HitOptions { painted_live_art_only: true, ..Default::default() };
+    // The center of the second copy, 20√2 and the spacing to the right of the first copy's.
+    let second = turn * Point::new(10.0, 10.0) + craft_geom::Vec2::new(20.0 * 2.0_f64.sqrt() + 60.0, 0.0);
+    let placed = |art: &Node, xf: Affine| {
+        let mut placed = art.clone();
+        placed.transform(xf, true);
+        placed
+    };
+    let cases = [
+        ("the type", &text, turn),
+        ("type in an inline graphic", &nested, turn),
+        ("a symbol instance", &*instance, turn),
+        ("an instance in symbol art", &*holder, turn),
+        ("type turned in symbol art", &*turned_instance, Affine::IDENTITY),
+    ];
+    for (name, art, xf) in cases {
+        let n = placed(art, xf);
+        let reach = click_reach(&n, &symbols, opt).unwrap();
+        assert!(!reach.inflate(opt.tol, opt.tol).contains(second), "{name}: the copy is outside the box");
+        assert!(placed_may_reach(art, xf, second, opt, &symbols), "{name}: placed as an inline graphic");
+        let parent = Node::group(NodeId(9000), vec![Arc::new(n.clone())]);
+        assert!(!may_hit(&parent, 0, &n, second, opt, &symbols, true), "{name}: hit by its box elsewhere");
+        let _art_only = LiveArtOnly::set(opt);
+        assert!(may_hit(&parent, 0, &n, second, opt, &symbols, true), "{name}: as a key");
+        assert!(hit_any(&n, second, opt, &symbols).is_some(), "{name}: on the second copy");
+        assert!(hit_any(&n, Point::new(250.0, 250.0), opt, &symbols).is_none(), "{name}: away from the copies");
+    }
+    assert!(symbols.shows_turned_repeats_inline(&shows_turned, Affine::IDENTITY), "type that shows turned type");
+    let _art_only = LiveArtOnly::set(opt);
+    for (name, art, xf) in [
+        ("a symbol that shows itself", &cycle, turn),
+        ("a graphic without a Repeat", &plain, turn),
+        ("type only moved", &nested, Affine::translate((5.0, 5.0))),
+        ("type only scaled evenly", &nested, Affine::scale(2.0)),
+    ] {
+        assert!(!symbols.shows_turned_repeats_inline(art, xf), "{name}");
+        assert!(!placed_may_reach(art, xf, Point::new(250.0, 250.0), opt, &symbols), "{name}: outside its box");
+        assert!(!inlines_pass_reach(&placed(art, xf), opt, &symbols), "{name}: passed over by its box");
     }
 }
 

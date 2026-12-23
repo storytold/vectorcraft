@@ -32,7 +32,7 @@ The modern Extrude & Bevel, Revolve, Inflate and Rotate effects, the three Class
 
 The editable document material library and local User Library support open-format PBR texture exchange (#12918). Asset Export avoids repeated scans for the default 3D format and collects 3D asset IDs when the format changes (#13266, #13465). These are implementation changes. No new performance measurements or depth estimates are available.
 
-Open PR #13072 adds optional AmbientCG CC0 catalogue browsing and material downloads. Open PR #11910 exposes the panel's named rotation presets through CLI and MCP. The existing panel presets and material library remain available independently. Ray tracing remains outstanding. The Rendered mode described below uses rasterized surfaces, lighting and material textures.
+The desktop Materials panel supports optional AmbientCG CC0 catalogue browsing and material downloads (#13072), as described under [AmbientCG material source](#ambientcg-material-source). Named rotation presets are available in the panel. CLI and MCP access to them remains in open PR #11910. Ray tracing remains outstanding. The Rendered mode described below uses rasterized surfaces, lighting and material textures.
 
 ## 3D and Materials panel
 
@@ -149,8 +149,9 @@ pages describe it.
   (which turns a mixed one on) sets it on all of them; a typed or dragged number sets it when it differs from the
   default shown. Other changes leave it as each effect has it.
   The list of lights shows the first object's lights, and an edit to it (Add Light, Delete Light, or a setting
-  of one light in a list) reaches only the objects whose list of lights matches the first object's. Add Light is
-  unavailable while a setting of a single light differs between the selected effects.
+  of one light in a list) reaches only the objects whose list of lights matches the first object's. A color
+  picked for a light in a list also reaches objects whose lists differ only in colors, and each keeps its other
+  lights. Add Light is unavailable while a setting of a single light differs between the selected effects.
 - Each change is one undo step. Dragging a value or a slider previews it on the artboard and records one step
   when the pointer is released; a typed value is recorded when it is entered. Drawing the panel records nothing.
 - **Quick Actions › Expand as Wireframes** sits under the Object tab (under the first tab for Revolve and Rotate,
@@ -557,7 +558,8 @@ the options dialog as well as in the panel, while the surface is Diffuse or Plas
 [lighting options](https://help.adobe.com/archive/en_US/illustrator/cs5/illustrator_cs5_help.pdf#page=272) of
 the classic 3D dialogs describe. Their lights have no color, so every sun is white. The light rings on the
 artboard stay available in the dialog. **Add Light** adds a light at the front center of the sphere (Rotation
-0°, Height 90°), and **Delete Light** removes the selected light and is unavailable while one light is left.
+0°, Height 90°) with 80% Intensity, VectorCraft's own value, and **Delete Light** removes the selected light and
+is unavailable while one light is left.
 
 ### Light settings
 
@@ -565,7 +567,7 @@ One to ten directional lights. **Lights** selects the light whose settings and a
 
 | Option | |
 |---|---|
-| Color | Opaque RGB light color, white by default. The picker previews changes; its dot resets to white. |
+| Color | Opaque RGB light color, white by default. In the panel and the effect dialog, click **OK** in the Color Picker to apply the light color. |
 | Intensity | 0–100 %, default 80 %: the light's brightness. |
 | Rotation | −180° to 180°: round the object on the page. Our reading: 0° is on the object's right, counterclockwise, as Illustrator's other angles. |
 | Height | 0° to 90°: from beside the object (0°) to straight in front of it (90°). |

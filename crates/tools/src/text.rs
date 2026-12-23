@@ -630,16 +630,20 @@ impl TypeTool {
     }
 
     /// The copied type as the edited object stores it: at the object's scale, linked only to
-    /// paragraph styles the document has.
+    /// paragraph styles the document has. Its inline graphics get the art bounds the document's
+    /// symbols give them, which the `copy` option does not carry, so they equal the object's own.
     fn copied_type(&self, cx: &ToolContext) -> TypeFragment {
         let mut f = self.clipboard.clone();
+        cx.doc.resolve_runs_inline(&mut f.runs);
         for para in &mut f.paras {
             if para.style_name.as_ref().is_some_and(|name| !cx.doc.para_styles.iter().any(|s| s.name == *name)) {
                 para.style_name = None;
             }
         }
-        match self.editing.and_then(|id| Self::text(cx, id)) {
-            Some(t) => t.fragment_from_document(f),
+        let (a, b) = self.sel();
+        let at = if a == b { a.saturating_sub(1) } else { a };
+        match self.current(cx) {
+            Some(t) => t.fragment_from_document_at(f, at),
             None => f,
         }
     }

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use super::char_style::CharStyle;
 use super::kinsoku_set::KinsokuSet;
+use super::mojikumi_set::MojikumiSet;
 use super::tabs_lists::{ParaList, TabStop};
 use super::{Deserialize, Serialize};
 
@@ -265,6 +266,9 @@ pub struct ParaStyle {
     /// with the Type tools and `text.create` takes [`Mojikumi::LineEndHalf`]; documents from before
     /// it and imported text (already set) keep [`Mojikumi::None`].
     pub mojikumi: Mojikumi,
+    /// A copy of the named custom set, carried with the paragraph and its styles.
+    /// The built-in `mojikumi` value is the fallback for older applications.
+    pub mojikumi_set: Option<Arc<MojikumiSet>>,
     /// Spacing between Japanese and Latin text in thousandths of a Japanese em.
     /// Each unset side uses the selected Mojikumi set.
     pub mojikumi_before_roman: Option<u16>,
@@ -362,6 +366,7 @@ impl ParaStyle {
             ("default_tab_interval", serde_json::json!(self.default_tab_interval)),
             ("list", serde_json::json!(self.list)),
             ("mojikumi", serde_json::json!(self.mojikumi)),
+            ("mojikumi_set", serde_json::json!(self.mojikumi_set)),
             ("mojikumi_before_roman", serde_json::json!(self.mojikumi_before_roman)),
             ("mojikumi_after_roman", serde_json::json!(self.mojikumi_after_roman)),
             ("direction", serde_json::json!(self.direction)),
@@ -459,6 +464,8 @@ struct ParaStyleFile {
     #[serde(default, skip_serializing_if = "Mojikumi::is_none")]
     mojikumi: Mojikumi,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    mojikumi_set: Option<Arc<MojikumiSet>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     mojikumi_before_roman: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mojikumi_after_roman: Option<u16>,
@@ -511,6 +518,7 @@ impl From<ParaStyle> for ParaStyleFile {
             list,
             style_name,
             mojikumi,
+            mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,
             direction,
@@ -542,7 +550,8 @@ impl From<ParaStyle> for ParaStyleFile {
             default_tab_interval,
             list,
             style_name,
-            mojikumi,
+            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| set.base),
+            mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,
             direction,
@@ -579,6 +588,7 @@ impl From<ParaStyleFile> for ParaStyle {
             list,
             style_name,
             mojikumi,
+            mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,
             direction,
@@ -614,7 +624,8 @@ impl From<ParaStyleFile> for ParaStyle {
             default_tab_interval,
             list,
             style_name,
-            mojikumi,
+            mojikumi: mojikumi_set.as_ref().map_or(mojikumi, |set| set.base),
+            mojikumi_set,
             mojikumi_before_roman,
             mojikumi_after_roman,
             direction,

@@ -444,6 +444,7 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     };
     let mut close = None;
     let mut activate = None;
+    let mut tab_command: Option<crate::chrome::TabCommand> = None;
     for w in app.ui.floating.clone() {
         let Some(win) = find(app, (w.uid, w.view)) else { continue };
         let title = crate::chrome::document_window_title(app, win).unwrap_or_default();
@@ -466,8 +467,10 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             let app_frame = !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native);
             if ui.ctx().viewport_id() != egui::ViewportId::ROOT && app_frame {
                 let tab = |ui: &mut egui::Ui, _: &mut craft::ui::contract::BodyCx<'_>| {
-                    if let Some(request) = crate::chrome::window_tab(app, ui, win, true) {
-                        tab_close = Some(request);
+                    let (close, command) = crate::chrome::window_tab(app, ui, win, true);
+                    tab_close = close.or(tab_close);
+                    if let Some(command) = command {
+                        tab_command = Some(command);
                     }
                 };
                 let bar = TitleBar::new().surface(SurfaceKind::Background).show_fitted(ui, tab, |_, _| {});
@@ -475,7 +478,11 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
                     tab_close.get_or_insert(crate::chrome::TabClose::Window);
                 }
             } else {
-                tab_close = crate::chrome::window_tab(app, ui, win, false);
+                let (close, command) = crate::chrome::window_tab(app, ui, win, false);
+                tab_close = close;
+                if let Some(command) = command {
+                    tab_command = Some(command);
+                }
             }
             let areas = [(win, ui.available_rect_before_wrap())];
             let unfitted = crate::canvas::panes::refit_resized(app, &areas);
@@ -515,7 +522,12 @@ fn show_windows(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
             activate = Some(win);
         }
     }
-    if let Some((win, request)) = close {
+    if let Some(command) = tab_command {
+        command.run(app);
+        if os_windows && app.any_dialog_open() {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+        }
+    } else if let Some((win, request)) = close {
         // The save prompt opens in the main window.
         let result = match request {
             crate::chrome::TabClose::Window => close_window(app, win),
