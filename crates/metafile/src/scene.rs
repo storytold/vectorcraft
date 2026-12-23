@@ -424,7 +424,6 @@ impl<'a> Scene<'a> {
             children.iter().for_each(|c| self.node(c, false));
             return;
         };
-        let painted = self.painted;
         let paint = first.clip_paint();
         if let Some(background) = &paint.background {
             self.node(background, false);
@@ -468,9 +467,8 @@ impl<'a> Scene<'a> {
         if let Some(s) = &paint.stroke {
             self.node(s, false);
         }
-        // Clipped art off the region is left out, not written whole.
-        let whole = if off { clipped_art } else { self.painted > painted };
-        if !clipped && whole {
+        // Clipped art that is left out is not written whole, whatever the outline itself paints.
+        if !clipped && clipped_art {
             self.warn(CLIPPING);
         }
     }

@@ -495,6 +495,26 @@ fn a_clip_group_whose_clipped_art_is_off_the_region_gives_no_clipping_note() {
     }
 }
 
+/// A blue path on the region, with a fill and a stroke, clips a red rectangle. The path is written
+/// either way. Without clips, the note about clipping masks is given only when the rectangle is
+/// written too.
+#[test]
+fn a_painted_clip_on_the_region_gives_the_clipping_note_only_with_clipped_art() {
+    for (left, written) in [(30.0, true), (220.0, false)] {
+        let clip = path(shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), blue(), blue(), 2.0);
+        let member = path(shapes::rectangle(Rect::new(left, 10.0, left + 60.0, 60.0)), red(), Paint::None, 0.0);
+        let d = doc_with(200.0, 100.0, vec![Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let fills = fills(&ops);
+            assert!(fills.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "the clipping path's fill, from {left}, clipping={clipping}: {ops:?}");
+            assert_eq!(fills.iter().any(|(_, rgb)| *rgb == [255, 0, 0]), written, "from {left}, clipping={clipping}: {ops:?}");
+            let noted = warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, written && !clipping, "from {left}, clipping={clipping}: {warnings:?}");
+        }
+    }
+}
+
 /// EMF reports the stroke lobes baked into the clipping path of a clip group only when it writes art
 /// inside that path. Unpainted area type whose frame is off the region and whose glyphs reach onto it
 /// clips a rectangle on the region, or one off it. A brushed path off the region, whose nib stops
