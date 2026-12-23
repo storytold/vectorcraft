@@ -4,7 +4,7 @@ use craft_image_codecs::ChannelLayout;
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
 use super::state::{
     Builder, Decoded, Frame, FrameKind, GlyphRun, blend, fill_rule, gray_png, line_width, mean_scale, resize_alpha, rgba_png, same_outline,
-    samples_png, stroke_layer, stroke_outline,
+    same_stroke, samples_png, stroke_layer, stroke_outline,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, BlendMode, ClipPath, Device, FillLayer, FillRule, Glyph, GlyphDrawMode, Image, ImageBlob,
@@ -281,7 +281,7 @@ impl<'a> Device<'a> for Builder<'_> {
                     r.paint == paint
                         && r.opacity == opacity
                         && r.overprint == overprint
-                        && r.stroke.as_ref().map(|s| s.line_width) == stroke.as_ref().map(|s| s.line_width)
+                        && same_stroke(r.stroke.as_ref(), stroke.as_ref())
                         && (r.scale - scale).abs() < 1e-9
                 });
                 if !same {

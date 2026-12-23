@@ -1,6 +1,11 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
 use super::work::RasterCharge;
-use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
+use super::{
+    Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, PixelFx, RasterFx, Rect, RenderContext, Renderer, SmartBlurMode, Vec2, effects,
+    peniko,
+};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -228,12 +233,14 @@ pub(crate) fn restore_rasterize_band_fallbacks(before: u64) {
 /// [`PIXEL_BUDGET`]: Object › Rasterize's limit. The bands together draw at most twice as many.
 pub(super) const BANDED_PIXELS: f64 = 64.0e6;
 
-/// Maximum source pixels planned for Rasterize bands in a frame or ink pass.
+/// Allowance of source pixels planned for Rasterize bands in a frame or ink pass, pattern tiles
+/// included. The passes of a transparent Bitmap start with the same pixels left and are all charged,
+/// so the last such Bitmap can go past it.
 const FRAME_BANDED_PIXELS: u64 = 256_000_000;
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static FRAME_BANDED_PIXEL_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(FRAME_BANDED_PIXELS) };
+    pub(crate) static FRAME_BANDED_PIXEL_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(FRAME_BANDED_PIXELS) };
 }
 
 pub(super) fn frame_banded_pixel_budget() -> u64 {
@@ -244,6 +251,199 @@ pub(super) fn frame_banded_pixel_budget() -> u64 {
     #[cfg(not(test))]
     {
         FRAME_BANDED_PIXELS
+    }
+}
+
+/// The two passes in which a transparent Bitmap draws its content.
+#[derive(Clone, Copy)]
+pub(super) enum BitmapPasses {
+    /// The CMY and K planes ([`Renderer::paint_in_inks`]).
+    Inks = 1,
+    /// The live and coverage draws ([`Renderer::bitmap_passes`]).
+    Coverage = 2,
+}
+
+/// The charge of one shared draw.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SharedCharge {
+    pixels: u64,
+    /// The kinds of [`BitmapPasses`] that charged this draw together with the other pass's own
+    /// draws, as a bit set. A later Bitmap with the same kind of passes reuses it free in both.
+    paired: u8,
+}
+
+/// The charges of shared draws (pattern tiles and Rasterize images), keyed by unique draw number.
+pub(crate) type SharedCharges = BTreeMap<u64, SharedCharge>;
+
+/// Add `charges` to `to`, counting each shared draw once.
+fn add_shared(to: &mut SharedCharges, charges: &SharedCharges) {
+    for (draw, charge) in charges {
+        to.entry(*draw).or_insert(*charge).paired |= charge.paired;
+    }
+}
+
+/// Source pixels planned for Rasterize bands by a frame, ink pass, raster or pattern tile.
+/// Each shared draw has a unique charge that cache reuses carry.
+#[derive(Clone, Default)]
+pub(crate) struct BandPixels {
+    /// Pixels planned outside the shared draw charges in `shared`.
+    own: u64,
+    /// The shared draws, each free to reuse in this pass. A draw that plans no pixels of its own has
+    /// an entry of its own only when it depends on the pixels that were left.
+    shared: SharedCharges,
+    /// How many transparent Bitmap passes hold what is being drawn.
+    bitmap_depth: u8,
+}
+
+impl BandPixels {
+    /// Pixels a frame or ink pass with these charges has left for more bands.
+    pub(super) fn left(&self) -> u64 {
+        let charged = self.shared.values().fold(self.own, |sum, draw| sum.saturating_add(draw.pixels));
+        frame_banded_pixel_budget().saturating_sub(charged)
+    }
+
+    /// Whether a pass with these charges has room for `charge`.
+    pub(crate) fn admits(&self, charge: &Self) -> bool {
+        let pixels = charge
+            .shared
+            .iter()
+            .filter(|(draw, _)| !self.shared.contains_key(*draw))
+            .fold(charge.own, |sum, (_, draw)| sum.saturating_add(draw.pixels));
+        pixels == 0 || pixels <= self.left()
+    }
+
+    /// Whether this pass can reuse every shared draw in `charge` free.
+    pub(crate) fn holds(&self, charge: &Self) -> bool {
+        charge.shared.keys().all(|draw| self.shared.contains_key(draw))
+    }
+
+    /// How many transparent Bitmap passes hold what is being drawn. Pattern tiles that depend on the
+    /// pixels left are kept apart for each depth.
+    pub(crate) fn bitmap_depth(&self) -> u8 {
+        self.bitmap_depth
+    }
+
+    /// Charge `pixels` planned outside shared draws.
+    pub(super) fn reserve(&mut self, pixels: u64) {
+        self.own = self.own.saturating_add(pixels);
+    }
+
+    /// Add `charge`, counting each shared draw once.
+    fn add(&mut self, charge: &Self) {
+        self.reserve(charge.own);
+        add_shared(&mut self.shared, &charge.shared);
+    }
+
+    /// Move the charge of shared draw `from` to number `to`.
+    pub(super) fn renumber(&mut self, from: u64, to: u64) {
+        if let Some(charge) = self.shared.remove(&from) {
+            self.shared.entry(to).or_insert(charge);
+        }
+    }
+
+    /// The charges each of a transparent Bitmap's `passes` starts with: the same pixels are left, and
+    /// the only shared draws free to reuse are those an earlier Bitmap charged in both its passes.
+    fn bitmap_start(&self, passes: BitmapPasses) -> Self {
+        let (shared, charged): (SharedCharges, SharedCharges) = self.shared.iter().partition(|(_, draw)| draw.paired & passes as u8 != 0);
+        let own = charged.values().fold(self.own, |sum, draw| sum.saturating_add(draw.pixels));
+        Self { own, shared, bitmap_depth: self.bitmap_depth.saturating_add(1) }
+    }
+}
+
+/// The number for a new shared draw.
+fn next_draw() -> u64 {
+    static NEXT_DRAW: AtomicU64 = AtomicU64::new(1);
+    NEXT_DRAW.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The start of a record of band pixels ([`Renderer::start_band_record`]).
+pub(super) struct BandRecord {
+    own: u64,
+    /// The shared draws in the record around this one.
+    outer: SharedCharges,
+}
+
+impl Renderer {
+    /// Start recording the band pixels that are charged.
+    pub(super) fn start_band_record(&mut self) -> BandRecord {
+        BandRecord { own: self.band_pixels.own, outer: std::mem::take(&mut self.band_shared) }
+    }
+
+    /// The band pixels charged since `record` started, including shared draws already charged to
+    /// this pass.
+    pub(super) fn end_band_record(&mut self, record: BandRecord) -> BandPixels {
+        let shared = std::mem::replace(&mut self.band_shared, record.outer);
+        add_shared(&mut self.band_shared, &shared);
+        BandPixels { own: self.band_pixels.own.saturating_sub(record.own), shared, ..Default::default() }
+    }
+
+    /// Run `draw` and return the band pixels it charges, including shared draws already charged
+    /// to this pass.
+    pub(crate) fn record_band_pixels<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> (T, BandPixels) {
+        let record = self.start_band_record();
+        let out = draw(self);
+        (out, self.end_band_record(record))
+    }
+
+    /// Run one of a transparent Bitmap's `passes`, starting from the charges in `start`, and return
+    /// the band pixels it charges.
+    pub(super) fn bitmap_band_pass<T>(&mut self, start: &BandPixels, passes: BitmapPasses, draw: impl FnOnce(&mut Self) -> T) -> (T, BandPixels) {
+        self.band_pixels = start.bitmap_start(passes);
+        self.record_band_pixels(draw)
+    }
+
+    /// Restore the charges in `start` and add those of both `passes` of a transparent Bitmap.
+    pub(super) fn charge_bitmap_passes(&mut self, start: BandPixels, passes: BitmapPasses, drawn: [BandPixels; 2]) {
+        self.band_pixels = start;
+        for mut charge in drawn {
+            for draw in charge.shared.values_mut() {
+                draw.paired |= passes as u8;
+            }
+            self.replay_band_pixels(&charge);
+        }
+    }
+
+    /// Charge the band pixels of a reused raster, shared Rasterize image or pattern tile.
+    pub(crate) fn replay_band_pixels(&mut self, charge: &BandPixels) {
+        self.band_pixels.add(charge);
+        add_shared(&mut self.band_shared, &charge.shared);
+    }
+
+    /// Charge a shared draw's band pixels and return the charge for reuse.
+    /// Each draw gets a new number for its own pixels and carries the charges of nested shared draws.
+    /// A draw that `depends_on_left` pixels gets a number even when it plans none of its own.
+    pub(crate) fn charge_shared_draw(&mut self, drawn: BandPixels, depends_on_left: bool) -> BandPixels {
+        let mut charge = BandPixels { own: 0, ..drawn };
+        if drawn.own > 0 || depends_on_left {
+            charge.shared.insert(next_draw(), SharedCharge { pixels: drawn.own, paired: 0 });
+        }
+        self.replay_band_pixels(&charge);
+        charge
+    }
+
+    /// Convert a recorded draw's own pixels into a shared charge without charging them twice, and
+    /// return the charge with the number of the draw: `freed`'s when it was charged before.
+    pub(super) fn share_recorded_draw(&mut self, drawn: BandPixels, freed: Option<(u64, SharedCharge)>) -> (BandPixels, Option<u64>) {
+        self.band_pixels.own = self.band_pixels.own.saturating_sub(drawn.own);
+        let numbered = freed.or_else(|| (drawn.own > 0).then(|| (next_draw(), SharedCharge::default())));
+        let mut charge = BandPixels { own: 0, ..drawn };
+        if let Some((draw, held)) = numbered {
+            charge.shared.insert(draw, SharedCharge { pixels: held.pixels.max(drawn.own), ..held });
+        }
+        self.replay_band_pixels(&charge);
+        (charge, numbered.map(|(draw, _)| draw))
+    }
+
+    /// Free the pixels that this pass charged for shared draw `draw`, to draw it again.
+    pub(super) fn take_shared_draw(&mut self, draw: u64) -> (u64, SharedCharge) {
+        (draw, self.band_pixels.shared.remove(&draw).unwrap_or_default())
+    }
+
+    /// Charge the pixels again that [`Self::take_shared_draw`] freed.
+    pub(super) fn restore_shared_draw(&mut self, (draw, charge): (u64, SharedCharge)) {
+        if charge.pixels > 0 {
+            self.band_pixels.shared.insert(draw, charge);
+        }
     }
 }
 
@@ -360,12 +560,58 @@ pub(super) fn hard_edged(chain: &[&RasterFx], px: f64) -> bool {
     matches!(chain.first(), Some(RasterFx::Rasterize(r)) if !r.anti_alias && r.cell(72.0) >= px)
 }
 
-/// The destination ink plane or black coverage when `chain` holds a transparent Bitmap Rasterize.
-/// The effects run in screen colors using a source that may be blended in both ink planes.
-/// The finished raster is converted into the destination plane.
-pub(super) fn bitmap_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
-    let clears = |fx: &&RasterFx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r));
-    ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(clears)).then_some(ink)
+/// The destination ink plane or black coverage when `chain` holds an effect that reads whole
+/// colors ([`reads_whole_color`]). The effects run in screen colors using a source that may be
+/// blended in both ink planes. The finished raster is converted into the destination plane.
+pub(super) fn separated_plane(ink: super::Ink, chain: &[&RasterFx]) -> Option<super::Ink> {
+    ((ink.is_plane() || ink.base() == super::Ink::BlackCoverage) && chain.iter().any(|fx| reads_whole_color(fx))).then_some(ink)
+}
+
+/// Whether `fx` decides its pixels from the art's whole color, which one ink plane or one plate
+/// alone does not show: a Rasterize to a transparent Bitmap, and the filters that draw the art
+/// again from its tones ([`redraws_tones`]).
+pub(super) fn reads_whole_color(fx: &RasterFx) -> bool {
+    match fx {
+        RasterFx::Rasterize(r) => transparent_bitmap(r),
+        RasterFx::Pixel(p) => redraws_tones(p),
+        _ => false,
+    }
+}
+
+/// Whether `fx` draws the art again from its tones instead of adjusting its colors: the Sketch
+/// filters except Plaster and Water Paper, which keep the art's colors, Neon Glow, and Glowing
+/// Edges and Smart Blur's Edge Only mode, which draw bright lines on black. On each ink plane
+/// alone they would take the ink the plane lacks for white and paint the finished picture once
+/// per plane.
+pub(super) fn redraws_tones(fx: &PixelFx) -> bool {
+    match fx {
+        // Without pressure or without either area, the art stays as it is.
+        PixelFx::ChalkCharcoal { chalk, charcoal, pressure } => *pressure > 0.0 && (*chalk > 0.0 || *charcoal > 0.0),
+        PixelFx::BasRelief { .. }
+        | PixelFx::Charcoal { .. }
+        | PixelFx::Chrome { .. }
+        | PixelFx::ConteCrayon { .. }
+        | PixelFx::GraphicPen { .. }
+        | PixelFx::HalftonePattern { .. }
+        | PixelFx::NotePaper { .. }
+        | PixelFx::Photocopy { .. }
+        | PixelFx::Reticulation { .. }
+        | PixelFx::Stamp { .. }
+        | PixelFx::TornEdges { .. }
+        | PixelFx::NeonGlow { .. }
+        | PixelFx::GlowingEdges { .. }
+        | PixelFx::SmartBlur { mode: SmartBlurMode::EdgeOnly, .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether a visible effect among those of `effects` that [`Renderer::raster_fx`] draws reads the
+/// art's whole color ([`reads_whole_color`]), so that Separations Preview gives it the art in its
+/// own colors and shows the finished pixels on the visible plates.
+pub(crate) fn draws_from_whole_color(effects: &[vectorcraft_doc::Effect]) -> bool {
+    draws_transparent_bitmap(effects)
+        || (effects.iter().any(|e| e.visible && crate::effects::PIXEL_EFFECTS.contains(&e.id.as_str()))
+            && crate::effects::raster_effects(effects).iter().any(|fx| matches!(fx, RasterFx::Pixel(p) if redraws_tones(p))))
 }
 
 /// Whether a Rasterize to a Bitmap on a transparent background is among the visible Rasterize
@@ -391,8 +637,8 @@ pub(super) fn transparent_bitmap(r: &crate::effects::Rasterize) -> bool {
 }
 
 /// Separate `pixels`, premultiplied RGBA8 in screen colors, into `plane` when there is one
-/// ([`bitmap_plane`]).
-pub(super) fn separate_bitmap(plane: Option<super::Ink>, pixels: &mut [u8]) {
+/// ([`separated_plane`]).
+pub(super) fn separate_pixels(plane: Option<super::Ink>, pixels: &mut [u8]) {
     if let Some(plane) = plane {
         plane.separate(pixels);
     }
@@ -463,10 +709,10 @@ pub(crate) struct PixelEntry {
     /// rasters made before their objects moved: only a frame rendered while interacting draws
     /// it.
     pub(super) moved: bool,
-    /// How many images in the content failed to decode while the raster was made
-    /// ([`crate::paint::decode_failures`]): each frame that draws the raster counts them
-    /// again ([`crate::paint::add_decode_failures`]).
-    pub(super) failed: u64,
+    /// The images in the content that failed to decode while the raster was made: each frame that
+    /// draws the raster counts them again ([`crate::paint::DecodeFailures::count_again`]). The raster
+    /// is made again when there is more room for them ([`crate::paint::DecodeFailures::has_more_room`]).
+    pub(super) failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
     pub(super) lobe_fallback: bool,
     /// How many Rasterize band fallbacks each draw of this raster reports.

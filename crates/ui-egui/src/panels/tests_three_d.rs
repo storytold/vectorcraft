@@ -1282,6 +1282,22 @@ fn expand_as_wireframes_replaces_the_object_with_its_edges() {
     assert_eq!(undo_len(&app), history);
 }
 
+/// With General › Expand as Wireframes Traces Strokes as Single Lines on, the panel's button gives a
+/// stroked plane as one path.
+#[test]
+fn expand_as_wireframes_follows_the_single_lines_preference() {
+    for on in [false, true] {
+        let mut app = app();
+        app.run("paint.setStroke", json!({"color": "#000000"})).unwrap();
+        app.run("prefs.set", json!({"key": "wireframesTraceStrokesAsLines", "value": on})).unwrap();
+        set_type(&mut app, "plane").unwrap();
+        let id = app.session.active().unwrap().selection.objects[0];
+        super::expand_as_wireframes(&mut app).unwrap();
+        let paths = app.session.active().unwrap().doc.node(id).unwrap().children().unwrap().len();
+        assert_eq!(paths == 1, on, "{on}: {paths} paths");
+    }
+}
+
 /// An app with a square given Extrude & Bevel with `params`, and the panel on its Lighting page.
 fn lighting(params: Value) -> (Rc<RefCell<VectorcraftApp>>, Fixture) {
     let mut app = app();
@@ -1756,6 +1772,51 @@ fn the_lighting_widget_selects_a_light_and_moves_it_behind_the_object() {
     fixture.click(&to_front);
     assert_eq!(behind(), [json!(false), json!(false)]);
     assert_eq!(undo_len(&app.borrow()), history + 2);
+}
+
+/// The reset dot beside a light's Intensity sets the default the effect draws with, for the single light and for the
+/// selected light of a list, each click one undo step.
+#[test]
+fn the_intensity_reset_dot_sets_the_default_the_effect_draws_with() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": {"lightIntensity": 35.0}})).unwrap();
+    app.three_d.page = "lighting".into();
+    let mut panel = Panel::new(app, show);
+    let reset = |panel: &mut Panel| {
+        let shapes = panel.clipped_shapes();
+        let dot = panel.part_rect_role("Intensity", Role::LABEL, craft::behavior::PartKey::new("reset")).expect("the Intensity reset dot");
+        let filled = |shape: &egui::Shape| matches!(shape, egui::Shape::Circle(mark) if dot.contains(mark.center) && mark.fill.a() > 0);
+        assert!(shapes.iter().any(|(_, shape)| filled(shape)), "the reset dot is painted filled");
+        panel.click_at(dot.center());
+    };
+    let merged = |panel: &Panel| {
+        let (id, params) = effect(&panel.app());
+        vectorcraft_effects::merged_params(&id, &params)
+    };
+    let history = undo_len(&panel.app());
+    reset(&mut panel);
+    let default = vectorcraft_effects::default_params("threeD.revolve").unwrap()["lightIntensity"].as_f64();
+    assert_eq!(merged(&panel)["lightIntensity"].as_f64(), default, "the single light's default");
+    assert!(merged(&panel)["lights"].is_null());
+    assert_eq!(undo_len(&panel.app()), history + 1);
+
+    panel.type_into("Intensity", "35");
+    panel.click("Add Light");
+    panel.type_into("Intensity", "45");
+    let before = merged(&panel)["lights"].clone();
+    assert_eq!(before.as_array().map(Vec::len), Some(2));
+    assert_eq!(before[0]["intensity"].as_f64(), Some(35.0));
+    assert_eq!(before[1]["intensity"].as_f64(), Some(45.0), "the added light is selected");
+    let history = undo_len(&panel.app());
+    reset(&mut panel);
+    let after = merged(&panel)["lights"].clone();
+    let default = vectorcraft_three_d::Light::default().intensity * 100.0;
+    assert_eq!(after[1]["intensity"].as_f64(), Some(default), "the default of a light in a list");
+    assert_eq!(after[0], before[0], "the other light stays as it is");
+    assert_eq!(undo_len(&panel.app()), history + 1);
 }
 
 /// The lights' list, buttons and sphere are one group and the selected light's settings another, a stack gap apart;

@@ -624,6 +624,65 @@ fn pattern_corner_tiles_are_square_to_the_sides() {
     }
 }
 
+#[test]
+fn asymmetric_profile_keeps_custom_corner_art_joined_to_both_runs() {
+    let doc = Document::new(100.0, 100.0);
+    let mut path = line(0.0, 0.0, 50.0, 0.0);
+    path.line_to((50.0, 50.0));
+    for corner_width in [4.0, 1.0] {
+        let mut brush = pattern_brush(PatternFit::Stretch, true);
+        let BrushKind::Pattern(p) = &mut brush.kind else { panic!("expected a pattern brush") };
+        p.outer_corner = Some(rect_art(corner_width, corner_width));
+        p.inner_corner = p.outer_corner.clone();
+        let mut st = stroke(1.0);
+        st.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
+
+        let pieces = stroke_pieces(&doc, &brush, &path, &st);
+        let [corner, sides @ ..] = pieces.as_slice() else { panic!("expected corner and side artwork") };
+        let corner = corner.geometric_bounds().unwrap();
+        let incoming = sides.iter().filter_map(Node::geometric_bounds).filter(|r| r.x0 < 45.0).map(|r| r.x1).reduce(f64::max).unwrap();
+        let outgoing = sides.iter().filter_map(Node::geometric_bounds).filter(|r| r.y1 > 5.0).map(|r| r.y0).reduce(f64::min).unwrap();
+        assert!(near(incoming, corner.x0, 1e-6) && near(outgoing, corner.y1, 1e-6), "{corner_width}: {incoming}, {outgoing}, {corner:?}");
+    }
+}
+
+#[test]
+fn a_steep_profile_and_an_exact_step_still_join_both_custom_corner_seams() {
+    let doc = Document::new(100.0, 100.0);
+    let mut path = line(0.0, 0.0, 50.0, 0.0);
+    path.line_to((50.0, 50.0));
+    let mut brush = pattern_brush(PatternFit::Stretch, true);
+    let BrushKind::Pattern(p) = &mut brush.kind else { panic!("expected a pattern brush") };
+    p.outer_corner = Some(rect_art(1.0, 1.0));
+    p.inner_corner = p.outer_corner.clone();
+    let mut st = stroke(1.0);
+    st.set_width_profile(Some(vectorcraft_doc::WidthProfile {
+        points: vec![
+            (0.0, 0.25, 1.75),
+            (0.49, 1.5, 0.5),
+            // The outgoing attachment is at 49.5 pt. Its exact width matches the
+            // corner, but the sample immediately beyond it belongs to the next span.
+            (0.495, 1.5, 0.5),
+            (0.495, 0.0, 2.0),
+            (0.5, 1.5, 0.5),
+            (0.505, 0.25, 1.75),
+            (1.0, 0.25, 1.75),
+        ],
+    }));
+
+    let pieces = stroke_pieces(&doc, &brush, &path, &st);
+    let [corner, sides @ ..] = pieces.as_slice() else { panic!("expected corner and side artwork") };
+    let bb = corner.geometric_bounds().unwrap();
+    let center = bb.center();
+    for (inside, outside) in [
+        (Point::new(bb.x0 + 0.01, center.y), Point::new(bb.x0 - 0.01, center.y)),
+        (Point::new(center.x, bb.y1 - 0.01), Point::new(center.x, bb.y1 + 0.01)),
+    ] {
+        assert!(covers(corner, inside), "corner covers {inside:?}");
+        assert!(sides.iter().any(|side| covers(side, outside)), "side reaches its corner seam at {outside:?}");
+    }
+}
+
 /// At a corner that is not a right angle, a corner tile splits the difference between the two
 /// sides: its marker lies on the line that halves the angle, outside the turn, for sharp and
 /// shallow turns either way. Near a hairpin the marker moves smoothly towards the line the path
@@ -2477,6 +2536,479 @@ fn scatter_values_follow_their_modes() {
     assert!(serde_json::to_value(&unsaved).unwrap().get("modes").is_none(), "not saved when unset");
 }
 
+#[test]
+fn asymmetric_art_profile_moves_both_painted_edges_of_flat_stroke_art() {
+    let art = Node::path(
+        NodeId(0),
+        craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
+    );
+    let grouped = Node::group(NodeId(0), vec![std::sync::Arc::new(art.clone())]);
+    let mut with_fill = art.clone();
+    with_fill.appearance.set_fill(Paint::solid(Color::BLACK));
+    for art in [art, grouped, with_fill] {
+        let brush = art_brush(art, ArtScale::Stretch);
+        let path = line(0.0, 0.0, 100.0, 0.0);
+        let doc = Document::new(100.0, 100.0);
+        let mut stroke = stroke(1.0);
+        stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
+        let out = stroke_pieces(&doc, &brush, &path, &stroke);
+        let [piece] = out.as_slice() else { panic!("one stroke piece") };
+        let centerline = piece.geometric_bounds().unwrap();
+        let painted = piece.children().and_then(|children| children.first()).map_or(piece, |child| child.as_ref());
+        let radius = painted.appearance.stroke().unwrap().width / 2.0;
+        assert!(near(centerline.y0 - radius, -3.0, 1e-6) && near(centerline.y1 + radius, 1.0, 1e-6), "{centerline:?} ± {radius}");
+    }
+}
+
+#[test]
+fn generated_pattern_corner_and_side_share_flat_stroke_displacement() {
+    let mut brush = auto_corner_brush(Some(CornerSource::AutoBetween), Some(CornerSource::AutoBetween));
+    let BrushKind::Pattern(pattern) = &mut brush.kind else { panic!("pattern brush") };
+    pattern.side = Node::path(
+        NodeId(0),
+        craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
+    );
+    pattern.side_frame = None;
+    let mut path = line(0.0, 0.0, 50.0, 0.0);
+    path.line_to((50.0, 50.0));
+    let mut stroke = stroke(1.0);
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] }));
+    let pieces = stroke_pieces(&Document::new(100.0, 100.0), &brush, &path, &stroke);
+    let [before, _, sides @ ..] = pieces.as_slice() else { panic!("generated corner and side artwork") };
+    let entry = before.path_data().unwrap().subpaths[0].anchors[0].p;
+    assert!(near(entry.y, -1.0, 1e-6), "{entry:?}");
+    assert!(sides.iter().filter_map(Node::geometric_bounds).any(|side| near(side.x1, entry.x, 1e-6) && near(side.y1, entry.y, 1e-6)));
+}
+
+#[test]
+fn profiled_source_strokes_taper_in_art_and_pattern_pieces() {
+    use craft_geom::{FillRule, Shape};
+    let source = Node::path(
+        NodeId(0),
+        craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
+    );
+    let mut pattern = auto_corner_brush(Some(CornerSource::AutoBetween), Some(CornerSource::AutoBetween));
+    let BrushKind::Pattern(settings) = &mut pattern.kind else { panic!("pattern brush") };
+    settings.side = source.clone();
+    settings.side_frame = None;
+    let mut stroke = stroke(1.0);
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 2.0, 2.0)] }));
+    let painted = |n: &Node, point: Point| {
+        fn contains(n: &Node, point: Point) -> bool {
+            if let NodeKind::Path { path, rule: FillRule::NonZero, .. } = &n.kind {
+                return n.appearance.has_drawn_fill() && path.to_bezpath().contains(point);
+            }
+            n.children().is_some_and(|children| children.iter().any(|n| contains(n, point)))
+        }
+        contains(n, point)
+    };
+    let document = Document::new(100.0, 100.0);
+    let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Linear, vec![]));
+    let mut graded = source.clone();
+    graded.appearance = Appearance::basic(Paint::None, Paint::Gradient(Box::new(gradient)), 4.0).into();
+    for brush in [art_brush(source, ArtScale::Stretch), art_brush(graded, ArtScale::Stretch), pattern.clone()] {
+        let pieces = stroke_pieces(&document, &brush, &line(0.0, 0.0, 100.0, 0.0), &stroke);
+        assert!(!pieces.iter().any(|n| painted(n, Point::new(5.0, 2.0))));
+        assert!(pieces.iter().any(|n| painted(n, Point::new(95.0, 2.0))));
+    }
+    let mut track = line(0.0, 0.0, 50.0, 0.0);
+    track.line_to((50.0, 50.0));
+    let pieces = stroke_pieces(&document, &pattern, &track, &stroke);
+    let [corner, _, sides @ ..] = pieces.as_slice() else { panic!("corner pieces and sides") };
+    let entry = corner.geometric_bounds().unwrap().x0;
+    assert!(painted(corner, Point::new(entry + 0.1, 1.0)));
+    assert!(sides.iter().any(|n| painted(n, Point::new(entry - 0.1, 1.0))));
+}
+
+/// The strokes that brush art keeps as strokes, with their paths.
+fn kept_strokes(pieces: &[Node]) -> Vec<(BezPath, StrokeLayer)> {
+    let mut out = vec![];
+    for piece in pieces {
+        piece.walk(&mut |n| {
+            let Some(path) = n.path_data() else { return };
+            out.extend(n.appearance.items.iter().filter_map(|item| match item {
+                AppearanceItem::Stroke(st) => Some((path.to_bezpath(), st.clone())),
+                _ => None,
+            }));
+        });
+    }
+    out
+}
+
+/// How wide `st` paints at the fraction `t` of its path.
+fn painted_width(st: &StrokeLayer, t: f64) -> f64 {
+    let (left, right) = st.profile.as_ref().map_or((1.0, 1.0), |p| p.at(t));
+    st.width * (left + right) / 2.0
+}
+
+/// A gradient along or across a stroke, or a freeform one, a stroke effect, and an effect or knockout
+/// on the object keep the art's stroke a stroke. It tapers as the profile does, and so do the other
+/// strokes of its object. Its arrowheads follow the width at their ends, and a width profile of its
+/// own counts too.
+#[test]
+fn strokes_the_art_keeps_taper_with_the_width_profile() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    use vectorcraft_doc::{Effect, Knockout, StrokeGradientMode, WidthProfile};
+    let row = || StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+    let graded = |kind, mode| {
+        let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(kind, vec![]))));
+        StrokeLayer { gradient_mode: mode, ..StrokeLayer::new(paint, 4.0) }
+    };
+    let shadow = || Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+    let art = |rows: Vec<StrokeLayer>| {
+        let look = Appearance { items: rows.into_iter().map(AppearanceItem::Stroke).collect(), ..Appearance::default() };
+        Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)), look)
+    };
+    let mut shaded = art(vec![row()]);
+    shaded.appearance.effects.push(shadow());
+    let mut in_shaded_group = Node::group(NodeId(0), vec![std::sync::Arc::new(art(vec![row()]))]);
+    in_shaded_group.appearance.effects.push(shadow());
+    let mut knocked = art(vec![row()]);
+    knocked.knockout = Knockout::On;
+    let headed = StrokeLayer { end_arrow: Some(vectorcraft_doc::Arrowhead::Triangle), ..graded(GradientKind::Linear, StrokeGradientMode::Along) };
+
+    let ramp = |t: f64| 0.5 + 1.5 * t;
+    let mut stroke = stroke(1.0);
+    stroke.set_width_profile(Some(WidthProfile { points: vec![(0.0, ramp(0.0), ramp(0.0)), (1.0, ramp(1.0), ramp(1.0))] }));
+    let doc = Document::new(100.0, 100.0);
+    let draw = |art: Node| kept_strokes(&stroke_pieces(&doc, &art_brush(art, ArtScale::Stretch), &line(0.0, 0.0, 100.0, 0.0), &stroke));
+    for (name, art, rows) in [
+        ("along", art(vec![graded(GradientKind::Linear, StrokeGradientMode::Along)]), 1),
+        ("across", art(vec![graded(GradientKind::Linear, StrokeGradientMode::Across), row()]), 2),
+        ("freeform", art(vec![graded(GradientKind::Freeform, StrokeGradientMode::Within)]), 1),
+        ("stroke effect", art(vec![StrokeLayer { effects: vec![shadow()], ..row() }]), 1),
+        ("object effect", shaded, 1),
+        ("group effect", in_shaded_group, 1),
+        ("knockout", knocked, 1),
+        ("arrowhead", art(vec![headed]), 1),
+    ] {
+        let out = draw(art);
+        assert_eq!(out.len(), rows, "{name}: the strokes stay strokes");
+        for (_, st) in &out {
+            for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                let (got, want) = (painted_width(st, t), 4.0 * ramp(t));
+                assert!(near(got, want, 0.1), "{name}: {got} wide at {t}, not {want}");
+            }
+            let heads = (st.width * st.arrow_scale.0 / 100.0, st.width * st.arrow_scale.1 / 100.0);
+            assert!(near(heads.0, 4.0 * ramp(0.0), 0.01) && near(heads.1, 4.0 * ramp(1.0), 0.01), "{name}: arrowheads for widths {heads:?}");
+            assert!(near(st.width, 4.0 * ramp(1.0), 0.01), "{name}: the stroke's own width is its widest, got {}", st.width);
+        }
+    }
+
+    // Tapering to nothing at its end, with a step half way.
+    let mut own = graded(GradientKind::Linear, StrokeGradientMode::Along);
+    own.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 0.0), (0.5, 1.0, 0.0), (0.5, 0.0, 1.0), (1.0, 0.0, 0.0)] });
+    let out = draw(art(vec![own]));
+    let [(_, st)] = out.as_slice() else { panic!("one stroke") };
+    let profile = st.profile.as_ref().expect("the stroke tapers");
+    for (t, left, right) in [(0.0, 0.5, 0.0), (0.49, ramp(0.49), 0.0), (0.51, 0.0, ramp(0.51) * 0.98), (0.75, 0.0, ramp(0.75) * 0.5), (1.0, 0.0, 0.0)]
+    {
+        let at = profile.at(t);
+        let got = (at.0 * st.width / 4.0, at.1 * st.width / 4.0);
+        assert!(near(got.0, left, 0.03) && near(got.1, right, 0.03), "own profile at {t}: {got:?}, not {left} and {right}");
+    }
+}
+
+/// The profile of a stroke that art keeps is measured along the stroke's own path: one that goes out
+/// and comes back is widest half way, also where the brush bends the art. A path with several
+/// subpaths has no such measure, and a stroke with a brush takes its size from it, so each keeps the
+/// width at the middle of its object.
+#[test]
+fn a_kept_stroke_reads_the_width_where_its_path_runs() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]))));
+    let along = StrokeLayer { gradient_mode: vectorcraft_doc::StrokeGradientMode::Along, ..StrokeLayer::new(paint, 4.0) };
+    let art = |path: &BezPath, row: &StrokeLayer| {
+        let look = Appearance { items: vec![AppearanceItem::Stroke(row.clone())], ..Appearance::default() };
+        Node::path(NodeId(0), craft_geom::PathData::from_bezpath(path), look)
+    };
+    let mut there_and_back = line(0.0, -0.01, 10.0, -0.01);
+    there_and_back.line_to((10.0, 0.01));
+    there_and_back.line_to((0.0, 0.01));
+    let mut closed = there_and_back.clone();
+    closed.close_path();
+    let mut bent = BezPath::new();
+    bent.move_to((0.0, 0.0));
+    bent.curve_to((30.0, 60.0), (60.0, 60.0), (90.0, 0.0));
+    let mut stroke = stroke(1.0);
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 2.0, 2.0)] }));
+    let doc = Document::new(100.0, 100.0);
+    let draw = |art: Node, path: &BezPath| kept_strokes(&stroke_pieces(&doc, &art_brush(art, ArtScale::Stretch), path, &stroke));
+    for (name, source) in [("open", &there_and_back), ("closed", &closed)] {
+        for (run, path) in [("straight", &line(0.0, 0.0, 100.0, 0.0)), ("bent", &bent)] {
+            let out = draw(art(source, &along), path);
+            let [(_, st)] = out.as_slice() else { panic!("{name}, {run}: one stroke") };
+            for (t, want) in [(0.0, 2.0), (0.25, 5.0), (0.5, 8.0), (0.75, 5.0), (1.0, 2.0)] {
+                let got = painted_width(st, t);
+                assert!(near(got, want, 0.2), "{name} on a {run} run: {got} wide at {t}, not {want}");
+            }
+        }
+    }
+
+    let mut two = line(0.0, 0.0, 4.0, 0.0);
+    two.extend(line(6.0, 0.0, 10.0, 0.0));
+    let brushed = StrokeLayer { brush: Some("another".into()), ..along.clone() };
+    for (name, art) in [("two subpaths", art(&two, &along)), ("a brush", art(&line(0.0, 0.0, 10.0, 0.0), &brushed))] {
+        let out = draw(art, &line(0.0, 0.0, 100.0, 0.0));
+        let [(_, st)] = out.as_slice() else { panic!("{name}: one stroke") };
+        assert!(st.profile.is_none() && near(st.width, 5.0, 1e-6), "{name}: {} wide with {:?}", st.width, st.profile);
+    }
+}
+
+/// A width profile of a kept stroke's own is read along its path where the brush puts it, whether the
+/// brush stroke's profile is even or not. The brush makes the first side of this art ten times as long
+/// as the second, so half way along the art is not half way along the placed path.
+#[test]
+fn a_kept_stroke_reads_its_own_profile_along_the_bent_path() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]))));
+    let own = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 1.0, 1.0), (0.5, 0.25, 0.25), (1.0, 0.25, 0.25)] };
+    let row = StrokeLayer { gradient_mode: vectorcraft_doc::StrokeGradientMode::Along, profile: Some(own), ..StrokeLayer::new(paint, 4.0) };
+    let look = Appearance { items: vec![AppearanceItem::Stroke(row)], ..Appearance::default() };
+    let mut path = line(0.0, 0.0, 10.0, 0.0);
+    path.line_to((10.0, 10.0));
+    let art = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&path), look);
+    let brush = art_brush(art, ArtScale::Stretch);
+    for end in [1.0, 1.02] {
+        let mut stroke = stroke(1.0);
+        stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, end, end)] }));
+        let out = kept_strokes(&stroke_pieces(&Document::new(100.0, 100.0), &brush, &line(0.0, 0.0, 100.0, 0.0), &stroke));
+        let [(_, st)] = out.as_slice() else { panic!("one stroke") };
+        for (t, want) in [(0.25, 4.0), (0.49, 4.0), (0.51, 1.0), (0.75, 1.0)] {
+            let got = painted_width(st, t);
+            assert!(near(got, want, 0.15), "brush profile to {end}: {got} wide at {t}, not {want}");
+        }
+    }
+}
+
+/// The dashes of a stroke that art keeps scale by its mean width over the area it paints. Where the
+/// width steps at a corner that splits the art, the pieces either side take the width on their own
+/// side, arrowheads too.
+#[test]
+fn a_kept_stroke_scales_its_dashes_and_takes_its_own_side_of_a_step() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]))));
+    let row = StrokeLayer {
+        gradient_mode: vectorcraft_doc::StrokeGradientMode::Along,
+        dash: Some(vectorcraft_doc::Dash { pattern: vec![0.0, 8.0], offset: 2.0, align_corners: false }),
+        start_arrow: Some(vectorcraft_doc::Arrowhead::Triangle),
+        ..StrokeLayer::new(paint, 4.0)
+    };
+    let look = Appearance { items: vec![AppearanceItem::Stroke(row)], ..Appearance::default() };
+    let art = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)), look);
+    let mut brush = art_brush(art, ArtScale::Stretch);
+    let BrushKind::Art(settings) = &mut brush.kind else { panic!("art brush") };
+    settings.overlap = true;
+    let mut corner = line(0.0, 0.0, 50.0, 0.0);
+    corner.line_to((50.0, 50.0));
+    let draw = |path: &BezPath, points: Vec<(f64, f64, f64)>| {
+        let mut stroke = stroke(1.0);
+        stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points }));
+        kept_strokes(&stroke_pieces(&Document::new(100.0, 100.0), &brush, path, &stroke))
+    };
+    let dashes = |st: &StrokeLayer| st.dash.as_ref().map(|d| (d.pattern[1], d.offset)).expect("the stroke is dashed");
+
+    let out = draw(&line(0.0, 0.0, 100.0, 0.0), vec![(0.0, 1.0, 1.0), (1.0, 3.0, 3.0)]);
+    let [(_, st)] = out.as_slice() else { panic!("one stroke") };
+    let (gap, offset) = dashes(st);
+    // Along a width of 1 to 3 the mean of its square is 13/3, and its own mean 2.
+    let k = 13.0 / 6.0;
+    assert!(near(gap, 8.0 * k, 0.01) && near(offset, 2.0 * k, 0.01), "gaps of {gap} from {offset}, not of {k} times the art's");
+
+    // A profile of the stroke's own that paints only the second half, where the width runs from 2 to 3.
+    let mut half_hidden = brush.clone();
+    let BrushKind::Art(settings) = &mut half_hidden.kind else { panic!("art brush") };
+    for item in &mut settings.art.appearance.items {
+        let AppearanceItem::Stroke(st) = item else { continue };
+        st.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.0, 0.0), (0.5, 0.0, 0.0), (0.5, 1.0, 1.0), (1.0, 1.0, 1.0)] });
+    }
+    let mut widening = stroke(1.0);
+    widening.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 3.0, 3.0)] }));
+    let out = kept_strokes(&stroke_pieces(&Document::new(100.0, 100.0), &half_hidden, &line(0.0, 0.0, 100.0, 0.0), &widening));
+    let [(_, st)] = out.as_slice() else { panic!("one stroke") };
+    let (gap, offset) = dashes(st);
+    let k = 38.0 / 15.0;
+    assert!(near(gap, 8.0 * k, 0.01) && near(offset, 2.0 * k, 0.01), "half hidden: gaps of {gap} from {offset}, not of {k} times the art's");
+
+    // Where most of the path paints nothing, the dashes suit the part that does.
+    let out = draw(&line(0.0, 0.0, 100.0, 0.0), vec![(0.0, 0.0, 0.0), (0.45, 0.0, 0.0), (0.5, 1.0, 1.0), (0.55, 0.0, 0.0), (1.0, 0.0, 0.0)]);
+    let [(_, st)] = out.as_slice() else { panic!("one stroke") };
+    let gap = dashes(st).0;
+    assert!(gap > 4.0 && gap <= 8.0, "gaps of {gap} on a bulge as wide as the art's stroke");
+
+    let out = draw(&corner, vec![(0.0, 0.5, 0.5), (0.5, 0.5, 0.5), (0.5, 2.0, 2.0), (1.0, 2.0, 2.0)]);
+    assert_eq!(out.len(), 2, "the corner splits the art");
+    for (path, st) in &out {
+        let k = if kurbo::Shape::bounding_box(path).y1 > 25.0 { 2.0 } else { 0.5 };
+        for t in [0.0, 0.5, 1.0] {
+            assert!(near(painted_width(st, t), 4.0 * k, 0.05), "{} wide at {t} of the side {k} times as wide", painted_width(st, t));
+        }
+        let head = st.width * st.arrow_scale.0 / 100.0;
+        assert!(near(head, 4.0 * k, 0.05), "the arrowhead of the side {k} times as wide is for a width of {head}");
+        assert!(near(dashes(st).0, 8.0 * k, 0.05), "gaps of {} on the side {k} times as wide", dashes(st).0);
+    }
+
+    // An edge of the art that runs across it right at the step.
+    let BrushKind::Art(settings) = &mut brush.kind else { panic!("art brush") };
+    let look = settings.art.appearance.clone();
+    settings.art = rect_art(10.0, 4.0);
+    settings.art.appearance = look;
+    let mut profile = stroke(1.0);
+    profile
+        .set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (0.5, 0.5, 0.5), (0.5, 2.0, 2.0), (1.0, 2.0, 2.0)] }));
+    let out = kept_strokes(&stroke_pieces(&Document::new(100.0, 100.0), &brush, &corner, &profile));
+    assert_eq!(out.len(), 2, "the corner splits the art");
+    for (path, st) in &out {
+        let k = if kurbo::Shape::bounding_box(path).y1 > 25.0 { 2.0 } else { 0.5 };
+        for i in 0..=100 {
+            let t = f64::from(i) / 100.0;
+            assert!(near(painted_width(st, t), 4.0 * k, 0.05), "{} wide at {t} round the side {k} times as wide", painted_width(st, t));
+        }
+    }
+}
+
+/// An effect that replaces the path would lay the taper round the new outline, and arrowheads that
+/// move or trim the line's end by its width would shift it, so those strokes take the width at the
+/// middle of their object. Effects that only distort the path leave it its taper.
+#[test]
+fn a_kept_stroke_whose_path_is_redrawn_takes_one_width() {
+    use vectorcraft_doc::{ArrowAlign, Arrowhead, Effect, LineCap};
+    let effect = |id: &str| Effect { id: id.into(), params: json!({}), visible: true };
+    let row = || StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
+    let art = |row: StrokeLayer| {
+        let look = Appearance { items: vec![AppearanceItem::Stroke(row)], ..Appearance::default() };
+        Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)), look)
+    };
+    let on_object = |id: &str| {
+        let mut n = art(row());
+        n.appearance.effects.push(effect(id));
+        n
+    };
+    let on_group = |id: &str| {
+        let mut n = Node::group(NodeId(0), vec![std::sync::Arc::new(art(row()))]);
+        n.appearance.effects.push(effect(id));
+        n
+    };
+    let headed = || StrokeLayer { end_arrow: Some(Arrowhead::Triangle), effects: vec![effect("stylize.dropShadow")], ..row() };
+    let mut stroke = stroke(1.0);
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 2.0, 2.0)] }));
+    for (name, art, tapers) in [
+        ("an outlining object effect", on_object("path.offsetPath"), false),
+        ("an outlining stroke effect", art(StrokeLayer { effects: vec![effect("convertToShape.ellipse")], ..row() }), false),
+        ("an outlining group effect", on_group("path.outlineStroke"), false),
+        ("a merging group effect", on_group("pathfinder.add"), false),
+        ("a plug-in effect", on_object("plugin.org.example.lines"), false),
+        ("arrowheads on a trimmed line", art(StrokeLayer { arrow_align: ArrowAlign::Tip, ..headed() }), false),
+        ("arrowheads past a cap", art(StrokeLayer { cap: LineCap::Round, ..headed() }), false),
+        ("arrowheads on a flat end", art(headed()), true),
+        ("a distorting effect", on_object("distort.roughen"), true),
+        ("a warp on the group", on_group("warp.arc"), true),
+    ] {
+        let brush = art_brush(art, ArtScale::Stretch);
+        let out = kept_strokes(&stroke_pieces(&Document::new(100.0, 100.0), &brush, &line(0.0, 0.0, 100.0, 0.0), &stroke));
+        let [(_, st)] = out.as_slice() else { panic!("{name}: one stroke") };
+        let ends = if tapers { (2.0, 8.0) } else { (5.0, 5.0) };
+        let got = (painted_width(st, 0.0), painted_width(st, 1.0));
+        assert!(near(got.0, ends.0, 0.05) && near(got.1, ends.1, 0.05), "{name}: {got:?} wide at the ends, not {ends:?}");
+    }
+}
+
+/// The mask of an Auto-Sliced corner leaves room for the end of a stroke that is wider at the seam
+/// than at the corner.
+#[test]
+fn an_auto_sliced_corner_shows_the_wider_end_of_a_kept_stroke() {
+    use vectorcraft_doc::{Effect, LineCap};
+    let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+    let row = StrokeLayer { cap: LineCap::Round, effects: vec![shadow], ..StrokeLayer::new(Paint::solid(Color::BLACK), 4.0) };
+    let look = Appearance { items: vec![AppearanceItem::Stroke(row)], ..Appearance::default() };
+    let mut brush = auto_corner_brush(Some(CornerSource::AutoSliced), Some(CornerSource::AutoSliced));
+    let BrushKind::Pattern(settings) = &mut brush.kind else { panic!("pattern brush") };
+    settings.side = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)), look);
+    settings.side_frame = None;
+    let mut track = line(0.0, 0.0, 50.0, 0.0);
+    track.line_to((50.0, 50.0));
+    let mut stroke = stroke(1.0);
+    let wide_but_at_the_corner = vec![(0.0, 2.0, 2.0), (0.47, 2.0, 2.0), (0.5, 0.5, 0.5), (0.53, 2.0, 2.0), (1.0, 2.0, 2.0)];
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: wide_but_at_the_corner }));
+    let mut slices = 0;
+    for piece in stroke_pieces(&Document::new(100.0, 100.0), &brush, &track, &stroke) {
+        let NodeKind::Group { children, clip: true } = &piece.kind else { continue };
+        let [mask, art] = children.as_slice() else { panic!("a mask and the art it shows") };
+        let shown = mask.geometric_bounds().expect("the mask has a box");
+        for (path, st) in kept_strokes(&[(**art).clone()]) {
+            slices += 1;
+            let b = kurbo::Shape::bounding_box(&path);
+            let (at, room, width) =
+                if b.height() < 1e-6 { (b.x0, b.x0 - shown.x0, painted_width(&st, 0.0)) } else { (b.y1, shown.y1 - b.y1, painted_width(&st, 1.0)) };
+            assert!(width > 4.0, "the stroke is wider at its seam at {at} than at the corner, got {width}");
+            assert!(room >= width / 2.0 - 0.01, "the mask shows {room} pt past the seam at {at}, and the cap reaches {}", width / 2.0);
+        }
+    }
+    assert_eq!(slices, 2, "a slice either side of the corner");
+}
+
+/// A stroke that a generated corner keeps is as wide at each seam as the side tile it meets.
+#[test]
+fn a_kept_stroke_of_a_generated_corner_meets_the_sides_at_their_width() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint};
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![]))));
+    let along = StrokeLayer { gradient_mode: vectorcraft_doc::StrokeGradientMode::Along, ..StrokeLayer::new(paint, 4.0) };
+    let look = Appearance { items: vec![AppearanceItem::Stroke(along)], ..Appearance::default() };
+    let tile = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 10.0, 0.0)), look);
+    let mut track = line(0.0, 0.0, 50.0, 0.0);
+    track.line_to((50.0, 50.0));
+    let mut stroke = stroke(1.0);
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.25, 0.25), (1.0, 2.25, 2.25)] }));
+    for source in AUTO {
+        let mut brush = auto_corner_brush(Some(source), Some(source));
+        let BrushKind::Pattern(settings) = &mut brush.kind else { panic!("pattern brush") };
+        settings.side = tile.clone();
+        settings.side_frame = None;
+        let out = kept_strokes(&stroke_pieces(&Document::new(100.0, 100.0), &brush, &track, &stroke));
+        // Each stroke's ends, with their distance along the track and their width.
+        let ends: Vec<[(f64, f64); 2]> = out
+            .iter()
+            .map(|(path, st)| {
+                let points: Vec<Point> = path.elements().iter().filter_map(kurbo::PathEl::end_point).collect();
+                let along = |p: &Point| if p.y.abs() < 1e-6 { p.x } else { 50.0 + p.y };
+                [(along(&points[0]), painted_width(st, 0.0)), (along(&points[points.len() - 1]), painted_width(st, 1.0))]
+            })
+            .collect();
+        // The pieces of a corner end at it or within 3 pt of it; the other ends are seams.
+        let seams: Vec<(f64, f64)> =
+            ends.iter().flatten().copied().filter(|&(at, _)| at > 1e-6 && at < 100.0 - 1e-6 && (at - 50.0).abs() > 3.0).collect();
+        assert!(seams.len() >= 4, "{source:?}: a corner has a side before and after it, got {ends:?}");
+        for (at, width) in &seams {
+            let want = 4.0 * (0.25 + 2.0 * at / 100.0);
+            assert!(near(*width, want, 0.05), "{source:?}: {width} wide {at} pt along, not {want}");
+            assert_eq!(seams.iter().filter(|q| near(q.0, *at, 1e-6)).count(), 2, "{source:?}: two pieces meet {at} pt along, got {ends:?}");
+        }
+    }
+}
+
+/// Outlining the stroke of profiled art leaves an unplaced gradient fill beside it unplaced, so the
+/// gradient fits the art where the brush puts it and not where the source was drawn.
+#[test]
+fn a_gradient_fill_still_fits_the_art_when_its_stroke_is_outlined() {
+    let gradient = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Linear, vec![]));
+    let source = Node::path(
+        NodeId(0),
+        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 4.0)),
+        Appearance::basic(Paint::Gradient(Box::new(gradient)), Paint::solid(Color::BLACK), 1.0),
+    );
+    let mut stroke = stroke(1.0);
+    stroke.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 2.0, 2.0)] }));
+    let pieces = stroke_pieces(&Document::new(100.0, 100.0), &art_brush(source, ArtScale::Stretch), &line(500.0, 500.0, 600.0, 500.0), &stroke);
+    let [piece] = pieces.as_slice() else { panic!("one piece of art") };
+    let [fill, outline] = piece.children().expect("the stroke is outlined beside the fill").as_slice() else { panic!("a fill and an outline") };
+    let Some(Paint::Gradient(g)) = fill.appearance.fill().map(|f| &f.paint) else { panic!("gradient fill") };
+    assert!(!g.is_placed(), "the gradient is placed at the source: {:?}", g.geom);
+    assert!(outline.appearance.stroke().is_none() && outline.appearance.has_drawn_fill());
+}
+
 /// Art Brush Options: with Width on Pressure the art goes from Width at the lightest pen pressure
 /// to the second width at the heaviest, along the stroke where the pen pressed; Fixed keeps Width.
 #[test]
@@ -3237,6 +3769,79 @@ fn an_ordinary_stroke_is_unaffected_by_the_budget() {
     assert!(anchors(&out) < 2_000_000);
 }
 
+/// The pieces made for a caller with a limit come off it, and none is made once it is used up.
+#[test]
+fn pieces_stop_at_the_callers_limit() {
+    let doc = Document::new(1.0, 1.0);
+    let mut path = BezPath::new();
+    for i in 0..8 {
+        path.extend(line(0.0, 50.0 * f64::from(i), 40.0, 50.0 * f64::from(i)));
+    }
+    let art = || rect_art(10.0, 4.0);
+    for kind in [
+        BrushKind::Pattern(PatternBrush { side: art(), ..Default::default() }),
+        BrushKind::Scatter(Scatter { art: art(), ..Default::default() }),
+        BrushKind::Art(ArtBrush { art: art(), ..Default::default() }),
+    ] {
+        let brush = Brush { name: "b".into(), kind };
+        let within = |mut left: usize| {
+            let pieces = brush.art_along(&doc, Some(&path), &stroke(1.0), &mut left).unwrap();
+            (pieces, left)
+        };
+        let (all, left) = within(1_000_000);
+        assert_eq!(all, stroke_pieces(&doc, &brush, &path, &stroke(1.0)), "{:?}: a limit that is not reached cuts nothing", brush.kind);
+        let each = (1_000_000 - left) / all.len();
+        assert!(all.len() >= 8 && each > 1, "{} pieces of {each} objects and anchors", all.len());
+        for (limit, count) in [(0, 0), (1, 1), (3 * each - 1, 3), (3 * each, 3)] {
+            let (pieces, left) = within(limit);
+            assert_eq!((pieces.len(), left), (count, 0), "{:?}: a limit of {limit}, {each} a piece", brush.kind);
+        }
+    }
+}
+
+/// Pieces sized by the stroke's width profile come off the caller's limit too, with the outlines
+/// that replace the strokes of their art.
+#[test]
+fn pieces_sized_by_a_width_profile_stop_at_the_callers_limit() {
+    let doc = Document::new(1.0, 1.0);
+    let mut path = BezPath::new();
+    for i in 0..8 {
+        path.extend(line(0.0, 50.0 * f64::from(i), 40.0, 50.0 * f64::from(i)));
+    }
+    let mut profiled = stroke(1.0);
+    profiled.set_width_profile(Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 0.5, 0.5), (1.0, 2.0, 2.0)] }));
+    let mut stroked = rect_art(10.0, 4.0);
+    stroked.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0).into();
+    // The objects and anchors in a piece.
+    let cost = |piece: &Node| {
+        let mut total = 0;
+        piece.walk(&mut |n| total += 1 + n.path_data().map_or(0, |p| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>()));
+        total
+    };
+    for (art, outlined) in [(rect_art(10.0, 4.0), false), (stroked, true)] {
+        for kind in [
+            BrushKind::Pattern(PatternBrush { side: art.clone(), ..Default::default() }),
+            BrushKind::Art(ArtBrush { art: art.clone(), ..Default::default() }),
+        ] {
+            let brush = Brush { name: "b".into(), kind };
+            let within = |mut left: usize| {
+                let pieces = brush.art_along(&doc, Some(&path), &profiled, &mut left).unwrap();
+                (pieces, left)
+            };
+            let (all, left) = within(1_000_000);
+            assert_eq!(all, stroke_pieces(&doc, &brush, &path, &profiled), "{:?}: a limit that is not reached cuts nothing", brush.kind);
+            assert_ne!(all, stroke_pieces(&doc, &brush, &path, &stroke(1.0)), "{:?}: the profile sizes the pieces", brush.kind);
+            assert_eq!(all.iter().all(|n| n.children().is_some()), outlined, "{:?}: outlined strokes make groups", brush.kind);
+            assert_eq!(1_000_000 - left, all.iter().map(cost).sum::<usize>(), "{:?}: every piece is counted", brush.kind);
+            let three: usize = all.iter().take(3).map(cost).sum();
+            for (limit, count) in [(0, 0), (1, 1), (three - 1, 3), (three, 3)] {
+                let (pieces, left) = within(limit);
+                assert_eq!((pieces.len(), left), (count, 0), "{:?}: a limit of {limit}, {three} for three pieces", brush.kind);
+            }
+        }
+    }
+}
+
 /// A straight-sided art brush on a smooth curve draws smooth edges: they do not turn at the smooth
 /// anchors the fit puts along them.
 #[test]
@@ -3829,5 +4434,23 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
     for (original, rebased) in original.iter().zip(&rebased) {
         let expected = original.geometric_bounds().unwrap().center() - origin;
         assert!(rebased.geometric_bounds().unwrap().center().distance(expected) < 1e-7, "each stamp keeps its random offset");
+    }
+}
+
+#[test]
+fn art_and_pattern_brushes_use_explicit_profile_sides() {
+    let bp = line(0.0, 0.0, 100.0, 0.0);
+    let doc = Document::new(100.0, 100.0);
+    let profile = vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.5, 0.5), (1.0, 1.5, 0.5)] };
+    for brush in [art_brush(rect_art(10.0, 4.0), ArtScale::Stretch), scaled_pattern(PatternFit::Stretch, false, 100.0, None, None)] {
+        let mut st = stroke(1.0);
+        st.profile = Some(profile.clone());
+        let legacy = bounds(&stroke_pieces(&doc, &brush, &bp, &st));
+        assert!(near(legacy.y0, -2.0, 0.01) && near(legacy.y1, 2.0, 0.01), "{legacy:?}");
+        st.set_width_profile(Some(profile.clone()));
+        let shaped = bounds(&stroke_pieces(&doc, &brush, &bp, &st));
+        assert!(near(shaped.y0, -3.0, 0.01) && near(shaped.y1, 1.0, 0.01), "{shaped:?}");
+        st.set_width_profile(None);
+        assert_eq!(bounds(&stroke_pieces(&doc, &brush, &bp, &st)), legacy);
     }
 }

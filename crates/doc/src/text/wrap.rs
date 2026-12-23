@@ -29,9 +29,9 @@ fn outline(n: &Node, out: &mut PathData) {
                 outline(c, out);
             }
         }
-        // A clip group wraps by its clipping path.
+        // A clip group wraps by the objects in its clipping path that clip.
         NodeKind::Group { children, clip: true } => {
-            if let Some(c) = children.first() {
+            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
                 outline(c, out);
             }
         }
@@ -44,29 +44,57 @@ fn outline(n: &Node, out: &mut PathData) {
 }
 
 /// Keep the contours of each group member together, so a member's holes remain holes
-/// but overlapping members can be united before measuring the text's line bands.
+/// but overlapping members can be united before measuring the text's line bands. The members
+/// of a clip group are the objects in its clipping path that clip.
 fn member_outline(n: &Node, out: &mut PathData, ends: &mut Vec<usize>) {
-    if let NodeKind::Group { children, clip: false } = &n.kind {
-        for child in children.iter().filter(|child| child.visible) {
-            member_outline(child, out, ends);
+    match &n.kind {
+        NodeKind::Group { children, clip: false } => {
+            for child in children.iter().filter(|child| child.visible) {
+                member_outline(child, out, ends);
+            }
         }
-    } else {
-        let start = out.subpaths.len();
-        outline(n, out);
-        if out.subpaths.len() > start {
-            ends.push(out.subpaths.len());
+        NodeKind::Group { children, clip: true } => {
+            for c in children.first().into_iter().flat_map(|c| c.clip_objects()) {
+                member_outline(c, out, ends);
+            }
+        }
+        _ => {
+            let start = out.subpaths.len();
+            outline(n, out);
+            if out.subpaths.len() > start {
+                ends.push(out.subpaths.len());
+            }
         }
     }
 }
 
 /// The outline area type wraps around for wrap object `n`, in document coordinates, as
 /// [`resolve_wrap`] makes it: a path's subpaths that are closed or have more than two anchors, those
-/// of the shown members of a group or compound path, a clip group's clipping object's, and the
-/// bounds of other art. Empty when `n` has none.
+/// of the shown members of a group or compound path, those of the objects in a clip group's clipping
+/// path that clip ([`Node::clip_objects`]), and the bounds of other art. Empty when `n` has none.
 pub fn wrap_outline(n: &Node) -> PathData {
     let mut pd = PathData::default();
     outline(n, &mut pd);
     pd
+}
+
+/// The members of the wrap shape [`resolve_wrap`] makes of wrap object `n`, bottom first, in document
+/// coordinates: for a group, the outline of each object in it that has one ([`wrap_outline`]), at any
+/// depth, and for a clip group those of the objects in its clipping path that clip. Type keeps out of
+/// what any member covers, and a member's own holes stay open. Other objects make one member.
+pub fn wrap_members(n: &Node) -> Vec<PathData> {
+    let mut path = PathData::default();
+    let mut ends = vec![];
+    member_outline(n, &mut path, &mut ends);
+    let mut subpaths = path.subpaths.into_iter();
+    let mut start = 0;
+    ends.into_iter()
+        .map(|end| {
+            let member = subpaths.by_ref().take(end - start).collect();
+            start = end;
+            PathData::new(member)
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -119,7 +147,12 @@ fn outline_size(n: &Node) -> (usize, usize) {
             .filter(|c| c.visible)
             .map(|c| outline_size(c))
             .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
-        NodeKind::Group { children, clip: true } => children.first().map_or((0, 0), |c| outline_size(c)),
+        NodeKind::Group { children, clip: true } => children
+            .first()
+            .into_iter()
+            .flat_map(|c| c.clip_objects())
+            .map(|c| outline_size(c))
+            .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
         // A rectangle of the object's bounds.
         _ => {
             if n.geometric_bounds().is_some() {
@@ -176,7 +209,7 @@ fn items_work(items: &[Item<'_>], count_subpaths: bool, count_outlines: bool) ->
                 let (anchors, subpaths) = outline_size(n);
                 let units = anchors.saturating_add(if count_subpaths { subpaths } else { 0 }).saturating_add(1);
                 // A group can store at most one member boundary per subpath.
-                let units = units.saturating_add(if matches!(n.kind, NodeKind::Group { clip: false, .. }) { subpaths } else { 0 });
+                let units = units.saturating_add(if matches!(n.kind, NodeKind::Group { .. }) { subpaths } else { 0 });
                 if count_outlines {
                     total = total.saturating_add(units);
                 }
@@ -211,7 +244,7 @@ fn each_text_in<'a>(items: &[Item<'a>], mut f: impl FnMut(&'a Node, &[(&'a Node,
                 OUTLINES_MADE.with(|c| c.set(c.get() + 1));
                 let mut pd = PathData::default();
                 let mut member_ends = Vec::new();
-                if matches!(n.kind, NodeKind::Group { clip: false, .. }) {
+                if matches!(n.kind, NodeKind::Group { .. }) {
                     member_outline(n, &mut pd, &mut member_ends);
                     member_ends.pop();
                 } else {

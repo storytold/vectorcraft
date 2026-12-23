@@ -991,6 +991,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "preserveAspectRatio",
         "overflow",
         "data-vc-blend",
+        "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",
         "onload",
@@ -6750,7 +6751,12 @@ fn the_styled_definitions_fuzz_data_opens_live() {
     let live = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }) && n.appearance.effects.len() == 1;
     for name in ["P", "Q"] {
         let tile = doc.pattern(name).map(|p| p.art.clone()).unwrap_or_else(|| panic!("{name}: {warnings:?}"));
-        assert!(tile.len() == 1 && live(&tile[0]), "{name}: {warnings:?} {tile:?}");
+        assert_eq!(tile.len(), 1, "{name}: {warnings:?} {tile:?}");
+        let vectorcraft_doc::NodeKind::Group { clip: true, children } = &tile[0].kind else { panic!("{name}: {warnings:?} {tile:?}") };
+        assert!(
+            matches!(children.as_slice(), [clip, n] if matches!(clip.kind, vectorcraft_doc::NodeKind::Path { clipping: true, .. }) && live(n)),
+            "{name}: {warnings:?} {tile:?}"
+        );
     }
     let lib = vectorcraft_brush::library(&doc);
     let brush = lib.iter().find(|b| b.name == "B").unwrap_or_else(|| panic!("{warnings:?}"));
@@ -7271,6 +7277,8 @@ fn arb_ai_token() -> impl Strategy<Value = String> {
             "\n%_",
             "\n%AI5_BeginRaster\n",
             "\n%AI5_EndRaster\n",
+            "\n%_%AI5_BeginRaster\n",
+            "\n%_%AI5_EndRaster\n",
             "\n%%BeginData: 12\rXI\n",
             // Image operands past 2^25 pixels, of odd 1-bit rows, and past the hard limits: as
             // many pixels as a u32 side allows, more samples than the bytes allowed, sizes that

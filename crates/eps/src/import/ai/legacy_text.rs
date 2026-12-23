@@ -185,9 +185,9 @@ fn push_run(runs: &mut Vec<TextRun>, text: String, style: CharStyle) {
     }
 }
 
-/// Give the last character of `runs` the manual kerning `kerning` (None: automatic), in a run of
-/// its own unless its run has one character, which joins the run before it when their styles
-/// match. False when there is no character or the last one ends a paragraph: the kerning is at
+/// Give the last character of `runs` (with the variation selector after it) the manual kerning
+/// `kerning` (None: automatic), in a run of its own unless its run has one character, which joins
+/// the run before it when their styles match. False when there is no character or the last one ends a paragraph: the kerning is at
 /// the start of a line.
 fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>) -> bool {
     let Some(last) = runs.last_mut().filter(|r| r.inline.is_none()) else { return false };
@@ -195,10 +195,12 @@ fn set_last_kerning(runs: &mut Vec<TextRun>, kerning: Option<f64>) -> bool {
     if last.style.kerning == kerning {
         return true;
     }
-    if last.text.len() > c.len_utf8() {
-        last.text.pop();
+    let base = last.text.chars().rev().nth(1).filter(|&b| predefined_cmap::variation_selector(c) && b != '\n');
+    let own = c.len_utf8() + base.map_or(0, char::len_utf8);
+    if last.text.len() > own {
+        let own = last.text.split_off(last.text.len() - own);
         let style = CharStyle { kerning, ..last.style.clone() };
-        runs.push(TextRun::new(c.to_string(), style));
+        runs.push(TextRun::new(own, style));
         return true;
     }
     last.style.kerning = kerning;
@@ -558,6 +560,7 @@ impl Reader<'_> {
         let unread_fill = fill && self.pending_unread_fill && fill_paint.is_none();
         let unread_stroke = stroke && self.pending_unread_stroke && stroke_paint.is_none();
         let unread = unread_fill || unread_stroke;
+        self.gs.used_by_art();
         let gs = self.gs.clone();
         let mut items = vec![];
         if fill && !unread_fill {
@@ -592,6 +595,7 @@ impl Reader<'_> {
             && (p.paint.is_some() || p.unread_paint)
             && !p.stroked
         {
+            self.gs.used_by_art();
             p.stroked = true;
             if close_path && let Some((path, _)) = p.path.as_mut() {
                 close(path);
@@ -910,6 +914,7 @@ impl Reader<'_> {
             t.vertical = brk.as_ref().map_or(st.vertical, |b| b.vertical);
         }
         t.direction_changed |= st.vertical != t.vertical || brk.as_ref().is_some_and(|b| b.vertical != t.vertical);
+        self.gs.used_by_art();
         let gs = &self.gs;
         let mut style = st.style.clone();
         style.tate_chu_yoko |= st.kumi_recorded && !t.vertical;
@@ -952,9 +957,9 @@ impl Reader<'_> {
         }
         // Kerning read at the start of the line is the space before its first character; a
         // paragraph break there leaves no character for it.
-        let first = decoded.chars().next().filter(|&c| c != '\n');
-        if let (Some(k), Some(c)) = (t.kern_before.take(), first) {
-            let end = at + c.len_utf8();
+        let first = predefined_cmap::with_selectors(&decoded).next().filter(|&(c, _)| c != '\n');
+        if let (Some(k), Some((c, selector))) = (t.kern_before.take(), first) {
+            let end = at + c.len_utf8() + selector.map_or(0, char::len_utf8);
             let (rest, after) = (text.split_off(end), CharStyle { kerning_before: k, ..style.clone() });
             let own = text.split_off(at);
             push_run(&mut t.runs, text, style.clone());

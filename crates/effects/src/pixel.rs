@@ -26,6 +26,7 @@ mod pixelate;
 mod sharpen;
 mod sketch;
 mod sketch_ink;
+mod sketch_relief;
 mod texture;
 mod video;
 
@@ -213,7 +214,8 @@ pub enum PixelFx {
     /// Sketch › Chalk & Charcoal: chalk highlights in light areas and charcoal in dark ones;
     /// `chalk` and `charcoal` (0..20) set how much, `pressure` (0..5) the stroke weight.
     ChalkCharcoal { chalk: f64, charcoal: f64, pressure: f64 },
-    /// Sketch › Chrome: polished chrome relief with `detail` (0..10) and `smoothness` (0..10).
+    /// Sketch › Chrome: the tones as a polished surface that mirrors the object, with finer relief
+    /// the higher `detail` (0..10) is, evened by `smoothness` (0..10).
     Chrome { detail: f64, smoothness: f64 },
     /// Sketch › Conté Crayon: dark areas in a black crayon, light areas in a white one, on mid-grey
     /// paper; `foreground` and `background` (0..20) set how far each crayon reaches into the
@@ -226,7 +228,8 @@ pub enum PixelFx {
     /// Sketch › Halftone Pattern: black ink on white paper through a `kind` screen of cells `size`
     /// (1..12) apart, its edges as hard as `contrast` (0..50) says.
     HalftonePattern { size: f64, contrast: f64, kind: HalftonePattern },
-    /// Sketch › Note Paper: embossed tones on fibrous paper (`balance`, `graininess`, `relief`).
+    /// Sketch › Note Paper: two grays of grainy paper, split at `balance` (0..50), roughened by
+    /// `graininess` (0..10) and embossed as strongly as `relief` (0..50) says.
     NotePaper { balance: f64, graininess: f64, relief: f64 },
     /// Sketch › Bas Relief: low relief lit from `light`, keeping the finer features as `detail`
     /// (1..15) says and rounded by `smoothness` (1..15).
@@ -240,16 +243,14 @@ pub enum PixelFx {
     /// Sketch › Stamp: solid black and white, printing black as much as `balance` (0..50) says,
     /// its shapes rounded by `smoothness` (1..50).
     Stamp { balance: f64, smoothness: f64 },
-    /// Sketch › Plaster: relief plaster lit from `light`; dark areas raised, light recessed;
-    /// `imageBalance` (1..50) shifts more of the image lower at higher values; `smoothness` (1..15)
-    /// softens the relief.
+    /// Sketch › Plaster: gray plaster lit from `light`, with tones below `image_balance` (1..50)
+    /// standing up as black shapes, simplified by `smoothness` (1..15).
     Plaster { image_balance: f64, smoothness: f64, light: Light },
     /// Sketch › Reticulation: black ink on white paper through a high-contrast film-grain screen;
     /// `density` (0..50), `foreground` and `background` (0..50) pull tones before the grain.
     Reticulation { density: f64, foreground: f64, background: f64 },
-    /// Sketch › Torn Edges: high-contrast black and white with ragged edges; `image_balance`
-    /// (0..50) shifts ink versus paper, `smoothness` (0..15) softens tones and fraying, `contrast`
-    /// (0..20) hardens the split.
+    /// Sketch › Torn Edges: black and white with ragged edges, split at `image_balance` (0..50);
+    /// `smoothness` (0..15) narrows the ragged edges and `contrast` (0..20) hardens them.
     TornEdges { image_balance: f64, smoothness: f64, contrast: f64 },
     /// Sketch › Water Paper: colours flow on damp fibrous paper; `fiber_length` (3..50) sets the
     /// fibers and daubs, `brightness` and `contrast` (0..100) adjust the wash. Ranges and defaults
@@ -504,7 +505,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
             charcoal: num(p, "charcoalArea", 6.0).clamp(0.0, 20.0),
             pressure: num(p, "strokePressure", 2.0).clamp(0.0, 5.0),
         },
-        "sketch.chrome" => PixelFx::Chrome { detail: num(p, "detail", 4.0).clamp(0.0, 10.0), smoothness: num(p, "smoothness", 4.0).clamp(0.0, 10.0) },
+        "sketch.chrome" => PixelFx::Chrome { detail: num(p, "detail", 4.0).clamp(0.0, 10.0), smoothness: num(p, "smoothness", 7.0).clamp(0.0, 10.0) },
         "sketch.conteCrayon" => PixelFx::ConteCrayon {
             foreground: num(p, "foregroundLevel", 12.0).clamp(0.0, 20.0),
             background: num(p, "backgroundLevel", 10.0).clamp(0.0, 20.0),
@@ -526,8 +527,8 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         },
         "sketch.notePaper" => PixelFx::NotePaper {
             balance: num(p, "imageBalance", 25.0).clamp(0.0, 50.0),
-            graininess: num(p, "graininess", 0.0).clamp(0.0, 10.0),
-            relief: num(p, "relief", 4.0).clamp(0.0, 50.0),
+            graininess: num(p, "graininess", 10.0).clamp(0.0, 10.0),
+            relief: num(p, "relief", 11.0).clamp(0.0, 50.0),
         },
         "sketch.basRelief" => PixelFx::BasRelief {
             detail: num(p, "detail", 13.0).clamp(1.0, 15.0),
@@ -547,7 +548,7 @@ pub(crate) fn parse(id: &str, p: &Value) -> Option<PixelFx> {
         }
         "sketch.plaster" => PixelFx::Plaster {
             image_balance: num(p, "imageBalance", 20.0).clamp(1.0, 50.0),
-            smoothness: num(p, "smoothness", 8.0).clamp(1.0, 15.0),
+            smoothness: num(p, "smoothness", 2.0).clamp(1.0, 15.0),
             light: Light::parse(text(p, "lightDirection", "top")),
         },
         "sketch.reticulation" => PixelFx::Reticulation {
@@ -722,7 +723,6 @@ impl PixelFx {
             PixelFx::Glass { distortion, .. } => Some(distort::glass_shift(distortion)),
             PixelFx::OceanRipple { size, magnitude } => Some(distort::ripple_shift(size, magnitude)),
             PixelFx::UnsharpMask { radius, .. } => Some(3.0 * radius),
-            PixelFx::BasRelief { detail, smoothness, .. } => Some(sketch_ink::relief_reach(detail, smoothness)),
             PixelFx::Charcoal { thickness, detail, .. } => Some(sketch_ink::charcoal_reach(thickness, detail)),
             PixelFx::Photocopy { detail, .. } => Some(sketch_ink::copy_reach(detail)),
             PixelFx::Stamp { smoothness, .. } => Some(sketch_ink::stamp_reach(smoothness)),
@@ -734,23 +734,23 @@ impl PixelFx {
             PixelFx::Crystallize { cell } => Some(1.5 * cell),
             PixelFx::ColoredPencil { width, .. } => Some(artistic::colored_pencil_reach(width)),
             PixelFx::ChalkCharcoal { .. } => Some(sketch::CHALK_CHARCOAL_REACH),
-            PixelFx::Chrome { smoothness, .. } => Some(sketch::chrome_reach(smoothness)),
             PixelFx::ConteCrayon { .. } => Some(sketch::CONTE_REACH),
-            PixelFx::FilmGrain { .. }
-            | PixelFx::Mezzotint { .. }
-            | PixelFx::HalftonePattern { .. }
-            | PixelFx::NotePaper { .. }
-            | PixelFx::Reticulation { .. } => Some(0.0),
+            PixelFx::FilmGrain { .. } | PixelFx::Mezzotint { .. } | PixelFx::HalftonePattern { .. } | PixelFx::Reticulation { .. } => Some(0.0),
             PixelFx::Fresco { brush_size, brush_detail, .. } => Some(artistic::fresco_reach(brush_size, brush_detail)),
             PixelFx::DryBrush { size, detail, .. } => Some(artistic::dry_brush_reach(size, detail)),
-            PixelFx::Plaster { smoothness, .. } => Some(sketch::plaster_reach(smoothness)),
             PixelFx::PaintDaubs { size, .. } => Some(artistic::paint_daub_radius(size) + size * 0.15),
             PixelFx::WaterPaper { fiber_length, .. } => {
                 Some(sketch::water_paper_shift(fiber_length) + 3.0 * (0.06 * fiber_length.clamp(3.0, 50.0)).max(0.35))
             }
-            // Cutout's palette and the peak-normalized edges of Torn Edges and Glowing Edges come
-            // from the whole object.
-            PixelFx::Cutout { .. } | PixelFx::TornEdges { .. } | PixelFx::GlowingEdges { .. } => None,
+            // Cutout's palette and the peak-normalized edges of Glowing Edges come from the whole
+            // object. The five filters of `sketch_relief` measure where the object ends.
+            PixelFx::Cutout { .. }
+            | PixelFx::GlowingEdges { .. }
+            | PixelFx::BasRelief { .. }
+            | PixelFx::Chrome { .. }
+            | PixelFx::NotePaper { .. }
+            | PixelFx::Plaster { .. }
+            | PixelFx::TornEdges { .. } => None,
             // The softened tones around the pixel.
             PixelFx::NeonGlow { size, .. } => Some(3.0 * artistic::glow_spread(size)),
             PixelFx::PlasticWrap { smoothness, .. } => Some(artistic::plastic_reach(smoothness)),
@@ -831,20 +831,22 @@ impl PixelFx {
             PixelFx::OceanRipple { size, magnitude } => distort::ocean_ripple(px, w, h, space, size, magnitude),
             PixelFx::UnsharpMask { amount, radius, threshold } => sharpen::unsharp(px, w, h, amount, to_px(radius), threshold),
             PixelFx::ChalkCharcoal { chalk, charcoal, pressure } => sketch::chalk_charcoal(px, w, h, space, chalk, charcoal, pressure),
-            PixelFx::Chrome { detail, smoothness } => sketch::chrome(px, w, h, space, detail, smoothness),
+            PixelFx::Chrome { detail, smoothness } => sketch_relief::chrome(px, w, h, space, detail, smoothness),
             PixelFx::ConteCrayon { foreground, background, ref texture, scaling, relief, light, invert } => {
                 sketch::conte_crayon(px, w, h, space, foreground, background, texture, scaling, relief, light, invert)
             }
             PixelFx::GraphicPen { length, balance, direction } => brushstrokes::graphic_pen(px, w, h, space, length, balance, direction),
             PixelFx::HalftonePattern { size, contrast, kind } => sketch::halftone_pattern(px, w, h, space, size, contrast, kind),
-            PixelFx::NotePaper { balance, graininess, relief } => sketch::note_paper(px, w, h, space, balance, graininess, relief),
-            PixelFx::BasRelief { detail, smoothness, light } => sketch_ink::bas_relief(px, w, h, space, detail, smoothness, light),
+            PixelFx::NotePaper { balance, graininess, relief } => sketch_relief::note_paper(px, w, h, space, balance, graininess, relief),
+            PixelFx::BasRelief { detail, smoothness, light } => sketch_relief::bas_relief(px, w, h, space, detail, smoothness, light),
             PixelFx::Charcoal { thickness, detail, balance } => sketch_ink::charcoal(px, w, h, space, thickness, detail, balance),
             PixelFx::Photocopy { detail, darkness } => sketch_ink::photocopy(px, w, h, space, detail, darkness),
             PixelFx::Stamp { balance, smoothness } => sketch_ink::stamp(px, w, h, space, balance, smoothness),
-            PixelFx::Plaster { image_balance, smoothness, light } => sketch::plaster(px, w, h, space, image_balance, smoothness, light),
+            PixelFx::Plaster { image_balance, smoothness, light } => sketch_relief::plaster(px, w, h, space, image_balance, smoothness, light),
             PixelFx::Reticulation { density, foreground, background } => sketch::reticulation(px, w, h, space, density, foreground, background),
-            PixelFx::TornEdges { image_balance, smoothness, contrast } => sketch::torn_edges(px, w, h, space, image_balance, smoothness, contrast),
+            PixelFx::TornEdges { image_balance, smoothness, contrast } => {
+                sketch_relief::torn_edges(px, w, h, space, image_balance, smoothness, contrast)
+            }
             PixelFx::WaterPaper { fiber_length, brightness, contrast } => sketch::water_paper(px, w, h, space, fiber_length, brightness, contrast),
             PixelFx::GlowingEdges { width, brightness, smoothness } => edges::glow(px, w, h, to_px(width), brightness, to_px(smoothness)),
             PixelFx::ColorHalftone { max_radius, angles } => pixelate::color_halftone(px, w, h, space, max_radius, angles),
@@ -1259,6 +1261,35 @@ pub(super) fn gaussian(px: &mut [Px16], w: usize, sigma: f64) {
     px[end..].fill([0; 4]);
 }
 
+/// Feather's fade over `coverage`, a `w` × `h` mask of how much of each pixel the shape covers:
+/// how much of each pixel's art to keep, by how far inside the shape it is, eased from none on the
+/// outline to all of it `radius` pixels in, and none outside. The art already holds the coverage,
+/// so the fade doesn't. `None` when the grid is too small or too large to measure.
+pub fn feather_fade(coverage: &[u8], w: usize, h: usize, radius: f64) -> Option<Vec<u8>> {
+    if coverage.len() != w.checked_mul(h)? {
+        return None;
+    }
+    // Only a clear pixel is outside: a pixel the outline crosses is partly inside, however little
+    // it covers, so a silhouette thinner than a pixel keeps its ink.
+    let outside: Vec<bool> = coverage.iter().map(|&a| a == 0).collect();
+    let d2 = vectorcraft_trace::squared_distances(&outside, w, h)?;
+    let radius = radius.max(0.5);
+    Some(
+        coverage
+            .iter()
+            .zip(d2)
+            .map(|(&a, d2)| {
+                // The covered part of the pixel ends its coverage past the edge of the nearest clear
+                // pixel, whose centre is a pixel away; it fades as the middle of that part does.
+                let cover = f64::from(a) / 255.0;
+                let depth = f64::from(d2).sqrt() - 1.0 + cover / 2.0;
+                let t = (depth / radius).clamp(0.0, 1.0);
+                if a == 0 { 0 } else { (255.0 * t * t * (3.0 - 2.0 * t)).round() as u8 }
+            })
+            .collect(),
+    )
+}
+
 /// Gaussian-blur `data`, `w` × `h` premultiplied RGBA8 pixels, in place (σ = `sigma` pixels). Does
 /// nothing when the sizes don't match.
 pub fn gaussian_rgba(data: &mut [u8], w: usize, h: usize, sigma: f64) {
@@ -1318,6 +1349,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 mod tests;
 #[cfg(test)]
 mod tests_paint;
+#[cfg(test)]
+mod tests_relief;
 #[cfg(test)]
 mod tests_sketch;
 

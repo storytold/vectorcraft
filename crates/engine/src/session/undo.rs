@@ -12,7 +12,7 @@ impl UndoGroup {
         self.redo.iter().chain(&self.earlier_redo)
     }
 
-    fn has_undo_step(&self, history: &History) -> bool {
+    pub(crate) fn has_undo_step(&self, history: &History) -> bool {
         self.first.as_ref().is_some_and(|first| history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, first)))
     }
 
@@ -191,6 +191,53 @@ impl Session {
         }
     }
 
+    /// Open an undo group that continues the active document's newest undo step: until
+    /// [`Session::end_extended_undo_step`], edits add to it instead of recording a step of their own. For
+    /// a caller that makes many edits over time as one step (a running script) and knows nothing
+    /// else changed the document since its last one. Without an undo step, or while another group
+    /// is open, it does nothing and edits record as usual. Returns whether it opened the group.
+    pub fn extend_newest_undo_step(&mut self) -> bool {
+        let (paint, gradient_marks) = (self.paint.clone(), self.gradient_marks());
+        let Some(st) = self.active_mut().filter(|st| st.undo_group.is_none()) else {
+            return false;
+        };
+        let transform_again = RepeatBaseline::capture(st);
+        let Some(newest) = st.history.undo.last() else {
+            return false;
+        };
+        // The paints from before the step's first command: a colour-mode step kept them.
+        let paint = newest.color_mode_paints.as_ref().map_or(paint, |(before, _)| before.clone());
+        st.undo_group = Some(UndoGroup {
+            id: Arc::new(()),
+            first: Some(newest.doc.clone()),
+            redo: vec![],
+            earlier_redo: vec![],
+            symbol_edit_return: st.history.symbol_edit_return.clone(),
+            undone_target: None,
+            reselect_changed: false,
+            journal: vec![],
+            steps: vec![],
+            history_moves: vec![],
+            joined_scopes: vec![],
+            moved_states: vec![],
+            label: Some(newest.label.clone()),
+            paint,
+            gradient_marks: newest.gradient_marks.unwrap_or(gradient_marks),
+            isolation: st.isolation,
+            isolation_changes: st.isolation_changes,
+            transform_again,
+        });
+        true
+    }
+
+    /// Close the group [`Session::extend_newest_undo_step`] opened, leaving other documents' groups
+    /// and one begun with `edit.undoGroup.begin` open.
+    pub fn end_extended_undo_step(&mut self) {
+        if let Some(uid) = self.active().map(|st| st.uid) {
+            self.close_undo_groups(false, Some(uid), None);
+        }
+    }
+
     /// Close the open undo groups: their edits stay one undo step or, `cancel`led (Escape), are
     /// undone and dropped from the journal. A group begun with `edit.undoGroup.begin` ends too, so
     /// documents opened after this open no undo group.
@@ -204,6 +251,9 @@ impl Session {
     /// journal entries and batch steps of theirs that a cancel renumbers. A cancel restores gradient marks with their
     /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
     fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>, scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
+        if cancel {
+            cmd::repeater::last::refresh(self);
+        }
         let mut journal: Vec<(usize, Option<usize>)> = vec![];
         let mut steps: Vec<BatchSteps> = vec![];
         // The selected gradient stops, midpoints and freeform points and the paints each canceled group began with.
@@ -591,6 +641,7 @@ impl Session {
         let pending_paint = self.pending_paint.clone();
         let item = self.active_appearance_item.clone();
         let marks = self.gradient_marks();
+        let repeater_last = self.repeater_last.clone();
         let menu = self.menu.clone();
         let start = scope.journal;
         self.end_undo_scope(scope, true);
@@ -606,6 +657,7 @@ impl Session {
             self.journal = journal;
             self.active_appearance_item = item;
             self.put_gradient_marks(marks);
+            self.repeater_last = repeater_last;
             self.menu = menu;
             self.histories_seen = None;
             self.sync_front_profiles();
@@ -675,6 +727,10 @@ impl Session {
         kept: cmd::Unrecorded,
         cancel: bool,
     ) {
+        if !cancel {
+            return;
+        }
+        cmd::repeater::last::refresh(self);
         let menu = self.menu.clone();
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
@@ -682,7 +738,7 @@ impl Session {
         let Some(st) = self.document_mut(scope.uid) else { return };
         let Some(g) = &mut st.undo_group else { return };
         let newest = g.first.as_ref().is_some_and(|f| st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, f)));
-        if !cancel || !newest {
+        if !newest {
             return;
         }
         let rows_changed = st

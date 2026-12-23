@@ -1,22 +1,28 @@
+use super::writer::Font;
 use super::{Write, latin};
 
 /// The setup's fonts (§3.1, §3.3): `%%IncludeFont` for each, the encoding strings are in (`TE`),
 /// and each font re-encoded to it as `_name` (`TZ`; a TrueType font takes the encoding as its own,
-/// not the standard one, as the specification says of fonts that aren't Type 1).
-pub(super) fn fonts(s: &mut String, fonts: &[(String, bool)]) {
+/// not the standard one, as the specification says of fonts that aren't Type 1). A font in its
+/// Japanese form has the encoding its name ends in: its `TZ` has no encoding pairs, direction 0
+/// (horizontal), script 1 (Japanese) and `useDefault` 0.
+pub(super) fn fonts(s: &mut String, fonts: &[Font]) {
     if fonts.is_empty() {
         return;
     }
-    for (name, _) in fonts {
+    for Font { name, .. } in fonts {
         let _ = writeln!(s, "%%IncludeFont: {name}");
     }
     let te = latin::te();
     s.push_str(&te);
     // The encoding pairs, without `[` and `TE`.
     let pairs = te.trim_start_matches('[').trim_end().trim_end_matches("TE").trim_end();
-    for (name, truetype) in fonts {
+    for Font { name, truetype, japanese } in fonts {
         let _ = writeln!(s, "%AI3_BeginEncoding: _{name} {name}");
-        if *truetype {
+        if *japanese {
+            let kind = if *truetype { "TrueType" } else { "AdobeType" };
+            let _ = writeln!(s, "[/_{name}/{name} 0 1 0 TZ\n%AI3_EndEncoding {kind}");
+        } else if *truetype {
             let _ = writeln!(s, "[{pairs}\n/_{name}/{name} 0 0 0 TZ\n%AI3_EndEncoding TrueType");
         } else {
             let _ = writeln!(s, "[/_{name}/{name} 0 0 1 TZ\n%AI3_EndEncoding AdobeType");
