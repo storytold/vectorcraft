@@ -2685,6 +2685,129 @@ fn what_cant_be_placed_linked_is_an_error() {
     }
 }
 
+/// A document at `path` with type whose ruby is too much to lay out, in the art of its symbol (or,
+/// for `pattern`, its pattern, and for `brush` and `symbol line`, its scatter brush) `Label`. It
+/// shows that art, except for `unused`; for `hidden` the type in the art is hidden, and for `symbol
+/// line` the line with the brush is in a symbol.
+fn ruby_source(path: &str, holder: &str) {
+    use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+    use vectorcraft_doc::{CharStyle, PatternDef, RubySpan, Symbol, TextObject, pattern::pattern_paint};
+
+    // More pieces of readings over four lines than a layout sets.
+    let mut text = TextObject::point(craft_geom::Point::new(10.0, 12.0), "A\nB\nC\nD", CharStyle::default());
+    text.ruby = vec![RubySpan::new(0, 7, "abcd"); 18];
+    assert!(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).ruby_omitted);
+
+    let mut d = Document::new(100.0, 60.0);
+    d.title = format!("placed ruby {holder}");
+    let mut label = Node::new(vectorcraft_doc::NodeId(900), NodeKind::Text(Box::new(text)));
+    label.visible = holder != "hidden";
+    let back = Node::path(vectorcraft_doc::NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), look(BLUE));
+    let art = Arc::new(Node::group(vectorcraft_doc::NodeId(902), vec![Arc::new(back), Arc::new(label)]));
+    // A line along the middle, with room for one copy of the art.
+    let mut brushed = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    brushed.stroke_mut().unwrap().brush = Some("Label".into());
+    let ends = [craft_geom::Point::new(0.0, 30.0), craft_geom::Point::new(100.0, 30.0)];
+    let line = |id| Node::path(id, shapes::line(ends[0], ends[1]), brushed.clone());
+    let id = d.alloc_id();
+    let instance = |symbol: &str| Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+    let shown = match holder {
+        "symbol" | "hidden" => instance("Label"),
+        "brush" => line(id),
+        "symbol line" => {
+            d.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line(vectorcraft_doc::NodeId(903))) });
+            instance("Line")
+        }
+        _ => {
+            let paint = if holder == "pattern" { pattern_paint("Label") } else { Paint::solid(Color::WHITE) };
+            Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Appearance::basic(paint, Paint::None, 0.0))
+        }
+    };
+    match holder {
+        "pattern" => d.patterns.push(PatternDef::new("Label", vec![art])),
+        "brush" | "symbol line" => {
+            let kind = BrushKind::Scatter(Scatter { art: (*art).clone(), ..Default::default() });
+            vectorcraft_brush::store(&mut d, &[Brush { name: "Label".into(), kind }]);
+        }
+        _ => d.symbols.push(Symbol { dynamic: false, name: "Label".into(), art }),
+    }
+    d.insert(Some(d.layers[0].id), 0, shown).unwrap();
+    write(path, &vectorcraft_format::save_file(&d));
+}
+
+/// Object `id` gets an effect that the exports draw as an image.
+fn radial_blur(s: &mut Session, id: NodeId) {
+    let blur = json!({"ids": [id.0], "item": null, "effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    s.execute("effect.apply", &blur).unwrap();
+    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap();
+    assert!(svg["text"].as_str().unwrap().contains("<image"));
+}
+
+/// SVG, PDF and EPS exports of `s` say `reported` times that ruby was left out.
+fn assert_ruby_reported(s: &mut Session, reported: usize, case: &str) {
+    for format in ["svg", "pdf", "eps"] {
+        let v = s.execute("document.export", &json!({"format": format})).unwrap();
+        let ruby = v["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("Ruby readings were omitted")).count();
+        assert_eq!(ruby, reported, "{case}, {format}: {}", v["warnings"]);
+    }
+}
+
+/// Ruby that is too much to lay out, in a symbol or a pattern of a placed file, is reported once by
+/// the exports that draw it, also when an effect turns the placed document into an image. Hidden
+/// type and a symbol that the file doesn't show are not reported.
+#[test]
+fn exports_report_ruby_left_out_in_a_placed_documents_symbols_and_patterns() {
+    let dir = Folder::new("placed-symbol-ruby");
+    for (holder, reported) in [("symbol", 1), ("pattern", 1), ("hidden", 0), ("unused", 0)] {
+        let src = dir.file(&format!("{holder}.vectorcraft"));
+        ruby_source(&src, holder);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        assert_ruby_reported(&mut s, reported, holder);
+        radial_blur(&mut s, id);
+        assert_ruby_reported(&mut s, reported, &format!("{holder} as an image"));
+    }
+}
+
+/// The same for a scatter brush of the placed file, on a line of its layers or of its symbol, when
+/// an effect turns the placed document into an image and the document that shows it stores no
+/// brushes.
+#[test]
+fn exports_report_ruby_left_out_in_a_placed_documents_own_brush() {
+    let dir = Folder::new("placed-own-brush-ruby");
+    for holder in ["brush", "symbol line"] {
+        let src = dir.file(&format!("{holder}.vectorcraft"));
+        ruby_source(&src, holder);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        assert!(!s.doc().unwrap().doc.unknown.contains_key(vectorcraft_brush::DOC_KEY), "{holder}");
+        radial_blur(&mut s, id);
+        assert_ruby_reported(&mut s, 1, holder);
+    }
+}
+
+/// A placed file that only a scatter brush holds counts too, with no placed file on the layers and
+/// beside another one there.
+#[test]
+fn exports_report_ruby_left_out_in_a_placed_document_in_a_brush() {
+    let dir = Folder::new("placed-brush-ruby");
+    let (label, plain) = (dir.file("label.vectorcraft"), dir.file("plain.vectorcraft"));
+    ruby_source(&label, "symbol");
+    source(&plain, 40.0, 40.0, RED, 0);
+    let mut s = session();
+    let id = place(&mut s, &label);
+    s.execute("brush.new", &json!({"type": "scatter", "name": "Labels", "ids": [id.0]})).unwrap();
+    s.execute("edit.clear", &json!({"ids": [id.0]})).unwrap();
+    let line = s.execute("shape.line", &json!({"x1": 100, "y1": 150, "x2": 300, "y2": 150})).unwrap()["id"].as_u64().unwrap();
+    s.execute("brush.apply", &json!({"name": "Labels", "ids": [line]})).unwrap();
+    radial_blur(&mut s, NodeId(line));
+    assert!(!s.doc().unwrap().doc.has_placed());
+    assert_ruby_reported(&mut s, 1, "brush alone");
+    place(&mut s, &plain);
+    assert_ruby_reported(&mut s, 1, "brush beside a placed file");
+}
+
 #[test]
 fn a_placed_documents_resources_stay_its_own() {
     let dir = Folder::new("placed-symbols");
@@ -3804,6 +3927,95 @@ fn transform_moves_in_live_placed_art_follow_later_transforms() {
         let close = |got: &[[f64; 2]], want: [f64; 2]| got.len() == 1 && got[0].iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6);
         assert!(close(&moves, want), "{rotate}: {moves:?}, expected {want:?}");
         assert!(close(&scales, group_scale), "{rotate}: {scales:?}, expected {group_scale:?}");
+    }
+}
+
+/// In a file whose group turns by an eighth of a turn, which cannot follow a horizontal stretch, the
+/// moves in a document placed in that group end where the placement takes them, as those of the
+/// group's own objects do: in a document at the file's size, in one turned by 90 degrees, in a
+/// symbol's art and in a document that shows another. So they do when the group is evaluated before
+/// the document in it.
+#[test]
+fn transform_moves_in_nested_placed_documents_follow_the_transforms_around_them() {
+    use std::sync::Arc;
+    use vectorcraft_render::effects;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-nested-transform");
+    let effect = |params| vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    let mut d = Document::new(100.0, 50.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    art.appearance.effects.push(effect(json!({"moveH": 5, "moveV": 0})));
+    let badge = dir.file("badge.vectorcraft");
+    write_with_effect(&badge, d, art, "path");
+    // A document that shows the one at `src`, placed by `xf`, as `wrap` gives it.
+    let holding = |name: &str, src: &str, xf: craft_geom::Affine, wrap: &dyn Fn(&mut Document, Node) -> Node| {
+        let mut s = session();
+        let id = place(&mut s, src);
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+        let mut n = d.node(id).unwrap().clone();
+        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+        p.xf = xf;
+        let n = wrap(&mut d, n);
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(n)];
+        let path = dir.file(&format!("{name}.vectorcraft"));
+        write(&path, &vectorcraft_format::save_file(&d));
+        path
+    };
+    let middle = holding("middle", &badge, craft_geom::Affine::translate((20.0, 10.0)), &|_, n| n);
+    let quarter_turn = craft_geom::Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 40.0]);
+    let here = craft_geom::Affine::translate((60.0, 40.0));
+    for (kind, src, xf, want) in [
+        ("plain", &badge, here, [12.5, 7.5]),
+        ("turned", &badge, quarter_turn, [7.5, 12.5]),
+        ("symbol", &badge, here, [12.5, 7.5]),
+        ("nested", &middle, here, [12.5, 7.5]),
+    ] {
+        let card = holding(kind, src, xf, &|d, mut n| {
+            if kind == "symbol" {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(n) });
+                n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+            }
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            group.appearance.effects.push(effect(json!({"rotate": 45})));
+            group
+        });
+        let stretch = craft_geom::Affine::scale_non_uniform(4.0, 1.0);
+        let live = live_art_placed_by(&card, stretch);
+        let mut moves = vec![];
+        live.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                moves.extend(n.appearance.effects.iter().map(|e| ["moveH", "moveV"].map(|k| e.params[k].as_f64().unwrap())));
+            }
+        });
+        let close = |got: &[[f64; 2]]| got.len() == 1 && got[0].iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6);
+        assert!(close(&moves), "{kind}: {moves:?}, expected {want:?}");
+
+        // The same art, one level at a time: the group is evaluated with the document in it.
+        let mut s = session();
+        let id = place(&mut s, &card);
+        let doc = s.doc().unwrap().doc.with_placed_art();
+        let mut n = doc.node(id).unwrap().clone();
+        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+        p.xf = stretch;
+        let shown = effects::expanded_live_group(Some(&doc), &n);
+        let drawn = |art: &Node| {
+            let mut found: Vec<Rect> = vec![];
+            art.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Group { .. }) && !n.appearance.effects.is_empty() {
+                    effects::evaluate_container(Some(&doc), n).unwrap().walk(&mut |n| {
+                        if matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.fill_paint().is_none() {
+                            found.extend(n.geometric_bounds());
+                        }
+                    });
+                }
+            });
+            found
+        };
+        let (whole, stepped) = (drawn(&live), drawn(&shown));
+        let gap = |a: &Rect, b: &Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().fold(0.0, |most: f64, d| most.max(d.abs()));
+        assert!(whole.len() == 1 && stepped.len() == 1, "{kind}: {whole:?}, {stepped:?}");
+        assert!(gap(&whole[0], &stepped[0]) < 1e-6, "{kind}, one level at a time: {stepped:?}, expected {whole:?}");
     }
 }
 

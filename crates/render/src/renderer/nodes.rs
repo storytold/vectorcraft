@@ -360,7 +360,7 @@ impl Renderer {
         if self.brush_library.is_none() && subtree_needs_three_d_bounds(symbols, a) {
             self.brush_library = Some(self.brushes.library_key_now(symbols.document(), self.stamp));
         }
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, stamp: self.stamp });
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds: b, path: None, raster_ppi, widened: None, stamp: self.stamp });
         b
     }
 
@@ -628,7 +628,8 @@ impl Renderer {
             None => Arc::new(a.stroke_path()?),
         };
         let bounds = self.bounds_of(symbols, a);
-        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path: Some(p.clone()), raster_ppi: raster_ppi_bits(symbols), stamp: self.stamp });
+        let (path, raster_ppi) = (Some(p.clone()), raster_ppi_bits(symbols));
+        self.geom.insert(key, GeomEntry { node: a.clone(), bounds, path, raster_ppi, widened: None, stamp: self.stamp });
         Some(p)
     }
 
@@ -715,14 +716,14 @@ impl Renderer {
         let Some(m) = a.extras().mask.as_deref().filter(|m| !m.disabled && !f.opts.outline && !self.is_shape(a)) else { return false };
         // A masked object is a non-isolated group of its own, drawn over its own pixels: the
         // mask is rendered over those only.
-        let bounds = self.frame_bounds_of(f, a);
+        let bounds = self.offscreen_bounds_of(f, a);
         if f.patch_rejected() {
             return true;
         }
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return true };
         let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
         let blends = self.object_composite(f, a).1 != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
-        self.group(ctx, f, Composite { mask: Some(mask), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
+        self.group(ctx, f, Composite { mask: Some(group::Mask::Scale(mask)), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
             if force {
                 r.draw_node(c, fr, a, true);
             } else {
@@ -775,6 +776,7 @@ impl Renderer {
             proof: if original.is_some() { None } else { f.opts.proof.clone().filter(|p| p.separations.is_none()) },
             overprint_preview: original.is_none() && f.opts.overprint_preview,
             coverage_opacity: false,
+            coverage_bands: false,
             ..f.opts.clone()
         };
         let frame = Frame {
@@ -1007,7 +1009,7 @@ impl Renderer {
         if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(n);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, n);
-            let bounds = if blends || editor_marks { self.node_bounds(f.symbols, n) } else { None };
+            let bounds = if blends || editor_marks { self.offscreen_node_bounds(f, n) } else { None };
             let comp = Composite { blend, editor_marks, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_content(c, fr, n, knockout));
         } else {
@@ -1574,6 +1576,41 @@ impl Renderer {
             Some(e) if std::ptr::eq(Arc::as_ptr(&e.node), n) && e.raster_ppi == raster_ppi_bits(symbols) => e.bounds,
             _ => fx::cull_bounds(symbols, n),
         }
+    }
+
+    /// The box `a` is drawn offscreen in: its cull bounds ([`Self::frame_bounds_of`]) grown as
+    /// [`Self::with_widened_strokes`] grows them.
+    pub(crate) fn offscreen_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
+        let bounds = self.frame_bounds_of(f, a);
+        self.with_widened_strokes(f, a, bounds)
+    }
+
+    /// [`Self::offscreen_bounds_of`] of a node reached through the tree walk ([`Self::node_bounds`]).
+    fn offscreen_node_bounds(&mut self, f: &Frame, n: &Node) -> Option<Rect> {
+        let bounds = self.node_bounds(f.symbols, n);
+        self.with_widened_strokes(f, n, bounds)
+    }
+
+    /// `bounds`, the cull bounds of `n`, grown by how far the strokes that frame `f` draws wider
+    /// than their weight can paint past them, less the two output pixels that an offscreen region
+    /// leaves around its box ([`group::area`]). The reach is kept with the cached bounds, unless it
+    /// depends on the document's brushes, inline graphics or 9-slice scaling of character strokes.
+    fn with_widened_strokes(&mut self, f: &Frame, n: &Node, bounds: Option<Rect>) -> Option<Rect> {
+        let b = bounds?;
+        let (key, px) = (geom_key(n), f.px.to_bits());
+        let entry = self.geom.get_mut(&key).filter(|e| std::ptr::eq(Arc::as_ptr(&e.node), n));
+        let reach = match entry.as_ref().and_then(|e| e.widened).filter(|(at, _)| *at == px) {
+            Some((_, reach)) => reach,
+            None => {
+                let (reach, outside) = crate::changed::widened_past_bounds(f.symbols, n, f.px);
+                if let Some(e) = entry.filter(|_| !outside) {
+                    e.widened = Some((px, reach));
+                }
+                reach
+            }
+        };
+        let past = (reach - f.px * 2.0).max(0.0);
+        Some(b.inflate(past, past))
     }
 
     /// The children of a knockout group ([`Node::knockout_elements`]). Each element first erases

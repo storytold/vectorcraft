@@ -163,8 +163,10 @@ impl PlacedDocument {
         if reserve.is_some_and(|charge| !charge(read.art.count_with_masks())) {
             return None;
         }
+        let around = n.extras().placed_around.as_deref().copied();
         let prefix = doc.map_or_else(|| prefix(&self.key), |d| d.placed_prefix(&self.key));
-        if let Some(mut g) = place.and_then(|place| place(&FileArt { placed: self, read: &read, xf, scoped_brushes, prefix: &prefix })) {
+        let file = FileArt { placed: self, read: &read, xf, around, scoped_brushes, prefix: &prefix };
+        if let Some(mut g) = place.and_then(|place| place(&file)) {
             g.id = n.id;
             return Some(g);
         }
@@ -252,6 +254,9 @@ pub struct FileArt<'a> {
     pub read: &'a Arc<ReadDocument>,
     /// The transform from the file's coordinates to those of the placed document.
     pub xf: Affine,
+    /// What the Transform effects around the placed document do to its art, when another placed
+    /// document shows it ([`crate::NodeExtras::placed_around`]).
+    pub around: Option<[Affine; 2]>,
     scoped_brushes: bool,
     /// What the names of the file's resources start with in [`Self::art`].
     pub prefix: &'a str,
