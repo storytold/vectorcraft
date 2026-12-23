@@ -82,8 +82,10 @@ pub struct Hooks<'a> {
     pub placed_art: Option<crate::placed_document::FileArtHook<'a>>,
     /// A visible live object inside the art that [`expand_deep_hooks`] evaluates, as the plain art
     /// it draws with effects of its own (`None` when it has none). It is not asked for the object
-    /// that call is given, whose effects stay with the caller, nor in a clipping path. It also gets
-    /// the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without that hook).
+    /// that call is given, whose effects stay with the caller, nor in a clipping path, nor for the
+    /// live objects in the contents of an envelope, which the envelope evaluates as it bends them. It
+    /// also gets the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without
+    /// that hook).
     pub live_member: Option<LiveMemberHook<'a>>,
     /// Asked about each object that is or holds a live object inside the art that
     /// [`expand_deep_hooks`] evaluates, but not about the object that call is given or one that

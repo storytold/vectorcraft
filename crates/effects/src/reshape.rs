@@ -2081,7 +2081,8 @@ fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
 /// document whose file shows symbol instances or effects gives the art they draw at the file's
 /// size, placed ([`crate::placed::file_art`]), and expansion continues on its remaining live art.
 /// A visible live object inside `n` with effects of its own becomes the art it draws with them
-/// ([`live_member_art`]), except in a clipping path, and its raster effects follow the Transform
+/// ([`live_member_art`]), except in a clipping path and in the contents of an envelope
+/// ([`Hooks::live_member`]), and its raster effects follow the Transform
 /// effects of the groups and live objects around it inside `n` as well ([`later_effects_of`]). An
 /// instance that art still holds ends the art of a symbol that holds itself, so it stays an
 /// instance. The effects of `n` itself are left to the caller.
@@ -7476,6 +7477,57 @@ mod row_effect_transfer_tests {
             }
         });
         assert_eq!(moves, [(false, vec![3.0]), (true, vec![7.0])], "the letter's fill, then its stroke");
+    }
+
+    /// On the canvas, the letters that a placed document in symbol art shows take the instance's fill
+    /// and stroke effects.
+    #[test]
+    fn type_in_a_placed_document_in_symbol_art_takes_the_instances_row_effects() {
+        use vectorcraft_doc::color::{Color, Paint};
+
+        let placed = vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/row-effects.vectorcraft"),
+            key: "row-effects-on-placed-type".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let style = vectorcraft_doc::CharStyle {
+            fill: Paint::solid(Color::BLACK),
+            stroke: Paint::solid(Color::WHITE),
+            stroke_width: 2.0,
+            ..Default::default()
+        };
+        let text = TextObject::point(Point::new(10.0, 28.0), "H", style);
+        let file = Node::group(NodeId(0), vec![Arc::new(Node::new(NodeId(0), NodeKind::Text(Box::new(text))))]);
+        let frame = Rect::new(0.0, 0.0, 100.0, 100.0);
+        vectorcraft_doc::placed_document::prime(&placed, Default::default(), (Document::new(0.0, 0.0), file, frame));
+
+        let mut art = Node::new(NodeId(30), NodeKind::PlacedDocument(Box::new(placed)));
+        let mut doc = Document::new(500.0, 500.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+        let mut instance = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let transform = |by: f64| Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": by }), visible: true };
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+        fill.effects.push(transform(3.0));
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0);
+        stroke.effects.push(transform(7.0));
+        instance.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
+
+        add_instance_row_effects(Some(&doc), &instance, &mut art);
+        let (mut fills, mut strokes) = (vec![], vec![]);
+        art.walk(&mut |n| {
+            assert!(!matches!(n.kind, NodeKind::Text(_)), "the type is outlined");
+            for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                let by: Vec<f64> = item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect();
+                if matches!(item, AppearanceItem::Fill(_)) { fills.push(by) } else { strokes.push(by) }
+            }
+        });
+        assert_eq!(fills, [vec![3.0]], "the letter's fill");
+        assert_eq!(strokes, [vec![7.0]], "the letter's stroke");
     }
 
     #[test]
