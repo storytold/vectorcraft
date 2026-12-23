@@ -1,7 +1,7 @@
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, BlendMode, FillRule, Frame, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, Node, NodeKind, PlacedEntry,
-    PlacedKey, PlacedSlice, Rect, RenderContext, Renderer, SUBSTITUTED, Shape, TextGeom, TextObject, blend_mode, blob_pixmap, depends_on_document,
-    fx, holds_type, image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
+    Affine, AppearanceItem, Arc, BezPath, FillRule, Frame, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, Node, NodeKind, PlacedEntry, PlacedKey,
+    PlacedSlice, Rect, RenderContext, Renderer, SUBSTITUTED, Shape, TextGeom, TextObject, blend_mode, blob_pixmap, depends_on_document, fx,
+    holds_type, image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
 };
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
@@ -294,9 +294,10 @@ impl Renderer {
         {
             return;
         }
+        let darken = |on: bool| if on { vectorcraft_color::BlendMode::Darken } else { vectorcraft_color::BlendMode::Normal };
         let overprint = |ctx: &mut RenderContext, on: bool| {
             if overprints {
-                ctx.set_blend_mode(if on { blend_mode(vectorcraft_color::BlendMode::Darken) } else { BlendMode::default() });
+                ctx.set_blend_mode(blend_mode(darken(on)));
             }
         };
         // The object's own fills and strokes paint the whole outline: those below the Characters
@@ -365,14 +366,29 @@ impl Renderer {
             {
                 overprint(ctx, run.style.overprint_fill);
                 self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
-            } else if paint::set_fill_paint(ctx, fill, g.bounds, f, self) {
-                self.fold_alpha(ctx, f.ink, fill);
-                overprint(ctx, overprint_fill);
-                ctx.fill_path(path);
+            } else {
+                let blend = darken(overprint_fill);
+                let probed = f.probes_paint(fill, blend);
+                overprint(ctx, overprint_fill && !probed);
+                let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
+                    ctx.set_transform(f.view * t.xf);
+                    ctx.set_fill_rule(peniko::Fill::NonZero);
+                    if paint::set_fill_paint(ctx, fill, g.bounds, f, r) {
+                        r.fold_alpha(ctx, f.ink, fill);
+                        ctx.fill_path(path);
+                    }
+                };
+                if probed {
+                    self.paint_probe(ctx, f, (1.0, blend), t.xf.transform_rect_bbox(path.bounding_box()), &mut draw);
+                } else {
+                    draw(self, ctx, &f.paint_frame(fill, blend));
+                }
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                overprint(ctx, overprint_stroke);
+                let blend = darken(overprint_stroke);
+                let probed = f.probes_paint(&run.style.stroke, blend);
+                overprint(ctx, overprint_stroke && !probed);
                 let chars = kept.then_some((g, i));
                 let stroke = g.stroke(Some(i));
                 let mut layer = run.style.stroke_layer();
@@ -380,7 +396,16 @@ impl Renderer {
                     (layer.opacity, layer.blend) = vectorcraft_doc::coverage::composite(layer.opacity, layer.blend);
                     vectorcraft_doc::coverage::normalize_paint(&mut layer.paint);
                 }
-                self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
+                let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
+                    r.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
+                };
+                if probed {
+                    let reach = super::paint::stroke_probe_reach(&layer, f.px, t.xf);
+                    let area = t.xf.transform_rect_bbox(stroke.bounding_box().inflate(reach, reach));
+                    self.paint_probe(ctx, f, (1.0, blend), area, &mut draw);
+                } else {
+                    draw(self, ctx, &f.paint_frame(&run.style.stroke, blend));
+                }
             }
         }
         overprint(ctx, false);
@@ -684,23 +709,17 @@ impl Renderer {
                     if fl.opacity <= 0.0 {
                         continue;
                     }
-                    let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
-                    if layered {
-                        ctx.set_transform(Affine::IDENTITY);
-                        ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
-                    }
-                    ctx.set_transform(f.view);
-                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
-                        && g.contour().is_some()
-                    {
-                        self.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
-                    } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, self) {
-                        ctx.set_fill_rule(peniko::Fill::NonZero);
-                        ctx.fill_path(all);
-                    }
-                    if layered {
-                        ctx.pop_layer();
-                    }
+                    self.paint_layer(ctx, f, &fl.paint, (fl.opacity, fl.blend), || all.bounding_box(), &mut |r, ctx, f| {
+                        ctx.set_transform(f.view);
+                        if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                            && g.contour().is_some()
+                        {
+                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
+                        } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
+                            ctx.set_fill_rule(peniko::Fill::NonZero);
+                            ctx.fill_path(all);
+                        }
+                    });
                 }
                 AppearanceItem::Stroke(st) if st.width > 0.0 => {
                     if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st, item) {

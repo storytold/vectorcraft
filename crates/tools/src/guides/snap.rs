@@ -213,6 +213,16 @@ impl PointSnap {
         Self::for_op(cx, PixelOp::Scaling, targets)
     }
 
+    /// [`Self::scaling`] for a handle of user slice `id`, which is no target of its own resize.
+    pub(crate) fn scaling_slice(cx: &ToolContext, id: NodeId, targets: impl FnOnce() -> Targets) -> Self {
+        Self::for_op_with(cx, PixelOp::Scaling, targets, |t| t.with_slices(cx, Some(id)))
+    }
+
+    /// [`Self::scaling`] onto `targets` alone, without the slices Snap to Slices adds.
+    pub(crate) fn scaling_without_slices(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
+        Self::for_op_with(cx, PixelOp::Scaling, targets, |t| t)
+    }
+
     /// [`Self::scaling`] for the selection's bounding box: with Smart Guides and Use Preview
     /// Bounds on, the selection's geometric bounds are the edges that line up.
     pub fn scaling_selection(cx: &ToolContext) -> Self {
@@ -240,11 +250,16 @@ impl PointSnap {
     }
 
     fn for_op(cx: &ToolContext, op: PixelOp, targets: impl FnOnce() -> Targets) -> Self {
+        Self::for_op_with(cx, op, targets, |t| t.with_slices(cx, None))
+    }
+
+    /// [`Self::for_op`] with `add_slices` adding the user slices to the Smart Guides targets.
+    fn for_op_with(cx: &ToolContext, op: PixelOp, targets: impl FnOnce() -> Targets, add_slices: impl FnOnce(Targets) -> Targets) -> Self {
         let targets = if cx.snaps_to_pixel(op) || cx.grid_overrides_snap_targets() {
             None
         } else if cx.smart_guides {
             // Snap to Point keeps pulling points onto the ruler guides with Smart Guides on (#812).
-            let mut t = targets().styled(cx);
+            let mut t = add_slices(targets().styled(cx));
             (t.tangent, t.perpendicular) = (cx.snap_tangent, cx.snap_perpendicular);
             Some((if cx.snap_to_point { t.with_rulers(cx) } else { t }, cx.snapping_tolerance))
         } else if cx.snap_to_point {
@@ -723,7 +738,7 @@ struct SnapKey {
     exclude: Vec<NodeId>,
     screen: Option<ScreenFrame>,
     isolation: Option<NodeId>,
-    view: [bool; 11],
+    view: [bool; 12],
     /// The Snap to Glyph options while it gives guides.
     snap_to_glyph: Option<GlyphSnap>,
     style: GuideStyle,
@@ -752,6 +767,7 @@ impl SnapKey {
                 cx.snap_tangent,
                 cx.snap_perpendicular,
                 cx.outline,
+                cx.snap_to_slices,
             ],
             snap_to_glyph: (cx.snap_to_glyph && cx.smart_guides && cx.alignment_guides).then_some(cx.glyph_snap),
             style: GuideStyle::of(cx),
@@ -770,7 +786,7 @@ pub(crate) struct SnapSettings {
     screen: Option<ScreenFrame>,
     zoom: f64,
     isolation: Option<NodeId>,
-    view: [bool; 11],
+    view: [bool; 12],
     snap_to_glyph: Option<GlyphSnap>,
     alignment_lines: bool,
     tolerances: [f64; 2],
