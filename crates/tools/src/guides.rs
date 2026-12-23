@@ -60,7 +60,7 @@ pub use snap::{
 };
 pub(crate) use snap::{SnapSettings, grid_move_guides, grid_snap_guides, hold_on_path, snap_reference_point};
 use targets::Kind;
-pub(crate) use targets::{ArtWithoutGuides, ShownTargets};
+pub(crate) use targets::{ArtWithoutGuides, PIXEL_ALIGNED, ShownTargets, is_whole};
 pub use targets::{SnapArt, SnapScope, Targets};
 #[cfg(test)]
 use targets::{lines_near, object_boxes};

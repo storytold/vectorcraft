@@ -3936,6 +3936,31 @@ fn a_dragged_segment_lands_its_anchors_on_the_grid() {
     assert_eq!(drag(&mut t, &c, (300.0, 300.0), (322.0, 323.0), Mods::default()).0, json!({"dx": 24.0, "dy": 24.0}));
 }
 
+/// With Snap to Pixel on, a dragged straight segment lands its anchors on whole pixels, and Smart
+/// Guides show the edge it lines up with there: B's top edge goes up onto the line of A's bottom
+/// edge (y = 200).
+#[test]
+fn a_dragged_segment_on_whole_pixels_shows_the_guide_of_what_it_lines_up_with() {
+    let (d, _, b) = two_squares();
+    let p = paint();
+    let mut s = anchors_of(b, &[(0, 0), (0, 1)]);
+    s.segments.insert(b, [(0, 0)].into_iter().collect());
+    for smart_guides in [true, false] {
+        let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+        for shift in [false, true] {
+            let mods = Mods { shift, ..Mods::default() };
+            let mut t = DirectSelectionTool::new(false);
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 300.0));
+            let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 350.2, 200.3).with_mods(mods));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            let (x, y) = (v["dx"].as_f64().unwrap(), v["dy"].as_f64().unwrap());
+            assert!(x.abs() < 1e-9 && (y + 100.0).abs() < 1e-9, "shift={shift}: {v}");
+            let level = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if (a.y - 200.0).abs() < 1e-9 && (b.y - 200.0).abs() < 1e-9));
+            assert_eq!(level, smart_guides, "shift={shift}: {:?}", t.guides);
+        }
+    }
+}
+
 /// Group Selection and Direct Selection on a whole path keep a Shift-constrained move on its
 /// line when it snaps, as the Selection tool does: level by 13.04 with Snap to Grid on, B's
 /// right side (413.04) lands on the gridline 414, and its top stays at 300, between 297 and

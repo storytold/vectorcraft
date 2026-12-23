@@ -339,6 +339,39 @@ fn moving_snaps_to_grid_and_pixels() {
     assert_eq!((v["dx"].as_f64(), v["dy"].as_f64()), (Some(10.0), Some(4.0)));
 }
 
+/// With Snap to Pixel on, an artboard moved, copied or resized to whole pixels shows the Smart Guide
+/// of the other artboard's edge it lines up with, but not of an edge between pixels.
+#[test]
+fn an_artboard_on_whole_pixels_shows_the_guides_of_what_it_lines_up_with() {
+    let (s, p) = (Selection::default(), paint());
+    for edge in [500.0, 500.4] {
+        let mut d = two_boards();
+        d.artboards[0].rect.x1 = edge;
+        for smart_guides in [true, false] {
+            let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+            let check = |t: &ArtboardTool, what: &str| {
+                let at = |x: f64| (x - 500.0).abs() < 0.5;
+                let upright = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a.x) && at(b.x)));
+                assert_eq!(upright, smart_guides && edge == 500.0, "{what} edge={edge} smart_guides={smart_guides}: {:?}", t.guides);
+            };
+            let moved = |v: Value| assert!((v["dx"].as_f64().unwrap() + 100.0).abs() < 1e-9, "{v}");
+            let mut t = ArtboardTool::default();
+            moved(drag_board2(&c, &mut t, -99.8, 0.0));
+            check(&t, "moved");
+            for (what, mods) in [("Shift", Mods { shift: true, ..Default::default() }), ("Alt", Mods { alt: true, ..Default::default() })] {
+                moved(preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 600.2, 100.0).with_mods(mods))));
+                check(&t, what);
+            }
+            // The left handle, dragged as far.
+            let mut t = ArtboardTool { active: 1, ..Default::default() };
+            t.pointer(&c, &ev(PointerKind::Down, 600.0, 100.0));
+            let v = preview_params(&t.pointer(&c, &ev(PointerKind::Drag, 500.2, 100.0)));
+            assert!((v["x"].as_f64().unwrap() - 500.0).abs() < 1e-9, "{v}");
+            check(&t, "resized");
+        }
+    }
+}
+
 /// With snap targets taking priority over the grid, a drawn artboard still goes to the grid, inside
 /// an artboard (with Shift) and outside every one.
 #[test]

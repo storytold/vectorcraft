@@ -141,6 +141,15 @@ pub struct Targets {
     pub(super) last_location: bool,
 }
 
+/// How near a whole pixel a target lies, and how near a target rounded art lies, for the two to
+/// count as aligned on the pixel grid (in points: the slack is rounding error only).
+pub(crate) const PIXEL_ALIGNED: f64 = 1e-6;
+
+/// Whether `v` is on a whole pixel, to within [`PIXEL_ALIGNED`].
+pub(crate) fn is_whole(v: f64) -> bool {
+    (v - v.round()).abs() <= PIXEL_ALIGNED
+}
+
 /// How many anchors, and how many segments, the targets gather at most.
 pub(super) const BUDGET: usize = 20_000;
 
@@ -1340,6 +1349,29 @@ impl Targets {
         self.ruler_lines.clear();
     }
 
+    /// These targets' points, lines and ruler guides that lie on whole pixels, for the guides of
+    /// art Snap to Pixel has rounded: it lines up with them within [`PIXEL_ALIGNED`]. Paths and
+    /// even spacing are left out.
+    pub(crate) fn on_pixels(&self) -> Self {
+        self.on_pixels_or(|_| false, |_| false)
+    }
+
+    /// [`Self::on_pixels`] with the targets whose x satisfies `x` or whose y satisfies `y` as well:
+    /// with Use Preview Bounds on, art whose drawn edge is on a whole pixel has its geometric edge
+    /// beside it, half a stroke away.
+    pub(crate) fn on_pixels_or(&self, x: impl Fn(f64) -> bool, y: impl Fn(f64) -> bool) -> Self {
+        let x = |v: f64| is_whole(v) || x(v);
+        let y = |v: f64| is_whole(v) || y(v);
+        Self {
+            points: self.points.iter().filter(|(p, _)| x(p.x) && y(p.y)).copied().collect(),
+            xs: self.xs.iter().filter(|(v, ..)| x(*v)).copied().collect(),
+            ys: self.ys.iter().filter(|(v, ..)| y(*v)).copied().collect(),
+            rulers: self.rulers.iter().filter(|r| if r.vertical { x(r.pos) } else { y(r.pos) }).cloned().collect(),
+            style: self.style,
+            ..Self::default()
+        }
+    }
+
     /// Whether [`Self::forget_hidden_guides`] has anything to take out.
     fn holds_hidden_guides(&self, cx: &ToolContext) -> bool {
         let rulers = !self.rulers.is_empty() || !self.ruler_lines.is_empty();
@@ -1511,17 +1543,25 @@ impl Targets {
     /// crossing, a midpoint, a segment, a construction guide or a target's line), whether or not its
     /// guides show. A point Shift kept to its angle without lining up with a target landed on none.
     pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
-        let (q, guides, held) = self.snap_result(p, from, tol, true);
+        let (q, guides, held) = self.snap_result(p, from, tol, tol, true);
         (q, guides, held.contains(&true))
     }
 
     /// The same snap, with the axes it holds. Point and path hits hold both axes, while
     /// independent alignment holds only the axes it reached.
     pub(super) fn drawing_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, [bool; 2]) {
-        self.snap_result(p, from, tol, false)
+        self.snap_result(p, from, tol, tol, false)
     }
 
-    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, construction_target: bool) -> (Point, Vec<Overlay>, [bool; 2]) {
+    /// The guides of what a drawn point on a whole pixel, `q`, lies on or lines up with. `reach` is
+    /// the snapping tolerance in document units, which sizes the square corner mark.
+    pub(super) fn guides_at(&self, q: Point, from: Option<&Leave>, reach: f64) -> Vec<Overlay> {
+        self.snap_result(q, from, PIXEL_ALIGNED, reach, false).1
+    }
+
+    /// Where `p` goes with targets `tol` away or nearer, its guides and the axes it holds. `mark`
+    /// sizes the square corner mark ([`Self::touch_guides`]).
+    fn snap_result(&self, p: Point, from: Option<&Leave>, tol: f64, mark: f64, construction_target: bool) -> (Point, Vec<Overlay>, [bool; 2]) {
         if let Some(f) = from
             && let Some(q) = f.constrained(p)
         {
@@ -1539,7 +1579,7 @@ impl Targets {
         if let Some(f) = from.filter(|f| f.contact)
             && let Some((q, perpendicular, dir)) = self.touching(f.at, p, tol)
         {
-            return (q, self.touch_guides(f.at, q, perpendicular, dir, tol), [true; 2]);
+            return (q, self.touch_guides(f.at, q, perpendicular, dir, mark), [true; 2]);
         }
         if let Some(q) = self.midpoint(p, tol) {
             return (q, self.label(q, "midpoint").into_iter().collect(), [true; 2]);

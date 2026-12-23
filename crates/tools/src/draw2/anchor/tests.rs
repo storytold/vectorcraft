@@ -1149,7 +1149,8 @@ fn anchor_point_shift_drag_honors_measurement_labels() {
 }
 
 /// Disabled Drawing pixel snapping must behave like the same effective art-snap mode.
-/// Drawing enabled is the ordinary pixel-priority control at this integer cut point.
+/// Drawing enabled is the ordinary pixel-priority control at this integer cut point, where a label
+/// says what the cut lies on.
 #[test]
 fn scissors_drawing_pixel_option_keeps_valid_isolated_cuts() {
     let (mut d, rect) = doc_with_rect();
@@ -1186,8 +1187,16 @@ fn scissors_drawing_pixel_option_keeps_valid_isolated_cuts() {
         assert!(!actions.is_empty(), "drawing={drawing}: expected a valid isolated cut");
         assert!(scissors_cut_at(&d, rect, &actions).distance(at) < 1e-6, "drawing={drawing}: {actions:?}");
         assert_eq!(cursor, Cursor::Scissors, "drawing={drawing}");
-        assert!(labels.is_empty(), "rejected outside snap must not guide the raw cut: {labels:?}");
-        assert!(scissors_labels(&tool, &c).is_empty(), "the press also discards its rejected guide");
+        let pressed = scissors_labels(&tool, &c);
+        if drawing {
+            assert!(!labels.is_empty(), "the cut on a whole pixel says what it lies on");
+            for (text, p) in labels.iter().chain(&pressed) {
+                assert_eq!(*p, at, "{text}");
+            }
+        } else {
+            assert!(labels.is_empty(), "rejected outside snap must not guide the raw cut: {labels:?}");
+            assert!(pressed.is_empty(), "the press also discards its rejected guide");
+        }
     }
 }
 

@@ -2367,6 +2367,76 @@ fn a_shift_move_snapped_to_pixels_stays_on_its_line() {
     assert!(moved_by(m, (13.6, 13.6)), "{m:?}");
 }
 
+/// With Snap to Pixel on, a selection moved freely, with Shift or as a copy goes to whole pixels,
+/// and Smart Guides show the other square's edge it lines up with there, but not one between pixels.
+#[test]
+fn a_move_to_whole_pixels_shows_the_guides_of_what_it_lines_up_with() {
+    let p = paint();
+    for edge in [280.0, 280.4] {
+        let (mut d, id) = doc_with_rect();
+        let (l, other) = (d.layers[0].id, d.alloc_id());
+        let square = craft_geom::shapes::rectangle(Rect::new(edge, 400.0, edge + 50.0, 450.0));
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let mut s = Selection::default();
+        s.add(id);
+        for smart_guides in [true, false] {
+            let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+            for (shift, alt) in [(false, false), (true, false), (false, true)] {
+                let mods = Mods { shift, alt, ..Mods::default() };
+                let case = format!("edge={edge} smart_guides={smart_guides} shift={shift} alt={alt}");
+                let mut snap = MoveSnap::new(&c);
+                let (start, drag) = (Point::new(150.0, 150.0), Vec2::new(80.3, 20.2));
+                let (moved, guides) = match mods.shift {
+                    true => snap.snap_along(&c, start, Vec2::new(drag.x, 0.0), mods.alt),
+                    false => snap.snap(&c, start, drag, mods.alt),
+                };
+                assert!(moved_by(moved, (80.0, if shift { 0.0 } else { 20.0 })), "{case}: {moved:?}");
+                let xs: Vec<(f64, f64)> =
+                    guides.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some((a.x, b.x)) } else { None }).collect();
+                assert_eq!(!xs.is_empty(), smart_guides && edge == 280.0, "{case}: {guides:?}");
+                for (a, b) in xs {
+                    assert!((a - 280.0).abs() < 1e-9 && (b - 280.0).abs() < 1e-9, "{case}: {guides:?}");
+                }
+            }
+        }
+    }
+}
+
+/// With Use Preview Bounds on, Snap to Pixel puts the drawn edge of a 1 pt stroke on a whole pixel,
+/// and Smart Guides show the geometric edges half a point beside it that line up, for a move and for
+/// a resize. With it off, the geometric edge goes to a whole pixel, and the other one lies between.
+#[test]
+fn stroked_art_on_whole_pixels_shows_the_guides_of_its_geometric_edges() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Node};
+    // An artboard whose edges and center are out of reach.
+    let mut d = Document::new(2000.0, 2000.0);
+    let l = d.layers[0].id;
+    let mut add = |r: Rect| {
+        let id = d.alloc_id();
+        let hairline = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+        d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), hairline)).unwrap();
+        id
+    };
+    let a = add(Rect::new(100.5, 100.5, 200.5, 200.5));
+    add(Rect::new(300.5, 400.5, 350.5, 450.5));
+    let s = Selection { objects: vec![a], ..Default::default() };
+    let p = paint();
+    for preview_bounds in [true, false] {
+        let c = ToolContext { snap_to_pixel: true, preview_bounds, ..cx(&d, &s, &p) };
+        let right = if preview_bounds { 201.0 } else { 200.5 };
+        for (what, from) in [("move", 150.0), ("resize", right)] {
+            let mut t = SelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, from, 150.5));
+            t.pointer(&c, &ev(PointerKind::Drag, from + 99.8, 150.5));
+            let overlays = t.overlays(&c);
+            let at = |x: f64| (x - 300.5).abs() < 1e-6;
+            let shown = overlays.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if at(a.x) && at(b.x)));
+            assert_eq!(shown, preview_bounds, "{what}, preview {preview_bounds}: {overlays:?}");
+        }
+    }
+}
+
 /// A Shift-constrained move that Smart Guides line up with another object stays on its line:
 /// a level or upright one lines up along its own axis only, with the guide of that axis, and
 /// a diagonal one slides along the diagonal to the target that needs the shorter way.

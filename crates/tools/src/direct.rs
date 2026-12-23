@@ -2751,14 +2751,13 @@ impl DirectSelectionTool {
         if !free
             && segment
             && let Some(grid) = &mut self.partial_grid
+            && let Some(snap) = &self.anchor_snap
         {
             let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
-            if let Some((q, guides)) =
-                self.anchor_snap.as_ref().and_then(|snap| snap.preferred_target(cx, grab + (p - start), shift.as_ref().or(self.line_end.as_ref())))
-            {
+            if let Some((q, guides)) = snap.preferred_target(cx, grab + (p - start), shift.as_ref().or(self.line_end.as_ref())) {
                 (d, self.guides) = (q - grab, guides);
             } else {
-                (d, self.guides) = if ev.mods.shift { grid.snap_along(cx, grab, d, false) } else { grid.snap(cx, grab, d, false) };
+                (d, self.guides) = grid.snap_grid_only(cx, snap, grab, d, ev.mods.shift);
             }
         } else if !free && let Some(snap) = &self.anchor_snap {
             let shift = ev.mods.shift.then(|| Leave::segment(cx, grab, true));
@@ -2827,10 +2826,8 @@ impl DirectSelectionTool {
                 if let Some(grid) = &mut self.partial_grid {
                     (d, self.guides) = if let Some((q, guides)) = snap.preferred_target(cx, raw, shift.as_ref()) {
                         (q - held, guides)
-                    } else if ev.mods.shift {
-                        grid.snap_along(cx, held, d, false)
                     } else {
-                        grid.snap(cx, held, d, false)
+                        grid.snap_grid_only(cx, snap, held, d, ev.mods.shift)
                     };
                 } else {
                     let (q, guides) = snap.snap_from(cx, raw, shift.as_ref());

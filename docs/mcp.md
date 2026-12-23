@@ -15478,7 +15478,10 @@ Pixel lands on whole pixels. All three are on by default, which is VectorCraft's
 points the drawing tools place, the rulers' origin and measured points; `moving` covers the selection, its anchors and
 segments, artboards and ruler guides moved by dragging, and the Rotate, Reflect and Shear tools' drags; `scaling`
 covers the edges a bounding-box, Free Transform, artboard or slice handle drags, and the Scale tool's drag. An edit
-whose option is off snaps as it does with Snap to Pixel off. With Snap to Pixel off, the options do nothing. `{}` reads
+whose option is off snaps as it does with Snap to Pixel off. With Snap to Pixel off, the options do nothing. While an
+edit lands on whole pixels, Smart Guides show the lines and labels of what it lines up with there, and no Spacing
+Guides. They do not pull it, except a moved selection, which goes to the nearest whole pixels from where they pull it.
+`{}` reads
 them; a key it doesn't know or a value that isn't a boolean is refused and changes nothing. Align New Objects to Pixel
 Grid and the objects' pixel-aligned property (see Align to Pixel Grid) do not depend on these options.
 
