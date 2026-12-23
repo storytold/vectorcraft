@@ -9,15 +9,20 @@
 //! The rule reads the bare `return`s of a test whose condition looks a font up: directly
 //! (`db.has_family(…)`, `db.face(family, style)`, `db.face_covering(…)`, `db.loaded_faces()`), or
 //! through one function of the file that does (`let Some(family) = installed_family() else { return };`).
+//! Other types have methods of these names, so the receiver has to be a font database: `FontDb::…`,
+//! a local or a parameter whose declaration names `FontDb`, or a value called `db` or `…_db`.
 //! A print or an assertion in the block that returns or in that function is a message. A comment is
-//! not, since no run shows it.
+//! not, since no run shows it, and neither is one in a function declared there that nothing calls.
 //!
 //! A `return` whose condition calls a function of another file is not reported, and neither is one
 //! that `early-return` reports.
 
+use std::cell::LazyCell;
+
+use super::reach::run_code;
 use super::{
-    File, Hit, Rule, bare_return_end, calls_at, is_assert_macro, macro_calls, matching, nested, panel_dialog::called_fn, runs_with_assertion_within,
-    skip_guard, skip_ws, split_args, words,
+    File, Hit, Rule, bare_return_end, calls_at, enclosing_open, is_assert_macro, is_ident, let_binding, macro_calls, matching, nested, norm,
+    panel_dialog::called_fn, runs_with_assertion_within, skip_guard, skip_ws, split_args, statement_end, words,
 };
 
 type Span = (usize, usize);
@@ -27,6 +32,8 @@ const LOOKUPS: &[&str] = &["has_family", "has_installed_family", "face_covering"
 
 pub(super) fn hits(file: &File) -> Vec<Hit> {
     let m = &file.m;
+    // A function declared inside another one prints and looks up nothing until something calls it.
+    let run = LazyCell::new(|| run_code(m));
     let mut hits = vec![];
     for t in &file.tests {
         for at in words(m, b"return", t.open, t.close) {
@@ -39,12 +46,13 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             }
             let block = m[t.open..at].iter().rposition(|&c| c == b'{').map_or(t.open, |p| p + t.open);
             let start = guard_start(m, t.open, block);
-            if start >= block || says_why(m, (block, at)) {
+            if start >= block || says_why(&run, (block, at)) {
                 continue;
             }
             let guard = (start, block);
-            let helper = if looks_up(m, guard) { None } else { silent_lookup(m, guard) };
-            if helper.is_none() && !looks_up(m, guard) {
+            let direct = looks_up(&run, t.open, guard);
+            let helper = if direct { None } else { silent_lookup(&run, guard) };
+            if helper.is_none() && !direct {
                 continue;
             }
             let mut hit = file.hit(at, Rule::SilentFontSkip, &t.name, "returns without a message when a font is missing".into());
@@ -83,13 +91,54 @@ fn says_why(m: &[u8], (open, to): Span) -> bool {
     })
 }
 
-/// Whether `m[from..to]` asks the font database for a font itself.
-fn looks_up(m: &[u8], (from, to): Span) -> bool {
+/// Whether `m[from..to]`, in the function that starts at `scope`, asks the font database for a font
+/// itself.
+fn looks_up(m: &[u8], scope: usize, (from, to): Span) -> bool {
     calls_at(m, from, to).iter().any(|(at, name, method)| {
         let open = skip_ws(m, at + name.len());
         // `face` is also the name of other methods: the database's takes a family and a style.
-        *method && (LOOKUPS.contains(&name.as_str()) || (name == "face" && matching(m, open).is_some_and(|c| split_args(m, open + 1, c).len() == 2)))
+        let lookup = LOOKUPS.contains(&name.as_str()) || (name == "face" && matching(m, open).is_some_and(|c| split_args(m, open + 1, c).len() == 2));
+        *method && lookup && on_font_db(m, scope, *at)
     })
+}
+
+/// Whether the method at `at`, in the function that starts at `scope`, is called on a font database.
+fn on_font_db(m: &[u8], scope: usize, at: usize) -> bool {
+    let Some(receiver) = m[..at].trim_ascii_end().strip_suffix(b".").map(<[u8]>::trim_ascii_end) else { return false };
+    // `db()` and `FontDb::global()`
+    let call = receiver.ends_with(b")").then(|| enclosing_open(m, receiver.len() - 1)).flatten();
+    let end = call.map_or(receiver.len(), |open| m[..open].trim_ascii_end().len());
+    let start = m[..end].iter().rposition(|&c| !is_ident(c)).map_or(0, |p| p + 1);
+    let (before, name) = (m[..start].trim_ascii_end(), &m[start..end]);
+    if call.is_some() && before.strip_suffix(b"::").is_some_and(|path| path.trim_ascii_end().ends_with(b"FontDb")) {
+        return true;
+    }
+    if call.is_none() && !name.is_empty() && !before.ends_with(b".") {
+        let made = let_binding(&m[scope..], name, at - scope).map(|from| norm(&m[scope + from..statement_end(m, scope + from)]));
+        // The type of a parameter ends at the next one.
+        let typed = words(m, name, scope, at).into_iter().any(|word| {
+            let ty = m[word + name.len()..at].trim_ascii_start().strip_prefix(b":");
+            // `fonts::` starts a path.
+            ty.filter(|ty| !ty.starts_with(b":"))
+                .and_then(|ty| ty.split(|c| b",)|=;{".contains(c)).next())
+                .is_some_and(|ty| !words(ty, b"FontDb", 0, ty.len()).is_empty())
+        });
+        if typed || made.as_deref().is_some_and(|made| made.contains("FontDb")) {
+            return true;
+        }
+        if made.is_some_and(|made| other_type(&made)) {
+            return false;
+        }
+    }
+    name == b"db" || name.ends_with(b"_db")
+}
+
+/// Whether the `let` statement `made`, without whitespace, gets its value from a function of a type
+/// (`letdb=Store::open()`), other than a pointer around a value of any type.
+fn other_type(made: &str) -> bool {
+    let value = made.split_once('=').map_or("", |(_, value)| value);
+    let mut path = value.split('(').next().unwrap_or(value).trim_start_matches(['&', '*']).rsplit("::").skip(1);
+    path.next().is_some_and(|ty| ty.starts_with(|c: char| c.is_ascii_uppercase()) && !["Arc", "Rc", "Box"].contains(&ty))
 }
 
 /// The one function of the file that the condition `m[from..to]` calls and that looks a font up
@@ -97,7 +146,7 @@ fn looks_up(m: &[u8], (from, to): Span) -> bool {
 fn silent_lookup(m: &[u8], (from, to): Span) -> Option<Span> {
     calls_at(m, from, to).into_iter().filter(|(.., method)| !method).find_map(|(at, name, _)| {
         let (f, open, close) = called_fn(m, at, &name)?;
-        (looks_up(m, (open, close)) && !says_why(m, (open, close))).then_some((f, close))
+        (looks_up(m, f, (open, close)) && !says_why(m, (open, close))).then_some((f, close))
     })
 }
 
@@ -146,6 +195,51 @@ mod tests {
         ] {
             assert_eq!(guarded(guard), 0, "{guard}");
         }
+    }
+
+    #[test]
+    fn only_a_font_database_is_asked_for_a_font() {
+        // `let` statements, the receiver, and the hits. The condition reads a variable, which
+        // `early-return` takes for a reason to skip whatever the receiver is.
+        for (made, receiver, count) in [
+            ("", "store", 0),
+            ("", "app.store()", 0),
+            ("", "Store::global()", 0),
+            ("let fonts = page.fonts();", "fonts", 0),
+            ("let db = Store::open();", "db", 0),
+            ("", "db", 1),
+            ("", "db()", 1),
+            ("", "app.db", 1),
+            ("", "hook_db", 1),
+            ("", "vectorcraft_text::FontDb::global()", 1),
+            ("let fonts = vectorcraft_text::FontDb::global();", "fonts", 1),
+            ("let fonts: &FontDb = made();", "fonts", 1),
+            ("let db = Arc::new(made());", "db", 1),
+        ] {
+            for lookup in ["has_family(&std::env::var(\"FAMILY\").unwrap())", "face(&std::env::var(\"FAMILY\").unwrap(), \"Regular\").is_some()"] {
+                assert_eq!(guarded(&format!("{made}\nif !{receiver}.{lookup} {{\n    return;\n}}")), count, "{made} {receiver}.{lookup}");
+            }
+        }
+        for (ty, count) in [("&FontDb", 1), ("&Store", 0)] {
+            let helper = format!("fn installed_family(fonts: {ty}) -> Option<String> {{\n    fonts.has_family(\"Arial\").then(String::new)\n}}\n");
+            let test = "#[test]\nfn t() {\n    let Some(family) = installed_family(&fonts) else { return };\n    assert_eq!(draw(&family), 1);\n}\n";
+            assert_eq!(hits(&format!("{helper}{test}")).len(), count, "{ty}");
+        }
+    }
+
+    #[test]
+    fn a_function_declared_in_the_helper_counts_when_the_helper_calls_it() {
+        let test = "#[test]\nfn t() {\n    let Some(family) = installed_family() else { return };\n    assert_eq!(draw(&family), 1);\n}\n";
+        let report = "    fn report() {\n        eprintln!(\"SKIPPED: needs Arial\");\n    }\n";
+        for (inner, count) in [(report.to_owned(), 1), (format!("{report}    report();\n"), 0)] {
+            let helper = HELPER.replace("    let db", &format!("{inner}    let db"));
+            assert_ne!(helper, HELPER);
+            assert_eq!(hits(&format!("{helper}{test}")).len(), count, "{inner}");
+        }
+        // A lookup that nothing calls does not make the helper one that looks a font up.
+        let other = "fn installed_family() -> Option<String> {\n    fn unused(db: &FontDb) -> bool {\n        db.has_family(\"Arial\")\n    }\n    \
+                     std::env::var(\"FAMILY\").ok()\n}\n";
+        assert_eq!(hits(&format!("{other}{test}")).len(), 0);
     }
 
     #[test]
