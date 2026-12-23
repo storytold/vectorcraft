@@ -12,8 +12,9 @@
 use std::sync::LazyLock;
 
 use craft::ui::contract::{Bind, Show as _};
+use craft::ui::dialog::DialogHost;
 use craft::ui::display::{Shade, Text};
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog, ParamKind};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, set_param_field};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::TypeRole;
 use serde_json::{Value, json};
@@ -168,9 +169,23 @@ fn open_dialog(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Res
         "all": range.is_none(),
         "range": range.map_or_else(|| if n > 1 { format!("1-{n}") } else { "1".into() }, str::to_string),
     });
-    let fields = form::fields_of(&params(), &initial.as_object().cloned().unwrap_or_default());
-    let dialog = HostedParamDialog::new(&ctx, KIND, fields, |fields| {
-        ParamDialog::new(KIND, tl!("Export As"), params())
+    let mut fields = form::fields_of(&params(), &initial.as_object().cloned().unwrap_or_default());
+    let raster = app.session.prefs.export_as_raster_options && source.is_some();
+    let sizes = if raster {
+        let defaults: serde_json::Map<String, Value> = BUILT_IN
+            .iter()
+            .filter(|format| format.raster)
+            .map(|format| (format.id.into(), Value::Object(png_options::defaults(app, format))))
+            .collect();
+        fields.set("__rasterDefaults", FieldValue::Json(Value::Object(defaults)));
+        reset_raster_fields(&mut fields);
+        source.map(|source| RasterSizes::for_document(&source.doc))
+    } else {
+        None
+    };
+    let dialog = HostedParamDialog::new(&ctx, KIND, fields, move |fields| {
+        let rows = dialog_rows(fields, sizes.as_ref());
+        ParamDialog::new(KIND, tl!("Export As"), rows)
             .values(Bind::bound(fields))
             .below(|ui, fields| {
                 Text::new(summary(fields)).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
@@ -178,6 +193,117 @@ fn open_dialog(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Res
             .ok_label(Label::from("Export…"))
     });
     export_host::open(app, Export::As { document }, false, dialog).map(|_| ()).ok_or_else(|| "no window".into())
+}
+
+/// Size estimates come from the artwork and artboards that opened the modal form.
+struct RasterSizes {
+    artwork: Option<[f64; 2]>,
+    artboards: Vec<[f64; 2]>,
+}
+
+impl RasterSizes {
+    fn for_document(doc: &vectorcraft_doc::Document) -> Self {
+        let size = |rect: craft_geom::Rect| [rect.width(), rect.height()];
+        Self {
+            artwork: fileio::export_art_bounds(doc, "png").map(size),
+            artboards: doc.artboards.iter().map(|artboard| size(artboard.rect)).collect(),
+        }
+    }
+
+    fn selected(&self, fields: &DialogFields) -> Option<[f64; 2]> {
+        if !fields.bool("useArtboards").unwrap_or(false) {
+            return self.artwork;
+        }
+        if is_all(fields) {
+            return match self.artboards.as_slice() {
+                [size] => Some(*size),
+                _ => None,
+            };
+        }
+        let pick = ArtboardPick { range: fields.text("range").map(str::to_owned), ..Default::default() };
+        self.artboards.get(pick.one(self.artboards.len()).ok()?).copied()
+    }
+}
+
+fn raster_format(fields: &DialogFields) -> Option<&'static Format> {
+    BUILT_IN.iter().copied().find(|format| format.raster && Some(format.id) == fields.text("format"))
+}
+
+/// Whether Export As with the values `fields` writes CMYK colors through the raster options it shows. `None` when it
+/// shows none.
+pub(super) fn inline_cmyk(fields: &DialogFields) -> Option<bool> {
+    raster_format(fields).filter(|_| fields.contains("__rasterDefaults"))?;
+    Some(fields.text("colorModel").is_some_and(|model| model.eq_ignore_ascii_case("cmyk")))
+}
+
+fn reset_raster_fields(fields: &mut DialogFields) {
+    let Some(FieldValue::Json(Value::Object(defaults))) = fields.get("__rasterDefaults").cloned() else { return };
+    for key in defaults.values().filter_map(Value::as_object).flat_map(|values| values.keys()) {
+        fields.remove(key);
+    }
+    fields.remove("ppi");
+    fields.remove("__otherPpi");
+    let Some(format) = raster_format(fields) else { return };
+    let Some(initial) = defaults.get(format.id).and_then(Value::as_object) else { return };
+    let rows = png_options::raster_params(format.id, false, None);
+    for (key, value) in form::fields_of(&rows, initial).iter() {
+        fields.set(key, value.clone());
+    }
+    fields.set("ppi", 72.0);
+}
+
+fn dialog_rows(fields: &mut DialogFields, sizes: Option<&RasterSizes>) -> Vec<Param> {
+    let mut rows = params();
+    if fields.contains("__rasterDefaults") {
+        if let Some(format_row) = rows.first_mut() {
+            *format_row = format_row.clone().on_change(reset_raster_fields);
+        }
+        if let Some(format) = raster_format(fields) {
+            png_options::normalize(format.id, fields);
+            rows.push(Param::section(tl!("Format Options")));
+            rows.extend(png_options::raster_rows(format.id, false, sizes.and_then(|size| size.selected(fields)), fields));
+        }
+    }
+    rows
+}
+
+/// Sets a batch against the rows each edit leaves behind. The generic host checks an entire batch
+/// against its opening row schema, which cannot describe a format selected partway through it.
+pub(crate) fn set_inline_batch(host: &mut DialogHost, request: &Value) -> Option<Result<Value, String>> {
+    if !request.as_object()?.keys().all(|k| matches!(k.as_str(), "dialog" | "fields")) {
+        return None;
+    }
+    let list = request.get("fields")?.as_array()?;
+    if list.len() < 2 || list.len() > craft::automation::dialogs::MAX_DIALOG_FIELDS {
+        return None;
+    }
+    let id = craft::automation::dialogs::dialog_id(host, request).ok()?;
+    let dialog = host.get_mut_by_id::<HostedParamDialog>(id)?;
+    let before = dialog.fields().clone();
+    if !before.contains("__rasterDefaults") {
+        return None;
+    }
+    let read = |item: &Value| Some((item.get("field")?.as_str()?.to_owned(), item.get("value").cloned().unwrap_or(Value::Null)));
+    let edits = list.iter().map(read).collect::<Option<Vec<_>>>()?;
+    let mut staged = before.clone();
+    let mut named = std::collections::HashSet::with_capacity(edits.len());
+    for (field, value) in edits {
+        let rows = dialog_rows(&mut staged, None);
+        if let Err(error) = set_param_field(&rows, &mut staged, &field, value) {
+            return Some(Err(error));
+        }
+        named.insert(field);
+    }
+    // A named field replaces its on-screen draft even when its stored value is unchanged.
+    let removed: std::collections::HashSet<_> =
+        before.iter().map(|(key, _)| key).chain(named.iter().map(String::as_str)).filter(|key| !staged.contains(key)).collect();
+    for key in removed {
+        dialog.clear_field(key);
+    }
+    for (key, value) in staged.iter().filter(|(key, value)| named.contains(*key) || before.get(key) != Some(*value)) {
+        dialog.set_field(key, value.clone());
+    }
+    Some(Ok(Value::Null))
 }
 
 fn require_source(app: &VectorcraftApp, document: Option<(u64, u64)>) -> Result<(), String> {
@@ -213,13 +339,32 @@ pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fi
         return Err("nothing to export: the document has no visible art (or turn on Use Artboards)".into());
     }
     let range = if all { "all".to_string() } else { range };
+    let raster = raster_format(fields).filter(|_| fields.contains("__rasterDefaults")).map(|format| {
+        let mut options = fields.clone();
+        png_options::normalize(format.id, &mut options);
+        for key in ["format", "useArtboards", "all", "range"] {
+            options.remove(key);
+        }
+        let mut params = png_options::export_params(format.id, &options);
+        params["useArtboards"] = json!(use_artboards);
+        if use_artboards {
+            params["range"] = json!(range);
+        }
+        params
+    });
     let pages = Pages { use_artboards, all, range, selection: false };
     Ok(Some(Box::new(move |app| {
         require_source(app, document)?;
         io::export_path(app, None, f, move |app, path| {
             require_source(app, document)?;
             let scope = Scope::new(app, use_artboards);
-            scoped(app, Some(scope), |app| options_or_write(app, f, plugin, path, pages))
+            scoped(app, Some(scope), |app| {
+                if let Some(params) = raster {
+                    io::export(app, Some(f.id), Some(path), &params)
+                } else {
+                    options_or_write(app, f, plugin, path, pages)
+                }
+            })
         })
     })))
 }

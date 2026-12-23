@@ -1,0 +1,1 @@
+In an art or pattern brush that follows a width profile, a symbol instance in an opacity mask of the brush's art goes where it goes without the profile. A clipping path in the art, and the art of its mask, take the profile's stroke width at their place and keep their shape. Test: `warp::tests::a_width_profile_places_the_art_of_masks_as_the_pen_does` (`vectorcraft-brush`).
