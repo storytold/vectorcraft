@@ -508,6 +508,33 @@ fn other_filters_in_masks_stay() {
     assert_eq!(effects(&d).len(), 1);
 }
 
+/// A symbol and a pattern whose own art has the filter keep it, whether a mask or the page shows
+/// them first: their definition is one for both, and the page's colors are the user's to edit.
+#[test]
+fn art_shared_with_a_mask_keeps_its_filter_and_colors() {
+    let filter = format!(r#"<filter id="f"><feColorMatrix values="{WHITE}"/></filter>"#);
+    let red = r##"<g filter="url(#f)"><rect width="20" height="20" fill="#f00"/></g>"##;
+    let symbol = format!(r#"{filter}<symbol id="s" overflow="visible">{red}</symbol>"#);
+    let pattern = format!(r#"{filter}<pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse">{red}</pattern>"#);
+    for (defs, shown) in [(symbol, r##"<use href="#s"/>"##), (pattern, r##"<rect width="60" height="60" fill="url(#p)"/>"##)] {
+        let masked = format!(r##"<mask id="m">{shown}</mask><rect width="60" height="60" fill="#06c" mask="url(#m)"/>"##);
+        let page = format!(r#"<g transform="translate(100 0)">{shown}</g>"#);
+        for body in [format!("{defs}{masked}{page}"), format!("{defs}{page}{masked}")] {
+            let (d, _) = open(&body);
+            let shared: Vec<&Node> = d.symbols.iter().map(|s| &*s.art).chain(d.patterns.iter().flat_map(|p| p.art.iter().map(|a| &**a))).collect();
+            assert_eq!(shared.len(), 1, "{body}");
+            let (mut filters, mut reds) = (0, 0);
+            shared[0].walk(&mut |n| {
+                filters += n.appearance.effects.len();
+                reds += usize::from(n.appearance.items.iter().any(|i| *i.paint() == Paint::solid(Color::rgb8(255, 0, 0))));
+            });
+            assert_eq!((filters, reds), (1, 1), "{body}");
+            let instances = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. });
+            assert_eq!(art(&d).iter().filter(|n| instances(n)).count(), d.symbols.len(), "the page's: {body}");
+        }
+    }
+}
+
 /// The one drop shadow of the only object: (dx, dy, blur, colour, opacity %).
 fn shadow(d: &Document) -> (f64, f64, f64, Color, f32) {
     let fx = vectorcraft_effects::raster_effects(&effects(d));

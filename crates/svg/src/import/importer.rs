@@ -348,7 +348,7 @@ impl Importer {
             xf *= aff(s.transform());
             inner = s;
         }
-        let mut kids = self.children(inner, Affine::IDENTITY);
+        let mut kids = self.shared_children(inner, Affine::IDENTITY);
         let art = match kids.len() {
             0 => return None,
             1 => Arc::unwrap_or_clone(kids.pop()?),
@@ -472,29 +472,18 @@ impl Importer {
             (None, id) => format!("'{id}'"),
         };
         let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
-        let mut children = match text {
-            Some(t) => t,
-            None => self.children(g, ts),
-        };
         // In a mask, a filter that only makes its art white is left out, the art white instead: the
-        // filter would run each time the mask is drawn (#14052).
-        let white = match g.filters() {
-            [f] if self.in_mask && !children.is_empty() && fx::whitens(f) && children.iter().all(|c| can_whiten(c)) => Some(f),
-            _ => None,
+        // filter would run each time the mask is drawn (#14052). Not in the art of a symbol or a
+        // pattern the mask shows ([`Self::shared_children`]).
+        let (white, ready) = match g.filters() {
+            [f] if self.in_mask && !is_text && fx::whitens(f) => self.white_children(g, f, ts).map(|(white, children)| (white, Some(children)))?,
+            _ => (false, None),
         };
-        if let Some(f) = white {
-            children.iter_mut().for_each(|c| vectorcraft_doc::node::whiten(Arc::make_mut(c)));
-            let art = match children.len() {
-                1 => Arc::unwrap_or_clone(children.pop()?),
-                _ => self.named("", NodeKind::Group { children, clip: false })?,
-            };
-            children = vec![Arc::new(self.region_clipped(art, f.rect(), ts)?)];
-        }
         // Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs that
         // differ by direction in the document, become Effect › SVG Filters effects that keep their XML.
         let effects = match g.filters() {
             [] => vec![],
-            _ if white.is_some() => vec![],
+            _ if white => vec![],
             filters => fx::imported(filters, ts, &self.blends, &self.filter_sources).map(|(fx, _)| fx).unwrap_or_else(|| {
                 // usvg wraps a filtered element in a group of its own: name the element then.
                 let on = match g.children() {
@@ -511,6 +500,10 @@ impl Importer {
                 self.warn(format!("filter {} on {on} isn't supported; drawn without it", filter_names(filters)));
                 vec![]
             }),
+        };
+        let mut children = match text.or(ready) {
+            Some(c) => c,
+            None => self.children(g, ts),
         };
         let mut n = if let Some(cp) = g.clip_path() {
             // SVG filters before it clips: the effects go on the art inside the clip.
@@ -560,6 +553,31 @@ impl Importer {
             self.sublayer_groups.insert(n.id);
         }
         Some(n)
+    }
+
+    /// The children of group `g`, whose filter `f` only makes art white. True with them white and cut
+    /// to the filter's region; false with them as they are, when their colors aren't all in their
+    /// paints ([`can_whiten`]).
+    fn white_children(&mut self, g: &usvg::Group, f: &usvg::filter::Filter, ts: Affine) -> Option<(bool, Vec<Arc<Node>>)> {
+        let mut children = self.children(g, ts);
+        if children.is_empty() || !children.iter().all(|c| can_whiten(c)) {
+            return Some((false, children));
+        }
+        children.iter_mut().for_each(|c| vectorcraft_doc::node::whiten(Arc::make_mut(c)));
+        let art = match children.len() {
+            1 => Arc::unwrap_or_clone(children.pop()?),
+            _ => self.named("", NodeKind::Group { children, clip: false })?,
+        };
+        Some((true, vec![Arc::new(self.region_clipped(art, f.rect(), ts)?)]))
+    }
+
+    /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
+    /// too, so it isn't made for the mask.
+    fn shared_children(&mut self, g: &usvg::Group, acc: Affine) -> Vec<Arc<Node>> {
+        let in_mask = std::mem::take(&mut self.in_mask);
+        let children = self.children(g, acc);
+        self.in_mask = in_mask;
+        children
     }
 
     /// `n`, made of group `g` (whose user space `ts` maps to the document), clipped to the regions
@@ -849,7 +867,7 @@ impl Importer {
             return Paint::Pattern { pattern: name.clone(), xf };
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
-        let content = self.children(pt.root(), aff(pt.root().transform()));
+        let content = self.shared_children(pt.root(), aff(pt.root().transform()));
         if content.is_empty() {
             return Paint::None;
         }
