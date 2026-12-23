@@ -1923,12 +1923,6 @@ impl ReplaceAsk {
         self.rules.clone()
     }
 
-    /// The paths an earlier confirmation allowed this export to replace although they are the file
-    /// the document was read from.
-    pub(super) fn losing_allowed(&self) -> &[String] {
-        &self.losing.allowed
-    }
-
     /// Whether to ask about a file, for an export that checks its files itself.
     pub(crate) fn check(&self) -> Option<&fileio::ReplaceCheck> {
         self.rules.check()

@@ -937,7 +937,7 @@ fn write_prepared(
     // The progress dialog counts the files, and its Cancel stops the export before the next one.
     let progress = Progress::of_files();
     let (reporting, asked) = (progress.clone(), progress.clone());
-    let (prepared, rules, losing_allowed) = (export.clone(), asking.rules(), asking.losing_allowed().to_vec());
+    let (prepared, rules) = (export.clone(), asking.rules());
     let (new_file, engine_writer) = export_writers(app, true);
     let replaces =
         export.lock().unwrap_or_else(PoisonError::into_inner).export.as_ref().map(|export| export.replaced(asking.check())).unwrap_or_default();
@@ -960,7 +960,7 @@ fn write_prepared(
                 return Ok(json!({ "replaces": replaced }));
             }
             if let Some(mut export) = prepared.export.take() {
-                export.allow_replacing(&losing_allowed);
+                export.keep_for_caller();
                 let reply = export
                     .write(&mut |path, bytes| prepared.files.push(path, bytes).map_err(vectorcraft_engine::EngineError::Other))
                     .map_err(|e| e.to_string())?;
@@ -1150,7 +1150,7 @@ impl JointAssets {
         let progress = Progress::of_files();
         let reporting = progress.clone();
         let asked = progress.clone();
-        let (rules, losing_allowed) = (asking.rules(), asking.losing_allowed().to_vec());
+        let rules = asking.rules();
         let new_file = app.services.write_new.clone();
         let label = format!("Exporting {}", fileio::file_name(&self.folder));
         let state = Arc::new(Mutex::new(Some(self)));
@@ -1176,7 +1176,7 @@ impl JointAssets {
                         }
                     }
                     if let Some(mut export) = batch.export.take() {
-                        export.allow_replacing(&losing_allowed);
+                        export.keep_for_caller();
                         batch.reply = export
                             .write(&mut |p, b| batch.files.push(p, b).map_err(vectorcraft_engine::EngineError::Other))
                             .map_err(|e| e.to_string())?;

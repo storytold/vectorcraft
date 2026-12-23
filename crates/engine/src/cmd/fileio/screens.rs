@@ -23,8 +23,8 @@ use super::export::{export_crop, export_reads, isolated, selected_artwork, witho
 use super::naming::{self, NameParts};
 use super::{
     ARTBOARD_PARAMS, ArtboardPick, Format, Note, ReplaceCheck, artboard_file_names_keeping_dots, check_files_not_lossy_overwrite, create_dir,
-    distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, source_overwrite_losses, unique_file_names_keeping_dots,
-    with_black_output, writable, write_file,
+    distinct_names_by, lossy_source, merge, note_texts, replaced, replaces_reply, unique_file_names_keeping_dots, with_black_output, writable,
+    write_file,
 };
 
 const C: &str = "document.exportForScreens";
@@ -1543,11 +1543,11 @@ impl ScreenExport {
     pub fn take_settings(&mut self) -> Option<ScreenExportSettings> {
         self.settings.take()
     }
-    /// Let [`ScreenExport::write`] replace the file the document was read from, although reading it
-    /// left things out, when it is one of `files`: the files the user was asked about and chose to
-    /// replace.
-    pub fn allow_replacing(&mut self, files: &[String]) {
-        self.lossy = self.lossy.take().filter(|source| !files.iter().any(|f| source_overwrite_losses(source, f).is_some()));
+    /// Let [`ScreenExport::write`] make the file the document was read from too, although reading it
+    /// left things out: its writer keeps the files, and the caller asks about that one before it
+    /// writes them ([`source_overwrite_losses`](super::source_overwrite_losses)).
+    pub fn keep_for_caller(&mut self) {
+        self.lossy = None;
     }
 
     /// The files [`ScreenExport::write`] writes into the export folder that `check` says to ask
@@ -1588,7 +1588,7 @@ impl ScreenExport {
     /// ([`vectorcraft_doc::cancel::progress`]), and a cancel stops it before it encodes or writes
     /// another file. When a file would replace the one the document was read from and reading it
     /// left things out, it makes and writes nothing, unless the params had `acknowledgeLoss` or
-    /// [`ScreenExport::allow_replacing`] was given that file.
+    /// the caller asks about that file itself ([`ScreenExport::keep_for_caller`]).
     pub fn write(mut self, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
         let cmd = self.cmd;
         let hidden = self.hidden.take();

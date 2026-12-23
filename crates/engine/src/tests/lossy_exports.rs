@@ -119,26 +119,28 @@ fn export_for_screens_does_not_remember_acknowledge_loss() {
     assert!(s.execute(SCREENS, &settings).unwrap_err().to_string().contains("left things out"));
 }
 
-/// An export prepared to be written later checks its files when it is written: only the user's
-/// answer about the source itself lets it replace that file.
+/// An export prepared to be written later checks its files when it is written, unless its writer
+/// keeps them for a caller that asks about the source itself.
 #[test]
-fn a_prepared_export_replaces_a_lossy_source_only_when_that_file_is_allowed() {
+fn a_prepared_export_makes_a_lossy_source_only_for_a_caller_that_asks() {
     let dir = TempDir::new("lossy-exports-prepared");
     let out = dir.join("out");
     let mut s = session();
     let p = json!({"folder": out.to_string_lossy(), "formats": [{"format": "svg"}, {"format": "png", "suffix": ""}]});
     let written = run(&mut s, SCREENS, &p)["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect::<Vec<_>>();
-    let [other, source] = written.as_slice() else { panic!("a file per row: {written:?}") };
+    let [_, source] = written.as_slice() else { panic!("a file per row: {written:?}") };
     read_with_losses(&mut s, Path::new(source));
-    for (allowed, writes) in [(None, false), (Some(other), false), (Some(source), true)] {
+    for writes in [false, true] {
         let mut export = s.prepare_screen_export(SCREENS, &p).unwrap();
-        export.allow_replacing(&allowed.cloned().into_iter().collect::<Vec<_>>());
+        if writes {
+            export.keep_for_caller();
+        }
         let mut given = vec![];
         let r = export.write(&mut |path, _| {
             given.push(path.to_string());
             Ok(())
         });
-        assert_eq!(r.is_ok(), writes, "{allowed:?}: {r:?}");
-        assert_eq!(given, if writes { written.clone() } else { vec![] }, "{allowed:?}");
+        assert_eq!(r.is_ok(), writes, "{r:?}");
+        assert_eq!(given, if writes { written.clone() } else { vec![] });
     }
 }
