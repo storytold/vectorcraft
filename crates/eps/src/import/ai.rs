@@ -56,7 +56,6 @@ pub(crate) use frames::text_frames;
 pub(crate) use mesh::{MAX_SIDE as MAX_MESH_SIDE, mesh_reads};
 pub use obj::{NameEncoding, Names};
 pub(crate) use paint::MAX_STOPS as MAX_GRADIENT_STOPS;
-#[cfg(test)]
 pub(crate) use read::TYPE_STYLE_UNREAD;
 #[cfg(test)]
 pub(crate) use read::objects_read;
@@ -71,7 +70,7 @@ pub(crate) use read::{
 };
 pub use read::{
     BindingRef, Brushes, GraphicStyles, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PaletteSwatches, PlacedEps, PlacedPage, STYLES_UNREAD, Structure,
-    Symbols, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
+    Symbols, TypeLeftPlain, active_artboard, artboards, bindings_note, brushes, graphic_styles, palette, read_beside, read_in, symbols, variables,
 };
 #[cfg(test)]
 pub(crate) use style::ART_STYLE_PARSES;
