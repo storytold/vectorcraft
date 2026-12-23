@@ -343,9 +343,14 @@ impl TypeState {
         }
         if let Some(encoding) = self.multibyte {
             let (text, errors) = encoding.decode_without_bom_handling(bytes);
-            // A string with bytes that aren't valid in the encoding and no character of it outside
-            // ASCII decodes byte by byte, below. Bytes that do make a pair are read as that character.
-            if !errors || text.chars().any(|c| !c.is_ascii() && c != char::REPLACEMENT_CHARACTER) {
+            // A string with bytes that aren't valid in the encoding and no character of more than
+            // one byte decodes byte by byte, below. Bytes that do make a pair are read as that character.
+            // GBK's euro sign is also the single byte 0x80, the one such byte outside ASCII; Big5 has none.
+            let paired = || {
+                let single_euros = if encoding == encoding_rs::GBK { bytes.iter().filter(|&&b| b == 0x80).count() } else { 0 };
+                text.chars().any(|c| !c.is_ascii() && c != '€' && c != char::REPLACEMENT_CHARACTER) || text.matches('€').count() > single_euros
+            };
+            if !errors || paired() {
                 // `\r` ends a paragraph, as below; it is one byte in GBK and Big5.
                 return text.replace('\r', "\n");
             }
