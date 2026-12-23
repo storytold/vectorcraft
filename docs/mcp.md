@@ -8725,10 +8725,11 @@ already walks Image Trace. Short agent entry points:
   artboard file named after an artboard a step renamed, keeps the file that was there. An SVG export or save with
   `images: link`, or a DXF or DWG export with images, does not write an image again when the file by its name is a
   plain file that is not read-only, that Batch can read under the file access in force, and that holds its bytes
-  already. When Batch cannot read the file, the image is written again if the file still has the expected length and
-  this batch last wrote the same bytes to it, with no change by a script at its path since; any other write is checked
-  as above, so it fails on a file the batch did not write, also one that holds the image's bytes. A link to a folder
-  there is not replaced either.
+  already. When Batch cannot read the file, the image is written again if the file is not read-only, still has the
+  expected length, and was last written by this batch with the same bytes, and if no script has changed its contents
+  since (a script that only sets or clears `readonly` does not count) and no later write to it has failed partway. A
+  read-only file there fails the export or save. Any other write is checked as above, so it fails on a file the batch
+  did not write, also one that holds the image's bytes. A link to a folder there is not replaced either.
 - Action set files: `ui.actionSet.save {set?: index, id?, path?}` writes the Actions panel's set at `set` (0 is the
   top set; by default the current set) with its actions to an action set file at `path`, else a picked file named
   after the set (the web downloads it), and returns `{path}`. `id` holds the panel's own set id, which the panel menu

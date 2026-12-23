@@ -778,42 +778,91 @@ pub(crate) fn with_write_record<T>(record: WriteRecord, f: impl FnOnce() -> T) -
 /// ([`with_write_record`]). The contents noted for the file before ([`note_contents`]) are forgotten.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn note_written(path: &Path) {
-    forget_under(|| contents_key(path));
+    forget_noted(path, true, true);
     let record = WRITE_RECORD.with(|r| r.borrow().clone());
     if let Some(record) = record {
         record(path);
     }
 }
 
-/// Forgets the contents noted ([`note_contents`]) for the file at the real path `real`, or for every
-/// file in the folder there. A link at `real` is not followed: the notes of the file it leads to
-/// stay. For a change that no file writer made, such as a script's copy or rename, which is not
-/// given to the write record.
+/// Forgets the contents noted ([`note_contents`]) for the file that a write to `path` was changing
+/// when it failed. A link at `path` is followed.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn forget_overwritten(path: &Path) {
+    forget_noted(path, true, true);
+}
+
+/// Forgets the contents noted ([`note_contents`]) for the file at the real path `real`, also when
+/// they were noted under another name (hard link) of that file. A link at `real` is not followed:
+/// the notes of the file it leads to stay. For a change that no file writer made, such as a script's
+/// copy, which is not given to the write record.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn forget_contents(real: &Path) {
-    forget_under(|| {
-        let link = std::fs::symlink_metadata(real).is_ok_and(|meta| meta.file_type().is_symlink());
-        if link { crate::cmd::findfiles::plain(real.to_path_buf()) } else { contents_key(real) }
-    });
+    forget_noted(real, false, true);
 }
 
-/// Forgets the contents noted for the file `key` gives, or for every file in the folder it gives.
-/// `key` is called only when something is noted.
+/// Forgets the contents noted at the real path `real`, or for every file in the folder there, after
+/// a rename or removal, which leaves the bytes of the file as they were: a note of the same file
+/// under another name (hard link) stays. `real` may be gone, and a link there is not followed.
 #[cfg(not(target_arch = "wasm32"))]
-fn forget_under(key: impl FnOnce() -> PathBuf) {
+pub(crate) fn forget_name(real: &Path) {
+    forget_noted(real, false, false);
+}
+
+/// Forgets the contents noted for the file at `path`, or for every file in the folder there, and with
+/// `every_name` those noted for the same file under another name. A link at `path` is followed when
+/// `follow` is set.
+#[cfg(not(target_arch = "wasm32"))]
+fn forget_noted(path: &Path, follow: bool, every_name: bool) {
     WRITTEN_CONTENTS.with(|w| {
-        if let Some(contents) = w.borrow_mut().as_mut().filter(|contents| !contents.is_empty()) {
-            let key = key();
-            if contents.remove(&key).is_none() && !key.is_file() {
-                contents.retain(|noted, _| !noted.starts_with(&key));
-            }
-        }
+        let mut contents = w.borrow_mut();
+        let Some(contents) = contents.as_mut().filter(|contents| !contents.is_empty()) else { return };
+        let follow = follow || !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink());
+        let given = crate::cmd::findfiles::plain(path.to_path_buf());
+        let real = if follow { contents_key(path) } else { given.clone() };
+        let file = if follow && every_name { file_identity(path) } else { None };
+        contents.retain(|noted, write| {
+            let named = noted.starts_with(&given) || noted.starts_with(&real);
+            !named && (file.is_none() || write.file != file)
+        });
     });
 }
 
-/// The SHA-256 digest of the last noted write to each path.
+/// What tells the file at `path` from every other file, with links followed: its device and inode.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(path).ok().map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// What tells the file at `path` from every other file, with links followed: its volume serial number
+/// and file index. The file is opened with no read or write access, so one that may not be read has
+/// an identity too. A folder has none, and neither has a file whose index the volume gives as 0 or as
+/// the invalid index (all ones).
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let info = winapi_util::file::information(std::fs::OpenOptions::new().access_mode(0).open(path).ok()?).ok()?;
+    (!matches!(info.file_index(), 0 | u64::MAX)).then(|| (info.volume_serial_number(), info.file_index()))
+}
+
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+fn file_identity(_: &Path) -> Option<(u64, u64)> {
+    None
+}
+
+/// The last noted write to a path.
 #[cfg(not(target_arch = "wasm32"))]
-type WrittenContents = std::collections::HashMap<PathBuf, [u8; 32]>;
+struct NotedWrite {
+    /// The SHA-256 digest of the bytes written.
+    digest: [u8; 32],
+    /// The file written ([`file_identity`]).
+    file: Option<(u64, u64)>,
+}
+
+/// The last noted write to each path ([`contents_key`]).
+#[cfg(not(target_arch = "wasm32"))]
+type WrittenContents = std::collections::HashMap<PathBuf, NotedWrite>;
 
 #[cfg(not(target_arch = "wasm32"))]
 thread_local! {
@@ -859,21 +908,24 @@ pub(crate) fn note_contents(path: &str, bytes: &[u8]) {
 
     WRITTEN_CONTENTS.with(|w| {
         if let Some(contents) = w.borrow_mut().as_mut() {
-            contents.insert(contents_key(Path::new(path)), sha2::Sha256::digest(bytes).into());
+            let path = Path::new(path);
+            let write = NotedWrite { digest: sha2::Sha256::digest(bytes).into(), file: file_identity(path) };
+            contents.insert(contents_key(path), write);
         }
     });
 }
 
-/// Whether the last noted write to `path` is of `bytes`, with no subsequent engine write to that
-/// path. This says nothing about the file's current contents.
+/// Whether the last noted write to `path` is of `bytes`, with no later change to that file by the
+/// engine or a script. This says nothing about the file's current contents.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn wrote_contents(path: &str, bytes: &[u8]) -> bool {
     use sha2::Digest as _;
 
     WRITTEN_CONTENTS.with(|w| {
         let contents = w.borrow();
-        let Some(digest) = contents.as_ref().and_then(|contents| contents.get(&contents_key(Path::new(path)))) else { return false };
-        *digest == <[u8; 32]>::from(sha2::Sha256::digest(bytes))
+        let Some(write) = contents.as_ref().and_then(|contents| contents.get(&contents_key(Path::new(path)))) else { return false };
+        let digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        write.digest == digest
     })
 }
 

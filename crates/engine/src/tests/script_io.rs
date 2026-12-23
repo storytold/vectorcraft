@@ -1255,7 +1255,8 @@ fn script_file_copy_of_an_open_file_has_its_changes() {
 }
 
 /// A script's change to a file makes a batch forget the contents it noted for that file, also when
-/// the file keeps its length or a renamed folder brings it. The notes of other files stay.
+/// the file keeps its length, a renamed folder brings it, or the script writes it by another name
+/// (hard link) or removes it. The notes of other files stay.
 #[test]
 fn script_file_changes_forget_the_noted_contents() {
     use crate::file_access::{note_contents, with_written_contents, wrote_contents};
@@ -1270,11 +1271,14 @@ fn script_file_changes_forget_the_noted_contents() {
         ("rename", "vc.log(new File(d + '/set/image').remove() && new File(d + '/set/second').rename('image'));"),
         ("length", "var f = new File(d + '/set/image'); f.length = 1; f.length = 3; vc.log(f.length === 3);"),
         ("folder rename", "vc.log(new Folder(d + '/set').rename('old') && new Folder(d + '/other').rename('set'));"),
+        ("hard link", "var f = new File(d + '/linked/alias'); vc.log(f.open('w') && f.write('two') && f.close());"),
     ] {
-        for name in ["set", "other", "old"] {
+        for name in ["set", "other", "old", "linked"] {
             let _ = std::fs::remove_dir_all(d.join(name));
         }
         write(&d.join("set/image"), b"one");
+        std::fs::create_dir(d.join("linked")).unwrap();
+        std::fs::hard_link(d.join("set/image"), d.join("linked/alias")).unwrap();
         write(&d.join("set/second"), b"two");
         write(&d.join("other/image"), b"two");
         write(&d.join("kept"), b"one");
@@ -1290,6 +1294,36 @@ fn script_file_changes_forget_the_noted_contents() {
             assert!(wrote_contents(kept_path, b"one"), "{what}");
         });
     }
+    // A file or folder that the script removes or renames is gone when its notes are dropped.
+    for (what, script) in [
+        ("remove", "vc.log(new File(d + '/set/image').remove());"),
+        ("rename away", "vc.log(new File(d + '/set/image').rename('gone'));"),
+        ("folder rename away", "vc.log(new Folder(d + '/set').rename('gone'));"),
+    ] {
+        for name in ["set", "gone"] {
+            let _ = std::fs::remove_dir_all(d.join(name));
+        }
+        let image = d.join("set/image");
+        write(&image, b"one");
+        with_written_contents(|| {
+            note_contents(image.to_str().unwrap(), b"one");
+            let r = run_in(&mut s, &base, &format!("var d = Folder.userData.fsName; {script}")).unwrap();
+            assert_eq!(r["log"], json!([true]), "{what}: {r}");
+            assert!(!image.exists(), "{what}");
+            assert!(!wrote_contents(image.to_str().unwrap(), b"one"), "{what}");
+        });
+    }
+    // Renaming and removing another name (hard link) of a noted file leaves its contents as they were.
+    let _ = std::fs::remove_file(d.join("alias"));
+    std::fs::hard_link(d.join("kept"), d.join("alias")).unwrap();
+    with_written_contents(|| {
+        note_contents(d.join("kept").to_str().unwrap(), b"one");
+        let script = "var f = new File(Folder.userData.fsName + '/alias'); vc.log(f.rename('alias2') && f.remove());";
+        let r = run_in(&mut s, &base, script).unwrap();
+        assert_eq!(r["log"], json!([true]), "{r}");
+        assert!(!d.join("alias").exists() && !d.join("alias2").exists(), "{r}");
+        assert!(wrote_contents(d.join("kept").to_str().unwrap(), b"one"), "another name renamed and removed");
+    });
     // Setting `readonly` leaves the file's contents as they were.
     let image = d.join("kept");
     with_written_contents(|| {

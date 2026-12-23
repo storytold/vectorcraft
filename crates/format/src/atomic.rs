@@ -28,13 +28,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// It returns false for recovery errors and for errors flushing a directory after a completed write, including PermissionDenied.
 pub fn read_only_location(error: &io::Error) -> bool {
     matches!(error.kind(), io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::PermissionDenied)
-        && !error.get_ref().is_some_and(|e| e.is::<RecoveryError>() || e.is::<WrittenError>())
+        && !error.get_ref().is_some_and(|e| e.is::<RecoveryError>() || e.is::<OverwriteError>() || e.is::<WrittenError>())
 }
 
 /// Reports whether a write that failed with `error` had already put the file in place: only its
 /// folder could not be flushed afterwards.
 pub fn put_in_place(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<WrittenError>())
+}
+
+/// Reports whether a write that failed with `error` had already begun to overwrite the file, which
+/// may then hold neither its old content nor the new one. Every other failed write leaves the file
+/// as it was or, by [`put_in_place`], holding the new content.
+pub fn overwrite_cut_short(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|e| e.is::<OverwriteError>())
 }
 
 #[derive(Debug)]
@@ -66,6 +73,19 @@ impl std::fmt::Display for RecoveryError {
 }
 
 impl std::error::Error for RecoveryError {}
+
+/// The recovery message of a write that failed while its content was copied into the file itself
+/// ([`overwrite_cut_short`]).
+#[derive(Debug)]
+pub struct OverwriteError(pub String);
+
+impl std::fmt::Display for OverwriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OverwriteError {}
 
 /// Write `bytes` to `path` atomically (see the module docs).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -696,9 +716,9 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
         }
         (Err(e), true) => Err(io::Error::new(
             e.kind(),
-            RecoveryError(format!("{e} (the new content is kept in {}, the file as it was in {})", (over.tmp)().display(), (over.old)().display())),
+            OverwriteError(format!("{e} (the new content is kept in {}, the file as it was in {})", (over.tmp)().display(), (over.old)().display())),
         )),
-        (Err(e), false) => Err(io::Error::new(e.kind(), RecoveryError(format!("{e} (the new content is kept in {})", (over.tmp)().display())))),
+        (Err(e), false) => Err(io::Error::new(e.kind(), OverwriteError(format!("{e} (the new content is kept in {})", (over.tmp)().display())))),
     }
 }
 
@@ -997,6 +1017,9 @@ mod tests {
             assert!(!read_only_location(&recovery), "recovery: {kind:?}");
             assert_eq!(recovery.kind(), kind);
             assert_eq!(recovery.to_string(), "the new content is kept in a.tmp");
+            let overwritten = io::Error::new(kind, OverwriteError("the new content is kept in a.tmp".into()));
+            assert!(!read_only_location(&overwritten), "cut short: {kind:?}");
+            assert_eq!((overwritten.kind(), overwritten.to_string()), (kind, "the new content is kept in a.tmp".to_string()));
         }
     }
 
@@ -2149,7 +2172,9 @@ mod tests {
             },
         );
         FLUSHES_LEFT.with(|c| c.set(None));
-        let message = r.unwrap_err().to_string();
+        let e = r.unwrap_err();
+        assert!(overwrite_cut_short(&e) && !put_in_place(&e), "{e:?}");
+        let message = e.to_string();
         let mut left = leftovers(&d, "doc.vectorcraft");
         left.sort();
         let [old, tmp] = left.as_slice() else { panic!("the old content and the new: {left:?}") };
@@ -2215,7 +2240,9 @@ mod tests {
         );
         REFUSE_FULL_SYNC.with(|c| c.set(false));
         PLAIN_FSYNC_FAILS.with(|c| c.set(None));
-        let message = r.unwrap_err().to_string();
+        let e = r.unwrap_err();
+        assert!(!overwrite_cut_short(&e), "{e:?}");
+        let message = e.to_string();
         let left = leftovers(&d, "doc.vectorcraft");
         let [tmp] = left.as_slice() else { panic!("one temporary file: {left:?}") };
         assert!(message.contains(tmp.as_str()), "{message}");
