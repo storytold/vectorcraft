@@ -72,7 +72,7 @@ impl Writer<'_> {
                 .filter(|id| seen.insert(*id))
                 .collect();
             let refused = a.nodes.iter().filter(|id| self.asset_refused.contains(id)).count();
-            let live = a.nodes.iter().filter(|id| doc.node(**id).is_some()).count();
+            let live = a.nodes.iter().filter(|id| self.in_document(**id)).count();
             left_out |= a.format_3d.is_some() || written.len() + refused < live;
             if a.format_3d.is_some() || written.is_empty() {
                 continue;

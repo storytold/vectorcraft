@@ -28,6 +28,12 @@ pub fn text_outliner() -> Outliner<'static> {
 /// Pathfinder operations the symbol instances among their members. The group around the art takes
 /// the instance's box angle, and the art's boxes turn with it, as Break Link turns them.
 pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    outline_placed(doc, n, true)
+}
+
+/// [`outline_object`], which clips the cells of 9-slice guides or, without `clip_slices`, places
+/// each object once by them ([`Document::place_symbol_art_unclipped`]).
+fn outline_placed(doc: Option<&Document>, n: &Node, clip_slices: bool) -> Option<Node> {
     match &n.kind {
         NodeKind::SymbolInstance { symbol, xf } => {
             let doc = doc?;
@@ -40,9 +46,16 @@ pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
                 return None;
             }
             let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n);
-            let mut art = doc.place_symbol_art_reserving(symbol, &art, *xf, |most| {
-                live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize)
-            })?;
+            let reserve = |most: u64| live::reserve_placement_work(|| most.saturating_sub(source_count as u64) as usize);
+            let mut art = if clip_slices {
+                doc.place_symbol_art_reserving(symbol, &art, *xf, reserve)?
+            } else {
+                let most = doc.symbol_slice_map(symbol, *xf).map_or(0, |m| m.most_placed_unclipped(&art, doc));
+                if !reserve(most) {
+                    return None;
+                }
+                doc.place_symbol_art_unclipped(symbol, &art, *xf)?
+            };
             // The instance draws the definition's root even when the definition is hidden.
             art.visible = true;
             let turn = vectorcraft_doc::orient::placed_turn(n.bbox_angle, *xf);
@@ -75,7 +88,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
     let outline = |n: &Node| {
-        let mut placed = outline_object(doc, n)?;
+        let mut placed = outline_placed(doc, n, crate::bake::clips_slices())?;
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             rebase_materialized_art(&mut placed, origin);
         }

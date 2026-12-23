@@ -11381,8 +11381,8 @@ reopen it. While another document is active, OK closes the dialog without saving
 
 `distorted: true` applies the boundary's object-level shape effects to the repeated content. With the switch off,
 the layout fills the reshaped boundary. The distorted Repeaters of one vector export or print job may generate 4,000,000
-objects together; each pass that flattens transparency for a print job counts its own. A Repeater that does not fit is
-written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
+objects together, with those of the envelopes, blends and repeats whose contents have geometry effects; each pass that
+flattens transparency for a print job counts its own. A Repeater that does not fit is written without the distortion and without geometry effects or color adjustments of its own, and the reply's `warnings`
 says so. Print as Bitmap draws each Repeater with them, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each distorted Repeater that it includes that way, and other files
 hold those in the art of linked placed documents that way, with the same warning. Outside placed documents, the
 art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
@@ -23056,14 +23056,13 @@ fills and strokes. Without Distort Appearance these effects, fills and strokes a
 effects of images and gradient meshes with it on. PNG, JPEG, WebP, GIF, TIFF, BMP, TGA and PSD exports, web exports
 and EPS previews draw the envelope as the canvas does. Legacy version 7 `.ai` files also bend these effects with the
 art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PICT, CMX, DXF, DWG and HP-GL files,
-printing and Flatten Transparency differ from the canvas here: with the option on or off, they apply the geometry
-effects of the contents first and then fit the envelope to the result. There a Transform effect that moves all the
-contents of an envelope made with a mesh or a top object does not move them, because the mesh or the top object's path
-stays where it is. A warp envelope moves with its contents, by the full distance. Three kinds of effects follow the
-canvas in these outputs too, so with Distort Appearance they bend with the art: those inside the art of a symbol
-instance that has no effects of its own, in HP-GL files, Flatten Transparency and output that flattens transparency;
-those in an envelope inside symbol art, in printing that flattens transparency and simulates overprint; and those in
-a linked opacity mask of an object in the envelope, in PDF and SVG files. With Distort Appearance, Distort Linear
+printing and Flatten Transparency also draw envelopes, blends and repeats as the canvas does when their contents have
+geometry effects. They write such an object as a group of the art it draws, also in the editing data of `.ai` files,
+where the reply's `warnings` reports it. The objects made this way in one export, with the copies of distorted
+Repeaters, can number 4,000,000 at most. Past that limit, which is VectorCraft's own, the geometry effects of the
+contents apply first, and the envelope, blend or repeat is then made from the result. An envelope, blend or repeat used
+as a clipping path is always written that way. Separations also print a blend between different spot colors, and a live
+object that holds one, that way, and the steps blend on the plate of each ink. With Distort Appearance, Distort Linear
 Gradients bends linear gradients and Distort Pattern Fills the pattern tiles.
 Type's strokes (its characters' and those on its own appearance) don't bend, with Distort Appearance or without:
 they paint along the bent glyph outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed
