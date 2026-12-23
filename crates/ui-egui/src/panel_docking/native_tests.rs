@@ -1568,6 +1568,35 @@ fn floating_a_panel_closes_the_open_flyout_that_would_hide_its_window() {
     assert!(h.host.borrow().windows[&viewport].visible, "the tools window shows");
 }
 
+/// The options panel of a tool can float already in a window of its own: a double-click on the tool's button closes an
+/// open flyout, which draws above the panel windows, and brings the panel's window forward.
+#[test]
+fn double_clicking_a_tool_brings_its_floating_options_panel_forward() {
+    let (tool, panel) = (vectorcraft_tools::addons::corner_tool::ID, crate::addons::pathtools::ID);
+    let mut h = Harness::new();
+    h.ctx.enable_accesskit();
+    h.app.run("toolbar.addTool", json!({"tool": tool, "slot": 0, "place": "after"})).unwrap();
+    let viewport = h.float(panel);
+    h.host.borrow_mut().focus = ViewportId::ROOT;
+    h.app.run("window.panel", json!({"panel": "color"})).unwrap();
+    h.frames(6);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("color"), "the Color flyout is open");
+    let label = vectorcraft_tools::tool_info(tool).map(|tool| tl!(tool.label));
+    let update = h.main_frame(vec![]).platform_output.accesskit_update.expect("the rail reports its buttons");
+    let bounds = update.nodes.iter().find(|(_, node)| node.toggled().is_some() && node.label() == label).and_then(|(_, node)| node.bounds());
+    let at = bounds.map(|b| pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32)).expect("the tool is on the rail");
+    let raised = h.host.borrow().windows[&viewport].focus_requests;
+    h.frame(vec![Event::PointerMoved(at), button(at, true)]);
+    h.frame(vec![button(at, false)]);
+    h.frame(vec![button(at, true)]);
+    h.frame(vec![button(at, false)]);
+    h.frames(6);
+    assert_eq!(h.app.ui.open_panel, None, "the flyout closed");
+    let host = h.host.borrow();
+    assert!(host.windows[&viewport].visible, "the panel's window shows");
+    assert!(host.windows[&viewport].focus_requests > raised, "the panel's window comes forward");
+}
+
 /// A panel opened from the Window menu floats in an OS window that keeps showing while the art on
 /// the canvas is selected and moved, and the Selection tool's move ends where it is released.
 #[test]

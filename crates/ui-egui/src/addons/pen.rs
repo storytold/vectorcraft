@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use vectorcraft_tools::addons::smart_pen;
 
 use crate::VectorcraftApp;
+use crate::addons::options_focus;
 use crate::menus::cp;
 use crate::panels::empty_state;
 
@@ -47,8 +48,14 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut curved = shown;
     let mut action: Option<(&str, Value)> = None;
     let segments = [Entry::new(false, tl!("Straight")).icon(IconId::new("dc-line")), Entry::new(true, tl!("Curved")).icon(IconId::new("spline"))];
+    let focus = options_focus::take(app, ui, smart_pen::ID);
     crate::panels::section(tl!("Next Segment")).show(ui, |ui, _| {
-        Segmented::new(tl!("Next Segment"), Bind::bound(&mut curved), &segments).show(ui);
+        let segmented = Segmented::new(tl!("Next Segment"), Bind::bound(&mut curved), &segments);
+        let segmented = match focus {
+            Some(focus) => segmented.request_focus(focus),
+            None => segmented,
+        };
+        segmented.show(ui);
     });
     if curved != shown {
         action = Some(("addon.pen.nextSegment", json!({ "curved": curved })));
