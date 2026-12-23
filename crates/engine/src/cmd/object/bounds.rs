@@ -10,7 +10,7 @@ use super::pixelgrid::{aligned_symbols, in_aligned_compound, keep_compound_align
 use super::spans::Spans;
 use super::transform::{
     TRANSFORM_SWITCHES, about, apply_bounds_transform, can_resize_repeater_extent, check_origin, extent_repeaters_in, rebuild_extent_outlines,
-    repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_objects, trial_scaling,
+    repeater_extent, resize_type_area, scaling, scaling_options, transform_node, transforms_objects, transforms_ruler_guides, trial_scaling,
 };
 use super::{
     Affine, Document, EngineError, Node, NodeId, NodeKind, OrientedBox, PathData, Point, Rect, Result, Scaling, Session, Value, Vec2, bad, bool_or,
@@ -103,17 +103,19 @@ fn scale_floors(extent: [f64; 2], strokes: [bool; 2], linked: bool) -> [ScaleFlo
     }
 }
 
-/// `floors`, or with `strokes`, which scale, lower ones for art whose stroke adds `margins` to its sides.
-/// The stroke can supply most of a side, so a size other than 0 can need a scale that leaves little of
-/// the art inside it.
-fn floors_with_strokes(floors: [ScaleFloor; 2], margins: [f64; 2], requested: [f64; 2], strokes: bool) -> [ScaleFloor; 2] {
+/// `floors`, with lower ones for the sides in `lowered`, where a stroke that scales adds `margins`. The
+/// stroke can supply most of a side, so a size other than 0 can need a scale that leaves little of the
+/// art inside it. A side of the art itself (`geometric`) that has a length stays longer than [`FLAT`],
+/// so a smaller size narrows the stroke as far as that allows.
+fn floors_with_strokes(floors: [ScaleFloor; 2], geometric: [f64; 2], margins: [f64; 2], lowered: [bool; 2]) -> [ScaleFloor; 2] {
     std::array::from_fn(|axis| {
         let ScaleFloor { below, least } = floors[axis];
-        if strokes && requested[axis] != 0.0 && margins[axis] > FLAT {
-            ScaleFloor { below: below.min((COLLAPSED / margins[axis]).powi(2)), least }
-        } else {
-            floors[axis]
+        if !lowered[axis] || margins[axis] <= FLAT {
+            return floors[axis];
         }
+        let thin = (COLLAPSED / margins[axis]).powi(2);
+        let unflat = if geometric[axis] > FLAT { (2.0 * FLAT / geometric[axis]).min(1.0) } else { 0.0 };
+        if unflat > thin { ScaleFloor { below: unflat, least: unflat } } else { ScaleFloor { below: below.min(thin), least } }
     })
 }
 
@@ -263,16 +265,6 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
         return Ok(first);
     }
     let page = page_basis(p)?;
-    // The grid keeps the edges of a side 1 pt apart, so a size of 0 leaves a side that short as it is.
-    let sides = [frame.width() - grid_offset[0], frame.height() - grid_offset[1]];
-    let linked = bool_or(p, "proportional", false);
-    let stays = |axis: usize| match p.get(SIDES[axis]).and_then(Value::as_f64) {
-        Some(size) => size == 0.0 && sides[axis] <= 1.0 + 1e-6,
-        None => !linked || sides[axis] <= 1.0 + 1e-6,
-    };
-    if aligned && !given(p, "x") && !given(p, "y") && stays(0) && stays(1) {
-        return Ok(Bounds { xf: Affine::IDENTITY, ..first });
-    }
     let snap_params = bounds_apply_params(s, p, Some(sizing));
     let snapped = |xf, required_partners| {
         if first.anchors {
@@ -281,6 +273,32 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
             snapped_box(s, &snap_params, &first.ids, &paths, xf, page, required_partners)
         }
     };
+    // The grid keeps straight edges apart. When it already holds the art at its least size, a size of 0,
+    // or a page size inside fixed margins, is no edit.
+    let least_asked = |axis: usize| {
+        let (size, now) = (requested[axis], [frame.width(), frame.height()][axis]);
+        !given(p, SIDES[axis]) || size == now || (0.0..=grid_offset[axis].max(0.0)).contains(&size)
+    };
+    let art_alone = !bool_or(p, "copy", false) && st.global_edit.is_none() && (st.selection.guides.is_empty() || !transforms_ruler_guides(p));
+    let moves = given(p, "x") || given(p, "y");
+    if aligned && art_alone && !moves && least_asked(0) && least_asked(1) {
+        let after = if first.anchors {
+            snapped_anchors(s, &snap_params, first.xf, None).map(|(after, _)| after)
+        } else {
+            snapped_art(s, &snap_params, &first.ids, &paths, first.xf, None).map(|(after, _)| after)
+        };
+        let mut offset = None;
+        let same = after.is_some_and(|after| {
+            first.ids.iter().all(|&id| match (st.doc.node(id), after.node(id)) {
+                (Some(was), Some(now)) => same_shape(was, now, &mut offset),
+                _ => false,
+            })
+        });
+        // Without an origin to move toward, the art stays where it is, though the snap could move it.
+        if same && (point_param(p, "origin").is_none() || offset.is_none_or(|by: Vec2| by.hypot() <= COLLAPSED)) {
+            return Ok(Bounds { xf: Affine::IDENTITY, ..first });
+        }
+    }
     let Some(b) = snapped(first.xf, (!aligned).then_some(&aligned_members)) else { return Ok(first) };
     let target = if page { target.map(f64::abs) } else { requested };
     let Some((size, counts)) = rounded_size(p, frame, b, requested, target, grid_offset, page) else { return Ok(first) };
@@ -347,8 +365,41 @@ fn rounded_size(
     (size != [w, h]).then_some((size, counts))
 }
 
+/// Whether `now` has the shape of `was`, moved by the `offset` that every part compared so far moved by.
+/// Art other than paths and their groups is compared by its bounds.
+fn same_shape(was: &Node, now: &Node, offset: &mut Option<Vec2>) -> bool {
+    if let (Some(from), Some(to)) = (was.children(), now.children()) {
+        return matches!(was.kind, NodeKind::Group { .. } | NodeKind::Compound { .. })
+            && from.len() == to.len()
+            && from.iter().zip(to).all(|(was, now)| same_shape(was, now, offset));
+    }
+    let points = |n: &Node| -> Option<Vec<Point>> {
+        match n.path_data() {
+            Some(path) => Some(path.anchors().flat_map(|(_, _, a)| [a.p, a.h_in, a.h_out]).collect()),
+            None => n.geometric_bounds().map(|b| vec![Point::new(b.x0, b.y0), Point::new(b.x1, b.y1)]),
+        }
+    };
+    let (Some(from), Some(to)) = (points(was), points(now)) else { return false };
+    from.len() == to.len()
+        && from.into_iter().zip(to).all(|(was, now)| {
+            let by = now - was;
+            (by - *offset.get_or_insert(by)).hypot() <= COLLAPSED
+        })
+}
+
 /// Measure the selected anchors and whole objects after the edit, pixel snapping and attachment placement.
 fn snapped_anchor_box(s: &Session, p: &Value, xf: Affine, required_partners: Option<&HashSet<NodeId>>) -> Option<Rect> {
+    let (after, selection) = snapped_anchors(s, p, xf, required_partners)?;
+    effects::preview::checked_anchor_bounds_with(&selection, &after, s.bounds_measure()).ok().flatten()
+}
+
+/// The document and selection that [`snapped_anchor_box`] measures.
+fn snapped_anchors(
+    s: &Session,
+    p: &Value,
+    xf: Affine,
+    required_partners: Option<&HashSet<NodeId>>,
+) -> Option<(Arc<Document>, vectorcraft_doc::Selection)> {
     let st = s.doc().ok()?;
     let mut after = st.doc.clone();
     let mut selection = st.selection.clone();
@@ -363,7 +414,7 @@ fn snapped_anchor_box(s: &Session, p: &Value, xf: Affine, required_partners: Opt
     } else if required_partners.is_some() {
         return None;
     }
-    effects::preview::checked_anchor_bounds_with(&selection, &after, s.bounds_measure()).ok().flatten()
+    Some((after, selection))
 }
 
 /// Whether the resized art can snap, and which Global Edit members could snap if reached by the trial.
@@ -492,6 +543,19 @@ fn snapped_box(
     page: bool,
     required_partners: Option<&HashSet<NodeId>>,
 ) -> Option<Rect> {
+    let (after, ids) = snapped_art(s, p, ids, paths, xf, required_partners)?;
+    basis_box(&after, &ids, s.bounds_measure(), page).ok().flatten().map(|b| b.rect)
+}
+
+/// The document that [`snapped_box`] measures and its objects there, which are the copies with `copy`.
+fn snapped_art(
+    s: &Session,
+    p: &Value,
+    ids: &[NodeId],
+    paths: &HashMap<NodeId, Vec<usize>>,
+    xf: Affine,
+    required_partners: Option<&HashSet<NodeId>>,
+) -> Option<(Arc<Document>, Vec<NodeId>)> {
     let st = s.doc().ok()?;
     let sc = trial_scaling(s, p, xf);
     let mut after = st.doc.clone();
@@ -516,7 +580,8 @@ fn snapped_box(
     } else if required_partners.is_some() {
         return None;
     }
-    basis_box(&after, ids, s.bounds_measure(), page).ok().flatten().map(|b| b.rect)
+    let ids = ids.to_vec();
+    Some((after, ids))
 }
 
 /// Transform candidate bounds art, then re-snap any aligned compound paths enclosing it.
@@ -856,7 +921,15 @@ fn fitted_size(
     // The scales that keep a side from collapsing, for a request of 0 or one inside fixed margins.
     let extent = std::array::from_fn(|axis| if stroke_axes[axis] { scaling_margins[axis] } else { geometric_size[axis] });
     let floors = scale_floors(extent, stroke_axes, proportional);
-    let floors = floors_with_strokes(floors, scaling_margins, requested, strokes && !proportional);
+    // The pixel grid would merge edges closer than `COLLAPSED`, so art that snaps keeps its floors.
+    let snaps = || {
+        let with_anchors = st.selection.anchors.keys().copied().filter(|_| anchors.is_some());
+        let (own, partners) = pixel_aligned_art(st, &st.doc.index_paths(ids.iter().copied().chain(with_anchors)));
+        own || !partners.is_empty()
+    };
+    let scales_strokes = strokes && !proportional && how.preview && !snaps();
+    let past_fixed = |axis: usize| requested[axis] < 0.0 || requested[axis] > fixed_margins[axis].max(0.0);
+    let floors = floors_with_strokes(floors, geometric_size, scaling_margins, std::array::from_fn(|axis| scales_strokes && past_fixed(axis)));
     let uniform_scale = |axis: usize| fit_uniform(requested[axis], geometric_size[axis], scaling_margins[axis], fixed_margins[axis], strokes);
     // A stroke can supply all of a line's measured width or height.
     let linked_axis = if proportional {

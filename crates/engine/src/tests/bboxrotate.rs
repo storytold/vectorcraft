@@ -1203,6 +1203,113 @@ fn a_pixel_aligned_width_of_zero_can_be_sized_back() {
     assert!(near_rect(page_bounds(&s), before), "{before:?} to {:?}", page_bounds(&s));
 }
 
+/// Repeating a width that leaves pixel-aligned art as narrow as the grid lets it be adds no undo step: a path with a
+/// step in it stays 2 pt wide, and a square stays 1 pt wide with a stroke that keeps its weight or scales.
+#[test]
+fn a_repeated_least_width_on_the_pixel_grid_changes_nothing() {
+    let stepped = "M100 100 L120 100 L120 110 L110 110 L110 120 L100 120 Z";
+    let square = "M100 100 L120 100 L120 120 L100 120 Z";
+    for (d, preview, strokes, basis, width, want) in [
+        (stepped, false, false, "page", 0, 2.0),
+        (square, true, false, "box", 0, 1.0),
+        (square, true, false, "page", 0, 1.0),
+        (square, true, false, "page", 5, 1.0),
+        (square, true, true, "page", 0, 1.0),
+    ] {
+        let case = format!("{d}, strokes {strokes}, basis {basis}, width {width}");
+        let mut s = session();
+        let id = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+        sel(&mut s, &[id]);
+        s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": preview})).unwrap();
+        s.execute("object.setPixelAligned", &json!({"id": id.0})).unwrap();
+        let params = json!({"width": width, "strokes": strokes, "reference": 0, "basis": basis});
+        s.execute("object.setBounds", &params).unwrap();
+        let (small, depth) = (page_bounds(&s), undo_len(&s));
+        assert!(near(path_width(&s, id), want), "{case}: {:?}", anchors(&s, id));
+        s.execute("object.setBounds", &params).unwrap();
+        assert_eq!((page_bounds(&s), undo_len(&s)), (small, depth), "{case}");
+    }
+}
+
+/// A width of 0 still sizes pixel-aligned art when a wide fixed stroke next to it keeps the selection as wide as it was.
+#[test]
+fn a_width_of_zero_sizes_pixel_aligned_art_inside_a_wide_stroke() {
+    let mut s = session();
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 105, "y1": 100, "x2": 105, "y2": 150})).unwrap());
+    sel(&mut s, &[line]);
+    s.execute("stroke.set", &json!({"weight": 40, "cap": "butt"})).unwrap();
+    let id = rect(&mut s, 100.0, 100.0, 10.0, 50.0);
+    sel(&mut s, &[id]);
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"id": id.0})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    sel(&mut s, &[line, id]);
+    assert!(near(page_bounds(&s).width(), 40.0), "{:?}", page_bounds(&s));
+    s.execute("object.setBounds", &json!({"width": 0, "strokes": false, "basis": "page"})).unwrap();
+    assert!(near(path_width(&s, id), 1.0), "{:?}", anchors(&s, id));
+}
+
+/// The distance along the page between the outermost anchors of path `id`.
+fn path_width(s: &Session, id: NodeId) -> f64 {
+    let xs = || anchors(s, id).into_iter().map(|p| p.x);
+    xs().fold(f64::MIN, f64::max) - xs().fold(f64::MAX, f64::min)
+}
+
+/// A width of 0 about an origin moves pixel-aligned art that is already 1 pt wide toward it.
+#[test]
+fn a_least_width_on_the_pixel_grid_still_moves_toward_an_origin() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 1.0, 50.0);
+    sel(&mut s, &[id]);
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": false})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"id": id.0})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 0, "origin": [0, 100], "strokes": false, "basis": "page"})).unwrap();
+    let b = page_bounds(&s);
+    assert!(b.x0.abs() < 1.0 && near(b.width(), 1.0), "{b:?}");
+}
+
+/// With Use Preview Bounds and strokes that scale, a width near 0 leaves the path inside its stroke a width to scale
+/// back from.
+#[test]
+fn a_tiny_width_with_scaled_strokes_can_be_sized_back() {
+    let mut s = session();
+    let id = rect(&mut s, 100.0, 100.0, 10.0, 50.0);
+    sel(&mut s, &[id]);
+    s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    for width in [0.0001, 20.0] {
+        s.execute("object.setBounds", &json!({"width": width, "strokes": true, "basis": "box"})).unwrap();
+    }
+    assert!(path_width(&s, id) > 1.0, "{:?}", anchors(&s, id));
+}
+
+/// With Use Preview Bounds and strokes that scale, a width too small for a nearly upright line still narrows its
+/// stroke.
+#[test]
+fn a_tiny_width_narrows_the_stroke_of_a_nearly_upright_line() {
+    let mut s = session();
+    let line = id_of(&s.execute("shape.line", &json!({"x1": 100, "y1": 100, "x2": 100.0005, "y2": 200})).unwrap());
+    sel(&mut s, &[line]);
+    s.execute("stroke.set", &json!({"weight": 10, "cap": "butt"})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 0.01, "strokes": true, "basis": "page"})).unwrap();
+    assert!(page_bounds(&s).width() < 0.1, "{:?}", page_bounds(&s));
+}
+
+/// With Use Preview Bounds and strokes that scale, a tiny width leaves pixel-aligned art two edges to scale back from.
+#[test]
+fn a_tiny_width_with_scaled_strokes_keeps_pixel_aligned_edges_apart() {
+    let mut s = session();
+    let id = id_of(&s.execute("path.create", &json!({"d": "M100 100 L110 100 L110 150 L100 150 Z"})).unwrap());
+    sel(&mut s, &[id]);
+    s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+    s.execute("object.setPixelAligned", &json!({"id": id.0})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    s.execute("object.setBounds", &json!({"width": 0.003, "strokes": true, "basis": "page"})).unwrap();
+    assert!(near(path_width(&s, id), 1.0), "{:?}", anchors(&s, id));
+}
+
 /// Anchors selected with Direct Selection keep their arrangement at a width of 0.
 #[test]
 fn selected_anchors_at_a_width_of_zero_can_be_sized_back() {

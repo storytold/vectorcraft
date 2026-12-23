@@ -22312,8 +22312,10 @@ art back; the W and H fields then step up from it. With `proportional`, whicheve
 shorter one is 0.00001 pt long. The same applies to selected anchor points and to a size smaller than fixed preview
 margins, such as those of a stroke that does not scale. A positive size that would leave a side shorter than
 0.000001 pt counts as 0. A size of 0 leaves art that is already this short as it is, without an undo step. Art aligned
-to the pixel grid snaps after it is sized, which keeps its straight edges at least 1 pt apart, and a size of 0 leaves
-a side of 1 pt as it is. A negative size turns the art over. These lengths are VectorCraft's own.
+to the pixel grid snaps after it is sized, which keeps its straight edges at least 1 pt apart. Repeating a size of 0
+for such art changes nothing: it adds no undo step and gives no pixel alignment warning. A negative size turns the
+art over; with Use Preview Bounds, twice any fixed margins are added to its magnitude, so a width of -10 for art with
+a 10 pt stroke that does not scale draws it 30 pt wide. These lengths are VectorCraft's own.
 
 A side with no length, such as the height of a horizontal line, has nothing to scale. A new length for it leaves the
 side as it is, and the reply has a `warning`, which the panels show in the status bar.
