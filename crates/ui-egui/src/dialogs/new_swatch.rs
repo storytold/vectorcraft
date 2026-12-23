@@ -3,7 +3,7 @@
 //! (saved as a tint swatch, "Name 40%") only takes a name. OK runs `swatch.new`.
 //!
 //! Add To My Library also puts the swatch in a library of the Libraries panel, picked in the list below it: an
-//! existing one (the current library first) or a new one. The check box starts off each time the dialog opens. OK
+//! existing one (the current library is picked) or a new one. The check box starts off each time the dialog opens. OK
 //! that can't save the library makes no swatch and leaves the dialog open with the reason.
 //!
 //! Fields: `name`, `type`, `global`, `mode` and `color` as in Swatch Options; a gradient, pattern or tint has
