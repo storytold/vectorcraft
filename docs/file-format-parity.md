@@ -253,7 +253,9 @@ private editing data. VectorCraft:
   kerning, language, scales, solid fills and strokes, capitals and paragraph alignment, indents, spacing, hyphenation options, justification
   options, tab stops and direction; other character
   and paragraph attributes are left out with a warning. Tab leaders, a decimal tab's character other than a period, Single Word Justification,
-  kerning before a line's first character and a language the reader has no number for are among those left out. A font of the text document's font set that is a variable font
+  kerning before a line's first character and a language the reader has no number for are among those left out. Area type with Dynamic Text (Block) is
+  written with its word gap as the word spacing of its paragraphs. A story that the text document has no room for with its manual kerning,
+  language, hyphenation options, justification options and tab stops is written without them, with the warning. A font of the text document's font set that is a variable font
   also names where in its design space the type is set (each `fvar` axis in the font's order, as 16.16 fixed: the named
   instance's setting, or the run's own Variable Font setting) and its version string, so the type doesn't open at the
   font's default instance (#6388); two settings of one font are two fonts of the set. A static font names no design space, and names its version when its PostScript name alone would give the reader another installed copy (another version, or a copy of that name in another family), so the type opens in its own copy again; two such copies are two fonts of the set. When an installed variable font has a named instance of a static font's PostScript name and the type doesn't choose the static font's version, the static font names that instance's setting and the variable font's version (#6756). VectorCraft reopens such type in the variable font, so the save reports it as losing attributes. A version longer than the reader takes (256 bytes) can't pick a copy: type in a copy its name alone doesn't give back is then reported as losing attributes. Each run's baseline direction is written in the form the reader

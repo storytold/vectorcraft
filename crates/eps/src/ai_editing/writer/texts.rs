@@ -15,6 +15,7 @@
 //! center the center of `%AI3_TemplateBox`). The stories carry no composed lines: the app that
 //! opens the file lays them out.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
@@ -32,7 +33,7 @@ use vectorcraft_doc::{
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi (for example underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of a story too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, and type on a path's effect, alignment and spacing and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -43,6 +44,10 @@ const HIDDEN_GLYPHS: [(&str, &str); 7] =
     [(" ", "1"), ("\r", "6"), ("\t", "0"), ("\u{2029}", "5"), ("\u{3}", "5"), ("\u{3000}", "1"), ("\u{ad}", "3")];
 /// Most characters a line of ASCII85 holds.
 const LINE: usize = 100;
+/// Room kept in the text document for the fonts, sheets and settings ([`TextDoc::fits`]): bytes, and
+/// values.
+const RESERVE: usize = 1 << 20;
+const RESERVE_VALUES: usize = 1 << 16;
 
 /// A value of the text document.
 enum V {
@@ -280,9 +285,47 @@ fn within_reader(t: &TextObject, scale: f64) -> bool {
             && o.rows <= max
             && o.columns <= max
     };
-    t.runs.iter().all(|r| char_ok(&r.style))
-        && t.paragraph_styles().iter().all(para_ok)
-        && (!matches!(t.kind, TextKind::Area { .. }) || area_ok(&t.area))
+    t.runs.iter().all(|r| char_ok(&r.style)) && stored_paras(t).iter().all(para_ok) && (!matches!(t.kind, TextKind::Area { .. }) || area_ok(&t.area))
+}
+
+/// The paragraph styles type `t` stores for its paragraphs, in order: the last one is the style of
+/// every paragraph after it too ([`TextObject::para_at`]). One alone when every paragraph is alike.
+fn stored_paras(t: &TextObject) -> &[ParaStyle] {
+    let n = t.paras.len().min(t.paragraph_count());
+    t.paras.get(..n).filter(|p| !p.is_empty()).unwrap_or(std::slice::from_ref(&t.para))
+}
+
+/// Type `t` with the word spacing its layout sets it in as its paragraphs' own, which is Dynamic
+/// Text's word gap for area type with Block on ([`TextObject::layout_justification`]); `t` itself
+/// otherwise. The text document has no key for the setting.
+fn block_spaced(t: &TextObject) -> Cow<'_, TextObject> {
+    if !t.dynamic_text || !matches!(t.kind, TextKind::Area { .. }) {
+        return Cow::Borrowed(t);
+    }
+    let mut spaced = t.clone();
+    for p in spaced.para_styles_mut() {
+        p.justification = t.layout_justification(p);
+    }
+    Cow::Owned(spaced)
+}
+
+/// Type `t` ([`block_spaced`]) without the attributes its story can do without when it has no room
+/// for them: manual kerning other than 0, language, hyphenation options, justification options and
+/// tab stops. Type with Block on keeps its word spacing, which its sizes are fitted with.
+fn without_options(t: &TextObject) -> TextObject {
+    let mut bare = t.clone();
+    for r in &mut bare.runs {
+        r.style.kerning = r.style.kerning.filter(|k| *k == 0.0 && !r.style.optical_kerning);
+        r.style.language = None;
+    }
+    let block = t.dynamic_text && matches!(t.kind, TextKind::Area { .. });
+    for p in bare.para_styles_mut() {
+        p.hyphenation = HyphenationOptions::default();
+        let d = JustificationOptions::default();
+        p.justification = JustificationOptions { word_spacing: if block { p.justification.word_spacing } else { d.word_spacing }, ..d };
+        p.tabs.clear();
+    }
+    bare
 }
 
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
@@ -297,22 +340,26 @@ fn runs_held(t: &TextObject) -> bool {
 /// after another, and their paragraphs' attributes, a paragraph split between two frames once (a
 /// frame whose text before it doesn't end with a paragraph break continues that paragraph), and
 /// whether a paragraph split between two frames has other attributes in the second (left out:
-/// the story keeps the first's).
+/// the story keeps the first's). Each frame's text has the word spacing its layout sets it in
+/// ([`block_spaced`]).
 fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
+    let spaced: Vec<Cow<TextObject>> = texts.iter().map(|t| block_spaced(t)).collect();
+    let texts: &[&TextObject] = &spaced.iter().map(AsRef::as_ref).collect::<Vec<_>>();
     let mut whole = (*texts.first()?).clone();
+    whole.dynamic_text = texts.iter().any(|t| t.dynamic_text);
     whole.runs.clear();
-    let mut last: Option<ParaStyle> = None;
+    let mut last: Option<&ParaStyle> = None;
     let mut differs = false;
     // Whether the story so far has text, and ends with a paragraph break.
     let (mut started, mut ended) = (false, false);
     for t in texts.iter().filter(|t| t.runs.iter().any(|r| !r.text.is_empty())) {
         let continues = started && !ended;
         (started, ended) = (true, t.plain_text().ends_with('\n'));
-        let own = t.paragraph_styles();
-        if continues && own.first() != last.as_ref() {
+        let own = stored_paras(t);
+        if continues && own.first() != last {
             differs = true;
         }
-        last = own.last().cloned();
+        last = own.last();
         whole.runs.extend(t.runs.iter().filter(|r| !r.text.is_empty()).cloned());
     }
     if whole.runs.is_empty() {
@@ -561,11 +608,18 @@ fn justification_held(j: &JustificationOptions) -> bool {
 /// unit of the text document): those at a position it reads, sorted, one at a place, without leaders,
 /// decimal stops aligned on a period, at most [`crate::import::MAX_TABS`].
 fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
+    #[cfg(test)]
+    TAB_LISTS.set(TAB_LISTS.get() + 1);
     let mut held: Vec<TabStop> = tabs
         .iter()
         .filter(|t| (0.0..=crate::import::MAX_TAB_POSITION).contains(&eight_decimals(t.position / scale)))
         // A stop of another alignment doesn't use its character.
-        .map(|t| TabStop { leader: String::new(), align_on: if t.align == TabAlign::Decimal { '.' } else { t.align_on }, ..t.clone() })
+        .map(|t| TabStop {
+            position: t.position,
+            align: t.align,
+            leader: String::new(),
+            align_on: if t.align == TabAlign::Decimal { '.' } else { t.align_on },
+        })
         .collect();
     held.sort_by(|a, b| a.position.total_cmp(&b.position));
     held.dedup_by(|a, b| (a.position - b.position).abs() / scale < 1e-6);
@@ -573,9 +627,31 @@ fn held_tabs(tabs: &[TabStop], scale: f64) -> Vec<TabStop> {
     held
 }
 
+/// The tab stops ([`held_tabs`]) of each paragraph style type `t` stores ([`stored_paras`]), and how
+/// many stops its paragraphs have in all. `None` when they are more than `room`: the styles after the
+/// one that passes it are not looked at.
+fn story_tabs(t: &TextObject, scale: f64, room: usize) -> Option<(Vec<Vec<TabStop>>, usize)> {
+    let stored = stored_paras(t);
+    // The paragraphs in the last style stored.
+    let last = t.paragraph_count() - (stored.len() - 1);
+    let mut count = 0usize;
+    let mut held = vec![];
+    for (i, p) in stored.iter().enumerate() {
+        let tabs = held_tabs(&p.tabs, scale);
+        let paragraphs = if i + 1 == stored.len() { last } else { 1 };
+        count = count.saturating_add(tabs.len().saturating_mul(paragraphs));
+        if count > room {
+            return None;
+        }
+        held.push(tabs);
+    }
+    Some((held, count))
+}
+
 /// Has type `t` attributes the text document leaves out ([`TYPE_ATTRIBUTES`])? `fonts` holds the
 /// fonts already resolved; `scripts` are the proportions the text settings hold.
 fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Option<String>>, scripts: Scripts) -> bool {
+    let t = &*block_spaced(t);
     // Is paint `p` held with its swatch link, by an art style ([`TextDoc::link`])?
     let linked = |p: &Paint| link_key(p).is_some_and(|k| matches!(links.get(&k), Some(Some(_))));
     // A run's style as the text document holds it: every other attribute at its default. A color
@@ -649,16 +725,18 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
         s != held_char(&s) || lab(&s.fill) || lab(&s.stroke) || !fonts.kept(&s)
     };
     let scale = story_scale(t);
-    // A paragraph's style as the text document holds it, and its text: aligned to the start of
-    // its direction (Auto) without a direction of its own, it comes back aligned left, which
-    // differs when its first strong letter is right-to-left.
-    let para_lost = |(p, text): (&ParaStyle, &str)| {
-        let rtl_letter = text.chars().find_map(strong_direction) == Some(true);
-        if p.justify == Justify::Auto && p.direction.is_none() && rtl_letter {
-            return true;
-        }
-        let hangul =
-            text.chars().any(|c| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}' | '\u{FFA0}'..='\u{FFDC}'));
+    // What a paragraph loses by its text: aligned to the start of its direction (Auto) without a
+    // direction of its own, it comes back aligned left, which differs when its first strong letter
+    // is right-to-left. The text document has no Korean Line Break Anywhere: it reads back off,
+    // which changes only the lines of a paragraph with Hangul in it.
+    let text_lost = |(i, text): (usize, &str)| {
+        let p = t.para_at(i);
+        let hangul = |c| matches!(c, '\u{1100}'..='\u{11FF}' | '\u{3130}'..='\u{318F}' | '\u{A960}'..='\u{A97F}' | '\u{AC00}'..='\u{D7FF}' | '\u{FFA0}'..='\u{FFDC}');
+        (p.justify == Justify::Auto && p.direction.is_none() && text.chars().find_map(strong_direction) == Some(true))
+            || (p.korean_line_break_anywhere && text.chars().any(hangul))
+    };
+    // Does paragraph style `p`, whatever its text, differ from what the text document holds of it?
+    let para_lost = |p: &ParaStyle| {
         let held = ParaStyle {
             justify: p.justify,
             left_indent: p.left_indent,
@@ -678,9 +756,8 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
             kinsoku_type: p.kinsoku_type,
             burasagari: p.burasagari,
             bunri_kinshi: p.bunri_kinshi,
-            // The text document has no Korean Line Break Anywhere: it reads back off, which
-            // changes only the lines of a paragraph with Hangul in it.
-            korean_line_break_anywhere: p.korean_line_break_anywhere && !hangul,
+            // Lost only by a paragraph with Hangul in it (`text_lost`).
+            korean_line_break_anywhere: p.korean_line_break_anywhere,
             ..ParaStyle::default()
         };
         *p != held
@@ -689,7 +766,8 @@ fn loses(t: &TextObject, fonts: &mut ResolvedFonts, links: &HashMap<LinkKey, Opt
     let text = t.plain_text();
     t.runs.iter().any(|r| run_lost(&r.style))
         || kerning_past_reader(&t.runs)
-        || t.paragraph_styles().iter().zip(text.split('\n')).any(para_lost)
+        || stored_paras(t).iter().any(para_lost)
+        || text.split('\n').enumerate().any(text_lost)
         || t.optical_margin
         || t.system_layout
         || !t.fractional_widths
@@ -906,6 +984,8 @@ thread_local! {
     pub(in crate::ai_editing) static RESOLVE_EACH_RUN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many times [`ResolvedFonts`] has resolved a font record or checked a font on this thread.
     pub(in crate::ai_editing) static FONT_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many lists of tab stops [`held_tabs`] has gone through on this thread.
+    static TAB_LISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl ResolvedFonts {
@@ -1024,7 +1104,8 @@ pub(in crate::ai_editing) struct TextDoc {
     /// The threads (by their first frame) already planned.
     planned: HashSet<NodeId>,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
-    /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]).
+    /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
+    /// options ([`without_options`]).
     lost: bool,
     /// The tab stops of the stories written.
     tab_stops: usize,
@@ -1232,8 +1313,9 @@ impl TextDoc {
         dict(d)
     }
 
-    /// The paragraph attributes of `p` at `scale`, as the reader's `Texts::para` reads them.
-    fn para_features(p: &ParaStyle, scale: f64) -> V {
+    /// The paragraph attributes of `p` at `scale`, with the tab stops `tabs` ([`held_tabs`]), as the
+    /// reader's `Texts::para` reads them.
+    fn para_features(p: &ParaStyle, tabs: &[TabStop], scale: f64) -> V {
         let rtl = p.direction == Some(ParaDirection::RightToLeft);
         // A right-to-left paragraph's left and right alignments are each other's.
         let justify = match p.justify {
@@ -1313,7 +1395,7 @@ impl TextDoc {
             ),
         ]);
         // The tab stops, each its position and alignment.
-        let stops: Vec<V> = held_tabs(&p.tabs, scale)
+        let stops: Vec<V> = tabs
             .iter()
             .map(|t| {
                 let align = match t.align {
@@ -1366,16 +1448,20 @@ impl TextDoc {
                 char_runs.push((features, 1));
             }
         }
-        let stops: usize = (0..text.matches('\r').count()).map(|i| held_tabs(&t.para_at(i).tabs, scale).len()).sum();
-        let keeps_stops = self.tab_stops + stops <= MAX_DOC_TABS;
-        if keeps_stops {
-            self.tab_stops += stops;
-        } else {
-            self.lost = true;
-        }
-        let features = |i: usize| match t.para_at(i) {
-            p if keeps_stops => Self::para_features(p, scale),
-            p => Self::para_features(&ParaStyle { tabs: vec![], ..p.clone() }, scale),
+        // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any.
+        let tabs = match story_tabs(t, scale, MAX_DOC_TABS.saturating_sub(self.tab_stops)) {
+            Some((tabs, stops)) => {
+                self.tab_stops += stops;
+                tabs
+            }
+            None => {
+                self.lost = true;
+                vec![]
+            }
+        };
+        let features = |i: usize| {
+            let tabs = tabs.get(i).or(tabs.last()).map(Vec::as_slice).unwrap_or_default();
+            Self::para_features(t.para_at(i), tabs, scale)
         };
         let paras: Vec<(V, usize)> = text.split_inclusive('\r').enumerate().map(|(i, p)| (features(i), p.chars().count())).collect();
         let run = |features: V, n: usize, para: bool| {
@@ -1510,13 +1596,34 @@ impl TextDoc {
     /// text document's lengths with the art. Type that is scaled has its scale taken out of its
     /// frame's matrix, or put into its frame or path, and put into its lengths.
     pub(in crate::ai_editing) fn add(&mut self, t: &TextObject, canvas: Affine) -> Option<usize> {
-        let mark = self.mark();
-        if !self.room(t, 1) {
+        self.place(&block_spaced(t), &[t], canvas, story_scale(t))
+    }
+
+    /// The story of `whole`, whose lengths are at `scale`, with the frames of `texts` it flows
+    /// through; its index. A story the text document has no room for is written without the
+    /// attributes it can do without ([`without_options`]), which [`Self::take_lost`] reports. `None`
+    /// when there is no room for that either.
+    fn place(&mut self, whole: &TextObject, texts: &[&TextObject], canvas: Affine, scale: f64) -> Option<usize> {
+        if let Some(story) = self.place_as(whole, texts, canvas, scale) {
+            return Some(story);
+        }
+        let bare = without_options(whole);
+        if bare == *whole {
             return None;
         }
-        let scale = story_scale(t);
-        let frame = self.frame(t, canvas, scale);
-        let story = self.story(t, &[frame], scale);
+        let story = self.place_as(&bare, texts, canvas, scale)?;
+        self.lost = true;
+        Some(story)
+    }
+
+    /// [`Self::place`] with every attribute of `whole` the text document holds, or `None`.
+    fn place_as(&mut self, whole: &TextObject, texts: &[&TextObject], canvas: Affine, scale: f64) -> Option<usize> {
+        let mark = self.mark();
+        if !self.room(whole, texts.len()) {
+            return None;
+        }
+        let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
+        let story = self.story(whole, &frames, scale);
         self.fits(mark).then_some(story)
     }
 
@@ -1530,9 +1637,6 @@ impl TextDoc {
     /// reader reads of it (its ASCII85, a quarter of the bytes it decodes, with room for the
     /// resources and settings); when they don't, they are taken out again.
     fn fits(&mut self, (frames, stories, bytes, text, fonts_before, tab_stops): (usize, usize, usize, usize, usize, usize)) -> bool {
-        // Room for the fonts, sheets and settings: bytes, and values.
-        const RESERVE: usize = 1 << 20;
-        const RESERVE_VALUES: usize = 1 << 16;
         let (mut added, mut values) = (0, 0);
         for v in self.frames.iter().skip(frames).chain(self.stories.iter().skip(stories)) {
             let mut out = vec![];
@@ -1609,19 +1713,13 @@ impl TextDoc {
                 let texts: Vec<&TextObject> =
                     members.iter().filter_map(|n| if let NodeKind::Text(t) = &n.kind { Some(t.as_ref()) } else { None }).collect();
                 let (whole, split_differs) = joined(&texts)?;
-                let mark = self.mark();
-                if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) || !self.room(&whole, texts.len()) {
+                if !whole.runs.iter().any(|r| r.text.chars().any(|c| !c.is_whitespace())) {
                     return None;
                 }
-                let lost = split_differs
+                let story = self.place(&whole, &texts, canvas, scale)?;
+                self.lost |= split_differs
                     || kerning_past_reader(&whole.runs)
                     || texts.iter().any(|t| loses(t, &mut self.resolved, &self.links, self.scripts));
-                let frames: Vec<usize> = texts.iter().map(|t| self.frame(t, canvas, scale)).collect();
-                let story = self.story(&whole, &frames, scale);
-                if !self.fits(mark) {
-                    return None;
-                }
-                self.lost |= lost;
                 for (k, i) in thread.iter().enumerate() {
                     self.threaded.insert(*i, (story, k));
                 }
@@ -1650,7 +1748,7 @@ impl TextDoc {
     }
 
     /// Whether a thread written since the last call has attributes the text document leaves out, or a
-    /// story its tab stops.
+    /// story its tab stops or its options.
     pub(in crate::ai_editing) fn take_lost(&mut self) -> bool {
         std::mem::take(&mut self.lost)
     }
@@ -1740,7 +1838,7 @@ impl TextDoc {
 
     /// The paragraph attributes stories start from.
     fn normal_para() -> V {
-        Self::para_features(&ParaStyle::default(), 1.0)
+        Self::para_features(&ParaStyle::default(), &[], 1.0)
     }
 
     fn objects(&self, doc: &Document) -> V {
@@ -1955,5 +2053,138 @@ mod tests {
             w.stories[0].write(&mut story);
             assert_eq!(String::from_utf8_lossy(&story).contains(" /30 "), !lost, "{before} stops before the thread");
         }
+    }
+
+    /// Story `i` of `w` as the text document holds it.
+    fn story_text(w: &TextDoc, i: usize) -> String {
+        let mut out = vec![];
+        w.stories[i].write(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// The stops of a paragraph style are looked at once for all the paragraphs that share it, and
+    /// not at all past the paragraph that passes the most a document holds ([`MAX_DOC_TABS`]).
+    #[test]
+    fn tab_stops_are_looked_at_once_a_style_and_only_up_to_the_documents_most() {
+        use crate::import::MAX_TABS;
+        let stops = |n: usize| (0..n).map(|i| TabStop { position: i as f64, align: TabAlign::Left, leader: String::new(), align_on: '.' }).collect();
+        let lines = |n: usize| TextObject::point(Point::ZERO, &vec!["a"; n].join("\n"), CharStyle::default());
+        // Whether the story loses its stops, the stops the document then has, and the lists looked at.
+        let written = |t: &TextObject| {
+            let mut w = TextDoc::default();
+            TAB_LISTS.set(0);
+            assert_eq!(w.add(t, Affine::IDENTITY), Some(0));
+            let looked_at = TAB_LISTS.get();
+            let lost = w.take_lost();
+            assert_eq!(story_text(&w, 0).contains(" /30 "), !lost);
+            (lost, w.tab_stops, looked_at)
+        };
+        let mut shared = lines(1000);
+        shared.set_all_paras(ParaStyle { tabs: stops(3), ..ParaStyle::default() });
+        assert_eq!(written(&shared), (false, 3000, 1));
+        TAB_LISTS.set(0);
+        assert_eq!((TextDoc::default().loses(&shared), TAB_LISTS.get()), (false, 1));
+        shared.set_all_paras(ParaStyle { tabs: stops(MAX_TABS), ..ParaStyle::default() });
+        assert_eq!(written(&shared), (true, 0, 1));
+        // Each paragraph in a style of its own.
+        let mut own = lines(MAX_DOC_TABS / MAX_TABS + 50);
+        let styles = (0..own.paragraph_count()).map(|i| ParaStyle { tabs: stops(MAX_TABS), space_after: i as f64, ..ParaStyle::default() });
+        own.set_paragraph_styles(styles.collect());
+        assert_eq!(written(&own), (true, 0, MAX_DOC_TABS / MAX_TABS + 1));
+    }
+
+    /// A story the text document has no room for with its kerning, language, tab stops, hyphenation
+    /// and justification options is written without them and reported, in one object and in a
+    /// thread; one that just fits keeps them, and one that doesn't fit without them isn't written.
+    #[test]
+    fn a_story_without_room_for_its_options_is_written_without_them() {
+        let para = ParaStyle {
+            tabs: vec![TabStop { position: 30.0, align: TabAlign::Right, leader: String::new(), align_on: '.' }],
+            hyphenation: HyphenationOptions { hyphen_limit: 2, ..HyphenationOptions::default() },
+            justification: JustificationOptions { auto_leading: 150.0, ..JustificationOptions::default() },
+            ..ParaStyle::default()
+        };
+        let kerned = CharStyle { kerning: Some(-40.0), language: Some("fr".into()), ..CharStyle::default() };
+        let runs = vec![TextRun::new("AV\tb", kerned), TextRun::new("c", CharStyle { kerning: Some(0.0), ..CharStyle::default() })];
+        let with_room = |room: usize| TextDoc { doc_values: crate::import::MAX_TEXT_VALUES - RESERVE_VALUES - room, ..TextDoc::default() };
+        let frames = [area(0.0, runs.clone(), para.clone()), area(100.0, runs, para)];
+        let bare = frames.each_ref().map(without_options);
+        assert!(!TextDoc::default().loses(&frames[0]), "the text document holds the options");
+        for thread in [false, true] {
+            let label = if thread { "a thread" } else { "one object" };
+            // Whether the first of `frames`, or the thread of both, is written.
+            let write = |w: &mut TextDoc, frames: &[TextObject; 2]| {
+                if !thread {
+                    return w.add(&frames[0], Affine::IDENTITY).is_some();
+                }
+                let (doc, ids) = threaded(frames.to_vec());
+                w.thread(&doc, &ids, ids[0], Affine::IDENTITY, &|_| true, &HashSet::new()).is_some()
+            };
+            let alone = |frames: &[TextObject; 2]| {
+                let mut w = TextDoc::default();
+                assert!(write(&mut w, frames), "{label}");
+                (w.doc_values, story_text(&w, 0))
+            };
+            let ((full, whole_story), (least, bare_story)) = (alone(&frames), alone(&bare));
+            assert!(least < full, "{label}: {least} {full}");
+            for (key, held) in [(" /8 <<", true), (" /38 ", true), (" /13 2", true), (" /17 [", true), (" /30 ", true), (" /11 0", false)] {
+                assert!(whole_story.contains(key), "{label}: {key} {whole_story}");
+                assert_eq!(bare_story.contains(key), !held, "{label}: {key} {bare_story}");
+            }
+            for (room, lost, story) in [(full, false, &whole_story), (full - 1, true, &bare_story), (least, true, &bare_story)] {
+                let mut w = with_room(room);
+                assert!(write(&mut w, &frames), "{label}: room for {room}");
+                assert_eq!((w.take_lost(), &story_text(&w, 0)), (lost, story), "{label}: room for {room}");
+                assert_eq!((w.stories.len(), w.tab_stops > 0), (1, !lost), "{label}: room for {room}");
+            }
+            let mut w = with_room(least - 1);
+            assert!(!write(&mut w, &frames), "{label}: no room");
+            assert_eq!((w.take_lost(), w.stories.len(), w.frames.len(), w.tab_stops, w.text_bytes), (false, 0, 0, 0, 0), "{label}: no room");
+        }
+    }
+
+    /// The frames of a thread with Dynamic Text (Block) on are written with their word gaps as the
+    /// word spacing of their paragraphs. A paragraph split between two frames of different gaps keeps
+    /// the first's, which is reported.
+    #[test]
+    fn a_threads_block_frames_are_written_with_their_word_gaps() {
+        let block = |x: f64, text: &str, word_gap: f64| {
+            let mut t = area(x, vec![TextRun::new(text, CharStyle::default())], ParaStyle::default());
+            (t.dynamic_text, t.area.word_gap) = (true, word_gap);
+            t
+        };
+        for (first, lost, spacings) in [("One two\n", false, ["[ 0.8 2.0 2.0 ]", "[ 0.8 3.0 3.0 ]"]), ("One two ", true, ["[ 0.8 2.0 2.0 ]"; 2])] {
+            let (doc, ids) = threaded(vec![block(0.0, first, 200.0), block(100.0, "three four", 300.0)]);
+            let mut w = TextDoc::default();
+            assert_eq!(write_thread(&mut w, &doc, &ids), lost, "{first:?}");
+            let story = story_text(&w, 0);
+            let written: Vec<&str> = story.split(" /17 ").skip(1).filter_map(|s| s.split_inclusive(']').next()).collect();
+            let want = if lost { &spacings[..1] } else { &spacings[..] };
+            assert_eq!(written, want, "{first:?}: {story}");
+        }
+    }
+
+    /// Area type with Dynamic Text (Block) on that the text document has no room for with its
+    /// kerning keeps its word gap, which its sizes are fitted with; when there is no room for the gap
+    /// either, it isn't written.
+    #[test]
+    fn block_type_without_room_for_its_options_keeps_its_word_gap() {
+        let mut t = area(0.0, vec![TextRun::new("One two", CharStyle { kerning: Some(-40.0), ..CharStyle::default() })], ParaStyle::default());
+        (t.dynamic_text, t.area.word_gap) = (true, 50.0);
+        let values = |t: &TextObject| {
+            let mut w = TextDoc::default();
+            assert_eq!(w.add(t, Affine::IDENTITY), Some(0));
+            w.doc_values
+        };
+        let mut plain = t.clone();
+        plain.runs[0].style.kerning = None;
+        let (full, least) = (values(&t), values(&plain));
+        let with_room = |room: usize| TextDoc { doc_values: crate::import::MAX_TEXT_VALUES - RESERVE_VALUES - room, ..TextDoc::default() };
+        let mut w = with_room(full - 1);
+        assert_eq!((w.add(&t, Affine::IDENTITY), w.take_lost()), (Some(0), true));
+        let story = story_text(&w, 0);
+        assert!(story.contains(" /17 [ 0.5 0.5 1.33 ]") && !story.contains(" /8 <<"), "{story}");
+        assert_eq!(with_room(least - 1).add(&t, Affine::IDENTITY), None);
+        assert_eq!(with_room(least - 1).add(&plain, Affine::IDENTITY), None);
     }
 }

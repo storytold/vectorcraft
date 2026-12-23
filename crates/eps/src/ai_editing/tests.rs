@@ -6851,6 +6851,9 @@ fn tab_stops_past_a_documents_limit_are_reported() {
     let after = text_node(&mut doc, tabbed(1, 1));
     doc.insert(Some(layer), usize::MAX, after).unwrap();
     assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::TYPE_ATTRIBUTES]);
+    // The warning lists tab stops as kept, and those past the limit as left out.
+    let (kept, left_out) = writer::TYPE_ATTRIBUTES.split_once("and values of these past the limits of the editing data").unwrap();
+    assert!(kept.contains("tab stops") && left_out.contains("too many tab stops"), "{}", writer::TYPE_ATTRIBUTES);
     let back = read_back(&doc);
     let mut stops: Vec<usize> = back.layers[0]
         .children()
@@ -7993,6 +7996,34 @@ fn dynamic_text_is_written_at_its_drawn_sizes() {
     doc.insert(Some(layer), usize::MAX, node).unwrap();
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::TYPE) && out.warnings.iter().any(|w| w == writer::DYNAMIC_TEXT), "{:?}", out.warnings);
+}
+
+/// Area type with Dynamic Text (Block) on comes back with the word spacing it is drawn with, its
+/// word gap, in place of its paragraphs' own, so its characters stay where they were. Only the
+/// setting is reported.
+#[test]
+fn the_word_gap_of_block_type_comes_back_as_its_word_spacing() {
+    use vectorcraft_doc::{JustificationOptions, ParaStyle, TextKind, TextObject};
+    let spaced = |word_spacing: [f64; 3]| ParaStyle {
+        justification: JustificationOptions { word_spacing, letter_spacing: [0.0, 5.0, 10.0], ..JustificationOptions::default() },
+        ..ParaStyle::default()
+    };
+    let mut t = TextObject::point(craft_geom::Point::ZERO, "One two\nthree four", style(12.0, Color::BLACK));
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 280.0, 180.0)) };
+    t.xf = Affine::IDENTITY;
+    t.set_paragraph_styles(vec![spaced([80.0, 100.0, 133.0]), spaced([260.0, 270.0, 280.0])]);
+    (t.dynamic_text, t.area.word_gap) = (true, 250.0);
+    let doc = one_text(t.clone());
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::DYNAMIC_TEXT]);
+    let back = only_text(&read_back(&doc));
+    assert!(!back.dynamic_text);
+    let spacings: Vec<_> = back.paragraph_styles().into_iter().map(|p| p.justification).collect();
+    assert_eq!(spacings, [spaced([80.0, 250.0, 250.0]), spaced([250.0, 250.0, 280.0])].map(|p| p.justification));
+    let steps = |t: &TextObject| {
+        let glyphs = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs;
+        glyphs.iter().map(|g| r3(g.origin.x - glyphs[0].origin.x)).collect::<Vec<_>>()
+    };
+    assert_eq!(steps(&back), steps(&t));
 }
 
 /// See-through type with the knockout shape flag comes back with the flag and writes no warning.
