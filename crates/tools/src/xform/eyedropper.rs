@@ -13,8 +13,9 @@
 //! placed document (a linked PDF page) samples the color its art shows there, the pixels of an
 //! image on the page included.
 //!
-//! A click that hits no visible art samples the artboard's paper color, as the canvas shows it,
-//! when it is inside an artboard (`paint.sampleColor`). That includes a gap inside a layer's
+//! A click that hits no visible art samples the artboard's paper color, as the canvas draws it,
+//! when it is inside an artboard (`paint.sampleColor`). A drop shadow or another live effect
+//! outside its object is not hit, so the paper under it is sampled. That includes a gap inside a layer's
 //! bounding box and a transparent part of an image or a placed document. An armed pick (a gradient
 //! stop, say) still waits for an object, Alt has nothing to paint onto, picked mesh points keep
 //! their fills, and a click on the transparency grid or outside every artboard does nothing.
@@ -82,6 +83,8 @@ pub struct EyedropperTool {
     mesh_points: MeshPointSelection,
     /// The points `meshPoints` was given, in its order; those in [`Self::mesh_points`] are still picked.
     given_mesh_points: Vec<(NodeId, usize)>,
+    /// A click where no art shows does nothing ([`Self::art_only`]).
+    art_only: bool,
 }
 
 /// The point of each of `points` that a selected, editable gradient mesh in `cx` has.
@@ -507,9 +510,11 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
             continue;
         }
         // Image and placement sampling report known empty pixels separately. Other kinds
-        // can miss for reasons other than transparency, including an unsupported paint, and so can
-        // an image or a placement with paints or effects of its own, which are not sampled.
-        if !matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) || paints_besides_contents(n) {
+        // can miss for reasons other than transparency, including an unsupported paint. The fills
+        // and strokes of an image, a placement or a container that holds one are not sampled and
+        // may paint there. Live effects outside the art are passed over, as hit tests pass over them.
+        let painted = |id: &NodeId| doc.node(*id).is_some_and(has_visible_paint);
+        if !matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) || has_visible_paint(n) || h.ancestry.iter().any(painted) {
             s.coverage_unknown = true;
         }
         if !passed.insert(id) {
@@ -518,10 +523,9 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
     }
 }
 
-/// Can image or placement `n` paint where its own pixels or art are empty: has it a visible fill or
-/// stroke, or a live effect (a drop shadow)?
-fn paints_besides_contents(n: &Node) -> bool {
-    n.appearance.effects.iter().any(|effect| effect.visible) || n.appearance.items.iter().any(|item| item.visible() && !item.paint().is_none())
+/// Has the appearance of `n` a visible fill or stroke that paints?
+fn has_visible_paint(n: &Node) -> bool {
+    n.appearance.items.iter().any(|item| item.visible() && item.opacity() > 0.0 && !item.paint().is_none())
 }
 
 /// Path paint opacity is composited for both native and placed art. Each layer retains
@@ -1317,6 +1321,12 @@ impl Click {
 }
 
 impl EyedropperTool {
+    /// An Eyedropper that samples art and never the artboard's paper, for the Live Paint Selection
+    /// tool's Alt-click.
+    pub(crate) fn art_only() -> Self {
+        Self { art_only: true, ..Self::default() }
+    }
+
     /// Is a gradient stop, freeform point, Brush Key Color or Image Trace Ignore Color pick armed?
     fn picking(&self) -> bool {
         self.stop.is_some() || self.point.is_some() || self.brush_key_color || self.image_trace_ignore_color.is_some()
@@ -1324,10 +1334,11 @@ impl EyedropperTool {
 
     /// A click at `p`, where no art shows, as a sample of the paper the canvas shows there: the
     /// topmost artboard's color over the paper color, the paper alone with the artboards hidden, or
-    /// white in Outline view. None for an armed pick, with Alt, with picked mesh points taking the
-    /// samples, on the transparency grid and outside every artboard.
+    /// white in Outline view. None for a tool that samples art only, for an armed pick, with Alt,
+    /// with picked mesh points taking the samples, on the transparency grid and outside every
+    /// artboard.
     fn artboard_paper(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Click> {
-        if self.picking() || mods.alt || (cx.fill_active && !picked_meshes(cx, &self.mesh_points).is_empty()) {
+        if self.art_only || self.picking() || mods.alt || (cx.fill_active && !picked_meshes(cx, &self.mesh_points).is_empty()) {
             return None;
         }
         let board = cx.doc.artboards.iter().rev().find(|board| board.rect.contains(p))?;
@@ -2805,11 +2816,11 @@ mod tests {
     }
 
     /// A click on a transparent pixel of an image samples the paper that shows through it, but not
-    /// where the image has a fill or an effect of its own that may paint there, nor where its
-    /// pixels can't be read.
+    /// where a fill of the image or of its group may paint there, nor where its pixels can't be
+    /// read.
     #[test]
     fn a_transparent_image_pixel_samples_the_artboard_that_shows_through() {
-        use vectorcraft_doc::{Appearance, Effect, ImageObject};
+        use vectorcraft_doc::{Appearance, ImageObject};
         let mut doc = Document::new(500.0, 500.0);
         let paper = Color::rgb8(35, 166, 80);
         doc.artboards[0].color = Some(paper);
@@ -2835,10 +2846,13 @@ mod tests {
         let mut filled = doc.clone();
         filled.node_mut(id).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         assert!(sampled(&filled).is_empty(), "the image's own fill shows there, not the paper");
-        let mut shadowed = doc.clone();
-        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 0, "blur": 0}), visible: true };
-        shadowed.node_mut(id).unwrap().appearance.effects.push(shadow);
-        assert!(sampled(&shadowed).is_empty(), "a drop shadow may show there");
+        let mut grouped = Document::new(500.0, 500.0);
+        grouped.images = doc.images.clone();
+        let art = Arc::new(doc.node(id).unwrap().clone());
+        let mut group = Node::group(NodeId(1_000), vec![art]);
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        grouped.insert(Some(grouped.layers[0].id), 0, group).unwrap();
+        assert!(sampled(&grouped).is_empty(), "the group's fill shows there, not the paper");
         doc.images.insert("clear".into(), ImageBlob::png(b"not an image".to_vec()));
         assert!(sampled(&doc).is_empty(), "unreadable pixels cannot prove the paper is visible");
     }

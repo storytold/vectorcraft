@@ -11791,7 +11791,8 @@ its file's art there, an image on the page giving its own pixel, or the saved pr
 be read. A click where no art shows, inside an artboard, samples the paper color the canvas shows there through the same
 command: the artboard's color, multiplied with the simulated paper color when Simulate Colored Paper is on; the simulated
 paper color, or white, with the artboards hidden; and white in Outline view. A transparent part of an image or a placed
-document with no fill, stroke or effect of its own counts as no art. The click does nothing on the transparency grid,
+document counts as no art, unless it or a container of it has a fill or stroke. What a live effect such as a drop shadow
+draws outside its object is not sampled: the click takes the art or paper under it. The click does nothing on the transparency grid,
 outside every artboard, with Alt, while a pick is armed (`stop`, `freeformPoint` or `brushKeyColor`), or for a fill while
 gradient mesh points are picked. The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
 Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
