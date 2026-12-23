@@ -1842,7 +1842,7 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
     let mut baked = false;
     n.walk(&mut |c| baked |= matches!(&c.kind, NodeKind::Envelope { options, .. } if options.distort_appearance));
     let mut reach = if culls { placed_type_reach(symbols, n) } else { 0.0 };
-    n.walk_art(&mut |c| {
+    walk_shown_art(n, culls, &mut |c| {
         let own = match painted_cull_bounds(symbols, c) {
             Some(b) => match (b, c.visual_bounds_with(symbols)) {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
@@ -1855,6 +1855,26 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: Ty
     let steps = if culls { 0.0 } else { blend_steps_reach(symbols, n, type_art) };
     let region = if type_art == TypeArt::Bent { 0.0 } else { reshaped_region_reach(symbols, n) };
     reach.max(steps).max(region).max(member_effects_reach(symbols, n, culls, type_art))
+}
+
+/// Visits `n` and the source art in it whose paint can show. Unless `culls`, that leaves out the
+/// sources of a clipped Repeater, whose boundary holds what they paint, and the members under the
+/// clipping path of a clip group or clipping layer, which hides what they paint past it.
+fn walk_shown_art(n: &Node, culls: bool, f: &mut impl FnMut(&Node)) {
+    if culls {
+        n.walk_art(&mut |c| f(c));
+        return;
+    }
+    f(n);
+    for c in art_members(n).iter().take(shown_members(n, culls)) {
+        walk_shown_art(c, culls, f);
+    }
+}
+
+/// How many of the first members of `n` can paint past it: the clipping path when `n` clips, unless
+/// `culls`, as Outline view draws the members under a clipping path without the clip. Else all.
+fn shown_members(n: &Node, culls: bool) -> usize {
+    if n.clips() && !culls { 1 } else { usize::MAX }
 }
 
 /// How the object around some art draws the type in that art. Outlines paint the raster effects on
@@ -1911,10 +1931,10 @@ fn outlines_type(n: &Node) -> bool {
 /// How far the effects of a group, type, an image, a symbol instance, a placed document or a live
 /// object in `n`, those of its own fills and strokes included, paint past that object's visual
 /// bounds, on its farthest side ([`member_reach`]). `type_art` is how the art around `n` draws the
-/// type in it; a clip hides what the effects on that type's own fills and strokes paint past it. 0
-/// for a clipped Repeater, as in [`live_content_reach`]. A clipping path that holds an Intertwine
-/// group with geometry effects paints without them. [`reshaped_region_reach`] measures the region
-/// they reshape.
+/// type in it. A clip hides what the effects of the members under its clipping path paint past it
+/// ([`shown_members`]). 0 for a clipped Repeater, as in [`live_content_reach`]. A clipping path that
+/// holds an Intertwine group with geometry effects paints without them. [`reshaped_region_reach`]
+/// measures the region they reshape.
 fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: TypeArt) -> f64 {
     let type_art = type_art.within(n);
     let art_of = |i: usize, c: &Node| match type_art {
@@ -1923,7 +1943,7 @@ fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, type_art: 
         TypeArt::Bent if holds_reshaped_intertwine(symbols, c) => TypeArt::Outlined,
         _ => type_art,
     };
-    let members = art_members(n).iter().enumerate().filter(|(_, c)| c.visible);
+    let members = art_members(n).iter().take(shown_members(n, culls)).enumerate().filter(|(_, c)| c.visible);
     members.map(|(i, c)| member_reach(symbols, c, culls, art_of(i, c))).fold(0.0, f64::max)
 }
 

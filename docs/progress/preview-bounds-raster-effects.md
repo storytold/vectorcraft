@@ -21,7 +21,8 @@ A Repeater that clips its copies adds no reach past its boundary. Evaluating the
 objects, not counting those with a geometry or 3D effect or a perspective of their own. The passes that Rasterize images
 on white, SVG filters and Radial Blurs in it need make at most 16 times as many together, where a symbol instance whose
 art is measured counts as 32 and a pass as 1. Past either limit the others are measured without the raster effects in
-them, and `object.setBounds` returns an error.
+them, and `object.setBounds` with a width or height returns an error. With only `x` or `y` it moves the object by the
+box measured without those effects.
 Type measured by its glyphs with Measure Type by Glyph Bounds or Align to Glyph Bounds keeps the ink of its glyphs
 without the reach of its raster effects. Shadows and glows are cast by the art and the ones before them. Blurs and filters
 change the art separately. A 100 pt square with a Drop Shadow at X and Y

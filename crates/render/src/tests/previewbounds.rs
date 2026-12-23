@@ -376,6 +376,105 @@ fn effects_in_symbol_art_measure_as_they_are_painted() {
     assert!(near(measured, Rect::new(100.0, 100.0, 260.0, 200.0), 1e-6), "{measured:?}");
 }
 
+/// An Intertwine group of two 20 pt squares at `(150 + dx, 150)`, with `fx`.
+fn intertwine(d: &mut Document, dx: f64, fx: &[Effect]) -> Node {
+    let squares = (0..2).map(|_| Arc::new(square(d, 150.0 + dx, 150.0, 20.0))).collect();
+    with(Node::new(d.alloc_id(), NodeKind::Intertwine { children: squares }), fx)
+}
+
+/// An image on white around a live object has the room of the art that geometry effects move in an
+/// envelope, and of the regions they move where an Intertwine group clips in a blend or a repeat.
+#[test]
+fn an_image_holds_what_geometry_effects_move_in_a_live_object() {
+    let image = |d: &mut Document, n: Node| with(group(d, vec![n]), &[rasterize(true, false, 0.0)]);
+    for (what, in_symbol, grouped) in [("an Intertwine group", false, false), ("in a symbol", true, false), ("in a shadowed group", false, true)] {
+        let mut d = doc();
+        let member = |d: &mut Document, dx: f64| {
+            let woven = intertwine(d, dx, &[effect("distort.transform", json!({"moveH": 100}))]);
+            let woven = if in_symbol { instance(d, woven, Affine::IDENTITY) } else { woven };
+            if grouped { with(group(d, vec![woven]), &[shadow(5.0, 0.0)]) } else { woven }
+        };
+        let envelope = live_object(&mut d, "envelope", &member);
+        let outer = image(&mut d, envelope);
+        let measured = assert_measured_as_painted(d, outer, 1e-6, what);
+        assert!(measured.x1 >= 270.0 - 1e-6, "{what}: {measured:?}");
+    }
+    // The envelope makes a 40 pt square 120 pt wide, and Transform then makes that 240 pt. The square
+    // is on its own or the clipping path of a clip group.
+    for clips in [false, true] {
+        let mut d = doc();
+        let widen = effect("distort.transform", json!({"scaleH": 200, "scaleV": 100, "reference": 4}));
+        let member = with(square(&mut d, 140.0, 140.0, 40.0), &[widen]);
+        let member = if clips {
+            let inside = square(&mut d, 140.0, 140.0, 40.0);
+            let mut clipped = group(&mut d, vec![member, inside]);
+            clipped.set_clips(true);
+            clipped
+        } else {
+            member
+        };
+        let points = vectorcraft_doc::live::grid_points(Rect::new(140.0, 140.0, 260.0, 180.0), 1, 1);
+        let envelope = NodeKind::Envelope {
+            content: vec![Arc::new(member)],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }),
+            fidelity: 50.0,
+            editing: false,
+            options: Default::default(),
+            frame: Box::new(Affine::IDENTITY),
+        };
+        let envelope = Node::new(d.alloc_id(), envelope);
+        let outer = image(&mut d, envelope);
+        let measured = assert_measured_as_painted(d, outer, 0.6, &format!("widened art in an envelope, clipping {clips}"));
+        assert!((measured.x0 - 80.0).abs() < 0.1 && (measured.x1 - 320.0).abs() < 0.1, "clipping {clips}: {measured:?}");
+    }
+    // A region that moves 40 pt adds that room, and one that Offset Path shrinks away adds none.
+    let reshapes = [(effect("distort.transform", json!({"moveH": 40})), 40.0), (effect("path.offsetPath", json!({"offset": -30})), 0.0)];
+    for (reshape, room) in reshapes {
+        // With a shadow of its own the clip group is measured with everything in it.
+        for (holder, own) in [("blend", 0.0), ("grid", 0.0), ("grid", 5.0)] {
+            let mut d = doc();
+            let member = |d: &mut Document, dx: f64| {
+                let members = vec![intertwine(d, dx, std::slice::from_ref(&reshape)), square(d, 100.0 + dx, 100.0, 120.0)];
+                let mut clipped = group(d, members);
+                clipped.set_clips(true);
+                if own > 0.0 { with(clipped, &[shadow(own, 0.0)]) } else { clipped }
+            };
+            let live = live_object(&mut d, holder, &member);
+            let plain = live.visual_bounds_with(&d.symbol_boxes()).unwrap();
+            let outer = image(&mut d, live);
+            let what = format!("{} in a {holder}, with a shadow of {own}", reshape.id);
+            let measured = assert_measured_as_painted(d, outer, 1e-6, &what);
+            assert!(near(measured, plain.inflate(room + own, room + own), 1e-6), "{what}: {measured:?} around {plain:?}");
+        }
+    }
+}
+
+/// An image on white around a grid has no room for a shadow that a clipping path or the boundary of a
+/// clipped Repeater in the grid hides.
+#[test]
+fn an_image_has_no_room_for_effects_that_a_clip_in_a_live_object_hides() {
+    let fx = [shadow(0.0, 30.0)];
+    for hidden in ["clipped repeater", "a path under a clip", "a group under a clip"] {
+        let mut d = doc();
+        let member = |d: &mut Document, dx: f64| {
+            if hidden == "clipped repeater" {
+                return live_object(d, hidden, &|d, dx| with(square(d, 150.0 + dx, 150.0, 20.0), &fx));
+            }
+            let clip = path(d, shapes::rectangle(Rect::new(150.0 + dx, 150.0, 170.0 + dx, 170.0)), Appearance::default());
+            let inside = square(d, 150.0 + dx, 150.0, 20.0);
+            let inside = if hidden == "a group under a clip" { group(d, vec![inside]) } else { inside };
+            let mut clipped = group(d, vec![clip, with(inside, &fx)]);
+            clipped.set_clips(true);
+            clipped
+        };
+        let grid = live_object(&mut d, "grid", &member);
+        let plain = grid.visual_bounds_with(&d.symbol_boxes()).unwrap();
+        let outer = with(group(&mut d, vec![grid]), &[rasterize(true, false, 0.0)]);
+        let measured = assert_measured_as_painted(d, outer, 1e-6, hidden);
+        assert!(near(measured, plain, 1e-6), "{hidden}: {measured:?}, not {plain:?}");
+    }
+}
+
 /// An envelope draws an Intertwine group in it where the group's Transform effect moves it, 200 pt
 /// to the right, directly and through a symbol instance.
 #[test]

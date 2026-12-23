@@ -14848,7 +14848,8 @@ repeats for this makes at most 131,072 objects, not counting those with a geomet
 their own. An object that holds Rasterize images on white, SVG filters or Radial Blurs is measured in several passes,
 and all of them together make at most 16 times as many. In that total a symbol instance whose art is measured counts
 as 32 objects and a pass as 1. Past either limit the others are measured without the raster
-effects in them, and `object.setBounds` returns an error.
+effects in them, and `object.setBounds` with a `width` or `height` returns an error. With only `x` or `y` it moves
+the object by the box measured without those effects.
 Type measured by its glyphs (Measure Type by Glyph Bounds or Align to Glyph Bounds) keeps
 the ink of its glyphs without the reach of its raster effects. Shadows and glows are cast by the art and the shadows
 and glows before them. Blurs and filters change the art separately. A 100 pt square with
