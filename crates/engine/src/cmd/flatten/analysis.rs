@@ -3322,14 +3322,16 @@ mod tests {
         let clip = &plain.children().unwrap()[0];
         assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }));
 
-        for (bent, clip) in [(&bent, "the clip group"), (&bent_hidden, "a hidden clip group")] {
-            sc.symbol_nodes_left = 100;
+        sc.symbol_nodes_left = 100;
+        let plain = sc.plain(&bent);
+        let clip = &plain.children().unwrap()[1].children().unwrap()[0];
+        assert!(matches!(clip.children().unwrap()[1].kind, NodeKind::Envelope { .. }), "nor when an envelope bends the clip group");
 
-            let plain = sc.plain(bent);
-
-            let shown = &plain.children().unwrap()[1].children().unwrap()[0];
-            assert!(matches!(shown.children().unwrap()[1].kind, NodeKind::Envelope { .. }), "nor when an envelope bends {clip}");
-        }
+        // A hidden clip group with live art becomes the path of its region.
+        sc.symbol_nodes_left = 100;
+        let plain = sc.plain(&bent_hidden);
+        let clip = &plain.children().unwrap()[1].children().unwrap()[0];
+        assert!(!clip.visible && matches!(clip.kind, NodeKind::Path { .. }), "nor when an envelope bends a hidden clip group");
 
         let plain = sc.plain(&under_bent_clip);
 

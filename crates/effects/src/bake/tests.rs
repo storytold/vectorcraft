@@ -1904,7 +1904,7 @@ fn distorted_repeater_clips_share_the_allowance() {
         let mut plain = repeater(901);
         let NodeKind::Repeat(spec) = &mut plain.kind else { panic!("a Repeater") };
         let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-        grid.distorted = false;
+        (grid.distorted, grid.boundary_distortion) = (false, None);
         assert!(crate::clip::clip_for_bake(&plain).is_some(), "a repeat without distortion needs no shared allowance");
         REPEATER_LEFT.with(|c| c.set(Some(cost)));
         assert!(charged_to_repeaters(|| crate::clip::clip_for_bake(&clipping_path(900))).is_some(), "an enclosing charge pays once");
