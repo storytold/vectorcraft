@@ -274,6 +274,18 @@ impl FontDb {
         members
     }
 
+    /// Add to `members`, [`Self::family_members`] of `family`, the faces that documents use from files
+    /// of their own ([`Self::use_document_fonts`]), after the loaded and installed ones, which draw a
+    /// style both have.
+    fn add_document_members(&self, family: &str, members: &mut Vec<Member>) {
+        for f in self.document_faces().into_iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
+            let member = Member::Loaded(f);
+            if !members.iter().any(|known| norm(known.style()) == norm(member.style()) && known.same_names(&member)) {
+                members.push(member);
+            }
+        }
+    }
+
     /// Read the axis ranges of `face`, a cataloged face, without loading the font into the database.
     pub(super) fn cataloged_axes(&self, face: &FaceInfo, max_len: u64) -> Vec<VariationAxis> {
         let Some(path) = &face.path else { return Vec::new() };
@@ -321,6 +333,9 @@ impl FontDb {
     /// legacy family name identifies the face and CSS matching alone cannot, a gap is reported,
     /// even when its PostScript name is listed. The requested font version supplies the names.
     ///
+    /// A face a document uses from a file of its own ([`Self::use_document_fonts`]) is told from the
+    /// other faces of such files too. They don't change how an installed face is named.
+    ///
     /// A composite font and a generic family have no names and no gap.
     pub fn css_face(&self, st: &CharStyle, weight: u16, italic: bool) -> CssFace {
         let plain = CssFace { italic, names: Vec::new(), gap: None, style_unsaid: false };
@@ -339,8 +354,12 @@ impl FontDb {
         let width = asked_width(axes);
         let (family, own) = (face.family.clone(), norm(&face.style));
         let slants_unsaid = face.italic && !italic;
-        let target = Member::Loaded(face);
         let mut others = self.family_members(&family, axes);
+        let documents = self.is_document_face(face.id);
+        if documents {
+            self.add_document_members(&family, &mut others);
+        }
+        let target = Member::Loaded(face);
         let mut drawn = first_versions();
         others.retain(|m| drawn(m) && norm(m.style()) != own && !m.same_design(&target, axes));
         let leads = |italic: bool, among: &[&Member]| {
@@ -360,7 +379,7 @@ impl FontDb {
             return CssFace { italic, ..plain };
         }
         let finds_face = |name: &str, slant| {
-            self.css_named_face(name, weight, slant, axes)
+            self.css_named_face_among(name, weight, slant, axes, documents)
                 .is_some_and(|(found_family, style)| found_family.eq_ignore_ascii_case(&family) && norm(&style) == own)
         };
         let mut names = Vec::new();
@@ -407,7 +426,15 @@ impl FontDb {
     ///
     /// A face's own PostScript name gives that face, also when it reads as another family's name
     /// without the spaces and hyphens (`ExampleSans-Inline` beside a family `Example Sans Inline`).
+    ///
+    /// The faces that documents use from files of their own ([`Self::use_document_fonts`]) are found
+    /// too. Of faces a name fits equally well, a loaded or installed one comes first.
     pub fn css_named_face(&self, name: &str, weight: u16, italic: bool, axes: &BTreeMap<String, f64>) -> Option<(String, String)> {
+        self.css_named_face_among(name, weight, italic, axes, true)
+    }
+
+    /// [`Self::css_named_face`], among the loaded and installed faces alone unless `documents`.
+    fn css_named_face_among(&self, name: &str, weight: u16, italic: bool, axes: &BTreeMap<String, f64>, documents: bool) -> Option<(String, String)> {
         if self.composite_font(name).is_some() {
             return None;
         }
@@ -417,12 +444,26 @@ impl FontDb {
         }
         let mut members = self.family_members(&family, axes);
         let written = |own: Option<String>| own.is_some_and(|n| n.eq_ignore_ascii_case(name));
-        if !members.iter().any(|m| written(m.postscript()) || written(m.legacy_family()))
-            && let Some(face) = self.exact_postscript(name)
-            && !face.0.eq_ignore_ascii_case(&family)
-        {
-            (family, style) = face;
-            members = self.family_members(&family, axes);
+        let named = |members: &[Member]| members.iter().any(|m| written(m.postscript()) || written(m.legacy_family()));
+        let mut installed = named(&members);
+        if !installed && let Some(face) = self.exact_postscript(name) {
+            installed = true;
+            if !face.0.eq_ignore_ascii_case(&family) {
+                (family, style) = face;
+                members = self.family_members(&family, axes);
+            }
+        }
+        if documents {
+            self.add_document_members(&family, &mut members);
+            // As above, among the documents' faces when no loaded or installed one has the name.
+            if !installed
+                && !named(&members)
+                && let Some(face) = self.document_faces().into_iter().find(|f| written(Member::Loaded(f.clone()).postscript()))
+            {
+                (family, style) = (face.family.clone(), face.style.clone());
+                members = self.family_members(&family, axes);
+                self.add_document_members(&family, &mut members);
+            }
         }
         let key = norm(name);
         let asked = Asked { weight: f32::from(weight), width: asked_width(axes), italic };

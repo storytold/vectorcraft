@@ -519,4 +519,94 @@ mod tests {
         assert_eq!(db.add_font(loaded), 1);
         assert_eq!(families(), ["PostScript Loaded Fixture", "PostScript First Fixture", "PostScript Second Fixture"]);
     }
+
+    const CSS_FAMILY: &str = "Css Doc Sans";
+
+    /// A font file of [`CSS_FAMILY`] in `style`, with its legacy family and style, PostScript name and
+    /// weight.
+    fn css_font(style: &str, legacy: (&str, &str), postscript: &str, weight: u16) -> Vec<u8> {
+        use crate::test_fonts::{FamilyStyle, family_style};
+        family_style(CSS_FAMILY, FamilyStyle { style, legacy, postscript, weight, italic: false }).unwrap()
+    }
+
+    fn css_named(db: &FontDb, name: &str, weight: u16) -> Option<(String, String)> {
+        db.css_named_face(name, weight, false, &BTreeMap::new())
+    }
+
+    fn css_styled(style: &str) -> vectorcraft_doc::CharStyle {
+        vectorcraft_doc::CharStyle { font_family: CSS_FAMILY.into(), font_style: style.into(), ..Default::default() }
+    }
+
+    /// An installed face and a document's bold share a legacy family name: the weight tells them apart.
+    #[test]
+    fn css_finds_a_documents_bold_by_the_legacy_family_an_installed_face_shares() {
+        let dir = Folder::new("css-shared");
+        let path = dir.0.join("bold.ttf");
+        std::fs::write(&path, css_font("Narrow Bold", ("Css Doc Tight", "Bold"), "CssDocSans-NarrowBold", 700)).unwrap();
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(css_font("Narrow", ("Css Doc Tight", "Regular"), "CssDocSans-Narrow", 400)), 1);
+        assert!(db.use_document_fonts(1, read(&db, &path)));
+        for (weight, style) in [(700, "Narrow Bold"), (400, "Narrow")] {
+            assert_eq!(css_named(&db, "Css Doc Tight", weight), Some((CSS_FAMILY.to_string(), style.to_string())));
+        }
+        let named = db.css_face(&css_styled("Narrow Bold"), 700, false);
+        assert_eq!((named.names, named.gap), (vec!["Css Doc Tight".to_string(), "CssDocSans-NarrowBold".into()], None));
+    }
+
+    /// The PostScript name of a document's face reads as the name of an installed family.
+    #[test]
+    fn css_finds_a_documents_face_by_a_postscript_name_that_reads_as_another_family() {
+        let dir = Folder::new("css-alike");
+        let path = dir.0.join("inline.ttf");
+        std::fs::write(&path, css_font("Inline", ("Css Doc Engraved", "Regular"), "CssDocSans-Inline", 400)).unwrap();
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(named_copy(false, ("Css Doc Sans Inline", "Regular", "Version 1.000", "CssOther-Regular")).unwrap()), 1);
+        assert!(db.use_document_fonts(1, read(&db, &path)));
+        assert_eq!(css_named(&db, "CssDocSans-Inline", 400), Some((CSS_FAMILY.to_string(), "Inline".to_string())));
+    }
+
+    /// An installed face and a document's have one PostScript name, which reads as the name of the
+    /// document's face's family: it gives the installed face.
+    #[test]
+    fn css_gives_an_installed_face_before_a_documents_of_the_same_postscript_name() {
+        let dir = Folder::new("css-first");
+        let theirs = dir.font("theirs.ttf", ("Css Doc Sans Inline", "Display", "Version 1.000", "CssDocSans-Inline"));
+        let db = FontDb::with_font_dirs(vec![]);
+        assert_eq!(db.add_font(named_copy(false, ("Css Doc Sans Inline", "Regular", "Version 1.000", "CssOther-Regular")).unwrap()), 1);
+        assert_eq!(db.add_font(css_font("Inline", ("Css Doc Engraved", "Regular"), "CssDocSans-Inline", 400)), 1);
+        assert!(db.use_document_fonts(1, read(&db, &theirs)));
+        assert_eq!(css_named(&db, "CssDocSans-Inline", 400), Some((CSS_FAMILY.to_string(), "Inline".to_string())));
+    }
+
+    /// CSS names a document's Skinny face apart from the family's Regular of the same weight, whether
+    /// that is another of the document's fonts or an installed one, and the names find it again.
+    #[test]
+    fn css_names_tell_a_documents_faces_apart() {
+        let regular = css_font("Regular", (CSS_FAMILY, "Regular"), "CssDocSans-Regular", 400);
+        let skinny = css_font("Skinny", ("Css Doc Thinnest", "Regular"), "CssDocSans-Skinny", 400);
+        for installed in [false, true] {
+            let dir = Folder::new(if installed { "css-installed" } else { "css-beside" });
+            let db = FontDb::with_font_dirs(vec![]);
+            let mut own = vec!["skinny.ttf"];
+            std::fs::write(dir.0.join("skinny.ttf"), &skinny).unwrap();
+            if installed {
+                assert_eq!(db.add_font(regular.clone()), 1);
+            } else {
+                std::fs::write(dir.0.join("regular.ttf"), &regular).unwrap();
+                own.push("regular.ttf");
+            }
+            let faces: Vec<_> = own.iter().flat_map(|file| read(&db, &dir.0.join(file))).collect();
+            assert!(db.use_document_fonts(1, faces));
+
+            let named = db.css_face(&css_styled("Skinny"), 400, false);
+            assert_eq!((named.names, named.gap), (vec!["Css Doc Thinnest".to_string(), "CssDocSans-Skinny".into()], None), "installed: {installed}");
+            for name in ["Css Doc Thinnest", "CssDocSans-Skinny"] {
+                assert_eq!(css_named(&db, name, 400), Some((CSS_FAMILY.to_string(), "Skinny".to_string())), "installed: {installed}, {name}");
+            }
+            if installed {
+                let named = db.css_face(&css_styled("Regular"), 400, false);
+                assert!(named.names.is_empty() && named.gap.is_none(), "a document's font doesn't change how an installed one is named");
+            }
+        }
+    }
 }
