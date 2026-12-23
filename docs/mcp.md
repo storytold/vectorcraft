@@ -10993,6 +10993,7 @@ an error, renaming an item to its own name writes nothing, and a rename is not a
 panel's right-click menu runs it on a graphic, gradient, pattern, character style or paragraph style. A right-click on a
 character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Copy To, Move
 To, Move to Group, Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
+On one of several selected items the menu has only Copy To, Move To, Move to Group and Delete, for all of them.
 
 Gradients and patterns are kinds of their own (the panel's + button lists Fill Gradient, Stroke Gradient, Fill Pattern
 and Stroke Pattern, and a gradient or pattern swatch dragged from the Swatches panel onto the list is added).
@@ -11030,14 +11031,16 @@ contents, is not added again (`existing: true`) and keeps its place and group. A
 whose id is taken there gets another. When `to` has an item under such a numbered name with the same contents, that one
 is reused too (`existing: true`), unless another of `items` is that one: two of `items` never become one item. Both
 return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
-change neither library; so is a library file that can't be written, with two exceptions for a move. When the file of the
+change neither library; so is a library file that can't be written, except for a move as follows. When the file of the
 library the items leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Where
 a folder refuses the replacement file, the library file is overwritten in place, and an overwrite that is cut short
 leaves that file damaged: the error names the copies of the new content and, unless the file was new or empty, of the
 file as it was, the session keeps the library as it was, and its next change writes the file whole again. A move whose
 first library's file is damaged this way leaves the items in both libraries. A library file that is written whole but
 whose folder can't be flushed counts as saved, except that a move doesn't take the items out of their library before the
-file of `to` is flushed: when its folder can't be, the error says that the items were not moved. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
+file of `to` is flushed: when its folder can't be, the error says that the items were not moved, the file they are in is
+not written and the new items are taken out of `to` again. If that fails too, both libraries keep them; `library.get`
+with `to` as `library` shows whether it does. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
 and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
 panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers
 Copy To and Move To (submenus of the other libraries), Move to Group and Delete for the whole selection; the first two

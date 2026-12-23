@@ -1792,12 +1792,13 @@ fn a_move_or_copy_keeps_the_items_in_a_file_however_a_save_fails() {
     let (unflushed, damaged, refused) = (Some(Left::Written), Some(Left::Damaged), Some(Left::Unchanged));
     let (both, moved): (&[&str], &[&str]) = (&["A", "B"], &["B"]);
     type Case<'a> = (&'a str, &'a [Option<Left>], bool, [&'a [&'a str]; 2], [Option<&'a [&'a str]>; 2]);
-    let cases: [Case<'_>; 9] = [
+    let cases: [Case<'_>; 10] = [
         ("library.copyItems", &[unflushed], true, [both, &["C", "A"]], [Some(both), Some(&["C", "A"])]),
         ("library.copyItems", &[damaged], false, [both, &["C"]], [Some(both), None]),
         ("library.moveItems", &[None, unflushed], true, [moved, &["C", "A"]], [Some(moved), Some(&["C", "A"])]),
         ("library.moveItems", &[unflushed], false, [both, &["C"]], [Some(both), Some(&["C"])]),
         ("library.moveItems", &[unflushed, unflushed], false, [both, &["C"]], [Some(both), Some(&["C"])]),
+        ("library.moveItems", &[unflushed, refused], false, [both, &["C", "A"]], [Some(both), Some(&["C", "A"])]),
         ("library.moveItems", &[None, refused], false, [both, &["C"]], [Some(both), Some(&["C"])]),
         ("library.moveItems", &[None, refused, refused], false, [both, &["C", "A"]], [Some(both), Some(&["C", "A"])]),
         ("library.moveItems", &[None, damaged], false, [both, &["C", "A"]], [None, Some(&["C", "A"])]),
