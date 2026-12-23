@@ -26,9 +26,6 @@ const SLACK: f64 = 8.0;
 /// `1 + cos(turn)` is below 1e-3, gets no automatic corner tile and moves other tiles no farther.
 const SHARPEST: f64 = 44.73;
 
-/// Art holding symbols nested this many deep adds no more room.
-const MAX_DEPTH: usize = 64;
-
 /// The room brush art takes past its path, in the parts that a symbol instance scales in different
 /// ways.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -122,7 +119,7 @@ pub fn reach_within(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// [`reach`] measures a path, from the widest of them ([`SymbolBoxes::instance_brush_width`]). 0
 /// when it draws none.
 pub fn instance_reach(symbols: &SymbolBoxes, inst: &Node, name: &str) -> f64 {
-    symbols.instance_brush_width(inst, name).map_or(0.0, |w| instance_room(symbols, inst, name, 0).reach(w))
+    symbols.instance_brush_width(inst, name).map_or(0.0, |w| instance_room(symbols, inst, name).reach(w))
 }
 
 fn strokes(a: &Appearance) -> impl Iterator<Item = &StrokeLayer> {
@@ -145,11 +142,10 @@ pub fn room(symbols: &SymbolBoxes, n: &Node) -> Room {
     n.type_path_shape().map_or(own(n), |frame| own(n).max(own(&frame)))
 }
 
-/// The room of the brushed strokes instance `inst` draws, `depth` instances deep in symbol art.
-fn instance_room(symbols: &SymbolBoxes, inst: &Node, name: &str, depth: usize) -> Room {
-    if depth >= MAX_DEPTH {
-        return Room::default();
-    }
+/// The room of the brushed strokes instance `inst` draws, those of the symbols nested in its art
+/// included. None for a symbol that holds an instance of itself or symbols nested 32 deep: it has no
+/// [`SymbolBoxes::brushed_art`], which also ends the walk down.
+fn instance_room(symbols: &SymbolBoxes, inst: &Node, name: &str) -> Room {
     let Some((art, whole)) = symbols.brushed_art(inst, name) else { return Room::default() };
     let kind = if whole { "brush room of all art" } else { "brush room of drawn art" };
     let art_room = symbols.kept(kind, name, || {
@@ -157,7 +153,7 @@ fn instance_room(symbols: &SymbolBoxes, inst: &Node, name: &str, depth: usize) -
         art.walk(&mut |n| {
             most = most.max(room(symbols, n));
             if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-                most = most.max(instance_room(symbols, n, symbol, depth + 1));
+                most = most.max(instance_room(symbols, n, symbol));
             }
         });
         most

@@ -1101,6 +1101,27 @@ mod tests {
         assert!(defs.list.is_empty() && defs.names.is_empty() && defs.ramps.is_empty());
     }
 
+    /// A group with a brushed stroke of its own stays within the tile only when the room its brush
+    /// takes does: the 100 pt it has to each side hold a 3 pt nib, and not a 300 pt one.
+    #[test]
+    fn a_tile_holds_a_group_only_when_the_room_for_its_brush_fits() {
+        for (size, holds) in [(3.0, true), (300.0, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let nib = vectorcraft_brush::Calligraphic { size, ..Default::default() };
+            let brush = vectorcraft_brush::Brush { name: "Nib".into(), kind: vectorcraft_brush::BrushKind::Calligraphic(nib) };
+            vectorcraft_brush::store(&mut d, &[brush]);
+            let square = craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 110.0, 110.0));
+            let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let member = Node::path(d.alloc_id(), square, look);
+            let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(member)]);
+            group.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            group.appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+            let mut def = PatternDef::new("Tile", vec![std::sync::Arc::new(group)]);
+            def.tile = Rect::new(0.0, 0.0, 210.0, 210.0);
+            assert_eq!(tile_holds_art(&def, &d), holds, "a {size} pt nib");
+        }
+    }
+
     /// A pattern's definition is found by its name.
     #[test]
     fn pattern_definitions_are_found_by_name() {

@@ -735,6 +735,31 @@ mod tests {
         assert_eq!(found.len(), 1, "the last box");
     }
 
+    /// A line is counted as painting as far as its brush does: 50 pt to each side with a 100 pt nib,
+    /// past the 24 pt every brush on a 1 pt stroke is given.
+    #[test]
+    fn a_brushed_line_paints_as_far_as_its_nib_reaches() {
+        let mut d = Document::new(200.0, 200.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 100.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut n = Node::path(
+            d.alloc_id(),
+            shapes::line((100.0, 40.0).into(), (100.0, 60.0).into()),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+        );
+        n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let layer = d.layers[0].id;
+        let id = d.insert(Some(layer), 0, n).unwrap();
+        let none = BTreeSet::new();
+        let painters = Painters::of(&d, false, &none, &|_| false);
+        let found: Vec<NodeId> = painters.near(Rect::new(55.0, 45.0, 60.0, 55.0)).map(|p| p.0).collect();
+        assert_eq!(found, [id], "40 pt left of the line, under its nib");
+    }
+
     #[test]
     fn a_registration_image_too_large_for_the_pdf_writer_does_not_fit() {
         let mut d = Document::new(200.0, 200.0);

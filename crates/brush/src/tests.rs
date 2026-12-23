@@ -3958,7 +3958,7 @@ fn lookup_prepares_only_requested_mounted_brushes() {
     let mut source = doc.clone();
     let mut small = calli(0.0, 100.0, 10.0);
     small.name = "Pen".into();
-    let mut large = calli(0.0, 100.0, 20.0);
+    let mut large = calli(0.0, 100.0, 100.0);
     large.name = "Pen".into();
     let mut unrelated = calli(0.0, 100.0, 30.0);
     unrelated.name = "Pen 2".into();
@@ -3997,6 +3997,10 @@ fn lookup_prepares_only_requested_mounted_brushes() {
     assert_eq!(brush.kind, large.kind);
     assert!(Arc::ptr_eq(&brush, &lookup.stroke(&doc, &stroke).unwrap()));
     assert_eq!(lookup.mounted.borrow()["lookup-mask"].len(), 1, "only the requested brush is retained");
+    let mut n = Node::path(NodeId(9), craft_geom::PathData::from_bezpath(&line(0.0, 0.0, 200.0, 0.0)), Appearance::default());
+    n.appearance.items = vec![vectorcraft_doc::AppearanceItem::Stroke(stroke.clone())];
+    let room = reach(&doc.symbol_boxes(), &n);
+    assert!((50.0..100.0).contains(&room), "the room of the placed document's 100 pt nib, not {room}");
 
     stroke.brush = Some("Missing".into());
     assert!(lookup.stroke(&doc, &stroke).is_none(), "a missing linked brush cannot fall back to the host");
@@ -4208,6 +4212,33 @@ fn an_instance_is_given_the_room_of_the_brushes_in_its_art() {
     assert!((150.0..200.0).contains(&room), "the 100 pt nib at 3 times its size: {room}");
     let grown = plain.visual_bounds_with(&boxes).unwrap();
     assert!(grown.y0 <= -own && grown.y1 >= own, "{grown:?}");
+}
+
+/// An instance that stretches its symbol's art keeps the weight of the strokes in it, but lengthens
+/// the paths, which art scaled in proportion widens with, and can sharpen their corners, where
+/// automatic corner tiles run farther. The room for it holds the art of the path as it is placed.
+#[test]
+fn an_instance_is_given_the_room_of_the_paths_it_stretches() {
+    let mut corners = auto_corner_brush(Some(CornerSource::AutoSliced), Some(CornerSource::AutoSliced));
+    let BrushKind::Pattern(p) = &mut corners.kind else { panic!("pattern brush") };
+    p.side = rect_art(10.0, 40.0);
+    let mut turn = line(0.0, 100.0, 100.0, 0.0);
+    turn.line_to((200.0, 100.0));
+    let proportional = art_brush(rect_art(10.0, 4.0), ArtScale::Proportional);
+    let cases = [("longer", proportional, line(0.0, 0.0, 200.0, 0.0), (4.0, 1.0)), ("sharper", corners, turn, (0.1, 1.0))];
+    for (what, brush, bp, (x, y)) in cases {
+        let (mut d, n) = reach_scene(brush, &bp);
+        let xf = Affine::scale_non_uniform(x, y);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Path".into(), art: Arc::new(n.clone()) });
+        let instance = |xf| Node::new(NodeId(8), NodeKind::SymbolInstance { symbol: "Path".into(), xf });
+        let boxes = d.symbol_boxes();
+        let placed = d.place_symbol_art("Path", &n, xf).unwrap();
+        let (painted, room) = (painted_past(&d, &placed), instance_reach(&boxes, &instance(xf), "Path"));
+        assert!(room >= painted, "{what}: {room} pt of room, {painted} pt painted");
+        let plain = instance_reach(&boxes, &instance(Affine::IDENTITY), "Path");
+        assert_eq!(plain, reach(&boxes, &n), "{what}: placed as it is");
+        assert!(room > plain, "{what}: {room} pt of room, {plain} pt placed as it is");
+    }
 }
 
 /// An instance that paints a brushed stroke its symbol's art leaves unpainted is given the room of

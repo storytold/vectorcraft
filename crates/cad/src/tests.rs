@@ -1425,6 +1425,40 @@ fn the_shadow_of_art_cropped_off_the_drawing_gives_a_warning() {
     }
 }
 
+/// Images just off both sides of the region, whose brushed strokes leave them room to reach it though
+/// no brush art is painted on an image, are left out as art farther off is: the shadow of their group
+/// is reported, unless they are at 0% opacity in a version without transparency.
+#[test]
+fn the_shadow_of_images_near_the_region_gives_a_warning() {
+    for opacity in [0.0, 1.0] {
+        let mut d = Document::new(200.0, 100.0);
+        let placed = image_and_fill_doc(Paint::None);
+        let sides = [-27.0, 207.0].map(|x| {
+            let mut im = placed.layers[0].children().unwrap()[1].as_ref().clone();
+            if let NodeKind::Image(im) = &mut im.kind {
+                im.xf = Affine::translate((x, 40.0)) * Affine::scale(5.0);
+            }
+            im.id = d.alloc_id();
+            im.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0).into();
+            im.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            im.opacity = opacity;
+            Arc::new(im)
+        });
+        d.images = placed.images;
+        let mut group = Node::group(d.alloc_id(), sides.to_vec());
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        for (version, holds_clear) in [(DxfVersion::R2000, false), (DxfVersion::R2004, true)] {
+            let what = format!("{version:?}, opacity {opacity}");
+            let out = export(&d, &DxfOptions { version, crop: true, preserve: Preserve::Appearance, ..opts(&d) }).unwrap();
+            assert!(entities(&out).is_empty(), "{what}: {:?}", kinds(&out));
+            let warned = out.warnings.iter().any(|w| w.contains("raster effects"));
+            assert_eq!(warned, holds_clear || opacity > 0.0, "{what}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// The steps of a blend with hidden keys draw, so the shadow of such blends cropped off the drawing
 /// is reported.
 #[test]

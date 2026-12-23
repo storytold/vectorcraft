@@ -112,22 +112,22 @@ fn a_chosen_artboard_s_svg_keeps_an_object_whose_shadow_reaches_it() {
     assert_eq!(paths(&mut s), 1, "its shadow reaches 10 pt onto the artboard");
 }
 
-/// A 100 × 100 document whose 3 pt. Round brush paints with a 20 pt nib, and the left edge of its
-/// artboard.
-fn nib_doc() -> (Document, f64) {
+/// A 100 × 100 document whose 3 pt. Round brush paints with a nib of `size` pt, and the left edge of
+/// its artboard.
+fn nib_doc(size: f64) -> (Document, f64) {
     let mut d = Document::new(100.0, 100.0);
     let mut lib = vectorcraft_brush::library(&d);
     let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
         panic!("the 3 pt. Round brush")
     };
-    c.size = 20.0;
+    c.size = size;
     vectorcraft_brush::store(&mut d, &lib);
     let x0 = d.artboards[0].rect.x0;
     (d, x0)
 }
 
-/// A line from (`x`, 40) to (`x`, 60) with a 1 pt stroke in `paint`, painted by the 20 pt nib of
-/// [`nib_doc`] when `brushed`: the nib paints 10 pt either side of the line.
+/// A line from (`x`, 40) to (`x`, 60) with a 1 pt stroke in `paint`, painted by the nib of
+/// [`nib_doc`] when `brushed`: the nib paints half its size either side of the line.
 fn nib_line(d: &mut Document, x: f64, paint: vectorcraft_color::Paint, brushed: bool) -> vectorcraft_doc::Node {
     let mut look = vectorcraft_doc::Appearance::basic(vectorcraft_color::Paint::None, paint, 1.0);
     if brushed {
@@ -142,25 +142,28 @@ fn black() -> vectorcraft_color::Paint {
 }
 
 /// A brushed path just left of a chosen artboard, whose brush art paints onto it, is in that
-/// artboard's SVG and SVGZ; a brushed path too far off for its brush art to reach it is not.
+/// artboard's SVG and SVGZ, also when a wide nib reaches it from farther off than 16 times the stroke
+/// width plus 8 pt; a brushed path too far off for its brush art to reach it is not.
 #[test]
 fn a_chosen_artboard_s_svg_keeps_brush_art_reaching_in() {
-    let (mut d, x0) = nib_doc();
-    let layer = d.layers[0].id;
-    let near = nib_line(&mut d, x0 - 5.0, black(), true);
-    let far = nib_line(&mut d, x0 - 200.0, black(), true);
-    let (near, far) = (d.insert(Some(layer), 0, near).unwrap(), d.insert(Some(layer), 0, far).unwrap());
-    let kept = export::art_over(&d, d.artboards[0].rect, &mut vectorcraft_render::Renderer::new());
-    assert!(kept.node(near).is_some(), "the nib paints 5 pt onto the artboard");
-    assert!(kept.node(far).is_none(), "the nib paints 190 pt short of the artboard");
-    let mut s = Session::new();
-    s.add_document(d, None);
-    let svg = s.execute("document.serialize", &json!({"format": "svg", "artboard": 0})).unwrap();
-    let svg = svg["text"].as_str().unwrap().to_string();
-    assert!(vectorcraft_testkit::svg_shapes(&svg) > 0, "{svg}");
-    let svgz = s.execute("document.serialize", &json!({"format": "svgz", "artboard": 0})).unwrap();
-    let svgz = vectorcraft_format::base64_decode(svgz["dataBase64"].as_str().unwrap()).unwrap();
-    assert_eq!(vectorcraft_svg::text_of(&svgz).unwrap(), svg, "the SVGZ is the SVG gzipped");
+    for (nib, gap) in [(20.0, 5.0), (100.0, 40.0)] {
+        let (mut d, x0) = nib_doc(nib);
+        let layer = d.layers[0].id;
+        let near = nib_line(&mut d, x0 - gap, black(), true);
+        let far = nib_line(&mut d, x0 - 200.0, black(), true);
+        let (near, far) = (d.insert(Some(layer), 0, near).unwrap(), d.insert(Some(layer), 0, far).unwrap());
+        let kept = export::art_over(&d, d.artboards[0].rect, &mut vectorcraft_render::Renderer::new());
+        assert!(kept.node(near).is_some(), "the {nib} pt nib paints onto the artboard from {gap} pt off");
+        assert!(kept.node(far).is_none(), "the {nib} pt nib stops short of the artboard from 200 pt off");
+        let mut s = Session::new();
+        s.add_document(d, None);
+        let svg = s.execute("document.serialize", &json!({"format": "svg", "artboard": 0})).unwrap();
+        let svg = svg["text"].as_str().unwrap().to_string();
+        assert!(vectorcraft_testkit::svg_shapes(&svg) > 0, "{nib} pt nib: {svg}");
+        let svgz = s.execute("document.serialize", &json!({"format": "svgz", "artboard": 0})).unwrap();
+        let svgz = vectorcraft_format::base64_decode(svgz["dataBase64"].as_str().unwrap()).unwrap();
+        assert_eq!(vectorcraft_svg::text_of(&svgz).unwrap(), svg, "the SVGZ is the SVG gzipped");
+    }
 }
 
 /// The room for brush art also keeps a brushed path in a plain group on a sublayer. A brushed
@@ -170,7 +173,7 @@ fn a_chosen_artboard_s_svg_keeps_brush_art_reaching_in() {
 #[test]
 fn a_chosen_artboard_s_svg_keeps_nested_brush_art_but_not_unpainted_or_clipped_art() {
     use vectorcraft_doc::{LayerColor, Node, NodeKind};
-    let (mut d, x0) = nib_doc();
+    let (mut d, x0) = nib_doc(20.0);
     let layer = d.layers[0].id;
     let x = x0 - 5.0;
     // A brushed line in a plain group on a sublayer.

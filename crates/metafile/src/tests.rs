@@ -952,6 +952,31 @@ fn the_shadow_of_art_off_the_page_gives_a_warning() {
     }
 }
 
+/// Images just off both sides of the page, whose brushed strokes leave them room to reach it though
+/// no brush art is painted on an image, are left out as art farther off is: the shadow of their group
+/// is reported, unless they are at 0% opacity.
+#[test]
+fn the_shadow_of_images_near_the_page_gives_a_warning() {
+    for opacity in [0.0, 1.0] {
+        let mut d = Document::new(100.0, 100.0);
+        let sides = [-27.0, 107.0].map(|x| {
+            let mut im = image_node(&mut d, png(4, 4, [0, 0, 255, 255]), 4, 4, Affine::translate((x, 40.0)) * Affine::scale(5.0));
+            im.appearance = Appearance::basic(Paint::None, red(), 1.0).into();
+            im.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            im.opacity = opacity;
+            Arc::new(im)
+        });
+        let mut group = Node::group(NodeId(0), sides.to_vec());
+        group.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params: Default::default(), visible: true });
+        add(&mut d, group);
+        for clips in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+            assert!(!ops.iter().any(|op| matches!(op, crate::scene::Op::Image { .. })), "opacity {opacity}, clips {clips}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("raster effects")), opacity > 0.0, "opacity {opacity}, clips {clips}: {warnings:?}");
+        }
+    }
+}
+
 /// The steps of a blend with hidden keys draw, so the shadow of such blends off the page is
 /// reported.
 #[test]
