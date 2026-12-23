@@ -2675,6 +2675,20 @@ off, such as `includeImages: false` in DXF. Each kind keeps the order the writer
 remembers its options, so the next save reuses them; a document not yet saved as a native file is offered the
 VectorCraft Options the last native Save or Save As used (not its artboards, nor Use Compression). A PDF opened with `pages`, `cropTo` or `password` is only part
 of the file, so Save asks for a new name instead of writing it back.
+
+A document with more than 30 bristle brush strokes (brushes of type `bristle` in `brush.list`) gives a warning when it
+is saved, printed or flattened, as the [Brushes page](https://web.archive.org/web/20241230205225/https://helpx.adobe.com/illustrator/using/brushes.html)
+describes, and the command goes ahead. It is in the `warnings` of `document.save`, `file.saveAs`, `file.saveCopy`,
+`file.saveAsTemplate`, `file.print` and `print.preview`, before the notes on the options, and in the `warning` and
+`warningDetails` of `object.flattenTransparency` when that command changes the document. The export commands do not give
+it. How the strokes are counted is VectorCraft's own rule. Every stroke with paint and a width above 0 counts, so an
+object with two bristle strokes counts as two. Hidden strokes count, and so do the strokes of hidden and locked objects,
+of the frames and paths of type and of the art of opacity masks. The art of a symbol, a pattern or a graph design counts
+once, however often the document uses it. A blend counts by the objects it blends and not by its steps, and a repeat by
+the art it repeats and not by its copies. A compound path or compound shape counts by its own strokes and not by its
+members', and a Live Paint or Shaper group by the pieces it draws and not by the original paths it keeps. Guides and the
+strokes inside a placed file do not count.
+
 `file.documentColorMode {mode, convert?, intent?, grays?}` switches the document color mode, converting the colors of
 the art (opacity masks, effect colors and the series paints and label styles that graphs keep included), symbols,
 graph designs, pattern tiles (with the tile that pattern editing's Cancel puts back), graphic styles (their effect
@@ -3092,7 +3106,9 @@ size opens the same way, and its warning gives both sizes in points, with the sc
 file's page (1:10 for a tenth of its size) when their sides are in proportion.
 `warnings` also names the fonts of the type read from the editing data that aren't available: families shown in the
 fallback font, styles an available family lacks (shown in the closest style of the family), and those drawn in the
-fonts the file embeds. For editing data that a PDF file holds (a `.ai` or a PDF, not an EPS), it also names an installed
+fonts the file embeds. It names an available font, with its style, that has no glyph for some characters of its type,
+which show in another font when one has them; spaces and format controls (a soft hyphen, a zero-width space) don't
+count, nor does type drawn in the fonts the file embeds. Each of these lists names at most 64. For editing data that a PDF file holds (a `.ai` or a PDF, not an EPS), it also names an installed
 font of the family, style and PostScript name of horizontal type when the font's characters have other widths than on
 the file's pages, since that type can be longer or shorter than there. The differences of all the characters set in the
 font, each taken as positive and weighted by type size, are added up and compared with the sum of those characters'
@@ -3258,9 +3274,11 @@ the backdrop colour gives Clip, an inverting transfer function Invert), transpar
 tiling patterns become pattern swatches, patch and triangle mesh shadings become gradient meshes, and gradients keep
 their stop opacity and stop where the shading doesn't extend. Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
-that an available family lacks is listed there with its family and shows in the closest style of the family, and
-every export that draws that type — PDF, EPS, EMF/WMF, raster images, SVG with outlined or embedded fonts — says in
-its `warnings` that it wrote the fallback font) — `textAs: "outlines"` keeps the glyph outlines the file draws instead
+that an available family lacks is listed there with its family and shows in the closest style of the family, an
+available font without a glyph for some of its type is listed there as for editing data, and
+every export that draws type whose family or style isn't available — PDF, EPS, EMF/WMF, raster images, SVG with
+outlined or embedded fonts — says in its `warnings` that it wrote the fallback font or the closest style; those
+warnings don't name an available font that lacks a glyph) — `textAs: "outlines"` keeps the glyph outlines the file draws instead
 (its embedded fonts, installed or not). Without `textAs`, `textAsDefault` (`text` or `outlines`) decides the text of
 a PDF that carries neither an editor's copy of its art nor a VectorCraft document and is not opened with `linkPages`
 or placed linked; a `.ai` or `.ait` file, a PDF saved with an editor's copy of its art (which `textAs: "outlines"`
@@ -3504,7 +3522,8 @@ write for the gradient itself, such as an SVG export's image of a dithered fill.
 shows it too, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
 `Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch
 library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as
-`Black 2`, because another swatch or a color group has its name.
+`Black 2`, because another swatch or a color group has its name or because the document already holds the color under
+the numbered name.
 `perceptual` mixes a linear, radial, conic or diamond gradient's colors in OKLab so the steps look even. An RGB color a
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
@@ -4248,11 +4267,11 @@ naming the key, and leave the document and its undo history as they were: `opaci
 The blend and envelope commands refuse a string, a number or another value that is not true or false with
 `` `smooth` must be true or false ``, naming the key, and leave the document, its undo history and the options new
 blends and envelopes start with as they were: `smooth` in `object.blend.make` and `object.blend.options`;
-`independent`, `symmetric` and `link` in `object.blend.spine.moveAnchor`; `perpendicular` and `keepAngles` in `object.blend.spine.reshapeSegment`; `horizontal`
+`independent`, `symmetric`, `link` and `proportional` in `object.blend.spine.moveAnchor`; `perpendicular` and `keepAngles` in `object.blend.spine.reshapeSegment`; `horizontal`
 in `object.envelope.makeWithWarp`, `resetWithWarp` and `options`, also when an `orientation` is given; `maintainShape`
 in `object.envelope.resetWithMesh`; `antiAlias`, `distortAppearance`, `distortLinearGradients` and
-`distortPatternFills` in `object.envelope.options`; and `editing` in `object.envelope.editContents`. A null is read as
-a key left out.
+`distortPatternFills` in `object.envelope.options`; and `editing` in `object.envelope.editContents`. An explicit null
+is refused too, except in a saved step, where it reads as the key left out; omit the key instead.
 
 `object.envelope.makeWithWarp`, `resetWithWarp` and `options` refuse a `style` that is not a string with
 `` `style` must be a string `` and a name that is no warp style with `` unknown warp style `foo` ``, and an
@@ -4267,7 +4286,7 @@ These commands refuse a string, a number or another value that is not true or fa
 `clockwise` in `shape.spiral`; `closed` in `shape.arc` and `path.create`; `vertical` and `placeholder` in `text.create`
 and `text.createInPath`; `underline`, `strikethrough`, `allCaps`, `proportionalMetrics`, `tateChuYoko`, `standardVerticalRoman` and `noBreak`
 in `text.setRangeStyle` and `text.setFormat`, which also checks `hyphenate`, `hyphenateCapitalized` and
-`romanHangingPunctuation`; `effective` and `story` in `text.getRange`; `story` in `text.setRangeStyle`; `on` in `type.opticalMarginAlignment`, `type.dynamicText`, `type.systemLayout`
+`romanHangingPunctuation`; `effective` and `story` in `text.getRange`; `story` in `text.setRangeStyle`; `independent`, `symmetric` and `proportional` in `text.setPathHandle`; `on` in `type.opticalMarginAlignment`, `type.dynamicText`, `type.systemLayout`
 and `type.fractionalWidths`; `flip` in `type.dynamicTextPreset`; `remove`, `overhang` and `optionsOnly` in `type.ruby`; `expandInstances` in `symbol.delete`; `alt` in
 `symbol.spray` and `symbol.adjust`; `usePressure`, `proportional` and `affectsDensity` in `symbol.adjust`; `spot` and `global` in `swatch.new` and `swatch.edit`; `unlink` in
 `swatch.delete`; `fromArtwork`, `toGlobal` and `includeTints` in `swatch.newGroup`; `global` and `selection` in
@@ -8559,9 +8578,15 @@ already walks Image Trace. Short agent entry points:
   For Art and Pattern brushes, editing width points or applying a profile makes the art follow that profile.
   Set `brush.objectOptions {useWidthProfile: false}` to restore the brush's fixed or pen-driven size.
   Older strokes with an unused profile keep their appearance until the profile is edited or enabled.
-  A stroke inside the art tapers with the profile. One with its own brush, a stroke effect, a gradient along or across
-  it, or a freeform or contour gradient takes one width, the profile's at the middle of its object, and so does every
-  stroke of an object with effects or knockout.
+  Flipping a profile keeps the setting when every width point lands on one with the same widths.
+  A stroke inside the art tapers with the profile, its arrowheads with it, and dashes that stay dashes take one size.
+  These strokes take one width instead, the profile's at the middle of their object: one with its own brush, a group's own
+  stroke, and one under an effect that replaces its path (Offset Path, Outline Object, Outline Stroke, Convert to Shape,
+  Round Corners, Scribble, a Pathfinder effect, an `addon.path.` effect or a plug-in effect). So does a stroke with
+  arrowheads that has an effect, a gradient along or across it, or a freeform or contour gradient, or whose object has
+  effects or knockout, when its `arrowAlign` is `tip` or its cap is round or projecting. On a compound path or a path with
+  several subpaths, every stroke takes one width when one of them has its own brush, a gradient along or across it, or a
+  freeform or contour gradient, or when the object, or a fill or stroke of it, has effects, or the object has knockout.
   Values outside their ranges are clamped as in `brush.options`, a `colorization` object changes only the fields it
   gives, a `null` item of an array (`size: [40, null]`) keeps each path's own item, else the brush's, and a setting
   equal to the brush's own value is dropped. The dialog sends only the items and fields changed in it, so editing one
@@ -10301,6 +10326,9 @@ profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.color
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
 leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
+A recolored image, and one `edit.colors.toIndexed` converts, declares the resolution its original declares (a
+PNG rounds it to whole pixels per meter), so `file.place` with `replace: true` sizes the new art by that resolution, as
+it does in place of the original.
 `includePatterns: false` leaves patterns out. The Blend commands also grade gradient meshes, which keep their shading.
 The `edit.colors.*` commands, including the Blend commands, and `recolor.apply`, `paint.invert`, `paint.complement`,
 `addon.color.filter` and `addon.color.applyNearestSwatch` record no undo step when they change nothing, for example
@@ -10963,7 +10991,8 @@ applying it, so no text needs to be selected: a document style of that name with
 style is one undo step. With either command, a character style's color linked to a swatch that is not a global or spot
 swatch of the document keeps the color it shows without the link. `library.renameItem {library?, kind, item, name}` renames an item in place, its group keeping it
 (a graphic keeps its id); the name is trimmed and has 1 to 256 characters, another item of its kind with that name is
-an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. A right-click on a
+an error, renaming an item to its own name writes nothing, and a rename is not a document undo step. Rename… in the
+panel's right-click menu runs it on a graphic, gradient, pattern, character style or paragraph style. A right-click on a
 character style in the panel offers Apply Character Style (with type selected), Add to Character Styles, Move to Group,
 Rename… and Delete ([help page](https://helpx.adobe.com/illustrator/desktop/design-with-text/fonts-and-scripts/add-and-use-text-and-character-styles-in-libraries.html)).
 
@@ -10974,13 +11003,15 @@ gradient (else the default one, or the gradient swatch `swatch`) without its pla
 swatch, else `Gradient`; `library.use` paints the selection's fill or stroke with it, fitted to each object.
 `library.add {kind: "fillPattern" | "strokePattern", swatch?}` adds the first selected object's fill or stroke pattern
 (else the default one, or the pattern swatch `swatch`) with the images, symbols, patterns, swatches, styles and brushes
-its art uses, and a thumbnail of one swatch's worth of it; `library.use` adds the pattern and its swatch to the document (the
-same pattern there is reused, and a name the document gives another pattern gets a number) and paints the selection's
-fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
+its art uses, and a thumbnail of one swatch's worth of it; `library.use` adds the pattern and its swatch to the document under
+the item's name (the same pattern there is reused, whatever name the document gives it; a name the document gives another
+pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number, so an item "Checks" whose tile is
+painted with another pattern "Checks" comes in as "Checks 2") and paints the selection's fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
 color the pattern's art links to keeps the item's color, as with `swatch.library.add`: when the document gives its name
 another color, it comes in under a numbered name ("Ink 2"), or as the document's numbered copy of the same color, and
 the pattern links to it. A pattern the document holds with its art linked to the document's own color of that name is
-reused. `library.get` lists them as `gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
+reused only under the item's name, the pattern's name in the item, or a numbered copy of one. `library.get` lists them as
+`gradients: [{name, gradient}]` and `patterns: [{name, pattern, thumbnail}]`.
 
 Items can be put in user-named groups, which the panel shows as collapsible sections after the ungrouped items (its
 search field filters every item by name; `library.get` lists them all to filter). `library.createGroup {library?,
@@ -11023,6 +11054,18 @@ one undo step; `strokeWidth` is in document points, as `stroke.set` gives the we
 without `strokeWidth` gives characters that have no stroke weight 1 pt, as `paint.setStroke` does.
 `text.setRangeStyle` does the same for its range, and its `strokeWidth` and `strokeOptions` lengths are in document
 points too. The 1 pt default of both commands is in the type's own units, so on type scaled to 200% it draws 2 pt wide.
+`text.getRange {effective: true}` reports the runs at the size the type's scale draws them: `size`, `leading`,
+`baseline_shift`, `stroke_width`, the `stroke_dash` lengths, a contour gradient's distance and an inline graphic's
+`baseline_shift` are in document points, and pattern tiles and placed gradients are scaled with them. Under an uneven
+scale strokes, dashes and contour distances take the square root of the transform's absolute determinant, also when the
+type is sheared; without shear that is the geometric mean of the two scales (√3 for 300% and 100%), and
+`text.setRangeStyle` takes stroke weights and dashes at the same scale. Characters with a collapsed transform are
+an error, and so is a length too large for a number at that size; a range without characters gives no runs. A
+`stroke_width` over 1,000 pt is reported as drawn, but the `strokeWidth` and `weight` of `text.setRangeStyle` are
+limited to 0 to 1,000 pt, so giving it back makes the stroke 1,000 pt wide. On type scaled
+down, a weight given to `text.setRangeStyle`, `text.setStyle` or `stroke.set`, or a dash length given to
+`text.setRangeStyle` or `stroke.set`, is an error when it would be over 4,000,000 pt in the type's own units, or over the
+longest stroke weight or dash length the type already has when that is more. Without `effective` the runs are as stored, in the type's own units, which `text.editRange` takes as `runs`.
 `align: "inside"|"outside"` keeps the characters' stroke on that side of the
 glyph outlines, drawn at twice the weight and clipped, while the type stays editable (beyond Illustrator); SVG export
 writes the text live and that stroke as glyph outlines over it. `inspect_document` reports each object's stroke as `strokeOptions` (type: its first
@@ -12756,7 +12799,8 @@ arc, or on a path the fallbacks above apply to, makes the shape a plain path, an
 length, and the anchor keeps its kind. At an open end, where no segment leaves the anchor on the other side,
 `symmetric` has no effect and the handle moves as it would without it. Both `symmetric` and `independent` default to false, and a call with both true is
 refused with `` `independent` and `symmetric` cannot both be true ``; the document does not change and no undo step
-is recorded. Direct Selection sends `symmetric` while Cmd/Ctrl is held during a handle drag, unless that Cmd/Ctrl
+is recorded. Direct Selection sends `symmetric` (or `proportional`, below, with the `cmdDragScalesHandles` preference
+on) while Cmd/Ctrl is held during a handle drag, unless that Cmd/Ctrl
 press lent Direct Selection for the gesture while another tool, such as the Pen, was chosen and has not been let go
 since (#7842). A call that puts both handles where they already are records no undo step. `symmetric: true` with `link: true` is refused
 ("`link` and `symmetric` cannot both be true"), and so is `symmetric: true` with `link: true` in `object.blend.spine.moveAnchor`.
@@ -12768,6 +12812,18 @@ request that leaves the anchor as it is records no undo step, and `link: true` w
 ("`link` and `independent` cannot both be true"), as is an x or y of 1e9 pt or more in size with `link: true`
 ("x and y must be finite"). `object.blend.spine.moveAnchor` takes `link` with `handle` in the
 same way for a blend's spine point; without `handle` it is refused. These rules are VectorCraft's own.
+`path.setHandle` with `proportional: true` scales both of the anchor's handles by one factor, each along its own line
+(#13281): the factor that takes the chosen handle to the point of its line nearest (x, y). If left out, `which` is the
+outgoing handle. Handles 40 and 60 pt long, the first one moved to 50, become 50 and 75.
+The anchor stays where it is (or where `at` puts it) and keeps its kind; on
+a corner anchor each handle keeps its own direction. An (x, y) past the anchor retracts both handles, a retracted other
+handle stays retracted, and at an open end both handles scale too. A chosen handle with no length is refused
+("`proportional` scales a handle that has a length"), as is `proportional: true` with `independent`, `symmetric` or
+`link` true ("`independent` and `proportional` cannot both be true", naming the param), or with an invalid `which`
+("`which` must be one of in, out"), or with an x or y of 1e9 pt or more in size ("x and y must be finite"). A request that leaves both
+handles as they are records no undo step. `text.setPathHandle` takes `proportional` in the same way for type on a path,
+measured on the page, and `object.blend.spine.moveAnchor` with `handle` for a blend's spine point; without `handle` it
+is refused. These rules are VectorCraft's own.
 `path.moveHandles {handles: [{id, subpath?, anchor, which}], dx, dy, independent?}` moves several direction handles,
 on one path or several, by the same offset as one undo step. An anchor with one handle listed places it as
 `path.setHandle` does, so a smooth anchor turns its other handle in line at its own length; an anchor with both handles
@@ -12962,7 +13018,7 @@ pixels divided by the zoom, kept within the ranges. The `radius` and `tolerance`
 
 These commands refuse a string, a number or another value that is not true or false with
 `` `closed` must be true or false ``, naming the key; the document does not change and no undo step is recorded:
-`independent` in `path.close` and `path.setHandle`; `symmetric` and `link` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected`,
+`independent` in `path.close` and `path.setHandle`; `symmetric`, `link` and `proportional` in `path.setHandle`; `patterns` in `path.moveAnchors`; `closed`, `keepSelected`,
 `fill` and `dot` in `path.freehand` (and in `brush.freehand`); `closed` and the `corner` of a point in `path.curvature`; `corner`
 in `path.curvatureEdit`; `perpendicular` and `keepAngles` in `path.reshapeSegment`; and `keepSelected`, `mergeOnlySelection` and
 `merge` in `path.blob`. An explicit null is refused; omit the key to keep its default.
@@ -15085,6 +15141,13 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   handles growing without bound. A straight segment
   bends as with the preference off, and Shift (`perpendicular`) wins over the preference. The value used joins the
   command's journal entry; a saved step without `keepAngles` bends as with the preference off.
+- `cmdDragScalesHandles` (Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion, off by default):
+  what a Direct Selection drag of a direction handle does while Cmd/Ctrl is held. Off, it mirrors the opposite handle
+  (`symmetric`). On, it scales both handles of the anchor by one factor (`proportional`) on a path, type on a path or a
+  selected blend's spine; the handles keep their directions, so the drag does not snap and Shift has no effect. Letting
+  Cmd/Ctrl go returns to an ordinary handle drag, and Alt still moves one handle alone. With several handles picked,
+  Cmd/Ctrl held before the press on one of them scales or mirrors that handle's pair; pressed later, during a drag that
+  moves the picked handles, it changes nothing.
 - `deleteKeepsPathsJoined` (General › Delete Removes Anchor Points and Keeps Paths Joined, off by default): the
   default of the `keepJoined` param of `edit.clear` (Delete, Backspace, Edit › Clear, and the Layers panel's Delete
   button while no row is highlighted). On, Delete removes the direct-selected anchors of a path as `path.removeAnchors` does, refitting the curve
@@ -16321,8 +16384,10 @@ which opens `ui.relinkDialog` for one image, linked or embedded, or one placed d
 `convertToSmooth`, `group`, `makeClippingMask`, `unite`, `expand`, `editClippingPath`, `releaseClippingMask`,
 `ungroup`, `isolate`, `editPath`, `releaseCompoundPath`, `createOutlines`, `convertToPointType`, `convertToAreaType`,
 `typeOnPathOptions`, `centerOnTop`, `centerOnBottom`, `dynamicText`, `offsetPath`, `simplify`, `smooth`, `duplicate`,
-`drawPencil`, `placeImage`, `fidelity` and `smoothToolOptions` (the Smooth tool's), and `resizeArtboard`,
-`duplicateArtboards`, `rearrangeArtboards` and `exportArtboards` (the Artboard tool's); the chips are `fill`, `stroke`,
+`drawPencil`, `placeImage`, `fidelity` and `smoothToolOptions` (the Smooth tool's), `constrain` and `transformMode` (the
+Free Transform tool's), `dimensionType` and `dimensionToolOptions` (the Dimension tool's), `objectsOnPathToolOptions`,
+`detachFromPath` and `expandObjectsOnPath` (the Objects on Path tool's), and `resizeArtboard`, `duplicateArtboards`,
+`rearrangeArtboards` and `exportArtboards` (the Artboard tool's); the chips are `fill`, `stroke`,
 `recolor` (Recolor Artwork), `lock` and `shapeProperties` (a basic shape's Shape Properties, in Lock's place). The bar's
 More Options menu has Bar Actions, which lists the actions and chips the bar offers for the current selection or tool,
 each checked while it is on and named without a final colon or ellipsis, and runs the command for the one clicked. An
@@ -16446,7 +16511,17 @@ of its art, as one clipped group. A PDF, `.ai` or `.ait` page read from `path` (
 `textAs: "outlines"`) is a placed document the same way, showing page `page` clipped to its `crop` box (or its
 art's bounds); with `link: false` it is placed as one clipped group. An EPS file, a PostScript file or a PostScript `.ai` read from `path` is a placed document
 too, showing the art `link: false` places (clipped to its bounding box, or its art's bounds with `crop: "bounding"`);
-with `link: false` or from `dataBase64` it is one group. `at` centres it, `rect` fits it, `replace`
+with `link: false` or from `dataBase64` it is one group. A placed document's art and symbols draw, on the canvas and in
+every output, without the template sublayers inside a layer, group, blend, envelope, repeat or Intertwine object with a
+fill, stroke or effect of its own; the art of an opacity mask is read on its own, also on a clipping path. The saved
+preview is the exception: the canvas can show it until the file is read again, and output draws it, with a warning, when
+the file can't be read; a preview saved by a version that drew these sublayers still shows them. Break Link
+(`links.embed`) and Object › Expand give an editable copy that keeps the sublayers. Both use the
+file's contents as the object was made from them, stored in the document or read earlier in the session, else read from
+the file again. When those can't be had, because the file is missing or changed since, `links.embed` returns no error:
+the object stays linked and its id is in `missing`, so check `missing`. Object › Expand returns an error. A native save with
+`version: 3` or older writes each placed document as a group of its art, sublayers included, or as an image of its saved
+preview when the file can't be read. `at` centres it, `rect` fits it, `replace`
 swaps the selected object (keeping its place and transform), `template` puts it on a new template layer.
 When placed editable art names a font family it does not define as a composite font, and the document defines a
 composite font of that name, the placed type names its font another way so it does not take that composite font's look.
@@ -17960,7 +18035,19 @@ rows write one file, and row folders that differ only in case (`Print`, `print`)
 row spells it. The document remembers the last params: `document.exportSettings`. As in `document.export`,
 the reply's `warnings` lists the notes of every file exported (an image that couldn't be decoded, type written in the
 fallback font…), each note once, what any of the files loses before the notes on the options; the export still
-writes or returns every file.
+writes or returns every file. The note on type written in the fallback font counts only the type a file writes
+(#13143): hidden type and the type on hidden layers are left out unless the file writes them. A PDF with
+`createLayers` writes hidden layers only at PDF 1.5 or later and when the document's page knockout is off. A PDF
+leaves out layers that don't print unless `includeNonPrinting` or `createLayers` keeps them. An SVG with `hiddenLayers`
+counts every hidden object. A PSD with `layers` and `hiddenLayers` counts the hidden layers it writes, and with
+`maxEditability` or `preserveText` also the hidden sublayers and objects it writes as layers of their own
+(`preserveText` makes type layers only of type whose fonts are available). Type off the artboards that the files show
+isn't counted; a live object such as a blend counts whole when any of it is on them. The note also counts the type that a hidden clipping path clips with, including type in live objects
+used as clipping paths, and hidden type in blend keys that the blend's steps draw. It counts the type of a pattern
+that a symbol instance's override or a drawn type path's own fill or stroke paints, and the type of a symbol that a
+visible 3D effect draws, an effect on a drawn type path included. A symbol on a 3D face that is not drawn is left out:
+a face turned away from the viewer, one the solid does not have, one on art with no paint, or any face of a wireframe.
+Print counts the same kinds of type on the sheets it prints.
 
 Batch exports (#1935):
 - **What:** `layers: [id…]` (each layer's art alone) or `selection: "one" | "each"` instead of artboards
@@ -19885,10 +19972,11 @@ undo step. Object › Transform › Scale, the Scale tool and the Transform pane
 `text.reshapePath {id, anchors: [[subpath, anchor]…], dx, dy}` does the same for the path of type on a path
 (Direct Selection dragging one of its anchors): the start and end brackets keep their fractions of the path and the
 text reflows along it.
-`text.setPathHandle {id, subpath?, anchor, which: "in"|"out", x, y, independent?, symmetric?}` moves a direction handle
+`text.setPathHandle {id, subpath?, anchor, which: "in"|"out", x, y, independent?, symmetric?, proportional?}` moves a direction handle
 of one of its anchors, as `path.setHandle` moves a path's (Direct Selection dragging a handle of the path, #3565), in
 one undo step. With `symmetric: true` the other handle goes opposite the moved one at the same length, measured on
-the page, as in `path.setHandle`; `symmetric` and `independent` cannot both be true. A call of `text.reshapeArea`,
+the page, as in `path.setHandle`; `symmetric` and `independent` cannot both be true. With `proportional: true` both
+handles scale by one factor along their own lines, as in `path.setHandle`; it cannot go with either of the two. A call of `text.reshapeArea`,
 `text.reshapePath` or `text.setPathHandle` that changes nothing (`dx` and `dy` both 0, or handles left where they
 already are) adds no undo step and keeps redo.
 
@@ -22369,6 +22457,11 @@ access ([plugins.md](plugins.md#javascript-filters)). `plugin.run {id, params, i
 When `ids` is omitted, an API 7 filter uses its declared `inputScope`. The `activeLayer` and `document` scopes can include
 unselected artwork. Pass explicit `ids` to limit the run to specific objects.
 With `params` present and `ids` omitted, set `useSelection: true` to run on the current selection.
+A parameter of type `file` (API level 8, permission `files.read`) takes only `[]`: a person chooses the files in the
+plug-in's dialog, so `plugin.run` and plug-in commands sent here read none. In the dialog that `plugin.dialog {id}` opens,
+`ui.dialog.set` clears such a field with `[]` and refuses any other value, and a confirm or injected input can neither
+choose files nor press OK while a field that is shown has files ([plug-ins](plugins.md#chosen-files-api-level-8)).
+`plugin.capabilities {}` gives each host import's lowest API level as `minApi`.
 Older saved steps without target IDs and saved steps with `ids: null` use the current selection. A newly recorded broad run keeps its scope.
 Every scope excludes artwork on locked artboards. A selection run, including one with explicit IDs, can include newly drawn artwork
 while it remains selected on a locked artboard. The default scope is the selection. A run is one
@@ -22589,7 +22682,7 @@ returning `{background: true, status}`, and `ui.installPlugin` returns `{pending
 bytes that no worker has checked yet ([plug-ins](plugins.md#the-web-build)). With a desktop app connected, `plugin.applyLastFilter {}` (Object › Plug-ins › Apply
 Last Filter) runs the object filter whose `plugin.run` last succeeded in the app's session again on the selection, with
 the same parameters and without a dialog, and returns `plugin.run`'s result, or `{background: true, status}` for a
-filter that runs in the background. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
+filter that runs in the background. For a filter with a `file` parameter it opens the dialog, as `plugin.lastFilter` does, and returns `null`. `plugin.lastFilter {}` (Last Filter…) opens its dialog with those parameters
 and filters the current selection. Switching to a different document closes the dialog. Both return an error with no document open, before a filter ran and once that filter was removed, installed
 again (the same module too) or no longer takes the parameters as they are; `plugin.dialog {id}` opens a filter's dialog with the
 parameters it last ran with. Switching documents closes a layer- or document-scoped filter dialog. A filter a script ran, a plug-in's own commands and live effects don't change what they run or the parameters `plugin.dialog` opens with. A plug-in that
@@ -23581,9 +23674,15 @@ A blend's spine is the straight lines between its key centres until it is edited
 (`spine.anchors`, `keyAnchors`: the point each key sits on). `object.blend.spine.addAnchor {x, y}` adds a point where
 the spine passes nearest, `object.blend.spine.moveAnchor {anchor, x, y}` moves a point (a key on it moves along; with
 `handle: "in" | "out"` it places that handle, and with `symmetric: true` also the other handle opposite it at the
-same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?, keepAngles?}` bends a segment
+same length, as `path.setHandle` does; `symmetric` needs `handle` and cannot go with `independent`; with
+`proportional: true` and `handle` both handles scale by one factor along their own lines, as in `path.setHandle`), `object.blend.spine.convertAnchor {anchor, to: "smooth" | "corner", x?, y?}` converts a point's handles (a Smooth drag with `x, y` creates opposite handles; Corner retracts both), `object.blend.spine.reshapeSegment {segment, t, dx, dy, perpendicular?, keepAngles?}` bends a segment
 so its point at `t` moves by (dx, dy), turning a straight spine into a curve (`perpendicular` and `keepAngles` work as in `path.reshapeSegment`), and `object.blend.spine.removeAnchor
-{anchor}` deletes a point no key sits on; the first edit turns the spine into a path. Moving a key moves its end of the spine.
+{anchor}` deletes a point no key sits on; the first edit turns the spine into a path. The first edit of a spine from
+Replace Spine also gives each key a point on it. A point put inside a curved segment shortens the handles at the
+segment's ends and keeps the curve: with `proportional` the factor comes from the handle as displayed and applies to
+the shortened handles, and with `proportional` or `link` a handle already where it is displayed records no undo step.
+That edit opens a closed spine at its first point; when it is `moveAnchor` with `handle` on that point, it shapes both
+segments that meet there. Moving a key moves its end of the spine.
 When a command adds, removes or restacks keys of a blend with an edited or replaced spine, the other keys keep their
 points on the spine. A removed key leaves its point there. A key added above or below all the others goes on from the
 end of an open spine with a straight segment. When the spine runs on past the last key there, the added key gets a
