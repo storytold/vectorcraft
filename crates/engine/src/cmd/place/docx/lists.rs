@@ -145,10 +145,12 @@ impl Lists {
 
     /// Counts a paragraph at level `index` of list instance `num`, and its number. The instances of
     /// one definition count on from each other, except that one which gives the level a start takes
-    /// it at its first paragraph there. The levels after this one start again, unless their
-    /// `w:lvlRestart` says otherwise.
+    /// it at its first paragraph there. A level before this one that no paragraph has counted is at
+    /// its start, and the next paragraph there counts on from it. The levels after this one start
+    /// again, unless their `w:lvlRestart` says otherwise.
     fn count(&mut self, num: usize, index: usize) -> Option<u32> {
         let start = self.start(num, index);
+        let level_starts: [u32; LIST_LEVELS] = std::array::from_fn(|l| self.start(num, l));
         let restarts: [bool; LIST_LEVELS] =
             std::array::from_fn(|l| l > index && index < self.level(num, l).and_then(|v| v.restart).filter(|&r| r <= l).unwrap_or(l));
         let n = self.nums.get_mut(num)?;
@@ -160,6 +162,11 @@ impl Lists {
             _ => start,
         };
         *count = Some(number);
+        for ((count, started), start) in counts.iter_mut().zip(&mut n.started).zip(level_starts).take(index) {
+            if count.is_none() {
+                (*count, *started) = (Some(start), true);
+            }
+        }
         for (count, _) in counts.iter_mut().zip(restarts).filter(|(_, restart)| *restart) {
             *count = None;
         }

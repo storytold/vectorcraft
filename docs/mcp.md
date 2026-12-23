@@ -17207,9 +17207,11 @@ a marker and no `w:bidi` is left to right. A paragraph that names a list without
 or takes the first level of a list that doesn't have that one. Two changes are named in `warnings`: a number in any
 other format is written in Arabic digits, and a symbol font's bullet with no list bullet like it is a dot. A paragraph
 whose mark is hidden or deleted goes on in the next one; the next one's marker is left out when it would be text in the
-middle of that line. Hidden and deleted text, field instructions, pictures, text boxes, headers, footers and notes are
-left out. A package with more than 10,000 files, a part that unpacks to more than 16 MiB or nests elements more than 256
-deep, and a document with more than 4 MiB of text or 100,000 paragraphs or runs are refused, except that a document
+middle of that line. A level that a list skips counts as used once: after `1` and `1.1.1`, the next number of the second
+level is `1.2`, and in a list that starts at `1.1`, the next number of the first level is `2`. Hidden and deleted text,
+table rows and cells deleted with Track Changes, field instructions, pictures, text boxes, headers, footers and notes
+are left out. A package with more than 10,000 files, a part that unpacks to more than 16 MiB or nests elements more than
+256 deep, and a document with more than 4 MiB of text or 100,000 paragraphs or runs are refused, except that a document
 whose numbering part is too large, nested too deep or damaged is placed without its lists, with a warning. List
 definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
 

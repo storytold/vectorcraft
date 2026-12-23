@@ -33,14 +33,15 @@
 //!   a space after it, since a row is one paragraph. The marker goes before the paragraph's first
 //!   character, so a paragraph without text has none outside a table, but is counted.
 //!
-//! Hidden text (`w:vanish`), deleted text, field instructions, drawings, pictures, objects, symbol
-//! characters (`w:sym`), note and comment references, headers, footers, notes and comments are left
-//! out. A package with more than [`MAX_FILES`] files, a part that unpacks to more than [`MAX_PART`]
-//! bytes or nests elements more than [`MAX_NESTING`] deep, and a document with more than
-//! [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of
-//! text (list markers placed as text included) are refused; a document whose numbering part can't be
-//! read is placed without its lists, with a warning. Tables, content controls and other containers
-//! nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
+//! Hidden text (`w:vanish`), deleted text, table rows and cells, field instructions, drawings,
+//! pictures, objects, symbol characters (`w:sym`), note and comment references, headers, footers,
+//! notes and comments are left out. A package with more than [`MAX_FILES`] files, a part that
+//! unpacks to more than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`] deep, and a
+//! document with more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or
+//! [`text::MAX_TEXT`] bytes of text (list markers placed as text included) are refused; a document
+//! whose numbering part can't be read is placed without its lists, with a warning. Tables, content
+//! controls and other containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields
+//! nested deeper.
 
 use std::collections::HashMap;
 
@@ -640,13 +641,26 @@ impl Reader {
 
     /// A table: each row a paragraph, its cells separated by tabs.
     fn table(&mut self, tbl: &El, depth: usize) {
+        // The rows with cells, without the ones deleted with Track Changes.
+        let deleted = |n: &El, props: &str, mark: &str| child(n, props).is_some_and(|p| child(p, mark).is_some());
+        let mut rows: Vec<Vec<&El>> = vec![];
+        for row in items(tbl, "tr", depth).into_iter().filter(|row| !deleted(row, "trPr", "del")) {
+            let mut cells = items(row, "tc", depth);
+            cells.retain(|cell| !deleted(cell, "tcPr", "cellDel"));
+            if !cells.is_empty() {
+                rows.push(cells);
+            }
+        }
+        if rows.is_empty() {
+            return;
+        }
         // A paragraph with a hidden or deleted mark doesn't go on in a table.
         let joined = self.joined.take();
         if self.in_line() {
             self.pending = self.pending.or(joined);
         }
-        for row in items(tbl, "tr", depth) {
-            for cell in items(row, "tc", depth) {
+        for row in rows {
+            for cell in row {
                 self.flush();
                 self.tables += 1;
                 self.block(cell, depth + 1);
@@ -769,18 +783,27 @@ impl Reader {
             }
             return;
         }
+        // A paragraph with a marker is left to right unless it says otherwise, whatever script its
+        // text starts in, so that its marker is on that side.
+        let direction = self.para.rtl.or(Some(false));
+        if !in_table && m.list.is_some() {
+            self.para.rtl = direction;
+            self.para.list = m.list;
+            self.para.right_marker = m.right;
+            return;
+        }
+        if self.in_line() {
+            // The line has no marker to hang before the start indent.
+            if !in_table {
+                self.para.first = self.para.first.max(0.0);
+            }
+            return;
+        }
         if !in_table {
-            // A paragraph with a marker is left to right unless it says otherwise, whatever
-            // script its text starts in, so that its marker is on that side.
-            self.para.rtl = self.para.rtl.or(Some(false));
-            if m.list.is_some() {
-                self.para.list = m.list;
-                self.para.right_marker = m.right;
+            if empty {
                 return;
             }
-        }
-        if self.in_line() || (empty && !in_table) {
-            return;
+            self.para.rtl = direction;
         }
         let rtl = self.para.rtl == Some(true);
         // In right-aligned type a tab would leave the marker at the left edge, away from its text,

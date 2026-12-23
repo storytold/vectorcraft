@@ -882,6 +882,66 @@ fn docx_hidden_and_deleted_paragraph_marks_and_line_ends_in_the_xml_keep_lists_i
 }
 
 #[test]
+fn docx_deleted_table_rows_and_cells_are_left_out_and_not_counted() {
+    let numbered = format!("<w:tc>{}</w:tc>", list_para(1, 0, "", ""));
+    let cell = |props: &str, text: &str| format!("<w:tc>{props}<w:p>{}</w:p></w:tc>", word_run(text));
+    let row = |props: &str, cells: &str| format!("<w:tr>{props}{cells}</w:tr>");
+    let deleted_row = r#"<w:trPr><w:del w:id="1" w:author="A"/></w:trPr>"#;
+    let deleted_cell = r#"<w:tcPr><w:cellDel w:id="2" w:author="A"/></w:tcPr>"#;
+    let rows = [
+        row("", &format!("{numbered}{}", cell("", "a"))),
+        row(deleted_row, &format!("{numbered}{}", cell("", "row"))),
+        row("", &format!("{numbered}{}{}", cell(deleted_cell, "cell"), cell("", "b"))),
+        // Every cell of a row that isn't deleted itself.
+        row("", &cell(deleted_cell, "cells")),
+        row("", &format!("{numbered}{}", cell("", "c"))),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&format!("<w:tbl>{rows}</w:tbl>"), "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "1.\ta\n2.\tb\n3.\tc");
+
+    // The text around a deleted table is one paragraph when the mark before it is deleted too, and a
+    // deleted table in a cell leaves the cell in its row.
+    let deleted_mark = r#"<w:pPr><w:rPr><w:del w:id="3" w:author="A"/></w:rPr></w:pPr>"#;
+    let table = |rows: &str| format!("<w:tbl>{rows}</w:tbl>");
+    let gone = table(&row(deleted_row, &cell("", "row")));
+    let body = [
+        format!("<w:p>{deleted_mark}{}</w:p>{gone}<w:p>{}</w:p>", word_run("start "), word_run("end")),
+        table(&row("", &format!("{}<w:tc>{}<w:p>{}</w:p></w:tc>", cell("", "a"), table(&row("", &cell(deleted_cell, "cell"))), word_run("b")))),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", "");
+    assert_eq!(t.plain_text(), "start end\na\tb");
+}
+
+#[test]
+fn docx_text_that_goes_on_in_a_list_paragraph_has_no_hanging_indent_without_a_marker() {
+    let numbering = list_definition(1, &lvl(0, "decimal", "%1)", r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#));
+    let plain = format!("<w:p><w:pPr><w:rPr><w:vanish/></w:rPr></w:pPr>{}</w:p>", word_run("plain "));
+    let body = [plain, list_para(1, 0, "", &word_run("joined")), list_para(1, 0, "", &word_run("next"))].concat();
+    let (t, _) = placed_lists(&body, "", &numbering);
+    assert_eq!(t.plain_text(), "plain joined\n2)\tnext");
+    let indents: Vec<_> = t.paragraph_styles().iter().map(|p| (p.left_indent, p.first_line_indent)).collect();
+    assert_eq!(indents, [(36.0, 0.0), (36.0, -18.0)]);
+    let directions: Vec<_> = t.paragraph_styles().iter().map(|p| p.direction).collect();
+    assert_eq!(directions, [None, Some(vectorcraft_doc::text::ParaDirection::LeftToRight)], "only a marker sets the direction");
+}
+
+#[test]
+fn docx_numbers_count_on_from_a_level_that_was_skipped() {
+    let levels = [lvl(0, "decimal", "%1", ""), lvl(1, "decimal", "%1.%2", ""), lvl(2, "decimal", "%1.%2.%3", "")].concat();
+    // The second instance starts its second level at 5.
+    let five = r#"<w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="1"><w:startOverride w:val="5"/></w:lvlOverride></w:num>"#;
+    let body: String =
+        [(1, 0), (1, 2), (1, 1), (1, 2), (2, 0), (2, 2), (2, 1)].map(|(num, level)| list_para(num, level, "", &word_run("x"))).concat();
+    let (t, _) = placed_lists(&body, "", &format!("{}{five}", list_definition(1, &levels)));
+    assert_eq!(t.plain_text(), "1\tx\n1.1.1\tx\n1.2\tx\n1.2.1\tx\n2\tx\n2.5.1\tx\n2.6\tx");
+    let body = [list_para(1, 1, "", &word_run("x")), list_para(1, 0, "", &word_run("x"))].concat();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &levels));
+    assert_eq!(t.plain_text(), "1.1\tx\n2\tx", "also at the start of the list");
+}
+
+#[test]
 fn docx_list_markers_stay_beside_their_text() {
     let indent = r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#;
     let numbering = [
