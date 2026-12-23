@@ -1,9 +1,13 @@
 //! The user's interface choices (brightness, accent, colour scheme) and how they select the root theme.
 
-use craft::theme::{AppSizes, ModeChoice, Rgba, ThemeId};
+use craft::theme::{AppSizes, ModeChoice, Rgba, ThemeId, palettes};
+use craft::ui::runtime::env::RootEnv;
 use egui::{FontFamily, FontId};
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, LazyLock};
+use std::{
+    cell::RefCell,
+    sync::{Arc, LazyLock},
+};
 use vectorcraft_engine::Prefs;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +39,15 @@ impl Brightness {
     }
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|b| b.id().eq_ignore_ascii_case(s) || b.label().eq_ignore_ascii_case(s))
+    }
+
+    fn palette(self) -> palettes::Brightness {
+        match self {
+            Self::Dark => palettes::Brightness::Dark,
+            Self::MediumDark => palettes::Brightness::MediumDark,
+            Self::MediumLight => palettes::Brightness::MediumLight,
+            Self::Light => palettes::Brightness::Light,
+        }
     }
 }
 
@@ -85,22 +98,26 @@ impl Accent {
     }
 }
 
-/// User Interface › Color Scheme: Modern (slate greys and the chosen accent) or Classic (the
-/// default: neutral greys and a blue accent). Both keep the same layout, cards and corners; only
-/// the colours differ.
+/// User Interface › Color Scheme: Classic remains the default, with neutral greys and a blue accent.
+/// Modern keeps its chosen accent; Flat and Quiet use the framework's shared palettes and corner
+/// scale. All four keep the app's layout and type sizes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scheme {
     Modern,
     #[default]
     Classic,
+    Flat,
+    Quiet,
 }
 
 impl Scheme {
-    pub const ALL: [Scheme; 2] = [Scheme::Modern, Scheme::Classic];
+    pub const ALL: [Scheme; 4] = [Scheme::Modern, Scheme::Classic, Scheme::Flat, Scheme::Quiet];
     pub fn id(self) -> &'static str {
         match self {
             Scheme::Modern => "modern",
             Scheme::Classic => "classic",
+            Scheme::Flat => "flat",
+            Scheme::Quiet => "quiet",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
@@ -114,8 +131,8 @@ fn theme_id(id: &str) -> ThemeId {
 }
 
 /// The root theme the saved interface preferences select: its id, its fixed mode (the four
-/// brightness levels decide light or dark, never the system) and the accent seed. Classic keeps its
-/// own blue and Modern's coral is in its theme files, so both return no seed there.
+/// brightness levels decide light or dark, never the system) and the accent seed. Classic, Flat
+/// and Quiet keep their own blue; Modern keeps the user's accent.
 pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
     let brightness = Brightness::parse(&prefs.ui_brightness).unwrap_or_default();
     let accent = Accent::parse(&prefs.ui_accent).unwrap_or_default();
@@ -123,6 +140,8 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
     let dark = matches!(brightness, Brightness::Dark | Brightness::MediumDark);
     let mode = if dark { ModeChoice::Dark } else { ModeChoice::Light };
     match scheme {
+        Scheme::Flat => (palettes::definition(palettes::Scheme::Flat, brightness.palette()).id.clone(), mode, None),
+        Scheme::Quiet => (palettes::definition(palettes::Scheme::Quiet, brightness.palette()).id.clone(), mode, None),
         Scheme::Classic => {
             let id = match brightness {
                 Brightness::MediumDark => "craft.artcraft",
@@ -143,6 +162,52 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
             (theme_id(id), mode, seed)
         }
     }
+}
+
+/// Register the shared definition after the app's root values; built-in schemes keep that root.
+pub(crate) fn apply_scheme(root: RootEnv, prefs: &Prefs) -> RootEnv {
+    let scheme = match Scheme::parse(&prefs.ui_color_scheme).unwrap_or_default() {
+        Scheme::Modern | Scheme::Classic => return root,
+        Scheme::Flat => palettes::Scheme::Flat,
+        Scheme::Quiet => palettes::Scheme::Quiet,
+    };
+    let brightness = Brightness::parse(&prefs.ui_brightness).unwrap_or_default();
+    let sizes = palette_sizes(scheme, &root.sizes);
+    let mut root = root.library_theme(palettes::definition(scheme, brightness.palette()));
+    root.sizes = sizes;
+    root
+}
+
+struct PaletteSizes {
+    base: Arc<AppSizes>,
+    sizes: Arc<AppSizes>,
+}
+
+thread_local! {
+    static FLAT_SIZES: RefCell<Option<PaletteSizes>> = const { RefCell::new(None) };
+    static QUIET_SIZES: RefCell<Option<PaletteSizes>> = const { RefCell::new(None) };
+}
+
+/// Retain one overlay per scheme on this UI thread. The token cache compares sizes by identity:
+/// unchanged incoming metrics reuse their overlay; scoped or host metrics replace only that slot.
+fn palette_sizes(scheme: palettes::Scheme, base: &Arc<AppSizes>) -> Arc<AppSizes> {
+    let cache = match scheme {
+        palettes::Scheme::Flat => &FLAT_SIZES,
+        palettes::Scheme::Quiet => &QUIET_SIZES,
+    };
+    cache.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.as_ref()
+            && Arc::ptr_eq(&entry.base, base)
+        {
+            return Arc::clone(&entry.sizes);
+        }
+        let mut sizes = (**base).clone();
+        palettes::apply_corners(scheme, &mut sizes);
+        let sizes = Arc::new(sizes);
+        *cache = Some(PaletteSizes { base: Arc::clone(base), sizes: Arc::clone(&sizes) });
+        sizes
+    })
 }
 
 /// The app's sizes over the framework's size sets (`sizes.json`): push buttons have the app's 4-point corners
@@ -437,6 +502,159 @@ mod tests {
             let wider_inset = craft::theme::sizes::builtin(Size::Comfortable).base.space.gap.inline - framework.space.gap.inline;
             let margin = framework.size.page.margin - wider_inset;
             assert_eq!(page.margin, margin, "{density:?} page margin");
+        }
+    }
+
+    fn resolved(root: RootEnv) -> Arc<craft::ui::style::UiTokens> {
+        use craft::ui::runtime::{
+            env::Env,
+            frame::{FrameInput, set_input},
+        };
+        let ctx = crate::testing::ui_context();
+        set_input(&ctx, FrameInput::new(root));
+        let mut tokens = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| tokens = Some(Arc::clone(&Env::of(ui).tokens)));
+        out.textures_delta.clear();
+        tokens.expect("the frame resolves its root theme")
+    }
+
+    #[test]
+    fn the_default_look_has_no_quiet_lines_or_corners() {
+        assert_eq!(Scheme::default(), Scheme::Classic);
+        assert_eq!(Prefs::default().ui_color_scheme, "classic");
+        for brightness in Brightness::ALL {
+            let (modern, classic, mode) = match brightness {
+                Brightness::Dark => ("craft.vectorcraft-modern", "craft.pro", ModeChoice::Dark),
+                Brightness::MediumDark => ("craft.vectorcraft-modern-medium", "craft.artcraft", ModeChoice::Dark),
+                Brightness::MediumLight => ("craft.vectorcraft-modern-medium", "craft.pro-light-gray", ModeChoice::Light),
+                Brightness::Light => ("craft.vectorcraft-modern", "craft.pro", ModeChoice::Light),
+            };
+            for (saved_scheme, id) in [("modern", modern), ("classic", classic), ("unknown-saved-scheme", classic)] {
+                let mut production = RootEnv::new().theme(theme_id(id)).mode(mode);
+                production.sizes = app_sizes();
+                let expected = resolved(production);
+                let prefs = Prefs { ui_color_scheme: saved_scheme.into(), ui_brightness: brightness.id().into(), ..Default::default() };
+                let print = crate::state::print_ppi(prefs.display_print_size, None);
+                let root = crate::app::root_env(&prefs, 1.0, print);
+                assert!(Arc::ptr_eq(&root.sizes, &app_sizes()), "the production size cache remains unchanged");
+                let actual = resolved(root);
+                assert_eq!(actual.tokens().color, expected.tokens().color, "{brightness:?} {saved_scheme}: production colours");
+                assert_eq!(actual.tokens().shape, expected.tokens().shape, "{brightness:?} {saved_scheme}: production corners and edges");
+                assert_eq!(actual.tokens().size, expected.tokens().size, "{brightness:?} {saved_scheme}: production geometry");
+                assert_eq!(actual.tokens().typography, expected.tokens().typography, "{brightness:?} {saved_scheme}: production type");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_schemes_keep_root_metrics_across_scoped_layout_overrides() {
+        use craft::theme::{Size, SizeValue};
+        // A fresh UI thread covers first use inside an override, without a test-only cache reset.
+        for scoped_first in [false, true] {
+            std::thread::spawn(move || {
+                for (scheme, shared) in [(Scheme::Flat, palettes::Scheme::Flat), (Scheme::Quiet, palettes::Scheme::Quiet)] {
+                    let prefs = Prefs { ui_color_scheme: scheme.id().into(), ..Default::default() };
+                    let check = |base: Arc<AppSizes>| {
+                        let incoming = || {
+                            let mut root = RootEnv::new().mode(ModeChoice::Dark).density(Size::Compact);
+                            root.sizes = Arc::clone(&base);
+                            root
+                        };
+                        let root = apply_scheme(incoming(), &prefs);
+                        let next = apply_scheme(incoming(), &prefs);
+                        assert!(Arc::ptr_eq(&root.sizes, &next.sizes), "unchanged incoming metrics reuse their overlay");
+                        let mut expected_sizes = (*base).clone();
+                        palettes::apply_corners(shared, &mut expected_sizes);
+                        let mut expected = RootEnv::new()
+                            .library_theme(palettes::definition(shared, palettes::Brightness::MediumDark))
+                            .mode(ModeChoice::Dark)
+                            .density(Size::Compact);
+                        expected.sizes = Arc::new(expected_sizes);
+                        let expected = resolved(expected);
+                        let actual = resolved(root);
+                        assert_eq!(actual.tokens().space, expected.tokens().space, "{scheme:?}: incoming layout gaps");
+                        assert_eq!(actual.tokens().size, expected.tokens().size, "{scheme:?}: incoming geometry");
+                        assert_eq!(actual.tokens().typography, expected.tokens().typography, "{scheme:?}: incoming type");
+                        assert_eq!(actual.tokens().shape, expected.tokens().shape, "{scheme:?}: shared corners");
+                    };
+                    if !scoped_first {
+                        check(app_sizes());
+                    }
+                    with_comfortable_gaps(|| {
+                        check(app_sizes());
+                        let mut incoming = (*app_sizes()).clone();
+                        incoming.compact.insert("space.gap.inline".into(), SizeValue::Number(29.0));
+                        incoming.compact.insert("typography.body.size".into(), SizeValue::Number(19.0));
+                        incoming.compact.insert("typography.body.line_height".into(), SizeValue::Number(26.0));
+                        check(Arc::new(incoming));
+                    });
+                    check(app_sizes());
+                }
+            })
+            .join()
+            .expect("the isolated UI thread preserves scoped and incoming root metrics");
+        }
+    }
+
+    #[test]
+    fn choosing_quiet_in_the_preferences_applies_it() {
+        use craft::theme::{ContrastChoice, Size};
+        let app = || crate::testing::windowed(crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default()));
+        for (scheme, shared) in [(Scheme::Flat, palettes::Scheme::Flat), (Scheme::Quiet, palettes::Scheme::Quiet)] {
+            for (brightness, shared_brightness, contrast) in [
+                (Brightness::Dark, palettes::Brightness::Dark),
+                (Brightness::MediumDark, palettes::Brightness::MediumDark),
+                (Brightness::MediumLight, palettes::Brightness::MediumLight),
+                (Brightness::Light, palettes::Brightness::Light),
+            ]
+            .into_iter()
+            .flat_map(|(brightness, shared)| ["standard", "high"].map(move |contrast| (brightness, shared, contrast)))
+            {
+                let mut chosen = app();
+                chosen.run("prefs.set", serde_json::json!({"key": "uiAccent", "value": "pink"})).unwrap();
+                crate::prefs_dialog::open(&mut chosen, Some("User Interface"));
+                crate::prefs_dialog::set_field(&mut chosen, "uiColorScheme", serde_json::json!(scheme.id())).unwrap();
+                crate::prefs_dialog::set_field(&mut chosen, "uiBrightness", serde_json::json!(brightness.id())).unwrap();
+                crate::prefs_dialog::set_field(&mut chosen, "uiContrast", serde_json::json!(contrast)).unwrap();
+                crate::prefs_dialog::confirm(&mut chosen).unwrap();
+                assert_eq!(chosen.ui.engine_prefs["uiColorScheme"], scheme.id(), "OK saves the selected scheme");
+                let saved = serde_json::to_vec(&chosen.ui).unwrap();
+                let mut restored = app();
+                restored.ui = serde_json::from_slice::<crate::UiState>(&saved).unwrap().sanitized();
+                crate::prefs_dialog::restore(&mut restored);
+                assert_eq!(restored.session.prefs.ui_color_scheme, scheme.id());
+                assert_eq!(restored.session.prefs.ui_brightness, brightness.id());
+                assert_eq!(restored.session.prefs.ui_contrast, contrast);
+                let modern = Prefs { ui_color_scheme: "modern".into(), ..restored.session.prefs.clone() };
+                let print = restored.print_ppi();
+                for density in [Size::Compact, Size::Comfortable] {
+                    let root = crate::app::root_env(&restored.session.prefs, 1.0, print).density(density);
+                    let next = crate::app::root_env(&restored.session.prefs, 1.0, print).density(density);
+                    assert!(Arc::ptr_eq(&root.sizes, &next.sizes), "unchanged preferences reuse the size cache");
+                    let definition = palettes::definition(shared, shared_brightness);
+                    assert_eq!(root.theme_id(), &definition.id, "the saved brightness selects its shared palette");
+                    let mode = match brightness {
+                        Brightness::Dark | Brightness::MediumDark => ModeChoice::Dark,
+                        Brightness::MediumLight | Brightness::Light => ModeChoice::Light,
+                    };
+                    assert_eq!(root.mode, mode);
+                    let mut sizes = (*app_sizes()).clone();
+                    palettes::apply_corners(shared, &mut sizes);
+                    let contrast = if contrast == "high" { ContrastChoice::High } else { ContrastChoice::Standard };
+                    let mut expected = RootEnv::new().library_theme(definition).mode(mode).density(density).contrast(contrast);
+                    expected.sizes = Arc::new(sizes);
+                    let expected = resolved(expected);
+                    let actual = resolved(root);
+                    let baseline = resolved(crate::app::root_env(&modern, 1.0, print).density(density));
+                    assert_eq!(actual.tokens().color, expected.tokens().color, "{scheme:?} {brightness:?} {density:?}: shared colours");
+                    assert_eq!(actual.tokens().shape, expected.tokens().shape, "{scheme:?} {brightness:?} {density:?}: shared corners");
+                    if contrast == ContrastChoice::Standard {
+                        assert_ne!(actual.tokens().color, baseline.tokens().color, "the selected scheme changes the rendered colours");
+                    }
+                    assert_eq!(actual.tokens().size, baseline.tokens().size, "the current app's geometry is preserved");
+                    assert_eq!(actual.tokens().typography, baseline.tokens().typography, "the current app's type is preserved");
+                }
+            }
         }
     }
 }
