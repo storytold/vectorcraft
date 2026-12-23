@@ -298,12 +298,59 @@ fn an_aligned_line_leaves_its_last_characters_tracking_out_of_its_width() {
         assert!(near(start(&centred), (300.0 - (w - after)) / 2.0), "{tracking}: centred area type starts at {}", start(&centred));
         let right = area("Wave", st.clone(), frame, Justify::Right);
         assert!(near(end(&right) - after, 300.0), "{tracking}: right aligned area type ends {} past its edge", end(&right) - after - 300.0);
-        // A line that ends in a space keeps its last letter's tracking: the space comes after it.
+        // A line that ends in a space keeps its last letter's tracking: the space comes after it,
+        // and only the space's own tracking hangs past the edge.
         let spaced = area("Wave ", st, frame, Justify::Right);
         let l = layout(db(), &spaced);
-        let e = l.glyphs.iter().find(|g| g.byte == 3).unwrap();
-        assert!(near(e.origin.x + e.advance, 300.0), "{tracking}: before a space the line ends at {}", e.origin.x + e.advance);
+        let space = l.glyphs.iter().find(|g| g.byte == 4).unwrap();
+        assert!(
+            near(space.origin.x + space.advance - after, 300.0),
+            "{tracking}: the space ends {} past the edge",
+            space.origin.x + space.advance - after - 300.0
+        );
     }
+}
+
+/// Spaces typed before a paragraph's end or a forced line break count in an aligned line's width,
+/// all but the tracking after the last one, as the page of users' `.ai` files sets them: a centred
+/// line is centred with them and a right-aligned line ends them on its anchor.
+#[test]
+fn an_aligned_line_counts_the_spaces_typed_at_its_end() {
+    // 200/1000 of a 20 pt em.
+    let (st, after) = (CharStyle { tracking: 200.0, ..style(20.0) }, 4.0);
+    let aligned = |text: &str, justify: Justify| {
+        let mut o = point(text, st.clone());
+        o.para.justify = justify;
+        layout(db(), &o)
+    };
+    let bare = aligned("Zorbin", Justify::Center).glyphs[0].origin.x;
+    for (text, ending) in [("Zorbin  ", "a paragraph's end"), ("Zorbin  \u{2028}Zorbin", "a forced line break")] {
+        let lay = aligned(text, Justify::Center);
+        // The first line's glyphs up to its last space, each with its tracking.
+        let width: f64 = lay.glyphs.iter().filter(|g| g.line == 0 && g.byte < 8).map(|g| g.advance).sum::<f64>() - after;
+        let start = lay.glyphs[0].origin.x;
+        assert!(start < bare, "{ending}: the spaces move the line left of {bare}, to {start}");
+        assert!((start + width / 2.0).abs() < 1e-6, "{ending}: centred from {start}, not {}", -width / 2.0);
+        let lay = aligned(text, Justify::Right);
+        let last = lay.glyphs.iter().find(|g| g.byte == 7).unwrap();
+        let end = last.origin.x + last.advance - after;
+        assert!(end.abs() < 1e-6, "{ending}: right aligned, the spaces end {end} from the anchor");
+    }
+    // Desired word spacing scales a space's tracking with its advance: the tracking left out is
+    // the scaled one.
+    let mut spaced = point("Zorbin  ", st.clone());
+    spaced.para.justify = Justify::Right;
+    spaced.para.justification.word_spacing = [0.0, 50.0, 100.0];
+    let lay = layout(db(), &spaced);
+    let last = lay.glyphs.iter().find(|g| g.byte == 7).unwrap();
+    let end = last.origin.x + last.advance - after * 0.5;
+    assert!(end.abs() < 1e-6, "at 50% Desired word spacing the spaces end {end} from the anchor");
+    // In area type they count only as far as the frame has room: more spaces than fit take the
+    // line to the frame's left edge, not past it.
+    let frame = Rect::new(0.0, 0.0, 120.0, 100.0);
+    let lay = layout(db(), &area(&format!("Zorbin{}", " ".repeat(40)), st, frame, Justify::Right));
+    assert_eq!(lay.lines.len(), 1, "the spaces don't wrap");
+    assert!(lay.glyphs[0].origin.x.abs() < 1e-6, "the line starts {} from the frame's left edge", lay.glyphs[0].origin.x);
 }
 
 /// Right-aligned area type with a tab sets the text after its last tab as it sets a right-aligned
@@ -322,8 +369,9 @@ fn the_text_after_the_last_tab_of_right_aligned_type_leaves_its_last_tracking_ou
 /// Which lines leave the tracking after their last character out of their width
 /// (`LineInfo::trailing`): those a paragraph's end, a forced line break or a wrap ends, also a
 /// wrap at a space (the space hangs past the line). Spaces typed before a paragraph's end or a
-/// forced line break end the line themselves, and the letter before them keeps its tracking. So
-/// do a line a hyphen ends, one whose last character hangs (burasagari, Optical Margin
+/// forced line break end the line themselves, and the letter before them keeps its tracking; they
+/// count in the width, less the last one's tracking (negative `trailing`), but not a tab. The
+/// tracking stays in a line a hyphen ends, one whose last character hangs (burasagari, Optical Margin
 /// Alignment), a justified line, right-to-left lines and lines ending in a right-to-left run,
 /// vertical type and type on a path.
 #[test]
@@ -341,8 +389,12 @@ fn which_lines_leave_the_tracking_after_their_last_character_out() {
     assert_eq!(trailing(&area("Wave Wave", st.clone(), narrow, Justify::Center)), [t, t], "a wrap at a space");
     assert_eq!(trailing(&area("Wave-Wave", st.clone(), narrow, Justify::Center)), [t, t], "a wrap after a hyphen");
     assert_eq!(trailing(&centred("Wave\u{2028}Wave")), [t, t], "a forced line break");
-    assert_eq!(trailing(&centred("Wave \u{2028}Wave")), [0.0, t], "a space typed before a forced line break");
-    assert_eq!(trailing(&centred("Wave \nWave")), [0.0, t], "a space typed before a paragraph's end");
+    // A space typed at the end counts, all but its tracking: the alignment ends past `x1`.
+    let space = layout(db(), &centred("Wave ")).glyphs[4].advance - t;
+    assert_eq!(trailing(&centred("Wave \u{2028}Wave")), [-space, t], "a space typed before a forced line break");
+    assert_eq!(trailing(&centred("Wave \nWave")), [-space, t], "a space typed before a paragraph's end");
+    assert_eq!(trailing(&centred("Wave\t\nWave")), [0.0, t], "a tab typed before a paragraph's end");
+    assert_eq!(trailing(&centred("Wave \t\nWave")), [0.0, t], "a space and a tab typed before a paragraph's end");
     // Hyphenated: the hyphen ends the line, and has no tracking.
     let mut hyphenated = area("internationalization", st.clone(), Rect::new(0.0, 0.0, 120.0, 300.0), Justify::Right);
     hyphenated.para.hyphenate = true;
