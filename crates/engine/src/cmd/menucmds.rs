@@ -671,23 +671,28 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     if sc.repeater_extent {
         s.note_journal("repeaterExtent", json!(true));
     }
+    // The objects that can change: with Transform Objects off, those with pattern tiles to move.
+    let changing = match (objects, sc.patterns) {
+        (true, _) => roots.clone(),
+        (false, true) => super::object::with_pattern_tiles(&s.doc()?.doc, &roots),
+        (false, false) => vec![],
+    };
     // With no object to transform, or without a copy when nothing would change (both scales 100%
-    // or, with Absolute, the size each object already has, and no move, rotation or reflection,
-    // with or without Random, or Transform Objects off with no pattern tiles to move), the document,
-    // its undo history and what Transform Again repeats stay as they are.
-    let no_tiles = !objects && !(sc.patterns && super::object::has_pattern_tiles(&s.doc()?.doc, &roots));
+    // or, with Absolute, the size each of `changing` already has, and no move, rotation or
+    // reflection, with or without Random, or Transform Objects off with no pattern tiles to move),
+    // the document, its undo history and what Transform Again repeats stay as they are.
     let scales_change = if relative {
         sh != Some(100.0) || sv != Some(100.0)
     } else {
         let doc = &s.doc()?.doc;
         let symbols = doc.symbol_boxes();
-        roots.iter().any(|id| {
+        changing.iter().any(|id| {
             own_box(doc, *id, &symbols)
                 .is_some_and(|b| sh.is_some_and(|v| !keeps_size(v, b.width())) || sv.is_some_and(|v| !keeps_size(v, b.height())))
         })
     };
     let still = !scales_change && mh == 0.0 && mv == 0.0 && rot == 0.0 && !rx && !ry;
-    if roots.is_empty() || (!copy && (still || no_tiles)) {
+    if roots.is_empty() || (!copy && (still || changing.is_empty())) {
         return Ok(ids_json(&roots));
     }
     let extent_check = super::object::RepeaterExtentCheck::default();

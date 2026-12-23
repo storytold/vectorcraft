@@ -328,8 +328,9 @@ pub(crate) fn can_resize_repeater_extent(xf: Affine) -> bool {
 }
 
 /// Transform Patterns: do the pattern fills and strokes of `ids` transform with them (`patterns`
-/// param, else General › Transform Pattern Tiles)? Noted in the journal when they have tiles to move
-/// ([`has_pattern_tiles`]), so a replay moves their tiles alike whatever the preference is then.
+/// param, else General › Transform Pattern Tiles)? Noted in the journal when they or the art of their
+/// linked opacity masks use a pattern, or hold generated art ([`has_pattern_tiles_at`]), so a replay
+/// moves their tiles alike whatever the preference is then.
 pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> Result<bool> {
     let paths = s.doc()?.doc.index_paths(ids.iter().copied());
     transform_patterns_at(s, p, &paths)
@@ -338,20 +339,26 @@ pub(crate) fn transform_patterns(s: &mut Session, p: &Value, ids: &[NodeId]) -> 
 /// [`transform_patterns`] with `paths`, the places of the objects in the document's tree, found already.
 fn transform_patterns_at(s: &mut Session, p: &Value, paths: &HashMap<NodeId, Vec<usize>>) -> Result<bool> {
     let on = bool_or(p, "patterns", s.prefs.transform_pattern_tiles);
-    if has_pattern_tiles_at(&s.doc()?.doc, paths) {
+    let d = &s.doc()?.doc;
+    // Type flattened to a line keeps its tiles in place but still uses their pattern.
+    let uses = || paths.values().filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::uses_pattern_with_linked_masks);
+    if has_pattern_tiles_at(d, paths) || uses() {
         s.note_journal("patterns", json!(on));
     }
     Ok(on)
 }
 
-/// Whether Transform Patterns has something to move in the objects `ids`: the tiles of a pattern,
-/// those in the art of their linked opacity masks included, or generated art, which keeps the
-/// transform for the tiles of the art it draws next.
-pub(crate) fn has_pattern_tiles(d: &Document, ids: &[NodeId]) -> bool {
-    has_pattern_tiles_at(d, &d.index_paths(ids.iter().copied()))
+/// The objects of `ids` in which Transform Patterns has something to move
+/// ([`vectorcraft_doc::pattern::keeps_pattern_transform`]).
+pub(crate) fn with_pattern_tiles(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let paths = d.index_paths(ids.iter().copied());
+    let holds = |id: &NodeId| paths.get(id).and_then(|p| d.node_at(p)).is_some_and(vectorcraft_doc::pattern::keeps_pattern_transform);
+    ids.iter().copied().filter(holds).collect()
 }
 
-/// [`has_pattern_tiles`] of the objects at `paths`.
+/// Whether Transform Patterns has something to move in the objects at `paths`: the tiles of a
+/// pattern, those in the art of their linked opacity masks included, or generated art, which keeps
+/// the transform for the tiles of the art it draws next.
 fn has_pattern_tiles_at(d: &Document, paths: &HashMap<NodeId, Vec<usize>>) -> bool {
     paths.values().filter_map(|p| d.node_at(p)).any(vectorcraft_doc::pattern::keeps_pattern_transform)
 }

@@ -1641,6 +1641,49 @@ fn a_pattern_transform_that_moves_no_tiles_records_no_undo_step() {
     assert_eq!(history(&s), before, "flattened type");
 }
 
+/// With Transform Objects off, a transform of type flattened to a line, whose tiles have no place to
+/// move to, records no undo step, and neither does Transform Each to the size that the only object
+/// with tiles already has, whatever the size of the others is.
+#[test]
+fn transforms_of_patterns_alone_that_leave_every_tile_record_no_undo_step() {
+    use crate::tests::history;
+    let mut s = session();
+    make_dots(&mut s);
+    let text = patterned_type(&mut s);
+    let tiled = rect(&mut s, 100.0, 100.0, 50.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [tiled.0], "swatch": "Dots"})).unwrap();
+    let plain = rect(&mut s, 200.0, 100.0, 100.0, 50.0);
+    s.execute("paint.setFill", &json!({"ids": [plain.0], "color": "#336699"})).unwrap();
+    edit_node(&mut s, text, |n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("not type") };
+        t.xf = Affine::new([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    });
+    let resize = |width: f64| json!({"relative": false, "scaleH": width, "objects": false, "patterns": true});
+    let (before, start) = (s.doc().unwrap().doc.clone(), history(&s));
+    for (ids, cmd, p) in [
+        (vec![text], "object.move", json!({"dx": 5, "dy": 0, "objects": false, "patterns": true})),
+        (vec![text], "object.nudge", json!({"dx": 1, "dy": 0, "objects": false, "patterns": true})),
+        (vec![text], "object.transformEach", json!({"moveH": 10, "objects": false, "patterns": true})),
+        (vec![tiled, plain], "object.transformEach", resize(50.0)),
+    ] {
+        sel(&mut s, &ids);
+        s.execute(cmd, &p).unwrap();
+        assert!(s.doc().unwrap().doc == before, "{cmd} {p}: the document stays");
+        assert_eq!(history(&s), start, "{cmd} {p}");
+    }
+    s.execute("object.transformEach", &resize(100.0)).unwrap();
+    assert_ne!(fill_tiles(&node(&s, tiled)), fill_tiles(before.node(tiled).unwrap()), "the tiles of the other size");
+    assert_eq!(history(&s).0, start.0 + 1, "one undo step");
+    // The journal still holds the preference that a move of the flattened type followed.
+    sel(&mut s, &[text]);
+    for on in [true, false] {
+        s.execute("prefs.set", &json!({"key": "transformPatternTiles", "value": on})).unwrap();
+        s.execute("object.move", &json!({"dx": 5, "dy": 0, "objects": false})).unwrap();
+        let (cmd, p) = s.journal.last().unwrap();
+        assert_eq!((cmd.as_str(), &p["patterns"]), ("object.move", &json!(on)));
+    }
+}
+
 /// A transform that would give a pattern placement a number too large to store is refused, whether
 /// the pattern is an object's own, on the characters of type or in the art of a linked opacity mask:
 /// the document and its undo history stay as they were, and it opens again once saved.
