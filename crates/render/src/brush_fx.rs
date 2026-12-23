@@ -182,7 +182,8 @@ pub(crate) fn cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 }
 
 /// [`cull_bounds`] of `n`, a symbol instance or live object, with at least `room` left past it for
-/// brush art.
+/// brush art. The room for the members of a live object is part of its box
+/// ([`crate::fx::brushed_cull_bounds`]), so `room` comes on top of that room.
 pub(crate) fn cull_bounds_leaving(symbols: &SymbolBoxes, n: &Node, room: f64) -> Option<Rect> {
     crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n, room))
 }

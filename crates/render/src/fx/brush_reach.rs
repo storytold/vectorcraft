@@ -13,7 +13,7 @@ use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
 
 use super::bounds::{
     apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, paints, places, ran,
-    rasterize_stage, spread, staged_reach, with_own_raster_reach, with_raster_reach,
+    rasterize_stage, repeat_brush_room, spread, staged_reach, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::has_object_fx;
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -98,12 +98,20 @@ impl Reach {
         Reach { strokes: self.strokes.placed_at(symbols, n, symbol, weight), inlines: scaled(self.inlines), whole }
     }
 
-    /// The reach of art in a live object whose copies are `stretch` times as large and whose
-    /// strokes reach `weight` times as far. `keeps_turns`: as [`Room::scaled`] takes it, for art
-    /// that has corners.
-    fn scaled(self, weight: f64, stretch: f64, keeps_turns: bool) -> Reach {
-        let scaled = |room: Room| room.scaled(weight, stretch, keeps_turns || !room.has_corners());
-        Reach { strokes: scaled(self.strokes), inlines: scaled(self.inlines), whole: self.whole * weight }
+    /// The reach of art in a live object whose copies are up to `stretch` times as large and turned
+    /// by any angle, which takes art up to √2 times as far along an axis. The copies keep the
+    /// weights of their strokes. `keeps_turns`: as [`Room::scaled`] takes it, for art that has
+    /// corners.
+    fn copied(self, stretch: f64, keeps_turns: bool) -> Reach {
+        let turned = std::f64::consts::SQRT_2;
+        let scaled = |room: Room, weight: f64| room.scaled(turned * weight, stretch, keeps_turns || !room.has_corners());
+        Reach { strokes: scaled(self.strokes, 1.0), inlines: scaled(self.inlines, stretch), whole: self.whole * turned * stretch }
+    }
+
+    /// The reach of art in an image placed `scale` times as large.
+    fn enlarged(self, scale: f64) -> Reach {
+        let scaled = |room: Room| room.scaled(scale, 1.0, true);
+        Reach { strokes: scaled(self.strokes), inlines: scaled(self.inlines), whole: self.whole * scale }
     }
 }
 
@@ -171,31 +179,29 @@ impl Measure<'_, '_> {
                 }
             }
             let previous = self.reach.take();
-            let mut scale = 1.0_f64;
             for c in n.children().into_iter().flatten() {
                 let _ = self.object(c);
-                if let NodeKind::Repeat(r) = &n.kind
-                    && let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind
-                    && grid.geometry == vectorcraft_doc::repeater::RepeaterGeometry::Grid
-                    && let Some(frame) = c.bounds_in_frame(self.symbols, grid.source_frame(), false)
-                    && let Some(fit) = vectorcraft_doc::repeater::fit_scale(grid, frame)
-                {
-                    scale = scale.max(fit);
-                }
             }
+            let reach = self.reach.replace(previous);
+            // The most a copy of a repeat stretches its source, which only a Repeater does.
+            let stretch = match &n.kind {
+                NodeKind::Repeat(r) if reach.past() > 0.0 => r.reach_of_copies(self.symbols, &[1.0]).max(1.0),
+                _ => 1.0,
+            };
             // The copies of a repeat keep the turns of the source's corners, and the steps of a blend
-            // are taken to turn no more sharply than its objects do. Envelopes and distorted copies
-            // can turn corners more sharply, and art without corners is taken to stay without them.
+            // are taken to turn no more sharply than its objects do. Envelopes and copies distorted or
+            // stretched unevenly can turn corners more sharply, and art without corners is taken to
+            // stay without them.
             let keeps_turns = match &n.kind {
                 NodeKind::Repeat(r) => {
-                    !matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.distorted || grid.boundary_distortion.is_some())
+                    let distorted =
+                        matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.distorted || grid.boundary_distortion.is_some());
+                    !distorted && !r.shears_copies()
                 }
                 NodeKind::Blend { .. } => true,
                 _ => false,
             };
-            // Allow for rotation of the source brush reach as well as scaling.
-            let reach = self.reach.replace(previous).scaled(scale * std::f64::consts::SQRT_2, scale, keeps_turns);
-            return self.fallback(n, None, reach);
+            return self.fallback(n, None, reach.copied(stretch, keeps_turns));
         }
         if effects::has_container_appearance(n) {
             let art = effects::evaluate_container(Some(doc), n);
@@ -220,7 +226,7 @@ impl Measure<'_, '_> {
                     let b = self.object(&stage);
                     let scale = maps.iter().filter(|m| places(**m)).map(|m| geometric_scale(*m)).fold(0.0, f64::max);
                     let reach = self.reach.replace(previous);
-                    self.record(reach.scaled(scale, 1.0, true));
+                    self.record(reach.enlarged(scale));
                     return staged_reach(&maps, b?);
                 }
                 let ran = ran(doc, n);
@@ -399,7 +405,9 @@ impl Measure<'_, '_> {
         self.record(reach);
         // Effects of the object's own can lengthen the brushed paths, which the reach leaves out.
         let own = if has_object_fx(n) { crate::brush_fx::pad(self.symbols, n) } else { 0.0 };
-        union_opt(crate::brush_fx::cull_bounds_leaving(self.symbols, n, past + own), placed)
+        // The cull box of a repeat holds room for its copies' brush art already.
+        let held = repeat_brush_room(self.symbols, n);
+        union_opt(crate::brush_fx::cull_bounds_leaving(self.symbols, n, past + own - held), placed)
     }
 
     /// The brush art of `art`, the evaluated form of a live object, an object with effects or a symbol instance.
@@ -752,6 +760,68 @@ mod tests {
         }
     }
 
+    /// Past the placement budget, a repeat of a line with a wide scatter brush, or of an instance
+    /// with such a line, leaves the room for brush art once: 107 pt for the farthest copy, and √2
+    /// times that for copies that turn.
+    #[test]
+    fn a_repeat_past_the_budget_leaves_the_room_for_brush_art_once() {
+        let mut d = scatter_doc();
+        let line = scatter_line(0.0, 10.0);
+        d.symbols.push(Symbol { dynamic: false, name: "Dots".into(), art: Arc::new(line.clone()) });
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Dots".into(), xf: Affine::IDENTITY });
+        for (what, source) in [("a line", line), ("an instance", instance)] {
+            let repeat = Node::new(NodeId(4), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(source)], 100.0, 100.0)));
+            let (exact, estimate) = exact_and_estimate(&d, &repeat);
+            let estimate = estimate.unwrap();
+            assert_holds(estimate, exact.unwrap(), what);
+            let paths = repeat.visual_bounds_with(&d.symbol_boxes()).unwrap();
+            for room in [paths.x0 - estimate.x0, paths.y0 - estimate.y0, estimate.x1 - paths.x1, estimate.y1 - paths.y1] {
+                assert!((107.0..160.0).contains(&room), "{what}: {room} pt of room");
+            }
+        }
+    }
+
+    /// A Repeater that fits its copies to the cells of a grid can enlarge a path too short for a
+    /// scatter brush, and the copies draw brush art. Their strokes keep their weight, so the art
+    /// reaches no farther than on a path of that length.
+    #[test]
+    fn a_repeater_past_the_budget_holds_art_its_source_is_too_short_for() {
+        let d = scatter_doc();
+        let boundary = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(scatter_line(0.0, 4.0))], Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        (grid.extent_w, grid.extent_h, grid.clipped) = (40.0, 40.0, false);
+        let repeater = Node::new(NodeId(4), NodeKind::Repeat(spec));
+        let (exact, estimate) = exact_and_estimate(&d, &repeater);
+        let (exact, estimate) = (exact.unwrap(), estimate.unwrap());
+        assert_holds(estimate, exact, "the Repeater");
+        // The least room a brush is given, the room for the farthest copy turned by 45°, and the
+        // farthest that the copies' art can lie inside the paths' box.
+        assert!(exact.y0 - estimate.y0 < 400.0, "{estimate:?} for {exact:?}");
+    }
+
+    /// The backdrop of a Repeater can enlarge the copies it fits to cells. Art scaled in proportion
+    /// widens as much as the copy's path lengthens, 16 times here: to 80 pt on each side.
+    #[test]
+    fn a_repeater_past_the_budget_holds_art_its_backdrop_enlarges() {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, -5.0, 10.0, 5.0)), look);
+        let brush = vectorcraft_brush::ArtBrush { art, scale: vectorcraft_brush::ArtScale::Proportional, ..Default::default() };
+        let mut d = Document::new(200.0, 100.0);
+        vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Scatter".into(), kind: vectorcraft_brush::BrushKind::Art(brush) }]);
+        let boundary = Node::path(NodeId(3), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+        let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(scatter_line(0.0, 10.0))], Arc::new(boundary));
+        let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        (grid.extent_w, grid.extent_h, grid.clipped) = (40.0, 40.0, false);
+        grid.backdrop.scaling = vectorcraft_doc::repeater::BackdropMode::BackdropContent;
+        (grid.backdrop.scale_min, grid.backdrop.scale_max) = (400.0, 400.0);
+        let repeater = Node::new(NodeId(4), NodeKind::Repeat(spec));
+        let (exact, estimate) = exact_and_estimate(&d, &repeater);
+        let (exact, paths) = (exact.unwrap(), repeater.visual_bounds_with(&d.symbol_boxes()).unwrap());
+        assert!(paths.y0 - exact.y0 > 60.0, "{exact:?} past {paths:?}");
+        assert_holds(estimate.unwrap(), exact, "the Repeater");
+    }
+
     /// Transform effects listed after a Rasterize effect enlarge the image with the brush art in it.
     /// The copies of such a path past the placement budget are measured with the larger art.
     #[test]
@@ -845,7 +915,8 @@ mod tests {
     }
 
     /// A symbol whose path is too short for a scatter brush to draw a copy has no brush art, and an
-    /// instance that enlarges it does. Past the placement budget the instance is measured with it.
+    /// instance that enlarges it does. Past the placement budget the instance is measured with it,
+    /// and so is a repeat of the instance.
     #[test]
     fn an_enlarged_instance_past_the_budget_holds_art_its_symbol_is_too_short_for() {
         let mut d = scatter_doc();
@@ -856,5 +927,8 @@ mod tests {
         let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Short".into(), xf });
         let (exact, estimate) = exact_and_estimate(&d, &instance);
         assert_holds(estimate.unwrap(), exact.unwrap(), "the enlarged instance");
+        let spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(instance)], 100.0, 100.0);
+        let (exact, estimate) = exact_and_estimate(&d, &Node::new(NodeId(4), NodeKind::Repeat(spec)));
+        assert_holds(estimate.unwrap(), exact.unwrap(), "a repeat of the enlarged instance");
     }
 }

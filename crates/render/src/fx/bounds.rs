@@ -1,4 +1,4 @@
-use super::predicates::{has_fx, has_object_fx, is_container};
+use super::predicates::{has_fx, has_object_fx, has_own_effects, is_container};
 use super::raster::doc_raster_ppi;
 use super::{
     Affine, AppearanceItem, Arc, BezPath, Document, Effect, FillRule, GeomContext, Node, NodeKind, PathEl, Rect, Renderer, Shape, SymbolBoxes,
@@ -1391,6 +1391,11 @@ fn placed_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// `culls`, for bounds that leave room rather than measure what is drawn, type counts as far as it
 /// can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too.
 fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
+    live_reach(symbols, n, culls, true)
+}
+
+/// [`live_content_reach`], and with `brushes` false without the room for brush art.
+fn live_reach(symbols: &SymbolBoxes, n: &Node, culls: bool, brushes: bool) -> f64 {
     if !vectorcraft_doc::live::is_live(n)
         || matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped))
     {
@@ -1405,11 +1410,36 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
                 (Some(b), Some(v)) => [v.x0 - b.x0, v.y0 - b.y0, b.x1 - v.x1, b.y1 - v.y1].into_iter().fold(0.0, f64::max),
                 _ => 0.0,
             },
-            None => art_effects_reach_in(symbols, c, baked).max(path_effects_reach(symbols, c)) + crate::brush_fx::pad(symbols, c),
+            None => {
+                let pad = if brushes { crate::brush_fx::pad(symbols, c) } else { 0.0 };
+                art_effects_reach_in(symbols, c, baked).max(path_effects_reach(symbols, c)) + pad
+            }
         };
         reach = reach.max(own);
     });
     reach
+}
+
+/// How much of the room [`cull_bounds`] leaves past a grid, radial or mirror repeat `n` is there for
+/// the brush art of the copies. 0 for any other object, and for a repeat that holds, in symbol art
+/// too, an object with effects or one that can enlarge or change the brush art in it: a compound
+/// shape, a blend, an envelope, a Repeater, a placed document or type with an inline graphic.
+pub(super) fn repeat_brush_room(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    let changes_art = |n: &Node| {
+        has_own_effects(n)
+            || has_object_fx(n)
+            || n.is_compound_shape()
+            || match &n.kind {
+                NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_) => true,
+                NodeKind::Repeat(r) => matches!(r.kind, vectorcraft_doc::RepeatKind::Repeater(_)),
+                NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
+                _ => false,
+            }
+    };
+    if !matches!(n.kind, NodeKind::Repeat(_)) || node_or_symbol_holds(symbols, "art that changes brush art", n, changes_art) {
+        return 0.0;
+    }
+    live_reach(symbols, n, true, true) - live_reach(symbols, n, true, false)
 }
 
 /// How far the effects of path or compound path `n` (a drop shadow, a glow, a geometry effect)
@@ -1487,13 +1517,16 @@ fn art_reach_past(symbols: &SymbolBoxes, art: &Arc<Node>, [m0, m1, m2, m3]: [f64
 /// `test` looks for. Checked once for each symbol and `kind` for these boxes. False for a symbol
 /// whose art [`SymbolBoxes::measure_art`] does not measure (a symbol that holds itself).
 fn art_holds(symbols: &SymbolBoxes, kind: &'static str, name: &str, test: fn(&Node) -> bool) -> bool {
-    fn holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Node) -> bool) -> bool {
-        test(n)
-            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if art_holds(symbols, kind, symbol, test))
-            || n.children().is_some_and(|c| c.iter().any(|c| holds(symbols, kind, c, test)))
-    }
-    let found = || symbols.measure_art(name, |art| holds(symbols, kind, art, test)).map(|t| if t { 1.0 } else { 0.0 });
+    let found = || symbols.measure_art(name, |art| node_or_symbol_holds(symbols, kind, art, test)).map(|t| if t { 1.0 } else { 0.0 });
     symbols.measured_width(kind, name, found).is_some_and(|t| t > 0.0)
+}
+
+/// Whether `n`, an object in it, or the art of a symbol an instance in it shows ([`art_holds`])
+/// holds an object that `test` accepts.
+fn node_or_symbol_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Node) -> bool) -> bool {
+    test(n)
+        || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if art_holds(symbols, kind, symbol, test))
+        || n.children().is_some_and(|c| c.iter().any(|c| node_or_symbol_holds(symbols, kind, c, test)))
 }
 
 /// How far the effects in the art of symbol instance `n` paint past `r`, that art as `n`'s own
