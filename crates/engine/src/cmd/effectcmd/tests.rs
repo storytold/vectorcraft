@@ -1032,6 +1032,59 @@ fn pathfinder_effect_on_a_group_renders_live_and_expands() {
     assert_eq!(ch.len(), 1);
     assert!((ch[0].geometric_bounds().unwrap().width() - 50.0).abs() < 1e-6);
 }
+
+/// A Pathfinder effect on an object that isn't a group draws nothing, and Expand Appearance keeps
+/// it that way: the pieces of a path with a fill and a stroke, of its copies and of type are not
+/// combined, and an open path keeps its arrowhead.
+#[test]
+fn expand_appearance_does_not_run_the_pathfinder_effect_of_a_single_object() {
+    fn made(s: &mut Session, what: &str) -> serde_json::Value {
+        if what == "type" {
+            let t = s.execute("text.create", &json!({"x": 50, "y": 250, "text": "HO", "size": 150})).unwrap();
+            s.execute("select.set", &json!({"ids": [t["id"]]})).unwrap();
+            s.execute("text.setStyle", &json!({"stroke": "#ff0000", "strokeWidth": 6})).unwrap();
+            return t["id"].clone();
+        }
+        let d = if what == "arrow" { "M50 200L250 200" } else { "M50 50L200 50L200 200L50 200Z" };
+        let id = s.execute("path.create", &json!({"d": d})).unwrap()["id"].clone();
+        if what == "arrow" {
+            s.execute("paint.setFill", &json!({"none": true})).unwrap();
+        } else {
+            s.execute("paint.setFill", &json!({"color": "#0000ff"})).unwrap();
+        }
+        s.execute("paint.setStroke", &json!({"color": "#ff0000"})).unwrap();
+        s.execute("stroke.set", &json!({"weight": 10, "endArrow": if what == "arrow" { json!("Arrow") } else { json!(null) }})).unwrap();
+        id
+    }
+    let drawn = |s: &Session| {
+        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+        vectorcraft_render::Renderer::new().render(&s.doc().unwrap().doc, 400, 400, craft_geom::Affine::IDENTITY, &opts)
+    };
+    let copies = json!({"effect": "distort.transform", "params": {"moveH": 80, "moveV": 60, "copies": 1}});
+    let offset = json!({"effect": "path.offsetPath", "params": {"offset": 3}});
+    for (what, first) in [("square", None), ("square", Some(&copies)), ("arrow", None), ("type", Some(&offset)), ("type", Some(&copies))] {
+        for op in ["pathfinder.add", "pathfinder.subtract"] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let id = made(&mut s, what);
+            if let Some(fx) = first {
+                s.execute("effect.apply", fx).unwrap();
+            }
+            let without = drawn(&s);
+            s.execute("effect.apply", &json!({"effect": op, "ids": [id]})).unwrap();
+            let live = drawn(&s);
+            assert!(live.pixels == without.pixels, "{what}, {first:?}: {op} draws nothing");
+            s.execute("effect.expandAppearance", &json!({})).unwrap();
+            let expanded = drawn(&s);
+            let inked = live.pixels.chunks(4).filter(|p| p[..3] != [255; 3]).count();
+            let differ =
+                live.pixels.chunks(4).zip(expanded.pixels.chunks(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 96)).count();
+            assert!(inked > 1000, "{what}, {first:?}: {inked} pixels");
+            assert!(differ * 50 < inked, "{what}, {first:?}, {op}: {differ} of {inked} pixels differ");
+        }
+    }
+}
+
 /// Expand Appearance on a Transform effect with copies gives each copy its own gradient.
 #[test]
 fn expand_appearance_gives_each_copy_of_a_transform_its_own_gradient() {
