@@ -305,10 +305,14 @@ impl Panel {
         self.after();
     }
 
-    /// Clicks the item named `name` of the open menu, where a control of the panel may have the same name.
+    /// Clicks the item named `name` of the open menu, where a control of the panel may have the same name. A
+    /// picker's list (`ComboBox`, `Select`) shows its rows as list box options, so those are taken as menu items too.
     pub(crate) fn click_menu_item(&mut self, name: &str) {
         let tree = self.fixture.tree();
-        let item = self.fixture.by_role(craft::ui::contract::Role::MENU_ITEM).into_iter().find(|t| tree.name_of(t.node) == Some(name));
+        let item = [Role::MENU_ITEM, Role::LIST_BOX_OPTION]
+            .into_iter()
+            .flat_map(|role| self.fixture.by_role(role))
+            .find(|t| tree.name_of(t.node) == Some(name));
         let item = item.unwrap_or_else(|| panic!("no menu item {name:?} in {:?}", self.names()));
         let item = self.aim(name, item);
         self.fixture.click(&item);
