@@ -818,6 +818,7 @@ impl Session {
             } else {
                 None
             },
+            snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
             hide_templates: view.hide_templates,
@@ -900,6 +901,17 @@ impl Session {
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
             rotation_level_guides: self.prefs.rotation_level_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
+            snap_scope: vectorcraft_tools::guides::SnapScope {
+                // Pattern, opacity mask and symbol editing draw on a layer of their own, which may
+                // lie off every artboard: the artboard limit leaves them alone.
+                artboard: (self.prefs.snap_active_artboard_only
+                    && view.artboard < st.doc.artboards.len()
+                    && st.doc.pattern_edit.is_none()
+                    && st.doc.mask_edit.is_none()
+                    && st.doc.symbol_edit.is_none())
+                .then_some(view.artboard),
+                isolated: if self.prefs.snap_isolated_group_only { vectorcraft_tools::ordinary_isolation(&st.doc, st.isolation) } else { None },
+            },
             force_snap_to_grid: self.prefs.force_snap_to_grid,
             prefer_snap_targets_over_grid: self.prefs.prefer_snap_targets_over_grid,
             snapping_tolerance: self.prefs.snapping_tolerance,

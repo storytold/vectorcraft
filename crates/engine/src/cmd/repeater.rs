@@ -39,8 +39,8 @@ mod sources;
 mod stores;
 
 /// The number options, in the order the panel shows them.
-const NUMBERS: [&str; 11] =
-    ["extentW", "extentH", "spaceX", "spaceY", "shiftX", "shiftY", "content", "angle", "scaleMin", "scaleMax", "toneRotation"];
+const NUMBERS: [&str; 12] =
+    ["extentW", "extentH", "spaceX", "spaceY", "shiftX", "shiftY", "content", "angle", "copyRotation", "scaleMin", "scaleMax", "toneRotation"];
 
 /// The true-or-false options.
 const SWITCHES: [&str; 9] = [
@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg clockwise (clamped to -360..360; 45)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
+            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg clockwise (clamped to -360..360; 45)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
             has_selection,
             make
         ),
@@ -71,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Options",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, shapeOptions?, recursionOptions?, templateId? (null clears the template), sourceSelection?, sourceSeed?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?: deg clockwise, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, distorted?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation?: deg clockwise (as object.repeater.make)} set the Repeater options as one undo step; layout option objects accept partial updates; no undo step when nothing changes → {changed: count}",
+            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, shapeOptions?, recursionOptions?, templateId? (null clears the template), sourceSelection?, sourceSeed?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?: deg clockwise, copyRotation?: deg clockwise, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, distorted?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation?: deg clockwise (as object.repeater.make)} set the Repeater options as one undo step; layout option objects accept partial updates; no undo step when nothing changes → {changed: count}",
             has_doc,
             options
         ),
@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Info",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones)} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, shapeOptions, recursionOptions, templateAreas, sourceSelection, sourceSeed, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, distorted, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]}",
+            "{ids?: Repeaters (default: the selected ones)} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, shapeOptions, recursionOptions, templateAreas, sourceSelection, sourceSeed, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, copyRotation, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, distorted, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]}",
             has_doc,
             info
         ),
@@ -207,22 +207,15 @@ fn template_from_group(doc: &Document, id: NodeId, cmd: &str) -> Result<Repeater
     RepeaterTemplate::new(areas).ok_or_else(|| bad(cmd, "the template group needs named areas with positive width and height"))
 }
 
-/// Whether one of `sources` has positive width and height and a name that matches an area of
-/// `template`.
-fn fits_template(sources: &[Arc<Node>], template: &RepeaterTemplate, doc: &Document) -> bool {
-    let names: std::collections::HashSet<_> = template.areas().iter().map(|area| area.name.as_str()).collect();
-    let symbols = doc.symbol_boxes();
-    sources.iter().any(|node| {
-        template_name(node).is_some_and(|name| names.contains(name))
-            && node.geometric_bounds_with(&symbols).is_some_and(|bounds| bounds.width() > 0.0 && bounds.height() > 0.0)
-    })
+/// Whether `spec` is a Template Repeater with a template but no source to place in its areas
+/// ([`RepeatSpec::has_template_source`]).
+fn lacks_template_source(spec: &RepeatSpec, doc: &Document) -> bool {
+    matches!(&spec.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template && grid.template.is_some())
+        && !spec.has_template_source(&doc.symbol_boxes())
 }
 
-fn validate_template_sources(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
-    if grid.geometry == RepeaterGeometry::Template
-        && let Some(template) = &grid.template
-        && !fits_template(spec.repeated(), template, doc)
-    {
+fn validate_template_sources(spec: &RepeatSpec, doc: &Document, cmd: &str) -> Result<()> {
+    if lacks_template_source(spec, doc) {
         return Err(bad(cmd, "name at least one source object with positive width and height to match a template area"));
     }
     Ok(())
@@ -238,11 +231,9 @@ fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd
             continue;
         }
         let Some(NodeKind::Repeat(spec)) = staged.node(id).map(|n| &n.kind) else { continue };
-        let RepeatKind::Repeater(grid) = &spec.kind else { continue };
-        if validate_template_sources(spec, grid, staged, cmd).is_err()
+        if validate_template_sources(spec, staged, cmd).is_err()
             && let Some(NodeKind::Repeat(was)) = doc.node(id).map(|n| &n.kind)
-            && let RepeatKind::Repeater(old) = &was.kind
-            && validate_template_sources(was, old, doc, cmd).is_ok()
+            && validate_template_sources(was, doc, cmd).is_ok()
         {
             return Err(bad(cmd, "the Template Repeater around this one needs a named source with positive width and height"));
         }
@@ -972,6 +963,7 @@ fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<(
     n.shift_y = num("shiftY", n.shift_y)?;
     n.content = num("content", n.content)?;
     n.angle = num("angle", n.angle)?;
+    n.copy_rotation = num("copyRotation", n.copy_rotation)?;
     let flag = |key: &str, v: bool| switch_or(p, key, v, cmd);
     n.fixed_tile_count = flag("fixedTileCount", n.fixed_tile_count)?;
     n.vertical_first = flag("verticalFirst", n.vertical_first)?;
@@ -1007,6 +999,9 @@ fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<(
         if !(-1000.0..=1000.0).contains(&value) {
             return Err(bad(cmd, format!("{key} must be -1000..1000")));
         }
+    }
+    if !(-360.0..=360.0).contains(&n.copy_rotation) {
+        return Err(bad(cmd, "copyRotation must be -360..360"));
     }
     if !n.valid() {
         return Err(bad(cmd, "the options must be finite numbers"));
@@ -1074,29 +1069,26 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
     let from_defaults = start.is_none();
     let preferred = start.is_some() && given(p, "data").is_none();
     let mut grid = start.unwrap_or_else(|| RepeaterGrid::for_source(source_bounds));
+    let boundary_node = doc.node(boundary).ok_or_else(|| bad(C, "missing boundary"))?;
+    let source: Vec<Arc<Node>> = shapes.iter().cloned().chain(std::iter::once(Arc::new(boundary_node.clone()))).collect();
     // When the settings come from the preference and none of the shapes matches an area of their
-    // template, the make uses the Grid geometry with the other settings.
-    if preferred
-        && given(p, "geometry").is_none()
-        && p.get("templateId").is_none()
-        && grid.geometry == RepeaterGeometry::Template
-        && grid.template.as_ref().is_some_and(|template| !fits_template(&shapes, template, doc))
-    {
-        grid.geometry = RepeaterGeometry::Grid;
-        grid.template = None;
+    // template, measured at the angle the call gives, the make uses the Grid geometry with the
+    // other settings.
+    if preferred && given(p, "geometry").is_none() && p.get("templateId").is_none() && grid.geometry == RepeaterGeometry::Template {
+        let turned = RepeaterGrid { angle: number_or(p, "angle", grid.angle, C)?, ..grid.clone() };
+        if lacks_template_source(&RepeatSpec { kind: RepeatKind::Repeater(Box::new(turned)), source: source.clone() }, doc) {
+            grid.geometry = RepeaterGeometry::Grid;
+            grid.template = None;
+        }
     }
     let supplied = preferred.then(|| grid.clone());
     apply(p, &mut grid, doc, C)?;
-    let boundary_node = doc.node(boundary).ok_or_else(|| bad(C, "missing boundary"))?;
     grid.boundary_distortion = boundary_distortion(boundary_node);
     if grid.needs_backdrop() {
         grid.backdrop.sample = sample_backdrop(doc, boundary_node).map(Arc::new);
     }
-    let mut proposed = RepeatSpec {
-        kind: RepeatKind::Repeater(Box::new(grid.clone())),
-        source: shapes.iter().cloned().chain(std::iter::once(Arc::new(boundary_node.clone()))).collect(),
-    };
-    validate_template_sources(&proposed, &grid, doc, C)?;
+    let mut proposed = RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid.clone())), source };
+    validate_template_sources(&proposed, doc, C)?;
     if proposed.repeater_frame().is_none() {
         return Err(bad(C, "the boundary must enclose a filled area in a finite grid frame"));
     }
@@ -1128,7 +1120,9 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
 /// else the reason it refuses. The settings are the defaults, or the ones [`crate::Prefs::repeater_last_settings`]
 /// supplies ([`crate::cmd::repeater_start_key`]). It runs the command's checks (`make_plan`), then wraps the selection
 /// and writes back any symbol or opacity mask being edited before checking the nesting limit ([`crate::TOO_DEEP`]).
-/// These edits run on a copy of the document. Only the command itself checks that the result stays within the canvas range.
+/// These edits run on a copy of the document. Only the command itself checks that the result stays within the canvas range,
+/// and that a Template Repeater around the objects keeps a source once live art has been made again
+/// ([`Document::recheck_template_sources`]).
 pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
     let (roots, boundary, grid, _) = make_plan(s, &json!({})).map_err(|err| match err {
         crate::EngineError::BadParams { msg, .. } => msg,
@@ -1259,7 +1253,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let mut proposed = spec.clone();
             proposed.kind = RepeatKind::Repeater(Box::new(g.clone()));
-            validate_template_sources(&proposed, &g, doc, C)?;
+            validate_template_sources(&proposed, doc, C)?;
         }
         if g != old {
             if let Some(NodeKind::Repeat(spec)) = staged.node_mut(*r).map(|n| &mut n.kind) {
@@ -1309,6 +1303,7 @@ pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
         "shiftY": g.shift_y,
         "content": g.content,
         "angle": g.angle,
+        "copyRotation": g.copy_rotation,
         "fixedTileCount": g.fixed_tile_count,
         "verticalFirst": g.vertical_first,
         "flipRowsHorizontal": g.flips.rows_horizontal,

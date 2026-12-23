@@ -14,6 +14,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -43,7 +44,8 @@ use craft::ui::style::DataColor;
 use craft_geom::{Affine, Point, shapes};
 use egui::{Color32, Rect, TextureHandle, Ui, pos2, vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Color, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
+use vectorcraft_doc::inks::swatch_ink;
 use vectorcraft_doc::style_libs::STYLE_LIBRARIES;
 use vectorcraft_doc::text::{CharStyle, TextObject};
 use vectorcraft_doc::{
@@ -223,25 +225,58 @@ fn slash(img: &mut egui::ColorImage) {
     }
 }
 
-/// What a style's thumbnail paints with besides the style: the patterns, brushes and color mode of
-/// a document, or the patterns and brushes of a library (in RGB).
+/// Can `g` show a gradient between two spot inks: one of its own, or one in the art of a pattern or
+/// brush it paints with?
+fn may_mix_inks(g: &GraphicStyle) -> bool {
+    uses_brush(g)
+        || g.appearance.items.iter().any(|i| match i.paint() {
+            Paint::Gradient(g) => g.gradient.links_two_inks(),
+            Paint::Pattern { .. } => true,
+            _ => false,
+        })
+}
+
+/// What a style's thumbnail paints with besides the style: the patterns, brushes, spot inks and
+/// color mode of a document, or the patterns and brushes of a library (in RGB).
 #[derive(Clone, Copy)]
 struct Paints<'a> {
     patterns: &'a [PatternDef],
     /// The stored brush library; `None` draws with the brushes a new document has.
     brushes: Option<&'a [Value]>,
+    /// The document whose spot inks gradients print over each other; `None` for a library, which
+    /// stores its styles' paints without swatch links.
+    inks: Option<&'a Document>,
     mode: ColorMode,
 }
 
 impl<'a> Paints<'a> {
     fn of(d: &'a Document) -> Self {
         let brushes = d.unknown.get("brushes").map(|v| v.as_array().map_or(&[][..], Vec::as_slice));
-        Self { patterns: &d.patterns, brushes, mode: d.color_mode }
+        Self { patterns: &d.patterns, brushes, inks: Some(d), mode: d.color_mode }
     }
 
     /// The patterns and brushes of a library. An empty brush list uses no brushes.
     fn library(lib: &'a StyleLibrary) -> Self {
-        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes), mode: ColorMode::Rgb }
+        Self { patterns: &lib.patterns, brushes: Some(&lib.brushes), inks: None, mode: ColorMode::Rgb }
+    }
+
+    /// The document's spot inks: of each name, the first swatch, when that is one ([`swatch_ink`]).
+    fn spot_inks(self) -> impl Iterator<Item = &'a Swatch> {
+        let mut seen = HashSet::new();
+        let swatches = self.inks.into_iter().flat_map(Document::swatches_iter);
+        swatches.filter(move |w| seen.insert(w.name.as_str()) && swatch_ink(w).is_some())
+    }
+
+    /// Hash the document's spot inks and its Spot Colors option once for `styles`, which share them.
+    /// 0 when none of `styles` can mix two inks, since [`look_hash`] then reads no hash.
+    fn ink_hash(self, styles: &[GraphicStyle]) -> u64 {
+        if !styles.iter().any(may_mix_inks) {
+            return 0;
+        }
+        let mut h = DefaultHasher::new();
+        self.inks.map(|d| d.spot_use_lab).hash(&mut h);
+        serde_json::to_vec(&self.spot_inks().collect::<Vec<_>>()).unwrap_or_default().hash(&mut h);
+        h.finish()
     }
 
     /// Hash the stored brush list once for `styles`, which share it. `None` marks the default
@@ -258,8 +293,9 @@ impl<'a> Paints<'a> {
 
 /// Hash the appearance, transparency, referenced patterns, color mode, and active color settings
 /// and profiles of `g`. For a style with a brushed stroke, include the hash of the entire brush
-/// list that [`render`] makes available to pattern tiles and brush artwork.
-fn look_hash(paints: Paints, brush_hash: u64, g: &GraphicStyle) -> u64 {
+/// list that [`render`] makes available to pattern tiles and brush artwork. For a style that can
+/// mix two spot inks ([`may_mix_inks`]), include the hash of the document's inks.
+fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -> u64 {
     let mut h = DefaultHasher::new();
     super::color_key().hash(&mut h);
     serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout, paints.mode)).unwrap_or_default().hash(&mut h);
@@ -273,6 +309,9 @@ fn look_hash(paints: Paints, brush_hash: u64, g: &GraphicStyle) -> u64 {
     if uses_brush(g) {
         brush_hash.hash(&mut h);
     }
+    if may_mix_inks(g) {
+        ink_hash.hash(&mut h);
+    }
     h.finish()
 }
 
@@ -284,8 +323,9 @@ fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<
         Some((k, looks)) if *k == key => looks.clone(),
         _ => {
             let paints = Paints::of(&st.doc);
-            let brush_hash = paints.brush_hash(&st.doc.graphic_styles);
-            let looks: Arc<Vec<u64>> = Arc::new(st.doc.graphic_styles.iter().map(|g| look_hash(paints, brush_hash, g)).collect());
+            let styles = &st.doc.graphic_styles;
+            let (brush_hash, ink_hash) = (paints.brush_hash(styles), paints.ink_hash(styles));
+            let looks: Arc<Vec<u64>> = Arc::new(styles.iter().map(|g| look_hash(paints, brush_hash, ink_hash, g)).collect());
             panel.looks = Some((key, looks.clone()));
             looks
         }
@@ -314,6 +354,13 @@ fn render(paints: Paints, g: &GraphicStyle, look: ThumbLook, px: u32) -> Option<
         && let Some(b) = paints.brushes
     {
         doc.unknown.insert("brushes".into(), Value::Array(b.to_vec()));
+    }
+    // The spot inks and the Spot Colors option decide how a gradient between two inks shows.
+    if may_mix_inks(g)
+        && let Some(d) = paints.inks
+    {
+        *doc.swatches = paints.spot_inks().cloned().collect();
+        doc.spot_use_lab = d.spot_use_lab;
     }
     let id = doc.alloc_id();
     let shape = match look.preview {
@@ -363,8 +410,8 @@ impl ThumbSource<StyleKey> for StyleThumbs<'_> {
         let look = self.d.graphic_style_index(key).map(|i| {
             self.looks.get(i).copied().unwrap_or_else(|| {
                 let g = &self.d.graphic_styles[i];
-                let paints = Paints::of(self.d);
-                look_hash(paints, paints.brush_hash(std::slice::from_ref(g)), g)
+                let (paints, one) = (Paints::of(self.d), std::slice::from_ref(g));
+                look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), g)
             })
         });
         thumb_revision(look.unwrap_or_default(), self.look)
@@ -1096,10 +1143,10 @@ fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
             return shown.clone();
         }
         let paints = Paints::library(&lib);
-        let brush_hash = paints.brush_hash(&lib.styles);
-        let shown: LibStyles = Arc::new(
-            lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look_hash(paints, brush_hash, g) }).collect(),
-        );
+        let (brush_hash, ink_hash) = (paints.brush_hash(&lib.styles), paints.ink_hash(&lib.styles));
+        let look = |g: &GraphicStyle| look_hash(paints, brush_hash, ink_hash, g);
+        let shown: LibStyles =
+            Arc::new(lib.styles.iter().enumerate().map(|(index, g)| LibStyle { lib: lib.clone(), index, look: look(g) }).collect());
         if c.len() >= 16 {
             c.remove(0);
         }
@@ -1266,6 +1313,7 @@ pub(crate) fn window_menu() -> Vec<crate::menus::Node> {
 mod tests {
     use super::*;
     use crate::dialogs::{confirm, graphic_style_options};
+    use crate::tests::panel_harness::duotone;
     use crate::tests::picks::{answer_dialog, open_dialogs};
     use craft::keymap::Mods;
     use craft::ui::dialog::{DialogId, dialog_id};
@@ -1538,8 +1586,74 @@ mod tests {
             assert!(!near(centre(&rgb), want), "opacity {opacity}: an RGB document shows the Gray fill another way");
             let (rgb_paints, cmyk_paints) = (Paints::of(&rgb), Paints::of(&cmyk));
             let one = std::slice::from_ref(&g);
-            assert_ne!(look_hash(rgb_paints, rgb_paints.brush_hash(one), &g), look_hash(cmyk_paints, cmyk_paints.brush_hash(one), &g));
+            let hash = |paints: Paints| look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), &g);
+            assert_ne!(hash(rgb_paints), hash(cmyk_paints));
         }
+    }
+
+    /// A style's thumbnail shows a gradient between two of the document's spot inks as the document's page does, in the
+    /// style's own fill and in the art of its pattern, and is made again when a swatch becomes a spot ink or the Spot
+    /// Colors option changes.
+    #[test]
+    fn a_style_thumbnail_prints_two_spot_inks_over_each_other() {
+        let look = ThumbLook::of(&app(), Preview::Square);
+        let [warm, ink, duo] = duotone("Duo");
+        let style = |name: &str, fill: Paint| GraphicStyle::new(name, Appearance::basic(fill, Paint::None, 0.0));
+        let gradient = style("Gradient", duo.paint);
+        let tile = Node::path(NodeId(1), shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), gradient.appearance.clone());
+        let fade = PatternDef::new("Fade", vec![Arc::new(tile)]);
+        let pattern = style("Pattern", vectorcraft_doc::pattern::pattern_paint("Fade"));
+        let document = |mode: ColorMode, spot: bool| {
+            let mut d = Document::new_with_mode(100.0, 100.0, mode);
+            d.patterns.push(fade.clone());
+            d.swatches.extend([warm.clone(), Swatch { spot, ..ink.clone() }]);
+            d
+        };
+
+        // Eight-bit colors across the middle of the preview square, clear of its edges.
+        let shown = |d: &Document, g: &GraphicStyle| -> Vec<[u8; 4]> {
+            let img = render(Paints::of(d), g, look, 40).unwrap();
+            (12..28).map(|x| img.pixels[20 * img.size[0] + x].to_array()).collect()
+        };
+        for mode in [ColorMode::Rgb, ColorMode::Cmyk] {
+            let d = document(mode, true);
+            for g in [&gradient, &pattern] {
+                let mut page = d.clone();
+                let square = Node::path(page.alloc_id(), shapes::rectangle(craft_geom::Rect::new(22.0, 22.0, 78.0, 78.0)), Appearance::default());
+                let layer = page.layers[0].id;
+                page.insert(Some(layer), 0, styled_node(&square, g, false)).unwrap();
+                let page_rect = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+                let image = vectorcraft_render::Renderer::new().render_region(&page, page_rect, 0.4, true);
+                let want: Vec<_> = (12..28).map(|x| image.pixel(x, 20)).collect();
+                let got = shown(&d, g);
+                let near = got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| a.abs_diff(*b) <= 1);
+                assert!(near, "{} in {mode:?}: {got:?} against the page's {want:?}", g.name);
+            }
+        }
+        // Neither ink nor an even mix of the two has any blue; where half of each covers the page, a quarter of the blue
+        // light is left.
+        let bluest = |spot: bool, g: &GraphicStyle| shown(&document(ColorMode::Rgb, spot), g).iter().map(|c| c[2]).max().unwrap();
+        for g in [&gradient, &pattern] {
+            assert!(bluest(true, g) >= 32, "{} between two spot inks", g.name);
+            assert!(bluest(false, g) < 8, "{} with a process color", g.name);
+        }
+
+        let hash = |d: &Document, g: &GraphicStyle| {
+            let (paints, one) = (Paints::of(d), std::slice::from_ref(g));
+            look_hash(paints, paints.brush_hash(one), paints.ink_hash(one), g)
+        };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        stroke.brush = Some("Nib".into());
+        let brushed = GraphicStyle::new("Brushed", Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() });
+        let (spot, process) = (document(ColorMode::Rgb, true), document(ColorMode::Rgb, false));
+        let mut cmyk_values = spot.clone();
+        cmyk_values.spot_use_lab = false;
+        for g in [&gradient, &pattern, &brushed] {
+            assert_ne!(hash(&spot, g), hash(&process, g), "{} follows the swatch's spot flag", g.name);
+            assert_ne!(hash(&spot, g), hash(&cmyk_values, g), "{} follows the Spot Colors option", g.name);
+        }
+        let plain = style("Plain", Paint::solid(Color::BLACK));
+        assert_eq!(hash(&spot, &plain), hash(&process, &plain), "a style that mixes no inks keeps its thumbnail");
     }
 
     /// A style with no fill and no stroke shows its thumbnail on the preview square or on type,
