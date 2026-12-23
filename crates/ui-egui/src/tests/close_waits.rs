@@ -717,15 +717,82 @@ fn a_copy_leaves_a_queued_save_in_place_its_result() {
     app.run("file.save", json!({})).unwrap();
     app.run("file.saveCopy", json!({"path": "/docs/c.vectorcraft"})).unwrap();
     held.open();
-    // The save in place compares its file on a thread before it writes.
-    while written(&files).len() < 4 {
-        background::wait_all(&mut app);
-        frame(&mut app);
-    }
     background::wait_all(&mut app);
     assert_eq!(written(&files), [A, B, B, "/docs/c.vectorcraft"]);
     assert!(!app.session.active().unwrap().is_dirty(), "the save in place reports its own result: {}", app.ui.status);
     app.run("file.save", json!({})).unwrap();
+}
+
+/// Save goes to the file a Save As that is still being written gives the document, also for a control client, whose
+/// request waits for that file, and for the save of a package or a close.
+#[test]
+fn a_save_during_a_save_as_goes_to_the_new_file() {
+    for asked in ["person", "client", "package"] {
+        let (mut app, held, files, _) = modified();
+        app.run("file.saveAs", json!({"path": B})).unwrap();
+        rect(&mut app);
+        if asked == "client" {
+            let waited = held.open_on_wait();
+            app.ui.answering_control = true;
+            app.run("file.save", json!({})).unwrap();
+            app.ui.answering_control = false;
+            assert!(waited.get(), "the request waited for the file");
+        } else {
+            let r = at_once(&mut app, &held, |app| {
+                if asked == "person" {
+                    app.run("file.save", json!({})).unwrap()
+                } else {
+                    crate::io::save(app, vectorcraft_engine::cmd::fileio::SaveMode::Save, &json!({}), false).unwrap()
+                }
+            });
+            assert_eq!(r, json!({"background": true, "queued": true}), "{asked}");
+            assert_eq!(app.background.queued_labels().collect::<Vec<_>>(), ["Saving a.vectorcraft"], "{asked}");
+            held.open();
+        }
+        background::wait_all(&mut app);
+        assert_eq!(written(&files), [A, B, B], "{asked}");
+        let st = app.session.active().unwrap();
+        assert!(!st.is_dirty() && st.path.as_deref() == Some(B), "{asked}: {}", app.ui.status);
+        let nodes = nodes(&files);
+        assert_eq!(nodes[2], nodes[1] + 1, "{asked}: the last file holds the later rectangle");
+    }
+}
+
+/// Save of a document that has no file yet, or was converted from another format, asks for one at once after Cancel
+/// Save, also while the canceled write has not ended.
+#[test]
+fn a_save_after_a_canceled_first_save_asks_for_a_file() {
+    for converted in [false, true] {
+        let gate = Gate::default();
+        let (mut app, _) = app(gate.clone());
+        start_save(&mut app, A);
+        app.run("file.cancelSave", json!({})).unwrap();
+        if converted {
+            let st = app.session.doc_mut().unwrap();
+            (st.path, st.converted) = (Some("/docs/old.vectorcraft".into()), true);
+        }
+        let picker = super::picks::scripted(&mut app);
+        let r = at_once(&mut app, &gate, |app| app.run("file.save", json!({})).unwrap());
+        assert_eq!(r, json!({"pending": "fileDialog"}), "converted: {converted}");
+        assert_eq!(picker.requests().len(), 1, "converted: {converted}");
+        gate.open();
+    }
+}
+
+/// A person's Save is made as well as the same Save a control client asked for, which keeps the client's file access.
+#[test]
+fn a_persons_save_is_not_taken_for_a_control_clients() {
+    let (mut app, held, ..) = modified();
+    app.run("file.save", json!({"path": B})).unwrap();
+    let save = |app: &mut VectorcraftApp| {
+        let (waits, kind) = (background::Waits::Document, background::Kind::Save);
+        background::queue_once(app, waits, kind, "Saving".into(), "file.save".into(), |_| Ok(Value::Null)).unwrap();
+        app.background.queued_labels().count()
+    };
+    assert_eq!(crate::file_asks::as_automated(&mut app, true, save), 1);
+    assert_eq!(save(&mut app), 2);
+    assert_eq!(save(&mut app), 2, "the person's second Save is the first one");
+    held.open();
 }
 
 /// A copy replaces the file that an export asked for before it writes, whichever waits in the queue.
@@ -954,7 +1021,15 @@ fn a_second_save_follows_the_first() {
 #[test]
 fn a_save_after_a_canceled_one_that_does_not_end_waits_in_the_queue() {
     let (mut app, held, files, uid) = modified();
+    let (entered, writing) = std::sync::mpsc::sync_channel(1);
+    let write = app.services.write_shared.take().unwrap();
+    app.services.write_shared = Some(Arc::new(move |p: &str, b: &[u8]| {
+        let _ = entered.try_send(());
+        write(p, b)
+    }));
     app.run("file.saveCopy", json!({"path": "/docs/c.vectorcraft"})).unwrap();
+    // A save canceled before it writes its file ends at once.
+    writing.recv().unwrap();
     assert_eq!(app.run("file.cancelSave", json!({})).unwrap()["cancelled"], 1);
     let r = at_once(&mut app, &held, |app| {
         let r = app.run("file.saveAs", json!({"path": B})).unwrap();

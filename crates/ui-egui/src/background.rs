@@ -351,6 +351,14 @@ impl Background {
         self.from_queue.is_none() && self.queue.iter().any(|q| q.doc == uid)
     }
 
+    /// Is a save that can give document `uid` another file, or make its content the saved one, running,
+    /// or queued before one asked for now? `canceled` counts one that was canceled and has not ended.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn saves(&self, uid: u64, canceled: bool) -> bool {
+        self.jobs.iter().any(|j| j.doc == Some(uid) && j.source.is_some() && (canceled || !j.cancelled()))
+            || self.from_queue.is_none() && self.queue.iter().any(|q| q.doc == uid && q.kind == Kind::Save && q.key != "copy")
+    }
+
     /// Is the write of document `uid`'s save flow running or queued?
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_flow(&self, uid: u64) -> bool {
@@ -651,7 +659,8 @@ fn may_queue(app: &VectorcraftApp) -> Result<(), String> {
     Ok(())
 }
 
-/// [`queue`], unless the same request (`key`) of the document in front is queued already.
+/// [`queue`], unless the person asked for the same request (`key`) of the document in front and it is queued
+/// already. A control client's request is made with its own file access, so it stands for no other one.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn queue_once(
     app: &mut VectorcraftApp,
@@ -663,7 +672,8 @@ pub(crate) fn queue_once(
 ) -> Result<Value, String> {
     let doc = app.session.active().ok_or("no document")?.uid;
     may_queue(app)?;
-    if !app.background.queue.iter().any(|q| q.doc == doc && q.key == key) {
+    let repeats = !app.automation_asked() && app.background.queue.iter().any(|q| q.doc == doc && q.key == key && !q.automated);
+    if !repeats {
         queue_for(app, doc, waits, kind, label, start);
         if let Some(added) = app.background.just_queued() {
             added.key = key;

@@ -1523,6 +1523,40 @@ fn plan(app: &VectorcraftApp, mode: SaveMode, p: &Value) -> Result<SavePlan, Str
     fileio::save_plan(&app.session, mode, p).map_err(|e| e.to_string())
 }
 
+/// Queues `save`, a Save of the active document that names no file, behind the document's saves that are
+/// still being written: a Save As among them gives the document the file this one then goes to → the
+/// reply, or an error when `p` plans no save. `None` when the save can start now; for a control client,
+/// and while an action records, the earlier saves are written first. `key` tells the kinds of Save apart
+/// ([`background::queue_once`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn follow_saves(
+    app: &mut VectorcraftApp,
+    key: &str,
+    p: &Value,
+    save: impl FnOnce(&mut VectorcraftApp, &Value) -> Result<Value, String> + 'static,
+) -> Option<Result<Value, String>> {
+    let uid = app.session.active()?.uid;
+    if p.get("path").is_some_and(|path| !path.is_null()) || !app.background.saves(uid, true) {
+        return None;
+    }
+    let names_file = match plan(app, SaveMode::Save, &acknowledged(p)) {
+        Ok(first) => first.path.is_some(),
+        Err(e) => return Some(Err(e)),
+    };
+    // A Save that asks for its file does so at once when the save before it was canceled.
+    if !app.background.saves(uid, names_file) || !background::queues(app, Waits::Document) {
+        return None;
+    }
+    let st = app.session.active()?;
+    let label = format!("Saving {}", st.path.as_deref().map_or_else(|| st.doc.title.clone(), fileio::file_name));
+    let (reverts, params) = (st.reverts, p.clone());
+    let key = format!("{key} {reverts} {params}");
+    Some(background::queue_once(app, Waits::Document, background::Kind::Save, label, key, move |app| {
+        not_reverted(app, reverts)?;
+        save(app, &params)
+    }))
+}
+
 /// Ordinary File > Save alone offers another destination when its own location refuses writes.
 /// Save Changes during Close/Quit continues to use [`save`].
 pub(crate) fn save_current(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
@@ -1532,6 +1566,17 @@ pub(crate) fn save_current(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
 /// The same entry with a resolved Documents folder (also permits deterministic host-free tests).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn save_current_in(app: &mut VectorcraftApp, p: &Value, folder: Option<String>) -> Result<Value, String> {
+    let documents = folder.clone();
+    if let Some(r) = follow_saves(app, "file.save", p, move |app, p| save_current_in(app, p, documents)) {
+        // A save the user asks for takes over an automatic save of the document that is still written.
+        if r.is_ok()
+            && !app.automation_asked()
+            && let Some(uid) = app.session.active().map(|st| st.uid)
+        {
+            crate::autosave::hand_over(app, uid);
+        }
+        return r;
+    }
     remember_view(app);
     let first = plan(app, SaveMode::Save, &acknowledged(p))?;
     let own = !app.automation_asked()
@@ -1629,6 +1674,13 @@ pub(super) fn save_suggesting(
     ask_options: bool,
     suggestion: Option<(&str, Option<PathBuf>)>,
 ) -> Result<Value, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if mode == SaveMode::Save && suggestion.is_none() {
+        let key = if ask_options { "save asking" } else { "save" };
+        if let Some(r) = follow_saves(app, key, p, move |app, p| save(app, SaveMode::Save, p, ask_options)) {
+            return r;
+        }
+    }
     remember_view(app);
     // Writing over the file the document was read from is asked about here, not refused.
     let first = plan(app, mode, &acknowledged(p))?;
