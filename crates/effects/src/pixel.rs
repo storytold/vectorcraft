@@ -797,8 +797,8 @@ impl PixelFx {
             // The square's or pane's point, and the softened colour around it.
             PixelFx::Patchwork { square, .. } => Some(2.0 * square.max(1.0)),
             PixelFx::StainedGlass { cell, .. } => Some(2.5 * cell),
-            // The lines above and below, across their middle when they are turned.
-            PixelFx::DeInterlace { basis, .. } => Some(if basis == Affine::IDENTITY { video::MAX_LINE } else { 2.0 * video::MAX_LINE }),
+            // The lines on either side, as far as their middle.
+            PixelFx::DeInterlace { .. } => Some(2.0 * video::MAX_LINE),
             PixelFx::NtscColors => Some(0.0),
             // A filter's object bounding box is the whole object's.
             PixelFx::Svg(_) => None,
