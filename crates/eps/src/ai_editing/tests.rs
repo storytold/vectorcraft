@@ -7158,6 +7158,39 @@ fn type_painted_with_a_reflected_gradient_stays_type_with_its_stops_repeated() {
     }
 }
 
+/// The stops of a gradient that reflects are repeated over what a stroke paints, half its width past
+/// the glyphs with round joins whatever the miter limit: a wide stroke on a narrow letter keeps the
+/// colors of a gradient whose repeats over ten times the width would be more than the data holds.
+#[test]
+fn a_reflected_gradient_on_types_round_stroke_keeps_its_colors() {
+    use craft_geom::Point;
+    let geom = vectorcraft_color::gradient::GradientGeom { start: (-400.0, 0.0).into(), end: (-398.0, 0.0).into(), aspect: 1.0, focal: None };
+    let two = ramp(GradientKind::Linear, &[(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)]);
+    let g = Gradient { spread: vectorcraft_color::GradientSpread::Reflect, ..two };
+    let mut doc = Document::new(300.0, 200.0);
+    let stroked = vectorcraft_doc::CharStyle {
+        stroke: gradient_paint(g, Some(geom), None),
+        stroke_width: 30.0,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        stroke_miter_limit: 10.0,
+        ..style(24.0, Color::BLACK)
+    };
+    let n = text_node(&mut doc, vectorcraft_doc::TextObject::point(Point::new(120.0, 80.0), "I", stroked));
+    put(&mut doc, n);
+    let points: Vec<Point> = (0..=40).map(|i| Point::new(110.0 + f64::from(i) * 0.55, 75.0)).collect();
+    let colors = |doc: &Document| {
+        let letters = graded_letters(doc);
+        assert_eq!(letters.len(), 1);
+        letters[0].1[1].as_ref().and_then(|g| g.colors_at(Rect::ZERO, &points)).unwrap()
+    };
+    let (got, want) = (colors(&read_back(&doc)), colors(&doc));
+    assert_eq!(got.len(), want.len());
+    for (((g, _), (w, _)), at) in got.iter().zip(&want).zip(&points) {
+        let (Color::Rgb { r, g, b }, Color::Rgb { r: r0, g: g0, b: b0 }) = (*g, *w) else { panic!("{g:?} for {w:?}") };
+        assert!([r - r0, g - g0, b - b0].iter().all(|d| d.abs() < 0.05), "{:?} for {w:?} at {at:?}", (r, g, b));
+    }
+}
+
 /// The text document holds no type path paint: area type whose type path has a fill is written
 /// as type with the warning that some of its attributes are left out; without one, nothing is
 /// reported.

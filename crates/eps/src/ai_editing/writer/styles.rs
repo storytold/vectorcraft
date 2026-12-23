@@ -416,9 +416,9 @@ impl Writer<'_> {
         let mut placed = t.clone();
         for r in placed.runs.iter_mut().filter(|r| graded(r)) {
             let st = &mut r.style;
-            // How far the stroke can reach past the glyphs, its miter spikes included.
-            let reach = st.stroke_width * st.stroke_miter_limit.max(1.0);
-            let stroke_box = st.stroke_layer().paint_bounds(bounds);
+            // How far the stroke can reach past the glyphs, a miter join's spikes included.
+            let stroke = st.stroke_layer();
+            let (reach, stroke_box) = (stroke.reach(), stroke.paint_bounds(bounds));
             for (p, bounds, area) in [(&mut st.fill, bounds, area), (&mut st.stroke, stroke_box, area.inflate(reach, reach))] {
                 if matches!(p, Paint::Gradient(_)) {
                     *p = self.placed_over(p, bounds, area);

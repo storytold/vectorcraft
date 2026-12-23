@@ -1704,8 +1704,7 @@ impl<'a> Reader<'a> {
             .collect();
         // With them, those styles' gradients, each read only for characters that name its style.
         let file = Arc::new(FilePaints::new(self.gradients, self.global_names, renamed, to_doc));
-        let type_gradients =
-            self.styles.into_iter().filter_map(|(style, st)| Some((style, TypePaint::gradient(st.simple_gradient?, &file))));
+        let type_gradients = self.styles.into_iter().filter_map(|(style, st)| Some((style, TypePaint::gradient(st.simple_gradient?, &file))));
         let text_paints = type_paints.into_iter().map(|(style, paint)| (style, TypePaint::read(paint, &file))).chain(type_gradients).collect();
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {

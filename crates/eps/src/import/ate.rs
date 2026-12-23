@@ -2257,14 +2257,7 @@ impl Story {
     /// text object with that frame or path, as [`Self::node`] would make it, or [`Self::symbol_node`]
     /// with `in_symbol`, as VectorCraft's Type tool keeps such an empty frame (#85, #154). Its text is
     /// the story's, spaces kept. `None` for any other story or frame.
-    pub(super) fn blank_frame_node(
-        &self,
-        id: NodeId,
-        frame: usize,
-        template: (f64, f64),
-        to_doc: Affine,
-        in_symbol: bool,
-    ) -> Option<Node> {
+    pub(super) fn blank_frame_node(&self, id: NodeId, frame: usize, template: (f64, f64), to_doc: Affine, in_symbol: bool) -> Option<Node> {
         self.is_blank().then(|| self.made_node(id, frame, template, to_doc, Making { blank_frame: true, gradients: !in_symbol })).flatten()
     }
 
@@ -3640,10 +3633,8 @@ mod tests {
         let mut blank = story("   ", &[0.0], &Para::default());
         blank.frames = vec![FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX)];
         blank.runs[0].1 = st.runs[0].1.clone();
-        let made = [
-            st.symbol_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY),
-            blank.blank_frame_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY, true),
-        ];
+        let made =
+            [st.symbol_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY), blank.blank_frame_node(NodeId(1), 0, (0.0, 0.0), Affine::IDENTITY, true)];
         for node in made {
             let Some(NodeKind::Text(t)) = node.map(|n| n.kind) else { panic!("not type") };
             assert_eq!(t.runs[0].style.fill, Paint::solid(Color::gray(1.0)));
@@ -3659,8 +3650,8 @@ mod tests {
     /// piece of a run and a fill that is off count for what they take: nothing, a copy and nothing.
     #[test]
     fn copies_of_a_gradient_for_many_runs_are_held_to_the_files_room() {
-        // GUARDS: each run copied its gradient, so a small file of many runs that name one of many
-        // stops took memory by the product of the two.
+        // GUARDS: a small file can name one gradient of many stops from many runs, and a copy for
+        // each run takes memory by the product of the two.
         use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientPaint, GradientStop};
         let stops = (0..256u16).map(|i| GradientStop::new(f32::from(i) / 255.0, Color::gray(f32::from(i % 2)))).collect();
         let geom = GradientGeom { start: Point::ZERO, end: Point::new(100.0, 0.0), aspect: 1.0, focal: None };

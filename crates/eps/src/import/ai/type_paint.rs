@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use kurbo::Affine;
-use vectorcraft_color::gradient::{Gradient, GradientPaint, GradientStop};
 use vectorcraft_color::Paint;
+use vectorcraft_color::gradient::{Gradient, GradientPaint, GradientStop};
 
 use super::paint::{Instance, ShownNames};
 
@@ -151,9 +151,7 @@ impl TypePaint {
             }
             Paint::Gradient(g) => {
                 g.transform(to_text);
-                g.geom.is_some_and(|p| {
-                    p.start.is_finite() && p.end.is_finite() && p.aspect.is_finite() && p.focal.is_none_or(|f| f.is_finite())
-                })
+                g.geom.is_some_and(|p| p.start.is_finite() && p.end.is_finite() && p.aspect.is_finite() && p.focal.is_none_or(|f| f.is_finite()))
             }
             _ => true,
         };
