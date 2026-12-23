@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::live::MAX_HOOK_DEPTH;
+use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::symbol_overrides;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, PlacedDocument, StrokeLayer};
@@ -170,7 +170,7 @@ thread_local! {
 enum Place {
     /// The object is not in a blend.
     Outside,
-    /// The object is a key of a blend that draws, or in a group that is one.
+    /// The object is a key of a blend that draws, one of two or more, or in a group that is one.
     InBlend,
     /// The object is in another object that a blend's steps can show, such as an envelope that is a
     /// key. The steps show it when it is itself neither hidden nor at 0% opacity.
@@ -190,12 +190,12 @@ impl AtPlace {
     /// The place of the members of object `n`.
     fn enter(n: &Node) -> Self {
         let around = PLACE.with(std::cell::Cell::get);
-        Self::at(match (around, &n.kind) {
-            (Place::Undrawn, _) => Place::Undrawn,
-            (Place::InBlend, NodeKind::Blend { .. } | NodeKind::Group { .. }) => Place::InBlend,
-            (Place::InBlend, _) => Place::InKey,
+        Self::at(match around {
+            Place::Undrawn => Place::Undrawn,
+            Place::InBlend if shows_hidden_members(n, true) => Place::InBlend,
+            Place::InBlend => Place::InKey,
             _ if undrawn(n) => Place::Undrawn,
-            (_, NodeKind::Blend { .. }) => Place::InBlend,
+            _ if shows_hidden_members(n, false) => Place::InBlend,
             _ => around,
         })
     }
@@ -241,7 +241,7 @@ impl Showing {
         let around = SHOWS.with(std::cell::Cell::get);
         let now = match around {
             Shows::Visible if !n.visible => Shows::Hidden,
-            Shows::Visible if matches!(n.kind, NodeKind::Blend { .. }) => Shows::InBlend,
+            Shows::Visible if shows_hidden_members(n, false) => Shows::InBlend,
             _ => around,
         };
         SHOWS.with(|c| c.set(now));
@@ -350,8 +350,8 @@ impl Default for WrittenArt {
 /// out within its own limits, and looks through the live objects in it then.
 ///
 /// Members that are hidden or at 0% opacity count when the writer writes them (`written`), and in a
-/// blend, whose steps can show them. Of another Repeater's boundary only the opacity mask counts, when
-/// the boundary clips the copies.
+/// blend whose steps can show them ([`shows_hidden_members`]). Of another Repeater's boundary only the
+/// opacity mask counts, when the boundary clips the copies.
 pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -> bool {
     holds_repeater(doc, n, false, written)
 }
@@ -529,7 +529,7 @@ fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt)
                 NodeKind::SymbolInstance { symbol, xf } => self.symbol(symbol, n, self.placed(bent, *xf), within),
                 _ => distorted,
             };
-            let blend = matches!(n.kind, NodeKind::Blend { .. }) || (shown && matches!(n.kind, NodeKind::Group { .. }));
+            let blend = shows_hidden_members(n, shown);
             let hidden = blend || self.written.hidden;
             let inner = match &n.kind {
                 NodeKind::Envelope { options, .. } => bent.in_envelope(options.patterns()).settled(),
@@ -678,13 +678,14 @@ fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
 /// charged either for what draws nothing ([`undrawn`]), unless a blend's steps can show it
 /// ([`Place`]). `n` is the object that [`bake_object`] is baking.
 fn with_repeaters_charged(d: &Document, n: &Node, evaluate: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, RepeaterRefused> {
-    let shown = WrittenArt { hidden: false, clear: false, masks: false, nested: true };
+    // Which hidden objects count is for `undrawn` to tell.
+    let written = WrittenArt { hidden: writes_hidden(), clear: false, masks: false, nested: true };
     let place = PLACE.with(std::cell::Cell::get);
     let omitted = !AtPlace::in_blend() && (UNWRITTEN.with(|c| c.get()) || place == Place::Undrawn);
     // A hidden `n` that is not left out is a key. A shown one in an envelope that is a key is not,
     // and the blend's steps do not show the hidden objects in it.
     let in_blend = place == Place::InBlend || (place == Place::InKey && (!n.visible || n.opacity <= 0.0));
-    if IN_REPEATER.with(|c| c.get()) || omitted || !holds_repeater(d, n, in_blend, shown) {
+    if IN_REPEATER.with(|c| c.get()) || omitted || !holds_repeater(d, n, in_blend, written) {
         return Ok(evaluate());
     }
     let _budget = RepeaterBudget::enter();
@@ -768,6 +769,12 @@ fn unwritten(n: &Node) -> bool {
             _ => !(n.visible || p.layers.hidden_objects),
         })
     })
+}
+
+/// Does the export write some hidden layers or other hidden objects ([`WrittenLayers`])? False in a bake
+/// that places no symbols.
+fn writes_hidden() -> bool {
+    PLACING.with(|p| p.borrow().as_ref().is_some_and(|p| p.layers.hidden || p.layers.hidden_objects))
 }
 
 /// Does `n` draw nothing outside a blend, so that a bake leaves it and everything in it out of what

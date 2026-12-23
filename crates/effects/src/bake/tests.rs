@@ -1959,8 +1959,8 @@ fn baking_counts_the_groups_that_lose_their_effects() {
                 n.appearance.set_fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
             }
             let around = Node { visible: false, ..Node::group(NodeId(980), vec![Arc::new(n.clone())]) };
-            let blend = NodeKind::Blend { children: vec![Arc::new(around.clone())], spec: Default::default() };
-            let (hidden, key) = (doc_with(around), doc_with(Node::new(NodeId(990), blend)));
+            let (key, lone) = (doc_with(blend(around.clone())), doc_with(lone_blend(around.clone())));
+            let hidden = doc_with(around);
             let d = doc_with(n);
             let lost = |run: &dyn Fn()| {
                 let before = group_effects_left_out();
@@ -1972,6 +1972,7 @@ fn baking_counts_the_groups_that_lose_their_effects() {
             assert_eq!(refused(&d), u64::from(filled), "{what}, filled {filled}: the Repeater does not fit");
             assert_eq!(refused(&hidden), 0, "{what}, filled {filled}: hidden");
             assert_eq!(refused(&key), u64::from(filled), "{what}, filled {filled}: a hidden key of a blend");
+            assert_eq!(refused(&lone), 0, "{what}, filled {filled}: the hidden one key of a blend");
         }
     }
 }
@@ -2144,7 +2145,69 @@ fn other_art_under_a_group_effect_costs_nothing() {
     }
 }
 
+/// The export writes a hidden Repeater in a group, or one in a hidden sublayer, when it writes hidden
+/// objects or layers. The Repeater then counts, and the group's or layer's effect stays with it when
+/// it does not fit. Left out of the file, it does not count and the effect is applied.
+#[test]
+fn a_hidden_repeater_that_the_export_writes_is_charged_under_an_effect() {
+    let hidden = |n: Node| Node { visible: false, ..n };
+    let moved = |n: Node| with_effects(n, &[("distort.transform", json!({"moveV": 5}))]);
+    let layer = |id, member: Node| {
+        let mut n = Node::layer(NodeId(id), "Copies", vectorcraft_doc::LayerColor::Preset(0));
+        n.children_mut().unwrap().push(Arc::new(member));
+        n
+    };
+    let left_out = WrittenLayers::default();
+    let objects = WrittenLayers { hidden_objects: true, ..left_out };
+    let layers = WrittenLayers { hidden: true, ..left_out };
+    let object = moved(Node::group(NodeId(900), vec![Arc::new(hidden(distorted_repeater(901)))]));
+    let sublayer = moved(layer(900, hidden(layer(905, distorted_repeater(901)))));
+    for (what, n, written) in [("a hidden object", object, objects), ("in a hidden sublayer", sublayer, layers)] {
+        let d = doc_with(n);
+        for (written, limit, live) in [(left_out, 0, false), (written, 0, true), (written, vectorcraft_doc::live::MAX_GENERATED, false)] {
+            let out = with_repeater_allowance(limit, || bake(&d, Some((true, u64::MAX, written)))).unwrap();
+            let n = out.node(NodeId(900)).unwrap();
+            assert_eq!(holds_live(n), live, "{what}, {written:?}, room for {limit}");
+            assert_eq!(!n.appearance.effects.is_empty(), live, "{what}, {written:?}, room for {limit}: the effect stays");
+        }
+    }
+}
+
+/// A distorted Repeater in the opacity mask of an object takes nothing from the allowance, so a group
+/// whose own Repeater fits keeps its effect. The group's effect moves a linked mask with the object,
+/// and an envelope bends it.
+#[test]
+fn a_repeater_in_a_mask_leaves_the_allowance_to_the_group() {
+    let square = |linked| {
+        let mut n = Node::path(NodeId(950), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+        let mut mask = vectorcraft_doc::OpacityMask::new(distorted_repeater(960), true);
+        mask.linked = linked;
+        n.extras_mut().mask = Some(Box::new(mask));
+        n
+    };
+    let (_, wrap) = holders()[0];
+    let cost = repeater_cost(&Document::new(400.0, 400.0), &wrap(900));
+    assert!(cost > 0);
+    for linked in [false, true] {
+        for (what, masked) in [("in the group", square(linked)), ("in an envelope", envelope(square(linked), false))] {
+            let mut group = wrap(900);
+            group.children_mut().unwrap().insert(0, Arc::new(masked));
+            let out = with_repeater_allowance(cost, || bake(&doc_with(group), None)).unwrap();
+            let n = out.node(NodeId(900)).unwrap();
+            assert!(n.appearance.effects.is_empty() && !holds_live(n), "{what}, linked: {linked}; the group's effect is applied");
+        }
+    }
+}
+
+/// A blend from `key` to a square, whose one step copies the square when `key` is of another kind.
 fn blend(key: Node) -> Node {
+    let square = Node::path(NodeId(815), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+    Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(key), Arc::new(square)], spec: Box::new(spec) })
+}
+
+/// A blend with the one key `key`, which has no steps.
+fn lone_blend(key: Node) -> Node {
     Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() })
 }
 
@@ -2167,8 +2230,12 @@ fn a_repeater_under_an_effect_that_a_blend_can_show_is_charged() {
             ("in a hidden envelope that is a key", blend(hidden(envelope(key.clone(), false))), true),
             ("hidden in an envelope that is a key", blend(envelope(hidden(key.clone()), false)), false),
             ("a hidden key with crop marks", blend(hidden(with_effects(key.clone(), &[("cropMarks", json!({}))]))), true),
+            ("the hidden one key of a blend", lone_blend(hidden(key.clone())), false),
+            ("the one key of a blend, at 0% opacity", lone_blend(clear(key.clone())), false),
+            ("the shown one key of a blend", lone_blend(key.clone()), true),
             ("in a hidden blend", hidden(blend(hidden(key.clone()))), false),
             ("in a blend at 0% opacity", clear(blend(clear(key.clone()))), false),
+            ("shown in a blend at 0% opacity", clear(blend(key.clone())), false),
             ("in a blend in a hidden group", hidden(group(blend(hidden(key.clone())))), false),
             ("hidden outside a blend", hidden(key.clone()), false),
         ];
@@ -2263,12 +2330,12 @@ fn found(d: &Document, n: &Node) -> bool {
 #[test]
 fn a_writer_finds_the_distorted_repeaters_that_stayed_live() {
     let hidden = |id| Node { visible: false, ..distorted_repeater(id) };
-    let blend = |n: Node| Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
     let shown = WrittenArt::default();
     for (what, n, live) in [
         ("a Repeater", distorted_repeater(900), true),
         ("in a Grid Repeat", grid(distorted_repeater(900)), true),
         ("a hidden key of a blend", blend(hidden(900)), true),
+        ("the hidden one key of a blend", lone_blend(hidden(900)), false),
         ("in a hidden group of a blend", blend(Node { visible: false, ..Node::group(NodeId(820), vec![Arc::new(hidden(900))]) }), true),
         ("hidden in a Grid Repeat", grid(hidden(900)), false),
     ] {

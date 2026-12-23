@@ -2930,7 +2930,10 @@ fn project_placed_mask(art: &mut Node, h: &craft_geom::Homography, reserve: Opti
 /// `art`, the art of an opacity mask, with type and live objects in it outlined and evaluated
 /// ([`outlined_members`]), and as art that keeps its look ([`as_art`]) when it is type itself.
 /// With `reserve`, live art is charged while it is evaluated and outlined type when it is made.
+/// Distorted Repeaters in it take nothing from what an export lets them generate
+/// ([`vectorcraft_doc::live::RepeatersInMask`]).
 fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<ReserveArtwork<'_>>) -> Node {
+    let _mask = vectorcraft_doc::live::RepeatersInMask::enter();
     let Some(charge) = reserve else {
         return match art.kind {
             NodeKind::Text(_) => as_art(doc, art, None).unwrap_or_else(|| art.clone()),
