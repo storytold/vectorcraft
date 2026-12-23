@@ -562,17 +562,23 @@ fn malformed_docx_fails_cleanly() {
         let deep = format!("{}<w:p><w:r><w:t>deep</w:t></w:r></w:p>{}", "<w:sdt><w:sdtContent>".repeat(n), "</w:sdtContent></w:sdt>".repeat(n));
         store(&[("word/document.xml", document(&format!("{deep}<w:p><w:r><w:t>shallow</w:t></w:r></w:p>")).as_bytes())])
     };
-    let r = place(&mut s, "a.docx", &nested(100)).unwrap();
-    assert_eq!(placed(&s, &r).0, "shallow");
-    let e = place(&mut s, "a.docx", &nested(5000)).unwrap_err();
+    let (text, e, steps) = vectorcraft_testkit::with_stack(1 << 20, || {
+        let mut s = session();
+        let r = place(&mut s, "a.docx", &nested(100)).unwrap();
+        let text = placed(&s, &r).0;
+        let e = place(&mut s, "a.docx", &nested(5000)).unwrap_err();
+        (text, e, s.doc().unwrap().history.undo.len())
+    });
+    assert_eq!(text, "shallow");
     assert!(e.contains("nests elements more than 256 deep"), "{e}");
+    assert_eq!(steps, 1, "only the placed file's undo step");
     // A font name is cut to 256 bytes.
     let long = format!(r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="{}"/></w:rPr><w:t>font</w:t></w:r></w:p>"#, "é".repeat(1000));
     let r = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&long).as_bytes())])).unwrap();
     let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
     let NodeKind::Text(t) = &n.kind else { panic!("not type") };
     assert_eq!(t.runs[0].style.font_family, "é".repeat(128));
-    assert_eq!(s.doc().unwrap().history.undo.len(), 2, "failed places leave no undo step");
+    assert_eq!(s.doc().unwrap().history.undo.len(), 1, "failed places leave no undo step");
 }
 
 #[test]
