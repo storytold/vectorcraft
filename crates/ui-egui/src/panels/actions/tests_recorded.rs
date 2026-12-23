@@ -229,6 +229,10 @@ fn recorded_values_are_bounded() {
         ("adobe_move", "Out", vec![value("hozn", "unit real", "1"), measure("vtcl", "1", POINTS), flag("copy", 0)]),
         ("adobe_scale", "Out", scale_values(1, "50", "50")),
         ("adobe_scale", "Out", scale_values(0, "0", "50")),
+        ("adobe_scale", "Out", scale_values(0, "50", "0")),
+        // Not 0, but a hundredth of it is.
+        ("adobe_scale", "Out", scale_values(0, "5e-324", "50")),
+        ("adobe_scale", "Out", scale_values(0, "50", "-5e-324")),
         ("adobe_scale", "Out", scale_values(0, "50", "100000.5")),
         ("ai_plugin_pathfinder", "Out", vec![choice("name", 10)]),
         ("ai_plugin_pathfinder", "Out", vec![choice("name", -1)]),
