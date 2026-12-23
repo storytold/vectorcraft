@@ -115,9 +115,6 @@ pub fn expanded_live_group(doc: Option<&Document>, n: &Node) -> Node {
 /// into art of its own. The graphics that effects map onto other objects are drawn as elsewhere.
 /// Linked opacity masks do not supply the region, so their art bends as in any other envelope.
 pub fn expanded_clipping_live_group(doc: &Document, n: &Node) -> Node {
-    /// Starts the name an instance has while a 3D effect around it is baked. No symbol has that
-    /// name, so an effect that would build from the instance gives no art.
-    const KEPT: &str = "\0kept instance: ";
     fn rename_instances(n: &mut Node, rename: &impl Fn(&mut String)) {
         if let NodeKind::SymbolInstance { symbol, .. } = &mut n.kind {
             rename(symbol);
@@ -126,6 +123,13 @@ pub fn expanded_clipping_live_group(doc: &Document, n: &Node) -> Node {
             rename_instances(Arc::make_mut(c), rename);
         }
     }
+    /// Starts the name an instance has while a 3D effect around it is baked, before a number that
+    /// no symbol has after it. An effect that would build from the instance then gives no art.
+    const KEPT: &str = "\0kept instance ";
+    let number = |s: &vectorcraft_doc::Symbol| s.name.strip_prefix(KEPT)?.split(':').next()?.parse::<usize>().ok();
+    let used: std::collections::HashSet<usize> = doc.symbols.iter().filter_map(number).collect();
+    let free = (0..=used.len()).find(|i| !used.contains(i)).unwrap_or_default();
+    let prefix = format!("{KEPT}{free}:");
     let appearance = |n: &Node| {
         let mut instances = false;
         // Only 3D effects draw the art of the instances in their object.
@@ -136,10 +140,10 @@ pub fn expanded_clipping_live_group(doc: &Document, n: &Node) -> Node {
             return bake_appearance(Some(doc), n);
         }
         let mut kept = n.clone();
-        rename_instances(&mut kept, &|symbol| symbol.insert_str(0, KEPT));
+        rename_instances(&mut kept, &|symbol| symbol.insert_str(0, &prefix));
         let mut art = bake_appearance(Some(doc), &kept)?;
         rename_instances(&mut art, &|symbol| {
-            if let Some(name) = symbol.strip_prefix(KEPT) {
+            if let Some(name) = symbol.strip_prefix(&prefix) {
                 *symbol = name.to_owned();
             }
         });
@@ -304,13 +308,22 @@ mod tests {
         assert!(mapped.count() > expanded_clipping_live_group(&doc, &group(false, serde_json::json!([]))).count(), "{mapped:?}");
         assert_eq!(mapped, expanded_live_group(Some(&doc), &group(false, mark())));
 
-        let mut kept = vec![];
-        expanded_clipping_live_group(&doc, &group(true, mark())).walk(&mut |n| {
-            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
-                kept.push(symbol.clone());
-            }
-        });
-        assert_eq!(kept, ["S"]);
+        let kept = |doc: &Document| {
+            let mut kept = vec![];
+            expanded_clipping_live_group(doc, &group(true, mark())).walk(&mut |n| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                    kept.push(symbol.clone());
+                }
+            });
+            kept
+        };
+        assert_eq!(kept(&doc), ["S"]);
+        // Symbols named like the instances' temporary names are not built in their place.
+        let mut named = doc.clone();
+        for name in ["\0kept instance 0:S", "\0kept instance 1:S"] {
+            named.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(square(1, 0.0, 10.0)) });
+        }
+        assert_eq!(kept(&named), ["S"]);
 
         let mut solid = instance();
         solid.appearance.effects.push(extrude(serde_json::json!([])));

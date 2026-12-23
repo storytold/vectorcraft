@@ -17361,9 +17361,10 @@ places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
-the document; so does `object.expand`. In a clipping path the copy is clipped to the placed document's frame, by which
-the path keeps clipping. In an envelope, blend, repeat or Intertwine group there the path clips by the shapes of the art,
-and the copy is not clipped. A tint or gradient swatch linked to a swatch that the document defines
+the document; so does `object.expand`. The copy of a document cropped to its artboard or page is clipped to it
+everywhere. The copy of a document placed at the bounds of its art is clipped to the placed document's frame in a
+clipping path, by which the path keeps clipping. In an envelope, blend, repeat or Intertwine group there the path clips
+by the shapes of the art, and that copy gets no clip. A tint or gradient swatch linked to a swatch that the document defines
 differently joins without that link. Another editable copy of the file uses the swatches, patterns and brushes that the
 first one brought. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
 take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
