@@ -469,9 +469,8 @@ fn ink_width_of(_font: &Font, size: f32, text: &str) -> f32 {
 #[test]
 fn hebrew_comes_back_in_logical_order() {
     let db = vectorcraft_text::FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: hebrew_comes_back_in_logical_order; no font covers Hebrew");
         return;
     };
     for text in ["שלום עולם", "שלום 123", "Hello שלום"] {
@@ -528,7 +527,8 @@ fn arabic_ligatures_keep_their_letters_in_order() {
         .filter_map(|f| db.face(f, "Regular"))
         .find(|f| f.covers('\u{0644}') && f.covers('\u{0627}') && ligates(f))
     else {
-        return; // No such font on this host.
+        eprintln!("SKIPPED: arabic_ligatures_keep_their_letters_in_order; no font draws lam-alef as one glyph");
+        return;
     };
     for text in ["لا", "بلال", "السلام عليكم", "لا إله إلا الله"] {
         assert_eq!(imported_texts(&face, text), [text], "in {}", face.family);
