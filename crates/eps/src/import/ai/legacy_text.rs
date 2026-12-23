@@ -274,10 +274,16 @@ fn selects_a_form(c: char) -> bool {
 }
 
 /// How many half-width characters `c`, which is no format control, is as wide as: 2 for a full-width
-/// East Asian character.
+/// East Asian character, and for one that East Asian fonts draw full-width, whatever the font: a dash
+/// or an ellipsis an em wide, a symbol (`※`, `℃`, `①`, `■`). A Greek or Cyrillic letter counts as 1,
+/// its width in a proportional font.
 fn half_widths(c: char) -> usize {
     let full = matches!(u32::from(c),
-        0x1100..=0x11FF | 0x2E80..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE6F | 0xFF01..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFF);
+        0x1100..=0x11FF | 0x2E80..=0xD7FF | 0xF900..=0xFAFF | 0xFE30..=0xFE6F | 0xFF01..=0xFF60 | 0xFFE0..=0xFFE6
+            // Tangut, Khitan, supplementary Kana, pictographs and supplementary ideographs.
+            | 0x16FE0..=0x18DFF | 0x1AFF0..=0x1B2FF | 0x1F000..=0x1FAFF | 0x20000..=0x3FFFF
+            // The em dash, the bar and the leaders; letterlike symbols to dingbats.
+            | 0x2014..=0x2015 | 0x2025..=0x2026 | 0x203B | 0x2100..=0x27BF | 0x2900..=0x2BFF);
     if full { 2 } else { 1 }
 }
 
@@ -1509,6 +1515,25 @@ mod tests {
             (CharStyle { stroke_dash: Some(dash), ..CharStyle::default() }, 10 * size_of::<f64>()),
         ] {
             assert!(style_bytes(&style) >= plain + least, "{least}");
+        }
+    }
+
+    /// Four characters that East Asian fonts draw full-width fit in a block, and five do not:
+    /// supplementary Kana and symbols too. Of Latin, Greek and Cyrillic letters eight fit.
+    #[test]
+    fn a_full_width_character_counts_as_two() {
+        for c in ['\u{3042}', '\u{1b000}', '\u{20000}', '※', '℃', '①', 'Ⅳ', '→', '■', '★', '—', '…'] {
+            let (style, mut totals) = (CharStyle::default(), BlockTotals::default());
+            let (four, five) = (c.to_string().repeat(4), c.to_string().repeat(5));
+            let fits = settled(&[("A", true), (&four, false)], &style, &mut totals);
+            assert_eq!(fits, (vec![("A".to_string(), false), (four, true)], (true, false)), "{c}");
+            let long = settled(&[("A", true), (&five, false)], &style, &mut totals);
+            assert_eq!(long, (vec![(format!("A{five}"), false)], (true, true)), "{c}");
+        }
+        for c in ['a', '1', 'é', '°', 'Ω', 'Я', '\u{ff71}'] {
+            let eight = c.to_string().repeat(8);
+            let fits = settled(&[("A", true), (&eight, false)], &CharStyle::default(), &mut BlockTotals::default());
+            assert_eq!(fits, (vec![("A".to_string(), false), (eight, true)], (true, false)), "{c}");
         }
     }
 
