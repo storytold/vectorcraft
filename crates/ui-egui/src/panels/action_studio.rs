@@ -159,13 +159,19 @@ impl ItemSource<u64> for Rows<'_> {
     }
 }
 
+/// The display label for an entry's name: default command labels are translated for the
+/// current interface language, while user-renamed labels stay verbatim.
+fn entry_display_name<'a>(name: &'a str, command: &str) -> &'a str {
+    if vectorcraft_engine::cmd::find_command(command).is_some_and(|spec| spec.label == name) { crate::i18n::t(name) } else { name }
+}
+
 /// The rows the list shows for `live`: each group, then its children unless it is collapsed.
 fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
     let mut rows = Vec::new();
     for node in &live.nodes {
         match node {
             LiveNode::Entry(e) => {
-                let (name, detail) = entry_parts(&e.name, &e.command, &e.params, doc, &e.hotkey, e.lock);
+                let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &e.hotkey, e.lock);
                 rows.push(Row {
                     key: e.id,
                     depth: 0,
@@ -194,7 +200,7 @@ fn flatten(live: &ActionStudio, doc: &Document) -> Vec<Row> {
                 });
                 if !g.collapsed {
                     for e in &g.children {
-                        let (name, detail) = entry_parts(&e.name, &e.command, &e.params, doc, &e.hotkey, e.lock);
+                        let (name, detail) = entry_parts(entry_display_name(&e.name, &e.command), &e.command, &e.params, doc, &e.hotkey, e.lock);
                         rows.push(Row {
                             key: e.id,
                             depth: 1,
@@ -625,8 +631,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             }
             let columns =
                 vec![ColumnSpec::toggle(PAUSE, Label::Empty, ToggleColumn::default()), ColumnSpec::new(NAME, Label::Empty, ColumnWidth::fill(1.0))];
-            // Locked rows can be played and renamed but not dragged.
-            let drag_locked: std::collections::HashSet<u64> = rows.iter().filter(|r| r.lock != Lock::None).map(|r| r.key).collect();
+            // Fully locked rows can be played and renamed but not dragged.
+            let drag_locked: std::collections::HashSet<u64> = rows.iter().filter(|r| r.lock == Lock::Full).map(|r| r.key).collect();
             let sizing = ui.is_sizing_pass();
             let mut row_rects: Vec<(u64, Rect)> = Vec::new();
             let mut hit_rects: Vec<Rect> = Vec::new();
@@ -665,7 +671,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 if let Some(swatch) = row.swatch.as_ref() {
                     let row_key = *key;
                     let color = swatch.color;
-                    let editable = row.lock == Lock::None;
+                    let editable = row.lock != Lock::Full;
                     let recorded = Rc::clone(&swatch_rects);
                     let preview = Picture::painter(Label::Empty, ThumbAspect::new(2, 1), move |cx, rect| {
                         let c = vectorcraft_color::Color::rgb(f32::from(color.r()) / 255.0, f32::from(color.g()) / 255.0, f32::from(color.b()) / 255.0);
@@ -751,7 +757,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             wire_swatch_clicks(ui, document, &swatch_rects.borrow(), &mut acts);
             if let Some(key) = menu_row {
                 let row = rows.iter().find(|r| r.key == key);
-                let locked = row.is_some_and(|r| r.lock != Lock::None);
+                let locked = row.is_some_and(|r| r.lock == Lock::Full);
                 let shown = Menu::context(tl!("Action Studio"), &out.response).show(ui, |ui, _| {
                     if MenuItem::new(tl!("Play")).show(ui).ran {
                         acts.push(Act::Play(key));
@@ -766,7 +772,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                         if MenuItem::new(tl!("None")).show(ui).ran {
                             acts.push(Act::Hotkey(key, None));
                         }
-                        for n in 2..=12 {
+                        for n in [2, 3, 4, 9, 10, 11, 12] {
                             if MenuItem::new(format!("F{n}")).show(ui).ran {
                                 acts.push(Act::Hotkey(key, Some(format!("F{n}"))));
                             }
@@ -1490,14 +1496,14 @@ mod tests {
             .find(|n| matches!(n, LiveNode::Entry(e) if e.command == "shape.rectangle"))
             .unwrap()
             .id();
-        run(&mut app, "actionStudio.setHotkey", json!({ "id": entry, "hotkey": "F5" }));
+        run(&mut app, "actionStudio.setHotkey", json!({ "id": entry, "hotkey": "F9" }));
         let mut panel = Panel::new(app, show);
-        let key = |pressed, modifiers| egui::Event::Key { key: egui::Key::F5, physical_key: None, pressed, repeat: false, modifiers };
+        let key = |pressed, modifiers| egui::Event::Key { key: egui::Key::F9, physical_key: None, pressed, repeat: false, modifiers };
         panel.frame_with(vec![key(true, egui::Modifiers::SHIFT), key(false, egui::Modifiers::SHIFT)]);
         {
             let mut app = panel.app();
             run(&mut app, "select.all", json!({}));
-            assert_eq!(app.session.active().unwrap().selection.len(), 1, "Shift+F5 event modifiers must not fire an F5 hotkey");
+            assert_eq!(app.session.active().unwrap().selection.len(), 1, "Shift+F9 event modifiers must not fire an F9 hotkey");
         }
         panel.frame_with(vec![
             egui::Event::ModifiersChanged(egui::Modifiers::SHIFT),
@@ -1508,12 +1514,12 @@ mod tests {
         {
             let mut app = panel.app();
             run(&mut app, "select.all", json!({}));
-            assert_eq!(app.session.active().unwrap().selection.len(), 1, "Shift+F5 must not fire an F5 hotkey");
+            assert_eq!(app.session.active().unwrap().selection.len(), 1, "Shift+F9 must not fire an F9 hotkey");
         }
         panel.frame_with(vec![key(true, egui::Modifiers::NONE), key(false, egui::Modifiers::NONE)]);
         let mut app = panel.app();
         run(&mut app, "select.all", json!({}));
-        assert_eq!(app.session.active().unwrap().selection.len(), 2, "unmodified F5 fires its hotkey");
+        assert_eq!(app.session.active().unwrap().selection.len(), 2, "unmodified F9 fires its hotkey");
     }
 
     #[test]

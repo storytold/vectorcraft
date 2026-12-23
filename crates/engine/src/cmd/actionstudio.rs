@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Action Studio Lock",
             [],
             None,
-            "{id: an entry's or a group's id, lock: none|history|full} set the item's lock: none leaves it removable; history keeps it when the list is full and stops it from being deleted, rearranged or grouped; full also keeps it when the list is cleared, and its entries are saved with the document while the persist setting is on. An unknown id or lock is an error → {id, lock}",
+            "{id: an entry's or a group's id, lock: none|history|full} set the item's lock: none leaves it removable; history keeps it when the list is full and saves it with the document while the persist setting is on, while manual deletion, rearrangement, grouping and editing remain allowed; full also protects it from clearing and manual changes. An unknown id or lock is an error → {id, lock}",
             has_doc,
             set_lock
         ),
@@ -566,10 +566,27 @@ fn set_persist_locked(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "persistLocked": persist }))
 }
 
+/// Validate and normalize an Action Studio function key (`F2`..=`F12`, rejecting default
+/// panel/help shortcuts `F1` and `F5`..=`F8` that are already in use).
+fn parse_hotkey(raw: &str, cmd: &str) -> Result<String> {
+    let key = raw.trim().to_ascii_uppercase();
+    let valid = ["F2", "F3", "F4", "F9", "F10", "F11", "F12"];
+    if valid.contains(&key.as_str()) {
+        return Ok(key);
+    }
+    if matches!(key.as_str(), "F1" | "F5" | "F6" | "F7" | "F8") {
+        return Err(bad(cmd, format!("function key `{key}` is already reserved by a default shortcut")));
+    }
+    Err(bad(cmd, format!("`hotkey` must be one of {} (got `{raw}`)", valid.join(", "))))
+}
+
 fn set_hotkey(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "actionStudio.setHotkey";
     let id = u64_req(p, "id", C)?;
-    let hotkey = text_param(p, "hotkey", C)?.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    let hotkey = match text_param(p, "hotkey", C)?.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(raw) => Some(parse_hotkey(raw, C)?),
+        None => None,
+    };
     if !live(s, C)?.set_hotkey(id, hotkey.clone()) {
         return Err(bad(C, format!("no Action Studio item {id}")));
     }

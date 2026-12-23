@@ -783,8 +783,7 @@ pub(crate) fn shape_runs(
             };
             // Synthesized Small Caps shape lowercase letters separately (as smaller capitals).
             let small = small_capital(cluster, st);
-            let next_script = shaping_script(c);
-            let strong_script = (!matches!(next_script, Script::Common | Script::Inherited)).then_some(next_script);
+            let strong_script = strong_shaping_script(c);
             // Combining marks, zero width joiners and non-joiners, and variation selectors stay
             // with the character before them.
             if boundary.advance(face.id(), level, small, strong_script, is_mark(c)) {
@@ -1247,6 +1246,8 @@ fn drawn_alike(a: &CharStyle, b: &CharStyle, vertical: bool) -> bool {
         font_style,
         file_font_id,
         font_version,
+        // The name a file gave the font: type is drawn in the face of the family and style.
+        font_postscript: _,
         font_axes,
         size,
         leading,
@@ -1377,9 +1378,9 @@ pub(crate) fn warichu_alike(a: &CharStyle, b: &CharStyle) -> bool {
 /// Direction (text is shaped apart where its bidi level changes), Kashidas, the kerning (each glyph takes its
 /// run's, see [`shape_segment`]), the space before a line's first character ([`space_before`]),
 /// Insert Aki ([`aki`]), Tsume ([`tighten`]), the Adjust Diacritic Positions (each mark glyph takes
-/// its run's), the OpenType features and the East Asian glyph form (each run's apply to its own characters, as features
-/// over a range of the one buffer) and the tracking, as long as the tracking keeps or drops
-/// standard ligatures alike ([`crate::features::ligatures_suppressed_by`]).
+/// its run's), the OpenType features, the East Asian glyph form and the tracking (each run's features,
+/// and the standard ligatures its tracking drops ([`ligatures_suppressed_by`]), apply to its own
+/// characters, as features over a range of the one buffer).
 fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
     // Every field is named, so that a new attribute has to be sorted into one group or the other.
     let CharStyle {
@@ -1392,10 +1393,14 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         font_style,
         file_font_id,
         font_version,
+        // The name a file gave the font: type is shaped in the face of the family and style.
+        font_postscript: _,
         font_axes,
         size,
         leading: _,
-        tracking,
+        // Each glyph takes its run's; past the ligature limits it also turns standard ligatures off
+        // over its run's own characters, with `features`.
+        tracking: _,
         kerning: _,
         kerning_before: _,
         aki_left: _,
@@ -1475,7 +1480,6 @@ fn shapes_alike(a: &CharStyle, b: &CharStyle) -> bool {
         // neighboring runs must shape separately so ligatures cannot absorb either character.
         && glyph_alternate.is_none()
         && b.glyph_alternate.is_none()
-        && ligatures_suppressed_by(*tracking) == ligatures_suppressed_by(b.tracking)
 }
 
 /// The characters of the text that need a glyph of their own, in the numeral system
@@ -1572,6 +1576,20 @@ fn shaping_script(c: char) -> Script {
         Script::Hiragana | Script::Katakana | Script::Bopomofo => Script::Han,
         s => s,
     }
+}
+
+fn strong_shaping_script(c: char) -> Option<Script> {
+    let script = shaping_script(c);
+    (!matches!(script, Script::Common | Script::Inherited)).then_some(script)
+}
+
+/// Reports whether the text shares one shaping script and bidirectional level.
+pub fn has_single_ligature_segment(text: &str) -> bool {
+    let mut scripts = text.graphemes(true).filter_map(|cluster| cluster.chars().next()).filter(|&c| !is_mark(c)).filter_map(strong_shaping_script);
+    let first = scripts.next();
+    scripts.all(|script| first == Some(script))
+        && crate::layout::para_bidi(text, None)
+            .is_none_or(|bidi| bidi.levels.first().is_none_or(|first| bidi.levels.iter().all(|level| level == first)))
 }
 
 /// The synthetic glyph of an inline graphic run (`range` = its one character).
@@ -1821,18 +1839,29 @@ fn shape_segment(text: &str, context: &Range<usize>, seg: &Segment, feats: &OtFe
     let styled_marks = !mark_boundaries.is_empty();
     let char_level = std::cell::Cell::new(false);
 
-    // Runs that differ only in their OpenType feature lists are shaped as one buffer: the features
-    // of each run apply to its own characters only (a feature with a range of clusters, which here
-    // are source bytes), over those of `base_style`, whose features apply to the whole segment. So
-    // a feature or an alternate (`salt=2`) on one letter of an Arabic word leaves the joining,
-    // ligatures and kerning of the whole word to the shaper, as the same text without it.
+    // Runs that differ only in their OpenType feature lists, or in whether their tracking drops
+    // standard ligatures, are shaped as one buffer: the features of each run apply to its own
+    // characters only (a feature with a range of clusters, which here are source bytes), over those
+    // of `base_style`, whose features apply to the whole segment. So a feature or an alternate
+    // (`salt=2`) on one letter of an Arabic word leaves the joining, ligatures and kerning of the
+    // whole word to the shaper, as the same text without it.
     // `variant` makes a style's features and `base` is what it makes for `base_style`.
     let run_features = |variant: &dyn Fn(&CharStyle) -> Vec<Feature>, base_style: &CharStyle, base: &[Feature]| {
         let mut ranged = Vec::new();
+        let same_features = |s: &CharStyle| {
+            s.features == base_style.features
+                && s.glyph_form == base_style.glyph_form
+                && ligatures_suppressed_by(s.tracking) == ligatures_suppressed_by(base_style.tracking)
+        };
         for (r, run_style) in runs.get(source_runs.clone()).unwrap_or_default() {
             let (a, b) = (r.start.max(range.start), r.end.min(range.end));
-            if (run_style.features != base_style.features || run_style.glyph_form != base_style.glyph_form) && a < b {
-                let own = variant(&CharStyle { features: run_style.features.clone(), glyph_form: run_style.glyph_form, ..base_style.clone() });
+            if a < b && !same_features(run_style) {
+                let own = variant(&CharStyle {
+                    features: run_style.features.clone(),
+                    glyph_form: run_style.glyph_form,
+                    tracking: run_style.tracking,
+                    ..base_style.clone()
+                });
                 ranged_features(base, &own, a..b, &mut ranged);
             }
         }

@@ -77,6 +77,10 @@ macro_rules! wrapped_dialog {
             fn preview_color(&mut self, key: &str, color: Option<::craft::theme::Srgba>) {
                 <$inner as ::craft::ui::dialog::StackDialog>::preview_color(&mut self.0, key, color)
             }
+
+            fn drawn_colors(&mut self, drawn: Option<::craft::ui::dialog::DrawnColors>) {
+                <$inner as ::craft::ui::dialog::StackDialog>::drawn_colors(&mut self.0, drawn)
+            }
         }
     };
 }

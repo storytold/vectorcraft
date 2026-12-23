@@ -204,6 +204,9 @@ impl Session {
     /// journal entries and batch steps of theirs that a cancel renumbers. A cancel restores gradient marks with their
     /// document and keeps other documents' default-paint marks only when their fill or stroke stays unchanged.
     fn close_undo_groups(&mut self, cancel: bool, only: Option<u64>, scope_item: Option<Option<crate::cmd::appearance::ActiveItem>>) {
+        if cancel {
+            cmd::repeater::last::refresh(self);
+        }
         let mut journal: Vec<(usize, Option<usize>)> = vec![];
         let mut steps: Vec<BatchSteps> = vec![];
         // The selected gradient stops, midpoints and freeform points and the paints each canceled group began with.
@@ -591,6 +594,7 @@ impl Session {
         let pending_paint = self.pending_paint.clone();
         let item = self.active_appearance_item.clone();
         let marks = self.gradient_marks();
+        let repeater_last = self.repeater_last.clone();
         let menu = self.menu.clone();
         let start = scope.journal;
         self.end_undo_scope(scope, true);
@@ -606,6 +610,7 @@ impl Session {
             self.journal = journal;
             self.active_appearance_item = item;
             self.put_gradient_marks(marks);
+            self.repeater_last = repeater_last;
             self.menu = menu;
             self.histories_seen = None;
             self.sync_front_profiles();
@@ -675,6 +680,10 @@ impl Session {
         kept: cmd::Unrecorded,
         cancel: bool,
     ) {
+        if !cancel {
+            return;
+        }
+        cmd::repeater::last::refresh(self);
         let menu = self.menu.clone();
         let tool_paints = self.tool_paints(false) || self.tool_paints(true);
         let new_art_basic = self.prefs.new_art_basic;
@@ -682,7 +691,7 @@ impl Session {
         let Some(st) = self.document_mut(scope.uid) else { return };
         let Some(g) = &mut st.undo_group else { return };
         let newest = g.first.as_ref().is_some_and(|f| st.history.undo.last().is_some_and(|e| Arc::ptr_eq(&e.doc, f)));
-        if !cancel || !newest {
+        if !newest {
             return;
         }
         let rows_changed = st

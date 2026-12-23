@@ -479,7 +479,7 @@ fn load_actions_refuses_a_file_that_is_not_an_action_set() {
         (json!(long.to_string()), "an action in the action set file has more than 10,000 steps"),
         (json!(" ".repeat(files::MAX_SET_FILE + 1)), "the action set file is larger than 8 MiB"),
         (
-            json!("{\"format\": \"vcactions\", \"version\": 9, \"name\": \"S\", \"actions\": []}"),
+            json!("{\"format\": \"vcactions\", \"version\": 11, \"name\": \"S\", \"actions\": []}"),
             "the action set file needs a later version of VectorCraft",
         ),
     ] {
@@ -933,23 +933,69 @@ fn loaded_preferences_read_a_damaged_automatic_align_to_as_off() {
 }
 
 #[test]
-fn a_saved_outline_anchor_removal_requires_version_8() {
-    let params = json!({"points": [{"id": 12, "index": 1}]});
+fn a_saved_mesh_point_removal_requires_version_9() {
+    let params = json!({"meshPoints": [{"id": 12, "index": 1}]});
     let nested = json!({"commands": [{"command": "edit.clear", "params": params}]});
-    for (command, params, excluded) in [("edit.clear", params, false), ("command.batch", nested.clone(), false), ("action.batch", nested, true)] {
+    let preview = json!({"preview": {"command": "edit.clear", "params": params}});
+    for (command, params, excluded, pointer) in [
+        ("edit.clear", params, false, ""),
+        ("command.batch", nested.clone(), false, "/commands/0/params"),
+        ("action.batch", nested, true, "/commands/0/params"),
+        ("command.batch", preview, true, "/preview/params"),
+    ] {
         let mut a = action("A", &[(command, params)]);
         if excluded {
             a.disabled.insert(0);
         }
-        let saved = files::write_set("Outline", &[a.clone()]);
-        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["version"], json!(8), "{command}");
+        let saved = files::write_set("Remove Points", &[a.clone()]);
+        let file = serde_json::from_str::<Value>(&saved).unwrap();
+        assert_eq!(file["version"], json!(9), "{command}");
+        let (_, loaded) = files::read_set(&saved, "Test").unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].steps, a.steps);
+        assert_eq!(loaded[0].disabled, a.disabled);
+        *a.steps[0].params.pointer_mut(pointer).unwrap() = json!({"points": [{"id": 12, "index": 1}]});
+        let legacy = files::write_set("Remove Points", &[a.clone()]);
+        assert_eq!(serde_json::from_str::<Value>(&legacy).unwrap()["version"], json!(8), "{command}");
+        let (_, loaded) = files::read_set(&legacy, "Test").unwrap();
+        assert_eq!(loaded[0].steps, a.steps, "{command} at {pointer}");
+    }
+    let set = [action("A", &[("edit.clear", json!({"points": []}))])];
+    assert_eq!(serde_json::from_str::<Value>(&files::write_set("Whole", &set)).unwrap()["version"], json!(1));
+}
+
+/// A saved Repeater make with data requires version 10, including a make in a batch preview.
+#[test]
+fn a_saved_repeater_make_with_data_requires_version_10() {
+    let make = "object.repeater.make";
+    let params = json!({
+        "data": {"format": "vectorcraft.repeater.geometry", "geometry": {"extentW": 20, "extentH": 10, "spaceX": 7}}
+    });
+    let step = json!({"command": make, "params": params});
+    let nested = json!({"commands": [step]});
+    let preview = json!({"discard": true, "commands": [{"command": "select.all", "params": {}}], "preview": step});
+    for (command, params, excluded) in [
+        (make, params.clone(), false),
+        (make, params, true),
+        ("command.batch", nested.clone(), false),
+        ("command.batch", preview, false),
+        ("action.batch", nested, true),
+    ] {
+        let mut a = action("A", &[(command, params)]);
+        if excluded {
+            a.disabled.insert(0);
+        }
+        let saved = files::write_set("Repeat", std::slice::from_ref(&a));
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["version"], json!(10), "{command}");
         let (_, loaded) = files::read_set(&saved, "Test").unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].steps, a.steps);
         assert_eq!(loaded[0].disabled, a.disabled);
     }
-    let set = [action("A", &[("edit.clear", json!({"points": []}))])];
-    assert_eq!(serde_json::from_str::<Value>(&files::write_set("Whole", &set)).unwrap()["version"], json!(1));
+    for params in [json!({}), json!({"data": null})] {
+        let set = [action("A", &[(make, params)])];
+        assert_eq!(serde_json::from_str::<Value>(&files::write_set("Repeat", &set)).unwrap()["version"], json!(1));
+    }
 }
 
 /// An action set with a View menu step saves as version 6 and loads back with the step; one whose
@@ -1074,7 +1120,7 @@ fn a_saved_stop_survives_and_older_files_still_load() {
             json!({"format": "vcactions", "version": version, "name": "Old", "actions": [{"name": "A", "steps": [{"command": "object.move"}]}]});
         assert_eq!(files::read_set(&old.to_string(), "Test").unwrap().1[0].steps.len(), 1, "version {version}");
     }
-    let later = json!({"format": "vcactions", "version": 9, "name": "New", "actions": []});
+    let later = json!({"format": "vcactions", "version": 11, "name": "New", "actions": []});
     assert_eq!(files::read_set(&later.to_string(), "Test").unwrap_err(), "the action set file needs a later version of VectorCraft");
     for params in [json!({"message": 5}), json!({"allowContinue": "yes"}), json!(42)] {
         let stop = json!({"command": "action.stop", "params": params});

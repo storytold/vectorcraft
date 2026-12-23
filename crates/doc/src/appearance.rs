@@ -107,6 +107,32 @@ pub struct Appearance {
     pub contents_index: Option<usize>,
 }
 
+/// Give `g` the exact vector and freeform points of `o` where each is within rounding (1e-6 pt) of
+/// them. A radial, conic or diamond gradient's extent across its vector (the vector's length times
+/// the aspect) has to be that near too. Aspects of opposite signs, which turn a conic gradient
+/// opposite ways, are never that near.
+pub(crate) fn snap_gradient(g: &mut vectorcraft_color::GradientPaint, o: &vectorcraft_color::GradientPaint) {
+    use vectorcraft_color::GradientKind::{Conic, Diamond, Radial};
+    let has_extent = matches!(g.gradient.kind, Radial | Conic | Diamond);
+    let across = |geom: &vectorcraft_color::GradientGeom| (geom.end - geom.start) * geom.aspect;
+    if let (Some(ga), Some(go)) = (&mut g.geom, &o.geom)
+        && ga.start.distance(go.start) <= 1e-6
+        && ga.end.distance(go.end) <= 1e-6
+        && (ga.aspect - go.aspect).abs() <= 1e-6
+        && (!has_extent || (across(ga) - across(go)).hypot() <= 1e-6)
+        && ga.aspect.is_sign_negative() == go.aspect.is_sign_negative()
+        && ga.focal_point().distance(go.focal_point()) <= 1e-6
+    {
+        *ga = *go;
+    }
+    if let (Some(fa), Some(fo)) = (&mut g.freeform, &o.freeform)
+        && fa.points.len() == fo.points.len()
+        && fa.points.iter().zip(&fo.points).all(|(p, q)| p.at.distance(q.at) <= 1e-6)
+    {
+        fa.points.iter_mut().zip(&fo.points).for_each(|(p, q)| p.at = q.at);
+    }
+}
+
 impl Appearance {
     /// Illustrator's "basic appearance": one fill below one stroke.
     pub fn basic(fill: Paint, stroke: Paint, width: f64) -> Self {
@@ -115,6 +141,15 @@ impl Appearance {
     /// White fill, 1 pt black stroke (the default for new art).
     pub fn default_art() -> Self {
         Self::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0)
+    }
+
+    /// The default fill and stroke in the document's color mode.
+    pub fn default_art_for_mode(mode: crate::ColorMode) -> Self {
+        if mode == crate::ColorMode::Cmyk {
+            Self::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), 1.0)
+        } else {
+            Self::default_art()
+        }
     }
     /// The topmost fill (what the Fill proxy shows).
     pub fn fill(&self) -> Option<&FillLayer> {
@@ -411,20 +446,7 @@ impl Appearance {
         }
         let mut a = self.clone();
         for (g, o) in a.gradients_mut().zip(other.gradients()) {
-            if let (Some(ga), Some(go)) = (&mut g.geom, &o.geom)
-                && ga.start.distance(go.start) <= 1e-6
-                && ga.end.distance(go.end) <= 1e-6
-                && (ga.aspect - go.aspect).abs() <= 1e-6
-                && ga.focal_point().distance(go.focal_point()) <= 1e-6
-            {
-                *ga = *go;
-            }
-            if let (Some(fa), Some(fo)) = (&mut g.freeform, &o.freeform)
-                && fa.points.len() == fo.points.len()
-                && fa.points.iter().zip(&fo.points).all(|(p, q)| p.at.distance(q.at) <= 1e-6)
-            {
-                fa.points.iter_mut().zip(&fo.points).for_each(|(p, q)| p.at = q.at);
-            }
+            snap_gradient(g, o);
         }
         a == *other
     }
@@ -721,8 +743,19 @@ impl SharedStack {
     /// The rows `appearances` share (see [`SharedStack`]). One appearance shares all of itself.
     pub fn of(appearances: &[&Appearance]) -> Self {
         let Some((first, rest)) = appearances.split_first() else { return Self::default() };
-        fn shared<T>(first: &[T], rest: Vec<&[T]>, same: impl Fn(&T, &T) -> bool + Copy) -> Vec<Vec<usize>> {
-            let maps: Vec<Vec<Option<usize>>> = rest.iter().map(|o| align(first, o, same)).collect();
+        fn shared<T: PartialEq>(first: &[T], rest: Vec<&[T]>) -> Vec<Vec<usize>> {
+            // Equal stacks already have a full order-preserving match, even with repeated rows.
+            // Keep the same stack-size limit as alignment.
+            let maps: Vec<Vec<Option<usize>>> = rest
+                .iter()
+                .map(|other| {
+                    if first.len() <= MAX_ALIGNED && first == *other {
+                        (0..first.len()).map(Some).collect()
+                    } else {
+                        align(first, other, |a, b| a == b)
+                    }
+                })
+                .collect();
             (0..first.len())
                 .filter_map(|i| {
                     let mut at = vec![i];
@@ -734,8 +767,8 @@ impl SharedStack {
                 .collect()
         }
         Self {
-            items: shared(&first.items, rest.iter().map(|a| a.items.as_slice()).collect(), |a, b| a == b),
-            effects: shared(&first.effects, rest.iter().map(|a| a.effects.as_slice()).collect(), |a, b| a == b),
+            items: shared(&first.items, rest.iter().map(|a| a.items.as_slice()).collect()),
+            effects: shared(&first.effects, rest.iter().map(|a| a.effects.as_slice()).collect()),
         }
     }
 

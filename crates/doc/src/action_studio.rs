@@ -13,12 +13,11 @@ pub enum Lock {
     /// No lock: the item can be deleted, rearranged and removed by the history limit.
     #[default]
     None,
-    /// History lock: the list keeps the item when it is full, and it cannot be
-    /// deleted, rearranged or grouped manually.
+    /// History lock: the list keeps the item when it is full (and saves it when persisting),
+    /// while manual deletion, rearrangement, grouping and editing remain allowed.
     History,
-    /// Lock: everything a history lock does, plus protection when the list
-    /// is cleared; its entries are saved with the document when the persist setting
-    /// allows.
+    /// Lock: everything a history lock does, plus protection from clearing and manual
+    /// deletion, rearrangement, grouping and parameter edits.
     Full,
 }
 
@@ -94,14 +93,26 @@ impl LiveNode {
     }
 }
 
+/// One item evicted while enforcing the history limit, saved so taking back a provisional
+/// record restores only what that call actually removed instead of cloning the whole list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EvictedItem {
+    /// A top-level entry removed at `index`.
+    Top { index: usize, entry: LiveEntry },
+    /// A child entry removed from group `group_id` at `index` (while the group stayed intact).
+    Child { group_id: u64, index: usize, entry: LiveEntry },
+    /// A 2-entry group that disbanded (or emptied) when one of its children was evicted.
+    DisbandedGroup { index: usize, group: LiveGroup },
+}
+
 /// What a [`ActionStudio::record_tracked`] call changed, stored with its journal entry so
 /// taking that entry back removes exactly what that call recorded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecordedEntry {
     /// The entry's id, when the call recorded one that survived limit enforcement.
     pub id: Option<u64>,
-    /// The list before the call, when it may have evicted an accepted entry.
-    pub pre_image: Option<Vec<LiveNode>>,
+    /// The accepted entries evicted by this call, in eviction order.
+    pub evicted: Vec<EvictedItem>,
 }
 
 /// A document's Action Studio list and its settings. (Playback Options are the Actions
@@ -263,56 +274,72 @@ impl ActionStudio {
         if self.recording_paused || self.limit == 0 || self.type_paused(&command) {
             return None;
         }
-        // A provisional record taken back later must not have evicted an accepted entry:
-        // keep the list from before, when this record may evict one.
-        let pre_image = (self.entry_count() >= self.limit).then(|| self.nodes.clone());
         let id = self.alloc_id()?;
         self.nodes.push(LiveNode::Entry(LiveEntry { id, name, command, params, lock: Lock::None, pause_type: false, hotkey: None }));
-        self.enforce_limit();
+        let mut evicted = Vec::new();
+        while self.entry_count() > self.limit {
+            let Some(item) = self.remove_oldest_removable_tracked() else { break };
+            // The provisional entry itself evicted when everything older is locked: nothing to restore.
+            let is_self = matches!(&item, EvictedItem::Top { entry, .. } if entry.id == id);
+            if !is_self {
+                evicted.push(item);
+            }
+        }
         // The new entry itself can go again when everything older is locked.
         let entry = self.find_entry(id).is_some().then_some(id);
-        Some(RecordedEntry { id: entry, pre_image })
+        Some(RecordedEntry { id: entry, evicted })
     }
 
     /// Undo a [`ActionStudio::record_tracked`] call: remove the entry it recorded and
-    /// restore the list before it when limit enforcement evicted accepted entries.
+    /// restore only the entries that call evicted, in reverse eviction order.
     pub fn undo_tracked(&mut self, recorded: &RecordedEntry) -> bool {
-        if let Some(pre_image) = &recorded.pre_image {
-            let provisional_at_end = recorded.id.is_some_and(|eid| self.nodes.last().is_some_and(|n| n.id() == eid));
-            if provisional_at_end {
-                self.nodes = pre_image.clone();
-                return true;
+        let mut removed = recorded.id.is_none();
+        if let Some(eid) = recorded.id {
+            if let Some(index) = self.nodes.iter().position(|n| n.id() == eid) {
+                self.nodes.remove(index);
+                removed = true;
+            } else if let Some(parent) = self.nodes.iter().position(|n| matches!(n, LiveNode::Group(g) if g.children.iter().any(|e| e.id == eid))) {
+                let LiveNode::Group(mut group) = self.nodes.remove(parent) else { return false };
+                group.children.retain(|e| e.id != eid);
+                self.settle_group(parent, group);
+                removed = true;
             }
-            if recorded.id.is_none() && self.nodes == *pre_image {
-                // The provisional entry evicted itself; nothing to remove.
-                return true;
+        }
+        for item in recorded.evicted.iter().rev() {
+            match item {
+                EvictedItem::Top { index, entry } => {
+                    self.nodes.insert((*index).min(self.nodes.len()), LiveNode::Entry(entry.clone()));
+                }
+                EvictedItem::Child { group_id, index, entry } => {
+                    if let Some(group) = self.find_group_mut(*group_id) {
+                        group.children.insert((*index).min(group.children.len()), entry.clone());
+                    }
+                }
+                EvictedItem::DisbandedGroup { index, group } => {
+                    // Replace the promoted sibling entry back with the original group.
+                    let at = (*index).min(self.nodes.len());
+                    if at < self.nodes.len() && group.children.iter().any(|c| c.id == self.nodes[at].id()) {
+                        self.nodes[at] = LiveNode::Group(group.clone());
+                    } else {
+                        self.nodes.insert(at, LiveNode::Group(group.clone()));
+                    }
+                }
             }
         }
-        let Some(eid) = recorded.id else { return true };
-        if let Some(index) = self.nodes.iter().position(|n| n.id() == eid) {
-            self.nodes.remove(index);
-            return true;
-        }
-        if let Some(parent) = self.nodes.iter().position(|n| matches!(n, LiveNode::Group(g) if g.children.iter().any(|e| e.id == eid))) {
-            let LiveNode::Group(mut group) = self.nodes.remove(parent) else { return false };
-            group.children.retain(|e| e.id != eid);
-            self.settle_group(parent, group);
-            return true;
-        }
-        false
+        removed
     }
 
     /// Remove the oldest removable entries until the list fits the limit. Entries and
     /// groups with either lock stay; an emptied unlocked group goes with its children.
     fn enforce_limit(&mut self) {
         while self.entry_count() > self.limit {
-            if !self.remove_oldest_removable() {
+            if self.remove_oldest_removable_tracked().is_none() {
                 break;
             }
         }
     }
 
-    fn remove_oldest_removable(&mut self) -> bool {
+    fn remove_oldest_removable_tracked(&mut self) -> Option<EvictedItem> {
         // Pick by recording age (smallest id), not list position, so reordering or
         // grouping does not protect an older entry over a newer one.
         let mut oldest: Option<(u64, usize, Option<usize>)> = None;
@@ -333,18 +360,28 @@ impl ActionStudio {
                 _ => {}
             }
         }
-        let Some((_, index, child)) = oldest else { return false };
+        let (_, index, child) = oldest?;
         match child {
-            None => {
-                self.nodes.remove(index);
-            }
+            None => match self.nodes.remove(index) {
+                LiveNode::Entry(entry) => Some(EvictedItem::Top { index, entry }),
+                other => {
+                    self.nodes.insert(index, other);
+                    None
+                }
+            },
             Some(child_idx) => {
-                let LiveNode::Group(mut group) = self.nodes.remove(index) else { return false };
-                group.children.remove(child_idx);
+                let LiveNode::Group(mut group) = self.nodes.remove(index) else { return None };
+                let group_id = group.id;
+                let disbands = group.children.len() <= 2;
+                let before = disbands.then(|| group.clone());
+                let entry = group.children.remove(child_idx);
                 self.settle_group(index, group);
+                match before {
+                    Some(group) => Some(EvictedItem::DisbandedGroup { index, group }),
+                    None => Some(EvictedItem::Child { group_id, index: child_idx, entry }),
+                }
             }
         }
-        true
     }
 
     /// Put a group back after a child was taken out, disbanding it under two children.
@@ -447,14 +484,14 @@ impl ActionStudio {
             return false;
         }
         let parent_locked = self.nodes.iter().any(|node| match node {
-            LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => g.lock.survives_limit(),
+            LiveNode::Group(g) if g.children.iter().any(|e| e.id == id) => g.lock.survives_clear(),
             _ => false,
         });
         if parent_locked {
             return false;
         }
         match self.find_entry_mut(id) {
-            Some(entry) if !entry.lock.survives_limit() => {
+            Some(entry) if !entry.lock.survives_clear() => {
                 entry.params = params;
                 true
             }
@@ -541,8 +578,8 @@ impl ActionStudio {
     pub fn delete(&mut self, id: u64) -> bool {
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
             match &self.nodes[index] {
-                LiveNode::Entry(e) if e.lock.survives_limit() => return false,
-                LiveNode::Group(g) if g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()) => return false,
+                LiveNode::Entry(e) if e.lock.survives_clear() => return false,
+                LiveNode::Group(g) if g.lock.survives_clear() || g.children.iter().any(|e| e.lock.survives_clear()) => return false,
                 _ => {}
             }
             self.nodes.remove(index);
@@ -551,8 +588,8 @@ impl ActionStudio {
         let Some(parent) = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id))) else {
             return false;
         };
-        // A locked entry stays, and so does an entry in a locked group.
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) || self.nodes[parent].lock().survives_limit() {
+        // A fully locked entry stays, and so does an entry in a fully locked group.
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
             return false;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -588,8 +625,8 @@ impl ActionStudio {
     fn take(&mut self, id: u64) -> Option<LiveNode> {
         if let Some(index) = self.nodes.iter().position(|n| n.id() == id) {
             let protected = match &self.nodes[index] {
-                LiveNode::Entry(e) => e.lock.survives_limit(),
-                LiveNode::Group(g) => g.lock.survives_limit() || g.children.iter().any(|e| e.lock.survives_limit()),
+                LiveNode::Entry(e) => e.lock.survives_clear(),
+                LiveNode::Group(g) => g.lock.survives_clear() || g.children.iter().any(|e| e.lock.survives_clear()),
             };
             if protected {
                 return None;
@@ -597,7 +634,7 @@ impl ActionStudio {
             return Some(self.nodes.remove(index));
         }
         let parent = self.nodes.iter().position(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == id)))?;
-        if self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) || self.nodes[parent].lock().survives_limit() {
+        if self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) || self.nodes[parent].lock().survives_clear() {
             return None;
         }
         let mut group = match self.nodes.remove(parent) {
@@ -626,7 +663,7 @@ impl ActionStudio {
             && let Some(group) = self.find_group(group_id)
             && let Some(child) = group.children.iter().position(|e| e.id == id)
         {
-            if group.lock.survives_limit() || self.find_entry(id).is_some_and(|e| e.lock.survives_limit()) {
+            if group.lock.survives_clear() || self.find_entry(id).is_some_and(|e| e.lock.survives_clear()) {
                 return false;
             }
             let Some(at) = self.nodes.iter().position(|n| n.id() == group_id) else { return false };
@@ -646,7 +683,7 @@ impl ActionStudio {
         // Refuse before taking anything out: the destination group must exist and not be
         // locked, and a group cannot go inside a group.
         if let Some(group_id) = parent
-            && (self.find_group(group_id).is_none_or(|g| g.lock.survives_limit()) || self.find_group(id).is_some())
+            && (self.find_group(group_id).is_none_or(|g| g.lock.survives_clear()) || self.find_group(id).is_some())
         {
             return false;
         }
@@ -687,8 +724,8 @@ impl ActionStudio {
         if moving_id == target_id || self.find_entry(moving_id).is_none() || self.find_entry(target_id).is_none() {
             return None;
         }
-        // A locked target cannot be wrapped in a new group.
-        if self.find_entry(target_id).is_some_and(|e| e.lock.survives_limit()) {
+        // A fully locked target cannot be wrapped in a new group.
+        if self.find_entry(target_id).is_some_and(|e| e.lock.survives_clear()) {
             return None;
         }
         let in_group = self.nodes.iter().any(|node| matches!(node, LiveNode::Group(g) if g.children.iter().any(|e| e.id == target_id)));
@@ -901,19 +938,19 @@ mod tests {
     }
 
     #[test]
-    fn history_locked_items_cannot_be_deleted_moved_or_grouped_manually() {
-        let mut live = recorded(&["a", "b", "c", "d"]);
-        let (a, b, c, d) = (live.nodes[0].id(), live.nodes[1].id(), live.nodes[2].id(), live.nodes[3].id());
+    fn history_locked_items_stay_under_limit_but_can_be_edited_manually() {
+        let mut live = ActionStudio { limit: 2, recording_paused: false, ..ActionStudio::default() };
+        let a = live.record("a".into(), "a".into(), serde_json::json!({})).unwrap();
+        let b = live.record("b".into(), "b".into(), serde_json::json!({})).unwrap();
         live.set_lock(a, Lock::History);
-        let before = live.clone();
-        // Neither rearranged, grouped nor deleted: a refused change leaves the list.
-        assert!(!live.move_to(a, None, 2));
-        assert_eq!(live.group_onto(b, a), None);
-        assert!(!live.delete(a));
-        assert_eq!(live, before);
-        let group = live.group_onto(d, c).expect("unlocked entries still group");
-        live.set_lock(group, Lock::History);
-        assert!(!live.move_to(b, Some(group), 0), "nothing moves into a history-locked group");
+        // History lock spares `a` from automatic limit eviction.
+        let c = live.record("c".into(), "c".into(), serde_json::json!({})).unwrap();
+        assert!(live.find_entry(a).is_some(), "history lock prevents eviction");
+        assert!(live.find_entry(b).is_none(), "unlocked older entry evicted");
+        // Manual move, grouping and delete remain allowed for history-locked items.
+        assert!(live.move_to(a, None, 1));
+        assert!(live.group_onto(c, a).is_some());
+        assert!(live.delete(a));
     }
 
     #[test]

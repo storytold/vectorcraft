@@ -347,10 +347,13 @@ fn setting_a_hotkey_clears_the_previous_owner_and_normalizes_on_load() {
     s.execute("paint.setFill", &json!({ "color": "#ff0000" })).unwrap();
     let rect = entry_id(&mut s, "shape.rectangle");
     let fill = entry_id(&mut s, "paint.setFill");
-    s.execute("actionStudio.setHotkey", &json!({ "id": rect, "hotkey": "F5" })).unwrap();
-    s.execute("actionStudio.setHotkey", &json!({ "id": fill, "hotkey": "F5" })).unwrap();
+    s.execute("actionStudio.setHotkey", &json!({ "id": rect, "hotkey": "F9" })).unwrap();
+    s.execute("actionStudio.setHotkey", &json!({ "id": fill, "hotkey": "F9" })).unwrap();
     assert_eq!(s.active().unwrap().action_studio.find_entry(rect).unwrap().hotkey, None);
-    assert_eq!(s.active().unwrap().action_studio.find_entry(fill).unwrap().hotkey.as_deref(), Some("F5"));
+    assert_eq!(s.active().unwrap().action_studio.find_entry(fill).unwrap().hotkey.as_deref(), Some("F9"));
+    for reserved in ["F1", "F5", "F6", "F7", "F8", "F13", "Ctrl+A"] {
+        assert!(s.execute("actionStudio.setHotkey", &json!({ "id": fill, "hotkey": reserved })).is_err(), "{reserved} must be rejected");
+    }
 
     // Simulate a loaded document with an over-limit value and duplicate hotkeys/ids.
     let mut doc = (*s.active().unwrap().doc).clone();

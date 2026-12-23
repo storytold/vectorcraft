@@ -14,7 +14,7 @@
 //! a new document whose artboard is their bounds (or, to place, the art of one group), and nothing
 //! opens or is placed when the importer fails, declines, is cancelled or returns objects that don't
 //! pass the checks a filter's output does.
-//! An importer at plug-in API level 4 may also return point type, embedded images, nested
+//! An importer at plug-in API level 4 may also return editable type, embedded or linked images, nested
 //! layers and artboards (its manifest's `outputKinds`): the artboards it returns replace the one
 //! around the art of a new document, and File › Place leaves them out.
 
@@ -275,7 +275,7 @@ type Read = (&'static Format, Document, Vec<NodeId>, Vec<import::OutArtboard>, V
 /// `p` (`params`: the importer's own parameters) → the importer's format, a new document holding its
 /// objects (on its first layer, or in the layers the importer returned), their ids, the artboards
 /// the importer returned, and its warnings.
-fn read(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value, cmd: &str, mode: Mode) -> Result<Read> {
+fn read(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin, p: &Value, cmd: &str, mode: Mode) -> Result<Read> {
     let m = plugin.manifest();
     let format = format(&export::format_id(&m.id)).filter(|f| f.read).ok_or_else(|| err(vectorcraft_plugins::Error::NotFound(m.id.clone())))?;
     let (ext, stem) = (extension(name), file_stem(name));
@@ -294,7 +294,7 @@ fn read(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value, cmd: &str, mode: M
         let paths = imported.objects.into_iter().filter_map(|o| if let ImportObject::Path(o) = o { Some(o) } else { None }).collect();
         (objects::apply_output(&mut doc, &[], paths, layer, &admit).map_err(|e| failed(mode, name, e))?, Vec::new())
     } else {
-        let ids = build(&mut doc, imported.objects, imported.layers, &admit, &mut warnings).map_err(|e| failed(mode, name, e))?;
+        let ids = build(&mut doc, imported.objects, imported.layers, path, &admit, &mut warnings).map_err(|e| failed(mode, name, e))?;
         (ids, imported.artboards)
     };
     warnings.splice(0..0, imported.warnings);
@@ -305,16 +305,22 @@ fn read(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value, cmd: &str, mode: M
 /// `p` (errors of command `cmd`) → the importer's format, the document holding its objects in its
 /// layers, and its warnings; artboards the importer returned are left out. Importer `plugin`'s
 /// manifest must set `place`.
-pub(crate) fn read_for_place(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value, cmd: &str) -> Result<(&'static Format, Document, Vec<String>)> {
-    let (format, doc, _, _, warnings) = read(name, bytes, plugin, p, cmd, Mode::Place)?;
+pub(crate) fn read_for_place(src: &PlaceSource<'_, '_>, plugin: &Plugin, p: &Value, cmd: &str) -> Result<(&'static Format, Document, Vec<String>)> {
+    let (format, mut doc, _, _, mut warnings) = read(src.name, &src.bytes, src.path, plugin, p, cmd, Mode::Place)?;
+    let base = crate::cmd::links::LinkBase::file(src.path);
+    let links = crate::cmd::links::resolve(&mut doc, base, false, false);
+    vectorcraft_doc::cancel::check()?;
+    // The relative paths belonged to the placed file. Saving rebases them to the destination.
+    doc.update_links_where(|link| link.relative.is_some(), |link| link.relative = None);
+    warnings.extend(links.missing.iter().filter_map(|row| row["name"].as_str()).map(|name| format!("Linked image '{name}' shows its preview.")));
     Ok((format, doc, warnings))
 }
 
 /// The file `name` holding `bytes` read by importer `plugin` with `document.open`'s params `p`
 /// (`params`: the importer's own parameters) into a new document, its artboard the bounds of what
 /// the importer returned.
-pub(super) fn load(name: &str, bytes: &[u8], plugin: &Plugin, p: &Value) -> Result<Loaded> {
-    let (format, mut doc, ids, artboards, warnings) = read(name, bytes, plugin, p, C, Mode::Import)?;
+pub(super) fn load(name: &str, bytes: &[u8], path: Option<&str>, plugin: &Plugin, p: &Value) -> Result<Loaded> {
+    let (format, mut doc, ids, artboards, warnings) = read(name, bytes, path, plugin, p, C, Mode::Import)?;
     if artboards.is_empty() {
         if let (Some(bounds), Some(board)) = (doc.bounds_of(&ids, true), doc.artboards.first_mut()) {
             board.rect = artboard_rect(bounds);
@@ -351,6 +357,7 @@ fn build(
     doc: &mut Document,
     objects: Vec<ImportObject>,
     layers: Vec<import::OutLayer>,
+    path: Option<&str>,
     admit: objects::AdmitEffects,
     warnings: &mut Vec<String>,
 ) -> std::result::Result<Vec<NodeId>, String> {
@@ -371,7 +378,7 @@ fn build(
                 }
                 node
             }
-            ImportObject::Image(im) => image_node(doc, im).map_err(|e| e.to_string())?,
+            ImportObject::Image(im) => image_node(doc, im, path, warnings).map_err(|e| e.to_string())?,
         };
         if node.geometric_bounds().is_some_and(|b| ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)) {
             return Err(format!("plug-in output: {at}: it reaches more than {MAX_COORD} pt from the origin"));
@@ -415,7 +422,7 @@ fn build_layer(doc: &mut Document, l: import::OutLayer, index: usize, members: &
     Ok(Arc::new(layer))
 }
 
-/// Point type `t` as a new node of `doc`, in [Normal Character Style] with the face, size and fill
+/// Editable type `t` as a new node of `doc`, in [Normal Character Style] with the face, size and fill
 /// `t` gives, laid out.
 fn type_node(doc: &mut Document, t: import::OutType) -> Node {
     let mut style = crate::cmd::textstyles::normal_char_style(doc);
@@ -434,6 +441,11 @@ fn type_node(doc: &mut Document, t: import::OutType) -> Node {
         style.fill = fill;
     }
     let mut text = TextObject::point(Point::ZERO, &t.text, style);
+    if let Some(rect) = t.frame {
+        text.kind = vectorcraft_doc::TextKind::Area { frame: craft_geom::shapes::rectangle(rect) };
+    } else if let Some(on_path) = t.on_path {
+        text.kind = vectorcraft_doc::TextKind::OnPath { path: on_path.path, start: on_path.start, end: on_path.end };
+    }
     text.xf = t.transform;
     text.para = crate::cmd::create::new_type_para();
     text.system_layout = doc.setup.system_layout;
@@ -443,20 +455,38 @@ fn type_node(doc: &mut Document, t: import::OutType) -> Node {
     n
 }
 
-/// Image `im` as a new node of `doc`, its pixels stored in `doc` as a PNG.
-fn image_node(doc: &mut Document, im: import::OutImage) -> Result<Node> {
+/// Image `im` as a new node of `doc`, its PNG used as a preview when the source supplies a link.
+fn image_node(doc: &mut Document, im: import::OutImage, source: Option<&str>, warnings: &mut Vec<String>) -> Result<Node> {
     let pixels = image::RgbaImage::from_raw(im.width, im.height, im.rgba).ok_or_else(|| err("the image's pixels don't match its size"))?;
     let stored = super::load::as_png(pixels, None, None)?;
+    let link = im.linked_path.and_then(|path| {
+        let source = source?;
+        let resolved = match super::document_path(&path, Some(source)) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                warnings.push(format!("Linked image path '{path}' was refused ({error}); the image shows its preview."));
+                return None;
+            }
+        };
+        Some(vectorcraft_doc::LinkInfo { relative: Some(path), ..vectorcraft_doc::LinkInfo::new(resolved) })
+    });
+    let mut blob = stored.blob;
+    let key = if let Some(link) = &link {
+        blob.proxy = Some(Arc::clone(&blob.bytes));
+        format!("{}-{}", stored.key, vectorcraft_doc::links::hash_bytes(link.path.as_bytes()))
+    } else {
+        stored.key
+    };
     let image = ImageObject {
-        key: stored.key.clone(),
+        key: key.clone(),
         width: stored.width,
         height: stored.height,
         xf: im.transform,
-        link: None,
+        link,
         placement: Default::default(),
         pixels: None,
     };
-    doc.images.insert(stored.key, stored.blob);
+    doc.images.insert(key, blob);
     let mut n = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image)));
     n.name = im.name;
     Ok(n)
@@ -483,4 +513,40 @@ fn artboard_rect(r: Rect) -> Rect {
     };
     let ((x0, x1), (y0, y1)) = (side(r.x0, r.x1), side(r.y0, r.y1));
     Rect::new(x0, y0, x1, y1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn importer_image_preview_resolves_beside_the_source_file() {
+        let dir = vectorcraft_testkit::TempDir::new("importer-linked-image");
+        let source = dir.join("drawing.custom");
+        let path = dir.join("mark.png");
+        let original = image::RgbaImage::from_pixel(4, 4, image::Rgba([5, 90, 220, 255]));
+        original.save(&path).unwrap();
+        let make_image = || import::OutImage {
+            width: 2,
+            height: 1,
+            rgba: vec![255; 8],
+            linked_path: Some("mark.png".into()),
+            transform: craft_geom::Affine::IDENTITY,
+            name: None,
+        };
+        let mut doc = Document::new(20.0, 20.0);
+        let fallback = image_node(&mut doc, make_image(), None, &mut Vec::new()).unwrap();
+        let NodeKind::Image(fallback) = fallback.kind else { panic!("expected an image") };
+        assert!(fallback.link.is_none());
+        let source = source.to_str().unwrap();
+        let node = image_node(&mut doc, make_image(), Some(source), &mut Vec::new()).unwrap();
+        let layer = doc.layers[0].id;
+        let id = doc.insert(Some(layer), 0, node).unwrap();
+        let read = crate::cmd::links::resolve(&mut doc, crate::cmd::links::LinkBase::file(Some(source)), false, false);
+        assert!(read.missing.is_empty());
+        let NodeKind::Image(image) = &doc.node(id).unwrap().kind else { panic!("expected an image") };
+        assert_eq!((image.width, image.height), (4, 4));
+        assert!(!doc.images[&image.key].is_proxy());
+        assert_eq!(doc.node(id).unwrap().geometric_bounds(), Some(Rect::new(0.0, 0.0, 2.0, 1.0)));
+    }
 }

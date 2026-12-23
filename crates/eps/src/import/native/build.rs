@@ -2,7 +2,9 @@ use super::compare::{
     FlowedPaths, MAX_DIFFERENCE, MAX_PAGES_COMPARED, MAX_PIXELS_COMPARED, MAX_SOLID_DIFFERENCE, PAST_THE_PAGE, PageComparison, PageView, compare,
     comparison_samples, pixels_compared,
 };
-use super::plan::{FlowedPathMatches, StoryReads, made_only, make_slots, plan, readable_all};
+use super::plan::{
+    FlowedPathMatches, StoryReads, made_only, make_slots, only_empty_points_missing, plan, readable_all, same_page_characters, spelling,
+};
 use super::slots::{
     ART_LEFT_OUT, Content, DREW_DIFFERENTLY, Filled, MAX_PAIRS, MAX_PLACE_PAIRS, MAX_SLOTS, MAX_TEXT, OUTLINE_REACH, SlotInfo, TEXT_LEFT_OUT,
     TYPE_LEFT_OUT, collect_slots, extent, few, fill_slots, letters, see_through, text_objects, words,
@@ -47,7 +49,9 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     symbol_art_strokes: false,
     keep_corners: false,
     patterns: true,
+    pattern_frame: None,
     keep_fit_when_flat: false,
+    repeater_extent: false,
 };
 
 /// The page (`visible`, the file read as its page) and the place of its area in the layers'
@@ -112,11 +116,13 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let in_units = |r: Option<Rect>, k: f64| k.is_finite() && k > 1.0 && fits(r, k) && !fits(r, 1.0);
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let (mut doc, notes) = build_from(structure, data, None, Page::Artboard, false, false, 1.0)?;
+    let (mut doc, notes) =
+        build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false)?;
     if let Some(k) = scale {
         // The graphic styles read from the file are drawn in its units too.
         scale_read_document(&mut doc, k, styles, own_size);
     }
+    clear_compact_masks(&mut doc);
     Ok((doc, notes))
 }
 
@@ -133,7 +139,7 @@ pub(super) type Built = Result<(Document, Vec<String>), String>;
 /// [`build_from`] with the page. `text` keeps what was read of the text of `data` for the check and
 /// the build, and for any later build of `data`.
 pub(super) fn build_without_page(
-    structure: Structure,
+    structure: Box<Structure>,
     data: &[u8],
     pages: &[(f64, f64)],
     unit: f64,
@@ -141,16 +147,18 @@ pub(super) fn build_without_page(
     fonts: Option<&PageFonts>,
 ) -> Result<Built, Box<Structure>> {
     let Some(scale) = alone_scale(&structure, data, pages, unit, text) else {
-        return Err(Box::new(structure));
+        return Err(structure);
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text).map(|(mut doc, notes)| {
-        if scale != 1.0 {
-            // The graphic styles read from the file are drawn in its units too.
-            scale_read_document(&mut doc, scale, styles, own_size);
-        }
-        (doc, notes)
-    });
+    let built =
+        build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false).map(|(mut doc, notes)| {
+            if scale != 1.0 {
+                // The graphic styles read from the file are drawn in its units too.
+                scale_read_document(&mut doc, scale, styles, own_size);
+            }
+            clear_compact_masks(&mut doc);
+            (doc, notes)
+        });
     Ok(built)
 }
 
@@ -334,7 +342,7 @@ fn compared_page_rect(
 
 /// [`build`] from `structure`, the editing copy `data` already read.
 pub(super) fn build_from(
-    structure: Structure,
+    structure: Box<Structure>,
     data: &[u8],
     visible: Option<&Document>,
     page: Page,
@@ -342,7 +350,12 @@ pub(super) fn build_from(
     trust: bool,
     unit: f64,
 ) -> Result<(Document, Vec<String>), String> {
-    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default())
+    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false).map(
+        |(mut doc, notes)| {
+            clear_compact_masks(&mut doc);
+            (doc, notes)
+        },
+    )
 }
 
 /// Report page sizes in points and their ratio when both dimensions are proportional.
@@ -419,10 +432,13 @@ impl<'a> SlotFonts<'a> {
 /// them ([`held_back`]), whether or not the layers are then used, and however. The text of `data`
 /// is taken from `text`, and read into it when it doesn't have it yet. Its type in fonts that
 /// aren't available is set in the fonts `fonts` keeps for them, or else in those the page
-/// `visible` carries (see [`SlotFonts::make`]).
+/// `visible` carries (see [`SlotFonts::make`]). `page_inks` is set when the page's notes on mixed
+/// inks can hold for the document: some of it is the page's type or art, the layers' own art
+/// loses inks that its colors mix ([`Structure::mixed_inks`]), or a placed file shows only its
+/// preview, which may lack mixed inks.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_weighing(
-    structure: Structure,
+    structure: Box<Structure>,
     data: &[u8],
     visible: Option<&Document>,
     fonts: Option<&PageFonts>,
@@ -432,6 +448,7 @@ pub(super) fn build_weighing(
     unit: f64,
     free: &mut Option<Vec<usize>>,
     text: &mut ReadText,
+    page_inks: &mut bool,
 ) -> Result<(Document, Vec<String>), String> {
     let Structure {
         mut doc,
@@ -458,11 +475,14 @@ pub(super) fn build_weighing(
         symbols_own_size,
         xml_ids,
         text_looks,
+        type_left_plain,
         bindings,
         bindings_skipped,
         warped_type,
+        mixed_inks,
         mut warnings,
-    } = structure;
+    } = *structure;
+    *page_inks |= mixed_inks;
     let mut restyled = left_out_of_comparisons(page, restyled, placeholders);
     // Editing data in the units of the page's user space ([`in_units`]), or at its declared large
     // canvas scale ([`page_scale`]), is compared with the page scaled down to those units, and the
@@ -474,11 +494,11 @@ pub(super) fn build_weighing(
     let scaled = page_scale(board, art, visible.filter(|_| !page.of_art()), unit, canvas_scale);
     let unit = scaled.unwrap_or(unit);
     let small = visible.filter(|_| scaled.is_some()).map(|v| {
-        let mut v = v.clone();
+        let mut v = Box::new(v.clone());
         scale_document(&mut v, 1.0 / unit, false);
         v
     });
-    let visible = small.as_ref().or(visible);
+    let visible = small.as_deref().or(visible);
     let (mut shown, mut hidden) = (vec![], vec![]);
     // The glyphs the page kept as outlines that no text object of it takes in, one by one.
     let mut lone: Vec<Vec<Arc<Node>>> = vec![];
@@ -636,6 +656,7 @@ pub(super) fn build_weighing(
     let own = (!outlined).then_some(|| without_instance_type(outside_placed_files(&shown, &doc, &placed_elsewhere), instances.shown()));
     let (mut content, reflow, flowed_paths) =
         slot_content(&infos, &stories, (template, to_doc), own, ([&shown, &hidden], &instances), &mut notes, made)?;
+    *page_inks |= content.iter().any(|c| matches!(c, Content::Page(parts) if !parts.is_empty()));
     // Where the symbols' instances draw the page's type and no layer slot shows, the page's type is
     // all laid out again too (`symbol_shown` is empty while a layer slot shows).
     let reflow = reflow || !symbol_shown.is_empty();
@@ -674,6 +695,7 @@ pub(super) fn build_weighing(
         if !unread_type.iter().all(all_copied) || shown.iter().chain(&symbol_shown).any(all_copied) {
             return Err("the page's type in an unread object's box isn't in its page art".into());
         }
+        *page_inks = true;
         notes.push(format!("{}: they came in as the page's art", kinds.join(", ")));
     }
     // The frames still threaded: a blank story's frame an unread object left alone isn't.
@@ -742,7 +764,7 @@ pub(super) fn build_weighing(
                     });
                     match closer {
                         Some((other, unseen, note)) => {
-                            doc = other;
+                            doc = *other;
                             notes.extend(unseen_note(unseen).into_iter().chain(note));
                         }
                         None => notes.extend(unseen_note(unseen).into_iter().chain(note)),
@@ -754,7 +776,7 @@ pub(super) fn build_weighing(
                     (compare(&frame, &mut view, &other, reflow), other, unseen)
                 }) {
                     Some((Ok(note), other, unseen)) => {
-                        doc = other;
+                        doc = *other;
                         notes.extend(unseen_note(unseen).into_iter().chain(note));
                     }
                     other => match drawn_or_trusted(&frame, &mut view, &mut doc, &envelopes_drawn, &notes, unseen, trust, why, reflow) {
@@ -769,14 +791,16 @@ pub(super) fn build_weighing(
                         // page's art (an object that holds type isn't replaced), every envelope of type
                         // keeps its drawn art, and that is tried again.
                         Err(why) => {
-                            let other = other.map(|(_, other, unseen)| (other, unseen));
-                            let layers = Placements { doc: &doc, unseen, other: other.as_ref(), drawn: &envelopes_drawn, places: &places };
+                            let other = other.as_ref().map(|(_, other, unseen)| (&**other, *unseen));
+                            let layers = Placements { doc: &doc, unseen, other, drawn: &envelopes_drawn, places: &places };
                             shown.extend(symbol_shown);
                             let found = keep_differing_typed(&frame, &mut view, &layers, &threaded_frames, &shown, reflow, free);
                             let Some((kept, unseen, kept_notes, typed)) = found else {
                                 return Err(why);
                             };
-                            doc = kept;
+                            doc = *kept;
+                            // A placement that only had envelopes' drawn art put back holds no page art.
+                            *page_inks |= kept_notes.iter().any(|n| n.starts_with(DREW_DIFFERENTLY));
                             let typed = typed.then(|| ai::ENVELOPE_TYPE_DRAWN.to_string()).filter(|n| !notes.contains(n));
                             notes.extend(typed.into_iter().chain(unseen_note(unseen)).chain(kept_notes));
                         }
@@ -788,9 +812,13 @@ pub(super) fn build_weighing(
     }
     doc.limit_depth_noting(&mut notes);
     bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids], &mut notes);
-    if placed_documents(&mut doc, &placed_pages, &placed_eps) && !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
-        notes.push(ai::LINKED_PREVIEWS.to_string());
+    if placed_documents(&mut doc, &placed_pages, &placed_eps) {
+        *page_inks = true;
+        if !notes.iter().any(|n| n == ai::LINKED_PREVIEWS) {
+            notes.push(ai::LINKED_PREVIEWS.to_string());
+        }
     }
+    notes.extend(plain_type_note(&doc, &type_left_plain, &filled, &retyped_ids));
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
@@ -819,6 +847,24 @@ pub(super) fn build_weighing(
     keep_copied_page_fonts(&mut doc, visible);
     page_fonts.prune_unused(&mut doc);
     Ok((doc, notes))
+}
+
+/// The note ([`ai::TYPE_STYLE_UNREAD`]) when `doc` holds type of `left`, which lost the drawing of its
+/// art style, with nothing of the type its look showed beside it, whether as type or as the art drawn
+/// for it. `filled` has what each text slot of the layers became, and `retyped` the type a live
+/// envelope holds in place of a text object.
+fn plain_type_note(
+    doc: &Document,
+    left: &[ai::TypeLeftPlain],
+    filled: &std::collections::HashMap<NodeId, Filled>,
+    retyped: &std::collections::HashMap<NodeId, NodeId>,
+) -> Option<String> {
+    let is_type = |id: &NodeId| doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
+    let came_in = |slot: &NodeId| filled.get(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)));
+    // Anything left of the type beside a copy draws there, as other art in the look does: warped type
+    // as its drawn look (under its own id), the page's type as outlines, or its painted frame alone.
+    let drawn = |slot: &NodeId| came_in(slot) || filled.get(slot).is_some_and(|f| f.objects.iter().any(|id| doc.node(*id).is_some()));
+    left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(drawn)).then(|| ai::TYPE_STYLE_UNREAD.to_string())
 }
 
 /// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its
@@ -1643,7 +1689,7 @@ fn free_places(places: &[(NodeId, usize)], held: &BTreeSet<NodeId>) -> Vec<usize
 struct Placements<'a> {
     doc: &'a Document,
     unseen: usize,
-    other: Option<&'a (Document, usize)>,
+    other: Option<(&'a Document, usize)>,
     drawn: &'a [(NodeId, Vec<Node>, &'a str)],
     places: &'a [(NodeId, usize)],
 }
@@ -1667,7 +1713,7 @@ fn keep_differing_typed(
     shown: &[Vec<Arc<Node>>],
     reflow: bool,
     free: &mut Option<Vec<usize>>,
-) -> Option<(Document, usize, Vec<String>, bool)> {
+) -> Option<(Box<Document>, usize, Vec<String>, bool)> {
     let held = held_back(frame, view, layers.doc, layers.drawn, reflow);
     *free = Some(free_places(layers.places, &held));
     let held_other = layers.other.map(|(other, _)| held_back(frame, view, other, layers.drawn, reflow));
@@ -1685,14 +1731,14 @@ fn keep_differing_typed(
         let other = layers.other.map(|(other, unseen)| {
             let (mut other, held) = (other.clone(), held_other.as_ref().unwrap_or(&held));
             let typed = (type_drawn(&mut other, layers.drawn, held), held.len() < all.len());
-            (other, *unseen, typed)
+            (other, unseen, typed)
         });
         let placements = closer_first(frame, view, (base, layers.unseen, typed), other, reflow);
         placements.into_iter().find_map(|(base, unseen, (typed, some))| {
             if some && let Ok(notes) = compare(frame, view, &base, reflow) {
-                return Some((base, unseen, notes, typed));
+                return Some((Box::new(base), unseen, notes, typed));
             }
-            keep_differing(&base, frame, view, threaded_frames, shown, reflow).map(|(kept, notes)| (kept, unseen, notes, typed))
+            keep_differing(&base, frame, view, threaded_frames, shown, reflow).map(|(kept, notes)| (Box::new(kept), unseen, notes, typed))
         })
     })
 }
@@ -1743,11 +1789,24 @@ fn slot_content(
     made: Vec<Option<super::plan::Made>>,
 ) -> Result<(Vec<Content>, bool, FlowedPathMatches), String> {
     instances.check_hidden(infos, &made, pages[1])?;
-    if let Some(own) = own.filter(|_| readable_all(infos, &made)) {
+    let all = readable_all(infos, &made);
+    if let Some(own) = own.filter(|_| all || only_empty_points_missing(infos, stories, &made)) {
         let own = own()?;
-        let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], notes);
-        settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
-        return Ok((content, true, flowed));
+        if all {
+            let (mut content, flowed) = made_only(infos, stories, made, [&own, pages[1]], notes);
+            settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
+            return Ok((content, true, flowed));
+        }
+        // A blank point can take otherwise unclaimed page type. Only leave it empty
+        // when the made type accounts for the page both in spelling and in position.
+        if !own.is_empty() && infos.len().saturating_mul(own.len()) <= MAX_PAIRS && same_page_characters(infos, &made, &own) {
+            let mut checks = Vec::new();
+            let (mut content, flowed) = made_only(infos, stories, made.clone(), [&own, pages[1]], &mut checks);
+            if checks.is_empty() {
+                settle_blank_stories(infos, stories, template, to_doc, &mut content, notes);
+                return Ok((content, true, flowed));
+            }
+        }
     }
     // The page's type is matched with every text object whose type isn't made, and weighed against
     // where every made one draws: that has its limits (the slots of type that looks draw are within
@@ -2053,11 +2112,12 @@ fn type_drawn(doc: &mut Document, drawn: &[(NodeId, Vec<Node>, &str)], held: &BT
 /// `doc` with the placed files `placed` lists at their other placement (see
 /// [`ai::Structure::placed_elsewhere`]): each image's transform followed by its move. `None` when
 /// no listed image survives replacement.
-fn elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Document> {
+#[inline(never)]
+fn elsewhere(doc: &Document, placed: &[(NodeId, Affine)]) -> Option<Box<Document>> {
     if placed.is_empty() {
         return None;
     }
-    let mut doc = doc.clone();
+    let mut doc = Box::new(doc.clone());
     let mut moved = false;
     for (id, shift) in placed {
         if let Some(NodeKind::Image(im)) = doc.node_mut(*id).map(|n| &mut n.kind) {
@@ -2396,11 +2456,12 @@ fn document_scaling() -> Scaling {
 /// layers and its symbols ([`scale_symbols`]).
 fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool) {
     scale_document(doc, k, styles);
-    if !own_size {
-        let a = Affine::scale(k);
+    if !own_size || compact_masks_present(doc) {
         for layer in &mut doc.layers {
-            transform_unlinked_masks(Arc::make_mut(layer), a, document_scaling());
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(), own_size);
         }
+    }
+    if !own_size {
         scale_symbols(doc, k);
     }
     relayout_wrapped(doc);
@@ -2432,7 +2493,7 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
     for s in symbols {
         let art = Arc::make_mut(&mut s.art);
         art.transform(a, document_scaling());
-        transform_unlinked_masks(art, a, document_scaling());
+        transform_unlinked_masks(art, a, document_scaling(), false);
         scale_wrap_offsets(art, k);
         place_instances_by(&mut s.art, back);
     }
@@ -2441,18 +2502,34 @@ pub(crate) fn scale_symbol_art(symbols: &mut [Symbol], k: f64) {
 /// The art of the opacity masks in `n` that don't move with their object, which
 /// [`Node::transform`] leaves where it is, transformed by `a` with `scaling` as `n` was: a change of
 /// units moves them too.
-fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling) {
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        let linked = m.linked;
-        let art = Arc::make_mut(&mut m.art);
-        if !linked {
+fn transform_unlinked_masks(n: &mut Node, a: Affine, scaling: Scaling, compact_only: bool) {
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        let art = Arc::make_mut(&mut mask.art);
+        let compact = art.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.compact_unlinked_mask));
+        if !mask.linked && (!compact_only || compact) && a != Affine::IDENTITY {
             art.transform(a, scaling);
         }
-        transform_unlinked_masks(art, a, scaling);
+        transform_unlinked_masks(art, a, scaling, compact_only);
     }
     if let Some(children) = n.children_mut() {
-        for c in children {
-            transform_unlinked_masks(Arc::make_mut(c), a, scaling);
+        for child in children {
+            transform_unlinked_masks(Arc::make_mut(child), a, scaling, compact_only);
+        }
+    }
+}
+
+fn compact_masks_present(doc: &Document) -> bool {
+    let mut found = false;
+    for layer in &doc.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |node| found |= node.extras().compact_unlinked_mask);
+    }
+    found
+}
+
+pub(super) fn clear_compact_masks(doc: &mut Document) {
+    if compact_masks_present(doc) {
+        for layer in &mut doc.layers {
+            transform_unlinked_masks(Arc::make_mut(layer), Affine::IDENTITY, document_scaling(), true);
         }
     }
 }
@@ -2613,6 +2690,7 @@ fn place_frame_paint(
     notes: &mut Vec<String>,
 ) -> Vec<(NodeId, PlacedFrame)> {
     let mut placed = vec![];
+    let mut work = FrameWork { left: MAX_FRAME_WORK, skipped: false };
     let clipping: BTreeSet<NodeId> = type_clips.values().copied().collect();
     let at = doc.index_paths(infos.iter().map(|i| i.id));
     for (info, content) in infos.iter().zip(content) {
@@ -2642,7 +2720,7 @@ fn place_frame_paint(
             continue;
         }
         if let Content::Page(parts) = content {
-            parts.retain(|p| !(matches!(p.kind, NodeKind::Path { .. }) && framed(p.geometric_bounds(), 0.5)));
+            parts.retain(|p| !draws_frame(p, &frame, 0.5, &mut work));
         }
         frame.id = ids[1];
         if let Content::Page(parts) = content
@@ -2686,7 +2764,165 @@ fn place_frame_paint(
         group.kind = NodeKind::Group { children: vec![Arc::new(frame), Arc::new(slot.clone())], clip: false };
         *slot = group;
     }
+    if work.skipped && !notes.iter().any(|n| n == FRAME_UNCOMPARED) {
+        notes.push(FRAME_UNCOMPARED.into());
+    }
     placed
+}
+
+/// The most segments [`draws_frame`] compares point by point in each of the two outlines; past it
+/// only a path with the frame's anchors matches.
+const MAX_FRAME_SEGMENTS: usize = 256;
+
+/// The most anchors of a closed page path [`draws_frame`] tries as the one that matches the frame's
+/// first, anchor by anchor.
+const MAX_FRAME_STARTS: usize = 4;
+
+/// About how many point lookups the point-by-point comparisons of [`draws_frame`] make in one
+/// import; past it only page paths with a frame's anchors match.
+const MAX_FRAME_WORK: usize = 4_000_000;
+
+/// The note for page paths that the limits of [`draws_frame`] kept from being compared with a text
+/// frame they may draw.
+const FRAME_UNCOMPARED: &str = "page paths too complex to compare with a text frame they lie on are kept beside its paint";
+
+/// What the point-by-point comparisons of [`draws_frame`] may still cost in one import, and whether
+/// a page path went uncompared for the limits.
+struct FrameWork {
+    left: usize,
+    skipped: bool,
+}
+
+/// The longest dash pattern [`drawn_dashes`] cuts to its shortest repeat.
+const MAX_DASH_REPEAT: usize = 64;
+
+/// A stroke's dashes as they draw: none for a solid stroke, an odd pattern given twice and a pattern
+/// that repeats itself cut to its shortest repeat, with the offset within one period of the pattern.
+fn drawn_dashes(dash: Option<&vectorcraft_doc::Dash>) -> Option<(Vec<f64>, f64)> {
+    let d = dash.filter(|d| d.is_dashed())?;
+    let twice = d.pattern.len() % 2 == 1;
+    let mut pattern: Vec<f64> = d.pattern.iter().chain(d.pattern.iter().filter(|_| twice)).copied().collect();
+    let len = pattern.len();
+    // Within the tolerance the comparison uses; patterns past `MAX_DASH_REPEAT` values are kept as
+    // written.
+    let repeats = |k: &usize| len.is_multiple_of(*k) && pattern.iter().zip(pattern.iter().skip(*k)).all(|(x, y)| (x - y).abs() <= 0.01);
+    if len <= MAX_DASH_REPEAT
+        && let Some(k) = (2..len).step_by(2).find(repeats)
+    {
+        pattern.truncate(k);
+    }
+    let period: f64 = pattern.iter().sum();
+    let offset = if period > 0.0 && d.offset.is_finite() { d.offset.rem_euclid(period) } else { d.offset };
+    Some((pattern, offset))
+}
+
+/// Is `part`, a path of the page, the page's own drawing of `frame`, the path a text frame paints
+/// as? Each of its painted fills and strokes is one of the frame's, in the same paint (a stroke in the
+/// same width and dashes as they draw), and it is closed where the frame is (a path that only fills
+/// is closed). Its box and its outline are the frame's within `within`: its anchors and handles are
+/// the frame's, in order or traced the other way, or, both ways, each anchor of one and the points a
+/// quarter, half and three quarters along each of its segments lie that near the other, while `work`
+/// ([`MAX_FRAME_WORK`]) lasts. Another path in the frame's box, such as a line across it, is not.
+fn draws_frame(part: &Node, frame: &Node, within: f64, work: &mut FrameWork) -> bool {
+    use craft_geom::ParamCurve;
+    let (NodeKind::Path { path: a, .. }, NodeKind::Path { path: b, .. }) = (&part.kind, &frame.kind) else { return false };
+    let same = |x: &vectorcraft_color::Paint, y: &vectorcraft_color::Paint| match (x.color(), y.color()) {
+        (Some(x), Some(y)) => x.to_rgb().iter().zip(y.to_rgb()).all(|(p, q)| (p - q).abs() <= 0.01),
+        _ => x == y,
+    };
+    let dashes_alike = |x: Option<(Vec<f64>, f64)>, y: Option<(Vec<f64>, f64)>| match (x, y) {
+        (None, None) => true,
+        (Some((p, o)), Some((q, r))) => p.len() == q.len() && p.iter().zip(&q).all(|(s, t)| (s - t).abs() <= 0.01) && (o - r).abs() <= 0.01,
+        _ => false,
+    };
+    // A stroke is the frame's in its width and dashes too.
+    let alike = |i: &vectorcraft_doc::AppearanceItem, f: &vectorcraft_doc::AppearanceItem| match (i, f) {
+        (vectorcraft_doc::AppearanceItem::Fill(x), vectorcraft_doc::AppearanceItem::Fill(y)) => same(&x.paint, &y.paint),
+        (vectorcraft_doc::AppearanceItem::Stroke(x), vectorcraft_doc::AppearanceItem::Stroke(y)) => {
+            same(&x.paint, &y.paint)
+                && (x.width - y.width).abs() <= 0.01
+                && dashes_alike(drawn_dashes(x.dash.as_ref()), drawn_dashes(y.dash.as_ref()))
+        }
+        _ => false,
+    };
+    let mut painted = part.appearance.items.iter().filter(|i| !i.paint().is_none()).peekable();
+    // A fill paints a subpath as closed whether or not the path closes it.
+    let stroked = |n: &Node| n.appearance.items.iter().any(|i| !i.is_fill() && !i.paint().is_none());
+    let shut = |p: &PathData| PathData::new(p.subpaths.iter().map(|s| craft_geom::SubPath { closed: true, ..s.clone() }).collect());
+    let (shut_a, shut_b);
+    let a = if stroked(part) {
+        a
+    } else {
+        shut_a = shut(a);
+        &shut_a
+    };
+    let b = if stroked(frame) {
+        b
+    } else {
+        shut_b = shut(b);
+        &shut_b
+    };
+    // An open page path is not a closed frame's drawing, nor a closed one an open frame's.
+    let closed = |p: &PathData| p.subpaths.iter().all(|s| s.closed);
+    if painted.peek().is_none() || a.subpaths.is_empty() || closed(a) != closed(b) {
+        return false;
+    }
+    if !painted.all(|i| frame.appearance.items.iter().any(|f| alike(i, f))) {
+        return false;
+    }
+    let boxed = |(x, y): (Rect, Rect)| [x.x0 - y.x0, x.y0 - y.y0, x.x1 - y.x1, x.y1 - y.y1].iter().all(|d| d.abs() <= within);
+    if !a.bounds().zip(b.bounds()).is_some_and(boxed) {
+        return false;
+    }
+    let close = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= within;
+    // Each anchor of a subpath as its point and its two handles, forwards or traced the other way
+    // (the handles swap).
+    let points = |s: &craft_geom::SubPath, back: bool| -> Vec<[craft_geom::Point; 3]> {
+        let all = s.anchors.iter().map(|x| if back { [x.p, x.h_out, x.h_in] } else { [x.p, x.h_in, x.h_out] });
+        if back { all.rev().collect() } else { all.collect() }
+    };
+    // A closed subpath can start at any of its anchors: each anchor of `s` near `t`'s first is tried
+    // as its start, up to `MAX_FRAME_STARTS` of them.
+    let matches = |s: &[[craft_geom::Point; 3]], t: &[[craft_geom::Point; 3]], closed: bool| {
+        let Some(first) = t.first() else { return s.is_empty() };
+        let from = |start: usize| {
+            let mut x = s.iter().cycle().skip(start);
+            t.iter().all(|y| x.next().is_some_and(|x| x.iter().zip(y).all(|(p, q)| close(*p, *q))))
+        };
+        let starts = if closed { s.len() } else { 1 };
+        s.len() == t.len() && s.iter().take(starts).enumerate().filter(|(_, x)| close(x[0], first[0])).take(MAX_FRAME_STARTS).any(|(k, _)| from(k))
+    };
+    let in_order = a.subpaths.len() == b.subpaths.len()
+        && a.subpaths.iter().zip(&b.subpaths).all(|(s, t)| {
+            let want = points(t, false);
+            s.closed == t.closed
+                && s.anchors.len() == t.anchors.len()
+                && [false, true].into_iter().any(|back| matches(&points(s, back), &want, t.closed))
+        });
+    let segments = |p: &PathData| p.subpaths.iter().map(|s| s.segment_count()).sum::<usize>();
+    let (m, n) = (segments(a), segments(b));
+    // The point-by-point comparison looks up about four points per segment of each outline in the
+    // other one: what it costs comes out of `work`, which every frame of the import shares.
+    let cost = m.saturating_add(1).saturating_mul(n.saturating_add(1)).saturating_mul(8);
+    if in_order {
+        return true;
+    }
+    if m > MAX_FRAME_SEGMENTS || n > MAX_FRAME_SEGMENTS || cost > work.left {
+        work.skipped = true;
+        return false;
+    }
+    work.left -= cost;
+    let on = |from: &PathData, to: &PathData| {
+        let near = |p: craft_geom::Point| to.nearest(p).is_some_and(|(.., d)| d <= within);
+        from.subpaths.iter().all(|s| {
+            s.anchors.iter().all(|a| near(a.p))
+                && (0..s.segment_count()).all(|i| {
+                    let c = s.segment(i);
+                    [0.25, 0.5, 0.75].into_iter().all(|t| near(c.eval(t)))
+                })
+        })
+    };
+    on(a, b) && on(b, a)
 }
 
 /// Take object `id` out of `nodes` (`hide`: leave it, hidden); whether it was there.
@@ -2704,6 +2940,220 @@ fn take_out(nodes: &mut Vec<Arc<Node>>, id: NodeId, hide: bool) -> bool {
     nodes.iter_mut().any(|n| !matches!(n.kind, NodeKind::Compound { .. }) && Arc::make_mut(n).children_mut().is_some_and(|c| take_out(c, id, hide)))
 }
 
+/// A line of text object `t`, spelled ([`spelling`]), with the box it is laid out in (in the
+/// coordinates of `t`'s document), for each line with a letter or digit.
+fn laid_out_lines(t: &vectorcraft_doc::TextObject) -> Vec<(Rect, String)> {
+    laid_out_lines_with_ink(t, false).into_iter().map(|(line, spelled, ..)| (line, spelled)).collect()
+}
+
+/// [`laid_out_lines`], each line with the areas its glyphs paint in the document ([`painted`];
+/// `ink`, none without it) and points of them: the points their segments start and end at, at most [`INK_POINTS`] of them,
+/// spread over the line.
+fn laid_out_lines_with_ink(t: &vectorcraft_doc::TextObject, ink: bool) -> Vec<(Rect, String, Vec<craft_geom::Point>, Vec<kurbo::BezPath>)> {
+    let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    let text = t.plain_text();
+    let to_doc = t.xf * lay.line_xf;
+    lay.lines
+        .iter()
+        .filter_map(|l| {
+            let spelled = spelling(text.get(l.start..l.end)?);
+            let line = Rect::new(l.x0.min(l.x1), l.baseline - l.ascent, l.x0.max(l.x1), l.baseline + l.descent);
+            let glyphs = l.glyph_start..l.glyph_end;
+            let outlines: Vec<kurbo::BezPath> = if ink {
+                lay.glyphs.get(glyphs).unwrap_or_default().iter().filter_map(|g| painted(t, g, l.ascent, l.descent).map(|p| t.xf * &p)).collect()
+            } else {
+                vec![]
+            };
+            let all: Vec<craft_geom::Point> = outlines.iter().flat_map(|o| o.elements().iter().filter_map(|e| e.end_point())).collect();
+            let step = all.len().div_ceil(INK_POINTS).max(1);
+            let points = all.into_iter().step_by(step).collect();
+            (!spelled.is_empty()).then(|| (to_doc.transform_rect_bbox(line), spelled, points, outlines))
+        })
+        .collect()
+}
+
+/// The area glyph `g` of text object `t` paints, in text space: its outline when its run is filled,
+/// the band its run's stroke paints along the outline when the run is only stroked, and the glyph's
+/// box (`ascent` above its baseline, `descent` below) for a glyph drawn as a picture or as art, which
+/// has no outline. `None`: nothing of it is painted.
+fn painted(t: &vectorcraft_doc::TextObject, g: &vectorcraft_text::PositionedGlyph, ascent: f64, descent: f64) -> Option<kurbo::BezPath> {
+    let style = &t.runs.get(g.run)?.style;
+    if g.outline.elements().is_empty() {
+        let drawn = g.image.is_some() || g.colour.is_some();
+        let (x0, x1) = (g.origin.x.min(g.origin.x + g.advance), g.origin.x.max(g.origin.x + g.advance));
+        return drawn.then(|| kurbo::Shape::to_path(&Rect::new(x0, g.origin.y - ascent, x1, g.origin.y + descent), 0.1));
+    }
+    if !matches!(style.fill, vectorcraft_color::Paint::None) {
+        return Some(g.outline.clone());
+    }
+    (!matches!(style.stroke, vectorcraft_color::Paint::None) && style.stroke_width > 0.0)
+        .then(|| kurbo::stroke(g.outline.iter(), &kurbo::Stroke::new(style.stroke_width), &kurbo::StrokeOpts::default(), 0.01))
+}
+
+/// The shape of clipping path `n`, a path or a compound path, with its fill rule.
+fn clip_shape(n: &Node) -> Option<(craft_geom::PathData, craft_geom::FillRule)> {
+    match &n.kind {
+        NodeKind::Path { path, rule, .. } => Some((path.clone(), *rule)),
+        NodeKind::Compound { children, rule } => {
+            let subpaths = children.iter().map(|c| c.path_data().map(|p| p.subpaths.clone())).collect::<Option<Vec<_>>>()?;
+            Some((craft_geom::PathData::new(subpaths.into_iter().flatten().collect()), *rule))
+        }
+        _ => None,
+    }
+}
+
+/// How much [`clips_show`] may spend on one page's type: the sum, over the glyphs and clipping paths
+/// it intersects, of the squared number of their segments.
+const CLIP_WORK: usize = 1 << 24;
+
+/// Whether the clipping paths `shapes` all show some part of a glyph among `outlines`. A clipping path
+/// this can't read, a failed intersection or `budget` running out count as showing it: the line is
+/// then taken to draw, which keeps type rather than taking it out.
+fn clips_show(outlines: &[kurbo::BezPath], shapes: &[Option<(craft_geom::PathData, craft_geom::FillRule)>], budget: &mut usize) -> bool {
+    let segments = |p: &craft_geom::PathData| p.subpaths.iter().map(|s| s.anchors.len()).sum::<usize>();
+    outlines.iter().any(|outline| {
+        let mut area = craft_geom::PathData::from_bezpath(outline);
+        let mut rule = craft_geom::FillRule::NonZero;
+        for shape in shapes {
+            let Some((clip, clip_rule)) = shape else { return true };
+            let count = segments(&area).saturating_add(segments(clip));
+            let Some(left) = budget.checked_sub(count.saturating_mul(count)) else { return true };
+            *budget = left;
+            match craft_pathops::try_boolean_checked(
+                &area,
+                rule,
+                clip,
+                *clip_rule,
+                craft_pathops::BoolOp::Intersect,
+                craft_pathops::DEFAULT_PRECISION,
+            ) {
+                Ok(common) => area = common,
+                Err(_) => return true,
+            }
+            rule = craft_geom::FillRule::NonZero;
+            if area.subpaths.is_empty() {
+                return false;
+            }
+        }
+        area.bounds().is_some_and(|b| b.area() > 0.0)
+    })
+}
+
+/// The most points of a line's glyphs [`page_lines`] tests against the clipping paths around it.
+const INK_POINTS: usize = 256;
+
+/// The lines of the page's type that draw near any of `near` (boxes in the layers' document), each
+/// with where it lies there ([`laid_out_lines`]): type that is shown, not fully transparent and
+/// filled or stroked, the part of each line inside every clipping group's path around it.
+fn page_lines(frame: &Frame<'_>, near: &[Rect]) -> Vec<(Rect, String)> {
+    struct Walk<'a> {
+        frame: &'a Frame<'a>,
+        pages: Vec<Rect>,
+        near: &'a [Rect],
+        clips: Vec<Rect>,
+        /// The clipping paths around the node walked, by shape: `None` for one this can't read.
+        shapes: Vec<Option<(craft_geom::PathData, craft_geom::FillRule)>>,
+        /// What [`clips_show`] may still spend.
+        budget: usize,
+        out: Vec<(Rect, String)>,
+    }
+    // `lineage`: the layer and the containers down to `n`, which is last.
+    fn walk<'n>(n: &'n Node, lineage: &mut Vec<&'n Node>, w: &mut Walk<'_>) {
+        if !n.visible || n.opacity <= 0.0 {
+            return;
+        }
+        lineage.push(n);
+        if let NodeKind::Text(t) = &n.kind
+            && t.runs
+                .iter()
+                .any(|r| !matches!(r.style.fill, vectorcraft_color::Paint::None) || !matches!(r.style.stroke, vectorcraft_color::Paint::None))
+            && let Some(bounds) = n.visual_bounds()
+            && let Some((_, shift)) = w.frame.pages.get(page_for(bounds, &w.pages))
+        {
+            let shift = *shift;
+            if w.near.iter().any(|b| shift.transform_rect_bbox(bounds).intersect(*b).area() > 0.0) {
+                // The clipping paths' boxes rule out most of what they hide; whether a point of its
+                // glyphs' outlines, or else any of the glyphs' area, lies inside every one of them decides.
+                let clips = (!w.clips.is_empty()).then(|| vectorcraft_doc::hit::AncestorClips::of_lineage(lineage, Default::default()));
+                for (line, spelled, ink, outlines) in laid_out_lines_with_ink(t, clips.is_some()) {
+                    let shown = w.clips.iter().fold(line, |r, clip| r.intersect(*clip));
+                    // A clip can also show a part of a glyph that holds none of its points.
+                    let drawn = shown.area() > 0.0
+                        && clips.as_ref().is_none_or(|c| ink.iter().any(|p| c.contains(*p)) || clips_show(&outlines, &w.shapes, &mut w.budget));
+                    if drawn {
+                        w.out.push((shift.transform_rect_bbox(shown), spelled));
+                    }
+                }
+            }
+        }
+        let clip = match &n.kind {
+            NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if n.clips() => {
+                children.first().and_then(|c| c.geometric_bounds().map(|b| (b, clip_shape(c))))
+            }
+            _ => None,
+        };
+        let clipped = clip.is_some();
+        if let Some((bounds, shape)) = clip {
+            w.clips.push(bounds);
+            w.shapes.push(shape);
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, lineage, w);
+        }
+        if clipped {
+            w.clips.pop();
+            w.shapes.pop();
+        }
+        lineage.pop();
+    }
+    let mut w = Walk {
+        frame,
+        pages: frame.pages.iter().map(|(page, _)| *page).collect(),
+        near,
+        clips: vec![],
+        shapes: vec![],
+        budget: CLIP_WORK,
+        out: vec![],
+    };
+    for l in &frame.page.layers {
+        walk(l, &mut vec![], &mut w);
+    }
+    w.out
+}
+
+/// Whether the page draws every line of text object `n` ([`page_lines`]), each where one of
+/// its own lines lies and not yet taken by another object (`used`), though the page's type wasn't
+/// matched to it (one of the page's text objects can hold the lines of several of the file's,
+/// #13055): the lines it takes are marked used. Small type differs from the page in too few of the
+/// compared pixels to be weighed.
+fn spelled_by_page(n: &Node, page: &[(Rect, String)], used: &mut [bool]) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    let lines = laid_out_lines(t);
+    let mut by_spelling: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, (_, spelled)) in page.iter().enumerate() {
+        if !used.get(i).copied().unwrap_or(true) {
+            by_spelling.entry(spelled.as_str()).or_default().push(i);
+        }
+    }
+    let mut taken: Vec<usize> = Vec::with_capacity(lines.len());
+    for (at, spelled) in &lines {
+        let candidates = by_spelling.get_mut(spelled.as_str());
+        let Some((k, i)) = candidates.as_ref().and_then(|c| c.iter().copied().enumerate().find(|&(_, i)| page[i].0.intersect(*at).area() > 0.0))
+        else {
+            return false;
+        };
+        // Taken out in place, so the next line looks at the page's lines in the same order.
+        if let Some(c) = candidates {
+            c.remove(k);
+        }
+        taken.push(i);
+    }
+    for &i in &taken {
+        used[i] = true;
+    }
+    !taken.is_empty()
+}
+
 /// The text objects made from the file's text document that show and print on a page's area (the
 /// frame's first page or another one, [`Frame::more`]), where the page has no type to match them, and
 /// that the layers look no worse without on every page they lie on, are not drawn by the app that
@@ -2717,6 +3167,9 @@ pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Doc
         return 0;
     }
     let pages = view.regions(frame.rect);
+    let near: Vec<Rect> = found.iter().filter_map(|(_, b)| *b).collect();
+    let page_type = page_lines(frame, &near);
+    let mut used = vec![false; page_type.len()];
     // Taking a text object out changes only what is drawn in its box. When the art on a page would
     // still differ from it by more than `compare` allows with every candidate gone, pruning doesn't
     // make that page pass: the objects on it aren't drawn again one by one (#758).
@@ -2739,7 +3192,7 @@ pub(super) fn prune_unseen(frame: &Frame<'_>, view: &mut PageView, doc: &mut Doc
         let bounds = if removed > 0 { doc.node(id).and_then(|n| n.visual_bounds()) } else { bounds };
         let Some(b) = bounds else { continue };
         let mut lies = pages_touched(b, &pages, 0.0);
-        if lies.is_empty() {
+        if lies.is_empty() || doc.node(id).is_some_and(|n| spelled_by_page(n, &page_type, &mut used)) {
             continue;
         }
         // The pages its strokes and effects can reach past its box are drawn again too.
@@ -3856,8 +4309,7 @@ mod candidate_tests {
         let mut view = PageView::new(&frame);
         assert!(held_back(&frame, &mut view, &doc, &drawn, false).is_empty());
         assert_eq!(held_back(&frame, &mut view, &other, &drawn, false), BTreeSet::from([drawn[0].0]));
-        let other = (other, 0);
-        let layers = Placements { doc: &doc, unseen: 0, other: Some(&other), drawn: &drawn, places: &[(drawn[0].0, 0)] };
+        let layers = Placements { doc: &doc, unseen: 0, other: Some((&other, 0)), drawn: &drawn, places: &[(drawn[0].0, 0)] };
         let mut free = None;
         let found = keep_differing_typed(&frame, &mut view, &layers, &BTreeSet::new(), &[], false, &mut free);
         assert_eq!(free, Some(vec![0]), "the layers as read don't hold the envelope");
@@ -3906,7 +4358,7 @@ mod candidate_tests {
 
     /// The check and the build of layers that open without the page, each reading the text of the
     /// editing copy afresh, as [`build_without_page`] did before it read it once for both.
-    fn alone_reading_twice(structure: Structure, data: &[u8], pages: &[(f64, f64)]) -> Option<Built> {
+    fn alone_reading_twice(structure: Box<Structure>, data: &[u8], pages: &[(f64, f64)]) -> Option<Built> {
         let scale = alone_scale(&structure, data, pages, 1.0, &mut ReadText::default())?;
         assert_eq!(scale, 1.0);
         Some(build_from(structure, data, None, Page::Artboard, false, false, 1.0))

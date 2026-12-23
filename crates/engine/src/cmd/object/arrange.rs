@@ -91,12 +91,14 @@ pub(super) fn send_to_current_layer(s: &mut Session, _: &Value) -> Result<Value>
     let placed: Vec<(NodeId, Option<NodeId>)> = ids.iter().map(|i| (*i, st.doc.parent_of(*i))).collect();
     let left = crate::cmd::intertwine::groups_of(&st.doc, &ids);
     s.edit("Send to Current Layer", |d, sel| {
-        let moved = d.remove_many(&ids)?;
-        let ch = d.children_mut(Some(layer))?;
-        let at = Node::guide_run_start(ch);
-        ch.splice(at..at, moved);
-        // Members sent out of an Intertwine group leave it as ordinary art.
-        crate::cmd::intertwine::settle_members(d, &placed, &left)?;
+        d.keep_template_sources(&ids, |d| -> Result<()> {
+            let moved = d.remove_many(&ids)?;
+            let ch = d.children_mut(Some(layer))?;
+            let at = Node::guide_run_start(ch);
+            ch.splice(at..at, moved);
+            // Members sent out of an Intertwine group leave it as ordinary art.
+            crate::cmd::intertwine::settle_members(d, &placed, &left)
+        })?;
         sel.prune(d);
         Ok(())
     })?;
@@ -258,6 +260,12 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 // Each member keeps its own opacity; the group's opacity goes with the group.
                 new_sel.push(c.id);
                 out.push(c);
+            }
+            if let Some(parent) = d.parent_of(*id).and_then(|parent| d.node_mut(parent))
+                && let Some(bounds) = parent.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut())
+                && let Some(at) = bounds.paint.iter().position(|paint| paint == id)
+            {
+                bounds.paint.splice(at..=at, out.iter().map(|n| n.id));
             }
             ungrouped.push((*id, out));
         }

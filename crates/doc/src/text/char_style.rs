@@ -1,5 +1,6 @@
 use super::para_style::ParaDirection;
-use super::{Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
+use super::{Affine, Appearance, AppearanceItem, Color, Dash, Deserialize, FillLayer, LineCap, LineJoin, Paint, Serialize, StrokeAlign, StrokeLayer};
+use crate::color::ContourGradient;
 
 /// Character attributes (the Character panel).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -15,6 +16,14 @@ pub struct CharStyle {
     /// wouldn't pick (an imported file's type matched to it); None = the one they pick.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_version: Option<String>,
+    /// The PostScript name an opened file names the font by, kept when no installed face has that
+    /// name and the family and style read from it are an installed font with another PostScript
+    /// name (a different font that shares the family and style names), or don't give the name back
+    /// (`MissingMinchoPS` read as Missing Mincho, Regular). The type is set in that
+    /// installed font, or the fallback font, and import names the file's font as not available. None for type whose font
+    /// is installed as named, and once the font is changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_postscript: Option<String>,
     /// Variation axis settings of a variable font (Character panel › Variable Font), by axis tag
     /// (`wght`, `wdth`), in the axis's own units. They replace the named instance's setting of
     /// each axis they name; the other axes keep the style's settings. Empty: the style as it is.
@@ -707,6 +716,7 @@ impl Default for CharStyle {
             font_style: "Regular".into(),
             file_font_id: None,
             font_version: None,
+            font_postscript: None,
             font_axes: std::collections::BTreeMap::new(),
             size: 12.0,
             leading: None,
@@ -769,6 +779,37 @@ impl CharStyle {
     pub fn effective_leading(&self) -> f64 {
         self.leading.unwrap_or(self.size * 1.2)
     }
+    /// Map the pattern tiles and placed gradients of the fill and stroke, which are in the type
+    /// object's own space, through `a`. A gradient fitted to the type stays fitted, and a contour
+    /// gradient's distance stays as it is. Under an uneven `a` a conic, diamond or freeform gradient
+    /// takes the nearest placement, as an object's own paints do
+    /// ([`Appearance::transform_gradients`]).
+    pub fn transform_placed_paints(&mut self, a: Affine) {
+        for paint in [&mut self.fill, &mut self.stroke] {
+            match paint {
+                Paint::Gradient(g) => g.transform(a),
+                Paint::Pattern { xf, .. } => *xf = a * *xf,
+                Paint::None | Paint::Solid { .. } => {}
+            }
+        }
+    }
+    /// Give the pattern tiles and placed gradients of the fill and stroke the exact places of
+    /// `other`'s where they are within rounding (1e-6 pt) of them, as mapping one paint through
+    /// different transforms leaves it, so that characters painted alike compare equal.
+    pub fn snap_placed_paints(&mut self, other: &CharStyle) {
+        for (paint, other) in [(&mut self.fill, &other.fill), (&mut self.stroke, &other.stroke)] {
+            match (paint, other) {
+                (Paint::Gradient(g), Paint::Gradient(o)) => crate::appearance::snap_gradient(g, o),
+                (Paint::Pattern { pattern, xf }, Paint::Pattern { pattern: name, xf: to }) if pattern == name => {
+                    let near = |i: usize, (a, b): (f64, f64)| (a - b).abs() <= if i < 4 { 1e-9 } else { 1e-6 };
+                    if xf.as_coeffs().into_iter().zip(to.as_coeffs()).enumerate().all(|(i, c)| near(i, c)) {
+                        *xf = *to;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     /// Keeps the size, leading, baseline shift and horizontal and vertical scales in range: a size
     /// or scale of 0 or less becomes the default new type takes (12 pt, 100%), a negative leading
     /// becomes Auto, and a value past [`crate::MAX_COORD`] (a baseline shift past it either way)
@@ -780,7 +821,8 @@ impl CharStyle {
     /// are kept to [`WARICHU_LINES`], [`WARICHU_SCALE`] and [`WARICHU_BREAK_CHARS`]; a gap or scale that is not a number becomes its default. The gap is kept to 0 to
     /// [`crate::MAX_COORD`], as the baseline shift is, since a scaled type object holds it in its
     /// own units. The Adjust Horizontal and Vertical Diacritic Positions are kept within
-    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0.
+    /// [`MAX_DIACRITIC_POSITION`] either way, and one that is not a number becomes 0. A contour
+    /// gradient's distance past [`ContourGradient::MAX_DISTANCE`] becomes that distance.
     pub fn keep_dimensions_in_range(&mut self) {
         let default = Self::default();
         let within = |v: f64, or: f64| if v > 0.0 { v.min(crate::MAX_COORD) } else { or };
@@ -805,6 +847,14 @@ impl CharStyle {
         self.warichu_gap = if self.warichu_gap.is_nan() { default.warichu_gap } else { self.warichu_gap.clamp(0.0, crate::MAX_COORD) };
         self.warichu_scale =
             if self.warichu_scale.is_nan() { default.warichu_scale } else { self.warichu_scale.clamp(*WARICHU_SCALE.start(), *WARICHU_SCALE.end()) };
+        for paint in [&mut self.fill, &mut self.stroke] {
+            if let Paint::Gradient(g) = paint
+                && let Some(contour) = &mut g.contour
+                && contour.distance > ContourGradient::MAX_DISTANCE
+            {
+                contour.distance = ContourGradient::MAX_DISTANCE;
+            }
+        }
     }
     /// Do the characters draw a stroke (a paint and a positive weight)?
     pub fn has_stroke(&self) -> bool {

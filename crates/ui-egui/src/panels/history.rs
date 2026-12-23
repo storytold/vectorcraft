@@ -163,10 +163,16 @@ pub(crate) fn shown(h: &vectorcraft_engine::HistoryEntry) -> String {
 /// to redo with the next one first. Empty with no document.
 fn names(app: &VectorcraftApp) -> Vec<String> {
     let Some(st) = app.session.active() else { return Vec::new() };
-    let mut names = vec![tl!("Open").to_string()];
-    names.extend(st.history.undo.iter().map(shown));
-    names.extend(st.history.redo.iter().rev().map(shown));
-    names
+    row_steps(st).map(row_name).collect()
+}
+
+/// The opening state and each history step, in list order, without formatting any labels yet.
+fn row_steps(st: &DocState) -> impl Iterator<Item = Option<&vectorcraft_engine::HistoryEntry>> {
+    std::iter::once(None).chain(st.history.undo.iter().map(Some)).chain(st.history.redo.iter().rev().map(Some))
+}
+
+fn row_name(step: Option<&vectorcraft_engine::HistoryEntry>) -> String {
+    step.map_or_else(|| tl!("Open").to_string(), shown)
 }
 
 /// The rows of the list: row `i` is state `i`, and the rows after the last undo step are redo
@@ -184,10 +190,9 @@ fn rows(app: &VectorcraftApp) -> Vec<(HistoryRow, Option<&Bookmark>)> {
             bookmarks.entry(Arc::as_ptr(&state)).or_insert(bookmark);
         }
     }
-    names(app)
-        .into_iter()
+    row_steps(st)
         .enumerate()
-        .filter_map(|(i, name)| {
+        .filter_map(|(i, step)| {
             let mark = history.state(now, i).and_then(|state| bookmarks.get(&Arc::as_ptr(state))).copied();
             if only && mark.is_none() {
                 return None;
@@ -197,7 +202,7 @@ fn rows(app: &VectorcraftApp) -> Vec<(HistoryRow, Option<&Bookmark>)> {
                 (None, 0) => "new_file",
                 (None, _) => "history",
             });
-            Some((HistoryRow::state(i as u64, name).icon(icon).redo(i > undone), mark))
+            Some((HistoryRow::state(i as u64, row_name(step)).icon(icon).redo(i > undone), mark))
         })
         .collect()
 }
@@ -211,7 +216,7 @@ struct BookmarkThumb {
 
 /// The pictures of one document's bookmarked states, drawn from the states the bookmarks mark.
 struct BookmarkThumbs {
-    /// Each bookmark's id and state.
+    /// Each bookmark's id and state, in increasing ID (creation) order.
     states: Vec<(u64, Weak<Document>)>,
     /// The stroke trimming cache key, whose low bit is the render setting.
     trim: u64,
@@ -231,7 +236,7 @@ impl BookmarkThumbs {
     }
 
     fn state(&self, key: &BookmarkThumb) -> Option<&Weak<Document>> {
-        self.states.iter().find(|(id, _)| *id == key.id).map(|(_, state)| state)
+        self.states.binary_search_by_key(&key.id, |(id, _)| *id).ok().map(|at| &self.states[at].1)
     }
 }
 
@@ -270,10 +275,11 @@ fn state_colors(doc: &Document) -> Arc<vectorcraft_color::cms::Cms> {
     vectorcraft_color::cms::for_document(doc.color_profiles.rgb.as_deref(), doc.color_profiles.cmyk.as_deref())
 }
 
-/// The part of `doc` a bookmark's picture shows: its artboards, or the art where it has none.
+/// The part of `doc` a bookmark's picture shows: its artboards, or where it has none, the art
+/// without the template layers the picture leaves out.
 fn picture_region(doc: &Document) -> DRect {
     let artboards = doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b));
-    artboards.or_else(|| doc.art_bounds()).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0))
+    artboards.or_else(|| doc.art_bounds_without_template_layers()).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0))
 }
 
 /// The picture of `doc` with its longest side `side` pixels: the artboards and the art inside
@@ -285,7 +291,8 @@ fn render_state(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u
     let region = picture_region(doc);
     let scale = f64::from(side) / region.width().max(region.height()).max(f64::EPSILON);
     let options = vectorcraft_render::RenderOptions { skip_templates: true, image_mips: true, trim: true, ..Default::default() };
-    RENDERER.with(|r| r.borrow_mut().render_region_with_words(doc, region, scale, &options))
+    let doc = doc.without_template_sublayers();
+    RENDERER.with(|r| r.borrow_mut().render_region_with_words(&doc, region, scale, &options))
 }
 
 /// The store of the bookmarks' pictures, for every document: each is at most
@@ -1682,6 +1689,32 @@ mod tests {
         let changed = source.revision(&key, &request);
         assert_ne!(before, changed);
         assert_eq!(changed, source.revision(&key, &request));
+    }
+
+    /// A bookmark's picture leaves template sublayers out of a layer's own fill, as an export does.
+    #[test]
+    fn a_bookmarks_picture_leaves_template_sublayers_out_of_a_layers_fill() {
+        let ink = |template| {
+            let picture = render_state(&crate::testing::filled_layer_with_sublayer(template), 64);
+            picture.pixels.iter().filter(|p| **p >> 24 != 0).count()
+        };
+        let blank = render_state(&Document::new(100.0, 100.0), 64).pixels.iter().filter(|p| **p >> 24 != 0).count();
+        assert_eq!(ink(true), blank);
+        assert!(ink(false) > blank, "an ordinary sublayer is drawn");
+    }
+
+    /// The bookmark picture of a document without artboards fits the art it draws, not the template
+    /// layers it leaves out.
+    #[test]
+    fn a_bookmarks_picture_without_artboards_is_measured_without_template_layers() {
+        let filled = |template| {
+            let mut doc = crate::testing::art_with_far_layers(template);
+            doc.artboards.clear();
+            let picture = render_state(&doc, 64);
+            picture.pixels.iter().filter(|p| **p >> 24 != 0).count() * 10 > picture.pixels.len() * 9
+        };
+        assert!(filled(true), "the square fills the picture");
+        assert!(!filled(false), "ordinary layers are measured");
     }
 
     /// A bookmark's picture is drawn from the state it marks, at the size asked, and changes with

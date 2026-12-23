@@ -107,6 +107,133 @@ fn anchors_are_picked_before_the_segments_through_them() {
     assert_ne!(press(&zoomed, 102.6, 100.2), corner);
 }
 
+/// The hover mark and cursor also reach an unselected endpoint outside the
+/// artwork's ordinary hit tolerance, just as the press does.
+#[test]
+fn unselected_anchor_hover_reaches_the_click_radius() {
+    let (d, id) = arch_doc();
+    let (selection, paint) = (Selection::default(), paint());
+    let anchor = Point::new(100.0, 300.0);
+    for outline in [false, true] {
+        let c = ToolContext { outline, ..cx(&d, &selection, &paint) };
+        let p = Point::new(95.75, 300.0);
+        assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+        let mut tool = DirectSelectionTool::new(false);
+        assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::DirectAnchor);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+        assert_eq!(tool.hover_mark(&c), Some((id, anchor)));
+        assert_eq!(
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+            vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]
+        );
+        let p = Point::new(94.0, 300.0);
+        assert_eq!(hovered_anchor(&c, p), None);
+    }
+}
+
+#[test]
+fn expanded_hover_uses_a_lower_anchor_when_upper_art_has_no_nearby_anchor() {
+    let (mut d, id) = arch_doc();
+    let layer = d.layers[0].id;
+    let upper = d.alloc_id();
+    let path = PathData::single(craft_geom::SubPath::polyline(&[Point::new(99.75, 280.0), Point::new(99.75, 320.0)], false));
+    d.insert(Some(layer), 2, Node::path(upper, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let (selection, paint) = (Selection::default(), paint());
+    let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+    let p = Point::new(95.75, 300.0);
+    assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+    let wide = vectorcraft_doc::hit::HitOptions { tol: c.point_tol(), ..c.selection_hit_options() };
+    assert_eq!(hit_test(&d, p, wide).map(|h| h.leaf), Some(upper));
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+    assert_eq!(tool.hover_mark(&c), Some((id, Point::new(100.0, 300.0))));
+    assert_eq!(
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+        vec![Action::Exec("select.anchors".into(), json!({"id": id.0, "anchors": [[0, 0]], "mode": "set"}))]
+    );
+}
+
+#[test]
+fn expanded_anchor_hover_yields_to_a_visible_direction_handle() {
+    let (mut d, _) = arch_doc();
+    let layer = d.layers[0].id;
+    let selected = d.alloc_id();
+    let p = Point::new(95.75, 300.0);
+    let mut path = craft_geom::SubPath::polyline(&[Point::new(150.0, 350.0), Point::new(180.0, 350.0)], false);
+    path.anchors[0].h_out = p;
+    d.insert(Some(layer), 2, Node::path(selected, PathData::single(path), vectorcraft_doc::Appearance::default_art())).unwrap();
+    let selection = anchors_of(selected, &[(0, 0)]);
+    let paint = paint();
+    let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+    assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+    assert!(hit_handle(&c, p, c.point_tol()).is_some());
+    let mut tool = DirectSelectionTool::new(false);
+    tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+    assert_eq!(tool.hover_mark(&c), None);
+    assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)), vec![Action::Begin("Reshape".into())]);
+}
+
+#[test]
+fn expanded_anchor_hover_yields_to_blend_spine_point_and_handle() {
+    for focused_handle in [false, true] {
+        let (mut d, blend) = blend_doc_with_three_spine_points();
+        let middle = Point::new(160.0, 310.0);
+        let handle = Point::new(160.0, 250.0);
+        let Some(NodeKind::Blend { spec, .. }) = d.node_mut(blend).map(|n| &mut n.kind) else { panic!("blend") };
+        spec.spacing = vectorcraft_doc::live::BlendSpacing::Steps(1);
+        if focused_handle {
+            spec.spine.as_mut().unwrap().subpaths[0].anchors[1].h_out = handle;
+        }
+        let p = if focused_handle { handle } else { middle };
+        let layer = d.layers[0].id;
+        let path_id = d.alloc_id();
+        let path = PathData::single(craft_geom::SubPath::polyline(&[p + Vec2::new(4.25, 0.0), p + Vec2::new(40.0, 0.0)], false));
+        d.insert(Some(layer), 2, Node::path(path_id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        if focused_handle {
+            d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, p.y));
+        }
+        let mut selection = Selection::default();
+        selection.set([blend]);
+        let paint = paint();
+        let c = ToolContext { outline: true, ..cx(&d, &selection, &paint) };
+        assert!(hit_test(&d, p, c.selection_hit_options()).is_none());
+        let wide = vectorcraft_doc::hit::HitOptions { tol: c.point_tol(), ..c.selection_hit_options() };
+        assert_eq!(hit_test(&d, p, wide).map(|h| h.leaf), Some(path_id));
+        let mut tool = DirectSelectionTool::new(false);
+        if focused_handle {
+            tool.spine = Some((blend, 1));
+            assert!(hit_spine_handle(&c, (blend, 1), p, c.point_tol()).is_some());
+        } else {
+            assert!(hit_spine_point(&c, p, c.point_tol()).is_some());
+        }
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+        assert_eq!(tool.hover_mark(&c), None);
+        tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y));
+        if focused_handle {
+            assert!(matches!(tool.state, State::SpineHandle { id, .. } if id == blend));
+            // Deselecting the blend can leave its last focus stored in the tool,
+            // but the hidden handle must no longer suppress an anchor hover or press.
+            let none = Selection::default();
+            let c = ToolContext { selection: &none, ..c };
+            let mut tool = DirectSelectionTool::new(false);
+            tool.spine = Some((blend, 1));
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Move, p.x, p.y));
+            assert_eq!(tool.hover_mark(&c), Some((path_id, p + Vec2::new(4.25, 0.0))));
+            let reselected = ToolContext { selection: &selection, ..c };
+            assert_eq!(tool.hover_mark(&reselected), None, "the now-visible focused handle hides the cached anchor ring");
+            assert!(tool.guide.cursor(&reselected, p).is_some(), "a ruler guide is also at the pointer");
+            assert_eq!(tool.cursor(&reselected, p, Mods::default()), Cursor::ArrowHollow, "the focused handle takes the press before the guide");
+            assert_eq!(tool.cursor(&c, p, Mods::default()), Cursor::DirectAnchor);
+            assert_eq!(
+                tool.pointer(&c, &PointerEvent::new(PointerKind::Down, p.x, p.y)),
+                vec![Action::Exec("select.anchors".into(), json!({"id": path_id.0, "anchors": [[0, 0]], "mode": "set"}))]
+            );
+        } else {
+            assert!(matches!(tool.state, State::SpinePoint { id, .. } if id == blend));
+        }
+    }
+}
+
 /// A press on a clip group's clipping path, where the art it clips lies over its edge, takes
 /// the clipping path's segment, so the mask can be reshaped on the canvas; inside the mask the
 /// art is taken, as before.
@@ -503,6 +630,37 @@ fn an_object_center_takes_priority_over_an_unselected_mesh_point() {
     assert_mesh_hover_yields(&mut t, at, &cx(&d, &none, &p), &c);
     let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Down, at.x, at.y));
     assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({"ids": [rect.0]}))]);
+}
+
+/// #13042: with nothing selected, a press on the center point of an unfilled shape that shows it
+/// selects the whole shape to move it, while a press elsewhere in its interior draws a marquee.
+#[test]
+fn a_press_on_an_unselected_unfilled_shapes_center_point_selects_the_whole_shape() {
+    let (d, id) = doc_with_live_rect();
+    let (s, p) = (Selection::default(), paint());
+    let c = cx(&d, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    let actions = t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0));
+    assert_eq!(actions, vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))]);
+    assert!(matches!(t.state, State::MoveObject { hold, .. } if hold == Point::new(150.0, 150.0)), "{:?}", t.state);
+
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 125.0, 175.0)).is_empty());
+    assert!(matches!(t.state, State::Marquee { .. }), "{:?}", t.state);
+
+    for mods in [Mods { alt: true, ..Mods::default() }, Mods { shift: true, ..Mods::default() }] {
+        let mut t = DirectSelectionTool::new(false);
+        let down = PointerEvent { mods, ..PointerEvent::new(PointerKind::Down, 150.0, 150.0) };
+        assert!(t.pointer(&c, &down).is_empty(), "{mods:?}");
+        assert!(matches!(t.state, State::Marquee { .. }), "{mods:?} keeps its marquee: {:?}", t.state);
+    }
+
+    let mut hidden = d.clone();
+    hidden.node_mut(id).unwrap().edit_attrs(|a| a.show_center = Some(false));
+    let c = cx(&hidden, &s, &p);
+    let mut t = DirectSelectionTool::new(false);
+    assert!(t.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 150.0)).is_empty());
+    assert!(matches!(t.state, State::Marquee { .. }), "no center point is shown: {:?}", t.state);
 }
 
 #[test]
@@ -3034,6 +3192,31 @@ fn the_handles_shown_are_the_handles_dragged() {
     assert!(handle(&ToolContext { selection_tolerance: 8.0, ..cx(&d, &whole, &p) }, 106.0, 254.0));
 }
 
+#[test]
+fn smart_guides_label_the_visible_direction_handle_tip() {
+    let (d, arch) = arch_doc();
+    let paint = paint();
+    let mut whole = Selection::default();
+    whole.set([arch]);
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &whole, &paint) };
+    let mut t = DirectSelectionTool::new(false);
+    let label = |t: &DirectSelectionTool, c: &ToolContext| {
+        t.overlays(c).iter().any(|o| matches!(o, Overlay::Label { p, text, .. } if *p == Point::new(100.0, 250.0) && text == "handle"))
+    };
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 101.0, 251.0));
+    assert!(label(&t, &c));
+    assert!(!label(&t, &ToolContext { zoom: 2.0, ..c }));
+    assert!(!label(&t, &ToolContext { smart_guides: false, anchor_path_labels: true, ..cx(&d, &whole, &paint) }));
+    assert!(!label(&t, &ToolContext { smart_guides: true, anchor_path_labels: false, ..cx(&d, &whole, &paint) }));
+    t.hover_ended(&c);
+    assert!(!label(&t, &c));
+
+    let second = anchors_of(arch, &[(0, 1)]);
+    let c = ToolContext { smart_guides: true, anchor_path_labels: true, ..cx(&d, &second, &paint) };
+    t.pointer(&c, &PointerEvent::new(PointerKind::Move, 101.0, 251.0));
+    assert!(!label(&t, &c), "the first anchor's handle is hidden");
+}
+
 /// #494: a handle 2 pt long, inside the tolerance round its anchor, doesn't hide the anchor.
 #[test]
 fn a_short_handle_leaves_its_anchor_to_be_picked() {
@@ -3483,6 +3666,21 @@ fn a_whole_path_held_by_its_edge_lands_on_another_path() {
     }
 }
 
+/// A dragged anchor lines up with a user slice's edge with Snap to Slices on.
+#[test]
+fn a_dragged_anchor_snaps_to_slices_with_snap_to_slices_on() {
+    let (mut d, _, b) = two_squares();
+    let id = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id, rect: Rect::new(260.0, 20.0, 290.0, 60.0), options: Default::default() });
+    let (p, one) = (paint(), anchors_of(b, &[(0, 0)]));
+    for (on, dx) in [(false, -7.0), (true, -10.0)] {
+        let c = ToolContext { snap_to_slices: on, ..cx(&d, &one, &p) };
+        // B's top-left corner, taken to x = 293.
+        let (v, _) = drag(&mut DirectSelectionTool::new(false), &c, (300.0, 300.0), (293.0, 340.0), Mods::default());
+        assert_eq!(v, json!({"dx": dx, "dy": 40.0}));
+    }
+}
+
 /// A dragged anchor lands on another path's anchor or segment, lines up with the other anchors
 /// of its own path, and with several selected the one pressed on snaps, the others following.
 #[test]
@@ -3496,9 +3694,11 @@ fn dragged_anchors_snap_to_points_segments_and_smart_guides() {
     // B's top-left corner, pressed 1 pt off, onto A's bottom-right one.
     let (v, labels) = drag(&mut t, &c, (301.0, 301.0), (203.0, 199.0), none);
     assert_eq!((v, labels), (json!({"dx": -100.0, "dy": -100.0}), vec!["anchor".to_string()]));
-    // Onto A's right side.
-    let (v, labels) = drag(&mut t, &c, (300.0, 300.0), (203.0, 150.0), none);
-    assert_eq!((v, labels), (json!({"dx": -100.0, "dy": -150.0}), vec!["path".to_string()]));
+    // Onto A's right side, and onto the middle of that side.
+    let (v, labels) = drag(&mut t, &c, (300.0, 300.0), (203.0, 130.0), none);
+    assert_eq!((v, labels), (json!({"dx": -100.0, "dy": -170.0}), vec!["path".to_string()]));
+    let (v, labels) = drag(&mut t, &c, (300.0, 300.0), (202.0, 152.0), none);
+    assert_eq!((v, labels), (json!({"dx": -100.0, "dy": -150.0}), vec!["midpoint".to_string()]));
     // In line with B's own bottom-left corner, which stays put.
     let (v, labels) = drag(&mut t, &c, (300.0, 300.0), (303.0, 330.0), none);
     assert_eq!((v, labels), (json!({"dx": 0.0, "dy": 30.0}), vec!["align".to_string()]));
@@ -3523,6 +3723,37 @@ fn dragged_anchors_snap_to_points_segments_and_smart_guides() {
     assert_eq!(drag(&mut t, &c, (300.0, 300.0), (203.0, 199.0), none).0, json!({"dx": -97.0, "dy": -101.0}));
     let c = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &one, &p) };
     assert_eq!(drag(&mut t, &c, (300.0, 300.0), (201.0, 199.0), none).0, json!({"dx": -99.0, "dy": -101.0}));
+}
+
+/// The end of an open path dragged to beside its own other end, or beside an end of another open
+/// path, lands on that end and not on the path there, which passes nearer the pointer.
+#[test]
+fn a_dragged_path_end_lands_on_its_own_other_end_or_another_paths() {
+    use craft_geom::{PathData, SubPath};
+    let (mut d, _) = doc_with_rect();
+    let l = d.layers[0].id;
+    let mut add = |points: &[Point]| {
+        let id = d.alloc_id();
+        let path = PathData::single(SubPath::polyline(points, false));
+        d.insert(Some(l), usize::MAX, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+        id
+    };
+    let (first, last) = (Point::new(300.0, 400.0), Point::new(340.0, 450.0));
+    let id = add(&[first, Point::new(380.0, 340.0), last]);
+    let other = Point::new(260.0, 230.0);
+    add(&[other, Point::new(340.0, 290.0)]);
+    let p = paint();
+    let end = anchors_of(id, &[(0, 2)]);
+    let c = cx(&d, &end, &p);
+    let off = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &end, &p) };
+    let mut t = DirectSelectionTool::new(false);
+    // Each pointer place is 2 pt along the path from the end and 2 pt off to its side.
+    for (want, to) in [(first, first + Vec2::new(2.8, 0.4)), (other, other + Vec2::new(0.4, 2.8))] {
+        let (v, labels) = drag(&mut t, &c, (last.x, last.y), (to.x, to.y), Mods::default());
+        assert_eq!((v, labels), (json!({"dx": want.x - last.x, "dy": want.y - last.y}), vec!["anchor".to_string()]));
+        let (v, labels) = drag(&mut t, &off, (last.x, last.y), (to.x, to.y), Mods::default());
+        assert_eq!((v, labels), (json!({"dx": to.x - last.x, "dy": to.y - last.y}), vec![]), "nothing snaps");
+    }
 }
 
 /// #2120: the end of a slanted straight line, dragged roughly along it, stays on its direction
@@ -4326,17 +4557,29 @@ fn a_press_on_a_dynamic_instance_passes_over_guides_while_they_cannot_be_picked(
     assert_eq!(down(&d, false, 305.0, 305.0), part(json!([0])), "guides off: the square beneath");
     assert_eq!(down(&d, true, 305.0, 305.0), part(json!([1])), "guides on: the guide");
     // A guide gives a clip group no clip region, so nothing in the group is hit away from its edge,
-    // as outside symbols. With guides off a press on its edge picks the instance whole.
+    // as outside symbols. With guides off the instance shows nothing, so a press on its edge misses.
     let clip = Rect::new(0.0, 0.0, 20.0, 20.0);
     let masked =
         Node::new(NodeId(0), NodeKind::Group { children: vec![square(clip, true), square(Rect::new(-10.0, -10.0, 30.0, 30.0), false)], clip: true });
     d.symbols[0].art = Arc::new(masked);
-    assert_eq!(
-        down(&d, false, 319.0, 310.0),
-        vec![Action::Exec("select.set".into(), json!({"ids": [id.0]}))],
-        "guides off: the clipping path's edge"
-    );
+    assert_eq!(down(&d, false, 319.0, 310.0), vec![], "guides off: the clipping path's edge");
     assert_eq!(down(&d, true, 319.0, 310.0), part(json!([0])), "guides on: the clipping path's edge");
+    // Outside symbols the same press picks the guide, also when its layer holds other art.
+    let group = |d: &mut vectorcraft_doc::Document| {
+        let mut path = |r: Rect, is_guide: bool| {
+            let mut n = Arc::unwrap_or_clone(square(r, is_guide));
+            n.id = d.alloc_id();
+            Arc::new(n)
+        };
+        let (clip, under) = (path(Rect::new(100.0, 100.0, 120.0, 120.0), true), path(Rect::new(90.0, 90.0, 130.0, 130.0), false));
+        let picked = clip.id;
+        let id = d.alloc_id();
+        d.insert(Some(l), usize::MAX, Node::new(id, NodeKind::Group { children: vec![clip, under], clip: true })).unwrap();
+        picked
+    };
+    let guide = group(&mut d);
+    assert_eq!(down(&d, false, 120.0, 107.0), vec![], "guides off: the guide that clips a group");
+    assert!(format!("{:?}", down(&d, true, 120.0, 107.0)).contains(&format!("Number({})", guide.0)), "guides on: the guide that clips a group");
 }
 
 /// In a dynamic symbol's art, a Direct Selection press on the outline of a clip group's clipping

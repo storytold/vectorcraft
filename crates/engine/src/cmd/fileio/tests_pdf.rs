@@ -168,6 +168,82 @@ fn a_page_of_the_arts_bounds_leaves_out_non_printing_layers() {
     assert!(size(&b64(&export(&mut s, json!({"useArtboards": false, "includeNonPrinting": true})))).width < 25.0);
 }
 
+/// A layer's own fill, geometry effect and raster effect draw the same page with and without a
+/// sublayer that the PDF leaves out: one that doesn't print, unless `includeNonPrinting` keeps it,
+/// and a template always.
+#[test]
+fn a_layers_appearance_leaves_out_the_sublayers_the_pdf_leaves_out() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, Effect, LayerColor, Node, NodeKind};
+
+    // A printing layer dressed by `look`: a green square with, unless `sublayer` is `None`, a blue
+    // one on a sublayer that is a template (`true`) or doesn't print (`false`).
+    let document = |look: &str, sublayer: Option<bool>| {
+        let mut doc = Document::new(100.0, 80.0);
+        doc.raster_effects_ppi = 72.0;
+        let square = |doc: &mut Document, r: Rect, c: Color| {
+            Node::path(doc.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(c), Paint::None, 0.0))
+        };
+        let green = square(&mut doc, Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb(0.0, 1.0, 0.0));
+        let mut parent = Node::layer(doc.alloc_id(), "Art", LayerColor::Preset(0));
+        let mut held = vec![std::sync::Arc::new(green)];
+        if let Some(is_template) = sublayer {
+            let blue = square(&mut doc, Rect::new(60.0, 40.0, 80.0, 60.0), Color::rgb(0.0, 0.0, 1.0));
+            let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(1));
+            if let NodeKind::Layer { children, template, printable, .. } = &mut notes.kind {
+                (*template, *printable) = (is_template, is_template);
+                children.push(std::sync::Arc::new(blue));
+            }
+            held.push(std::sync::Arc::new(notes));
+        }
+        *parent.children_mut().unwrap() = held;
+        let params = match look {
+            "fill" => {
+                parent.appearance.set_fill(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+                None
+            }
+            // Scales about the center of all the art it reads.
+            "distort.transform" => Some(json!({"scaleH": 50, "scaleV": 50})),
+            "rasterize" => Some(json!({"background": "transparent", "useDocumentResolution": true})),
+            _ => Some(json!({})),
+        };
+        if let Some(params) = params {
+            parent.appearance.effects.push(Effect { id: look.into(), params, visible: true });
+        }
+        doc.layers = vec![std::sync::Arc::new(parent)];
+        doc
+    };
+    let page = |doc: &Document, compatibility: &str, include: bool| {
+        let p = json!({"compatibility": compatibility, "includeNonPrinting": include, "preserveEditing": false, "thumbnails": false});
+        let (bytes, _) = super::pdf::encode("document.exportPdf", doc, &p).unwrap();
+        let back = vectorcraft_pdf::import(&bytes).unwrap();
+        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
+        vectorcraft_render::Renderer::new().render_region_with(&back, Rect::new(0.0, 0.0, 100.0, 80.0), 1.0, &opts)
+    };
+    let differ = |a: &vectorcraft_render::Rendered, b: &vectorcraft_render::Rendered| {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.pixels.as_chunks::<4>().0.iter().zip(b.pixels.as_chunks::<4>().0).filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 5)).count()
+    };
+    let mut wrong = vec![];
+    for look in ["fill", "distort.transform", "stylize.dropShadow", "rasterize"] {
+        for compatibility in ["1.7", "1.3"] {
+            let plain = page(&document(look, None), compatibility, false);
+            for is_template in [false, true] {
+                let doc = document(look, Some(is_template));
+                for include in [false, true] {
+                    let pixels = differ(&plain, &page(&doc, compatibility, include));
+                    let as_expected = if include && !is_template { pixels > 50 } else { pixels == 0 };
+                    if !as_expected {
+                        wrong.push((look, compatibility, is_template, include, pixels));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "(look, PDF, template, includeNonPrinting, pixels unlike the page without the sublayer): {wrong:?}");
+}
+
 /// In a PDF without a standard, the warning for a page longer than 14,400 pt written with a
 /// `UserUnit` above 1 names "Write pages longer than 200 in at full size in points": at PDF 1.5
 /// (written as 1.6) and later, through `document.exportPdf`, `document.export`, a page of the
@@ -1326,6 +1402,91 @@ fn a_canceled_pdf_does_not_write_its_editing_data() {
     token.cancel();
     assert!(matches!(encode(), Err(EngineError::Cancelled)));
     assert!(!wrote.get(), "the editing data is not written");
+}
+
+fn has_tags(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes).contains("/StructTreeRoot")
+}
+
+/// `tagged` reaches the file through each PDF export, one of the art's bounds and one with a saved
+/// preset included; without it, or with false, the file has no tags.
+#[test]
+fn tagged_writes_a_structure_tree_through_every_pdf_export() {
+    let mut s = session(1);
+    s.execute("pdf.preset.save", &json!({"name": "Mine"})).unwrap();
+    for given in [json!({}), json!({"useArtboards": false}), json!({"preset": "Mine"})] {
+        for tagged in [None, Some(false), Some(true)] {
+            let mut p = given.clone();
+            if let Some(tagged) = tagged {
+                p["tagged"] = json!(tagged);
+            }
+            assert_eq!(has_tags(&b64(&export(&mut s, p.clone()))), tagged == Some(true), "{p}");
+            let other = s.execute("document.export", &as_export(&p)).unwrap();
+            assert_eq!(has_tags(&b64(&other)), tagged == Some(true), "document.export {p}");
+        }
+    }
+}
+
+#[test]
+fn tagged_takes_only_true_or_false_and_a_file_that_can_have_tags() {
+    let mut s = session(1);
+    for id in ["document.exportPdf", "document.pdfSettings"] {
+        for given in [json!("true"), json!(1), json!(null)] {
+            let e = s.execute(id, &json!({"tagged": given})).unwrap_err().to_string();
+            assert!(e.contains("`tagged` must be true or false"), "{id} {given}: {e}");
+        }
+        for old in [json!({"compatibility": "1.3"}), json!({"standard": "pdfX1a"}), json!({"standard": "pdfX3"})] {
+            let mut p = old.clone();
+            p["tagged"] = json!(true);
+            let e = s.execute(id, &p).unwrap_err().to_string();
+            assert!(e.contains("PDF 1.4 or later"), "{id} {old}: {e}");
+        }
+        s.execute(id, &json!({"tagged": true, "standard": "pdfA2b"})).unwrap();
+    }
+}
+
+#[test]
+fn document_check_validates_tagged_without_a_document() {
+    let s = Session::new();
+    for (params, message) in
+        [(json!({"tagged": null}), "`tagged` must be true or false"), (json!({"tagged": true, "compatibility": "1.3"}), "PDF 1.4 or later")]
+    {
+        let error = pdf::document_check(&s, "document.pdfSettings", &params).err().expect("invalid tagging options");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    assert!(pdf::document_check(&s, "document.pdfSettings", &json!({"tagged": true})).is_ok());
+}
+
+#[test]
+fn pdf_settings_reports_tagged_when_true() {
+    let mut s = Session::new();
+    for params in [json!({}), json!({"tagged": false})] {
+        let result = s.execute("document.pdfSettings", &params).unwrap();
+        assert!(result.get("tagged").is_none());
+        assert_eq!(result["changed"], json!([]));
+    }
+    let result = s.execute("document.pdfSettings", &json!({"tagged": true})).unwrap();
+    assert_eq!(result["tagged"], true);
+    assert_eq!(result["changed"], json!([{"option": "tagged", "value": true}]));
+}
+
+#[test]
+fn saving_tagged_pdf13_without_artboards_writes_nothing() {
+    let mut s = session(1);
+    let params = json!({"path": "/x/y.pdf", "useArtboards": false, "tagged": true, "compatibility": "1.3"});
+    let plan = save_plan(&s, SaveMode::SaveAs, &params).unwrap();
+    let error = save_with(&mut s, plan, |_, _| panic!("nothing should be written")).unwrap_err();
+    assert!(error.to_string().contains("PDF 1.4 or later"), "{error}");
+}
+
+#[test]
+fn a_pdf_preset_refuses_tagged() {
+    let mut s = session(1);
+    for tagged in [true, false] {
+        let e = s.execute("pdf.preset.save", &json!({"name": "Mine", "tagged": tagged})).unwrap_err().to_string();
+        assert!(e.contains("doesn't keep `tagged`"), "{tagged}: {e}");
+    }
+    assert!(s.prefs.pdf_presets.is_empty(), "nothing is saved");
 }
 
 #[test]

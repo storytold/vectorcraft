@@ -33,6 +33,9 @@ pub(crate) const PREVIEW_OUTPUT_RECORDED: &str = "previewOutputRecorded";
 /// left.
 pub(crate) const PREVIEW_KEPT_ART: &str = "previewKeptArt";
 
+/// Journal metadata for a kept transform preview followed by commands run directly inside it.
+pub(crate) const REPEAT_COMMITTED_TRANSFORM: &str = "repeatCommittedTransform";
+
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
     matches!(
@@ -132,11 +135,12 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     if s.batch_stash.is_none() {
         return batch_impl(s, p, true, |_| {});
     }
-    // Playback can already be in a batch. Its rollback and undo step cover the trail as well.
+    // The enclosing batch's rollback and undo step cover the trail.
     let mut commands = steps.to_vec();
     let label = str_param(p, "label").unwrap_or("Draw Shape Trail");
     let options = StepOptions { keep_shape_selection: true, ..StepOptions::default() };
     let results = run_steps(s, label, options, &mut commands, &mut vec![], |_| {})?;
+    s.note_journal("commands", Value::Array(commands));
     Ok(json!({ "results": results }))
 }
 
@@ -208,6 +212,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
     let repeater_presets = s.prefs.repeater_presets.clone();
+    let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
     let appearance_item = s.active_appearance_item.clone();
@@ -279,6 +284,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
             s.prefs.repeater_presets = repeater_presets;
+            s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             s.active_appearance_item = appearance_item;
@@ -291,6 +297,11 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             return Err(e);
         }
     };
+    let committed_transform = (s.replaying && p[REPEAT_COMMITTED_TRANSFORM] == true && p[DISCARDED_PREVIEW] != true)
+        .then(|| cmds.first().filter(|step| step["command"] == "object.transform"))
+        .flatten()
+        .and_then(|step| crate::session::committed_matrix_transform(&step["params"]));
+    let committed_doc = active.and_then(|index| start.get(index)).map(|st| st.uid);
     // Each document the steps edited keeps them as one undo step.
     if !s.previewing {
         let discarded = s.replaying && p.get(DISCARDED_PREVIEW) == Some(&Value::Bool(true));
@@ -310,7 +321,15 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                     after.clone_from(&s.paint);
                     s.batch_paint_docs.push(st.uid);
                 }
+                let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                let perspective_again = it.perspective_again.take();
                 st.keep_interaction(it);
+                if Some(st.uid) == committed_doc
+                    && changed
+                    && let Some(transform) = &committed_transform
+                {
+                    crate::history::TransformAgain::record(st, true, Some(transform.clone()), perspective_again);
+                }
             }
         }
         // A discarded preview puts its selection back below, and the live preview never told the tool of a deselection.
@@ -319,6 +338,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         if discarded {
             s.batch_steps = None;
+            s.repeater_last = repeater_last;
             // The live preview's swatch edits were taken back without reaching the frontends.
             s.swatch_renames = swatch_renames;
             s.paint.clone_from(&saved.0);
@@ -360,16 +380,15 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             }
         }
     }
-    // The batch journals itself, whichever document it ends in.
-    let mut entry = p.clone();
-    if let Some(o) = entry.as_object_mut() {
-        o.insert("commands".into(), Value::Array(cmds));
-    }
-    if s.previewing {
-        // The preview journals the resolved steps, including the artboard defaults each ran with.
-        s.note_journal("commands", entry["commands"].clone());
-    } else if !keep_shape_selection {
-        // The shape-trail command journals itself as one action rather than a generic batch.
+    if s.previewing || keep_shape_selection {
+        // The preview or shape trail records the resolved steps in its own journal entry.
+        s.note_journal("commands", Value::Array(cmds));
+    } else {
+        // The batch journals itself, whichever document it ends in.
+        let mut entry = p.clone();
+        if let Some(o) = entry.as_object_mut() {
+            o.insert("commands".into(), Value::Array(cmds));
+        }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry.clone()));
         let live = s.record_action_studio("command.batch", &entry);
@@ -460,8 +479,21 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
+    let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
+    let refreshes_fonts = parsed.iter().any(|(id, _)| matches!(*id, "text.rescanFonts" | "text.addFontFiles"))
+        || preview.as_ref().is_some_and(|(id, params)| {
+            matches!(*id, "text.rescanFonts" | "text.addFontFiles")
+                || (*id == "command.batch"
+                    && params["commands"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles"))))
+        });
+    let font_selection =
+        refreshes_fonts.then(|| super::super::font_reflow_selection(s)).flatten().map(|range| (range, super::super::fonts::generation()));
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
     // The steps run as they ran in the live preview, not as the steps of a batch (`batch_stash` stays
     // unset): Document Color Mode, for one, leaves the new-art paints to the preview's end.
@@ -481,7 +513,22 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let (results, entry) = match r {
         Ok((results, preview, commands)) => {
-            s.notify_text_tool("batch.end");
+            if let Some((range, generation)) = font_selection
+                && generation != super::super::fonts::generation()
+            {
+                // The document was restored, but the available fonts survived the discard.
+                // Remap the restored range before the outer command's quiet font poll.
+                s.notify_text_tool("batch.rollBack");
+                if s.measure_type_in_fonts_now(true).0 {
+                    s.notify_text_tool("text.relayout");
+                    let lost = super::super::restore_font_reflow_selection(s, Some(range));
+                    if lost {
+                        s.font_reflow_selection_lost.insert(uid);
+                    }
+                }
+            } else {
+                s.notify_text_tool("batch.end");
+            }
             s.prune_concept_jobs();
             // The entry records what the preview and the steps took from the preferences or the
             // clock, as a batch's own steps do.
@@ -505,6 +552,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
+            s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             (s.caps_lock, s.caps_lock_set) = caps_lock;

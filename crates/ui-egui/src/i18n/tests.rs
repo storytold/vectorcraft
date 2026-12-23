@@ -7,6 +7,18 @@ fn lang(code: &str) -> Lang {
     Lang::from_code(code).unwrap_or_else(|| panic!("{code} registered"))
 }
 
+/// The outer language is back after a nested call and after one that panics.
+#[test]
+fn in_language_puts_the_outer_language_back() {
+    in_language(lang("fr"), || {
+        assert_eq!(in_language(lang("de"), current), lang("de"));
+        assert_eq!(current(), lang("fr"));
+        let unwound = std::panic::catch_unwind(|| in_language(lang("de"), || panic!("the rows failed")));
+        assert!(unwound.is_err());
+        assert_eq!(current(), lang("fr"));
+    });
+}
+
 #[test]
 fn compensation_warning_translates_alone_and_in_an_open_summary() {
     let warning = vectorcraft_engine::cmd::colormgmt::CMYK_BPC_WARNING;
@@ -1641,6 +1653,20 @@ fn untranslated_report_checks_the_profile_question_words() {
     let cs = lang("cs");
     assert_ne!(tr(cs, "Missing Profile"), "Missing Profile", "the catalog has the title's row");
     assert!(!framework_word_gaps(&catalog, cs).contains("Missing Profile"), "a translated word is not listed");
+    let gaps = framework_word_gaps(&catalog, cs);
+    for word in [
+        "The document \u{201c}{name}\u{201d} has an embedded color profile that does not match the current {mode} working space.",
+        "The document \u{201c}{name}\u{201d} does not have an embedded {mode} profile.",
+        "Working: {working}",
+        "Use the embedded profile ({profile})",
+        "Convert to the working space ({profile})",
+        "Discard the embedded profile (don't color manage)",
+        "Leave as is (don't color manage)",
+        "Assign working space",
+        "Assign profile:",
+    ] {
+        assert!(!gaps.contains(word), "Czech opening profile prompt leaves {word:?} untranslated");
+    }
 }
 
 /// The untranslated report checks the messages of the effects, of the crates whose errors the

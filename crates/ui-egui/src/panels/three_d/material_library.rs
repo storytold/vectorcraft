@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use craft::behavior::{EditEvent, Selection, keyed};
 use craft::host::{FileFilter, PickKind, PickRequest};
+use craft::theme::Srgba;
 use craft::ui::buttons::Button;
 use craft::ui::contract::{ActivateOn, Bind, Entry, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, Trigger, clicked};
 use craft::ui::display::{Shade, Text};
@@ -29,6 +30,8 @@ pub(super) struct Model {
     selected: Option<(bool, String)>,
     installed: Option<Vec<(String, String)>>,
     selected_installed: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) source: super::material_source::Model,
 }
 
 pub(super) fn select_imported(app: &mut VectorcraftApp, name: &str) {
@@ -171,6 +174,16 @@ fn paint_preview(cx: &craft::ui::primitives::ContentPainterCx<'_>, rect: egui::R
     cx.data_shapes([egui::Shape::rect_filled(rect, 4.0, display_color(&preset.surface))]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn paint_source_preview(cx: &craft::ui::primitives::ContentPainterCx<'_>, rect: egui::Rect, id: &str, bytes: &Arc<Vec<u8>>) {
+    let source = MaterialPreview { bytes: bytes.clone(), linear: false, factor: [1.0; 4] };
+    let ctx = cx.painter.ctx();
+    let thumbs = Thumbnails::in_context(ctx, "vc-ambientcg-previews", ThumbnailOptions::new());
+    let request = ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
+    let state = thumbs.state(ctx, &source, &id.to_owned(), &request, Priority::VISIBLE);
+    thumbs.paint(cx, rect, &state, &ThumbPaint::default().checker(false));
+}
+
 fn role_label(role: Role) -> &'static str {
     match role {
         Role::BaseColor => tl!("Base Color"),
@@ -184,7 +197,26 @@ fn role_label(role: Role) -> &'static str {
     }
 }
 
+/// Sets the base color of the document material `preset` to `color`, keeping its opacity, as one undo step. A material
+/// that uses the artwork's color takes `color` as its own; one that already shows `color` is left as it is.
+pub(super) fn set_base_color(app: &mut VectorcraftApp, preset: &MaterialPreset, color: Srgba) -> Result<(), String> {
+    let mut surface = preset.surface.clone();
+    if let Some([r, g, b, _]) = surface.base_color {
+        let shown = Srgba::from_rgb_array([r, g, b].map(vectorcraft_color::cms::lab::linear_to_srgb));
+        if shown.to_hex() == color.with_alpha(1.0).to_hex() {
+            return Ok(());
+        }
+    }
+    let alpha = surface.base_color.map_or(1.0, |[_, _, _, alpha]| alpha);
+    let [r, g, b] = [color.r, color.g, color.b].map(vectorcraft_color::cms::lab::srgb_to_linear);
+    surface.base_color = Some([r, g, b, alpha]);
+    app.run("material.set", json!({"name": preset.name, "surface": surface})).map(|_| ())
+}
+
 fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
+    if let Some(source) = &preset.source {
+        Text::new(format!("{} · {} · {}", source.provider, source.asset_id, source.licence)).shade(Shade::Faint).show(ui);
+    }
     let scope = (app.three_d.library.drawing, &preset.name);
     let edited = TextField::new(tl!("Name"), Bind::given(preset.name.clone())).edit_target(scope).show(ui).events.committed().cloned();
     if let Some(name) = edited.filter(|n| n != &preset.name) {
@@ -219,8 +251,13 @@ fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
     fields.set("height", f64::from(s.height_scale));
     fields.set("offsetU", f64::from(s.offset[0]));
     fields.set("offsetV", f64::from(s.offset[1]));
-    let out =
-        ui.push_id((scope, "material-properties"), |ui| ParamRows::new(tl!("Material Properties"), &params, Bind::given(fields)).show(ui)).inner;
+    // The base color prints with the 3D art: over a CMYK document its row draws the nearest printable color.
+    let cmyk = crate::panels::color::cmyk_document(app);
+    let out = ui
+        .push_id((scope, "material-properties"), |ui| {
+            crate::panels::color::printed_rows(ParamRows::new(tl!("Material Properties"), &params, Bind::given(fields)), cmyk).show(ui)
+        })
+        .inner;
     if out.events.iter().any(|event| matches!(event, EditEvent::Set { .. } | EditEvent::Commit { .. }))
         && let Some(values) = out.values
     {
@@ -241,6 +278,13 @@ fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
         surface.offset[1] = values.number("offsetV").unwrap_or(f64::from(s.offset[1])) as f32;
         if &surface != s {
             run(app, "material.set", json!({"name": preset.name, "surface": surface}));
+        }
+    }
+    if let Some(request) = out.pick_color {
+        super::finish(app);
+        // The material as this pass's own edits left it.
+        if let Some(opened) = app.session.active().and_then(|st| st.doc.material(&preset.name)).cloned() {
+            crate::dialogs::color_picker::open_for_panel(app, request, super::ColorRow::Material(Box::new(opened)));
         }
     }
     if clicked(&Button::new(tl!("Use Artwork Color")).enabled(s.base_color.is_some()).show(ui)) {
@@ -274,7 +318,7 @@ fn properties(app: &mut VectorcraftApp, ui: &mut Ui, preset: &MaterialPreset) {
     }
 }
 
-fn refresh(app: &mut VectorcraftApp) {
+pub(super) fn refresh(app: &mut VectorcraftApp) {
     let entries = run(app, "material.library.list", json!({})).and_then(|v| v["materials"].as_array().cloned()).unwrap_or_default();
     app.three_d.library.installed = Some(entries.iter().filter_map(|e| Some((e["id"].as_str()?.into(), e["name"].as_str()?.into()))).collect());
 }
@@ -402,6 +446,8 @@ pub(super) fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else {
         Text::new(tl!("The local Materials library is unavailable here.")).shade(Shade::Faint).show(ui);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    super::material_source::show(app, ui);
 }
 
 #[cfg(test)]

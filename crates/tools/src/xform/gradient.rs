@@ -44,11 +44,12 @@ use std::collections::HashSet;
 
 use craft_geom::{Affine, Point, Shape, Vec2, constrain_angle_from};
 use serde_json::{Value, json};
+use vectorcraft_color::cms;
 use vectorcraft_color::gradient::{duplicate_stop, insert_stop, midpoint_from_pos, midpoint_pos, move_stop, remove_stop, set_midpoint};
 use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop, Paint};
 use vectorcraft_doc::appearance::SharedStack;
 use vectorcraft_doc::hit::hit_test;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
+use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind, Selection};
 
 use super::freeform::{self, Annotator as FreeformAnnotator};
 use crate::direct::{shared_to_stored, to_stored};
@@ -771,7 +772,15 @@ impl GradientTool {
             // A click on the bar adds a stop there.
             Grab::Move { bar: Some(t), .. } => {
                 let Some(a) = Annotator::of(cx) else { return vec![] };
-                let (stops, i) = insert_stop(&a.gradient, t);
+                let sample_shown = || {
+                    let shown = vectorcraft_doc::inks::shown_gradient(cx.doc, &a.gradient)?;
+                    Some(insert_stop(&a.gradient, t, Some(&shown), cx.doc.color_mode == ColorMode::Cmyk))
+                };
+                let mixed = match super::eyedropper::doc_inks(cx.doc) {
+                    Some(cms) => cms::with_active(cms, sample_shown),
+                    None => sample_shown(),
+                };
+                let (stops, i) = mixed.unwrap_or_else(|| insert_stop(&a.gradient, t, None, false));
                 vec![Action::Exec("paint.editGradient".into(), Self::stops_params(cx, &stops)), Self::select_stop(i)]
             }
             // A click inside selected art applies the gradient from that point, snapped.
@@ -811,6 +820,13 @@ impl Tool for GradientTool {
 
     fn busy(&self) -> bool {
         self.gesture.as_ref().is_some_and(|g| g.began) || self.free.as_ref().is_some_and(freeform::Gesture::began)
+    }
+
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        if self.gesture.is_none() && self.free.is_none() {
+            self.snap.clear();
+            self.lines.hover_ended();
+        }
     }
 
     /// The vector a drag on the art has drawn so far.

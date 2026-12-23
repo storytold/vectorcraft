@@ -10,8 +10,9 @@
 //! `appearance.setNewArt` sets its fill, stroke and stroke options whatever is selected.
 //!
 //! A document whose Default Graphic Style no longer has the shipped look (a New Document profile
-//! redefined it) gives the reset that style's fills, strokes and effects instead, and `file.new`
-//! resets new art when it opens such a document.
+//! redefined it) gives the reset that style's fills, strokes and effects instead. `file.new` and
+//! `file.newFromTemplate` reset new art too, so the documents they make start with their own default
+//! look. Opening a file, switching documents and `edit.newDocumentFromState` keep the current look.
 //!
 //! The proxies and the template keep no paint of a pattern that the document in front lacks
 //! ([`Session::settle_new_art_patterns`]).
@@ -20,7 +21,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, DEFAULT_GRAPHIC_STYLE, Document, FillLayer, GraphicStyle, Node, NodeKind, StrokeLayer};
 use vectorcraft_tools::PaintDefaults;
 
@@ -684,16 +685,32 @@ fn describe(s: &mut Session, _: &Value) -> Result<Value> {
     }))
 }
 
-/// The defaults for new art reset (`paint.default`): white fill, 1 pt black stroke, no template;
-/// in a document whose Default Graphic Style was redefined, that style's fills, strokes and effects
-/// at full opacity, not linked to the style.
+/// The defaults for new art reset (`paint.default`, `file.new`, `file.newFromTemplate` and Use
+/// Profile Defaults): white fill and 1 pt black stroke in the document's color mode, no template,
+/// full opacity; in a document whose Default Graphic Style was redefined, that style's fills,
+/// strokes and effects at full opacity, not linked to the style.
 pub(crate) fn reset(s: &mut Session) {
+    let mode = s.active().map_or(ColorMode::Rgb, |st| st.doc.color_mode);
     s.paint.patterns.all_chosen();
-    s.paint = PaintDefaults { patterns: std::mem::take(&mut s.paint.patterns), ..Default::default() };
+    s.paint = PaintDefaults { patterns: std::mem::take(&mut s.paint.patterns), ..default_paints(mode) };
     let style = s.doc().ok().and_then(|st| redefined_default_style(&st.doc)).cloned();
     if let Some(g) = style {
         s.take_new_art(style_look(&g), 1.0, BlendMode::Normal, None, false);
     }
+}
+
+/// The shipped black for this color mode: process black in a print document.
+pub(crate) fn default_black(mode: ColorMode) -> Color {
+    match mode {
+        ColorMode::Rgb => Color::BLACK,
+        ColorMode::Cmyk => Color::cmyk(0.0, 0.0, 0.0, 1.0),
+    }
+}
+
+/// The shipped fill and stroke in the document's color mode.
+pub(crate) fn default_paints(mode: ColorMode) -> PaintDefaults {
+    let appearance = Appearance::default_art_for_mode(mode);
+    PaintDefaults { fill: appearance.fill_paint(), stroke: appearance.stroke_paint(), ..Default::default() }
 }
 
 /// `d`'s Default Graphic Style when its fills, strokes, effects or transparency differ from the
@@ -703,7 +720,10 @@ pub(crate) fn redefined_default_style(d: &Document) -> Option<&GraphicStyle> {
     let g = d.graphic_styles.iter().find(|g| g.name == DEFAULT_GRAPHIC_STYLE)?;
     let same =
         |o: &GraphicStyle| (&o.appearance, o.opacity, o.blend, o.isolate, o.knockout) == (&g.appearance, g.opacity, g.blend, g.isolate, g.knockout);
-    if same(&GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, Appearance::default_art())) {
+    if [ColorMode::Rgb, ColorMode::Cmyk]
+        .into_iter()
+        .any(|mode| same(&GraphicStyle::new(DEFAULT_GRAPHIC_STYLE, Appearance::default_art_for_mode(mode))))
+    {
         return None;
     }
     if d.color_mode != ColorMode::Rgb {

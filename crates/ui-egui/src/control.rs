@@ -29,10 +29,11 @@
 //!   (`artboard`: its 0-based index, default the first; PNG with the pixels of a PNG export on
 //!   white; `traceViews: true` draws Image Trace objects in their View, as the canvas does; without
 //!   a path, or with `data: true`, as `pngBase64`; linked images and placed documents drawn from
-//!   their files; `warnings` as a PNG export gives them: type that doesn't fit its frame, a stroke
-//!   outline drawn with its inner lobes, an image that couldn't be decoded, a Rasterize image made
-//!   at the resolution of the drawing around it, type in a missing font or style, and linked files
-//!   drawn from their previews)
+//!   their files, the artboard's background color behind its art, and the temporary layer of symbol
+//!   or opacity mask editing left out; `warnings` as a PNG export gives them: type that doesn't fit
+//!   its frame, a stroke outline drawn with its inner lobes, an image that couldn't be decoded, a
+//!   Rasterize image made at the resolution of the drawing around it, type in a missing font or
+//!   style, and linked files drawn from their previews)
 //! - `app.open {path}` (any readable format) / `app.save {path?, svg?: {…SVG options}}` / `app.quit`
 //!   (`file.close`, `file.closeAll` and `app.quit` first open a `saveChanges` dialog for each
 //!   modified document: `ui.dialog.confirm` saves, set `choice: "dontSave"` then confirm to close
@@ -56,8 +57,7 @@ use craft::ui::dialog::DialogId;
 use craft::ui::runtime::windows::WindowHost;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
-use vectorcraft_engine::cmd::rasterfx::with_png_export_warnings;
-use vectorcraft_render::encode::{RasterExportOptions, RasterFormat};
+use vectorcraft_engine::cmd::rasterfx::{png_export_render_options, with_png_export_warnings};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
 
 use crate::VectorcraftApp;
@@ -1179,8 +1179,12 @@ fn leave_out_unreadable_paths(ui: &mut serde_json::Map<String, Value>) {
 }
 
 /// Takes out of `prefs` the folder preferences
-/// ([`vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS`]) the request may not read ([`shows_folder`]).
+/// ([`vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS`]) the request may not read ([`shows_folder`]), and
+/// the records of who chose a folder ([`vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS`]) for every request.
 fn leave_out_unreadable_folders(prefs: &mut serde_json::Map<String, Value>) {
+    for key in vectorcraft_engine::cmd::prefscmds::CONFINED_FOLDERS {
+        prefs.remove(key);
+    }
     for key in vectorcraft_engine::cmd::prefscmds::FOLDER_PREFS {
         if prefs.get(key).and_then(Value::as_str).is_some_and(|written| !shows_folder(key, written)) {
             prefs.remove(key);
@@ -1624,10 +1628,7 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_entries(app)).unwrap_or_default()),
         "ui.contextMenu.list" => ok(serde_json::to_value(crate::menus::context_entries(app)).unwrap_or_default()),
         "ui.tool.select" => wrap(app.run("tool.select", json!({"tool": s("tool").unwrap_or("")}))),
-        "ui.tool.list" => {
-            let groups: Vec<_> = vectorcraft_tools::TOOL_GROUPS.iter().chain(vectorcraft_tools::addons::GROUPS).copied().collect();
-            ok(serde_json::to_value(groups).unwrap_or_default())
-        }
+        "ui.tool.list" => ok(serde_json::to_value(vectorcraft_tools::catalog::groups()).unwrap_or_default()),
         "ui.pointer" => pointer_events(app, ctx, p),
         "ui.text" => synthetic_input(app, ctx, "ui.type", p),
         "ui.drag" => match queue_drag(app, ctx, &input_params(method, p)) {
@@ -1710,11 +1711,13 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let pdf = app.save_pdf.as_ref().map(|open| open.id).filter(|_| method == "ui.dialog.set");
             let mut held_set = None;
             let reply = dialogs.with(|host| {
-                // A Color Picker whose Recolor Artwork row changed while it was open refuses OK.
+                // A Color Picker refuses OK when its Recolor Artwork row, Effect Gallery layer or 3D color row changed while
+                // it was open. Missing Fonts refuses a download that can't start.
                 if method == "ui.dialog.confirm"
                     && let Err(reason) = crate::dialogs::color_picker::check_confirm(app, host, &params)
+                        .and_then(|()| crate::dialogs::missing_fonts::check_confirm(app, host, &params))
                 {
-                    return Some(wrap(Err(reason)));
+                    return Some(err(reason));
                 }
                 // Swatch Conflict's OK asks about the next conflict while one is left, and the question stays open.
                 if method == "ui.dialog.confirm"
@@ -1748,7 +1751,8 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                         Some(set) => Some(set.map(|()| Value::Null)),
                         // A confirm that files a dialog's held OK replies once the app accepts or refuses it.
                         None if method != "ui.dialog.set" => return craft::automation::dialogs::dialog_reply(host, ctx, method, &params),
-                        None => craft::automation::dialogs::dialog_method(host, ctx, method, &params),
+                        None => crate::dialogs::export_as::set_inline_batch(host, &params)
+                            .or_else(|| craft::automation::dialogs::dialog_method(host, ctx, method, &params)),
                     }
                 } else {
                     Some(Ok(Value::Null))
@@ -1757,6 +1761,11 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
                     // A set with an `action` replies `{dialog, result}`: the dialog as the set left it, and the answer's
                     // result. A confirm that files the dialog's held OK replies once the app answers it.
                     (Some(Ok(_)), Some(answer)) => {
+                        if answer == "ui.dialog.confirm"
+                            && let Err(reason) = crate::dialogs::missing_fonts::check_confirm(app, host, &params)
+                        {
+                            return Some(err(reason));
+                        }
                         let dialog = set_dialog(host, &params);
                         if answer == "ui.dialog.confirm"
                             && let Some(r) = crate::dialogs::swatch_conflict::confirm_next(host, ctx, &json!({ "dialog": params["dialog"] }))
@@ -1838,18 +1847,20 @@ fn dispatch(app: &mut VectorcraftApp, ctx: &egui::Context, method: &str, p: &Val
             let Some(st) = app.session.active() else { return err("no document") };
             let doc = st.doc.clone();
             // The artboard asked for (0-based, as headless), else the first.
-            let Some(r) = doc.artboards.get(index.unwrap_or(0)).map(|a| a.rect) else { return err("no such artboard") };
+            let index = index.unwrap_or(0);
+            let Some(r) = doc.artboards.get(index).map(|a| a.rect) else { return err("no such artboard") };
             let scale = scale.unwrap_or(1.0);
             if let Err(e) = vectorcraft_render::raster_size(r, scale) {
                 return err(e);
             }
             // Rendered with the options of a PNG export on white, so its pixels are the exported file's.
             // `traceViews: true` draws Image Trace objects as their View shows them, as the canvas does.
-            let mut opts = RasterExportOptions { background: Some([255; 3]), ..Default::default() }.render_options(RasterFormat::Png);
+            let mut opts = png_export_render_options(&app.session, [255; 3]);
             opts.trace_views = trace_views == Some(true);
-            // Linked images and placed documents are drawn from their files, as a PNG export draws them.
+            // Linked images and placed documents are drawn from their files, the artboard's background
+            // color behind the art, and no symbol or opacity mask editing layer, as in a PNG export.
             let renderer = &mut app.canvas.renderer;
-            let (img, warnings) = with_png_export_warnings(&doc, r, |full| renderer.render_region_with(full, r, scale, &opts));
+            let (img, warnings) = with_png_export_warnings(&doc, index, |full| renderer.render_region_with(full, r, scale, &opts));
             let png = match img.to_png() {
                 Ok(png) => png,
                 Err(e) => return err(e),
@@ -1955,9 +1966,7 @@ fn preferences_method(app: &mut VectorcraftApp, method: &str, p: &Value) -> Resu
         (None, None) if method != "ui.dialog.set" || action.is_some() => Vec::new(),
         (None, None) => return Err("missing `field`".into()),
     };
-    for (field, value) in fields {
-        crate::prefs_dialog::set_field(app, &field, value)?;
-    }
+    crate::prefs_dialog::set_fields(app, &fields)?;
     // A set with an `action` replies `{dialog, result}`: the window as the set left it, as `ui.inspect` shows it, and
     // the answer's result. Under a read root, the folder preferences the request may not read are left out, as
     // `ui.inspect` leaves them out.

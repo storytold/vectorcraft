@@ -464,6 +464,20 @@ fn kinsoku_set_shows_a_custom_set_by_name() {
     assert!(!bunri_kinshi_item(&app).0);
 }
 
+/// The Mojikumi Set menu shows a paragraph's custom set as the document's entry only when the two
+/// are the same: not for another document's set of the same name.
+#[test]
+fn mojikumi_menu_shows_no_entry_for_another_set_of_the_same_name() {
+    let (mut app, id) = editing_text("A1");
+    app.run("type.mojikumiSets.set", json!({"sets": [{"name": "Editorial", "base": "none"}]})).unwrap();
+    app.run("text.setFormat", json!({"id": id, "mojikumi": "Editorial"})).unwrap();
+    app.session.set_tool_option("selectAll", &json!(true));
+    let own = app.session.active().unwrap().doc.mojikumi_sets.clone();
+    assert_eq!(current_mojikumi_entry(&app, &own), Some(mojikumi_sets().len()));
+    let other = [vectorcraft_doc::MojikumiSet::new("Editorial".into(), Mojikumi::LineEndHalf)];
+    assert_eq!(current_mojikumi_entry(&app, &other), None);
+}
+
 /// The Mojikumi Set menu lists None, the four other predefined sets and Line-end Punctuation Half
 /// Width, each under its own label in English and in Japanese. Each entry sets the selected
 /// paragraphs' set in one undo step and is shown as the current set; paragraphs with different
@@ -925,6 +939,30 @@ fn insert_kashidas_shows_with_the_indic_options_and_reset_panel_turns_it_off() {
     assert_eq!(shared_para(&app, |p| p.kashida), Some(vectorcraft_doc::text::Kashida::Medium));
     reset_panel(&mut app).unwrap();
     assert_eq!(kashida(&app), vectorcraft_doc::text::Kashida::None);
+}
+
+#[test]
+fn insert_kashidas_shows_mixed_when_the_selected_paragraphs_differ() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let (mut app, _) = editing_text("One\nTwo");
+    app.session.prefs.show_indic_options = true;
+    app.ui.paragraph_hide_options = false;
+    select_range(&mut app, 0, 0);
+    format(&mut app, json!({"kashida": "short"}));
+    select_range(&mut app, 4, 4);
+    format(&mut app, json!({"kashida": "long"}));
+    select_range(&mut app, 0, 7);
+    assert_eq!(shared_para(&app, |p| p.kashida), None);
+    let mut panel = Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 1000.0));
+    let shown = panel.value_role("Insert Kashidas", Role::COMBO_BOX);
+    assert_eq!(shown.as_deref(), Some("Mixed"), "mixed selection must not display any one preset");
+    panel.click_role("Insert Kashidas", Role::COMBO_BOX);
+    panel.click("Medium");
+    assert_eq!(shared_para(&panel.app(), |p| p.kashida), Some(Kashida::Medium));
 }
 
 /// The Bullets button makes the paragraphs the Type tool's selection touches a bulleted list

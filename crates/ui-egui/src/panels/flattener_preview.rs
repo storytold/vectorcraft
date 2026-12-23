@@ -137,11 +137,17 @@ pub fn refresh(app: &mut VectorcraftApp) -> Result<Value, String> {
     let mut out = report.to_json(&st.doc, set.highlight);
     out["options"] = serde_json::to_value(&o).unwrap_or_default();
     let mut fit = st.doc.artboards.iter().map(|a| a.rect).reduce(|a, b| a.union(b)).unwrap_or(DRect::new(0.0, 0.0, 612.0, 792.0));
-    if let Some(b) = st.doc.art_bounds() {
+    // The picture draws no template layer.
+    if let Some(b) = st.doc.art_bounds_without_template_layers() {
         fit = fit.union(b);
     }
     let fit = fit.inflate(fit.width() * 0.03 + 4.0, fit.height() * 0.03 + 4.0);
-    let (doc, revision) = (st.doc.clone(), st.revision);
+    // The picture and the highlighted art are what prints: without template sublayers.
+    let doc = match st.doc.without_template_sublayers() {
+        std::borrow::Cow::Borrowed(_) => st.doc.clone(),
+        std::borrow::Cow::Owned(d) => Arc::new(d),
+    };
+    let revision = st.revision;
     let m = &mut app.flattener_preview;
     m.generation += 1;
     m.shot = Some(Shot { doc, doc_uid, revision, options, overprints, trim_inner_stroke_lobes, report, fit, generation: m.generation });
@@ -416,10 +422,11 @@ pub(crate) fn menu_rows(_app: &VectorcraftApp) -> Vec<PanelRow> {
     [REFRESH, SHOW_OPTIONS, FIT_IN_WINDOW, SAVE_PRESET].into_iter().map(|id| PanelRow::Command(CommandRef::new(id))).collect()
 }
 
-/// The states of the menu's rows: Refresh needs a document, Show Options is checked while the options show.
+/// The states of the menu's rows: Refresh needs a document, and the options row names the action it will take.
 pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     states.set(CommandRef::new(REFRESH), CommandState::new().enabled(app.session.active().is_some()).title(tl!("Refresh")));
-    states.set(CommandRef::new(SHOW_OPTIONS), CommandState::new().checked(app.ui.flattener_preview.show_options).title(tl!("Show Options")));
+    let options = if app.ui.flattener_preview.show_options { tl!("Hide Options") } else { tl!("Show Options") };
+    states.set(CommandRef::new(SHOW_OPTIONS), CommandState::new().title(options));
     states.set(CommandRef::new(FIT_IN_WINDOW), CommandState::new().title(tl!("Fit in Window")));
     states.set(CommandRef::new(SAVE_PRESET), CommandState::new().title(tl!("Save Transparency Flattener Preset…")));
 }
@@ -480,6 +487,23 @@ mod tests {
     }
 
     #[test]
+    fn the_options_menu_names_the_next_action() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let state = |app: &VectorcraftApp| {
+            let mut states = CommandStates::new();
+            menu_states(app, &mut states);
+            states.get(&CommandRef::new(SHOW_OPTIONS)).cloned()
+        };
+        assert_eq!(state(&app), Some(CommandState::new().title(tl!("Show Options"))));
+        app.run(SHOW_OPTIONS, json!({})).unwrap();
+        assert!(app.ui.flattener_preview.show_options);
+        assert_eq!(state(&app), Some(CommandState::new().title(tl!("Hide Options"))));
+        app.run(SHOW_OPTIONS, json!({})).unwrap();
+        assert!(!app.ui.flattener_preview.show_options);
+        assert_eq!(state(&app), Some(CommandState::new().title(tl!("Show Options"))));
+    }
+
+    #[test]
     fn another_drawing_at_the_same_index_and_revision_gets_its_own_preview() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         let make_drawing = |app: &mut VectorcraftApp, x| {
@@ -508,6 +532,49 @@ mod tests {
         assert!(Arc::ptr_eq(&shot.doc, &expected), "the preview snapshots the drawing now open");
         assert!(shot.generation > old_generation);
         assert!(!stale(&app));
+    }
+
+    /// The preview leaves template sublayers out of a layer's own fill, as the flattened files do.
+    #[test]
+    fn the_preview_leaves_template_sublayers_out_of_a_layers_fill() {
+        let picture = |template| {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.session
+                .edit("Art", |d, _| {
+                    *d = crate::testing::filled_layer_with_sublayer(template);
+                    Ok(())
+                })
+                .unwrap();
+            frame(&mut app);
+            let FlattenerPreviewModel { shot, renderer, .. } = &mut app.flattener_preview;
+            let r = renderer.get_or_insert_with(vectorcraft_render::Renderer::new);
+            let page = DRect::new(0.0, 0.0, 100.0, 100.0);
+            render(r, shot.as_ref().unwrap(), page, [50, 50], Highlight::None, Overprints::Preserve, egui::Color32::RED).pixels
+        };
+        let template = picture(true);
+        assert_eq!(template.len(), 2500);
+        assert!(template.iter().all(|p| *p == egui::Color32::WHITE), "the template draws nothing");
+        assert!(picture(false).iter().any(|p| *p != egui::Color32::WHITE), "an ordinary sublayer is drawn");
+    }
+
+    /// The preview fits the art it draws, not the template layers it leaves out.
+    #[test]
+    fn the_preview_is_fitted_without_template_layers() {
+        let fitted = |template| {
+            let mut app = VectorcraftApp::new(Session::new(), Default::default());
+            app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+            app.session
+                .edit("Art", |d, _| {
+                    *d = crate::testing::art_with_far_layers(template);
+                    Ok(())
+                })
+                .unwrap();
+            refresh(&mut app).unwrap();
+            app.flattener_preview.shot.as_ref().unwrap().fit
+        };
+        assert!(fitted(true).x1 < 110.0, "the art drawn is on the artboard");
+        assert!(fitted(false).x1 > 900.0, "ordinary layers are measured");
     }
 
     #[test]

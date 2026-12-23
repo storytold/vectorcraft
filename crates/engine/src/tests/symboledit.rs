@@ -171,6 +171,322 @@ fn leaving_without_an_edit_leaves_the_document_and_its_history_as_they_were() {
     assert!(st.doc.symbol_edit.is_none() && st.isolation.is_none());
 }
 
+/// Enter symbol editing over a rectangle undone before it, then undo the entering step. → the
+/// session and the document with the rectangle.
+fn undone_entry_over_a_redo_step() -> (Session, NodeId, std::sync::Arc<Document>) {
+    let (mut s, first, _) = two_instances();
+    run(&mut s, "shape.rectangle", json!({"x": 300, "y": 20, "width": 10, "height": 10}));
+    let rectangle = s.doc().unwrap().doc.clone();
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "edit.undo", json!({}));
+    (s, first, rectangle)
+}
+
+/// Redo the entering step, leave without an edit and redo the rectangle undone before it.
+fn assert_redo_goes_through_the_entry(s: &mut Session, rectangle: &Document) {
+    run(s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Redo enters the mode");
+    run(s, "symbol.exitEditing", json!({}));
+    assert_eq!(s.doc().unwrap().history.redo.len(), 1);
+    run(s, "edit.redo", json!({}));
+    assert_eq!(*s.doc().unwrap().doc, *rectangle);
+}
+
+#[test]
+fn canceling_a_group_that_enters_again_keeps_the_redo_steps_of_the_undone_entry() {
+    for leave in [false, true] {
+        let (mut s, first, rectangle) = undone_entry_over_a_redo_step();
+        run(&mut s, "edit.undoGroup.begin", json!({}));
+        run(&mut s, "symbol.edit", json!({"id": first.0}));
+        if leave {
+            run(&mut s, "symbol.exitEditing", json!({}));
+        }
+        run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+        assert_redo_goes_through_the_entry(&mut s, &rectangle);
+    }
+}
+
+#[test]
+fn leaving_a_second_entry_without_an_edit_keeps_the_redo_steps_of_the_undone_entry() {
+    let (mut s, first, rectangle) = undone_entry_over_a_redo_step();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    assert_redo_goes_through_the_entry(&mut s, &rectangle);
+}
+
+#[test]
+fn the_redo_steps_of_earlier_entries_count_against_the_history_budget_and_go_first() {
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    let st = s.doc_mut().unwrap();
+    let held = |st: &crate::DocState| -> Vec<usize> {
+        st.history.symbol_edit_return.chain().skip(1).map(|r| r.redo.iter().map(|e| e.bytes).sum()).collect()
+    };
+    let parked = held(st);
+    assert!(parked.len() == 2 && parked.iter().all(|&b| b > 0), "the earlier entries' redo steps are held");
+    let steps = st.history.undo.len();
+    let live: usize = st.history.undo.iter().chain(&st.history.redo).map(|e| e.bytes).sum();
+    // Room for every step and the inner held redo steps: only the outermost redo steps go.
+    st.history.byte_budget = live + parked[0];
+    st.trim_history();
+    assert_eq!(held(st), [parked[0], 0]);
+    // Room for the steps alone: the held redo steps go, and no step does.
+    st.history.byte_budget = live;
+    st.trim_history();
+    assert_eq!(held(st), [0]);
+    assert_eq!(st.history.undo.len(), steps);
+}
+
+/// The memory of the redo steps the top symbol editing return saved.
+fn top_return_bytes(st: &crate::DocState) -> usize {
+    st.history.symbol_edit_return.redo.iter().map(|e| e.bytes).sum()
+}
+
+#[test]
+fn the_redo_steps_of_an_undone_entry_count_after_leaving_a_second_entry_and_go_first() {
+    for second_entry in [false, true] {
+        let (mut s, first, _) = undone_entry_over_a_redo_step();
+        if second_entry {
+            run(&mut s, "symbol.edit", json!({"id": first.0}));
+            run(&mut s, "symbol.exitEditing", json!({}));
+        }
+        let st = s.doc_mut().unwrap();
+        let parked = top_return_bytes(st);
+        assert!(parked > 0, "the undone entry's redo steps are held");
+        let steps = (st.history.undo.len(), st.history.redo.len());
+        let live: usize = st.history.undo.iter().chain(&st.history.redo).map(|e| e.bytes).sum();
+        assert_eq!(st.history.bytes(), live + parked);
+
+        st.history.byte_budget = live;
+        st.trim_history();
+        assert_eq!(top_return_bytes(st), 0);
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), steps);
+        assert_eq!(st.history.bytes(), live);
+
+        // Leaving the first entry again without an edit still takes its step back.
+        run(&mut s, "edit.redo", json!({}));
+        run(&mut s, "symbol.exitEditing", json!({}));
+        let st = s.doc().unwrap();
+        assert_eq!((st.history.undo.len(), st.history.redo.len()), (steps.0, 0));
+    }
+}
+
+#[test]
+fn an_edit_that_clears_the_undone_entry_releases_its_return() {
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    assert!(top_return_bytes(s.doc().unwrap()) > 0);
+    run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
+    let back = &s.doc().unwrap().history.symbol_edit_return;
+    assert!(back.redo.is_empty() && back.before.is_none() && back.entry.is_none() && back.outer.is_none());
+}
+
+/// A script that takes its own edit back makes no step, so the redo steps stay as they were, also
+/// when the edit went over the memory budget during the run.
+#[test]
+fn a_script_that_undoes_its_edit_keeps_the_redo_steps_of_the_undone_entry() {
+    for in_second_entry in [false, true] {
+        let (mut s, first, rectangle) = undone_entry_over_a_redo_step();
+        if in_second_entry {
+            run(&mut s, "symbol.edit", json!({"id": first.0}));
+        }
+        let steps = |s: &Session| (s.doc().unwrap().history.undo.len(), s.doc().unwrap().history.redo.len());
+        let before = steps(&s);
+        let budget = std::mem::replace(&mut s.doc_mut().unwrap().history.byte_budget, 0);
+        let source = "vc.run('shape.rectangle', {x: 5, y: 5, width: 5, height: 5}); app.undo();";
+        run(&mut s, "script.run", json!({"source": source, "name": "t.js"}));
+        assert_eq!(steps(&s), before);
+        s.doc_mut().unwrap().history.byte_budget = budget;
+        if in_second_entry {
+            run(&mut s, "symbol.exitEditing", json!({}));
+        }
+        assert_redo_goes_through_the_entry(&mut s, &rectangle);
+    }
+}
+
+#[test]
+fn leaving_symbol_editing_a_script_entered_takes_the_scripts_step_back() {
+    let (mut s, first, _) = two_instances();
+    let before = s.doc().unwrap().doc.clone();
+    let steps = s.doc().unwrap().history.undo.len();
+    let source = format!("vc.run('symbol.edit', {{id: {}}});", first.0);
+    run(&mut s, "script.run", json!({"source": source, "name": "t.js"}));
+    let st = s.doc().unwrap();
+    assert!(st.doc.symbol_edit.is_some());
+    assert_eq!(st.history.undo.len(), steps + 1);
+    run(&mut s, "symbol.exitEditing", json!({}));
+    let st = s.doc().unwrap();
+    assert_eq!(st.history.undo.len(), steps);
+    assert_eq!(*st.doc, *before);
+}
+
+#[test]
+fn canceling_a_group_restores_parked_redo_trimmed_by_an_edit() {
+    let (mut s, first, rectangle) = undone_entry_over_a_redo_step();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+
+    let history = &mut s.doc_mut().unwrap().history;
+    let budget = history.byte_budget;
+    assert!(!history.symbol_edit_return.outer.as_ref().unwrap().redo.is_empty());
+    // The existing history fits, but the grouped edit puts it over budget.
+    history.byte_budget = history.bytes();
+    run(&mut s, "object.move", json!({"dx": 10, "dy": 0}));
+    let history = &s.doc().unwrap().history;
+    assert!(history.symbol_edit_return.outer.as_ref().unwrap().redo.is_empty());
+
+    run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+    s.doc_mut().unwrap().history.byte_budget = budget;
+    run(&mut s, "symbol.exitEditing", json!({}));
+    assert_redo_goes_through_the_entry(&mut s, &rectangle);
+}
+
+#[test]
+fn canceling_a_group_that_undid_the_entry_restores_its_trimmed_redo() {
+    let (mut s, _, rectangle) = undone_entry_over_a_redo_step();
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    run(&mut s, "shape.rectangle", json!({"x": 5, "y": 5, "width": 5, "height": 5}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+
+    let st = s.doc_mut().unwrap();
+    assert!(top_return_bytes(st) > 0);
+    let budget = st.history.byte_budget;
+    st.history.byte_budget = st.history.undo.iter().chain(&st.history.redo).map(|e| e.bytes).sum();
+    st.trim_history();
+    assert_eq!(top_return_bytes(st), 0);
+    st.history.byte_budget = budget;
+
+    run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+    assert_redo_goes_through_the_entry(&mut s, &rectangle);
+}
+
+/// A grid change replaces the state the entries started from while the group is open. The return
+/// the budget let go of comes back on the replacement, so leaving its entry still takes its step back.
+#[test]
+fn canceling_a_group_moves_a_trimmed_return_to_the_replaced_state() {
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    let spacing = s.prefs.gridline_every + 10.0;
+    run(&mut s, "prefs.set", json!({"values": {"gridlineEvery": spacing}}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+
+    let st = s.doc_mut().unwrap();
+    assert_eq!(st.history.symbol_edit_return.chain().count(), 3);
+    let budget = st.history.byte_budget;
+    st.history.byte_budget = st.history.undo.iter().chain(&st.history.redo).map(|e| e.bytes).sum();
+    st.trim_history();
+    assert_eq!(st.history.symbol_edit_return.chain().count(), 2, "the oldest return is let go");
+    st.history.byte_budget = budget;
+    run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+
+    // Leave the third, second and first entries, each without an edit.
+    run(&mut s, "symbol.exitEditing", json!({}));
+    for _ in 0..2 {
+        run(&mut s, "edit.redo", json!({}));
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Redo enters the mode");
+        run(&mut s, "symbol.exitEditing", json!({}));
+        let h = &s.doc().unwrap().history;
+        assert_eq!((h.undo.len(), h.redo.len()), (steps, 1));
+    }
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc().unwrap().doc.symbol_edit.is_none(), "the last redo step is the rectangle");
+}
+
+#[test]
+fn entering_again_and_again_holds_a_limited_number_of_returns() {
+    let max = crate::cmd::symboledit::MAX_RETURNS;
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    let steps = s.doc().unwrap().history.undo.len();
+    for _ in 0..max + 2 {
+        run(&mut s, "symbol.edit", json!({"id": first.0}));
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc().unwrap().history.symbol_edit_return.chain().count(), max);
+    // Every entry Redo still reaches is taken back when it is left without an edit.
+    for _ in 0..max {
+        run(&mut s, "edit.redo", json!({}));
+        assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "Redo enters the mode");
+        run(&mut s, "symbol.exitEditing", json!({}));
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps);
+    }
+    assert!(s.doc().unwrap().history.redo.is_empty());
+}
+
+#[test]
+fn canceling_a_group_that_left_symbol_editing_moves_the_earlier_returns_to_the_replaced_state() {
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    let steps = s.doc().unwrap().history.undo.len();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    let spacing = s.prefs.gridline_every + 10.0;
+    run(&mut s, "prefs.set", json!({"values": {"gridlineEvery": spacing}}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "shape.rectangle", json!({"x": 5, "y": 5, "width": 5, "height": 5}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+    assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "the group's edits are taken back");
+
+    run(&mut s, "symbol.exitEditing", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "symbol.exitEditing", json!({}));
+    let h = &s.doc().unwrap().history;
+    assert_eq!((h.undo.len(), h.redo.len()), (steps, 1));
+}
+
+#[test]
+fn the_shared_history_budget_drops_parked_redo_before_live_steps() {
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    for i in 0..History::MIN_STEPS + 2 {
+        run(&mut s, "shape.rectangle", json!({"x": i * 10, "y": 0, "width": 5, "height": 5}));
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.docs[1].history.undo.len() > History::MIN_STEPS);
+
+    let live_steps = |s: &Session| s.docs.iter().map(|d| (d.history.undo.len(), d.history.redo.len())).collect::<Vec<_>>();
+    let before = live_steps(&s);
+    s.history_budget = s.docs.iter().flat_map(|d| d.history.undo.iter().chain(&d.history.redo)).map(|e| e.bytes).sum();
+    assert!(s.docs.iter().map(|d| d.history.bytes()).sum::<usize>() > s.history_budget);
+
+    s.trim_histories();
+
+    assert_eq!(live_steps(&s), before);
+    assert!(s.docs[0].history.symbol_edit_return.outer.as_ref().unwrap().redo.is_empty());
+    assert_eq!(s.docs.iter().map(|d| d.history.bytes()).sum::<usize>(), s.history_budget);
+}
+
+#[test]
+fn trimming_the_second_entry_at_the_step_limit_releases_its_outer_return() {
+    let (mut s, first, _) = undone_entry_over_a_redo_step();
+    run(&mut s, "symbol.edit", json!({"id": first.0}));
+    run(&mut s, "object.move", json!({"dx": 10, "dy": 0}));
+    let st = s.doc_mut().unwrap();
+    assert!(st.history.undo.iter().any(|e| st.history.symbol_edit_return.entered_by(e)));
+    assert!(st.history.symbol_edit_return.outer.as_ref().unwrap().redo.iter().any(|e| e.bytes > 0));
+    let kept_bytes = st.history.undo.last().unwrap().bytes;
+
+    st.history.limit = 1;
+    st.trim_history();
+
+    assert_eq!(st.history.undo.len(), 1);
+    assert!(!st.history.symbol_edit_return.entered_by(&st.history.undo[0]));
+    assert!(st.history.symbol_edit_return.outer.is_none());
+    assert_eq!(st.history.bytes(), kept_bytes);
+}
+
 #[test]
 fn leaving_without_an_edit_keeps_the_current_symbol_picked_while_editing() {
     let (mut s, first, _) = two_instances();

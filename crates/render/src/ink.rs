@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
 use vectorcraft_color::cms::{self, Cms, CmykLut, ProofLut, lab};
+use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::{Color, Freeform, Gradient};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob};
@@ -338,6 +339,47 @@ fn is_pure_black([c, m, y, k]: [f32; 4]) -> bool {
     c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0
 }
 
+impl crate::Frame<'_> {
+    /// The gradient this frame samples for `g`, painted with this frame's ink's [`Ink::base`]: its
+    /// two spot inks side by side printed over each other ([`Self::spot_mixes`]), then its stops
+    /// darkened ([`Ink::gradient`]), so darkness changes the overprint's color as it changes a
+    /// stop's. `None` when it samples `g` as it is.
+    pub(crate) fn gradient(&self, g: &Gradient) -> Option<Gradient> {
+        let mixed = self.spot_mixes(g);
+        self.ink.gradient(mixed.as_ref().unwrap_or(g)).or(mixed)
+    }
+
+    /// `g` with the stops that show two spot inks printed over each other
+    /// ([`Gradient::with_spot_mixes`]), overlapped in CMYK on an ink plane. `None` when nothing is
+    /// added, and for black coverage, which only its stops give. Separations Preview draws the
+    /// visible plates' share of each stop, process plates as the proof shows them: on one plate a
+    /// tint runs straight, and plates that are hidden take no part.
+    pub(crate) fn spot_mixes(&self, g: &Gradient) -> Option<Gradient> {
+        if self.ink.base() == Ink::BlackCoverage || !g.links_two_inks() {
+            return None;
+        }
+        let spot_ink = |name: &str| vectorcraft_doc::inks::spot_color(self.doc, name);
+        let separations = self.opts.proof.as_ref().and_then(|p| Some((p, p.separations.as_deref()?)));
+        match separations {
+            None => g.with_spot_mixes(spot_ink, if self.ink.is_plane() { SpotMix::Inks(&inks) } else { SpotMix::Color }),
+            Some((_, [_])) => None,
+            Some((proof, visible)) => {
+                let mut g = g.clone();
+                for plates in g.stops.iter_mut().filter_map(|s| s.plates.as_mut()) {
+                    for (amount, name) in plates.iter_mut().zip(cms::PROCESS_PLATES) {
+                        if !visible.iter().any(|v| v == name) {
+                            *amount = 0.0;
+                        }
+                    }
+                }
+                let shown = |name: &str| spot_ink(name).map(|c| if visible.iter().any(|v| v == name) { c } else { Color::WHITE });
+                let cms = cms::active();
+                g.with_spot_mixes(shown, SpotMix::Proof(&|plates| cms.proof_cmyk_to_srgb(plates, proof)))
+            }
+        }
+    }
+}
+
 impl Renderer {
     /// Whether `doc` is drawn by ink planes: a CMYK document, with or without transparency, unless
     /// drawn in Outline view or Separations Preview (which paints plates).
@@ -533,6 +575,11 @@ pub(crate) fn black_coverage(pixels: &[u8]) -> Vec<u8> {
 /// each other band (this thread does when that one can't start). Returns the picture and the number
 /// of threads that composed it.
 pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, threads: u16) -> (Vec<u8>, usize) {
+    compose_as(cmy, k, rich, opts, threads)
+}
+
+/// Compose the ink planes straight into the requested frame pixel storage.
+pub(crate) fn compose_as<P: crate::renderer::FramePixels>(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, threads: u16) -> (P, usize) {
     // With a proof that preserves the numbers, the inks show as the proof's device shows them,
     // and the background as it shows white paper.
     let lut = match crate::proof::preserving(opts) {
@@ -548,13 +595,13 @@ pub(crate) fn compose(cmy: &[u8], k: &[u8], rich: &[u8], opts: &RenderOptions, t
     let bg = opts
         .background
         .map(|b| (premultiplied(Ink::Cmy.fixed8(b)), premultiplied(Ink::K.fixed8(b)), premultiplied(crate::proof::under_art(opts, b))));
-    let mut out = vec![0; cmy.len().min(k.len()) / 4 * 4];
-    let pixels = out.len() / 4;
+    let pixels = cmy.len().min(k.len()) / 4;
+    let mut out = P::blank(pixels);
     let bands = (pixels / BAND_PIXELS).clamp(1, usize::from(threads).max(1));
     // A proof shows its device's black, not Appearance of Black's rich black.
     let rich_black = needs_black_coverage(opts);
     let size = pixels.div_ceil(bands).max(1) * 4;
-    let used = write_bands(&mut out, size, |at, part| {
+    let used = write_bands(out.bytes_mut(), size, |at, part| {
         let end = at + part.len();
         let coverage = if rich_black { rich.get(at / 4..).unwrap_or_default() } else { &[] };
         compose_band(part, &cmy[at..end], &k[at..end], &lut, bg, coverage);

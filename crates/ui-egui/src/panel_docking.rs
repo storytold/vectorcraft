@@ -25,8 +25,8 @@ use craft::color_ui::ui::ColorPanel;
 use craft::ui::buttons::IconButton;
 use craft::ui::contract::{Bind, BodyCx, PlainData, Props as _, Show as _, SizeLimits, Tracked};
 use craft::ui::docking::{
-    ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt, GroupDrag,
-    HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
+    ColumnCards, DockCommands, DockConfig, DockEvent, DockGrid, DockHeights, DockPanels, DockScene, DockSizes, DockTo, DragUnit, FloatSpace, GroupAt,
+    GroupDrag, HidePanels, PanelDrag, PanelKey, PanelSpec, PanelSpecs, actions as command_actions, move_actions, request_actions,
 };
 use craft::ui::menu::PanelRow;
 use craft::ui::patterns::dock::DockArea;
@@ -57,6 +57,10 @@ pub(crate) const LIST_PANELS: &[&str] = &["swatches", "appearance", "artboards",
 /// The least body height of a [`LIST_PANELS`] panel, docked or floating: room for its footer and a few rows. This is
 /// VectorCraft's own value. A dock column whose groups need more height than it has scrolls them.
 pub(crate) const LIST_PANEL_MIN_HEIGHT: f32 = 160.0;
+/// Glyphs needs space for its font controls, recent glyphs, footer and the scrolling grid.
+const GLYPHS_MIN_HEIGHT: f32 = 260.0;
+/// The initial Glyphs group and icon flyout height, before the user resizes it.
+const GLYPHS_DEFAULT_HEIGHT: f32 = 360.0;
 
 // PLAN: the sheet deletes HEADLESS_AREA, but a command run before the dock first drew (headless, or before the first frame) still needs an area to float into.
 /// The area a command floats into before the dock area ever drew.
@@ -677,6 +681,31 @@ fn first_dock_panel(layout: &Layout<String>, except: &str) -> Option<String> {
     in_columns(false).or_else(|| in_columns(true))
 }
 
+/// The actions that show `panel`, which is not in the layout, docked: back where it was when it is hidden, else as a
+/// tab beside [`first_dock_panel`]. A tool rail shares no column, so one with no place to go back to gets
+/// [`rail_column`], one step wide.
+fn dock_actions(ws: &Workspace<String>, panel: &str) -> Vec<Action<String>> {
+    let id = panel.to_owned();
+    if !is_rail(panel) {
+        return vec![Action::open(id, first_dock_panel(ws.layout(), panel))];
+    }
+    // The canvas takes no tabs, so this opens the rail only where it was.
+    let back = Action::open(id.clone(), Some(CANVAS.to_owned()));
+    if ws.clone().apply_all([back.clone()], false, |p: &String| permissions(p)).is_ok() {
+        return vec![back];
+    }
+    vec![Action::open(id.clone(), None), Action::move_panel(id.clone(), rail_column(ws.layout())), Action::set_column_steps(id, 1)]
+}
+
+/// Where a tool rail with no place in the dock goes: a new innermost column at the start edge, where the Tools panel
+/// docks.
+fn rail_column(layout: &Layout<String>) -> Target<String> {
+    match edge_columns(layout, DockEdge::Start).last().and_then(|column| column.panels().next()) {
+        Some(beside) => Target::at(beside.clone(), DockPlacement::column(true)),
+        None => Target::new_dock(DockEdge::Start),
+    }
+}
+
 /// The docking commands VectorCraft handles here: `window.panel` (the Window menu), its own
 /// `window.panel.collapse`, `window.panel.cycleOptions`, `window.panels.peek` and
 /// `window.collapseDock`, and the shared panel commands. Workspaces stay [`crate::workspaces`]'.
@@ -774,6 +803,11 @@ fn place_panel(app: &mut VectorcraftApp, panel: &str) -> Result<Value, String> {
     let id = panel.to_owned();
     let layout = layout_of(&app.ui);
     if layout.opens_in_flyout(&id) {
+        if !was_visible && flyout_tab(layout, panel).as_deref() != Some(panel) {
+            // The flyout binding shows the requested panel, but does not update the workspace's active tab.
+            let ctx = app.ui_ctx.clone();
+            apply(app, ctx.as_ref(), vec![Action::activate(id.clone())])?;
+        }
         app.ui.open_panel = if was_visible { None } else { Some(id) };
         return Ok(json!({"open": app.ui.open_panel}));
     }
@@ -858,14 +892,8 @@ fn restore_hidden_group(app: &mut VectorcraftApp, panel: &str) -> Result<Value, 
     let members =
         app.ui.docking_hidden_groups.iter().find(|group| group.iter().any(|id| id == panel)).cloned().unwrap_or_else(|| vec![panel.to_owned()]);
     let ws = &app.ui.dock_workspace;
-    let mut actions: Vec<Action<String>> = members
-        .into_iter()
-        .filter(|member| ws.hidden().iter().any(|(id, _)| id == member))
-        .map(|member| {
-            let fallback = first_dock_panel(ws.layout(), &member);
-            Action::open(member, fallback)
-        })
-        .collect();
+    let mut actions: Vec<Action<String>> =
+        members.into_iter().filter(|member| ws.hidden().iter().any(|(id, _)| id == member)).flat_map(|member| dock_actions(ws, &member)).collect();
     actions.push(Action::activate(panel.to_owned()));
     let os_windows = float_host(app);
     let remembered = remembered_float_rect(&app.ui, panel, float_area(app), os_windows);
@@ -1316,8 +1344,15 @@ fn shared_command_with(app: &mut VectorcraftApp, id: &str, params: &Value, extra
             }
             // Showing it was the whole command.
             (None, None) if !shown => Vec::new(),
-            (None, None) if p.group => move_actions(&scene, &unit, DockTo::Docked).map_err(dock_error)?,
-            (None, None) => command_actions(&scene, DockCommands::DockPanel, &panel).map_err(dock_error)?,
+            (None, None) => {
+                let docked =
+                    if p.group { move_actions(&scene, &unit, DockTo::Docked) } else { command_actions(&scene, DockCommands::DockPanel, &panel) };
+                match docked {
+                    // A floating rail that was never docked: no group takes it as a tab.
+                    Err(_) if is_rail(&panel) => vec![Action::move_panel(panel.clone(), rail_column(layout))],
+                    docked => docked.map_err(dock_error)?,
+                }
+            }
         },
         _ => return Err(format!("unknown docking command `{id}`")),
     };
@@ -1337,7 +1372,9 @@ fn show_actions(ws: &Workspace<String>, space: &FloatSpace<String>, panel: &str,
     let id = panel.to_owned();
     let layout = ws.layout();
     if ws.hidden().iter().any(|(p, _)| p == panel) {
-        return vec![Action::open(id.clone(), first_dock_panel(layout, panel)), Action::activate(id)];
+        let mut actions = dock_actions(ws, panel);
+        actions.push(Action::activate(id));
+        return actions;
     }
     let mate = ICON_PANEL_GROUPS
         .iter()
@@ -1345,7 +1382,7 @@ fn show_actions(ws: &Workspace<String>, space: &FloatSpace<String>, panel: &str,
         .and_then(|row| row.iter().find(|p| **p != panel && layout.contains(&(**p).to_owned())));
     match (mate, docks) {
         (Some(mate), _) => vec![Action::open_at(id, (*mate).to_owned(), DockPlacement::tab(None))],
-        (None, true) => vec![Action::open(id, first_dock_panel(layout, panel))],
+        (None, true) => dock_actions(ws, panel),
         (None, false) => {
             let rect = remembered.unwrap_or_else(|| {
                 let size = space.size_of(&DragUnit::Panel(id.clone()), None);
@@ -1682,11 +1719,22 @@ impl PanelSpecs<String> for Specs {
         }
         // A toolbar's column is as wide as its grid's steps; other panels use their minimum width, and a
         // list panel at least LIST_PANEL_MIN_HEIGHT tall.
-        let height = if LIST_PANELS.contains(&panel.as_str()) { LIST_PANEL_MIN_HEIGHT } else { 0.0 };
+        let height = if panel == "glyphs" {
+            GLYPHS_MIN_HEIGHT
+        } else if LIST_PANELS.contains(&panel.as_str()) {
+            LIST_PANEL_MIN_HEIGHT
+        } else {
+            0.0
+        };
         let width = if panel == "appearance" { APPEARANCE_MIN_WIDTH } else { PANEL_MIN_WIDTH };
         let spec = match self.grids.iter().find(|(rail, _)| rail == panel) {
             Some((_, grid)) => spec.grid(*grid),
             None => spec.limits(SizeLimits::at_least(egui::vec2(width, height))),
+        };
+        let spec = if panel == "glyphs" {
+            spec.heights(DockHeights::new(GLYPHS_DEFAULT_HEIGHT).compact(GLYPHS_MIN_HEIGHT).fill(GLYPHS_DEFAULT_HEIGHT))
+        } else {
+            spec
         };
         let spec = if panel == "color" { spec.flyout_growth(self.color_growth) } else { spec };
         let spec = match self.float_sizes.iter().find(|(floated, _)| floated == panel) {

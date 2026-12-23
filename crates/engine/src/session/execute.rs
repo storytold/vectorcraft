@@ -8,6 +8,7 @@ use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
 /// A command's result `r` with the warnings of the previews that settling an interaction applied
@@ -219,6 +220,8 @@ impl Session {
         let history_font_poll = self.poll_fonts_before_command(id, params);
         // So are Repeaters evaluated before a plug-in was installed or removed.
         self.poll_plugin_art();
+        // The Repeater new Repeaters start from keeps the settings it has before the command.
+        cmd::repeater::last::refresh(self);
         let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
@@ -310,7 +313,12 @@ impl Session {
         let renumbered = renumbered_mesh_picks(doc, &st.doc, &picked);
         let picked = if !renumbered.is_empty() {
             if let Some(it) = self.active_mut().and_then(|st| st.interaction.as_mut()) {
-                it.mesh_picks_before_drop[slot].get_or_insert_with(|| (it.doc.clone(), picked.clone()));
+                let saved = &mut it.mesh_picks_before_drop[slot];
+                if saved.as_ref().and_then(|saved| saved.cleared.as_ref()).is_some_and(|cleared| !Arc::ptr_eq(cleared, &picked)) {
+                    *saved = Some(MeshPickSnapshot { doc: doc.clone(), picks: picked.clone(), cleared: None });
+                } else {
+                    saved.get_or_insert_with(|| MeshPickSnapshot { doc: it.doc.clone(), picks: picked.clone(), cleared: None });
+                }
             }
             Arc::new(picked.iter().copied().filter(|(id, _)| !renumbered.contains(id)).collect())
         } else if failed {
@@ -413,6 +421,10 @@ impl Session {
         {
             self.drop_gesture_after_history(gesture);
         }
+        // An edit from outside a plug-in's tool ends the tool's gesture at once.
+        if self.depth == 0 && self.plugin_tool_gesture_outdated() {
+            self.drop_plugin_tool_gesture();
+        }
         if self.depth == 0 {
             self.plugin_events_after_command();
         }
@@ -453,9 +465,9 @@ impl Session {
             && params.get("ids").is_none_or(Value::is_null)
             && params.get("id").and_then(Value::as_str).is_some_and(|e| !e.starts_with('$'));
         if cmd::params::id_stands_for_ids(spec.params) && !effect_named && self.active().is_some() {
-            // `effect.refreshDeferred` looks its objects up itself: they can also be in the art of
-            // a symbol, pattern, brush or opacity mask.
-            if id == "effect.refreshDeferred" {
+            // `effect.refreshDeferred` and `links.unembed` look their objects up themselves: they
+            // can also be in the art of a symbol, pattern, brush or opacity mask.
+            if matches!(id, "effect.refreshDeferred" | "links.unembed") {
                 cmd::given_object_ids(params, id)?;
             } else {
                 cmd::given_nodes(self, params, id, TAKES_GUIDE_IDS.contains(&id))?;
@@ -496,7 +508,8 @@ impl Session {
                     .or_else(|| given.as_ref().map(|ids| ids.iter().map(|i| i.0).collect::<Vec<_>>().into()))
             })
             .flatten();
-        let enabled = if (id == "edit.clear" && (params.get("ids").is_some() || params.get("points").is_some_and(|v| !v.is_null())))
+        let enabled = if (id == "edit.clear"
+            && (params.get("ids").is_some() || ["points", "meshPoints"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_null()))))
             || (matches!(id, "edit.copy" | "edit.cut") && params.get("selectedArtboards").is_some())
             || (id == "type.changeCase" && given.is_none() && params.get("selectedText").is_some_and(|v| !v.is_null()))
         {
@@ -687,9 +700,8 @@ impl Session {
     }
 
     /// Record `key: value` in the running top-level command's journal entry (or its interaction's
-    /// preview, or its step in a batch) unless its params give `key` (a null gives nothing, and a
-    /// noted `defaultsOnly` replaces the params' own): a value it resolved from the preferences or
-    /// the clock.
+    /// preview, or its step in a batch) unless its params give `key`. A null gives nothing, and
+    /// noted `defaultsOnly`, `editing`, and `commands` replace the params' own values.
     pub fn note_journal(&mut self, key: &str, value: Value) {
         if self.depth == self.note_depth {
             self.journal_note.insert(key.to_string(), value);
@@ -730,7 +742,8 @@ impl Session {
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
     /// was recorded still plays (#1442). An explicit null for an optional value that the shared
-    /// param readers read (a switch, a number, a string, an index, a color or the objects) reads as
+    /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
+    /// `data` in `object.repeater.make`, reads as
     /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
     /// checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -964,7 +977,8 @@ impl Session {
             // The params' own values win, except a null: it reads as a key left out, so the
             // noted value is the one the command resolved. A noted `defaultsOnly` wins too: the
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
-            // So does a noted `editing`: the frame Select All selected in the text being edited.
+            // So do a noted `editing` (the text frame Select All selected) and `commands`
+            // (the steps a batch preview or shape trail ran, with their resolved params).
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
             // by the same rule, so the keys the command filled in stay.
             Value::Object(m) if !note.is_empty() => {
@@ -977,7 +991,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing")) || !note.contains_key(k) {
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands")) || !note.contains_key(k) {
                         note.insert(k.clone(), v.clone());
                     }
                 }
@@ -1016,10 +1030,12 @@ impl Session {
         let active = self.active().map(|d| d.uid);
         let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
+        let repeater_last = self.repeater_last.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
                 self.swatch_renames = swatch_renames;
+                self.repeater_last = repeater_last;
                 self.depth = 0;
                 self.journal_note.clear();
                 self.batch_step_prefix = None;

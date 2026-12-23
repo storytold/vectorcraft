@@ -475,6 +475,57 @@ pub fn two_axis_font() -> Option<Vec<u8>> {
     Some(builder.build())
 }
 
+/// The family of [`optical_size_font`].
+pub const OPTICAL_SIZE_FAMILY: &str = "Opsztest Sans";
+
+/// The bundled Source Sans 3 Regular as a variable font of family [`OPTICAL_SIZE_FAMILY`] with
+/// weight (`wght` 400–700, default 400) and optical size (`opsz` 6–144, default 12), and named
+/// instances `Regular` (`wght` 400, `opsz` 12) and `10pt Bold` (`wght` 700, `opsz` 10). `None`
+/// when it can't be built.
+pub fn optical_size_font() -> Option<Vec<u8>> {
+    const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
+    let font = skrifa::FontRef::new(BASE).ok()?;
+    let variations =
+        (0..u32::from(font.maxp().ok()?.num_glyphs())).map(|g| GlyphVariations::new(write_fonts::types::GlyphId::new(g), vec![])).collect();
+    let gvar = Gvar::new(variations, 2).ok()?;
+    let axis = |tag: &[u8; 4], min: i32, default: i32, max: i32, name: u16| VariationAxisRecord {
+        axis_tag: Tag::new(tag),
+        min_value: Fixed::from_i32(min),
+        default_value: Fixed::from_i32(default),
+        max_value: Fixed::from_i32(max),
+        flags: 0,
+        axis_name_id: NameId::new(name),
+    };
+    let instance = |name: u16, wght: i32, opsz: i32| InstanceRecord {
+        subfamily_name_id: NameId::new(name),
+        flags: 0,
+        coordinates: vec![Fixed::from_i32(wght), Fixed::from_i32(opsz)],
+        post_script_name_id: None,
+    };
+    let axes = vec![axis(b"wght", 400, 400, 700, 256), axis(b"opsz", 6, 12, 144, 257)];
+    let fvar = Fvar::new(AxisInstanceArrays::new(axes, vec![instance(258, 400, 12), instance(259, 700, 10)]));
+    let name = name_table(&[
+        (1, OPTICAL_SIZE_FAMILY),
+        (2, "Regular"),
+        (4, "Opsztest Sans Regular"),
+        (6, "OpsztestSans-Regular"),
+        (256, "Weight"),
+        (257, "Optical size"),
+        (258, "Regular"),
+        (259, "10pt Bold"),
+    ])?;
+    let mut builder = FontBuilder::new();
+    builder.add_raw(Tag::new(b"name"), name);
+    builder.add_table(&fvar).ok()?.add_table(&gvar).ok()?;
+    for r in font.table_directory.table_records() {
+        let tag = Tag::new(&r.tag().to_be_bytes());
+        if !builder.contains(tag) {
+            builder.add_raw(tag, font.table_data(r.tag())?.as_bytes());
+        }
+    }
+    Some(builder.build())
+}
+
 /// A `name` table of Windows English (US) records (name id, string).
 pub fn name_table(records: &[(u16, &str)]) -> Option<Vec<u8>> {
     crate::file_font::name_table(records)
@@ -2623,11 +2674,15 @@ pub fn colour_bitmap_font(sbix: bool) -> Option<Vec<u8>> {
 
 /// [`colour_bitmap_font`] with `png` as the bitmap of its largest strike (a malformed one, say).
 pub fn colour_bitmap_font_with(sbix: bool, png: &[u8]) -> Option<Vec<u8>> {
+    colour_bitmap_font_as(colour_bitmap_family(sbix), sbix, png)
+}
+
+/// [`colour_bitmap_font_with`] as `family`.
+pub fn colour_bitmap_font_as(family: &str, sbix: bool, png: &[u8]) -> Option<Vec<u8>> {
     const BASE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(BASE).ok()?;
     let glyphs = font.maxp().ok()?.num_glyphs();
     let gid = u16::try_from(font.charmap().map(COLOUR_CHAR)?.to_u32()).ok()?;
-    let family = colour_bitmap_family(sbix);
     let ps = family.replace(' ', "");
     let name = name_table(&[(1, family), (2, "Regular"), (4, &format!("{family} Regular")), (6, &format!("{ps}-Regular"))])?;
     let mut builder = FontBuilder::new();
@@ -2855,6 +2910,18 @@ pub fn colr_clipped_font() -> Option<Vec<u8>> {
     let clip = ClipBox::format_1(FWord::new(-50), FWord::new(-250), FWord::new(300), FWord::new(800));
     colr.clip_list = Some(ClipList::new(1, 1, vec![Clip::new(base, base, clip)])).into();
     colr_font_with(COLR_CLIPPED_FAMILY, &colr)
+}
+
+/// [`colr_font`] (v1) as `family`, with [`COLOUR_CHAR`] as `O` in red at `alpha`. `None` when it
+/// can't be built.
+pub fn colr_alpha_font(family: &str, alpha: f32) -> Option<Vec<u8>> {
+    use write_fonts::tables::colr::{BaseGlyphList, BaseGlyphPaint, Colr, Paint};
+    use write_fonts::types::GlyphId16;
+    let [base, o] = source_sans_gids([COLOUR_CHAR, 'O'])?;
+    let mut colr = Colr::new(0, None, None, 0);
+    let paint = Paint::glyph(Paint::solid(0, F2Dot14::from_f32(alpha)), GlyphId16::new(o));
+    colr.base_glyph_list = Some(BaseGlyphList::new(1, vec![BaseGlyphPaint::new(GlyphId16::new(base), paint)])).into();
+    colr_font_with(family, &colr)
 }
 
 /// The bundled Source Sans 3 Regular as `family` with `colr` and [`colr_font`]'s palette.

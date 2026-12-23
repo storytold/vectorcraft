@@ -124,6 +124,12 @@ impl Shown {
             .find(|target| title_bar.contains(target.rect.center()))
     }
 
+    /// The menu row named `label` in the latest frame. A title bar button can have the same name.
+    fn menu_item(&self, label: &str) -> Option<Target> {
+        let tree = self.fixture.tree();
+        self.fixture.by_role(Role::MENU_ITEM).into_iter().find(|row| tree.name_of(row.node) == Some(label))
+    }
+
     /// The names the latest frame gives screen readers.
     fn names(&self) -> Vec<String> {
         let tree = self.fixture.tree();
@@ -548,7 +554,7 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     for name in links {
         assert!(window.find(name).is_some(), "wide Help exposes {name:?}");
     }
-    assert!(window.find("About VectorCraft").is_some());
+    assert!(window.menu_item("About VectorCraft").is_some());
     window.key(egui::Key::Escape).settle();
 
     // Keep the supported 800-point desktop window, and vary UI Scaling as the host does.
@@ -573,7 +579,8 @@ fn home_keeps_discord_and_leaves_secondary_community_links_to_help_and_about() {
     for name in links {
         assert!(window.find(name).is_some(), "overflow Help exposes {name:?}");
     }
-    window.click("About VectorCraft");
+    let about = window.menu_item("About VectorCraft").expect("overflow Help lists About VectorCraft");
+    window.click_on(&about);
     window.app().session.prefs.ui_scaling = 1.0;
     window.fixture.ctx().set_zoom_factor(1.0);
     window.room(egui::vec2(1600.0, 1000.0)).settle();
@@ -661,6 +668,70 @@ fn the_app_bar_keeps_its_right_hand_controls_an_item_gap_apart() {
     for pair in rects.windows(2) {
         let between = pair[1].left() - pair[0].right();
         assert!(between >= gap.get() - 0.5, "neighboring controls {pair:?} are {between} apart, under the item gap {}", gap.get());
+    }
+}
+
+/// The app bar alone in a window whose frame `chrome` draws.
+fn app_bar_in(chrome: craft::host::target::WindowChrome) -> Shown {
+    use craft::ui::{runtime::env::WindowKey, shell::AppShell};
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 1000.0), |app, ui| {
+        AppShell::new(WindowKey::main()).title_bar_if(true, |_| None, super::app_bar).show(ui, app);
+    });
+    bar.fixture.os(craft::window::policy::Os::Windows).chrome(chrome);
+    bar.settle();
+    bar
+}
+
+/// The ArtCraft mark shows in every window frame, directly left of Home and right of the app icon where the bar draws
+/// one, and stays inside the bar at UI scales 1 and 2.
+#[test]
+fn the_artcraft_mark_sits_left_of_home_in_every_window_frame() {
+    use craft::host::target::WindowChrome;
+    for (chrome, has_icon) in [(WindowChrome::Integrated, true), (WindowChrome::Native, false)] {
+        let mut bar = app_bar_in(chrome);
+        for scale in [1.0_f32, 2.0] {
+            bar.app().session.prefs.ui_scaling = f64::from(scale);
+            bar.fixture.ctx().set_zoom_factor(scale);
+            bar.fixture.window(egui::vec2(1600.0, 1000.0) / scale);
+            bar.settle();
+            let rect = |name: &str| bar.app_bar_control(name).map(|control| control.rect);
+            let mark = rect("About VectorCraft").unwrap_or_else(|| panic!("the mark shows in {:?}", bar.names()));
+            let home = rect("Home").expect("Home shows");
+            let window = bar.fixture.ctx().content_rect();
+            let title = craft::ui::runtime::env::Env::of_root(bar.fixture.ctx()).tokens.size.bar.title;
+            assert!(mark.top() >= window.top() && mark.bottom() <= window.top() + title, "{mark:?} is outside the {title} pt bar");
+            assert!(mark.right() <= home.left(), "the mark {mark:?} is left of Home {home:?}");
+            let icon = rect("VectorCraft");
+            assert_eq!(icon.is_some(), has_icon, "the app icon in {chrome:?}");
+            assert!(icon.is_none_or(|icon| icon.right() <= mark.left()), "the app icon {icon:?} is left of the mark {mark:?}");
+        }
+    }
+}
+
+/// A click on the ArtCraft mark opens the About dialog, and so do Enter and Space once Tab has reached the mark.
+#[test]
+fn the_artcraft_mark_opens_about_from_the_pointer_and_the_keyboard() {
+    use craft::host::target::WindowChrome;
+    let link = "ArtCraft website";
+    let mut clicked = app_bar_in(WindowChrome::Integrated);
+    assert!(clicked.find(link).is_none(), "About is closed");
+    let mark = clicked.app_bar_control("About VectorCraft").expect("the mark shows");
+    clicked.click_on(&mark).settle();
+    assert!(clicked.find(link).is_some(), "a click opens About");
+
+    for activate in [egui::Key::Enter, egui::Key::Space] {
+        let mut keyed = app_bar_in(WindowChrome::Integrated);
+        let mark = keyed.app_bar_control("About VectorCraft").expect("the mark shows");
+        // A round of Tab passes every stop of the bar.
+        let reached = (0..16).any(|_| {
+            keyed.key(egui::Key::Tab).settle();
+            keyed.tree().focused_key() == mark.node
+        });
+        assert!(reached, "Tab reaches the mark");
+        keyed.key(activate).settle();
+        assert!(keyed.find(link).is_some(), "{activate:?} opens About");
     }
 }
 
@@ -761,7 +832,8 @@ fn status_bar_and_readouts(app: &mut crate::VectorcraftApp, ui: &mut egui::Ui) {
 }
 
 /// The status bar shown alone over `app`, in a window 1200 points wide.
-fn status_shown(app: crate::VectorcraftApp) -> Shown {
+fn status_shown(mut app: crate::VectorcraftApp) -> Shown {
+    super::status_bar::test_readout_region(&mut app, "en-US");
     Shown::new(app, egui::vec2(1200.0, 300.0), status_bar_and_readouts)
 }
 
@@ -825,6 +897,67 @@ fn the_status_bar_stands_still_while_its_readouts_change() {
     bar.app().perf.render_ms = 1000000.0;
     bar.settle();
     assert!(bar.find("render 1000000.0 ms").is_some(), "screen readers receive the complete value: {:?}", bar.names());
+}
+
+/// The displayed numbers and samples follow the region independently of the English interface and document units.
+#[test]
+fn status_readouts_use_regional_numbers_without_changing_document_values() {
+    let mut bar = status_readout_app();
+    {
+        let mut app = bar.app();
+        super::status_bar::test_readout_region(&mut app, "de-DE");
+        app.hover_doc = Some(craft_geom::Point::new(7.25, -0.001));
+        app.perf = crate::Perf { render_ms: 1.5, frame_ms: 4.3, fps: 60.4, ..Default::default() };
+    }
+    let readout_pos = |texts: &[StatusText]| ["X:", "Y:", "render", "ui "].map(|prefix| status_text(texts, prefix).at.x);
+    let german = status_readout_frame(&mut bar);
+    assert_eq!(status_text(&german, "X:").text, "X: 7,25 pt");
+    assert_eq!(status_text(&german, "Y:").text, "Y: 0,00 pt", "no negative zero");
+    assert_eq!(status_text(&german, "render").text, "render 1,5 ms");
+    assert_eq!(status_text(&german, "ui ").text, "ui 4,3 ms");
+    assert!(german.iter().any(|t| t.text == "60 fps"));
+    bar.app().hover_doc = Some(craft_geom::Point::new(78.5, -12.5));
+    let moved = status_readout_frame(&mut bar);
+    assert_eq!(readout_pos(&german), readout_pos(&moved), "regional samples keep the readout positions fixed");
+    let pointer = bar.app().hover_doc;
+    let unit = bar.app().session.general_unit();
+    super::status_bar::test_readout_region(&mut bar.app(), "ar-EG");
+    let arabic = status_readout_frame(&mut bar);
+    assert!(status_text(&arabic, "X:").text.contains("٧٨٫٥٠"));
+    assert!(status_text(&arabic, "render").text.contains("١٫٥"));
+    assert!(arabic.iter().any(|t| t.text == "٦٠ fps"));
+    assert_eq!(bar.app().hover_doc, pointer);
+    assert_eq!(bar.app().session.general_unit(), unit);
+    let reserved_x = bar.find(&status_text(&arabic, "X:").text).expect("X readout exposes its reserved room").rect.width();
+    bar.app().run("view.statusBarShow", json!({"show": "undos"})).unwrap();
+    let format = craft::i18n::Format::from_tag("ar-EG");
+    assert_eq!(bar.app().host.language_code(), "en");
+    let sample = super::status_bar::pointer_sample(&format);
+    assert!(sample.contains("٨٨٨٨٫٨٨"), "the reservation sample uses Arabic digits and decimal separator: {sample:?}");
+    let german_sample = super::status_bar::pointer_sample(&craft::i18n::Format::from_tag("de-DE"));
+    assert!(german_sample.contains("8888,88"), "the reservation sample uses the German decimal separator: {german_sample:?}");
+    let expected = {
+        let app = bar.app();
+        let history = &app.session.active().unwrap().history;
+        format!("Undos: {}  Redos: {}", format.integer(history.undo.len() as u64), format.integer(history.redo.len() as u64))
+    };
+    assert!(status_readout_frame(&mut bar).iter().any(|t| t.text == expected));
+
+    // Measure the localized sample as a real Text in the same fixture and type role.
+    let reference = format!("X: {sample} {}", unit.suffix());
+    let shown = reference.clone();
+    bar.draw(move |_, ui| {
+        use craft::ui::contract::{Show as _, ShowContainer as _};
+        use craft::ui::display::{Shade, Text};
+        use craft::ui::layout_components::Row;
+        use craft::ui::style::TypeRole;
+        Row::new().show(ui, |ui, _| {
+            Text::new(shown.clone()).role(TypeRole::Mono).shade(Shade::Muted).sample(shown.clone()).show(ui);
+        });
+    });
+    bar.settle();
+    let reference_width = bar.find(&reference).expect("localized sample is visible").rect.width();
+    assert!((reserved_x - reference_width).abs() <= 1.0, "Arabic X reserves {reserved_x} pt, its localized sample measures {reference_width} pt");
 }
 
 /// The status message stays where it is as the pointer enters the canvas and leaves it, and the coordinates show only
@@ -1345,20 +1478,28 @@ fn the_status_bar_info_field_shows_the_chosen_readout() {
     }
     assert!(status_readout_frame(&mut bar).iter().any(|t| t.text == untagged), "an unavailable profile: the working space");
 
+    // The date follows the host's region, independently of the English interface language.
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::{CalendarDate, DateFormat, DateStyle, DateTime, I18n, Region, TimeZone};
+    use std::sync::Arc;
+    let dates = DateFormat::new(&Region::from_tag("de-DE"));
+    let english_dates = DateFormat::new(&Region::from_tag("en-US"));
+    // English is a built-in source language, so this host needs no external language catalogs.
+    let (i18n, problems) = I18n::from_owned([], &[]);
+    assert!(problems.is_empty(), "{problems:?}");
+    i18n.set_dates(dates.clone());
+    bar.app().host =
+        Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).lang(craft::i18n::Lang::EN).build());
+    assert_eq!(bar.app().host.language_code(), "en");
     bar.app().run("view.statusBarShow", json!({"show": "dateTime"})).unwrap();
+    let now = || DateTime::from_system(std::time::SystemTime::now(), TimeZone::Local);
+    let before = dates.format(now(), DateStyle::DATE_TIME);
     let texts = status_readout_frame(&mut bar);
-    let is_date = |s: &str| {
-        let b = s.as_bytes();
-        b.len() == 16
-            && b.iter().enumerate().all(|(i, c)| match i {
-                4 | 7 => *c == b'-',
-                10 => *c == b' ',
-                13 => *c == b':',
-                _ => c.is_ascii_digit(),
-            })
-    };
-    assert!(texts.iter().any(|t| is_date(&t.text)), "a date and time: {texts:?}");
-    assert_eq!(super::date_time_label([2026, 3, 7, 9, 5, 59]), "2026-03-07 09:05");
+    let after = dates.format(now(), DateStyle::DATE_TIME);
+    assert!(texts.iter().any(|t| t.text == before || t.text == after), "a regional date and time: {texts:?}");
+    let sample = DateTime { date: CalendarDate::new(2026, 3, 7).unwrap(), hour: 9, minute: 5, second: 59 };
+    assert_eq!(super::date_time_label(&dates, sample), dates.format(sample, DateStyle::DATE_TIME));
+    assert_ne!(super::date_time_label(&dates, sample), super::date_time_label(&english_dates, sample), "date order and clock follow the region");
 
     // Without a document the field shows a dash, which can still be clicked.
     {
@@ -2550,6 +2691,54 @@ fn the_zoom_hint_follows_animated_zoom() {
     assert!(off.contains(" to zoom into an area") && !off.contains("Hold"), "{off}");
 }
 
+/// The Selection tool's hint names the Shift drag of the spacing handle while a selected Repeater shows its handles,
+/// and only then.
+#[test]
+fn the_selection_hint_names_the_spacing_handle_while_a_repeater_shows_it() {
+    let mut app = crate::VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
+    app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 150, "y": 0, "width": 10, "height": 10})).unwrap();
+    app.run("select.all", json!({})).unwrap();
+    app.select_tool("selection");
+    let mut bar = Shown::new(app, egui::vec2(1600.0, 300.0), super::hint_bar);
+    let gesture = format!("{} the spacing handle to change ", crate::keymap::chord_text("Shift+Drag"));
+    let named = |bar: &mut Shown| {
+        let hint = bar.settle().texts().into_iter().map(|t| t.text).collect::<String>();
+        hint.contains(&gesture)
+    };
+    assert!(!named(&mut bar), "two paths");
+    bar.app().run("object.repeater.make", json!({})).unwrap();
+    assert!(named(&mut bar), "a selected Repeater");
+    bar.app().ui.view.bounding_box = false;
+    assert!(!named(&mut bar), "the bounding box hidden");
+    bar.app().ui.view.bounding_box = true;
+    bar.app().ui.view.edges = false;
+    assert!(!named(&mut bar), "the edges hidden");
+    bar.app().ui.view.edges = true;
+    let home = crate::menus::home_key(&bar.app());
+    bar.app().ui.home = Some(home);
+    assert!(!named(&mut bar), "the Home screen");
+    bar.app().ui.home = None;
+    assert!(named(&mut bar), "back at the drawing");
+    bar.app().select_tool("directSelection");
+    assert!(!named(&mut bar), "a tool that does not show the handles");
+    bar.fixture.hold(egui::Modifiers::COMMAND);
+    bar.settle();
+    let held = crate::canvas::held_mods(bar.fixture.ctx());
+    assert_eq!(bar.app().session.shown_tool_id(&held), "selection", "Cmd lends the Selection tool");
+    assert!(!named(&mut bar), "the handles take no press with Cmd held");
+    bar.fixture.hold(egui::Modifiers::NONE);
+    bar.app().select_tool("selection");
+    bar.fixture.hold(egui::Modifiers::ALT);
+    assert!(!named(&mut bar), "the handles take no press with Alt held");
+    bar.fixture.hold(egui::Modifiers::SHIFT);
+    assert!(named(&mut bar), "Shift is the gesture's own key");
+    bar.fixture.hold(egui::Modifiers::NONE);
+    bar.app().run("object.repeater.options", json!({"fixedTileCount": true})).unwrap();
+    assert!(!named(&mut bar), "Fixed Tile Count on");
+}
+
 /// With no document the window's title names the app.
 #[test]
 fn window_title_with_no_document_is_the_app_name() {
@@ -3268,6 +3457,13 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     open(&mut bar);
     check(&bar, "Snap to Glyph", false);
     check(&bar, "Alignment Guides", true);
+    // Snap to Slices starts off; a click turns it on.
+    let slices = check(&bar, "Snap to Slices", false);
+    bar.click_on(&slices).settle();
+    assert!(bar.app().session.prefs.snap_to_slices);
+    dismiss(&mut bar);
+    open(&mut bar);
+    check(&bar, "Snap to Slices", true);
 }
 
 /// `window.control.dock {edge}` docks the Control bar to the top or the bottom of the window, or floats it, and the

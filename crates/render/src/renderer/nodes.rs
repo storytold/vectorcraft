@@ -518,6 +518,7 @@ impl Renderer {
         self.strokes.clear();
         self.moved_strokes.clear();
         self.char_strokes.clear();
+        self.effect_strokes.clear();
         self.type_edges.clear();
         self.stroke_slices.clear();
         self.moved_slices.clear();
@@ -719,7 +720,7 @@ impl Renderer {
             return true;
         }
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return true };
-        let Some(mask) = self.mask_values(&sub, m, r.w, r.h) else { return true };
+        let Some(mask) = self.object_mask_values(&sub, m, r.w, r.h) else { return true };
         let blends = self.object_composite(f, a).1 != vectorcraft_color::BlendMode::Normal || (!a.isolate && self.blends_through(a));
         self.group(ctx, f, Composite { mask: Some(mask), blends, bounds, ..Default::default() }, &mut |r, c, fr| {
             if force {
@@ -743,13 +744,15 @@ impl Renderer {
 
     /// The coverage of opacity mask `m` per output pixel (row-major): its art rendered offscreen,
     /// as luminance ([`mask_value`]).
-    pub(super) fn mask_values(&mut self, f: &Frame, m: &vectorcraft_doc::OpacityMask, w: u16, h: u16) -> Option<Vec<u8>> {
+    pub(crate) fn mask_values(&mut self, f: &Frame, m: &vectorcraft_doc::OpacityMask, w: u16, h: u16) -> Option<Vec<u8>> {
         if f.reject_patch() {
             return None;
         }
+        self.masks_drawn += 1;
         let mut mctx = f.offscreen_context(w, h);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
-        // and its luminance is that of its screen colours.
+        // shares no masks with it, and its luminance is that of its screen colours.
+        let shared_masks = std::mem::take(&mut self.shared_masks);
         let outer = (
             std::mem::take(&mut self.knockout),
             std::mem::take(&mut self.nested),
@@ -793,13 +796,16 @@ impl Renderer {
             editor_probe: None,
             ..*f
         };
+        self.mask_art_depth += 1;
         self.draw_kept_node(&mut mctx, &frame, &m.art);
+        self.mask_art_depth -= 1;
         let incomplete = self.image_left_out.unwrap_or(false)
             || crate::pattern::images_left_out() > pattern_images_left_out
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         let pm = self.finish(&mut mctx, self.raster);
         (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
+        self.shared_masks = shared_masks;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
@@ -934,6 +940,14 @@ impl Renderer {
             self.outline_type = false;
             return;
         }
+        // The inline graphics among them draw hollow, as they do in live type, with the type in
+        // their art filled.
+        if self.outline_type && n.extras().inline_art {
+            self.outline_type = false;
+            self.draw_layer_node(ctx, f, n);
+            self.outline_type = true;
+            return;
+        }
         self.draw_layer_node(ctx, f, n);
     }
 
@@ -992,16 +1006,9 @@ impl Renderer {
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || n.isolate || knockout) {
             let blends = self.blends_through(n);
-            let bounds = if blends { self.node_bounds(f.symbols, n) } else { None };
-            let comp = Composite {
-                blend,
-                editor_marks: f.editor_probe.is_some() && crate::proof::raster_can_hold_editor_marks(f, n),
-                opacity,
-                isolated: n.isolate,
-                blends,
-                bounds,
-                ..Default::default()
-            };
+            let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, n);
+            let bounds = if blends || editor_marks { self.node_bounds(f.symbols, n) } else { None };
+            let comp = Composite { blend, editor_marks, opacity, isolated: n.isolate, blends, bounds, ..Default::default() };
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_content(c, fr, n, knockout));
         } else {
             self.draw_content(ctx, f, n, knockout);
@@ -1073,11 +1080,10 @@ impl Renderer {
                 }
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
-                if let Some(clip) = children.first() {
-                    let (background, _, _) = self.clip_paint_of(clip);
-                    if let Some(background) = &background {
-                        self.draw_arc(ctx, f, background);
-                    }
+                let (background, fill, stroke) = children.first().map(|clip| self.clip_paint_of(clip)).unwrap_or_default();
+                let mut shared = self.shared_masks_of(ctx, f, [&background, &fill, &stroke].into_iter().flatten());
+                if let Some(background) = &background {
+                    self.draw_clip_part(ctx, f, background, &mut shared);
                 }
                 // Nothing to clip by hides the clipped art (as in the SVG and PDF output). A clip
                 // group doesn't isolate: blending inside it reaches the art below. The clipping
@@ -1085,8 +1091,6 @@ impl Renderer {
                 if let Some((clip, rest)) = children.split_first()
                     && let Some(region) = self.clip_of(clip)
                 {
-                    let (_, fill, stroke) = self.clip_paint_of(clip);
-
                     // An image inside its own frame painted straight into the clipping path, without
                     // a clip layer (envelopes cut distorted images into many such pieces).
                     if let ([image], None, None) = (rest, &fill, &stroke)
@@ -1106,12 +1110,12 @@ impl Renderer {
                     let comp = Composite { clip: Some((&region.0, region.1)), blends, bounds, ..Default::default() };
                     self.group(ctx, f, comp, &mut |r, c, fr| {
                         if let Some(fill) = &fill {
-                            r.draw_arc(c, fr, fill);
+                            r.draw_clip_part(c, fr, fill, &mut shared);
                         }
                         r.draw_children(c, fr, rest, knockout)
                     });
                     if let Some(stroke) = &stroke {
-                        self.draw_arc(ctx, f, stroke);
+                        self.draw_clip_part(ctx, f, stroke, &mut shared);
                     }
                 }
             }
@@ -1164,7 +1168,12 @@ impl Renderer {
                         Some(m) => self.sliced_art(f.doc, &sym.art, &m, *xf, n, &mut used),
                         None => {
                             let count = sym.art.count() as u64;
-                            vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count))
+                            let placed =
+                                vectorcraft_doc::charge_symbol_art(&mut used, count, || (self.placed_art(&sym.art, *xf, false, Some(n)), count));
+                            if placed.is_some() {
+                                self.note_symbols_admitted(count);
+                            }
+                            placed
                         }
                     };
                     self.symbol_nodes = used;
@@ -1176,7 +1185,7 @@ impl Renderer {
                         let frame = Frame { unseparated_art: source.as_ref().map(|art| art as &dyn crate::frame::SourceNodes), ..*f };
                         self.draw_placed_art(ctx, &frame, &art, kept);
                     } else {
-                        self.rasterize_band = self.rasterize_band.map(|_| crate::RasterizeBand::WorkDenied);
+                        self.note_symbol_left_out();
                     }
                 }
             }
@@ -1572,40 +1581,50 @@ impl Renderer {
     /// object opacity without its opacity mask, or as drawn when its opacity and mask define the
     /// knockout shape), then adds itself: it composites against the group's backdrop instead of
     /// over the elements below it (the art below the group when the group is non-isolated and
-    /// drawn over a copy of it, see [`Self::group`] and [`Self::knockout_over`]).
+    /// drawn over a copy of it, see [`Self::group`] and [`Self::knockout_over`]). An element that may
+    /// draw nested knockout groups is drawn once after [`group::MAX_KNOCKOUT_PASSES`] enclosing
+    /// elements drawn in passes ([`Self::knockout_once`]).
     pub(crate) fn draw_knockout(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>]) {
         if f.reject_patch() {
             return;
         }
         let backdrop = self.backdrop.take();
-        // Apply frame exclusions before neutral containers disappear during flattening.
-        fn elements<'a>(f: &Frame, children: &'a [Arc<Node>], out: &mut Vec<&'a Arc<Node>>) {
+        // Apply frame exclusions before neutral containers disappear during flattening. Visit the
+        // elements directly in paint order, without collecting a second list for each draw.
+        fn elements(f: &Frame, children: &[Arc<Node>], draw: &mut impl FnMut(&Arc<Node>)) {
             for c in children.iter().filter(|c| !crate::node_checks::left_out(f.opts, f.doc, c)) {
                 match c.children() {
-                    Some(ch) if c.passes_knockout_through() => elements(f, ch, out),
-                    _ => out.push(c),
+                    Some(ch) if c.passes_knockout_through() => elements(f, ch, draw),
+                    _ => draw(c),
                 }
             }
         }
-        let mut visible = Vec::with_capacity(children.len());
-        elements(f, children, &mut visible);
-        for c in visible {
+        elements(f, children, &mut |c| {
             if self.skipped(f, c) {
-                continue;
+                return;
             }
             // Hard-edge coverage is binary, so an opaque fill replaces its knockout shape exactly.
             // This also serves supersampled exports. Analytical AA keeps the erase/add passes:
             // their intermediate rounding can differ from source-over at partially covered edges.
             if f.opts.anti_alias == crate::AntiAlias::None && crate::node_checks::opaque_knockout_fill(c) {
                 self.draw_arc(ctx, f, c);
-                continue;
+                return;
             }
+            // Each pass draws the element, and so every knockout group in it, again. Elements
+            // drawing only plain leaves, type and effects included, cannot multiply the work of
+            // nested groups, and a piece of a mesh-warped image is erased by its outline.
+            let nests = !crate::node_checks::draws_only_leaves(c) && c.knockout_outline().is_none();
+            if nests && self.knockout_passes >= group::MAX_KNOCKOUT_PASSES {
+                return self.knockout_once(ctx, f, c, backdrop.as_ref());
+            }
+            self.knockout_passes += u32::from(nests);
             self.knockout_pass(ctx, f, c, Compose::DestOut);
             match &backdrop {
                 Some(b) => self.knockout_over(ctx, f, c, b),
                 None => self.knockout_pass(ctx, f, c, Compose::Plus),
             }
-        }
+            self.knockout_passes -= u32::from(nests);
+        });
         self.backdrop = backdrop;
     }
 

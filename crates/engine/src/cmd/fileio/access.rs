@@ -97,6 +97,15 @@ pub(crate) fn naming_as(e: EngineError, path: &str, name: &str) -> EngineError {
     }
 }
 
+/// [`naming_in_error`] for `real`, the real path of an open file that the read check refused
+/// ([`crate::file_access::check_read_real`]): the message names it by its file name, or as
+/// [`UNNAMED`] when that is not valid text, without looking the path up again.
+#[cfg(any(unix, windows))]
+pub(crate) fn naming_refused(e: EngineError, real: &std::path::Path) -> EngineError {
+    let name = real.file_name().and_then(|n| n.to_str()).unwrap_or(UNNAMED);
+    naming_as(e, &real.display().to_string(), name)
+}
+
 /// `msg` with `path` given as `name` where it begins a path the message is about: at the start of
 /// `msg` (`<path>: <reason>`), after a `: ` (`... outside the write root <root>: <path>`) or after
 /// `cannot resolve `, followed by the end, a separator, a `:` or a space. A root the message names
@@ -1163,6 +1172,35 @@ mod tests {
         assert!(confine(roots.as_ref(), || crate::file_access::check_write_unrecorded(&real.to_string_lossy())).is_ok(), "looked up, it passes");
         let checked = confine(roots.as_ref(), || crate::file_access::check_write_real(&real));
         assert!(checked.is_err_and(|e| e.contains("outside the write root")));
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A refused real path is named by its file name without looking it up again: also when the path,
+    /// looked up now, leads into the read root through a link put in place of a folder on it. A name
+    /// that is not valid text is named as [`UNNAMED`].
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_real_path_is_named_by_its_name_without_looking_it_up_again() {
+        use std::os::unix::ffi::OsStrExt;
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap().join(format!("vc-access-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, out) = (base.join("root"), base.join("out"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::os::unix::fs::symlink(&root, out.join("x")).unwrap();
+        let roots = AutomationRoots::new(&[root.as_path()], &[]).unwrap();
+        let named = |real: &std::path::Path| {
+            confine(roots.as_ref(), || {
+                let refused = crate::file_access::check_read_real(real).unwrap_err();
+                naming_refused(EngineError::Other(refused), real).to_string()
+            })
+        };
+        let real = out.join("x").join("doc.wasm");
+        assert!(confine(roots.as_ref(), || shown(&real.to_string_lossy())), "looked up, it is inside the root");
+        let shown_root = crate::cmd::findfiles::plain(std::fs::canonicalize(&root).unwrap()).display().to_string();
+        assert_eq!(named(&real), format!("automation path rejected: outside the read root {shown_root}: doc.wasm"));
+        let lossy = out.join(std::ffi::OsStr::from_bytes(b"bad\xff.wasm"));
+        assert_eq!(named(&lossy), format!("automation path rejected: outside the read root {shown_root}: {UNNAMED}"));
         let _ = std::fs::remove_dir_all(base);
     }
 

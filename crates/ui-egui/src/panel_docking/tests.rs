@@ -13,6 +13,7 @@ use crate::tests_synthetic::key_frame;
 mod appearance_flyout;
 mod color_flyout;
 mod font_menu;
+mod layers_locate;
 mod stop_popover;
 mod tool_rail;
 mod typing_focus;
@@ -256,6 +257,7 @@ fn the_default_layout_is_the_canvas_beside_the_main_column_and_the_icon_column()
     let properties = h.tab("properties").expect("the main column's tabs are drawn");
     let swatches = h.icon("swatches").expect("the icon column is drawn");
     assert!(swatches.right() <= properties.left(), "the icon column is inside the main column");
+    assert!(h.icon("attributes").is_some_and(|rect| rect.is_positive()), "Attributes is visible in the default icon column");
     // The canvas takes the rest and gets the pointer: the Rectangle tool draws on it.
     let canvas = h.canvas();
     assert!(canvas.right() <= swatches.left() + 1.0 && canvas.width() > 800.0);
@@ -803,6 +805,53 @@ fn window_menu_panels_without_a_place_open_in_their_icon_group_or_float() {
     assert!(h.tab("openType").is_some());
 }
 
+/// A tool rail with no place to go back to docks in a column of its own at the start edge, one step wide: a strip that
+/// was never open, one closed beside a toolbar that is gone since, whichever way it is shown again, one that floats and
+/// was never docked, and one in a window with no other docked panel.
+#[test]
+fn a_tool_rail_without_a_place_docks_in_a_column_of_its_own() {
+    let mut h = Harness::new();
+    let strip = crate::toolbar::strip_id(&crate::toolbar::Owner::Tools, "rectangle");
+    let alone = |h: &Harness| {
+        let layout = h.layout();
+        let (slot, column) = column_of(&layout, &strip).expect("the strip is open");
+        assert_eq!(column.panels().collect::<Vec<_>>(), [&strip]);
+        assert_eq!((slot.map(|(edge, _)| edge), column.steps), (Some(DockEdge::Start), Some(1)));
+    };
+    h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+    alone(&h);
+    for dock in [true, false] {
+        h.app.run("window.panel.close", json!({"panel": strip})).unwrap();
+        let ws = &h.app.ui.dock_workspace;
+        let mut hidden = ws.hidden().to_vec();
+        let (_, place) = hidden.iter_mut().find(|(panel, _)| *panel == strip).expect("the strip's place is recorded");
+        place.anchor = Some("toolbar:99".into());
+        let next = Workspace::from_parts(ws.layout().clone(), hidden, ws.floated().to_vec());
+        Arc::make_mut(&mut h.app.ui.dock_workspace).replace(next);
+        if dock {
+            h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+        } else {
+            reveal_panel(&mut h.app, &strip).unwrap();
+        }
+        alone(&h);
+    }
+    for group in [false, true] {
+        let mut h = Harness::new();
+        h.app.run("window.floatTools", json!({"tool": "rectangle", "floating": true})).unwrap();
+        assert!(floating_window(&h.layout(), &strip).is_some());
+        h.app.run("window.panel.dock", json!({"panel": strip, "group": group})).unwrap();
+        alone(&h);
+    }
+    let mut h = Harness::new();
+    let layout = h.layout();
+    for panel in layout.panels().into_iter().filter(|panel| *panel != CANVAS) {
+        h.app.run("window.panel.close", json!({"panel": panel})).unwrap();
+    }
+    assert_eq!(h.layout().panels(), [CANVAS]);
+    h.app.run("window.panel.dock", json!({"panel": strip})).unwrap();
+    alone(&h);
+}
+
 /// The rect and the clip rect of the first text painted in the last frame that `matches`.
 fn painted_text(h: &Harness, matches: impl Fn(&str) -> bool) -> Option<(Rect, Rect)> {
     crate::tests_labels::painted_shapes(&h.shapes).into_iter().find_map(|(shape, transform, clip)| match shape {
@@ -855,7 +904,7 @@ fn front_of_group(layout: &Layout<String>, panel: &str) -> Option<String> {
 fn a_panel_that_opens_floating_leaves_the_docked_tabs_as_they_were() {
     let mut h = Harness::new();
     assert_eq!(front_of_group(&h.layout(), "properties").as_deref(), Some("properties"));
-    for panel in ["openType", "docInfo", "attributes", "imageTrace"] {
+    for panel in ["openType", "docInfo", "imageTrace"] {
         h.app.run("window.panel", json!({"panel": panel})).unwrap();
         h.frame(vec![]);
         let layout = h.layout();
@@ -2397,6 +2446,25 @@ fn a_group_dragged_out_of_the_icon_column_floats_expanded_and_its_tabs_switch() 
     }
 }
 
+#[test]
+fn the_window_menu_opens_attributes_in_its_default_icon_group() {
+    let mut h = Harness::new();
+    h.app.run("window.panel", json!({"panel": "attributes"})).unwrap();
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("attributes"), "the command activates the requested tab");
+    h.frames(2);
+    let layout = h.layout();
+    assert_eq!(flyout_tab(&layout, "appearance").as_deref(), Some("attributes"));
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("attributes"));
+    assert!(floating_window(&layout, "attributes").is_none());
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert_eq!(flyout_tab(&h.layout(), "appearance").as_deref(), Some("graphicStyles"));
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("graphicStyles"));
+    h.app.run("window.panel", json!({"panel": "graphicStyles"})).unwrap();
+    h.frames(2);
+    assert!(h.app.ui.open_panel.is_none(), "the same Window menu command still closes the flyout");
+}
+
 /// A click on a tab of an icon column's open flyout (Appearance's Graphic Styles) shows that panel: the flyout draws
 /// the panel its open binding names, so the binding follows the pick.
 #[test]
@@ -2688,6 +2756,10 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
             let body = rect.height() - sizes.strip;
             assert!(body >= LIST_PANEL_MIN_HEIGHT - 0.5, "{:?} keeps {body} pt below its tabs, under {LIST_PANEL_MIN_HEIGHT} pt", group.panels);
         }
+        if group.panels.iter().any(|panel| panel == "glyphs") {
+            let body = rect.height() - sizes.strip;
+            assert!(body >= GLYPHS_MIN_HEIGHT - 0.5, "the Glyphs group keeps {body} pt below its tabs");
+        }
     }
     // A panel outside the list groups still fits a shorter cell.
     let compact = Column::new(vec![Group::new(vec!["transform".to_owned()], 0)]);
@@ -2695,6 +2767,16 @@ fn the_expanded_icon_column_keeps_room_for_each_list_panel() {
     let room = cell.with_max_y(cell.max.y.max(stacked_height(&compact, &spec, &sizes) + sizes.bar));
     let rect = group_rects(&compact, &spec, room, ColumnBar::Own, &sizes).into_iter().next().unwrap();
     assert!(rect.height() - sizes.strip < LIST_PANEL_MIN_HEIGHT, "a non-list panel can keep its compact body");
+}
+
+#[test]
+fn the_glyphs_flyout_has_room_for_the_grid() {
+    let mut h = Harness::new();
+    h.app.run("text.create", json!({"x": 10, "y": 40, "text": "A", "font": "Source Sans 3"})).unwrap();
+    h.app.ui.open_panel = Some("glyphs".into());
+    h.frames(8);
+    let grid = h.named("Glyphs", egui::accesskit::Role::ListBox).expect("the glyph grid is shown");
+    assert!(grid.height() >= 32.0, "the glyph grid has at least a row of space: {grid:?}");
 }
 
 thread_local! {

@@ -138,11 +138,10 @@ fn swatch_index(list: &[&Swatch], fill: &Paint, last: Option<usize>) -> Option<u
     last.filter(|&i| list.get(i).is_some_and(|s| is_swatch(s, fill))).or_else(|| list.iter().position(|s| is_swatch(s, fill)))
 }
 
-/// The index of the swatch of `list` after (`forward`) or before the one `fill` is (see
-/// [`swatch_index`]), wrapping around; the first or the last one when `fill` is none of them.
-fn step_swatch(list: &[&Swatch], fill: &Paint, last: Option<usize>, forward: bool) -> Option<usize> {
-    let n = list.len();
-    match (swatch_index(list, fill, last), forward) {
+/// The index after (`forward`) or before the current swatch (see [`swatch_index`]), wrapping
+/// around a list of `n` swatches; the first or last one when there is no current match.
+fn step_swatch(n: usize, current: Option<usize>, forward: bool) -> Option<usize> {
+    match (current, forward) {
         (Some(i), true) => Some((i + 1) % n),
         (Some(i), false) => Some((i + n - 1) % n),
         (None, true) => (n > 0).then_some(0),
@@ -159,7 +158,7 @@ fn plain(mods: Mods) -> bool {
 /// index in [`color_swatches`] (see [`step_swatch`]); None when the document has no color swatch.
 fn pick_swatch(doc: &Document, paint: &Paint, last: Option<usize>, forward: bool) -> Option<(usize, String)> {
     let list = color_swatches(doc);
-    step_swatch(&list, paint, last, forward).and_then(|i| Some((i, list.get(i)?.name.clone())))
+    step_swatch(list.len(), swatch_index(&list, paint, last), forward).and_then(|i| Some((i, list.get(i)?.name.clone())))
 }
 
 /// The cursor swatch preview for the current `paint` with the pointer at `at`: the swatch before
@@ -172,8 +171,9 @@ fn swatch_chips(cx: &ToolContext, at: Point, paint: &Paint, last: Option<usize>,
         Paint::Solid { color, .. } => Some(color.to_rgba8(1.0)),
         _ => None,
     };
-    let beside = !matched_only || swatch_index(&list, paint, last).is_some();
-    let chip = |forward| beside.then(|| step_swatch(&list, paint, last, forward)).flatten().and_then(|i| rgba(&list.get(i)?.paint));
+    let current = swatch_index(&list, paint, last);
+    let beside = !matched_only || current.is_some();
+    let chip = |forward| beside.then(|| step_swatch(list.len(), current, forward)).flatten().and_then(|i| rgba(&list.get(i)?.paint));
     let (before, after) = (chip(false), chip(true));
     let y = at.y - cx.tol(22.0);
     [(before, -16.0, false), (rgba(paint), 0.0, true), (after, 16.0, false)]
@@ -677,14 +677,15 @@ impl Tool for ShapeBuilderTool {
                 }
                 self.stroke = None;
                 let roots = sorted_roots(cx.doc, &cx.selection.objects);
-                let points = split.map_or(points, |q| vec![q]);
-                let pts: Vec<Value> = points.iter().map(|q| json!([q.x, q.y])).collect();
-                let mut params = json!({ "ids": json_ids(&roots), "points": pts, "erase": erase, "gap": self.gap() });
+                let mut params = json!({ "ids": json_ids(&roots), "points": null, "erase": erase, "gap": self.gap() });
                 if let Some((a, b)) = marquee
                     && let Some(o) = params.as_object_mut()
                 {
                     o.remove("points");
                     o.insert("rect".into(), json!([a.x, a.y, b.x - a.x, b.y - a.y]));
+                } else {
+                    let points = split.map_or(points, |q| vec![q]);
+                    params["points"] = Value::Array(points.iter().map(|q| json!([q.x, q.y])).collect());
                 }
                 if let Some(t) = Self::line_tol(cx, erase) {
                     params["tolerance"] = json!(t);

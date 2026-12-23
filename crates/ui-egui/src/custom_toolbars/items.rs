@@ -16,7 +16,7 @@ use craft::menu::{Item, LayoutOptions, Menu, MenuBar, Node, Target, layout};
 use craft::ui::menu::HelpEntry;
 use serde_json::{Value, json};
 
-use super::icons::ICONS;
+use super::icons::{ICONS, slot_icon};
 use crate::VectorcraftApp;
 use crate::i18n::{Lang, LangExt as _};
 use crate::icons::ToolIcons;
@@ -189,6 +189,23 @@ pub(crate) fn current_id(id: &str) -> String {
     found.unwrap_or_else(|| id.to_string())
 }
 
+/// Whether `id` is an engine command a toolbar held before and holds no more: Select Slices and
+/// Highlight Variable, which without params clear the choice their names say they make.
+pub(super) fn retired(id: &str) -> bool {
+    ["object.slice.select", "variable.highlight"].contains(&id)
+}
+
+/// The id of the button saved as `id`: that of the command that asks for the values of a command a
+/// click can't run without them ([`shortcut_editor::stand_in`]), when a toolbar can hold that
+/// command, and [`current_id`] for any other. A Save Swatch Library… button saved as
+/// `swatch.library.save` opens the Save Swatch Library dialog.
+pub(crate) fn saved_id(id: &str) -> String {
+    shortcut_editor::stand_in(id)
+        .map(|c| current_id(&crate::keymap::entry_key(&c)))
+        .filter(|stand_in| can_hold(stand_in))
+        .unwrap_or_else(|| current_id(id))
+}
+
 /// The shortcut the menu bar's row of the button `id` shows, or the one of a command with no row.
 pub(crate) fn shortcut(app: &VectorcraftApp, id: &str) -> Option<Chord> {
     match menu_bar_items().find(id) {
@@ -285,14 +302,15 @@ pub(crate) fn button_text(id: &str, listed: Option<ButtonText>) -> Option<Button
     }
 }
 
-/// The icon of the button for `id`: its entry in [`ICONS`], a panel's own, the tool's that a menu
+/// The icon of the button for `id`: a panel's own, its entry in [`ICONS`], its numbered family's
+/// ([`super::icons::SLOT_ICONS`]), an Object › Align item's, the tool's that a menu
 /// item chooses, or the catalog's ([`crate::panels::command_icon`]). None for a command with no
 /// icon yet, whose button shows its label.
 pub(crate) fn icon(id: &str, tools: ToolIcons) -> Option<&'static str> {
     if let Some(panel) = id.strip_prefix("panel:") {
         return crate::state::rail_panel(panel).map(|(_, _, icon)| icon);
     }
-    if let Some((_, icon)) = ICONS.iter().find(|(command, _)| *command == id) {
+    if let Some(icon) = ICONS.iter().find(|(command, _)| *command == id).map(|(_, icon)| *icon).or_else(|| slot_icon(id)) {
         return Some(icon);
     }
     align_icon(id).or_else(|| tool_icon(id, tools)).or_else(|| crate::panels::command_icon(id, tools))

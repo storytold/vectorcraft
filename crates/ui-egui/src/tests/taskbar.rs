@@ -191,6 +191,7 @@ pub(crate) fn on_canvas<R>(app: &mut VectorcraftApp, f: impl FnOnce(&mut Rig) ->
         app,
         CANVAS_ROOM,
         |app, ui| {
+            crate::addons::select::link_status::refresh(app, ui.input(|input| input.time));
             canvas::show(app, ui);
         },
         f,

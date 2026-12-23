@@ -48,6 +48,7 @@ use craft::ui::text::{NumberField, NumberOutput};
 use egui::{Rect, Ui};
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Paint};
+use vectorcraft_doc::inks::shown_paint;
 use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, Node, NodeId};
 
 use super::color::{indicator_paint, printable_paint};
@@ -1169,6 +1170,8 @@ fn effect_editor<'r>(
     let free_distort = e.id == crate::dialogs::free_distort::FREE_DISTORT;
     let params = editor_rows(app, e, &values);
     let fields = fields_of(&params, &values);
+    // An effect's colors print: over a CMYK document its color rows draw the nearest printable color.
+    let cmyk = crate::panels::color::cmyk_document(app);
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
     let id = e.id.clone();
@@ -1188,7 +1191,7 @@ fn effect_editor<'r>(
             Text::new(tl!("No options")).shade(Shade::Muted).show(ui);
             return;
         }
-        let out = ParamRows::new(name, &params, Bind::given(fields.clone())).show(ui);
+        let out = crate::panels::color::printed_rows(ParamRows::new(name, &params, Bind::given(fields.clone())), cmyk).show(ui);
         for event in out.events.iter() {
             let (EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) = event else { continue };
             let (changed, style) = editor_edit(&id, &params, &fields, after);
@@ -1781,7 +1784,7 @@ fn doc_swatches(doc: &Document) -> impl Iterator<Item = (&String, &Paint)> {
 
 /// The document's swatches (its own, then its groups') as chips, with `current` (the swatch the target's paint comes
 /// from) chosen and revealed when `reveal` requests it; a pick paints `target`. Each chip shows its paint as
-/// [`printable_paint`] gives it. Whether a swatch was picked.
+/// [`shown_paint`] and [`printable_paint`] give it. Whether a swatch was picked.
 fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current: Option<&str>, reveal: bool) -> bool {
     // The source borrows the document until it drops, before the pick runs its command.
     let (name, none) = {
@@ -1790,11 +1793,12 @@ fn swatch_picker(app: &mut VectorcraftApp, ui: &mut Ui, target: Painted, current
             let cmyk = s.doc.color_mode == ColorMode::Cmyk;
             doc_swatches(s.doc)
                 .map(|(name, paint)| {
-                    let face = paint_preview::rect_face(&printable_paint(cmyk, paint));
+                    let face = paint_preview::rect_face(&printable_paint(cmyk, &shown_paint(s.doc, paint)));
                     PresetRow::item(name.clone(), name.clone(), 0).preview_face(ThumbAspect::SQUARE, face)
                 })
                 .collect()
-        });
+        })
+        .can_rename(|_, _| false);
         let source = PresetSource::new(DocSwatches { uid: st.uid, revision: st.revision, doc: &st.doc }, fns);
         let chosen = current.map(str::to_owned).map_or_else(Selection::default, Selection::single);
         let mut browser = PresetBrowser::new(tl!("Swatches"), Bind::given(PresetState::default()), &source)

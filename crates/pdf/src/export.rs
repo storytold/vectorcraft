@@ -30,6 +30,7 @@ use crate::output::ColorOut;
 use crate::surface::Surface;
 use crate::{Compatibility, ExportReport, PdfError, PdfOptions, Standard};
 
+mod clip;
 mod entry;
 mod exporter;
 mod images;
@@ -37,6 +38,7 @@ mod links;
 mod nodes;
 mod paint;
 mod text;
+mod transparency;
 mod writer;
 
 pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
@@ -46,7 +48,7 @@ use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
 use images::png_16_bit;
 #[cfg(test)]
-pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
 #[cfg(test)]
 pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
@@ -71,6 +73,9 @@ pub(crate) struct Exporter<'a> {
     images: HashMap<String, Option<Image>>,
     /// `Some` while opacity mask art is written: whether an image in it was left out.
     image_left_out: Option<bool>,
+    /// While a part a clipping path paints is drawn: the opacity masks its parts share
+    /// ([`vectorcraft_doc::OpacityMask::shared_by`]). Empty while mask art is drawn.
+    shared_masks: nodes::SharedMasks,
     /// While the pieces of a distorted image whose opacity mask is its own pixel grid are written:
     /// its image key, the image written with the mask as its alpha, which each piece draws, and that
     /// alpha.
@@ -91,6 +96,8 @@ pub(crate) struct Exporter<'a> {
     knockout: bool,
     /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    /// Spot colors written with an RGB alternate ([`crate::rgb_spot`]).
+    rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
     /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
@@ -108,8 +115,12 @@ pub(crate) struct Exporter<'a> {
     pub non_printing: bool,
     /// How colours are separated into CMYK (the colour settings' intent unless print sets one).
     pub intent: vectorcraft_color::cms::Intent,
-    /// Whether a layer shows transparency (found out on the first page that asks).
-    transparent: Option<bool>,
+    /// Whether each image looked at for [`Self::shows_transparency`] has see-through pixels, by the
+    /// address of its bytes, which the kept image holds, and whether it is written at 16 bits.
+    see_through: HashMap<(usize, bool), (vectorcraft_doc::ImageBlob, bool)>,
+    /// Whether each image looked at for [`Self::clipped_in_parts`] is opaque, by the address of its
+    /// bytes, which the kept image holds.
+    opaque_images: HashMap<usize, (vectorcraft_doc::ImageBlob, bool)>,
     /// How colours are written (the Output settings; print writes them as they are).
     pub out: Arc<ColorOut>,
     /// Colours are converted to the destination (printer's marks aren't).
@@ -131,6 +142,10 @@ pub(crate) struct Exporter<'a> {
     /// The paper of the page being drawn, in its drawing space: the box of each layer's form
     /// covers it ([`crate::forms::layer_form`]).
     paper: Rect,
+    /// The size in points of a unit of the page being drawn ([`writer::Sheet::unit`]).
+    page_unit: f64,
+    /// The height of the page being drawn, in its units.
+    page_height: f64,
     /// Overprinting fills and strokes are drawn as forms marked to overprint.
     pub overprint: bool,
     /// Overprinting characters' fills and strokes are drawn with Darken, as a separation's plate
@@ -144,6 +159,10 @@ pub(crate) struct Exporter<'a> {
     /// Characters with neither fill nor stroke, or whose fill is drawn as art (outlines filled
     /// with an image or pattern), were written as text in forms marked invisible.
     pub invisible: bool,
+    /// Whether type objects are marked for the structure tree ([`crate::tags`]).
+    pub tagging: crate::tags::Tagging,
+    /// The type objects marked so far.
+    pub tags: Vec<crate::tags::Tag>,
     /// Inline graphics being drawn inside inline graphics (text in a symbol shown inline in
     /// text…): deeper ones are left out.
     inline_depth: u32,
@@ -164,7 +183,11 @@ pub(crate) struct Exporter<'a> {
     /// Whether a knockout mask is being drawn: [`Self::symbol_nodes`] then counts
     /// [`Self::mask_symbol_nodes`].
     in_knockout_mask: bool,
-    /// Whether a knockout mask left out symbol art because the objects its copies may hold ran out.
+    /// Objects the masks of the knockout group being drawn hold, those of the knockout groups
+    /// inside the art they draw included.
+    mask_objects: usize,
+    /// Whether a knockout mask left out symbol art, or drew a knockout group without its masks,
+    /// because the objects its copies may hold ran out.
     mask_art_left_out: bool,
 }
 

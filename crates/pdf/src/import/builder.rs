@@ -1,3 +1,4 @@
+use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
     CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES, TOO_MANY_OBJECTS,
@@ -14,7 +15,7 @@ use super::{
     Upright, Walked, clipped, contains, fold_stop_opacity, function_paint, gradient_shape, is_rectangle, luminance, mask_spec, shading_gradient,
 };
 use crate::import_fonts::program_facts;
-use vectorcraft_text::{FileFontInfo, FileGlyph};
+use vectorcraft_text::FileFontInfo;
 
 /// The most lines of type kept for a text-showing operator's stroke pass ([`Builder::park_text`]):
 /// beyond them the oldest is finished, and strokes over its glyphs come in as type of their own.
@@ -424,7 +425,7 @@ impl<'p> Builder<'p> {
                 }
             }
             FrameKind::Group { opacity, blend, mask, isolate, knockout } => {
-                let children = f.children;
+                let mut children = f.children;
                 // A constant alpha mask is opacity (of a group that isn't isolated).
                 let (opacity, mask) = match mask.as_deref() {
                     Some(MaskSpec::Opacity(a)) => (opacity * a, None),
@@ -435,6 +436,9 @@ impl<'p> Builder<'p> {
                 // objects.
                 let isolate = isolate && (Node::children_blend(&children, &mut |c| c.blends_through()) || children_overprint(&children));
                 let knockout = knockout && children.len() > 1;
+                if knockout {
+                    children.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
+                }
                 let plain = opacity >= 0.999 && blend == BlendMode::Normal && mask.is_none() && !isolate && !knockout;
                 if children.is_empty() {
                     None
@@ -808,8 +812,7 @@ impl<'p> Builder<'p> {
             if let Some((line, glyphs)) = target
                 && line.stroke_filled_at(index, h.stroke, h.overprint)
             {
-                // Upright glyphs aren't kept as outlines (nor are those filled only): a vertical
-                // line that came in as its outlines would lose the ones filled only.
+                // Its outline goes with the line's, in case the line comes in as outlines.
                 glyphs.extend(h.glyph);
             }
         }
@@ -819,14 +822,23 @@ impl<'p> Builder<'p> {
     /// it was kept as them ([`Self::end_text`]).
     fn end_line(&mut self, mut line: TextLine, glyphs: Vec<GlyphRun>) -> bool {
         let held = std::mem::take(&mut line.held);
-        let (line_conflict, line_type3) = (line.file_conflict, line.has_type3);
+        // A line ending inside a span whose replacement names characters its glyphs haven't drawn
+        // (a path in the span, or its next glyph on another line, ends it) shows them though the
+        // file doesn't draw them here (#13142).
+        let line_file_font = line.file_font;
+        let line_conflict = line.file_conflict || (line_file_font && self.actual.undrawn());
+        let line_type3 = line.has_type3;
+        let can_outline = !glyphs.is_empty() && !line_type3;
         // Type the file names itself (ActualText) is in reading order as it stands.
-        let checked = !glyphs.is_empty() && line.mapped() && !line.has_type3;
+        let checked = can_outline && line.mapped();
         let mut outlined = false;
+        // A line with a glyph the file's font can't keep (another glyph for the same character)
+        // is kept as outlines too, so each glyph draws as the file does. That holds for a line
+        // whose painted glyphs are all blank too (a space under ActualText naming a letter): its
+        // outlines draw nothing, as the file does, where its type would draw the letter.
+        let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
+        let conflict = line_conflict && (can_outline || blank);
         if let Some((t, opacity, facts)) = line.finish() {
-            // A line with a glyph the file's font can't keep (another glyph for the same character)
-            // is kept as outlines too, so each glyph draws as the file does.
-            let conflict = line_conflict && !glyphs.is_empty() && !line_type3;
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
                 Some(CONFLICTING_GLYPHS_NOTE)
@@ -835,44 +847,18 @@ impl<'p> Builder<'p> {
             };
             if let Some(note) = note {
                 outlined = true;
-                if self.mask.is_some() {
-                    self.flush_glyphs();
-                    self.flush_masked();
-                }
-                for g in glyphs {
-                    // Glyphs the file fills one by one composite where they overlap: only opaque
-                    // ones, drawn alike down to the stroke, and not under a soft mask (which
-                    // would be applied once to all of them), share a path.
-                    let same = g.opacity >= 0.999
-                        && self.mask.is_none()
-                        && self.glyphs.as_ref().is_some_and(|r| {
-                            r.paint == g.paint
-                                && r.opacity == g.opacity
-                                && r.overprint == g.overprint
-                                && same_stroke(r.stroke.as_ref(), g.stroke.as_ref())
-                                && (r.scale - g.scale).abs() < 1e-9
-                        });
-                    match &mut self.glyphs {
-                        Some(r) if same => r.path.extend(g.path.iter()),
-                        _ => {
-                            self.flush_glyphs();
-                            self.glyphs = Some(g);
-                        }
-                    }
-                    // Under a soft mask each glyph is masked on its own: the art queued for the
-                    // mask is drained at each glyph, or one group of them all takes it once.
-                    if self.mask.is_some() {
-                        self.flush_glyphs();
-                        self.flush_masked();
-                    }
-                }
-                self.warn(note);
+                self.outline_line(glyphs, note);
             } else {
                 let mut n = Node::new(self.id(), NodeKind::Text(Box::new(t)));
                 n.opacity = opacity;
                 self.lines.insert(n.id, facts);
                 self.push_node(n);
             }
+        } else if can_outline && (line_conflict || line_file_font) {
+            // No text of its own: in a kept font, the rest of a span whose replacement went to an
+            // earlier line (#13142). Type can't draw its glyphs, so they come in as outlines.
+            outlined = true;
+            self.outline_line(glyphs, CONFLICTING_GLYPHS_NOTE);
         }
         if outlined && !held.is_empty() {
             self.flush_glyphs();
@@ -882,6 +868,42 @@ impl<'p> Builder<'p> {
             self.push_node(n);
         }
         outlined
+    }
+
+    /// Emit the line's kept glyph outlines as paths and add `note` to the warnings.
+    fn outline_line(&mut self, glyphs: Vec<GlyphRun>, note: &str) {
+        if self.mask.is_some() {
+            self.flush_glyphs();
+            self.flush_masked();
+        }
+        for g in glyphs {
+            // Glyphs the file fills one by one composite where they overlap: only opaque
+            // ones, drawn alike down to the stroke, and not under a soft mask (which
+            // would be applied once to all of them), share a path.
+            let same = g.opacity >= 0.999
+                && self.mask.is_none()
+                && self.glyphs.as_ref().is_some_and(|r| {
+                    r.paint == g.paint
+                        && r.opacity == g.opacity
+                        && r.overprint == g.overprint
+                        && same_stroke(r.stroke.as_ref(), g.stroke.as_ref())
+                        && (r.scale - g.scale).abs() < 1e-9
+                });
+            match &mut self.glyphs {
+                Some(r) if same => r.path.extend(g.path.iter()),
+                _ => {
+                    self.flush_glyphs();
+                    self.glyphs = Some(g);
+                }
+            }
+            // Under a soft mask each glyph is masked on its own: the art queued for the
+            // mask is drained at each glyph, or one group of them all takes it once.
+            if self.mask.is_some() {
+                self.flush_glyphs();
+                self.flush_masked();
+            }
+        }
+        self.warn(note);
     }
 
     /// A stroke of the outline of the glyph just drawn, in the glyph's own paint, while every glyph
@@ -1373,7 +1395,7 @@ impl<'p> Builder<'p> {
     /// Glyph `o` of the open line of type, placed by `m` and drawn with `drawn` (its paint, and its
     /// stroke when it is stroked), as the outline it is kept as if the line is
     /// ([`Self::end_text`]). Nothing for a glyph that shows nothing.
-    fn keep_glyph(
+    pub(super) fn keep_glyph(
         &mut self,
         o: &craft::pdf::interpret::font::OutlineGlyph,
         m: Affine,
@@ -1631,7 +1653,7 @@ impl<'p> Builder<'p> {
             stroke,
         };
         if authored {
-            return self.actual_glyph(o, m, at, look, opacity);
+            return self.actual_glyph(o, m, at, look, opacity, ActualGlyph { own: &text, drawn, scale, overprint, upright });
         }
         let advance = width.map_or(at.size * 0.5, |w| w as f64 / 1000.0 * at.size * at.h_scale / 100.0);
         // A glyph set vertically is drawn from its origin, which the file puts the position
@@ -1642,6 +1664,8 @@ impl<'p> Builder<'p> {
         let top = vx.map(|vx| m * kurbo::Point::new(vx, 880.0));
         // A horizontal line is gathered in visual order and put back in logical order as a whole:
         // a ligature's characters (lam-alef, lam-lam-heh) go in visual order too (#6072).
+        // A font kept with the document shapes them in logical order.
+        let logical = text.clone();
         let text = if top.is_none() { visual_glyph_text(text) } else { text };
         let place = |line: &mut TextLine| match top {
             Some(top) => line.push_upright(&look, at, opacity, Upright { top }, &text),
@@ -1653,7 +1677,7 @@ impl<'p> Builder<'p> {
         if let Some(s) = &look.stroke
             && stroking
         {
-            let glyph = if top.is_none() { glyph_run(o, m, drawn.clone(), opacity, scale, overprint) } else { None };
+            let glyph = glyph_run(o, m, drawn.clone(), opacity, scale, overprint);
             let h = HeldStroke { font: key, at, opacity, text: text.clone(), stroke: s.clone(), overprint, glyph, actual: false, first: (0, 0) };
             if self.hold_stroke(h) {
                 return true;
@@ -1665,11 +1689,9 @@ impl<'p> Builder<'p> {
             && stroking
             && line.stroke_filled(key, at, opacity, &text, s.clone(), overprint)
         {
-            // Upright glyphs aren't kept as outlines (nor, below, are those filled only): a
-            // vertical line that came in as its outlines would lose the ones filled only.
-            if top.is_none() {
-                self.keep_glyph(o, m, drawn, opacity, scale, overprint);
-            }
+            // Kept as outlines like the glyphs filled only (below), upright ones too: a vertical
+            // line with a glyph its kept font can't hold comes in as all its outlines.
+            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
             return true;
         }
         // Stroked type of its own ends the stroke pass of the glyphs filled before it.
@@ -1686,35 +1708,30 @@ impl<'p> Builder<'p> {
         // A font the file carries for a family that isn't available: the glyph goes into the font
         // kept with the document, which draws the line as the file does ([`crate::import_fonts`]).
         if let Some(font) = self.file_font(key, o, &look) {
+            // A glyph set vertically has no horizontal width: its column's, twice its center.
+            let advance = match vx {
+                Some(vx) => 2.0 * vx,
+                None => width.map_or(500.0, f64::from),
+            };
+            let kept = self.file_glyphs.gather_or_match(font, &logical, &outline, advance);
             if let Some(line) = &mut self.text {
                 line.file_font = true;
-            }
-            let mut chars = text.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next()) {
-                // A glyph set vertically has no horizontal width: its column's, twice its centre.
-                let advance = match vx {
-                    Some(vx) => 2.0 * vx,
-                    None => width.map_or(500.0, f64::from),
-                };
-                if self.file_glyphs.wants(font, ch) {
-                    self.file_glyphs.add(font, FileGlyph { ch, outline: outline.clone(), advance });
-                } else if self.file_glyphs.conflicts(font, ch, &outline, advance)
-                    && let Some(line) = &mut self.text
-                {
-                    line.file_conflict = true;
+                line.file_conflict |= !kept;
+                if kept && top.is_none() {
+                    line.remember_file_glyph_text(logical);
                 }
             }
         }
         // Its ink: a stroke the file draws as outlines of the glyphs is told by it.
         let mut ink = outline;
-        if top.is_none() {
-            self.keep_glyph(o, m, drawn, opacity, scale, overprint);
-        }
+        let painted = drawn.is_some();
+        self.keep_glyph(o, m, drawn, opacity, scale, overprint);
         if let Some(line) = &mut self.text
             && !ink.elements().is_empty()
         {
             ink.apply_affine(m);
             line.ink.push(ink.bounding_box());
+            line.has_painted_ink |= painted;
         }
         true
     }
@@ -1723,7 +1740,7 @@ impl<'p> Builder<'p> {
     /// `key` (drawn with `look`) go into: when the file carries the font's program, no installed
     /// face has its PostScript name, and its family and style aren't available as named. Decided
     /// once per font.
-    fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
+    pub(super) fn file_font(&mut self, key: u128, o: &craft::pdf::interpret::font::OutlineGlyph, look: &Look) -> Option<usize> {
         if let Some(f) = self.file_fonts.get(&key) {
             return *f;
         }
@@ -1752,7 +1769,7 @@ impl<'p> Builder<'p> {
 
 /// Glyph `o` placed by `m` and drawn with `drawn` as the outline it is kept as
 /// ([`Builder::keep_glyph`]). Nothing for a glyph that shows nothing.
-fn glyph_run(
+pub(super) fn glyph_run(
     o: &craft::pdf::interpret::font::OutlineGlyph,
     m: Affine,
     drawn: Option<(Paint, Option<StrokeProps>)>,
@@ -1780,6 +1797,34 @@ fn visual_glyph_text(text: String) -> String {
     let Some((order, _)) = vectorcraft_text::logical_order(&text) else { return text };
     let chars: Vec<char> = text.chars().collect();
     order.iter().filter_map(|&i| chars.get(i)).collect()
+}
+
+/// Moves the opacity that all the fills and strokes of `n`, or all the art in a clip group, share to
+/// the object. An element of a PDF knockout group knocks out all of the area it paints, whatever its
+/// constant alpha (ISO 32000-1, 11.6.4.4; the reader does not report `/AIS`). An object's opacity does
+/// not lessen what it knocks out, and that of its fills, strokes and contents does. Different opacities
+/// stay where they are.
+fn lift_opacity(n: &mut Node) {
+    fn shared(mut opacities: impl Iterator<Item = f32>) -> Option<f32> {
+        let first = opacities.next().filter(|o| *o < 1.0)?;
+        opacities.all(|o| o == first).then_some(first)
+    }
+    if let NodeKind::Group { children, clip: true } = &mut n.kind {
+        let Some((_, art)) = children.split_first_mut() else { return };
+        art.iter_mut().for_each(|c| lift_opacity(Arc::make_mut(c)));
+        if let Some(opacity) = shared(art.iter().map(|c| c.opacity)) {
+            art.iter_mut().for_each(|c| Arc::make_mut(c).opacity = 1.0);
+            n.opacity *= opacity;
+        }
+    } else if let Some(opacity) = shared(n.appearance.items.iter().map(AppearanceItem::opacity)) {
+        for item in &mut n.appearance.items {
+            match item {
+                AppearanceItem::Fill(f) => f.opacity = 1.0,
+                AppearanceItem::Stroke(st) => st.opacity = 1.0,
+            }
+        }
+        n.opacity *= opacity;
+    }
 }
 
 /// Whether a visible fill or stroke among `children` overprints, characters' and colorized
