@@ -1,6 +1,8 @@
 #[path = "stacked.rs"]
 mod stacked;
 
+use stacked::{Inks, line_inks, word_inks};
+
 use std::collections::BTreeMap;
 
 use super::layers::closed_where_ends_meet;
@@ -1136,6 +1138,20 @@ fn line_type(at: usize, node: &Node, shares: &ThreadedShares, budget: &mut usize
     Some((at, placed, written, pieces, glyphs))
 }
 
+/// How each word of the made type `node` is painted, on all of its letters. `frame`: the styled runs
+/// its frame of a threaded story shows ([`line_type`]).
+fn made_inks(node: &Node, frame: Option<&vectorcraft_doc::TextObject>) -> Vec<Inks> {
+    let NodeKind::Text(own) = &node.kind else { return vec![] };
+    let t = frame.unwrap_or(own);
+    let text = t.plain_text();
+    text.split_whitespace()
+        .map(|w| {
+            let start = (w.as_ptr() as usize).saturating_sub(text.as_ptr() as usize);
+            word_inks(node, t, start..start + w.len(), true)
+        })
+        .collect()
+}
+
 /// Account for a line drawn as one piece only after the regular allocation has
 /// finished. A geometry-only retry cannot establish any word matches.
 fn match_page_lines(
@@ -1149,14 +1165,16 @@ fn match_page_lines(
 ) {
     let Some(mut budget) = word_budget else { return };
     // The shown made type that holds no piece.
-    let mut loose: Vec<LooseType> = content
-        .iter()
-        .enumerate()
-        .filter_map(|(at, c)| match c {
-            Content::Made(node, Some(_), false) if !shares.unknown.contains(&at) => line_type(at, node, shares, &mut budget),
-            _ => None,
-        })
-        .collect();
+    let (mut loose, mut inks) = (vec![], vec![]);
+    for (at, c) in content.iter().enumerate() {
+        if let Content::Made(node, Some(_), false) = c
+            && !shares.unknown.contains(&at)
+            && let Some(line) = line_type(at, node, shares, &mut budget)
+        {
+            loose.push(line);
+            inks.push(made_inks(node, shares.frames.get(&at)));
+        }
+    }
     for (k, (_, words, held)) in objects.iter_mut().enumerate() {
         if unresolved[k] || words.is_empty() || loose.is_empty() {
             continue;
@@ -1176,11 +1194,20 @@ fn match_page_lines(
         // All of the object's words that are left, or none: a piece the text objects only partly
         // account for isn't theirs (the page may be of another state of the file).
         let mut line = page_line(o, words);
+        let Some(drawn) = line_inks(o, &line, &mut budget) else { continue };
         let mut left: Vec<String> = words.iter().map(|(s, _)| s.clone()).collect();
         let mut takers = vec![];
         for (i, (_, made, written, _, glyphs)) in loose.iter().enumerate() {
-            if line.take(&mut left, written, *made, glyphs) {
+            let before = (line.claimed.clone(), left.clone());
+            if !line.take(&mut left, written, *made, glyphs) {
+                continue;
+            }
+            // The page draws each word filled, stroked or both: the made type's word has to be painted so.
+            let taken = (0..line.claimed.len()).filter(|&w| line.claimed[w] && !before.0[w]);
+            if taken.zip(&inks[i]).all(|(w, made)| made.can_draw(drawn[w])) {
                 takers.push(i);
+            } else {
+                (line.claimed, left) = before;
             }
         }
         if left.is_empty() && !takers.is_empty() {
@@ -1191,6 +1218,7 @@ fn match_page_lines(
             *held = true;
             for i in takers.into_iter().rev() {
                 let (at, ..) = loose.remove(i);
+                inks.remove(i);
                 if let Some(Content::Made(_, _, seen)) = content.get_mut(at) {
                     *seen = true;
                 }
@@ -1223,6 +1251,8 @@ fn line_cost<'a>(o: &[Arc<Node>], words: &Placed, types: impl Iterator<Item = &'
 struct PageLine {
     words: Vec<(String, LineBox)>,
     pieces: Vec<usize>,
+    /// The byte of its piece's text each word starts at.
+    starts: Vec<usize>,
     claimed: Vec<bool>,
     glyphs: Vec<WordGlyphs>,
 }
@@ -1232,9 +1262,10 @@ struct PageLine {
 /// are left.
 fn page_line(o: &[Arc<Node>], left: &[(String, At)]) -> PageLine {
     let mut remaining = left.iter().map(|(_, at)| (at.piece, at.byte)).peekable();
-    let (mut pieces, mut claimed, mut page_glyphs) = (vec![], vec![], vec![]);
+    let (mut pieces, mut starts, mut claimed, mut page_glyphs) = (vec![], vec![], vec![], vec![]);
     let words = positioned_line_words(o, |piece, start, word, glyphs| {
         pieces.push(piece);
+        starts.push(start);
         page_glyphs.push(glyphs);
         let mut available = true;
         for part in word_pieces(word).filter(|part| !spelling(part).is_empty()) {
@@ -1244,7 +1275,7 @@ fn page_line(o: &[Arc<Node>], left: &[(String, At)]) -> PageLine {
         }
         claimed.push(!available);
     });
-    PageLine { words, pieces, claimed, glyphs: page_glyphs }
+    PageLine { words, pieces, starts, claimed, glyphs: page_glyphs }
 }
 
 impl PageLine {

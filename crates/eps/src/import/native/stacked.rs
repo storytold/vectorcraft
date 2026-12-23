@@ -6,11 +6,11 @@ use super::{
     assign_all_demands, drawn_in_place, extent, in_its_own_font, ligature_letters, line_cost, line_type, page_line, plain_text, private_use, reaches,
     same_glyphs, spelling, turn, written_as,
 };
-use vectorcraft_doc::CharStyle;
+use vectorcraft_doc::{CharStyle, TextObject};
 
 /// How type is painted.
 #[derive(Clone, Copy, Default)]
-struct Inks {
+pub(super) struct Inks {
     filled: bool,
     stroked: bool,
 }
@@ -24,22 +24,20 @@ impl Inks {
     /// (`every` false), or only what every run that shows has.
     fn of(n: &Node, every: bool) -> Inks {
         let NodeKind::Text(t) = &n.kind else { return Inks::default() };
-        let runs = |has: &dyn Fn(&CharStyle) -> bool| {
-            let mut showing = t.runs.iter().filter(|r| !r.text.trim().is_empty()).map(|r| has(&r.style)).peekable();
-            showing.peek().is_some() && if every { showing.all(|has| has) } else { showing.any(|has| has) }
-        };
-        Inks {
-            filled: n.appearance.has_visible_fill() || runs(&|style| !style.fill.is_none()),
-            stroked: n.appearance.painted_strokes().next().is_some() || runs(&CharStyle::has_stroke),
-        }
+        word_inks(n, t, 0..usize::MAX, every)
     }
 
     fn is_both(self) -> bool {
         self.filled && self.stroked
     }
 
+    /// Both paints together.
+    pub(super) fn with(self, other: Inks) -> Inks {
+        Inks { filled: self.filled || other.filled, stroked: self.stroked || other.stroked }
+    }
+
     /// Can type painted so be what the page draws as `drawn`?
-    fn can_draw(self, drawn: Inks) -> bool {
+    pub(super) fn can_draw(self, drawn: Inks) -> bool {
         (self.filled || !drawn.filled) && (self.stroked || !drawn.stroked)
     }
 }
@@ -93,7 +91,7 @@ pub(super) fn match_copies(
         .map(|(k, _)| k)
         .collect();
     let Some(mut copies) = copies_near(content, shown, &open, shares, &mut budget) else { return };
-    if !copies.iter().any(|c| c.seen) {
+    if copies.is_empty() {
         return;
     }
     // Made type that holds no piece goes first: the line may be all it draws.
@@ -195,13 +193,8 @@ fn page_type<'a>(
                 page.unplaced.push((n, (!text.chars().any(unnamed)).then(|| spelled_out(text))));
             }
         }
-        let inks = piece_inks(o, budget)?;
-        page.objects.push(PageObject {
-            index,
-            spelled: line.words.iter().map(|(w, _)| spelled_out(w)).collect(),
-            inks: line.pieces.iter().map(|&p| inks[p]).collect(),
-            line,
-        });
+        let inks = line_inks(o, &line, budget)?;
+        page.objects.push(PageObject { index, spelled: line.words.iter().map(|(w, _)| spelled_out(w)).collect(), inks, line });
     }
     Some(page)
 }
@@ -223,6 +216,47 @@ fn spelled_out(s: &str) -> String {
 /// [`spelled_out`] leaves it out.
 fn unnamed(c: char) -> bool {
     private_use(c) || c == char::REPLACEMENT_CHARACTER
+}
+
+/// The paint of the characters of `t`, the type of `n`, at the bytes `range`, or of its appearance:
+/// that of any run there (`every` false), or only what every run that shows there has.
+pub(super) fn word_inks(n: &Node, t: &TextObject, range: std::ops::Range<usize>, every: bool) -> Inks {
+    let runs = |has: &dyn Fn(&CharStyle) -> bool| {
+        let mut end = 0usize;
+        let mut showing = t
+            .runs
+            .iter()
+            .filter(|r| {
+                let start = end;
+                end += r.text.len();
+                start < range.end && end > range.start && !r.text.trim().is_empty()
+            })
+            .map(|r| has(&r.style))
+            .peekable();
+        showing.peek().is_some() && if every { showing.all(|has| has) } else { showing.any(|has| has) }
+    };
+    Inks {
+        filled: n.appearance.has_visible_fill() || runs(&|style| !style.fill.is_none()),
+        stroked: n.appearance.painted_strokes().next().is_some() || runs(&CharStyle::has_stroke),
+    }
+}
+
+/// How the page's object `o` paints each word of `line`: any of its letters, or as a stroke its piece
+/// has as art ([`piece_inks`]). None past `budget`.
+pub(super) fn line_inks(o: &[Arc<Node>], line: &PageLine, budget: &mut usize) -> Option<Vec<Inks>> {
+    let runs: usize = o.iter().map(|n| if let NodeKind::Text(t) = &n.kind { t.runs.len() } else { 0 }).sum();
+    *budget = budget.checked_sub(runs.checked_mul(line.words.len())?)?;
+    let inks = piece_inks(o, budget)?;
+    let outlined: Vec<bool> = o.iter().zip(&inks).map(|(n, inks)| inks.is_both() && !Inks::of(n, false).is_both()).collect();
+    let words = line.words.iter().zip(line.pieces.iter().zip(&line.starts));
+    Some(
+        words
+            .map(|((word, _), (&piece, &start))| match &o[piece].kind {
+                NodeKind::Text(t) if !outlined[piece] => word_inks(&o[piece], t, start..start + word.len(), false),
+                _ => inks[piece],
+            })
+            .collect(),
+    )
 }
 
 /// How each piece of the page's object `o` is painted. A stroke round type can come as
@@ -316,8 +350,7 @@ fn copies_suffice(spelled: &[String], copies: &[Copy], page: &PageType<'_>, budg
                     && o.line.glyphs[places.clone()].iter().zip(glyphs).all(|(a, b)| same_glyphs(a, b))
             };
             let slots: Vec<usize> = same.iter().copied().filter(|&i| written(i) && drawn_in_place(boxes, copies[i].line.1)).collect();
-            let inks =
-                places.fold(Inks::default(), |all, i| Inks { filled: all.filled || o.inks[i].filled, stroked: all.stroked || o.inks[i].stroked });
+            let inks = places.map(|i| o.inks[i]).fold(Inks::default(), Inks::with);
             if inks.is_both() { filled_and_stroked.push(slots) } else { drawn.push(demand(&slots, inks)) }
         }
         // A word of unnamed characters alone is no text object's and isn't left either.
@@ -353,7 +386,7 @@ mod tests {
     use super::super::{MAX_PAIRS, Point, placed_words, positioned_line_words, see_page_type};
     use super::*;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{NodeId, TextKind, TextObject};
+    use vectorcraft_doc::{NodeId, TextKind};
 
     const FILL: Inks = Inks::FILL;
     const STROKE: Inks = Inks::STROKE;
@@ -476,6 +509,58 @@ mod tests {
         // Nor does a text object that holds no piece take the line's word in another paint.
         assert_eq!(left_out(&[one(FILL), one(FILL), two(FILL)], &[one(FILL), line]), 0);
         assert_eq!(left_out(&[one(FILL), one(FILL), two(STROKE)], &[one(FILL), line]), 1);
+    }
+
+    /// A line whose words no text object has yet is the type of text objects painted as the page draws
+    /// it: filled, stroked, or both, by one text object or a filled one with a stroked one over it.
+    #[test]
+    fn a_line_is_no_type_of_text_objects_painted_another_way() {
+        let b = second(10.0);
+        let one = |paint| ("ONE", (10.0, Y), paint);
+        let two = |paint| ("TWO", (b, Y), paint);
+        for (drawn, other) in [(FILL, STROKE), (STROKE, FILL), (BOTH, FILL), (BOTH, STROKE)] {
+            let page = [(LINE, (10.0, Y), drawn)];
+            assert_eq!(left_out(&[one(drawn), two(drawn)], &page), 0);
+            assert_eq!(left_out(&[one(drawn), two(other)], &page), 1);
+            assert_eq!(left_out(&[one(other), two(other)], &page), 1);
+        }
+        assert_eq!(left_out(&[one(BOTH), two(BOTH)], &[(LINE, (10.0, Y), FILL)]), 0);
+        assert_eq!(left_out(&[one(FILL), two(FILL), one(STROKE), two(STROKE)], &[(LINE, (10.0, Y), BOTH)]), 0);
+    }
+
+    /// The paint is compared word by word: a line with only one word stroked is the type of a filled
+    /// text object and a filled and stroked one, or of one text object painted so.
+    #[test]
+    fn a_line_painted_word_by_word_is_the_type_of_text_objects_painted_so() {
+        let b = second(10.0);
+        // `s` filled, and stroked from its byte `at`.
+        let stroked_from = |id, s: &str, at: usize| {
+            let mut n = node(id, s, (10.0, Y), FILL);
+            if let NodeKind::Text(t) = &mut n.kind {
+                let mut rest = t.runs[0].clone();
+                rest.text = t.runs[0].text.split_off(at);
+                rest.style.stroke = Paint::solid(Color::BLACK);
+                t.runs.push(rest);
+            }
+            n
+        };
+        let line = || vec![stroked_from(50, LINE, LINE.len() - 3)];
+        let (one, two) = (|paint| ("ONE", (10.0, Y), paint), |paint| ("TWO", (b, Y), paint));
+        assert_eq!(left_out_with(&[one(FILL), two(BOTH)], &[], line()), 0);
+        assert_eq!(left_out_with(&[one(FILL), two(FILL)], &[], line()), 1);
+        // "ONE TWO" in one text object, along a line with a third word far off.
+        let wide = format!("ONE TWO{}SIX", " ".repeat(60));
+        let mut page = stroked_from(50, &wide, 4);
+        if let NodeKind::Text(t) = &mut page.kind {
+            let mut last = t.runs[1].clone();
+            last.text = t.runs[1].text.split_off(3);
+            last.style.stroke = Paint::None;
+            t.runs.push(last);
+        }
+        let words = positioned_line_words(&[Arc::new(page.clone())], |_, _, _, _| {});
+        let six = node(101, "SIX", ((words[2].1.0 * Point::new(words[2].1.1.x0, 0.0)).x, Y), FILL);
+        assert_eq!(left_out_of(vec![stroked_from(100, "ONE TWO", 4), six.clone()], &[], vec![page.clone()]), 0);
+        assert_eq!(left_out_of(vec![node(100, "ONE TWO", (10.0, Y), FILL), six], &[], vec![page]), 1);
     }
 
     /// A text object with only some of its letters stroked isn't what the page draws stroked whole.
