@@ -35,7 +35,8 @@ impl std::hash::Hasher for PtrHasher {
 
 pub(crate) type PtrMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<PtrHasher>>;
 
-/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and coverage opacity.
+/// Source node, effect slot, ink plane, neutral editor marks, Bitmap ink passes and whether Rasterize
+/// bands are planned for coverage.
 pub(crate) type RasterKey = (usize, usize, Ink, bool, bool, bool);
 
 /// The key of a cached stroke outline: ([`Renderer::stroke_owner`] of what owns the stroke, the
@@ -123,8 +124,14 @@ pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
 /// colors shaded through the color settings (`fx::reads_outside`), the inputs it was made with
-/// ([`live::Found`]). The last field records a stroke lobe fallback.
-pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, bool);
+/// ([`live::Found`]). The last field records warnings from making the art.
+pub(crate) type FxArtEntry = (Arc<Node>, Arc<Node>, Option<live::Found>, FxArtWarnings);
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FxArtWarnings {
+    pub(crate) lobes: bool,
+    pub(crate) uncut: u64,
+}
 
 /// What symbol art placed by [`Renderer::placed_art`] or [`Renderer::sliced_art`] is kept under:
 /// the art's address, the bits of the transform's coefficients, whether strokes scale with it, and
