@@ -1157,7 +1157,8 @@ fn opaque_tints_in_separations_match_source_tinted_fills() {
     for swatch in [None, Some("Ink"), Some("Black"), Some(vectorcraft_color::swatch::REGISTRATION)] {
         let mut d = doc(ImageBlob::new("image/tiff", gray_pixel_tiff(128)), None);
         d.swatches.push(vectorcraft_color::Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true });
-        d.swatches.push(vectorcraft_color::Swatch { name: "Black".into(), paint: Paint::solid(Color::gray(1.0)), global: true, spot: true });
+        // First in the list: a link finds the first swatch of its name, and a new document has a "Black".
+        d.swatches.insert(0, vectorcraft_color::Swatch { name: "Black".into(), paint: Paint::solid(Color::gray(1.0)), global: true, spot: true });
         let id = d.layers[0].children().unwrap()[1].id;
         let paint = Paint::Solid { color, swatch: swatch.map(str::to_string), tint: 0.7 };
         d.node_mut(id).unwrap().extras_mut().colorize = Some(Box::new(paint));
