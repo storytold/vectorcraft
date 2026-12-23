@@ -2693,6 +2693,7 @@ fn an_unusable_embedded_profile_is_reported_instead_of_converted() {
             let r = exec(&mut s, "file.place", json!({"name": name, "dataBase64": b64(bytes)}));
             assert_eq!(image_nodes(&s).len(), 1, "{name}, {policy}");
             let images = &s.doc().unwrap().doc.images;
+            assert_eq!(images.len(), 1, "{name}, {policy}");
             assert!(images.values().all(|blob| blob.bytes.as_slice() == bytes.as_slice()), "{name}, {policy}: kept as it is");
             let warnings = r["warnings"].as_array().unwrap();
             assert_eq!(warnings.len(), usize::from(policy == "convert"), "{name}, {policy}: {warnings:?}");
@@ -2718,7 +2719,9 @@ fn an_image_converted_without_black_point_compensation_is_reported() {
         exec(&mut s, "edit.colorSettings", json!({"cmyk": DEST, "intent": "saturation", "bpc": bpc, "cmykPolicy": "convert"}));
         let tiff = cmyk_tiff(side, [0, 255, 0, 0], Some(&source));
         let r = exec(&mut s, "file.place", json!({"name": "magenta.tif", "dataBase64": b64(&tiff)}));
-        assert!(s.doc().unwrap().doc.images.values().all(|blob| blob.cmyk_icc_profile().is_none()), "{side}: converted");
+        let images = &s.doc().unwrap().doc.images;
+        assert_eq!(images.len(), 1, "{side}");
+        assert!(images.values().all(|blob| blob.cmyk_icc_profile().is_none()), "{side}: converted");
         let warnings = r["warnings"].as_array().unwrap();
         assert_eq!(warnings.len(), usize::from(bpc), "{side}: {warnings:?}");
         for warning in warnings {
