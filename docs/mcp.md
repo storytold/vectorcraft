@@ -11060,7 +11060,9 @@ and repeats make too many objects". The symbol art in the opacity masks of a pla
 print output that flattens transparency, only the masks of objects in the exported area count. Where the placed file
 or a group around it has an effect that does more than change colors or move the art, such as a Drop Shadow or a
 Transform with copies, and the file reaches that area, the masks of all its objects count. The same goes for the
-objects in a blend, envelope or repeat or under such an effect inside the file.
+objects under such an effect inside the file. In a blend, envelope or repeat of the file, the masks of the copies and
+steps in the exported area count, or all of its masks when the placed file itself has an effect. The linked masks that
+an envelope bends always count with the art it makes.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
