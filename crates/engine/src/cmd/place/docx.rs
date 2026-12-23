@@ -4,8 +4,8 @@
 //! Transitional and Strict namespaces.
 //!
 //! - The package is a ZIP archive ([`fileio::zip`]). `_rels/.rels` names the main document part
-//!   (else `word/document.xml`), and that part's relationships name its styles and theme parts
-//!   (else `styles.xml` and `theme/theme1.xml` next to it).
+//!   (else `word/document.xml`), and that part's relationships name its styles, numbering and theme
+//!   parts (else `styles.xml`, `numbering.xml` and `theme/theme1.xml` next to it).
 //! - Text: each paragraph (`w:p`) is a paragraph, and so is each table row, whose cells are
 //!   separated by tabs. A text-wrapping break (`w:br`) and a carriage return (`w:cr`) start a new
 //!   paragraph; page and column breaks are skipped. `w:tab` and `w:ptab` are tabs, and
@@ -27,24 +27,31 @@
 //!   character style) and the styles it is based on, then direct formatting. Bold, italic, caps,
 //!   small caps, strikethrough and hidden text are toggle properties (§17.7.3): a style that turns
 //!   one on reverses the state the levels before it give, and direct formatting sets it.
+//! - Lists (§17.9, [`lists`]): a paragraph whose `w:numPr`, or whose style's, names a list gets the
+//!   list level's paragraph formatting and its number or bullet: as a paragraph of a VectorCraft
+//!   list when that draws the same marker, else as text. In a table the marker is always text, with
+//!   a space after it, since a row is one paragraph. The marker goes before the paragraph's first
+//!   character, so a paragraph without text has none outside a table, but is counted.
 //!
 //! Hidden text (`w:vanish`), deleted text, field instructions, drawings, pictures, objects, symbol
-//! characters (`w:sym`), note and comment references, headers, footers, notes, comments and list
-//! numbers are left out. A package with more than [`MAX_FILES`] files, a part that unpacks to more
-//! than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`] deep, and a document with
-//! more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or
-//! [`text::MAX_TEXT`] bytes of text are refused. Tables, content controls and other containers
-//! nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
+//! characters (`w:sym`), note and comment references, headers, footers, notes and comments are left
+//! out. A package with more than [`MAX_FILES`] files, a part that unpacks to more than [`MAX_PART`]
+//! bytes or nests elements more than [`MAX_NESTING`] deep, and a document with more than
+//! [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of
+//! text (list markers placed as text included) are refused. Tables, content controls and other
+//! containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
-use vectorcraft_doc::text::Kashida;
-use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
+use vectorcraft_doc::text::{Kashida, LIST_HANGING_INDENT, ListCounts, ParaList};
+use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
 
 use super::text::{self, Story};
 use super::{EngineError, Paint, Result, bad, fileio};
 use crate::cmd::fileio::zip::{self, Archive, ReadError};
+
+mod lists;
 
 /// Word documents as `file.place` reports them (not a format `document.open` reads).
 pub(super) const FORMAT: fileio::Format = fileio::Format {
@@ -99,8 +106,8 @@ pub(super) fn is_docx(name: &str, bytes: &[u8]) -> bool {
 }
 
 /// The text of a Word document's `bytes` (a ZIP package) with its character and paragraph
-/// formatting.
-pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
+/// formatting, and warnings about what it changed.
+pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     let zip = Archive::open(bytes, MAX_FILES).map_err(|e| package_error(cmd, e))?;
     let main = relationship(&zip, "", "officeDocument", cmd)?.unwrap_or_else(|| "word/document.xml".into());
     let Some(xml) = part(&zip, &main, cmd)? else { return Err(bad(cmd, "not a Word document: its package has no main document part")) };
@@ -114,6 +121,11 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
     if let Some(xml) = part(&zip, &theme, cmd)? {
         r.theme_fonts(&parse(&xml, &theme, cmd)?);
     }
+    // Read before the styles, which name its lists.
+    let numbering = relationship(&zip, &main, "numbering", cmd)?.unwrap_or_else(|| format!("{folder}numbering.xml"));
+    if let Some(xml) = part(&zip, &numbering, cmd)? {
+        r.numbering(&parse(&xml, &numbering, cmd)?);
+    }
     let styles = relationship(&zip, &main, "styles", cmd)?.unwrap_or_else(|| format!("{folder}styles.xml"));
     if let Some(xml) = part(&zip, &styles, cmd)? {
         r.styles(&parse(&xml, &styles, cmd)?);
@@ -121,7 +133,8 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<Story> {
     if let Some(body) = child(&doc, "body") {
         r.block(body, 0);
     }
-    r.finish(cmd)
+    let warnings = r.lists.warnings();
+    Ok((r.finish(cmd)?, warnings))
 }
 
 /// The error for a package (or a part of it) the ZIP reader can't read.
@@ -339,6 +352,15 @@ enum Align {
     End,
 }
 
+/// The list one level of the style hierarchy puts a paragraph in (`w:numPr`).
+#[derive(Clone, Copy, Debug, Default)]
+struct NumProps {
+    /// The list instance's number in [`lists::Lists`]. Some(None): no list.
+    num: Option<Option<usize>>,
+    /// The paragraph's level in its list, 0 to 8.
+    level: Option<usize>,
+}
+
 /// The paragraph properties one level of the style hierarchy sets; lengths in twips.
 #[derive(Clone, Copy, Debug, Default)]
 struct ParaProps {
@@ -351,6 +373,7 @@ struct ParaProps {
     before: Option<f64>,
     after: Option<f64>,
     bidi: Option<bool>,
+    numbering: NumProps,
 }
 
 /// Paragraph formatting; lengths in twips.
@@ -363,9 +386,19 @@ struct Para {
     before: f64,
     after: f64,
     rtl: Option<bool>,
+    /// The list that draws the paragraph's marker; a numbered one starts at the paragraph's number.
+    list: Option<ParaList>,
+    /// The paragraph starts with a marker placed as text and a tab, which goes to its start indent.
+    marker_tab: bool,
 }
 
 impl Para {
+    /// This formatting for the text after a line break in a paragraph with a list marker: without
+    /// the marker, and starting at the start indent like the paragraph's other lines.
+    fn after_break(self) -> Self {
+        Self { first: 0.0, list: None, marker_tab: false, ..self }
+    }
+
     fn apply(&mut self, p: &ParaProps) {
         self.align = p.align.unwrap_or(self.align);
         self.start = p.start.unwrap_or(self.start);
@@ -391,6 +424,7 @@ struct Reader {
     fonts: Vec<String>,
     font_numbers: HashMap<String, usize>,
     styles: HashMap<String, Style>,
+    lists: lists::Lists,
     default_run: RunProps,
     default_para: ParaProps,
     /// The default paragraph style's id.
@@ -401,9 +435,19 @@ struct Reader {
     /// and direct formatting.
     para: Para,
     base: Chars,
+    /// Its mark's formatting, which its list marker takes.
+    mark: Chars,
+    /// Its list instance and level, until its marker is placed.
+    numbered: Option<(usize, usize)>,
+    /// Its marker has been placed.
+    marked: bool,
+    /// How many tables the paragraph is in.
+    tables: usize,
     /// A paragraph that has ended (its formatting and its mark's): its break goes before the
     /// next text.
     pending: Option<(Para, Chars)>,
+    /// A paragraph that goes on in the next one, since its mark is hidden or deleted.
+    joined: Option<(Para, Chars)>,
     /// The last cell's paragraph, which its row's break ends.
     cell_end: Option<(Para, Chars)>,
     /// A cell just ended: a tab goes before the next character of its row.
@@ -446,7 +490,7 @@ impl Reader {
                         self.default_run = self.run_props(rpr);
                     }
                     if let Some(ppr) = props("pPrDefault", "pPr") {
-                        self.default_para = para_props(ppr);
+                        self.default_para = self.para_props(ppr, None);
                     }
                 }
                 Some("style") if self.styles.len() < MAX_STYLES => {
@@ -460,7 +504,7 @@ impl Reader {
                         default.get_or_insert_with(|| id.to_string());
                     }
                     let run = child(n, "rPr").map(|r| self.run_props(r)).unwrap_or_default();
-                    let para = child(n, "pPr").map(para_props).unwrap_or_default();
+                    let para = child(n, "pPr").map(|p| self.para_props(p, Some(id))).unwrap_or_default();
                     let based_on = child(n, "basedOn").and_then(|b| attr(b, "val")).filter(|v| v.len() <= MAX_STYLE_ID).map(str::to_string);
                     self.styles.entry(id.to_string()).or_insert(Style { based_on, run, para });
                 }
@@ -555,6 +599,11 @@ impl Reader {
         p
     }
 
+    /// The paragraph properties of a `w:pPr` element (`style`: the id of the style it is in).
+    fn para_props(&self, ppr: &El, style: Option<&str>) -> ParaProps {
+        ParaProps { numbering: self.num_props(ppr, style), ..para_props(ppr) }
+    }
+
     /// The paragraphs, tables and containers of them that are `n`'s children.
     fn block(&mut self, n: &El, depth: usize) {
         if depth > MAX_DEPTH {
@@ -580,12 +629,21 @@ impl Reader {
 
     /// A table: each row a paragraph, its cells separated by tabs.
     fn table(&mut self, tbl: &El, depth: usize) {
+        // A paragraph with a hidden or deleted mark doesn't go on in a table.
+        let joined = self.joined.take();
+        if self.in_line() {
+            self.pending = self.pending.or(joined);
+        }
         for row in items(tbl, "tr", depth) {
             for cell in items(row, "tc", depth) {
                 self.flush();
+                self.tables += 1;
                 self.block(cell, depth + 1);
-                // The cell's last paragraph goes on in the next cell, after a tab.
-                let end = self.pending.take();
+                self.tables -= 1;
+                // The cell's last paragraph goes on in the next cell, after a tab, whether or not
+                // its mark is hidden.
+                let joined = self.joined.take();
+                let end = self.pending.take().or(joined);
                 if self.cell_tab
                     && let Some((_, mark)) = end
                 {
@@ -602,6 +660,7 @@ impl Reader {
     /// A paragraph.
     fn paragraph(&mut self, p: &El, depth: usize) {
         self.flush();
+        let joined = self.joined.take().is_some();
         let ppr = child(p, "pPr");
         let style = ppr
             .and_then(|n| child(n, "pStyle"))
@@ -609,30 +668,130 @@ impl Reader {
             .filter(|v| v.len() <= MAX_STYLE_ID)
             .map(str::to_string)
             .or_else(|| self.default_style.clone());
-        let mut para = Para::default();
-        para.apply(&self.default_para);
         let mut base = Chars::default();
         base.apply(&self.default_run, true);
+        let mut levels = vec![self.default_para];
         for s in self.chain(style.as_deref()) {
-            para.apply(&s.para);
+            levels.push(s.para);
             base.apply(&s.run, true);
         }
-        if let Some(n) = ppr {
-            para.apply(&para_props(n));
+        levels.extend(ppr.map(|n| self.para_props(n, None)));
+        // The list's level formats the paragraph before the level of the hierarchy that puts the
+        // paragraph in the list does.
+        let (mut num, mut list_level, mut set_by) = (None, 0, None);
+        for (i, props) in levels.iter().enumerate() {
+            let NumProps { num: n, level } = props.numbering;
+            if n.is_some() || level.is_some() {
+                num = n.unwrap_or(num);
+                list_level = level.unwrap_or(if n.is_some() { 0 } else { list_level });
+                set_by = Some(i);
+            }
         }
-        (self.para, self.base) = (para, base);
-        self.inline(p, depth + 1);
+        let mut para = Para::default();
+        for (i, props) in levels.iter().enumerate() {
+            // A table row has one paragraph for all its cells, which no cell's list indents.
+            if set_by == Some(i)
+                && self.tables == 0
+                && let Some(p) = num.and_then(|n| self.lists.para(n, list_level))
+            {
+                para.apply(p);
+            }
+            para.apply(props);
+        }
         // The paragraph mark's run properties are direct formatting over the paragraph style's.
         let mut mark = base;
         if let Some(rpr) = ppr.and_then(|n| child(n, "rPr")) {
             let props = self.run_props(rpr);
             mark.apply(&props, false);
+            // A paragraph whose mark was deleted or moved away with Track Changes goes on in the
+            // next one, as one whose mark is hidden does.
+            mark.hidden |= ["del", "moveFrom"].into_iter().any(|name| child(rpr, name).is_some());
         }
+        // Text that goes on after a hidden paragraph mark keeps the marker its line starts with, or
+        // none after a line break, and the indents that go with it.
+        if self.marked && joined {
+            let line = self.para;
+            (para.list, para.marker_tab, para.rtl) = (line.list, line.marker_tab, line.rtl.or(para.rtl));
+            (para.start, para.end, para.first) = (line.start, line.end, line.first);
+            self.numbered = None;
+        } else {
+            self.numbered = num.map(|n| (n, list_level));
+            self.marked = false;
+        }
+        (self.para, self.base, self.mark) = (para, base, mark);
+        self.inline(p, depth + 1);
         // A line break at the paragraph's end is written before the paragraph ends, and a hidden
         // paragraph mark joins the paragraph to the next.
         if !mark.hidden {
             self.flush();
-            self.pending = Some((para, mark));
+            self.marker(true);
+            self.pending = Some((self.para, mark));
+        } else {
+            self.joined = Some((self.para, mark));
+        }
+    }
+
+    /// Has the paragraph or cell being written got text on its line?
+    fn in_line(&self) -> bool {
+        !self.cell_tab && self.spans.last().is_some_and(|(s, _)| !s.ends_with('\n'))
+    }
+
+    /// Places the marker of the paragraph being read, if it is in a list and its marker isn't
+    /// placed yet, before its first character (`empty`: at the end of a paragraph without text). A
+    /// marker that would be text in the middle of a line, after a hidden paragraph mark, is left out.
+    fn marker(&mut self, empty: bool) {
+        let Some(m) = self.numbered.take().and_then(|(num, level)| self.lists.marker(num, level, &self.fonts)) else { return };
+        let in_table = self.tables > 0;
+        self.marked = true;
+        if m.text.is_empty() {
+            // The tab after a blank marker takes the first line's text to the start indent.
+            if !in_table && m.suffix == "\t" {
+                self.para.first = self.para.first.max(0.0);
+            }
+            return;
+        }
+        if !in_table {
+            // A paragraph with a marker is left to right unless it says otherwise, whatever
+            // script its text starts in, so that its marker is on that side.
+            self.para.rtl = self.para.rtl.or(Some(false));
+            // The marker starts at the first line's start: one that ends there has room before the
+            // text to start further out.
+            if m.right && m.suffix == "\t" {
+                self.para.first = self.para.first.min(-20.0 * LIST_HANGING_INDENT);
+            }
+            if m.list.is_some() {
+                self.para.list = m.list;
+                return;
+            }
+        }
+        if self.in_line() || (empty && !in_table) {
+            return;
+        }
+        let rtl = self.para.rtl == Some(true);
+        // In right-aligned type a tab would leave the marker at the left edge, away from its text,
+        // and in a right-to-left paragraph its width would follow the length of the text.
+        let spaced = in_table || rtl || matches!(self.para.align, Align::Right | Align::End);
+        if !in_table {
+            self.para.marker_tab = m.suffix == "\t" && !spaced;
+            // Only a list's first line hangs at the right of a right-to-left paragraph.
+            if rtl {
+                self.para.first = self.para.first.max(0.0);
+            }
+        }
+        let mut chars = self.mark;
+        chars.apply(&m.run, false);
+        // The marker isn't underlined or hidden like the paragraph's mark.
+        (chars.underline, chars.hidden) = (m.run.underline.unwrap_or_default(), false);
+        if std::mem::take(&mut self.cell_tab) {
+            self.push('\t', chars);
+        }
+        let suffix = match m.suffix {
+            _ if empty => "",
+            "\t" if spaced => " ",
+            s => s,
+        };
+        for c in m.text.chars().chain(suffix.chars()) {
+            self.push(c, chars);
         }
     }
 
@@ -674,8 +833,9 @@ impl Reader {
         for c in r.elements() {
             match local(c) {
                 Some("t") => {
+                    // A line end in the XML is a space: only `w:br` and `w:cr` break the line.
                     for ch in c.text().chars() {
-                        self.put(ch, chars);
+                        self.put(if matches!(ch, '\n' | '\r') { ' ' } else { ch }, chars);
                     }
                 }
                 Some("tab" | "ptab") => self.put('\t', chars),
@@ -713,19 +873,24 @@ impl Reader {
             return;
         }
         self.flush();
+        self.marker(false);
         if std::mem::take(&mut self.cell_tab) {
             self.push('\t', chars);
         }
         self.push(c, chars);
     }
 
-    /// A line break: the rest of the paragraph is a new paragraph in the same formatting.
+    /// A line break: the rest of the paragraph is a new paragraph in the same formatting, without
+    /// the paragraph's list marker.
     fn line_break(&mut self, chars: Chars) {
         if self.skipped(&chars) {
             return;
         }
         self.flush();
         self.pending = Some((self.para, chars));
+        if self.marked {
+            self.para = self.para.after_break();
+        }
     }
 
     /// Writes the break of the paragraph that has ended.
@@ -812,6 +977,19 @@ impl Reader {
             all.truncate(at);
             self.paras.pop();
         }
+        // A numbered paragraph is given its number only where the list counts to another one.
+        let (mut counts, mut lines) = (ListCounts::default(), all.split('\n'));
+        for para in &mut self.paras {
+            let empty = lines.next().is_none_or(str::is_empty);
+            if let Some(list) = &mut para.list {
+                let mut next = counts;
+                ParaList::next_marker(Some(list.starting_at(None)), empty, &mut next);
+                if empty || next.0.get(list.depth() - 1).copied() == list.start {
+                    list.start = None;
+                }
+            }
+            ParaList::next_marker(para.list, empty, &mut counts);
+        }
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
         for (s, chars) in &self.spans {
@@ -832,8 +1010,19 @@ impl Reader {
             .iter()
             .map(|p| {
                 let rtl = p.rtl == Some(true);
-                let (left, right) = if rtl { (p.end, p.start) } else { (p.start, p.end) };
+                // A right-to-left list paragraph measures its left indent from the right.
+                let (left, right) = if rtl && p.list.is_none() { (p.end, p.start) } else { (p.start, p.end) };
+                // The layout adds the indent of the paragraph's list level to its left indent.
+                let left = left - p.list.map_or(0.0, |l| 20.0 * l.level_indent());
+                let marker_stop = (p.marker_tab && p.first < 0.0 && left > 0.0).then(|| TabStop {
+                    position: points(left),
+                    align: TabAlign::Left,
+                    leader: String::new(),
+                    align_on: '.',
+                });
                 ParaStyle {
+                    list: p.list,
+                    tabs: marker_stop.into_iter().collect(),
                     justify: match p.align {
                         Align::Left => Justify::Left,
                         Align::Center => Justify::Center,

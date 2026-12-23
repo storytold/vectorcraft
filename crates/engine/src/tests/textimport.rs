@@ -613,6 +613,253 @@ fn docx_based_on_chains_stop_at_a_cycle_and_after_32_styles() {
     assert_eq!(size("thirty-three"), size("plain"));
 }
 
+/// The type placed from a Word document whose body, styles part and numbering part hold `body`,
+/// `styles` and `numbering`, the numbering part named by a relationship, and the warnings.
+fn placed_lists(body: &str, styles: &str, numbering: &str) -> (Box<vectorcraft_doc::TextObject>, Value) {
+    let document = format!(r#"<w:document xmlns:w="{W_NS}"><w:body>{body}</w:body></w:document>"#);
+    let styles = format!(r#"<w:styles xmlns:w="{W_NS}">{styles}</w:styles>"#);
+    let numbering = format!(r#"<w:numbering xmlns:w="{W_NS}">{numbering}</w:numbering>"#);
+    let rels = concat!(
+        r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" "#,
+        r#"Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="lists.xml"/></Relationships>"#
+    );
+    let files = [
+        ("word/document.xml", document.as_str()),
+        ("word/_rels/document.xml.rels", rels),
+        ("word/styles.xml", styles.as_str()),
+        ("word/lists.xml", numbering.as_str()),
+    ];
+    let zip = cmd::fileio::zip::store(&files).unwrap();
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"name": "lists.docx", "dataBase64": vectorcraft_format::base64_encode(&zip)})).unwrap();
+    let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
+    let NodeKind::Text(t) = n.kind else { panic!("not type") };
+    (t, r["warnings"].clone())
+}
+
+/// The marker the layout draws before each paragraph of `t`.
+fn list_markers(t: &vectorcraft_doc::TextObject) -> Vec<Option<String>> {
+    let (text, mut counts) = (t.plain_text(), vectorcraft_doc::text::ListCounts::default());
+    let paras = t.paragraph_styles();
+    assert_eq!(text.split('\n').count(), paras.len());
+    text.split('\n').zip(&paras).map(|(line, p)| vectorcraft_doc::text::ParaList::next_marker(p.list, line.is_empty(), &mut counts)).collect()
+}
+
+/// A list level: its index, number format and text, and `rest` after them.
+fn lvl(index: usize, format: &str, text: &str, rest: &str) -> String {
+    format!(r#"<w:lvl w:ilvl="{index}"><w:start w:val="1"/><w:numFmt w:val="{format}"/><w:lvlText w:val="{text}"/>{rest}</w:lvl>"#)
+}
+
+/// List definition `id` holding `inside`, and the list instance of the same number.
+fn list_definition(id: usize, inside: &str) -> String {
+    format!(r#"<w:abstractNum w:abstractNumId="{id}">{inside}</w:abstractNum><w:num w:numId="{id}"><w:abstractNumId w:val="{id}"/></w:num>"#)
+}
+
+/// A paragraph holding `runs` at level `level` of list instance `num`, with `rest` in its properties.
+fn list_para(num: usize, level: usize, rest: &str, runs: &str) -> String {
+    format!(r#"<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{num}"/></w:numPr>{rest}</w:pPr>{runs}</w:p>"#)
+}
+
+fn word_run(text: &str) -> String {
+    format!("<w:r><w:t>{text}</w:t></w:r>")
+}
+
+#[test]
+fn docx_numbers_and_bullets_place_as_lists() {
+    let indent = |left: u32, hanging: u32| format!(r#"<w:pPr><w:ind w:left="{left}" w:hanging="{hanging}"/></w:pPr>"#);
+    let levels = [
+        lvl(0, "decimal", "%1.", &indent(720, 360)),
+        lvl(1, "lowerLetter", "%2.", &indent(1440, 360)),
+        lvl(2, "lowerRoman", "%3.", &format!(r#"<w:lvlJc w:val="right"/>{}"#, indent(2160, 180))),
+        lvl(3, "bullet", "\u{F0B7}", &format!(r#"{}<w:rPr><w:rFonts w:ascii="Symbol"/></w:rPr>"#, indent(2880, 360))),
+    ]
+    .concat();
+    // The second instance starts its first level at 5.
+    let five = r#"<w:num w:numId="2"><w:abstractNumId w:val="1"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="5"/></w:lvlOverride></w:num>"#;
+    let body = [
+        list_para(1, 0, "", &word_run("one")),
+        list_para(1, 1, "", &word_run("one a")),
+        list_para(1, 1, "", &word_run("one b")),
+        list_para(1, 2, "", &word_run("one b i")),
+        list_para(1, 0, "", &word_run("two")),
+        format!("<w:p>{}</w:p>", word_run("plain")),
+        list_para(1, 0, "", &word_run("three")),
+        list_para(2, 0, "", &word_run("five")),
+        list_para(2, 0, "", &word_run("six")),
+        list_para(1, 3, "", &word_run("bullet")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", &format!("{}{five}", list_definition(1, &levels)));
+    assert_eq!(t.plain_text(), "one\none a\none b\none b i\ntwo\nplain\nthree\nfive\nsix\nbullet", "the markers are not text");
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(markers, ["1.", "a.", "b.", "i.", "2.", "none", "3.", "5.", "6.", "\u{2022}"]);
+    let paras = t.paragraph_styles();
+    let starts: Vec<_> = paras.iter().map(|p| p.list.and_then(|l| l.start)).collect();
+    assert_eq!(starts, [None, None, None, None, None, None, Some(3), Some(5), None, None], "only the numbers a list does not count to are given");
+    let levels: Vec<_> = paras.iter().map(|p| p.list.map_or(0, |l| l.level)).collect();
+    assert_eq!(levels, [1, 2, 2, 3, 1, 0, 1, 1, 1, 4]);
+    let indents: Vec<_> = [0, 1, 3, 5, 9].map(|i: usize| (paras[i].laid_out_left_indent(), paras[i].first_line_indent)).into();
+    // The right-aligned third level hangs 9 pt in the document and 18 pt in the list.
+    assert_eq!(indents, [(36.0, -18.0), (72.0, -18.0), (108.0, -18.0), (0.0, 0.0), (144.0, -18.0)]);
+}
+
+#[test]
+fn docx_list_markers_without_a_list_of_their_own_place_as_text() {
+    let indent = |left: u32, hanging: u32| format!(r#"<w:pPr><w:ind w:left="{left}" w:hanging="{hanging}"/></w:pPr>"#);
+    let numbering = [
+        list_definition(1, &[lvl(0, "decimal", "%1)", &indent(720, 360)), lvl(1, "decimal", "%1.%2", &indent(1440, 720))].concat()),
+        list_definition(2, &lvl(0, "decimal", "Step %1:", r#"<w:suff w:val="space"/><w:rPr><w:b/></w:rPr>"#)),
+        list_definition(3, r#"<w:lvl w:ilvl="0"><w:start w:val="0"/><w:lvlText w:val="%1."/></w:lvl>"#),
+        list_definition(4, &lvl(0, "decimal", "%1.", &indent(720, 360))),
+        list_definition(5, &lvl(0, "decimal", "%1-", r#"<w:suff w:val="space"/><w:lvlJc w:val="right"/>"#)),
+    ]
+    .concat();
+    let row = |text: &str| format!("<w:tr><w:tc><w:p>{}</w:p></w:tc><w:tc>{}</w:tc></w:tr>", word_run(text), list_para(4, 0, "", ""));
+    let body = [
+        list_para(1, 0, "", "<w:r><w:t>alpha</w:t><w:br/><w:t>beta</w:t></w:r>"),
+        list_para(1, 1, "", &word_run("gamma")),
+        list_para(2, 0, "", &word_run("go")),
+        list_para(3, 0, "", &word_run("zero")),
+        list_para(3, 0, "", &word_run("one")),
+        format!("<w:tbl>{}{}</w:tbl>", row("x"), row("y")),
+        list_para(4, 0, "", ""),
+        list_para(4, 0, "", &word_run("after")),
+        list_para(1, 0, "<w:bidi/>", &word_run("שלום")),
+        list_para(5, 0, "", &word_run("right")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", &numbering);
+    assert_eq!(t.plain_text(), "1)\talpha\nbeta\n1.1\tgamma\nStep 1: go\n0.\tzero\none\nx\t1.\ny\t2.\n\nafter\n2) שלום\n1- right");
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(
+        markers,
+        ["none", "none", "none", "none", "none", "1.", "none", "none", "none", "4.", "none", "none"],
+        "numbers from 1 with a period are a list's, and an empty paragraph is counted"
+    );
+    let step = t.runs.iter().find(|r| r.text == "Step 1: ").map(|r| r.style.font_style.as_str());
+    assert_eq!(step, Some("Bold"), "the marker takes its level's formatting");
+    let paras = t.paragraph_styles();
+    let lines: Vec<_> =
+        paras[..3].iter().map(|p| (p.left_indent, p.first_line_indent, p.tabs.iter().map(|t| t.position).collect::<Vec<_>>())).collect();
+    assert_eq!(
+        lines,
+        [(36.0, -18.0, vec![36.0]), (36.0, 0.0, vec![]), (72.0, -36.0, vec![72.0])],
+        "a tab after a marker goes to the left indent, where the text after a line break starts"
+    );
+    let indents = |i: usize| (paras[i].left_indent, paras[i].right_indent, paras[i].first_line_indent);
+    assert_eq!(indents(6), (0.0, 0.0, 0.0), "a list in a cell doesn't indent the row");
+    assert_eq!(indents(10), (0.0, 36.0, 0.0), "the first line of a right-to-left paragraph stays inside the frame");
+    assert_eq!(indents(11), (0.0, 0.0, 0.0), "a right-aligned marker without a tab after it starts at the indent");
+}
+
+#[test]
+fn docx_list_markers_the_lists_have_no_like_of_place_with_warnings() {
+    let levels = [lvl(0, "chineseCounting", "%1.", ""), lvl(1, "bullet", "\u{F0D8}", r#"<w:rPr><w:rFonts w:ascii="Wingdings"/></w:rPr>"#)].concat();
+    let numbering = list_definition(1, &levels);
+    let (number, bullet) = (list_para(1, 0, "", &word_run("number")), list_para(1, 1, "", &word_run("bullet")));
+    let (t, warnings) = placed_lists(&format!("{number}{bullet}"), "", &numbering);
+    assert_eq!(t.plain_text(), "number\nbullet");
+    assert_eq!(list_markers(&t), [Some("1.".to_string()), Some("\u{2022}".to_string())]);
+    assert_eq!(warnings.as_array().map(Vec::len), Some(2), "{warnings}");
+    let told: Vec<_> = ["Arabic digits", "dots"].into_iter().enumerate().map(|(i, w)| warnings[i].as_str().is_some_and(|s| s.contains(w))).collect();
+    assert_eq!(told, [true, true], "{warnings}");
+}
+
+#[test]
+fn docx_styles_put_paragraphs_in_lists() {
+    let indent = r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#;
+    let numbering = [
+        list_definition(
+            1,
+            &[
+                lvl(0, "decimal", "%1.", &format!(r#"<w:pStyle w:val="H1"/>{indent}"#)),
+                // Its numbers never start again.
+                lvl(1, "decimal", "%2.", &format!(r#"<w:lvlRestart w:val="0"/><w:pStyle w:val="H2"/>{indent}"#)),
+            ]
+            .concat(),
+        ),
+        list_definition(2, r#"<w:numStyleLink w:val="Outline"/>"#),
+        list_definition(3, &format!(r#"<w:styleLink w:val="Outline"/>{}"#, lvl(0, "upperRoman", "%1.", ""))),
+    ]
+    .concat();
+    let styles = concat!(
+        r#"<w:style w:type="paragraph" w:styleId="H1"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>"#,
+        r#"<w:style w:type="paragraph" w:styleId="H2"><w:pPr><w:numPr><w:numId w:val="1"/></w:numPr></w:pPr></w:style>"#,
+    );
+    let para = |style: &str, rest: &str, text: &str| format!(r#"<w:p><w:pPr><w:pStyle w:val="{style}"/>{rest}</w:pPr>{}</w:p>"#, word_run(text));
+    let body = [
+        para("H1", "", "A"),
+        para("H2", "", "B"),
+        para("H1", "", "C"),
+        para("H2", "", "D"),
+        para("H1", r#"<w:numPr><w:numId w:val="0"/></w:numPr>"#, "E"),
+        para("H1", r#"<w:ind w:left="1000"/>"#, "F"),
+        list_para(2, 0, "", &word_run("G")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, styles, &numbering);
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(markers, ["1.", "1.", "2.", "2.", "none", "3.", "I."]);
+    let paras = t.paragraph_styles();
+    let indents: Vec<_> = [0, 1, 4, 5].map(|i: usize| paras[i].laid_out_left_indent()).into();
+    assert_eq!(indents, [36.0, 36.0, 0.0, 50.0], "a paragraph's own indent wins over its list's, and number 0 takes it out of the list");
+}
+
+#[test]
+fn docx_hidden_and_deleted_paragraph_marks_and_line_ends_in_the_xml_keep_lists_in_step() {
+    let hidden = "<w:rPr><w:vanish/></w:rPr>";
+    let deleted = r#"<w:rPr><w:del w:id="1" w:author="A"/></w:rPr>"#;
+    let body = [
+        list_para(1, 0, hidden, &word_run("run ")),
+        list_para(1, 0, "", &word_run("in\nhere")),
+        list_para(1, 0, hidden, &format!("<w:r>{hidden}<w:t>unseen</w:t></w:r>")),
+        list_para(1, 0, "", &word_run("next")),
+        list_para(1, 0, deleted, r#"<w:del w:id="2" w:author="A"><w:r><w:delText>gone</w:delText></w:r></w:del>"#),
+        list_para(1, 0, "", &word_run("last")),
+        format!("<w:p><w:pPr>{hidden}</w:pPr>{}</w:p>", word_run("plain ")),
+        list_para(1, 0, "", &word_run("joined")),
+        list_para(1, 0, deleted, "<w:r><w:t>end</w:t><w:br/></w:r>"),
+        list_para(1, 0, "", &word_run("broken")),
+        list_para(1, 0, "", &word_run("six")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", &list_definition(1, &lvl(0, "decimal", "%1.", "")));
+    assert_eq!(t.plain_text(), "run in here\nnext\nlast\nplain joined\nend\nbroken\nsix");
+    let markers = list_markers(&t);
+    let markers: Vec<_> = markers.iter().map(|m| m.as_deref().unwrap_or("none")).collect();
+    assert_eq!(markers, ["1.", "2.", "3.", "4.", "5.", "none", "6."]);
+
+    let cell = |rest: &str, text: &str| format!("<w:tc><w:p><w:pPr>{rest}</w:pPr>{}</w:p></w:tc>", word_run(text));
+    let row = [cell("", "a"), format!("<w:tc><w:p><w:pPr>{deleted}</w:pPr></w:p></w:tc>"), cell(deleted, "c")].concat();
+    let body = format!("<w:p><w:pPr>{deleted}</w:pPr>{}</w:p><w:tbl><w:tr>{row}</w:tr></w:tbl><w:p>{}</w:p>", word_run("Intro"), word_run("end"));
+    let (t, _) = placed_lists(&body, "", "");
+    assert_eq!(t.plain_text(), "Intro\na\t\tc\nend", "a deleted mark doesn't join a paragraph to a table or a cell to another");
+}
+
+#[test]
+fn docx_list_markers_stay_beside_their_text() {
+    let indent = r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#;
+    let numbering = [
+        list_definition(1, &[lvl(0, "decimal", "%1.", indent), lvl(1, "none", "", indent)].concat()),
+        list_definition(2, &lvl(0, "decimal", "%1)", indent)),
+    ]
+    .concat();
+    let body = [
+        list_para(1, 0, "", &word_run("كتاب")),
+        list_para(1, 1, "", &word_run("blank")),
+        list_para(2, 0, r#"<w:jc w:val="right"/>"#, &word_run("right")),
+    ]
+    .concat();
+    let (t, _) = placed_lists(&body, "", &numbering);
+    assert_eq!(t.plain_text(), "كتاب\nblank\n1) right", "a marker in right-aligned type has a space after it, not a tab");
+    let paras = t.paragraph_styles();
+    assert_eq!(paras[0].direction, Some(vectorcraft_doc::text::ParaDirection::LeftToRight), "the marker is at the left whatever the text's script");
+    assert_eq!((paras[1].left_indent, paras[1].first_line_indent), (36.0, 0.0), "the first line after a blank marker starts at the indent");
+}
+
 /// Run containers and table rows nested more than 64 deep are left out; ones nested 60 deep are placed.
 #[test]
 fn docx_run_containers_and_table_rows_nested_past_the_depth_read_are_left_out() {
