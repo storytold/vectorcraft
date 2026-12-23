@@ -11154,6 +11154,38 @@ fn the_pieces_of_an_opaque_warped_image_read_back_without_seams() {
     }
 }
 
+/// The pieces of an opaque warped image, written wider than they are stored, keep their visibility
+/// variables, and a piece's clipping path keeps its own. Pieces that share the id of their group, as
+/// the art of a live object does, are not taken for the object bound by that id.
+#[test]
+fn widened_pieces_of_a_warped_image_keep_their_visibility_variables() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    for (masked, own_ids) in [(false, true), (true, true), (false, false), (true, false)] {
+        let case = format!("masked {masked}, own ids {own_ids}");
+        let mut doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let pieces = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 2, false, masked);
+            if own_ids { d.reid(&pieces) } else { pieces }
+        });
+        let group = doc.layers[0].children().unwrap()[0].clone();
+        let pieces = group.children().unwrap();
+        assert!(vectorcraft_effects::widened_warp_piece(&pieces[1], 0.5).is_some(), "{case}");
+        let mut bound = vec![pieces[1].id];
+        if own_ids && !masked {
+            bound.push(pieces[2].children().unwrap()[0].id);
+        }
+        doc.variables.variables.push(Variable { name: "show".into(), kind: VariableKind::Visibility });
+        for id in &bound {
+            doc.variables.bind(*id, "show");
+        }
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().all(|w| w != writer::BINDINGS), "{case}: {:?}", out.warnings);
+        assert_eq!(String::from_utf8_lossy(&out.program).matches("%_; (docRef) ,").count(), bound.len(), "{case}");
+        assert_eq!(read_back(&doc).variables.objects_of("show").len(), bound.len(), "{case}");
+    }
+}
+
 /// The masked pieces of a warped image whose pixels are half transparent read back drawing as they
 /// did, except where neighboring pieces overlap: there the image's alpha draws twice.
 #[test]
