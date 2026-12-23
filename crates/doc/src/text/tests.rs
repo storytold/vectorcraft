@@ -1037,6 +1037,64 @@ fn a_document_stops_measuring_overlaps_past_the_work_limit() {
     assert_eq!(wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start, most);
 }
 
+/// An edit that can't keep the cached wrap shapes measures no overlap of the layer as it was, or
+/// counts the ones it measured toward the edit's work limit.
+#[test]
+fn overlaps_of_the_layer_before_an_edit_count_toward_its_work_limit() {
+    let measured = || wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    // The outlines of 100 squares take more work than both overlaps.
+    let squares = || bars(1020, 100, Rect::new(0.0, 0.0, 1.0, 1.0), craft_geom::Vec2::new(1.0, 0.0));
+    let rows = || vec![clipped_row(1000, 15), clipped_row(1010, 15)];
+    let cases = [
+        // Both overlaps of the edited layer are kept from counting its work. Text wraps by the moved
+        // one, so the one before the move is not measured.
+        ("moved", [vec![squares()], rows()].concat(), true, 0, 0),
+        // The text holds no shape to remove, which shows only once the overlaps are measured.
+        ("removed", [vec![squares()], rows()].concat(), false, 1, wrap::overlap_work(64)),
+        // The two overlaps take more work than wrapping by the one that is left.
+        ("removed at a loss", rows(), false, 0, 0),
+    ];
+    for (case, sources, moved, extra, charged) in cases {
+        // The wrap shapes of `before` are not resolved, so none of its overlaps are kept.
+        let (before, _) = below_wrap_objects(1, |_| sources.clone());
+        let mut d = before.clone();
+        if moved {
+            d.node_mut(crate::NodeId(1010)).unwrap().transform(Affine::translate((5.0, 0.0)), false);
+        } else {
+            d.remove(crate::NodeId(1010)).unwrap();
+        }
+        let units = changed_wrap_copy_units(&before, &d);
+        let start = measured();
+        // A limit that the layer just fits in still takes it.
+        for limit in [MAX_WRAP_WORK, units] {
+            let mut budget = limit;
+            assert!(resolve_wrap_bounded(&before, &mut d.clone(), &mut budget).is_some(), "{case}");
+            assert_eq!(measured() - start, extra, "{case}");
+            assert_eq!(budget, limit.saturating_sub(units + charged), "{case}");
+        }
+    }
+}
+
+/// A clip group below every area type object of its layer wraps no text: an edit above it keeps the
+/// cached shapes, and its overlap is not measured or counted.
+#[test]
+fn an_overlap_below_the_area_type_costs_an_edit_nothing() {
+    use crate::NodeId;
+
+    let (mut d, frames) = below_wrap_objects(1, |_| vec![clip_member(1020, Rect::new(0.0, 0.0, 20.0, 20.0))]);
+    let mut below = clipped_row(1000, 255);
+    below.extras_mut().wrap = Some(TextWrap::default());
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, below).unwrap();
+    let start = wrap::OVERLAPS_MEASURED.with(|c| c.get());
+    assert_eq!(resolve_wrap(None, &mut d), frames);
+    let before = d.clone();
+    d.node_mut(NodeId(1020)).unwrap().appearance = crate::Appearance::default_art().into();
+    let mut budget = MAX_WRAP_WORK;
+    assert_eq!(resolve_wrap_bounded(&before, &mut d, &mut budget), Some(vec![]));
+    assert_eq!((budget, wrap::OVERLAPS_MEASURED.with(|c| c.get()) - start), (MAX_WRAP_WORK, 0));
+}
+
 /// Every overlap of a layer with many clip groups is kept, so the passes after the first one measure
 /// none again.
 #[test]
