@@ -384,6 +384,7 @@ fn returned_effects_are_built_in_effects_with_their_own_parameters() {
         ("blur.gaussian", json!({"linear": 1}), "linear"),
         ("pixelate.colorHalftone", json!({"channel1": 400.0}), "channel1"),
         ("distort.twist", json!({"angle": 4000.0}), "angle"),
+        ("distort.freeDistort", json!({"version": 2}), "version"),
         ("distort.freeDistort", json!({"corners": []}), "corners"),
         ("distort.freeDistort", json!({"corners": [[0, 0], [1, 0], [1, 1], [0]]}), "corners"),
         ("distort.roughen", json!({"points": "invalid"}), "points"),

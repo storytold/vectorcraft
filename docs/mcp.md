@@ -23031,6 +23031,15 @@ These commands refuse any other value with `` `version` must be 0 or 1 ``; `1.0`
 warp's settings and not its version, so a `version` 0 warp saved to `.ai` and opened again draws with `version` 1.
 These patches are VectorCraft's own rules; the styles and the ranges of Bend and the distortions are those of the Warp
 options (https://helpx.adobe.com/illustrator/desktop/manage-objects/reshape-transform-objects/distort-and-transform-effects-in-illustrator.html).
+Free Distort (`distort.freeDistort`), whose four corners move independently (same page), has a `version` param too. With
+`version` 1, each anchor and each handle moves by itself to its place between the four corners: no anchor is added, and
+a side without handles stays straight. With 0, or none, as `effect.apply` leaves a new Free Distort, the whole outline
+bends. Both draw the same when the corners make a parallelogram. A Free Distort opened from an `.ai` file has `version`
+1, and an edit of its corners keeps it. Saved to `.ai`, a path, compound path or group linked to a graphic style whose
+Free Distort has `version` 0 and doesn't make a parallelogram is written as its drawn look, without its link. The
+graphic style itself is written with the effect, with a warning that it draws with `version` 1 once opened again. A
+style whose `version` 0 Free Distort makes a parallelogram warns too when Pucker & Bloat, Roughen, Tweak, Zig Zag, Round
+Corners or another Free Distort to no parallelogram follows it. The two maps are VectorCraft's own rules.
 `object.envelope.info` reads the selected envelope's settings (`type`, the warp's or mesh's values, `fidelity` and
 the options, `editing`), or with no envelope selected the options new envelopes get. With an envelope selected,
 `object.envelope.resetWithWarp` and `object.envelope.resetWithMesh` (`rows`, `cols`, `maintainShape`: true keeps

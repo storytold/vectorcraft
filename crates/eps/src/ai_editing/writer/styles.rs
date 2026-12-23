@@ -26,6 +26,7 @@ pub(in crate::ai_editing) const LARGE_CANVAS_STYLES: &str = "on a large canvas, 
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with gradient or pattern fills, with fills, strokes or effects the editing data can't hold as a graphic style, with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
 pub(in crate::ai_editing) const PANEL_EMPTY: &str =
     "a Graphic Styles panel with no style written opens from the editing data with a new document's styles";
+pub(in crate::ai_editing) const PANEL_DISTORTS: &str = "graphic styles with a Free Distort that bends the whole outline open from the editing data with one that moves each anchor and handle by itself, so they can draw another outline";
 pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp after the first 256 envelopes and images with a Warp are written as their drawn look, without their Warp, in the editing data for other apps";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type, images, symbol instances, knockout shapes and other objects that aren't written with their graphic style";
 
@@ -759,7 +760,9 @@ impl Writer<'_> {
     }
 
     /// The Graphic Styles panel's styles that the reader reads as they are: each checked, and
-    /// the others left out with a warning. Their names are taken before the art's styles are.
+    /// the others left out with a warning. One whose Free Distort would draw another outline once
+    /// reopened ([`distorts_apart`]) is written with a warning. Their names are taken before the
+    /// art's styles are.
     pub(in crate::ai_editing) fn panel_styles(&mut self) {
         let doc = self.doc;
         // A new document's styles are what the reader gives a file without a style list; they are
@@ -795,6 +798,9 @@ impl Writer<'_> {
             if !listed.contains(&g.name) {
                 self.warn(PANEL_STYLES);
                 continue;
+            }
+            if distorts_apart(&g.appearance) {
+                self.warn(PANEL_DISTORTS);
             }
             if g.id != 0 {
                 self.styles.panel.insert(g.id, self.styles.known.len());
@@ -1090,9 +1096,13 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
 /// path with a style it reads on any object or a solid paint stack, filled by the non-zero rule when the style fills it,
 /// or a group with no fills or strokes of its own, with effects that move the outline only where the
 /// reader reads them ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a
-/// style of one Warp? The reader takes such an image's Warp where it draws as its drawn look.
-/// `parsed` holds the texts already parsed.
+/// style of one Warp? The reader takes such an image's Warp where it draws as its drawn look. A
+/// Free Distort that would draw another outline once reopened ([`distorts_apart`]) is not read as
+/// it is. `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
+    if distorts_apart(&n.appearance) {
+        return false;
+    }
     let Some(st) = parsed.get(text) else { return false };
     let own = n.appearance.fill().map(|f| &f.paint).filter(|p| matches!(p, Paint::Gradient(_)));
     let Some(mut read) = crate::import::read_parsed_style(st, own) else { return false };
@@ -1116,6 +1126,25 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     }
     let expected = appearance_in_path_coords(&n.appearance, node_closure(n));
     same_appearance(&read.appearance, &expected)
+}
+
+/// Does `ap` hold a Free Distort that bends the whole outline (map `version` 0 or none) and draws
+/// another outline with `version` 1, which the reader gives every Free Distort: one onto corners
+/// that make no parallelogram, or any with a later effect that works from each anchor or segment,
+/// as only `version` 0 splits the outline into pieces?
+fn distorts_apart(ap: &Appearance) -> bool {
+    let apart = |own: &[Effect]| {
+        let mut split = false;
+        own.iter().chain(&ap.effects).any(|e| match e.id.as_str() {
+            "distort.freeDistort" => {
+                split |= vectorcraft_effects::map_version(&e.params) == 0;
+                split && !crate::import::affine_corners(&vectorcraft_effects::merged_params(&e.id, &e.params))
+            }
+            "distort.puckerBloat" | "distort.roughen" | "distort.tweak" | "distort.zigZag" | "stylize.roundCorners" => split,
+            _ => false,
+        })
+    };
+    apart(&[]) || ap.items.iter().any(|i| apart(i.effects()))
 }
 
 /// Whether every subpath of `bp` is closed (`Some(true)`), every subpath is open (`Some(false)`),
@@ -1223,12 +1252,13 @@ pub(in crate::ai_editing) fn same_appearance(a: &Appearance, b: &Appearance) -> 
 }
 
 /// Effect `e`'s settings with its defaults filled in, its blending mode in lower case and its color as
-/// `#rrggbb`. A Warp's map `version` is left out: the file holds the warp's settings, and the reader
-/// gives every warp it reads the newest map, so a warp saved before the version existed is written
-/// with its settings as before.
+/// `#rrggbb`. A Warp's or Free Distort's map `version` is left out: the file holds the effect's
+/// settings, and the reader gives every one it reads the newest map, so a warp saved before the
+/// version existed is written with its settings as before. An object whose Free Distort would draw
+/// another way is told apart by [`distorts_apart`].
 fn normalized_params(e: &Effect) -> Value {
     let mut p = vectorcraft_effects::merged_params(&e.id, &e.params);
-    if e.id.starts_with("warp.")
+    if vectorcraft_effects::takes_map_version(&e.id)
         && let Value::Object(m) = &mut p
     {
         m.remove("version");
