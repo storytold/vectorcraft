@@ -14478,13 +14478,16 @@ batch. `errorLogPath` names a text file that gets every failure: the batch's `la
 name and the whole error of each file or data set that failed, a line when Stop on Errors ended the batch, and the
 counts. Line breaks in an error become spaces, and a library file or a recovery folder outside the automation read root
 is shown by its name alone. The log is written with `stopOnError` on or off, also when nothing failed, and a batch that
-the 32 MiB limit ends logs the failures so far, the reason and the counts up to there. The batch makes the file, replacing one there, before it opens a source file or selects a data set, and stops when it cannot be written or
-when it is a source file, the file of an open document or an existing file that a step names. Canceling the batch does
-not stop the log from being written. The reply gives the file as `errorLogPath`. When the log cannot be written after
-the batch ran, or another file was written at that path meanwhile, as by a step (it is kept), the reply gives the
-reason as `errorLogError`, and the dialog's message shows it; the error of a batch that ended early includes the reason.
-In the dialog, Log Errors to File shows an Error Log row with Browse… to name the file. The log's layout is VectorCraft's own. Before any file is opened, `action.batch` refuses a step
-without a command, with a command the engine does not have, with params its command refuses, or with
+the 32 MiB limit ends logs the failures so far, the file or data set that passed the limit, the reason and the counts up
+to there. The batch makes the file, replacing one there, before it opens a source file or selects a data set, and stops
+when it cannot be written, when a file there cannot be read, or when it is a source file, the file of an open document or
+an existing file that a step names. Canceling the batch does not stop the log from being written. The reply gives the
+file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
+batch first wrote, as when a step wrote it (it is kept), the reply gives the reason as `errorLogError`, and the dialog's
+message shows it. The contents are compared once, right before the log is written. The error of a batch that ended early
+includes the reason. In the dialog, Log Errors to File shows an Error
+Log row with Browse… to name the file. The log's layout is VectorCraft's own. Before any file is opened, `action.batch`
+refuses a step without a command, with a command the engine does not have, with params its command refuses, or with
 `command.batch`, `action.batch` (batches cannot nest) or `prefs.import`, and names it the same way, from 1: with
 `commands` of an Unlock All and a `prefs.import`, the error is
 ``invalid parameters for `action.batch`: action step 2 (`prefs.import`) failed: `prefs.import` runs on its own, not as a batch step``.

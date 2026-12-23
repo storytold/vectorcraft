@@ -155,8 +155,13 @@ impl<'a> ErrorLog<'a> {
             }
             Err(panic) => {
                 let msg = crate::guard::panic_message(panic.as_ref());
-                self.finish(s, &mut Err(EngineError::Internal { cmd: "action.batch".into(), msg }));
-                std::panic::resume_unwind(panic)
+                let mut ended = Err(EngineError::Internal { cmd: "action.batch".into(), msg });
+                self.finish(s, &mut ended);
+                match ended {
+                    // The guard reports this text, which also says when the log was not written.
+                    Err(EngineError::Internal { msg, .. }) => std::panic::resume_unwind(Box::new(msg)),
+                    _ => std::panic::resume_unwind(panic),
+                }
             }
         }
     }
@@ -191,7 +196,7 @@ impl<'a> ErrorLog<'a> {
     }
 
     /// An error when the file does not hold what [`ErrorLog::create`] wrote, or cannot be read to tell. A
-    /// file that is gone is no error.
+    /// file that is gone is no error. This compares contents, so a write of the same bytes is not told.
     fn check_unchanged(&self) -> Result<()> {
         let heading = self.heading();
         let same = match std::fs::metadata(&self.path) {
@@ -222,7 +227,8 @@ impl<'a> ErrorLog<'a> {
 
     /// Writes the failures and the outcome `result` of the batch to the file, and gives a finished
     /// batch's reply `errorLogPath`, or `errorLogError` when the file could not be written. The error of
-    /// a batch that ended early then says so too, unless the batch was canceled. The file is left as it is when it was written while the batch ran, as by a step ([`ErrorLog::overwritten`]).
+    /// a batch that ended early then says so too. The file is
+    /// left as it is when it was written while the batch ran, as by a step ([`ErrorLog::check_unchanged`]).
     /// Canceling the batch does not stop the write. The client may read the log, so the paths that
     /// replies conceal from it are concealed there too ([`concealed_paths`]). Does nothing when the
     /// batch stopped before [`ErrorLog::create`].
@@ -250,7 +256,8 @@ impl<'a> ErrorLog<'a> {
         match (result, logged) {
             (Ok(r), Ok(())) => r["errorLogPath"] = json!(self.path),
             (Ok(r), Err(e)) => r["errorLogError"] = json!(e.to_string()),
-            (Err(EngineError::Cancelled), _) | (Err(_), Ok(())) => {}
+            (Err(_), Ok(())) => {}
+            (Err(EngineError::Internal { msg, .. }), Err(e)) => msg.push_str(&format!("; the error log was not written: {e}")),
             (Err(ended), Err(e)) => *ended = EngineError::Other(format!("{ended}; the error log was not written: {e}")),
         }
     }
@@ -686,12 +693,14 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
                     log.played();
                 }
             }
-            Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
                 failed += 1;
                 let error = e.to_string();
                 if let Some(log) = log {
                     log.add(path, &error);
+                }
+                if run.captured.borrow().remaining.is_none() {
+                    return Err(e);
                 }
                 processed.push(json!({"path": path, "error": error}));
                 if run.stop_on_error {
@@ -779,12 +788,14 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
                     log.played();
                 }
             }
-            Err(e) if run.captured.borrow().remaining.is_none() => return Err(e),
             Err(e) => {
                 failed += 1;
                 let error = e.to_string();
                 if let Some(log) = log {
                     log.add(name, &error);
+                }
+                if run.captured.borrow().remaining.is_none() {
+                    return Err(e);
                 }
                 processed.push(json!({"dataset": name, "error": error}));
                 if run.stop_on_error {
@@ -2409,6 +2420,17 @@ mod tests {
         assert_eq!(r.unwrap_err(), "boom");
         let text = std::fs::read_to_string(&log.path).unwrap();
         assert!(text.starts_with("Batch: Center\na.svg: no selection\nThe batch ended early: internal error in `action.batch`: boom"), "{text}");
+
+        // The panic's message says when the log was not written.
+        let log = open_log("log-panic");
+        let r = crate::guard::catch_panic(|| {
+            log.while_playing(&mut Session::new(), |_| {
+                std::fs::write(&log.path, "another file").unwrap();
+                panic!("boom")
+            })
+        });
+        let msg = r.unwrap_err();
+        assert!(msg.starts_with("boom; the error log was not written: "), "{msg}");
     }
 
     /// The log of a batch labeled `Center`, made in a new folder `tag`.
@@ -4347,6 +4369,8 @@ mod tests {
         write_svg(&src, "c.svg", "blue");
         let dest = root.join("limited");
         params["destinationFolder"] = json!(dest.to_string_lossy());
+        let log = root.join("errors.txt");
+        params["errorLogPath"] = json!(log.to_string_lossy());
         let before = s.journal.len();
         let saved_limit = CAPTURE_LIMIT.replace(limit);
         let result = s.execute("action.batch", &params);
@@ -4357,6 +4381,8 @@ mod tests {
         let path = s.doc().unwrap().links_from.as_deref().unwrap();
         assert!(std::path::Path::new(path).ends_with("b.svg"), "the third source must never run: {path}");
         assert!(s.journal.since(before).iter().all(|(id, _)| id != "action.batch"), "no incomplete outer replay is journaled");
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(text.contains("b.svg: ") && text.ends_with("\n2 processed, 1 failed\n"), "the log has the source that passed the limit: {text}");
         let _ = std::fs::remove_dir_all(root);
     }
 
