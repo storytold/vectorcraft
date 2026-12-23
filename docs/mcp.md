@@ -9786,7 +9786,7 @@ Revolve, Extrude & Bevel, Inflate and Rotate take `render`, an object whose `mod
 Rendered), set with `effect.apply` or
 `effect.setParams` in one undo step. In wireframe mode the effect stays live and draws the edges of the faces it
 builds instead of its shaded surface: each edge once, in the paths [Expand as Wireframes](#expand-as-wireframes)
-gives for the 3D effect without `singleLineStrokes`, with a 0.5 pt black stroke, round joins and no fill (VectorCraft's own choice), and no shadow or graphics.
+gives for the 3D effect with `singleLineStrokes: false`, with a 0.5 pt black stroke, round joins and no fill (VectorCraft's own choice), and no shadow or graphics.
 The edges are drawn whatever the opacity, blending mode or opacity mask of the fills, strokes and group members; the
 object's own opacity, blending mode and opacity mask apply to them as a whole.
 Geometry effects after the 3D effect reshape the drawn edges. Expand as Wireframes reshapes each face before it
@@ -9977,10 +9977,10 @@ returns `{ids}`, the groups. It is an error, and nothing changes, when nothing i
 has a visible 3D effect, when an object's solid can't be built or the canvas draws its source art in its place, or when one object's wireframe has more than
 1,000,000 edges.
 
-A 3D effect outlines a stroke before it turns or extrudes it, so by default a stroked shape gives the edges of both
-sides of its stroke. With `singleLineStrokes: true` a stroke gives the edges of the path it follows, once, whatever
-its weight, alignment, dashes, width profile or brush. Rotate and Rotate (Classic) then give the shape's own path as
-it is turned: open where the shape is open and has no fill. Extrude & Bevel, Extrude & Bevel (Classic) and Inflate
+Rotate, Extrude & Bevel, their 3D (Classic) forms and Inflate outline a stroke before they turn or extrude it, so by
+default a stroked shape gives the edges of both sides of its stroke. `singleLineStrokes: true` uses the path each
+stroke follows instead, whatever the stroke's weight, alignment, dashes, width profile or brush. Rotate and Rotate
+(Classic) then give the shape's own path, once, as it is turned: open where the shape is open and has no fill. Extrude & Bevel, Extrude & Bevel (Classic) and Inflate
 give the edges of the solid of the area inside the path; a shape with an open or a straight subpath, which encloses no
 area, keeps the edges of its outlined strokes. Revolve sweeps the path itself, so its edges are the same either way.
 The object keeps the center it turns about on the canvas. The default is General › Expand as Wireframes Traces Strokes
@@ -15051,8 +15051,9 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   Params must be an object or null, and a supplied flag must be true or false. Invalid params leave history unchanged.
 - `wireframesTraceStrokesAsLines` (General › Expand as Wireframes Traces Strokes as Single Lines, off by default): the
   default of the `singleLineStrokes` param of `effect.expandAsWireframes` (see
-  [Expand as Wireframes](#expand-as-wireframes)). On, a stroked 3D object gives one path along its stroke; off, it
-  gives both sides of the stroke.
+  [Expand as Wireframes](#expand-as-wireframes)). On, a stroked shape gives its own path with Rotate and the solid
+  inside its path with Extrude & Bevel and Inflate, except where an open or a straight subpath encloses no area; off,
+  it gives both sides of the stroke. Revolve gives the same edges either way.
 - `selectSameTintPercent` (off by default): `select.same.fillColor`, `strokeColor` and `fillAndStroke` take every tint
   of a global or spot swatch; on, only the same tint.
 
