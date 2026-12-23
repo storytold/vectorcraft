@@ -4935,16 +4935,24 @@ impl Lerp {
         keys.into_iter().chain([shape, samples]).fold(64, usize::saturating_add)
     }
 
-    /// Objects a generated step carries from the nearer key, including descendant masks.
+    /// Objects a generated step carries from the nearer key, including descendant masks, and its
+    /// anchors where the placement budget counts them ([`crate::live::placement_counts_anchors`]).
     fn step_objects(&self, first: bool) -> usize {
         let base = if first { &self.a } else { &self.b };
+        let counts_anchors = crate::live::placement_counts_anchors();
         match &self.shape {
             Shape::Group { children, .. } => children.iter().fold(1usize, |n, c| n.saturating_add(c.step_objects(first))),
-            Shape::Path { pair, members: Some((a, b)), .. } if pair.len() > 1 => {
-                let counts = if first { a } else { b };
-                1 + if compound_counts_fit(counts, pair.len()) { counts.len() } else { pair.len() }
+            Shape::Path { pair, members, .. } => {
+                let compound = members.as_ref().filter(|_| pair.len() > 1).map_or(0, |(a, b)| {
+                    let counts = if first { a } else { b };
+                    if compound_counts_fit(counts, pair.len()) { counts.len() } else { pair.len() }
+                });
+                let anchors = if counts_anchors { pair.a.iter().map(|sp| sp.anchors.len()).sum() } else { 0 };
+                1 + compound + anchors
             }
-            Shape::Other => base.count_with_masks() - base.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks()),
+            // A rectangle has two anchors at each corner at most.
+            Shape::LiveRect(_) if counts_anchors => 1 + 8,
+            Shape::Other => crate::live::placement_size(base) - base.extras().mask.as_ref().map_or(0, |m| m.art.count_with_masks()),
             _ => 1,
         }
     }
@@ -7629,7 +7637,7 @@ pub(crate) fn blend_expand_with(
     reserve: Option<fn(usize) -> bool>,
 ) -> Option<Vec<Node>> {
     if let Some(reserve) = reserve.filter(|_| counted.is_none())
-        && !reserve(keys.iter().fold(0usize, |n, k| n.saturating_add(k.count_with_masks())))
+        && !reserve(keys.iter().fold(0usize, |n, k| n.saturating_add(crate::live::placement_size(k))))
     {
         return None;
     }

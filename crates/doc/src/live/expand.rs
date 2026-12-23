@@ -2,7 +2,7 @@ use std::cell::Cell;
 
 use super::envelope::{EnvelopeOptions, PreserveShape, expand_envelope};
 use super::mesh::{GradientMesh, MeshPiece};
-use super::warp::map_nonlinear;
+use super::warp::{map_nonlinear, mapped_anchors};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, Color, FillLayer, ImageObject, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, SubPath, Vec2,
 };
@@ -139,7 +139,7 @@ impl Warper<'_> {
         // Keep that credit local to this output so a later sibling pays for its own work.
         let reserved = before - PlacementBudget::left();
         let prepaid = if PlacementBudget::active() {
-            let count = node.count_with_masks();
+            let count = placement_size(node);
             // Hooks without a producer reservation still have to pay for the art they
             // already returned, including when its mapping or a later sibling refuses.
             let uncharged = count.saturating_sub(reserved);
@@ -154,15 +154,14 @@ impl Warper<'_> {
         map_node(node, &Warper { prepaid: Some(&prepaid), ..*self })
     }
 
-    fn reserve_node(&self) -> bool {
-        if let Some(prepaid) = self.prepaid
-            && let Some(left) = prepaid.get().checked_sub(1)
-        {
-            prepaid.set(left);
-            true
-        } else {
-            PlacementBudget::reserve(1)
-        }
+    /// Reserve `count` of the placement budget, from the prepaid reservations first.
+    fn reserve(&self, count: usize) -> bool {
+        let prepaid = self.prepaid.map_or(0, |prepaid| {
+            let used = prepaid.get().min(count);
+            prepaid.set(prepaid.get() - used);
+            used
+        });
+        prepaid == count || PlacementBudget::reserve(count - prepaid)
     }
 }
 
@@ -255,7 +254,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
 fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     // A warped vector node takes work even if another member later refuses the expansion.
     // Images reserve their mesh pieces separately.
-    if PlacementBudget::refused() || (!matches!(&n.kind, NodeKind::Image(_)) && !w.reserve_node()) {
+    if PlacementBudget::refused() || (!matches!(&n.kind, NodeKind::Image(_)) && !w.reserve(1)) {
         return None;
     }
     let reserve = |nodes| w.hooks.reserve.is_none_or(|reserve| reserve(nodes));
@@ -285,6 +284,9 @@ fn map_plain_node(n: &Node, w: &Warper) -> Option<Node> {
     }
     match &mut out.kind {
         NodeKind::Path { path, live, .. } => {
+            if placement_counts_anchors() && !w.reserve(mapped_anchors(path, w.piece)) {
+                return None;
+            }
             *path = map_nonlinear(path, w.piece, w.f);
             *live = None;
         }
@@ -772,7 +774,7 @@ pub fn expanded_repeat_group_charged(n: &Node, doc: &crate::Document, left: &mut
 /// and the caller's count of newly constructed nodes, even when placement is refused.
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let limit = *left;
-    let _budget = PlacementBudget::enter(limit);
+    let _budget = PlacementBudget::enter(limit, false);
     let (art, used) = build();
     let reserved = limit - PlacementBudget::left();
     if PlacementBudget::refused() {
@@ -784,15 +786,17 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
 }
 
 /// `n` with every live object in it replaced by plain geometry ([`expand_deep`]), to measure it.
-/// `None` when that makes more than `limit` objects. An evaluation running on this thread keeps its
-/// own budgets and its count of refusals.
+/// `None` when that makes more than `limit` objects and anchors. An evaluation running on this
+/// thread keeps its own budgets and its count of refusals.
 pub(crate) fn expanded_for_measuring(n: &Node, outline: Outliner, limit: usize) -> Option<Node> {
     let (left, refusals) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get());
-    let mut allowance = limit;
-    let art = with_placement_work(&mut allowance, || (expand_deep(n, outline), 0));
+    let budget = PlacementBudget::enter(limit, true);
+    let art = expand_deep(n, outline);
+    let over = PlacementBudget::refused();
+    drop(budget);
     GENERATED_LEFT.set(left);
     let refused = GENERATION_REFUSALS.replace(refusals) != refusals;
-    art.filter(|_| !refused).map(|(art, _)| art)
+    (!over && !refused).then_some(art)
 }
 
 /// [`expanded_group`] with [`Hooks`].
@@ -873,8 +877,12 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         return n.clone();
     }
     let mut out = if is_drawn_live(n) {
+        let before = PlacementBudget::left();
         let g = expanded_group_hooks(n, hooks);
-        if !Generating::charge(g.count()) {
+        let count = g.count();
+        // A budget that counts anchors takes only what the expansion did not reserve itself.
+        let placed = if placement_counts_anchors() { placement_size(&g).saturating_sub(before - PlacementBudget::left()) } else { count };
+        if !Generating::charge_placed(count, placed) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         }
         g
@@ -948,13 +956,15 @@ std::thread_local! {
 struct PlacementWork {
     left: usize,
     refused: bool,
+    /// Whether the budget counts the anchors of paths beside the objects ([`placement_size`]).
+    anchors: bool,
 }
 
 struct PlacementBudget(Option<PlacementWork>);
 
 impl PlacementBudget {
-    fn enter(limit: usize) -> Self {
-        Self(PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false })))
+    fn enter(limit: usize, anchors: bool) -> Self {
+        Self(PLACEMENT_BUDGET.replace(Some(PlacementWork { left: limit, refused: false, anchors })))
     }
 
     fn active() -> bool {
@@ -1003,6 +1013,21 @@ impl Drop for PlacementBudget {
     }
 }
 
+/// Whether the placement budget of this thread counts anchors beside objects.
+pub(crate) fn placement_counts_anchors() -> bool {
+    PLACEMENT_BUDGET.get().is_some_and(|work| work.anchors)
+}
+
+/// What a copy of `n` takes from the placement budget: its objects with those of its opacity masks,
+/// and the anchors of its paths where the budget counts them ([`placement_counts_anchors`]).
+pub(crate) fn placement_size(n: &Node) -> usize {
+    let mut anchors = 0usize;
+    if placement_counts_anchors() {
+        n.walk(&mut |c| anchors = anchors.saturating_add(c.path_data().map_or(0, |p| p.anchor_count())));
+    }
+    n.count_with_masks().saturating_add(anchors)
+}
+
 /// Reserve the nodes a live-expansion hook will generate before it allocates them.
 /// The estimate runs only during bounded placement.
 pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {
@@ -1027,7 +1052,12 @@ impl Generating {
 
     /// Spend `n` objects; `false` (and nothing left) when there aren't that many.
     fn charge(n: usize) -> bool {
-        let fits = PlacementBudget::reserve(n)
+        Self::charge_placed(n, n)
+    }
+
+    /// [`Self::charge`], with `placed` reserved in the placement budget.
+    fn charge_placed(n: usize, placed: usize) -> bool {
+        let fits = PlacementBudget::reserve(placed)
             && match GENERATED_LEFT.get() {
                 None => true,
                 Some(left) => {

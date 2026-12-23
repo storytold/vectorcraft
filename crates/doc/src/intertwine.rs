@@ -80,7 +80,7 @@ pub(crate) fn expand_bounded(
     budget: Option<&dyn Fn(usize) -> bool>,
 ) -> Option<Vec<Node>> {
     let cost = children.iter().fold(0usize, |total, child| {
-        let member = child.count_with_masks();
+        let member = crate::live::placement_size(child);
         let raised = if child.visible { tier_areas(child).count() } else { 0 };
         total.saturating_add(member).saturating_add(raised.saturating_mul(member.saturating_add(2)))
     });

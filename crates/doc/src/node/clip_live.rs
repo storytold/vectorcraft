@@ -2,11 +2,11 @@
 //! clips.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::kind::NodeKind;
-use super::{Affine, Arc, Node, NodeId, Rect, shapes};
+use super::{Affine, Arc, Node, Rect, shapes};
 use crate::hit::{LIVE_KEPT_SIZE, art_size};
 
 /// The shapes a live object clips by ([`Node::evaluated_clip`]).
@@ -15,6 +15,8 @@ pub(crate) struct EvaluatedShapes {
     pub(crate) sources: Vec<Arc<Node>>,
     /// The union of their geometric boxes, `None` when nothing clips.
     pub(crate) bounds: Option<Rect>,
+    /// The [`art_size`] of the sources.
+    pub(crate) size: usize,
 }
 
 /// A live object measured by [`Node::evaluated_clip`]: the object and the inputs of its type's
@@ -29,9 +31,13 @@ struct Kept {
 /// How many objects [`Node::evaluated_clip`] keeps the shapes of on each thread.
 const SHAPES_KEPT: usize = 256;
 
+/// How many of them share an id: an object on the page and the copy that a transform preview places.
+const SHAPES_KEPT_EACH: usize = 2;
+
 thread_local! {
-    /// The shapes [`Node::evaluated_clip`] keeps, by live object, and the sum of their sizes.
-    static KEPT: RefCell<(HashMap<NodeId, Kept>, usize)> = RefCell::new((HashMap::new(), 0));
+    /// The live objects [`Node::evaluated_clip`] keeps the shapes of, the last one read at the back,
+    /// and the sum of their sizes.
+    static KEPT: RefCell<(VecDeque<Kept>, usize)> = const { RefCell::new((VecDeque::new(), 0)) };
 }
 
 #[cfg(test)]
@@ -76,15 +82,22 @@ impl Node {
     }
 
     /// The shapes this live object clips by, evaluated, when it clips only in part
-    /// ([`Self::clips_in_part`]). `None` for other objects, and for one that needs more than
-    /// [`LIVE_KEPT_SIZE`] to evaluate or keep: such objects are measured whole. The shapes are kept
-    /// until the object or the installed fonts change, because boxes are read on every pointer move.
+    /// ([`Self::clips_in_part`]). `None` for other objects, and for one whose evaluation makes more
+    /// than [`LIVE_KEPT_SIZE`] objects and anchors or that holds more together with its shapes: such
+    /// objects are measured whole. The shapes are kept until the object or the installed fonts
+    /// change, because boxes are read on every pointer move.
     pub(crate) fn evaluated_clip(&self) -> Option<Rc<EvaluatedShapes>> {
         if !self.clips_in_part() {
             return None;
         }
         let inputs = crate::live::type_ink_inputs();
-        let kept = KEPT.with_borrow(|(kept, _)| kept.get(&self.id).filter(|k| k.inputs == inputs && k.node == *self).map(|k| k.shapes.clone()));
+        let kept = KEPT.with_borrow_mut(|(kept, _)| {
+            let found = kept.iter().position(|k| k.node.id == self.id && k.inputs == inputs && k.node == *self)?;
+            let found = kept.remove(found)?;
+            let shapes = found.shapes.clone();
+            kept.push_back(found);
+            Some(shapes)
+        });
         if let Some(shapes) = kept {
             return shapes;
         }
@@ -94,43 +107,36 @@ impl Node {
         }
         #[cfg(test)]
         CLIPS_EVALUATED.with(|c| c.set(c.get() + 1));
-        let evaluated = self.evaluate_clip().filter(|(_, size)| own.saturating_add(*size) <= LIVE_KEPT_SIZE);
-        let (shapes, size) = match evaluated {
-            Some((shapes, size)) => (Some(Rc::new(shapes)), own.saturating_add(size)),
-            None => (None, own),
-        };
+        let shapes = self.evaluate_clip().filter(|shapes| own.saturating_add(shapes.size) <= LIVE_KEPT_SIZE).map(Rc::new);
+        let size = own.saturating_add(shapes.as_ref().map_or(0, |shapes| shapes.size));
         KEPT.with_borrow_mut(|(kept, total)| {
-            if let Some(old) = kept.remove(&self.id) {
+            loop {
+                let mut same = kept.iter().enumerate().filter(|(_, k)| k.node.id == self.id).map(|(i, _)| i);
+                let oldest = same.next().filter(|_| same.count() + 1 >= SHAPES_KEPT_EACH);
+                let full = kept.len() >= SHAPES_KEPT || total.saturating_add(size) > LIVE_KEPT_SIZE;
+                let Some(old) = oldest.or(full.then_some(0)).and_then(|i| kept.remove(i)) else { break };
                 *total = total.saturating_sub(old.size);
             }
-            while kept.len() >= SHAPES_KEPT || total.saturating_add(size) > LIVE_KEPT_SIZE {
-                let Some(other) = kept.keys().next().copied() else { break };
-                if let Some(old) = kept.remove(&other) {
-                    *total = total.saturating_sub(old.size);
-                }
-            }
-            kept.insert(self.id, Kept { node: self.clone(), inputs, shapes: shapes.clone(), size });
+            kept.push_back(Kept { node: self.clone(), inputs, shapes: shapes.clone(), size });
             *total = total.saturating_add(size);
         });
         shapes
     }
 
-    /// The shapes for [`Self::evaluated_clip`] and their [`art_size`]. Type an envelope bends is
-    /// measured by the box of its glyphs, bent as they are.
-    fn evaluate_clip(&self) -> Option<(EvaluatedShapes, usize)> {
-        let mut anchors = 0;
-        self.walk(&mut |n| anchors = anchors.max(n.path_data().map_or(0, |p| p.anchor_count())));
+    /// The shapes for [`Self::evaluated_clip`]. Type an envelope bends is measured by the box of its
+    /// glyphs, bent as they are.
+    fn evaluate_clip(&self) -> Option<EvaluatedShapes> {
         let type_box = |n: &Node| {
             matches!(n.kind, NodeKind::Text(_)).then(|| match crate::live::envelope_content_geometry(&Arc::new(n.clone()), Affine::IDENTITY, false) {
                 Some(b) => Node::path(n.id, shapes::rectangle(b), Default::default()),
                 None => Node::group(n.id, vec![]),
             })
         };
-        let art = crate::live::expanded_for_measuring(&region_source(self), Some(&type_box), LIVE_KEPT_SIZE / (anchors + 1))?;
+        let art = crate::live::expanded_for_measuring(&region_source(self), Some(&type_box), LIVE_KEPT_SIZE)?;
         let sources: Vec<Arc<Node>> = art.clip_sources()?.into_iter().cloned().collect();
         let size = sources.iter().map(|n| art_size(std::slice::from_ref(&**n))).fold(0, usize::saturating_add);
         let bounds = sources.iter().fold(None, |acc, n| craft_geom::union_opt(acc, n.geometric(None)));
-        Some((EvaluatedShapes { sources, bounds }, size))
+        Some(EvaluatedShapes { sources, bounds, size })
     }
 
     /// The objects this object is measured by as the clipping path of a clip group:
@@ -164,7 +170,7 @@ mod tests {
 
     use super::*;
     use crate::live::{BlendSpacing, BlendSpec, EnvelopeKind};
-    use crate::{Document, RepeatSpec, TextObject};
+    use crate::{Document, NodeId, RepeatKind, RepeatSpec, TextObject};
 
     fn square(id: u64, x: f64, y: f64, side: f64) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, y, x + side, y + side)), Default::default()))
@@ -306,16 +312,75 @@ mod tests {
         }
     }
 
+    /// The copy that a transform preview places, which has the id of the object on the page and
+    /// changes on each pointer move, leaves the shapes of that object kept.
+    #[test]
+    fn a_placed_copy_leaves_the_shapes_of_its_original_kept() {
+        let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+        let mask = |x: f64| Arc::new(grid(vec![square(1, x, 0.0, 20.0), instance(2, 300.0)]));
+        let page = mask(0.0);
+        clip(&page).geometric_bounds();
+        let before = evaluated();
+        for moved in 1..=5 {
+            clip(&mask(moved as f64)).geometric_bounds();
+            assert_eq!(evaluated() - before, moved);
+            assert_close(clip(&page).geometric_bounds(), region(&page, Affine::IDENTITY), "the object on the page");
+            assert_eq!(evaluated() - before, moved, "the object on the page after move {moved}");
+        }
+    }
+
+    /// A zigzag about 1 pt high with `anchors` anchors, 1000 of them to the point.
+    fn dense(id: u64, anchors: usize) -> Arc<Node> {
+        let points: Vec<Point> = (0..anchors).map(|i| Point::new(i as f64 / 1000.0, (i % 2) as f64)).collect();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
+        Arc::new(Node::path(NodeId(id), path, Default::default()))
+    }
+
+    /// A Repeat of a path with thousands of anchors beside a symbol instance is evaluated while its
+    /// copies hold fewer than the limit of objects and anchors in all.
+    #[test]
+    fn a_repeat_of_a_dense_path_is_measured_by_its_shapes() {
+        let doc = Document::new(400.0, 400.0);
+        let symbols = doc.symbol_boxes();
+        for (side, anchors) in [(3, 5_000), (10, 1_000)] {
+            let mut mask = grid(vec![dense(1, anchors), instance(2, 300.0)]);
+            if let NodeKind::Repeat(RepeatSpec { kind: RepeatKind::Grid { rows, cols, .. }, .. }) = &mut mask.kind {
+                (*rows, *cols) = (side, side);
+            }
+            let mask = Arc::new(mask);
+            let page = region(&mask, Affine::IDENTITY);
+            let whole = mask.geometric_bounds_with(&symbols).unwrap();
+            assert!(page.unwrap().width() + 10.0 < whole.width(), "{side} by {side}: {page:?} in {whole:?}");
+            assert_close(clip(&mask).geometric_bounds_with(&symbols), page, &format!("{side} by {side}"));
+        }
+    }
+
+    /// The evaluation takes each object and anchor it makes from its limit once, however dense the
+    /// paths are.
+    #[test]
+    fn the_limit_counts_each_generated_object_and_anchor_once() {
+        let beside = || vec![dense(1, 100), instance(2, 300.0)];
+        let key = |id: u64| Arc::new(Node::group(NodeId(id), vec![dense(id + 1, 100), instance(id + 2, 300.0)]));
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let blend = Node::new(NodeId(50), NodeKind::Blend { children: vec![key(10), key(20)], spec: Box::new(spec) });
+        let nested = Node::group(NodeId(60), vec![Arc::new(grid(beside())), Arc::new(envelope(beside()))]);
+        for (what, mask) in [("a Repeat", grid(beside())), ("an envelope", envelope(beside())), ("a blend", blend), ("both in a group", nested)] {
+            let made = |limit: usize| crate::live::expanded_for_measuring(&mask, None, limit);
+            let art = made(LIVE_KEPT_SIZE).unwrap();
+            // A group around the live objects is not generated.
+            let size = art_size(std::slice::from_ref(&art)) - usize::from(matches!(mask.kind, NodeKind::Group { .. }));
+            assert!(size > 100, "{what}: {size}");
+            assert!(made(size).is_some(), "{what}: room for {size}");
+            assert!(made(size - 1).is_none(), "{what}: room for one less than {size}");
+        }
+    }
+
     /// An object too large to evaluate for its box is measured whole, and is not tried again while
     /// it is unchanged. The evaluation leaves no trace in the count of refusals.
     #[test]
     fn an_object_too_large_to_evaluate_is_measured_whole() {
-        // Room for 8 objects with this many anchors each, fewer than the Repeat makes.
-        let count = LIVE_KEPT_SIZE / 8 - 1;
-        let points: Vec<Point> = (0..count).map(|i| Point::new(i as f64 / 1000.0, (i % 2) as f64)).collect();
-        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, true));
-        let large = Arc::new(Node::path(NodeId(1), path, Default::default()));
-        let mask = Arc::new(grid(vec![large, instance(2, 300.0)]));
+        // Eight copies of the path fit the limit, and the Repeat makes nine.
+        let mask = Arc::new(grid(vec![dense(1, LIVE_KEPT_SIZE / 8 - 8), instance(2, 300.0)]));
         let (evaluated, refusals) = (CLIPS_EVALUATED.with(std::cell::Cell::get), crate::live::generation_refusals());
         for _ in 0..2 {
             assert_eq!(clip(&mask).geometric_bounds(), mask.geometric_bounds());

@@ -493,6 +493,13 @@ pub fn map_nonlinear(path: &PathData, max_piece: f64, f: impl Fn(Point) -> Point
     map_nonlinear_within(path, max_piece, usize::MAX, f)
 }
 
+/// How many anchors [`map_nonlinear`] gives `path` with pieces of `max_piece`.
+pub(super) fn mapped_anchors(path: &PathData, max_piece: f64) -> usize {
+    let max_piece = max_piece.max(1e-3);
+    let added = |sp: &SubPath| (0..sp.segment_count()).map(|i| pieces(poly_len(&seg_cubic(sp, i)), max_piece, MAX_PIECES) - 1).sum::<usize>();
+    path.subpaths.iter().map(added).fold(path.anchor_count(), usize::saturating_add)
+}
+
 /// [`map_nonlinear`] whose result has at most `max` anchors, or `path`'s count when that is more:
 /// where pieces of `max_piece` would make more, the pieces grow until they don't ([`fit_piece`]),
 /// a coarser approximation of the image curve. Geometry effects map within their anchor budget.
