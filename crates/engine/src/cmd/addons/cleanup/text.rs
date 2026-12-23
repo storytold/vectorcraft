@@ -9,6 +9,7 @@ mod tests;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{CharStyle, Document, Justify, Node, NodeId, NodeKind, ParaStyle, RubySpan, TextKind, TextObject, TextRun};
 use vectorcraft_text::{FontDb, FontMatch, TextLayout, edit};
 
@@ -873,14 +874,10 @@ fn break_cuts(text: &str, a: usize, b: usize, brk: char) -> Vec<(usize, bool)> {
 }
 
 /// Remove the breaks `brk` at the bytes of `cuts` from `t`, each one that `cuts` marks becoming a
-/// space → how many went.
-fn apply_cuts(t: &mut TextObject, cuts: &[(usize, bool)], brk: char) -> usize {
+/// space → how many went. `styles`: the document's type styles.
+fn apply_cuts(t: &mut TextObject, cuts: &[(usize, bool)], brk: char, styles: &TypeStyles) -> usize {
     for &(at, space) in cuts.iter().rev() {
-        let insert = if space { " " } else { "" };
-        let end = at + brk.len_utf8();
-        t.splice_paras(at, end, insert);
-        edit::replace_range(&mut t.runs, at, end, insert);
-        t.ruby_after_replace(at, end, insert.len());
+        edit::replace_plain(t, at, at + brk.len_utf8(), if space { " " } else { "" }, styles);
     }
     cuts.len()
 }
@@ -968,9 +965,10 @@ fn remove_breaks(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (removed, ids) = s.edit(label, |d, _| {
         let (mut removed, mut ids) = (0, vec![]);
+        let styles = TypeStyles::of(d);
         for (id, cuts) in targets {
             let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
-            let n = apply_cuts(t, &cuts, brk);
+            let n = apply_cuts(t, &cuts, brk, &styles);
             if n > 0 {
                 refresh_bounds(t);
                 removed += n;

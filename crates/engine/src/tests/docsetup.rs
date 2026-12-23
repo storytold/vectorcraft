@@ -284,7 +284,7 @@ fn superscript_and_small_caps_use_and_follow_the_setup_sizes() {
 fn character_styles_follow_the_setup_sizes() {
     let mut s = session();
     let attrs = json!({"position": {"kind": "subscript", "size": 58.3, "position": 33.3}, "small_caps": 70.0});
-    Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef { name: "Note".into(), attrs: attrs.as_object().unwrap().clone() });
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).char_styles.push(TextStyleDef::new("Note", attrs.as_object().unwrap().clone()));
     s.execute("document.setup", &json!({"subscript": {"size": 40}, "smallCapsSize": 80})).unwrap();
     let def = &s.doc().unwrap().doc.char_styles[0];
     assert_eq!(def.attrs["position"], json!({"kind": "subscript", "size": 40.0, "position": 33.3}));
@@ -336,7 +336,7 @@ fn a_file_with_script_proportions_out_of_range_opens_with_them_in_range() {
         t.runs[1].style.position = CharPosition::Superscript(ScriptMetrics { size: 0.0, position: f64::MAX });
     }
     let attrs = json!({"position": {"kind": "superscript", "size": 1000.0, "position": -1000.0}, "small_caps": 0.0, "tracking": -5000.0});
-    d.char_styles.push(TextStyleDef { name: "Note".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(TextStyleDef::new("Note", attrs.as_object().unwrap().clone()));
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
     s.execute("document.open", &json!({"name": "scripts.vectorcraft", "dataBase64": data})).unwrap();
     let raised = CharPosition::Superscript(ScriptMetrics { size: 1.0, position: 500.0 });

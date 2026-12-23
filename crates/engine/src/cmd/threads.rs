@@ -6,7 +6,8 @@
 //! thread order. After every edit, threads whose frames changed are re-flowed ([`reflow`]).
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextKind, TextObject, TextRun, TypeFragment};
+use vectorcraft_doc::text::{TypeChanges, TypeStyles};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ParaStyle, TextKind, TextObject, TextRun, TypeFragment};
 
 use super::edit::selected_roots;
 use super::typecmd::refresh_bounds;
@@ -225,6 +226,10 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         }
         let source_refs: Vec<&TextObject> = sources.iter().collect();
         let paras = vectorcraft_text::thread::story_paras_restyled(&source_refs, &later_wins, &earlier_wins);
+        let styles = TypeStyles::of(doc);
+        if styles.holds_chars() {
+            story = story_runs(&sources, &paras, styles);
+        }
         vectorcraft_text::edit::normalize(&mut story);
         if live.len() >= 2 {
             // Threaded frames keep their size: Auto Size is off for them (as in Illustrator).
@@ -263,6 +268,63 @@ pub(crate) fn reflow(before: &Document, doc: &mut Document) {
         }
     }
     doc.text_threads = kept;
+}
+
+/// The runs of the story of `frames`, whose paragraphs have the attributes `paras`. A paragraph that
+/// two frames share is in one style, so the characters of a frame that had it in another take the
+/// character attributes of the one it gets (`styles`: the document's type styles).
+fn story_runs(frames: &[TextObject], paras: &[ParaStyle], styles: TypeStyles) -> Vec<TextRun> {
+    let mut changes = TypeChanges::new(styles.clone(), styles);
+    let (mut story, mut first) = (vec![], 0);
+    for t in frames {
+        let mut runs = t.runs.clone();
+        let names = |i: usize| (t.para_at(i).style_name.as_deref(), paras.get(first + i).and_then(|p| p.style_name.as_deref()));
+        vectorcraft_text::edit::restyle_paragraphs(
+            &mut runs,
+            0,
+            usize::MAX,
+            names,
+            |_, &(from, to), st| {
+                if from == to { None } else { changes.follow(from, to, st) }
+            },
+        );
+        first += t.paragraph_count() - 1;
+        story.extend(runs);
+    }
+    story
+}
+
+/// The parts that other frames of a thread hold of the first or the last paragraph of the frames in
+/// `ends` (by frame, whether its first and its last paragraph count): each such frame, with whether
+/// the part is its first paragraph (else its last).
+pub(super) fn paragraphs_shared(d: &Document, ends: &std::collections::HashMap<NodeId, (bool, bool)>) -> Vec<(NodeId, bool)> {
+    // `beside`: the frames beside one of `ends` and their paragraph counts, up to the frame the
+    // paragraph starts or ends in, or to another of `ends`, whose own neighbors come after it.
+    fn walk(beside: impl Iterator<Item = (NodeId, usize)>, ends: &std::collections::HashMap<NodeId, (bool, bool)>) -> Vec<NodeId> {
+        let mut ids = vec![];
+        for (id, paragraphs) in beside.take_while(|(id, _)| !ends.contains_key(id)) {
+            ids.push(id);
+            if paragraphs > 1 {
+                break;
+            }
+        }
+        ids
+    }
+
+    let mut parts = vec![];
+    for thread in &d.text_threads {
+        let frames: Vec<(NodeId, usize)> = thread.iter().filter_map(|id| Some((*id, text_of(d, *id)?.paragraph_count()))).collect();
+        for (i, (id, _)) in frames.iter().enumerate() {
+            let Some(&(first, last)) = ends.get(id) else { continue };
+            if first {
+                parts.extend(walk(frames.iter().copied().take(i).rev(), ends).into_iter().map(|id| (id, false)));
+            }
+            if last {
+                parts.extend(walk(frames.iter().copied().skip(i + 1), ends).into_iter().map(|id| (id, true)));
+            }
+        }
+    }
+    parts
 }
 
 /// Distribute a story with the target frames' layout settings.

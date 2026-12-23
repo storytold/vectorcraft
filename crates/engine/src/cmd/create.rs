@@ -1287,12 +1287,8 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     let id = made.get("id").and_then(Value::as_u64).map(NodeId);
     let made = super::typecmd::with_bounds(s, id, made);
     let mut made = super::typecmd::with_overflow(s, id.as_slice(), made);
-    // A face from a redefined [Normal Character Style] is checked too, as one given here is.
-    let normal_face = s
-        .doc()
-        .ok()
-        .and_then(|d| super::textstyles::style_attrs(&d.doc, false, super::textstyles::NORMAL_CHAR))
-        .is_some_and(|m| m.contains_key("font_family") || m.contains_key("font_style"));
+    // A face from a redefined Normal style is checked too, as one given here is.
+    let normal_face = s.doc().is_ok_and(|d| super::textstyles::normal_type_sets(&d.doc, &["font_family", "font_style"]));
     if p.get("font").is_some() || p.get("style").is_some() || normal_face {
         let runs = match id.and_then(|i| s.doc().ok()?.doc.node(i)).map(|n| &n.kind) {
             Some(NodeKind::Text(t)) => t.runs.iter().flat_map(super::fonts::run_fonts).collect(),
@@ -1319,14 +1315,28 @@ pub(crate) fn new_type_para() -> vectorcraft_doc::ParaStyle {
     }
 }
 
+/// The Character Alignment new type starts with where no Normal style sets it: em box center while
+/// the interface is in Japanese, else the Roman baseline.
+pub(crate) fn interface_char_align(s: &Session) -> vectorcraft_doc::CharAlign {
+    if s.japanese_interface() { vectorcraft_doc::CharAlign::EmBoxCenter } else { vectorcraft_doc::CharAlign::RomanBaseline }
+}
+
+/// The language new type starts in where no Normal style sets one: the document's, else that of
+/// Preferences › Hyphenation › Default Language; none for the default.
+pub(crate) fn new_type_language(s: &Session) -> Option<String> {
+    let chosen = |name: &str| vectorcraft_doc::setup::char_language(name).ok().flatten();
+    let document = s.doc().ok().and_then(|d| chosen(&d.doc.setup.language));
+    document.or_else(|| chosen(&s.prefs.hyphenation_language)).map(str::to_string)
+}
+
 /// The paragraph alignment, leading model and character alignment new type starts with (`t`'s
 /// paragraph and runs): `justify` from `p` (else as [`new_type_para`] left it), `leadingModel`
-/// and `charAlign` from `p` (`charAlign` else from a redefined `[Normal Character Style]` that
+/// and `charAlign` from `p` (`charAlign` else from a redefined Normal style that
 /// sets it), else em box top to top and em box centre while the interface is in Japanese (#432),
 /// else the Roman baseline for both. Noted in the journal, so a
 /// replay sets the same whatever the interface.
 pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut TextObject) -> Result<()> {
-    use vectorcraft_doc::{CharAlign, LeadingModel};
+    use vectorcraft_doc::LeadingModel;
     if let Some(j) = str_param(p, "justify") {
         t.para.justify = super::typecmd::justify_param(j).ok_or_else(|| bad(cmd, "justify must be auto|left|center|right|justifyAll"))?;
     }
@@ -1343,17 +1353,13 @@ pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut 
             l
         }
     };
-    // A redefined [Normal Character Style] that sets Character Alignment gives it to new type.
-    let normal_align = s
-        .doc()
-        .ok()
-        .and_then(|d| super::textstyles::style_attrs(&d.doc, false, super::textstyles::NORMAL_CHAR))
-        .filter(|m| m.contains_key("charAlign"))
-        .and(t.runs.first().map(|r| r.style.char_align));
+    // A redefined Normal style that sets Character Alignment gives it to new type.
+    let normal_align =
+        s.doc().ok().filter(|d| super::textstyles::normal_type_sets(&d.doc, &["charAlign"])).and(t.runs.first().map(|r| r.style.char_align));
     let align = match super::textedit::char_align_param(p, cmd)?.or(normal_align) {
         Some(a) => a,
         None => {
-            let a = if japanese { CharAlign::EmBoxCenter } else { CharAlign::RomanBaseline };
+            let a = interface_char_align(s);
             s.note_journal("charAlign", json!(a));
             a
         }
@@ -1409,13 +1415,11 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
         Some(c) => vectorcraft_color::Paint::solid(super::paint::new_color(s, p, c)),
         None => style.fill,
     };
-    // In the language a redefined [Normal Character Style] gives, else the one Document Setup chose,
-    // else Preferences › Hyphenation › Default Language; none for the default. Type already in a
-    // document keeps its own.
-    if style.language.is_none() {
-        let chosen = |name: &str| vectorcraft_doc::setup::char_language(name).ok().flatten();
-        let document = s.doc().ok().and_then(|d| chosen(&d.doc.setup.language));
-        style.language = document.or_else(|| chosen(&s.prefs.hyphenation_language)).map(str::to_string);
+    // In the language a redefined Normal style gives, the default one too when it is the paragraph
+    // style's, else in [`new_type_language`]. Type already in a document keeps its own.
+    let given = s.doc().is_ok_and(|d| super::textstyles::normal_para_sets(&d.doc, "language"));
+    if style.language.is_none() && !given {
+        style.language = new_type_language(s);
     }
     Ok(style)
 }

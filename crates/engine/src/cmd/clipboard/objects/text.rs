@@ -15,7 +15,9 @@ use craft_objects::model::{self as co, Fallback, Feature, Group, NodeKind as CoK
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::text::{AreaOptions, CharPosition, FirstBaseline, GlyphForm, Justify, ParaDirection, ScriptMetrics, TabAlign, VerticalAlign};
+use vectorcraft_doc::text::{
+    AreaOptions, CharPosition, FirstBaseline, GlyphForm, Justify, ParaDirection, ScriptMetrics, TabAlign, TypeStyles, VerticalAlign,
+};
 use vectorcraft_doc::{CharStyle, DocSetup, Node, NodeKind, ParaStyle, TabStop, TextKind, TextObject, TextRun, TextStyleDef};
 use vectorcraft_text::{FontDb, FontMatch};
 
@@ -414,7 +416,11 @@ fn para_style_id(w: &mut Writer<'_>, name: &str) -> Option<co::ParaStyleId> {
     let clip = w.clip;
     let def = clip.para_styles.iter().find(|d| d.name == name)?;
     let style: ParaStyle = resolved(&clip.para_styles, NORMAL_PARA, def)?;
-    w.payload.para_styles.push(co::ParaStyle::new(name, para_attrs(&style, "")));
+    // The payload gives a style every character attribute or none, so one that sets some carries
+    // the others as its paragraphs have them.
+    let styles = TypeStyles::new(&clip.char_styles, &clip.para_styles, CharStyle::default());
+    let char = (!styles.para_attrs(Some(name)).is_empty()).then(|| char_attrs(w, &styles.base(Some(name)), None, false, &mut Vec::new()));
+    w.payload.para_styles.push(co::ParaStyle { char, ..co::ParaStyle::new(name, para_attrs(&style, "")) });
     Some(co::ParaStyleId(table_id(w.payload.para_styles.len() - 1)))
 }
 
@@ -609,14 +615,15 @@ fn collect<'a>(nodes: &'a [co::Node], out: &mut HashMap<co::NodeId, &'a co::Text
 /// The payload's character and paragraph styles as the document's.
 fn styles(r: &mut Reader) {
     let chars = r.payload.char_styles.clone();
-    let chars: Vec<TextStyleDef> =
-        chars.iter().map(|s| TextStyleDef { name: s.name.clone(), attrs: char_style_attrs(&char_style(r, &s.attrs)) }).collect();
-    let paras: Vec<TextStyleDef> =
-        r.payload.para_styles.iter().map(|s| TextStyleDef { name: s.name.clone(), attrs: para_style_attrs(&para_style(&s.attrs, "")) }).collect();
-    // VectorCraft paragraph styles hold paragraph attributes only; runs keep the look.
-    if r.payload.para_styles.iter().any(|s| s.char.is_some()) {
-        r.report.drop_feature(Feature::ParaStyle);
-    }
+    let chars: Vec<TextStyleDef> = chars.iter().map(|s| TextStyleDef::new(s.name.clone(), char_style_attrs(&char_style(r, &s.attrs)))).collect();
+    let paras = r.payload.para_styles.clone();
+    let paras: Vec<TextStyleDef> = paras
+        .iter()
+        .map(|s| TextStyleDef {
+            char_attrs: s.char.as_ref().map(|c| char_style_attrs(&char_style(r, c))).unwrap_or_default(),
+            ..TextStyleDef::new(s.name.clone(), para_style_attrs(&para_style(&s.attrs, "")))
+        })
+        .collect();
     r.doc.char_styles = chars.into();
     r.doc.para_styles = paras.into();
 }

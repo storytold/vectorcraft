@@ -1361,8 +1361,9 @@ fn swatch_unused(s: &mut Session, _: &Value) -> Result<Value> {
         Paint::None => {}
     };
     d.visit_paints(&mut paint);
-    // A character style's fill and stroke use their swatches even while no text uses the style.
-    for attrs in d.char_styles.iter().map(|def| &def.attrs) {
+    // The fill and stroke a style gives characters use their swatches even while no text uses the
+    // style.
+    for attrs in d.char_styles.iter().map(|def| &def.attrs).chain(d.para_styles.iter().map(|def| &def.char_attrs)) {
         for key in ["fill", "stroke"] {
             if let Some(p) = attrs.get(key).and_then(|v| serde_json::from_value::<Paint>(v.clone()).ok()) {
                 paint(&p);

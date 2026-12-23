@@ -20,6 +20,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, CanvasKind, Node, NodeId, TextStyleDef};
 
+use super::textstyles::StyleAttrs;
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
 use crate::Clipboard;
 
@@ -678,7 +679,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Library",
             [],
             None,
-            "{library?: id or name (default: the current library)} → {id, name, graphics: [{id, name, width, height, thumbnail: PNG base64}], colors: [{name, hex, color, spot: ink name or null, tint: 0..1}], gradients: [{name, gradient: {gradient: {kind, stops}, angle}}], patterns: [{name, pattern: its name in the item, thumbnail: PNG base64}], charStyles: [{name, attrs}], paraStyles: [{name, attrs}], groups: [{name, items: [{kind: color|gradient|pattern|charStyle|paraStyle|graphic, item: name (graphic: id)}]}] (an item is in one group at most; the others are ungrouped)}",
+            "{library?: id or name (default: the current library)} → {id, name, graphics: [{id, name, width, height, thumbnail: PNG base64}], colors: [{name, hex, color, spot: ink name or null, tint: 0..1}], gradients: [{name, gradient: {gradient: {kind, stops}, angle}}], patterns: [{name, pattern: its name in the item, thumbnail: PNG base64}], charStyles: [{name, attrs}], paraStyles: [{name, attrs, charAttrs: the character attributes the style gives}], groups: [{name, items: [{kind: color|gradient|pattern|charStyle|paraStyle|graphic, item: name (graphic: id)}]}] (an item is in one group at most; the others are ungrouped)}",
             always,
             get
         ),
@@ -884,7 +885,7 @@ fn get(s: &mut Session, p: &Value) -> Result<Value> {
         "gradients": lib.gradients.iter().map(|g| json!({"name": g.name, "gradient": g.gradient})).collect::<Vec<_>>(),
         "patterns": lib.patterns.iter().map(|p| json!({"name": p.name, "pattern": p.pattern, "thumbnail": p.thumbnail})).collect::<Vec<_>>(),
         "charStyles": lib.char_styles.iter().map(|t| json!({"name": t.name, "attrs": t.attrs})).collect::<Vec<_>>(),
-        "paraStyles": lib.para_styles.iter().map(|t| json!({"name": t.name, "attrs": t.attrs})).collect::<Vec<_>>(),
+        "paraStyles": lib.para_styles.iter().map(|t| json!({"name": t.name, "attrs": t.attrs, "charAttrs": t.char_attrs})).collect::<Vec<_>>(),
         "groups": lib.groups,
     }))
 }
@@ -991,15 +992,15 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
                 lib.patterns.push(pat);
                 placed(lib, &place, ItemRef { kind: item_kind, item: key }, v)?
             }
-            Item::Style(para, attrs) => {
+            Item::Style(para, style) => {
                 let list = if para { &mut lib.para_styles } else { &mut lib.char_styles };
                 full(list.len())?;
-                if let Some(old) = list.iter().find(|o| o.attrs == attrs) {
+                if let Some(old) = list.iter().find(|o| o.attrs == style.attrs && o.char_attrs == style.chars) {
                     return Ok(json!({ "name": old.name, "existing": true }));
                 }
-                let base = given.clone().unwrap_or_else(|| style_name(&attrs, para));
+                let base = given.clone().unwrap_or_else(|| style_name(&style.attrs, para));
                 let name = unique(&base, |n| list.iter().any(|o| o.name == n));
-                list.push(TextStyleDef { name: name.clone(), attrs });
+                list.push(style.def(name.clone()));
                 placed(lib, &place, ItemRef { kind: item_kind, item: name.clone() }, json!({ "name": name, "existing": false }))?
             }
         })
@@ -1033,7 +1034,7 @@ enum Item {
     Gradient(LibraryGradient),
     /// The pattern, and the document its data holds.
     Pattern(LibraryPattern, Box<vectorcraft_doc::Document>),
-    Style(bool, Map<String, Value>),
+    Style(bool, StyleAttrs),
 }
 
 /// The selected objects (or `ids`) as a library graphic (its id and name set by the caller).
@@ -1255,7 +1256,11 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
                 Kind::CharStyle | Kind::ParaStyle => {
                     let list = if kind == Kind::ParaStyle { &lib.para_styles } else { &lib.char_styles };
                     let t = list.iter().find(|t| t.name == item).ok_or_else(missing)?;
-                    json!({ "name": t.name, "attrs": t.attrs })
+                    let mut data = json!({ "name": t.name, "attrs": t.attrs });
+                    if !t.char_attrs.is_empty() {
+                        data["charAttrs"] = Value::Object(t.char_attrs.clone());
+                    }
+                    data
                 }
             };
             s.note_journal("recorded", data.clone());
@@ -1319,20 +1324,23 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
         Kind::CharStyle | Kind::ParaStyle => {
             let para = kind == Kind::ParaStyle;
             let name = data.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Style").to_string();
-            let mut attrs = data.get("attrs").and_then(Value::as_object).cloned().unwrap_or_default();
+            let map = |key: &str| data.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+            let mut item = StyleAttrs { attrs: map("attrs"), chars: if para { map("charAttrs") } else { Map::new() } };
             let doc = &s.doc()?.doc;
-            if !para {
-                unlink_missing_swatches(doc, &mut attrs);
-            }
+            unlink_missing_swatches(doc, if para { &mut item.chars } else { &mut item.attrs });
             // Compared in the form the document stores them in.
-            let attrs = super::textstyles::stored_style_attrs(doc, para, &attrs).unwrap_or(attrs);
+            let item = super::textstyles::stored_style_attrs(doc, para, &item).unwrap_or(item);
             // The document's style of that name when it is the same; else a new one.
-            let same = super::textstyles::style_attrs(doc, para, &name).is_some_and(|a| a == attrs);
+            let same = super::textstyles::style_definition(doc, para, &name).is_some_and(|a| a == item);
             let style = if same { name } else { unique(&name, |n| super::textstyles::style_attrs(doc, para, n).is_some()) };
             let prefix = if para { "paraStyle" } else { "charStyle" };
+            let mut new = json!({ "name": style, "attrs": item.attrs });
+            if !item.chars.is_empty() {
+                new["charAttrs"] = Value::Object(item.chars);
+            }
             in_one_step(s, |s| {
                 if !same {
-                    s.execute(&format!("{prefix}.new"), &json!({ "name": style, "attrs": attrs }))?;
+                    s.execute(&format!("{prefix}.new"), &new)?;
                 }
                 s.execute(&format!("{prefix}.apply"), &json!({ "name": style }))
             })?;
@@ -1573,7 +1581,8 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
     let doc = &s.doc()?.doc;
     unlink_missing_swatches(doc, &mut attrs);
     // Compared in the form the document stores them in.
-    let attrs = super::textstyles::stored_style_attrs(doc, false, &attrs).unwrap_or(attrs);
+    let item = StyleAttrs { attrs, chars: Map::new() };
+    let StyleAttrs { attrs, .. } = super::textstyles::stored_style_attrs(doc, false, &item).unwrap_or(item);
     // The document's style of that name when it is the same; else a new one, which isn't applied.
     if super::textstyles::style_attrs(doc, false, &name).is_some_and(|a| a == attrs) {
         return Ok(json!({ "style": name, "existing": true }));
@@ -1583,7 +1592,8 @@ fn add_to_char_styles(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({ "style": style, "existing": false }))
 }
 
-/// Unlink a library character style's `fill` and `stroke` colors (solid, and each gradient stop)
+/// Unlink the `fill` and `stroke` colors (solid, and each gradient stop) of a library style's
+/// character attributes
 /// from swatches that are not global or spot swatches of `doc`: an unlinked color keeps the color
 /// it shows at full tint, and an unlinked stop has no process plates, as [`clean_gradient`] keeps
 /// a library gradient's stops. A link to a

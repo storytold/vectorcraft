@@ -83,7 +83,7 @@ fn a_file_with_paragraph_spacing_out_of_range_opens_with_it_in_range() {
     (second.right_indent, second.space_before) = (-f64::MAX, 1e7);
     t.set_paragraph_styles(vec![first, second]);
     let attrs = json!({"left_indent": 1e9, "space_after": 2000, "tabs": [serde_json::to_value(tab(-5.0)).unwrap()]});
-    d.para_styles.push(vectorcraft_doc::TextStyleDef { name: "Wide".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.para_styles.push(vectorcraft_doc::TextStyleDef::new("Wide", attrs.as_object().unwrap().clone()));
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
     s.execute("document.open", &json!({"name": "spacing.vectorcraft", "dataBase64": data})).unwrap();
     let max = vectorcraft_doc::MAX_COORD;

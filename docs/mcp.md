@@ -20120,11 +20120,13 @@ lines. The rest are VectorCraft's own rules:
   `text.setRangeStyle {leading}` (the Character panel's and the Properties panel's Leading field and its list),
   `type.step {attribute: "leading"}` (the Type tool's Alt+arrow leading steps), `charStyle.apply` with a style that sets
   a leading (or with `clearOverrides` when the Normal style sets one), `charStyle.edit` and `charStyle.setAttrs` when
-  the new definition gives its users another leading, and `addon.type.textTweaker {attribute: "leading"}`. Text
+  the new definition gives its users another leading, `paraStyle.apply`, `paraStyle.edit` and `paraStyle.setAttrs` when
+  the style's `charAttrs` do, and `addon.type.textTweaker {attribute: "leading"}`. Text
   Tweaker's ramp sets the gap from its first changed character, and every other character then takes its size plus
   that gap, so the ramp does not vary the leading. `"auto"` takes the first character's Auto leading. Every line then
   spreads or tightens by the change to that character's leading. The Eyedropper (`appearance.copyFrom`) copies a whole
-  character style, so it leaves `lineGap` as it is. In a shaped frame where the moved lines take another size, the gap
+  character style, so it leaves `lineGap` as it is; a pick of paragraph attributes alone sets it when the `charAttrs` of
+  the picked paragraph style give another leading. In a shaped frame where the moved lines take another size, the gap
   is worked out again from the new size, up to four times, and the leading set can then differ by the last change in
   that size. When the changed characters share one size and the gap is within its range, the Leading field shows the
   leading set. Otherwise each character takes its own size plus the gap, and the field is blank where those differ.
@@ -21720,7 +21722,8 @@ An unknown language is an error. The characters are shaped in it, so the font us
 `locl`): in Turkish, Source Serif 4 keeps `fi` as two letters and the dot on the i, where English makes the fi ligature.
 Runs are saved with the tag, and English: USA, the default, as no language, so files without languages load and save
 as before. New type takes the document's language. Character styles captured from type carry it, and `charStyle.new` /
-`charStyle.setAttrs` take `attrs: {language}` the same way. One undo step.
+`charStyle.setAttrs` take `attrs: {language}` the same way, as `paraStyle.new` and `paraStyle.setAttrs` take
+`charAttrs: {language}`. One undo step.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"language":"Turkish"}}}
@@ -22241,6 +22244,30 @@ replies `{charStyles, paraStyles}`, and `charStyle.load` and `paraStyle.load` li
 inserting `\n`) continues the style of the paragraph it splits; deleting a break keeps the first paragraph's style;
 `text.setText` gives every paragraph the first one's attributes. Threaded text keeps each paragraph's attributes as
 the story re-flows (a paragraph split between frames has them in both).
+
+A paragraph style can also give its paragraphs' characters attributes: `charAttrs` of `paraStyle.new`,
+`paraStyle.setAttrs` and `paraStyle.edit` takes the attributes `charStyle.new` takes, with the same checks (`{size,
+language, font_family, font_style, fill, …}`), and `paraStyle.list` and `library.get` return it.
+
+- `paraStyle.new` and `paraStyle.redefine` from selected type take the character attributes of the type there, except
+  those that its character style sets. Redefining [Normal Paragraph Style] takes only those that differ from what [Normal
+  Character Style] gives new type, so a later change of that style still reaches the type; where that style sets no
+  `charAlign`, new type has the `charAlign` given, else the interface's. `paraStyle.new` given `attrs` or `charAttrs`
+  sets only what they hold. `paraStyle.setAttrs` and `paraStyle.edit` keep the one of the two that is left out.
+- A character's look is [Normal Character Style], then the paragraph style's `charAttrs`, then its character style, then
+  what is set on the character itself. A named paragraph style takes what it leaves out from the `charAttrs` of [Normal
+  Paragraph Style], which new type gets too.
+- `paraStyle.apply` and a changed paragraph style give the characters the new values where they had what the
+  paragraph's old style gave them; character styles and attributes set on the characters stay. With `clearOverrides`,
+  every character attribute that the old or the new style sets becomes what the new style and the character's own style
+  give; the others stay. Where no style sets a language, a character in the document's language counts as following its
+  styles.
+- Characters that an edit moves to a paragraph in another style, and text typed there, follow the style of that
+  paragraph. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
+  character attributes of the paragraph's style.
+- A font's version, PostScript name and `fontAxes` belong to the font of the style that sets them, and a character in
+  another font does not take them.
+- A style without character attributes is saved as before; one with them is saved with `char_attrs`.
 
 `ui.newCharStyle` and `ui.newParaStyle` (Alt-click on New in the Character Styles or Paragraph Styles panel) open
 New Character Style or New Paragraph Style (dialog `newTextStyle`, field `name`) with the name `charStyle.new {}` or

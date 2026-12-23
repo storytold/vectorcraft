@@ -2826,6 +2826,30 @@ fn canceling_composition_keeps_story_deletions() {
     assert_eq!(params["clear"], json!([other.0]));
 }
 
+/// Backspace at a paragraph's start joins it to the one above, whose paragraph style its characters
+/// take, in the session's text as in the document's, and typing goes on in that style.
+#[test]
+fn a_paragraph_joined_while_typing_takes_the_style_above() {
+    let (mut d, id, mut tool) = editing("One\nTwo");
+    let chars = json!({"size": 36.0}).as_object().cloned().unwrap();
+    d.para_styles.push(vectorcraft_doc::TextStyleDef { char_attrs: chars, ..vectorcraft_doc::TextStyleDef::new("Body", Default::default()) });
+    let styles = TypeStyles::of(&d);
+    let (normal, body) = (styles.base(None), styles.base(Some("Body")));
+    assert_eq!((normal.size, body.size), (12.0, 36.0));
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text") };
+    t.runs = vec![TextRun::new("One\n", normal.clone()), TextRun::new("Two", body)];
+    t.set_paragraph_styles(vec![Default::default(), vectorcraft_doc::ParaStyle { style_name: Some("Body".into()), ..Default::default() }]);
+    let (sel, p) = (Selection::default(), paint());
+    let c = ToolContext { deferred_text_preview: true, ..cx(&d, &sel, &p) };
+    (tool.caret, tool.anchor) = (4, 4);
+    let joined = tool.key(&c, ToolKey::Backspace, Mods::default());
+    assert_eq!(joined.first(), Some(&Action::Begin("Typing".into())));
+    assert_eq!(tool.current(&c).unwrap().runs, [TextRun::new("OneTwo", normal.clone())]);
+    let typed = tool.text_input(&c, "x");
+    assert!(!typed.contains(&Action::Begin("Typing".into())), "one typing session");
+    assert_eq!(tool.current(&c).unwrap().runs, [TextRun::new("OnexTwo", normal)]);
+}
+
 #[test]
 fn canceling_composition_keeps_prior_same_text_ruby_edit() {
     let (mut d, id, mut tool) = editing("ab");

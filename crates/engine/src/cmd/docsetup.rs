@@ -338,8 +338,8 @@ pub(crate) fn position_in(setup: &DocSetup, p: CharPosition) -> CharPosition {
     }
 }
 
-/// After the superscript, subscript or small caps proportions changed: every run (and character
-/// style) using them takes the new ones.
+/// After the superscript, subscript or small caps proportions changed: every run (and character or
+/// paragraph style) using them takes the new ones.
 fn restamp_scripts(d: &mut Document) {
     let uses = |st: &CharStyle| st.position != CharPosition::Normal || st.small_caps.is_some();
     let mut ids = vec![];
@@ -360,14 +360,17 @@ fn restamp_scripts(d: &mut Document) {
             super::typecmd::refresh_bounds(t);
         }
     }
-    // Character styles store the attributes they set by their serialized names.
-    for def in &mut d.char_styles {
-        if let Some(v) = def.attrs.get_mut("position")
+    // Styles store the character attributes they set by their serialized names. The paragraph styles
+    // stay shared with other copies of the document when none sets one.
+    let paras: &mut [vectorcraft_doc::TextStyleDef] =
+        if d.para_styles.iter().any(|def| !def.char_attrs.is_empty()) { &mut d.para_styles } else { &mut [] };
+    for attrs in d.char_styles.iter_mut().map(|def| &mut def.attrs).chain(paras.iter_mut().map(|def| &mut def.char_attrs)) {
+        if let Some(v) = attrs.get_mut("position")
             && let Ok(p) = serde_json::from_value::<CharPosition>(v.clone())
         {
             *v = serde_json::to_value(position_in(&setup, p)).unwrap_or(Value::Null);
         }
-        if let Some(v) = def.attrs.get_mut("small_caps").filter(|v| v.is_number()) {
+        if let Some(v) = attrs.get_mut("small_caps").filter(|v| v.is_number()) {
             *v = json!(setup.small_caps_size);
         }
     }

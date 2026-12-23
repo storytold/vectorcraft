@@ -273,7 +273,7 @@ fn the_sample_payload_pastes() {
     assert_eq!(clip.images.len(), 1);
     assert_eq!(clip.source_artboard, Some(Rect::new(0.0, 0.0, 612.0, 792.0)));
     let dropped = report.dropped();
-    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable, Feature::ParaStyle] {
+    for f in [Feature::Other(fixtures::SAMPLE_REQUIREMENT.into()), Feature::Profile, Feature::Table, Feature::InlineTable] {
         assert!(dropped.contains(&f), "{f:?} not in {dropped:?}");
     }
     // Its point, threaded and on-path text pastes as type.
@@ -329,8 +329,13 @@ fn the_sample_payload_pastes() {
     let b = table.geometric_bounds().unwrap();
     assert!((b.width() - 210.0).abs() < 1.5 && (b.height() - 56.0).abs() < 1.5, "{b:?}");
 
-    // The header cells keep the `Table Head` paragraph style's link and the look it gives.
-    assert!(clip.para_styles.iter().any(|s| s.name == "Table Head"), "{:?}", clip.para_styles);
+    // The header cells keep the `Table Head` paragraph style's link and the look it gives, and the
+    // style its character attributes.
+    assert!(!dropped.contains(&Feature::ParaStyle), "{dropped:?}");
+    let head = clip.para_styles.iter().find(|s| s.name == "Table Head").unwrap();
+    assert_eq!(head.char_attrs.get("size"), Some(&serde_json::json!(10.0)));
+    assert_eq!(head.char_attrs.get("fill"), Some(&serde_json::to_value(Paint::solid(Color::rgb(1.0, 1.0, 1.0))).unwrap()));
+    assert!(clip.para_styles.iter().any(|s| s.name == "Body" && s.char_attrs.is_empty()), "{:?}", clip.para_styles);
     let item = cells.iter().find(|t| t.plain_text() == "Item").unwrap();
     assert_eq!(item.para_at(0).style_name.as_deref(), Some("Table Head"));
     assert_eq!(item.para_at(0).justify, Justify::Center);

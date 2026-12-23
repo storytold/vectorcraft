@@ -61,8 +61,14 @@ pub fn open(app: &mut VectorcraftApp, para: bool, target: Value) -> Result<Value
     let name = vectorcraft_engine::cmd::textstyles::new_style_name(doc, para);
     let mut target = if target.is_object() { target } else { json!({}) };
     let selected_attrs = vectorcraft_engine::cmd::textstyles::target_style_attrs(&app.session, &target, para);
-    let attrs = selected_attrs.unwrap_or_else(|| vectorcraft_engine::cmd::textstyles::default_new_style_attrs(&app.session, para));
+    let style = selected_attrs.unwrap_or_else(|| vectorcraft_engine::cmd::textstyles::default_new_style_attrs(&app.session, para));
+    let attrs = style.attrs;
     target["attrs"] = Value::Object(attrs.clone());
+    if para {
+        // The dialog's rows hold paragraph attributes; the style takes the selected type's character
+        // attributes with them.
+        target["charAttrs"] = Value::Object(style.chars);
+    }
     let (opening, inner) = if para {
         let opening = Arc::new(para_style_options::Opening::new("", attrs, app.session.general_unit(), para_style_options::vertical_text(app)));
         let inner = para_style_options::hosted(KIND, tl!("New Paragraph Style"), &opening, &name);

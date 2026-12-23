@@ -1568,6 +1568,34 @@ fn pasted_styles_paint_with_the_renamed_pattern_they_use() {
     assert_eq!(type_links(&s, ids_of(&v)[0]), (named("Patterned"), named("Dots 2")));
 }
 
+/// Pasted type brings its paragraph style with the character attributes the style gives. A style
+/// here of that name that differs only in them stays, and the pasted one comes in numbered.
+#[test]
+fn pasted_type_brings_its_paragraph_styles_character_attributes() {
+    let mut s = session();
+    let t = id_of(&s.execute("text.create", &json!({"x": 10, "y": 50, "text": "Hi"})).unwrap());
+    s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 24.0}})).unwrap();
+    s.execute("paraStyle.apply", &json!({"name": "Body", "id": t.0})).unwrap();
+    copy(&mut s, &[t]);
+    let look = |s: &Session, id: NodeId| match node(s, id).kind {
+        NodeKind::Text(t) => (t.para.style_name.clone(), t.first_style().size),
+        _ => panic!("not text"),
+    };
+    let given = |s: &Session| doc(s).para_styles.iter().map(|d| (d.name.clone(), d.char_attrs["size"].as_f64())).collect::<Vec<_>>();
+    new_doc(&mut s);
+    let v = s.execute("edit.paste", &json!({})).unwrap();
+    assert_eq!(given(&s), [("Body".to_string(), Some(24.0))]);
+    assert_eq!(look(&s, ids_of(&v)[0]), (Some("Body".to_string()), 24.0));
+
+    new_doc(&mut s);
+    s.execute("paraStyle.new", &json!({"name": "Body", "attrs": {}, "charAttrs": {"size": 9.0}})).unwrap();
+    for paste in 1..=2 {
+        let v = s.execute("edit.paste", &json!({})).unwrap();
+        assert_eq!(given(&s), [("Body".to_string(), Some(9.0)), ("Body 2".to_string(), Some(24.0))], "paste {paste}");
+        assert_eq!(look(&s, ids_of(&v)[0]), (Some("Body 2".to_string()), 24.0), "paste {paste}");
+    }
+}
+
 /// A document whose "Patterned" style has the pasted style's attributes but whose "Dots" is
 /// another pattern: that style paints with the document's "Dots", so the pasted one comes in as
 /// "Patterned 2", painting with "Dots 2", and the document's own is left as it was. Pasting again

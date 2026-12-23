@@ -7,6 +7,7 @@ use std::ops::ControlFlow;
 
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun};
 
 use super::object::choice;
@@ -2063,19 +2064,25 @@ impl Query {
 }
 
 /// Replace bytes `start..end` of the plain text of `t`, which lie inside run `run`, with `rep`.
-/// The paragraph styles and the ruby follow the edit, as `text.editRange` moves them. The caller
-/// refreshes the bounds.
-fn replace_match(t: &mut TextObject, run: usize, start: usize, end: usize, rep: &str) {
+/// The paragraph styles and the ruby follow the edit, as `text.editRange` moves them, and so does
+/// the look of the characters that a paragraph break put in or taken out moves to another
+/// paragraph (`styles`: the document's type styles). The caller refreshes the bounds.
+fn replace_match(t: &mut TextObject, run: usize, start: usize, end: usize, rep: &str, styles: &TypeStyles) {
     let base: usize = t.runs.iter().take(run).map(|r| r.text.len()).sum();
     let (Some(a), Some(b)) = (start.checked_sub(base), end.checked_sub(base)) else { return };
     if !t.runs.get(run).is_some_and(|r| a <= b && r.text.is_char_boundary(a) && r.text.is_char_boundary(b)) {
         return;
     }
+    let breaks = rep.contains('\n') || t.runs.get(run).and_then(|r| r.text.get(a..b)).is_some_and(|m| m.contains('\n'));
+    let around = breaks.then(|| vectorcraft_text::edit::ParagraphEdit::of(t, start, end));
     t.splice_paras(start, end, rep);
     if let Some(r) = t.runs.get_mut(run) {
         r.text.replace_range(a..b, rep);
     }
     t.ruby_after_replace(start, end, rep.len());
+    if let Some(around) = around {
+        around.follow(t, start + rep.len(), true, styles);
+    }
 }
 
 fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2105,6 +2112,7 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
     }
     super::overprint::edit_counted(s, "Replace", |d| {
         let mut changed = 0;
+        let styles = TypeStyles::of(d);
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let plain = t.plain_text();
@@ -2114,7 +2122,7 @@ fn find_replace(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // Last match first, so the offsets of earlier ones stay valid.
             for (ri, a, b) in hits.into_iter().rev() {
-                replace_match(t, ri, a, b, &rep);
+                replace_match(t, ri, a, b, &rep, &styles);
             }
             changed += 1;
             refresh_bounds(t);
@@ -2223,8 +2231,9 @@ fn replace_one(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "id": m.id.0, "start": m.start, "end": end, "replaced": false }));
     }
     s.edit("Replace", |d, _| {
+        let styles = TypeStyles::of(d);
         let Some(NodeKind::Text(t)) = d.node_mut(m.id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(m.id)) };
-        replace_match(t, run, m.start, m.end, &rep);
+        replace_match(t, run, m.start, m.end, &rep, &styles);
         refresh_bounds(t);
         Ok(())
     })?;

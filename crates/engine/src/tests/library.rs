@@ -949,6 +949,31 @@ fn text_styles_come_from_the_selected_type_and_apply_in_one_step() {
     assert_eq!(r["style"], format!("{name} 2"));
 }
 
+/// A paragraph style in a library keeps the character attributes it gives: they are listed, and a
+/// document it is used in gets them with the style.
+#[test]
+fn a_library_paragraph_style_keeps_its_character_attributes() {
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Heading", "size": 31}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    let name = run(&mut s, "library.add", json!({"library": lib, "kind": "paraStyle"}))["name"].as_str().unwrap().to_string();
+    let got = run(&mut s, "library.get", json!({"library": lib}))["paraStyles"][0].clone();
+    assert_eq!((got["name"].as_str(), got["charAttrs"]["size"].as_f64()), (Some(name.as_str()), Some(31.0)));
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    let u = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Body"}))["id"].clone();
+    run(&mut s, "select.set", json!({"ids": [u]}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "paraStyle", "item": name}));
+    assert_eq!(r["style"], name);
+    assert_eq!(run_size(&s, &u), 31.0);
+    let def = &s.doc().unwrap().doc.para_styles[0];
+    assert_eq!((def.name.as_str(), json!(def.char_attrs)), (name.as_str(), got["charAttrs"].clone()));
+    // One that differs from the document's style only in them comes in numbered.
+    run(&mut s, "paraStyle.setAttrs", json!({"name": name, "charAttrs": {"size": 5.0}}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "paraStyle", "item": name}));
+    assert_eq!(r["style"], format!("{name} 2"));
+}
+
 /// A library with the character and paragraph styles of 31 pt type, an undo group opened in the
 /// first document with a rectangle drawn in it, and a second document, active, with type
 /// selected → (session, library, character style, paragraph style).

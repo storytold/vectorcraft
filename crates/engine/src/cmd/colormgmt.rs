@@ -1371,12 +1371,12 @@ fn convert_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color)
     let bases = global_bases(d);
     let mut f = |c: &Color, link: proof::Link| mode_color(c, link, &bases, conv);
     for styles in [&mut d.char_styles, &mut d.para_styles] {
-        if !styles.iter().any(|s| s.attrs.contains_key("fill") || s.attrs.contains_key("stroke")) {
+        if !styles.iter().any(|s| [&s.attrs, &s.char_attrs].iter().any(|m| m.contains_key("fill") || m.contains_key("stroke"))) {
             continue;
         }
-        for def in styles.iter_mut() {
+        for attrs in styles.iter_mut().flat_map(|def| [&mut def.attrs, &mut def.char_attrs]) {
             for key in ["fill", "stroke"] {
-                let Some(value) = def.attrs.get_mut(key) else { continue };
+                let Some(value) = attrs.get_mut(key) else { continue };
                 let Ok(mut paint) = serde_json::from_value::<Paint>(value.clone()) else { continue };
                 map_paint_colors(&mut paint, &mut f);
                 if let Ok(v) = serde_json::to_value(&paint) {

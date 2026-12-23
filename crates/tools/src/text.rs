@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use craft_geom::{BezPath, Homography, Point, Rect, Shape};
 use serde_json::{Value, json};
 use vectorcraft_doc::hit::hit_test;
+use vectorcraft_doc::text::TypeStyles;
 use vectorcraft_doc::{NodeId, NodeKind, Quotes, TextKind, TextObject, TextRun, TypeFragment};
 use vectorcraft_text::{FontDb, LayoutSharing, TextLayout, edit};
 
@@ -598,6 +599,8 @@ impl TypeTool {
         let mut after = t.clone();
         ty.apply_to(&mut after);
         let unedited = (fresh && ty.clear.is_empty()).then(|| after.clone());
+        let around = edit::ParagraphEdit::of(&after, a, b);
+        let plain = styled.is_none();
         let caret = match styled {
             Some(f) => {
                 ty.pasted = true;
@@ -609,6 +612,8 @@ impl TypeTool {
             }
             None => edit::replace_text(&mut after, a, b, insert, None),
         };
+        // As `text.editRange` does, so the session's text stays the document's.
+        around.follow(&mut after, caret, plain, &TypeStyles::of(cx.doc));
         self.caret = caret;
         self.anchor = caret;
         self.goal_x = None;
@@ -1236,10 +1241,11 @@ impl TypeTool {
         // Delete from the end so earlier offsets stay valid; each call floors to a char boundary
         // and the one Preview below still makes the whole session one undo step.
         let mut len = len;
+        let styles = TypeStyles::of(cx.doc);
         for &(a, b) in sorted.iter().rev() {
             ty.touch(a, b, len);
             len -= b - a;
-            edit::replace_text(&mut after, a, b, "", None);
+            edit::replace_plain(&mut after, a, b, "", &styles);
         }
         ty.keep(&after);
         // One preview for the whole session, exactly as `replace` does.

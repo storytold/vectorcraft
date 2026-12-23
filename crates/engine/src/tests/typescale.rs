@@ -528,9 +528,9 @@ fn a_file_with_type_sizes_out_of_range_opens_with_them_in_range() {
     let art = d.node(id).unwrap().clone();
     d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Lines".into(), art: Arc::new(art) });
     let attrs = json!({"size": 0, "h_scale": 1e9, "v_scale": -1, "baseline_shift": -1e9, "leading": -1});
-    d.char_styles.push(vectorcraft_doc::TextStyleDef { name: "Broken".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(vectorcraft_doc::TextStyleDef::new("Broken", attrs.as_object().unwrap().clone()));
     let attrs = json!({"size": 40, "leading": null});
-    d.char_styles.push(vectorcraft_doc::TextStyleDef { name: "Auto".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(vectorcraft_doc::TextStyleDef::new("Auto", attrs.as_object().unwrap().clone()));
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
     s.execute("document.open", &json!({"name": "sizes.vectorcraft", "dataBase64": data})).unwrap();
     let dims = |t: &TextObject| {
@@ -559,9 +559,9 @@ fn a_file_with_tate_chu_yoko_offsets_out_of_range_in_a_character_style_opens_wit
     let id = NodeId(s.execute("text.create", &json!({"x": 40, "y": 60, "size": 20, "text": "12"})).unwrap()["id"].as_u64().unwrap());
     let mut d = (*s.doc().unwrap().doc).clone();
     let attrs = json!({"tateChuYoko": true, "tcyUpDown": 1e12, "tcyLeftRight": -1e12});
-    d.char_styles.push(vectorcraft_doc::TextStyleDef { name: "Far".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(vectorcraft_doc::TextStyleDef::new("Far", attrs.as_object().unwrap().clone()));
     let attrs = json!({"tcyUpDown": 5000, "tcyLeftRight": -3.5});
-    d.char_styles.push(vectorcraft_doc::TextStyleDef { name: "Near".into(), attrs: attrs.as_object().unwrap().clone() });
+    d.char_styles.push(vectorcraft_doc::TextStyleDef::new("Near", attrs.as_object().unwrap().clone()));
     let data = vectorcraft_format::base64_encode(&vectorcraft_format::save_file(&d));
     s.execute("document.open", &json!({"name": "tcy.vectorcraft", "dataBase64": data})).unwrap();
     let max = vectorcraft_doc::MAX_COORD;
