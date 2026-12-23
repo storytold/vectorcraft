@@ -256,6 +256,15 @@ impl Obj {
         }
     }
 
+    /// The bytes of the name or string [`Self::text`] copies, 0 for other objects.
+    pub fn text_len(&self) -> usize {
+        match self {
+            Self::Name(n) | Self::Exec(n) => n.len(),
+            Self::Str(s) | Self::ExecStr(s) => s.len(),
+            _ => 0,
+        }
+    }
+
     /// The key this is in a dictionary.
     pub fn key(&self) -> Option<Key> {
         match self {

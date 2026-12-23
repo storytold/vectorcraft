@@ -954,7 +954,19 @@ fn missing_cidfonts_take_the_character_collection_the_file_gives() {
     let r = super::tests::read(&format!("{cmap}{ems}/X /Coded-H [/Own] composefont {show}"));
     assert_eq!(plain_texts(&r), ["한"], "{:?}", r.warnings);
     assert_eq!(texts(&r)[0].runs[0].style.size, 20.0);
-    // Adobe-Identity: its CIDs stand for no characters.
+    // A CMap's collection without a CID to Unicode CMap leaves the type out, also in a CIDFont whose
+    // name is known; Adobe-Identity in the CMap leaves it to the name.
+    let named = |info: &str| {
+        let cmap = coded_cmap(info, "1 begincidchar <41> 3284 endcidchar");
+        super::tests::read(&format!("{cmap}/X /Coded-H [/Ryumin-Light] composefont {show} 0 0 10 10 rectfill"))
+    };
+    for info in ["<< /Registry (Test) /Ordering (Shapes) /Supplement 0 >>".to_string(), system_info("KR")] {
+        let r = named(&info);
+        assert!(texts(&r).is_empty(), "{info}: {:?}", plain_texts(&r));
+        assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::MISSING_CID_FONT], "{info}");
+    }
+    assert_eq!(plain_texts(&named(&system_info("Identity"))), ["日"]);
+    // Adobe-Identity in the CIDFont: its CIDs stand for no characters.
     let r = super::tests::read(&format!("{cmap}{}/X /Coded-H [/Own] composefont {show} 0 0 10 10 rectfill", own("Identity")));
     assert!(texts(&r).is_empty(), "{:?}", plain_texts(&r));
     assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::MISSING_CID_FONT]);
@@ -983,8 +995,8 @@ fn missing_cidfonts_move_an_em_for_a_cid_without_a_character() {
     holds(&format!("{set} <0cd4ffff0022> stringwidth -60 sub abs 0.01 lt exch abs 0.01 lt and"));
 }
 
-/// Characters with more codes without a character between them than tracking reaches over (here
-/// twelve ems) are type objects of their own, each where the file puts it.
+/// Characters with codes without a character between them that move the point farther than
+/// tracking reaches (ten ems) are type objects of their own, each where the file puts it.
 #[test]
 fn missing_cidfont_characters_far_apart_are_type_of_their_own() {
     let set = "/Ryumin-Light-Identity-H findfont 2 scalefont setfont 10 20 moveto";
@@ -993,10 +1005,26 @@ fn missing_cidfont_characters_far_apart_are_type_of_their_own() {
     let r = super::tests::read(&format!("{set} <0022{}00230023> show", "ffff".repeat(12)));
     assert_eq!(plain_texts(&r), ["A", "BB"], "{:?}", r.warnings);
     assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::MISSING_CID_FONT]);
-    let at = |t: &vectorcraft_doc::TextObject| (t.xf * craft_geom::Point::ZERO).x;
-    let advance = texts(&super::tests::read(&format!("{set} <0022> show")))[0].cached_bounds.unwrap().width();
-    let gap = at(&texts(&r)[1]) - at(&texts(&r)[0]);
-    assert!(gap > 24.0 && gap < 24.0 + 2.0 * advance.max(2.0), "{gap}");
+    let gap = |r: &crate::Imported| {
+        let at = |t: &vectorcraft_doc::TextObject| (t.xf * craft_geom::Point::ZERO).x;
+        at(&texts(r)[1]) - at(&texts(r)[0])
+    };
+    // Shown one at a time, the characters are A's advance apart.
+    let advance = gap(&super::tests::read(&format!("{set} <0022> show <0023> show")));
+    let far = gap(&r);
+    assert!((far - advance - 24.0).abs() < 0.01, "{far} {advance}");
+    // What the show operator adds to the codes counts too: 2 to the character and to each of nine
+    // codes of 2, 20 to one code, and 20 to it with 1 to each.
+    for (show, moved) in [
+        (format!("2 0 <0022{}00230023> ashow", "ffff".repeat(9)), 38.0),
+        ("20 0 16#ffff <0022ffff00230023> widthshow".into(), 22.0),
+        ("20 0 16#ffff 1 0 <0022ffff00230023> awidthshow".into(), 24.0),
+    ] {
+        let r = super::tests::read(&format!("{set} {show}"));
+        assert_eq!(plain_texts(&r), ["A", "BB"], "{show}: {:?}", r.warnings);
+        let far = gap(&r);
+        assert!((far - advance - moved).abs() < 0.01, "{show}: {far} {advance}");
+    }
 }
 
 /// Type at size 0 in a CIDFont the file only names is left out, and the program goes on; a CID
@@ -1075,6 +1103,29 @@ fn many_missing_cidfonts_run_out_of_the_budget() {
     super::tests::runs_out_of_budget(
         "/X /Identity-H [ 0 1 599 { 10 string cvs cvn } for ] composefont 20 scalefont setfont { <0001> stringwidth pop pop } loop",
     );
+}
+
+/// A font name longer than a PostScript name with a subset tag isn't read, so no show copies it
+/// and no type keeps it: the type is in the default font.
+#[test]
+fn font_names_longer_than_a_postscript_name_are_not_read() {
+    use super::obj::Obj;
+    let longest = format!("ABCDEF+{}", "x".repeat(127));
+    let named = |name: &str| super::text::font_name(&Obj::string(name.as_bytes().to_vec())).map(|n| n.to_string());
+    assert_eq!(named(&longest), Some(longest.clone()));
+    assert_eq!(named(&format!("{longest}x")), None);
+    let family = |body: &str| {
+        let r = super::tests::read(body);
+        assert_eq!(plain_texts(&r), ["A"], "{body}: {:?}", r.warnings);
+        texts(&r)[0].runs[0].style.font_family.clone()
+    };
+    // The CIDFont's collection still gives the characters.
+    let big = format!(
+        "/Big << /CIDFontName 4096 string /CIDFontType 0 /FontType 9 /FontMatrix [0.001 0 0 0.001 0 0] /CIDSystemInfo {} >> \
+         /CIDFont defineresource pop /X /Identity-H [/Big] composefont 20 scalefont setfont 10 20 moveto <0022> show",
+        system_info("Japan1")
+    );
+    assert_eq!(family(&big), family("/Helvetica findfont 20 scalefont setfont 10 20 moveto (A) show"));
 }
 
 /// The character collection of an installed CID-keyed font is its Compact Font Format data's

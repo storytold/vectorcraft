@@ -47,8 +47,6 @@ const GLYPHS: [&str; 4] = ["GlyphData", "GlyphDirectory", "sfnts", "BuildGlyph"]
 const MAX_COLLECTION_NAME: usize = 64;
 /// Most names of CIDFonts looked for among the installed fonts for their character collection.
 const MAX_COLLECTIONS: usize = 256;
-/// Longest name looked for: that of a PostScript name (PLRM 3rd ed., appendix B, "name").
-const MAX_FONT_NAME: usize = 127;
 
 /// The character collections of the CIDFonts a file only names ([`Interp::missing_cid_unicode`]).
 #[derive(Default)]
@@ -463,8 +461,9 @@ impl Interp<'_> {
     /// The CID → Unicode CMap for the CIDs of descendant `number`, `font`, of a CID-keyed font over
     /// CMap `cmap`, when `font` is a CIDFont the file names without its glyphs: that of the
     /// character collection its own `CIDSystemInfo` gives, else the CMap's (a dictionary, or an
-    /// array of one a descendant: PLRM 3rd ed., §5.11), else the one CIDFonts of its name have.
-    /// `None` when the file carries the glyphs, or nothing tells the character collection.
+    /// array of one a descendant: PLRM 3rd ed., §5.11) unless that is Adobe-Identity, else the one
+    /// CIDFonts of its name have. `None` when the file carries the glyphs, nothing tells the
+    /// character collection, or the one given has no such CMap.
     pub(super) fn missing_cid_unicode(&mut self, font: &DictRef, cmap: &DictRef, number: usize) -> Res<Option<Rc<CidUnicode>>> {
         let (own, name) = {
             let f = font.borrow();
@@ -472,7 +471,7 @@ impl Interp<'_> {
             if !has("CIDFontType") || GLYPHS.iter().any(|k| has(k)) {
                 return Ok(None);
             }
-            let name = f.get(&Key::name("CIDFontName")).or_else(|| f.get(&Key::name("FontName"))).and_then(Obj::text);
+            let name = f.get(&Key::name("CIDFontName")).or_else(|| f.get(&Key::name("FontName"))).and_then(super::text::font_name);
             (f.get(&Key::name("CIDSystemInfo")).and_then(collection), name)
         };
         if self.cff.iter().any(|(k, _)| k.same(font)) {
@@ -485,10 +484,11 @@ impl Interp<'_> {
                     Some(Obj::Array { items, .. }) => items.borrow().get(number).and_then(collection),
                     info => info.and_then(collection),
                 };
-                match (info.and_then(|family| family.ucs2_cmap()), name) {
-                    (Some(table), _) => Some(table),
-                    (None, Some(name)) => self.named_collection(super::text::without_subset_tag(&name))?,
-                    (None, None) => None,
+                match (info, name) {
+                    // Adobe-Identity in a CMap says nothing of the characters.
+                    (Some(family), _) if family != CidFamily::AdobeIdentity => family.ucs2_cmap(),
+                    (_, Some(name)) => self.named_collection(super::text::without_subset_tag(&name))?,
+                    (_, None) => None,
                 }
             }
         };
@@ -508,7 +508,7 @@ impl Interp<'_> {
         if let Some(family) = super::predefined_cmap::known_cid_font(name) {
             return Ok(family.ucs2_cmap());
         }
-        if name.len() > MAX_FONT_NAME {
+        if name.len() > super::text::MAX_FONT_NAME {
             return Ok(None);
         }
         if let Some(table) = self.cid_collections.named.get(name) {

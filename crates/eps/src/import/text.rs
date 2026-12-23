@@ -42,6 +42,19 @@ fn style_word(w: &str) -> String {
     .to_string()
 }
 
+/// Longest font name read: that of a PostScript name (PLRM 3rd ed., appendix B, "name").
+pub(super) const MAX_FONT_NAME: usize = 127;
+
+/// The font name `name` gives; `None` when it is longer than a PostScript name with a subset tag
+/// (`ABCDEF+`). A file can give a string of megabytes, every show copies the name, and each run of
+/// type keeps it.
+pub(super) fn font_name(name: &Obj) -> Option<Rc<str>> {
+    if name.text_len() > MAX_FONT_NAME + "ABCDEF+".len() {
+        return None;
+    }
+    name.text()
+}
+
 /// A font's PostScript name without a subset prefix (`ABCDEF+`).
 pub(super) fn without_subset_tag(name: &str) -> &str {
     match name.split_once('+') {
@@ -770,14 +783,15 @@ impl Interp<'_> {
         Ok(split.filter(|_| vectorcraft_text::FontDb::global().find_postscript(name).is_none()))
     }
 
-    /// The current font's name and its matrix for a font of one unit (user space).
+    /// The current font's name (the default font's when it has none that can be read:
+    /// [`font_name`]) and its matrix for a font of one unit (user space).
     fn font(&mut self) -> Res<(String, Affine)> {
         let font = match self.g.font.clone() {
             Some(f) => f,
             None => self.find_font(&Obj::name(DEFAULT_FONT))?,
         };
         let f = font.borrow();
-        let name = f.get(&Key::name("FontName")).and_then(Obj::text).map_or_else(|| DEFAULT_FONT.to_string(), |n| n.to_string());
+        let name = f.get(&Key::name("FontName")).and_then(font_name).map_or_else(|| DEFAULT_FONT.to_string(), |n| n.to_string());
         // A composite font's glyphs are its descendants', in their glyph space under its matrix
         // (PLRM 3rd ed., §5.10 "Composite Fonts"): the first descendant stands for them all.
         if font_type(&f) == Some(0.0) {
@@ -970,7 +984,8 @@ impl Interp<'_> {
     /// as vertical type when `vertical`, the codes moving the point down the column. `kern` holds
     /// the codes `kshow` gives its procedure, one for each code. With `draw` [`Draw::Path`] the
     /// type's glyph outlines are added to the current path, placed as the type would be
-    /// (`charpath`).
+    /// (`charpath`). Moves along the baseline are kept as tracking, in one text object, but for
+    /// those tracking doesn't reach over ([`TRACKING`]), after which another starts.
     fn show_codes<C: Copy + Into<i64>>(
         &mut self,
         codes: &Decoded,
@@ -985,27 +1000,11 @@ impl Interp<'_> {
         let at = self.user_point()?;
         let (_, f1) = self.font()?;
         let text = &codes.text;
-        let (mut t, layout) = self.set_placed_text(text, at, vertical)?;
+        let xf = self.xf();
+        let (t, layout) = self.set_placed_text(text, at, vertical)?;
         let size = t.runs.first().map_or(1.0, |r| r.style.size);
-        let starts: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
-        // Each character's advance in the layout (text space).
-        let mut natural = vec![0.0; starts.len()];
-        for g in &layout.glyphs {
-            if let Some(n) = starts.binary_search(&g.byte).ok().and_then(|k| natural.get_mut(k)) {
-                *n += g.advance;
-            }
-        }
-        if kept && let Some(widths) = widths {
-            let mut k = 0;
-            for (i, &(_, n)) in codes.codes.iter().enumerate() {
-                if n == 1
-                    && let Some(slot) = natural.get_mut(k)
-                {
-                    *slot = widths.get(i).copied().flatten().unwrap_or(0.0) * size;
-                }
-                k += n;
-            }
-        }
+        let kept_widths = widths.filter(|_| kept);
+        let natural = advances(text, &layout, &codes.codes, kept_widths, size);
         // Each code's move (user space) and that move in text space, along the baseline (down the
         // column) and across.
         let em = |x: f64| f1 * if vertical { Point::new(0.0, -x) } else { Point::new(x, 0.0) } - f1 * Point::ZERO;
@@ -1060,61 +1059,60 @@ impl Interp<'_> {
                 pen += *d;
             }
         } else if painted && !text.trim().is_empty() {
-            // The moves of codes before the first character move the type; those of codes after
-            // a character, before the next, are that character's.
-            let mut lead = Vec2::ZERO;
-            let mut target: Vec<f64> = Vec::with_capacity(natural.len());
-            for ((d, along, _), &(_, n)) in moves.iter().zip(&codes.codes) {
-                if n > 0 {
-                    // A code of several characters: those before its last keep their advances.
-                    let before = natural.get(target.len()..target.len() + n - 1).unwrap_or_default().to_vec();
-                    let rest = *along - before.iter().sum::<f64>();
-                    target.extend(before);
-                    target.push(rest);
-                } else if let Some(last) = target.last_mut() {
-                    *last += along;
-                } else {
-                    lead += *d;
+            let stretches = stretches(&codes.codes, &moves, &natural, size);
+            // The whole type, or its style and transform for each stretch: `kshow`'s procedure may
+            // have changed the paint and the matrix since.
+            let (mut whole, blank) = if stretches.len() == 1 {
+                (Some((t, natural)), None)
+            } else {
+                let mut t = t;
+                for run in &mut t.runs {
+                    run.text.clear();
                 }
-            }
-            let tracking: Vec<f64> = target
-                .iter()
-                .zip(&natural)
-                // Hundredths of a thousandth of an em: no drift along a line, no noise in the panels.
-                .map(|(want, has)| (((want - has) / size * 1000.0).clamp(-1000.0, 10000.0) * 100.0).round() / 100.0)
-                .collect();
-            if tracking.iter().any(|t| *t != 0.0)
-                && let Some(run) = t.runs.first().cloned()
-            {
-                let mut runs: Vec<vectorcraft_doc::TextRun> = Vec::new();
-                for (c, tr) in text.chars().zip(&tracking) {
-                    match runs.last_mut() {
-                        Some(last) if last.style.tracking == *tr => last.text.push(c),
-                        _ => runs.push(vectorcraft_doc::TextRun {
-                            text: c.to_string(),
-                            style: CharStyle { tracking: *tr, ..run.style.clone() },
-                            inline: run.inline.clone(),
-                        }),
+                (None, Some(t))
+            };
+            let mut chars = text.chars();
+            let mut pushed = 0;
+            for stretch in stretches {
+                let part: String = chars.by_ref().take(stretch.chars).collect();
+                if part.trim().is_empty() {
+                    continue;
+                }
+                let own = codes.codes.get(stretch.codes.clone()).unwrap_or_default();
+                let (mut t, natural) = match (whole.take(), &blank) {
+                    (Some(set), _) => set,
+                    (None, Some(blank)) => {
+                        // Charged as `set_text_in` charges laying out type.
+                        self.spend((part.len() as u64).saturating_mul(64).saturating_add(300))?;
+                        let mut t = blank.clone();
+                        if let Some(run) = t.runs.first_mut() {
+                            run.text.clone_from(&part);
+                        }
+                        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+                        t.cached_bounds = Some(layout.bounds);
+                        let kept = kept_widths.map(|w| w.get(stretch.codes.clone()).unwrap_or_default());
+                        (t, advances(&part, &layout, own, kept, size))
+                    }
+                    (None, None) => break,
+                };
+                let lead = stretch.lead + track(&mut t, own, moves.get(stretch.codes).unwrap_or_default(), &natural, size);
+                if lead != Vec2::ZERO {
+                    t.xf = Affine::translate(xf * Point::new(lead.x, lead.y) - xf * Point::ZERO) * t.xf;
+                }
+                if draw == Draw::Path {
+                    self.type_path(&t)?;
+                } else {
+                    if kept {
+                        super::file_fonts::mark(&mut t);
+                    }
+                    let clips = self.g.clips.clone();
+                    if self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some() {
+                        pushed += 1;
                     }
                 }
-                t.runs = runs;
-                t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
             }
-            if lead != Vec2::ZERO {
-                t.xf = Affine::translate(self.xf() * Point::new(lead.x, lead.y) - self.xf() * Point::ZERO) * t.xf;
-            }
-            if draw == Draw::Path {
-                self.type_path(&t)?;
-            } else {
-                if kept {
-                    super::file_fonts::mark(&mut t);
-                }
-                let clips = self.g.clips.clone();
-                if self.out.push(Node::new(NodeId(0), NodeKind::Text(Box::new(t))), &clips).is_some()
-                    && let Some(after) = self.out.drawn.get_mut(start..)
-                {
-                    after.rotate_right(1);
-                }
+            if let Some(after) = self.out.drawn.get_mut(start..) {
+                after.rotate_right(pushed);
             }
         }
         self.g.cur = Some(self.xf() * (at + total));
@@ -1630,8 +1628,8 @@ impl Interp<'_> {
     /// is in one CIDFont that the file only names, whose character collection is known: each code
     /// stands for the characters its CID has in the collection's CID → Unicode CMap. A code whose
     /// CID has none moves the point one em, with a warning. `None` when no code stands for a
-    /// character, more than [`MAX_BLANKS`] in turn stand for none, or the characters are in several
-    /// descendants: [`missing_cid_run`] then gives each stretch of characters.
+    /// character or the characters are in several descendants: [`missing_cid_run`] then gives each
+    /// stretch of characters.
     fn missing_cid_type(&mut self, s: &[u8]) -> Res<Option<NamedCid>> {
         let Some(font) = self.g.font.clone() else { return Ok(None) };
         let (cmap, deps) = {
@@ -1667,10 +1665,6 @@ impl Interp<'_> {
         let glyphs = self.cid_chars(&font, s)?;
         let Some(first) = glyphs.first() else { return Ok(None) };
         if !glyphs.iter().any(|g| g.text.is_some()) || !glyphs.iter().all(|g| g.cid.is_some() && g.font.same(&first.font)) {
-            return Ok(None);
-        }
-        // Characters farther apart than that are type objects of their own.
-        if glyphs.split(|g| g.text.is_some()).any(|blanks| blanks.len() > MAX_BLANKS) {
             return Ok(None);
         }
         if glyphs.iter().any(|g| g.text.is_none()) {
@@ -1728,7 +1722,8 @@ impl Interp<'_> {
         if cmap.contains_key(&Key::name("CodeSpaceRange")) {
             return None;
         }
-        let cmap_name = cmap.get(&Key::name("CMapName")).and_then(Obj::text)?.to_string();
+        // No predefined CMap has a longer name, which isn't copied to look.
+        let cmap_name = cmap.get(&Key::name("CMapName")).filter(|n| n.text_len() <= MAX_CMAP_NAME).and_then(Obj::text)?.to_string();
         if !super::predefined_cmap::known(&cmap_name) {
             return None;
         }
@@ -1920,7 +1915,7 @@ impl Interp<'_> {
             }
         }
         if text.trim().is_empty()
-            && let Some(name) = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).and_then(Obj::text))
+            && let Some(name) = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).and_then(font_name))
         {
             text = name.to_string();
         }
@@ -2160,6 +2155,129 @@ struct Widths<'a> {
     kept: bool,
 }
 
+/// How far a code [`Interp::show_codes`] shows moves the point: in user space, and in text space
+/// along the baseline and across it.
+type Move = (Vec2, f64, f64);
+
+/// Codes [`Interp::show_codes`] sets as one text object ([`stretches`]).
+struct Stretch {
+    codes: std::ops::Range<usize>,
+    /// How many characters they stand for.
+    chars: usize,
+    /// How far the codes before them move the point (user space).
+    lead: Vec2,
+}
+
+/// The codes `codes` (each a value and how many characters it stands for), moving the point as
+/// `moves` says, in stretches whose characters tracking keeps in their places at size `size`:
+/// another starts at a character farther from the one before it than [`TRACKING`] reaches.
+/// `natural` are the characters' advances ([`advances`]).
+fn stretches(codes: &[(u32, usize)], moves: &[Move], natural: &[f64], size: f64) -> Vec<Stretch> {
+    let mut out = Vec::new();
+    let mut stretch = Stretch { codes: 0..0, chars: 0, lead: Vec2::ZERO };
+    let mut pen = Vec2::ZERO;
+    // The characters before this code, and how far the last one's place is from its advance.
+    let (mut k, mut extra) = (0, 0.0);
+    for (i, (&(_, n), &(d, along, _))) in codes.iter().zip(moves).enumerate() {
+        if n > 0 {
+            if stretch.chars > 0 && !TRACKING.contains(&tracking(extra, size)) {
+                out.push(std::mem::replace(&mut stretch, Stretch { codes: i..i, chars: 0, lead: pen }));
+            }
+            extra = along - natural.get(k..k + n).map_or(0.0, |w| w.iter().sum::<f64>());
+            stretch.chars += n;
+            k += n;
+        } else {
+            extra += along;
+        }
+        stretch.codes.end = i + 1;
+        pen += d;
+    }
+    out.push(stretch);
+    out
+}
+
+/// `extra` (text space) as tracking of type at size `size`, in hundredths of a thousandth of an
+/// em: no drift along a line, no noise in the panels.
+fn tracking(extra: f64, size: f64) -> f64 {
+    (extra / size * 1000.0 * 100.0).round() / 100.0
+}
+
+/// The advance of each character of `text` in its layout `layout` (text space), at size `size`;
+/// for a code of one character among `codes`, its width in `kept` when the type is drawn in a font
+/// kept from the file ([`Widths`]).
+fn advances(text: &str, layout: &TextLayout, codes: &[(u32, usize)], kept: Option<&[Option<f64>]>, size: f64) -> Vec<f64> {
+    let starts: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    let mut natural = vec![0.0; starts.len()];
+    for g in &layout.glyphs {
+        if let Some(n) = starts.binary_search(&g.byte).ok().and_then(|k| natural.get_mut(k)) {
+            *n += g.advance;
+        }
+    }
+    if let Some(widths) = kept {
+        let mut k = 0;
+        for (i, &(_, n)) in codes.iter().enumerate() {
+            if n == 1
+                && let Some(slot) = natural.get_mut(k)
+            {
+                *slot = widths.get(i).copied().flatten().unwrap_or(0.0) * size;
+            }
+            k += n;
+        }
+    }
+    natural
+}
+
+/// Type `t`, at size `size`, tracked so that the codes `codes` its characters come from move the
+/// point as `moves` says, not by the characters' advances `natural` → how far the codes before its
+/// first character move it (user space). A move past [`TRACKING`] after the last character is
+/// left out: no character follows it.
+fn track(t: &mut TextObject, codes: &[(u32, usize)], moves: &[Move], natural: &[f64], size: f64) -> Vec2 {
+    // The moves of codes before the first character move the type; those of codes after a
+    // character, before the next, are that character's.
+    let mut lead = Vec2::ZERO;
+    let mut target: Vec<f64> = Vec::with_capacity(natural.len());
+    for (&(d, along, _), &(_, n)) in moves.iter().zip(codes) {
+        if n > 0 {
+            // A code of several characters: those before its last keep their advances.
+            let before = natural.get(target.len()..target.len() + n - 1).unwrap_or_default().to_vec();
+            let rest = along - before.iter().sum::<f64>();
+            target.extend(before);
+            target.push(rest);
+        } else if let Some(last) = target.last_mut() {
+            *last += along;
+        } else {
+            lead += d;
+        }
+    }
+    let mut tracks: Vec<f64> = target.iter().zip(natural).map(|(want, has)| tracking(want - has, size)).collect();
+    if let Some(last) = tracks.last_mut()
+        && !TRACKING.contains(last)
+    {
+        *last = 0.0;
+    }
+    if tracks.iter().any(|t| *t != 0.0)
+        && let Some(run) = t.runs.first().cloned()
+    {
+        let text = t.plain_text();
+        let mut runs: Vec<vectorcraft_doc::TextRun> = Vec::new();
+        for (c, tr) in text.chars().zip(&tracks) {
+            // The other characters are within reach, but for how the stretch is laid out alone.
+            let tr = tr.clamp(*TRACKING.start(), *TRACKING.end());
+            match runs.last_mut() {
+                Some(last) if last.style.tracking == tr => last.text.push(c),
+                _ => runs.push(vectorcraft_doc::TextRun {
+                    text: c.to_string(),
+                    style: CharStyle { tracking: tr, ..run.style.clone() },
+                    inline: run.inline.clone(),
+                }),
+            }
+        }
+        t.runs = runs;
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+    }
+    lead
+}
+
 /// A character code of a font carrying its program: the character it stands for (`None` when
 /// neither its glyph name nor the font says), its glyph and the glyph's width (ems).
 struct Plain {
@@ -2221,9 +2339,9 @@ fn standard_name(code: u8, iso: bool) -> &'static str {
     }
 }
 
-/// Most codes without a character, an em wide each, between the characters of one text object: its
-/// tracking reaches ten ems.
-const MAX_BLANKS: usize = 9;
+/// How far tracking moves the next character from where the one before it ends, in thousandths of
+/// an em: past it, the next character starts a text object of its own ([`stretches`]).
+const TRACKING: std::ops::RangeInclusive<f64> = -1000.0..=10000.0;
 
 /// Longest name of a CMap the file defines, with the hyphen before it, that a font name is split
 /// at ([`Interp::file_cmap_split`]).
