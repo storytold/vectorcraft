@@ -57,7 +57,8 @@ pub fn page_picture_key(key: &str) -> String {
 /// Is `key`, of a linked image an import just read, that of the page's picture of its file (see
 /// [`ai::LINKED_PAGE_PICTURES`]), and not of the preview the editing data keeps?
 pub fn is_page_picture(key: &str) -> bool {
-    key.ends_with(PAGE_PICTURE)
+    // Without a copy number.
+    key.split(' ').next().is_some_and(|key| key.ends_with(PAGE_PICTURE))
 }
 
 /// Does an opacity mask of `n`'s own cover it?
@@ -212,9 +213,9 @@ pub(super) fn take_page_pictures(
             })
             .collect();
         let mut made = PagePictures::of(frame.page);
-        // Where the file of each picture taken is looked for beside the document: images of one key
-        // are looked for together, so one whose file is elsewhere keeps its preview and own key.
-        let mut beside: BTreeMap<String, &Option<String>> = BTreeMap::new();
+        // Images of one key are looked for together, in one folder beside the document: those that
+        // share a picture but not that folder get keys with copy numbers of their own.
+        let mut folders: BTreeMap<String, BTreeMap<&Option<String>, usize>> = BTreeMap::new();
         for ((n, im, group_masked), place) in layers.iter().zip(&places).filter(|((n, im, _), _)| previews(n, im)) {
             let mut here = pictures.iter().filter(|(_, _, _, c, _)| at(place, c));
             let (Some((picture, shown, page_masked, _, true)), None) = (here.next(), here.next()) else { continue };
@@ -229,9 +230,10 @@ pub(super) fn take_page_pictures(
             }
             let Some((blob, content)) = made.picture(&shown.key, alpha) else { continue };
             let key = page_picture_key(&ai::linked_content_key(content, &link.path));
-            if *beside.entry(key.clone()).or_insert(&link.relative) != &link.relative {
-                continue;
-            }
+            let numbers = folders.entry(key.clone()).or_default();
+            let next = numbers.len() + 1;
+            let number = *numbers.entry(&link.relative).or_insert(next);
+            let key = if number == 1 { key } else { format!("{key} {number}") };
             blobs.entry(key.clone()).or_insert_with(|| blob.clone());
             found.insert(n.id, (key, (shown.width, shown.height)));
         }

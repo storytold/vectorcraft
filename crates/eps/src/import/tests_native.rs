@@ -1806,10 +1806,10 @@ fn a_page_pictures_mask_is_read_with_its_alpha() {
         });
         art.map(|art| Box::new(vectorcraft_doc::OpacityMask::new(art, true)))
     };
-    for (nested, opacity, taken) in [(false, 1.0, true), (true, 1.0, false), (false, 0.5, false)] {
+    for (nested, opacity, taken) in [(false, 1.0, true), (true, 1.0, false), (false, 0.9, false)] {
         let mut page = page_with_pictures(LIGHT_BLUE, &[(30.0, 30.0)], true);
         let mut white = vec![];
-        image::RgbaImage::from_fn(10, 10, |x, _| image::Rgba([255, 255, 255, if x < 5 { 0 } else { 255 }]))
+        image::RgbaImage::from_fn(10, 10, |x, _| image::Rgba([255, 255, 255, if taken && x < 5 { 0 } else { 255 }]))
             .write_to(&mut std::io::Cursor::new(&mut white), image::ImageFormat::Png)
             .unwrap();
         let own = own_mask(&page).unwrap();
