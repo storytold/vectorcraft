@@ -62,7 +62,7 @@ With the `AI-MCP` flag, Preferences › AI Integrations shows the switch's state
 Control Port (0: any free port), the two folders and the closed-app choice. Without the flag it shows *Let AI
 agents use this window*, Allow Agent Control and Control Port under a line saying how they let agents in; the folders and the closed-app
 choice keep their saved values (by default the folder above, and opening VectorCraft). The same settings are
-the UI command `prefs.agents {connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change: an agent can't grant or keep its own access. Once input injected through
+the UI command `prefs.agents {connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change: an agent can't grant or keep its own access. While the connection starts, the answer's `status` has `starting: true` and `port` is null. Once input injected through
 the control channel has reached the open Preferences window, OK and Apply in that window put the agent
 settings back as they were read and save none of them; the person changes them in a Preferences window
 they open again. An OK or Apply sent by a control request is refused when it would change an agent setting,
@@ -11059,11 +11059,13 @@ a knockout group. Failures inside a group or layer at 0% opacity directly inside
 reported. The rule is the same when only an object inside a group is selected.
 Blends, envelopes, repeats and symbol instances share one limit on the objects they make. When a blend, envelope or
 repeat that shows does not fit in it, the command fails without changes: "Flatten Transparency: the blends, envelopes
-and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too. In EPS, PDF and
-print output that flattens transparency, only the masks of objects in the exported area count. Where the placed file
-or a group around it has an effect that does more than change colors or move the art, such as a Drop Shadow or a
-Transform with copies, and the file reaches that area, the masks of all its objects count. The same goes for the
-objects in a blend, envelope or repeat or under such an effect inside the file.
+and repeats make too many objects". The symbol art in the opacity masks of a placed file counts too, and so do the
+objects that effects such as Transform add to them. In EPS, PDF and print output that flattens transparency, only the
+masks of objects in the exported area count. Where the placed file or a group around it has an effect that does more
+than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area,
+the masks of all its objects count. The same goes for the objects under such an effect inside the file. In a blend,
+envelope or repeat of the file, the masks of the copies and steps in the exported area count, or all of its masks when
+the placed file itself has an effect. The linked masks that an envelope bends always count with the art it makes.
 The Repeats that `textToOutlines` replaces with placed copies have their own limit
 of 4,000,000 objects in all. Past it, the command fails without changes: "Expand Repeat: generated artwork exceeds the
 expansion limit".
@@ -22478,7 +22480,8 @@ next to the preferences: `~/Library/Application Support/VectorCraft/Fonts` on ma
 Windows, and `$XDG_CONFIG_HOME/vectorcraft/Fonts` or `~/.config/vectorcraft/Fonts` on Linux and BSD. `text.addFontFiles`
 copies fonts into that folder. The installed fonts are cataloged once per session (in the background when the app starts, else on the first lookup
 by family name), so opening, placing, pasting and importing files find them whatever ran before. `text.fontList`
-lists every family available, the installed ones included, each by its English (canonical) name — the same string
+lists the active document's composite fonts first, then
+every other family available, the installed ones included, each by its English (canonical) name — the same string
 `text.setStyle {font}` and documents use — without the system's hidden families, whose names start with "."
 (macOS's ".SF NS", ".LastResort"), and on macOS without the installed families the system does not list as available
 (fonts it keeps for documents only, and fonts turned off in Font Book). Those still resolve when a document names them. Preferences › Type › Show Font
