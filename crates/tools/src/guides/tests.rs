@@ -2723,6 +2723,38 @@ fn many_turned_objects_leave_the_paths_behind_them_as_targets() {
     assert!(Targets::for_angle_guides(&context, &[]).parallel_edge(&context, a + up, b + up).is_some());
 }
 
+/// A path in front that uses up the anchors the targets gather leaves the corners and side middles
+/// of the turned objects behind it as targets, but not their upright bounds.
+#[test]
+fn a_path_with_the_last_anchors_leaves_the_turned_objects_behind_it_as_targets() {
+    let mut far = BezPath::new();
+    far.move_to((2000.0, 2000.0));
+    for k in 1..targets::BUDGET {
+        far.line_to((2000.0 + k as f64, 2000.0 + (k % 2) as f64));
+    }
+    let far = craft_geom::PathData::from_bezpath(&far);
+    let (s, p) = (Selection::default(), paint());
+    let (objects, [_, b, c, _]) = turned_objects();
+    for (name, mut d) in objects {
+        let (l, id) = (d.layers[0].id, d.alloc_id());
+        d.insert(Some(l), usize::MAX, Node::path(id, far.clone(), vectorcraft_doc::Appearance::default_art())).unwrap();
+        let gathered = [
+            ("drawing", Targets::for_drawing(&d, &[], None, None)),
+            ("measuring", Targets::for_measure(&d, None, None)),
+            ("reference point", Targets::for_reference_point(&cx(&d, &s, &p))),
+        ];
+        for (what, t) in gathered {
+            assert_eq!(t.points.iter().filter(|(_, k)| *k == Kind::Anchor).count(), targets::BUDGET, "{name}, {what}");
+            for (want, label) in [(c, "corner"), (b.midpoint(c), "midpoint")] {
+                let (q, ov) = t.snap_point(want + Vec2::new(1.5, 1.0), 4.0);
+                assert!(q.distance(want) < 1e-9, "{name}, {what}: {q:?} vs {want:?}");
+                assert_eq!(labels(&ov), [label], "{name}, {what}");
+            }
+            assert!(t.xs.iter().all(|(x, _, k)| *k != Kind::Edge || *x >= 2000.0), "{name}, {what}: the bounds stay capped");
+        }
+    }
+}
+
 /// A curve that runs along a straight line and doubles back on it has its middle halfway along the
 /// way it runs, not halfway between its ends.
 #[test]

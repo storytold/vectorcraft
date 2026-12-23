@@ -120,6 +120,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ),
     ("repeatPreviewRadialMirror", "Repeat Options for a radial or mirror repeat shows a Preview checkbox. When off, their options apply on OK only."),
     (
+        "repeaterResizeChangesCount",
+        "Resizing a Grid Repeater with its bounding box, the Scale tool or the Transform panel resizes only its boundary, so its copies keep their size and more or fewer of them fit. Fixed Tile Count fits the spacing to the new boundary. Rotating, shearing or reflecting a Repeater, and resizing one with a template, still transform its copies. When off, resizing a Repeater stretches its copies.",
+    ),
+    (
         "holdToolKeys",
         "Tap a tool shortcut to choose the tool. Hold it to use the tool until release, then return to the previous tool. Timed Hold assignments in Edit › Keyboard Shortcuts take priority.",
     ),
@@ -221,6 +225,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "highlightSubstitutedFonts",
         "A pink highlight on the canvas marks text drawn in a substitute font because its font is missing; it does not print or export.",
+    ),
+    (
+        "invertTextSelection",
+        "Text selected with a Type tool shows with the colors under it inverted and a line around it, instead of a blue tint. Windows that cannot invert colors, such as those drawn with OpenGL, keep the tint, and so do selections with too many parts to invert in one frame.",
     ),
     ("placeholderText", "New type made with a Type tool starts with placeholder text, selected, so typing replaces it."),
     ("typedLists", "Typing a list marker such as 1. or * and then a space at the start of a paragraph makes the paragraph a list."),
