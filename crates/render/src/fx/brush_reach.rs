@@ -437,9 +437,9 @@ pub(crate) fn pieces_bounds<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes,
 /// whether the art can leave parts of that area clear. The fills and strokes of paths give their own
 /// shapes, strokes without their dashes when `solid_dashes` draws them so. Images give their frames
 /// and clip groups their clipping paths, which their art may not fill. Other art, such as type,
-/// symbol instances and art with effects or an opacity mask, gives its whole box. An area with more
-/// than [`OUTLINE_ANCHORS`] anchors, or one that is empty or cannot be united, is `bounds`, those of
-/// the pieces ([`pieces_bounds`]).
+/// symbol instances and art with effects or an opacity mask, gives its whole box. Pieces whose
+/// paths and shapes reach [`OUTLINE_ANCHORS`] anchors, and an area that is empty or cannot be united,
+/// give `bounds`, those of the pieces ([`pieces_bounds`]).
 pub(crate) fn pieces_outline<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes, pieces: &[P], bounds: Rect, solid_dashes: bool) -> (BezPath, bool) {
     let mut painted = PaintedShapes { symbols, solid_dashes, shapes: vec![], left: OUTLINE_ANCHORS, loose: false };
     for art in painted_pieces(symbols, pieces) {
@@ -455,7 +455,8 @@ pub(crate) fn pieces_outline<P: std::borrow::Borrow<Node>>(symbols: &SymbolBoxes
     }
 }
 
-/// The most anchors [`pieces_outline`] unites.
+/// [`pieces_outline`] unites pieces with fewer anchors than this. Each path counts once, and the shape
+/// of each of its fills and strokes counts too, so a path with one fill counts twice.
 const OUTLINE_ANCHORS: usize = 1 << 14;
 
 /// The painted art of each of `pieces` that paints, visible whatever its own visibility.
