@@ -194,6 +194,9 @@ fn the_space_before_a_lines_first_character_moves_its_tspan() {
     let words = vec![run("H", before.clone()), run("OH OH OH OH OH OH OH OH OH OH", style(12.0))];
     let svg = export(&area_doc(words, 90.0, Justify::JustifyLeft), &ExportOptions::default());
     assert_eq!(attr(tspans(&svg)[0], "x"), Some(3.0), "{svg}");
+    // A soft hyphen draws nothing at the line's start and takes no space.
+    let svg = export(&area_doc(vec![run("\u{ad}HO", before)], 200.0, Justify::Left), &ExportOptions::default());
+    assert_eq!(attr(tspans(&svg)[0], "x"), Some(0.0), "{svg}");
 }
 
 /// On a path, the space before the first character is its `dx` along the path. One before a
@@ -218,8 +221,15 @@ fn the_space_before_the_first_character_on_a_path_is_its_dx() {
     let tags = tspans(&out.svg);
     assert!(out.svg.contains("<textPath"), "{}", out.svg);
     assert_eq!((attr(tags[0], "dx"), attr(tags[1], "dx")), (Some(3.0), None), "{}", out.svg);
-    let out = doc(vec![run("HO\n", style(12.0)), run("H", before)]);
+    let out = doc(vec![run("HO\n", style(12.0)), run("H", before.clone())]);
     assert!(!out.svg.contains("<textPath") && out.warnings.iter().any(|w| w.contains("line break")), "{:?}", out.warnings);
+    // A soft hyphen draws nothing and takes no space, at the start and after a line break.
+    let out = doc(vec![run("\u{ad}HO\n", before.clone()), run("\u{ad}H", before.clone())]);
+    assert!(out.svg.contains("<textPath") && out.warnings.is_empty(), "{:?}: {}", out.warnings, out.svg);
+    assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dx")).collect::<Vec<_>>(), [None, None], "{}", out.svg);
+    // The space of a character XML can't hold goes to the first one the file has.
+    let out = doc(vec![run("\u{3}", before), run("H", style(12.0))]);
+    assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dx")).collect::<Vec<_>>(), [None, Some(3.0)], "{}", out.svg);
 }
 
 /// Insert Aki: each character the layout moves by its Aki starts a `<tspan>` where the character is
@@ -477,6 +487,30 @@ fn a_run_without_written_characters_carries_no_shift() {
     }
 }
 
+/// The position after a tab, or at the start of a centered line, goes to the first run whose characters
+/// the file has: a reader takes none from a run without any.
+#[test]
+fn a_run_without_written_characters_leaves_the_position_to_the_next() {
+    // The start tag right before `text`.
+    let tag = |svg: &str, text: &str| {
+        let piece = svg.split("<tspan").skip(1).find(|p| p.split_once('>').is_some_and(|(_, t)| t.starts_with(text)));
+        piece.and_then(|p| p.split_once('>')).map(|(tag, _)| tag.to_string()).unwrap_or_default()
+    };
+    // The "O" is back on the baseline after the shifted tab.
+    let up = CharStyle { baseline_shift: 20.0, ..style(12.0) };
+    let runs = vec![run("H\t", up), run("\u{3}", style(12.0)), run("O", style(12.0))];
+    let svg = export(&area_doc(runs, 200.0, Justify::Left), &ExportOptions { fewer_tspans: true, ..Default::default() });
+    let (line, after) = (tspans(&svg)[0], tag(&svg, "O"));
+    assert!(attr(&after, "x").is_some_and(|x| x > 12.0), "{svg}");
+    assert_eq!((attr(&after, "y"), attr(&after, "dy")), (attr(line, "y"), None), "{svg}");
+    // Every line is centered, so each is placed once, at the frame's center.
+    let runs = vec![run("H\n", style(12.0)), run("\u{3}", style(12.0)), run("O", style(12.0))];
+    let svg = export(&area_doc(runs, 200.0, Justify::Center), &ExportOptions::default());
+    let (first, second) = (tag(&svg, "H"), tag(&svg, "O"));
+    assert!(attr(&second, "x").is_some_and(|x| (x - 100.0).abs() < 0.01), "{svg}");
+    assert!((attr(&second, "y").unwrap() - attr(&first, "y").unwrap() - 14.4).abs() < 0.01, "{svg}");
+}
+
 /// Dynamic Text on a path scales the baseline shift with the type, and the file has the shift the
 /// type is drawn at.
 #[test]
@@ -686,7 +720,7 @@ fn type_on_a_path_is_written_as_drawn() {
     assert!(out.svg.contains("<textPath"), "{}", out.svg);
     let written: Vec<&str> = out.svg.split("<tspan").skip(1).filter_map(|s| s.split_once('>')?.1.split_once("</tspan>").map(|(t, _)| t)).collect();
     assert_eq!(written, ["page ", "STRASSE ", "", "&amp; ٤"], "{}", out.svg);
-    assert!(tspans(&out.svg).iter().all(|t| attr(t, "dy").is_none()), "{}", out.svg);
+    assert_eq!(tspans(&out.svg).iter().map(|t| attr(t, "dy")).collect::<Vec<_>>(), [None; 4], "{}", out.svg);
 }
 
 /// A character drawn with a chosen glyph is written as outlines: a reader's `<text>` would draw the

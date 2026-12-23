@@ -553,8 +553,8 @@ impl Writer<'_> {
         self.suppress_identity = suppressed;
     }
 
-    /// One line of laid-out text starting at `start`. Default: a positioned `<tspan>` per segment
-    /// (only the first of an anchored line). Fewer tspans: one positioned `<tspan>` per line with
+    /// One line of laid-out text starting at `start`. Default: a positioned `<tspan>` per segment with
+    /// characters in the file (only the first such segment of an anchored line). Fewer tspans: one positioned `<tspan>` per line with
     /// the style changes nested in it, positioned again only after tabs and inline graphics.
     /// Baseline shifts are relative (`dy`), undone by the next segment that isn't shifted.
     /// `positioned`: false when the caller already positioned the line (an outer `<tspan>`).
@@ -564,7 +564,6 @@ impl Writer<'_> {
             s.push_str(&format!("<tspan x=\"{}\" y=\"{}\">", self.num(start.0), self.num(start.1)));
         }
         let mut place = !fewer && positioned;
-        let mut first = true;
         // The baseline shift the current text position carries.
         let mut shift = 0.0;
         for seg in line {
@@ -577,20 +576,21 @@ impl Writer<'_> {
                 run_style
             };
             let mut attrs = String::new();
-            if place {
-                let (x, y) = if first { start } else { (seg.x, seg.y) };
-                attrs.push_str(&format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)));
-                shift = 0.0;
-            }
-            first = false;
             let text = xml_text(&seg.text);
-            // A reader takes a `dy` with a character: a segment without one can't carry it.
+            // A reader takes a position or a `dy` with a character: a segment without one can't carry
+            // them, and the next segment with one takes the position.
             if !text.is_empty() {
+                if place {
+                    let (x, y) = if base.anchored { start } else { (seg.x, seg.y) };
+                    attrs.push_str(&format!(" x=\"{}\" y=\"{}\"", self.num(x), self.num(y)));
+                    shift = 0.0;
+                    place = false;
+                }
                 attrs.push_str(&self.shift_dy(&mut shift, st));
             }
             // After a tab, an inline graphic or a justified word space, and before a character that a
             // reader would draw elsewhere, the next segment is placed.
-            place = seg.brk || (!fewer && !base.anchored && positioned);
+            place |= seg.brk || (!fewer && !base.anchored && positioned);
             if uneven_scale(st) || seg.scale != 1.0 {
                 let length = seg.advance * seg.scale + seg.repeat_widen;
                 attrs.push_str(&format!(" textLength=\"{}\" lengthAdjust=\"spacingAndGlyphs\"", self.num(length)));
@@ -797,23 +797,23 @@ impl Writer<'_> {
         let offset = fmt_num(at * 100.0, 3);
         let mut s = format!("<text{id}{tr} xml:space=\"preserve\"{a}><textPath xlink:href=\"#{pid}\" startOffset=\"{offset}%\">");
         let plain = drawn.plain_text();
-        let first = drawn.runs.iter().position(|r| !r.text.is_empty());
+        // The space before the first character (`kerningBefore`) moves the text along the path.
+        let mut before = vectorcraft_text::line_start_space(&plain, 0, &first_run.style, false);
         // The baseline shift the current text position carries.
         let mut shift = 0.0;
-        for (i, run) in drawn.runs.iter().enumerate().filter(|(_, r)| !r.text.is_empty()) {
+        for run in drawn.runs.iter().filter(|r| !r.text.is_empty()) {
             self.note_sources(&run.style.fill, &run.style.fill_source_inks);
             let mut diff = run_diff(&base, self.char_props(&run.style, space));
             diff.extend(direction_props(&run.style));
             let mut a = self.attrs(&diff);
             write_run_language(&mut a, &run.style);
-            // The space before the first character (`kerningBefore`) moves it along the path.
-            let before = if first == Some(i) { vectorcraft_text::line_start_space(&plain, 0, &run.style, false) } else { 0.0 };
-            if before != 0.0 && before.is_finite() {
-                a.push_str(&format!(" dx=\"{}\"", self.num(before)));
-            }
             let text = xml_text(&shown_text(&run.text.replace('\n', " "), &run.style));
-            // As for straight text, only a run with characters in the file carries its shift.
+            // As for straight text, only a run with characters in the file carries the space and its shift.
             if !text.is_empty() {
+                let before = std::mem::take(&mut before);
+                if before != 0.0 && before.is_finite() {
+                    a.push_str(&format!(" dx=\"{}\"", self.num(before)));
+                }
                 a.push_str(&self.shift_dy(&mut shift, &run.style));
             }
             s.push_str(&format!("<tspan{a}>{text}</tspan>"));
