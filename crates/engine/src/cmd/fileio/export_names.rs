@@ -77,8 +77,16 @@ pub(super) fn distinct_names_by(names: impl IntoIterator<Item = String>, key: im
 /// → the same with `dataBase64` and `{name, dataBase64}` rows, named after `name`. Every path is
 /// checked against the file access in force before the first file is written, so a path that
 /// check refuses writes none of them. A write that fails after that check leaves the files
-/// written before it.
-pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_doc::Document, enc: &Encoded, extra: Value) -> Result<Value> {
+/// written before it, and so does the refusal of a path that has come to lead to the file of
+/// `lossy` (as in [`super::access::write_export_file`]).
+pub(super) fn write_encoded(
+    path: Option<&str>,
+    name: &str,
+    doc: &vectorcraft_doc::Document,
+    enc: &Encoded,
+    extra: Value,
+    lossy: Option<(&(String, Vec<String>), &str)>,
+) -> Result<Value> {
     let files = enc.named(doc, path.unwrap_or(name));
     let (main, linked) = files.split_at(enc.files.len());
     let row = |(name, bytes): &(String, std::borrow::Cow<[u8]>)| match path {
@@ -104,11 +112,12 @@ pub(super) fn write_encoded(path: Option<&str>, name: &str, doc: &vectorcraft_do
             portal_grants_only(path.unwrap_or(name), files.iter().map(|(p, _)| p.as_str()))?;
         }
         for (i, (p, bytes)) in writes {
+            let write = || super::access::write_export_file(p, bytes, None, lossy);
             if linked_at.contains(&i) {
-                write_image_again(p, bytes, || write_file(p, bytes))?;
+                write_image_again(p, bytes, write)?;
                 note_image(p, bytes);
             } else {
-                write_file(p, bytes)?;
+                write()?;
             }
         }
     }
