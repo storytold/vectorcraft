@@ -4834,7 +4834,8 @@ fn channel_differences(a: &[u8], b: &[u8], by: u8) -> (u8, usize) {
 /// draw the raster as a fresh renderer does.
 #[test]
 fn a_pan_by_part_of_a_pixel_draws_the_lower_resolution_raster_of_the_whole_object_again() {
-    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({}))]);
+    // At a contrast of 10 the torn grain shows all over the fill, so a pan along the edge shows too.
+    let d = doc_with(Rect::new(100.0, 100.0, 300.0, 250.0), Color::rgb(0.9, 0.4, 0.1), vec![("sketch.tornEdges", json!({"contrast": 10}))]);
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), image_mips: true, ..Default::default() };
     let view = |dx: f64, dy: f64| Affine::translate((640.0 + dx, 400.0 + dy)) * Affine::scale(64.0) * Affine::translate((-295.0, -175.0));
     let drawn = |r: &Renderer, image: &Arc<vello_cpu::Pixmap>| r.pixel_fx.values().any(|e| Arc::ptr_eq(&e.image, image));
