@@ -488,6 +488,7 @@ fn an_artboard_fits_nested_members_and_turned_keys() {
 #[test]
 fn an_artboard_tool_click_fits_brush_art_and_finds_its_artboard_again() {
     use crate::ViewInfo;
+    use crate::tests::previewbounds::{steady_live_inputs, with_steady_reads};
     use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
     let (mut s, id, at) = nib_session();
     let on = Point::new(at.x + 50.0, at.y + 50.0);
@@ -503,16 +504,21 @@ fn an_artboard_tool_click_fits_brush_art_and_finds_its_artboard_again() {
     }
 
     let measures = || crate::doc_state::CLICKED_ART_MEASURES.with(std::cell::Cell::get);
-    s.cursor(on, Mods::default(), ViewInfo::default());
-    let before = measures();
-    for dy in [-3.0, 0.0, 3.0] {
-        s.cursor(Point::new(on.x, on.y + dy), Mods::default(), ViewInfo::default());
-    }
-    assert_eq!(measures(), before, "the document has not changed");
-    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().width = 2.0;
-    s.cursor(on, Mods::default(), ViewInfo::default());
-    assert_eq!(measures(), before + 1, "a changed document is measured again");
+    let _steady = steady_live_inputs();
+    let (unchanged, changed) = with_steady_reads(|| {
+        s.cursor(on, Mods::default(), ViewInfo::default());
+        let before = measures();
+        for dy in [-3.0, 0.0, 3.0] {
+            s.cursor(Point::new(on.x, on.y + dy), Mods::default(), ViewInfo::default());
+        }
+        let unchanged = measures() - before;
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(id).unwrap().appearance.stroke_mut().unwrap().width += 1.0;
+        s.cursor(on, Mods::default(), ViewInfo::default());
+        (unchanged, measures() - before - unchanged)
+    });
+    assert_eq!(unchanged, 0, "the document has not changed");
+    assert_eq!(changed, 1, "a changed document is measured again");
 }
 
 /// HP-GL, DXF and DWG measure the document or selection by its plain paths and strokes.

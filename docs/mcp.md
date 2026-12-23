@@ -14522,7 +14522,7 @@ effect or paints a stroke that is aligned inside or outside or has a brush, arro
 of a compound shape, the whole compound shape counts. Guides count only when nothing else that is selected draws. A
 plain click of the Artboard tool on an object measures it the same way. Both commands can leave empty room around the
 art: an object's drop shadow or glow adds its farthest reach on every side, and a brushed stroke in a blend, envelope
-or repeat adds room past its brush art. Both commands take 0-based indexes and resize the first artboard when the call
+or unclipped repeat adds room past its brush art. Both commands take 0-based indexes and resize the first artboard when the call
 names none. The desktop app adds
 the selected artboards (those the Artboard tool has selected, else the active one) as `indices` to the
 `artboard.fitToArt` calls it runs without `index` or `indices`. It adds its active artboard as `index` to the
