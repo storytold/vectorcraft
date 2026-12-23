@@ -3,6 +3,7 @@
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use std::sync::Arc;
+use vectorcraft_doc::pattern::RepeatKind;
 use vectorcraft_doc::{Node, NodeId, NodeKind};
 use vectorcraft_engine::Session;
 
@@ -511,6 +512,30 @@ fn grid_and_radial_repeats_in_turned_copies_are_refused() {
             assert_eq!(undo_steps(&s), steps);
         }
         assert!(draw_alike(&pixels(&s), &drawn), "{command}, copies turned by {rotation}");
+    }
+}
+
+/// Turned copies of a Repeater that was stretched are skewed, which a Repeat in the shape follows only in part.
+#[test]
+fn a_repeat_in_skewed_copies_is_refused() {
+    for aspect in [1.0, 4.0] {
+        let mut s = session();
+        let inner = inner_repeater(&mut s, (20.0, 10.0), (4.0, 4.0), &json!({"clipped": false}));
+        let outer = repeater_of(&mut s, &[inner], (100.0, 100.0));
+        s.edit("Skew the Copies", |d, _| {
+            let NodeKind::Repeat(spec) = &mut d.node_mut(outer).unwrap().kind else { panic!("a Repeater") };
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            (grid.copy_rotation, grid.backdrop.tone_aspect) = (45.0, aspect);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+        if aspect == 1.0 {
+            convert(&mut s);
+        } else {
+            let error = s.execute(CONVERT, &json!({})).unwrap_err().to_string();
+            assert!(error.contains("stretches or skews"), "{error}");
+        }
     }
 }
 

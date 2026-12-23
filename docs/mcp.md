@@ -11260,7 +11260,8 @@ VectorCraft's own. Each shape becomes a new symbol of the document with the shap
 shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol, and one without bounds, such as an empty group, is left out. A
 Repeat in a shape, a Repeater included, becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps,
 and an envelope with one in its content becomes the art it draws; these are no longer live. The steps and that art are made from the
-shape's own colors, before a sampled color goes on the instance. As after Expand, a Transform effect with
+shape's own colors, before a sampled color goes on the instance, and at the shape's own size: a larger or smaller copy of
+a blend with Specified Distance has the same number of steps. As after Expand, a Transform effect with
 Random on then varies each copy of the Repeat. The shapes themselves are then only in their symbols. A hidden or locked
 shape gives hidden or locked instances. The boundary, which a Repeater does not draw, stays as a hidden object directly
 behind the set, or behind the outermost object the set is in (a group, a blend, another Repeat). In the art of a
@@ -11278,6 +11279,7 @@ that draws no copies, or that is in a clipping path is refused. So is one that s
 that samples colors in the shapes it draws, because the color of an instance would replace the colors of the inner copies.
 So is one that turns or flips copies of a shape with a Grid or Radial Repeat in it: a Grid Repeat keeps its rows level
 when it is turned, a Radial Repeat keeps its start angle and direction, and the copies in a symbol turn with the instance.
+So is one that stretches or skews copies of a shape with any Repeat in it, because a live Repeat follows that only in part.
 Expand that Repeat first to convert the Repeater. So is a call that places more
 objects than one Expand may place: the limit counts the instances, the group around each copy and the copies of the
 Repeats in the shapes, over all the targets together.
