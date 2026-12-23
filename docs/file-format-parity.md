@@ -277,8 +277,10 @@ private editing data. VectorCraft:
   canvas, and an object with one shown fill or stroke that type wraps around are written with a path for each fill and
   stroke that has its opacity and blending mode. Area type that wraps around an object with both a shown fill and a
   shown stroke, one of which has an opacity or a blending mode of its own, is written as outlines. A dynamic symbol's
-  instance that changes such a part is written as its art, and a group with a Pathfinder effect and such a member as
-  its drawn look.
+  instance is written as its art when it changes the fill or stroke of a part written as several paths, or anything of a
+  part whose one shown fill or stroke has an opacity or a blending mode of its own. A group with a Pathfinder effect is
+  written as its drawn look when its front shown path is written as several paths, or has an opacity or a blending mode
+  both of its own and on its one shown fill or stroke.
   The editing copy also holds the document's variables, data sets, the data set shown and the variables' lock as
   the variable library the reader reads, with the objects bound to visibility variables, the type bound to text
   variables and the linked images bound to image variables. Bindings to layers, to type written as outlines and to

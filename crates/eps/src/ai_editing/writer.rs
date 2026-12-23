@@ -2136,11 +2136,13 @@ fn gradient(p: Option<&Paint>) -> Option<&vectorcraft_color::GradientPaint> {
     }
 }
 
-/// Are `n`'s fills and strokes several objects in its drawn look, whatever their paint: all of
-/// several but an opaque fill under an opaque stroke?
+/// Are `n`'s fills and strokes a group of objects in its drawn look, whatever their paint
+/// ([`Writer::paint_items`]): all of several but an opaque fill under an opaque stroke, and a single
+/// one with an opacity or a blending mode of its own on an object with transparency of its own?
 fn splits(n: &Node) -> bool {
     match visible_items(n).as_slice() {
-        [] | [_] => false,
+        [] => false,
+        [one] => translucent(one) && !Xy::of(n).draws_plain(),
         items @ [AppearanceItem::Fill(_), AppearanceItem::Stroke(_)] => items.iter().any(|i| translucent(i)),
         _ => true,
     }

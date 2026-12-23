@@ -3121,18 +3121,16 @@ fn clear_stroke(paint: Paint, opacity: f32, blend: BlendMode) -> AppearanceItem 
 /// A path and a compound path reopen as one object whose fills and strokes have their own opacity
 /// and blending mode, with the object's own transparency and effects: a single fill, a single
 /// stroke, a fill and a stroke of which one or both are translucent, two fills, a hidden translucent
-/// fill, a gradient fill, and a fill under a drop shadow.
+/// fill, a gradient fill with a stroke over it and under other fills, and a fill under a drop shadow.
 #[test]
 fn fills_and_strokes_keep_their_opacity_and_blending_mode() {
     let red = || solid(Color::rgb(1.0, 0.0, 0.0));
     let black = || solid(Color::BLACK);
-    let graded = gradient_paint(sunset(), None, None);
+    let graded = || clear_fill(gradient_paint(sunset(), None, None), 0.5, BlendMode::Multiply);
     let with = |items: Vec<AppearanceItem>| Appearance { items, ..Appearance::default() };
     let opaque_stroke = || clear_stroke(black(), 1.0, BlendMode::Normal);
-    let mut hidden = clear_fill(black(), 0.5, BlendMode::Multiply);
-    if let AppearanceItem::Fill(f) = &mut hidden {
-        f.visible = false;
-    }
+    let hidden =
+        || AppearanceItem::Fill(FillLayer { visible: false, opacity: 0.5, blend: BlendMode::Multiply, ..FillLayer::new(solid(Color::BLACK)) });
     let cases = [
         ("a fill", with(vec![clear_fill(red(), 0.5, BlendMode::Normal)])),
         ("a stroke in Multiply", with(vec![clear_stroke(red(), 1.0, BlendMode::Multiply)])),
@@ -3140,8 +3138,11 @@ fn fills_and_strokes_keep_their_opacity_and_blending_mode() {
         ("a stroke over an opaque fill", with(vec![clear_fill(red(), 1.0, BlendMode::Normal), clear_stroke(black(), 0.75, BlendMode::Overlay)])),
         ("both", with(vec![clear_fill(red(), 0.5, BlendMode::Darken), clear_stroke(black(), 0.3, BlendMode::Normal)])),
         ("two fills", with(vec![clear_fill(red(), 1.0, BlendMode::Normal), clear_fill(black(), 0.5, BlendMode::Hue)])),
-        ("a hidden fill", with(vec![clear_fill(red(), 1.0, BlendMode::Normal), hidden])),
-        ("a gradient fill", with(vec![clear_fill(graded, 0.5, BlendMode::Multiply), opaque_stroke()])),
+        ("a hidden fill", with(vec![clear_fill(red(), 1.0, BlendMode::Normal), hidden()])),
+        ("a gradient fill", with(vec![graded(), opaque_stroke()])),
+        ("a gradient fill under a solid fill", with(vec![graded(), clear_fill(red(), 0.5, BlendMode::Normal)])),
+        ("a gradient fill under a hidden solid fill", with(vec![graded(), hidden()])),
+        ("a gradient fill under an empty fill", with(vec![graded(), clear_fill(Paint::None, 1.0, BlendMode::Normal)])),
         ("a fill under a shadow", Appearance { effects: vec![drop_shadow()], ..with(vec![clear_fill(red(), 0.5, BlendMode::Multiply)]) }),
     ];
     for (what, ap) in cases {
@@ -3239,28 +3240,81 @@ fn a_masked_clipping_path_keeps_a_half_opaque_fill() {
     assert!(children[0].extras().mask.is_some(), "{:?}", children[0]);
 }
 
-/// A group merged by Pathfinder › Add takes the paint of one object: with a member of a half opaque
-/// fill and a stroke, which are two objects in the data, it is written as its drawn look.
+/// A group merged by Pathfinder › Add takes the paint of its front object: with a front object of a
+/// half opaque fill and a stroke, which are two objects in the data, or of a half opaque fill on an
+/// object with an opacity or a blending mode of its own, which is an object in a group, it is written
+/// as its drawn look, also when that object is in a group itself. A half opaque fill alone, or an
+/// opaque one on such an object, is one object: the group stays live, as it does with such objects
+/// behind the front one or hidden.
 #[test]
-fn a_merged_group_with_a_half_opaque_fill_and_a_stroke_is_its_drawn_look() {
-    for (opacity, live) in [(1.0, true), (0.5, false)] {
+fn a_merged_group_with_a_front_member_written_as_a_group_is_its_drawn_look() {
+    let normal = BlendMode::Normal;
+    for (fill, stroked, opacity, blend, place, live) in [
+        (1.0, true, 1.0, normal, "front", true),
+        (0.5, true, 1.0, normal, "front", false),
+        (0.5, true, 1.0, normal, "front in a group", false),
+        (0.5, true, 1.0, normal, "back", true),
+        (0.5, false, 0.8, normal, "front", false),
+        (0.5, false, 0.8, normal, "back", true),
+        (0.5, false, 0.8, normal, "hidden", true),
+        (0.5, false, 1.0, BlendMode::Multiply, "front", false),
+        (0.5, false, 1.0, normal, "front", true),
+        (1.0, false, 0.8, normal, "front", true),
+    ] {
         let (_, _, p) = read_one(|doc| {
             let a = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::gray(0.5));
-            let items = vec![
-                clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), opacity, BlendMode::Normal),
-                clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal),
-            ];
-            let b = painted(doc, shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)), items);
-            let mut g = group(doc, vec![a, b], false);
+            let mut items = vec![clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), fill, normal)];
+            if stroked {
+                items.push(clear_stroke(solid(Color::BLACK), 1.0, normal));
+            }
+            let mut b = see_through(painted(doc, shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)), items), opacity, blend);
+            b.visible = place != "hidden";
+            if place == "front in a group" {
+                b = group(doc, vec![b], false);
+            }
+            let mut g = group(doc, if place == "back" { vec![b, a] } else { vec![a, b] }, false);
             g.appearance = Appearance { effects: vec![fx("pathfinder.add", serde_json::json!({}))], ..Appearance::default() }.into();
             g
         });
-        assert_eq!(p.contains("1 (Anon"), live, "{opacity}: {p}");
+        assert_eq!(p.contains("1 (Anon"), live, "{place}: fill {fill}, stroked {stroked}, {opacity} {blend:?}: {p}");
     }
 }
 
-/// An instance of a dynamic symbol that changes a part with a fill or stroke of its own transparency
-/// is written as its art: the part's data is several objects, or one whose transparency is the fill's.
+/// An instance of a dynamic symbol that changes the opacity and blending mode of a part written as
+/// two objects stays live with its changes, which reach the group of the two; a change whose path goes
+/// on past the part, which would name one of the two, is written as the instance's art.
+#[test]
+fn a_dynamic_instance_that_changes_the_opacity_of_a_part_of_two_objects_stays_live() {
+    let leaf = |opacity: f32| clear_fill(solid(LEAF), opacity, BlendMode::Normal);
+    let black = |opacity: f32| clear_fill(solid(Color::BLACK), opacity, BlendMode::Normal);
+    let stroke = || clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal);
+    let make = |items: Vec<AppearanceItem>, path: Vec<u32>| {
+        dynamic_instance_doc(
+            |doc| {
+                let two = painted(doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), items);
+                let other = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+                group(doc, vec![two, other], false)
+            },
+            vec![vectorcraft_doc::SymbolOverride { path, opacity: Some(0.5), blend: Some(BlendMode::Multiply), ..Default::default() }],
+        )
+    };
+    for items in [vec![leaf(1.0), black(1.0)], vec![leaf(0.5), stroke()]] {
+        let doc = make(items.clone(), vec![0]);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings, [writer::SYMBOL_CHANGES], "{items:?}");
+        let back = read_back(&doc);
+        let got = &back.layers[0].children().unwrap()[0];
+        assert!(matches!(got.kind, NodeKind::SymbolInstance { .. }), "{items:?}: {got:?}");
+        assert_eq!(got.extras().symbol_overrides, doc.layers[0].children().unwrap()[0].extras().symbol_overrides);
+        let part = vectorcraft_doc::symbol_overrides::part(&back.symbols[0].art, &[0]).unwrap();
+        assert!(matches!(&part.kind, NodeKind::Group { children, clip: false } if children.len() == 2), "{items:?}: {part:?}");
+        dynamic_instance_as_art(&make(items, vec![0, 0]));
+    }
+}
+
+/// An instance of a dynamic symbol that changes the fill of a part with a fill or stroke of its own
+/// transparency is written as its art: the part's data is several objects, or one whose transparency
+/// is the fill's.
 #[test]
 fn a_dynamic_instance_that_changes_a_translucent_part_is_written_as_its_art() {
     let red = solid(Color::rgb(1.0, 0.0, 0.0));

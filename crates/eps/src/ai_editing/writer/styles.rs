@@ -113,13 +113,20 @@ fn bakes_members(n: &Node) -> bool {
     vectorcraft_effects::needs_bake(&own)
 }
 
-/// Is a path or compound path of `m` (or `m` itself) written as several objects ([`super::splits`]),
-/// of which a Pathfinder effect takes the paint of one?
-fn splits_within(m: &Node) -> bool {
-    match &m.kind {
-        NodeKind::Group { children, .. } => children.iter().any(|c| splits_within(c)),
-        _ => super::splits(m),
+/// Is the front shown path or compound path of a group's `members`, whose paint Pathfinder › Add gives
+/// its result, written as a group ([`super::splits`])? The effect would then take the paint of that
+/// group's front path alone, without the group's transparency. The members behind it give only their
+/// outlines, which stay the same.
+fn front_splits(members: &[Arc<Node>]) -> bool {
+    fn front(members: &[Arc<Node>]) -> Option<&Node> {
+        members.iter().rev().filter(|m| m.visible).find_map(|m| match &m.kind {
+            NodeKind::Group { children, .. } => front(children),
+            NodeKind::Path { path, .. } => has_points(path).then_some(&**m),
+            NodeKind::Compound { .. } => has_points(&compound_path(m)).then_some(&**m),
+            _ => None,
+        })
     }
+    front(members).is_some_and(super::splits)
 }
 
 /// Whether `n` may be written with an art style ([`styled_objects`]). `wrapping`: it has text wrap
@@ -845,7 +852,7 @@ impl Writer<'_> {
             && bakes_members(orig)
         {
             let merged = orig.appearance.effects.iter().any(|e| e.visible && e.id.starts_with("pathfinder."));
-            if !children.iter().all(|c| self.member_keeps_outline(c) && !(merged && splits_within(c))) {
+            if !children.iter().all(|c| self.member_keeps_outline(c)) || (merged && front_splits(children)) {
                 return None;
             }
         }
@@ -1114,7 +1121,8 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
 /// `parsed` holds the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
-    let own = n.appearance.fill().map(|f| &f.paint).filter(|p| matches!(p, Paint::Gradient(_)));
+    // The object is painted with its gradient fill, wherever in the stack it is ([`Writer::styled_outline`]).
+    let own = n.appearance.items.iter().filter(|i| i.is_fill()).map(AppearanceItem::paint).find(|p| matches!(p, Paint::Gradient(_)));
     let Some(mut read) = crate::import::read_parsed_style(st, own) else { return false };
     let group = matches!(n.kind, NodeKind::Group { .. });
     let image = matches!(n.kind, NodeKind::Image(_));
