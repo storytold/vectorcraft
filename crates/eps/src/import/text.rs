@@ -71,7 +71,8 @@ pub(crate) fn document_font(name: &str, version: Option<&str>, widths: Option<&v
 }
 
 /// [`document_font`], and the PostScript name type keeps when no installed
-/// face has `name` and the family and style split from it are another installed font's. →
+/// face has `name` and the family and style split from it are another installed font's or don't
+/// give the name back ([`fallback_font`]). →
 /// (family, style, version, PostScript name).
 pub(crate) fn document_font_kept(
     name: &str,
@@ -265,10 +266,18 @@ pub fn family_style(name: &str) -> (String, String) {
     split_name(name)
 }
 
-/// Splits the bare PostScript name into family and style. `Helvetica-BoldOblique` gives
-/// `Helvetica` and `Bold Oblique`, and `TimesNewRomanPS-BoldMT` gives `Times New Roman` and `Bold`.
+/// Splits the bare PostScript name into family and style, before its first part that names a style
+/// ([`vectorcraft_pdf::style_split`]), as a family can hold hyphens: `Helvetica-BoldOblique` gives
+/// `Helvetica` and `Bold Oblique`, `TimesNewRomanPS-BoldMT` gives `Times New Roman` and `Bold`, and
+/// `28-Days-Later-Regular` gives `28 Days Later` and `Regular`. A name with no such part splits at
+/// its hyphen when it has just one (`MyriadPro-BoldCond`); otherwise the whole name is the family,
+/// in Regular (`Black-Ops-One` is Black Ops One). The family's hyphens become spaces.
 fn split_name(name: &str) -> (String, String) {
-    let (family, style) = name.split_once('-').unwrap_or((name, ""));
+    let one_hyphen = || name.find('-').filter(|_| name.matches('-').count() == 1);
+    let (family, style) = match vectorcraft_pdf::style_split(name).or_else(one_hyphen) {
+        Some(i) => (name.get(..i).unwrap_or(name), name.get(i + 1..).unwrap_or("")),
+        None => (name, ""),
+    };
     let trim = |s: &str| -> String {
         let s = ["PSMT", "MT", "PS"].iter().find_map(|suffix| s.strip_suffix(suffix)).unwrap_or(s);
         // Words: a capital after a small letter starts one.
@@ -287,13 +296,15 @@ fn split_name(name: &str) -> (String, String) {
         "" | "Roman" | "Regular" | "Book" | "Normal" => "Regular".to_string(),
         s => s.split(' ').map(style_word).collect::<Vec<_>>().join(" "),
     };
-    (trim(family), style)
+    (trim(family).split('-').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" "), style)
 }
 
 /// Splits the bare PostScript name into a family and style, using the installed family's spelling
 /// when available. If the split does not resolve exactly within that family, the family and style
 /// and version of the face whose PostScript name matches ignoring case and punctuation. The type
-/// keeps the file's name when it draws in a different face. Otherwise it uses the split name.
+/// keeps the file's name when it draws in a different face. Otherwise it uses the split name, and
+/// the type keeps the file's name when the family and style don't give it back
+/// ([`postscript_form`]): `MissingMinchoPS` is split into `Missing Mincho`, Regular.
 fn fallback_font(name: &str) -> (String, String, Option<String>, Option<String>) {
     let db = vectorcraft_text::FontDb::global();
     let name = bare_name(name);
@@ -308,7 +319,22 @@ fn fallback_font(name: &str) -> (String, String, Option<String>, Option<String>)
         let (family, style, version) = font_family_style_version(&face);
         return (family, style, version, kept_postscript(name, &face));
     }
-    (family, style, None, None)
+    let kept = (postscript_word(name) && name != postscript_form(&family, &style)).then(|| name.to_string());
+    (family, style, None, kept)
+}
+
+/// The PostScript name of a font that isn't installed, from its family and style: `Family-Style`,
+/// or the family alone for Regular, with their ASCII letters and digits only.
+pub(crate) fn postscript_form(family: &str, style: &str) -> String {
+    let squeeze = |s: &str| -> String { s.chars().filter(|c| c.is_ascii_alphanumeric()).collect() };
+    let (family, style) = (squeeze(family), squeeze(style));
+    if style.is_empty() || style == "Regular" { family } else { format!("{family}-{style}") }
+}
+
+/// Can `name` be a font's PostScript name: 1 to 127 printable ASCII characters other than spaces
+/// and PostScript's delimiters?
+pub(crate) fn postscript_word(name: &str) -> bool {
+    (1..=127).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_graphic() && !b"()<>[]{}/%".contains(&b))
 }
 
 impl Interp<'_> {

@@ -15,7 +15,6 @@ pub(crate) const OUTSIDE: &str = "it is outside the allowed read scope";
 
 /// The font file at `path`, open, or why it can't be read. The caller's read scope is asked about
 /// `path`, and again about the real path of the open file; a link at `path` itself isn't followed.
-/// On a system that doesn't name open files only `path` is asked about.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open(path: &Path) -> Result<OpenedFont, &'static str> {
     crate::file_access::check_read(&path.to_string_lossy()).map_err(|_| OUTSIDE)?;
@@ -50,12 +49,11 @@ fn open_checked(path: &Path) -> Result<Checked, &'static str> {
         Err(e) if e == crate::store::NOT_PLAIN => open_tagged(path).ok_or(NOT_A_FILE)?,
         Err(_) => return Err(UNREADABLE),
     };
-    let real = match vectorcraft_plugins::registry::opened_path(&file) {
-        Ok(Some(real)) => {
+    let real = match vectorcraft_plugins::registry::opened_path(&file, path) {
+        Ok(real) => {
             check_read_real(&real).map_err(|_| OUTSIDE)?;
             Some(real)
         }
-        Ok(None) => None,
         Err(_) => {
             check_read_unnamed().map_err(|_| OUTSIDE)?;
             None
@@ -70,7 +68,7 @@ fn open_checked(path: &Path) -> Result<Checked, &'static str> {
 #[cfg(windows)]
 fn open_tagged(path: &Path) -> Option<std::fs::File> {
     let regular = |f: &std::fs::File| f.metadata().is_ok_and(|m| m.is_file());
-    let real = |f: &std::fs::File| vectorcraft_plugins::registry::opened_path(f).ok().flatten();
+    let real = |f: &std::fs::File| vectorcraft_plugins::registry::opened_path(f, path).ok();
     let marked = crate::store::open_no_link(path).ok().filter(regular)?;
     let file = std::fs::File::open(path).ok().filter(regular)?;
     let same = real(&marked).is_some_and(|m| real(&file) == Some(m));
@@ -121,8 +119,7 @@ pub(crate) fn may_give(path: &Path, real: Option<&Path>) -> bool {
             return crate::file_access::check_read_real(real).is_ok();
         }
         // Without a real path here, the system failed to name the file.
-        let names_files = cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple", windows));
-        if names_files && crate::file_access::check_read_unnamed().is_err() {
+        if crate::file_access::check_read_unnamed().is_err() {
             return false;
         }
     }

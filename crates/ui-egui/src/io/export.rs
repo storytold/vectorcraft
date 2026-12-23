@@ -105,7 +105,8 @@ fn export_with_crop(
     let trim_inner_lobes = trims_inner_lobes();
     let (doc, crop_lobe_fallback) = if selection {
         let (crop, fallback) = with_lobe_fallback(|| with_trim_inner_lobes(trim_inner_lobes, || crop(st, "document.exportSelection", f.id == "txt")));
-        (std::sync::Arc::new(crop.map_err(|e| e.to_string())?.0), fallback)
+        let doc = crop.map_err(|e| e.to_string())?.0;
+        (std::sync::Arc::new(fileio::for_format("document.exportSelection", f, &params, &doc).unwrap_or(doc)), fallback)
     } else {
         let doc = match fileio::export_doc(st, f, &params, "file.exportAs").map_err(|e| e.to_string())? {
             std::borrow::Cow::Borrowed(_) => st.doc.clone(),

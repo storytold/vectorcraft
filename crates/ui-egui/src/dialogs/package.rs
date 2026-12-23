@@ -32,11 +32,11 @@ const KEY: &str = "package";
 const PURPOSE: &str = "package";
 /// The options: (field, label).
 const OPTIONS: [(&str, &str); 5] = [
-    ("copyLinks", "Copy Links"),
-    ("linksFolder", "Collect Links in a Separate Folder"),
-    ("relink", "Relink Linked Files to the Document"),
-    ("copyFonts", "Copy Fonts Used in the Document"),
-    ("report", "Create Report"),
+    ("copyLinks", tl_later!("Copy Links")),
+    ("linksFolder", tl_later!("Collect Links in a Separate Folder")),
+    ("relink", tl_later!("Relink Linked Files to the Document")),
+    ("copyFonts", tl_later!("Copy Fonts Used in the Document")),
+    ("report", tl_later!("Create Report")),
 ];
 
 /// Is there no file system to write a folder to (the web downloads a zip)?

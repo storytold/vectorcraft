@@ -1404,6 +1404,91 @@ fn a_canceled_pdf_does_not_write_its_editing_data() {
     assert!(!wrote.get(), "the editing data is not written");
 }
 
+fn has_tags(bytes: &[u8]) -> bool {
+    String::from_utf8_lossy(bytes).contains("/StructTreeRoot")
+}
+
+/// `tagged` reaches the file through each PDF export, one of the art's bounds and one with a saved
+/// preset included; without it, or with false, the file has no tags.
+#[test]
+fn tagged_writes_a_structure_tree_through_every_pdf_export() {
+    let mut s = session(1);
+    s.execute("pdf.preset.save", &json!({"name": "Mine"})).unwrap();
+    for given in [json!({}), json!({"useArtboards": false}), json!({"preset": "Mine"})] {
+        for tagged in [None, Some(false), Some(true)] {
+            let mut p = given.clone();
+            if let Some(tagged) = tagged {
+                p["tagged"] = json!(tagged);
+            }
+            assert_eq!(has_tags(&b64(&export(&mut s, p.clone()))), tagged == Some(true), "{p}");
+            let other = s.execute("document.export", &as_export(&p)).unwrap();
+            assert_eq!(has_tags(&b64(&other)), tagged == Some(true), "document.export {p}");
+        }
+    }
+}
+
+#[test]
+fn tagged_takes_only_true_or_false_and_a_file_that_can_have_tags() {
+    let mut s = session(1);
+    for id in ["document.exportPdf", "document.pdfSettings"] {
+        for given in [json!("true"), json!(1), json!(null)] {
+            let e = s.execute(id, &json!({"tagged": given})).unwrap_err().to_string();
+            assert!(e.contains("`tagged` must be true or false"), "{id} {given}: {e}");
+        }
+        for old in [json!({"compatibility": "1.3"}), json!({"standard": "pdfX1a"}), json!({"standard": "pdfX3"})] {
+            let mut p = old.clone();
+            p["tagged"] = json!(true);
+            let e = s.execute(id, &p).unwrap_err().to_string();
+            assert!(e.contains("PDF 1.4 or later"), "{id} {old}: {e}");
+        }
+        s.execute(id, &json!({"tagged": true, "standard": "pdfA2b"})).unwrap();
+    }
+}
+
+#[test]
+fn document_check_validates_tagged_without_a_document() {
+    let s = Session::new();
+    for (params, message) in
+        [(json!({"tagged": null}), "`tagged` must be true or false"), (json!({"tagged": true, "compatibility": "1.3"}), "PDF 1.4 or later")]
+    {
+        let error = pdf::document_check(&s, "document.pdfSettings", &params).err().expect("invalid tagging options");
+        assert!(error.to_string().contains(message), "{error}");
+    }
+    assert!(pdf::document_check(&s, "document.pdfSettings", &json!({"tagged": true})).is_ok());
+}
+
+#[test]
+fn pdf_settings_reports_tagged_when_true() {
+    let mut s = Session::new();
+    for params in [json!({}), json!({"tagged": false})] {
+        let result = s.execute("document.pdfSettings", &params).unwrap();
+        assert!(result.get("tagged").is_none());
+        assert_eq!(result["changed"], json!([]));
+    }
+    let result = s.execute("document.pdfSettings", &json!({"tagged": true})).unwrap();
+    assert_eq!(result["tagged"], true);
+    assert_eq!(result["changed"], json!([{"option": "tagged", "value": true}]));
+}
+
+#[test]
+fn saving_tagged_pdf13_without_artboards_writes_nothing() {
+    let mut s = session(1);
+    let params = json!({"path": "/x/y.pdf", "useArtboards": false, "tagged": true, "compatibility": "1.3"});
+    let plan = save_plan(&s, SaveMode::SaveAs, &params).unwrap();
+    let error = save_with(&mut s, plan, |_, _| panic!("nothing should be written")).unwrap_err();
+    assert!(error.to_string().contains("PDF 1.4 or later"), "{error}");
+}
+
+#[test]
+fn a_pdf_preset_refuses_tagged() {
+    let mut s = session(1);
+    for tagged in [true, false] {
+        let e = s.execute("pdf.preset.save", &json!({"name": "Mine", "tagged": tagged})).unwrap_err().to_string();
+        assert!(e.contains("doesn't keep `tagged`"), "{tagged}: {e}");
+    }
+    assert!(s.prefs.pdf_presets.is_empty(), "nothing is saved");
+}
+
 #[test]
 fn formats_list_the_pdf_options() {
     let mut s = Session::new();

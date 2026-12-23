@@ -2,12 +2,17 @@
 //! database (Retype's matching, `vectorcraft_text::retype`).
 
 #[cfg(not(target_arch = "wasm32"))]
+use craft::font_catalog::{Catalog, FaceInfo};
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::Path;
+#[cfg(not(target_arch = "wasm32"))]
 use super::build::make_face;
 #[cfg(not(target_arch = "wasm32"))]
 use super::face::{FileStamp, FontBytes, file_stamp};
 #[cfg(not(target_arch = "wasm32"))]
-use super::scan::enumerate_faces;
-use super::{Arc, FontDb, FontFace, Path, PathBuf};
+use super::scan::{cataloged_fonts, enumerate_faces};
+use super::{Arc, FontDb, FontFace, PathBuf};
 
 /// One style of an installed family that is not loaded: no loaded face has its family and style.
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +23,9 @@ pub struct InstalledFace {
     pub path: PathBuf,
     /// The file's length in bytes (a suitcase font's resource fork's), when the scan read it.
     pub len: u64,
+    /// The cataloged face, which the file is read through ([`FontDb::read_unloaded_faces`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    info: FaceInfo,
 }
 
 impl FontDb {
@@ -31,22 +39,26 @@ impl FontDb {
             // The bundled faces have no file to read. The catalog lists a bundled face ahead of an
             // installed file of the same face, so each face's file is its first installed version.
             let catalog = self.catalog();
-            let cataloged: Vec<(String, String, PathBuf)> = catalog
+            let cataloged: Vec<(String, String, PathBuf, FaceInfo)> = catalog
                 .faces()
                 .iter()
                 .filter_map(|f| {
-                    let path = catalog.versions(f).into_iter().filter(|v| v.source != craft::font_catalog::Source::Bundled).find_map(|v| v.path)?;
-                    Some((f.family.clone(), f.style.clone(), path))
+                    let (path, info) = catalog
+                        .versions(f)
+                        .into_iter()
+                        .filter(|v| v.source != craft::font_catalog::Source::Bundled)
+                        .find_map(|v| Some((v.path.clone()?, v)))?;
+                    Some((f.family.clone(), f.style.clone(), path, info))
                 })
                 .collect();
-            let unloaded: Vec<(String, String, PathBuf)> = {
+            let unloaded: Vec<(String, String, PathBuf, FaceInfo)> = {
                 let loaded = self.read_faces();
                 let is_loaded =
                     |family: &str, style: &str| loaded.iter().any(|f| f.family.eq_ignore_ascii_case(family) && f.style.eq_ignore_ascii_case(style));
-                cataloged.into_iter().filter(|(family, style, _)| !is_loaded(family, style)).collect()
+                cataloged.into_iter().filter(|(family, style, ..)| !is_loaded(family, style)).collect()
             };
             let mut out: Vec<InstalledFace> =
-                unloaded.into_iter().map(|(family, style, path)| InstalledFace { family, style, len: file_len(&path), path }).collect();
+                unloaded.into_iter().map(|(family, style, path, info)| InstalledFace { family, style, len: file_len(&path), path, info }).collect();
             out.sort_by(|a, b| {
                 a.family
                     .to_lowercase()
@@ -62,45 +74,61 @@ impl FontDb {
         }
     }
 
-    /// The faces in the font file at `path` (a suitcase font's in its resource fork), read for one
-    /// search and not added to the database, with the bytes read: no faces when the file, or the
-    /// fork, is longer than `max_len` bytes ([`UnloadedFile::too_long`]) or holds no font. Each face
-    /// read has an id of its own, which no loaded face has, and its path is `path`. Empty on wasm.
-    pub fn read_unloaded_file(&self, path: &Path, max_len: u64) -> UnloadedFile {
+    /// The faces in the font file that holds `faces`, faces [`Self::unloaded_installed_faces`]
+    /// listed with one path, read for one search and not added to the database, with the bytes
+    /// read: no faces when the file, or a suitcase font's resource fork, is longer than `max_len`
+    /// bytes ([`UnloadedFile::too_long`]) or holds no font, or when the file was found in a confined
+    /// folder ([`super::set_user_font_dirs_confined`]) and is now outside it. Of a suitcase font,
+    /// only the fonts `faces` are in are read. Each face read has an id of its own, which no loaded
+    /// face has, and the path of `faces`. Empty on wasm.
+    pub fn read_unloaded_faces(&self, faces: &[InstalledFace], max_len: u64) -> UnloadedFile {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Read before the bytes, so a face loaded from them ([`Self::load_read_face`]) leaves at
-            // the next rescan once the file is written again ([`FontDb::load_system_fonts`]).
-            let stamp = file_stamp(path);
-            let read = if crate::suitcase::is_suitcase(path) {
-                crate::suitcase::read_fonts_within(path, max_len)
-            } else {
-                std::fs::File::open(path).map(|file| file_within(&file, max_len)).unwrap_or_default()
-            };
-            unloaded(read, path, None, stamp)
+            let Some(path) = faces.first().map(|f| f.path.as_path()) else { return UnloadedFile::default() };
+            let infos: Vec<FaceInfo> = faces.iter().filter(|f| f.path == path).map(|f| f.info.clone()).collect();
+            read_faces_of(self.catalog(), path, &infos, max_len)
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (path, max_len);
+            let _ = (faces, max_len);
             UnloadedFile::default()
         }
     }
+
+    /// Tests: [`Self::read_unloaded_faces`] for every face of the font file at `path`, whether or
+    /// not this database's scan reads it.
+    #[cfg(all(any(test, feature = "test-fonts"), not(target_arch = "wasm32")))]
+    pub fn read_unloaded_file(&self, path: &Path, max_len: u64) -> UnloadedFile {
+        let catalog = super::db::font_dirs_catalog(vec![path.to_path_buf()]);
+        read_faces_of(&catalog, path, &catalog.faces(), max_len)
+    }
 }
 
-/// What [`FontDb::read_unloaded_file`] read from one font file.
+/// The faces in the font file at `path` that holds `infos`, faces of `catalog`
+/// ([`FontDb::read_unloaded_faces`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn read_faces_of(catalog: &Catalog, path: &Path, infos: &[FaceInfo], max_len: u64) -> UnloadedFile {
+    // Read before the bytes, so a face loaded from them ([`FontDb::load_read_face`]) leaves at the
+    // next rescan once the file is written again ([`FontDb::load_system_fonts`]).
+    let stamp = file_stamp(path);
+    let read = cataloged_fonts(catalog, infos, max_len);
+    unloaded((read.fonts, read.bytes, read.too_long), path, None, stamp)
+}
+
+/// What [`FontDb::read_unloaded_faces`] read from one font file.
 #[derive(Default)]
 pub struct UnloadedFile {
     /// The faces read, not loaded.
     pub faces: Vec<Arc<FontFace>>,
     /// The bytes read from the file, those of a file longer than the limit included (at most one
-    /// past it).
+    /// past it). A suitcase font's fork counts once for each font looked for in it.
     pub bytes: u64,
-    /// The file, or the fork, is longer than the limit: no face was read.
+    /// The file, or the fork read once for each font, is longer than the limit: no face was read.
     pub too_long: bool,
 }
 
 impl FontDb {
-    /// Load `face`, a face [`Self::read_unloaded_file`] read, without reading its file again or
+    /// Load `face`, a face [`Self::read_unloaded_faces`] read, without reading its file again or
     /// the family's other files: it joins the loaded faces, unless a face of its family, style and
     /// version is loaded already, which is returned instead, or `None` when that face's file has
     /// changed since it was loaded. `None`, with nothing loaded or returned, when the file `face`
@@ -121,7 +149,7 @@ impl FontDb {
         Some(face)
     }
 
-    /// Load `faces` together under one write lock. Each face comes from [`Self::read_unloaded_file`]
+    /// Load `faces` together under one write lock. Each face comes from [`Self::read_unloaded_faces`]
     /// or [`Self::read_face_as_loaded`]. Each entry in `read` is the original installed face for the
     /// corresponding entry in `faces`. If an entry in `read` is missing, use the face from `faces`.
     /// Under the same lock, check both files for changes in size or modification time and for

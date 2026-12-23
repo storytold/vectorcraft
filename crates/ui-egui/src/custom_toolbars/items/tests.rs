@@ -482,6 +482,20 @@ fn menu_items_are_saved_with_their_toolbar() {
     assert!(panel.enabled("Group") && panel.enabled("Horizontal Align Left"));
 }
 
+/// A toolbar saved with a Select Slices or Highlight Variable button loads without the button and
+/// its label, and keeps its other buttons in order.
+#[test]
+fn a_saved_button_that_cleared_a_choice_is_dropped() {
+    let mut app = app();
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    let held = ["object.group", "object.slice.select", "no.such", "variable.highlight", "object.lock"];
+    let labels = json!({"object.slice.select": "Slices", "object.lock": "Keep"});
+    saved["custom_toolbars"] = json!([{"id": 1, "name": "Mine", "slots": [["pen"]], "commands": held, "labels": labels}]);
+    app.ui = serde_json::from_value::<UiState>(saved).unwrap().sanitized();
+    assert_eq!(commands(&app), ["object.group", "no.such", "object.lock"]);
+    assert_eq!(app.ui.custom_toolbars[0].labels, [("object.lock".to_string(), "Keep".to_string())].into());
+}
+
 /// Every item a toolbar can hold has a button with a label, and items that share an id run the same
 /// command.
 #[test]
@@ -576,7 +590,10 @@ fn the_icons_are_the_apps() {
     assert_eq!(icon(ALIGN_LEFT, ToolIcons::Current), Some("align-start-vertical"));
     assert_eq!(icon(r#"tool.select {"tool":"smartPen"}"#, ToolIcons::Current), crate::panels::command_icon("tool:smartPen", ToolIcons::Current));
     assert_eq!(icon("panel:layers", ToolIcons::Current), crate::state::rail_panel("layers").map(|p| p.2));
-    assert_eq!(icon("effect:stylize.dropShadow", ToolIcons::Current), None, "no placeholder");
+    // Type › Size › 12 pt.
+    let without = r#"text.setStyle {"size":12}"#;
+    assert!(can_hold(without), "{without}");
+    assert_eq!(icon(without, ToolIcons::Current), None, "no placeholder");
     for by in ["lines", "words", "glyphs", "paragraphs"] {
         let id = format!(r#"addon.cleanup.breakText {{"by":"{by}"}}"#);
         let drawing = format!("dc-break-text-{by}");
@@ -589,6 +606,43 @@ fn the_icons_are_the_apps() {
             assert_ne!(icon(&item.id, tools), Some("rect_dashed"), "{}: the icon of a tool with none", item.id);
         }
     }
+}
+
+/// A click on a button gives its command no params, so the table holds no command that is named for
+/// the choice it makes and clears that choice without one. Each of the table's engine commands that
+/// is no menu row and whose label starts with Select or Highlight runs here with an object selected
+/// and with a slice selected: something stays selected, and so does the Variables panel's
+/// highlighted row. A toolbar holds Select › Object › Slices, which selects the slices.
+#[test]
+fn a_button_named_for_a_choice_does_not_clear_it() {
+    let choosers: Vec<&str> = ICONS
+        .iter()
+        .filter_map(|(id, _)| vectorcraft_engine::find_command(id))
+        .filter(|c| c.menu.is_empty() && ["Select ", "Highlight "].iter().any(|verb| c.label.starts_with(verb)))
+        .map(|c| c.id)
+        .collect();
+    assert!(choosers.contains(&"select.similar"), "{choosers:?}");
+    for id in choosers {
+        for slice in [false, true] {
+            let mut app = app();
+            app.run("variable.define", json!({"name": "Name", "kind": "text"})).unwrap();
+            app.run("variable.highlight", json!({"variable": "Name"})).unwrap();
+            if slice {
+                app.run("object.slice.create", json!({"x": 100, "y": 100, "width": 50, "height": 50})).unwrap();
+            } else {
+                app.run("select.all", json!({})).unwrap();
+            }
+            // One that finds nothing to select may fail: the selection stays then too.
+            let result = app.run(id, json!({}));
+            let st = app.session.active().unwrap();
+            assert!(!st.selection.objects.is_empty() || !st.selection.slices.is_empty(), "{id} deselects everything: {result:?}");
+            assert_eq!(st.variables_highlight.as_deref(), Some("Name"), "{id}");
+        }
+    }
+    for id in ["object.slice.select", "variable.highlight"] {
+        assert!(!can_hold(id), "a toolbar holds no {id} button");
+    }
+    assert!(can_hold("select.object.slices"));
 }
 
 /// Every number of a numbered command shows its family's icon and counts as a button that registers

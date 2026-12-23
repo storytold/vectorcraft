@@ -212,6 +212,22 @@ fn downloads_turned_off_stay_off_until_the_person_turns_them_on() {
 }
 
 #[test]
+fn turning_downloads_on_in_the_dialog_updates_the_listed_retype_fonts() {
+    let store = Fake::new(Access::Off);
+    let mut app = crate::panels::retype::similar::tests::listed(&store, &[("Zz Static", "Bold")]);
+    dialog_on(&mut app, &["Zz Static"]);
+    let before = app.run("retype.list", json!({})).unwrap();
+    assert_eq!(before["similar"]["fonts"][0]["family"], "Zz Static");
+    assert_eq!(before["similar"]["downloadAccess"], "off");
+
+    let mut state = app.dialogs().unwrap().with(|h| h.get::<MissingFontsDialog>().unwrap().state.clone());
+    assert_eq!(settle(&mut app, &mut state, Ask::TurnOn(Caller::User)), Ok(true));
+    let after = app.run("retype.list", json!({})).unwrap();
+    assert_eq!(after["similar"]["downloadAccess"], "on");
+    assert_eq!(after["similar"]["fonts"], before["similar"]["fonts"]);
+}
+
+#[test]
 fn the_dialog_refreshes_download_access_when_the_window_regains_focus() {
     let store = Fake::new(Access::Off);
     let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
@@ -257,6 +273,31 @@ fn a_downloaded_font_reaches_every_document_and_changes_none() {
     assert_eq!(after.len(), 2);
     assert!(before.iter().zip(&after).all(|(before, after)| before != after), "both are laid out again: {before:?}, {after:?}");
     assert_eq!(app.session.documents().iter().map(|d| (d.is_dirty(), d.history.undo.len())).collect::<Vec<_>>(), [(false, 0), (false, 0)]);
+}
+
+#[test]
+fn download_announcements_leave_percentages_out_of_the_live_region() {
+    use std::{cell::Cell, rc::Rc};
+
+    use craft::ui::contract::Role;
+
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let app = app_for(&folder("download-progress"));
+    let progress = Rc::new(Cell::new(Progress { id: 1, done: 0, total: 100, stopping: false }));
+    let shown = progress.clone();
+    let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
+        running(ui, shown.get());
+    });
+    assert!(panel.shows_role("Font download", Role::PROGRESS_INDICATOR));
+    assert!(panel.is_live("Downloading…"));
+    progress.set(Progress { done: 50, ..progress.get() });
+    panel.frame();
+    assert!(panel.is_live("Downloading…"));
+    assert!(panel.shows("50%"));
+    assert!(!panel.is_live("50%"));
+    progress.set(Progress { stopping: true, ..progress.get() });
+    panel.frame();
+    assert!(panel.is_live("Stopping…"));
 }
 
 #[test]

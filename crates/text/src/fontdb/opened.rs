@@ -19,12 +19,12 @@ pub struct OpenedFont {
 }
 
 impl FontDb {
-    /// [`FontDb::read_unloaded_file`] for an open file. The faces keep its real path
+    /// [`FontDb::read_unloaded_faces`] for every face of an open file. The faces keep its real path
     /// ([`super::FontFace::real_path`]).
     pub fn read_opened_file(&self, font: &OpenedFont, max_len: u64) -> UnloadedFile {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            // Read before the bytes, as `read_unloaded_file` does.
+            // Read before the bytes, as `read_unloaded_faces` does.
             let len = font.fork.as_ref().unwrap_or(&font.file).metadata().ok().map(|m| m.len());
             let stamp = font.file.metadata().ok().and_then(|m| Some((len?, m.modified().ok())));
             let read = match &font.fork {
