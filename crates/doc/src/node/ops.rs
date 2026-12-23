@@ -879,11 +879,31 @@ impl Node {
         }
     }
 
+    /// Scale this node's own strokes and effects by `k`, the mean scale of `a`, when `sc` scales strokes.
+    /// A Grid Repeater that resizes only its boundary keeps the size of its copies, and its own
+    /// strokes and effects keep theirs, as an area type frame's do when only the frame resizes.
+    fn scale_strokes_and_effects(&mut self, a: Affine, k: Option<f64>, sc: &Scaling) {
+        let Some(k) = k.filter(|_| sc.strokes) else { return };
+        if sc.repeater_extent && matches!(&self.kind, NodeKind::Repeat(spec) if spec.resizes_boundary_alone(a)) {
+            return;
+        }
+        self.appearance.scale_strokes(k);
+        if let Some(f) = sc.effects {
+            self.appearance.scale_effects(k, f);
+        }
+        if sc.symbol_art_strokes {
+            self.scale_art_strokes(k);
+        }
+    }
+
     /// Transform geometry and paint, including type path paint, with the requested scaling policy.
+    /// A graph scales its art and masks whole, the Repeaters in them included.
     /// `placed` has the plate source keys this transform has reached so far.
     fn transform_scaled(&mut self, a: Affine, sc: &Scaling, placed: &mut PlacedSources) {
         #[cfg(test)]
         super::NODES_TRANSFORMED.with(|c| c.set(c.get() + 1));
+        let whole = Scaling { repeater_extent: false, ..*sc };
+        let sc = if self.extras().graph.is_some() { &whole } else { sc };
         self.transform_port_frame(a);
         self.transform_extras(a, sc);
         // The path the objects are attached to, before it is transformed.
@@ -901,17 +921,7 @@ impl Node {
             self.pin_gradients();
         }
         let k = Scaling::factor(a);
-        if let Some(k) = k
-            && sc.strokes
-        {
-            self.appearance.scale_strokes(k);
-            if let Some(f) = sc.effects {
-                self.appearance.scale_effects(k, f);
-            }
-            if sc.symbol_art_strokes {
-                self.scale_art_strokes(k);
-            }
-        }
+        self.scale_strokes_and_effects(a, k, sc);
         // Only through `DerefMut` when there is something to change: the appearance is shared
         // copy-on-write (`Shared`), and a move must not copy what it leaves as it is.
         if self.appearance.drawing_gradients().next().is_some() {
@@ -921,7 +931,7 @@ impl Node {
             self.appearance.transform_svg_filters(a);
         }
         if sc.patterns {
-            crate::pattern::transform_pattern_paints(self, a);
+            crate::pattern::transform_pattern_paints(self, sc.pattern_motion(a));
         }
         match &mut self.kind {
             NodeKind::Path { path, live, .. } => {

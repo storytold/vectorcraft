@@ -28,6 +28,11 @@ fn masked(id: u64, art: Node) -> Node {
     n
 }
 
+/// [`draw_mask_art`] for `n` outside knockout groups, with every mask shown.
+fn draw_masks(d: &Document, n: &mut Node, left: &mut u64) -> bool {
+    draw_mask_art(d, n, left, false, &|_| true)
+}
+
 fn mask_count(n: &Node) -> u64 {
     n.extras().mask.as_ref().unwrap().art.count_with_masks() as u64
 }
@@ -43,7 +48,7 @@ fn objects_that_geometry_effects_make_in_masks_come_from_the_budget() {
     let source = masked(1, copied(2));
     let mut n = source.clone();
     let mut left = 1000;
-    draw_mask_art(&d, &mut n, &mut left, false);
+    draw_masks(&d, &mut n, &mut left);
     let shows = mask_count(&n);
     assert_eq!(shows, 3, "a group of the fill and the stroke, each an object of its own");
     let made = shows + 2 * 3;
@@ -51,13 +56,13 @@ fn objects_that_geometry_effects_make_in_masks_come_from_the_budget() {
 
     let mut shown = masked(1, Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Copied".into(), xf: Affine::IDENTITY }));
     let mut left = 1000;
-    draw_mask_art(&d, &mut shown, &mut left, false);
+    draw_masks(&d, &mut shown, &mut left);
     // The art of the symbol, a rectangle in a group for the instance, is charged before its effects.
     assert_eq!(left, 1000 - 2 - made, "the objects of the symbol's art and those its effects make");
 
     let mut pair = Node::group(NodeId(9), vec![Arc::new(source.clone()), Arc::new(masked(5, copied(6)))]);
     let mut left = 2 * made - 1;
-    assert!(!draw_mask_art(&d, &mut pair, &mut left, false), "the second mask does not fit");
+    assert!(!draw_masks(&d, &mut pair, &mut left), "the second mask does not fit");
     let counts: Vec<_> = pair.children().unwrap().iter().map(|c| mask_count(c)).collect();
     assert_eq!(counts, [shows, mask_count(&source)], "only the first mask fits");
     assert_eq!(left, 0, "a refused mask ends the budget");
@@ -109,7 +114,7 @@ fn copies_that_do_not_fit_the_budget_are_not_made() {
         let draw = |left: &mut u64| {
             let mut n = source.clone();
             crate::distort::COPIES_MADE.with(|made| made.set(0));
-            draw_mask_art(&d, &mut n, left, false);
+            draw_masks(&d, &mut n, left);
             (n, crate::distort::COPIES_MADE.with(std::cell::Cell::get))
         };
         let (n, made) = draw(&mut 100_000);
@@ -147,7 +152,7 @@ fn objects_a_pathfinder_group_loses_do_not_hide_those_an_effect_makes() {
         let mut n = masked(1, art);
         let before = mask_count(&n);
         let mut left = 1000;
-        draw_mask_art(&d, &mut n, &mut left, false);
+        draw_masks(&d, &mut n, &mut left);
         assert!(mask_count(&n) < before, "{name}: the Pathfinder effect takes away more objects than the other effects add");
         // The group of the fill and the stroke, the three copies in each, and the group of the rounded path.
         let made = 3 + 2 * 3 + 1;
@@ -166,7 +171,7 @@ fn copies_past_the_reach_of_a_document_are_not_charged() {
     let source = masked(1, art);
     let mut n = source.clone();
     let mut left = 50;
-    draw_mask_art(&d, &mut n, &mut left, false);
+    draw_masks(&d, &mut n, &mut left);
     assert!(n != source && left > 0, "{left} of 50 objects left");
 }
 
@@ -195,12 +200,12 @@ fn members_that_draw_nothing_keep_their_effects_and_take_nothing() {
 
     let mut alone = masked(1, group(4, vec![Arc::new(copied(2))]));
     let mut expected = 50;
-    assert!(draw_mask_art(&d, &mut alone, &mut expected, false));
+    assert!(draw_masks(&d, &mut alone, &mut expected));
     for (name, member, knockout, fits) in cases {
         let source = masked(1, Node { knockout, ..group(4, vec![Arc::new(copied(2)), member.clone()]) });
         let mut n = source.clone();
         let mut left = 50;
-        assert_eq!(draw_mask_art(&d, &mut n, &mut left, false), fits, "{name}");
+        assert_eq!(draw_masks(&d, &mut n, &mut left), fits, "{name}");
         if fits {
             assert_eq!(left, expected, "{name}: only the object that draws takes from the budget");
             let art = &n.extras().mask.as_ref().unwrap().art;
