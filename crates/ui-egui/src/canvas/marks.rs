@@ -260,9 +260,11 @@ pub(crate) fn marks_of(app: &mut VectorcraftApp, view: &CanvasView) -> Marks {
         }
     }
     if slices_gate {
-        // Stroke trimming changes what the art draws, and so how far the auto slices reach.
-        let trim = vectorcraft_render::effects::stroke::trim_key();
-        let layout = cached(&mut app.canvas.slices, (key, trim), || vectorcraft_render::encode::slice_layout(&st.doc));
+        // How far the auto slices reach follows what the art draws, which can change without a
+        // document revision: with the fonts, the hyphenation exceptions, the plug-ins and stroke
+        // trimming, and when a placed file is read.
+        let inputs = (vectorcraft_doc::hit::live_inputs(), vectorcraft_doc::placed_document::reads_revision());
+        let layout = cached(&mut app.canvas.slices, (key, inputs), || vectorcraft_render::encode::slice_layout(&st.doc));
         // A single explicit slice needs only one membership check. For multiple slices, index the
         // selection once rather than scanning it separately for each slice (auto slices have no id).
         let selected = layout

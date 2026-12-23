@@ -211,7 +211,7 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     };
     let (name, artboards, slices) = {
         let st = app.session.active().ok_or("no document")?;
-        let slices: Vec<WebSlice> = vectorcraft_render::encode::slice_layout(&st.doc)
+        let slices: Vec<WebSlice> = vectorcraft_render::encode::output_slice_layout(&st.doc)
             .iter()
             .map(|a| {
                 let rect = egui::Rect::from_min_max(egui::pos2(a.rect.x0 as f32, a.rect.y0 as f32), egui::pos2(a.rect.x1 as f32, a.rect.y1 as f32));

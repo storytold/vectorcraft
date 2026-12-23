@@ -280,9 +280,22 @@ pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
 
 /// The slices of `doc` as laid out and numbered ([`Document::slice_layout`]). With Clip to Artboard
 /// off, the auto slices cover what web output draws: [`output_bounds`] of the document without its
-/// opacity-mask or symbol editing layer.
+/// opacity-mask or symbol editing layer. A placed file counts with its brush art once it is read:
+/// [`output_slice_layout`] reads the files first.
 pub fn slice_layout(doc: &Document) -> Vec<SliceArea> {
     doc.slice_layout(|d| output_bounds(&d.without_edit_modes()))
+}
+
+/// [`slice_layout`] of `doc` as web output cuts it: the placed files its art shows are read before
+/// the art is measured, as drawing the output reads them, so the slices are the same before and
+/// after the document is drawn. A stroke that keeps its lobes while it is measured is not reported
+/// to the output's [`crate::effects::stroke::with_lobe_fallback`]: the output may not draw it.
+pub fn output_slice_layout(doc: &Document) -> Vec<SliceArea> {
+    doc.slice_layout(|d| {
+        let d = d.without_edit_modes();
+        crate::placed_document::read_drawn_files(&d);
+        crate::effects::stroke::without_lobe_fallback(|| output_bounds(&d))
+    })
 }
 
 /// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its

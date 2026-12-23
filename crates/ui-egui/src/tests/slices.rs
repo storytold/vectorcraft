@@ -61,7 +61,8 @@ fn the_canvas_lays_out_the_slices_web_output_saves() {
         assert_eq!(*layout, vectorcraft_render::encode::slice_layout(doc));
         let right = layout.iter().map(|a| a.rect.x1).fold(0.0, f64::max);
         assert!(right > 175.0, "the shadow ends 30 pt right of the rectangle: {right}");
-        key
+        // The part of the key that counts stroke trimming, not the placed files read meanwhile.
+        key.1.0
     };
     assert_ne!(laid_out(false), laid_out(true));
 }

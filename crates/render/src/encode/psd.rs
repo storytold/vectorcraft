@@ -462,11 +462,13 @@ pub(crate) const MAX_SLICE_TEXT: usize = 65_536;
 fn slices(doc: &Document, region: Rect, scale: f64, (w, h): (u32, u32)) -> Result<Option<Vec<u8>>, String> {
     let users: HashMap<NodeId, &SliceOptions> = doc.slices.iter().map(|s| (s.id, &s.options)).collect();
     let mut found = vec![];
-    for area in super::slice_layout(doc).iter().filter(|a| a.source != SliceSource::Auto) {
+    // The art's size places only auto slices, which aren't written.
+    for area in doc.slice_layout(|_| None).iter().filter(|a| a.source != SliceSource::Auto) {
         let Some(id) = area.id else { continue };
         let r = area.rect;
         if ![r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite()) {
-            let number = area.number;
+            // Its number among all the slices.
+            let number = super::slice_layout(doc).iter().find(|a| a.id == area.id).map_or(area.number, |a| a.number);
             return Err(format!("slice {number} has no finite bounds and can't be written to PSD"));
         }
         let Some(options) = users.get(&id).copied().or_else(|| doc.slice_options(id)) else { continue };

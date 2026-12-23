@@ -127,7 +127,8 @@ pub struct CanvasCache {
     pub fill_worker: Option<render_worker::Worker>,
     pub worker: Option<render_worker::Worker>,
     pub worker_started: bool,
-    /// The slices as laid out for the document revision and stroke trimming key: the canvas draws them every frame.
+    /// The slices as laid out for the document revision and what the art draws with from outside
+    /// the document: the canvas draws them every frame.
     pub slices: Option<SliceCache>,
     /// The print tiling's pages for the document revision, PPD file stamp and stroke trimming key (View → Show Print Tiling).
     pub print_tiling: Option<PrintTilingCache>,
@@ -430,8 +431,11 @@ pub struct PlacedKey {
     pub before: (u64, u64),
 }
 
-/// [`CanvasCache::slices`]: the layout of the slices of (document uid, revision) and stroke trimming key.
-pub type SliceCache = (((u64, u64), u64), std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>);
+/// [`CanvasCache::slices`]: the layout of the slices of (document uid, revision), for what its art
+/// draws with from outside the document: the fonts, hyphenation exceptions, plug-ins and stroke
+/// trimming ([`vectorcraft_doc::hit::live_inputs`]), and the placed files read
+/// ([`vectorcraft_doc::placed_document::reads_revision`]).
+pub type SliceCache = (((u64, u64), (u64, u64)), std::sync::Arc<Vec<vectorcraft_doc::SliceArea>>);
 
 /// [`CanvasCache::live_paint_gaps`]: the gap lines of the selected Live Paint groups of (document
 /// uid, revision).

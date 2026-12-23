@@ -34,7 +34,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_doc::placed_document::MAX_DEPTH;
-use vectorcraft_doc::{ImageBlob, Node, PlacedDocument};
+use vectorcraft_doc::{Document, ImageBlob, Node, NodeKind, PlacedDocument};
 use vello_cpu::{Pixmap, RenderContext, kurbo, peniko};
 
 use crate::effects::stroke::{trim_key, trims_inner_lobes, with_trim_inner_lobes};
@@ -738,6 +738,59 @@ pub enum ExactPlacedArt {
 /// Resolve the art that exact bitmap drawing uses, including saved previews.
 pub fn exact_placed_art(p: &PlacedDocument, blob: &ImageBlob, depth: usize) -> Option<ExactPlacedArt> {
     placed_art(p, blob, depth, || None)
+}
+
+/// Read the files that exact drawing of `doc` shows ([`exact_placed_art`]), those placed in their
+/// art and in the art of its brushes included, into the cache of files read: what is measured of
+/// `doc` before it is drawn then holds the same art as what is measured after, while the cache holds
+/// them all ([`vectorcraft_doc::placed_document::read_cached`]). Hidden objects and template layers
+/// are left out. Every symbol, pattern and graph design of `doc` counts as drawn.
+pub fn read_drawn_files(doc: &Document) {
+    /// The placed documents in `n` that are hidden, by address.
+    fn hidden(n: &Node, inside: bool, out: &mut HashSet<*const Node>) {
+        let inside = inside || !n.visible || n.is_template();
+        if inside && matches!(n.kind, NodeKind::PlacedDocument(_)) {
+            out.insert(n);
+        }
+        if let Some(mask) = n.extras().mask.as_deref() {
+            hidden(&mask.art, inside, out);
+        }
+        n.children().into_iter().flatten().for_each(|c| hidden(c, inside, out));
+    }
+    fn read(doc: &Document, art: Option<&Node>, depth: usize, seen: &mut HashSet<(String, usize)>) {
+        let drawn: Vec<&Node> = doc.layers.iter().map(Arc::as_ref).chain(art).collect();
+        let mut left_out = HashSet::new();
+        drawn.iter().for_each(|n| hidden(n, false, &mut left_out));
+        let mut placed = vec![];
+        let mut found = |n: &Node, p: &PlacedDocument| {
+            if !left_out.contains(&std::ptr::from_ref(n)) {
+                placed.push(p.clone());
+            }
+        };
+        doc.visit_placed(&mut found);
+        if let Some(art) = art {
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+                if let NodeKind::PlacedDocument(p) = &n.kind {
+                    found(n, p);
+                }
+            });
+        }
+        let brushed: Vec<&Node> = drawn
+            .into_iter()
+            .chain(doc.symbols.iter().map(|s| s.art.as_ref()))
+            .chain(doc.graph_designs.iter().map(|g| g.art.as_ref()))
+            .chain(doc.patterns.iter().flat_map(|p| p.art.iter().map(Arc::as_ref)))
+            .collect();
+        placed.extend(vectorcraft_brush::brush_dependencies(doc, &brushed));
+        for p in &placed {
+            let Some(blob) = doc.images.get(&p.key).filter(|_| seen.insert((p.key.clone(), depth))) else { continue };
+            if let Some(ExactPlacedArt::Document { read: file, saved_preview: false }) = exact_placed_art(p, blob, depth) {
+                let _reads = file.doc.use_prepared_placed_reads();
+                read(&file.doc, Some(&file.art), depth + 1, seen);
+            }
+        }
+    }
+    read(doc, None, 0, &mut HashSet::new());
 }
 
 fn placed_art(

@@ -1173,7 +1173,9 @@ pub fn scope_placed_brushes(doc: &mut Document) {
     doc.scope_placed_brushes(brush_dependencies);
 }
 
-fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
+/// The placed documents in the art of the brushes that visible strokes of `art` draw with, those of
+/// the brushes used in that art included.
+pub fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
     // The built-in brushes carry no placed artwork.
     if !doc.unknown.contains_key(DOC_KEY) {
         return Vec::new();

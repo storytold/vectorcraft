@@ -1290,6 +1290,39 @@ fn installing_a_plugin_used_in_a_placed_document_in_brush_art_filters_its_raster
     installing_the_placed_plugin_filters_again(&d, "a placed document in brush art");
 }
 
+/// The files drawing shows are read, one in the art of a brush included; a hidden object's is not.
+#[test]
+fn read_drawn_files_reads_the_files_of_brush_art_and_leaves_out_hidden_ones() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_loader(gated_blue_page);
+    let (brushed, hidden) = ("read-drawn-files-brush", "read-drawn-files-hidden");
+    let mut d = Document::new(100.0, 100.0);
+    for key in [brushed, hidden] {
+        d.images.insert(key.into(), ImageBlob::new("application/json", key.as_bytes().to_vec()));
+    }
+    let art = placed_node(d.alloc_id().0, brushed, 40.0, 20.0, Affine::IDENTITY);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Cards".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some("Cards".into());
+    let line = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    let mut unseen = placed_node(d.alloc_id().0, hidden, 40.0, 20.0, Affine::IDENTITY);
+    unseen.visible = false;
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, line).unwrap();
+    d.insert(Some(l), 0, unseen).unwrap();
+
+    let read = |key: &str| {
+        let NodeKind::PlacedDocument(p) = placed_node(0, key, 40.0, 20.0, Affine::IDENTITY).kind else { panic!("a placed document") };
+        vectorcraft_doc::placed_document::read_cached(&p).is_some()
+    };
+    assert!(!read(brushed) && !read(hidden), "nothing is read yet");
+    placed_document::read_drawn_files(&d);
+    assert!(read(brushed), "the brush draws it");
+    assert!(!read(hidden), "nothing draws it");
+}
+
 /// A path with a whole-object effect filled with a pattern whose art is a placed document filters
 /// its content again when a plug-in used only in the placed art is installed and the view pans by
 /// whole pixels.

@@ -524,6 +524,75 @@ fn missing_links_are_marked_round_their_box_in_any_view_until_turned_off() {
     assert!(marks_of(&mut app, &view()).missing.is_empty());
 }
 
+/// The slices the canvas keeps, after one pass. They are the ones `slice.list` gives.
+fn kept_slices(app: &mut VectorcraftApp) -> Arc<Vec<vectorcraft_doc::SliceArea>> {
+    marks_of(app, &view());
+    let kept = app.canvas.slices.as_ref().unwrap().1.clone();
+    assert_eq!(*kept, vectorcraft_render::encode::slice_layout(&app.session.active().unwrap().doc));
+    kept
+}
+
+/// With Clip to Artboard off, reading a placed file whose brush art reaches past its box lays the
+/// slices out again, in the same document revision.
+#[test]
+fn the_slices_follow_the_brush_art_of_a_placed_file_once_it_is_read() {
+    use vectorcraft_color::{Color, Paint};
+    // The file: a line drawn with a 20 pt nib, placed by its bounds, which are 1 pt wide.
+    let mut file = vectorcraft_doc::Document::new(100.0, 100.0);
+    let mut lib = vectorcraft_brush::library(&file);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+        panic!("the 3 pt. Round brush")
+    };
+    nib.size = 20.0;
+    vectorcraft_brush::store(&mut file, &lib);
+    let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let line = craft_geom::shapes::line(Point::new(50.0, 40.0), Point::new(50.0, 60.0));
+    let (id, layer) = (file.alloc_id(), file.layers[0].id);
+    file.insert(Some(layer), 0, Node::path(id, line, look)).unwrap();
+    let dir = vectorcraft_testkit::TempDir::new("marks-slices-placed");
+    let path = dir.join("nib.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&file)).unwrap();
+
+    let mut app = app();
+    let place = json!({"path": path.to_string_lossy(), "at": [200, 150], "crop": "bounding"});
+    assert_eq!(app.session.execute("file.place", &place).unwrap()["linked"], true);
+    app.session.execute("object.slice.create", &json!({"x": 198, "y": 148, "width": 4, "height": 4})).unwrap();
+    app.session.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
+    let left = |slices: &[vectorcraft_doc::SliceArea]| slices.iter().map(|a| a.rect.x0).fold(f64::INFINITY, f64::min);
+
+    // Placing the file read it. Preparing the document with previews only lets the read go, as in
+    // a document whose files have not been read yet.
+    let doc = app.session.active().unwrap().doc.clone();
+    drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
+    let unread = kept_slices(&mut app);
+    assert!(left(&unread) > 195.0, "the slice and the line's box: {unread:?}");
+    drop(doc.with_placed_art());
+    let read = kept_slices(&mut app);
+    assert!(left(&read) < 192.0, "the nib paints 10 pt left of the line: {read:?}");
+}
+
+/// Installing a plug-in, which can change what the effects of the art draw, lays the slices out
+/// again in the same document revision.
+#[test]
+fn a_plug_in_change_lays_the_slices_out_again() {
+    use vectorcraft_plugins::wat as tpl;
+    let mut app = app();
+    app.session.execute("object.slice.create", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.session.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
+    let inputs = |app: &VectorcraftApp| app.canvas.slices.as_ref().unwrap().0.1.0;
+    let before = kept_slices(&mut app);
+    let inputs_before = inputs(&app);
+    let id = "test.canvas.slices-again";
+    let module = wat::parse_str(tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1)).unwrap();
+    app.session.execute("plugin.install", &json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap();
+    let after = kept_slices(&mut app);
+    app.session.execute("plugin.remove", &json!({"id": id})).unwrap();
+    assert!(!Arc::ptr_eq(&before, &after));
+    // The part of the key that counts the plug-ins, not the placed files read meanwhile.
+    assert_ne!(inputs_before, inputs(&app));
+}
+
 /// The menu item runs the engine's toggle, and its label follows it.
 #[test]
 fn the_missing_links_menu_item_uses_the_engine_toggle() {

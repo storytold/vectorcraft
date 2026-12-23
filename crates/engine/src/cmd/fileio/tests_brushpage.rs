@@ -142,8 +142,40 @@ fn auto_slices_of_the_art_hold_its_brush_art() {
     }
     doc.layers.push(Arc::new(template));
     let (covered, _) = listed_slices(&mut s);
-    assert!(covered.x1 > at.x + 80.0 && covered.x1 < at.x + 199.0, "the shadow, not the template layer: {covered:?}");
+    // The shadow of the plain stroke would end at 80.5, and the brush art's ends at 90.
+    assert!(covered.x1 > at.x + 85.0 && covered.x1 < at.x + 199.0, "the shadow, not the template layer: {covered:?}");
     assert!(near(covered, web_region(&s), 1e-3), "{covered:?}");
+}
+
+/// The slices and the saved image hold the brush art of a placed file that has not been read yet, as
+/// they do once it is read: `slice.list` gives the slices Save for Web cuts.
+#[test]
+fn auto_slices_hold_the_brush_art_of_a_placed_file_not_read_yet() {
+    let (file, _, _) = nib_session();
+    let dir = vectorcraft_testkit::TempDir::new("slices-placed-nib");
+    let path = dir.join("nib.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&file.doc().unwrap().doc)).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    // The line's bounds, 1 pt wide, are centered on 200, 150; the nib paints 10 pt to each side.
+    s.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [200, 150], "crop": "bounding"})).unwrap();
+    s.execute("object.slice.create", &json!({"x": 198, "y": 148, "width": 4, "height": 4})).unwrap();
+    s.execute("object.slice.clipToArtboard", &json!({"on": false})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    // Placing the file read it. Preparing the document with previews only lets the read go.
+    let unread = || {
+        drop(vectorcraft_doc::placed_document::with_previews(|| doc.with_placed_art().into_owned()));
+        assert!(vectorcraft_render::encode::output_bounds(&doc).unwrap().x0 > 195.0, "only the line's box is measured");
+    };
+    unread();
+    let (covered, count) = listed_slices(&mut s);
+    assert!(near(covered, Rect::new(190.0, 130.0, 210.0, 170.0), 0.5), "{covered:?}");
+    assert_eq!(count, 5, "the slice, and a slice above, below, left and right of it");
+    unread();
+    let saved = s.execute("document.exportForWeb", &json!({"format": "png24", "clipToArtboard": false})).unwrap();
+    assert_eq!(saved["files"].as_array().unwrap().len(), count);
+    let (w, h) = (saved["width"].as_f64().unwrap(), saved["height"].as_f64().unwrap());
+    assert!((w - 20.0).abs() <= 1.0 && (h - 40.0).abs() <= 1.0, "{w} × {h}");
 }
 
 /// While an opacity mask is edited, the auto slices leave out the editing layer, as Save for Web does.
