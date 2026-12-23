@@ -1463,7 +1463,7 @@ fn shaper_leftovers(art: &Node, id: u64) -> usize {
 
 /// Each copy that a Shaper group's Transform effect makes holds the faces the group draws, with the
 /// shadow listed before the effect: drawn and baked. No copy holds the original shapes, and the art
-/// is no Shaper group, whose first member would not be drawn.
+/// is no Shaper group: the bounds and hit testing of one leave its first member out.
 #[test]
 fn each_copy_of_a_shaper_group_carries_the_shadow_listed_before_the_transform() {
     let g = shaper(250, vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 2}))]);
@@ -1481,9 +1481,10 @@ fn each_copy_of_a_shaper_group_carries_the_shadow_listed_before_the_transform() 
     assert_eq!(shaper_leftovers(&b, 250), 0, "baked");
 }
 
-/// The copies of a Shaper group with no raster effect are all drawn too, the lowest included, and
-/// so is a fill of the group's own that lies below its contents. That fill paints the geometry of
-/// the original shapes as well as the faces'.
+/// The evaluated art of a Shaper group with no raster effect holds only what is drawn and is no
+/// Shaper group, so its bounds take in every copy, the lowest included, and a fill of the group's
+/// own that lies below its contents. That fill paints the geometry of the original shapes as well
+/// as the faces'.
 #[test]
 fn the_evaluated_art_of_a_shaper_group_draws_every_member() {
     let g = shaper(260, vec![transform(json!({"moveH": 100, "copies": 2}))]);
@@ -1539,8 +1540,8 @@ fn the_copies_of_a_shaper_group_with_its_own_fill_are_made_about_its_faces() {
     assert_eq!(shadows_in(&art).len(), 1, "{:?}", shadows_in(&art));
 }
 
-/// The art of a 3D effect on a Shaper group is no Shaper group, so its first piece is drawn, also by
-/// a Transform effect listed after the 3D effect, which keeps every piece.
+/// The art of a 3D effect on a Shaper group is no Shaper group, so its bounds take in its first
+/// piece, and a Transform effect listed after the 3D effect keeps every piece.
 #[test]
 fn a_shaper_groups_3d_art_keeps_its_first_piece() {
     for id in ["threeD.extrude", "threeD.revolve"] {
@@ -1570,9 +1571,9 @@ fn a_pathfinder_effect_leaves_out_a_shaper_groups_original_shapes() {
     }
 }
 
-/// The copies of a Shaper group stop at the effect budget by what the group draws: original shapes
-/// of 30,000 segments take none of it, so all 200 copies of its faces are made, each with its
-/// shadow.
+/// The copies of a Shaper group without a fill or stroke of its own stop at the effect budget by
+/// what the group draws: original shapes of 30,000 segments take none of it, so all 200 copies of
+/// its faces are made, each with its shadow.
 #[test]
 fn a_shaper_groups_original_shapes_take_none_of_the_budget_of_its_copies() {
     let mut g = shaper(300, vec![shadow(1.0, 0.5, 0.0), transform(json!({"moveV": 60, "copies": 200}))]);
