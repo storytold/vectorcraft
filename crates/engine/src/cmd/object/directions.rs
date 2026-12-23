@@ -28,14 +28,13 @@ pub(super) fn reversals(units: &[Vec<&SubPath>]) -> Vec<bool> {
     // Unit 0 stands for all that is never reversed.
     let mut contours: Vec<Contour> =
         (1..).zip(units).flat_map(|(unit, contours)| contours.iter().filter_map(move |sp| Contour::new(unit, sp))).collect();
-    // From the largest to the smallest: the contours around one come before it, the innermost last.
-    contours.sort_by(|a, b| b.area.abs().total_cmp(&a.area.abs()));
+    largest_first(&mut contours);
     let boxes = Boxes::new(contours.iter().map(|c| c.bounds).enumerate().collect());
     let nests = nests(&contours, &boxes);
     let mut links = Links::new(units.len() + 1);
     // An open path has a start and an end to keep, so what overlaps it is reversed instead.
     for (unit, contours) in (1..).zip(units) {
-        if contours.iter().all(|sp| !sp.closed) {
+        if contours.iter().any(|sp| !sp.closed && sp.anchors.len() > 1) {
             links.keep(unit);
         }
     }
@@ -78,6 +77,18 @@ pub(super) fn reversals(units: &[Vec<&SubPath>]) -> Vec<bool> {
         links.oppose((c.unit, c.turn()), (hole.unit, hole.turn()));
     }
     (1..=units.len()).map(|unit| links.find(unit).1).collect()
+}
+
+/// Sort `contours` so that those around one come before it, the innermost last. They go by the size
+/// of their boxes, as the area of one that crosses itself can be less than that of one in it. Those
+/// whose boxes have the same size but for the slack go by area.
+fn largest_first(contours: &mut [Contour]) {
+    let size = |c: &Contour| c.bounds.area();
+    contours.sort_by(|a, b| size(b).total_cmp(&size(a)));
+    let same = 1.0 - 4.0 * FLATNESS * ON_OUTLINE;
+    for alike in contours.chunk_by_mut(|a, b| size(b) >= size(a) * same) {
+        alike.sort_by(|a, b| b.area.abs().total_cmp(&a.area.abs()));
+    }
 }
 
 /// Which contours one lies in.
@@ -789,6 +800,29 @@ mod tests {
         assert_eq!(alone("M0 0H100V100H0Z M200 0H300V100H200 M240 40H260V60H240Z"), [false, false, true]);
         assert_eq!(alone("M0 0H100V100H0 M40 40V60H60V40Z"), [false, false]);
         assert_eq!(alone("M0 0H100V100H0Z M50 50H150V150H50"), [true, false]);
+        // An open contour keeps the direction of all in its unit, but a single point has none.
+        for (open, expected) in [("M200 0H300", [true, false]), ("M200 0", [false, true])] {
+            let path = contours("M0 0H100V100H0Z M20 20H40V40H20Z");
+            let open = contours(open);
+            assert_eq!(reversals(&[vec![&path.subpaths[0]], vec![&open.subpaths[0], &path.subpaths[1]]]), expected);
+        }
+    }
+
+    /// The loops of the first one cancel out, but it goes around all the others. The last two cross
+    /// in the hole of the second, and run opposite ways already.
+    #[test]
+    fn a_contour_without_a_net_area_goes_around_the_ones_in_it() {
+        let loops = "M0 0H100V100H0V0L-10 -10V-110H-110V-10H-10Z ";
+        assert_eq!(alone(&format!("{loops}M10 10V90H90V10Z M20 20H50V50H20Z M40 40V70H70V40Z")), [false; 4]);
+    }
+
+    /// Of two whose boxes differ by less than the slack, the one with the larger area comes first.
+    #[test]
+    fn contours_with_boxes_of_one_size_go_by_area() {
+        let path = contours("M50 -0.0001L100.0001 50L50 100.0001L-0.0001 50Z M0 0H100V100H0Z M0 0H200V1H0Z");
+        let mut sorted: Vec<Contour> = path.subpaths.iter().enumerate().map(|(i, sp)| Contour::new(i, sp).unwrap()).collect();
+        largest_first(&mut sorted);
+        assert_eq!(sorted.iter().map(|c| c.unit).collect::<Vec<_>>(), [1, 0, 2]);
     }
 
     /// The areas of the two loops cancel out, the left one clockwise.
