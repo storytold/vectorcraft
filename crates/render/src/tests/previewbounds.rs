@@ -360,6 +360,14 @@ fn effects_in_symbol_art_measure_as_they_are_painted() {
             }
         }
     }
+    // The image around a stroked square takes no room for longer miters than its corners have.
+    let mut d = doc();
+    let outlined = path(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(Paint::None, black(), 8.0));
+    let art = with(outlined, &[shadow(30.0, 0.0)]);
+    let n = instance(&mut d, art, Affine::translate((100.0, 120.0)));
+    let outer = with(group(&mut d, vec![n]), &[rasterize(true, false, 0.0)]);
+    let measured = assert_measured_as_painted(d, outer, 1e-6, "a stroked square");
+    assert!(near(measured, Rect::new(66.0, 86.0, 184.0, 204.0), 1e-6), "{measured:?}");
     // The shadow keeps its offset while the instance is scaled.
     let mut d = doc();
     let art = with(square(&mut d, 0.0, 0.0, 50.0), &[shadow(60.0, 0.0)]);

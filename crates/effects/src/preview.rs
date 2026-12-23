@@ -1254,9 +1254,10 @@ impl<'s, 'd> Drawn<'s, 'd> {
     }
 
     /// The area the renderer takes for path or compound path `n` with effects in symbol art: the box
-    /// of its geometry with the farthest reach of its strokes, miters included, on every side, then
-    /// with its raster effects. The copies that a Transform effect makes of it, or of a symbol
-    /// instance, with the raster effects before it are measured one by one. `None` for any other object.
+    /// of its geometry with its strokes as they are drawn, a stroke with a geometry effect of its
+    /// own with the farthest it can reach on every side, then with its raster effects. The copies
+    /// that a Transform effect makes of it, or of a symbol instance, with the raster effects before
+    /// it are measured one by one. `None` for any other object.
     fn leaf_reach(&self, n: &Node) -> Option<Rect> {
         let effects = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
         let drawn = effects(&n.appearance.effects) || n.appearance.items.iter().any(|i| effects(i.effects()));
@@ -1278,11 +1279,19 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let ctx = GeomContext { doc, ..GeomContext::of(n) };
         let g = apply_geometry_with(&n.appearance.effects, &path, path.bounds().unwrap_or_default(), &ctx);
-        let rows = n.appearance.items.iter().filter(|i| has_geometry(i.effects()));
-        let b =
-            rows.fold(g.bounds(), |b, i| union_opt(b, apply_geometry_with(i.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(i)).bounds()))?;
-        let outset = n.appearance.outset();
-        let b = b.inflate(outset, outset);
+        let reshaped = |i: &AppearanceItem| paints(i) && has_geometry(i.effects());
+        let mut plain = n.appearance.clone();
+        plain.items.retain(|i| !reshaped(i));
+        // The path counts too when each of its fills and strokes has a geometry effect of its own.
+        let own = g.bounds().map(|b| plain.stroked_bounds(b, || g.to_bezpath()));
+        let b = n.appearance.items.iter().filter(|i| reshaped(i)).fold(own, |b, i| {
+            let reach = match i {
+                AppearanceItem::Stroke(s) => s.reach(),
+                AppearanceItem::Fill(f) => f.paint.contour_outset(),
+            };
+            let row = apply_geometry_with(i.effects(), &g, g.bounds().unwrap_or_default(), &ctx.item(i));
+            union_opt(b, row.bounds().map(|r| r.inflate(reach, reach)))
+        })?;
         let owner = &n.appearance.effects;
         let rows = n.appearance.items.iter().filter(|i| paints(i));
         let b = rows.fold(b, |acc, i| acc.union(self.grown_extent(b, &raster_effects(&item_effects_in(owner, i.effects())))));
