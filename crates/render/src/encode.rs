@@ -71,6 +71,9 @@ pub struct RasterExportOptions {
     /// Appearance of Black › Printing / Exporting › Output All Blacks as Rich Black: pure CMYK
     /// black (K alone at 100%) becomes RGB black in RGB raster exports (document values unchanged).
     pub rich_black: bool,
+    /// JPEG, TIFF and WebP: an XMP packet to store in the file, at most [`jpeg::MAX_XMP`] bytes in a
+    /// JPEG. The other formats leave it out.
+    pub xmp: Option<String>,
 }
 
 impl Default for RasterExportOptions {
@@ -90,6 +93,7 @@ impl Default for RasterExportOptions {
             tga: tga::TgaOptions::default(),
             psd: psd::PsdOptions::default(),
             rich_black: false,
+            xmp: None,
         }
     }
 }
@@ -131,9 +135,9 @@ impl RasterExportOptions {
                     jpeg::ColorModel::Cmyk => jpeg::separated(img),
                     model => jpeg::screen_pixels(img, model == jpeg::ColorModel::Gray),
                 };
-                jpeg::encode(&px, img.width, img.height, self.quality, Some(self.ppi), &self.jpeg)
+                self.encode_jpeg(&px, img.width, img.height)
             }
-            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc),
+            RasterFormat::WebP => webp(img, (!self.webp_lossless).then_some(self.quality), self.webp_embed_icc, self.xmp.as_deref()),
             RasterFormat::Png8 | RasterFormat::Gif => {
                 let ix = quantize::quantize(&img.to_straight(), img.width, img.height, &self.palette);
                 match format {
@@ -141,10 +145,19 @@ impl RasterExportOptions {
                     _ => png::encode_indexed(&ix, &png::PngOptions { ppi: Some(self.ppi), interlaced: self.interlaced }),
                 }
             }
-            RasterFormat::Tiff => tiff::encode(img, self.ppi, &self.tiff),
+            RasterFormat::Tiff => tiff::encode(img, self.ppi, self.xmp.as_deref(), &self.tiff),
             RasterFormat::Bmp => bmp::encode(&img.to_straight(), img.width, img.height, self.ppi, &self.bmp, &self.palette),
             RasterFormat::Tga => tga::encode(&img.to_straight(), img.width, img.height, &self.tga),
             RasterFormat::Psd => psd::encode(img, self.ppi, &self.psd),
+        }
+    }
+
+    /// The samples `px` (see [`jpeg::encode`]) as a JPEG with these settings and [`Self::xmp`].
+    fn encode_jpeg(&self, px: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+        let file = jpeg::encode(px, width, height, self.quality, Some(self.ppi), &self.jpeg)?;
+        match &self.xmp {
+            Some(xmp) => jpeg::with_xmp(file, xmp),
+            None => Ok(file),
         }
     }
 
@@ -170,8 +183,8 @@ impl Renderer {
             let (w, h) = crate::region_pixels(region, opts.scale());
             let inks = self.render_region_inks(doc, region, opts.scale(), &opts.render_options(format));
             return match format {
-                RasterFormat::Tiff => tiff::encode_samples(&inks, w, h, opts.ppi, &opts.tiff),
-                _ => jpeg::encode(&inks, w, h, opts.quality, Some(opts.ppi), &opts.jpeg),
+                RasterFormat::Tiff => tiff::encode_samples(&inks, w, h, opts.ppi, opts.xmp.as_deref(), &opts.tiff),
+                _ => opts.encode_jpeg(&inks, w, h),
             };
         }
         let img = self.render_region_with(doc, region, opts.scale(), &opts.render_options(format));
@@ -194,14 +207,15 @@ pub fn on_white(p: &[u8; 4]) -> [u8; 3] {
 
 /// WebP: lossless (`VP8L`) when `lossy_quality` is `None`, else lossy (`VP8 `, with an `ALPH`
 /// chunk when some pixels are not opaque) at that quality 0–100. With `embed_icc` the file is
-/// extended (`VP8X`) and holds the sRGB profile in an `ICCP` chunk.
-pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -> Result<Vec<u8>, String> {
+/// extended (`VP8X`) and holds the sRGB profile in an `ICCP` chunk; with `xmp` it is extended too
+/// and holds that packet in an `XMP ` chunk.
+pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool, xmp: Option<&str>) -> Result<Vec<u8>, String> {
     let icc = if embed_icc {
         Some(vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::SRGB).map_err(|e| format!("WebP colour profile: {e}"))?.to_vec())
     } else {
         None
     };
-    let src = craft_image_codecs::Image::from_raw(
+    let mut src = craft_image_codecs::Image::from_raw(
         img.width,
         img.height,
         craft_image_codecs::ChannelLayout::Rgba,
@@ -210,6 +224,7 @@ pub(crate) fn webp(img: &Rendered, lossy_quality: Option<u8>, embed_icc: bool) -
     )
     .map_err(|e| format!("WebP encoding failed: {e}"))?
     .with_icc(icc);
+    src.meta.xmp = xmp.map(str::to_string);
     let opts = craft_image_codecs::EncodeOptions {
         webp_lossless: lossy_quality.is_none(),
         webp_quality: lossy_quality.unwrap_or(100).min(100),
