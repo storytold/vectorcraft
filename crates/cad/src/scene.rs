@@ -1115,14 +1115,15 @@ impl<'a> Scene<'a> {
     }
 
     /// A path's fills and strokes, in paint order. `off`: the path's visual box, which holds all of
-    /// them but brush art, is off the region, so only brush art is written.
+    /// them but brush art, is off the region, so only brush art is written. One
+    /// without a paint draws nothing, not even its brush art.
     fn shape(&mut self, n: &Node, bp: &BezPath, rule: FillRule, off: bool) {
         if bp.elements().is_empty() {
             return;
         }
         for item in &n.appearance.items {
             match item {
-                i if self.left_out(i.opacity()) => {}
+                i if i.paint().is_none() || self.left_out(i.opacity()) => {}
                 AppearanceItem::Stroke(st) if off && st.visible && st.width > 0.0 && st.width.is_finite() => {
                     self.brush_stroke(bp, st);
                 }
