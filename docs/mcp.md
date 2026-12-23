@@ -14854,7 +14854,8 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
 - `snapToPointTolerance` (1–8 px, 2 by default): with View › Snap to Point on and Smart Guides off (desktop app), the
   point a selection is dragged by, a drawn point and a transform tool's reference point land on an anchor or a ruler
   guide that near. A dragged selection, a drawn point and a dragged reference point show none of the Smart Guides labels
-  or lines. A clicked reference point also lands on an object's center, and hovering shows what a click lands on.
+  or lines. A clicked reference point also lands on an object's center and on the corners of an image, placed file, text
+  object or symbol instance, and hovering shows what a click lands on.
 - `moveLockedWithArtboard`: `artboard.move {moveArt: true}`, the Artboard tool and `artboard.rearrange` move locked and
   hidden art, and art that is also on a locked artboard, with the artboard too, and `artboard.setProps {scaleArt: true}`
   scales it too; off (the default) it stays where it is. `artboard.duplicate`, `artboard.copy` and `artboard.cut` copy or
@@ -15469,8 +15470,10 @@ anchors, the shape tools' start and dragged corner or radius (`rectangle`,
 `roundedRectangle`, `ellipse`, `polygon`, `star`, `lineSegment`, `arc`, `spiral`, `rectangularGrid`, `polarGrid`), the
 Three-Point Arc tool's ends and third point, the Type tool's click and frame, and a new artboard's corners. The Pencil ignores Smart Guides and Snap to Point and
 shows no Smart Guides: its strokes and straight lines follow the hand (Snap to Pixel still moves
-their ends, and Snap to Grid a straight line's; a freehand stroke keeps its ends off the grid). The point lands on another object's anchor, centre or
-path ("anchor", "center", "path"), else lines up with the anchors, edges and centres of the art and the artboards (a
+their ends, and Snap to Grid a straight line's; a freehand stroke keeps its ends off the grid). The point lands on another object's anchor or centre,
+or on a corner of a turned image, placed file, text object or symbol instance ("anchor", "center", "corner"), else
+where paths cross ("intersect") or a drawn segment touches one ("tangent", "perpendicular"), else on the point halfway
+along a path segment or along a side of such a turned box ("midpoint"), else anywhere on a path ("path"), else lines up with the anchors, edges and centres of the art and the artboards (a
 line from the target and "align"); the Pen's lands on the path being drawn too, so a click on its first anchor closes
 it exactly. With `mods.shift` the point keeps to its 45° step from the anchor before it (from `constrainAngle`; a box
 dragged keeps its corner on a diagonal) and slides along that way into line with the nearest target. A `move` event
@@ -24070,7 +24073,11 @@ Tools:
   `bezier` or `arc`; E cycles it. Shift steps the length by the keyboard increment.
 - **Measure & Inspect tool** (`measureInspect`): a drag measures distance, angle and offsets, as the Measure tool does
   (`tool.options` reports the last one); hovering a path reads it, as `addon.pathtools.inspect` does. Nothing goes into
-  the document. With Snap to Glyph, Smart Guides and Alignment Guides on, and Snap to Grid and Snap to Pixel off, both ends
+  the document. With Smart Guides on, both ends of either tool's drag land on the art's anchors, the midpoints of its
+  path segments, and the corners and side midpoints of turned images, placed files, text objects and symbol instances.
+  They do not while Snap to Pixel applies to drawing (`view.snapToPixel.options`), or with Snap to Grid on and
+  `preferSnapTargetsOverGrid` off.
+  With Snap to Glyph, Smart Guides and Alignment Guides on, and Snap to Grid and Snap to Pixel off, both ends
   of either tool's drag land within the snapping tolerance on the guides of live type, except Anchor Point, and the guide
   shows during the drag. With Preferences › Smart Guides › Measure & Inspect › Show Curve Normals enabled
   (`prefs.set` key `measureCurveNormals`), hold Shift over a curve to draw normals at equal Bézier parameter intervals,
