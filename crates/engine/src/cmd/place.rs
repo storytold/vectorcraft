@@ -488,7 +488,7 @@ fn load_into(
         return Ok(Loaded { name, format, art: Art::Document(s, link.clone(), !crop), natural, warnings, link: Some(link), board: None });
     }
     let anchored = (format.id == "dxf" || fileio::reads_as_dwg(format.id)) && (opts.dxf.fit || !opts.dxf.center);
-    let (mut doc, warnings, format) = if format.id == "hpgl" {
+    let (mut doc, mut warnings, format) = if format.id == "hpgl" {
         // Every page of a plot in its own place. With `rect`, which scales the placed group to fit,
         // or with Replace, every page; else the pages whose art stays on the canvas where `apply`
         // places it.
@@ -532,7 +532,7 @@ fn load_into(
     }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
     if matches!(format.id, "svg" | "svgz") {
-        group_knockout_layers(&mut doc);
+        group_knockout_layers(&mut doc, &mut warnings);
     }
     let layers = std::mem::take(&mut doc.layers);
     let drawn = doc.without_template_sublayers();
@@ -832,22 +832,36 @@ fn layer_art(layers: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
 
 /// Puts the art of each placeable knockout layer of `doc` in one group with the layer's look, for
 /// the readers that leave the layers out: the objects alone would no longer knock each other out.
-/// The group of a clipping layer clips in its place.
-pub(super) fn group_knockout_layers(doc: &mut Document) {
+/// The group of a clipping layer clips in its place, and hidden sublayers become hidden groups. The
+/// group is one more level: what that nests too deep is merged, as importers do, with a warning.
+pub(crate) fn group_knockout_layers(doc: &mut Document, warnings: &mut Vec<String>) {
+    /// Turns layer `n` into a group, and its sublayers into groups in it.
+    fn into_group(n: &mut Node) {
+        let NodeKind::Layer { children, clip, .. } = &mut n.kind else { return };
+        let mut children = std::mem::take(children);
+        for c in children.iter_mut().filter(|c| c.is_layer()) {
+            into_group(Arc::make_mut(c));
+        }
+        n.kind = NodeKind::Group { children, clip: *clip };
+    }
+    let mut grouped = false;
     for i in 0..doc.layers.len() {
-        let layer = &doc.layers[i];
-        if layer.knockout != Knockout::On || !placeable(layer) {
+        if doc.layers[i].knockout != Knockout::On || !placeable(&doc.layers[i]) {
             continue;
         }
-        let mut groups = art_of(std::iter::once(layer));
-        for group in &mut groups {
-            group.id = doc.alloc_id();
-        }
+        let mut group = (*doc.layers[i]).clone();
+        group.id = doc.alloc_id();
+        group.strip_ruler_guides();
+        into_group(&mut group);
         let layer = Arc::make_mut(&mut doc.layers[i]);
         layer.set_clips(false);
         if let Some(children) = layer.children_mut() {
-            *children = groups.into_iter().map(Arc::new).collect();
+            *children = vec![Arc::new(group)];
         }
+        grouped = true;
+    }
+    if grouped {
+        doc.limit_depth_noting(warnings);
     }
 }
 
