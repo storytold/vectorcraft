@@ -2298,7 +2298,9 @@ fn art_to_fit_is_measured_again_when_stroke_trimming_changes() {
     assert!(!with_trim_inner_lobes(true, || st.any_art_to_fit(&[0])));
 }
 
-/// Fit to Artwork Bounds finds a transformed layer's placed file art once the file is read.
+/// Fit to Artwork Bounds finds a transformed layer's placed file art once the file is read. The
+/// loader leaves out the clip to the file's artboard, so the art reaches past the placed box: Add
+/// takes only what a clip shows.
 #[test]
 fn art_to_fit_is_measured_again_when_its_placed_file_is_read() {
     use craft_geom::{Affine, Rect, shapes};
@@ -2307,6 +2309,12 @@ fn art_to_fit_is_measured_again_when_its_placed_file_is_read() {
     if !super::in_own_process("tests::panelcmds::art_to_fit_is_measured_again_when_its_placed_file_is_read") {
         return;
     }
+    // The first loader set in a process stays, so this comes before the session.
+    vectorcraft_doc::placed_document::set_loader(|p, bytes| {
+        let (doc, art, frame) = crate::cmd::place::document::read_document(p, bytes)?;
+        let NodeKind::Group { children, clip: true } = art.kind else { return None };
+        Some((doc, Node::group(art.id, children[1..].to_vec()), frame))
+    });
     let dir = crate::tests_links::Folder::new("art-to-fit-read-later");
     let path = dir.file("card.vectorcraft");
     let mut source = Document::new(40.0, 20.0);
