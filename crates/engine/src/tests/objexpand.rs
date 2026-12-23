@@ -1534,6 +1534,43 @@ fn a_random_transform_in_the_tile_art_draws_every_tile_alike() {
     }
 }
 
+/// Expanding a gradient or pattern fill leaves the fill below it, with a shadow and a random
+/// Transform effect of its own, where the canvas drew it: the effect takes its shares from the
+/// object's id, so the fill's new object keeps the outline and the shadow they made, with or
+/// without a Transform effect on the object.
+#[test]
+fn a_fill_with_a_random_transform_stays_put_beside_an_expanded_fill() {
+    use vectorcraft_render::effects::new_effect;
+    for (pattern, turned) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = session();
+        let r = Rect::new(80.0, 80.0, 120.0, 120.0);
+        let id = if pattern { pattern_rect(&mut s, r, false) } else { gradient_rect(&mut s, r, white_black(), false) };
+        s.edit("Effects", |d, _| {
+            let n = d.node_mut(id).unwrap();
+            let mut below = vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            below.effects = vec![
+                new_effect("stylize.dropShadow", &json!({"x": 12, "y": 4, "blur": 0, "opacity": 100})).unwrap(),
+                new_effect("distort.transform", &json!({"scaleH": 300, "scaleV": 200, "rotate": 60, "random": true})).unwrap(),
+            ];
+            n.appearance.items.insert(0, AppearanceItem::Fill(below));
+            if turned {
+                n.appearance.effects = vec![new_effect("distort.transform", &json!({"scaleV": 150, "rotate": 30})).unwrap()];
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let what = format!("pattern {pattern}, turned {turned}");
+        selected(&s).walk(&mut |n| {
+            let lists = std::iter::once(&n.appearance.effects).chain(n.appearance.items.iter().map(|i| i.effects()));
+            assert!(lists.flatten().all(|e| e.id != "distort.transform"), "{what}: no copy keeps the random effect under another id");
+        });
+        let diff = mean_diff(&before, &render(&s));
+        assert!(diff < 1.0, "{what}: mean difference {diff}");
+    }
+}
+
 #[test]
 fn a_random_brush_in_the_tile_art_draws_every_tile_alike() {
     // Confetti scatters its art at random from the path's points; the canvas draws the pattern's

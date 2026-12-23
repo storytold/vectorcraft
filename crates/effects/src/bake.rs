@@ -48,10 +48,12 @@ pub(crate) fn item_effects(item: &AppearanceItem) -> &[vectorcraft_doc::Effect] 
     }
 }
 
-pub(crate) fn clear_item_effects(item: &mut AppearanceItem) {
+/// Leave `item`, a fill or stroke of the object `seed` names whose geometry effects are applied, its
+/// other effects ([`crate::without_geometry`]).
+pub(crate) fn clear_item_effects(item: &mut AppearanceItem, seed: u64) {
     match item {
-        AppearanceItem::Fill(f) => f.effects = crate::raster::without_geometry(&f.effects),
-        AppearanceItem::Stroke(s) => s.effects = crate::raster::without_geometry(&s.effects),
+        AppearanceItem::Fill(f) => f.effects = crate::raster::without_geometry(&f.effects, seed),
+        AppearanceItem::Stroke(s) => s.effects = crate::raster::without_geometry(&s.effects, seed),
     }
 }
 
@@ -1264,7 +1266,7 @@ fn moved_type_group(n: &Node) -> Option<Node> {
     if n.extras().graph_design_art {
         g.extras_mut().graph_design_art = true;
     }
-    g.appearance.effects = crate::raster::without_geometry(&n.appearance.effects);
+    g.appearance.effects = crate::raster::without_geometry(&n.appearance.effects, n.id.0);
     Some(g)
 }
 
@@ -1335,7 +1337,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
     // The members' own effects run first, as on the canvas.
     crate::group::members_as_drawn(Some(d), &mut m);
     reshape_leaves(&mut m, &fx, &n.appearance.effects, Some(d));
-    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
+    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     m.appearance.effects.retain(|e| !is_pathfinder(&e.id));
     m.appearance.items.clear();
     m.appearance.contents_index = None;
@@ -1382,7 +1384,7 @@ pub(crate) fn leaf_base(n: &Node) -> Option<(PathData, FillRule, GeomContext<'_>
     carry.hide_skipped(&mut m.appearance.effects);
     // The raster effects of its fills and strokes follow its Transform effects, as on the canvas.
     crate::raster::follow_items(&mut m);
-    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects);
+    m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
     Some((g, rule, ctx, m))
 }
 
@@ -1405,7 +1407,7 @@ fn bake_leaf(d: &mut Document, n: &Node) -> Option<Node> {
         .zip(&m.appearance.items)
         .map(|(item, carried)| {
             let ((ig, mut it), item_fallback) = capture_baked_lobes(|| apply_item(item, carried, &g, &ctx));
-            clear_item_effects(&mut it);
+            clear_item_effects(&mut it, ctx.seed);
             let mut art = piece(d, n, ig, rule, it);
             if object_fallback || item_fallback {
                 art.extras_mut().baked_stroke_lobes = true;
@@ -1443,7 +1445,7 @@ pub fn expand_leaf(d: &mut Document, n: &Node, stroke_art: StrokeArt) -> Option<
     let mut pieces = vec![];
     for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
-        clear_item_effects(&mut it);
+        clear_item_effects(&mut it, ctx.seed);
         it.effects_mut().retain(|e| e.visible);
         let p = match &it {
             AppearanceItem::Stroke(st) if st.brush.is_some() => stroke_art(d, &ig, rule, st),
@@ -1615,7 +1617,7 @@ fn bake_appearance_as(doc: Option<&Document>, n: &Node, outline: Option<OutlineS
     let mut pieces = vec![];
     for (item, carried) in n.appearance.items.iter().zip(&m.appearance.items).filter(|(i, _)| paints(i)) {
         let (ig, mut it) = apply_item(item, carried, &g, &ctx);
-        clear_item_effects(&mut it);
+        clear_item_effects(&mut it, ctx.seed);
         pieces.push(match (&it, outline) {
             (AppearanceItem::Stroke(st), Some(outline)) if st.brush.is_none() => {
                 let outline = outline(&ig, rule, st)?;
