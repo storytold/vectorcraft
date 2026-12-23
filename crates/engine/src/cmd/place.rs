@@ -556,11 +556,7 @@ fn load_into(
         }
         shown_bounds(&symbols, &nodes)
     });
-    // What the read left out (a referenced drawing not found) can be why nothing is left.
-    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| {
-        let none = format!("`{name}` has no art to place");
-        bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
-    })?;
+    let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
 }
 
@@ -1200,6 +1196,13 @@ impl Session {
     }
 }
 
+/// The error of command `cmd` for `what`, a file or a part of one, that has no art to place, with the
+/// read's `warnings`: what the read left out can be why.
+fn no_art(cmd: &str, what: &str, warnings: &[String]) -> EngineError {
+    let none = format!("{what} has no art to place");
+    bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
+}
+
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let read = match s.place_hand_off.take() {
         Some(read) => read,
@@ -1213,6 +1216,16 @@ fn place(s: &mut Session, p: &Value) -> Result<Value> {
     if s.image_only.get().is_some() && !image {
         s.image_only.set(Some(false));
         return Err(bad(PLACE, "the file is not an image"));
+    }
+    if s.vector_only.get().is_some() {
+        let Art::Vector { nodes, .. } = &read.loaded.art else {
+            s.vector_only.set(Some(false));
+            return Err(bad(PLACE, "the file is not vector art"));
+        };
+        // A page's or artboard's art is measured by its frame, so an empty one is read without an error.
+        if !nodes.iter().any(Node::shows_art) {
+            return Err(no_art(PLACE, &format!("the first page or artboard of `{}`", read.loaded.name), &read.loaded.warnings));
+        }
     }
     apply(s, read)
 }

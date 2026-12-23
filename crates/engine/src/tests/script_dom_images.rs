@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
 
 use crate::*;
 
@@ -261,6 +262,12 @@ fn create_from_file_places_a_vector_file_on_top_of_the_collections_container() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// Writes the active document of `s` to `file` as a VectorCraft document.
+fn write_native(s: &mut Session, file: &Path) {
+    let native = s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap();
+    std::fs::write(file, vectorcraft_format::base64_decode(native["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+}
+
 /// A native document's first artboard comes in clipped to it, with the swatch and the symbol its art
 /// uses, as File › Place embeds one.
 #[test]
@@ -275,9 +282,8 @@ fn create_from_file_takes_the_first_artboard_with_its_swatches_and_symbols() {
     src.execute("symbol.new", &json!({"name": "Star"})).unwrap();
     let second = src.active().unwrap().doc.artboards[1].rect;
     rect(&mut src, second.x0 + 5.0);
-    let native = src.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap();
     let file = base.join("main/two.vectorcraft");
-    std::fs::write(&file, vectorcraft_format::base64_decode(native["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+    write_native(&mut src, &file);
     let mut s = session();
     let out = log(
         &mut s,
@@ -297,6 +303,9 @@ fn create_from_file_takes_the_first_artboard_with_its_swatches_and_symbols() {
     let _ = std::fs::remove_dir_all(base);
 }
 
+/// An image, a text file and a file whose first artboard shows no art are refused, as are a value that
+/// is no `File`, a missing file and one the script may not read. The document stays as it was, the id
+/// it gives next included.
 #[test]
 fn create_from_file_refuses_a_file_without_vector_art_and_leaves_the_document_unchanged() {
     let base = folder("group-refused");
@@ -305,6 +314,21 @@ fn create_from_file_refuses_a_file_without_vector_art_and_leaves_the_document_un
     std::fs::write(main.join("notes.txt"), "hello").unwrap();
     std::fs::write(main.join("empty.svg"), r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"/>"#).unwrap();
     std::fs::write(base.join("outside/b.svg"), TWO_RECTS).unwrap();
+    // Art on the second artboard only, then hidden art on the first one as well.
+    let mut src = Session::new();
+    src.execute("file.new", &json!({"width": 100, "height": 50, "artboards": 2})).unwrap();
+    let second = src.active().unwrap().doc.artboards[1].rect;
+    rect(&mut src, second.x0 + 5.0);
+    write_native(&mut src, &main.join("blank.vectorcraft"));
+    let hidden = rect(&mut src, 10.0);
+    src.execute("object.hide", &json!({"ids": [hidden.0]})).unwrap();
+    write_native(&mut src, &main.join("hidden.vectorcraft"));
+    // A page whose only art is an image of more pixels than the reader takes, which it leaves out.
+    let resources = format!("/XObject << /Im0 {} 0 R >>", first_extra(1));
+    let page = PdfPage { resources, ..PdfPage::new(100.0, 50.0, "q 100 0 0 50 0 0 cm /Im0 Do Q") };
+    let image = "<< /Type /XObject /Subtype /Image /Width 32768 /Height 32769 /ColorSpace /DeviceGray /BitsPerComponent 8 \
+                 /Filter /ASCIIHexDecode /Length 3 >>\nstream\n00>\nendstream";
+    std::fs::write(main.join("skipped.pdf"), pdf_with(&[page], &[image], None)).unwrap();
     let mut s = session();
     let keep = rect(&mut s, 10.0);
     s.execute("select.set", &json!({"ids": [keep.0]})).unwrap();
@@ -318,6 +342,9 @@ fn create_from_file_refuses_a_file_without_vector_art_and_leaves_the_document_un
         (file(main.join("a.png")), "The file is not vector art"),
         (file(main.join("notes.txt")), "The file is not vector art"),
         (file(main.join("empty.svg")), "has no art to place"),
+        (file(main.join("blank.vectorcraft")), "the first page or artboard of `blank.vectorcraft` has no art to place"),
+        (file(main.join("hidden.vectorcraft")), "the first page or artboard of `hidden.vectorcraft` has no art to place"),
+        (file(main.join("skipped.pdf")), "an image could not be decoded and was skipped"),
     ];
     for (value, message) in cases {
         let text = format!("try {{ app.activeDocument.groupItems.createFromFile({value}); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}");
@@ -395,14 +422,15 @@ fn create_from_file_refuses_a_container_that_takes_no_groups() {
 }
 
 /// While an Objects on Path group is isolated, the art a script places on a layer does not join the
-/// group's path, the group stays isolated, and the run's commands give the same document again. A
-/// script can catch the error of a file that is refused.
+/// group's path, the group stays isolated, and the run's commands give the same document again, also
+/// when the script caught the errors of files that are refused.
 #[test]
 fn create_from_file_places_on_the_layer_while_a_group_is_isolated() {
     let base = folder("group-isolated");
-    let (svg, png) = (base.join("main/art.svg"), base.join("main/a.png"));
+    let (svg, png, blank) = (base.join("main/art.svg"), base.join("main/a.png"), base.join("main/blank.vectorcraft"));
     std::fs::write(&svg, TWO_RECTS).unwrap();
     std::fs::write(&png, gray_png(4, 4)).unwrap();
+    write_native(&mut session(), &blank);
     let setup = || {
         let mut s = session();
         let path = made(&mut s, "shape.ellipse", json!({"x": 10, "y": 10, "width": 100, "height": 60}));
@@ -414,13 +442,22 @@ fn create_from_file_places_on_the_layer_while_a_group_is_isolated() {
     let (mut s, on_path) = setup();
     let layer = s.active().unwrap().doc.layers[0].id;
     let members = s.active().unwrap().doc.node(on_path).unwrap().clone();
-    let refused = format!(
-        "try {{ app.activeDocument.groupItems.createFromFile(new File('{}')); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}",
-        js_path(&png)
-    );
-    assert_eq!(log(&mut s, &base, &refused), vec![json!("The file is not vector art")]);
     let start = s.journal.len();
-    log(&mut s, &base, &format!("app.activeDocument.groupItems.createFromFile(new File('{}'));", js_path(&svg)));
+    let out = log(
+        &mut s,
+        &base,
+        &format!(
+            "var g = app.activeDocument.groupItems, files = ['{}', '{}', '{}'];\
+             for (var i = 0; i < files.length; i++) try {{ g.createFromFile(new File(files[i])); vc.log('made'); }} catch (e) {{ vc.log(e.message); }}",
+            js_path(&png),
+            js_path(&blank),
+            js_path(&svg)
+        ),
+    );
+    assert_eq!(out.len(), 3, "{out:?}");
+    assert_eq!(out[0], json!("The file is not vector art"));
+    assert!(out[1].as_str().unwrap().contains("has no art to place"), "{out:?}");
+    assert_eq!(out[2], json!("made"));
     let st = s.active().unwrap();
     assert_eq!(st.isolation, Some(on_path));
     assert!(*st.doc.node(on_path).unwrap() == members, "the isolated group changed");

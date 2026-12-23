@@ -5088,8 +5088,9 @@ through `$`:
   the first artboard (a CAD drawing is laid out on that artboard), with the first page of a multi-page file, clipped
   to the page. The group is named after the file, the swatches, symbols, patterns and brushes the art uses join the
   document, and warnings go to the Script Console. The selection, the current layer and isolation mode stay as they are.
-  The file, at most 256 MiB, must be one the script may read. A missing file, an image, a text file, a file without art, a hidden
-  or locked layer or group, and a group that `file.place` refuses as `parent` (see Place) throw and change nothing. A path that `move` or `duplicate` puts into a
+  The file, at most 256 MiB, must be one the script may read. A missing file, an image, a text file, a file whose first
+  page or artboard has no art or only hidden art, a hidden or locked layer or group, and a group that `file.place` refuses as `parent` (see Place) throw and change nothing.
+  The error for a page without art gives the import's warnings, such as an image that was left out. A path that `move` or `duplicate` puts into a
   compound path becomes one of its paths and gives up its own paint, as Make Compound Path leaves its paths. The
   compound path becomes pixel-aligned when the path was, or when the compound path it leaves was. A path moved
   into an already pixel-aligned compound path is snapped to the pixel grid. An empty

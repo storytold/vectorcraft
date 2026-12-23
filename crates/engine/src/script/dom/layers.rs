@@ -26,7 +26,8 @@
 //! - `groupItems.createFromFile()` places the file as `file.place` does by default without a link: at its
 //!   own size, centered on the first artboard (a CAD drawing: laid out on it), and a multi-page file
 //!   by its first page. The group goes on top of the layer's or group's contents, and the document's on
-//!   top of the current layer. An image file or a text file is refused.
+//!   top of the current layer. An image file, a text file, or a file whose first page or artboard
+//!   shows no art is refused.
 //! - `artboards.add` and `artboards.insert` stop at [`super::MAX_ARTBOARDS`] artboards in a
 //!   document, the limit `Documents.add` uses. Two artboards may have the same name.
 //! - A layer's or artboard's `name` takes a number or a boolean as `String()` writes it.
@@ -1039,12 +1040,27 @@ fn compounds_add(h: &Host, a: &[Data]) -> Answer {
 /// image, or text.
 pub const NOT_VECTOR_ART: &str = "The file is not vector art";
 
+/// Runs `f`, which places a file with `file.place`, with the command refusing a file without vector
+/// art that shows before the document changes. The refusal of an image or text is
+/// [`NOT_VECTOR_ART`]; that of a file whose first page or artboard is empty or holds only hidden art
+/// is the command's own, which gives the read's warnings.
+fn vector_only<T>(h: &Host, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let kept = h.session.borrow().vector_only.replace(Some(true));
+    let r = f();
+    let refused = h.session.borrow().vector_only.replace(kept) == Some(false);
+    match r {
+        Err(HostError::Error(_)) if refused => Err(HostError::Error(NOT_VECTOR_ART.into())),
+        r => r,
+    }
+}
+
 /// `groupItems.createFromFile(imageFile)`: the vector art in the file, embedded with `file.place`, as
 /// a group on top of the layer's or group's contents (the document's: the current layer's), whatever
 /// is isolated. The script must be allowed to read the file, and its size limit is a placed image's
-/// ([`super::images::image_path`]). A file that gives no group of art is refused
-/// ([`NOT_VECTOR_ART`]). The selection, the current layer and the paint for new art stay as they are,
-/// and an error leaves the document unchanged. → the new group.
+/// ([`super::images::image_path`]). A file that gives no group of art, or one that shows nothing, is
+/// refused before the document changes ([`vector_only`]), so a script that catches the error uses no
+/// ids and its commands give the same document again. The selection, the current layer and the paint
+/// for new art stay as they are, and an error leaves the document unchanged. → the new group.
 fn groups_create_from_file(h: &Host, a: &[Data]) -> Answer {
     let (doc, c) = art_scope(h, arg(a, 0), Kind::Group.class())?;
     let parent = with_doc(h, doc, |_, st| c.or_else(|| st.current_layer()).or_else(|| st.doc.default_layer()));
@@ -1053,12 +1069,9 @@ fn groups_create_from_file(h: &Host, a: &[Data]) -> Answer {
     let params = json!({"path": path, "link": false, "parent": parent.0});
     let (group, result) = super::paths::keeping_paint(h, || {
         on_doc(h, doc.uid, true, |h| {
-            let (result, placed) = super::save_open::exactly(h, || command_value(h, "file.place", &params))?;
-            // An image clipped by its own clipping path is a group too, and its result names the image.
-            let group = placed["ids"][0]
-                .as_u64()
-                .map(NodeId)
-                .filter(|id| placed.get("image").is_none() && with_doc(h, doc, |_, st| st.doc.node(*id).and_then(typename) == Some("GroupItem")));
+            let (result, placed) = vector_only(h, || super::save_open::exactly(h, || command_value(h, "file.place", &params)))?;
+            let group =
+                placed["ids"][0].as_u64().map(NodeId).filter(|id| with_doc(h, doc, |_, st| st.doc.node(*id).and_then(typename) == Some("GroupItem")));
             Ok((group.ok_or_else(|| HostError::Error(NOT_VECTOR_ART.into()))?, result))
         })
     })?;
@@ -1479,12 +1492,8 @@ fn layers_to_string(h: &Host, a: &[Data]) -> Answer {
     Ok(text("[Layers]"))
 }
 fn groups_to_string(h: &Host, a: &[Data]) -> Answer {
-    check_groups(h, arg(a, 0))?;
+    art_scope(h, arg(a, 0), Kind::Group.class())?;
     Ok(text("[GroupItems]"))
-}
-/// Fails when `d` is not a `GroupItems` collection or the document, layer or group it lists is gone.
-pub(super) fn check_groups(h: &Host, d: &Data) -> Result<()> {
-    art_scope(h, d, Kind::Group.class()).map(|_| ())
 }
 fn compounds_to_string(h: &Host, a: &[Data]) -> Answer {
     art_scope(h, arg(a, 0), Kind::Compound.class())?;
