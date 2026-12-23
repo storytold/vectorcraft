@@ -272,7 +272,7 @@ impl<'a> Source<'a> {
     }
 
     /// The function that `name` calls at `at`, when the file has one of that name.
-    fn only(&self, name: &str, at: usize) -> Option<Code> {
+    pub(super) fn only(&self, name: &str, at: usize) -> Option<Code> {
         let [(code, scope)] = self.functions.get(name)?[..] else { return None };
         (scope.0 <= at && at < scope.1 && !self.imported.contains(name)).then_some(code)
     }
@@ -325,7 +325,7 @@ impl<'a> Source<'a> {
     }
 
     /// Whether a `let`, a pattern or a parameter of `code` gives `name` a meaning at `at`.
-    fn bound(&self, code: Code, name: &str, at: usize) -> bool {
+    pub(super) fn bound(&self, code: Code, name: &str, at: usize) -> bool {
         let (from, to) = code.body;
         let body = &self.m[from..to];
         let inside =

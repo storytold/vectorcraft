@@ -75,7 +75,9 @@ fn given(source: &Source, name: &str, code: Code) -> Vec<Drawn> {
             let (open, front) = (skip_ws(m, at + name.len()), m[..at].trim_ascii_end());
             // `other::check(…)`, `object.check(…)` and a local with the name call something else.
             let other = [&b"fn"[..], b"::", b"."].iter().any(|end| front.ends_with(end))
-                || source.callee(caller, name, at).is_none_or(|called| called.body != code.body);
+                || source.local(caller, name, at).is_some()
+                || source.bound(caller, name, at)
+                || source.only(name, at).is_none();
             let call = matching(m, open).filter(|_| m[open] == b'(' && !other);
             let Some((from, to)) = call.and_then(|close| split_args(m, open + 1, close).get(index).copied()) else { return false };
             let passed = norm(&m[from..to]);
@@ -274,7 +276,7 @@ mod tests {
         assert_eq!(found(&format!("#[test]\nfn t() {{\n{first}\n}}\n")).len(), 1, "a part that is copied before the whole view is drawn");
         let helper = format!("fn check(r: &mut Renderer) {{\n{DRAWN}{EACH}\n}}\n#[test]\nfn t() {{\ncheck(&mut r);\n}}\n");
         assert_eq!(found(&helper).len(), 1, "a function that a test calls");
-        for body in [EACH.to_owned(), format!("{COPY}assert!(patched == whole.pixels);")] {
+        for body in [EACH.to_owned(), format!("{COPY}assert!(patched == whole.pixels);"), format!("{EACH}\nif stop {{\nreturn;\n}}\nfinish();")] {
             assert_eq!(found(&given("whole: &Rendered", &body, "view")).len(), 1, "a whole view that the function is given: {body}");
         }
     }
