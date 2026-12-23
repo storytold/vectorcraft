@@ -601,6 +601,29 @@ fn what_a_path_without_an_outline_clips_is_left_out() {
     }
 }
 
+/// An open clipping path of three points on the region clips a rectangle. With the points on one
+/// line the path encloses no area, and the rectangle is left out, with clips and without, as is the
+/// note about clipping masks. With a bend it is written.
+#[test]
+fn what_a_straight_clipping_path_clips_is_left_out() {
+    for (middle, bent) in [(50.0, false), (80.0, true)] {
+        let mut line = craft_geom::BezPath::new();
+        line.move_to((10.0, 40.0));
+        line.line_to((50.0, middle));
+        line.line_to((90.0, 60.0));
+        let clip = path(PathData::from_bezpath(&line), Paint::None, Paint::None, 0.0);
+        let member = path(shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red(), Paint::None, 0.0);
+        let group = Node::new(NodeId(0), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        let d = doc_with(200.0, 100.0, vec![group]);
+        for clipping in [true, false] {
+            let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clipping).run();
+            let case = format!("middle at {middle}, clipping={clipping}");
+            assert_eq!(!fills(&ops).is_empty(), bent, "{case}: {ops:?}");
+            assert_eq!(warnings.iter().any(|w| w.contains("clipping masks")), bent && !clipping, "{case}: {warnings:?}");
+        }
+    }
+}
+
 /// EMF reports the stroke lobes baked into the clipping path of a clip group only when it writes art
 /// inside that path. Unpainted area type whose frame is off the region and whose glyphs reach onto it
 /// clips a rectangle on the region, or one off it. A brushed path off the region, whose nib stops

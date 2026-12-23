@@ -519,10 +519,10 @@ fn overlaps(a: Rect, b: Rect) -> bool {
 }
 
 /// Does the clipping path `clip` show the art it clips, in `region` when one is given? Without an
-/// outline it clips to nothing.
+/// outline that encloses an area it clips to nothing.
 fn clip_shows(clip: &Node, region: Option<Rect>) -> bool {
     let outline = stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip));
-    outline.is_some_and(|(path, _)| !path.elements().is_empty() && region.is_none_or(|r| overlaps(path.bounding_box(), r)))
+    outline.is_some_and(|(path, _)| vectorcraft_effects::preview::encloses_area(&path) && region.is_none_or(|r| overlaps(path.bounding_box(), r)))
 }
 
 /// The layer flags art inherits from the layers around it.
@@ -853,8 +853,8 @@ impl<'a> Scene<'a> {
 
     /// A container's children; a clipping container's first child is its clipping path, which
     /// paints its fills below the others and its strokes over them. The fills and the clipped art are
-    /// written only if the clipping path has an outline, on the region when the drawing is cropped to
-    /// it. Otherwise the container's sublayers are written as empty DXF layers.
+    /// written only if the outline of the clipping path encloses an area, on the region when the
+    /// drawing is cropped to it. Otherwise the container's sublayers are written as empty DXF layers.
     fn children(&mut self, children: &[std::sync::Arc<Node>], clip: bool) {
         let Some((first, rest)) = children.split_first().filter(|_| clip) else {
             children.iter().for_each(|c| self.node(c, false));

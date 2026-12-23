@@ -457,7 +457,7 @@ fn overlap(r: Rect, clip: Rect) -> Option<Rect> {
 
 /// Whether filling `g` covers any area: some subpath has a point off the line through the others.
 /// A straight open path fills nothing.
-fn encloses_area(g: &BezPath) -> bool {
+pub fn encloses_area(g: &BezPath) -> bool {
     let mut subpath: Vec<Point> = Vec::new();
     for el in g.elements().iter().chain([&PathEl::MoveTo(Point::ZERO)]) {
         match *el {

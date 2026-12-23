@@ -1755,6 +1755,31 @@ fn what_a_path_without_an_outline_clips_is_left_out() {
     }
 }
 
+/// An open clipping path of three points on the region clips a rectangle. With the points on one
+/// line the path encloses no area, and the rectangle is left out without the note about clipping
+/// masks, whether the drawing is cropped or not. With a bend it is written.
+#[test]
+fn what_a_straight_clipping_path_clips_is_left_out() {
+    let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    for (middle, bent) in [(50.0, false), (80.0, true)] {
+        let d = doc_with(|d| {
+            let mut line = craft_geom::BezPath::new();
+            line.move_to((10.0, 40.0));
+            line.line_to((50.0, middle));
+            line.line_to((90.0, 60.0));
+            let clip = path(d, PathData::from_bezpath(&line), Paint::None, Paint::None, 0.0);
+            let member = path(d, shapes::rectangle(Rect::new(0.0, 40.0, 100.0, 60.0)), red.clone(), Paint::None, 0.0);
+            vec![Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true })]
+        });
+        for crop in [true, false] {
+            let out = export(&d, &DxfOptions { crop, ..opts(&d) }).unwrap();
+            assert_eq!(!entities(&out).is_empty(), bent, "middle at {middle}, crop={crop}: {:?}", kinds(&out));
+            let noted = out.warnings.iter().any(|w| w.contains("clipping masks"));
+            assert_eq!(noted, bent, "middle at {middle}, crop={crop}: {:?}", out.warnings);
+        }
+    }
+}
+
 /// Area type whose glyphs are outside the region is written when its brush art reaches the region,
 /// both alone and as a symbol's art.
 #[test]

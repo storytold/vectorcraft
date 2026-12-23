@@ -366,8 +366,8 @@ impl<'a> Scene<'a> {
 
     /// A container's children. A clipping container's first child clips the rest (its fill paints
     /// below them, its stroke over them); without clipping they are written whole. The fill and the
-    /// clipped art are written only if the clipping path has an outline, on the region unless pattern
-    /// tiles are written whole.
+    /// clipped art are written only if the outline of the clipping path encloses an area, on the region
+    /// unless pattern tiles are written whole.
     fn children(&mut self, children: &[Arc<Node>], clip: bool) {
         let Some((first, rest)) = children.split_first().filter(|_| clip) else {
             children.iter().for_each(|c| self.node(c, false));
@@ -379,8 +379,10 @@ impl<'a> Scene<'a> {
         }
         // The stroke lobes baked into the outline are reported once art is written inside it.
         let (outline, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(|| vectorcraft_effects::clip_outline_for_output(first)));
-        // Nothing to clip by hides the clipped art (as on the canvas), and so does an outline off the region.
-        let shows = |path: &BezPath| !path.elements().is_empty() && (self.whole_tiles || overlaps(path.bounding_box(), self.region));
+        // Nothing to clip by hides the clipped art (as on the canvas), and so does an outline that encloses no
+        // area or is off the region.
+        let shows =
+            |path: &BezPath| vectorcraft_effects::preview::encloses_area(path) && (self.whole_tiles || overlaps(path.bounding_box(), self.region));
         if let Some((path, rule)) = outline.filter(|(path, _)| shows(path)) {
             let start = self.ops.len();
             let outer_crop = self.crop;
