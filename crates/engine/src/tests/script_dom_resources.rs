@@ -579,8 +579,31 @@ fn a_groups_symbol_items_add_is_one_undo_step() {
     assert_eq!(resources(&s), before);
 }
 
+/// In Draw Behind, `symbol.place` with `parent` puts the instance on top of the group's contents;
+/// without it, the instance goes directly below the selected object.
+#[test]
+fn symbol_place_with_a_parent_ignores_draw_behind() {
+    let (mut s, _) = doc();
+    log(&mut s, "var d = app.activeDocument; d.symbols.add(d.pageItems[0]);");
+    let (a, b) = (rect(&mut s, 200.0, 20.0, 30.0, 40.0), rect(&mut s, 250.0, 20.0, 30.0, 40.0));
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("view.drawMode", &json!({"mode": "behind"})).unwrap();
+    let mut place = |params: Value| {
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        let id = NodeId(s.execute("symbol.place", &params).unwrap()["id"].as_u64().unwrap());
+        let members = s.active().unwrap().doc.node(NodeId(group)).unwrap().children().unwrap().iter().map(|n| n.id).collect::<Vec<_>>();
+        (id, members)
+    };
+    let (top, members) = place(json!({"parent": group}));
+    assert_eq!(members, [a, b, top]);
+    let (below, members) = place(json!({}));
+    assert_eq!(members, [below, a, b, top]);
+}
+
 /// A locked or hidden layer, a group in one, a Live Paint group, a deleted group and a symbol of
-/// another document make no instance, and the document stays as it was.
+/// another document make no instance, and the document stays as it was. `symbol.place` refuses as
+/// `parent` each kind of group that makes its art from a source of its own.
 #[test]
 fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
     let (mut s, _) = doc();
@@ -641,8 +664,17 @@ fn symbol_items_of_a_layer_or_group_that_takes_no_art_make_nothing() {
         Ok(())
     })
     .unwrap();
+    // A black disc on white, traced.
+    let disc = vectorcraft_trace::Raster::from_fn(60, 60, |x, y| {
+        let (dx, dy) = (f64::from(x) + 0.5 - 30.0, f64::from(y) + 0.5 - 30.0);
+        if dx * dx + dy * dy <= 400.0 { [0, 0, 0, 255] } else { [255, 255, 255, 255] }
+    });
+    let disc = vectorcraft_format::base64_encode(&disc.encode_png());
+    let image = s.execute("file.place", &json!({"name": "disc.png", "dataBase64": disc})).unwrap()["ids"][0].clone();
+    let tracing = s.execute("imageTrace.make", &json!({"id": image})).unwrap()["id"].as_u64().unwrap();
     let before = resources(&s);
     for (parent, says) in [
+        (tracing, "is an Image Trace object"),
         (dimension, "is a dimension"),
         (flare, "is a flare"),
         (beads, "is an Objects on Path group"),

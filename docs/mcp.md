@@ -5030,7 +5030,8 @@ through `$`:
   in as its clip group. A hidden or locked layer or group, one inside a hidden or locked one, and a Live
   Paint group take none: `add()` throws, and so does assigning `file` when the layer or group was hidden, locked or
   deleted since. A Shaper group, a compound shape, a dimension, a flare, an Objects on Path group and a plug-in's generated
-  art take none either, nor does a group inside one of them or inside a graph: the instance or image is refused. The document's
+  art take none either, nor does a group inside one of them or inside a graph: the instance or image is refused. So is an
+  image that would go first in an ordinary group named `Image Trace`. The document's
   `groupItems` and `compoundPathItems` hold every group or compound path at any depth, in the order of the document's
   `pageItems`. A layer's `pageItems` leave out its sublayers. A compound path's `pathItems` are a `PathItems`
   collection: `add()` and its shape methods make the new path inside the compound path.
@@ -16479,7 +16480,8 @@ object drawn into (its clip group, made on the first paste), whatever Paste Reme
 layer or group, put the instance or the file's art on top of that layer's or group's contents in every drawing mode; a
 Shaper group, a Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on
 Path group and a plug-in's generated art are refused, and so is a group inside one of them or inside a graph.
-`file.place` refuses `parent` with `replace` or `template`.
+`file.place` refuses `parent` with `replace` or `template`, and an image that would go first in an ordinary group
+named `Image Trace`, which would make the group a tracing.
 `edit.pasteInFront` and `edit.pasteInBack` ignore the drawing mode. When another document becomes current, Draw Inside turns into Draw Normal;
 it comes back on the same object when that document is current again, unless a drawing mode was picked meanwhile or
 the object was deleted. Reverting the current document ends Draw Inside. Draw Behind stays on. In Draw Behind, an Alt-drag (Option-drag on macOS) of whole objects with

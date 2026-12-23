@@ -669,6 +669,32 @@ fn place_with_parent_puts_a_clipped_psd_whole_in_the_layer_or_group() {
     }
 }
 
+/// `file.place` with `parent` refuses an image that would go first in an ordinary group named as a
+/// tracing, which would make the group one. A clip group goes in, and then so does the image.
+#[test]
+fn place_with_parent_never_makes_a_group_a_tracing() {
+    let plain = vectorcraft_format::base64_encode(&red_psd(&[]));
+    let clipped = vectorcraft_format::base64_encode(&clipped_psd());
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+    let group = NodeId(s.execute("object.newGroup", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.execute("object.setProps", &json!({"ids": [group.0], "name": crate::cmd::TRACE_NAME})).unwrap();
+    let state = |s: &Session| {
+        let st = s.doc().unwrap();
+        (format!("{:?}", st.doc.layers), st.history.undo.len())
+    };
+    let before = state(&s);
+    let e = s.execute("file.place", &json!({"name": "plain.psd", "dataBase64": plain, "parent": group.0})).unwrap_err().to_string();
+    assert!(e.contains("Only Image Trace can make a tracing"), "{e}");
+    assert_eq!(state(&s), before);
+    for (name, data) in [("cut.psd", &clipped), ("plain.psd", &plain)] {
+        let r = s.execute("file.place", &json!({"name": name, "dataBase64": data, "parent": group.0})).unwrap();
+        let g = s.doc().unwrap().doc.node(group).unwrap();
+        assert_eq!(g.children().unwrap().last().unwrap().id.0, r["ids"][0], "{name}");
+        assert!(!crate::cmd::is_trace_group(g), "{name}");
+    }
+}
+
 /// The clip group a PSD file comes in as: its clipping path's anchors (pt), whether that path
 /// uses the even-odd rule, and the image it clips.
 fn clip_group(d: &Document, id: NodeId) -> (Vec<[f64; 2]>, bool, NodeId) {

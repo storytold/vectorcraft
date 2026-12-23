@@ -888,7 +888,8 @@ fn a_layers_placed_item_is_placed_only_while_the_layer_takes_art() {
              p.file = f; vc.log([l.placedItems.length, first.placedItems.length, d.activeLayer.name]);\
              l.remove(); m = ''; try {{ q.file = f; }} catch (e) {{ m = e.message; }} vc.log(m); vc.log(d.placedItems.length);\
              var g = first.groupItems.add(), t = g.placedItems.add(); g.name = 'Image Trace';\
-             try {{ t.file = f; }} catch (e) {{ m = e.message; }} vc.log([m, g.typename, g.pageItems.length]);",
+             try {{ t.file = f; }} catch (e) {{ m = e.message; }} \
+             vc.log([m.indexOf('Only Image Trace can make a tracing') >= 0, g.typename, g.pageItems.length]);",
             js_path(&png),
             js_path(&notes)
         ),
@@ -898,7 +899,7 @@ fn a_layers_placed_item_is_placed_only_while_the_layer_takes_art() {
     assert_eq!(out[2..4], [json!([true, 0, "First"]), json!([1, 0, "First"])]);
     assert_eq!(out[4..6], [json!("Stale page item"), json!(0)]);
     // An image first in a group named as a tracing would make the group one.
-    assert_eq!(out[6..], [json!(["Only Image Trace can make a tracing", "GroupItem", 0])]);
+    assert_eq!(out[6..], [json!([true, "GroupItem", 0])]);
     assert!(images(&s).is_empty());
     let _ = std::fs::remove_dir_all(base);
 }

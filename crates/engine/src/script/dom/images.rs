@@ -448,11 +448,6 @@ fn placed_set_file(h: &Host, a: &[Data]) -> Answer {
     }
     let id = super::atomically(h, |h| {
         let (_, placed) = image_only(h, |h| on_doc(h, doc.uid, true, |h| command_value(h, "file.place", &params)))?;
-        // An image first in an ordinary group named as a tracing makes that group one; `file.place`
-        // refuses a group that is a tracing already.
-        if container.is_some_and(|c| with_doc(h, doc, |_, st| st.doc.node(c).is_some_and(crate::cmd::is_trace_group))) {
-            return Err(HostError::Error(super::NOT_A_TRACING.into()));
-        }
         let first = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_array().and_then(|a| a.first()).and_then(serde_json::Value::as_u64));
         let id = first(&placed["image"]).or_else(|| first(&placed["ids"])).map(NodeId);
         let linked =
