@@ -2925,13 +2925,13 @@ fn proof_previews_draw_changes_as_a_new_renderer_does() {
         // The overprinting white square's swatch becomes a spot color, a white ink.
         let mut linked = proof_doc();
         let white = Color::cmyk(0.0, 0.0, 0.0, 0.0);
-        linked.swatches.push(vectorcraft_color::Swatch { name: "White".into(), paint: Paint::solid(white), global: true, spot: false });
+        linked.swatches.push(vectorcraft_color::Swatch { name: "White Ink".into(), paint: Paint::solid(white), global: true, spot: false });
         let square = linked.layers[0].children().unwrap()[2].id;
         if let Some(f) = linked.node_mut(square).unwrap().appearance.fill_mut() {
-            f.paint = Paint::Solid { color: white, swatch: Some("White".into()), tint: 1.0 };
+            f.paint = Paint::Solid { color: white, swatch: Some("White Ink".into()), tint: 1.0 };
         }
         draws_as_new(&mut linked, opts, opts, |d| {
-            if let Some(s) = d.swatch_mut("White") {
+            if let Some(s) = d.swatch_mut("White Ink") {
                 s.spot = true;
             }
         });
