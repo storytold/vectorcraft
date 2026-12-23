@@ -1031,6 +1031,14 @@ pub(super) fn path_profile<'a>(
     }
 }
 
+/// The width profile of brushed stroke `st`: `None` without one, and for one as wide as the stroke all
+/// along, to within what the reader takes for that: the brush draws the same without it, and the reader
+/// reads it as none.
+pub(super) fn varying_profile(st: &StrokeLayer) -> Option<&vectorcraft_doc::WidthProfile> {
+    let full = |w: f64| (w - 1.0).abs() < 1e-9;
+    st.profile.as_ref().filter(|p| !p.points.iter().all(|q| full(q.1) && full(q.2)))
+}
+
 /// Array `key` of a filter's dictionary. The numbers are written in full: a profile's ends are told
 /// apart from a smooth seam by whether they have the width of the curve through the other points, and
 /// rounding could take them on or off it.
@@ -1153,16 +1161,17 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
         read.appearance.contents_index = n.appearance.contents_index;
     }
     let mut expected = appearance_in_path_coords(&n.appearance, node_closure(n));
-    let follows_none = |s: &StrokeLayer| s.brush_uses_width_profile && s.profile.is_none();
-    let own = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (!s.brush_options.is_empty() || follows_none(s)));
-    if expected.items.iter().any(own) {
+    if expected.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some())) {
         for item in &mut expected.to_mut().items {
             if let AppearanceItem::Stroke(s) = item
                 && s.brush.is_some()
             {
                 s.brush_options.clear();
-                // Without a profile, the brush draws the same whether it would follow one.
-                s.brush_uses_width_profile &= s.profile.is_some();
+                // Without a profile that varies the width, the brush draws the same whether it would
+                // follow one and wherever that starts.
+                if varying_profile(s).is_none() {
+                    (s.profile, s.profile_start, s.brush_uses_width_profile) = (None, 0.0, false);
+                }
             }
         }
     }

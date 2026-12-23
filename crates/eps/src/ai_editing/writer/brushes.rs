@@ -548,7 +548,7 @@ impl Writer<'_> {
                 for ((key, kind), value) in ART_SETTINGS.iter().zip(art_settings(a)?) {
                     let _ = writeln!(d, "{} /{kind} ({key}) ,", nums6(&[value]));
                 }
-                if let Some(p) = st.profile.as_ref().filter(|_| st.brush_uses_width_profile) {
+                if let Some(p) = super::styles::varying_profile(st).filter(|_| st.brush_uses_width_profile) {
                     let points = &super::styles::path_profile(st, p, closed)?.points;
                     d.push_str("/Dictionary : /NotRecorded ,\n2 /Int (BSWidthSource) ,\n1 /Int (BSAdvStrokeDictionaryVersion) ,\n");
                     super::styles::real_array(&mut d, "BSVariableWidthTValuesArray", points.iter().map(|q| q.0));

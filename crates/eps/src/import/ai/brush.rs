@@ -706,7 +706,7 @@ pub(super) fn as_drawn<'a>(
             };
             let pieces = vectorcraft_brush::stroke_pieces(&doc, &brush, &outline, stroke);
             *left -= match &draft.kind {
-                // The count allows for a sharp corner at every point of the path; few have one.
+                // The count allows for a sharp corner at the end of every segment; few have one.
                 DraftKind::Calligraphic(..) => pieces.iter().fold(0usize, |sum, p| sum.saturating_add(art_weight(p))).clamp(work / 8, work),
                 _ => work,
             };

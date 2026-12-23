@@ -1491,24 +1491,40 @@ pub fn draw_count(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize
             let samples = if c.uses_pen() { calli::MAX_STEPS as usize } else { 0 };
             // Each point, each of up to 19 directions fanned in at a corner and each sample has an
             // anchor on both sides; the caps have 15 each.
-            (2, 2 * 19, 2 * samples + 32, tolerance(0.0))
+            let seed = track::seed_of(bp, &brush.name, craft_geom::Vec2::ZERO);
+            (2, 2 * 19, 2 * samples + 32, calli::path_tolerance(c, stroke_weight(stroke), seed))
         }
         // The path itself, with the points of a width profile and their copies a turn either way on
         // each subpath. The art along it is counted below.
         BrushKind::Art(_) => (1, 0, 3 * stroke.profile.as_ref().map_or(0, |p| p.points.len()), warp::TRACK_TOL),
         _ => return None,
     };
+    let fans = matches!(brush.kind, BrushKind::Calligraphic(_));
     let mut count = 0usize;
     let mut from = craft_geom::Point::ZERO;
     let mut start = from;
     for el in bp.iter() {
         let mut points = 1usize;
+        // The directions fanned in at the corners a curve has between its ends, where it is flattened to
+        // so few points that it turns sharply at them.
+        let mut fanned = 0usize;
         let extra = if matches!(el, PathEl::MoveTo(_)) { subpath } else { joint };
         if matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)) {
             points = 0;
-            craft_geom::flatten([PathEl::MoveTo(from), el], tol, |_| points += 1);
+            let (mut last, mut along) = (from, None);
+            craft_geom::flatten([PathEl::MoveTo(from), el], tol, |to| {
+                points += 1;
+                if let PathEl::LineTo(p) = to
+                    && fans
+                    && last.distance(p) >= track::SAME_POINT
+                {
+                    let next = track::unit(p - last);
+                    fanned += along.map_or(0, |along| calli::fanned(along, next));
+                    (last, along) = (p, Some(next));
+                }
+            });
         }
-        count = count.saturating_add(points.saturating_mul(each)).saturating_add(extra);
+        count = count.saturating_add((points + fanned).saturating_mul(each)).saturating_add(extra);
         if count > most {
             return None;
         }

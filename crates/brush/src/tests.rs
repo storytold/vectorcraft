@@ -4438,7 +4438,8 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
 }
 
 /// [`draw_count`] never counts fewer anchors than a Calligraphic brush draws, and says so before
-/// drawing: a nib that follows the pen samples each subpath many times over.
+/// drawing: a nib that follows the pen samples each subpath many times over, and a nib far larger than
+/// the loops of a path flattens them to a few sharp corners, each with many directions fanned in.
 #[test]
 fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
     let doc = Document::new(100.0, 100.0);
@@ -4453,11 +4454,16 @@ fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
         many.move_to((0.0, 10.0 * f64::from(i)));
         many.line_to((400.0, 10.0 * f64::from(i)));
     }
+    let mut loops = BezPath::new();
+    loops.move_to((0.0, 0.0));
+    for _ in 0..40 {
+        loops.curve_to((1.0, 1.0), (-1.0, 1.0), (0.0, 0.0));
+    }
     let mut pen = calli(30.0, 40.0, 6.0);
     let BrushKind::Calligraphic(c) = &mut pen.kind else { panic!("calligraphic") };
     (c.modes, c.variation) = (Some([Variation::Fixed, Variation::Fixed, Variation::Pressure]), [0.0, 0.0, 3.0]);
-    for brush in [calli(30.0, 40.0, 6.0), pen.clone()] {
-        for bp in [&zigzag, &many] {
+    for brush in [calli(30.0, 40.0, 6.0), calli(0.0, 100.0, 20.0), pen.clone()] {
+        for bp in [&zigzag, &many, &loops] {
             let drawn: usize = stroke_pieces(&doc, &brush, bp, &stroke(1.0))
                 .iter()
                 .flat_map(|n| n.path_data().into_iter().flat_map(|p| p.subpaths.iter().map(|s| s.anchors.len())))
@@ -4466,6 +4472,16 @@ fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
             assert_eq!(draw_count(&brush, bp, &stroke(1.0), drawn - 1), None, "{drawn}");
         }
     }
+    // A curve that turns gently has no corners between its ends: it counts for its points alone.
+    let mut waves = BezPath::new();
+    waves.move_to((0.0, 0.0));
+    for i in 0..40 {
+        let x = 100.0 * f64::from(i);
+        waves.curve_to((x + 30.0, 5.0), (x + 70.0, 5.0), (x + 100.0, 0.0));
+    }
+    let mut points = 0;
+    craft_geom::flatten(waves.iter(), 0.02, |_| points += 1);
+    assert!(draw_count(&calli(0.0, 100.0, 1.0), &waves, &stroke(1.0), 2 * points + 41 * 40).is_some());
     assert!(draw_count(&calli(30.0, 40.0, 6.0), &many, &stroke(1.0), 10_000).is_some());
     assert_eq!(draw_count(&pen, &many, &stroke(1.0), 10_000), None);
     assert!(draw_count(&pen, &many, &stroke(1.0), 100_000).is_some());
