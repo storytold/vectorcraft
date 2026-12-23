@@ -308,6 +308,9 @@ fn flattening_outlines_the_shown_page_of_a_pdf_in_the_font_it_carries() {
     d.insert(Some(layer), usize::MAX, first).unwrap();
     let bar = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
     d.insert(Some(layer), usize::MAX, bar).unwrap();
+    // Opening a document binds the fonts it carries, and one made in memory has them bound here.
+    let warnings = vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d);
+    assert!(warnings.is_empty(), "{warnings:?}");
     let p = json!({"range": "all", "preserveEditing": false, "advanced": {"outlineText": false}});
     write(&src, &cmd::fileio::encode_all(&d, "pdf", &p).unwrap().files[0].1);
 
@@ -378,9 +381,35 @@ fn flattening_warns_for_a_missing_file_in_a_linked_file() {
     assert_eq!(tally(doc(&s)), Tally { placed: 1, ..Default::default() });
 }
 
-/// A placed document's own fill and stroke, which paint its box over its art, stay over it.
+/// Each placed document that stays linked in the outlined art of one linked file counts.
 #[test]
-fn flattening_keeps_the_paint_of_a_linked_file_over_its_art() {
+fn flattening_counts_every_missing_file_left_in_a_linked_file() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-missing-children");
+    let card = dir.file("card.vectorcraft");
+    let children = ["one", "two"].map(|name| dir.file(&format!("{name}.vectorcraft")));
+    let mut file = session();
+    for (i, child) in children.iter().enumerate() {
+        source(child, &format!("flatten-missing-children-{i}"), |d| vec![letters(d)]);
+        place(&mut file, child);
+    }
+    let p = json!({"x": 20, "y": 80, "text": "HH", "size": 60, "font": vectorcraft_text::FALLBACK_FAMILY});
+    file.execute("text.create", &p).unwrap();
+    save(&mut file, &card);
+    for child in &children {
+        std::fs::remove_file(child).unwrap();
+    }
+    let mut s = session();
+    let id = place(&mut s, &card);
+    let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally { placed: 2, ..Default::default() });
+    assert!(r["warning"].as_str().unwrap().starts_with("2 placed documents can still hold"), "{r}");
+}
+
+/// A placed document draws its file's art without the fill and stroke set on it, and so does the
+/// art that takes its place.
+#[test]
+fn flattening_does_not_paint_the_undrawn_fill_and_stroke_of_a_linked_file() {
     let _g = settings_lock();
     let dir = Folder::new("flatten-painted");
     let src = dir.file("sign.vectorcraft");
@@ -388,13 +417,13 @@ fn flattening_keeps_the_paint_of_a_linked_file_over_its_art() {
     let mut s = session();
     let id = place(&mut s, &src);
     s.edit("Paint the placed document", |d, _| {
-        *d.node_mut(id).unwrap().appearance = Appearance::basic(Paint::None, solid(RED), 10.0);
+        *d.node_mut(id).unwrap().appearance = Appearance::basic(solid(BLUE), solid(RED), 10.0);
         Ok(())
     })
     .unwrap();
     let before = picture(&s);
     s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
-    assert_eq!(tally(doc(&s)), Tally { strokes: 1, ..Default::default() });
+    assert_eq!(tally(doc(&s)), Tally::default());
     assert_looks_like(&s, &before, "painted");
 }
 
@@ -462,6 +491,51 @@ fn flattening_keeps_the_size_of_a_linked_file_in_an_envelope() {
     let after = doc(&s).node(id).unwrap().geometric_bounds().unwrap();
     let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
     assert!(moved.iter().all(|d| d.abs() < 0.01), "{before:?} became {after:?}");
+}
+
+/// The copies of a Repeat are placed before the link they show, selected alone, is opened for its
+/// strokes: the art measures less than the box of the link, and copies placed by it would move.
+#[test]
+fn flattening_the_strokes_of_a_linked_file_in_a_repeat_keeps_its_copies_in_place() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-repeat-strokes");
+    let src = dir.file("bar.vectorcraft");
+    source(&src, "flatten-repeat-strokes", |d| {
+        let line = shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0));
+        vec![Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, solid(RED), 30.0))]
+    });
+    let mut s = session();
+    let id = place_with(&mut s, &src, &json!({"at": [70, 70], "crop": "bounding"}));
+    s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 2, "cols": 3})).unwrap();
+    let before = picture(&s);
+    s.execute(FLATTEN, &json!({"ids": [id.0], "strokesToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally::default());
+    let mut repeats = 0;
+    doc(&s).walk(|n| repeats += usize::from(matches!(n.kind, NodeKind::Repeat(_))));
+    assert_eq!(repeats, 0, "the copies are placed");
+    assert_looks_like(&s, &before, "repeated strokes");
+}
+
+/// Area type that wraps around a link keeps wrapping around its box, not into the art that takes
+/// its place.
+#[test]
+fn flattening_keeps_type_wrapped_around_the_box_of_a_linked_file() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-wrap");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "flatten-wrap", |d| vec![frame(d)]);
+    let mut s = session();
+    let text = "HHHH ".repeat(400);
+    let p = json!({"x": 0, "y": 20, "text": text, "size": 9, "font": vectorcraft_text::FALLBACK_FAMILY, "area": {"width": 400, "height": 260}});
+    s.execute("text.create", &p).unwrap();
+    let id = place_with(&mut s, &src, &json!({"crop": "bounding"}));
+    let unwrapped = picture(&s);
+    s.execute("object.textWrap.make", &json!({"ids": [id.0]})).unwrap();
+    let before = picture(&s);
+    assert!(unwrapped != before, "the type wraps around the link");
+    s.execute(FLATTEN, &json!({"ids": [id.0], "strokesToOutlines": true})).unwrap();
+    assert_eq!(tally(doc(&s)), Tally { text: 1, ..Default::default() });
+    assert_looks_like(&s, &before, "wrapped type");
 }
 
 /// A symbol instance with an effect on its fill stays as it is when the symbol holds a linked file,

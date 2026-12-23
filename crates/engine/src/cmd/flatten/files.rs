@@ -183,8 +183,10 @@ impl Files {
             self.stay.insert(id);
             return Ok(());
         };
-        self.left = self.left.checked_sub(read.art.count_with_masks() as u64).ok_or_else(too_many)?;
         let boxed = is_measured(d, id);
+        // The path of the box that art not clipped to it gets counts too.
+        let made = read.art.count_with_masks() as u64 + u64::from(boxed && !read.art.clips());
+        self.left = self.left.checked_sub(made).ok_or_else(too_many)?;
         if expand_read(d, id, &read, boxed, C)? {
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
             within.push(p.key);
@@ -224,9 +226,10 @@ fn places_files(d: &Document, art: &Node, seen: &mut HashSet<String>) -> bool {
     found
 }
 
-/// Whether object `id` of `d` is in an envelope, which maps its content by the box around it, and
-/// no object on the way would draw an unpainted path of that box: only envelopes and groups and
-/// layers without effects or paint of their own that are not compound shapes.
+/// Whether the box of object `id` of `d` is measured, and no object on the way would draw an
+/// unpainted path of that box: `id` is in an envelope, which maps its content by the box around it,
+/// or area type wraps around it or a group that holds it, and it is held only by envelopes and by
+/// groups and layers without effects or paint of their own that are not compound shapes.
 fn is_measured(d: &Document, id: NodeId) -> bool {
     let plain = |n: &Node| {
         !n.is_compound_shape()
@@ -234,13 +237,14 @@ fn is_measured(d: &Document, id: NodeId) -> bool {
             && !n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
     };
     let Some(path) = d.ancestry(id) else { return false };
-    let mut enveloped = false;
+    let mut measured = false;
     for n in path.into_iter().filter_map(|holder| d.node(holder)) {
+        measured |= n.extras().wrap.is_some() && !n.is_layer();
         if n.id == id {
-            return enveloped && !n.appearance.effects.iter().any(|e| e.visible);
+            return measured && !n.appearance.effects.iter().any(|e| e.visible);
         }
         match n.kind {
-            NodeKind::Envelope { .. } => enveloped = true,
+            NodeKind::Envelope { .. } => measured = true,
             NodeKind::Group { .. } | NodeKind::Layer { .. } => {}
             _ => return false,
         }
@@ -316,6 +320,37 @@ mod tests {
             assert!(files.left < 100, "the art counts: {id:?}");
             d = before.clone();
         }
+    }
+
+    /// The unpainted path of the box that a file's unclipped art gets in an envelope counts toward
+    /// the limit with the art.
+    #[test]
+    fn the_box_a_file_gets_in_an_envelope_counts_toward_the_limit() {
+        let dir = Folder::new("flatten-files-box");
+        let src = dir.file("one.vectorcraft");
+        let mut file = Document::new(100.0, 50.0);
+        file.title = "flatten-files-box".into();
+        let look = Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let n = Node::path(file.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 50.0)), look);
+        file.insert(Some(file.layers[0].id), 0, n).unwrap();
+        write(&src, &vectorcraft_format::save_file(&file));
+        let mut s = session();
+        let placed = s.execute("file.place", &json!({"path": src, "at": [200, 150], "crop": "bounding"})).unwrap()["ids"][0].clone();
+        let id = NodeId(placed.as_u64().unwrap());
+        s.execute("select.set", &json!({"ids": [placed]})).unwrap();
+        s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap();
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+
+        let before = d.clone();
+        let mut files = Files { left: 100, ..Files::new() };
+        files.open(&mut d, id, None).unwrap();
+        let made = d.node(id).unwrap().count_with_masks() as u64;
+        assert_eq!(files.left, 100 - made, "the group, its box and its art count: {made}");
+
+        d = before.clone();
+        let mut files = Files { left: made - 1, ..Files::new() };
+        assert!(files.open(&mut d, id, None).unwrap_err().to_string().contains("too many objects"));
+        assert!(d == before, "a refused file changes nothing");
     }
 
     /// The art drawn for a symbol instance with an effect on its fill holds the copies of a Repeat

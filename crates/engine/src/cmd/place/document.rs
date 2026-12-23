@@ -954,9 +954,9 @@ fn editable_art(
 }
 
 /// Placed document `id` in the object tree of `d` replaced by an editable copy of its art, as
-/// [`expand`] gives, from its file as `read` already. Its own fills and strokes, which paint its
-/// box over the art, become a path of that box in front of the art. With `boxed`, art that isn't
-/// clipped to that box gets an unpainted path of it, so that an envelope around it measures
+/// [`expand`] gives, from its file as `read` already. Its own fills and strokes are dropped: a
+/// placed document draws only its file's art, and a group would paint them. With `boxed`, art that
+/// isn't clipped to its box gets an unpainted path of it, so that an envelope around it measures
 /// what it measured before. → whether the art has a size to be placed by.
 pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocument, boxed: bool, cmd: &str) -> Result<bool> {
     let n = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
@@ -969,16 +969,11 @@ pub(in crate::cmd) fn expand_read(d: &mut Document, id: NodeId, read: &ReadDocum
     if boxed && !clips {
         nodes.insert(0, Node::path(NodeId(0), craft_geom::shapes::rectangle(read.frame), Appearance::basic(Paint::None, Paint::None, 0.0)));
     }
-    let (mut art, renamed) = editable_art(d, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
+    let (art, renamed) = editable_art(d, &mut Document::clone(&read.doc), nodes, clips.then_some(read.frame), m, cmd)?;
     d.keep_placed_reads_of(read, &renamed);
     let mut out = n.clone();
-    if n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) {
-        let mut frame = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(p.natural()).transformed(p.xf), Appearance::clone(&n.appearance));
-        frame.appearance.effects.clear();
-        out.appearance.items.clear();
-        out.appearance.contents_index = None;
-        art = Node::group(id, vec![Arc::new(art), Arc::new(frame)]);
-    }
+    out.appearance.items.clear();
+    out.appearance.contents_index = None;
     out.kind = art.kind;
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = out;
     Ok(true)

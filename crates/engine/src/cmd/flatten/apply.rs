@@ -599,8 +599,9 @@ pub(super) struct Kept {
     steps: Vec<Step>,
     /// The outer Repeat objects whose source type must be outlined after placing their copies.
     outline_repeats: Vec<NodeId>,
-    /// Whether outlining any of this root's type can change Repeat placement.
-    outlines_unclipped_text: bool,
+    /// Whether outlining any of this root's type, or replacing a placed document in it by its art,
+    /// can change Repeat placement.
+    changes_repeat_source: bool,
     /// The objects with overprints, each with the type or leaf shape that holds it (itself
     /// included) when a step replaces that.
     overprinted: Vec<(NodeId, Option<NodeId>)>,
@@ -651,7 +652,7 @@ impl Kept {
             shown_strokes: vec![],
             steps: vec![],
             outline_repeats: vec![],
-            outlines_unclipped_text: false,
+            changes_repeat_source: false,
             overprinted: vec![],
             opaque: vec![],
             linked: vec![],
@@ -729,7 +730,7 @@ impl Kept {
         }
         self.linked.push((n.id, at.file));
         // The art can have other bounds than the box of the placed document.
-        self.outlines_unclipped_text |= text;
+        self.changes_repeat_source = true;
         if let Some(repeat) = repeat
             && self.outline_repeats.last() != Some(&repeat)
         {
@@ -758,7 +759,7 @@ impl Kept {
                     self.shown_text.push(n.id);
                 }
                 self.steps.push(Step::Text { id: n.id, leaf: at.leaf });
-                self.outlines_unclipped_text |= !clipping;
+                self.changes_repeat_source |= !clipping;
                 if let Some(repeat) = repeat
                     && self.outline_repeats.last() != Some(&repeat)
                 {
@@ -822,13 +823,14 @@ fn source_repeat(d: &Document, id: NodeId) -> Option<NodeId> {
     })
 }
 
-/// Whether selected source type must be placed before planning Flatten Transparency.
+/// Whether selected source type or placed documents must be placed before planning Flatten
+/// Transparency.
 pub(super) fn needs_selected_repeat_placement(d: &Document, roots: &[NodeId], o: &FlattenOptions) -> bool {
-    o.text_to_outlines && roots.iter().any(|id| source_repeat(d, *id).is_some() && source_text_changes_repeat(d, *id, o))
+    (o.text_to_outlines || o.strokes_to_outlines) && roots.iter().any(|id| source_repeat(d, *id).is_some() && source_changes_repeat(d, *id, o))
 }
 
-fn source_text_changes_repeat(d: &Document, id: NodeId, o: &FlattenOptions) -> bool {
-    !super::in_clipping_path(d, id) && Kept::of(d, id, o, &mut Files::new()).outlines_unclipped_text
+fn source_changes_repeat(d: &Document, id: NodeId, o: &FlattenOptions) -> bool {
+    !super::in_clipping_path(d, id) && Kept::of(d, id, o, &mut Files::new()).changes_repeat_source
 }
 
 /// Place Repeats holding selected source roots before planning any geometry changes. Selected
@@ -846,7 +848,7 @@ pub(super) fn place_selected_repeat_sources(
         let repeats: HashSet<_> = roots
             .iter()
             .zip(&ancestors)
-            .filter(|(id, ancestor)| ancestor.is_some() && source_text_changes_repeat(d, **id, o))
+            .filter(|(id, ancestor)| ancestor.is_some() && source_changes_repeat(d, **id, o))
             .filter_map(|(_, id)| *id)
             .collect();
         if repeats.is_empty() {
@@ -3001,7 +3003,7 @@ fn flatten_expanded_with(
         }
         return Ok(None);
     }
-    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new())?;
+    apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut 0)?;
     if o.no_transparency.is_some() {
         for l in &mut d.layers {
             sanitize_container_transparency(Arc::make_mut(l));
@@ -3116,18 +3118,23 @@ pub(super) fn apply(
     plan: Plan,
     o: &FlattenOptions,
     placed: &mut HashSet<NodeId>,
+    unread: &mut usize,
 ) -> Result<(Vec<NodeId>, usize, usize, Vec<NodeId>)> {
     let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
-    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion)?;
+    let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, plan, o, &mut expansion, unread)?;
     Ok((ids, vector, rasterized, expansion.into_linked()))
 }
 
+/// Put `plan` in `d`. `unread` takes how many placed documents and symbol instances still hold art
+/// that an outline option leaves as it is ([`Kept::unread`]) once the files are opened: one
+/// placed document can hold several.
 pub(super) fn apply_with_repeat_placement(
     d: &mut Document,
     sel: &mut vectorcraft_doc::Selection,
     plan: Plan,
     o: &FlattenOptions,
     expansion: &mut crate::cmd::patterncmds::RepeatExpansion<'_>,
+    unread: &mut usize,
 ) -> Result<(Vec<NodeId>, usize, usize)> {
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
@@ -3208,9 +3215,11 @@ pub(super) fn apply_with_repeat_placement(
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
     let mut files = Files::new();
+    *unread = 0;
     for k in plan.work {
         let opened = files.opened();
         let k = k.place_outline_sources(d, o, expansion, &mut files)?;
+        *unread += k.unread;
         if o.strokes_to_outlines && files.opened() > opened {
             // The files' brushes joined the document's.
             brushes = vectorcraft_brush::library(d);
@@ -4175,7 +4184,7 @@ mod tests {
             doc = isolated_doc(&doc, vec![outer]);
             let o = FlattenOptions { text_to_outlines: true, ..FlattenOptions::default() };
             let p = plan(&doc, &[id], &o, true, None).unwrap();
-            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new()).unwrap();
+            apply(&mut doc, &mut vectorcraft_doc::Selection::default(), p, &o, &mut HashSet::new(), &mut 0).unwrap();
             let kept = doc.node(id).unwrap().clone();
             for (what, art) in [("coverage", covered), ("plain art", plain), ("kept art", kept)] {
                 assert!(outlined(&art.children().unwrap()[0].children().unwrap()[0]), "{name}: {what}");
@@ -5714,7 +5723,7 @@ mod tests {
             assert_eq!(sorted(kept.clone()), sorted(roots.clone()), "{o:?}");
             let mut once = doc.clone();
             let mut sel = vectorcraft_doc::Selection::default();
-            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new()).unwrap();
+            let (ids, ..) = apply(&mut once, &mut sel, p, &o, &mut HashSet::new(), &mut 0).unwrap();
             let mut walked = doc.clone();
             let want = outlined_walk_by_walk(&mut walked, &kept, &o);
             assert_eq!(ids, want, "{o:?}");

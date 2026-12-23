@@ -705,10 +705,22 @@ impl Document {
     }
 
     /// Keep the reads that the file of `read` has for the placed documents in its art, which joined
-    /// this document, here and in the scope in use ([`Self::use_prepared_placed_reads`]). `renamed`:
-    /// the keys that changed when the art joined, each with its new one. Reads of the same key that
-    /// are there already stay.
+    /// this document, here and in the scope in use ([`Self::use_prepared_placed_reads`]), and which
+    /// of the file's images are saved previews. `renamed`: the keys that changed when the art
+    /// joined, each with its new one. Reads of the same key that are there already stay.
     pub fn keep_placed_reads_of(&mut self, read: &ReadDocument, renamed: &BTreeMap<String, String>) {
+        let images = &self.images;
+        // A file's image that no art uses did not join, and its key can be another image's here.
+        let joined = |keys: &BTreeSet<String>| {
+            let joined = keys.iter().filter_map(|key| {
+                let here = renamed.get(key).unwrap_or(key);
+                (images.get(here)? == read.doc.images.get(key)?).then(|| here.clone())
+            });
+            joined.collect::<Vec<_>>()
+        };
+        self.placed_preview_keys.extend(joined(&read.doc.placed_preview_keys));
+        self.placed_preview_read_limit.extend(joined(&read.doc.placed_preview_read_limit));
+        self.image_preview_read_limit.extend(joined(&read.doc.image_preview_read_limit));
         let inner = &read.doc.prepared_placed;
         if inner.is_empty() {
             return;
@@ -2003,6 +2015,42 @@ mod tests {
         let mut saved = prepared.into_owned();
         saved.drop_placed_resources();
         assert_eq!((saved.symbols.len(), saved.images.len()), (1, 1));
+    }
+
+    /// Images that joined a document from a placed file stay marked as the previews they are, under
+    /// the keys they got. The key of one that did not join marks no other image.
+    #[test]
+    fn previews_in_an_opened_file_stay_marked_under_their_new_keys() {
+        let blob = |bytes: &[u8]| ImageBlob::new("image/png", bytes.to_vec());
+        let mut file = Document::new(40.0, 20.0);
+        for key in ["kept", "clash", "unused", "photo"] {
+            file.images.insert(key.into(), blob(key.as_bytes()));
+        }
+        let previews: BTreeSet<String> = ["kept", "clash", "unused"].map(String::from).into();
+        file.placed_preview_keys = previews.clone();
+        file.placed_preview_read_limit = previews.clone();
+        file.image_preview_read_limit = previews;
+        let read = ReadDocument {
+            key: "file".into(),
+            preview: false,
+            bytes: Default::default(),
+            frame: Rect::new(0.0, 0.0, 40.0, 20.0),
+            art: Arc::new(Node::group(NodeId(0), vec![])),
+            doc: Arc::new(file),
+            linked: None,
+        };
+        let mut d = Document::new(200.0, 200.0);
+        for (key, bytes) in [("kept", "kept"), ("clash", "other"), ("clash 2", "clash"), ("unused", "other"), ("photo", "photo")] {
+            d.images.insert(key.into(), blob(bytes.as_bytes()));
+        }
+        d.keep_placed_reads_of(&read, &BTreeMap::from([("clash".into(), "clash 2".into())]));
+        for (what, keys) in [
+            ("preview", &d.placed_preview_keys),
+            ("placed read limit", &d.placed_preview_read_limit),
+            ("image read limit", &d.image_preview_read_limit),
+        ] {
+            assert_eq!(keys.iter().collect::<Vec<_>>(), ["clash 2", "kept"], "{what}");
+        }
     }
 
     #[test]

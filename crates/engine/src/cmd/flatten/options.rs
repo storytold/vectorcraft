@@ -7,7 +7,7 @@ use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
 use super::analysis::{draws_image, reach};
 use super::apply::{
-    Plan, apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
+    apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
 };
 use super::files::unread_warning;
 use super::presets::{FlattenerPreset, saved_preset};
@@ -357,8 +357,8 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions, unread:
             .collect::<Vec<_>>()
     };
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
-    let count_unread = |p: &Plan| p.work.iter().map(|k| k.unread).sum();
-    *unread = planned.as_ref().map_or(0, count_unread);
+    // For a plan that changes nothing; applying one counts what the opened files leave.
+    *unread = planned.iter().flat_map(|p| &p.work).map(|k| k.unread).sum();
     let options = serde_json::to_value(&o).unwrap_or_default();
     if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
@@ -366,16 +366,15 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions, unread:
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
         let threaded = crate::cmd::threads::frames(d);
         let out = if let Some(planned) = planned {
-            apply(d, sel, planned, &o, placed)?
+            apply(d, sel, planned, &o, placed, unread)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
             let planned = plan_placed_sources(d, &roots, &o, true)?;
-            *unread = count_unread(&planned);
             warnings = planning_warnings();
-            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
+            let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion, unread)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {
                 let mut surviving = HashSet::new();

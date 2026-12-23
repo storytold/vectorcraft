@@ -11006,8 +11006,8 @@ overlaps no transparency stays linked, except with `textToOutlines` when its fil
 document with an editable copy of the art it shows (for a PDF, the placed page) and outlines the type or strokes in it.
 Type takes the fonts the file carries. Images and gradients in the art keep their kind. A placed document or a symbol
 instance in the art is replaced the same way when it holds such type or strokes, and stays as it is when it does not. A
-fill or stroke of the placed document's own becomes a path in front of the art. A placed document that is or is in a
-clipping path stays linked. A placed document whose file is missing or changed also stays linked, unless the app
+fill or stroke set on the placed document itself, which the page does not show, is left out. A placed document that is
+or is in a clipping path stays linked. A placed document whose file is missing or changed also stays linked, unless the app
 still has the contents that were placed, which the page then shows and the command converts. In the art, a symbol
 instance in perspective, or with effects on its fills or strokes, stays as it is, type and strokes
 included, when its symbol or its opacity mask holds a placed document. When either option is on and one of these
