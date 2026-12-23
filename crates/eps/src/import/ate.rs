@@ -1557,7 +1557,9 @@ fn laid_out_lines(found: &[&Val], text: &str) -> Vec<(usize, bool)> {
         if before.iter().any(|c| matches!(c, '\r' | '\x03')) {
             return vec![];
         }
-        let splits_word = last.is_alphabetic() && chars.get(end).is_some_and(|c| c.is_alphabetic());
+        // The letter the line ends with may have accents of its own after it.
+        let letter = line.iter().rev().find(|c| !vectorcraft_text::is_mark(**c));
+        let splits_word = letter.is_some_and(|c| c.is_alphabetic()) && chars.get(end).is_some_and(|c| c.is_alphabetic());
         // A soft hyphen in the text draws its hyphen where a line wraps at it.
         let soft_hyphen = *last == '\u{ad}' && chars.get(end).is_some_and(|c| !matches!(c, '\r' | '\x03'));
         out.push((end, soft_hyphen || (splits_word && count("2").is_some_and(|n| n >= 1.0))));
@@ -5171,6 +5173,9 @@ mod tests {
         // paragraph isn't.
         assert_eq!(read_lines(&[&seg("3"), &seg("6")], "co\u{ad}opera\r"), [(3, true), (9, false)]);
         assert_eq!(read_lines(&[&seg("4"), &seg("4")], "co\u{ad}\rsea\r"), [(4, false), (8, false)]);
+        // An accented letter before the hyphen, in one character or two.
+        assert_eq!(read_lines(&[&seg("2 /2 1"), &seg("7")], "r\u{e9}action\r"), [(2, true), (9, false)]);
+        assert_eq!(read_lines(&[&seg("3 /2 1"), &seg("7")], "re\u{301}action\r"), [(3, true), (10, false)]);
         // Two segments beside an object the line wraps round, and lines the frame has no room for.
         assert_eq!(read_lines(&[&format!("{a} {b}")], text), [(7, false), (13, true)]);
         for bad in [&["<< /99 /S >>"][..], &[&seg("0")], &[&seg("1.5")], &[&seg("20")], &[&a, &seg("99")]] {

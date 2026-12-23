@@ -140,10 +140,20 @@ pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
         return false;
     }
     let text = t.plain_text();
-    let forced = |end: usize| matches!(text.get(end..).and_then(|rest| rest.chars().next()), None | Some('\n' | '\u{2028}'));
-    let Some(mut wraps) = ink_ends(&text, lines.ends.iter().copied()) else { return false };
-    wraps.dedup();
-    wraps.retain(|&end| !forced(end));
+    // The lines that wrap: not those that end at a forced break or with the text, seen before their
+    // spaces are left out.
+    let is_break = |c: char| matches!(c, '\n' | '\u{2028}');
+    let forced = |end: usize| {
+        let Some((line, rest)) = text.split_at_checked(end) else { return true };
+        line.ends_with(is_break) || rest.is_empty() || rest.starts_with(is_break)
+    };
+    let wraps_of = |ends: &[usize]| {
+        let ink = ink_ends(&text, ends.iter().copied())?;
+        let mut wraps: Vec<usize> = ends.iter().zip(ink).filter(|(end, _)| !forced(**end)).map(|(_, ink)| ink).collect();
+        wraps.dedup();
+        Some(wraps)
+    };
+    let Some(wraps) = wraps_of(&lines.ends) else { return false };
     if wraps.is_empty() {
         return false;
     }
@@ -154,8 +164,8 @@ pub fn take_source_composer(db: &FontDb, t: &mut TextObject) -> bool {
     probe.edit_paras(None, |p| p.right_indent -= slack);
     let found = |composer| {
         let laid = layout_with(db, &probe, &LayoutOptions { composer: Some(composer), ..object_options(&probe, false) });
-        let ends = ink_ends(&text, laid.lines.iter().map(|l| l.end)).unwrap_or_default();
-        ends.iter().filter(|end| wraps.binary_search(end).is_ok()).count()
+        let ends: Vec<usize> = laid.lines.iter().map(|l| l.end).collect();
+        wraps_of(&ends).unwrap_or_default().iter().filter(|end| wraps.binary_search(end).is_ok()).count()
     };
     let single = found(Composer::SingleLine);
     if single * 2 < wraps.len() || single <= found(Composer::EveryLine) {

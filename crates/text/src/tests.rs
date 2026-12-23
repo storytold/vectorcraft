@@ -915,6 +915,34 @@ fn type_from_a_file_takes_the_composer_that_finds_its_lines() {
     assert!(!take_source_composer(db(), &mut t) && t.para.composer == Composer::EveryLine);
 }
 
+/// Lines that end at a forced break or with the text, after a space or not, are found by either
+/// composer: they don't help the Single-line Composer to half of the file's breaks.
+#[test]
+fn forced_line_ends_are_no_breaks_a_composer_finds() {
+    let text = format!("{}{LOREM} ", "A \n".repeat(6));
+    let with = |width: f64, composer| {
+        let mut t = area(&text, style(12.0), Rect::new(0.0, 0.0, width, 1000.0), Justify::Left);
+        t.para.composer = composer;
+        t
+    };
+    // A break that only the Single-line Composer finds, past the first word.
+    let first = text.len() - LOREM.len() - 1;
+    let (mut t, own) = (150..260)
+        .find_map(|w| {
+            let (t, single) = (with(f64::from(w), Composer::EveryLine), line_ends(&with(f64::from(w), Composer::SingleLine)));
+            let every = line_ends(&t);
+            let own = single.into_iter().find(|end| *end > first + 5 && *end < text.len() - 1 && !every.contains(end))?;
+            Some((t, own))
+        })
+        .expect("a width the composers differ at");
+    let forced = (1..=6).map(|k| k * 3);
+    // With two breaks neither composer finds, it is one of three.
+    for (wraps, taken) in [(vec![own], true), (vec![first + 1, first + 2, own], false)] {
+        t.keep_source_lines(forced.clone().chain(wraps).chain([text.len()]).collect(), vec![]);
+        assert_eq!(take_source_composer(db(), &mut t.clone()), taken);
+    }
+}
+
 /// Vertical type and type with right-to-left text don't keep their file's lines, so they keep their
 /// composer too.
 #[test]
