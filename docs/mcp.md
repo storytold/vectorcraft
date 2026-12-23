@@ -62,7 +62,7 @@ With the `AI-MCP` flag, Preferences › AI Integrations shows the switch's state
 Control Port (0: any free port), the two folders and the closed-app choice. Without the flag it shows *Let AI
 agents use this window*, Allow Agent Control and Control Port under a line saying how they let agents in; the folders and the closed-app
 choice keep their saved values (by default the folder above, and opening VectorCraft). The same settings are
-the UI command `prefs.agents {connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change: an agent can't grant or keep its own access. Once input injected through
+the UI command `prefs.agents {connectAgents?, allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?}`, which agents' own requests and `--control` clients can read but not change: an agent can't grant or keep its own access. While the connection starts, the answer's `status` has `starting: true` and `port` is null. Once input injected through
 the control channel has reached the open Preferences window, OK and Apply in that window put the agent
 settings back as they were read and save none of them; the person changes them in a Preferences window
 they open again. An OK or Apply sent by a control request is refused when it would change an agent setting,
