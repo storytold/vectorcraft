@@ -1448,7 +1448,11 @@ impl Session {
         else {
             return;
         };
-        self.restore_drag_selection_paints(uid, &it, &paint);
+        // A gesture of a plug-in's tool that the command ended leaves its selection and paints as they are.
+        let gesture_ends = self.plugin_tool_gesture_outdated();
+        if !gesture_ends {
+            self.restore_drag_selection_paints(uid, &it, &paint);
+        }
         // A change the command made to the new-art paints stays when the next preview or a cancel
         // puts back the paints the interaction began with (the Live Paint Bucket's colors); the
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
@@ -1592,7 +1596,7 @@ impl Session {
             }
         } else {
             // An unchanged selection keeps its `Arc`, by which a dialog knows its own live preview.
-            let kept = drag_selection(&it.selection, &st.doc);
+            let kept = if gesture_ends { st.selection.clone() } else { drag_selection(&it.selection, &st.doc) };
             if kept != *it.selection {
                 it.selection = Arc::new(kept);
             }
@@ -1611,7 +1615,8 @@ impl Session {
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
         // preview is applied again even when it left the document unchanged, since the command can change what it sets.
-        let again = it.preview.clone().filter(|_| active && (previewed || (field && !it.preview_queued)));
+        // A gesture of a plug-in's tool ends when the command edited the document, so its preview is not applied to it.
+        let again = it.preview.clone().filter(|_| active && !gesture_ends && (previewed || (field && !it.preview_queued)));
         let warn_on_snap = it.preview_warn_on_snap;
         // Without a preview to apply, the drag's own selection is on show, as a preview would leave
         // it before it acts.

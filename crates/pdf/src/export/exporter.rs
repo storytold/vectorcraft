@@ -60,6 +60,7 @@ impl<'a> Exporter<'a> {
             mounted_origin: craft_geom::Vec2::ZERO,
             knockout: doc.page_knockout,
             lab_spots: vec![],
+            rgb_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
             translucent_contour: false,

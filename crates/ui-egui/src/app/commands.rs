@@ -926,9 +926,12 @@ impl VectorcraftApp {
     }
 
     /// Go back to tool `id` after a tool that stood in for it (the pen's eraser end, [`stylus`]):
-    /// a perspective grid hidden meanwhile stays hidden. A switch that fails shows its error in the
-    /// status bar.
+    /// a perspective grid hidden meanwhile stays hidden. The Selection tool comes back in place of the
+    /// tool of a plug-in that was removed meanwhile. A switch that fails shows its error in the status
+    /// bar.
     pub(crate) fn return_to_tool(&mut self, id: &str) {
+        let gone = vectorcraft_tools::plugin_tool::plugin_id(id).is_some() && vectorcraft_tools::tool_info(id).is_none();
+        let id = if gone { "selection" } else { id };
         if let Err(e) = self.activate_tool(id, false) {
             self.ui.status = e;
         }
