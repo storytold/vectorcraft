@@ -18610,6 +18610,68 @@ fn dynamic_symbols_and_their_instance_changes_survive_a_round_trip() {
     assert!(got[2].is_empty());
 }
 
+/// A document with symbols "Dot", "Star" and dynamic "Card" (a group of an empty path when `empty`,
+/// an instance of Dot and a square), and "Card variant", Card with Star in Dot's place, which its
+/// one instance draws.
+fn variant_doc(empty: bool) -> Document {
+    let mut doc = Document::new(200.0, 100.0);
+    for (name, r) in [("Dot", Rect::new(-10.0, -10.0, 10.0, 10.0)), ("Star", Rect::new(-5.0, -5.0, 5.0, 5.0))] {
+        let art = square(&mut doc, r, LEAF);
+        doc.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(art) });
+    }
+    let nested = instance(&mut doc, "Dot", Affine::translate((-20.0, 0.0)));
+    let beside = square(&mut doc, Rect::new(0.0, -10.0, 20.0, 10.0), LEAF);
+    let mut kids = vec![nested, beside];
+    if empty {
+        kids.insert(0, Node::path(doc.alloc_id(), PathData::default(), Appearance::basic(solid(LEAF), Paint::None, 1.0)));
+    }
+    let art = Arc::new(group(&mut doc, kids, false));
+    let swaps = vec![vectorcraft_doc::SymbolSwap { path: vec![u32::from(empty)], symbol: "Star".into(), scale: [0.5, 0.5] }];
+    let own = doc.art_with_swaps(&art, &swaps);
+    let own = Arc::new(doc.reid(&own));
+    doc.symbols.push(Symbol { dynamic: true, name: "Card".into(), art });
+    doc.symbols.push(Symbol { dynamic: true, name: "Card variant".into(), art: own });
+    doc.set_symbol_variant("Card variant", Some(&vectorcraft_doc::SymbolVariant { of: "Card".into(), swaps }));
+    let layer = doc.layers[0].id;
+    let i = instance(&mut doc, "Card variant", Affine::translate((50.0, 50.0)));
+    doc.insert(Some(layer), usize::MAX, i).unwrap();
+    doc
+}
+
+/// An instance whose nested symbol is replaced comes back so: it draws the variant, which still
+/// belongs to its base symbol.
+#[test]
+fn a_replaced_nested_symbol_survives_a_round_trip() {
+    let doc = variant_doc(false);
+    let back = read_back(&doc);
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert_eq!(back.symbol_variants(), doc.symbol_variants());
+    assert_eq!(back.listed_symbols().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Dot", "Star", "Card"]);
+    let kids = back.layers[0].children().unwrap();
+    assert!(matches!(&kids[0].kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Card variant"));
+    // The art worked out again from the record places Star as the art that was read does.
+    let art = |name: &str| back.symbols.iter().find(|s| s.name == name).unwrap().art.clone();
+    let star = |art: &Node| match &art.children().unwrap()[0].kind {
+        NodeKind::SymbolInstance { symbol, xf } => (symbol.clone(), xf.as_coeffs()),
+        _ => panic!("an instance"),
+    };
+    let again = star(&back.art_with_swaps(&art("Card"), &back.symbol_variant("Card variant").unwrap().swaps));
+    assert_eq!(again, star(&art("Card variant")));
+    assert_eq!(again, ("Star".to_string(), [0.5, 0.0, 0.0, 0.5, -20.0, 0.0]));
+}
+
+/// The reader leaves empty paths out of a symbol's art, so a replacement after one would name
+/// another object: the variant is written as an ordinary symbol, which draws the same.
+#[test]
+fn a_replacement_whose_path_would_move_leaves_an_ordinary_symbol() {
+    let doc = variant_doc(true);
+    assert_eq!(doc.symbol_variants().len(), 1);
+    assert!(!program(&doc).contains("VectorCraftSymbolVariant"));
+    let back = read_back(&doc);
+    assert!(back.symbol_variants().is_empty());
+    assert!(back.listed_symbols().any(|s| s.name == "Card variant"));
+}
+
 /// A document with one instance of dynamic symbol "Leaf", whose art is `art`, with changes `overrides`.
 fn dynamic_instance_doc(art: impl FnOnce(&mut Document) -> Node, overrides: Vec<vectorcraft_doc::SymbolOverride>) -> Document {
     let mut doc = Document::new(200.0, 100.0);

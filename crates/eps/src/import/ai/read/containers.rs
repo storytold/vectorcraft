@@ -973,6 +973,33 @@ impl<'a> Reader<'a> {
         for s in &mut self.doc.symbols {
             rename_uses(Arc::make_mut(&mut s.art), &names, 0);
         }
+        self.keep_variants(&names);
+    }
+
+    /// Make the symbols the file marks as variants of another ones, when their base symbol was read
+    /// and each replacement names a nested instance of its art that the variant draws with the new
+    /// symbol. Any other stays an ordinary symbol. `names` gives the document's name of each symbol
+    /// of the file.
+    fn keep_variants(&mut self, names: &HashMap<String, String>) {
+        let art = |d: &vectorcraft_doc::Document, name: &str| d.symbols.iter().find(|s| s.name == name).map(|s| s.art.clone());
+        let nested = |art: &Node, path: &[u32]| match &vectorcraft_doc::symbol_overrides::part(art, path)?.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some(symbol.clone()),
+            _ => None,
+        };
+        for (named, mut v) in std::mem::take(&mut self.symbol_variants) {
+            let Some(of) = names.get(&v.of) else { continue };
+            v.of.clone_from(of);
+            let (Some(base), Some(own)) = (art(&self.doc, of), art(&self.doc, &named)) else { continue };
+            let drawn = !v.swaps.is_empty()
+                && v.swaps.iter_mut().all(|swap| {
+                    let Some(symbol) = names.get(&swap.symbol) else { return false };
+                    swap.symbol.clone_from(symbol);
+                    nested(&base, &swap.path).is_some() && nested(&own, &swap.path).as_ref() == Some(symbol)
+                });
+            if drawn {
+                self.doc.set_symbol_variant(&named, Some(&v));
+            }
+        }
     }
 
     /// Drop the object just read when it is an envelope's own: a group on `%_` lines, before the

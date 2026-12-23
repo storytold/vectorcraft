@@ -759,6 +759,7 @@ impl<'a> Reader<'a> {
         if let Some(reg) = registration.and_then(symbol_registration) {
             self.doc.set_symbol_registration(&named, reg);
         }
+        self.symbol_variants.extend(head.variant.map(|v| (named.clone(), v)));
         self.symbol_names.entry(name).or_insert(named);
         for (key, blob) in sub.doc.images {
             self.doc.images.entry(key).or_insert(blob);

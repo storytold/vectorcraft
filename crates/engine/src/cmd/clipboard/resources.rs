@@ -1445,6 +1445,7 @@ impl Clipboard {
                 .filter(|s| used.has(Res::Symbol, &s.name))
                 .map(|s| (s.name.clone(), SymbolOptions::of(src, &s.name)))
                 .collect(),
+            symbol_variants: src.symbol_variants().into_iter().filter(|(name, _)| used.has(Res::Symbol, name)).collect(),
             patterns: src.patterns.iter().filter(|p| used.has(Res::Pattern, &p.name)).cloned().collect(),
             swatches: src.swatches_iter().filter(|w| used.carries(w)).cloned().collect(),
             graphic_styles: src.graphic_styles.iter().filter(|g| g.id != 0 && used.styles.contains(&g.id)).cloned().collect(),
@@ -1668,6 +1669,11 @@ impl Clipboard {
                     if let Some(name) = p.new_name(&def.name) {
                         if let Some(o) = options {
                             o.give(d, &name);
+                        }
+                        // Its base symbol is this document's own, while the document still has it.
+                        let of = |v: &&vectorcraft_doc::SymbolVariant| same_doc && d.symbols.iter().any(|s| s.name == v.of);
+                        if let Some(v) = self.symbol_variants.get(&def.name).filter(of) {
+                            d.set_symbol_variant(&name, Some(v));
                         }
                         added_symbols.insert(name);
                     }

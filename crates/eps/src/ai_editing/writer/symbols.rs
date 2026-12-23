@@ -19,6 +19,8 @@ pub(in crate::ai_editing) const SYMBOL_CHANGES: &str =
     "the changes of dynamic symbol instances are kept in dictionary entries of their own, which other apps leave out";
 pub(crate) const DYNAMIC_KEY: &str = "VectorCraftDynamicSymbol";
 pub(crate) const OVERRIDES_KEY: &str = "VectorCraftSymbolOverrides";
+/// What makes a symbol the base symbol's art with nested symbols replaced ([`vectorcraft_doc::SymbolVariant`]).
+pub(crate) const VARIANT_KEY: &str = "VectorCraftSymbolVariant";
 /// Version 1 declares that pattern matrices in this definition use its art coordinates.
 /// Foreign definitions without that declaration retain the reader's conservative fallback.
 pub(crate) const PATTERN_SPACE_KEY: &str = "VectorCraftSymbolPatternSpace";
@@ -109,31 +111,33 @@ impl OmissionFacts {
 
 /// Returns serialized changes within the reader's limit when their targets remain safe after import.
 fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omissions: &mut HashMap<*const Node, OmissionFacts>) -> Option<Vec<u8>> {
-    fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
-        n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
-    }
     #[cfg(test)]
     OVERRIDE_SERIALIZATIONS.with(|count| count.set(count.get() + 1));
     let json = serde_json::to_vec(overrides).ok()?;
-    if json.len() > MAX_OVERRIDES_BYTES {
-        return None;
+    (json.len() <= MAX_OVERRIDES_BYTES && paths_kept(art, overrides.iter().map(|o| o.path.as_slice()), omissions)).then_some(json)
+}
+
+/// Whether each of `paths` names the same object of `art` once the editing data is read back.
+fn paths_kept<'p>(art: &Node, paths: impl IntoIterator<Item = &'p [u32]>, omissions: &mut HashMap<*const Node, OmissionFacts>) -> bool {
+    fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
+        n.children().filter(|_| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }))
     }
-    for o in overrides {
+    for path in paths {
         if omissions.entry(std::ptr::from_ref(art)).or_insert_with(|| OmissionFacts::of(art)).root_collapses {
-            return None;
+            return false;
         }
         let mut n = art;
-        for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
+        for &i in path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
             let Some(kids) = group_kids(n) else { break };
             let Some(c) = kids.get(i as usize) else { break };
             let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
             if facts.first.is_some_and(|f| f <= i as usize) {
-                return None;
+                return false;
             }
             n = c;
         }
     }
-    Some(json)
+    true
 }
 
 impl Writer<'_> {
@@ -177,6 +181,17 @@ impl Writer<'_> {
                     self.instance_entries = Some((n.id, e));
                     true
                 }))
+    }
+
+    /// What makes symbol `name` a variant, as its dictionary keeps it; `None` for an ordinary symbol,
+    /// and when its replacements would name other objects of the base symbol's art once read back.
+    fn variant_kept(&mut self, name: &str) -> Option<Vec<u8>> {
+        let doc = self.symbol_doc;
+        let v = doc.symbol_variant(name)?;
+        let base = doc.symbols.iter().find(|s| s.name == v.of)?;
+        let json = serde_json::to_vec(&v).ok()?;
+        let kept = paths_kept(&base.art, v.swaps.iter().map(|s| s.path.as_slice()), &mut self.symbol_omissions);
+        (kept && json.len() <= MAX_OVERRIDES_BYTES).then_some(json)
     }
 
     /// Whether instance matrix `xf` places symbol `symbol`'s definition as the canvas draws the
@@ -374,6 +389,9 @@ impl Writer<'_> {
         let mut entries = format!("%_{registration} /Int (AI13PatternRegistrationType) ,\n");
         if sym.dynamic {
             let _ = writeln!(entries, "%_1 /Int ({DYNAMIC_KEY}) ,");
+        }
+        if let Some(json) = self.variant_kept(name) {
+            let _ = writeln!(entries, "%_{} /String ({VARIANT_KEY}) ,", ps::bytes(hex_encode(&json).as_bytes()));
         }
         // The canvas draws a symbol's art even when its root is hidden, so the root is written shown.
         let shown;

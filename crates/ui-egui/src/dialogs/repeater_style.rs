@@ -198,7 +198,7 @@ impl RepeaterStyle {
         Stack::new().show(ui, |ui, _| {
             source_grid(ui, self.drawing.0, &self.doc, sources, &mut self.selection);
             let choices: Vec<_> = std::iter::once(Entry::new(String::new(), tl!("Choose Symbol")))
-                .chain(self.doc.symbols.iter().map(|symbol| Entry::new(symbol.name.clone(), symbol.name.clone())))
+                .chain(self.doc.listed_symbols().map(|symbol| Entry::new(symbol.name.clone(), symbol.name.clone())))
                 .collect();
             let picked = Select::new(tl!("Symbol"), Bind::given(self.symbol.clone()), &choices).show(ui);
             if let Some(symbol) = picked.events.committed() {
@@ -255,22 +255,22 @@ fn repeated_art(doc: &Document, id: NodeId) -> Option<&[Arc<Node>]> {
     }
 }
 
-fn source_label(source: &Arc<Node>) -> Cow<'_, str> {
+fn source_label(doc: &Document, source: &Node) -> String {
     match &source.kind {
-        NodeKind::SymbolInstance { symbol, .. } => Cow::Borrowed(symbol.as_str()),
-        _ => Cow::Owned(source.name.clone().unwrap_or_else(|| tl!("Artwork").to_owned())),
+        NodeKind::SymbolInstance { symbol, .. } => doc.base_symbol(symbol).to_owned(),
+        _ => source.name.clone().unwrap_or_else(|| tl!("Artwork").to_owned()),
     }
 }
 
 fn source_grid(ui: &mut egui::Ui, uid: u64, doc: &Arc<Document>, sources: &[Arc<Node>], selection: &mut Selection<NodeId>) {
-    let source = keyed(sources, |source: &Arc<Node>| source.id).with_text(source_label);
+    let source = keyed(sources, |source: &Arc<Node>| source.id).with_text(|source| Cow::Owned(source_label(doc, source)));
     let by_id: std::collections::HashMap<_, _> = sources.iter().map(|source| (source.id, source)).collect();
     let _ = TileGrid::new(tl!("Sources")).select(SelectMode::Single).max_rows(2).selection(Bind::bound(selection)).show_items(
         ui,
         &source,
         &mut |node, _| {
             let Some(&art) = by_id.get(node) else { return Tile::new(String::new()) };
-            let name = source_label(art).into_owned();
+            let name = source_label(doc, art);
             let (doc, art) = (doc.clone(), art.clone());
             Tile::new(name).thumb(ThumbAspect::SQUARE, move |painter, rect| {
                 let ctx = painter.painter.ctx();

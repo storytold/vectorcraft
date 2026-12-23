@@ -1731,6 +1731,7 @@ fn clear_with(s: &mut Session, p: &Value, picks: &[PointPicks]) -> Result<Value>
                 d.retain_guides(sel, |g| !g.id.is_some_and(|id| gone.contains(&id)));
             }
             release_empty_clips(d, clipped);
+            super::brushsym::drop_unused_variants(d);
             if is_explicit {
                 sel.remove_all(ids.iter().copied());
                 sel.prune(d);

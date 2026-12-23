@@ -955,6 +955,12 @@ impl<'a> Reader<'a> {
         }
         if self.frames.len() == 1
             && let Some(head) = self.symbol.as_mut()
+            && let Some(bytes) = o.text(crate::ai_editing::VARIANT_KEY).and_then(|text| crate::ai_editing::hex_decode(&text))
+        {
+            head.variant = serde_json::from_slice(&bytes).ok();
+        }
+        if self.frames.len() == 1
+            && let Some(head) = self.symbol.as_mut()
             && o.nums(crate::ai_editing::PATTERN_SPACE_KEY).first().copied() == Some(1.0)
         {
             head.pattern_space = true;

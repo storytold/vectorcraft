@@ -410,12 +410,16 @@ fn refresh_after_edit(
     inline_resolved: Option<&cmd::inline::Resolved>,
     placed_backdrops: &HashSet<NodeId>,
 ) -> Result<(Option<cmd::inline::Resolved>, bool)> {
+    cmd::refresh_positional_masks(before, Arc::make_mut(doc));
+    // The variants of an edited symbol take its options before their instances go on the pixel grid,
+    // and its art as snapped before anything measures them.
+    cmd::refresh_symbol_variants(before, doc);
     let current = Arc::make_mut(doc);
-    cmd::refresh_positional_masks(before, current);
     // Pixel-aligned objects the edit changed go back on the pixel grid.
     let mut snapped = cmd::refresh_pixel_aligned(before, current);
     // Color masks of images whose own pixels the edit replaced are made for the new ones.
     cmd::refresh_color_masks(Some(before), current);
+    cmd::refresh_symbol_variants(before, doc);
     // Objects attached to a path follow it, and dimensions follow the art they measure.
     let mut bound_art = vec![];
     snapped |= refresh_path_attachments(before, before_sel, doc, selection, Some(&mut bound_art));
@@ -460,11 +464,14 @@ fn refresh_after_edit(
         Arc::make_mut(doc).prune_variable_bindings();
     }
     synced_art?;
+    // The steps above can change the art of any symbol.
+    cmd::refresh_symbol_variants(before, doc);
     let before_samples = doc.clone();
     refresh_repeater_dependents(doc, selection, &mut resolved, before, placed_backdrops, &mut wrap, None)?;
     // A connector that follows a new sample can be in a blend key.
     if !Arc::ptr_eq(&before_samples, doc) {
         snapped |= save_blend_matches(&before_samples, doc, &mut wrap)?;
+        cmd::refresh_symbol_variants(before, doc);
     }
     Ok((resolved, snapped))
 }

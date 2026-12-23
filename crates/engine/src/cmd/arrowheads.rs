@@ -107,7 +107,7 @@ fn heads_with_lobes(doc: &Document) -> Read {
     let mut d = doc.clone();
     let brushes = vectorcraft_brush::library(&d);
     let mut out = Read::default();
-    for (i, sym) in doc.symbols.iter().enumerate() {
+    for (i, sym) in doc.listed_symbols().enumerate() {
         if i >= MAX_HEADS {
             out.skipped.push((sym.name.clone(), format!("only the first {MAX_HEADS} symbols are read")));
             continue;

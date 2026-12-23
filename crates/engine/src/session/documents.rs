@@ -1041,6 +1041,7 @@ pub(super) fn refresh_repeaters(st: &mut DocState, inputs: cmd::repeater::Render
     if Arc::ptr_eq(&sampled, &st.doc) {
         return Ok(false);
     }
+    cmd::refresh_symbol_variants(&st.doc, &mut sampled);
     if let (Some(before), Some(after)) = (&st.doc.symbol_edit, &mut Arc::make_mut(&mut sampled).symbol_edit) {
         after.changed = before.changed;
     }
