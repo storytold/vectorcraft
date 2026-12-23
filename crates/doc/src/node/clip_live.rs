@@ -123,8 +123,10 @@ impl Node {
         shapes
     }
 
-    /// The shapes for [`Self::evaluated_clip`]. Type an envelope bends is measured by the box of its
-    /// glyphs, bent as they are.
+    /// The shapes for [`Self::evaluated_clip`]. Type in an envelope is measured by the box of its
+    /// glyphs, bent by the envelope, as an envelope's own box is. This crate has the box of the glyphs
+    /// and not their outlines ([`crate::live::set_type_ink`]), so the bent box can reach past the bent
+    /// glyphs.
     fn evaluate_clip(&self) -> Option<EvaluatedShapes> {
         let type_box = |n: &Node| {
             matches!(n.kind, NodeKind::Text(_)).then(|| match crate::live::envelope_content_geometry(&Arc::new(n.clone()), Affine::IDENTITY, false) {

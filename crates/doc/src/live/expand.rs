@@ -1094,11 +1094,15 @@ pub(crate) fn placement_counts_anchors() -> bool {
 }
 
 /// What a copy of `n` takes from the placement budget: its objects with those of its opacity masks,
-/// and the anchors of its paths where the budget counts them ([`placement_counts_anchors`]).
+/// and the anchors of its paths and Intertwine areas where the budget counts them
+/// ([`placement_counts_anchors`]).
 pub(crate) fn placement_size(n: &Node) -> usize {
     let mut anchors = 0usize;
     if placement_counts_anchors() {
-        n.walk(&mut |c| anchors = anchors.saturating_add(c.path_data().map_or(0, |p| p.anchor_count())));
+        n.walk(&mut |c| {
+            let path = c.path_data().map_or(0, |p| p.anchor_count());
+            anchors = anchors.saturating_add(path).saturating_add(crate::intertwine::area_anchors(c));
+        });
     }
     n.count_with_masks().saturating_add(anchors)
 }
@@ -1517,6 +1521,53 @@ mod tests {
                     assert!(mask.art.path_data() == want, "in a graph: {in_graph}");
                 });
                 assert_eq!(seen, 1);
+            }
+        }
+    }
+
+    /// A budget that counts anchors reserves, before anything is copied, the anchors of the paths an
+    /// expansion clips by: the areas of an Intertwine group and the boundary of a clipped Repeater.
+    #[test]
+    fn a_budget_that_counts_anchors_reserves_the_paths_that_clip() {
+        let rect = |side: f64| craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+        let circle = || craft_geom::shapes::ellipse(Rect::new(0.0, 0.0, 30.0, 30.0));
+        let path = |id, data: PathData| Arc::new(Node::path(NodeId(id), data, Appearance::default()));
+        let outline = |anchors: usize| {
+            let at = |i: usize| Point::new(50.0, 50.0) + Vec2::from_angle(i as f64 / anchors as f64 * std::f64::consts::TAU) * 50.0;
+            PathData::single(SubPath::polyline(&(0..anchors).map(at).collect::<Vec<_>>(), true))
+        };
+        let _budget = PlacementBudget::enter(usize::MAX, true);
+        let size = |art: Vec<Node>| art.iter().map(placement_size).sum::<usize>();
+
+        let mut raised = (*path(1, rect(10.0))).clone();
+        raised.extras_mut().intertwine = Some(Box::new(outline(300)));
+        raised.extras_mut().intertwine_tiers = vec![outline(200)];
+        let mut hidden = raised.clone();
+        hidden.visible = false;
+        assert_eq!(placement_size(&raised), 1 + 4 + 500, "a copy of a member holds its areas");
+        let reserved = Cell::new(0);
+        let charge = |cost| {
+            reserved.set(cost);
+            true
+        };
+        let art = crate::intertwine::expand_bounded(&[Arc::new(raised), Arc::new(hidden), path(2, rect(10.0))], charge, None).unwrap();
+        // Three members, and two copies in groups that clip to the areas.
+        assert_eq!(reserved.get(), 3 * 5 + 2 * (5 + 2) + 500);
+        assert_eq!(reserved.get(), size(art));
+
+        let compound = Node::new(NodeId(4), NodeKind::Compound { children: vec![path(5, rect(100.0)), path(6, circle())], rule: Default::default() });
+        for boundary in [path(4, rect(100.0)), Arc::new(compound)] {
+            for reshaped in [None, Some((outline(300), craft_geom::FillRule::NonZero))] {
+                let what = format!("a compound boundary: {}, reshaped: {}", boundary.children().is_some(), reshaped.is_some());
+                let mut repeater = crate::RepeatSpec::repeater(vec![path(3, rect(10.0))], boundary.clone());
+                let crate::RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
+                grid.clipped = true;
+                grid.boundary_distortion =
+                    reshaped.map(|reshaped| Box::new(crate::repeater::BoundaryDistortion { outline: Some(reshaped), effects: vec![] }));
+                reserved.set(0);
+                let art = repeater.expand_bounded(None, false, charge).unwrap();
+                assert!(!art.is_empty(), "{what}");
+                assert_eq!(reserved.get(), size(art), "{what}");
             }
         }
     }
