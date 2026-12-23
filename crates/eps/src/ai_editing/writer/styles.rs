@@ -1131,7 +1131,8 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
 /// Does `ap` hold a Free Distort that bends the whole outline (map `version` 0 or none) and draws
 /// another outline with `version` 1, which the reader gives every Free Distort: one onto corners
 /// that make no parallelogram, or any with a later effect that works from each anchor or segment,
-/// as only `version` 0 splits the outline into pieces?
+/// as only `version` 0 splits the outline into pieces? The effects of a fill or stroke that paints
+/// nothing don't count: its style text leaves it out ([`Writer::style_text`]).
 fn distorts_apart(ap: &Appearance) -> bool {
     let apart = |own: &[Effect]| {
         let mut split = false;
@@ -1144,7 +1145,7 @@ fn distorts_apart(ap: &Appearance) -> bool {
             _ => false,
         })
     };
-    apart(&[]) || ap.items.iter().any(|i| apart(i.effects()))
+    apart(&[]) || ap.items.iter().any(|i| !i.paint().is_none() && apart(i.effects()))
 }
 
 /// Whether every subpath of `bp` is closed (`Some(true)`), every subpath is open (`Some(false)`),

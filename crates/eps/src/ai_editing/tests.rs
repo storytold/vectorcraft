@@ -12055,6 +12055,33 @@ fn a_link_to_a_transform_or_free_distort_style_with_a_guide_is_kept_where_the_re
     }
 }
 
+/// A Free Distort to no parallelogram that bends the whole outline, on a fill of its own: a fill that
+/// paints nothing is left out of the style with its effect, so the style is written without a warning
+/// and a path linked to it keeps its link. On a fill that paints, the style warns.
+#[test]
+fn a_free_distort_on_a_fill_that_paints_nothing_warns_of_nothing() {
+    for (paint, warns) in [(Paint::None, false), (solid(Color::WHITE), true)] {
+        let bent = fx("distort.freeDistort", serde_json::json!({"corners": [[0.2, 0.0], [1.2, 0.3], [1.0, 1.0], [0.0, 1.0]]}));
+        let own = FillLayer { effects: vec![bent], ..FillLayer::new(paint) };
+        let ap = Appearance { items: vec![AppearanceItem::Fill(FillLayer::new(black_fill())), AppearanceItem::Fill(own)], ..Appearance::default() };
+        let mut doc = Document::new(200.0, 100.0);
+        let mut g = vectorcraft_doc::GraphicStyle::new("Two Fills", ap.clone());
+        g.id = 9;
+        *doc.graphic_styles = vec![g];
+        let mut n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 50.0)), ap);
+        n.extras_mut().graphic_style = Some(9);
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::PANEL_DISTORTS), warns, "{:?}", out.warnings);
+        assert_eq!(out.warnings.iter().any(|w| w == writer::STYLE_LINKS), warns, "{:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(back.graphic_styles.len(), 1);
+        let linked = back.layers[0].children().unwrap()[0].extras().graphic_style;
+        assert_eq!(linked, (!warns).then_some(back.graphic_styles[0].id));
+    }
+}
+
 /// Twist and Transform on an object that isn't linked to a graphic style are not written as a style
 /// of its own: the object reads back without live effects.
 #[test]
