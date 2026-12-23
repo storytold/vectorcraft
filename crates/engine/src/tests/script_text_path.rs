@@ -178,7 +178,7 @@ fn a_type_path_keeps_two_points() {
     refused(&mut s, &format!("{PATH} p.setEntirePath([[1, 2]]);"), "setEntirePath needs at least 2 points");
     refused(&mut s, &format!("{PATH} p.pathPoints.removeAll();"), "at least two anchors in each subpath");
     refused(&mut s, &format!("{PATH} p.pathPoints[2].remove(); p.pathPoints[1].remove();"), "at least two anchors in each subpath");
-    refused(&mut s, &format!("{PATH} p.pathPoints[0].anchor = [1e9, 0];"), "past the canvas");
+    refused(&mut s, &format!("{PATH} p.pathPoints[0].anchor = [1e9, 0];"), "outside the canvas");
 }
 
 #[test]
@@ -242,6 +242,9 @@ fn flattening_a_frame_keeps_its_gradient() {
     let paint = type_of(&s, id).type_path_paint;
     run(&mut s, &format!("{PATH} p.closed; p.setEntirePath([[10, 390], [130, 390], [130, 390], [10, 390]]);")).unwrap();
     boxed(&s, id, Rect::new(10.0, 10.0, 130.0, 10.0));
+    assert_eq!(type_of(&s, id).type_path_paint, paint);
+    run(&mut s, &format!("{PATH} p.width = 240;")).unwrap();
+    boxed(&s, id, Rect::new(10.0, 10.0, 250.0, 10.0));
     assert_eq!(type_of(&s, id).type_path_paint, paint);
 }
 
@@ -338,10 +341,7 @@ fn paint_goes_to_the_type_path_and_not_to_the_characters() {
     );
     assert_eq!(log(&mut s, &format!("{area} vc.log({state});")), [json!([true, true, 4, true, true, 2])]);
     let options = "[p.strokeCap, p.strokeJoin, p.strokeMiterLimit, p.strokeDashOffset, p.fillColor.red, p.strokeColor.red]";
-    assert_eq!(
-        log(&mut s, &format!("{area} vc.log({options});")),
-        [json!(["StrokeCap.ROUNDENDCAP", "StrokeJoin.BEVELENDJOIN", 7, 2, 255, 255])]
-    );
+    assert_eq!(log(&mut s, &format!("{area} vc.log({options});")), [json!(["StrokeCap.ROUNDENDCAP", "StrokeJoin.BEVELENDJOIN", 7, 2, 255, 255])]);
     let t = type_of(&s, id);
     let paint = t.type_path_paint.as_deref().unwrap();
     assert!(!paint.fill_paint().is_none() && !paint.stroke_paint().is_none());
@@ -350,7 +350,10 @@ fn paint_goes_to_the_type_path_and_not_to_the_characters() {
     assert_eq!((s.new_art().fill_paint(), s.new_art().stroke_paint()), (new_fill, new_stroke));
     // The box leaves the stroke out.
     reads(&mut s, &format!("{area} vc.log([p.width, p.height]);"), &[120.0, 90.0]);
-    no_step(&mut s, &format!("{area} p.filled = true; p.strokeWidth = 4; p.strokeDashes = [6, 3]; p.fillColor = p.fillColor; p.fillOverprint = true;"));
+    no_step(
+        &mut s,
+        &format!("{area} p.filled = true; p.strokeWidth = 4; p.strokeDashes = [6, 3]; p.fillColor = p.fillColor; p.fillOverprint = true;"),
+    );
     one_step(&mut s, &format!("{area} p.filled = false; p.stroked = false;"));
     assert_eq!(log(&mut s, &format!("{area} vc.log([p.filled, p.stroked]);")), [json!([false, false])]);
     refused(&mut s, &format!("{area} p.fillOverprint = false; p.fillOverprint = true;"), "no fill to overprint");

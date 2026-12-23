@@ -1796,12 +1796,13 @@ pub(crate) fn replace_on_path(t: &mut TextObject, path: &craft_geom::PathData) -
 }
 
 /// Recover an axis-aligned affine only when it maps every anchor and handle of a type path. A side
-/// with no length keeps its scale.
+/// with no length takes the other side's scale, so a gradient fitted to a line stays fitted.
 fn area_frame_affine(old: &craft_geom::PathData, new: &craft_geom::PathData) -> Option<Affine> {
     let (a, b) = (old.bounds()?, new.bounds()?);
-    let scale = |old: f64, new: f64| if old <= 1e-9 { 1.0 } else { new / old };
+    let scale = |old: f64, new: f64| (old > 1e-9).then(|| new / old);
+    let (sx, sy) = (scale(a.width(), b.width()), scale(a.height(), b.height()));
     let xf = Affine::translate(b.origin().to_vec2())
-        * Affine::scale_non_uniform(scale(a.width(), b.width()), scale(a.height(), b.height()))
+        * Affine::scale_non_uniform(sx.or(sy).unwrap_or(1.0), sy.or(sx).unwrap_or(1.0))
         * Affine::translate(-a.origin().to_vec2());
     let mapped = old.transformed(xf);
     let left: Vec<_> = mapped.anchors().collect();

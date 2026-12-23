@@ -1222,9 +1222,10 @@ fn same_outline(a: &PathData, b: &PathData) -> bool {
         && a.subpaths.iter().zip(&b.subpaths).all(|(a, b)| {
             a.closed == b.closed
                 && a.anchors.len() == b.anchors.len()
-                && a.anchors.iter().zip(&b.anchors).all(|(a, b)| {
-                    a.kind == b.kind && a.p.distance(b.p) < 1e-9 && a.h_in.distance(b.h_in) < 1e-9 && a.h_out.distance(b.h_out) < 1e-9
-                })
+                && a.anchors
+                    .iter()
+                    .zip(&b.anchors)
+                    .all(|(a, b)| a.kind == b.kind && a.p.distance(b.p) < 1e-9 && a.h_in.distance(b.h_in) < 1e-9 && a.h_out.distance(b.h_out) < 1e-9)
         })
 }
 

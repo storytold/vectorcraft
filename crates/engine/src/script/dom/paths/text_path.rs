@@ -31,8 +31,8 @@ use vectorcraft_doc::Node;
 use vectorcraft_js::{Data, HostError, HostMember, MemberInfo, host_ref};
 
 use super::super::{
-    Answer, Coords, Described, Frame, Host, Item, Link, MAX_SIZE, STALE_ITEM, arg, class_text, coordinate, frame, get, handle_of, later, named, node_of,
-    num, number, pair, point, point_get, point_method, point_property, property, returns, typed, with_doc,
+    Answer, Coords, Described, Frame, Host, Item, Link, MAX_SIZE, STALE_ITEM, arg, class_text, coordinate, frame, get, handle_of, later, named,
+    node_of, num, number, pair, point, point_get, point_method, point_property, property, returns, typed, with_doc,
 };
 use super::{edit_points_keeping, node_arc, path_class, read_path};
 use crate::{DocState, NodeId, NodeKind};
@@ -100,7 +100,8 @@ pub(super) fn refuse_point_selection(h: &Host, item: Item) -> Result<(), HostErr
 fn frame_text_path(h: &Host, a: &[Data]) -> Answer {
     let item = super::super::text::this_frame(h, a)?;
     with_doc(h, item.doc, |_, st| {
-        let point_type = st.doc.node(item.id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Point)));
+        let point_type =
+            st.doc.node(item.id).is_some_and(|n| matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, vectorcraft_doc::TextKind::Point)));
         if point_type {
             return Err(HostError::Error(NO_TEXT_PATH.into()));
         }
@@ -262,8 +263,7 @@ pub(super) fn members(l: &Link) -> Vec<Described> {
         ("height", property(l, tp_height, tp_set_height), typed("number")),
     ]);
     m.extend(super::paint_members(l));
-    let missing =
-        ["blendingMode", "clipping", "evenodd", "guides", "note", "opacity", "polarity", "resolution", "selectedPathPoints"].into_iter();
+    let missing = ["blendingMode", "clipping", "evenodd", "guides", "note", "opacity", "polarity", "resolution", "selectedPathPoints"].into_iter();
     m.extend(missing.map(|n| later(l, "TextPath", n)));
     m
 }
