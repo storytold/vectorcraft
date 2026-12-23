@@ -427,7 +427,11 @@ pub(crate) fn rows(ui: &mut Ui, fields: &mut Map<String, Value>, mut menu: Optio
             for (i, row) in rows.iter_mut().enumerate() {
                 let raster = row["format"].as_str().and_then(fileio::format).is_none_or(|f| f.raster);
                 let scale = row["scale"].as_str().unwrap_or("1x").to_string();
-                let typed = ComboBox::new(tl!("Scale"), Bind::given(scale.clone()), &sizes).id_salt(("efs-scale", i)).enabled(raster).show(ui);
+                let typed = ComboBox::new(tl!("Scale"), Bind::given(scale.clone()), &sizes)
+                    .tooltip(tl!("A factor (2x), a width (512w), a height (512h) or a resolution (300ppi)"))
+                    .id_salt(("efs-scale", i))
+                    .enabled(raster)
+                    .show(ui);
                 if let Some(s) = typed.edit.events.committed().filter(|s| **s != scale) {
                     // The suffix follows the size while it is the automatic one.
                     let auto = |text: &str| ScreenSize::parse(text).map(ScreenSize::suffix);
@@ -774,6 +778,17 @@ mod tests {
         answer_picker(&mut panel, picker, Some("#204060"), true);
         expected["gif"]["matte"] = json!("#204060");
         assert_eq!(fields_of_screens(&panel)["settings"], expected);
+    }
+
+    /// The Scale of a format row sets the resolution, so Format Settings has no Resolution row beside it.
+    #[test]
+    fn format_settings_have_no_resolution_row() {
+        let mut panel = export_panel();
+        for format in ["png", "jpg", "tiff"] {
+            show_settings(&mut panel, format, &[]);
+            assert!(panel.shows_role("Anti-aliasing:", Role::COMBO_BOX), "{format}: its raster options show");
+            assert!(!panel.shows_role("Resolution:", Role::COMBO_BOX), "{format}");
+        }
     }
 
     /// Either word for no color shows as the row's own word for it, without a swatch.

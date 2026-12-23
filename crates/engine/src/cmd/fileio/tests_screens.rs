@@ -1517,6 +1517,28 @@ fn a_row_option_only_another_format_reads_gets_a_note() {
     assert_eq!(unused(&r), ["`formats[0].separateArtboards` was not used: VectorCraft files don't read it"], "{r}");
 }
 
+/// A resolution or size in a format's settings changes no file, and the reply says so. The same
+/// resolution in a row sets the file's size and is stored in it.
+#[test]
+fn a_resolution_is_used_in_a_row_and_noted_in_a_formats_settings() {
+    let mut s = session(1);
+    let plain = files(&export(&mut s, json!({"formats": [{"format": "png"}]})));
+    let r = export(&mut s, json!({"formats": [{"format": "png"}], "settings": {"png": {"ppi": 300, "scale": null}, "svg": {"width": 512}}}));
+    assert_eq!(
+        unused(&r),
+        ["`settings.png.ppi` was not used: only a row of `formats` sets it", "`settings.svg.width` was not used: only a row of `formats` sets it"],
+        "{r}"
+    );
+    assert_eq!(files(&r), plain);
+
+    let r = export(&mut s, json!({"formats": [{"format": "png", "scale": "300ppi"}]}));
+    assert!(unused(&r).is_empty(), "{r}");
+    let png = &files(&r)[0].1;
+    assert_eq!(size(png), (167, 125), "the 40 × 30 pt artboard at 300 ppi");
+    let (x, y) = super::ppi::resolution(png).expect("the resolution is stored");
+    assert!((x - 300.0).abs() < 0.1 && (y - 300.0).abs() < 0.1, "{x} × {y}");
+}
+
 /// The Asset Export panel's export notes the options of its request, not those of the settings
 /// the document remembers.
 #[test]
