@@ -6356,6 +6356,14 @@ fn legacy_horizontal_blocks_join_the_kumi_blocks_they_touch() {
     assert_eq!(runs, [run("1234", true), run(" ", false), run("56789", true), run("B", false)]);
     let (_, runs) = mixed_directions("0 TV\n(7 ) Tx\n1 TV\n1 Ty\n(12345678) Tx\n0 Ty", "B", false);
     assert_eq!(runs, [run("7", true), run(" ", false), run("12345678", true), run("B", false)]);
+    // Horizontal type whose only vertical characters are a Kumi block is a line, not a column, while
+    // a Kumi block of vertical type can be a paragraph by itself.
+    let (line, runs) = mixed_directions("0 TV\n(Body) Tx\n1 TV\n1 Ty", "12", true);
+    assert!(!line.vertical);
+    assert_eq!(runs, [run("Body", false), run("12", true)]);
+    let (alone, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n(1) Tx\n1 TV\n(\\r) Tx\n1 Ty", "1998", false);
+    assert!(alone.vertical);
+    assert_eq!(runs, [run("A", false), run("1", true), run("\n", false), run("1998", true)]);
     let (recorded, runs) = mixed_directions("1 TV\n(A) Tx\n0 TV\n1 TY\n(eleven char) Tx\n0 TY\n1 TV", "B", false);
     assert!(recorded.vertical);
     assert_eq!(runs, [run("A", false), run("eleven char", true), run("B", false)]);
