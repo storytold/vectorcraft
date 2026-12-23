@@ -1111,7 +1111,7 @@ fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands
 /// for it, in place of the look's own where the object has them.
-fn take_attributes(look: &mut Node, object: &Node) {
+pub(super) fn take_attributes(look: &mut Node, object: &Node) {
     if let Some(a) = object.extras().attrs.as_deref().cloned() {
         look.edit_attrs(|l| {
             if a.show_center.is_some() {
@@ -1910,6 +1910,16 @@ pub(crate) fn parse_art_style(section: &[u8], name: &str) -> Option<ParsedStyle>
 /// other style.
 pub(crate) fn parsed_type_color(parsed: &ParsedStyle) -> Option<&Paint> {
     parsed.style.simple_color.as_ref().map(|(paint, _)| paint)
+}
+
+/// The name of the pattern type takes from art style `parsed` when a character's fill or stroke
+/// names it (key 5 of its paint, `ate`): a style of one paint whose paint is a pattern placed by a
+/// matrix that can be inverted ([`crate::import::ai::style::ArtStyle::simple_pattern`],
+/// [`style_pattern`]). `None` for any other style.
+pub(crate) fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
+    let crate::import::ai::style::StyleItem::Pattern { name, matrix, .. } = parsed.style.simple_pattern.as_ref()? else { return None };
+    let xf = paint::affine(matrix.as_ref()?)?;
+    (xf.determinant().abs() >= 1e-12).then_some(name.as_str())
 }
 
 /// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with a

@@ -180,7 +180,7 @@ pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legac
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::array_slots;
-pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, read_parsed_style, read_style_list};
+pub(crate) use ops::{ParsedStyle, parse_art_style, parsed_moves_with, parsed_type_color, parsed_type_pattern, read_parsed_style, read_style_list};
 #[cfg(test)]
 pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
@@ -592,8 +592,9 @@ struct Reader<'a> {
     raster: Option<Raster>,
     /// An image was dropped or replaced before it finished.
     images_incomplete: bool,
-    /// The samples of the image being read are on `%_` lines (`%_%%BeginData`): it is the copy of
-    /// a styled object there, as the other objects on those lines are.
+    /// The samples of the image being read are on `%_` lines (`%_%%BeginData`, or hex digits up to
+    /// `%_%AI5_EndRaster`): it is the copy of a styled object there, as the other objects on those
+    /// lines are.
     image_hidden: bool,
     /// The file `XG` names for the image after it (`XF`), until an image is read.
     image_link: Option<String>,
@@ -784,10 +785,21 @@ struct Reader<'a> {
     painted_frame: Option<(Node, bool)>,
     /// [`Self::painted_frame`] of each text object, by its slot's id.
     painted_frames: HashMap<NodeId, (Node, bool)>,
+    /// The transparency (opacity, blending mode, isolation and knockout shape) that each text object of
+    /// `painted_frames` had before it took on its groups' ([`Self::ungrouped_type`]), by its slot's id.
+    ungrouped_looks: HashMap<NodeId, (f32, BlendMode, bool, bool)>,
     /// [`Structure::slot_frames`].
     slot_frames: HashMap<NodeId, Option<BezPath>>,
     /// [`Structure::type_clips`].
     type_clips: HashMap<NodeId, NodeId>,
+    /// The groups (`u` … `U`) whose only object is a text object, or another such group.
+    type_groups: HashSet<NodeId>,
+    /// The groups whose type took their place, each with that type's slot id
+    /// ([`Self::ungrouped_type`]).
+    ungrouped: HashMap<NodeId, NodeId>,
+    /// The joined objects (groups and type) that were individually hidden before their visibility
+    /// was combined, by the type's slot id ([`Self::ungrouped_type`]).
+    ungrouped_hidden: HashMap<NodeId, Vec<NodeId>>,
     /// Groups made around one legacy text slot with its own state.
     legacy_slot_groups: HashSet<NodeId>,
     /// Groups replaced by their clipping text slots, for remapping XML ids in one pass.
@@ -1057,8 +1069,12 @@ impl<'a> Reader<'a> {
             slot_names: HashMap::new(),
             painted_frame: None,
             painted_frames: HashMap::new(),
+            ungrouped_looks: HashMap::new(),
             slot_frames: HashMap::new(),
             type_clips: HashMap::new(),
+            type_groups: HashSet::new(),
+            ungrouped: HashMap::new(),
+            ungrouped_hidden: HashMap::new(),
             legacy_slot_groups: HashSet::new(),
             legacy_slot_ids: HashMap::new(),
             legacy_left_out: HashSet::new(),
