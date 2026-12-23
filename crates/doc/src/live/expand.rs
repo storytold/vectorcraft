@@ -1182,6 +1182,27 @@ pub fn with_distorted_repeater_work<T>(left: &mut usize, left_out: fn(&Node) -> 
     (!work.refused).then_some(out)
 }
 
+/// What the running [`with_distorted_repeater_work`] had left when this was made ([`Self::now`]), for
+/// an evaluation that expands distorted Repeaters only to read their shapes. The Repeaters that stay
+/// live in its art are charged when that art is evaluated.
+#[derive(Clone, Copy)]
+pub struct RepeaterCharges(Option<usize>);
+
+impl RepeaterCharges {
+    pub fn now() -> Self {
+        Self(REPEATER_WORK.get().map(|work| work.left))
+    }
+
+    /// Take back what was charged since. A run that has refused a Repeater keeps its charges.
+    pub fn take_back(self) {
+        if let Some(left) = self.0
+            && let Some(work) = REPEATER_WORK.get().filter(|work| !work.refused)
+        {
+            REPEATER_WORK.set(Some(RepeaterWork { left, ..work }));
+        }
+    }
+}
+
 /// Reserve the nodes a live-expansion hook will generate before it allocates them.
 /// The estimate runs only during bounded placement.
 pub fn reserve_placement_work(count: impl FnOnce() -> usize) -> bool {

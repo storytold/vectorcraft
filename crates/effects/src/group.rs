@@ -22,6 +22,7 @@ use craft_geom::{FillRule, PathData, Rect};
 use craft_pathops::{self as po, PathfinderOp};
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
+use vectorcraft_doc::live::RepeaterCharges;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, ShapeMode, StrokeLayer};
 
 use crate::reshape::SymbolNodes;
@@ -423,6 +424,7 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
     if !n.is_compound_shape() {
         return None;
     }
+    let charges = RepeaterCharges::now();
     let mut all: Vec<Node> = vec![];
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
@@ -434,6 +436,8 @@ fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<Outline
         }
     }
     if nodes.spent() || !within_budget(&all) {
+        // The caller takes the members as they are, or evaluates them again.
+        charges.take_back();
         return None;
     }
     if all.is_empty() {
@@ -579,7 +583,10 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         return None;
     }
     let source: &[Arc<Node>] = group.children()?;
+    let charges = RepeaterCharges::now();
     let past_budget = || {
+        // The live objects among the children stay live.
+        charges.take_back();
         crate::note_incomplete_effect();
         Some(source.to_vec())
     };
@@ -625,9 +632,12 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
     for e in group.appearance.effects.iter().filter(|e| e.visible) {
         if e.id == crate::trap::TRAP {
             let (mut lv, nodes) = (vec![], SymbolNodes::default());
+            // The live objects among the members stay live under the traps.
+            let charges = RepeaterCharges::now();
             for c in &stack {
                 leaves(doc, c, hook, &nodes, &mut lv);
             }
+            charges.take_back();
             if nodes.spent() || !within_budget(&lv) {
                 return past_budget();
             }
@@ -1089,7 +1099,10 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
         // that clip group. Such groups among the members are measured as their clip groups.
         let wrapped = n.clips() && crate::reshape::painted_clip_inner(&m).is_some();
+        // Members that are still live here (under traps, or past a Pathfinder's budget) stay live.
+        let charges = RepeaterCharges::now();
         let (shapes, bounds) = (member_shapes(doc, &m), crate::reshape::clip_bounds(&m));
+        charges.take_back();
         let art =
             |items: &[AppearanceItem]| -> Vec<Arc<Node>> { items.iter().filter_map(|i| item_art(n.id, i, &shapes, bounds)).map(Arc::new).collect() };
         let (below, above) = m.appearance.split_contents();

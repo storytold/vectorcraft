@@ -1971,6 +1971,75 @@ fn a_distorted_repeater_costs_the_same_under_a_group_effect() {
     assert!(grouped > 0 && grouped <= alone, "{grouped} in the group, {alone} on its own");
 }
 
+/// Object 900: a group of distorted Repeater 901 and, when `past_budget`, squares on top of each
+/// other that make more overlapping pairs than a Pathfinder operation takes in.
+fn repeater_group(past_budget: bool) -> Node {
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+    let squares = if past_budget { 200 } else { 0 };
+    assert!(squares == 0 || squares * (squares - 1) / 2 > crate::group::PATHFINDER_MAX_OVERLAPS as u64);
+    Node::group(NodeId(900), std::iter::once(Arc::new(distorted_repeater(901))).chain((0..squares).map(|i| square(1000 + i))).collect())
+}
+
+/// `n` with `effects` after its own.
+fn with_effects(mut n: Node, effects: &[(&str, serde_json::Value)]) -> Node {
+    n.appearance.effects.extend(effects.iter().map(|(id, params)| fx(id, params.clone())));
+    n
+}
+
+fn compound_shape(mut n: Node) -> Node {
+    n.extras_mut().compound_shape = true;
+    n
+}
+
+/// A distorted Repeater that a Pathfinder operation reads and leaves live, under a Trap effect or in
+/// art past the operation's budget, is charged once: an export with room for the Repeater alone
+/// bakes it there too, also when the group's own fill reads its shapes.
+#[test]
+fn a_repeater_that_a_pathfinder_leaves_live_is_charged_once() {
+    let trap = ("pathfinder.trap", json!({}));
+    let add = ("pathfinder.add", json!({}));
+    let nested = Node::group(NodeId(900), vec![Arc::new(Node { id: NodeId(890), ..compound_shape(repeater_group(true)) })]);
+    let cases = [
+        ("a Trap group", with_effects(repeater_group(false), &[trap])),
+        ("a Pathfinder group past its budget", with_effects(repeater_group(true), std::slice::from_ref(&add))),
+        ("a compound shape past its budget", compound_shape(repeater_group(true))),
+        ("a Pathfinder group of a compound shape past its budget", with_effects(nested, &[add])),
+    ];
+    let d = Document::new(400.0, 400.0);
+    let alone = repeater_cost(&d, &distorted_repeater(901));
+    for (what, n) in cases {
+        for filled in [false, true] {
+            let mut n = n.clone();
+            if filled {
+                n.appearance.set_fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+            }
+            let cost = repeater_cost(&d, &n);
+            assert!(cost > 0 && cost <= alone, "{what}, filled {filled}: {cost}, {alone} on its own");
+            let out = with_repeater_allowance(alone, || bake(&doc_with(n), None)).unwrap();
+            let n = out.node(NodeId(900)).unwrap();
+            assert!(!holds_live(n), "{what}, filled {filled}: the Repeater is baked");
+            assert!(n.appearance.effects.is_empty() && !n.is_compound_shape(), "{what}, filled {filled}");
+        }
+    }
+}
+
+/// A distorted Repeater that a group's evaluation expands a second time, after a Pathfinder operation
+/// left it live, takes no more of the allowance than one that is expanded once.
+#[test]
+fn a_repeater_expanded_twice_in_one_evaluation_is_charged_once() {
+    let d = Document::new(400.0, 400.0);
+    let trap = ("pathfinder.trap", json!({}));
+    let add = ("pathfinder.add", json!({}));
+    let moved = ("distort.transform", json!({"moveV": 5}));
+    let cost = |n: Node| repeater_cost(&d, &n);
+    let once = cost(with_effects(repeater_group(false), std::slice::from_ref(&add)));
+    assert!(once > 0);
+    assert_eq!(cost(with_effects(repeater_group(false), &[trap, add])), once, "Trap, then Add");
+    let once = cost(with_effects(repeater_group(false), std::slice::from_ref(&moved)));
+    assert!(once > 0);
+    assert_eq!(cost(with_effects(compound_shape(repeater_group(true)), &[moved])), once, "a compound shape past its budget");
+}
+
 /// A group that keeps its effect leaves the allowance to the Repeaters after it, and one of its
 /// Repeaters that would fit alone stays live with the other.
 #[test]

@@ -549,8 +549,9 @@ fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
 /// `evaluate`, which gives the art of `n` with live objects in it expanded, run with the distorted
 /// Repeaters it expands charged to [`REPEATER_LEFT`]. `Err` when they do not fit there; `n` is then
 /// for [`bake_around_repeaters`], and a writer finds the Repeater in it
-/// ([`holds_distorted_repeater`]). Nothing is charged for an `n` in which a writer finds none, or
-/// when `evaluate` gives no art.
+/// ([`holds_distorted_repeater`]). Nothing is charged for an `n` in which a writer finds none, when
+/// `evaluate` gives no art, or for a Repeater that a Pathfinder effect leaves live in that art
+/// ([`vectorcraft_doc::live::RepeaterCharges`]): it is charged when the art is baked.
 fn with_repeaters_charged(d: &Document, n: &Node, evaluate: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, RepeaterRefused> {
     let shown = WrittenArt { hidden: false, clear: false, masks: false, nested: true };
     if IN_REPEATER.with(|c| c.get()) || UNWRITTEN.with(|c| c.get()) || !holds_distorted_repeater(d, n, shown) {
