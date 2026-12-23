@@ -5710,7 +5710,7 @@ through `$`:
   stop's `color` takes a solid color or a `SpotColor`, which links the stop to the spot at its `tint`. The stops of a
   freeform gradient can be read and not changed. A `GradientStop` object follows its stop through changes made with
   these objects and throws `Stale GradientStop` after any other change to the gradient's stops, except to the color a stop takes from its
-  spot. A spot's `colorType` reads
+  spot (a spot that is recolored and then removed, with the gradient's stops not used in between, leaves them stale too). A spot's `colorType` reads
   and takes only `ColorModel.SPOT` (`ColorModel.REGISTRATION` for Registration), a gray spot's `spotKind` is
   `SpotColorKind.SPOTCMYK`, and `getInternalColor()` gives the
   components on the color classes' scales. `symbols.add` leaves the source art as it is, and removing a symbol turns

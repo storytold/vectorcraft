@@ -286,10 +286,11 @@ impl Table {
     /// The ids of the stops of the Gradient of slot `slot`, which are `stops` now. Stops that
     /// differ from the ones last read or kept get new ids, so that objects for the old ones are
     /// stale. The color and link of a stop linked to a swatch follow that swatch, so they may
-    /// differ.
+    /// differ; a stop that lost its link keeps its color.
     pub(super) fn stop_ids(&mut self, slot: usize, stops: &[GradientStop]) -> Vec<u64> {
         let same = |a: &GradientStop, b: &GradientStop| {
-            a == b || (a.swatch.is_some() && (a.offset, a.opacity, a.midpoint) == (b.offset, b.opacity, b.midpoint))
+            let follows = || if b.swatch.is_some() { a.tint == b.tint } else { a.color == b.color };
+            a == b || (a.swatch.is_some() && (a.offset, a.opacity, a.midpoint) == (b.offset, b.opacity, b.midpoint) && follows())
         };
         if let Some((seen, ids)) = self.stops.get_mut(&slot)
             && seen.len() == stops.len()

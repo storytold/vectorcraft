@@ -296,6 +296,43 @@ fn a_gradient_stop_goes_stale_when_other_code_changes_the_stops() {
 }
 
 #[test]
+fn a_linked_gradient_stop_goes_stale_when_an_unlinked_one_replaces_it() {
+    let (mut s, _) = doc();
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#204080", "spot": true})).unwrap();
+    let stops = |first: Value| json!({"kind": "linear", "stops": [first, {"offset": 1, "color": "#000000"}]});
+    s.execute("swatch.new", &json!({"name": "Duo", "gradient": stops(json!({"offset": 0, "swatch": "Ink"}))})).unwrap();
+    let ramp = json!({"gradient": stops(json!({"offset": 0, "color": "#ffffff"}))});
+    let source = format!(
+        "var g = app.activeDocument.gradients.getByName('Duo'), a = g.gradientStops[0]; vc.log(a.rampPoint);\
+         vc.run('swatch.edit', {{name: 'Duo', paint: {ramp}}}); try {{ a.rampPoint = 10; }} catch (e) {{ vc.log(e.message); }}\
+         vc.log(g.gradientStops[0].rampPoint);"
+    );
+    assert_eq!(log(&mut s, &source), vec![json!(0), json!("Stale GradientStop"), json!(0)]);
+}
+
+/// The stops that scripts read from a freeform gradient's points are the ones a path is painted
+/// with, also when the swatch was given no stops or others.
+#[test]
+fn a_freeform_gradient_paints_a_path_with_the_colors_of_its_points() {
+    let points = json!({"points": [{"at": [20, 20], "color": "#ff0000"}, {"at": [80, 80], "color": "#0000ff"}]});
+    let others = json!([{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]);
+    for gradient in [json!({"kind": "freeform", "freeform": points}), json!({"kind": "freeform", "freeform": points, "stops": others})] {
+        let (mut s, a) = doc();
+        s.execute("swatch.new", &json!({"name": "Cloud", "gradient": gradient})).unwrap();
+        run(
+            &mut s,
+            "var d = app.activeDocument, c = new GradientColor(); c.gradient = d.gradients.getByName('Cloud'); d.pathItems[0].fillColor = c;",
+        )
+        .unwrap();
+        let Some(vectorcraft_color::Paint::Gradient(g)) = s.active().unwrap().doc.node(a).map(|n| n.appearance.fill_paint()) else {
+            panic!("the path has a gradient fill")
+        };
+        let colors: Vec<[f32; 3]> = g.gradient.stops.iter().map(|s| s.color.to_rgb()).collect();
+        assert_eq!(colors, [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], "{gradient}");
+    }
+}
+
+#[test]
 fn bad_gradient_values_throw_and_change_nothing() {
     let (mut s, _) = doc();
     dawn(&mut s);
