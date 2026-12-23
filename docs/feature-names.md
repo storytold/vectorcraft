@@ -41,6 +41,24 @@ overrides this with perpendicular bending.
 - **Decision:** keep the name. It describes what the option does in ordinary words, and no conflict was found.
   The direct register searches above remain open.
 
+## Bend Segments Most Near the Pointer
+
+Selection & Anchor Display › Selection preference (`reshapeBendsNearPointer`): dragging a curved segment moves the handle
+nearer the pointer more than the other one.
+
+- **Date:** 2026-12-22.
+- **Owner's trademark list:** Adobe Trademark List for General Distribution (as of May 21, 2026,
+  <https://www.adobe.com/cc-shared/assets/pdf/legal/documents/adobe-trademark-database-external.pdf>): no mark
+  contains the word "Bend", "Segment", "Near" or "Pointer".
+- **Registers:** a web search for "Bend Segment" and "Bend Segments" as trademarks found only marks sharing the word
+  "bend" (BEND3D, BENDWORKS, BENDTERM), none for vector editing. The USPTO, TMview, EUIPO and WIPO registers were not
+  searched directly: that is still open.
+- **Descriptive use by unrelated products:** Sketch's vector editing help describes dragging a segment to bend it
+  (<https://www.sketch.com/docs/vector-editing/>), Figma's has a Bend tool for a vector's curves
+  (<https://help.figma.com/hc/en-us/articles/360039957634>), and SketchUp LayOut's describes bending lines and shapes
+  (<https://help.sketchup.com/en/layout/bending-lines-and-shapes-paths-and-points>).
+- **Decision:** keep the name. It describes what the option does in ordinary words, and no conflict was found.
+
 ## Save Changes to File Automatically
 
 File Handling › Saving preference (`saveToFileAutomatically`, with `saveToFileInterval`): the desktop app saves the

@@ -1,3 +1,4 @@
+use super::super::path::SegmentBend;
 use super::common::{MAX_INPUT, path_kind, path_mut, point_entry, usize_opt, usize_req, with_anchor_path, within_input_bound};
 use super::{
     Anchor, BTreeSet, Beside, Color, Document, EngineError, Node, NodeId, NodeKind, Paint, PathData, Point, Result, Selection, Session, Value, Vec2,
@@ -430,19 +431,11 @@ pub(super) fn reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     if !(dv.x.is_finite() && dv.y.is_finite() && dv.hypot() < MAX_INPUT) {
         return Err(bad(C, "invalid delta"));
     }
-    let perpendicular = switch_or(p, "perpendicular", false, C)?;
-    let keep_angles = crate::cmd::path::keeps_handle_angles(s, p, C)?;
+    let bend = SegmentBend::from_params(s, p, C)?;
     s.edit("Reshape", |d, _| {
         with_anchor_path(d, id, |path| {
             let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
-            let bent = if perpendicular {
-                sp.bend_segment_perpendicular(seg, t, dv)
-            } else if keep_angles {
-                sp.bend_segment_keeping_angles(seg, t, dv)
-            } else {
-                sp.bend_segment(seg, t, dv)
-            };
-            if !bent {
+            if !bend.apply(sp, seg, t, dv) {
                 return Err(EngineError::Other("no such segment".into()));
             }
             Ok(())
