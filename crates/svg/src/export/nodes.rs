@@ -1883,8 +1883,12 @@ impl Writer<'_> {
                     // as the canvas draws it, instead of one `<use>` transform. The scale counts the
                     // transforms of the instances it sits in. The placed art of all such instances in
                     // the export holds at most `MAX_SYMBOL_NODES` objects: an instance that would take
-                    // it past that is left out, as the canvas leaves it out.
+                    // it past that is left out, as the canvas leaves it out. One left out for its text
+                    // is not placed and takes nothing from that number.
                     if let Some(map) = doc.symbol_slice_map(symbol, self.xf * *xf).filter(|_| !inline) {
+                        if !self.symbol_copy_fits() {
+                            break 'instance_art;
+                        }
                         let stained = vectorcraft_brush::instance_art(&sym.art, n);
                         let most = map.most_placed(&stained, doc);
                         let Some(art) = vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, most, || {
@@ -1993,6 +1997,29 @@ impl Writer<'_> {
         self.defs.len() + self.images.made + self.class_text
     }
 
+    /// Whether the copies of symbol art are still below [`MAX_SYMBOL_TEXT`].
+    fn symbol_text_left(&self) -> bool {
+        #[cfg(test)]
+        let limit = SYMBOL_TEXT_LIMIT.get();
+        #[cfg(not(test))]
+        let limit = MAX_SYMBOL_TEXT;
+        self.symbol_text.saturating_add(self.symbol_objects) < limit
+    }
+
+    /// Whether [`Self::start_symbol_copy`] starts another copy. If not, the export warns, but not for
+    /// a knockout shape: its element gave the warning, unless it left the instance out for the number
+    /// of its objects ([`Self::symbol_nodes`]).
+    fn symbol_copy_fits(&mut self) -> bool {
+        if let Some(left) = self.masks.copies_again {
+            return left > 0;
+        }
+        let fits = self.symbol_text_left();
+        if !fits {
+            self.warn(SYMBOL_TEXT);
+        }
+        fits
+    }
+
     /// Starts a copy of `art`, a symbol's art that is written again for an instance. `None`, with a
     /// warning, once the copies have reached [`MAX_SYMBOL_TEXT`]: the instance is then left out.
     /// A knockout shape holds the copies its element holds ([`MaskLog::copies_again`]) instead:
@@ -2000,21 +2027,11 @@ impl Writer<'_> {
     /// the art counts as a byte besides the text it writes, as hidden ones write none. What knockout
     /// shapes will repeat counts when it is first written.
     fn start_symbol_copy(&mut self, art: &Node) -> Option<SymbolCopy> {
-        #[cfg(test)]
-        let limit = SYMBOL_TEXT_LIMIT.get();
-        #[cfg(not(test))]
-        let limit = MAX_SYMBOL_TEXT;
-        let fits = match &mut self.masks.copies_again {
-            Some(0) => false,
-            Some(left) => {
-                *left -= 1;
-                true
-            }
-            None => self.symbol_text.saturating_add(self.symbol_objects) < limit,
-        };
-        if !fits {
-            self.warn(SYMBOL_TEXT);
+        if !self.symbol_copy_fits() {
             return None;
+        }
+        if let Some(left) = &mut self.masks.copies_again {
+            *left = left.saturating_sub(1);
         }
         self.masks.copies += 1;
         let times = self.masks.shapes + usize::from(self.masks.copies_again.is_none());
@@ -2077,8 +2094,11 @@ impl Writer<'_> {
                 return None;
             }
         }
-        // The pieces of a bent image are written for their size and turn on the page. Past the
-        // limit, further sizes and turns share the def written for the symbol's own.
+        let active = self.filter_context.active;
+        let variant = usize::from(active);
+        // The pieces of a bent image are written for their size and turn on the page. Past
+        // `MAX_PLACED_SYMBOLS` or `MAX_SYMBOL_TEXT`, further sizes and turns share the def written
+        // for the symbol's own.
         let placed = self.outer_xf * xf;
         let (mut def_xf, mut placement) = (Affine::IDENTITY, None);
         let own_placement = def.warp_pieces && !keeps_page_axes(placed);
@@ -2087,8 +2107,14 @@ impl Writer<'_> {
             // Rounded, so that transforms composed in another order give the same def.
             let least = [a, b, c, d].iter().fold(0.0_f64, |m, v| m.max(v.abs())) * 1e-9;
             let own = Some([a, b, c, d].map(|v| if v.abs() > least { (v as f32).to_bits() } else { 0 }));
-            let known = def.written.contains_key(&own);
-            if known || self.placed_symbols < MAX_PLACED_SYMBOLS {
+            let written = def.written.get(&own);
+            let known = written.is_some();
+            // A knockout shape takes the def for its size, which its element used, or writes its own
+            // like it, also past the limit.
+            let usable = written.is_some_and(|defs| {
+                self.masks.copies_again.is_some() || defs[variant].is_some() || defs[1 - variant].as_ref().is_some_and(|w| !w.filter_dependent)
+            });
+            if usable || ((known || self.placed_symbols < MAX_PLACED_SYMBOLS) && self.symbol_text_left()) {
                 self.placed_symbols += u32::from(!known);
                 (def_xf, placement) = (Affine::new([a, b, c, d, 0.0, 0.0]), own);
             } else {
@@ -2096,8 +2122,6 @@ impl Writer<'_> {
             }
         }
         let defs = self.symbols.get_mut(&key)?.written.entry(placement).or_default();
-        let active = self.filter_context.active;
-        let variant = usize::from(active);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
         if let Some(written) = defs[variant].as_ref().or_else(|| defs[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
@@ -2627,8 +2651,8 @@ mod symbol_copy_tests {
     }
 
     /// A symbol that holds the pieces of a bent image has a definition for each size on the page.
-    /// The first of four sizes reaches the limit, and an instance at the symbol's own size is still
-    /// written.
+    /// The first of four sizes reaches the limit. The others share the definition at the symbol's own
+    /// size, so no instance is left out.
     #[test]
     fn definitions_of_bent_images_for_a_size_of_their_own_stop_at_the_limit() {
         let mut doc = Document::new(300.0, 200.0);
@@ -2642,10 +2666,13 @@ mod symbol_copy_tests {
         }
         add_instance(&mut doc, "Mark", Affine::translate((0.0, 100.0)));
         let drawn = |svg: &str| (svg.matches("<symbol ").count(), svg.matches("xlink:href=\"#Mark").count());
-        let (svg, warned) = export_within(MAX_SYMBOL_TEXT, &doc);
-        assert_eq!((drawn(&svg), warned), ((5, 5), false), "{svg}");
-        let (svg, warned) = export_within(1, &doc);
-        assert_eq!((drawn(&svg), warned), ((2, 2), true), "{svg}");
+        let opts = crate::ExportOptions::default();
+        for (limit, symbols) in [(MAX_SYMBOL_TEXT, 5), (1, 2)] {
+            let (out, warned) = export_options_within(limit, &doc, &opts);
+            assert_eq!((drawn(&out.svg), warned), ((symbols, 5), false), "{limit}: {}", out.svg);
+            let shared = out.warnings.iter().any(|w| w.contains("share a definition at another size"));
+            assert_eq!(shared, symbols < 5, "{limit}: {:?}", out.warnings);
+        }
     }
 
     /// A knockout shape uses the definitions its element was written with, so they count once: here
@@ -2691,7 +2718,8 @@ mod symbol_copy_tests {
         let shown = square(&mut doc);
         let mut hidden = square(&mut doc);
         hidden.visible = false;
-        let mut members = vec![Arc::new(hidden); 3_000];
+        let hidden = Arc::new(hidden);
+        let mut members = vec![hidden; 3_000];
         members.push(Arc::new(shown));
         let art = Node::group(doc.alloc_id(), members);
         add_symbol(&mut doc, "Child", art);
