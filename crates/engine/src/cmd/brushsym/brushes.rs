@@ -103,14 +103,18 @@ pub(super) fn brush_apply(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn brush_remove(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = brush_targets(&s.doc()?.doc, &roots(s, p)?);
-    s.edit("Remove Brush Stroke", |d, _| {
-        let current = brush::current(d);
-        let mut removed_current = false;
+    crate::cmd::colorcmds::edit_if_changed(s, "Remove Brush Stroke", |before, d| {
+        let current = brush::current(before);
+        let (mut removed, mut removed_current) = (false, false);
         for id in &ids {
             if let Some(n) = d.node_mut(*id) {
                 for it in &mut n.appearance.items {
-                    if let AppearanceItem::Stroke(st) = it {
-                        removed_current |= st.brush.is_some() && st.brush == current;
+                    // A stroke without a brush keeps how its width profile applies to a brush.
+                    if let AppearanceItem::Stroke(st) = it
+                        && st.brush.is_some()
+                    {
+                        removed = true;
+                        removed_current |= st.brush == current;
                         st.brush = None;
                         st.clear_brush_options();
                     }
@@ -122,7 +126,7 @@ pub(super) fn brush_remove(s: &mut Session, p: &Value) -> Result<Value> {
         if removed_current {
             d.unknown.remove(brush::CURRENT_KEY);
         }
-        Ok(())
+        Ok(((), removed))
     })?;
     Ok(json!({ "ids": ids_json(&ids) }))
 }

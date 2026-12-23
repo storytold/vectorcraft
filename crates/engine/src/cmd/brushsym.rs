@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Brush Stroke",
             [],
             None,
-            "{ids?|id?} remove brushes from the selected strokes, of the objects brush.apply gives a brush; the current brush stops being current when it was one of them → {ids}",
+            "{ids?|id?} remove brushes from the selected strokes, of the objects brush.apply gives a brush; the current brush stops being current when it was one of them; when no stroke has a brush, nothing changes and no undo step is recorded → {ids}",
             has_selection,
             brush_remove
         ),
