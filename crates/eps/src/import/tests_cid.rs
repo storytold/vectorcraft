@@ -384,6 +384,11 @@ fn cs2(parts: &[(&[i16], u8)]) -> Vec<u8> {
 /// (100 to 500 across, 500 high) 600 wide, glyph 2 CID 7 a triangle (500 across, 400 high) 500
 /// wide (the first number of a charstring its width, `nominalWidthX` 0).
 fn cid_cff() -> Vec<u8> {
+    cid_cff_of("Test", "Shapes")
+}
+
+/// [`cid_cff`] in the character collection `registry` and `ordering` name.
+fn cid_cff_of(registry: &str, ordering: &str) -> Vec<u8> {
     let glyphs = vec![
         cs2(&[(&[0], 14)]),
         cs2(&[(&[600, 100, 0], 21), (&[400, 0, 0, 500, -400, 0], 5), (&[], 14)]),
@@ -391,7 +396,7 @@ fn cid_cff() -> Vec<u8> {
     ];
     let header = vec![1, 0, 4, 2];
     let names = cff_index(&[b"CffCID".to_vec()]);
-    let strings = cff_index(&[b"Test".to_vec(), b"Shapes".to_vec()]);
+    let strings = cff_index(&[registry.as_bytes().to_vec(), ordering.as_bytes().to_vec()]);
     let global = cff_index(&[]);
     // The top DICT: ROS (12 30), CIDCount (12 34), charset (15), CharStrings (17), FDArray
     // (12 36), FDSelect (12 37), each offset a 5-byte integer.
@@ -869,6 +874,228 @@ fn huge_strings_over_predefined_cmaps_count_against_the_memory_budget() {
     let huge = "\u{1}".repeat(17 << 20);
     let r = import(&super::tests::eps(&format!(
         "0 0 10 10 rectfill /Ryumin-Light-90ms-RKSJ-H findfont 20 scalefont setfont 10 20 moveto ({huge}) stringwidth"
+    )))
+    .unwrap();
+    assert!(r.warnings.iter().any(|w| w.contains("too much memory")), "{:?}", r.warnings);
+}
+
+/// The text of each text object of an import.
+fn plain_texts(r: &crate::Imported) -> Vec<String> {
+    texts(r).iter().map(|t| t.plain_text()).collect()
+}
+
+/// A `CIDSystemInfo` dictionary for the character collection Adobe-`ordering`.
+fn system_info(ordering: &str) -> String {
+    format!("<< /Registry (Adobe) /Ordering ({ordering}) /Supplement 0 >>")
+}
+
+/// A CMap `/Coded-H` the file defines, with `CIDSystemInfo` `info`: one-byte codes, those of
+/// `mappings` (CMap operators) with a CID.
+fn coded_cmap(info: &str, mappings: &str) -> String {
+    format!(
+        "/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+         /CIDSystemInfo {info} def /CMapName /Coded-H def /CMapType 1 def /WMode 0 def\n\
+         1 begincodespacerange <00> <ff> endcodespacerange\n{mappings}\n\
+         endcmap CMapName currentdict /CMap defineresource pop end end\n"
+    )
+}
+
+/// A CIDFont the file only names, over an Identity CMap: its name gives its character collection
+/// (Adobe-Japan1 for `Ryumin-Light`: Adobe Technical Note #5014, appendix A.2), whose CIDs to
+/// Unicode give the characters, set as one run of type in the font of the CIDFont's name, whether
+/// it is composed or found as `CIDFont-CMap` or `CIDFont--CMap` (appendix A.4).
+#[test]
+fn missing_cidfonts_over_identity_cmaps_set_their_characters_as_type() {
+    // CIDs of Adobe-Japan1: 3284 日, 3722 本, 34 A.
+    let shown = "20 scalefont setfont 10 20 moveto <0cd40e8a0022> show";
+    for font in ["/X /Identity-H [/Ryumin-Light] composefont", "/Ryumin-Light-Identity-H findfont", "/Ryumin-Light--Identity-H findfont"] {
+        let r = super::tests::read(&format!("{font} {shown}"));
+        assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{font}: {:?}", r.warnings);
+        assert_eq!(plain_texts(&r), ["日本A"], "{font}");
+        let t = &texts(&r)[0];
+        let style = &t.runs[0].style;
+        assert_eq!((style.font_family.as_str(), style.font_style.as_str(), style.size), ("Ryumin", "Light", 20.0), "{font}");
+        assert!(!t.vertical, "{font}");
+    }
+    // The other character collections, by the names of the fonts readers and printers have.
+    for (font, hex, want) in [("STSong-Light", "11cf", "中"), ("MSung-Light", "0295", "中"), ("HYSMyeongJo-Medium", "0ce0", "한")] {
+        let r = super::tests::read(&format!("/{font}-Identity-H findfont 20 scalefont setfont 10 20 moveto <{hex}> show"));
+        assert_eq!(plain_texts(&r), [want], "{font}: {:?}", r.warnings);
+    }
+    // CID 95 is an accent on its own, which the collection's CMap gives as a combining mark.
+    let r = super::tests::read("/Ryumin-Light-Identity-H findfont 20 scalefont setfont 10 20 moveto <005f> show");
+    assert_eq!(plain_texts(&r), ["~"]);
+}
+
+/// A CIDFont the file only names, over a CMap the file defines: the CMap's `CIDSystemInfo` gives
+/// the character collection, and the CIDFont's own, when the file gives it one, goes first.
+#[test]
+fn missing_cidfonts_take_the_character_collection_the_file_gives() {
+    let show = "20 scalefont setfont 10 20 moveto (A) show";
+    for (ordering, cid, want) in [("Japan1", 3284, "日"), ("GB1", 4559, "中"), ("CNS1", 661, "中"), ("Korea1", 3296, "한")] {
+        let cmap = coded_cmap(&system_info(ordering), &format!("1 begincidchar <41> {cid} endcidchar"));
+        for font in ["/X /Coded-H [/NotInFile] composefont", "/NotInFile-Coded-H findfont"] {
+            let r = super::tests::read(&format!("{cmap}{font} {show}"));
+            assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{ordering} {font}: {:?}", r.warnings);
+            assert_eq!(plain_texts(&r), [want], "{ordering} {font}");
+        }
+    }
+    let cmap = coded_cmap(&system_info("GB1"), "1 begincidchar <41> 3296 endcidchar");
+    let own = |ordering: &str| {
+        format!(
+            "/Own << /CIDFontName /Own /CIDFontType 0 /FontType 9 /FontMatrix [0.001 0 0 0.001 0 0] /CIDSystemInfo {} >> /CIDFont defineresource pop\n",
+            system_info(ordering)
+        )
+    };
+    let r = super::tests::read(&format!("{cmap}{}/X /Coded-H [/Own] composefont {show}", own("Korea1")));
+    assert_eq!(plain_texts(&r), ["한"], "{:?}", r.warnings);
+    // A Type 2 CIDFont without a matrix is in ems: its type is at the font's size.
+    let ems = own("Korea1").replace("/CIDFontType 0 /FontType 9 /FontMatrix [0.001 0 0 0.001 0 0]", "/CIDFontType 2 /FontType 11");
+    let r = super::tests::read(&format!("{cmap}{ems}/X /Coded-H [/Own] composefont {show}"));
+    assert_eq!(plain_texts(&r), ["한"], "{:?}", r.warnings);
+    assert_eq!(texts(&r)[0].runs[0].style.size, 20.0);
+    // Adobe-Identity: its CIDs stand for no characters.
+    let r = super::tests::read(&format!("{cmap}{}/X /Coded-H [/Own] composefont {show} 0 0 10 10 rectfill", own("Identity")));
+    assert!(texts(&r).is_empty(), "{:?}", plain_texts(&r));
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::MISSING_CID_FONT]);
+}
+
+/// A CID that stands for no character, in a CIDFont the file only names, moves the point one em
+/// and is left out with a warning; down a column every code moves the point one em.
+#[test]
+fn missing_cidfonts_move_an_em_for_a_cid_without_a_character() {
+    let set = "/Ryumin-Light-Identity-H findfont 20 scalefont setfont";
+    let r = super::tests::read(&format!("{set} 10 20 moveto <0cd4ffff0022> show"));
+    assert_eq!(plain_texts(&r), ["日A"]);
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::MISSING_CID_FONT]);
+    // Whether `cond` leaves `true`, in a file that also gives the warning.
+    let holds = |cond: &str| {
+        let r = super::tests::read(&format!("gsave nulldevice {cond} grestore {{ 0 0 10 10 rectfill }} if"));
+        assert_eq!(paths(&r).len(), 1, "{cond}: {:?}", r.warnings);
+    };
+    for moved in ["<0cd4ffff0022> stringwidth pop", "10 20 moveto <0cd4ffff0022> show currentpoint pop 10 sub"] {
+        holds(&format!("{set} {moved} <0cd40022> stringwidth pop sub 20 sub abs 0.01 lt"));
+    }
+    let set = "/Ryumin-Light-Identity-V findfont 20 scalefont setfont";
+    let r = super::tests::read(&format!("{set} 10 200 moveto <0cd40e8a> show"));
+    assert_eq!(plain_texts(&r), ["日本"], "{:?}", r.warnings);
+    assert!(texts(&r)[0].vertical);
+    holds(&format!("{set} <0cd4ffff0022> stringwidth -60 sub abs 0.01 lt exch abs 0.01 lt and"));
+}
+
+/// Characters with more codes without a character between them than tracking reaches over (here
+/// twelve ems) are type objects of their own, each where the file puts it.
+#[test]
+fn missing_cidfont_characters_far_apart_are_type_of_their_own() {
+    let set = "/Ryumin-Light-Identity-H findfont 2 scalefont setfont 10 20 moveto";
+    let near = super::tests::read(&format!("{set} <00220022{}00230023> show", "ffff".repeat(9)));
+    assert_eq!(plain_texts(&near), ["AABB"], "{:?}", near.warnings);
+    let r = super::tests::read(&format!("{set} <0022{}00230023> show", "ffff".repeat(12)));
+    assert_eq!(plain_texts(&r), ["A", "BB"], "{:?}", r.warnings);
+    assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::MISSING_CID_FONT]);
+    let at = |t: &vectorcraft_doc::TextObject| (t.xf * craft_geom::Point::ZERO).x;
+    let advance = texts(&super::tests::read(&format!("{set} <0022> show")))[0].cached_bounds.unwrap().width();
+    let gap = at(&texts(&r)[1]) - at(&texts(&r)[0]);
+    assert!(gap > 24.0 && gap < 24.0 + 2.0 * advance.max(2.0), "{gap}");
+}
+
+/// Type at size 0 in a CIDFont the file only names is left out, and the program goes on; a CID
+/// whose only character is a private-use one is left out too.
+#[test]
+fn missing_cidfonts_at_size_zero_and_private_use_characters_are_left_out() {
+    for show in [
+        "/Ryumin-Light-Identity-H findfont 0 scalefont setfont 10 20 moveto <0cd4> show",
+        // CID 14514 of Adobe-CNS1.
+        "/MSung-Light-Identity-H findfont 20 scalefont setfont 10 20 moveto <38b2> show",
+    ] {
+        let r = super::tests::read(&format!("{show} 0 0 10 10 rectfill"));
+        assert!(texts(&r).is_empty(), "{show}: {:?}", plain_texts(&r));
+        assert_eq!(super::tests::program_warnings(&r.warnings), [super::text::MISSING_CID_FONT], "{show}");
+        assert_eq!(paths(&r).len(), 1, "{show}");
+    }
+}
+
+/// The other show operators in a CIDFont the file only names: `ashow` spaces the characters,
+/// `charpath` adds their outlines, and `cshow`'s procedure gets each code's last byte and shows
+/// its character.
+#[test]
+fn missing_cidfonts_take_every_show_operator() {
+    let set = "/Ryumin-Light-Identity-H findfont 20 scalefont setfont";
+    let r = super::tests::read(&format!("{set} 10 20 moveto 5 0 <0cd40e8a> ashow"));
+    assert_eq!(plain_texts(&r), ["日本"]);
+    let runs = &texts(&r)[0].runs;
+    assert!(!runs.is_empty());
+    for run in runs {
+        assert!((run.style.tracking - 250.0).abs() < 0.5, "{runs:?}");
+    }
+    let r = super::tests::read(&format!("{set} 10 20 moveto <00220023> true charpath fill"));
+    assert!(texts(&r).is_empty(), "{:?}", plain_texts(&r));
+    assert!(!paths(&r).is_empty(), "{:?}", r.warnings);
+    check(&format!("{set} [ {{pop pop}} <0cd40022> cshow ] dup length 2 eq exch dup 0 get 16#d4 eq exch 1 get 16#22 eq and and"));
+    let r = super::tests::read(&format!("{set} 10 20 moveto {{pop pop ( ) dup 0 4 -1 roll put show}} <0cd40e8a> cshow"));
+    assert_eq!(plain_texts(&r).concat(), "日本");
+}
+
+/// A composite font over a CIDFont the file carries and one it only names: each character in its
+/// own, the `CIDSystemInfo` array of the CMap giving each descendant's character collection.
+#[test]
+fn a_missing_cidfont_beside_one_the_file_carries_sets_its_characters() {
+    let cmap = coded_cmap(
+        &format!("[ {} {} ]", system_info("Identity"), system_info("Japan1")),
+        "1 begincidchar <41> 1 endcidchar 1 usefont 2 begincidchar <42> 3284 <43> 3722 endcidchar",
+    );
+    let set = format!("{}{cmap}/X /Coded-H [/TestCID /NotInFile] composefont 10 scalefont setfont", String::from_utf8(cid_font(true)).unwrap());
+    let r = super::tests::read(&format!("{set} 10 20 moveto (AB) show"));
+    assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
+    assert_eq!(paths(&r).len(), 1);
+    assert_eq!(plain_texts(&r), ["日"]);
+    // After the square, 0.6 em wide.
+    let x = (texts(&r)[0].xf * craft_geom::Point::ZERO).x;
+    assert!((x - 16.0).abs() < 0.01, "{x}");
+    // The characters beside each other in the missing CIDFont are one line of type.
+    for show in ["(ABCA) show", "5 0 (ABCA) ashow", "7 0 67 (ABCA) widthshow"] {
+        let r = super::tests::read(&format!("{set} 10 20 moveto {show}"));
+        assert_eq!(plain_texts(&r), ["日本"], "{show}");
+        assert_eq!(paths(&r).len(), 2, "{show}");
+    }
+    assert_eq!(plain_texts(&super::tests::read(&format!("{set} 10 20 moveto (ABCA) [20 20 20 20] xshow"))), ["日", "本"]);
+    for (show, extra) in
+        [("(ABCA) show", 0), ("(ABCA) false charpath", 0), ("5 0 (ABCA) ashow", 20), ("7 0 67 (ABCA) widthshow", 7), ("7 0 65 (ABCA) widthshow", 14)]
+    {
+        check(&format!(
+            "gsave nulldevice {set} 10 20 moveto {show} currentpoint pop 10 sub (ABCA) stringwidth pop sub {extra} sub grestore abs 0.01 lt"
+        ));
+    }
+}
+
+/// Measuring in a composite font over many missing CIDFonts in a loop runs out of the budget:
+/// every show pays for each CIDFont whose character collection it looks for.
+#[test]
+fn many_missing_cidfonts_run_out_of_the_budget() {
+    super::tests::runs_out_of_budget(
+        "/X /Identity-H [ 0 1 599 { 10 string cvs cvn } for ] composefont 20 scalefont setfont { <0001> stringwidth pop pop } loop",
+    );
+}
+
+/// The character collection of an installed CID-keyed font is its Compact Font Format data's
+/// (`ROS`: Adobe Technical Note #5176, §18).
+#[test]
+fn a_cff_fonts_character_collection_is_read() {
+    use craft_pdf::interpret::hayro_cmap::CidFamily;
+    assert_eq!(super::cid::cff_collection(&cid_cff_of("Adobe", "Japan1")), Some(CidFamily::AdobeJapan1));
+    let other = CidFamily::Custom { registry: b"Test".to_vec(), ordering: b"Shapes".to_vec() };
+    assert_eq!(super::cid::cff_collection(&cid_cff()), Some(other));
+    assert_eq!(super::cid::cff_collection(b"\x01\x00"), None);
+}
+
+/// A string too long to read as characters within the memory budget, in a CIDFont the file only
+/// names, stops the program with an error before it is read.
+#[test]
+fn huge_strings_in_missing_cidfonts_count_against_the_memory_budget() {
+    // Codes 0x0101: CID 257 has a character.
+    let huge = "\u{1}".repeat(8 << 20);
+    let r = import(&super::tests::eps(&format!(
+        "0 0 10 10 rectfill /Ryumin-Light-Identity-H findfont 20 scalefont setfont 10 20 moveto ({huge}) stringwidth"
     )))
     .unwrap();
     assert!(r.warnings.iter().any(|w| w.contains("too much memory")), "{:?}", r.warnings);

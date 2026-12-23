@@ -123,6 +123,9 @@ pub(crate) struct Interp<'a> {
     pub cff: Vec<(DictRef, Rc<super::cid::Cff>)>,
     /// The decrypted subroutines of Type 0 CIDFonts (see `cid`).
     pub cid_subrs: super::cid::CidSubrs,
+    /// The character collections of the CIDFonts the file only names, by name, and the CID →
+    /// Unicode CMaps read for them (see `cid`).
+    pub cid_collections: super::cid::Collections,
     /// The font number `usefont` gave the CMap mappings that follow.
     pub cmap_font: i64,
     /// The predefined CMaps type was set in so far, by name, with how their strings decode
@@ -273,6 +276,7 @@ impl<'a> Interp<'a> {
             type1: vec![],
             cff: vec![],
             cid_subrs: vec![],
+            cid_collections: super::cid::Collections::default(),
             cmap_font: 0,
             predefined_cmaps: vec![],
             kshow_font: None,

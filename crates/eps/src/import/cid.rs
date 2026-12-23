@@ -5,16 +5,20 @@
 //! `StartData` reads, or in a `GlyphDirectory`: PLRM 3rd ed., §5.11.3, and Adobe Technical Note
 //! #5014, "Adobe CMap and CIDFont Files Specification") and Type 2 CIDFonts (TrueType glyphs in
 //! `sfnts`, picked through `CIDMap`). CIDs carry no characters: the glyphs are drawn from the
-//! font's outlines, as a composite font's are.
+//! font's outlines, as a composite font's are. The CIDs of a CIDFont the file names without its
+//! glyphs are read as characters through its character collection's CID → Unicode CMap.
 
 use std::rc::Rc;
 
 use craft_geom::BezPath;
-use skrifa::raw::ps::cff::CffFontRef;
+use craft_pdf::interpret::hayro_cmap::{CMap as CidUnicode, CMapName, CidFamily};
 use skrifa::raw::ps::cff::index::Index;
+use skrifa::raw::ps::cff::v1::Cff as CffTable;
+use skrifa::raw::ps::cff::{CffFontRef, dict};
 use skrifa::raw::ps::cs::{CharstringContext, CharstringKind, CommandSink, NopFilterSink, TransformSink};
 use skrifa::raw::ps::error::Error as CsError;
 use skrifa::raw::types::{Fixed, GlyphId};
+use skrifa::raw::{FontData, FontRead};
 
 use super::interp::{Interp, matrix_obj};
 use super::obj::{Dict, DictRef, Key, Obj, Op, PsError, Res, Shared, ps_err};
@@ -36,6 +40,24 @@ const NOTDEFS: &str = "NotDefRange";
 /// Mappings to a base font's character codes or glyph names (`[lo hi dst font …]`: `dst` a
 /// string, a name, or an array of them, one a code).
 const BASES: &str = "BFRange";
+
+/// The entries that hold a CIDFont's glyphs.
+const GLYPHS: [&str; 4] = ["GlyphData", "GlyphDirectory", "sfnts", "BuildGlyph"];
+/// Longest registry or ordering string of a character collection that is read.
+const MAX_COLLECTION_NAME: usize = 64;
+/// Most names of CIDFonts looked for among the installed fonts for their character collection.
+const MAX_COLLECTIONS: usize = 256;
+/// Longest name looked for: that of a PostScript name (PLRM 3rd ed., appendix B, "name").
+const MAX_FONT_NAME: usize = 127;
+
+/// The character collections of the CIDFonts a file only names ([`Interp::missing_cid_unicode`]).
+#[derive(Default)]
+pub(super) struct Collections {
+    /// The CID → Unicode CMap for each CIDFont name looked for among the installed fonts.
+    named: std::collections::BTreeMap<Rc<str>, Option<CMapName<'static>>>,
+    /// The CID → Unicode CMaps read (`None` for one that can't be read).
+    tables: Vec<(CMapName<'static>, Option<Rc<CidUnicode>>)>,
+}
 
 /// The mappings of the CMaps shown with so far, by their character mapping, codespace, notdef
 /// mapping and base-font mapping arrays, the most recent last.
@@ -194,6 +216,36 @@ fn base_of_leaf(dst: &Obj, k: u32) -> Option<Base> {
         Obj::Name(n) if k == 0 => Some(Base::Name(n.clone())),
         _ => None,
     }
+}
+
+/// The character collection `CIDSystemInfo` dictionary `info` gives (PLRM 3rd ed., §5.11.2).
+fn collection(info: &Obj) -> Option<CidFamily> {
+    let Obj::Dict(d) = info else { return None };
+    let d = d.borrow();
+    let part = |k: &str| match d.get(&Key::name(k)) {
+        Some(Obj::Str(s)) if s.len() <= MAX_COLLECTION_NAME => Some(s.to_vec()),
+        _ => None,
+    };
+    Some(CidFamily::from_registry_ordering(&part("Registry")?, &part("Ordering")?))
+}
+
+/// The character collection of the installed CID-keyed font with PostScript name `name`.
+fn installed_collection(name: &str) -> Option<CidFamily> {
+    let face = vectorcraft_text::FontDb::global().find_postscript(name)?;
+    let font = skrifa::FontRef::from_index(face.file_data(), face.face_index()).ok()?;
+    cff_collection(font.table_data(skrifa::Tag::new(b"CFF "))?.as_bytes())
+}
+
+/// The character collection of the CID-keyed font in Compact Font Format data `cff`, from its
+/// `ROS` operator (Adobe Technical Note #5176, §18).
+pub(super) fn cff_collection(cff: &[u8]) -> Option<CidFamily> {
+    let cff = CffTable::read(FontData::new(cff)).ok()?;
+    let top = cff.top_dicts().get(0)?;
+    let (registry, ordering) = dict::entries(top, None).filter_map(Result::ok).find_map(|e| match e {
+        dict::Entry::Ros { registry, ordering, .. } => Some((registry, ordering)),
+        _ => None,
+    })?;
+    Some(CidFamily::from_registry_ordering(cff.string(registry)?, cff.string(ordering)?))
 }
 
 /// Does code `bytes` (as long as `range`, at least) start in codespace range `range`?
@@ -387,8 +439,8 @@ impl Interp<'_> {
     }
 
     /// CIDFont `name` (a name, or a dictionary itself): one the program defined, in the CIDFont
-    /// category or as a font, else a CIDFont of that name without glyphs (its glyphs show
-    /// nothing).
+    /// category or as a font, else a CIDFont of that name without glyphs (its characters are
+    /// set as type when they are known: [`Self::missing_cid_unicode`]).
     pub(super) fn find_cid_font(&mut self, name: &Obj) -> Res<DictRef> {
         if let Obj::Dict(d) = name {
             return Ok(d.clone());
@@ -406,6 +458,71 @@ impl Interp<'_> {
         d.insert(Key::name("FontType"), Obj::Int(9));
         d.insert(Key::name("FontMatrix"), matrix_obj(craft_geom::Affine::scale(0.001)));
         Ok(DictRef::new(d))
+    }
+
+    /// The CID → Unicode CMap for the CIDs of descendant `number`, `font`, of a CID-keyed font over
+    /// CMap `cmap`, when `font` is a CIDFont the file names without its glyphs: that of the
+    /// character collection its own `CIDSystemInfo` gives, else the CMap's (a dictionary, or an
+    /// array of one a descendant: PLRM 3rd ed., §5.11), else the one CIDFonts of its name have.
+    /// `None` when the file carries the glyphs, or nothing tells the character collection.
+    pub(super) fn missing_cid_unicode(&mut self, font: &DictRef, cmap: &DictRef, number: usize) -> Res<Option<Rc<CidUnicode>>> {
+        let (own, name) = {
+            let f = font.borrow();
+            let has = |k: &str| f.contains_key(&Key::name(k));
+            if !has("CIDFontType") || GLYPHS.iter().any(|k| has(k)) {
+                return Ok(None);
+            }
+            let name = f.get(&Key::name("CIDFontName")).or_else(|| f.get(&Key::name("FontName"))).and_then(Obj::text);
+            (f.get(&Key::name("CIDSystemInfo")).and_then(collection), name)
+        };
+        if self.cff.iter().any(|(k, _)| k.same(font)) {
+            return Ok(None);
+        }
+        let table = match own {
+            Some(family) => family.ucs2_cmap(),
+            None => {
+                let info = match cmap.borrow().get(&Key::name("CIDSystemInfo")) {
+                    Some(Obj::Array { items, .. }) => items.borrow().get(number).and_then(collection),
+                    info => info.and_then(collection),
+                };
+                match (info.and_then(|family| family.ucs2_cmap()), name) {
+                    (Some(table), _) => Some(table),
+                    (None, Some(name)) => self.named_collection(super::text::without_subset_tag(&name))?,
+                    (None, None) => None,
+                }
+            }
+        };
+        let Some(table) = table else { return Ok(None) };
+        if let Some((_, read)) = self.cid_collections.tables.iter().find(|(t, _)| *t == table) {
+            return Ok(read.clone());
+        }
+        let read = super::predefined_cmap::cid_unicode(table).map(Rc::new);
+        // One of the four character collections' tables, so the list stays short.
+        self.cid_collections.tables.push((table, read.clone()));
+        Ok(read)
+    }
+
+    /// The CID → Unicode CMap of the character collection of the CIDFonts named `name`: that of a
+    /// known printer or reader font, else that of the installed CID-keyed font of that name.
+    fn named_collection(&mut self, name: &str) -> Res<Option<CMapName<'static>>> {
+        if let Some(family) = super::predefined_cmap::known_cid_font(name) {
+            return Ok(family.ucs2_cmap());
+        }
+        if name.len() > MAX_FONT_NAME {
+            return Ok(None);
+        }
+        if let Some(table) = self.cid_collections.named.get(name) {
+            return Ok(*table);
+        }
+        // Once the list is full, other names are read as fonts that aren't installed.
+        if self.cid_collections.named.len() >= MAX_COLLECTIONS {
+            return Ok(None);
+        }
+        // Each new name is looked for among the installed fonts.
+        self.spend(64)?;
+        let table = installed_collection(name).and_then(|family| family.ucs2_cmap());
+        self.cid_collections.named.insert(Rc::from(name), table);
+        Ok(table)
     }
 
     /// `key cmap [fonts] composefont font`: a Type 0 font with `FMapType` 9 over `cmap` and the
