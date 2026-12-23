@@ -2751,8 +2751,8 @@ arrowhead	Feather	இறகு
 	Knife	கத்தி
 	Knockout Group	நாக்அவுட் குழு
 	Lab	Lab
-	OKLCH Sliders	OKLCH வழுக்கிகள்
-	HSL Sliders	HSL வழுக்கிகள்
+	OKLCH Sliders	OKLCH நகர்த்திகள்
+	HSL Sliders	HSL நகர்த்திகள்
 	Chroma	குரோமா
 	The largest chroma sRGB holds at this lightness and hue	இந்த வெளிர்த்தன்மையிலும் சாயலிலும் sRGB கொள்ளக்கூடிய அதிகபட்சக் குரோமா
 	OKLCH needs sRGB as the working RGB space	OKLCH-க்கு பணி RGB நிறவெளியாக sRGB தேவை
@@ -9574,9 +9574,9 @@ liquify-list-end	{0}, {1}	{0}, {1}
 @msg	the shape is not an editable original shape of that Shaper Group	அந்த வடிவம் அந்த Shaper குழுவின் திருத்தக்கூடிய அசல் வடிவம் அல்ல
 @msg	The shape is too complex for a 3D effect	வடிவம் 3D விளைவுக்கு மிகவும் சிக்கலானது
 @msg	the shape's numbers are out of range	வடிவத்தின் எண்கள் வரம்பிற்கு வெளியே உள்ளன
-@msg	the Simplify slider is not open	எளிமையாக்கு வழுக்கி திறந்திருக்கவில்லை
+@msg	the Simplify slider is not open	எளிமையாக்கு நகர்த்தி திறந்திருக்கவில்லை
 @msg	the slice would leave the canvas	துண்டு வரைபரப்புக்கு வெளியே செல்லும்
-@msg	the Smooth slider is not open	மென்மையாக்கு வழுக்கி திறந்திருக்கவில்லை
+@msg	the Smooth slider is not open	மென்மையாக்கு நகர்த்தி திறந்திருக்கவில்லை
 @msg	the spine has no segments	முதுகெலும்பில் பகுதிகள் இல்லை
 @msg	the spot colour couldn't be added	புள்ளி நிறத்தைச் சேர்க்க முடியவில்லை
 @msg	the stroke has no weight	தீற்றுக்கு எடை இல்லை
