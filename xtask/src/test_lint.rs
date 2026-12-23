@@ -96,6 +96,8 @@
 //!   platform and runs locally there;
 //! * `exact-pixel`: in a file that uses egui, an assertion that a screen rect (an identifier `rect`,
 //!   `rect_…` or `…_rect`, whole or through a corner, edge or size) equals numbers written out;
+//! * `default-swatch`: a test that adds a swatch under a name a new document already has, so a link
+//!   by that name finds the default one ([`default_swatch`]);
 //! * `path-text`: an assertion in test code that compares the text of a path (`.display()`,
 //!   `.to_string_lossy()`, `.to_str()`) with a literal of several names, or the text of a path one
 //!   `join` built from several names (`dir.join("a/b.png")`): Windows writes `\` between names. In
@@ -145,6 +147,8 @@
 //!   when one of them removes it ([`shared_process`]).
 //! - `shared-color`: a unit test that assigns a document color profile or changes Color Settings in
 //!   the process it shares with the crate's other tests ([`shared_process`]).
+//! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
+//!   differ when a second passes between them ([`document_date`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -174,6 +178,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 mod clock_step;
+mod default_swatch;
+mod document_date;
 mod os_paths;
 mod shared_process;
 
@@ -240,6 +246,7 @@ pub enum Rule {
     FixtureOnly,
     NeverRun,
     ExactPixel,
+    DefaultSwatch,
     PathText,
     PathFormat,
     VerbatimPath,
@@ -247,10 +254,11 @@ pub enum Rule {
     ClockStep,
     SharedFolder,
     SharedColor,
+    DocumentDate,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 24] = [
+    pub const ALL: [Rule; 26] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -268,6 +276,7 @@ impl Rule {
         Rule::FixtureOnly,
         Rule::NeverRun,
         Rule::ExactPixel,
+        Rule::DefaultSwatch,
         Rule::PathText,
         Rule::PathFormat,
         Rule::VerbatimPath,
@@ -275,6 +284,7 @@ impl Rule {
         Rule::ClockStep,
         Rule::SharedFolder,
         Rule::SharedColor,
+        Rule::DocumentDate,
     ];
 
     pub fn id(self) -> &'static str {
@@ -296,6 +306,7 @@ impl Rule {
             Rule::FixtureOnly => "fixture-only",
             Rule::NeverRun => "never-run",
             Rule::ExactPixel => "exact-pixel",
+            Rule::DefaultSwatch => "default-swatch",
             Rule::PathText => "path-text",
             Rule::PathFormat => "path-format",
             Rule::VerbatimPath => "verbatim-path",
@@ -303,6 +314,7 @@ impl Rule {
             Rule::ClockStep => "clock-step",
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
+            Rule::DocumentDate => "document-date",
         }
     }
 
@@ -327,6 +339,9 @@ impl Rule {
             Rule::ExactPixel => {
                 "assert relationships (inside its container, not overlapping, order, gap at least a spacing token), not a rect equal to numbers"
             }
+            Rule::DefaultSwatch => {
+                "use a name the default palette lacks (crates/color/src/swatch.rs), or take the default swatch out before adding this one"
+            }
             Rule::PathText => "compare `Path`s, or join each name separately (dir.join(\"a\").join(\"b.png\")): Windows writes `\\` between names",
             Rule::PathFormat => "build the path with `Path::join`, one name at a time",
             Rule::VerbatimPath => {
@@ -343,6 +358,9 @@ impl Rule {
             }
             Rule::SharedColor => {
                 "start the test with `if !in_own_process(\"path::of::the_test\") { return; }`: the color settings are the whole process's, and `cargo test` runs the tests of a crate in one"
+            }
+            Rule::DocumentDate => {
+                "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
             }
         }
     }
@@ -2666,7 +2684,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(stamp_race_hits(&file, inherited_cfgs));
     hits.extend(os_paths::hits(&file, inherited_cfgs));
     hits.extend(clock_step::hits(&file, inherited_cfgs));
+    hits.extend(default_swatch::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
+    hits.extend(document_date::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
