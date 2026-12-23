@@ -1189,6 +1189,9 @@ fn swatch_edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     check_switches(p, &["spot", "global"], C)?;
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+    if given("patternMatrix") {
+        return Err(bad(C, "a swatch keeps no placement: give `patternMatrix` to paint.setFill or paint.setStroke"));
+    }
     let any_kind = switch_or(p, "anyKind", false, C)?;
     if any_kind && (!given("paint") || ["mode", "global", "spot"].iter().any(|k| given(k))) {
         return Err(bad(C, "`anyKind` goes with `paint`, and without mode, global and spot"));

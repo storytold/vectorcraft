@@ -1137,7 +1137,8 @@ fn a_graph_keeps_a_label_pattern_without_its_placement() {
 }
 
 /// A swatch keeps no placement of its pattern, so the swatch commands refuse a `patternMatrix`: in
-/// `paint` with where to give it, and as a parameter of their own as one they do not take.
+/// `paint`, and as a parameter of `swatch.edit`, with where to give it, and as a parameter of
+/// `swatch.new` as one it does not take.
 #[test]
 fn a_swatch_refuses_a_pattern_placement() {
     let mut s = session();
@@ -1147,14 +1148,16 @@ fn a_swatch_refuses_a_pattern_placement() {
     let paint = json!({"pattern": "Dots", "patternMatrix": m});
     refused(
         &mut s,
-        vec![("swatch.new", json!({"name": "Placed", "paint": paint}), why.clone()), ("swatch.edit", json!({"name": "Dots", "paint": paint}), why)],
+        vec![
+            ("swatch.new", json!({"name": "Placed", "paint": paint}), why.clone()),
+            ("swatch.edit", json!({"name": "Dots", "paint": paint}), why.clone()),
+            ("swatch.edit", json!({"name": "Dots", "patternMatrix": m}), why),
+        ],
     );
     let before = untouched(&s);
-    for (cmd, p) in [("swatch.new", json!({"pattern": "Dots", "patternMatrix": m})), ("swatch.edit", json!({"name": "Dots", "patternMatrix": m}))] {
-        let r = s.execute(cmd, &p);
-        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.starts_with("unknown parameter `patternMatrix`")), "{cmd}: {r:?}");
-        assert!(untouched(&s) == before, "{cmd}: nothing changes");
-    }
+    let r = s.execute("swatch.new", &json!({"pattern": "Dots", "patternMatrix": m}));
+    assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg.starts_with("unknown parameter `patternMatrix`")), "{r:?}");
+    assert!(untouched(&s) == before, "nothing changes");
 }
 
 /// The Shape Builder commands take a pattern by name in `fill`, as they take a swatch.
