@@ -76,8 +76,8 @@ fn objects_that_geometry_effects_make_in_masks_come_from_the_budget() {
         let source = masked(1, Node::group(NodeId(7), instances));
         let mut n = source.clone();
         let mut left = room;
-        draw_mask_art(&d, &mut n, &mut left, false);
-        assert_eq!(n != source, fits,"{count} instances with room for {room} objects: a mask that fits in part stays as it is");
+        draw_masks(&d, &mut n, &mut left);
+        assert_eq!(n != source, fits, "{count} instances with room for {room} objects: a mask that fits in part stays as it is");
         assert_eq!(left, 0, "{count} instances with room for {room} objects");
     }
 }
