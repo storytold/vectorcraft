@@ -22705,7 +22705,13 @@ through `shape.flare`, or through `perspective.draw` with `at` on the active per
 and leaves the options unchanged. While the center is dragged out, each drag update in which the
 pointer's document y grows adds one degree per document point to `shape.flare`'s `rotation` (it turns
 only the rays), decreasing y subtracts the same rate, and unchanged y leaves it. This application rate is independent of event frequency; Shift held keeps
-the turn as it is. Space held keeps the turn as well. Once the center drag has passed its starting distance, and in the
+the turn as it is. Space held keeps the turn as well.
+With General › Constrain Angle (`prefs.set {key: "constrainAngle"}`) other than 0° or a whole turn, `rotation` starts
+from the Constrain Angle's negative and the drag adds to it, and `direction` is the option's plus the Constrain Angle,
+from 0° up to 360°. The click dialog's flare and an Alt-click's flare take the same `rotation` and `direction`, except
+on the active perspective plane, where a click's flare follows the plane's own axes. The options keep their values. A
+flare's bounding box turns only when `rotation` is the Constrain Angle's negative, as for `shape.polygon` and
+`shape.star`, and `shape.editFlare` keeps the box's angle. Once the center drag has passed its starting distance, and in the
 drag that places the rings' end point, Space held moves the flare at its current size. In the center drag, Up and Down
 Arrow add and remove rays, and Ctrl (Command on macOS; `mods.cmd`) keeps the center's diameter as the last drag showed
 it while the drag sizes the halo: the halo's radius keeps the ratio to the pointer's distance that it had when the key

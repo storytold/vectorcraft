@@ -285,7 +285,7 @@ fn add_art_unaligned(s: &mut Session, label: &str, kind: NodeKind) -> Result<Val
 /// The bounding-box angle (counter-clockwise, as `Node::bbox_angle` and the Rotate tool keep it)
 /// of an object made with the clockwise `rotation` param: 0 exactly for none, a whole turn or a
 /// non-finite angle, so such objects are as they were.
-fn bbox_turn(rotation: f64) -> f64 {
+pub(super) fn bbox_turn(rotation: f64) -> f64 {
     if !rotation.is_finite() {
         return 0.0;
     }
@@ -293,10 +293,10 @@ fn bbox_turn(rotation: f64) -> f64 {
     if a == 0.0 { 0.0 } else { a }
 }
 
-/// A polygon's or star's `rotation` when it is the base orientation turned by General › Constrain
-/// Angle (a Shift-drawn or click-made one), so its bounding box turns with it; else 0: a polygon
-/// turned by the drag's direction keeps its box on the page's axes, as before.
-fn constrained_turn(s: &Session, rotation: f64) -> f64 {
+/// A polygon's, star's, spiral's or flare's `rotation` when it is the base orientation turned by
+/// General › Constrain Angle (a Shift-drawn or click-made one), so its bounding box turns with it;
+/// else 0: a polygon turned by the drag's direction keeps its box on the page's axes.
+pub(super) fn constrained_turn(s: &Session, rotation: f64) -> f64 {
     match craft_geom::constrain_rotation(s.prefs.constrain_angle) {
         Some(r) if rotation.is_finite() && craft_geom::normalize_deg(r - rotation).abs() < 1e-9 => rotation,
         _ => 0.0,
