@@ -55,26 +55,53 @@ impl Room {
     /// strokes keep their weights but for the instance's own stroke scale, its paths stretch, and
     /// unless every direction stretches alike its corners can turn more sharply.
     pub fn placed_by(self, symbols: &SymbolBoxes, inst: &Node, name: &str) -> Room {
+        self.placed_at(symbols, inst, name, inst.art_stroke_scale())
+    }
+
+    /// [`Self::placed_by`], with the strokes `weight` times (at least 1) as heavy as in the art.
+    pub fn placed_at(self, symbols: &SymbolBoxes, inst: &Node, name: &str, weight: f64) -> Room {
         let NodeKind::SymbolInstance { xf, .. } = inst.kind else { return self };
-        let weight = inst.art_stroke_scale().max(1.0);
         let [a, b, c, d, ..] = xf.as_coeffs();
         let (stretch, area) = (max_stretch(xf), (a * d - b * c).abs());
         let even = (stretch * stretch - area).abs() <= 1e-6 * stretch * stretch && symbols.slice_map(name, xf).is_none();
+        self.scaled(weight.max(1.0), symbols.placed_stretch(name, xf), even)
+    }
+
+    /// The room for the art of strokes `weight` times as heavy along paths up to `stretch` times as
+    /// long. The corners of the paths keep their turns when `even`, and otherwise can turn as
+    /// sharply as brush art covers.
+    pub fn scaled(self, weight: f64, stretch: f64, even: bool) -> Room {
         Room {
             fixed: self.fixed * weight,
-            length: self.length * weight * symbols.placed_stretch(name, xf),
+            length: self.length * weight * stretch,
             corner: if even { self.corner } else { self.corner_most } * weight,
             corner_most: self.corner_most * weight,
         }
     }
 
-    /// How far brush art with this room can paint past a path whose widest stroke is `width`
-    /// (at least 1): never less than `16 × width + 8`, and never past the extent of a standard
-    /// canvas.
+    /// Does a part of the room follow the turns of corners in the path?
+    pub fn has_corners(self) -> bool {
+        self.corner > 0.0
+    }
+
+    /// This room, with the part that follows the stroke weight raised until [`Self::past`] is at
+    /// least `past`.
+    pub fn holding(self, past: f64) -> Room {
+        Room { fixed: self.fixed + (past - self.past()).max(0.0), ..self }
+    }
+
+    /// How far past its path brush art with this room can paint, by its definition alone: 0
+    /// without brush art, and never past the extent of a standard canvas.
+    pub fn past(self) -> f64 {
+        let past = self.fixed + self.length + self.corner.min(self.corner_most);
+        if past < MOST { past } else { MOST }
+    }
+
+    /// The room [`Self::past`] gives, at least `16 × width + 8` for a path whose widest stroke is
+    /// `width` (at least 1), and never past the extent of a standard canvas.
     pub fn reach(self, width: f64) -> f64 {
-        let art = self.fixed + self.length + self.corner.min(self.corner_most) + SLACK;
-        let reach = art.max(16.0 * width.max(1.0) + 8.0);
-        if art.is_finite() && reach < MOST { reach } else { MOST }
+        let reach = (self.past() + SLACK).max(16.0 * width.max(1.0) + 8.0);
+        if reach < MOST { reach } else { MOST }
     }
 }
 
@@ -138,7 +165,7 @@ fn painted_brushes(a: &Appearance) -> impl Iterator<Item = &StrokeLayer> {
 /// The room the brushes of `n`'s own strokes take, its type path's included. A stroke without a
 /// paint counts too: an instance of a symbol can paint the strokes in its art.
 pub fn room(symbols: &SymbolBoxes, n: &Node) -> Room {
-    let own = |n: &Node| brushes(&n.appearance).map(|s| stroke_room(symbols, n, s)).fold(Room::default(), Room::max);
+    let own = |n: &Node| brushes(&n.appearance).map(|s| stroke_room(symbols, Along::Object(n), s)).fold(Room::default(), Room::max);
     n.type_path_shape().map_or(own(n), |frame| own(n).max(own(&frame)))
 }
 
@@ -256,7 +283,13 @@ fn measured(symbols: &SymbolBoxes, stroke: &StrokeLayer) -> Option<Rc<Option<Mea
     })
 }
 
-fn stroke_room(symbols: &SymbolBoxes, n: &Node, stroke: &StrokeLayer) -> Room {
+/// The room the brush of `stroke` takes along `path`, the path its art is made along. It holds every
+/// variation the brush can draw, also where the path is too short for the art of a scatter brush.
+pub fn room_along(symbols: &SymbolBoxes, path: &BezPath, stroke: &StrokeLayer) -> Room {
+    stroke_room(symbols, Along::Path(path), stroke)
+}
+
+fn stroke_room(symbols: &SymbolBoxes, along: Along, stroke: &StrokeLayer) -> Room {
     let Some(found) = measured(symbols, stroke) else { return Room::default() };
     let Some(m) = found.as_ref() else { return Room::default() };
     let brush = with_stroke_settings(&m.brush, stroke);
@@ -264,9 +297,9 @@ fn stroke_room(symbols: &SymbolBoxes, n: &Node, stroke: &StrokeLayer) -> Room {
     match &brush.kind {
         BrushKind::Calligraphic(c) => Room { fixed: nib_radius(c) * w, ..Default::default() },
         BrushKind::Bristle(b) => Room { fixed: bristle_radius(b, w), ..Default::default() },
-        BrushKind::Art(a) => m.main.map_or(Room::default(), |tile| art_room(a, tile, w, n)),
+        BrushKind::Art(a) => m.main.map_or(Room::default(), |tile| art_room(a, tile, w, along)),
         BrushKind::Scatter(s) => m.main.map_or(Room::default(), |tile| Room { fixed: scatter_radius(s, tile) * w, ..Default::default() }),
-        BrushKind::Pattern(p) => m.main.map_or(Room::default(), |side| pattern_room(p, m, side, (w, stroke.brush_uses_width_profile), n)),
+        BrushKind::Pattern(p) => m.main.map_or(Room::default(), |side| pattern_room(p, m, side, (w, stroke.brush_uses_width_profile), along)),
     }
 }
 
@@ -295,13 +328,31 @@ fn bristle_radius(b: &Bristle, w: f64) -> f64 {
 /// How far the copies of `s` paint from the path at a 1 pt stroke: their largest offset, and the
 /// farthest corner of the largest copy, whichever way it turns.
 fn scatter_radius(s: &Scatter, tile: Tile) -> f64 {
-    let largest = |(a, b): (f64, f64), mode| if mode == Variation::Fixed { a.abs() } else { a.abs().max(b.abs()) };
-    let [size_mode, _, scatter_mode, _] = s.modes();
-    let size = largest(s.size, size_mode).max(1.0) / 100.0;
-    (largest(s.scatter, scatter_mode) / 100.0 * tile.height.max(1e-3) + tile.radius()) * size
+    let [_, _, mode, _] = s.modes();
+    (largest(s.scatter, mode) / 100.0 * tile.height.max(1e-3) + tile.radius()) * scatter_size(s)
 }
 
-fn art_room(a: &ArtBrush, tile: Tile, w: f64, n: &Node) -> Room {
+/// The largest size of a copy of `s` at a 1 pt stroke, as a multiple of its art.
+fn scatter_size(s: &Scatter) -> f64 {
+    let [mode, ..] = s.modes();
+    largest(s.size, mode).max(1.0) / 100.0
+}
+
+/// The largest absolute value `(a, b)` gives with `mode`.
+fn largest((a, b): (f64, f64), mode: Variation) -> f64 {
+    if mode == Variation::Fixed { a.abs() } else { a.abs().max(b.abs()) }
+}
+
+/// The largest size of a copy that scatter brush `brush` draws for `stroke`, as a multiple of its
+/// art. 1 for the other brushes.
+pub fn largest_copy(brush: &Brush, stroke: &StrokeLayer) -> f64 {
+    match &with_stroke_settings(brush, stroke).kind {
+        BrushKind::Scatter(s) => scatter_size(s) * stroke_weight(stroke),
+        _ => 1.0,
+    }
+}
+
+fn art_room(a: &ArtBrush, tile: Tile, w: f64, along: Along) -> Room {
     let tile = if matches!(a.direction, Direction::TopToBottom | Direction::BottomToTop) { tile.turned() } else { tile };
     let (light, heavy) = a.width_range();
     let k = w * light.max(heavy) / 100.0;
@@ -309,7 +360,7 @@ fn art_room(a: &ArtBrush, tile: Tile, w: f64, n: &Node) -> Room {
         // The art widens as much as it stretches along the path.
         ArtScale::Proportional => Room {
             fixed: past_frame(tile, 0.0),
-            length: (tile.across + tile.overhang()) * k * path_length(n) / tile.width.max(1e-9),
+            length: (tile.across + tile.overhang()) * k * along.length() / tile.width.max(1e-9),
             ..Default::default()
         },
         ArtScale::Stretch | ArtScale::BetweenGuides { .. } => Room { fixed: tile.across * k + past_frame(tile, k), ..Default::default() },
@@ -323,9 +374,9 @@ fn past_frame(tile: Tile, scale: f64) -> f64 {
     tile.overhang() * scale.max(1.0)
 }
 
-/// The room for pattern brush `p` at stroke weight `w` along the path of `n`. `profiled`: a width
-/// profile sets the width of its tiles, and `w` is the weight at its widest.
-fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, (w, profiled): (f64, bool), n: &Node) -> Room {
+/// The room for pattern brush `p` at stroke weight `w` along `along`. `profiled`: a width profile
+/// sets the width of its tiles, and `w` is the weight at its widest.
+fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, (w, profiled): (f64, bool), along: Along) -> Room {
     let (light, heavy) = p.scale_range();
     let k = p.scale.max(light).max(heavy).max(1.0) / 100.0 * w;
     let spacing = p.spacing.max(0.0) / 100.0;
@@ -343,7 +394,7 @@ fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, (w, profiled): (f64,
     if side.overhang() > 0.0 {
         let (light, heavy) = (light.max(1.0), heavy.max(1.0));
         let uneven = light.max(heavy) / light.min(heavy);
-        room.length = side.overhang() * uneven * path_length(n) / (20_000.0 * side.width.max(1e-9));
+        room.length = side.overhang() * uneven * along.length() / (20_000.0 * side.width.max(1e-9));
     }
     let corners = [m.outer_corner, m.inner_corner].into_iter().flatten();
     if let Some(radius) = corners.map(Tile::radius).reduce(f64::max) {
@@ -353,7 +404,7 @@ fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, (w, profiled): (f64,
         if profiled {
             let shift = side.across * k / 2.0;
             room.fixed += shift;
-            room.corner = shift * sharpest_corner(n);
+            room.corner = shift * along.sharpest_corner();
             room.corner_most = shift * SHARPEST;
         }
     }
@@ -364,10 +415,39 @@ fn pattern_room(p: &PatternBrush, m: &Measured, side: Tile, (w, profiled): (f64,
     if [p.outer_source, p.inner_source].into_iter().flatten().any(|source| source != CornerSource::None) {
         room.fixed = room.fixed.max(side.across * k + side.width * k / 2.0 + side.overhang() * k);
         let miter = side.across * k * (2.0 + 4.0 * side.overhang() / side.width.max(1e-9));
-        room.corner = room.corner.max(miter * sharpest_corner(n));
+        room.corner = room.corner.max(miter * along.sharpest_corner());
         room.corner_most = room.corner_most.max(miter * SHARPEST);
     }
     room
+}
+
+/// What a brushed stroke follows.
+#[derive(Clone, Copy)]
+enum Along<'a> {
+    /// The stroke of this object, measured by the paths stored in it.
+    Object(&'a Node),
+    /// This path.
+    Path(&'a BezPath),
+}
+
+impl Along<'_> {
+    /// No less than the length of the longest stretch of path the stroke follows.
+    fn length(self) -> f64 {
+        match self {
+            Along::Object(n) => path_length(n),
+            Along::Path(bp) => polygon_lengths(bp).into_iter().fold(0.0, f64::max),
+        }
+    }
+
+    /// The tangent of half the turn at the sharpest corner of the path, as corner tiles are placed
+    /// by it: 0 without corners, less again where the path turns back on itself, and [`SHARPEST`]
+    /// for an object that does not store the path its strokes follow.
+    fn sharpest_corner(self) -> f64 {
+        match self {
+            Along::Object(n) => node_bezpath(n).filter(|_| follows_stored_path(n)).map_or(SHARPEST, |bp| sharpest_corner(&bp)),
+            Along::Path(bp) => sharpest_corner(bp),
+        }
+    }
 }
 
 /// Is what `n`'s strokes follow the path stored in it: a path or a compound path, without live
@@ -377,13 +457,10 @@ fn follows_stored_path(n: &Node) -> bool {
     plain && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !n.is_compound_shape()
 }
 
-/// The tangent of half the turn at the sharpest corner of `n`'s path, as corner tiles are placed by
-/// it: 0 without corners, less again where the path turns back on itself, and [`SHARPEST`] when the
-/// path the strokes follow is not stored.
-fn sharpest_corner(n: &Node) -> f64 {
-    let Some(bp) = node_bezpath(n).filter(|_| follows_stored_path(n)) else { return SHARPEST };
+/// [`Along::sharpest_corner`] of `bp`.
+fn sharpest_corner(bp: &BezPath) -> f64 {
     let mut most = 0.0f64;
-    for t in track::tracks(&bp, TRACK_TOL) {
+    for t in track::tracks(bp, TRACK_TOL) {
         for (i, _) in t.corner_positions() {
             let (a, b) = t.in_out(i);
             most = most.max(a.cross(b).abs() / (1.0 + a.dot(b)).max(1e-3));
@@ -399,7 +476,7 @@ fn path_length(n: &Node) -> f64 {
     let mut length = 0.0;
     n.walk(&mut |c| {
         length += match (&c.kind, c.children()) {
-            (NodeKind::Path { path, .. }, _) => polygon_length(&path.to_bezpath()),
+            (NodeKind::Path { path, .. }, _) => polygon_lengths(&path.to_bezpath()).into_iter().sum(),
             (_, None) => c.geometric_bounds().map_or(0.0, |b| 4.0 * (b.width() + b.height())),
             _ => 0.0,
         }
@@ -407,12 +484,14 @@ fn path_length(n: &Node) -> f64 {
     length
 }
 
-fn polygon_length(bp: &BezPath) -> f64 {
-    let (mut at, mut start, mut length) = (Point::ZERO, Point::ZERO, 0.0);
+/// The length of the control polygon of each subpath of `bp`.
+fn polygon_lengths(bp: &BezPath) -> Vec<f64> {
+    let (mut at, mut start, mut lengths) = (Point::ZERO, Point::ZERO, Vec::new());
     for el in bp.elements() {
         let (through, end) = match *el {
             PathEl::MoveTo(p) => {
                 (at, start) = (p, p);
+                lengths.push(0.0);
                 continue;
             }
             PathEl::LineTo(p) => ([None, None], p),
@@ -421,9 +500,11 @@ fn polygon_length(bp: &BezPath) -> f64 {
             PathEl::ClosePath => ([None, None], start),
         };
         for p in through.into_iter().flatten().chain([end]) {
-            length += at.distance(p);
+            if let Some(length) = lengths.last_mut() {
+                *length += at.distance(p);
+            }
             at = p;
         }
     }
-    length
+    lengths
 }

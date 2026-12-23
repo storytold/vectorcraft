@@ -18,7 +18,7 @@ mod reach;
 pub mod stored_art;
 pub mod track;
 mod warp;
-pub use reach::{Room, instance_reach, reach, reach_within, room};
+pub use reach::{Room, instance_reach, largest_copy, reach, reach_within, room, room_along};
 pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width};
 
 use std::collections::HashMap;

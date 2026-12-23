@@ -4259,6 +4259,49 @@ fn reach_is_bounded_for_a_brush_of_any_size() {
     assert_eq!(reach(&d.symbol_boxes(), &n), vectorcraft_doc::MAX_COORD, "a stroke of any width");
 }
 
+/// The room along a path holds each variation a random brush draws along copies of it, without the
+/// least room every stroke is given, and is the room of an object that stores that path.
+#[test]
+fn room_along_a_path_holds_each_variation_of_a_random_brush() {
+    let mut scattered = scatter_brush(100.0);
+    let BrushKind::Scatter(s) = &mut scattered.kind else { panic!("scatter brush") };
+    (s.scatter, s.size) = ((0.0, 1000.0), (50.0, 200.0));
+    let mut nib = calli(0.0, 100.0, 10.0);
+    let BrushKind::Calligraphic(c) = &mut nib.kind else { panic!("calligraphic brush") };
+    c.variation = [0.0, 0.0, 8.0];
+    // Copies up to 40 pt away and √(10² + 4²) / 2 pt from center to corner, at 200%; an 18 pt nib.
+    for (what, brush, most) in [("scatter", scattered, 80.0 + 116.0f64.sqrt()), ("nib", nib, 9.0)] {
+        let (d, n) = reach_scene(brush, &line(0.0, 0.0, 40.0, 0.0));
+        let boxes = d.symbol_boxes();
+        let along = |n: &Node| room_along(&boxes, &node_bezpath(n).unwrap(), n.appearance.stroke().unwrap());
+        let room = along(&n);
+        assert_eq!(room, crate::room(&boxes, &n), "{what}");
+        assert!((most - 1e-6..most * 2.0).contains(&room.past()), "{what}: {}", room.past());
+        for i in 0..64 {
+            let mut moved = n.clone();
+            moved.transform(Affine::translate((f64::from(i) * 7.0, 0.0)), false);
+            let painted = painted_past(&d, &moved);
+            assert!(painted <= room.past() + 1e-6, "{what}: {} pt of room, {painted} pt painted", room.past());
+        }
+        let far = room.holding(500.0);
+        assert!(near(far.past(), 500.0, 1e-6) && room.holding(1.0) == room, "{what}");
+        assert!(near(far.scaled(2.0, 3.0, true).past(), 1000.0, 1e-6), "{what}: the weight alone scales it");
+    }
+    // Art scaled in proportion widens with the subpath it is on, and not with the others.
+    let one = line(0.0, 0.0, 40.0, 0.0);
+    let mut two = one.clone();
+    two.extend(line(0.0, 10.0, 30.0, 10.0));
+    let (d, n) = reach_scene(art_brush(rect_art(10.0, 4.0), ArtScale::Proportional), &one);
+    let past = |bp: &BezPath| room_along(&d.symbol_boxes(), bp, n.appearance.stroke().unwrap()).past();
+    assert!(past(&one) >= painted_past(&d, &n), "{}", past(&one));
+    assert_eq!(past(&two), past(&one));
+    // A path too short for a copy has the room a longer one takes.
+    let (d, n) = reach_scene(scatter_brush(100.0), &line(0.0, 0.0, 4.0, 0.0));
+    let (bp, stroke) = (node_bezpath(&n).unwrap(), n.appearance.stroke().unwrap());
+    assert!(stroke_pieces(&d, &library(&d)[0], &bp, stroke).is_empty());
+    assert!(room_along(&d.symbol_boxes(), &bp, stroke).past() > 5.0);
+}
+
 /// An instance is given the room of the brushes in its symbol's art, and more when it scales the
 /// strokes in it. The visual box that the exports cull by grows by it.
 #[test]

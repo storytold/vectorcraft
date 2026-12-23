@@ -178,11 +178,17 @@ impl BrushCache {
 /// members, as the renderer measures a group by its members (`Renderer::bounds_of`). Hidden art is
 /// measured as [`crate::fx::measuring_left_out`] measures it.
 pub(crate) fn cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n))
+    cull_bounds_leaving(symbols, n, 0.0)
 }
 
-/// [`cull_bounds`] of `n`, measured as its visibility asks.
-fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+/// [`cull_bounds`] of `n`, a symbol instance or live object, with at least `room` left past it for
+/// brush art.
+pub(crate) fn cull_bounds_leaving(symbols: &SymbolBoxes, n: &Node, room: f64) -> Option<Rect> {
+    crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n, room))
+}
+
+/// [`cull_bounds_leaving`] of `n`, measured as its visibility asks.
+fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node, room: f64) -> Option<Rect> {
     // In Outline view an object is drawn, so measured, without its effects.
     let plain = {
         let _mode = crate::placed_document::enter_layer(n);
@@ -193,7 +199,7 @@ fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         return b;
     }
     let b = crate::fx::brushed_cull_bounds(symbols, n)?;
-    let pad = pad(symbols, n);
+    let pad = pad(symbols, n).max(room);
     Some(b.inflate(pad, pad))
 }
 
