@@ -825,9 +825,10 @@ mod tests {
         assert_eq!(lib.name, "Painted and Sketched");
         let names: Vec<&str> = lib.styles.iter().map(|g| g.name.as_str()).collect();
         assert_eq!(names, ["Washed Blue", "Bristle Ochre", "Pastel Heather", "Charcoal Shade", "Ink Contour", "Wet Ink", "Fine Pen"]);
-        let effects: Vec<&str> = lib.styles.iter().flat_map(|g| g.appearance.effects.iter().map(|e| e.id.as_str())).collect();
+        // The effects of each style, in the order of `names`.
+        let effects: Vec<Vec<&str>> = lib.styles.iter().map(|g| g.appearance.effects.iter().map(|e| e.id.as_str()).collect()).collect();
         assert_eq!(
-            effects,
+            effects.iter().map(|e| e.join("+")).collect::<Vec<_>>(),
             [
                 "artistic.sponge",
                 "artistic.paintDaubs",
