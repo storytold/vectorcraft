@@ -1266,6 +1266,31 @@ fn copies_of_a_mask_with_its_own_effect_each_carry_the_mask_on_it() {
     }
 }
 
+/// A group's Transform effect copies a member whose linked mask art its own Offset Path shrinks to
+/// nothing, with one path in the mask or two: the member, 100 pt to 200 pt, gets a copy that reaches
+/// 500 pt.
+#[test]
+fn a_groups_transform_copies_a_member_whose_mask_its_own_effect_empties() {
+    let shrunk = |id: u64| {
+        let mut n = with_effect(square_at_100(), effect("path.offsetPath", serde_json::json!({"offset": -60})));
+        n.id = NodeId(id);
+        Arc::new(n)
+    };
+    for (what, in_mask) in [("one path", vec![shrunk(4)]), ("two paths", vec![shrunk(4), shrunk(5)])] {
+        for strokes in [false, true] {
+            let inner = Node::group(NodeId(6), vec![Arc::new(square_at_100())]);
+            let member = masked_by(inner, Node::group(NodeId(7), in_mask.clone()), true);
+            let params = serde_json::json!({"moveH": 300, "copies": 1, "strokes": strokes});
+            let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", params));
+            let art = evaluate_container(None, &g).unwrap();
+            let mask = &art.children().unwrap()[0].extras().mask.as_deref().unwrap().art;
+            assert!(mask.geometric_bounds().is_none(), "{what}, strokes: {strokes}: {:?}", mask.geometric_bounds());
+            let drawn = art.geometric_bounds().unwrap();
+            assert!((drawn.x0 - 100.0).abs() < 1e-6 && (drawn.x1 - 500.0).abs() < 1e-6, "{what}, strokes: {strokes}: {drawn:?}");
+        }
+    }
+}
+
 /// The 10 pt length `key` of raster effect `id` on a member of a group whose Transform effect scales
 /// by 200% with Scale Strokes & Effects on and `options`, after that effect. With `own` the member
 /// has an Offset Path of its own, and with `masked` a linked opacity mask.

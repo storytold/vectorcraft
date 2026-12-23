@@ -3851,9 +3851,11 @@ impl Step<'_> {
             // [`copy_art`] counts only the members.
             let before = copy_cost(art);
             let rest = used.minus(before).plus(art.extras().mask.as_deref().map_or(Budget { anchors: 0, lines: 0 }, |k| copy_cost(&k.art)));
+            // Art that its own effects left empty has nothing to copy.
+            let empty = art.geometric_bounds().is_none();
             let made = copy_art(art, m, copies, copy_scaling(options), max.minus(rest));
             *used = rest.plus(made);
-            let short = art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
+            let short = !empty && art.children().is_some_and(|c| c.iter().filter(|c| !c.is_guide()).count() <= copies);
             let none = HashSet::new();
             let masks = self.reshape_own_mask(art, &Skip { moved: &none, kept: &none, objects: false }, max, used, depth);
             return Ran { kept: false, took: true, masks, short, whole: None };
@@ -3924,7 +3926,8 @@ impl Step<'_> {
                         if options.objects {
                             moved_ids.insert(leaf.id);
                         }
-                        short |= copies > 0 && counts(leaf.id) && copied(leaf) <= copies && (!self.strict || !path.is_empty());
+                        // An empty path has nothing to copy.
+                        short |= copies > 0 && counts(leaf.id) && copied(leaf) <= copies && !path.is_empty();
                     } else {
                         kept_ids.insert(leaf.id);
                     }
@@ -3939,7 +3942,7 @@ impl Step<'_> {
                     *used = used.minus(before).plus(made);
                     took = true;
                     moved_ids.insert(leaf.id);
-                    short |= counts(leaf.id) && copied(leaf) <= copies && (!self.strict || !path.is_empty());
+                    short |= counts(leaf.id) && copied(leaf) <= copies && !path.is_empty();
                     return;
                 }
             }
