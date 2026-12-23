@@ -568,9 +568,10 @@ struct Walk<'a> {
     generated: u64,
     /// Objects left to look at for the raster effects warning.
     look_left: usize,
-    /// How far the raster effects of the objects around the current one paint past its art, of those
-    /// whose own boxes lie off the region.
-    spread: f64,
+    /// For each object around the current one that has raster effects and whose box does not show on
+    /// the region ([`Walk::shows`]), outermost first: how far those effects paint past its art, and
+    /// how many of `clips` lie around it.
+    spreads: Vec<(f64, usize)>,
     /// The counts of `symbol_nodes`, `generated`, `clip_tests` and `look_left` for what is only
     /// measured ([`Walk::type_inside_reaches`]).
     measured: (u64, u64, u64, usize),
@@ -608,7 +609,7 @@ impl<'a> Walk<'a> {
             #[cfg(not(test))]
             symbol_nodes: 0,
             generated: 0,
-            spread: 0.0,
+            spreads: vec![],
             measured: (0, 0, 0, vectorcraft_effects::MAX_LOOKED_AT),
             measuring: false,
             scratch: None,
@@ -644,6 +645,22 @@ impl<'a> Walk<'a> {
         reach > 0.0 && overlaps(b.inflate(reach, reach), area)
     }
 
+    /// The box round all `n` can paint ([`Node::reach_bounds_with`]). The members of a layer or group
+    /// without a clipping path that are hidden or at 0% opacity are left out of it.
+    fn reach(&self, n: &Node) -> Option<Rect> {
+        let (NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false }) = &n.kind else {
+            return n.reach_bounds_with(&self.symbols);
+        };
+        let o = n.appearance.outset();
+        let members = children.iter().skip(usize::from(n.extras().shaper.is_some())).filter(|c| c.visible && c.opacity > 0.0);
+        members.filter_map(|c| self.reach(c)).reduce(|a, b| a.union(b)).map(|b| b.inflate(o, o))
+    }
+
+    /// Can art in the box `b` show on the region through the clipping masks around it?
+    fn shows(&self, b: Rect) -> bool {
+        cut_box(b, &self.clips).is_some_and(|b| overlaps(b, self.region))
+    }
+
     fn node(&mut self, n: &Node, force: bool) {
         if n.is_ruler_guide() || n.is_template() {
             return;
@@ -663,18 +680,26 @@ impl<'a> Walk<'a> {
         // placed: an instance of such art, and what holds one, is not skipped by its bounds.
         let unmeasured = !self.effect_symbols.is_empty() && holds_instance_of(n, &self.effect_symbols);
         let skips = !n.is_layer() && !unmeasured;
-        // An object off the region that may still draw on it gives the warnings about its own look
-        // only once something in it is plotted, or for raster effects such as shadows, when they
-        // can paint on the region from art in it that is not ([`Walk::spread_warning`]).
+        // An object whose box is off the region, or that the clipping masks around it hide there, may
+        // still draw on it. It gives the warnings about its own look only once something in it is
+        // plotted, or for raster effects such as shadows, when they can paint on the region from art
+        // in it that is not ([`Walk::spread_warning`]).
         let mut unsure = false;
-        let spread = self.spread;
+        let spreads = self.spreads.len();
         // The box round all the object can paint, a blend's steps on its spine included, and past it
         // the type whose glyphs lie outside its own box. A layer's box is only for its warnings.
         if !n.is_layer() || has_mask(n) || vectorcraft_effects::has_raster_effects(n) {
-            match n.reach_bounds_with(&self.symbols) {
+            match self.reach(n) {
                 Some(b) => {
-                    let off = !overlaps(b, self.region);
-                    let skipped = off && skips && !self.type_reaches(n, b, self.region);
+                    let skipped = skips && !overlaps(b, self.region) && !self.type_reaches(n, b, self.region);
+                    unsure = !self.shows(b);
+                    if unsure && !skipped && !self.warned(RASTER_FX) {
+                        let rows = n.appearance.items.iter().map(|i| vectorcraft_effects::outset(i.effects(), b));
+                        let own = rows.fold(vectorcraft_effects::outset(&n.appearance.effects, b), f64::max);
+                        if own > 0.0 && self.raster_effects_draw(n) {
+                            self.spreads.push((own, self.clips.len()));
+                        }
+                    }
                     if skipped || matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_)) {
                         self.spread_warning(n, b);
                     }
@@ -688,14 +713,6 @@ impl<'a> Walk<'a> {
                         }
                         return;
                     }
-                    unsure = off;
-                    if off && !self.warned(RASTER_FX) {
-                        let rows = n.appearance.items.iter().map(|i| vectorcraft_effects::outset(i.effects(), b));
-                        let own = rows.fold(vectorcraft_effects::outset(&n.appearance.effects, b), f64::max);
-                        if own > 0.0 && self.raster_effects_draw(n) {
-                            self.spread += own;
-                        }
-                    }
                 }
                 None if skips && !n.is_container() => return,
                 None => unsure = true,
@@ -706,19 +723,20 @@ impl<'a> Walk<'a> {
         }
         let before = self.runs.len();
         self.art(n, unsure);
-        self.spread = spread;
+        self.spreads.truncate(spreads);
         if unsure && self.runs.len() > before {
             self.look_warnings(n);
         }
     }
 
-    /// The warning about the raster effects of the objects around `n`, when they can paint on the
-    /// region from the art of `n`, whose box is `b`: they reach [`Walk::spread`] past it.
+    /// The warning about the raster effects in [`Walk::spreads`], when they can paint on the region
+    /// from the art of `n`, whose box is `b`. The clipping masks inside an object cut the art its
+    /// effects paint around, and those outside it cut what the effects paint.
     fn spread_warning(&mut self, n: &Node, b: Rect) {
-        if self.spread <= 0.0 || self.warned(RASTER_FX) {
+        if self.spreads.is_empty() || self.warned(RASTER_FX) {
             return;
         }
-        let art = match &n.kind {
+        let mut art = match &n.kind {
             NodeKind::Text(t) if n.projection().is_none() => glyphs_box(t),
             NodeKind::Path { .. } | NodeKind::Compound { .. } => paints(self.doc, &self.brushes, n).then_some(b),
             _ => {
@@ -726,7 +744,13 @@ impl<'a> Walk<'a> {
                 Some(b.inflate(reach, reach))
             }
         };
-        if art.is_some_and(|art| overlaps(art.inflate(self.spread, self.spread), self.region)) {
+        let mut inside = self.clips.as_slice();
+        for &(by, around) in self.spreads.iter().rev() {
+            let (outer, inner) = inside.split_at(around.min(inside.len()));
+            art = art.and_then(|a| cut_box(a, inner)).map(|a| a.inflate(by, by));
+            inside = outer;
+        }
+        if art.and_then(|a| cut_box(a, inside)).is_some_and(|a| overlaps(a, self.region)) {
             self.warn(RASTER_FX);
         }
     }
@@ -1157,6 +1181,11 @@ impl<'a> Walk<'a> {
 fn glyphs_box(t: &TextObject) -> Option<Rect> {
     let glyphs = t.cached_bounds.unwrap_or_else(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
     (glyphs.width() > 0.0 || glyphs.height() > 0.0).then(|| t.xf.transform_rect_bbox(glyphs))
+}
+
+/// The part of the box `b` that the boxes of all `clips` hold; `None` when there is none.
+fn cut_box(b: Rect, clips: &[Region]) -> Option<Rect> {
+    clips.iter().try_fold(b, |b, c| c.cut_box(b))
 }
 
 /// Has `n` an opacity mask that applies?

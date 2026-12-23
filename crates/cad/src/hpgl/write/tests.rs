@@ -730,7 +730,8 @@ fn type_is_drawn_as_its_outlines() {
     assert!(t.matches("PU").count() >= 5, "{t}");
 }
 
-/// Black 20 pt type "Plan A" of `kind`, with a left indent, alone, in a group or in a symbol.
+/// Black 20 pt type "Plan A" of `kind`, with a left indent, alone, in a group, in a symbol or in
+/// an Intertwine object.
 fn type_in(holder: &str, kind: vectorcraft_doc::TextKind, left_indent: f64) -> Document {
     let style = CharStyle { size: 20.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
     let mut t = TextObject::point(Point::ZERO, "Plan A", style);
@@ -747,6 +748,10 @@ fn type_in(holder: &str, kind: vectorcraft_doc::TextKind, left_indent: f64) -> D
             let art = type_node(&mut Document::new(200.0, 100.0));
             symbol_doc(art, |_| {})
         }
+        "intertwine" => doc_with(|d| {
+            let text = Arc::new(type_node(d));
+            vec![Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![text] })]
+        }),
         other => panic!("no holder {other}"),
     }
 }
@@ -848,7 +853,8 @@ fn a_mask_and_a_blur_off_the_artboard_warn_only_when_type_under_them_is_plotted(
 
 /// The shadow of a layer whose art lies just off the artboard can fall on it, so it gives its warning
 /// though nothing is plotted. That of a layer farther off gives none. The art is measured where it
-/// lies: type where it hangs past its frame, and symbol art where a Transform effect moves it.
+/// lies: type where it hangs past its frame, symbol art where a Transform effect moves it, and clipped
+/// art inside its clipping path. A clipping mask around the object with the shadow cuts the shadow.
 #[test]
 fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
     let shadow = |n: &mut Node, x: f64| {
@@ -878,13 +884,35 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         });
         symbol_doc(art, |n| shadow(n, 10.0))
     };
+    // A line across the artboard's right edge in a layer that clips it to a rectangle right of the
+    // artboard, from `left` on. The layer has the shadow, or a group around the line inside the clip.
+    let clipped = |left: f64, on_layer: bool| {
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(left, 0.0, 400.0, 100.0), Appearance::default());
+            let art = Arc::new(stroked(d, line((100.0, 50.0), (400.0, 50.0)), Color::BLACK));
+            let mut group = Node::group(d.alloc_id(), vec![art]);
+            if !on_layer {
+                shadow(&mut group, 10.0);
+            }
+            vec![clip, group]
+        });
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.set_clips(true);
+        if on_layer {
+            shadow(layer, 10.0);
+        }
+        d
+    };
     for (what, d, warned) in [
-        ("a layer near the artboard", near(-5.0), true),
+        ("a layer near the artboard", near(-8.0), true),
         ("a layer far off", near(-500.0), false),
         ("type that hangs near the artboard", hanging(-50.0), true),
         ("type in its frame", hanging(0.0), false),
-        ("symbol art moved near the artboard", moved(15.0), true),
-        ("symbol art moved less", moved(5.0), false),
+        ("symbol art moved near the artboard", moved(12.0), true),
+        ("symbol art moved away from it", moved(-4.0), false),
+        ("a layer clipped near the artboard", clipped(205.0, true), true),
+        ("a layer clipped far off", clipped(300.0, true), false),
+        ("a group in a layer clipped near the artboard", clipped(205.0, false), false),
     ] {
         let out = plot(&d, &opts(&d));
         assert_eq!(text(&out), "IN;PU;SP0;", "{what}");
@@ -910,6 +938,81 @@ fn a_mask_and_a_blur_on_symbol_art_an_effect_moves_warn_only_when_it_is_plotted(
     }
 }
 
+/// The opacity mask and the blur of a group across the artboard's edge give their warnings only when
+/// the clipping mask around it leaves some of it on the artboard.
+#[test]
+fn a_mask_and_a_blur_in_a_clipping_mask_warn_only_when_art_in_it_is_plotted() {
+    for (left, plotted) in [(20.0, true), (300.0, false)] {
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(left, 0.0, 400.0, 100.0), Appearance::default());
+            let art = Arc::new(stroked(d, line((100.0, 50.0), (400.0, 50.0)), Color::BLACK));
+            let mut group = Node::group(d.alloc_id(), vec![art]);
+            masked_and_blurred(&mut group);
+            vec![clip, group]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(true);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out).contains("PD"), plotted, "clipped from {left}: {}", text(&out));
+        assert_warnings(&out, if plotted { &[MASKS, RASTER_FX] } else { &[] }, &format!("clipped from {left}"));
+    }
+}
+
+/// A hidden object on the artboard, or one at 0% opacity, does not make the opacity mask and the blur
+/// of its group or layer, whose other art lies far off the artboard, give their warnings.
+#[test]
+fn a_hidden_object_on_the_artboard_gives_no_mask_or_blur_warning() {
+    for in_group in [true, false] {
+        for (visible, opacity) in [(true, 1.0), (false, 1.0), (true, 0.0)] {
+            let context = format!("in a group {in_group}, visible {visible}, opacity {opacity}");
+            let mut d = doc_with(|d| {
+                let mut on = stroked(d, line((10.0, 50.0), (60.0, 50.0)), Color::BLACK);
+                on.visible = visible;
+                on.opacity = opacity;
+                let off = stroked(d, line((-500.0, 50.0), (-480.0, 50.0)), Color::BLACK);
+                if !in_group {
+                    return vec![off, on];
+                }
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(off), Arc::new(on)]);
+                masked_and_blurred(&mut group);
+                vec![group]
+            });
+            if !in_group {
+                masked_and_blurred(Arc::make_mut(&mut d.layers[0]));
+            }
+            let plotted = visible && opacity > 0.0;
+            let out = plot(&d, &opts(&d));
+            assert_eq!(text(&out).contains("PD"), plotted, "{context}: {}", text(&out));
+            assert_warnings(&out, if plotted { &[MASKS, RASTER_FX] } else { &[] }, &context);
+        }
+    }
+}
+
+/// A distorted Repeater that stays live gives its warning only when the clipping mask around it leaves
+/// some of its copies on the artboard.
+#[test]
+fn a_distorted_repeater_in_a_clipping_mask_warns_only_when_copies_are_plotted() {
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+    let square = |d: &mut Document, side: f64| Arc::new(filled(d, rect(0.0, 0.0, side, side), Color::BLACK));
+    for (left, plotted) in [(0.0, true), (300.0, false)] {
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(left, 0.0, left + 100.0, 100.0), Appearance::default());
+            let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![square(d, 10.0)], square(d, 60.0));
+            let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+            grid.distorted = true;
+            let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({ "moveH": 5 }), visible: true }];
+            grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects }));
+            vec![clip, Node::new(d.alloc_id(), NodeKind::Repeat(spec))]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(true);
+        // The walk by itself: an export bakes the distortion of a Repeater this small first.
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.node(&d.layers[0], false);
+        assert_eq!(!walk.runs.is_empty(), plotted, "clipped from {left}");
+        let expected: &[&str] = if plotted { &[vectorcraft_effects::REPEATER_UNDISTORTED] } else { &[] };
+        assert_eq!(walk.warnings, expected, "clipped from {left}");
+    }
+}
+
 /// Area type past the plotter's range in a frame above the region asked for hangs left of that
 /// frame, so none of it is cut off: there is no warning, alone and in a group and a symbol.
 #[test]
@@ -927,23 +1030,25 @@ fn type_past_the_plotter_range_that_hangs_away_from_the_region_gives_no_warning(
 /// from the plot's limits, plot nothing and leave its other warnings as they are.
 #[test]
 fn measuring_type_past_the_plotter_range_takes_nothing_from_the_plot() {
-    for (indent, top, reaches) in [(-60.0, -60.0, false), (-60.0, 10.0, true)] {
+    for (holder, top, reaches) in [("symbol", -60.0, false), ("symbol", 10.0, true), ("intertwine", -60.0, false), ("intertwine", 10.0, true)] {
+        let context = format!("{holder}, top {top}");
         // Above the region asked for, or right of it.
         let left = if reaches { 700_010.0 } else { 650_060.0 };
         let frame = shapes::rectangle(Rect::new(left, top, left + 100.0, top + 50.0));
-        let d = type_in("symbol", vectorcraft_doc::TextKind::Area { frame }, indent);
-        let instance = d.layers[0].children().unwrap()[0].clone();
+        let d = type_in(holder, vectorcraft_doc::TextKind::Area { frame }, -60.0);
+        let object = d.layers[0].children().unwrap()[0].clone();
         let region = Rect::new(0.0, 0.0, 700_000.0, 100.0);
         let mut walk = Walk::new(&d, Rect::new(0.0, 0.0, 590_000.0, 100.0), 0.1);
         walk.range = Some((Rect::new(-590_000.0, -590_000.0, 590_000.0, 590_000.0), region));
         let spent = |w: &Walk| (w.symbol_nodes, w.generated, w.clip_tests, w.look_left, w.points);
         let before = spent(&walk);
-        walk.node(&instance, false);
-        assert_eq!(spent(&walk), before, "indent {indent}, top {top}");
-        assert!(walk.runs.is_empty() && !walk.measuring, "indent {indent}, top {top}");
-        assert!(walk.measured.0 > 0, "the symbol was placed to be measured");
+        walk.node(&object, false);
+        assert_eq!(spent(&walk), before, "{context}");
+        assert!(walk.runs.is_empty() && !walk.measuring, "{context}");
+        let measured = if holder == "symbol" { walk.measured.0 } else { walk.measured.1 };
+        assert!(measured > 0, "{context}: its art was made to be measured");
         let expected: &[&str] = if reaches { &[OUT_OF_RANGE] } else { &[] };
-        assert_eq!(walk.warnings, expected, "indent {indent}, top {top}");
+        assert_eq!(walk.warnings, expected, "{context}");
     }
 }
 
