@@ -18389,10 +18389,13 @@ with a coordinate outside −32,768 to 32,767 units (about 82 cm from the origin
 as it is, with a warning that older devices may not read it; this check is VectorCraft's own. `warnings` names
 type drawn as outlines, inline graphics in type (left out), placed images, opacity masks, raster effects, stroke
 looks that are not drawn, art past the plotter's range, HP-GL coordinates past 16-bit numbers, colors past 255 pens,
-and the limits on points, clipping work, symbols, live art, nesting depth and sorting. When the box of a layer,
-or of an object whose type hangs past that box, lies off the artboard, or a clipping mask hides that box there, its
-opacity mask and raster effects are named only when some of its art is plotted, and its raster effects also when they
-can reach the artboard through the clipping masks around it. Sorting and finding
+and the limits on points, clipping work, symbols, live art, nesting depth and sorting. When the box of a layer or
+object lies off the artboard, or a clipping mask hides that box there, its opacity mask is named only when some of its
+art is plotted, and its raster effects then or when they can reach the artboard through the clipping masks around it.
+Any opacity mask inside a clipping mask is named only when some of the art under it is plotted. Raster effects go by
+the box of the clipping mask, so they can be named where the mask's shape hides all of the art. The raster effects of
+a path, type, group or symbol instance beside the artboard are not named, even when its shadow falls on the artboard,
+unless the layer or group around it has raster effects too or its type can hang onto the artboard. Sorting and finding
 which paths lie inside which share one work budget for the plot, 500 million box and point comparisons. When sorting
 runs out of it, the paths not yet drawn keep paint order, each after the paths inside it with `insideFirst`. When it
 runs out while the writer is finding which paths lie inside which, the paths of that pen and of the later

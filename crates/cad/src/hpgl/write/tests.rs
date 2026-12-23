@@ -359,6 +359,36 @@ fn plots_nothing_picks_what_a_plot_draws_nothing_of() {
     assert_eq!(text(&plot(&d, &opts(&d))), "IN;PU;SP0;");
 }
 
+/// A hidden effect draws nothing, so `plots_nothing` still picks unpainted paths and type that have
+/// one, on the object, a fill of its own or its type path. Those with a visible effect are not picked.
+#[test]
+fn plots_nothing_picks_unpainted_art_with_a_hidden_effect() {
+    for visible in [false, true] {
+        let blur = || vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible };
+        let unpainted = || Appearance::basic(Paint::None, Paint::None, 1.0);
+        let mut d = Document::new(200.0, 100.0);
+        let mut path = Node::path(d.alloc_id(), rect(10.0, 10.0, 40.0, 40.0), unpainted());
+        path.appearance.effects.push(blur());
+        let style = CharStyle { size: 30.0, fill: Paint::None, ..CharStyle::default() };
+        let mut area = TextObject::point(Point::ZERO, "O", style);
+        area.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 60.0)) };
+        let mut own = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area.clone())));
+        own.appearance.effects.push(blur());
+        let mut on_fill = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area.clone())));
+        let mut look = unpainted();
+        look.fill_mut().unwrap().effects.push(blur());
+        on_fill.appearance = look.into();
+        // A type path without paint has no look at all, so this one has a clear gradient.
+        let mut frame = Appearance::basic(Paint::Gradient(Box::new(clear_gradient())), Paint::None, 1.0);
+        frame.effects.push(blur());
+        area.type_path_paint = Some(Box::new(frame));
+        let on_frame = Node::new(d.alloc_id(), NodeKind::Text(Box::new(area)));
+        for (what, n) in [("a path", path), ("type", own), ("a fill of type", on_fill), ("a type path", on_frame)] {
+            assert_eq!(plots_nothing(&d, &Default::default(), &n), !visible, "{what}, effect visible: {visible}");
+        }
+    }
+}
+
 /// Live art that makes more objects than the plot's limit (1,000 in tests) is left out with a
 /// warning.
 #[test]
@@ -1145,6 +1175,33 @@ fn a_mask_and_a_blur_in_a_clipping_mask_warn_only_when_art_in_it_is_plotted() {
         let out = plot(&d, &opts(&d));
         assert_eq!(text(&out).contains("PD"), plotted, "clipped from {left}: {}", text(&out));
         assert_warnings(&out, if plotted { &[MASKS, RASTER_FX] } else { &[] }, &format!("clipped from {left}"));
+    }
+}
+
+/// A triangular clipping mask can hide a line that lies in the triangle's box. The opacity mask of the
+/// line's group then gives no warning, and nor does type that would be drawn as outlines.
+#[test]
+fn an_opacity_mask_gives_no_warning_where_a_triangle_clips_all_of_its_art() {
+    for (y, plotted) in [(20.0, true), (90.0, false)] {
+        let mut d = doc_with(|d| {
+            let mut triangle = BezPath::new();
+            triangle.move_to((20.0, 0.0));
+            triangle.line_to((190.0, 0.0));
+            triangle.line_to((20.0, 95.0));
+            triangle.close_path();
+            let clip = Node::path(d.alloc_id(), PathData::from_bezpath(&triangle), Appearance::default());
+            let style = CharStyle { size: 10.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+            let type_node = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, y), "O", style))));
+            let art = stroked(d, line((100.0, y), (120.0, y)), Color::BLACK);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(type_node)]);
+            masked_and_blurred(&mut group);
+            group.appearance.effects.clear();
+            vec![clip, group]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(true);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out).contains("PD"), plotted, "at {y}: {}", text(&out));
+        assert_warnings(&out, if plotted { &[MASKS, TEXT_OUTLINES] } else { &[] }, &format!("at {y}"));
     }
 }
 

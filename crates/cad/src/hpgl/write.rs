@@ -731,23 +731,29 @@ impl<'a> Walk<'a> {
                 None => unsure = true,
             }
         }
+        // A clipping mask can cut away all of the art in a box that shows through the mask's box.
+        let cut = unsure || !self.clips.is_empty();
         if !unsure {
-            self.look_warnings(n);
+            self.effects_warning(n);
         }
         let before = self.runs.len();
-        self.art(n, unsure);
+        self.art(n, cut);
         self.spreads.truncate(spreads);
-        if unsure && self.runs.len() > before {
-            self.look_warnings(n);
+        let plotted = self.runs.len() > before;
+        if has_mask(n) && (!cut || plotted) {
+            self.warn(MASKS);
+        }
+        if unsure && plotted {
+            self.effects_warning(n);
         }
     }
 
     /// The warning about the raster effects in [`Walk::spreads`], when they can paint on the region
     /// from the art of `n`, taken with its own effects when they are not in it (`own`). The clipping
     /// masks inside an object cut the art its effects paint around, and those outside it cut what the
-    /// effects paint.
+    /// effects paint. An object with no such effects around it gives no warning of its own.
     fn spread_warning(&mut self, n: &Node, own: bool) {
-        if self.spreads.is_empty() || self.warned(RASTER_FX) {
+        if self.spreads.is_empty() || self.range_walking || self.warned(RASTER_FX) {
             return;
         }
         let mut art = self.painted_box(n, own);
@@ -878,11 +884,8 @@ impl<'a> Walk<'a> {
         vectorcraft_effects::raster_effects_draw(self.doc, n, drawn, left, &mut |path, st, left| self.brushes.art_along(self.doc, path, st, left))
     }
 
-    /// The warnings about the opacity mask and the raster effects of `n`, which are left out.
-    fn look_warnings(&mut self, n: &Node) {
-        if has_mask(n) {
-            self.warn(MASKS);
-        }
+    /// The warning about the raster effects of `n`, which are left out.
+    fn effects_warning(&mut self, n: &Node) {
         // Asked until the first warning: it can take the art of brushes.
         if !self.warned(RASTER_FX) && self.raster_effects_draw(n) {
             self.warn(RASTER_FX);
@@ -1349,14 +1352,15 @@ pub fn paints(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node
 /// Whether a plot draws nothing of `n` wherever it is, apart from what every export leaves out
 /// (hidden objects, guides and template layers): an object at 0% opacity, a non-printing layer, a
 /// placed image, a gradient mesh whose every point is at 0% opacity, or a path, compound path or
-/// type without effects whose fills and strokes paint nothing. A path or compound path with a
+/// type without visible effects whose fills and strokes paint nothing. A path or compound path with a
 /// live-effect plug-in that paints its returned pieces counts as drawn, including on a clear
 /// gradient. An image or a mesh in `doc` with a visible Crop Marks effect, or with a Vector
 /// Halftone effect that makes dots, also counts as drawn.
 /// A clipping path still clips when the plot draws nothing of it. `brushes` finds the brushes of
 /// strokes in `doc`: calls for the nodes of one document share it.
 pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> bool {
-    let unpainted = || n.appearance.effects.is_empty() && !paints(doc, brushes, n) && !vectorcraft_effects::has_painted_effects(n);
+    let shown = |effects: &[vectorcraft_doc::Effect]| effects.iter().any(|e| e.visible);
+    let unpainted = || !shown(&n.appearance.effects) && !paints(doc, brushes, n) && !vectorcraft_effects::has_painted_effects(n);
     let dots = || vectorcraft_effects::addons::halftone::halftone_art(doc, n).is_some_and(|g| g.children().is_some_and(|c| !c.is_empty()));
     let adds_art = || vectorcraft_effects::has_crop_marks(n) || dots();
     n.opacity <= 0.0
@@ -1366,12 +1370,12 @@ pub fn plots_nothing(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n
             NodeKind::Mesh(m) => !adds_art() && m.points.iter().all(|p| p.opacity <= 0.0),
             NodeKind::Path { .. } | NodeKind::Compound { .. } => unpainted(),
             // Type whose characters paint nothing is laid out: its own fills and strokes, its type
-            // path or its paragraph shading can still draw. Type with effects counts as drawn.
+            // path or its paragraph shading can still draw. Type with visible effects counts as drawn.
             NodeKind::Text(t) => {
-                if !n.appearance.effects.is_empty()
+                if shown(&n.appearance.effects)
                     || t.runs.iter().any(|r| draws_color(&r.style.fill) || (r.style.has_stroke() && draws_color(&r.style.stroke)))
-                    || n.appearance.items.iter().any(|i| !i.effects().is_empty())
-                    || t.type_path_appearance().is_some_and(|a| !a.effects.is_empty() || a.items.iter().any(|i| !i.effects().is_empty()))
+                    || n.appearance.items.iter().any(|i| shown(i.effects()))
+                    || t.type_path_appearance().is_some_and(|a| shown(&a.effects) || a.items.iter().any(|i| shown(i.effects())))
                     || vectorcraft_effects::needs_bake(n)
                 {
                     return false;
