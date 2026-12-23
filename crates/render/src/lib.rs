@@ -21,7 +21,7 @@ mod images;
 pub use images::{image_cached, image_decodable, image_known_decodable, keep_decoded_image, physical_memory};
 mod ink;
 pub use ink::display_inks;
-pub use renderer::RegionSample;
+pub use renderer::{RegionCoverage, RegionSample};
 mod live;
 mod lru;
 mod paint;
