@@ -51,9 +51,16 @@ fn definitions(doc: &Document) -> impl Iterator<Item = (&str, &Arc<Node>)> {
     doc.patterns.iter().flat_map(|p| p.art.iter().map(|a| (p.name.as_str(), a))).chain(doc.symbols.iter().map(|s| (s.name.as_str(), &s.art)))
 }
 
-/// The document of a placed file as read, and the brushes looked up in it by name (`None`: it has
-/// none of that name), each with whether its art uses the file's images, patterns or symbols.
-type FileBrushes = (Weak<Document>, HashMap<String, Option<(Arc<Brush>, bool)>>);
+/// The brushes looked up in a placed file.
+struct FileBrushes {
+    /// The file's document as read.
+    file: Weak<Document>,
+    /// By name (`None`: the file has none of that name), each with whether its art uses the file's
+    /// images, patterns or symbols.
+    brushes: HashMap<String, Option<(Arc<Brush>, bool)>>,
+    /// The frame that last looked one up.
+    used: u64,
+}
 
 /// Parsed brush library and generated brush art.
 pub(crate) struct BrushCache {
@@ -67,8 +74,8 @@ pub(crate) struct BrushCache {
     checked: (u64, usize),
     lib: HashMap<String, Arc<Brush>>,
     mounted: HashMap<String, HashMap<String, Arc<Brush>>>,
-    /// The brushes drawn from placed files that the document does not mount, by placement, each
-    /// with the file's document as read ([`Self::file_brush`]).
+    /// The brushes drawn from placed files that the document does not mount, by placement
+    /// ([`Self::file_brush`]).
     files: HashMap<String, FileBrushes>,
     /// Whether brush art or an opacity mask there has a visible plug-in effect.
     plugins: bool,
@@ -162,20 +169,33 @@ impl BrushCache {
     }
 
     /// Brush `name` of the file placed under `key` and not mounted in `doc`, and whether its art uses
-    /// the file's images, patterns or symbols, kept while the read of the file stays the same.
+    /// the file's images, patterns or symbols, kept while the read of the file stays the same and
+    /// the brushes are used ([`Self::sweep`]).
     fn file_brush(&mut self, doc: &Document, key: &str, name: &str) -> Option<(Arc<Brush>, bool)> {
         let file = doc.placed_brush_owner(key)?;
-        if self.files.get(key).is_none_or(|(kept, _)| !std::ptr::eq(kept.as_ptr(), Arc::as_ptr(&file))) {
-            self.files.retain(|_, (kept, _)| kept.strong_count() > 0);
-            self.files.insert(key.to_owned(), (Arc::downgrade(&file), HashMap::new()));
+        let used = self.checked.0;
+        if self.files.get(key).is_none_or(|kept| !std::ptr::eq(kept.file.as_ptr(), Arc::as_ptr(&file))) {
+            self.files.retain(|_, kept| kept.file.strong_count() > 0);
+            self.files.insert(key.to_owned(), FileBrushes { file: Arc::downgrade(&file), brushes: HashMap::new(), used });
         }
-        let (_, brushes) = self.files.get_mut(key)?;
-        if let Some(brush) = brushes.get(name) {
+        let kept = self.files.get_mut(key)?;
+        kept.used = used;
+        if let Some(brush) = kept.brushes.get(name) {
             return brush.clone();
         }
         let brush = vectorcraft_brush::placed_brush_with_resources(doc, key, name);
-        brushes.insert(name.to_owned(), brush.clone());
+        kept.brushes.insert(name.to_owned(), brush.clone());
         brush
+    }
+
+    /// End of frame `stamp`: sweep the brush art, and drop the brushes of the placed files that no
+    /// frame looked up for a few frames and no kept brush art was made with.
+    pub(crate) fn sweep(&mut self, stamp: u64) {
+        self.entries.sweep(stamp);
+        self.files.retain(|_, kept| {
+            let held = || kept.brushes.values().flatten().any(|(brush, _)| Arc::strong_count(brush) > 1);
+            kept.file.strong_count() > 0 && (stamp.saturating_sub(kept.used) <= 3 || held())
+        });
     }
 
     /// [`Self::key`] for the brush library `doc` holds (checked once a frame, `stamp`).
@@ -466,6 +486,43 @@ mod tests {
         doc.drop_placed_resources();
         assert_eq!(ordinary, cache.library_key(&doc, 7));
         assert!(cache.stroke(&doc, &st).is_none());
+    }
+
+    /// The document names the placement in its stroke but does not mount the file.
+    #[test]
+    fn the_brushes_of_a_placed_file_stay_only_while_they_are_used() {
+        use super::{Arc, BrushCache, StrokeLayer};
+        use vectorcraft_doc::placed_document::{PageBox, prime};
+        use vectorcraft_doc::{ImageBlob, LinkInfo, NodeId, PlacedDocument};
+        let p = PlacedDocument {
+            link: LinkInfo::new("swept-brushes.vectorcraft"),
+            key: "swept-brushes-test".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: 20.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let doc = Document::new(20.0, 20.0);
+        let blob = ImageBlob::new("application/json", b"swept-brushes".to_vec());
+        prime(&p, blob.bytes, (Document::new(20.0, 20.0), Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 20.0, 20.0)));
+        let mut st = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 1.0);
+        st.brush = Some("3 pt. Round".into());
+        st.brush_placement = Some(Arc::from(p.key.as_str()));
+
+        let mut cache = BrushCache::default();
+        cache.library(&doc, 1);
+        // `brush` stands for the kept brush art made with it.
+        let (brush, _) = cache.stroke(&doc, &st).expect("the file has the default brushes");
+        cache.sweep(5);
+        cache.library(&doc, 6);
+        assert!(Arc::ptr_eq(&brush, &cache.stroke(&doc, &st).unwrap().0), "brush art made with the brush can be used again");
+        drop(brush);
+        cache.sweep(9);
+        assert_eq!(cache.files.len(), 1, "kept for a few frames without the stroke");
+        cache.sweep(10);
+        assert!(cache.files.is_empty(), "dropped after them");
     }
 
     #[test]
