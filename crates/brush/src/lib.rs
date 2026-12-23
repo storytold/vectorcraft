@@ -1203,13 +1203,14 @@ pub fn brush_dependencies(doc: &Document, art: &[&Node]) -> Vec<vectorcraft_doc:
 
 /// [`brush_dependencies`] of what drawing shows: `drawn` without its hidden objects and template
 /// layers, and all the art in `resources`. A brush draws its art whatever the visibility of the
-/// art's root, and without the hidden objects in it ([`walk_shown`]).
-pub fn drawn_brush_dependencies(doc: &Document, drawn: &[&Node], resources: &[&Node]) -> Vec<vectorcraft_doc::PlacedDocument> {
+/// art's root, and without the hidden objects in it ([`walk_shown`]); with `hidden_too`, those in
+/// the art of the brushes count too.
+pub fn drawn_brush_dependencies(doc: &Document, drawn: &[&Node], resources: &[&Node], hidden_too: bool) -> Vec<vectorcraft_doc::PlacedDocument> {
     let art = |f: &mut dyn FnMut(&Node)| {
         drawn.iter().for_each(|n| walk_shown(n, false, &mut |c| f(c)));
         resources.iter().for_each(|n| walk_with_masks(n, &mut |c| f(c)));
     };
-    dependencies(doc, art, |n, f| walk_shown(n, true, &mut |c| f(c)))
+    dependencies(doc, art, |n, f| if hidden_too { walk_with_masks(n, &mut |c| f(c)) } else { walk_shown(n, true, &mut |c| f(c)) })
 }
 
 /// Visit `n` and what drawing shows in it, opacity-mask art included, without hidden objects and

@@ -11,7 +11,7 @@ use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobe
 
 use crate::DocState;
 
-use super::super::place::document::full_placed_documents;
+use super::super::place::document::with_placed_files;
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
 use super::encode::{page_uses_paths, with_single_artboard};
 use super::{
@@ -199,10 +199,7 @@ fn selected_part(n: &Arc<Node>, keep: &HashSet<NodeId>, holders: &HashSet<NodeId
 /// A copy of layer, group or compound path `n` with only the members in `kept`, and the first
 /// member when `n` draws the others through it; made visible, printable and not a template with `shown`.
 fn holder_part(n: &Node, mut kept: Vec<Arc<Node>>, shown: bool) -> Node {
-    // A clipping group or layer keeps its clipping path; a Shaper group its source art, which
-    // draws nothing.
-    let first_stays = n.clips() || n.extras().shaper.is_some();
-    if let Some(first) = n.children().and_then(|ch| ch.first()).filter(|f| first_stays && kept.first().is_none_or(|k| k.id != f.id)) {
+    if let Some(first) = n.children().and_then(|ch| ch.first()).filter(|f| keeps_first(n) && kept.first().is_none_or(|k| k.id != f.id)) {
         kept.insert(0, first.clone());
     }
     let mut part = Node::clone(n);
@@ -210,13 +207,24 @@ fn holder_part(n: &Node, mut kept: Vec<Arc<Node>>, shown: bool) -> Node {
         *ch = kept;
     }
     if shown {
-        part.visible = true;
-        if let NodeKind::Layer { template, printable, .. } = &mut part.kind {
-            *template = false;
-            *printable = true;
-        }
+        show_holder(&mut part);
     }
     part
+}
+
+/// Does a part of `n` keep the first member with any other? A clipping group or layer keeps its
+/// clipping path; a Shaper group its source art, which draws nothing.
+fn keeps_first(n: &Node) -> bool {
+    n.clips() || n.extras().shaper.is_some()
+}
+
+/// Make `n` visible, printable and not a template.
+fn show_holder(n: &mut Node) {
+    n.visible = true;
+    if let NodeKind::Layer { template, printable, .. } = &mut n.kind {
+        *template = false;
+        *printable = true;
+    }
 }
 
 /// `doc` with only the art over `rect` (an artboard): objects whose visual bounds miss it are left
@@ -803,10 +811,17 @@ fn alone(doc: &Document, ids: &[NodeId]) -> Document {
     d
 }
 
-/// Read the placed files that objects `ids` of `doc` show, for the crops measured after
-/// ([`vectorcraft_render::placed_document::read_drawn_files`]).
-fn read_files_of(doc: &Document, ids: &[NodeId]) {
-    vectorcraft_render::placed_document::read_drawn_files(&alone(doc, ids));
+/// `doc` with only what the crops of any of `ids` hold, to look for the placed files they show: the
+/// layers and groups that hold one of `ids` are visible in the others too, and those that clip keep
+/// their whole clipping path.
+fn all_crops(doc: &Document, ids: &[NodeId]) -> Document {
+    let mut keep: HashSet<NodeId> = ids.iter().copied().collect();
+    let holders: HashSet<NodeId> = ids.iter().filter_map(|id| doc.ancestry(*id)).flat_map(|path| path.into_iter().rev().skip(1)).collect();
+    keep.extend(holders.iter().filter_map(|id| doc.node(*id)).filter(|n| keeps_first(n)).filter_map(|n| Some(n.children()?.first()?.id)));
+    let mut d = doc.clone();
+    d.layers = enclosed(doc, &keep, true);
+    d.edit_nodes_where(|n| holders.contains(&n.id), show_holder);
+    d
 }
 
 /// The [`export_crop`]s of many single objects of one document. The members of each layer or group
@@ -844,35 +859,38 @@ impl<'a> ObjectCrops<'a> {
 }
 
 /// The crops of exports of objects of one document, measured as output draws them: with the placed
-/// files back ([`full_placed_documents`]), once for every object measured, and read
-/// ([`read_files_of`]).
+/// files back ([`with_placed_files`]), once for every object measured, and read.
 pub(crate) struct OutputCrops {
     doc: Document,
-    /// `doc` with its placed files back.
+    /// `doc` with the placed files of the objects measured back.
     full: Document,
 }
 
 impl OutputCrops {
-    pub(crate) fn new(doc: Document) -> Self {
-        let full = full_placed_documents(&doc).into_owned();
-        Self { doc, full }
-    }
-
-    /// For objects `ids` of `doc` only: the files that just other objects show are not opened.
+    /// For the crops of objects `ids` of `doc`, each alone or some together: the files that just
+    /// other objects show are not opened ([`all_crops`]).
     pub(crate) fn of(doc: &Document, ids: &[NodeId]) -> Self {
-        Self::new(alone(doc, ids))
+        Self { doc: doc.clone(), full: with_placed_files(doc, &all_crops(doc, ids)).into_owned() }
     }
 
-    /// What `measure` finds of the document with its files back, those that objects `ids` show read.
+    /// What `measure` finds of the document with its files back, those that the crops of any of `ids`
+    /// show ([`all_crops`]) read.
     pub(crate) fn measure<T>(&self, ids: &[NodeId], measure: impl FnOnce(&Document) -> T) -> T {
+        self.measure_reading(all_crops(&self.full, ids), measure)
+    }
+
+    /// What `measure` finds of the document with its files back, those that `part` of it shows read
+    /// ([`vectorcraft_render::placed_document::read_drawn_files`]).
+    fn measure_reading<T>(&self, part: Document, measure: impl FnOnce(&Document) -> T) -> T {
         let _reads = self.full.use_prepared_placed_reads();
-        read_files_of(&self.full, ids);
+        vectorcraft_render::placed_document::read_drawn_files(&part);
+        drop(part);
         measure(&self.full)
     }
 
     /// The [`export_crop`] of objects `ids`.
     pub(crate) fn crop(&self, ids: &[NodeId]) -> Option<craft_geom::Rect> {
-        self.measure(ids, |full| export_crop(full, ids))
+        self.measure_reading(alone(&self.full, ids), |full| export_crop(full, ids))
     }
 
     /// Objects `ids` [`alone`], with one artboard named `name`: their [`Self::crop`] (`None` when

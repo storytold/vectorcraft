@@ -1383,6 +1383,44 @@ fn read_drawn_files_leaves_out_the_brush_art_that_drawing_does_not_show() {
     }
 }
 
+/// A hidden placed file counts for the size of the art in a group with a Transform effect, whose
+/// reference box holds all its members, and in the art of a brush drawn with, and not in a plain
+/// group or a hidden one. The crop of an export counts them all.
+#[test]
+fn hidden_placed_files_are_measured_where_a_geometry_effect_counts_them() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let mut d = Document::new(100.0, 100.0);
+    let mut unseen_art = placed_node(d.alloc_id().0, "in-brush", 40.0, 20.0, Affine::IDENTITY);
+    unseen_art.visible = false;
+    let art = Node::group(d.alloc_id(), vec![Arc::new(unseen_art)]);
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Nib".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+    let brushed = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), appearance);
+    let names = ["shown", "in-plain-group", "in-transformed-group", "in-hidden-group"];
+    let [shown, plain, mut transformed, mut unseen] = names.map(|name| {
+        let mut n = placed_node(d.alloc_id().0, name, 40.0, 20.0, Affine::IDENTITY);
+        n.visible = name == "shown";
+        Node::group(d.alloc_id(), vec![Arc::new(n)])
+    });
+    let double = vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200, "scaleV": 200}), visible: true };
+    transformed.appearance.effects.push(double.clone());
+    unseen.appearance.effects.push(double);
+    unseen.visible = false;
+    let l = d.layers[0].id;
+    for n in [shown, plain, transformed, unseen, brushed] {
+        d.insert(Some(l), 0, n).unwrap();
+    }
+    let sorted = |keys: std::collections::HashSet<String>| {
+        let mut keys: Vec<String> = keys.into_iter().collect();
+        keys.sort_unstable();
+        keys
+    };
+    assert_eq!(sorted(encode::measured_placed_keys(&d)), ["in-brush", "in-transformed-group", "shown"]);
+    assert_eq!(sorted(encode::held_placed_keys(&d)), ["in-brush", "in-hidden-group", "in-plain-group", "in-transformed-group", "shown"]);
+}
+
 /// A path with a whole-object effect filled with a pattern whose art is a placed document filters
 /// its content again when a plug-in used only in the placed art is installed and the view pans by
 /// whole pixels.

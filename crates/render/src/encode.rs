@@ -16,6 +16,8 @@ pub mod tga;
 pub mod tiff;
 pub mod web;
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -290,19 +292,65 @@ pub fn read_output_bounds(doc: &Document) -> Option<Rect> {
 /// [`read_output_bounds`] of `doc` with the art of its template sublayers ([`output_bounds_as_held`]),
 /// whose files are read too: the effects of the layers around them take in that art.
 pub fn read_output_bounds_as_held(doc: &Document) -> Option<Rect> {
-    let template_sublayer = |n: &Node| n.is_template() && !doc.layers.iter().any(|l| l.id == n.id);
-    if doc.any_node(template_sublayer) {
-        let mut shown = doc.clone();
-        shown.edit_nodes_where(template_sublayer, |n| {
-            if let NodeKind::Layer { template, .. } = &mut n.kind {
-                *template = false;
+    crate::placed_document::read_drawn_files(&template_sublayers_drawn(doc));
+    output_bounds_as_held(doc)
+}
+
+/// The keys of the placed documents that count when [`read_output_bounds`] and
+/// [`read_output_bounds_as_held`] measure `doc`, without those placed in their files: the drawn ones,
+/// and the hidden ones in visible objects that are measured with all their members, as a group with
+/// a Transform effect is, and in the art of the brushes drawn with. No file is opened.
+pub fn measured_placed_keys(doc: &Document) -> HashSet<String> {
+    /// The outermost visible objects in `n` that are measured with the hidden objects in them.
+    fn whole<'a>(n: &'a Node, out: &mut Vec<&'a Node>) {
+        let Some(children) = n.children().filter(|_| n.visible) else { return };
+        if keeps_undrawn(n) {
+            out.push(n);
+        } else {
+            children.iter().for_each(|c| whole(c, out));
+        }
+    }
+    let doc = &*template_sublayers_drawn(doc);
+    let mut kept = vec![];
+    doc.layers.iter().for_each(|l| whole(l, &mut kept));
+    placed_keys(doc, &kept)
+}
+
+/// The keys of all the placed documents that the objects of `doc` hold, the hidden ones and those in
+/// the art of their brushes included, as an export's crop counts them
+/// ([`crate::output_bounds`]). No file is opened.
+pub fn held_placed_keys(doc: &Document) -> HashSet<String> {
+    placed_keys(doc, &doc.layers.iter().map(Arc::as_ref).collect::<Vec<_>>())
+}
+
+/// The keys of the placed documents that `doc` draws and of all those in the objects `whole` of it.
+fn placed_keys(doc: &Document, whole: &[&Node]) -> HashSet<String> {
+    let mut placed = crate::placed_document::drawn_placements(doc, None, true);
+    placed.extend(vectorcraft_brush::brush_dependencies(doc, whole));
+    let mut keys: HashSet<String> = placed.into_iter().map(|p| p.key).collect();
+    for n in whole {
+        vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| {
+            if let NodeKind::PlacedDocument(p) = &c.kind {
+                keys.insert(p.key.clone());
             }
         });
-        crate::placed_document::read_drawn_files(&shown);
-    } else {
-        crate::placed_document::read_drawn_files(doc);
     }
-    output_bounds_as_held(doc)
+    keys
+}
+
+/// `doc` with its template sublayers as layers that are drawn.
+fn template_sublayers_drawn(doc: &Document) -> Cow<'_, Document> {
+    let template_sublayer = |n: &Node| n.is_template() && !doc.layers.iter().any(|l| l.id == n.id);
+    if !doc.any_node(template_sublayer) {
+        return Cow::Borrowed(doc);
+    }
+    let mut shown = doc.clone();
+    shown.edit_nodes_where(template_sublayer, |n| {
+        if let NodeKind::Layer { template, .. } = &mut n.kind {
+            *template = false;
+        }
+    });
+    Cow::Owned(shown)
 }
 
 /// The slices of `doc` as laid out and numbered ([`Document::slice_layout`]). With Clip to Artboard
@@ -798,15 +846,7 @@ fn drawn_bounds_with(symbols: &SymbolBoxes, n: &Node, held: Option<&Arc<Node>>, 
 /// visible geometry, Pathfinder, Crop Marks or 3D effect, or with a visible effect on one of its
 /// own visible fills or strokes.
 fn without_undrawn(n: &Node) -> Option<Node> {
-    use crate::effects;
-    let keeps_all = n.extras().shaper.is_some()
-        || effects::has_geometry(&n.appearance.effects)
-        || effects::has_pathfinder(n)
-        || effects::has_crop_marks(n)
-        || effects::has_revolve(n)
-        || effects::has_solid(n)
-        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
-    if keeps_all || !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
+    if keeps_undrawn(n) {
         return None;
     }
     let undrawn = |c: &Node| !c.visible || c.is_guide() || c.is_template();
@@ -830,6 +870,19 @@ fn without_undrawn(n: &Node) -> Option<Node> {
     let mut out = n.clone();
     *out.children_mut()? = kept;
     Some(out)
+}
+
+/// Whether `n` is measured with the hidden objects in it ([`without_undrawn`]).
+fn keeps_undrawn(n: &Node) -> bool {
+    use crate::effects;
+    !matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. })
+        || n.extras().shaper.is_some()
+        || effects::has_geometry(&n.appearance.effects)
+        || effects::has_pathfinder(n)
+        || effects::has_crop_marks(n)
+        || effects::has_revolve(n)
+        || effects::has_solid(n)
+        || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible))
 }
 
 #[cfg(test)]

@@ -229,6 +229,120 @@ fn an_export_page_holds_the_brush_art_of_a_placed_file_not_read_yet() {
     nib_sized(png_size(&b64(&r["images"][0])), "the CSS picture");
 }
 
+/// Exporting an asset, a layer or the selection opens the placed files those objects show and no
+/// others, and measuring the art of a document does not open a file that only a hidden layer shows.
+#[test]
+fn measuring_an_export_opens_only_the_placed_files_it_shows() {
+    use crate::cmd::place::document::OUTPUT_LOADS;
+
+    let (mut s, shown, dir) = placed_nib_session("opens-placed-nib");
+    let shown_layer = s.doc().unwrap().doc.layers[0].id;
+    let mut file = Session::new();
+    file.execute("file.new", &json!({"width": 60, "height": 60})).unwrap();
+    file.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let path = dir.join("square.vectorcraft");
+    std::fs::write(&path, vectorcraft_format::save_file(&file.doc().unwrap().doc)).unwrap();
+    let other_layer = NodeId(s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let r = s.execute("file.place", &json!({"path": path.to_string_lossy(), "at": [50, 50], "crop": "bounding"})).unwrap();
+    let other = NodeId(r["ids"][0].as_u64().unwrap());
+    let key = |id: NodeId| match &s.doc().unwrap().doc.node(id).unwrap().kind {
+        NodeKind::PlacedDocument(p) => p.key.clone(),
+        _ => panic!("a placed document"),
+    };
+    let (shown_key, other_key) = (key(shown), key(other));
+    assert_eq!(s.doc().unwrap().doc.ancestry(other).unwrap(), [other_layer, other]);
+
+    let asset = s.execute("assets.add", &json!({"ids": [shown]})).unwrap()["assets"][0].clone();
+    s.execute("select.set", &json!({"ids": [shown]})).unwrap();
+    for (what, art) in [("assets", json!([asset])), ("layers", json!([shown_layer])), ("selection", json!("one"))] {
+        OUTPUT_LOADS.take();
+        s.execute("document.exportForScreens", &json!({what: art, "formats": [{"format": "png"}]})).unwrap();
+        let opened = OUTPUT_LOADS.take();
+        assert!(opened.contains(&shown_key), "{what}: the exported file is opened");
+        assert!(!opened.contains(&other_key), "{what}: a file outside the export is opened");
+    }
+
+    let mut doc = Document::clone(&s.doc().unwrap().doc);
+    let whole = output_art_bounds(&doc, "png").unwrap();
+    assert!(whole.x0 < 100.0, "both files count: {whole:?}");
+    assert!(OUTPUT_LOADS.take().contains(&other_key), "a file in a visible layer is opened");
+    doc.node_mut(other_layer).unwrap().visible = false;
+    let bounds = output_art_bounds(&doc, "png").unwrap();
+    assert!(near(bounds, PLACED_NIB, 0.5), "{bounds:?}");
+    assert_eq!(OUTPUT_LOADS.take(), [shown_key], "only the file of the visible layer is opened");
+}
+
+/// Objects measured together keep what each one has alone: an object clipped by a group keeps the
+/// whole group when a member of it is another asset, and a placed file in a hidden group is opened
+/// for its own asset when the group around that one is an asset too.
+#[test]
+fn assets_measured_together_are_measured_as_they_are_alone() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let mut square = |x: f64, w: f64, h: f64| s.execute("shape.rectangle", &json!({"x": x, "y": 0, "width": w, "height": h})).unwrap()["id"].clone();
+    let (art, left, right) = (square(0.0, 100.0, 100.0), square(0.0, 60.0, 50.0), square(40.0, 60.0, 50.0));
+    let clip = s.execute("object.group", &json!({"ids": [left, right]})).unwrap()["id"].clone();
+    s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap();
+    s.execute("assets.add", &json!({"ids": [art]})).unwrap();
+    s.execute("assets.add", &json!({"ids": [left]})).unwrap();
+    let listed = s.execute("assets.list", &json!({})).unwrap();
+    let assets = listed["assets"].as_array().unwrap();
+    assert_eq!(assets.len(), 2);
+    let (w, h) = (assets[0]["bounds"][2].as_f64().unwrap(), assets[0]["bounds"][3].as_f64().unwrap());
+    assert!((w - 20.0).abs() <= 0.5 && (h - 50.0).abs() <= 0.5, "the overlap of both members clips: {w} × {h}");
+
+    let (mut s, placed, _dir) = placed_nib_session("nested-placed-nib");
+    let hidden = s.execute("object.group", &json!({"ids": [placed]})).unwrap()["id"].as_u64().unwrap();
+    let beside = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 30, "height": 30})).unwrap()["id"].clone();
+    let around = s.execute("object.group", &json!({"ids": [hidden, beside]})).unwrap()["id"].clone();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(hidden)).unwrap().visible = false;
+    s.execute("assets.add", &json!({"ids": [around]})).unwrap();
+    s.execute("assets.add", &json!({"ids": [placed]})).unwrap();
+    let NodeKind::PlacedDocument(p) = &s.doc().unwrap().doc.node(placed).unwrap().kind else { panic!("a placed document") };
+    let key = p.key.clone();
+    crate::cmd::place::document::OUTPUT_LOADS.take();
+    s.execute("assets.list", &json!({})).unwrap();
+    assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key.clone()], "the hidden group's file is opened, once for both assets");
+    let around = NodeId(around.as_u64().unwrap());
+    export::isolated(&s.doc().unwrap().doc, &[around], "Around").unwrap();
+    assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key], "a crop counts the hidden objects in the art");
+}
+
+/// The file of an object whose link is broken is not taken from another object's link to the same
+/// file when its crop is measured, as it is not when the object is exported alone.
+#[test]
+fn a_crop_looks_for_files_through_the_links_of_its_own_objects() {
+    use crate::cmd::place::document::OUTPUT_LOADS;
+
+    let (mut s, broken, dir) = placed_nib_session("broken-placed-nib");
+    let copy = dir.join("copy.vectorcraft");
+    std::fs::copy(dir.join("nib.vectorcraft"), &copy).unwrap();
+    let r = s.execute("file.place", &json!({"path": copy.to_string_lossy(), "at": [100, 150], "crop": "bounding"})).unwrap();
+    let linked = NodeId(r["ids"][0].as_u64().unwrap());
+    let parent = dir.join("parent.vectorcraft");
+    s.execute("document.save", &json!({"path": parent.to_string_lossy()})).unwrap();
+    let file = std::fs::read(&copy).unwrap();
+    std::fs::remove_file(dir.join("nib.vectorcraft")).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    let mut s = Session::new();
+    s.execute("document.open", &json!({"path": parent.to_string_lossy()})).unwrap();
+    std::fs::write(&copy, file).unwrap();
+    let doc = &s.doc().unwrap().doc;
+    let key = |id: NodeId| match &doc.node(id).unwrap().kind {
+        NodeKind::PlacedDocument(p) => p.key.clone(),
+        _ => panic!("a placed document"),
+    };
+    let shared = key(broken);
+    assert_eq!(shared, key(linked));
+    assert!(doc.images[&shared].is_proxy(), "only the preview is saved");
+
+    OUTPUT_LOADS.take();
+    export::isolated(doc, &[broken], "Broken").unwrap();
+    assert_eq!(OUTPUT_LOADS.take(), [""; 0], "the other object's file is opened");
+    export::isolated(doc, &[linked], "Linked").unwrap();
+    assert_eq!(OUTPUT_LOADS.take(), [shared]);
+}
+
 /// The slices and the saved image hold the brush art of a placed file that has not been read yet, as
 /// they do once it is read: `slice.list` gives the slices Save for Web cuts.
 #[test]

@@ -1800,9 +1800,20 @@ fn items(
     rows: &[Row],
     art: bool,
 ) -> Result<Vec<Item>> {
+    // The objects of a layer that are cut out for its file.
+    let layer_art = |id: u64| {
+        let mut art = vec![];
+        crate::cmd::assets::art_under(doc, NodeId(id), &mut art);
+        art
+    };
     // Without the Full Document or artboards, the crops of the objects cut out.
-    let cut_out = art && !o.full_document && (o.assets.is_some() || o.layers.is_some() || selection.is_some());
-    let crops = cut_out.then(|| OutputCrops::new(Document::clone(doc)));
+    let cut_out: Option<Vec<NodeId>> = match (&o.assets, &o.layers) {
+        _ if !art || o.full_document => None,
+        (Some(ids), _) => Some(ids.iter().filter_map(|id| doc.asset(*id)).flat_map(|a| a.nodes.iter().copied()).collect()),
+        (None, Some(ids)) => Some(ids.iter().flat_map(|id| layer_art(*id)).collect()),
+        (None, None) => selection.map(|_| selected.to_vec()),
+    };
+    let crops = cut_out.map(|ids| OutputCrops::of(doc, &ids));
     // The art of `ids` alone, as an item named `name`.
     let alone = |ids: &[NodeId], name: &str| -> Option<(Arc<Document>, Rect)> {
         let Some(crops) = &crops else {
@@ -1865,10 +1876,8 @@ fn items(
         let mut pieces = vec![];
         for id in ids {
             let layer = doc.node(NodeId(*id)).filter(|n| n.is_layer()).ok_or_else(|| bad(C, format!("no layer {id} (see layer.list)")))?;
-            let mut art = vec![];
-            crate::cmd::assets::art_under(doc, layer.id, &mut art);
             let name = layer.display_name();
-            let (d, r) = alone(&art, &name).ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
+            let (d, r) = alone(&layer_art(*id), &name).ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
             pieces.push((name, d, Some(0), r));
         }
         if pieces.is_empty() {
