@@ -939,6 +939,65 @@ fn a_line_s_room_leaves_out_the_gap_between_rows() {
     assert!(line_pitch(&t, &apart) > pitch + 29.0);
 }
 
+/// The search has room for lines set apart by a paragraph's Auto Leading share: at 500%, lines of
+/// 12 pt type are 60 pt apart, so the third is far past twice the room 120% would give.
+#[test]
+fn fit_lines_reaches_lines_a_large_auto_leading_sets_apart() {
+    let mut t = area("one\ntwo\nthree", style(12.0), Rect::new(0.0, 0.0, 200.0, 20.0), Justify::Left);
+    t.para.justification.auto_leading = 500.0;
+    let laid = layout(db(), &t);
+    assert!(laid.lines.len() == 1 && laid.overflow);
+    assert!(fit_lines(db(), &mut t, 3));
+    let fitted = layout(db(), &t);
+    assert!(!fitted.overflow && fitted.lines.len() == 3);
+    assert!((fitted.lines[2].baseline - fitted.lines[0].baseline - 120.0).abs() < 1e-6);
+}
+
+/// A line takes its height whatever its leading: at 10% Auto Leading, 1 pt set or a Vertical Scale of
+/// 1000%, a frame of rows that shows no line still grows until each row has room for one.
+#[test]
+fn fit_lines_gives_a_line_of_tight_leading_its_height() {
+    let mut auto = area("one", style(12.0), Rect::new(0.0, 0.0, 200.0, 20.0), Justify::Left);
+    (auto.area.rows, auto.area.row_gutter) = (4, Some(0.0));
+    let (mut set, mut tall) = (auto.clone(), auto.clone());
+    auto.para.justification.auto_leading = 10.0;
+    set.runs[0].style.leading = Some(1.0);
+    tall.runs[0].style.v_scale = 1000.0;
+    for mut t in [auto, set, tall] {
+        assert!(layout(db(), &t).lines.is_empty());
+        assert!(fit_lines(db(), &mut t, 1));
+        let fitted = layout(db(), &t);
+        assert!(!fitted.overflow && fitted.lines.len() == 1);
+    }
+}
+
+/// Each character's Auto leading is its own paragraph's share of its size, also where one run holds
+/// several paragraphs and where the last paragraph is empty.
+#[test]
+fn a_line_s_room_takes_each_paragraph_s_own_auto_leading() {
+    use crate::layout::line_pitch;
+    let share = |auto_leading: f64| {
+        let mut p = vectorcraft_doc::ParaStyle::default();
+        p.justification.auto_leading = auto_leading;
+        p
+    };
+    let pitch = |t: &TextObject| line_pitch(t, &layout(db(), t));
+    let frame = Rect::new(0.0, 0.0, 400.0, 400.0);
+    // One run over three paragraphs, the last one at 500%: 60 pt.
+    let mut t = area("one\ntwo\nthree", style(12.0), frame, Justify::Left);
+    t.set_paragraph_styles(vec![share(120.0), share(120.0), share(500.0)]);
+    assert!((pitch(&t) - 60.0).abs() < 1e-6, "{}", pitch(&t));
+    // The same with nothing in the last paragraph.
+    let mut t = area("one\ntwo\n", style(12.0), frame, Justify::Left);
+    t.set_paragraph_styles(vec![share(120.0), share(120.0), share(500.0)]);
+    assert!((pitch(&t) - 60.0).abs() < 1e-6, "{}", pitch(&t));
+    // Large type at 120% beside small type at 500% (30 pt): the large type's, not 500% of it.
+    let mut t = area("one\n", style(40.0), frame, Justify::Left);
+    t.runs.push(TextRun::new("two", style(6.0)));
+    t.set_paragraph_styles(vec![share(120.0), share(500.0)]);
+    assert!(pitch(&t) >= 48.0 && pitch(&t) < 80.0, "{}", pitch(&t));
+}
+
 /// Type that isn't missing lines is laid out once.
 #[test]
 fn fit_lines_lays_out_type_that_shows_its_lines_once() {

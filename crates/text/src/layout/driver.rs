@@ -152,14 +152,28 @@ pub fn fit_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
 }
 
 /// The most that one line of `t`, laid out as `laid`, takes down its frame: the tallest line or the
-/// largest leading of its characters, with the largest space around a paragraph. At least 1 pt. The
-/// distance between two lines doesn't count: it can hold the gap between rows, or a part of a shaped
-/// frame too narrow for a line.
+/// largest leading of its characters (Auto is their own paragraph's Auto Leading share), with the
+/// largest space around a paragraph. Leading under 120% of a character's size, or of its height at a
+/// larger Vertical Scale, counts as that much: the first line of a frame or row takes its height
+/// whatever its leading. At least 1 pt. The distance between two lines doesn't count: it can hold the
+/// gap between rows, or a part of a shaped frame too narrow for a line.
 pub(crate) fn line_pitch(t: &TextObject, laid: &TextLayout) -> f64 {
-    let heights = laid.lines.iter().map(|l| l.ascent + l.descent);
-    let leading = t.runs.iter().map(|r| r.style.effective_leading());
+    let height = |style: &CharStyle| style.size * 1.2 * (style.v_scale / 100.0).max(1.0);
+    let room = |para: usize, style: &CharStyle| t.para_at(para).effective_leading(style).max(height(style));
+    let mut tallest = laid.lines.iter().map(|l| l.ascent + l.descent).fold(0.0, f64::max);
+    let mut para = 0;
+    for run in &t.runs {
+        for part in run.text.split_inclusive('\n') {
+            tallest = tallest.max(room(para, &run.style));
+            para += usize::from(part.ends_with('\n'));
+        }
+    }
+    // An empty last paragraph has a line of the last run's style.
+    if let Some(run) = t.runs.last() {
+        tallest = tallest.max(room(para, &run.style));
+    }
     let space = t.paras.iter().chain([&t.para]).map(|p| p.space_before + p.space_after).fold(0.0, f64::max);
-    (heights.chain(leading).fold(0.0, f64::max) + space).max(1.0)
+    (tallest + space).max(1.0)
 }
 
 /// The search of [`fit_lines`]: the least height that lays out `lines` lines of type laid out as
