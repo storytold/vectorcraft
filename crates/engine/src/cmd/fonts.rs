@@ -1417,7 +1417,8 @@ impl<'a> Printed<'a> {
                     self.template_clip_fonts(c, template, areas);
                 }
             }
-            _ if template && areas.is_none_or(|a| self.meets(n, a)) => self.clip_fonts(n),
+            // The effects of its fills and strokes can move what type paints, but not the region.
+            _ if template && areas.is_none_or(|a| self.meets(n, a) || n.geometric_bounds().is_some_and(|b| a.meets(b))) => self.clip_fonts(n),
             _ => {}
         }
     }
