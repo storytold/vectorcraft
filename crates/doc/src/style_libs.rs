@@ -424,7 +424,7 @@ fn painted_sketched() -> Vec<GraphicStyle> {
         ),
         style(
             "Charcoal Shade",
-            vec![F(fill("#666666"))],
+            vec![F(fill("#666666")), S(stroke("#1c1c1c", 6.0))],
             vec![fx("sketch.charcoal", json!({"thickness": 3.0, "detail": 3.0, "lightDarkBalance": 55.0}))],
         ),
         style(
@@ -439,7 +439,7 @@ fn painted_sketched() -> Vec<GraphicStyle> {
         ),
         style(
             "Fine Pen",
-            vec![F(fill("#d8d4c6"))],
+            vec![F(fill("#8f8b80"))],
             vec![fx("sketch.graphicPen", json!({"strokeLength": 6.0, "lightDarkBalance": 55.0, "strokeDirection": "rightDiagonal"}))],
         ),
     ]
