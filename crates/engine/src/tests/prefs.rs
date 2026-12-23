@@ -1481,6 +1481,46 @@ fn snap_to_last_location_puts_a_dragged_square_back() {
     assert_eq!(s.execute("prefs.get", &json!({"key": "snapToLastLocation"})).unwrap(), json!(true), "unchanged");
 }
 
+/// Smart Guides › Snap Moved Objects by Nearest Point (on by default): a square dragged from inside
+/// it lands the corner nearest a slanted path on that path; with the option or View › Smart Guides
+/// off, it lands where it is dragged. Preferences saved without the option get it on. A value that is not a boolean is refused.
+#[test]
+fn snap_moved_nearest_lands_a_dragged_squares_corner_on_a_path() {
+    use vectorcraft_tools::PointerKind::{Down, Drag, Up};
+    let mut s = new_doc();
+    let slope = json!({"anchors": [{"x": 210, "y": 390}, {"x": 390, "y": 300}], "closed": false});
+    s.execute("path.create", &slope).unwrap();
+    let m = square(&mut s, 100.0, 100.0);
+    let v = ViewInfo::default();
+    s.select_tool("selection", v).unwrap();
+    // The bottom right corner is dropped at (315, 335.5), 2 pt above the path. No edge or center of
+    // the square is in line with the path's or the artboard's.
+    let drag = |s: &mut Session, v: ViewInfo| {
+        gesture(s, v, &[(Down, 115.0, 135.0), (Drag, 200.0, 250.0), (Drag, 280.0, 320.5), (Up, 280.0, 320.5)]);
+        let at = top_left(s, m);
+        s.execute("edit.undo", &json!({})).unwrap();
+        at
+    };
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+    let on = drag(&mut s, v);
+    assert!(near(on, (265.8, 287.1)), "on by default, the corner on the path at (315.8, 337.1): {on:?}");
+    let no_guides = drag(&mut s, ViewInfo { smart_guides: false, ..v });
+    assert!(near(no_guides, (265.0, 285.5)), "View › Smart Guides off: {no_guides:?}");
+    set_pref(&mut s, "snapMovedNearest", json!(false));
+    let off = drag(&mut s, v);
+    assert!(near(off, (265.0, 285.5)), "the option off: {off:?}");
+    let refused = s.execute("prefs.set", &json!({"key": "snapMovedNearest", "value": "yes"}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(s.execute("prefs.get", &json!({"key": "snapMovedNearest"})).unwrap(), json!(false), "unchanged");
+
+    let mut saved = s.prefs.to_json();
+    let kept: Prefs = serde_json::from_value(saved.clone()).unwrap();
+    assert!(!kept.snap_moved_nearest, "a saved choice is kept");
+    assert_eq!(saved.as_object_mut().unwrap().remove("snapMovedNearest"), Some(json!(false)));
+    let older: Prefs = serde_json::from_value(saved).unwrap();
+    assert!(older.snap_moved_nearest, "preferences saved without it");
+}
+
 /// Smart Guides › Snap Only to the Active Artboard (off by default): a square on the first
 /// artboard dragged with its edges 2 pt from those of a square on a second artboard lines up with
 /// it; with the option on it doesn't, unless the second artboard is the active one. A corner of a
@@ -3708,6 +3748,33 @@ fn tool_icons_default_to_classic_and_current_survives_a_restart() {
     assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
     restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
     assert_eq!(restarted.prefs.ui_tool_icons, "classic");
+}
+
+/// User Interface › Tool Icon Size is Regular by default and in preferences saved before it existed. A larger size, once
+/// set, is saved and read back by a new session. The English name shown in Preferences sets a size too, in any letter
+/// case; a value that is no size is refused and changes nothing.
+#[test]
+fn tool_icon_size_defaults_to_regular_and_a_larger_one_survives_a_restart() {
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert_eq!(older.tool_icon_size, "regular");
+
+    let mut first = Session::new();
+    for (size, shown) in [("large", "LARGE"), ("extraLarge", "extra large")] {
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": "regular"})).unwrap();
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": shown})).unwrap();
+        assert_eq!(first.prefs.tool_icon_size, size, "the shown name in another letter case is accepted");
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": size})).unwrap();
+        assert_eq!(first.prefs.tool_icon_size, size);
+        for bad in [json!("huge"), json!("extra"), json!(""), json!(true), json!(150)] {
+            assert!(first.execute("prefs.set", &json!({"key": "toolIconSize", "value": bad})).is_err(), "{bad}");
+            assert_eq!(first.prefs.tool_icon_size, size, "{bad} left the preference as it was");
+        }
+        let mut restarted = Session::new();
+        restarted.apply_prefs(serde_json::from_value(first.prefs.to_json()).unwrap());
+        assert_eq!(restarted.execute("prefs.get", &json!({"key": "toolIconSize"})).unwrap(), json!(size));
+        restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+        assert_eq!(restarted.prefs.tool_icon_size, "regular");
+    }
 }
 
 /// Preferences saved with `addToolMenuBeside`, a setting there no longer is, load with their other settings, and the key
