@@ -3135,6 +3135,19 @@ fn heavy_light_lettering_on_a_clear_background_is_read_as_light() {
     }
 }
 
+/// A dark hyphen cropped to its edges with one lighter edge pixel: the tracer drops a light part that
+/// small, so the hyphen is the ink.
+#[test]
+fn a_dark_stroke_cropped_to_its_edges_is_read_as_dark() {
+    use super::image::{Backdrop, Ink, ink_parts, light_ink};
+    for speck in [(0, 0), (10, 3)] {
+        let hyphen = vectorcraft_trace::Raster::from_fn(24, 8, |x, y| if (x, y) == speck { [200, 200, 200, 255] } else { [0, 0, 0, 255] });
+        assert_eq!(light_ink(&hyphen, 128).unwrap(), Some(Backdrop::Dark), "{speck:?}");
+        let (parts, read) = ink_parts(&hyphen, 128, true).unwrap();
+        assert_eq!((parts.len(), read), (1, Ink::dark(128)), "{speck:?}");
+    }
+}
+
 #[test]
 fn dark_lettering_on_a_light_panel_in_a_dark_image_is_read_as_dark() {
     use super::image::{Ink, ink_parts};

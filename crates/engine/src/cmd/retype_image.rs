@@ -210,12 +210,13 @@ fn dark_parts(raster: &tr::Raster, threshold: u8) -> Result<Vec<tr::TracedPath>>
 /// The ink parts of `raster` at `threshold`, and which pixels they were traced from. Light ink is
 /// traced as the dark ink of the negative, at the threshold that splits the pixels the same way.
 /// Light ink on a dark backdrop that is mostly panels is left, and the dark ink is traced, as it is
-/// when the image does not paint its light pixels (`paints_light`). A clear backdrop has no dark ink
+/// when the image does not paint its light pixels (`paints_light`) and when they are only specks
+/// that the tracer drops, as around a dark stroke cropped to its edges. A clear backdrop has no dark ink
 /// that could be text on a panel.
 pub(super) fn ink_parts(raster: &tr::Raster, threshold: u8, paints_light: bool) -> Result<(Vec<tr::TracedPath>, Ink)> {
     if paints_light && let Some(backdrop) = light_ink(raster, threshold)? {
         let traced = dark_parts(&negative(raster), (u8::MAX - threshold).saturating_add(1))?;
-        if backdrop == Backdrop::Clear || !mostly_panels(&traced) {
+        if !traced.is_empty() && (backdrop == Backdrop::Clear || !mostly_panels(&traced)) {
             return Ok((traced, Ink::light(threshold)));
         }
     }
