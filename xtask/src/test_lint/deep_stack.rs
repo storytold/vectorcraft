@@ -18,9 +18,13 @@
 //!
 //! A test passes when it, or a function of its file that it calls, sets a `stack_size` or calls a
 //! function named for the stack it gives (`on_a_small_stack`, `with_deep_stack`). It does not check
-//! that every walk of the test runs there.
+//! that every walk of the test runs there. A closure bound to a name that nothing mentions does not
+//! run, so neither its nesting nor its `stack_size` counts.
 
-use super::reach::{Call, Functions};
+use std::cell::RefCell;
+use std::cmp::Reverse;
+
+use super::reach::{Call, Functions, run_code};
 use super::{
     File, Hit, Rule, contains, in_regions, integer_literal, is_ident, let_pattern_end, matching, norm, skip_ws, statement_end, statement_start, words,
 };
@@ -34,6 +38,9 @@ const ANY_STACK: i128 = 20_000;
 /// How many names and calls a count is followed through.
 const FUEL: usize = 6;
 
+/// How many ways through the arrays of the `for`s around a count are read.
+const WAYS: usize = 1000;
+
 /// Elements that HTML does not close, or closes by itself: a row of them is not nested.
 const UNNESTED: [&[u8]; 12] = [b"area", b"br", b"col", b"hr", b"img", b"input", b"li", b"link", b"meta", b"p", b"td", b"tr"];
 
@@ -43,9 +50,9 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     if file.tests.is_empty() || ![&b"repeat"[..], b"nest", b"deep"].iter().any(|word| contains(&file.m, word)) {
         return vec![];
     }
-    let source = Source { m: &file.m, functions: Functions::of(&file.m) };
-    // The place that decides the levels, and the levels.
-    let mut found: Vec<(usize, i128)> = vec![];
+    let m = &run_code(&file.m);
+    let source = Source { m, functions: Functions::of(m) };
+    let mut found: Vec<Count> = vec![];
     for call in &source.functions.calls {
         // How many levels one repetition adds.
         let each = if call.name == "repeat" && call.method {
@@ -56,14 +63,26 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
         };
         let Some(&count) = call.args.first().filter(|_| each > 0 && in_regions(&file.regions, call.at)) else { continue };
         if !call.method || source.closed(file, call.at) {
-            found.extend(source.counts(count, call.at, FUEL).into_iter().map(|(at, n)| (at, n.saturating_mul(each.into()))));
+            let mut counts = source.counts(count, call.at, FUEL);
+            counts.iter_mut().for_each(|count| count.levels = count.levels.saturating_mul(each.into()));
+            // A count that overflows every stack does not hide a smaller one of the same `for`.
+            counts.retain(|count| (DEEP..ANY_STACK).contains(&count.levels));
+            counts.sort_by_key(|count| Reverse(count.levels));
+            found.extend(counts);
         }
     }
-    let mut hits: Vec<Hit> = vec![];
-    for (at, levels) in found.into_iter().filter(|(_, levels)| (DEEP..ANY_STACK).contains(levels)) {
+    // One hit for each test, with where the test starts.
+    let mut hits: Vec<(usize, Hit)> = vec![];
+    for Count { at, levels, read } in found {
         for at in source.in_tests(file, at, FUEL) {
             let Some(t) = file.tests.iter().find(|t| t.open <= at && at <= t.close) else { continue };
-            if hits.iter().any(|hit| hit.test == t.name) || source.sets_stack((t.open, t.close)) {
+            // A constant that a count reads can be what changed.
+            let read = read.iter().flat_map(|&(from, to)| file.lines.of(from)..=file.lines.of(to));
+            if let Some((_, hit)) = hits.iter_mut().find(|(open, _)| *open == t.open) {
+                hit.gates.extend(read);
+                continue;
+            }
+            if source.sets_stack((t.open, t.close)) {
                 continue;
             }
             let mut hit = file.hit(at, Rule::DeepStack, &t.name, format!("nests {levels} levels deep on the stack its thread happens to have"));
@@ -72,10 +91,54 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
             for (from, to) in source.functions.reached((t.open, t.close)) {
                 hit.gates.extend(file.lines.of(from)..=file.lines.of(to));
             }
-            hits.push(hit);
+            hit.gates.extend(read);
+            hits.push((t.open, hit));
         }
     }
-    hits
+    hits.into_iter().map(|(_, hit)| hit).collect()
+}
+
+/// How deep a repetition or a call nests.
+struct Count {
+    /// The place that decides it: the nesting itself, or the call that passes the count to the
+    /// function or closure the nesting is in.
+    at: usize,
+    levels: i128,
+    /// The definitions of the names it is worked out from.
+    read: Vec<Span>,
+}
+
+/// One way through the arrays of the `for`s that a count depends on.
+#[derive(Default)]
+struct Way {
+    /// Where each array is, the element taken, and how many it has.
+    arrays: Vec<(usize, usize, usize)>,
+    /// The definitions read.
+    read: Vec<Span>,
+}
+
+impl Way {
+    /// The element to take of the array at `at`, which has `len` of them.
+    fn element(&mut self, at: usize, len: usize) -> usize {
+        if let Some(&(_, element, _)) = self.arrays.iter().find(|(array, ..)| *array == at) {
+            return element;
+        }
+        self.arrays.push((at, 0, len));
+        0
+    }
+
+    /// Goes on to the next way, if there is one.
+    fn advance(&mut self) -> bool {
+        self.read.clear();
+        while let Some((_, element, len)) = self.arrays.last_mut() {
+            *element += 1;
+            if *element < *len {
+                return true;
+            }
+            self.arrays.pop();
+        }
+        false
+    }
 }
 
 /// The text of the string literal that the method at `at` is called on.
@@ -126,37 +189,60 @@ impl Source<'_> {
         calls.iter().any(|call| call.name == "repeat" && literal_before(file, call.at).is_some_and(|text| depth(text) < 0))
     }
 
-    /// The values the count at `span` can have, each with the place that decides it: `at`, or the
-    /// call that passes the count to the function or closure `at` is in.
-    fn counts(&self, span: Span, at: usize, fuel: usize) -> Vec<(usize, i128)> {
+    /// The values the count at `span` can have, decided at `at` or at the calls that pass it.
+    fn counts(&self, span: Span, at: usize, fuel: usize) -> Vec<Count> {
         let text = norm(&self.m[span.0..span.1]);
-        if let Some(count) = evaluate(&text, &|name| self.named(name, at, fuel)) {
-            return vec![(at, count)];
+        let own = self.values(&text, at, fuel, None);
+        if !own.is_empty() {
+            return own.into_iter().map(|(levels, read)| Count { at, levels, read }).collect();
         }
         let (Some(fuel), Some(f)) = (fuel.checked_sub(1), self.functions.around(at)) else { return vec![] };
         // One parameter of the function decides the count.
         let mut found = vec![];
         for (i, param) in f.params.iter().enumerate() {
-            if evaluate(&text, &|name| if name == param { Some(1) } else { self.named(name, at, fuel) }).is_none() {
+            if self.values(&text, at, fuel, Some((param.as_str(), 1))).is_empty() {
                 continue;
             }
             for Call { at: call, args, .. } in self.functions.callers(f) {
                 let Some(&arg) = args.get(i) else { continue };
-                for (place, value) in self.counts(arg, *call, fuel) {
-                    let count = evaluate(&text, &|name| if name == param { Some(value) } else { self.named(name, at, fuel) });
-                    found.extend(count.map(|count| (place, count)));
+                for passed in self.counts(arg, *call, fuel) {
+                    for (levels, mut read) in self.values(&text, at, fuel, Some((param.as_str(), passed.levels))) {
+                        read.extend(&passed.read);
+                        found.push(Count { at: passed.at, levels, read });
+                    }
                 }
             }
         }
         found
     }
 
-    /// The number `name` stands for at `at`: a constant of the file, a local, or the largest number
-    /// below [`ANY_STACK`] of the array that a `for` around `at` goes through.
-    fn named(&self, name: &str, at: usize, fuel: usize) -> Option<i128> {
+    /// The values of the expression `text` at `at`, one for each way through the arrays of the `for`s
+    /// it depends on, each with the definitions it reads. `given` is a parameter and its value.
+    fn values(&self, text: &str, at: usize, fuel: usize, given: Option<(&str, i128)>) -> Vec<(i128, Vec<Span>)> {
+        let way = RefCell::new(Way::default());
+        let mut values = vec![];
+        for _ in 0..WAYS {
+            let value = evaluate(text, &|name| match given {
+                Some((param, value)) if param == name => Some(value),
+                _ => self.named(name, at, fuel, &way),
+            });
+            values.extend(value.map(|value| (value, way.borrow().read.clone())));
+            if !way.borrow_mut().advance() {
+                break;
+            }
+        }
+        values
+    }
+
+    /// The number `name` stands for at `at`: a constant of the file, a local, or the element that
+    /// `way` takes of the array that a `for` around `at` goes through.
+    fn named(&self, name: &str, at: usize, fuel: usize, way: &RefCell<Way>) -> Option<i128> {
         let fuel = fuel.checked_sub(1)?;
         let m = self.m;
-        let value = |from: usize, to: usize, at: usize| evaluate(&norm(&m[from..to]), &|name| self.named(name, at, fuel));
+        let value = |from: usize, to: usize, at: usize| {
+            way.borrow_mut().read.push((from, to));
+            evaluate(&norm(&m[from..to]), &|name| self.named(name, at, fuel, way))
+        };
         // The nearest one before `at` whose block holds it.
         let bound = |p: &usize| super::enclosing_open(m, *p).is_none_or(|open| matching(m, open).is_some_and(|close| at < close));
         for p in words(m, name.as_bytes(), 0, at).into_iter().rev() {
@@ -175,9 +261,9 @@ impl Source<'_> {
                 let Some(end) = matching(m, list).filter(|_| m[list] == b'[') else { continue };
                 let open = skip_ws(m, end + 1);
                 if m.get(open) == Some(&b'{') && open < at && matching(m, open).is_some_and(|close| at < close) {
-                    let values: Vec<i128> = super::split_args(m, list + 1, end).into_iter().filter_map(|(a, b)| value(a, b, p)).collect();
-                    // One that overflows every stack does not hide a smaller one.
-                    return values.iter().copied().filter(|&n| n < ANY_STACK).max().or(values.into_iter().max());
+                    let elements = super::split_args(m, list + 1, end);
+                    let &(a, b) = elements.get(way.borrow_mut().element(list, elements.len()))?;
+                    return value(a, b, p);
                 }
             }
         }
@@ -279,7 +365,15 @@ mod tests {
             "let n = 2 * (100 + 50);\nread(\"[\".repeat(n) + &\"]\".repeat(n));",
             "for n in [10, 300] {\n    read(\"[\".repeat(n) + &\"]\".repeat(n));\n}",
             "for n in [300, 20_000] {\n    read(\"[\".repeat(n) + &\"]\".repeat(n));\n}",
+            // 20,000 levels do not hide the 200 of the other time around.
+            "for n in [100, 10_000] {\n    read(\"[[\".repeat(n) + &\"]]\".repeat(n));\n}",
+            "for n in [10_000, 100] {\n    let twice = 2 * n;\n    read(\"[\".repeat(twice) + &\"]\".repeat(twice));\n}",
+            "for a in [1, 100] {\n    for b in [2, 1000] {\n        read(\"[\".repeat(a * b) + &\"]\".repeat(a * b));\n    }\n}",
+            "let nest = |n: usize| \"[[\".repeat(n) + &\"]]\".repeat(n);\nfor n in [100, 10_000] {\n    read(nest(n));\n}",
             "let nest = |n: usize| \"[\".repeat(n) + &\"]\".repeat(n);\nread(nest(10));\nread(nest(300));",
+            // The closure never runs, so it gives no thread a stack.
+            "let _unused = || std::thread::Builder::new().stack_size(1 << 20);\nread(&deep(300));",
+            "fn _unused() {\n    on_a_small_stack(walk);\n}\nread(&deep(300));",
             "let (open, close) = (\"<g>\".repeat(300), \"</g>\".repeat(300));",
             "read(&deep(300));",
         ] {
@@ -304,6 +398,9 @@ mod tests {
             "read(&nested_discs(240, tan));",
             "sweep(&shrinking_nest(512));",
             "deepen(300);",
+            "for n in [10, 20] {\n    read(\"[\".repeat(n * n - 210) + &\"]\".repeat(n * n - 210));\n}",
+            "let _unused = || read(&deep(300));",
+            "let small = || std::thread::Builder::new().stack_size(1 << 20);\nsmall().spawn(|| read(&deep(300)));",
             "let n: usize;\nn = 10;\nread(\"[\".repeat(n) + &\"]\".repeat(n));",
         ] {
             assert_eq!(in_test(fine), 0, "{fine}");
@@ -344,6 +441,18 @@ mod tests {
         assert!(failed.contains("deep-stack") && failed.contains("stack_size"), "{failed}");
         let allowed = src.replace("    assert!", "    // test-lint: allow deep-stack the reader keeps its own list of open brackets\n    assert!");
         assert!(found(&allowed).is_empty());
+    }
+
+    /// A count can grow at a constant that no line of the test or its helpers holds.
+    #[test]
+    fn a_changed_constant_that_a_count_reads_counts() {
+        let src = "const HALF: usize = 150;\nconst N: usize = 2 * HALF;\nconst M: usize = 400;\nconst OTHER: usize = 9;\nfn art(n: usize) -> String { \"[\".repeat(n) + &\"]\".repeat(n) }\n\
+                   #[test]\nfn t() {\n    read(&art(N));\n    read(&art(M));\n}\n";
+        let hits = lint_file("crates/x/src/tests.rs", src, &Ctx::default());
+        let deep: Vec<_> = hits.iter().filter(|h| h.rule.id() == "deep-stack").collect();
+        assert_eq!(deep.len(), 1);
+        let touched: Vec<usize> = (1..=5).filter(|&line| touches(deep[0], Some(&[line].into()))).collect();
+        assert_eq!(touched, [1, 2, 3, 5], "every constant of a count, and the helper");
     }
 
     #[test]

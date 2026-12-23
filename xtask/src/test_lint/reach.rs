@@ -3,9 +3,37 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{calls_at, closure_body_end, closure_params_end, is_ident, item_at, let_pattern_end, matching, norm, skip_ws, split_args, words};
+use super::{
+    angle_end, blank, blank_unrun, calls_at, closure_body_end, closure_params_end, enclosing_open, is_ident, item_at, let_pattern_end, matching,
+    norm, skip_turbofish, skip_ws, split_args, statement_start, words,
+};
 
 type Span = (usize, usize);
+
+/// `m` with the closures, the async blocks and the nested functions that no other code of their
+/// function mentions replaced by spaces: a call in one of them never runs. It does not find a
+/// closure that is stored in a value or passed to a function that never calls it.
+pub(super) fn run_code(m: &[u8]) -> Vec<u8> {
+    let mut out = m.to_vec();
+    let mut end = 0;
+    for at in words(m, b"fn", 0, m.len()) {
+        let Some((_, _, open, close)) = item_at(m, at).filter(|_| at >= end) else { continue };
+        end = close;
+        blank_unrun(m, &mut out, (open, close));
+        for nested in words(m, b"fn", open, close).into_iter().rev() {
+            let Some((name, _, _, last)) = item_at(m, nested) else { continue };
+            // A trait calls its methods by itself, such as `drop`.
+            let method = enclosing_open(m, nested).is_none_or(|block| {
+                let head = (statement_start(m, open, block), block);
+                [&b"impl"[..], b"trait"].iter().any(|word| !words(m, word, head.0, head.1).is_empty())
+            });
+            if !method && words(&out, name, open, nested).is_empty() && words(&out, name, last, close).is_empty() {
+                blank(&mut out, nested, last + 1);
+            }
+        }
+    }
+    out
+}
 
 /// A `fn`, or a closure that a `let` binds to a name.
 pub(super) struct Function {
@@ -38,7 +66,12 @@ impl Functions {
         let mut all = vec![];
         for at in words(m, b"fn", 0, m.len()) {
             let Some((name, _, open, close)) = item_at(m, at) else { continue };
-            let list = (at..open).find(|&p| m[p] == b'(').and_then(|list| Some((list + 1, matching(m, list)?)));
+            // The bound of a generic parameter can have parentheses of its own (`<T: Fn()>`).
+            let after = skip_ws(m, at + "fn".len());
+            let raw = if m[after..].starts_with(b"r#") { "r#".len() } else { 0 };
+            let after = skip_ws(m, after + raw + name.len());
+            let list = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
+            let list = matching(m, list).filter(|&close| close < open).map(|close| (list + 1, close));
             let name = String::from_utf8_lossy(name).into_owned();
             all.push(Function { name, params: list.map_or_else(Vec::new, |list| params(m, list)), span: (at, close), body: (open, close) });
         }
@@ -49,7 +82,7 @@ impl Functions {
         }
         let calls = calls_at(m, 0, m.len()).into_iter().filter(|(_, name, _)| !name.ends_with('!')).map(|(at, name, method)| {
             // Turbofish arguments can stand between the name and the list.
-            let open = m[at..].iter().position(|&c| c == b'(').map_or(m.len(), |p| at + p);
+            let open = skip_turbofish(m, skip_ws(m, at + name.len()));
             let args = matching(m, open).map_or_else(Vec::new, |close| split_args(m, open + 1, close));
             Call { at, name, method, args }
         });
@@ -80,14 +113,19 @@ impl Functions {
     /// `body`, and the bodies of the functions of the file that it calls, itself or through another
     /// one. A name several functions have stands for each of them.
     pub fn reached(&self, body: Span) -> Vec<Span> {
-        let (mut seen, mut found) = (HashSet::new(), vec![body]);
+        self.paths(body).into_iter().map(|(body, _)| body).collect()
+    }
+
+    /// The bodies that [`Functions::reached`] gives, each with the places of the calls that lead to it.
+    pub fn paths(&self, body: Span) -> Vec<(Span, Vec<usize>)> {
+        let (mut seen, mut found) = (HashSet::new(), vec![(body, vec![])]);
         let mut next = 0;
-        while let Some(&span) = found.get(next) {
+        while let Some((span, path)) = found.get(next).cloned() {
             next += 1;
             for call in self.calls_in(span) {
                 for &i in self.by_name.get(&call.name).into_iter().flatten() {
                     if seen.insert(i) {
-                        found.push(self.all[i].body);
+                        found.push((self.all[i].body, path.iter().copied().chain([call.at]).collect()));
                     }
                 }
             }
@@ -98,11 +136,30 @@ impl Functions {
 
 /// The names in the parameter list `m[from..to]`.
 fn params(m: &[u8], (from, to): Span) -> Vec<String> {
-    let names = split_args(m, from, to).into_iter().map(|(a, b)| {
+    // The comma of a type (`HashMap<K, V>`) splits no parameter: its `<` is still open.
+    let mut parts: Vec<Span> = vec![];
+    for (a, b) in split_args(m, from, to) {
+        match parts.last_mut().filter(|(start, end)| angle_depth(&m[*start..*end]) > 0) {
+            Some(open) => open.1 = b,
+            None => parts.push((a, b)),
+        }
+    }
+    let names = parts.into_iter().map(|(a, b)| {
         let pattern = m[a..b].split(|&c| c == b':').next().unwrap_or_default().trim_ascii();
-        norm(pattern.strip_prefix(b"mut ").unwrap_or(pattern))
+        pattern.strip_prefix(b"mut ").unwrap_or(pattern)
     });
-    names.filter(|name| !["self", "&self", "&mutself", "mutself", ""].contains(&name.as_str())).collect()
+    // `self`, `&self`, `&'a mut self`.
+    let receiver = |name: &[u8]| name.strip_suffix(b"self").is_some_and(|before| !before.last().is_some_and(|&c| is_ident(c)));
+    names.filter(|name| !receiver(name)).map(norm).collect()
+}
+
+/// How many generic argument lists `text` leaves open.
+fn angle_depth(text: &[u8]) -> usize {
+    text.iter().enumerate().fold(0, |depth, (i, &c)| match c {
+        b'<' => depth + 1,
+        b'>' if !text[..i].ends_with(b"-") => depth.saturating_sub(1),
+        _ => depth,
+    })
 }
 
 /// The closure that the `let` at `at` binds to a plain name.
@@ -143,5 +200,32 @@ mod tests {
         let reached: Vec<Span> = f.reached(t);
         assert_eq!(reached.len(), 4, "the test, the closure, and `grow` with the function it calls");
         assert!(reached.contains(&named("inner").body), "{reached:?}");
+    }
+
+    #[test]
+    fn generic_arguments_do_not_hide_the_argument_list() {
+        let src = "fn art<T: Fn() -> bool>(n: usize) {}\nfn map(&'a self, m: HashMap<K, V>, n: usize) {}\nfn t() { art::<fn() -> bool>(300); art::<u8> (4); }\n";
+        let f = Functions::of(src.as_bytes());
+        let named = |name: &str| f.named(name).next().unwrap();
+        assert_eq!((&named("art").params[..], &named("map").params[..]), (&["n".to_owned()][..], &["m".to_owned(), "n".to_owned()][..]));
+        let args: Vec<_> = f.callers(named("art")).map(|call| call.args.iter().map(|&(a, b)| &src[a..b]).collect::<Vec<_>>()).collect();
+        assert_eq!(args, [["300"], ["4"]]);
+    }
+
+    #[test]
+    fn code_that_nothing_mentions_does_not_run() {
+        let kept = |body: &str| norm(&run_code(format!("fn t() {{ {body} }}").as_bytes()));
+        for unrun in ["let _unused = || inner(3);", "let _ = move |n| inner(n);", "fn unused() { inner(3) }", "let a = || inner(1); let _b = || a();"]
+        {
+            assert_eq!(kept(&format!("{unrun} outer();")), "fnt(){outer();}", "{unrun}");
+        }
+        for run in [
+            "let f = || inner(3); f();",
+            "let f = || inner(3); on(f);",
+            "fn f() { inner(3) } spawn(f);",
+            "impl Drop for X { fn drop(&mut self) { inner(3) } }",
+        ] {
+            assert_eq!(kept(run), format!("fnt(){{{}}}", norm(run.as_bytes())), "{run}");
+        }
     }
 }

@@ -454,7 +454,7 @@ Without a `created` value, `file.new` dates a document with the current time in 
 
 A link keeps its file's modification time only when it reads the file at least 2 s after that time. A test that writes a file, places it in two sessions and compares the two documents fails when those 2 s pass between the two reads. Give the file an old modification time (`File::set_modified`, or a test module's `settle(&path)`) before the test places it.
 
-`link-time` reports a comparison of two sessions' documents (`*a.doc == *b.doc`, or `state(&a) == state(&b)` with a function of the file that copies one) in a test that writes a file and runs `file.place`, itself or through a function of its file, and sets no file time. It does not check which file a time is set on. It does not report two copies of one session's document, such as the ones before and after Undo.
+`link-time` reports a comparison of two sessions' documents (`*a.doc == *b.doc`, or `state(&a) == state(&b)` with a function of the file that copies one and uses more of the copy than its fields and methods) in a test that writes a file and runs `file.place`, itself or through a function of its file, and sets no file time. It does not check which file a time is set on. It does not report two copies of one session's document, such as the ones before and after Undo.
 
 ### Tests that depend on the runner
 

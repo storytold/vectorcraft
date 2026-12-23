@@ -14,7 +14,7 @@
 //! - `contains` on a status, a message or an error with a literal that the test's own folder name
 //!   holds. Negated, it checks that the text gives no path away, and passes.
 
-use super::reach::Functions;
+use super::reach::{Functions, run_code};
 use super::{File, Hit, Rule, contains, is_ident, literals_in, macro_calls};
 
 /// The calls that make a temporary folder, by function name, and by type for `new`.
@@ -26,17 +26,20 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
     if file.tests.is_empty() || !contains(m, b".contains(") || ![&b"emp_dir"[..], b"empdir", b"empDir", b"Folder"].iter().any(|n| contains(m, n)) {
         return vec![];
     }
+    let m = &run_code(m);
     let functions = Functions::of(m);
     let mut hits = vec![];
     for t in &file.tests {
-        // The lines on which the test makes its folders, and the names it gives them.
+        // The lines on which the test makes its folders, with the calls that lead there, and the
+        // names it gives them.
         let (mut made, mut names) = (vec![], vec![]);
-        for body in functions.reached((t.open, t.close)) {
+        for (body, path) in functions.paths((t.open, t.close)) {
             for call in functions.calls_in(body) {
                 let typed = call.name == "new" && FOLDER_TYPES.iter().any(|ty| m[..call.at].ends_with(ty));
                 if typed || FOLDERS.contains(&call.name.as_str()) {
                     let end = call.args.first().map_or(call.at, |&(_, to)| to);
                     made.extend(file.lines.of(call.at)..=file.lines.of(end));
+                    made.extend(path.iter().map(|&at| file.lines.of(at)));
                     names.extend(literals_in(file.src, m, call.at, end));
                 }
             }
@@ -64,7 +67,7 @@ pub(super) fn hits(file: &File) -> Vec<Hit> {
                 };
                 let mut hit = file.hit(call.at, Rule::PathWord, &t.name, note);
                 hit.gates.extend(file.lines.of(assert.at)..=file.lines.of(condition.1));
-                // A folder, or another name for it, can be what changed.
+                // A folder, another name for it, or the helper that makes it can be what changed.
                 hit.gates.extend(&made);
                 hits.push(hit);
             }
@@ -135,6 +138,8 @@ mod tests {
         }
         let no_folder = saved("assert!(!app.ui.status.contains(\"note\"));").replace("vectorcraft_testkit::temp_dir(\"sfw-status\")", "7");
         assert!(found(&no_folder).is_empty(), "no path is written");
+        let unmade = saved("assert!(!app.ui.status.contains(\"note\"));").replace("let dir = ", "let _dir = || ");
+        assert!(found(&unmade).is_empty(), "nothing calls the closure that makes the folder");
     }
 
     #[test]
@@ -164,6 +169,12 @@ mod tests {
         let renamed = lint_file("crates/x/src/tests.rs", &saved("assert!(err.contains(\"sfw\"));"), &Ctx::default());
         let hit = renamed.iter().find(|h| h.rule.id() == "path-word").unwrap();
         assert_eq!((touches(hit, Some(&[3].into())), touches(hit, Some(&[4].into()))), (true, false), "a new name for the folder");
+        let helpers = "fn plain() -> Folder { Folder::new(\"plain\") }\nfn links() -> Folder { Folder::new(\"eps-links\") }\nfn dir() -> Folder {\n    links()\n}\n\
+                       #[test]\nfn t() {\n    let dir = dir();\n    save(&dir);\n    assert!(err.contains(\"links\"));\n}\n";
+        let through = lint_file("crates/x/src/tests.rs", helpers, &Ctx::default());
+        let hit = through.iter().find(|h| h.rule.id() == "path-word").unwrap();
+        let touched: Vec<usize> = (1..=11).filter(|&line| touches(hit, Some(&[line].into()))).collect();
+        assert_eq!(touched, [2, 4, 8, 10], "the folder, and each call that picks the helper that makes it");
         let failed = finish(&hits, 0, 1, "main").unwrap_err();
         assert!(failed.contains("path-word") && failed.contains("whole"), "{failed}");
         let allowed =

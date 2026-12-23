@@ -2727,62 +2727,67 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
                 blank(&mut out, at, close + 1);
             }
         }
-        // Only a `let` statement, not the pattern of an `if let` or `while let`. Statements are
-        // judged last first, and mentions are looked up in the code kept so far, so a call made
-        // only inside a closure that never runs (`let _ = || run();`) does not keep `run`.
-        let statements: Vec<usize> = words(m, b"let", t.open, t.close)
-            .into_iter()
-            .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')))
-            .collect();
-        for at in statements.into_iter().rev() {
-            // Non-ASCII letters (`_vérifier`) are part of the name, and Unicode whitespace is not.
-            let (name, name_end) = name_at(m, at + 3);
-            let name_end = name_end.min(t.close);
-            let eq = skip_ws(m, name_end);
-            if name_end == name || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
-                continue;
-            }
-            let wild = &m[name..name_end] == b"_";
-            let mut value = skip_ws(m, eq + 1);
-            let end = statement_end(m, at);
-            // Parentheses around the whole value (`(|| { … })`) do not call it; `(|| { … })()` does.
-            let mut limit = end;
-            // A tuple (`(|| (), { … })`) evaluates each element, so only one grouped expression is
-            // unwrapped.
-            while m.get(value) == Some(&b'(') {
-                match matching(m, value) {
-                    Some(close) if skip_ws(m, close + 1) == limit && !tuple_parts(&m[value + 1..close]) => {
-                        limit = close;
-                        value = skip_ws(m, value + 1);
-                    }
-                    _ => break,
-                }
-            }
-            let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
-            if is_async {
-                value = skip_ws(m, value + 5);
-            }
-            if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
-                value = skip_ws(m, value + 4);
-            }
-            // A closure (`|…| …`, `async |…| …`, `async move |…| …`) runs only when called. An async
-            // block is dropped when it is the whole value; `async { … }.await` runs it.
-            let closure = m.get(value) == Some(&b'|');
-            let unrun =
-                closure || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == limit));
-            // A value bound to `_` is dropped; one bound to a name the rest of the test never
-            // mentions is never called or awaited.
-            // Calling an async closure only makes a future, so one whose futures are all dropped
-            // never runs either.
-            let dropped = wild
-                || words(&out, &m[name..name_end], end, t.close).is_empty()
-                || (is_async && closure && futures_dropped(&out, &m[name..name_end], end, t.close));
-            if unrun && dropped && end < t.close {
-                blank(&mut out, at, end + 1);
-            }
-        }
+        blank_unrun(m, &mut out, (t.open, t.close));
     }
     out
+}
+
+/// Replaces the statements of the function body `m[open..close]` that bind a closure or an async
+/// block nothing runs by spaces in `out`, a copy of `m` in which more can be blank already.
+fn blank_unrun(m: &[u8], out: &mut [u8], (open, body_close): (usize, usize)) {
+    // Only a `let` statement, not the pattern of an `if let` or `while let`. Statements are
+    // judged last first, and mentions are looked up in the code kept so far, so a call made
+    // only inside a closure that never runs (`let _ = || run();`) does not keep `run`.
+    let statements: Vec<usize> = words(m, b"let", open, body_close)
+        .into_iter()
+        .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')))
+        .collect();
+    for at in statements.into_iter().rev() {
+        // Non-ASCII letters (`_vérifier`) are part of the name, and Unicode whitespace is not.
+        let (name, name_end) = name_at(m, at + 3);
+        let name_end = name_end.min(body_close);
+        let eq = skip_ws(m, name_end);
+        if name_end == name || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
+            continue;
+        }
+        let wild = &m[name..name_end] == b"_";
+        let mut value = skip_ws(m, eq + 1);
+        let end = statement_end(m, at);
+        // Parentheses around the whole value (`(|| { … })`) do not call it; `(|| { … })()` does.
+        let mut limit = end;
+        // A tuple (`(|| (), { … })`) evaluates each element, so only one grouped expression is
+        // unwrapped.
+        while m.get(value) == Some(&b'(') {
+            match matching(m, value) {
+                Some(close) if skip_ws(m, close + 1) == limit && !tuple_parts(&m[value + 1..close]) => {
+                    limit = close;
+                    value = skip_ws(m, value + 1);
+                }
+                _ => break,
+            }
+        }
+        let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
+        if is_async {
+            value = skip_ws(m, value + 5);
+        }
+        if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
+            value = skip_ws(m, value + 4);
+        }
+        // A closure (`|…| …`, `async |…| …`, `async move |…| …`) runs only when called. An async
+        // block is dropped when it is the whole value; `async { … }.await` runs it.
+        let closure = m.get(value) == Some(&b'|');
+        let unrun = closure || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == limit));
+        // A value bound to `_` is dropped; one bound to a name the rest of the body never
+        // mentions is never called or awaited.
+        // Calling an async closure only makes a future, so one whose futures are all dropped
+        // never runs either.
+        let dropped = wild
+            || words(out, &m[name..name_end], end, body_close).is_empty()
+            || (is_async && closure && futures_dropped(out, &m[name..name_end], end, body_close));
+        if unrun && dropped && end < body_close {
+            blank(out, at, end + 1);
+        }
+    }
 }
 
 /// Whether every mention of the async closure `name` in `m[from..to]` calls it and drops the
