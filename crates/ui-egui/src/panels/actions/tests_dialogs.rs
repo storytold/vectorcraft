@@ -85,10 +85,11 @@ fn a_step_whose_params_only_name_objects_has_no_dialog() {
     let rectangle = json!({"x": 1, "y": 2, "width": 30, "height": 40, "onLayer": 12});
     app.ui.actions = ActionList::new();
     let link = json!({"id": 3, "side": "next", "neighbor": 12});
-    let steps = [("select.set", json!({"ids": [3], "group": 4})), ("shape.rectangle", rectangle), ("text.thread.setNeighbor", link)];
+    let symbol = ("symbol.place", json!({"name": "#abcdef"}));
+    let steps = [("select.set", json!({"ids": [3], "group": 4})), ("shape.rectangle", rectangle), ("text.thread.setNeighbor", link), symbol];
     push_set(&mut app, "Set", vec![action("A", &steps)]);
     app.run(STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
-    assert_eq!(dialogs(&app, 0), [BTreeSet::from([1])], "a linked frame is no value to change either");
+    assert_eq!(dialogs(&app, 0), [BTreeSet::from([1])], "a linked frame and a symbol's name are no values to change either");
     app.run(INCLUDE_STEPS, json!({"set": 0, "action": 0, "step": 0, "included": false})).unwrap();
     play_first(&mut app);
     assert_eq!(shown(&app, "width"), Some(30.0));
@@ -128,20 +129,25 @@ fn a_color_recorded_as_components_can_be_changed() {
     assert!(c > y, "the picked blue has more cyan than yellow: {:?}", color(&app));
 }
 
-/// A count takes whole numbers only, so OK runs the step with the count that the dialog shows.
+/// A count takes whole numbers only, so OK runs the step with the count that the dialog shows. Blend Options' `value` is
+/// a count of steps or, with the distance spacing, a distance.
 #[test]
 fn a_count_in_a_steps_dialog_takes_no_fraction() {
-    let (mut app, _) = app_with_three_moves();
-    app.ui.actions = ActionList::new();
-    push_set(&mut app, "Set", vec![action("A", &[("object.path.splitIntoGrid", json!({"rows": 3, "gutter": 4}))])]);
-    step_dialog(&mut app, 0, true);
-    play_first(&mut app);
-    let ctx = app.ui_ctx.clone().unwrap();
-    let set = |field: &str| {
+    let takes_fraction = |command: &'static str, params: Value, field: &str| {
+        let (mut app, _) = app_with_three_moves();
+        app.ui.actions = ActionList::new();
+        push_set(&mut app, "Set", vec![action("A", &[(command, params)])]);
+        step_dialog(&mut app, 0, true);
+        play_first(&mut app);
+        let ctx = app.ui_ctx.clone().unwrap();
         let write = |dialog: &mut HostedParamDialog| dialog.set_json_field(&ctx, field, json!(2.5)).is_ok();
-        app.dialogs().unwrap().with(|host| host.get_mut::<HostedParamDialog>().map(write))
+        app.dialogs().unwrap().with(|host| host.get_mut::<HostedParamDialog>().map(write)).expect("the step's dialog is open")
     };
-    assert_eq!((set("rows"), set("gutter")), (Some(false), Some(true)));
+    let grid = json!({"rows": 3, "gutter": 4});
+    assert!(!takes_fraction("object.path.splitIntoGrid", grid.clone(), "rows"));
+    assert!(takes_fraction("object.path.splitIntoGrid", grid, "gutter"));
+    assert!(!takes_fraction("object.blend.options", json!({"spacing": "steps", "value": 3}), "value"));
+    assert!(takes_fraction("object.blend.options", json!({"spacing": "distance", "value": 3}), "value"));
 }
 
 /// Text Flow of Area Type Options has its two choices in the step's dialog, also in a step that sets nothing else.

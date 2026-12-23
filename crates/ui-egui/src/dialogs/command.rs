@@ -548,7 +548,7 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
         Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()) || is_step_value(command, &row.key),
         Some(Value::String(text)) => {
             (STEP_TEXTS.contains(&row.key.as_str()) && !is_step_value(command, &row.key))
-                || hex_rgb(text).is_some()
+                || (hex_rgb(text).is_some() && is_color_param(&row.key))
                 || choices(command, &row.key).is_some()
                 || is_text_flow(command, &row.key)
                 || rasterize_color_models(command, &row.key, setting.cmyk).is_some()
@@ -557,7 +557,10 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
     });
     let units_of = |key: &str| step_units(command, key, params, setting).filter(|_| params.get(key).is_some_and(Value::is_number));
     let in_units = |mut row: Param| {
-        if let Some(count) = params.get(&row.key).and_then(Value::as_i64).filter(|_| STEP_COUNTS.contains(&row.key.as_str())) {
+        // Blend Options' `value` is a count of steps, except as a distance between them.
+        let blend_steps = command == "object.blend.options" && row.key == "value" && units_of("value").is_none();
+        let counts = blend_steps || STEP_COUNTS.contains(&row.key.as_str());
+        if let Some(count) = params.get(&row.key).and_then(Value::as_i64).filter(|_| counts) {
             row.kind = ParamKind::int(None, None, count);
             return row;
         }
@@ -571,6 +574,13 @@ pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Set
         }
     };
     rows.into_iter().map(in_units).collect()
+}
+
+/// Whether `key` holds a color. A symbol, a swatch or a style can be named `#abcdef` too, and that text is its name.
+fn is_color_param(key: &str) -> bool {
+    key == "color"
+        || key.ends_with("Color")
+        || matches!(key, "fill" | "stroke" | "hex" | "background" | "against" | "source" | "from" | "to" | "value")
 }
 
 /// The params of a recorded step as its dialog reads them: a color recorded as its components is its `#rrggbb`.
@@ -784,6 +794,8 @@ const STEP_COUNTS: &[&str] = &[
     "concentric",
     "copies",
     "count",
+    "fixedSegments",
+    "hyphenLimit",
     "instances",
     "points",
     "radial",
@@ -795,6 +807,11 @@ const STEP_COUNTS: &[&str] = &[
     "segments",
     "sides",
     "steps",
+    "tickMarks",
+    "ticks",
+    "warichuCharsAfter",
+    "warichuCharsBefore",
+    "warichuLines",
 ];
 
 /// The params that hold text a person writes ([`step_rows`]).
