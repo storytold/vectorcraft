@@ -11,6 +11,8 @@ use crate::patch::Xref;
 /// its pages ([`Self::page`]), each drawn by an [`Exporter`].
 pub(crate) struct Writer {
     pub pdf: write::Writer,
+    /// The version `pdf` is written with: PDF 1.4 for a PDF 1.3 file ([`Self::pdf13`]).
+    version: PdfVersion,
     /// How colours are written (the Output settings).
     pub out: Arc<ColorOut>,
     /// Groups blend in CMYK (a CMYK document's composite, or converting to CMYK; see
@@ -18,6 +20,8 @@ pub(crate) struct Writer {
     cmyk: bool,
     /// Spot colours written with a Lab alternate, gathered from the exporters ([`Self::absorb`]).
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    /// Spot colors written with an RGB alternate, gathered from the exporters ([`Self::absorb`]).
+    rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     warnings: Vec<String>,
     /// RGB content of a CMYK document, gathered from the exporters ([`Self::absorb`]).
     rgb_in_cmyk: RgbInCmyk,
@@ -120,9 +124,11 @@ impl Writer {
         let pdf = write::Writer::new_with_language(settings, metadata, language);
         Ok(Self {
             pdf,
+            version,
             cmyk: out.blends_cmyk(cmyk),
             out: Arc::new(out),
             lab_spots: vec![],
+            rgb_spots: vec![],
             warnings,
             rgb_in_cmyk: RgbInCmyk::default(),
             pdf13: set.pdf13(),
@@ -249,7 +255,7 @@ impl Writer {
         Ok(())
     }
 
-    /// Take an exporter's warnings, Lab spot colours and images once its pages are drawn.
+    /// Take an exporter's warnings, Lab and RGB spot colors and images once its pages are drawn.
     pub(crate) fn absorb(&mut self, ex: Exporter) {
         for w in ex.warnings {
             if !self.warnings.contains(&w) {
@@ -260,6 +266,11 @@ impl Writer {
         for spot in ex.lab_spots {
             if !self.lab_spots.iter().any(|(n, _)| *n == spot.0) {
                 self.lab_spots.push(spot);
+            }
+        }
+        for spot in ex.rgb_spots {
+            if !self.rgb_spots.iter().any(|(n, _)| *n == spot.0) {
+                self.rgb_spots.push(spot);
             }
         }
         // The exporter caches images by their key, followed by their size and mask after a NUL.
@@ -298,6 +309,8 @@ impl Writer {
         }
         let lab = !self.lab_spots.is_empty() && !self.out.standard.cmyk_only();
         let bytes = if lab { crate::lab_spot::lab_alternates(bytes, &self.lab_spots) } else { bytes };
+        let bytes =
+            if self.rgb_spots.is_empty() { bytes } else { crate::rgb_spot::rgb_alternates(bytes, &self.rgb_spots, self.out.tagged, self.version)? };
         let (bytes, settings) = self.out.write_catalog(bytes, display_doc_title)?;
         self.warnings.extend(self.rgb_in_cmyk.warning());
         Ok((crate::pdfx::finish(bytes, self.out.standard, self.pdf13)?, self.warnings, settings))
