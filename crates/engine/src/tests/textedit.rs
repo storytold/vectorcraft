@@ -3726,6 +3726,67 @@ fn a_glyph_alternate_replaces_one_character_through_undo_and_reopen() {
     assert!(s.execute("text.glyphAlternates", &json!({"id": id.0, "start": 2})).unwrap_err().to_string().contains("is not available"));
 }
 
+/// `text.glyphAlternates` gives the ligature a feature makes of a character and the next one with the
+/// range and changes that `text.setRangeStyle` draws it with, in one undo step, and then the
+/// separate glyph. `text.setGlyphAlternate` refuses the ligature for the one character.
+#[test]
+fn a_ligature_in_context_goes_on_and_off_with_text_set_range_style() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    let _fonts = crate::adding_fonts();
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(substitutions_in_text_font().expect("the test font builds"));
+    let face = db.face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    let g = |c| face.glyph_for(c);
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 100, "y": 100, "text": "xfi", "size": 20, "font": SUBSTITUTIONS_IN_TEXT_FAMILY})).unwrap();
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let gids = |s: &Session| vectorcraft_text::layout(db, &obj(s, id)).glyphs.iter().map(|g| g.gid).collect::<Vec<_>>();
+    let in_context = |s: &mut Session| s.execute("text.glyphAlternates", &json!({"id": id.0, "start": 1})).unwrap()["inContext"].clone();
+    // The entry as the parameters of `text.setRangeStyle`.
+    let set = |s: &mut Session, entry: &Value| {
+        let p = json!({"id": id.0, "start": entry["start"], "end": entry["end"], "featureChanges": entry["featureChanges"], "glyphAlternate": null});
+        s.execute("text.setRangeStyle", &p).unwrap();
+    };
+    let listed = in_context(&mut s);
+    assert_eq!(listed, json!([{"gid": g('W'), "feature": "dlig", "start": 1, "end": 3, "featureChanges": ["dlig"]}]));
+    let refused = s.execute("text.setGlyphAlternate", &json!({"id": id.0, "start": 1, "gid": g('W')})).unwrap_err().to_string();
+    assert!(refused.contains("is not an alternate"), "{refused}");
+
+    let undo = s.doc().unwrap().history.undo.len();
+    set(&mut s, &listed[0]);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    assert_eq!(gids(&s), [g('x'), g('W')], "one glyph for the f and the i");
+    assert_eq!(obj(&s, id).plain_text(), "xfi", "the text keeps its characters");
+    let listed = in_context(&mut s);
+    assert_eq!(listed, json!([{"gid": g('f'), "feature": "dlig", "start": 1, "end": 2, "featureChanges": ["-dlig"]}]));
+    set(&mut s, &listed[0]);
+    assert_eq!(gids(&s), [g('x'), g('f'), g('i')], "the letters apart again");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(gids(&s), [g('x'), g('f'), g('i')], "both undone");
+    assert_eq!(obj(&s, id).runs.iter().map(|r| r.style.features.len()).sum::<usize>(), 0, "no feature is left");
+}
+
+/// A character that an alternate feature draws with another glyph lists its default glyph first in
+/// `inContext`, with the change that draws it again on every character of that glyph.
+#[test]
+fn the_default_glyph_in_context_takes_a_stylistic_sets_ligature_apart() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    let _fonts = crate::adding_fonts();
+    let db = vectorcraft_text::FontDb::global();
+    db.add_font(substitutions_in_text_font().expect("the test font builds"));
+    let face = db.face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    let mut s = session();
+    let r = s.execute("text.create", &json!({"x": 100, "y": 100, "text": "xdi", "size": 20, "font": SUBSTITUTIONS_IN_TEXT_FAMILY})).unwrap();
+    let id = r["id"].as_u64().unwrap();
+    let found = s.execute("text.glyphAlternates", &json!({"id": id, "start": 2})).unwrap();
+    assert_eq!(found["inContext"], json!([]), "the i ends the ligature and has its default glyph");
+    s.execute("text.setRangeStyle", &json!({"id": id, "start": 1, "end": 3, "featureChanges": ["ss04"]})).unwrap();
+    let found = s.execute("text.glyphAlternates", &json!({"id": id, "start": 2})).unwrap();
+    let reset = json!([{"gid": face.glyph_for('i'), "feature": "ss04", "start": 1, "end": 3, "featureChanges": ["-ss04"]}]);
+    assert_eq!(found["inContext"], reset);
+}
+
 /// `glyphAlternate: null` in `text.setRangeStyle` takes a glyph choice away in the same undo step
 /// as the other style it sets (a feature: what the Glyphs panel does for a variant a feature
 /// draws); anything but null is refused.

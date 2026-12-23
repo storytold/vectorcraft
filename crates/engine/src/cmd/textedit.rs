@@ -60,7 +60,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyphs",
             [],
             None,
-            "{id, start: byte (a character of it), gid: glyph id|null} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it, a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available (including any font folder problems), the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
+            "{id, start: byte (a character of it), gid: glyph id|null} draw that one character with another glyph of its font as one undo step, what a double-click in the Glyphs panel's Show › Alternates for Current Selection does: gid is one of the glyphs text.glyphAlternates lists for it (a ligature, or the separate glyph of a character in one, is drawn by its inContext entry instead: here the first is an error and the second leaves the ligature), a glyph no character maps and no feature reaches whose name is not another letter's (`a.salt` for a), its own default glyph, or null, puts the default glyph back. The text keeps the character, and its other attributes do not change. The choice is saved with the character's style and names the face it was made in (PostScript name and version): set in another font or version, or after the font goes missing, the character takes its default glyph; typed characters take their default glyphs. Choosing the glyph the character already draws is not an edit. An error when the character's font is not available (including any font folder problems), the glyph is not one of those, or the character's style does not draw it (All Caps, Small Caps, another numeral system) → {id, start, end (the character's bytes), gid (the glyph drawn)}",
             has_doc,
             set_glyph_alternate
         ),
@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Glyphs",
             [],
             None,
-            "{id, start: byte (a character of it)} the alternate glyphs of that character in its font, what the Glyphs panel's Show › Alternates for Current Selection lists: from the font's OpenType GSUB table, the glyphs that single and alternate substitutions put in place of the character's default glyph, `aalt` first, then `salt`, `ss01` to `ss20`, `swsh`, `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and `titl`, each glyph once, the default glyph only when `aalt` lists it → {char, font: family, style: style, default: glyph id, chosen: glyph id (the glyph drawn now), alternates: [{gid, feature}]} (empty when the font has none for it; an error that includes any font folder problems when the character's font is not available)",
+            "{id, start: byte (a character of it)} the alternate glyphs of that character in its font, what the Glyphs panel's Show › Alternates for Current Selection lists: from the font's OpenType GSUB table, the glyphs that single and alternate substitutions put in place of the character's default glyph, `aalt` first, then `salt`, `ss01` to `ss20`, `swsh`, `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and `titl`, each glyph once, the default glyph only when `aalt` lists it; and in inContext the glyphs that ligature and contextual substitutions draw for the character in its word with `aalt`, `salt`, `ss01` to `ss20`, `swsh`, `liga`, `dlig` or `calt` turned on or off: a ligature from its first character, the separate glyph of a character in a ligature, a contextual form or the glyph without it (not listed there for a character drawn in a fallback font) → {char, font: family, style: style, default: glyph id, chosen: glyph id (the glyph drawn now), alternates: [{gid, feature}], inContext: [{gid, feature, start, end, featureChanges}]} (both empty when the font has none for it; an inContext glyph is drawn by text.setRangeStyle {id, start, end, featureChanges, glyphAlternate: null} with its own start, end and featureChanges, which take in every character of a ligature; the first is the default glyph in its word when an alternate feature draws another one; an error that includes any font folder problems when the character's font is not available)",
             has_doc,
             glyph_alternates
         ),
@@ -1627,7 +1627,11 @@ fn set_glyph_alternate(s: &mut Session, p: &Value) -> Result<Value> {
             if g == default
                 || face.alternates(ch).iter().any(|a| a.gid == g)
                 || face.is_unlisted_alternate(ch, g)
-                || contextual().as_ref().is_some_and(|f| f.font_id == face.id() && f.alternates.iter().any(|a| a.gid == g)) =>
+                || contextual().as_ref().is_some_and(|f| {
+                    // A ligature stands for more than this character.
+                    let own = |a: &vectorcraft_text::ContextAlternate| a.change.as_ref().is_none_or(|c| c.bytes == bytes);
+                    f.font_id == face.id() && f.alternates.iter().any(|a| a.gid == g && own(a))
+                }) =>
         {
             Some(face.choice(ch, g))
         }
@@ -1694,7 +1698,30 @@ fn glyph_alternates(s: &mut Session, p: &Value) -> Result<Value> {
     // drawn in one.
     let chosen = drawn_glyph(&t.plain_text(), &lay, ch, &bytes, &face).or_else(|| shaped_alone(&t, ch, &bytes, &face).1).unwrap_or(default);
     let alternates: Vec<Value> = face.alternates(ch).iter().map(|a| json!({"gid": a.gid, "feature": String::from_utf8_lossy(&a.feature)})).collect();
-    Ok(json!({"char": ch.to_string(), "font": face.family, "style": face.style, "default": default, "chosen": chosen, "alternates": alternates}))
+    // The glyph ids are the face's: a fallback face's are left out, as `alternates` leaves them out.
+    let entry = |gid: u32, feature: &str, c: vectorcraft_text::FeatureChange| {
+        let vectorcraft_text::FeatureChange { bytes, changes } = c;
+        json!({"gid": gid, "feature": feature, "start": bytes.start, "end": bytes.end, "featureChanges": changes})
+    };
+    let mut in_context: Vec<Value> = vec![];
+    if let Some(found) =
+        vectorcraft_text::alternates_in_context(vectorcraft_text::FontDb::global(), &t, bytes.start).filter(|found| found.font_id == face.id())
+    {
+        if let Some(c) = found.reset {
+            let feature = c.changes.first().map(|tag| feature_name(tag).to_string()).unwrap_or_default();
+            in_context.push(entry(found.default, &feature, c));
+        }
+        in_context.extend(found.alternates.into_iter().filter_map(|a| Some(entry(a.gid, &String::from_utf8_lossy(&a.feature), a.change?))));
+    }
+    Ok(json!({
+        "char": ch.to_string(),
+        "font": face.family,
+        "style": face.style,
+        "default": default,
+        "chosen": chosen,
+        "alternates": alternates,
+        "inContext": in_context,
+    }))
 }
 
 fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {

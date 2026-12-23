@@ -45,8 +45,9 @@ impl FontFace {
     /// ([`FontFace::substitutions`]). `aalt` comes first, then `salt`, `ss01` to `ss20`, `swsh`,
     /// `cv01` to `cv99`, `hist`, `jalt`, `nalt`, `ornm` and `titl`; within a feature its lookups go
     /// in lookup order. A glyph found again is left out. The default glyph is listed only when
-    /// `aalt` lists it. Ligatures and contextual substitutions are not read. Empty when the face
-    /// does not map `c`, has no `GSUB` table, or the table cannot be read; glyph ids past the face's
+    /// `aalt` lists it. Ligatures and contextual substitutions depend on the characters around `c`
+    /// and are not listed ([`crate::alternates_in_context`] lists them). Empty when the face does
+    /// not map `c`, has no `GSUB` table, or the table cannot be read; glyph ids past the face's
     /// glyph count are left out.
     pub fn alternates(&self, c: char) -> Vec<GlyphAlternate> {
         let Some(default) = self.skrifa().and_then(|f| f.charmap().map(c)).map(|g| g.to_u32()) else { return vec![] };

@@ -6,16 +6,29 @@
 //! join. Adobe's Glyphs panel does the same for its Show › Alternates for Current Selection:
 //! <https://helpx.adobe.com/illustrator/desktop/design-with-text/special-characters-glyphs/replace-characters-with-alternate-glyphs.html>
 
+use std::ops::Range;
+
 use kurbo::Point;
+use unicode_segmentation::UnicodeSegmentation;
 use vectorcraft_doc::{CharStyle, TextObject};
 
-use crate::{FontDb, GlyphAlternate, OtFeatures, edit, layout};
+use crate::{FontDb, FontFace, GlyphAlternate, OtFeatures, edit, layout};
 
 /// The most characters on each side of the selected one that are shaped with it: the word it is in.
 const MAX_WORD: usize = 256;
 
 /// The most alternates tried against the text.
 const MAX_CANDIDATES: usize = 512;
+
+/// The most characters on each side of the selected one that a ligature or contextual substitution
+/// is looked for in: the text is set once for each trial.
+const MAX_NEAR: usize = 32;
+
+/// The most times the text is set to find ligature and contextual substitutions.
+const MAX_TRIALS: usize = 256;
+
+/// The most characters after the selected one that are tried one by one for a ligature with it.
+const MAX_JOINED: usize = 3;
 
 /// Does feature `tag` (as a style lists it, with its prefix and value) choose a glyph among a
 /// glyph's alternates: `aalt`, `salt`, `swsh` or a stylistic set `ss01` to `ss20`?
@@ -47,14 +60,40 @@ pub fn alternate_changes(features: &[String], tag: Option<&str>) -> Vec<String> 
     changes
 }
 
+/// The most values of one feature tried against the text for a contextual lookup that takes an
+/// alternate's number.
+const MAX_CONTEXT_VALUES: u16 = 16;
+
+/// How many values in a row that draw nothing new end the search of [`MAX_CONTEXT_VALUES`]: a set
+/// can hold the default glyph or a repeated one before others.
+const MAX_IDLE_VALUES: u16 = 3;
+
+/// The feature change that draws a glyph which depends on the characters around it: a ligature, a
+/// contextual form, or the character's own glyph in place of either.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeatureChange {
+    /// The bytes of the text the change is made on: the character's own with the marks on it, or
+    /// those of every character of a ligature.
+    pub bytes: Range<usize>,
+    /// The features to change there, as `featureChanges` takes them (`["-salt", "ss03"]`): the
+    /// alternate features that keep the glyph from being drawn off, then the ones that draw it. A
+    /// glyph choice there goes too.
+    pub changes: Vec<String>,
+}
+
 /// One glyph [`alternates_in_context`] lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextAlternate {
     pub gid: u32,
-    /// The feature that lists the glyph among the default glyph's alternates (`aalt` first).
+    /// The feature that lists the glyph among the default glyph's alternates (`aalt` first), or the
+    /// one that is turned on or off to draw it ([`Self::change`]).
     pub feature: [u8; 4],
-    /// The feature tag that draws the glyph on the character in its word (`salt=2`), when one does.
+    /// The feature tag that draws the glyph on the character in its word (`salt=2`, `-liga`, or
+    /// `-liga -dlig` when both make the ligature it takes apart), when one does.
     pub apply: Option<String>,
+    /// How [`Self::apply`] draws the glyph when it is found only by setting the text with it: a
+    /// ligature or contextual substitution. `None` for a glyph the font lists for the default glyph.
+    pub change: Option<FeatureChange>,
 }
 
 /// What [`alternates_in_context`] finds.
@@ -67,14 +106,190 @@ pub struct ContextAlternates {
     pub default: u32,
     /// The glyph it is drawn with now.
     pub current: u32,
+    /// The change that draws [`Self::default`] again when an alternate feature draws another glyph:
+    /// those features off on every character that glyph stands for.
+    pub reset: Option<FeatureChange>,
     /// The alternates of [`Self::default`] in the font's order (`aalt`, `salt`, `ss01`… as
-    /// [`crate::FontFace::alternates`]), without it unless `aalt` lists it.
+    /// [`crate::FontFace::alternates`]), without it unless `aalt` lists it, then the glyphs that
+    /// ligature and contextual substitutions draw there ([`ContextAlternate::change`]).
     pub alternates: Vec<ContextAlternate>,
 }
 
-/// The glyph of the layout `text` that draws the character at `byte`, as (face id, glyph id).
-fn glyph_at(db: &FontDb, text: &TextObject, byte: usize) -> Option<(u32, u32, usize)> {
-    layout(db, text).glyphs.into_iter().find(|g| g.byte <= byte && byte < g.byte.saturating_add(g.len)).map(|g| (g.font_id, g.gid, g.len))
+/// The glyph of a layout that draws a character.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Drawn {
+    font: u32,
+    gid: u32,
+    /// The bytes of the characters the glyph stands for: the first one's, and how many.
+    byte: usize,
+    len: usize,
+}
+
+/// The glyph of the layout `text` that draws the character at `byte`. Of several glyphs there, the
+/// first that the font does not class as a mark: a right-to-left letter's marks come before it.
+fn glyph_at(db: &FontDb, text: &TextObject, byte: usize) -> Option<Drawn> {
+    let mut glyphs = layout(db, text).glyphs;
+    glyphs.retain(|g| g.byte <= byte && byte < g.byte.saturating_add(g.len));
+    let mark = |font, gid| {
+        let Some(face) = db.face_by_id(font) else { return false };
+        crate::harakat::mark_classes(&face).is_some_and(|classes| classes.get(skrifa::GlyphId::new(gid)) == 3)
+    };
+    let base = if glyphs.len() > 1 { glyphs.iter().find(|g| !mark(g.font_id, g.gid)) } else { None };
+    let glyph = base.or(glyphs.first())?;
+    Some(Drawn { font: glyph.font_id, gid: glyph.gid, byte: glyph.byte, len: glyph.len })
+}
+
+/// What a trial does with the alternate features (`salt`, `ss01`…) its characters have.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Others {
+    Keep,
+    Off,
+}
+
+/// The change that sets the features `tags` on `bytes` of `text`, with the other alternate features
+/// there left on or turned off (`others`), and the glyph that then draws the character at `at`.
+fn drawn_with(db: &FontDb, text: &TextObject, bytes: Range<usize>, tags: &[&str], others: Others, at: usize) -> Option<(Drawn, FeatureChange)> {
+    let mut changes = vec![];
+    if others == Others::Off {
+        let on: Vec<String> = edit::slice_runs(&text.runs, bytes.start, bytes.end)
+            .into_iter()
+            .flat_map(|r| r.style.features)
+            .filter(|t| !tags.iter().any(|tag| OtFeatures::tag_name(tag) == OtFeatures::tag_name(t)))
+            .collect();
+        changes = alternate_changes(&on, None);
+    }
+    changes.extend(tags.iter().map(|t| t.to_string()));
+    let mut trial = text.clone();
+    edit::style_range(&mut trial.runs, bytes.start, bytes.end, |st| {
+        st.glyph_alternate = None;
+        st.features.retain(|t| match others {
+            Others::Keep => !tags.iter().any(|tag| OtFeatures::tag_name(tag) == OtFeatures::tag_name(t)),
+            Others::Off => !is_alternate_feature(t),
+        });
+        st.features.extend(changes.iter().cloned());
+    });
+    Some((glyph_at(db, &trial, at)?, FeatureChange { bytes, changes }))
+}
+
+/// The glyphs that the ligature and contextual lookups of `face` draw for the character at bytes
+/// `start..end` of `text` when a feature is turned on or off, found by setting the text with each
+/// ([`crate::FontFace::text_features`]). `default` is the glyph the character has with none of its
+/// own alternate features. For `liga`, `dlig` and `calt`: the longest ligature the feature makes of
+/// the character and the ones after it, then the glyph the character takes with the feature on, or
+/// with it off (the character's own glyph in place of a ligature or a contextual form). The
+/// characters keep their alternate features there; when they have any, the same is tried without
+/// them. A ligature that neither `-liga` nor `-dlig` takes apart is tried with both. For `aalt`,
+/// `salt`, the stylistic sets and `swsh`: the form each value of the feature gives the character in
+/// place of its other alternate features, then the longest ligature, with the characters' other
+/// alternate features and else without them. The text is set at most [`MAX_TRIALS`] times.
+fn found_in_text(db: &FontDb, face: &FontFace, text: &TextObject, (start, end): (usize, usize), default: Drawn) -> Vec<ContextAlternate> {
+    let plain = text.plain_text();
+    // Where a mark's glyph comes before the letter's (a vowel sign drawn first), the letter's own
+    // glyph is not the one `default` gives.
+    if plain[start..end].chars().skip(1).any(|c| face.glyph_for(c) == default.gid) {
+        return vec![];
+    }
+    // The glyph with the alternate features the character has.
+    let Some((resting, _)) = drawn_with(db, text, start..end, &[], Others::Keep, start) else { return vec![] };
+    let mut left = MAX_TRIALS;
+    let mut trial = |bytes: Range<usize>, tags: &[&str], others: Others| {
+        left = left.checked_sub(1)?;
+        drawn_with(db, text, bytes, tags, others, start).filter(|(d, _)| others == Others::Off || d.gid != resting.gid)
+    };
+    let mut out: Vec<ContextAlternate> = vec![];
+    let mut add = |tag: &str, drawn: Drawn, change: FeatureChange, feature: [u8; 4]| {
+        let new = drawn.font == default.font && drawn.gid != default.gid && drawn.gid != 0;
+        // The glyph stands for exactly the characters the change is made on.
+        let own = drawn.byte == start && drawn.len == change.bytes.len();
+        let new = new && own && !out.iter().any(|a| a.gid == drawn.gid);
+        if new {
+            out.push(ContextAlternate { gid: drawn.gid, feature, apply: Some(tag.to_string()), change: Some(change) });
+        }
+        new
+    };
+    let single = default.len == end - start;
+    // Where a ligature that starts at the character is looked for ([`ligature`]).
+    let mut stops: Vec<usize> = vec![];
+    if default.byte == start && end < plain.len() {
+        stops.extend(plain[end..].grapheme_indices(true).take(MAX_JOINED).map(|(i, g)| end + i + g.len()));
+        stops.push(plain.len());
+        stops.dedup();
+        stops.reverse();
+    }
+    let styled = text.runs.iter().flat_map(|r| &r.style.features).any(|t| is_alternate_feature(t) && !t.starts_with('-'));
+    let ways: &[Others] = if styled { &[Others::Keep, Others::Off] } else { &[Others::Keep] };
+    let (switches, sets): (Vec<[u8; 4]>, Vec<[u8; 4]>) =
+        face.text_features().iter().partition(|f| std::str::from_utf8(*f).is_ok_and(|name| !is_alternate_feature(name)));
+    for &others in ways {
+        let mut apart = single;
+        for &feature in &switches {
+            let Ok(name) = std::str::from_utf8(&feature) else { continue };
+            if let Some((drawn, change)) = ligature(&mut trial, (start, end), &stops, name, others) {
+                add(name, drawn, change, feature);
+            }
+            for tag in [name.to_string(), format!("-{name}")] {
+                if let Some((drawn, change)) = trial(start..end, &[&tag], others) {
+                    apart |= drawn.len == end - start;
+                    add(&tag, drawn, change, feature);
+                }
+            }
+        }
+        if !apart && let Some((drawn, change)) = trial(start..end, &["-liga", "-dlig"], others) {
+            add("-liga -dlig", drawn, change, *b"liga");
+        }
+    }
+    for &feature in &sets {
+        let Ok(name) = std::str::from_utf8(&feature) else { continue };
+        if single {
+            let mut idle = 0;
+            let mut first = default.gid;
+            for value in 1..=MAX_CONTEXT_VALUES {
+                let tag = if value == 1 { name.to_string() } else { format!("{name}={value}") };
+                let Some((drawn, change)) = trial(start..end, &[&tag], Others::Off) else { break };
+                // A substitution by one glyph draws it at any value.
+                if value == 2 && drawn.gid == first && first != default.gid {
+                    break;
+                }
+                if value == 1 {
+                    first = drawn.gid;
+                }
+                // A value past the font's alternates draws the default glyph.
+                idle = if add(&tag, drawn, change, feature) { 0 } else { idle + 1 };
+                if idle == MAX_IDLE_VALUES {
+                    break;
+                }
+            }
+        }
+        if let Some((drawn, change)) = ways.iter().find_map(|&others| ligature(&mut trial, (start, end), &stops, name, others)) {
+            add(name, drawn, change, feature);
+        }
+    }
+    out
+}
+
+/// The longest ligature that feature `name` makes of the character at bytes `start..end` and the
+/// ones after it, found with `trial`. The feature from `start` to each byte of `stops` in turn shows
+/// how many characters the ligature takes: the end of the text first, then nearer ones, where the
+/// characters after it cannot join each other first. It counts when it is also drawn with the
+/// feature on just its characters.
+fn ligature(
+    trial: &mut impl FnMut(Range<usize>, &[&str], Others) -> Option<(Drawn, FeatureChange)>,
+    (start, end): (usize, usize),
+    stops: &[usize],
+    name: &str,
+    others: Others,
+) -> Option<(Drawn, FeatureChange)> {
+    for &stop in stops {
+        let Some(found) = trial(start..stop, &[name], others).filter(|(d, _)| d.byte == start && d.len > end - start) else { continue };
+        let own = start..start + found.0.len;
+        if own.end == stop {
+            return Some(found);
+        }
+        if let Some(own) = trial(own, &[name], others).filter(|(d, _)| *d == found.0) {
+            return Some(own);
+        }
+    }
+    None
 }
 
 /// The alternate glyphs of the character at `byte` of `text` as it stands in its word, from the
@@ -82,9 +297,12 @@ fn glyph_at(db: &FontDb, text: &TextObject, byte: usize) -> Option<(u32, u32, us
 /// alone. The character's own alternate features (`salt`, `ss01`…) are left out when the default
 /// glyph is found; each alternate's feature is tried on the character in its word, and the one
 /// that draws that glyph there is its `apply` (`salt` before the stylistic sets, `swsh` and
-/// `aalt`; a glyph no feature of the font draws in this position has none). `None` when `byte` is
-/// not a character of the text or the layout holds no glyph for it. Only the word is shaped (up to
-/// 256 characters each side), so the cost does not grow with the text.
+/// `aalt`; a glyph no feature of the font draws in this position has none). After them come the
+/// glyphs that ligature and contextual substitutions draw there with a feature turned on or off
+/// ([`ContextAlternate::change`]): a ligature is offered on its first character, and the glyph
+/// without it on each of its characters. `None` when `byte` is not a character of the text or the
+/// layout holds no glyph for it. Only the word is shaped (up to 256 characters each side, and up to
+/// 32 to find ligatures and contextual forms), so the cost does not grow with the text.
 pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Option<ContextAlternates> {
     let plain = text.plain_text();
     let ch = plain.get(byte..)?.chars().next()?;
@@ -97,7 +315,7 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
     probe.vertical = text.vertical;
     probe.para = text.para.clone();
     let (a, b) = (byte - start, end - start);
-    let (_, current, _) = glyph_at(db, &probe, a)?;
+    let now = glyph_at(db, &probe, a)?;
     let own = |probe: &TextObject, tag: Option<&str>| {
         let mut p = probe.clone();
         edit::style_range(&mut p.runs, a, b, |st| {
@@ -107,10 +325,11 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
         });
         glyph_at(db, &p, a)
     };
-    let (default_font, default, len) = own(&probe, None)?;
+    let drawn = own(&probe, None)?;
+    let (default_font, default) = (drawn.font, drawn.gid);
     let face = db.face_by_id(default_font)?;
     // A glyph that more than the character makes (a ligature) has no alternates of its own here.
-    let subs = if len == ch.len_utf8() { face.substitutions(default) } else { vec![] };
+    let subs = if drawn.len == ch.len_utf8() { face.substitutions(default) } else { vec![] };
     let mut alternates: Vec<ContextAlternate> = vec![];
     let mut tried: Vec<(String, u32)> = vec![];
     for sub in &subs {
@@ -125,10 +344,10 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
             if sub.kind == crate::SubstitutionKind::Single && value > 1 {
                 continue;
             }
-            if let Some((font, gid, _)) = own(&probe, Some(&tag))
-                && font == default_font
+            if let Some(glyph) = own(&probe, Some(&tag))
+                && glyph.font == default_font
             {
-                tried.push((tag, gid));
+                tried.push((tag, glyph.gid));
             }
         }
     }
@@ -141,7 +360,47 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
         };
         let mut drawing: Vec<&(String, u32)> = tried.iter().filter(|(_, g)| *g == gid).collect();
         drawing.sort_by_key(|(t, _)| rank(t));
-        alternates.push(ContextAlternate { gid, feature, apply: drawing.first().map(|(t, _)| t.clone()) });
+        alternates.push(ContextAlternate { gid, feature, apply: drawing.first().map(|(t, _)| t.clone()), change: None });
     }
-    Some(ContextAlternates { font_id: default_font, default, current, alternates })
+    // From bytes counted from `by` to bytes of the text.
+    let moved = |c: FeatureChange, by: usize| FeatureChange { bytes: c.bytes.start + by..c.bytes.end + by, ..c };
+    // The part of the word near the character, which is taken with the marks on it.
+    let word = &plain[start..stop];
+    let from = word[..a].char_indices().rev().take(MAX_NEAR).last().map_or(a, |(i, _)| i);
+    let to = word[b..].char_indices().take(MAX_NEAR).last().map_or(b, |(i, c)| b + i + c.len_utf8());
+    let marked = word[from..to].grapheme_indices(true).find(|(i, _)| from + i == a).map_or(b, |(_, g)| a + g.len());
+    let mut near = probe.clone();
+    near.runs = edit::slice_runs(&probe.runs, from, to);
+    let (at, near_end) = (a - from, marked - from);
+    let in_near = drawn_with(db, &near, at..near_end, &[], Others::Off, at).map(|(d, _)| d).filter(|d| (d.font, d.gid) == (default_font, default));
+    for mut found in in_near.map(|d| found_in_text(db, &face, &near, (at, near_end), d)).unwrap_or_default() {
+        found.change = found.change.map(|c| moved(c, start + from));
+        match alternates.iter_mut().find(|x| x.gid == found.gid) {
+            // Listed already: a glyph no feature drew takes the feature found here, unless that
+            // draws other characters with it too.
+            Some(listed) => {
+                if listed.apply.is_none() && found.change.as_ref().is_some_and(|c| c.bytes == (byte..start + marked)) {
+                    *listed = found;
+                }
+            }
+            None => alternates.push(found),
+        }
+    }
+    // On all of a ligature's characters, the feature that makes it alone when that is enough (the
+    // others may be another character's), else on the character.
+    let all = now.byte..now.byte + now.len;
+    let offs = if all == (a..b) {
+        vec![]
+    } else {
+        let features: Vec<String> = edit::slice_runs(&probe.runs, a, b).into_iter().flat_map(|r| r.style.features).collect();
+        alternate_changes(&features, None)
+    };
+    let one_off = offs.iter().filter_map(|off| drawn_with(db, &probe, all.clone(), &[off], Others::Keep, a));
+    let every = [all.clone(), a..b].into_iter().filter_map(|bytes| drawn_with(db, &probe, bytes, &[], Others::Off, a));
+    let reset = one_off
+        .chain(every)
+        .take_while(|_| now.gid != default)
+        .find(|(glyph, change)| glyph.gid == default && !change.changes.is_empty())
+        .map(|(_, change)| moved(change, start));
+    Some(ContextAlternates { font_id: default_font, default, current: now.gid, reset, alternates })
 }
