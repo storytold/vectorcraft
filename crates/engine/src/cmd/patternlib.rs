@@ -195,8 +195,16 @@ pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved
     Some((imported_name(&imported, name), took))
 }
 
-/// Name pattern `old` of `d`, and what paints with it, `new`, a name no other pattern of `d` has.
+/// Name pattern `old` of `d`, and what paints with it, `new`. Another pattern of that name gets a
+/// numbered one first.
 pub(crate) fn rename_pattern(d: &mut Document, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    if d.pattern(new).is_some() {
+        let free = super::unique_name(new, |n| d.pattern(n).is_some() || d.swatch_name_taken(n));
+        rename_pattern(d, new, &free);
+    }
     if let Some(def) = d.pattern_mut(old) {
         def.name = new.to_string();
     }
@@ -208,22 +216,21 @@ pub(crate) fn rename_pattern(d: &mut Document, old: &str, new: &str) {
 pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> Option<Imported> {
     let (ours, def) = (d.pattern(held)?, lib.pattern(name)?);
     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
-    if ours.art.len() != def.art.len() || bare(ours) != bare(def) || (held != name && lib.pattern(held).is_some()) {
+    if ours.art.len() != def.art.len() || bare(ours) != bare(def) {
         return None;
     }
     let mut lib = lib.clone();
-    if held != name {
-        rename_pattern(&mut lib, name, held);
-    }
+    rename_pattern(&mut lib, name, held);
     let (_, _, imported) = probe_import(d, &lib, held, &gather(&lib, held), &Reserved::default()).ok()?;
     (imported_name(&imported, held) == held).then_some(imported)
 }
 
 /// Whether pattern `held` of `d` is pattern `name` of `lib` but for its name and the ids of its
-/// objects: importing it uses that pattern, adds nothing, merges no color and links nothing under
-/// another name (a spot swatch of another name is another ink).
+/// objects, and for the numbered name a color that isn't a spot color has in `d` (a spot swatch of
+/// another name is another ink): importing it uses that pattern, adds nothing and merges no color.
 pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &str) -> bool {
-    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && i.renamed.is_empty())
+    let same_color = |r: &serde_json::Value| r["kind"] == "swatch" && r["to"].as_str().and_then(|to| d.swatch(to)).is_some_and(|w| !w.spot);
+    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && i.renamed.iter().all(same_color))
 }
 
 /// Whether `d` has a pattern that importing pattern `name` of `lib` can reuse: one under that name

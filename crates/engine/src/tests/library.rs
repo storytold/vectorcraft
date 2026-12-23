@@ -567,12 +567,19 @@ fn a_pattern_item_is_not_mixed_up_with_an_unused_pattern_of_its_name() {
     let mut doc = vectorcraft_format::load(&vectorcraft_format::base64_decode(&item.data).unwrap()).unwrap();
     doc.patterns.push(vectorcraft_doc::PatternDef::new("Spots", vec![]));
     item.data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
-    let r = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}));
+    let unused = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone();
+    let unused = json!({"library": unused, "kind": "fillPattern", "item": "Spots"});
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
-    let r = run(&mut s, "library.use", json!({"library": r["id"], "kind": "fillPattern", "item": "Spots"}));
-    assert_eq!(r["pattern"], "Spots 2");
+    assert_eq!(run(&mut s, "library.use", unused.clone())["pattern"], "Spots 2");
     assert_eq!(pattern_names(&s), ["Checks", "Spots 2"]);
     assert_eq!(tile_pattern(&s, "Spots 2"), "Checks");
+
+    // A document that holds the item's own pattern as "Spots" uses it.
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    run(&mut s, "library.use", json!({"library": id, "kind": "fillPattern", "item": "Spots"}));
+    assert_eq!(run(&mut s, "library.use", unused)["pattern"], "Spots");
+    assert_eq!(pattern_names(&s), ["Checks", "Spots"]);
+    assert_eq!(tile_pattern(&s, "Spots"), "Checks");
 }
 
 /// A pattern item renamed to the name of a swatch every new document has keeps that name in a
@@ -731,7 +738,8 @@ fn renamed_ink_dots(s: &mut Session) -> String {
 }
 
 /// A document holding a renamed item's pattern twice, with the item's color and, as Merge pastes
-/// it, with the document's, paints with the one that has the item's color.
+/// it, with the document's, paints with the one that has the item's color. Added back, that one is
+/// the item the library has, though its color has a numbered name in the document.
 #[test]
 fn a_renamed_pattern_item_uses_the_pattern_with_its_own_color_first() {
     let mut s = session();
@@ -744,6 +752,8 @@ fn a_renamed_pattern_item_uses_the_pattern_with_its_own_color_first() {
     assert_eq!(pattern_names(&s), ["Dots", "Spots"]);
     assert_eq!(run(&mut s, "library.use", item)["pattern"], "Spots");
     assert_eq!(pattern_names(&s), ["Dots", "Spots"]);
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillPattern", "swatch": "Spots"}));
+    assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Spots"), Some(true)));
 }
 
 /// A pattern whose global color was changed in the document is still used by its item after the
