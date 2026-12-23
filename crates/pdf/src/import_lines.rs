@@ -91,7 +91,7 @@ fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) 
 
 /// `n` as a line that can be part of a longer type object: horizontal point type, with what its
 /// line told, its characters and appearance items painted in plain colors or unpainted (a
-/// gradient or pattern is fitted to each line).
+/// gradient or pattern is placed in each line's own space).
 fn line<'a>(n: &'a Node, lines: &'a HashMap<NodeId, LineFacts>) -> Option<(&'a TextObject, &'a LineFacts)> {
     let NodeKind::Text(t) = &n.kind else { return None };
     let point = matches!(t.kind, TextKind::Point) && !t.vertical && n.extras().mask.is_none() && !t.runs.is_empty();
