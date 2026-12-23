@@ -1,6 +1,7 @@
 use super::expand::{Hooks, Outliner, Warper, map_node, placement_size, reserve_placement_work};
 use super::mesh::{GradientMesh, MeshPoint, grid_len, grid_points, surface_of};
 use super::{Affine, Arc, Color, Deserialize, Node, NodeId, NodeKind, PathData, Point, Rect, Serialize, Vec2, yes};
+use crate::pattern::MaskScope;
 use craft_geom::Homography;
 
 fn is_zero(n: &u32) -> bool {
@@ -891,6 +892,7 @@ pub(super) fn expand_envelope(
         type_outlines: false,
         prepaid: None,
         hidden: false,
+        scope: MaskScope::default(),
     };
     members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }

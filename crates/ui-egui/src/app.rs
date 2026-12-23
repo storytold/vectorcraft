@@ -77,6 +77,7 @@ impl VectorcraftApp {
     /// and the like). It registers the app's icon sets, starts cataloguing the installed fonts at
     /// once, gives Data Recovery the host's store and makes a view for each open document.
     pub fn new(mut session: Session, mut services: Services) -> Self {
+        session.can_invert_text_selection = services.invert_triangles.is_some();
         session.subscribe_swatch_changes();
         // Every entry point (desktop, web, tests) makes the app before its first pass.
         super::icons::register();
@@ -598,6 +599,7 @@ impl VectorcraftApp {
 
     /// [`Self::frame_input`]'s work.
     fn frame_input_work(&mut self, out: FrameOutput) -> FrameInput {
+        self.session.can_invert_text_selection = self.services.invert_triangles.is_some();
         // Paste's state for the first frame's paste events, which come before the tick first reads the clipboard.
         // While the probe thread answers, the tick never sets `system_paste_at`, so a running probe skips this too.
         if self.system_paste_at == f64::NEG_INFINITY && self.services.clipboard_probe.is_none() && self.clipboard_probe.is_none() {
