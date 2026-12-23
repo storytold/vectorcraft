@@ -62,7 +62,9 @@ fn ruler_units_from_the_header_set_the_documents_units() {
 #[test]
 fn arrays_nested_past_the_depth_limit_are_refused() {
     let deep = |n: usize| layer(&format!("{}{} pop", "[".repeat(n), "]".repeat(n)));
-    let nested = |n: usize| read(stream(&deep(n)).as_bytes()).err().is_some_and(|e| e.contains("nested too deeply"));
+    let nested = |n: usize| {
+        vectorcraft_testkit::with_stack(1 << 20, || read(stream(&deep(n)).as_bytes()).err().is_some_and(|e| e.contains("nested too deeply")))
+    };
     assert!(!nested(200));
     assert!(nested(100_000));
 }
@@ -2723,6 +2725,133 @@ fn a_fill_rule_set_in_a_clipping_group_stays_after_it() {
     assert_eq!(rule(&a[2]), craft_geom::FillRule::EvenOdd, "the rule set inside the clipping group");
     assert!(matches!(a[3].kind, NodeKind::Compound { .. }), "{:?}", a[3].kind);
     assert_eq!(rule(&a[3]), craft_geom::FillRule::EvenOdd, "the ring keeps its hole");
+}
+
+#[test]
+fn stroke_settings_and_a_clipping_paths_colors_stay_after_its_clipping_group() {
+    // GUARDS: `Q` took the stroke settings and the clipping path's colors back to what they were at its
+    // `q`, but the writer sets each only when it changes: a black outline with miter joins opened white with round ones.
+    let square = |x: f64| rect_path(x, 20.0, x + 50.0, 80.0);
+    let body = |colors: &str, op: &str| {
+        let before = format!("0 1 0 0 k\n0 0 0 0 K\n1 J 1 j 12 w 10 M\n[]0 d\n{}b\n", square(0.0));
+        let clip = format!("q\n{}f\n{colors}2 J 0 j 4 w 4 M\n[6 3]0 d\n{}H\nW\n{op}\nQ\n", square(60.0), square(70.0));
+        layer(&format!("{before}{clip}{}b\n", square(140.0)))
+    };
+    let last = |body: &str| {
+        let a = art(&read_ok(body).doc);
+        assert_eq!(a.len(), 3, "{a:#?}");
+        assert!(matches!(a[1].kind, NodeKind::Group { clip: true, .. }), "{:?}", a[1].kind);
+        (fill(&a[2]).color(), a[2].appearance.stroke().expect("a stroke").clone())
+    };
+    let (magenta, white) = (Color::cmyk(0.0, 1.0, 0.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 0.0));
+    let (yellow, black) = (Color::cmyk(0.0, 0.0, 1.0, 0.0), Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let (set_fill, set_stroke) = ("0 0 1 0 k\n", "0 0 0 1 K\n");
+    for (colors, op, filled, stroked) in [
+        (format!("{set_fill}{set_stroke}"), "b", yellow, black),
+        (set_fill.to_string(), "f", yellow, white),
+        (set_stroke.to_string(), "s", magenta, black),
+    ] {
+        let (fill, s) = last(&body(&colors, op));
+        assert_eq!((fill, s.paint.color()), (Some(filled), Some(stroked)), "{op}: the colors the clipping path set");
+        let dashes = s.dash.as_ref().map(|d| d.pattern.clone());
+        assert_eq!((s.width, s.cap, s.join, s.miter_limit), (4.0, LineCap::Square, LineJoin::Miter, 4.0), "{op}");
+        assert_eq!(dashes, Some(vec![6.0, 3.0]), "{op}");
+    }
+    // A clipping path filled with a gradient is stroked after it (`1 BB`).
+    let defs = "%AI5_BeginGradient: (G)\n(G) 0 2 Bd\n[\n0 0 0 0 1 0 0 2 0 6 %_BS\n%_0 0 0 0 1 0 0 2 0 6 0 0 Bs\n\
+                %_0 0 0 0 0 0 1 2 1 6 100 50 Bs\nBD\n%AI5_EndGradient\n";
+    let gradient = body(set_stroke, "Bb\n0 0 0 0 Bh\n1 (G) 70 20 0 50 1 0 0 1 0 0 1 Bg\nf\n1 BB");
+    let (fill, s) = last(&format!("{defs}{gradient}"));
+    assert_eq!((fill, s.paint.color()), (Some(magenta), Some(black)), "stroked over a gradient");
+}
+
+#[test]
+fn a_color_other_art_sets_in_a_clipping_group_ends_with_it() {
+    // Only the clipping path's own colors are known to stay after `Q`. The files write a color
+    // again after the groups where other art set it, so those go back as before, also when the
+    // clipping path paints with one.
+    let square = |x: f64| rect_path(x, 20.0, x + 50.0, 80.0);
+    let (yellow, black) = ("0 0 1 0 k\n", "0 0 0 1 K\n");
+    let colors = format!("{yellow}{black}");
+    let path = format!("{colors}{}b\n", square(60.0));
+    // Legacy type: its characters, its type path, and that path stroked after its fill.
+    let frame = |paint: &str| format!("1 To\n1 0 0 1 60 80 0 Tp\n{paint}TP\nTO\n");
+    let type_path = frame(&format!("{colors}{}b\n", square(60.0)));
+    let stroked_type_path = frame(&format!("{yellow}{}F\n{black}1 BB\n", square(60.0)));
+    let mask = format!(
+        "{colors}%AI5_File:\n%AI5_BeginRaster\n() 1 XG\n/DeviceGray XN\n[ 1 0 0 1 60 80 ] 4 1 0 Xh\n\
+         [ 1 0 0 1 60 80 ] 0 0 4 1 4 1 1 1 0 0 0 1 4 4 0 0\n%%BeginData: 2\rXI\n60%%EndData\r\nXH\r\n%AI5_EndRaster\r\nF\n"
+    );
+    // A nested group whose art paints with the colors set before it.
+    let nested = format!("{colors}q\n{}b\n{}W\nn\nQ\n", square(60.0), square(65.0));
+    let masked = format!(
+        "{0}b\n{colors}%_/ArtDictionary :\n%_/Mask :\n%_X=\n%_60 20 m\n%_60 50 L\n%_90 50 L\n%_f\n%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n",
+        square(60.0)
+    );
+    for (name, art_, op) in [
+        ("a path", path.as_str(), "n"),
+        ("a path", &path, "b"),
+        ("type", &point_type(&colors, "Hi"), "b"),
+        ("a type path", &type_path, "b"),
+        ("a stroked type path", &stroked_type_path, "b"),
+        ("an image mask", &mask, "b"),
+        ("a nested group", &nested, "b"),
+        ("an opacity mask", &masked, "b"),
+    ] {
+        let clip = format!("q\n{art_}{}H\nW\n{op}\nQ\n", square(70.0));
+        let a = art(&legacy_read(&format!("0 1 0 0 k\n1 0 0 0 K\n{}b\n{clip}{}b\n", square(0.0), square(140.0))).doc);
+        let last = a.last().expect("the art");
+        assert!(matches!(last.kind, NodeKind::Path { .. }), "{name}: {last:?}");
+        let stroke = last.appearance.stroke().and_then(|s| s.paint.color());
+        let before = (Some(Color::cmyk(0.0, 1.0, 0.0, 0.0)), Some(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+        assert_eq!((fill(last).color(), stroke), before, "{name}, {op}");
+    }
+}
+
+#[test]
+fn an_empty_type_path_before_a_clipping_path_leaves_it_its_colors() {
+    // GUARDS: `1 BB` after a type path with no points strokes nothing, but it took the colors for the
+    // type's, so the ones set for the clipping path went back at `Q`.
+    let square = |x: f64| rect_path(x, 20.0, x + 50.0, 80.0);
+    let empty = "1 To\n1 0 0 1 60 80 0 Tp\n1 BB\nTP\nTO\n";
+    let clip = format!("q\n0 0 1 0 k\n0 0 0 1 K\n{empty}{}H\nW\nb\nQ\n", square(70.0));
+    let a = art(&legacy_read(&format!("0 1 0 0 k\n1 0 0 0 K\n{}b\n{clip}{}b\n", square(0.0), square(140.0))).doc);
+    let last = a.last().expect("the art");
+    let stroke = last.appearance.stroke().and_then(|s| s.paint.color());
+    assert_eq!((fill(last).color(), stroke), (Some(Color::cmyk(0.0, 0.0, 1.0, 0.0)), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0))));
+}
+
+#[test]
+fn a_clipping_path_with_no_points_keeps_no_color_after_its_group() {
+    // GUARDS: `W f` with no path makes no clipping path, but its white stayed after `Q`.
+    let square = rect_path(0.0, 0.0, 50.0, 50.0);
+    let a = art(&read_ok(&layer(&format!("0 g\nq\n1 g\nW\nf\nQ\n{square}f\n"))).doc);
+    let last = a.last().expect("the art");
+    assert_eq!(fill(last).color(), Some(Color::gray(1.0)), "the black from before the group");
+}
+
+#[test]
+fn the_state_after_nested_clipping_groups_and_after_one_without_a_clipping_path() {
+    // GUARDS: a setting is written only when it changes, whatever groups end in between, so what was
+    // in force inside the inner group is after both, or after a `q` … `Q` with no `W`. The inner
+    // clipping path's color is taken to stay after both as well, which no file shows either way.
+    let square = |x: f64| rect_path(x, 20.0, x + 30.0, 80.0);
+    let settings = "0 0 0 1 K\n0 j 4 w 4 M\n";
+    let last = |group: &str| {
+        let body = format!("0 1 0 0 k\n0 0 0 0 K\n1 j 12 w 10 M\n{}b\n{group}{}b\n", square(0.0), square(160.0));
+        let a = art(&read_ok(&layer(&body)).doc);
+        assert_eq!(a.len(), 3, "{a:#?}");
+        let s = a[2].appearance.stroke().expect("a stroke").clone();
+        assert_eq!((s.width, s.join, s.miter_limit), (4.0, LineJoin::Miter, 4.0), "{group}");
+        (fill(&a[2]).color(), s.paint.color())
+    };
+    let magenta = Some(Color::cmyk(0.0, 1.0, 0.0, 0.0));
+    let (white, black) = (Some(Color::cmyk(0.0, 0.0, 0.0, 0.0)), Some(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+    // The inner group's clipping path sets the stroke color, and the outer one's isn't painted.
+    let inner = format!("q\n{}f\n{settings}{}W\ns\nQ\n", square(40.0), square(45.0));
+    assert_eq!(last(&format!("q\n{inner}{}W\nn\nQ\n", square(42.0))), (magenta, black), "nested");
+    // With no clipping path, the colors are other art's and go back.
+    assert_eq!(last(&format!("q\n0 0 1 0 k\n{settings}{}b\nQ\n", square(80.0))), (magenta, white), "no clipping path");
 }
 
 #[test]
