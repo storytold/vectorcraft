@@ -16,7 +16,7 @@ pub(super) struct PlacedDesigns(BTreeMap<String, Names>);
 
 impl PlacedDesigns {
     /// Copy the designs that the graphs of the files read for `d` name into `d`, which
-    /// [`Document::with_placed_art`] prepared, and rename those that the graphs in the symbols and
+    /// [`Document::with_editable_placed_art`] prepared, and rename those that the graphs in the symbols and
     /// patterns that the files added to `d` name. A design that differs from the one `d` has under its name gets a free name
     /// (`Coin 2`), as does one whose name a graph of `d` gives for a design that `d` lacks. A graph lets
     /// go of a design that is not copied when `d` has another under its name.
