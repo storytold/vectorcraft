@@ -3777,6 +3777,8 @@ fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
             for hidden in ["moveMap", "scaleSharesSwapped"] {
                 assert!(e.get(hidden).is_none(), "turned by {angle}: {e} has {hidden}");
             }
+            // The scale of the random effect has a reference point, which the bounds of turned art miss.
+            assert_eq!(e.get("referenceMap").is_some(), i == 0 && angle == 30.0, "turned by {angle}: {e}");
             let (h, v) = (e["moveH"].as_f64().unwrap().abs(), e["moveV"].as_f64().unwrap().abs());
             let (sin, cos) = angle.to_radians().sin_cos();
             let across = (h * sin - v * cos).abs();
