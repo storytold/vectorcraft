@@ -1,0 +1,1 @@
+A save for a version before placed documents (`version` below 4) gives each object of the placed art an id that no other object has, and the document's own objects keep theirs. Opening a file in which objects share an id, or have none, does the same, so a command by id reaches one object.

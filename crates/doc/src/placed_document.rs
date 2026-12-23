@@ -405,6 +405,8 @@ impl Document {
     /// Every placed document (those in the art they show too) replaced by a plain group of that
     /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. The designs
     /// that the art's graphs name join the document's. Only the subtrees holding one are copied.
+    /// Objects of the art, and of the resources it brings, keep the ids of their file, which seed
+    /// their random effects, unless another object has the id: those get new ids.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
@@ -419,6 +421,9 @@ impl Document {
                 let mut g = crate::live::expanded_group_hooks(n, crate::live::Hooks { symbols: Some(doc), ..Default::default() });
                 g.appearance = n.appearance.clone();
                 designs.rename_in(&mut g, &p.key);
+                for art in g.children_mut().into_iter().flatten() {
+                    crate::stored_art::unlink_placed_art(Arc::make_mut(art));
+                }
                 *n = Arc::new(g);
             }
             // The art shown may hold placed documents too.
@@ -431,11 +436,13 @@ impl Document {
             }
         }
         if self.has_placed() {
+            let own_designs = self.graph_designs.len();
             let designs = PlacedDesigns::join(self);
             let doc = self.clone();
             for root in roots_mut(self) {
                 update(root, &doc, &designs);
             }
+            self.renumber_placed_duplicates(own_designs);
             // The groups use the resources and swatches that were mounted, so they are the document's own.
             self.placed_reads.mounted = Default::default();
             self.placed_reads.private_swatches = Default::default();
@@ -2026,6 +2033,41 @@ mod tests {
         let mut saved = prepared.into_owned();
         saved.drop_placed_resources();
         assert_eq!((saved.symbols.len(), saved.images.len()), (1, 1));
+    }
+
+    /// The groups of a file placed twice, with a placed document inside it, and the resources they
+    /// use have no id that another object has. The document's own objects keep theirs.
+    #[test]
+    fn groups_for_older_versions_have_ids_of_their_own() {
+        set_loader(stub_loader);
+        let mut d = Document::new(200.0, 200.0);
+        let own = |id| Arc::new(Node::group(NodeId(id), vec![]));
+        // The file has objects 50 and 51, and the document has others with these ids.
+        d.symbols.push(Symbol { dynamic: false, name: "Star".into(), art: own(50) });
+        d.images.insert("ids-1".into(), ImageBlob::new("application/json", b"nest ids".to_vec()));
+        let layer = d.layers[0].id;
+        for (i, id) in [7, 8].into_iter().enumerate() {
+            d.insert(Some(layer), i, Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed("ids-1"))))).unwrap();
+        }
+        d.insert(Some(layer), 2, Arc::unwrap_or_clone(own(51))).unwrap();
+        let mut older = d.with_placed_art().into_owned();
+        older.placed_as_groups();
+        assert!(!older.has_placed());
+        let mut seen = BTreeSet::new();
+        let mut instances = 0;
+        older.visit_stored(|n, _| {
+            assert!(n.id.0 != 0 && n.id.0 < older.peek_next_id() && seen.insert(n.id.0), "{} repeats or is missing", n.id.0);
+            instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        });
+        assert!(instances >= 4, "both placements and the one inside each: {instances}");
+        let children = older.layers[0].children().unwrap();
+        assert_eq!(children.iter().map(|c| c.id.0).collect::<Vec<_>>(), [7, 8, 51]);
+        assert!(std::ptr::eq(older.node(NodeId(51)).unwrap(), &*children[2]));
+        assert_eq!(older.symbols[0].art.id, NodeId(50));
+        // Opening the save changes none of them.
+        let saved = older.clone();
+        older.fix_next_id();
+        assert_eq!(older.layers, saved.layers);
     }
 
     /// A document can hold resources of its own under names that placed documents' take, as a save for

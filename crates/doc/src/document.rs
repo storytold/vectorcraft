@@ -389,8 +389,10 @@ impl Document {
     }
 
     /// Ensure `next_id` is above every id in the tree (after deserializing foreign data), then give
-    /// the objects outside the layer tree (opacity-mask art, symbols, graph designs and patterns)
-    /// whose id is missing or already taken a new one, so each stored object has an id of its own.
+    /// the objects whose id is missing or already taken a new one, so each stored object has an id
+    /// of its own. The objects in the layer tree keep theirs before the art outside it
+    /// (opacity-mask art, symbols, graph designs and patterns), and the document's own objects before
+    /// the art of placed documents that a file saved for an older version holds as groups.
     pub fn fix_next_id(&mut self) {
         // Ids from [`MAX_NEXT_ID`] up (a damaged or hand-made file: #1718) are left out, as is a
         // counter up there: new ids start under them and never reach them, where counting on from
@@ -402,17 +404,26 @@ impl Document {
             }
         };
         let mut has_art_outside_layers = false;
+        let mut layer_ids = vec![];
         self.visit_stored(|n, place| {
             see(n.id.0);
-            has_art_outside_layers |= !place.in_layers();
+            if place.in_layers() {
+                layer_ids.push(n.id.0);
+            } else {
+                has_art_outside_layers = true;
+            }
         });
         self.slices.iter().for_each(|s| see(s.id.0));
         self.assets.iter().for_each(|a| see(a.id));
         let counter = Some(self.next_id).filter(|n| *n <= MAX_NEXT_ID).unwrap_or(0);
         self.next_id = counter.max(max.saturating_add(1));
-        // The duplicate repair keeps ordinary layer IDs. With no other stored artwork
-        // there is nothing to repair, so avoid collecting and visiting every layer ID again.
-        if has_art_outside_layers {
+        // With no other stored artwork and a different ID on every layer object there is nothing to
+        // repair, so avoid visiting every object again.
+        let mut repeated = || {
+            layer_ids.sort_unstable();
+            layer_ids.first() == Some(&0) || layer_ids.windows(2).any(|ids| ids[0] == ids[1])
+        };
+        if has_art_outside_layers || repeated() {
             self.renumber_stored_duplicates();
         }
     }
