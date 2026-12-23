@@ -273,12 +273,14 @@ private editing data. VectorCraft:
   effects, are left out. A path or compound path keeps the opacity and blending mode of each of its fills and strokes in
   an art style when they are solid colors, or solid colors and one gradient fill that is shown, without brushes or
   effects of their own, filled by the non-zero rule and with object effects that leave its outline in place. Other
-  paths, those in symbols and pattern tiles, those that define a knockout shape, clipping paths, those on a large
-  canvas, and an object with one shown fill or stroke that type wraps around are written with a path for each fill and
-  stroke that has its opacity and blending mode. Area type that wraps around an object with both a shown fill and a
+  paths, those in symbols and pattern tiles, those in a graph that stays live, those that define a knockout shape,
+  clipping paths, those on a large canvas, and an object with one shown fill or stroke that type wraps around are written
+  with a path for each fill and stroke that has its opacity and blending mode. The paths of a clipping path's fills and
+  strokes have its opacity mask and visibility variables too. Area type that wraps around an object with both a shown fill and a
   shown stroke, one of which has an opacity or a blending mode of its own, is written as outlines. A dynamic symbol's
-  instance is written as its art when it changes the fill or stroke of a part written as several paths, or anything of a
-  part whose one shown fill or stroke has an opacity or a blending mode of its own. A group with a Pathfinder effect is
+  instance is written as its art when it changes the fill or stroke of a part written as several paths, anything of a
+  part whose one shown fill or stroke has an opacity or a blending mode of its own, or anything in a clipping group whose
+  clipping path's fills and strokes are paths of their own. A group with a Pathfinder effect is
   written as its drawn look when its front shown path is written as several paths, or has an opacity or a blending mode
   both of its own and on its one shown fill or stroke.
   The editing copy also holds the document's variables, data sets, the data set shown and the variables' lock as

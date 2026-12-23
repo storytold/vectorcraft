@@ -6,7 +6,7 @@ use std::fmt::Write;
 
 use craft_geom::Affine;
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Knockout, Node, NodeKind, SymbolExportType};
+use vectorcraft_doc::{AppearanceItem, Knockout, Node, NodeKind, SymbolExportType};
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::import::MAX_SYMBOLS;
@@ -107,6 +107,13 @@ impl OmissionFacts {
     }
 }
 
+/// Is clipping object `first`'s paint written as objects of its own beside it ([`Writer::clipped`]):
+/// the art cut to an object that isn't a path, or the fills and strokes one path can't paint?
+fn paints_apart(first: &Node) -> bool {
+    let outlined = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if !crate::ai_ops::plain_stroke(s));
+    super::clip_path(first).is_none() || super::splits(first) || super::visible_items(first).into_iter().any(outlined)
+}
+
 /// Returns serialized changes within the reader's limit when their targets remain safe after import.
 fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omissions: &mut HashMap<*const Node, OmissionFacts>) -> Option<Vec<u8>> {
     fn group_kids(n: &Node) -> Option<&Vec<std::sync::Arc<Node>>> {
@@ -125,6 +132,10 @@ fn changes_kept(art: &Node, overrides: &[vectorcraft_doc::SymbolOverride], omiss
         let mut n = art;
         for &i in o.path.iter().take(vectorcraft_doc::symbol_overrides::MAX_PATH_DEPTH) {
             let Some(kids) = group_kids(n) else { break };
+            // The paint of the clipping path in paths of its own moves the members after it.
+            if n.clips() && !o.is_empty() && kids.first().is_some_and(|first| paints_apart(first)) {
+                return None;
+            }
             let Some(c) = kids.get(i as usize) else { break };
             let facts = omissions.entry(std::ptr::from_ref(n)).or_insert_with(|| OmissionFacts::of(n));
             if facts.first.is_some_and(|f| f <= i as usize) {

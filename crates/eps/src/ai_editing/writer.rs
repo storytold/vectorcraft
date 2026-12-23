@@ -76,7 +76,6 @@ pub(super) const PATTERN_PLACEMENT: &str =
     "pattern fills and strokes whose placement cannot be read are written gray in the editing data for other apps";
 pub(super) const CLIPPING: &str = "clipping groups and clipping layers whose clipping object isn't a path, and the clipping groups inside them, are written as their art cut to that object in the editing data for other apps";
 pub(super) const CLIP_PAINT: &str = "the fills and strokes of clipping paths that a plain fill and line can't draw are written as paths of their own inside the clipping (fills under the clipped art, strokes over it) in the editing data for other apps";
-pub(super) const CLIP_PAINT_MASKS: &str = "the opacity masks of clipping paths whose fills and strokes are written as paths of their own stay on the clipping path, not on those paths, in the editing data for other apps";
 pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
@@ -413,6 +412,10 @@ pub(super) struct Writer<'a> {
     blend_budget: usize,
     /// The entries naming a blend's key object in its dictionary, and the key's id.
     blend_role: Option<(NodeId, String)>,
+    /// The visibility variables that the dictionary of the object of this id is written with: of an
+    /// object whose dictionary is on `%_` lines ([`Self::styled_object`]), or of a clipping path, for
+    /// its paint written apart ([`Self::clip_paint_part`]).
+    lent_bound: Option<(NodeId, Vec<String>)>,
     /// The blends baking left as they are ([`blends::unbaked_blends`]); only these are written live.
     pub(super) unbaked_blends: HashSet<NodeId>,
     /// The id each object an asset holds is written with ([`assets`]).
@@ -524,6 +527,7 @@ impl<'a> Writer<'a> {
             blends_live: true,
             blend_budget: crate::import::BLEND_BUDGET,
             blend_role: None,
+            lent_bound: None,
             unbaked_blends: HashSet::new(),
         }
     }
@@ -859,9 +863,9 @@ impl<'a> Writer<'a> {
             self.warn(GRAPHS);
         }
         // On the layers or in an opacity mask's art (a symbol's and a pattern tile's included),
-        // outside art cut to a clipping object: with its art style, when it has one.
+        // outside art cut to a clipping object and a graph's art: with its art style, when it has one.
         if !self.in_look
-            && ((self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest)))
+            && ((self.hidden == 0 && self.nest == 0 && !self.in_symbol && !self.in_graph) || self.mask_level == Some((self.hidden, self.nest)))
             && self.clip.is_none()
             && let Some(orig) = self.styled.get(&n.id).cloned()
             && self.check_left(&orig)
@@ -1041,10 +1045,13 @@ impl<'a> Writer<'a> {
 
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
-    /// graph, and without an art style anywhere in it. `None` when it is written as its art.
+    /// graph, and without an art style anywhere in it that holds more than its object's fills and
+    /// strokes with their own transparency ([`styles::only_translucent`]): the objects in a graph are
+    /// written without one. `None` when it is written as its art.
     fn graph_records(&self, n: &Node) -> Option<crate::ai_graph::Records> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
-            styled.contains_key(&n.id) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
+            styled.get(&n.id).is_some_and(|orig| !styles::only_translucent(orig))
+                || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
         let placed = self.hidden == 0 && self.nest == 0 && self.drawn == 0 && self.clip.is_none() && !self.in_symbol && !self.in_graph;
         if !placed || has_style(n, &self.styled) {
@@ -1138,10 +1145,10 @@ impl<'a> Writer<'a> {
     }
 
     /// `n`'s `/ArtDictionary`, after it, when it has a name (`AI10_ArtUID`, see [`Self::take_id`]),
-    /// is bound to variables ([`Self::bound_variables`]; without a name, it gets an XML id and an
-    /// empty `AIArtName`), has text wrap options ([`Self::text_wrap`]), has an opacity mask
-    /// (`AI9_Mask`, see [`Self::mask`]), is a symbol's art (its symbol's entries first, see
-    /// [`Self::define_symbol`]), or is a blend's key object (its part and id after the name, see
+    /// is bound to variables ([`Self::lent_bound`], else [`Self::bound_variables`]; without a name, it
+    /// gets an XML id and an empty `AIArtName`), has text wrap options ([`Self::text_wrap`]), has an
+    /// opacity mask (`AI9_Mask`, see [`Self::mask`]), is a symbol's art (its symbol's entries first,
+    /// see [`Self::define_symbol`]), or is a blend's key object (its part and id after the name, see
     /// [`blends`]). False when `n` has an opacity mask that is left out: nested too deep, or its art
     /// doesn't fit.
     fn dictionary(&mut self, n: &Node) -> bool {
@@ -1150,7 +1157,10 @@ impl<'a> Writer<'a> {
         let wrap = n.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look && !moved);
         let placed = std::mem::take(&mut self.placed);
         let typed = std::mem::take(&mut self.typed);
-        let bound = self.bound_variables(n, placed, typed);
+        let bound = match self.lent_bound.take_if(|(id, _)| *id == n.id) {
+            Some((_, names)) => names,
+            None => self.bound_variables(n, placed, typed),
+        };
         let mut mask = n.extras().mask.as_deref();
         let mut mask_written = true;
         // Masks nested too deep are left out (an empty mask would hide the object).
@@ -1406,9 +1416,6 @@ impl<'a> Writer<'a> {
             if painted.is_none() { items.iter().partition(|i| matches!(i, AppearanceItem::Fill(_))) } else { (vec![], vec![]) };
         if painted.is_none() {
             self.warn(CLIP_PAINT);
-            if first.extras().mask.is_some() && !items.is_empty() {
-                self.warn(CLIP_PAINT_MASKS);
-            }
         }
         self.clip_paint_part(first, &path, rule, &fills);
         self.shown.push(path.to_bezpath());
@@ -1443,13 +1450,32 @@ impl<'a> Writer<'a> {
 
     /// The fills or the strokes `items` of clipping path `first` (outline `path`) that it can't paint
     /// itself, locked and hidden as it is, with its transparency once for all of them, as the canvas
-    /// draws them ([`Node::clip_paint`], [`Self::paint_items`]).
+    /// draws them ([`Node::clip_paint`], [`Self::paint_items`]), and with its opacity mask and
+    /// visibility variables, which show and hide them as they do the clipping path.
     fn clip_paint_part(&mut self, first: &Node, path: &PathData, rule: FillRule, items: &[&AppearanceItem]) {
         if items.is_empty() {
             return;
         }
         self.state(first.locked, !first.visible);
+        let objects = self.objects;
+        let start = self.body.len();
         self.paint_items(path, rule, items, Xy::of(first));
+        let bound = self.bound_variables(first, false, false);
+        if self.objects == objects || (bound.is_empty() && first.extras().mask.is_none()) {
+            return;
+        }
+        // Between a group's end and its state block, as an object's own dictionary.
+        let block = (self.block_end == self.body.len() && self.block_start >= start).then(|| self.body.split_off(self.block_start));
+        self.block_end = usize::MAX;
+        let mut held = Node::group(NodeId(0), vec![]);
+        if let Some(mask) = &first.extras().mask {
+            held.extras_mut().mask = Some(mask.clone());
+        }
+        self.lent_bound = Some((held.id, bound));
+        self.dictionary(&held);
+        if let Some(block) = block {
+            self.body.push_str(&block);
+        }
     }
 
     /// A container's members, the first one's outline cutting the others: its fills painted

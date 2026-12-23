@@ -190,6 +190,13 @@ fn paint_stack(n: &Node) -> bool {
     (own || several && n.appearance.effects.is_empty()) && items.iter().all(|i| held(i))
 }
 
+/// Has `n`, one of the [`styled_objects`], an art style only for the opacity or blending mode of its
+/// fills and strokes: without live effects, a graphic style or a brush?
+pub(super) fn only_translucent(n: &Node) -> bool {
+    let own = n.appearance.items.iter().any(|i| !i.paint().is_none() && super::translucent(i));
+    own && n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
+}
+
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
 fn has_points(path: &craft_geom::PathData) -> bool {
     path.subpaths.iter().any(|sp| !sp.anchors.is_empty())
@@ -924,8 +931,8 @@ impl Writer<'_> {
     /// after the group's end, `0 0 Xd`, `6 () XW`); the object itself on `%_` lines (a path's or
     /// compound path's points painted with nothing, or with its gradient fill when its style has
     /// one; a group with its members; an image with its pixels, or on the layers a linked image as
-    /// a placed file with its path, folder and preview), its name and opacity mask; then
-    /// `1 (name) XW`.
+    /// a placed file with its path, folder and preview), its name, opacity mask and
+    /// visibility variables; then `1 (name) XW`.
     /// The look's group and the object itself are counted first ([`Self::take_objects`]): without
     /// room for them, nothing is written, and the object counts neither as written with its graphic
     /// style nor as written with a brush on its stroke. An image written as an image takes one of
@@ -940,6 +947,7 @@ impl Writer<'_> {
         if !self.take_objects(1 + own) {
             return;
         }
+        let bound = self.bound_variables(n, false, false);
         let linked = orig
             .extras()
             .graphic_style
@@ -1009,6 +1017,7 @@ impl Writer<'_> {
             }
             _ => {}
         }
+        self.lent_bound = Some((orig.id, bound));
         self.dictionary(orig);
         self.hidden -= 1;
         self.shown = shown_by;

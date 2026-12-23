@@ -2801,17 +2801,6 @@ fn a_clipping_paths_other_paint_keeps_its_opacity() {
     doc.insert(Some(layer), usize::MAX, g).unwrap();
     let out = export_ai_editing(&doc, &opts()).unwrap();
     assert!(out.warnings.iter().any(|w| w == writer::CLIP_PAINT), "{:?}", out.warnings);
-    assert!(!out.warnings.iter().any(|w| w == writer::CLIP_PAINT_MASKS), "{:?}", out.warnings);
-    // With an opacity mask, which stays on the clipping path: a warning says so.
-    let mut masked = doc.clone();
-    let art = square(&mut masked, Rect::new(10.0, 10.0, 20.0, 20.0), Color::gray(0.5));
-    if let Some(c) = Arc::make_mut(&mut masked.layers[0]).children_mut()
-        && let Some(NodeKind::Group { children, .. }) = c.first_mut().map(|g| &mut Arc::make_mut(g).kind)
-    {
-        Arc::make_mut(&mut children[0]).extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
-    }
-    let out = export_ai_editing(&masked, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::CLIP_PAINT_MASKS), "{:?}", out.warnings);
     // Two fills at the clipping path's 50% are a group at 50% of the two at 100%, as the canvas
     // draws them together, under the art.
     let back = read_back(&doc);
@@ -2859,6 +2848,43 @@ fn a_clipping_paths_other_paint_keeps_its_opacity() {
     let back = read_back(&locked);
     let NodeKind::Group { children, clip: true } = &back.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
     assert_eq!(children.iter().map(|c| c.locked).collect::<Vec<_>>(), [true, true, false]);
+}
+
+/// The fills and strokes of a clipping path that are written as objects of their own have the clipping
+/// path's opacity mask and are bound to its visibility variable, as the clipping path is: one fill
+/// and one stroke with transparency of their own, or two fills in a group.
+#[test]
+fn a_clipping_paths_other_paint_keeps_its_mask_and_variable() {
+    use vectorcraft_doc::{Variable, VariableKind};
+    let normal = BlendMode::Normal;
+    let fill = |opacity: f32| clear_fill(solid(Color::BLACK), opacity, normal);
+    // Each clipping path's paint, and the places of the masked objects in the clipping group read.
+    let cases = [
+        (vec![fill(0.5), clear_stroke(solid(Color::BLACK), 0.75, BlendMode::Multiply)], vec![0, 1, 3]),
+        (vec![fill(1.0), fill(0.5)], vec![0, 1]),
+    ];
+    for (items, want) in cases {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut clip = clipping(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)));
+        clip.appearance = Appearance { items, ..Appearance::default() }.into();
+        let art = square(&mut doc, Rect::new(10.0, 10.0, 20.0, 20.0), Color::gray(0.5));
+        clip.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        let id = clip.id;
+        let inside = square(&mut doc, Rect::new(0.0, 0.0, 40.0, 20.0), Color::rgb(0.0, 0.0, 1.0));
+        let g = group(&mut doc, vec![clip, inside], true);
+        put(&mut doc, g);
+        doc.variables.variables.push(Variable { name: "show".into(), kind: VariableKind::Visibility });
+        doc.variables.bind(id, "show");
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings, [writer::CLIP_PAINT], "{want:?}");
+        let back = read_back(&doc);
+        let NodeKind::Group { children, clip: true } = &back.layers[0].children().unwrap()[0].kind else { panic!("a clipping group") };
+        let masked: Vec<usize> = (0..children.len()).filter(|i| children[*i].extras().mask.is_some()).collect();
+        assert_eq!(masked, want, "{children:?}");
+        let mut ids: Vec<_> = want.iter().map(|i| children[*i].id).collect();
+        ids.sort_unstable();
+        assert_eq!(back.variables.objects_of("show"), ids, "{children:?}");
+    }
 }
 
 /// A clipping path's stroke that a plain line can't draw goes over the clipped art, its fill under it.
@@ -3330,6 +3356,33 @@ fn a_dynamic_instance_that_changes_a_translucent_part_is_written_as_its_art() {
         assert_ne!(*fills[0], solid(LEAF), "the part keeps its changed fill");
         assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-3), "{opacities:?}");
     }
+}
+
+/// An instance of a dynamic symbol that changes a member of a clipping group stays live when the
+/// clipping path paints itself, and is written as its art when the clipping path's fill is an object
+/// of its own, which moves the members after it.
+#[test]
+fn a_dynamic_instance_that_changes_clipped_art_under_a_fill_of_its_own_is_written_as_its_art() {
+    let normal = BlendMode::Normal;
+    let make = |opacity: f32| {
+        dynamic_instance_doc(
+            |doc| {
+                let mut clip = clipping(doc, shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 10.0)));
+                let items = vec![clear_fill(solid(Color::BLACK), opacity, normal), clear_stroke(solid(Color::BLACK), 1.0, normal)];
+                clip.appearance = Appearance { items, ..Appearance::default() }.into();
+                let a = square(doc, Rect::new(0.0, 0.0, 10.0, 10.0), LEAF);
+                let b = square(doc, Rect::new(20.0, 0.0, 30.0, 10.0), LEAF);
+                group(doc, vec![clip, a, b], true)
+            },
+            vec![vectorcraft_doc::SymbolOverride { path: vec![1], fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() }],
+        )
+    };
+    let doc = make(1.0);
+    assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, [writer::SYMBOL_CHANGES]);
+    let back = read_back(&doc);
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    let (fills, _) = dynamic_instance_as_art(&make(0.5));
+    assert_eq!(fills.iter().filter(|f| **f == solid(LEAF)).count(), 1, "one square has the changed fill: {fills:?}");
 }
 
 // ---------- gradients and patterns ----------
@@ -13725,6 +13778,25 @@ fn variables_data_sets_and_bindings_are_read_back() {
     assert_eq!(library(program_shown(&back)), library(program_shown(&doc)));
 }
 
+/// An object written with an art style, for the transparency of its fills and strokes or for a live
+/// effect, stays bound to its visibility variable.
+#[test]
+fn an_object_with_an_art_style_keeps_its_visibility_variable() {
+    let half = || clear_fill(solid(GOLD), 0.5, BlendMode::Multiply);
+    let line = || clear_stroke(solid(Color::BLACK), 0.75, BlendMode::Normal);
+    for (items, effects) in [(vec![half()], vec![]), (vec![half(), line()], vec![]), (vec![half(), line()], vec![drop_shadow()])] {
+        let mut doc = variables_doc();
+        let square = doc.variables.objects_of("show")[0];
+        doc.node_mut(square).unwrap().appearance = Appearance { items: items.clone(), effects, contents_index: None }.into();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS), "{items:?}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        assert_eq!(bound_objects(&back), bound_objects(&doc), "{items:?}");
+        let bound = back.node(back.variables.objects_of("show")[0]).unwrap();
+        assert_eq!(bound.appearance.items.len(), items.len(), "{bound:?}");
+    }
+}
+
 #[test]
 fn variables_and_data_sets_past_the_readers_caps_are_left_out() {
     use vectorcraft_doc::{DataSet, Variable, VariableKind};
@@ -16873,6 +16945,37 @@ fn graphs_are_written_with_their_records_and_open_live() {
     let graphs = sample::graphs(&read);
     assert_eq!(graphs.len(), 1);
     assert!(sample::same(&sample::graphs(&doc)[0].0, &graphs[0].0));
+}
+
+/// A graph stays live when a legend swatch has a fill or stroke with an opacity of its own: a fill
+/// alone keeps it on its path, and a fill and a stroke are a group of two paths.
+#[test]
+fn a_graph_with_a_translucent_legend_swatch_opens_live() {
+    use crate::ai_graph::sample;
+    let half = || clear_fill(solid(LEAF), 0.5, BlendMode::Normal);
+    for items in [vec![half()], vec![half(), clear_stroke(solid(Color::BLACK), 1.0, BlendMode::Normal)]] {
+        let mut doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
+        let swatch = {
+            let legend = doc.layers[0].children().unwrap()[0].children().unwrap().last().unwrap();
+            legend.children().unwrap()[0].id
+        };
+        doc.node_mut(swatch).unwrap().appearance = Appearance { items: items.clone(), ..Appearance::default() }.into();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::GRAPHS), "{items:?}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let (written, graphs) = (sample::graphs(&doc), sample::graphs(&back));
+        assert_eq!(graphs.len(), 1, "{items:?}");
+        assert!(sample::same(&written[0].0, &graphs[0].0), "{items:?}: {:#?}\n{:#?}", written[0].0, graphs[0].0);
+        assert_eq!(graphs[0].1, written[0].1, "{items:?}: the members and their series");
+        let legend = back.layers[0].children().unwrap()[0].children().unwrap().last().unwrap();
+        let mut swatch = &legend.children().unwrap()[0];
+        if items.len() == 2 {
+            let parts = swatch.children().unwrap();
+            assert_eq!(parts.len(), 2, "{swatch:?}");
+            swatch = &parts[0];
+        }
+        assert!(matches!(swatch.kind, NodeKind::Path { .. }) && (swatch.opacity - 0.5).abs() < 1e-3, "{swatch:?}");
+    }
 }
 
 /// A graph whose records wouldn't read back as it is is written as its art, without records, with
