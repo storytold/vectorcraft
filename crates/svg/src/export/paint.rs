@@ -318,6 +318,8 @@ impl Writer<'_> {
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let enclosing_filter = std::mem::take(&mut self.filter_context);
         let masks = std::mem::take(&mut self.masks);
+        // The tile takes no part in a knockout group around the object.
+        let knockout = std::mem::take(&mut self.knockout);
         self.depth = 3;
         let suppressed = std::mem::replace(&mut self.suppress_identity, false);
         self.pattern_nest += 1;
@@ -331,6 +333,7 @@ impl Writer<'_> {
         self.masks = masks;
         self.filter_context = enclosing_filter;
         self.suppress_identity = suppressed;
+        self.knockout = knockout;
         let content = std::mem::replace(&mut self.body, saved_body);
         self.xf = saved_xf;
         self.stroke_instance_xf = saved_stroke_xf;
