@@ -291,9 +291,9 @@ impl OutputSettings {
         for element in ["script", "style"] {
             let (start, end) = (format!("<{element}"), format!("</{element}"));
             let mut rest = html.as_str();
-            while let Some((_, after)) = rest.split_once(&start) {
-                let (inside, next) = after.split_once(&end).unwrap_or((after, ""));
-                if let Some(c) = inside.chars().find(|c| latin1(*c).is_none()) {
+            while let Some(inside) = split_tag(rest, &start).and_then(|(_, after)| after_attributes(after)) {
+                let (text, next) = split_tag(inside, &end).unwrap_or((inside, ""));
+                if let Some(c) = text.chars().find(|c| latin1(*c).is_none()) {
                     return Err(format!("a slice's {element} has `{c}`, which ISO 8859-1 cannot hold: set outputSettings.encoding to utf8"));
                 }
                 rest = next;
@@ -305,6 +305,30 @@ impl OutputSettings {
     fn quotes(&self) -> bool {
         self.xhtml || self.always_quote
     }
+}
+
+/// `html` before and after its first `tag` (`<script`, `</script`) whose name ends there: `</scripture>` ends no script.
+fn split_tag<'a>(html: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+    let ends = |rest: &str| rest.starts_with(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>'));
+    html.match_indices(tag).map(|(at, _)| (&html[..at], &html[at + tag.len()..])).find(|(_, rest)| ends(rest))
+}
+
+/// What follows the tag whose attributes `html` starts with. A `>` in a quoted value does not end the tag.
+fn after_attributes(html: &str) -> Option<&str> {
+    let (mut quote, mut before) = (None, ' ');
+    for (at, c) in html.char_indices() {
+        match quote {
+            Some(open) if c == open => quote = None,
+            Some(_) => {}
+            None if c == '>' => return Some(&html[at + 1..]),
+            None if matches!(c, '"' | '\'') && before == '=' => quote = Some(c),
+            None => {}
+        }
+        if !c.is_ascii_whitespace() {
+            before = c;
+        }
+    }
+    None
 }
 
 /// Whether `s` is a URL rather than a path of this computer. A single letter before the colon is a drive.
@@ -432,10 +456,7 @@ fn address_path(path: &str) -> String {
 
 /// The folder the file system finds for `dir` with its links followed, whether the folder exists yet or not.
 fn written_folder(dir: &str) -> Option<PathBuf> {
-    let folder = crate::file_access::resolve(dir).ok()?;
-    // Windows gives a drive's folder in its `\\?\` form.
-    let plain = folder.to_str().and_then(|folder| folder.strip_prefix(r"\\?\")).filter(|folder| has_drive(folder)).map(PathBuf::from);
-    Some(plain.unwrap_or(folder))
+    crate::file_access::resolve(dir).ok().map(crate::cmd::findfiles::plain)
 }
 
 /// `path` made absolute, with its `.` and `..` taken out as text. `None` where there is no file system.

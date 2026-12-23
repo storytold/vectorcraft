@@ -18792,10 +18792,11 @@ background. The defaults write the page described above.
   `images`) is the one folder they go to; an empty name puts them beside the page.
 
 The name patterns take the tokens Export for Screens' names take: `<document>`, `<name>`, `<index>`, `####`, `<format>`,
-`YYYYMMDD` and the others. An empty pattern keeps the names described above, and names that come out the same are
+`YYYYMMDD` and the others. `<scale>` and `<suffix>` are empty here, also when `percent` changes the image size. An empty
+pattern keeps the names described above, and names that come out the same are
 numbered. A name a pattern makes is cut to 200 bytes. `sliceName`, `fileName` and `imagesFolder` also name sliced
 images without a page; the rest applies to the page. A key that is not in this list, a pattern or folder name over 100
-characters, a folder that is not one safe folder name, a color or file type that cannot be used, a background file
+characters, a folder that is not one safe folder name or has the page's own name, a color or file type that cannot be used, a background file
 to copy that cannot be read, a background file that an exported image would replace, and characters in a slice's own
 script or style sheet that `latin1` cannot hold are errors, and nothing is written. Automation confined to read roots
 gets settings without a `backgroundImage` file outside them, and an export that uses one is refused. The settings show a

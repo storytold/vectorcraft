@@ -371,7 +371,7 @@ fn one_rule_decides_which_background_files_a_confined_request_sees() {
         std::fs::create_dir_all(dir.join(folder)).unwrap();
     }
     // As the system names it: a temporary folder can be a link.
-    let base = std::fs::canonicalize(&*dir).unwrap().to_string_lossy().replace(r"\\?\", "").replace('\\', "/");
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&*dir).unwrap()).to_string_lossy().replace('\\', "/");
     let working = std::env::current_dir().unwrap();
     let roots = AutomationRoots::new(&[dir.join("in").as_path(), working.as_path()], &[&*dir]).unwrap();
     let page = |folder: &str| Some(format!("{base}/{folder}/page.html"));
@@ -526,7 +526,11 @@ fn a_backslash_in_the_pages_name_is_no_folder() {
 /// A numeric reference does not stand for its character in a script or a style sheet.
 #[test]
 fn a_western_page_refuses_other_characters_in_a_slices_script_or_style_sheet() {
-    for (text, element) in [("<STYLE>p::before { content: \"→\" }</STYLE>", "style"), ("<b>→</b><script>alert('→')", "script")] {
+    for (text, element) in [
+        ("<STYLE>p::before { content: \"→\" }</STYLE>", "style"),
+        ("<b>→</b><script>alert('→')", "script"),
+        ("<script data-a=\"a>b\">const s = \"</scripture>→\";</script>", "script"),
+    ] {
         let mut s = sliced(json!({"kind": "noImage", "text": text}));
         let e = refused(&mut s, json!({"encoding": "latin1"}));
         assert!(e.contains(&format!("a slice's {element} has `→`")), "{e}");
@@ -535,6 +539,21 @@ fn a_western_page_refuses_other_characters_in_a_slices_script_or_style_sheet() {
     let mut s = sliced(json!({"kind": "noImage", "text": "<style>p { color: red }</style><b>→</b>"}));
     let files = page_files(&mut s, json!({"encoding": "latin1"}));
     assert!(String::from_utf8_lossy(&files[0].1).contains("<b>&#8594;</b>"));
+    // An attribute's reference stands for its character.
+    let mut s = sliced(json!({"kind": "noImage", "text": "<script src=\"a>→.js\"></script>"}));
+    let files = page_files(&mut s, json!({"encoding": "latin1"}));
+    assert!(String::from_utf8_lossy(&files[0].1).contains("<script src=\"a>&#8594;.js\"></script>"));
+}
+
+/// A page and its images folder cannot share a name, in any case.
+#[test]
+fn the_images_folder_does_not_take_the_pages_name() {
+    let dir = vectorcraft_testkit::TempDir::new("web-output-folder-name");
+    let path = dir.join("page.html").to_string_lossy().into_owned();
+    let p = json!({"path": path, "output": "html", "outputSettings": {"imagesFolder": "Page.HTML"}});
+    let e = two_colours().execute("document.exportForWeb", &p).unwrap_err().to_string();
+    assert!(e.contains("imagesFolder `Page.HTML` is the page's own name"), "{e}");
+    assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 0, "nothing is written");
 }
 
 /// A long title in a pattern does not make a name too long for a file system.
