@@ -61,6 +61,7 @@ mod fx;
 mod linear_rgb;
 mod symbol_units;
 mod text;
+mod unused_symbols;
 mod vector_effect;
 
 /// The XML of `svg`.
@@ -207,6 +208,7 @@ pub(crate) fn import_finding(
     // The file's own title, when it gives one, is the document's File Info title; the document's
     // name stays what `Document::new` gave it, for the caller to name after the file.
     doc.metadata.title = root_title(xml.root_element());
+    warnings.extend(unused_symbols::note(&xml));
     let mut im = Importer {
         doc,
         warnings,
