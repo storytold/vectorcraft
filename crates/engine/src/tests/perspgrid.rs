@@ -3,7 +3,7 @@
 
 use craft_geom::Shape as _;
 use serde_json::{Value, json};
-use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Rgb};
+use vectorcraft_tools::distort::perspective::{GridDefinition, PerspectiveGrid, Rgb};
 
 use crate::*;
 
@@ -256,6 +256,94 @@ fn presets_export_import_and_live_in_the_preferences() {
     let back: Prefs = serde_json::from_value(serde_json::to_value(&t.prefs).unwrap()).unwrap();
     assert_eq!(back.perspective_presets, t.prefs.perspective_presets);
     assert!(serde_json::from_value::<Prefs>(json!({})).unwrap().perspective_presets.is_empty());
+}
+
+/// `names` picks the presets an import adds: in any case, each once, in the order named. A name the
+/// file does not have, an empty list and a value that is not a list of names are errors, and
+/// nothing is added.
+#[test]
+fn presets_import_takes_the_named_presets() {
+    let mut s = session();
+    let names = |s: &Session| s.prefs.perspective_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+    let text = json!({"format": "vcperspective", "presets": [{"name": "Street"}, {"name": "[2P-High View]"}, {"name": "Tower"}]}).to_string();
+    let r = run(&mut s, "perspective.presets.import", json!({"data": text, "names": ["TOWER", "2p-high view", "tower"]}));
+    assert_eq!(r["imported"], json!(["Tower", "2P-High View"]));
+    assert_eq!(names(&s), ["Tower", "2P-High View"]);
+    for bad in [json!(["Street", "Avenue"]), json!([" "]), json!([]), json!("Street"), json!([5])] {
+        assert!(s.execute("perspective.presets.import", &json!({"data": text, "names": bad})).is_err(), "{bad}");
+        assert_eq!(names(&s), ["Tower", "2P-High View"], "{bad}");
+    }
+    run(&mut s, "perspective.presets.import", json!({"data": text, "names": null}));
+    assert_eq!(names(&s), ["Tower", "2P-High View", "Street", "2P-High View 2", "Tower 2"]);
+    // An export takes the same list.
+    for bad in [json!("Street"), json!([5])] {
+        assert!(s.execute("perspective.presets.export", &json!({"names": bad})).is_err(), "{bad}");
+    }
+}
+
+/// A name in `names` takes the preset that has it exactly before one that differs in case, and that
+/// one before a built-in view's, whose brackets the name leaves out.
+#[test]
+fn presets_import_prefers_the_exact_name() {
+    let presets = json!([
+        {"name": "[1P-Low View]", "gridline": 10},
+        {"name": "1p-low view", "gridline": 20},
+        {"name": "1P-Low View ", "gridline": 30},
+    ]);
+    let text = json!({"format": "vcperspective", "presets": presets}).to_string();
+    for (name, gridline) in [("1P-Low View", 30.0), ("1p-low view", 20.0), ("1P-LOW VIEW", 20.0), ("[1P-Low View]", 10.0), ("[1p-low view]", 10.0)] {
+        let mut s = session();
+        run(&mut s, "perspective.presets.import", json!({"data": text, "names": [name]}));
+        assert_eq!(s.prefs.perspective_presets.iter().map(|p| p.gridline).collect::<Vec<_>>(), [gridline], "{name}");
+    }
+}
+
+/// An export writes only files an import takes: a preset's name is at most 4,000 bytes, with the
+/// number a taken name gets, and a file has at most 1,000 presets.
+#[test]
+fn presets_files_that_are_written_can_be_imported() {
+    let mut s = session();
+    let long = "é".repeat(2000);
+    run(&mut s, "perspective.presets.save", json!({"name": long}));
+    let text = run(&mut s, "perspective.presets.export", json!({}))["data"].clone();
+    run(&mut s, "perspective.presets.import", json!({"data": text}));
+    let numbered = format!("{} 2", "é".repeat(1996));
+    assert_eq!(s.prefs.perspective_presets.iter().map(|p| p.name.clone()).collect::<Vec<_>>(), [long.clone(), numbered]);
+    let text = run(&mut s, "perspective.presets.export", json!({}))["data"].clone();
+    run(&mut session(), "perspective.presets.import", json!({"data": text}));
+    // A longer name is not saved, and one saved before is not exported.
+    for p in [json!({"name": format!("{long}x")}), json!({"name": long, "newName": format!("{long}x")})] {
+        let e = s.execute("perspective.presets.save", &p).unwrap_err().to_string();
+        assert!(e.contains("longer than 4000 bytes"), "{e}");
+    }
+    assert_eq!(s.prefs.perspective_presets.len(), 2);
+    s.prefs.perspective_presets[0].name = format!("{long}x");
+    let e = s.execute("perspective.presets.export", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("longer than 4000 bytes"), "{e}");
+    let one = s.prefs.perspective_presets[1].clone();
+    s.prefs.perspective_presets[0] = GridDefinition { name: "Steep".into(), angle: 120.0, ..one.clone() };
+    let e = s.execute("perspective.presets.export", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("`Steep`: the viewing angle"), "{e}");
+    s.prefs.perspective_presets = (0..1001).map(|i| GridDefinition { name: format!("P{i}"), ..one.clone() }).collect();
+    let e = s.execute("perspective.presets.export", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("more than 1000 presets"), "{e}");
+    s.prefs.perspective_presets.pop();
+    assert_eq!(run(&mut s, "perspective.presets.export", json!({}))["count"], json!(1000));
+}
+
+/// Import Perspective Grid Presets refuses a file given as text or as base64 that is over 8 MB.
+#[test]
+fn presets_import_refuses_a_large_file() {
+    let mut s = session();
+    let text = format!("{}{}", json!({"format": "vcperspective", "presets": [{"name": "Street"}]}), " ".repeat(8 << 20));
+    let encoded = vectorcraft_format::base64_encode(text.as_bytes());
+    for p in [json!({"data": text}), json!({"dataBase64": encoded})] {
+        let e = s.execute("perspective.presets.import", &p).unwrap_err().to_string();
+        assert!(e.contains("larger than 8 MB"), "{e}");
+    }
+    assert!(s.prefs.perspective_presets.is_empty());
+    run(&mut s, "perspective.presets.import", json!({"data": text.trim_end()}));
+    assert_eq!(s.prefs.perspective_presets.len(), 1);
 }
 
 /// Import Perspective Grid Presets refuses a `replace` given as text or as another value that is not
