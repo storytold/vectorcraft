@@ -171,14 +171,14 @@ fn a_press_after_a_lost_release_keeps_the_drag_as_one_step() {
     assert_eq!((drawing(&s), labels(&s)), (dragged, steps));
 }
 
-/// The Pen that lent the Selection tool for a drag takes the next press without Cmd, as after a
-/// release: it sets the first anchor of a path.
+/// The Pen that lent the Direct Selection tool for a drag takes the next press without Cmd, as after
+/// a release: it sets the first anchor of a path.
 #[test]
 fn a_press_after_a_lost_release_goes_to_the_lender() {
     let mut s = with_square("pen");
     let steps = labels(&s).len();
     drag_square(&mut s, true);
-    assert_eq!(s.tool_id(), "selection");
+    assert_eq!(s.tool_id(), "directSelection");
     send(&mut s, PointerKind::Down, 500.0, 400.0);
     assert_eq!(s.tool_id(), "pen");
     assert_eq!(labels(&s)[steps..], ["Move"]);
