@@ -128,6 +128,59 @@ fn copies_that_do_not_fit_the_budget_are_not_made() {
     }
 }
 
+/// The symbol art limit applies to the copies in the mask of each object on its own, and the objects
+/// that all the masks can take are shared: copies past them are refused before they are made.
+#[test]
+fn copies_in_masks_count_for_each_mask_and_for_all_of_them() {
+    let d = Document::new(100.0, 100.0);
+    let mut art =
+        Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    // 300 squares, 300 times.
+    for params in [json!({"moveH": 1, "copies": 299}), json!({"moveV": 1, "copies": 299})] {
+        art.appearance.effects.push(fx("distort.transform", params));
+    }
+    let source = Node::group(NodeId(1), (10..13).map(|id| Arc::new(masked(id, art.clone()))).collect());
+    let draw = |left: &mut u64| {
+        let mut n = source.clone();
+        crate::distort::COPIES_MADE.with(|made| made.set(0));
+        let fits = draw_masks(&d, &mut n, left);
+        let drawn: Vec<_> = n.children().unwrap().iter().map(|c| mask_count(c) > 1).collect();
+        (fits, drawn, crate::distort::COPIES_MADE.with(std::cell::Cell::get))
+    };
+
+    let mut left = vectorcraft_doc::MAX_SYMBOL_NODES;
+    let (fits, drawn, all) = draw(&mut left);
+    assert!(fits, "each mask fits the symbol art limit");
+    assert_eq!(drawn, [true; 3]);
+    let used = vectorcraft_doc::MAX_SYMBOL_NODES - left;
+    assert!(used > crate::SYMBOL_ART_MAX_NODES, "{used} objects in all the masks are past the limit for one");
+
+    let mut left = used / 3 * 2 + 1000;
+    let (fits, drawn, made) = draw(&mut left);
+    assert!(!fits, "the third mask does not fit");
+    assert_eq!(drawn, [true, true, false], "it stays as it is");
+    assert!(made < all, "{made} of {all} copies made");
+    assert_eq!(left, 0, "a refused mask ends the budget");
+}
+
+/// The copies in a fill count once when a later Transform effect of the fill, which also scales
+/// strokes, makes an object of them.
+#[test]
+fn copies_that_a_later_transform_scales_count_once() {
+    let d = Document::new(100.0, 100.0);
+    let mut art =
+        Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    for params in [json!({"moveH": 1, "copies": 100}), json!({"scaleH": 50, "scaleV": 50, "strokes": true})] {
+        art.appearance.items[0].effects_mut().push(fx("distort.transform", params));
+    }
+    let mut n = masked(1, art);
+    let mut left = 1000;
+    assert!(draw_masks(&d, &mut n, &mut left));
+    assert!(mask_count(&n) > 100, "the mask holds the copies");
+    let used = 1000 - left;
+    assert!((100..150).contains(&used), "{used} objects");
+}
+
 /// Objects that a Pathfinder effect takes away do not pay for those that another effect makes in the
 /// same mask.
 #[test]
