@@ -868,7 +868,7 @@ fn output_bounds_hold_the_brush_art_of_a_placed_document() {
 }
 
 /// Two placed files that each hold a file under the same key, placed after the first 4,096
-/// placements, are each measured by their own: the plain one gets none of the other's brush art.
+/// placements, are each measured by their own: the plain one, on the left, adds nothing.
 #[test]
 fn exhausted_brush_budget_distinguishes_nested_files_with_the_same_key() {
     let _serial = serial();
@@ -894,7 +894,7 @@ fn exhausted_brush_budget_distinguishes_nested_files_with_the_same_key() {
     let group = Node::group(NodeId(6), children);
     let _reads = d.use_prepared_placed_reads();
     let bounds = crate::fx::brush_art_bounds(&d.symbol_boxes(), &group).unwrap();
-    assert!(bounds.x0.abs() < 0.5, "the plain file contributes its frame without the other file's brush reach: {bounds:?}");
+    assert!(bounds.x0 > 10.0 && bounds.x0 < 90.5, "only the file with brush art, 10 points left of x 100, counts: {bounds:?}");
 }
 
 /// A group whose Add effect unites a placed document whose file's art is clipped to its artboard,

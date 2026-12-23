@@ -803,8 +803,9 @@ impl<'a> ObjectCrops<'a> {
         Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
     }
 
-    /// The [`export_crop`] of object `id` alone.
-    pub(crate) fn get(&self, id: NodeId) -> Option<craft_geom::Rect> {
+    /// The [`export_crop`] of object `id` alone, and with `art` the same bounds without brush art,
+    /// else the crop again.
+    pub(crate) fn get(&self, id: NodeId, art: bool) -> Option<(craft_geom::Rect, craft_geom::Rect)> {
         let doc = self.doc;
         let mut part = Arc::new(doc.node(id)?.clone());
         let mut holders = self.holders.borrow_mut();
@@ -817,7 +818,9 @@ impl<'a> ObjectCrops<'a> {
         }
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
-        vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)
+        let crop = vectorcraft_render::output_bounds(&self.symbols.unmeasured(), &part)?;
+        let plain = if art { vectorcraft_render::effect_bounds(&self.symbols.unmeasured(), &part) } else { None };
+        Some((crop, plain.unwrap_or(crop)))
     }
 }
 
