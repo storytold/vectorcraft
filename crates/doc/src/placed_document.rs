@@ -399,8 +399,8 @@ impl Document {
     }
 
     /// Every placed document (those in the art they show too) replaced by a plain group of that
-    /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. Only the
-    /// subtrees holding one are copied.
+    /// art, for apps that don't know them: call it on [`Self::with_editable_placed_art`]'s copy. Only
+    /// the subtrees holding one are copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
@@ -686,6 +686,21 @@ impl ReadDocument {
     }
 }
 
+/// The document and art of a read with the template sublayers that drawing leaves out.
+pub(crate) type EditableRead = (Arc<Document>, Arc<Node>);
+
+impl ReadDocument {
+    /// `read` with the template sublayers it leaves out ([`Document::keep_editable_read`]): what an
+    /// editable copy is made from.
+    fn editable(read: Arc<Self>) -> Arc<Self> {
+        match &read.doc.editable_read {
+            // `linked` was made from the art as drawn.
+            Some((doc, art)) => Arc::new(Self { doc: doc.clone(), art: art.clone(), linked: None, ..(*read).clone() }),
+            None => read,
+        }
+    }
+}
+
 type PreparedReads = Arc<BTreeMap<String, Arc<ReadDocument>>>;
 
 struct PreparedScopeReads {
@@ -724,6 +739,12 @@ impl Document {
             named: Default::default(),
         };
         Arc::make_mut(&mut self.prepared_placed).insert(p.key.clone(), Arc::new(read));
+    }
+
+    /// Keep `doc` and `art` with this document of a placed file's read, which leaves out template
+    /// sublayers they hold: editable copies are made from them ([`Self::with_editable_placed_art`]).
+    pub fn keep_editable_read(&mut self, doc: Document, art: Arc<Node>) {
+        self.editable_read = Some((Arc::new(doc), art));
     }
 
     /// Make this output document's verified reads available while measuring and drawing it.
@@ -1215,7 +1236,13 @@ impl Document {
     /// [`read`] instead, and the art that effects and live objects make of them with
     /// [`crate::SymbolBoxes::placed_resources`].)
     pub fn with_placed_art(&self) -> Cow<'_, Document> {
-        self.collect_placed_art(Some(MAX_PLACED_READS), None).0
+        self.collect_placed_art(Some(MAX_PLACED_READS), None, false).0
+    }
+
+    /// [`Self::with_placed_art`] with the template sublayers that drawing leaves out of the art and
+    /// its resources: what [`Self::placed_as_groups`] makes editable groups from.
+    pub fn with_editable_placed_art(&self) -> Cow<'_, Document> {
+        self.collect_placed_art(Some(MAX_PLACED_READS), None, true).0
     }
 
     /// This document with the resources of its placed files that are read already, under the names
@@ -1292,10 +1319,15 @@ impl Document {
     /// inspection reached its cumulative nested placement limit. Bitmap drawing reads directly.
     pub fn with_bitmap_placed_art(&self) -> (Cow<'_, Document>, bool) {
         const MAX_BITMAP_INSPECTION_PLACEMENTS: usize = 4096;
-        self.collect_placed_art(None, Some(MAX_BITMAP_INSPECTION_PLACEMENTS))
+        self.collect_placed_art(None, Some(MAX_BITMAP_INSPECTION_PLACEMENTS), false)
     }
 
-    fn collect_placed_art(&self, nested_read_limit: Option<usize>, nested_inspection_limit: Option<usize>) -> (Cow<'_, Document>, bool) {
+    fn collect_placed_art(
+        &self,
+        nested_read_limit: Option<usize>,
+        nested_inspection_limit: Option<usize>,
+        editable: bool,
+    ) -> (Cow<'_, Document>, bool) {
         let mut placements = Vec::new();
         let mut seen = BTreeSet::new();
         self.visit_placed(|_, p| {
@@ -1311,7 +1343,8 @@ impl Document {
             return (Cow::Borrowed(self), false);
         }
         let mut d = self.clone();
-        let incomplete = d.mount_placements(placements.into_iter().map(|p| (p, None)), None, nested_read_limit, nested_inspection_limit);
+        let placements = placements.into_iter().map(|p| (p, None));
+        let incomplete = d.mount_placements(placements, None, nested_read_limit, nested_inspection_limit, editable);
         // Keep the reads recently used for callers that still expand through the global cache.
         {
             let mut cache = cache();
@@ -1319,11 +1352,14 @@ impl Document {
                 cache.get(&e.key, e.preview, Some(&e.bytes));
             }
         }
-        PREPARED.with_borrow_mut(|reads| {
-            if let Some(reads) = reads {
-                reads.collected = Some(d.placed_reads.files.clone());
-            }
-        });
+        // Drawing never uses the editable art.
+        if !editable {
+            PREPARED.with_borrow_mut(|reads| {
+                if let Some(reads) = reads {
+                    reads.collected = Some(d.placed_reads.files.clone());
+                }
+            });
+        }
         (Cow::Owned(d), incomplete)
     }
 
@@ -1358,7 +1394,7 @@ impl Document {
     /// Mount the export resources of these placements, including nested resources. The file
     /// blobs must already be in this document's images. Each starting key is mounted once.
     pub fn mount_placed_resources(&mut self, placements: impl IntoIterator<Item = PlacedDocument>) {
-        self.mount_placements(placements.into_iter().map(|p| (p, None)), None, Some(MAX_PLACED_READS), None);
+        self.mount_placements(placements.into_iter().map(|p| (p, None)), None, Some(MAX_PLACED_READS), None, false);
     }
 
     /// Mount private names for placements from a prepared source without making new cache entries.
@@ -1370,7 +1406,7 @@ impl Document {
                 Some((p, Some(original)))
             })
             .collect::<Vec<_>>();
-        self.mount_placements(placements, Some(source), None, None);
+        self.mount_placements(placements, Some(source), None, None, false);
     }
 
     fn mount_placements(
@@ -1379,6 +1415,7 @@ impl Document {
         source: Option<&Document>,
         nested_read_limit: Option<usize>,
         nested_inspection_limit: Option<usize>,
+        editable: bool,
     ) -> bool {
         let mut seen = BTreeSet::new();
         let mut queue: Vec<_> = placements.into_iter().filter(|(p, _)| seen.insert(p.key.clone())).map(|(p, original)| (p, original, 0)).collect();
@@ -1408,6 +1445,8 @@ impl Document {
                 });
                 (read, !read_full)
             };
+            // The swatch links go in the art that is mounted.
+            let read = if editable { read.map(ReadDocument::editable) } else { read };
             let links = self.placed_reads.own_swatches.as_ref().zip(read.as_ref()).map(|(own, e)| {
                 let own = own.clone();
                 PlacedSwatchLinks::new(&e.doc, &p.key, self, true, move |w| own.get(&w.name).map(|own| own == w))
@@ -2324,7 +2363,7 @@ mod tests {
         assert_eq!(previews, 1);
         assert_eq!(output.placed_preview_read_limit.len(), 1);
 
-        let (capped, incomplete) = d.collect_placed_art(None, Some(12));
+        let (capped, incomplete) = d.collect_placed_art(None, Some(12), false);
         assert!(incomplete);
         assert!(capped.placed_preview_read_limit.is_empty());
         assert_eq!(children.iter().filter(|child| capped.images.contains_key(&format!("{}pixel", prefix(&child.key)))).count(), 12);

@@ -192,7 +192,7 @@ fn redrawn(d: &mut Document, spec: &mut GraphSpec, frame: &Frame) -> Vec<Arc<Nod
             let c = Arc::make_mut(c);
             MaskScope::GRAPH.transform(c, to_page, false);
             place_design_patterns(c, to_page, false);
-            c.turn_boxes(frame.box_turn);
+            MaskScope::GRAPH.turn_boxes(c, frame.box_turn);
         }
     }
     children
