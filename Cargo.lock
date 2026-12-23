@@ -8757,6 +8757,7 @@ dependencies = [
  "vectorcraft-eps",
  "vectorcraft-format",
  "vectorcraft-freehand",
+ "vectorcraft-overlay-gpu",
  "vectorcraft-pdf",
  "vectorcraft-plugins",
  "vectorcraft-render",
@@ -9127,10 +9128,12 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-engine",
  "vectorcraft-format",
+ "vectorcraft-plugins",
  "vectorcraft-render",
  "vectorcraft-svg",
  "vectorcraft-testkit",
  "vectorcraft-tools",
+ "wat",
 ]
 
 [[package]]
@@ -9148,6 +9151,16 @@ dependencies = [
  "vectorcraft-doc",
  "vectorcraft-effects",
  "vectorcraft-text",
+]
+
+[[package]]
+name = "vectorcraft-overlay-gpu"
+version = "0.25.3"
+dependencies = [
+ "eframe",
+ "egui",
+ "egui_kittest",
+ "wgpu",
 ]
 
 [[package]]
@@ -9353,6 +9366,7 @@ dependencies = [
  "craft-fonts-build",
  "craft-geom",
  "craft-proof",
+ "flate2",
  "fontique",
  "harfrust 0.13.3",
  "icu_segmenter",
@@ -9405,8 +9419,10 @@ dependencies = [
  "vectorcraft-color",
  "vectorcraft-doc",
  "vectorcraft-effects",
+ "vectorcraft-plugins",
  "vectorcraft-text",
  "vectorcraft-tools",
+ "wat",
 ]
 
 [[package]]
@@ -9487,6 +9503,7 @@ dependencies = [
  "serde_json",
  "vectorcraft-engine",
  "vectorcraft-format",
+ "vectorcraft-overlay-gpu",
  "vectorcraft-text",
  "vectorcraft-ui-egui",
  "wasm-bindgen",

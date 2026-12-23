@@ -1737,6 +1737,7 @@ impl<'a> Reader<'a> {
             symbols_own_size: self.symbols_own_size,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
+            type_left_plain: self.type_left_plain,
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,

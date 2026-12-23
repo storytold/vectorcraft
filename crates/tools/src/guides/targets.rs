@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::sync::OnceLock;
 
 use vectorcraft_doc::hit::{drawn_transform, placed_keys, placed_within};
+use vectorcraft_doc::{SymbolBoxes, TextKind};
 
 use super::snap::{Leave, meeting, seg_direction, touch_params};
 use super::{
@@ -16,9 +17,14 @@ use super::{
 pub(super) enum Kind {
     Anchor,
     Center,
+    /// A corner of the box of an image, placed file, type or symbol instance, as it is drawn
+    /// ([`box_corners`]).
+    Corner,
     Edge,
     Artboard,
     Bleed,
+    /// A user slice's edge, with Snap to Slices on.
+    Slice,
     Guide,
     Glyph,
 }
@@ -28,9 +34,11 @@ impl Kind {
         match self {
             Kind::Anchor => "anchor",
             Kind::Center => "center",
+            Kind::Corner => "corner",
             Kind::Edge => "path",
             Kind::Artboard => "artboard",
             Kind::Bleed => "bleed",
+            Kind::Slice => "slice",
             Kind::Guide => "guide",
             Kind::Glyph => "glyph",
         }
@@ -45,6 +53,7 @@ pub(super) struct GuideObjects {
     xs: Copies<LineKey>,
     ys: Copies<LineKey>,
     segments: Copies<[[u64; 2]; 4]>,
+    sides: Copies<[[u64; 2]; 4]>,
 }
 
 /// By the key of an entry, which of the entries with that key are meant: 0 for the first, in
@@ -89,6 +98,10 @@ pub struct Targets {
     /// moved by an anchor ([`Self::for_move_by_anchor`]) and a transform tool's reference point
     /// ([`Self::near`], [`Self::for_reference_point`]).
     pub(super) segments: Vec<(Rect, PathSeg)>,
+    /// Segments whose middle alone is a target ([`Self::midpoint`]), with their control bounds: the
+    /// sides of a turned box ([`box_corners`]), and the path segments for a measurement and a
+    /// dragged direction handle ([`Gather::Midpoints`]).
+    pub(super) sides: Vec<(Rect, PathSeg)>,
     /// Artwork lines for angle guides, retaining whether each is a guide path.
     pub(super) angle_segments: Vec<(Line, bool)>,
     /// Built on the first request for matching edges during a gesture.
@@ -136,6 +149,9 @@ pub(super) const BUDGET: usize = 20_000;
 enum Gather {
     /// Nothing more: a moved or resized selection lines up with bounds.
     Bounds,
+    /// The middles of its segments: the end of a measurement and a dragged direction handle land on
+    /// them, but not elsewhere along the path.
+    Midpoints,
     /// Its segments, which a dragged anchor lands on.
     Segments,
     /// Its straight edges, clipped to the artwork visible through ancestor masks.
@@ -196,7 +212,7 @@ fn line_key(&(v, p, kind): &(f64, Point, Kind)) -> LineKey {
     (v.to_bits(), point_bits(p), kind)
 }
 
-/// The key of an entry of [`Targets::segments`].
+/// The key of an entry of [`Targets::segments`] or [`Targets::sides`].
 fn segment_key((_, seg): &(Rect, PathSeg)) -> [[u64; 2]; 4] {
     let c = seg.to_cubic();
     [c.p0, c.p1, c.p2, c.p3].map(point_bits)
@@ -308,6 +324,70 @@ fn straight(seg: PathSeg) -> Option<Line> {
     (b.x0 >= ends.x0 - eps && b.x1 <= ends.x1 + eps && b.y0 >= ends.y0 - eps && b.y1 <= ends.y1 + eps).then_some(l)
 }
 
+/// The point halfway along `seg` by length, or None for a segment without a length.
+fn halfway(seg: &PathSeg) -> Option<Point> {
+    use craft_geom::kurbo::ParamCurveArclen;
+    // A curve can run along a straight line and still double back on it, so only a line's middle is
+    // that of its ends.
+    if let PathSeg::Line(l) = seg {
+        return Some(l.p0.midpoint(l.p1)).filter(|q| l.p0 != l.p1 && q.is_finite());
+    }
+    let len = seg.arclen(1e-6);
+    (len.is_finite() && len > 0.0).then(|| seg.eval(seg.inv_arclen(len / 2.0, 1e-6))).filter(|q| q.is_finite())
+}
+
+/// The corners of the box that an image, a placed file, type or a symbol instance is drawn in, in
+/// order round it: the box turns, slants and takes perspective with the object. `None` for other
+/// objects and for a box that is not finite.
+fn box_corners(n: &Node, symbols: &SymbolBoxes) -> Option<[Point; 4]> {
+    let corners = match &n.kind {
+        NodeKind::Image(_) => n.image_corners()?,
+        NodeKind::PlacedDocument(p) => p.corners(),
+        NodeKind::Text(t) => {
+            let r = match &t.kind {
+                TextKind::Point => t.local_bounds(),
+                TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => path.bounds()?,
+            };
+            let flat = [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(|c| t.xf * Point::from(c));
+            // A corner sent to infinity leaves the box flat, as in [`Node::drawn_corners`].
+            match n.projection().map(|h| flat.map(|c| h.apply(c))) {
+                Some([Some(a), Some(b), Some(c), Some(d)]) => [a, b, c, d],
+                _ => flat,
+            }
+        }
+        _ => n.drawn_corners(symbols)?,
+    };
+    corners.iter().all(|c| c.is_finite()).then_some(corners)
+}
+
+/// `bounds` grown to hold `corners`: the box of turned round art or type reaches past the bounds of
+/// what it holds.
+fn with_corners(bounds: Rect, corners: Option<[Point; 4]>) -> Rect {
+    corners.into_iter().flatten().fold(bounds, |r, c| r.union_pt(c))
+}
+
+/// The sides of the box with `corners`, in order.
+fn box_sides(corners: [Point; 4]) -> [Line; 4] {
+    let [a, b, c, d] = corners;
+    [(a, b), (b, c), (c, d), (d, a)].map(|(p, q)| Line::new(p, q))
+}
+
+/// Whether a side of the box with `corners` runs neither across nor down the page. The corners and
+/// the middles of the sides of a box that is not turned lie where the lines of its edges and center
+/// meet, which are targets already.
+fn turned(corners: [Point; 4]) -> bool {
+    box_sides(corners).iter().any(|l| {
+        let d = l.p1 - l.p0;
+        d.x.abs().min(d.y.abs()) > 1e-9 * d.hypot()
+    })
+}
+
+/// The bounds that `n`, which is no container, gives as targets: a symbol instance's are those of
+/// its art, as the bounds of a moved selection are.
+fn leaf_bounds(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) { n.geometric_bounds_with(symbols) } else { n.geometric_bounds() }
+}
+
 /// Does the curve `seg` run around `center` the whole way, as an arc of a circle about it drawn
 /// with curves does: nearly square to the center all along, and its distance from the center
 /// varying by no more than 0.03%? A circle drawn with four curves ([`craft_geom::shapes::ellipse`])
@@ -383,11 +463,11 @@ fn radial_touches(seg: &PathSeg, center: Point) -> Vec<(Point, Vec2)> {
 /// limit, is the whole document. Ruler guides and the grid are never limited.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SnapScope {
-    /// Snap Only to the Active Artboard: only art whose bounds touch this artboard (an index into
-    /// the document's artboards) gives targets, and of the artboards only this one.
+    /// Snap Only to the Active Artboard: only art and slices whose bounds touch this artboard (an
+    /// index into the document's artboards) give targets, and of the artboards only this one.
     pub artboard: Option<usize>,
     /// Snap Only Inside the Isolated Group: only art inside this node (the isolated group, layer or
-    /// object in isolation mode) gives targets.
+    /// object in isolation mode) gives targets, and no slice does.
     pub isolated: Option<NodeId>,
 }
 
@@ -457,11 +537,15 @@ impl<'a> SnapArt<'a> {
         self.board().is_none_or(|a| b.x0 <= a.x1 && b.x1 >= a.x0 && b.y0 <= a.y1 && b.y1 >= a.y0)
     }
 
-    /// Whether artboard `i` gives targets: none does while snapping is limited to an isolated node
-    /// (one found in the document), as the artboards are outside it.
+    /// Whether snapping is limited to an isolated node (one found in the document).
+    fn isolating(&self) -> bool {
+        self.scope.isolated.is_some_and(|id| self.doc.ancestry(id).is_some())
+    }
+
+    /// Whether artboard `i` gives targets: none does while snapping is limited to an isolated node,
+    /// as the artboards are outside it.
     fn keeps_artboard(&self, i: usize) -> bool {
-        let isolating = self.scope.isolated.is_some_and(|id| self.doc.ancestry(id).is_some());
-        !isolating && (self.board().is_none() || self.scope.artboard == Some(i))
+        !self.isolating() && (self.board().is_none() || self.scope.artboard == Some(i))
     }
 }
 
@@ -470,10 +554,11 @@ impl<'a> SnapArt<'a> {
 /// moving objects its other objects, but a Shaper Group's original shapes. At most [`BUDGET`].
 /// The keys of a blend count where the blend draws them, also in a group ([`placed_within`]). With
 /// `skip_guides`, guide objects are left out, and an object that holds some is measured without them
-/// ([`ArtWithoutGuides`]).
+/// ([`ArtWithoutGuides`]). A symbol instance is measured by its art, as in the bounds of the
+/// selection.
 pub(super) fn object_boxes<'a>(scope: impl Into<SnapArt<'a>>, moving: &[NodeId], skip_guides: bool) -> Vec<Rect> {
     fn push(
-        scope: &SnapArt,
+        (scope, symbols): (&SnapArt, &SymbolBoxes),
         nodes: &[Arc<Node>],
         skip: &HashSet<NodeId>,
         holders: &HashSet<NodeId>,
@@ -489,12 +574,12 @@ pub(super) fn object_boxes<'a>(scope: impl Into<SnapArt<'a>>, moving: &[NodeId],
             }
             match n.children() {
                 Some(_) if n.is_layer() || holders.contains(&n.id) => {
-                    with_drawn_children(n, |ch| push(scope, ch, skip, holders, art.as_deref_mut(), out));
+                    with_drawn_children(n, |ch| push((scope, symbols), ch, skip, holders, art.as_deref_mut(), out));
                 }
                 _ => {
                     let without_guides = art.as_deref_mut().and_then(|art| art.of(n));
                     let shown = without_guides.as_ref().unwrap_or(n);
-                    out.extend(placed_within(shown).as_ref().unwrap_or(shown).geometric_bounds().filter(|b| scope.keeps(*b)));
+                    out.extend(placed_within(shown).as_ref().unwrap_or(shown).geometric_bounds_with(symbols).filter(|b| scope.keeps(*b)));
                 }
             }
         }
@@ -504,7 +589,7 @@ pub(super) fn object_boxes<'a>(scope: impl Into<SnapArt<'a>>, moving: &[NodeId],
     holders.extend(scope.above());
     let mut out = vec![];
     let mut art = skip_guides.then(|| ArtWithoutGuides::new(scope.doc));
-    push(&scope, &scope.doc.layers, &scope.skipping(moving), &holders, art.as_mut(), &mut out);
+    push((&scope, &scope.doc.symbol_boxes()), &scope.doc.layers, &scope.skipping(moving), &holders, art.as_mut(), &mut out);
     out
 }
 
@@ -737,12 +822,13 @@ impl Targets {
         Some((distance, [Overlay::Line { a, b, color, dashed: false }, Overlay::Line { a: nearest.p0, b: nearest.p1, color, dashed: false }]))
     }
 
-    /// Targets for the ends of a measurement: [`Self::collect`]'s, and with `glyphs` (Snap to Glyph
-    /// on) the guides those options ask for from the live text in `visible` (all of it for None),
-    /// without the outlines' anchor points, which Anchor Point gives the Pen and moved objects.
+    /// Targets for the ends of a measurement: [`Self::collect`]'s, the middles of the path segments,
+    /// and with `glyphs` (Snap to Glyph on) the guides those options ask for from the live text in
+    /// `visible` (all of it for None), without the outlines' anchor points, which Anchor Point gives
+    /// the Pen and moved objects.
     pub fn for_measure<'a>(art: impl Into<SnapArt<'a>>, visible: Option<Rect>, glyphs: Option<GlyphSnap>) -> Self {
         let art = art.into();
-        let mut t = Self::collect(art, &[], None);
+        let mut t = Self::collect_inner(art, &[], None, None, Gather::Midpoints, HitOptions::default());
         if let Some(o) = glyphs {
             t.push_glyphs(art, &[], visible, GlyphSnap { anchors: false, ..o });
         }
@@ -753,7 +839,7 @@ impl Targets {
     /// (its bounds and the segments through the handle move with it, so they would chase it).
     pub fn for_handle<'a>(art: impl Into<SnapArt<'a>>, id: NodeId) -> Self {
         let art = art.into();
-        let mut t = Self::collect_inner(art, &[id], None, None, Gather::Bounds, HitOptions::default());
+        let mut t = Self::collect_inner(art, &[id], None, None, Gather::Midpoints, HitOptions::default());
         t.push_paths(art.doc, &[id], false);
         t.index()
     }
@@ -1020,6 +1106,64 @@ impl Targets {
         }
     }
 
+    /// The sides of the box with `corners` as targets for their middles.
+    fn push_box_sides(&mut self, corners: [Point; 4]) {
+        self.sides.extend(box_sides(corners).map(|l| (Rect::from_points(l.p0, l.p1), PathSeg::Line(l))));
+    }
+
+    /// The edges of `r` as targets of `kind` a point lines up with and, but for a bleed, its center,
+    /// which a point lands on too.
+    fn push_rect(&mut self, r: Rect, kind: Kind) {
+        let c = r.center();
+        for p in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
+            self.xs.push((p.x, p, kind));
+            self.ys.push((p.y, p, kind));
+        }
+        // A bleed shares its artboard's center.
+        if kind != Kind::Bleed {
+            self.points.push((c, Kind::Center));
+            self.xs.push((c.x, c, Kind::Center));
+            self.ys.push((c.y, c, Kind::Center));
+        }
+    }
+
+    /// These targets and, with Snap to Slices on ([`ToolContext::snap_to_slices`]), the edges and
+    /// centers of the user slices as drawn but `skip` (the slice being resized), at most [`BUDGET`]
+    /// of them. The Snapping Scope preferences limit them: like art, a slice must touch the artboard
+    /// the targets are limited to, and like the artboards it is outside an isolated node. An object
+    /// slice adds none, since its object is a target already.
+    pub(crate) fn with_slices(self, cx: &ToolContext, skip: Option<NodeId>) -> Self {
+        let art = cx.snap_art();
+        if art.isolating() {
+            return self;
+        }
+        let kept = cx.doc.user_slices_laid_out().filter(|(id, r)| Some(*id) != skip && art.keeps(*r));
+        self.with_slice_rects(cx, kept.map(|(_, r)| r))
+    }
+
+    /// [`Self::with_slices`] for a copied artboard: all the slices as drawn, since the Snapping Scope
+    /// preferences don't limit a dragged artboard ([`Self::for_artboard`]).
+    pub(crate) fn with_all_slices(self, cx: &ToolContext) -> Self {
+        self.with_slice_rects(cx, cx.doc.user_slices_laid_out().map(|(_, r)| r))
+    }
+
+    /// [`Self::with_all_slices`] for a moved or resized artboard: the slices' whole rectangles, since the box
+    /// Clip to Artboard clips them to moves with the artboard, and its old edge would hold it.
+    pub(crate) fn with_whole_slices(self, cx: &ToolContext) -> Self {
+        self.with_slice_rects(cx, cx.doc.slices.iter().map(|s| s.rect))
+    }
+
+    /// These targets and, with Snap to Slices on, the first [`BUDGET`] finite `rects`, sorted in.
+    fn with_slice_rects(mut self, cx: &ToolContext, rects: impl Iterator<Item = Rect>) -> Self {
+        if !cx.snap_to_slices || cx.doc.slices.is_empty() {
+            return self;
+        }
+        for r in rects.filter(|r| r.is_finite()).take(BUDGET) {
+            self.push_rect(r, Kind::Slice);
+        }
+        self.index()
+    }
+
     fn collect_inner(
         art: SnapArt,
         exclude: &[NodeId],
@@ -1030,47 +1174,44 @@ impl Targets {
     ) -> Self {
         let doc = art.doc;
         let mut t = Targets::default();
-        let add_rect = |t: &mut Targets, r: Rect, kind: Kind| {
-            let c = r.center();
-            for p in [Point::new(r.x0, r.y0), Point::new(r.x1, r.y0), Point::new(r.x1, r.y1), Point::new(r.x0, r.y1)] {
-                t.xs.push((p.x, p, kind));
-                t.ys.push((p.y, p, kind));
-            }
-            // A bleed shares its artboard's centre.
-            if kind != Kind::Bleed {
-                t.points.push((c, Kind::Center));
-                t.xs.push((c.x, c, Kind::Center));
-                t.ys.push((c.y, c, Kind::Center));
-            }
-        };
         for (_, ab) in doc.artboards.iter().enumerate().filter(|(i, _)| Some(*i) != skip_artboard && art.keeps_artboard(*i)) {
-            add_rect(&mut t, ab.rect, Kind::Artboard);
+            t.push_rect(ab.rect, Kind::Artboard);
             if doc.setup.has_bleed() {
-                add_rect(&mut t, doc.setup.bleed_rect(ab.rect), Kind::Bleed);
+                t.push_rect(doc.setup.bleed_rect(ab.rect), Kind::Bleed);
             }
         }
-        // The anchors and segments left to gather, of the art and of the guide objects: each has its
-        // own budget, so guides that are hidden use up none of the art's.
-        let (mut art_budgets, mut guide_budgets) = ((BUDGET, BUDGET), (BUDGET, BUDGET));
-        // Where the targets of each guide object lie in the points, xs, ys and segments.
-        let mut from_guides: Vec<[Range<usize>; 4]> = vec![];
+        // The anchors, segments and corners of turned boxes left to gather, of the art and of the guide
+        // objects: each has its own budget, so guides that are hidden use up none of the art's, and
+        // turned boxes none of the paths'.
+        let (mut art_budgets, mut guide_budgets) = ((BUDGET, BUDGET, BUDGET), (BUDGET, BUDGET, BUDGET));
+        // Where the targets of each guide object lie in the points, xs, ys, segments and sides.
+        let mut from_guides: Vec<[Range<usize>; 5]> = vec![];
+        let symbols = doc.symbol_boxes();
         let above = art.above();
         // Topmost first, so when the budgets run out the objects in front, the newest, keep
         // their anchors, edges and centre (#8531).
         walk_but_topmost_first(&doc.layers, None, &art.skipping(exclude), &mut |visited| {
             let n = visited.node;
-            let (budget, segment_budget) = if n.is_guide() { &mut guide_budgets } else { &mut art_budgets };
-            if *budget == 0 || n.is_container() || !n.visible || above.contains(&n.id) {
+            let (budget, segment_budget, corner_budget) = if n.is_guide() { &mut guide_budgets } else { &mut art_budgets };
+            let boxes = gather != Gather::AngleEdges && *corner_budget != 0;
+            // Behind the last anchors gathered, only the corners and sides of turned boxes are left.
+            let anchors_left = *budget != 0;
+            let nothing_left = !anchors_left && (!boxes || matches!(n.kind, NodeKind::Path { .. }));
+            if nothing_left || n.is_container() || !n.visible || above.contains(&n.id) {
                 return;
             }
-            let Some(b) = n.geometric_bounds().filter(|b| art.keeps(*b)) else { return };
-            if let Some(v) = visible
-                && b.intersect(v).area() <= 0.0
-                && !v.contains(b.center())
-            {
+            let Some(b) = leaf_bounds(n, &symbols).filter(|b| art.keeps(*b)) else { return };
+            let corners = boxes.then(|| box_corners(n, &symbols)).flatten().filter(|c| turned(*c));
+            if !anchors_left && corners.is_none() {
                 return;
             }
-            let before = [t.points.len(), t.xs.len(), t.ys.len(), t.segments.len()];
+            if let Some(v) = visible {
+                let reach = with_corners(b, corners);
+                if reach.intersect(v).area() <= 0.0 && !v.contains(reach.center()) {
+                    return;
+                }
+            }
+            let before = [t.points.len(), t.xs.len(), t.ys.len(), t.segments.len(), t.sides.len()];
             if let NodeKind::Path { path, .. } = &n.kind {
                 for (_, _, a) in path.anchors() {
                     if gather == Gather::Drawing {
@@ -1080,7 +1221,12 @@ impl Targets {
                     }
                     *budget = budget.saturating_sub(1);
                 }
-                if gather != Gather::Bounds && *segment_budget != 0 {
+                if gather == Gather::Midpoints {
+                    let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg)));
+                    let from = t.sides.len();
+                    t.sides.extend(segments.take(*segment_budget));
+                    *segment_budget -= t.sides.len() - from;
+                } else if gather != Gather::Bounds && *segment_budget != 0 {
                     let clips = matches!(gather, Gather::AngleEdges | Gather::Drawing)
                         .then(|| vectorcraft_doc::hit::AncestorClips::of_lineage(&visited.lineage(), hit_options));
                     for sp in &path.subpaths {
@@ -1099,11 +1245,25 @@ impl Targets {
                         }
                     }
                 }
+            } else if let Some(corners) = corners {
+                for c in corners {
+                    t.points.push((c, Kind::Corner));
+                    if gather == Gather::Drawing {
+                        t.xs.push((c.x, c, Kind::Corner));
+                        t.ys.push((c.y, c, Kind::Corner));
+                    }
+                }
+                *corner_budget = corner_budget.saturating_sub(corners.len());
+                if matches!(gather, Gather::Midpoints | Gather::Segments | Gather::Drawing) {
+                    t.push_box_sides(corners);
+                }
             }
-            add_rect(&mut t, b, Kind::Edge);
+            if anchors_left {
+                t.push_rect(b, Kind::Edge);
+            }
             if n.is_guide() {
-                let [points, xs, ys, segments] = before;
-                from_guides.push([points..t.points.len(), xs..t.xs.len(), ys..t.ys.len(), segments..t.segments.len()]);
+                let [points, xs, ys, segments, sides] = before;
+                from_guides.push([points..t.points.len(), xs..t.xs.len(), ys..t.ys.len(), segments..t.segments.len(), sides..t.sides.len()]);
             }
         });
         if !from_guides.is_empty() {
@@ -1113,6 +1273,7 @@ impl Targets {
                 xs: copies(&t.xs, list(1), line_key),
                 ys: copies(&t.ys, list(2), line_key),
                 segments: copies(&t.segments, list(3), segment_key),
+                sides: copies(&t.sides, list(4), segment_key),
             }));
         }
         t.index()
@@ -1124,17 +1285,19 @@ impl Targets {
         self.xs.clear();
         self.ys.clear();
         self.segments.clear();
+        self.sides.clear();
         self.extensions.clear();
         self.angled.clear();
         self
     }
 
-    /// Only these targets' anchors and path segments pull, and where segments cross: no centers,
-    /// bounds, lines up, extensions or glyph guides.
+    /// Only these targets' anchors and path segments pull, the middles of the segments, and where
+    /// segments cross: no centers, bounds, turned boxes, lines up, extensions or glyph guides.
     pub(super) fn anchors_and_paths(mut self) -> Self {
         self.points.retain(|(_, k)| *k == Kind::Anchor);
         self.xs.clear();
         self.ys.clear();
+        self.sides.clear();
         self.rulers.clear();
         self.ruler_lines.clear();
         self.boxes.clear();
@@ -1201,6 +1364,7 @@ impl Targets {
             take_out(&mut self.xs, &g.xs, line_key);
             take_out(&mut self.ys, &g.ys, line_key);
             take_out(&mut self.segments, &g.segments, segment_key);
+            take_out(&mut self.sides, &g.sides, segment_key);
         }
     }
 
@@ -1258,9 +1422,10 @@ impl Targets {
         Self::collect_inner(cx.snap_art(), &hidden, None, None, Gather::Segments, HitOptions::default()).with_rulers(cx)
     }
 
-    /// Anchors and centres of the visible leaves under `roots` (the roots included) whose bounds
-    /// reach into `near`, of the art `art` keeps, and with `segments` the path segments that may
-    /// reach into it. A leaf under two of the roots counts once, so its segments do not cross
+    /// Anchors, box corners ([`box_corners`], turned or not) and centres of the visible leaves under
+    /// `roots` (the roots included) whose bounds or box reach into `near`, of the art `art` keeps, and
+    /// with `segments` the path segments that may reach into it and the sides of those boxes, for
+    /// their middles. A leaf under two of the roots counts once, so its segments do not cross
     /// themselves. Nothing inside a hidden group or layer counts, nor with `skip_guides` the guide
     /// objects, nor with `skip_templates` anything on a template layer.
     pub(super) fn near<'a>(
@@ -1284,14 +1449,16 @@ impl Targets {
         }
         let on_template = |id: NodeId| !templates.is_empty() && doc.ancestry(id).is_some_and(|a| a.iter().any(|l| templates.contains(l)));
         let mut t = Targets::default();
+        let symbols = doc.symbol_boxes();
         let mut seen = HashSet::new();
         let reaches = |b: &Rect| b.x0 <= near.x1 && b.x1 >= near.x0 && b.y0 <= near.y1 && b.y1 >= near.y0;
         let mut push = |c: &Node| {
             if c.is_container() || (skip_guides && c.is_guide()) || !seen.insert(c.id) {
                 return;
             }
-            let Some(b) = c.geometric_bounds().filter(|b| art.keeps(*b)) else { return };
-            if !reaches(&b) {
+            let Some(b) = leaf_bounds(c, &symbols).filter(|b| art.keeps(*b)) else { return };
+            let corners = box_corners(c, &symbols);
+            if !reaches(&with_corners(b, corners)) {
                 return;
             }
             if let NodeKind::Path { path, .. } = &c.kind {
@@ -1300,6 +1467,11 @@ impl Targets {
                     for sp in &path.subpaths {
                         t.segments.extend((0..sp.segment_count()).map(|seg| segment_target(sp, seg)).filter(|(b, _)| reaches(b)));
                     }
+                }
+            } else if let Some(corners) = corners {
+                t.points.extend(corners.map(|c| (c, Kind::Corner)));
+                if segments {
+                    t.push_box_sides(corners);
                 }
             }
             t.points.push((b.center(), Kind::Center));
@@ -1319,8 +1491,9 @@ impl Targets {
         t.index()
     }
 
-    /// Snap a single point: onto the nearest anchor or centre, else onto the nearest segment, else
-    /// into line with targets. Returns the snapped point and guide overlays.
+    /// Snap a single point: onto the nearest anchor, box corner or centre, else onto a crossing, else
+    /// onto the middle of a segment, else onto the nearest segment, else into line with targets.
+    /// Returns the snapped point and guide overlays.
     pub fn snap_point(&self, p: Point, tol: f64) -> (Point, Vec<Overlay>) {
         self.snap_from(p, None, tol)
     }
@@ -1334,9 +1507,9 @@ impl Targets {
         (q, guides)
     }
 
-    /// [`Self::snap_from`], and whether `p` landed on a target (an anchor or center, a crossing,
-    /// a segment, a construction guide or a target's line), whether or not its guides show. A
-    /// point Shift kept to its angle without lining up with a target landed on none.
+    /// [`Self::snap_from`], and whether `p` landed on a target (an anchor, box corner or center, a
+    /// crossing, a midpoint, a segment, a construction guide or a target's line), whether or not its
+    /// guides show. A point Shift kept to its angle without lining up with a target landed on none.
     pub(crate) fn snap_hit(&self, p: Point, from: Option<&Leave>, tol: f64) -> (Point, Vec<Overlay>, bool) {
         let (q, guides, held) = self.snap_result(p, from, tol, true);
         (q, guides, held.contains(&true))
@@ -1367,6 +1540,9 @@ impl Targets {
             && let Some((q, perpendicular, dir)) = self.touching(f.at, p, tol)
         {
             return (q, self.touch_guides(f.at, q, perpendicular, dir, tol), [true; 2]);
+        }
+        if let Some(q) = self.midpoint(p, tol) {
+            return (q, self.label(q, "midpoint").into_iter().collect(), [true; 2]);
         }
         if let Some(q) = self.on_segment(p, tol) {
             return (q, self.label(q, Kind::Edge.label()).into_iter().collect(), [true; 2]);
@@ -1569,12 +1745,12 @@ impl Targets {
             .map(|(at, d, q, _)| (at, d, q))
     }
 
-    /// The anchor or centre nearest `p`, within `tol`.
-    /// Is a target point (an anchor, a centre) within `tol` of `p`?
+    /// Is a target point (an anchor, a box corner, a centre) within `tol` of `p`?
     pub(crate) fn has_point_near(&self, p: Point, tol: f64) -> bool {
         within(&self.points, |q| q.0.x, p.x, tol).iter().any(|(q, _)| q.distance(p) <= tol)
     }
 
+    /// The anchor, box corner or centre nearest `p`, within `tol`.
     pub(super) fn nearest_point(&self, p: Point, tol: f64) -> Option<(Point, Kind)> {
         within(&self.points, |q| q.0.x, p.x, tol)
             .iter()
@@ -1642,16 +1818,19 @@ impl Targets {
         self.line(from, q).into_iter().chain(self.label(q, "align")).collect()
     }
 
-    /// A point `p` near no target anchor or center landed where two target paths cross
-    /// ("intersect"), else on the nearest target path ("path"), within `tol`: the point and its
-    /// label, as [`Self::snap_point`] lands it. The ruler guides of `rulers` count as paths that
-    /// cross ([`Self::rulers`]). None when no path is in reach, or the targets hold no segments.
+    /// A point `p` near no target anchor, box corner or center landed where two target paths cross
+    /// ("intersect"), else on the middle of a segment or of a turned box's side ("midpoint"), else on
+    /// the nearest target path ("path"), within `tol`: the point and its label, as
+    /// [`Self::snap_point`] lands it. The ruler guides of `rulers` count as paths that cross
+    /// ([`Self::rulers`]) when the targets hold segments. None when nothing is in reach.
     pub(crate) fn snap_onto_path(&self, p: Point, tol: f64, rulers: Option<&Targets>) -> Option<(Point, Vec<Overlay>)> {
-        if self.segments.is_empty() {
-            return None;
-        }
-        if let Some(q) = self.crossing_with(p, tol, rulers.unwrap_or(self)) {
+        if !self.segments.is_empty()
+            && let Some(q) = self.crossing_with(p, tol, rulers.unwrap_or(self))
+        {
             return Some((q, self.label(q, "intersect").into_iter().collect()));
+        }
+        if let Some(q) = self.midpoint(p, tol) {
+            return Some((q, self.label(q, "midpoint").into_iter().collect()));
         }
         let q = self.on_segment(p, tol)?;
         Some((q, self.label(q, Kind::Edge.label()).into_iter().collect()))
@@ -1663,35 +1842,55 @@ impl Targets {
     /// segment, so the point stays on it, until its bounds line up with the other art or are spaced
     /// evenly with it ([`Self::snap_rects_along`]), else until they line up with a ruler guide of
     /// `rulers` ([`Self::snap_moved_along_to_rulers`]). A slide goes at most twice `tol` and not
-    /// past the segment's ends. Returns where the point goes and the guides.
+    /// past the segment's ends. With nothing in line to slide to, the point lands on the segment's
+    /// middle when that is in reach. Returns where the point goes and the guides.
     pub(crate) fn snap_held_onto_path(&self, p: Point, r: Rect, tol: f64, rulers: Option<&Targets>) -> Option<(Point, Vec<Overlay>)> {
-        if self.segments.is_empty() {
-            return None;
-        }
-        if let Some(q) = self.crossing_with(p, tol, rulers.unwrap_or(self)) {
-            return Some((q, self.label(q, "intersect").into_iter().collect()));
-        }
-        let (seg, q) = self.nearest_segment(p, tol)?;
-        let on_path = |q: Point| self.label(q, Kind::Edge.label());
-        let Some(l) = straight(seg) else { return Some((q, on_path(q).into_iter().collect())) };
-        let len = (l.p1 - l.p0).hypot();
-        if !len.is_finite() || len <= 1e-9 {
-            return Some((q, on_path(q).into_iter().collect()));
-        }
+        let straight_at = self.nearest_segment(p, tol).and_then(|(seg, q)| {
+            let l = straight(seg)?;
+            let len = (l.p1 - l.p0).hypot();
+            (len.is_finite() && len > 1e-9).then_some((l, len, q))
+        });
+        let Some((l, len, q)) = straight_at.filter(|_| self.crossing_with(p, tol, rulers.unwrap_or(self)).is_none()) else {
+            return self.snap_onto_path(p, tol, rulers);
+        };
         let u = (l.p1 - l.p0) / len;
         let moved = r + (q - p);
         // How far the point may slide each way: twice `tol`, and not past the segment's ends.
         let at = (q - l.p0).dot(u);
         let within = ((-at).max(-2.0 * tol), (len - at).min(2.0 * tol));
-        let (s, mut ov) = Some(self.slide_rects_along(&[moved], u, tol, within))
+        let slide = Some(self.slide_rects_along(&[moved], u, tol, within))
             .filter(|(.., hit)| *hit)
-            .or_else(|| rulers.map(|t| t.slide_moved_along_to_rulers(q, moved, u, tol, within)).filter(|(.., hit)| *hit))
-            .map_or((Vec2::ZERO, vec![]), |(s, ov, _)| (s, ov));
+            .or_else(|| rulers.map(|t| t.slide_moved_along_to_rulers(q, moved, u, tol, within)).filter(|(.., hit)| *hit));
+        let Some((s, mut ov, _)) = slide else { return self.snap_onto_path(p, tol, rulers) };
         let q = q + s;
         // The point's label is "path", the label a ruler guide's slide puts there too.
         ov.retain(|o| !matches!(o, Overlay::Label { .. }));
-        ov.extend(on_path(q));
+        ov.extend(self.label(q, Kind::Edge.label()));
         Some((q, ov))
+    }
+
+    /// The middle of a target segment ([`halfway`]) nearest `p`, within `tol`. Of the path segments a
+    /// point lands on, only the one nearest `p` counts, so the middle of another path does not pull
+    /// `p` off the path it is on. The middles of [`Self::sides`] all count.
+    fn midpoint(&self, p: Point, tol: f64) -> Option<Point> {
+        let in_reach = |list: &[(Rect, PathSeg)]| -> Vec<(f64, PathSeg)> {
+            list.iter()
+                .filter(|(b, _)| b.inflate(tol, tol).contains(p))
+                .map(|(_, s)| (s.nearest(p, 1e-6).distance_sq.sqrt(), *s))
+                .filter(|(distance, _)| *distance <= tol)
+                .collect()
+        };
+        let paths = in_reach(&self.segments);
+        let nearest = paths.iter().map(|(distance, _)| *distance).fold(f64::INFINITY, f64::min);
+        paths
+            .into_iter()
+            .filter(|(distance, _)| *distance <= nearest + 1e-6)
+            .chain(in_reach(&self.sides))
+            .filter_map(|(_, s)| halfway(&s))
+            .map(|q| (q.distance(p), q))
+            .filter(|(distance, _)| *distance <= tol)
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, q)| q)
     }
 
     /// The nearest point within `tol` of `p` on a target segment.

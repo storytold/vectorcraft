@@ -1,10 +1,11 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 use super::raster::{
-    BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, add_rasterize_band_fallbacks,
-    band_work_fallbacks, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands, filter_region,
-    filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap, transparent_bitmap,
+    BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, ViewCrop,
+    add_rasterize_band_fallbacks, band_work_fallbacks, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled,
+    draws_in_bands, filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback,
+    pan_margin, rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
+    transparent_bitmap,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
@@ -109,6 +110,13 @@ struct PixelDraw<'a, 'f> {
 
 /// The work allowances besides band pixels that the live and coverage draws share.
 type BitmapWork = (u64, u64, u64, u64, u32);
+
+/// The work charged before draws of the same content that count once ([`Renderer::draw_work`]).
+pub(crate) struct DrawWork {
+    counters: BitmapWork,
+    band_pixels: BandPixels,
+    band_shared: SharedCharges,
+}
 
 const WIDE_DRAG_SHADOW_PIXEL_BUDGET: f64 = 500_000.0;
 const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
@@ -1006,7 +1014,7 @@ impl Renderer {
         if (f.neutral_editor_marks || f.editor_probe.is_some()) && crate::proof::raster_can_hold_editor_marks(f, n) {
             f.editor_reference.hash(&mut h);
             if let Some(probe) = f.editor_probe {
-                (probe, f.blending_editor_marks).hash(&mut h);
+                (probe, f.blending_editor_marks, f.neutral_editor_marks).hash(&mut h);
             }
         }
         // Cached effects can include dashed strokes drawn as solid lines.
@@ -1301,6 +1309,18 @@ impl Renderer {
             _ => band,
         };
         coverage
+    }
+
+    /// Save the work charged so far, for draws of the same content that each start from it.
+    pub(crate) fn draw_work(&self) -> DrawWork {
+        DrawWork { counters: self.bitmap_work(), band_pixels: self.band_pixels.clone(), band_shared: self.band_shared.clone() }
+    }
+
+    /// Restore the work that [`Self::draw_work`] saved, the record of shared draws around it included.
+    pub(crate) fn set_draw_work(&mut self, work: &DrawWork) {
+        self.set_bitmap_work(work.counters);
+        self.band_pixels = work.band_pixels.clone();
+        self.band_shared = work.band_shared.clone();
     }
 
     /// Save the counters shared by the Bitmap's two passes.
@@ -1907,25 +1927,17 @@ impl Renderer {
                 if fl.opacity <= 0.0 {
                     return;
                 }
-                let (frame, blend) = f.paint_blend(&fl.paint, fl.blend);
-                let f = &*frame;
-                let layered = fl.opacity < 1.0 || blend != vectorcraft_doc::color::BlendMode::Normal;
-                if layered {
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.push_layer(None, Some(blend_mode(blend)), Some(fl.opacity), None, None);
-                }
-                ctx.set_transform(f.view);
-                if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
-                    && g.contour().is_some()
-                {
-                    self.draw_contour(ctx, f, g, ig, rule, true);
-                } else if paint::set_paint(ctx, &fl.paint, ib, f, self) {
-                    ctx.set_fill_rule(fill_rule(rule));
-                    Self::fill_effect_path(ctx, f, ig);
-                }
-                if layered {
-                    ctx.pop_layer();
-                }
+                self.paint_layer(ctx, f, &fl.paint, (fl.opacity, fl.blend), || ig.bounding_box(), &mut |r, ctx, f| {
+                    ctx.set_transform(f.view);
+                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                        && g.contour().is_some()
+                    {
+                        r.draw_contour(ctx, f, g, ig, rule, true);
+                    } else if paint::set_paint(ctx, &fl.paint, ib, f, r) {
+                        ctx.set_fill_rule(fill_rule(rule));
+                        Self::fill_effect_path(ctx, f, ig);
+                    }
+                });
             }
             AppearanceItem::Stroke(st) => {
                 if st.width <= 0.0 {
