@@ -14,9 +14,11 @@
 //! geometry and gets stops fitted to its sampled composite colors. Other gradients, patterns,
 //! images, opacity masks and raster effects are rendered into one image per group,
 //! clipped to them with Clip Complex Regions (else the image is a rectangle that takes in the
-//! regions it overlaps). The raster/vector balance rasterizes whole groups that split into more
-//! regions than it allows (all of them at 0). For files without transparency (PDF/X-1a, PDF/X-3)
-//! a CMYK document's images are opaque CMYK: its colours keep their inks there too.
+//! regions it overlaps). A region and the image go a little way under the opaque regions painted
+//! after them, so that no light line shows along the edge they share ([`underlap`]).
+//! The raster/vector balance rasterizes whole groups that split into more regions than it allows
+//! (all of them at 0). For files without transparency (PDF/X-1a, PDF/X-3) a CMYK document's images
+//! are opaque CMYK: its colours keep their inks there too.
 //!
 //! Edit → Transparency Flattener Presets: the built-in presets plus the user's, saved with the
 //! preferences ([`crate::Prefs::flattener_presets`]); a `preset` named anywhere options are taken
@@ -51,6 +53,7 @@ mod compose;
 mod options;
 mod presets;
 mod report;
+mod underlap;
 
 pub(crate) use analysis::{Clips, carry, clips_by, in_clipping_path, outline_text_in_place, see_through_images, separate_clipping_type};
 #[cfg(feature = "craft-objects")]

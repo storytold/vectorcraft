@@ -3337,6 +3337,36 @@ fn placed_graphs_keep_the_designs_of_their_file() {
     }
 }
 
+/// A placed graph can name a design that its file does not hold. Replacing the placed art with a
+/// file that holds the design brings it in under its own name, which no other graph gives.
+#[test]
+fn replacing_a_placed_graph_frees_the_name_of_the_design_it_lacks() {
+    let dir = Folder::new("placed-graph-replace");
+    let (lacking, complete) = (dir.file("lacking.vectorcraft"), dir.file("complete.vectorcraft"));
+    let mut s = session();
+    let art = Node::path(NodeId(900), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look(RED));
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Coin".into(), art: Arc::new(art) });
+    d.raise_next_id(1000);
+    let graph = json!({"type": "column", "x": 100, "y": 75, "width": 200, "height": 150, "csv": ",2024\nQ1,3\nQ2,5"});
+    let id = s.execute("graph.create", &graph).unwrap()["id"].clone();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("graph.column", &json!({"design": "Coin"})).unwrap();
+    save(&mut s, &complete);
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).graph_designs.clear();
+    save(&mut s, &lacking);
+
+    let mut s = session();
+    let id = s.execute("file.place", &json!({"path": lacking, "link": false})).unwrap()["ids"][0].clone();
+    let mut named = vec![];
+    s.doc().unwrap().doc.walk(|n| named.extend(n.extras().graph.iter().flat_map(|g| g.design_names().map(str::to_owned))));
+    assert_eq!(named, ["Coin"], "the placed graph names the design");
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("file.place", &json!({"path": complete, "link": false, "replace": true})).unwrap();
+    let designs: Vec<_> = s.doc().unwrap().doc.graph_designs.iter().map(|g| g.name.as_str()).collect();
+    assert_eq!(designs, ["Coin"]);
+}
+
 /// The document at 1 px per point over white, as RGBA rows.
 fn picture(s: &Session) -> Vec<u8> {
     vectorcraft_render::Renderer::new().render_region(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 400.0, 300.0), 1.0, true).pixels

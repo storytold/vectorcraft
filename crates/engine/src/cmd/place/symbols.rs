@@ -31,8 +31,8 @@ use weight::weight;
 /// the tiles, unlinked opacity masks and effect distances in the symbols' art, and the natural size
 /// of a symbol with 9-slice guides, take the placement. A symbol that draws the same without a
 /// change stays as it is. A changed symbol keeps its name unless something other than an instance
-/// (a pattern tile, a brush, a graph design, an inline graphic, an effect) shows it too: that keeps the original
-/// and the instances get a copy under a free name. Art scaled unevenly can give a symbol with
+/// (a pattern tile, a brush, a graph design, an inline graphic, an effect) shows it too: that keeps
+/// the original and the instances get a copy under a free name. Art scaled unevenly can give a symbol with
 /// 9-slice guides, and the symbols that show it, different copies depending on how its instances
 /// are turned and sized. Art that needs too many distinct fits or too much additional symbol art is an error for `cmd`.
 pub(super) fn fit(src: &mut Document, nodes: &mut [Node], m: Affine, cmd: &str) -> Result<()> {
@@ -759,6 +759,28 @@ mod tests {
         assert_eq!(shown.appearance.effects[0].params["radius"], json!(4.0));
     }
 
+    /// A symbol that a graph's design shows too keeps its definition for the design, which stores its
+    /// art in the coordinates of the file, and the placed instance shows a copy.
+    #[test]
+    fn a_symbol_shown_in_a_graph_design_keeps_its_definition_for_the_design() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut blurred = square(&mut d, Paint::solid(Color::BLACK));
+        blurred.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+        symbol(&mut d, "Dot", blurred);
+        let design = instance(&mut d, "Dot");
+        d.graph_designs.push(GraphDesign { name: "Coin".into(), art: Arc::new(design) });
+        let mut graph = Node::group(d.alloc_id(), vec![]);
+        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Coin".into())], ..Default::default() }));
+        let mut nodes = vec![instance(&mut d, "Dot"), graph];
+
+        fit(&mut d, &mut nodes, Affine::scale(3.0));
+
+        assert_eq!(names(&d), ["Dot", "Dot 2"]);
+        assert_eq!((shows(&nodes[0]), shows(&d.graph_designs[0].art)), ("Dot 2", "Dot"));
+        let radius = |name: &str| art(&d, name).appearance.effects[0].params["radius"].as_f64();
+        assert_eq!((radius("Dot"), radius("Dot 2")), (Some(2.0), Some(6.0)));
+    }
+
     /// A symbol that a pattern tile shows too keeps its definition for the tile, and the placed
     /// instance shows a copy.
     #[test]
@@ -775,27 +797,6 @@ mod tests {
 
         assert_eq!(names(&d), ["Dot", "Dot 2"]);
         assert_eq!((shows(&nodes[0]), shows(&d.patterns[0].art[0])), ("Dot 2", "Dot"));
-        let radius = |name: &str| art(&d, name).appearance.effects[0].params["radius"].as_f64();
-        assert_eq!((radius("Dot"), radius("Dot 2")), (Some(2.0), Some(6.0)));
-    }
-
-    /// The same for a symbol in the art of a design that a placed graph names.
-    #[test]
-    fn a_symbol_shown_in_a_graph_design_keeps_its_definition_for_the_design() {
-        let mut d = Document::new(100.0, 100.0);
-        let mut blurred = square(&mut d, Paint::solid(Color::BLACK));
-        blurred.appearance.effects.push(Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
-        symbol(&mut d, "Dot", blurred);
-        let coin = instance(&mut d, "Dot");
-        d.graph_designs.push(GraphDesign { name: "Coin".into(), art: Arc::new(coin) });
-        let mut graph = Node::group(d.alloc_id(), vec![]);
-        graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers: vec![Some("Coin".into())], ..Default::default() }));
-        let mut nodes = vec![instance(&mut d, "Dot"), graph];
-
-        fit(&mut d, &mut nodes, Affine::scale(3.0));
-
-        assert_eq!(names(&d), ["Dot", "Dot 2"]);
-        assert_eq!((shows(&nodes[0]), shows(&d.graph_designs[0].art)), ("Dot 2", "Dot"));
         let radius = |name: &str| art(&d, name).appearance.effects[0].params["radius"].as_f64();
         assert_eq!((radius("Dot"), radius("Dot 2")), (Some(2.0), Some(6.0)));
     }
