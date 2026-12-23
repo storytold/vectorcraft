@@ -1,0 +1,1 @@
+Object › Expand and Expand Appearance keep an image whose Transform effect makes copies: the image and its copies stay where the canvas showed them. The same goes for an image with a Warp effect and then Scribble. Before, the expanded group's clipping path came out empty, so nothing was drawn.
