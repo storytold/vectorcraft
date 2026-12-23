@@ -61,6 +61,7 @@ pub mod svg_filter;
 pub mod trap;
 mod util;
 mod warp;
+mod warp_pieces;
 
 #[cfg(test)]
 mod tests;
@@ -145,6 +146,7 @@ pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, map_version, warp_point, warp_version};
+pub use warp_pieces::widened_warp_piece;
 
 mod catalog;
 mod geometry;

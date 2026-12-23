@@ -694,7 +694,7 @@ fn signed_area(poly: &[craft_geom::Point]) -> f64 {
 
 /// The intersection of convex polygons `subject` and `clip`, as a convex polygon (empty when they
 /// do not overlap).
-fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]) -> Vec<craft_geom::Point> {
+pub(crate) fn convex_intersection(subject: &[craft_geom::Point], clip: &[craft_geom::Point]) -> Vec<craft_geom::Point> {
     let orientation = signed_area(clip).signum();
     if orientation == 0.0 {
         return vec![];
