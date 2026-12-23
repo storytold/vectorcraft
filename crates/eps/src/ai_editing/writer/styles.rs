@@ -114,21 +114,25 @@ fn bakes_members(n: &Node) -> bool {
 }
 
 /// Would the first shown Pathfinder effect of group `n` take other paint from the group's `members` as
-/// they are written than it takes from them here ([`vectorcraft_effects::pathfinder_children`]), or not
-/// draw, as they have more paths than it takes in ([`vectorcraft_effects::pathfinder_within_budget`])? A path
-/// or compound path written as a group ([`super::splits`]) gives the paint of each path in that group,
-/// without the group's transparency, and one without points isn't written. Subtract gives its result
-/// the paint of the back member, and Add, Intersect, Exclude and Minus Back that of the front member:
-/// of the front path in it when it is a group. The other members give only their outlines, which stay
-/// the same. Every other effect takes the paint of each path. A later effect takes what the first
-/// one leaves.
+/// they are written than it takes from them here ([`vectorcraft_effects::pathfinder_children`]), or draw
+/// here and not there, where they have more paths than it takes in
+/// ([`vectorcraft_effects::pathfinder_within_budget`])? A path or compound path written as a group
+/// ([`super::splits`]) gives the paint of each path in that group, without the group's transparency,
+/// and one without points isn't written. A clipping path's strokes written as paths of their own go
+/// over the clipped art. Subtract gives its result the paint of the back member, and Add, Intersect,
+/// Exclude and Minus Back that of the front member: of the front path in it when it is a group. The
+/// other members give only their outlines, which stay the same. Every other effect takes the paint of
+/// each path, and Hard Mix and Soft Mix leave out the opacity and blending mode of a fill but take
+/// the object's, which hold a single fill's in the data. Any other later effect takes what the first one
+/// leaves.
 fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
-    /// The shown paths and compound paths in `m`, bottom first.
-    fn leaves<'a>(m: &'a Node, out: &mut Vec<&'a Node>) {
+    /// The shown paths and compound paths in `m`, bottom first, each with whether it clips a group
+    /// (`clips`: `m` does).
+    fn leaves<'a>(m: &'a Node, clips: bool, out: &mut Vec<(&'a Node, bool)>) {
         match &m.kind {
             _ if !m.visible => {}
-            NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push(m),
-            NodeKind::Group { children, .. } => children.iter().for_each(|c| leaves(c, out)),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push((m, clips)),
+            NodeKind::Group { children, clip } => children.iter().enumerate().for_each(|(i, c)| leaves(c, *clip && i == 0, out)),
             _ => {}
         }
     }
@@ -138,26 +142,49 @@ fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
             _ => has_points(&compound_path(m)),
         }
     }
-    /// The front path of `m`, when `m` has a path with points.
-    fn source(m: &Arc<Node>) -> Option<&Node> {
+    /// Does the paint that `m` gives change? `None` when the effect passes `m` over, as it has no shown
+    /// path, or a single one without points. Several paths without points still take part as an
+    /// empty shape, which isn't written.
+    fn source_changes(m: &Arc<Node>) -> Option<bool> {
         let mut paths = vec![];
-        leaves(m, &mut paths);
-        if paths.iter().any(|p| written(p)) { paths.pop() } else { None }
+        leaves(m, false, &mut paths);
+        let (front, _) = *paths.last()?;
+        if !paths.iter().any(|(p, _)| written(p)) {
+            return (paths.len() > 1).then_some(true);
+        }
+        Some(!written(front) || super::splits(front) || paths.iter().any(|(p, clips)| *clips && super::splits(p)))
     }
-    let changes = |p: &Node| !written(p) || super::splits(p);
     let Some(effect) = n.appearance.effects.iter().find(|e| e.visible && vectorcraft_effects::is_pathfinder(&e.id)) else { return false };
     let mut paths = vec![];
-    members.iter().for_each(|m| leaves(m, &mut paths));
-    let split = paths.iter().any(|p| super::splits(p));
-    // A path written as a group has a path there for each of its fills and strokes that paint.
-    let written_as = |p: &Node| if super::splits(p) { super::visible_items(p).len() } else { 1 };
-    if split && !vectorcraft_effects::pathfinder_within_budget(paths.iter().flat_map(|p| std::iter::repeat_n(*p, written_as(p)))) {
+    members.iter().for_each(|m| leaves(m, false, &mut paths));
+    // Past the limit here too, the members are drawn as they are both times.
+    if !vectorcraft_effects::pathfinder_within_budget(paths.iter().map(|(p, _)| *p)) {
+        return false;
+    }
+    let split = paths.iter().any(|(p, _)| super::splits(p));
+    // A path written as a group has a path there for each of its fills and strokes that paint, and a
+    // clipping path is written unpainted beside them.
+    let written_as = |p: &Node, clips: bool| if super::splits(p) { super::visible_items(p).len() + usize::from(clips) } else { 1 };
+    if split && !vectorcraft_effects::pathfinder_within_budget(paths.iter().flat_map(|(p, clips)| std::iter::repeat_n(*p, written_as(p, *clips)))) {
         return true;
     }
+    // After another effect too, which gives its results the members' fills with their transparency.
+    let mixes = n.appearance.effects.iter().any(|e| e.visible && matches!(e.id.as_str(), "pathfinder.hardMix" | "pathfinder.softMix"));
+    if mixes && paths.iter().any(|(p, _)| super::visible_items(p).iter().any(|i| super::translucent(i))) {
+        return true;
+    }
+    let front_changes = || members.iter().rev().find_map(source_changes).unwrap_or(false);
     match effect.id.as_str() {
-        "pathfinder.subtract" => members.iter().find_map(source).is_some_and(changes),
-        "pathfinder.add" | "pathfinder.intersect" | "pathfinder.exclude" | "pathfinder.minusBack" => {
-            members.iter().rev().find_map(source).is_some_and(changes)
+        "pathfinder.subtract" => members.iter().find_map(source_changes).unwrap_or(false),
+        "pathfinder.add" | "pathfinder.exclude" | "pathfinder.minusBack" => front_changes(),
+        // Any empty shape leaves nothing of the others.
+        "pathfinder.intersect" => {
+            let empty = |m: &Arc<Node>| {
+                let mut paths = vec![];
+                leaves(m, false, &mut paths);
+                paths.len() > 1 && !paths.iter().any(|(p, _)| written(p))
+            };
+            front_changes() || members.iter().any(empty)
         }
         _ => split,
     }

@@ -3339,7 +3339,7 @@ fn a_merged_group_with_a_front_member_written_as_a_group_is_its_drawn_look() {
 /// uses is written as a group: the back one for Subtract, the front one for Add, Intersect, Exclude and
 /// Minus Back, and any for the others. In a member that is a group, that is its front path for the
 /// first five. With such an object elsewhere, or opaque ones only, the effect stays live, unless
-/// the members have more overlapping paths in the data than the effect takes in.
+/// the members have more overlapping paths than the effect takes in only in the data.
 #[test]
 fn a_pathfinder_effect_that_uses_the_paint_of_a_member_written_as_a_group_is_its_drawn_look() {
     /// A half opaque fill on an object of 80% opacity, which is an object in a group in the data.
@@ -3379,8 +3379,9 @@ fn a_pathfinder_effect_that_uses_the_paint_of_a_member_written_as_a_group_is_its
     let two = |doc: &mut Document| vec![painted(doc, shapes::rectangle(back), half_and_line(0.5)), gray(doc, front)];
     assert!(!live("pathfinder.subtract", &two));
     // The effect takes in 16,384 overlapping pairs of paths. 131 overlapping paths have 8,515, and 130
-    // of them written as two paths each have 33,930 in the data.
-    for (fronts, opacity, stays) in [(130, 0.5, false), (130, 1.0, true), (10, 0.5, true)] {
+    // of them written as two paths each have 33,930 in the data. 201 paths have 20,100 here already:
+    // the effect draws neither here nor when the file is opened, and the group keeps it.
+    for (fronts, opacity, stays) in [(130, 0.5, false), (130, 1.0, true), (10, 0.5, true), (200, 0.5, true)] {
         let many = |doc: &mut Document| {
             let mut members = vec![gray(doc, back)];
             members.extend((0..fronts).map(|_| painted(doc, shapes::rectangle(front), half_and_line(opacity))));
@@ -3404,6 +3405,52 @@ fn a_pathfinder_effect_that_uses_the_paint_of_a_member_written_as_a_group_is_its
         vec![gray(doc, back), group(doc, pair, false)]
     };
     assert!(!live("pathfinder.add", &empty));
+    // A group of paths without points is an empty shape here, which leaves nothing of the others, and
+    // isn't in the data.
+    let hollow = |doc: &mut Document| {
+        let pair = (0..2).map(|_| painted(doc, PathData::default(), half_and_line(1.0))).collect();
+        group(doc, pair, false)
+    };
+    for (id, at) in [("pathfinder.subtract", 0), ("pathfinder.minusBack", 2), ("pathfinder.intersect", 0), ("pathfinder.intersect", 2)] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut members = vec![gray(&mut doc, back), gray(&mut doc, front)];
+        members.insert(at, hollow(&mut doc));
+        let mut g = group(&mut doc, members, false);
+        g.appearance = Appearance { effects: vec![fx(id, serde_json::json!({}))], ..Appearance::default() }.into();
+        put(&mut doc, g);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!shown(&out.program).contains("(Adobe Pathfinder)"), "{id}: an empty group at {at}");
+    }
+    // A half opaque fill alone is on its path in the data, as the path's own opacity, which Hard Mix
+    // and Soft Mix take and the fill's they don't.
+    let clear = |doc: &mut Document| {
+        let fill = clear_fill(solid(Color::rgb(1.0, 0.0, 0.0)), 0.5, BlendMode::Normal);
+        vec![gray(doc, back), painted(doc, shapes::rectangle(front), vec![fill])]
+    };
+    for (id, stays) in [("pathfinder.hardMix", false), ("pathfinder.softMix", false), ("pathfinder.divide", true), ("pathfinder.add", true)] {
+        assert_eq!(live(id, &clear), stays, "{id}");
+    }
+    // Also when they come after another effect.
+    for (later, stays) in [("pathfinder.hardMix", false), ("pathfinder.softMix", false), ("pathfinder.divide", true)] {
+        let (_, _, p) = read_one(|doc| {
+            let members = clear(doc);
+            let mut g = group(doc, members, false);
+            let effects = ["pathfinder.add", later].map(|id| fx(id, serde_json::json!({}))).to_vec();
+            g.appearance = Appearance { effects, ..Appearance::default() }.into();
+            g
+        });
+        assert_eq!(p.contains("(Adobe Pathfinder)"), stays, "Add, then {later}");
+    }
+    // A clipping path's stroke of its own goes over the clipped art, whose paint the effect takes.
+    for (opacity, stays) in [(0.5, false), (1.0, true)] {
+        let clipped = |doc: &mut Document| {
+            let mut clip = clipping(doc, shapes::rectangle(front));
+            clip.appearance = Appearance { items: half_and_line(opacity), ..Appearance::default() }.into();
+            let art = gray(doc, front);
+            vec![gray(doc, back), group(doc, vec![clip, art], true)]
+        };
+        assert_eq!(live("pathfinder.add", &clipped), stays, "clipping path of opacity {opacity}");
+    }
 }
 
 /// An instance of a dynamic symbol that changes the opacity and blending mode of a part written as
@@ -3453,7 +3500,7 @@ fn a_dynamic_instance_that_changes_a_translucent_part_is_written_as_its_art() {
         let (fills, opacities) = dynamic_instance_as_art(&doc);
         let fills: Vec<_> = fills.iter().filter(|f| !f.is_none()).collect();
         assert_eq!(fills.len(), 1, "{fills:?}");
-        assert_ne!(*fills[0], solid(LEAF), "the part keeps its changed fill");
+        assert_eq!(*fills[0], red, "the part keeps its changed fill");
         assert!(opacities.iter().any(|o| (o - 0.5).abs() < 1e-3), "{opacities:?}");
     }
 }
@@ -3482,7 +3529,8 @@ fn a_dynamic_instance_that_changes_clipped_art_under_a_fill_of_its_own_is_writte
     let back = read_back(&doc);
     assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
     let (fills, _) = dynamic_instance_as_art(&make(0.5));
-    assert_eq!(fills.iter().filter(|f| **f == solid(LEAF)).count(), 1, "one square has the changed fill: {fills:?}");
+    let count = |color: Color| fills.iter().filter(|f| **f == solid(color)).count();
+    assert_eq!((count(LEAF), count(Color::rgb(1.0, 0.0, 0.0))), (1, 1), "one square has the changed fill: {fills:?}");
 }
 
 // ---------- gradients and patterns ----------
