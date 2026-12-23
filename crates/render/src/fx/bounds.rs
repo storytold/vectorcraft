@@ -1456,14 +1456,15 @@ fn placed_type_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
 /// How far the content of live object `n` (a blend, envelope or repeat) can paint past its visual
 /// bounds: for each object in it, how far the effects in a symbol instance's art paint past that
 /// art ([`art_effects_reach`]), how far brush art can paint ([`crate::brush_fx::pad`]) and how far
-/// a path's own effects paint past it ([`path_effects_reach`]), on the farthest side; for a path
-/// whose live-effect plug-ins paint their pieces, how far its pieces and their brush art reach past
-/// it ([`painted_cull_bounds`]). 0 for a clipped Repeater, whose source effects cannot escape
-/// its boundary, and for any other kind of object. An envelope with Distort Appearance bakes the
-/// effects in its symbols' art into the paths it draws, in Outline view too, so when `n` holds one,
-/// the effects in symbol art are measured as Preview draws them ([`art_effects_reach_in`]). With
-/// `culls`, for bounds that leave room rather than measure what is drawn, type counts as far as it
-/// can paint past its box as `n` places it ([`placed_type_reach`]), in symbol art too.
+/// the object's own effects paint past it ([`path_effects_reach`], [`member_effects_reach`]), on
+/// the farthest side; for a path whose live-effect plug-ins paint their pieces, how far its pieces
+/// and their brush art reach past it ([`painted_cull_bounds`]). 0 for a clipped Repeater, whose
+/// source effects cannot escape its boundary, and for any other kind of object. An envelope with
+/// Distort Appearance bakes the effects in its symbols' art into the paths it draws, in Outline
+/// view too, so when `n` holds one, the effects in symbol art are measured as Preview draws them
+/// ([`art_effects_reach_in`]). With `culls`, for bounds that leave room rather than measure what is
+/// drawn, type counts as far as it can paint past its box as `n` places it ([`placed_type_reach`]),
+/// in symbol art too.
 fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
     if !vectorcraft_doc::live::is_live(n)
         || matches!(&n.kind, NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(g) if g.clipped))
@@ -1483,7 +1484,25 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
         };
         reach = reach.max(own);
     });
-    reach
+    reach.max(member_effects_reach(symbols, n))
+}
+
+/// How far the effects of a group, type, an image, a symbol instance, a placed document or a live
+/// object in live object `n` paint past that object's visual bounds, on its farthest side. An
+/// object with visible effects is measured with everything in it ([`cull_bounds`]), so only the
+/// outermost ones are. 0 for a clipped Repeater, as in [`live_content_reach`].
+fn member_effects_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
+    let members = match &n.kind {
+        NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => return 0.0,
+        NodeKind::Repeat(r) => r.repeated(),
+        _ => n.children().map_or(&[][..], |c| c.as_slice()),
+    };
+    let reach = |c: &Node| match &c.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => 0.0,
+        _ if c.appearance.effects.iter().any(|e| e.visible) => past_box(cull_bounds(symbols, c), c.visual_bounds_with(symbols)),
+        _ => member_effects_reach(symbols, c),
+    };
+    members.iter().filter(|c| c.visible).map(|c| reach(c)).fold(0.0, f64::max)
 }
 
 /// How far the effects of path or compound path `n` (a drop shadow, a glow, a geometry effect)

@@ -574,6 +574,63 @@ fn type_in_an_envelope_moves_and_scales_its_gradients_with_its_own_transform_eff
     assert!(changed.iter().all(|&n| n < 10), "pixels changed: {changed:?}");
 }
 
+/// A black square at 20 to 40 points in both directions, as the only thing a blend, an envelope and
+/// a repeat draw, for the content of another envelope.
+fn live_squares() -> [(&'static str, Node); 3] {
+    let square = |id| {
+        let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), black))
+    };
+    let blend = NodeKind::Blend { children: vec![square(501), square(502)], spec: Default::default() };
+    let envelope = envelope_doc((*square(501)).clone(), false).layers[0].children().unwrap()[0].kind.clone();
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![square(501)], 5.0, 5.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
+    (*rows, *cols) = (1, 1);
+    [("blend", blend), ("envelope", envelope), ("repeat", NodeKind::Repeat(grid))].map(|(name, kind)| (name, Node::new(NodeId(500), kind)))
+}
+
+/// The effects of a blend, envelope or repeat in an envelope draw, with Distort Appearance off and
+/// on: a drop shadow 40 points to the right shows, also in a view that holds only the shadow, where
+/// a group's shadow shows as well.
+#[test]
+fn an_envelope_draws_the_shadow_of_a_live_object_in_it() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
+    let mut contents = live_squares().to_vec();
+    let member = contents[0].1.children().unwrap()[0].clone();
+    contents.push(("group", Node::group(NodeId(500), vec![member])));
+    for (name, mut content) in contents {
+        content.appearance.effects.push(shadow.clone());
+        for distort in [false, true] {
+            let d = envelope_doc(content.clone(), distort);
+            let img = render(&d);
+            assert!(lum(img.pixel(30, 30)) < 100, "{name}, distort {distort}: the square is drawn");
+            assert!(lum(img.pixel(70, 30)) < 100, "{name}, distort {distort}: its shadow is drawn");
+            assert_eq!(lum(img.pixel(50, 30)), WHITE, "{name}, distort {distort}: nothing is drawn between them");
+            // The view holds 65 to 75 points across and 25 to 35 down.
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            let part = Renderer::new().render(&d, 10, 10, Affine::translate((-65.0, -25.0)), &opts);
+            assert!(lum(part.pixel(5, 5)) < 100, "{name}, distort {distort}: the shadow is drawn in a view of it alone");
+        }
+    }
+}
+
+/// A Transform effect that moves a blend, envelope or repeat in an envelope 40 points right moves
+/// it once, on the canvas and in the baked document an export writes.
+#[test]
+fn an_envelope_moves_a_live_object_in_it_once_by_its_transform_effect() {
+    for (name, mut content) in live_squares() {
+        content.appearance.effects.push(fx("distort.transform", json!({"moveH": 40})));
+        for distort in [false, true] {
+            let d = envelope_doc(content.clone(), distort);
+            for (output, d) in [("canvas", d.clone()), ("export", vectorcraft_effects::bake_document(&d).unwrap())] {
+                let img = render(&d);
+                assert!(lum(img.pixel(70, 30)) < 100, "{name}, distort {distort}, {output}: drawn where the effect moves it");
+                assert_eq!(lum(img.pixel(30, 30)), WHITE, "{name}, distort {distort}, {output}: not where it was");
+            }
+        }
+    }
+}
+
 /// Outline view draws no effects on the sources of an envelope, with Distort Appearance off and on:
 /// a path at x 10 to 40 whose Transform effect moves it 50 points right is drawn where it is, and
 /// so is the same path as the art of a symbol whose instance the envelope holds with Distort

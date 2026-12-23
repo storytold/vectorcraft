@@ -225,6 +225,18 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
+/// The plain art of `n`, a live object or placed document in an envelope ([`expanded_group_hooks`]),
+/// with `n`'s own effects, which run on the bent art as those of type and symbol instances do
+/// ([`carry_look`]). They follow the distortion effects that a Repeater's group keeps from its
+/// boundary. In a clipping path the art has only its shape, without `n`'s effects.
+fn expanded_member(n: &Node, hooks: Hooks) -> Node {
+    let mut group = expanded_group_hooks(n, hooks);
+    if !hooks.clipping && !n.appearance.effects.is_empty() {
+        group.appearance.effects.extend(n.appearance.effects.iter().cloned());
+    }
+    group
+}
+
 pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
     if PlacementBudget::refused() || !w.hooks.reserve.is_none_or(|reserve| reserve(0)) {
         return None;
@@ -290,7 +302,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             if let Some(d) = deeper {
                 // Type outlined while expanding this artwork stays type under the outer warp.
                 let d = Warper { type_outlines: true, ..d };
-                return d.map_generated(&expanded_group_hooks(n, w.hooks), before);
+                return d.map_generated(&expanded_member(n, w.hooks), before);
             }
         }
         NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
@@ -302,7 +314,7 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
             }
         }
         // Its art is plain, so it warps at this depth.
-        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_group_hooks(n, w.hooks), before),
+        NodeKind::PlacedDocument(_) => return w.map_generated(&expanded_member(n, w.hooks), before),
         _ => {}
     }
     map_plain_node(n, w)
@@ -1475,6 +1487,72 @@ mod tests {
                     assert!(mask.art.path_data() == want, "in a graph: {in_graph}");
                 });
                 assert_eq!(seen, 1);
+            }
+        }
+    }
+
+    /// The art an envelope draws for a live object or placed document in it has that object's
+    /// effects, after the ones a distorted Repeater's group has from its boundary. In a clipping
+    /// path it has none of the object's own.
+    #[test]
+    fn envelopes_keep_the_effects_of_the_live_objects_in_them() {
+        let square =
+            |id, size| Arc::new(Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art()));
+        let effect = |id: &str| crate::Effect { id: id.into(), params: Default::default(), visible: true };
+        let warp = |content: Node| {
+            Node::new(
+                NodeId(20),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(content)],
+                    kind: Box::new(crate::EnvelopeKind::Warp {
+                        style: "arc".into(),
+                        bend: 35.0,
+                        h: 0.0,
+                        v: 0.0,
+                        horizontal: true,
+                        version: crate::live::WARP_NET,
+                    }),
+                    fidelity: 50.0,
+                    options: EnvelopeOptions::NEW,
+                    frame: Box::new(Affine::IDENTITY),
+                    editing: false,
+                },
+            )
+        };
+        let mut repeater = crate::RepeatSpec::repeater(vec![square(1, 10.0)], square(2, 100.0));
+        let crate::RepeatKind::Repeater(grid) = &mut repeater.kind else { panic!("a Repeater") };
+        grid.distorted = true;
+        grid.boundary_distortion = Some(Box::new(crate::repeater::BoundaryDistortion { outline: None, effects: vec![effect("distort.twist")] }));
+        let placed = crate::PlacedDocument {
+            link: crate::LinkInfo::new("/art/unread.vectorcraft"),
+            key: "unread".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let kinds: [(NodeKind, &[&str]); 6] = [
+            (NodeKind::Blend { children: vec![square(1, 10.0), square(2, 20.0)], spec: Default::default() }, &[]),
+            (warp((*square(1, 10.0)).clone()).kind, &[]),
+            (NodeKind::Repeat(crate::RepeatSpec::grid(vec![square(1, 10.0)], 2.0, 2.0)), &[]),
+            (NodeKind::Repeat(repeater), &["distort.twist"]),
+            (NodeKind::Intertwine { children: vec![square(1, 10.0), square(2, 20.0)] }, &[]),
+            (NodeKind::PlacedDocument(Box::new(placed)), &[]),
+        ];
+        for (kind, boundary) in kinds {
+            let mut inner = Node::new(NodeId(10), kind);
+            inner.appearance.effects.push(effect("stylize.dropShadow"));
+            let name = format!("{:?}", inner.kind).chars().take(20).collect::<String>();
+            let envelope = warp(inner);
+            for clipping in [false, true] {
+                let art = expand_live_hooks(&envelope, Hooks { clipping, ..Default::default() });
+                assert_eq!(art.len(), 1, "{name}");
+                assert_eq!(art[0].id, NodeId(10), "{name}");
+                let ids: Vec<&str> = art[0].appearance.effects.iter().map(|e| e.id.as_str()).collect();
+                let own: &[&str] = if clipping { &[] } else { &["stylize.dropShadow"] };
+                assert_eq!(ids, [boundary, own].concat(), "{name}, clipping: {clipping}");
             }
         }
     }
