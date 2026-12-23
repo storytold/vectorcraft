@@ -2661,7 +2661,7 @@ fn the_selection_follows_sorting_and_group_edits() {
     assert_eq!(selected(&app), ["Calm"], "Edit Color Group in a batch");
 }
 
-/// The names `swatches.getSelected()` gives a script for each open document, joined.
+/// The names `swatches.getSelected()` gives a script for each open document, joined; the active document comes first.
 fn script_selection(app: &mut VectorcraftApp) -> Vec<Value> {
     app.session.script_frames = false;
     let source = "for (var i = 0; i < app.documents.length; i++)\
@@ -2730,7 +2730,35 @@ fn a_script_reads_the_unused_swatches_selected_without_a_pass_of_the_panel() {
     let unused = app.run("swatch.unused", json!({})).unwrap();
     let unused: Vec<&str> = unused["names"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(unused.contains(&"Red"), "{unused:?}");
-    assert_eq!(script_selection(&mut app), [json!(""), json!(unused.join("|"))]);
+    assert_eq!(script_selection(&mut app), [json!(unused.join("|")), json!("")]);
+}
+
+/// Select All Unused with no pass of the panel yet selects the swatches of the active document only.
+#[test]
+fn the_unused_swatches_selected_before_the_first_pass_belong_to_their_document() {
+    let mut app = app();
+    app.run("ui.swatches.selectUnused", json!({})).unwrap();
+    assert!(selected(&app).contains(&"Red".to_string()));
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    assert_eq!(script_selection(&mut app), [json!(""), json!("")]);
+}
+
+/// File › Revert ends the panel's selection, so a swatch made after it with a selected swatch's name is not selected.
+#[test]
+fn file_revert_ends_the_selection() {
+    let mut app = app();
+    let ctx = context(&app);
+    frame(&mut app, &ctx, 0.0);
+    let saved = doc(&app);
+    app.run("swatch.new", json!({"name": "Fresh", "color": "#336699"})).unwrap();
+    select_rows(&mut app, &["Fresh", "White"]);
+    assert_eq!(script_selection(&mut app), [json!("White|Fresh")]);
+    let at = app.session.active_index().expect("a document");
+    assert!(app.session.replace_document(at, saved));
+    app.run("swatch.new", json!({"name": "Fresh", "color": "#ff0000"})).unwrap();
+    assert_eq!(script_selection(&mut app), [json!("")]);
+    frame(&mut app, &ctx, 0.1);
+    assert!(app.ui.swatches_panel.state.selection.items.is_empty());
 }
 
 /// A swatch selected in the panel stays selected when a command, Undo or a script renames it, and a script then reads it.

@@ -131,8 +131,9 @@ impl Kind {
     }
 }
 
-/// The document and the art selected in it, which the panel's selection follows.
-type SelectedArt = (u64, Vec<u64>);
+/// The document, its reverts ([`vectorcraft_engine::DocState::reverts`]) and the art selected in it, which the panel's
+/// selection follows.
+type SelectedArt = ((u64, u64), Vec<u64>);
 
 #[derive(Clone, Debug)]
 struct OpenGroup {
@@ -199,12 +200,14 @@ pub(crate) struct Model {
 
 impl Model {
     fn art(app: &VectorcraftApp) -> Option<SelectedArt> {
-        app.session.active().map(|st| (st.uid, st.selection.objects.iter().map(|id| id.0).collect()))
+        app.session.active().map(|st| ((st.uid, st.reverts), st.selection.objects.iter().map(|id| id.0).collect()))
     }
 
     fn same_art(app: &VectorcraftApp, last: &Option<SelectedArt>) -> bool {
         match (app.session.active(), last) {
-            (Some(st), Some((uid, ids))) => st.uid == *uid && st.selection.objects.iter().map(|id| id.0).eq(ids.iter().copied()),
+            (Some(st), Some((document, ids))) => {
+                (st.uid, st.reverts) == *document && st.selection.objects.iter().map(|id| id.0).eq(ids.iter().copied())
+            }
             (None, None) => true,
             _ => false,
         }
@@ -222,7 +225,8 @@ impl Model {
     }
 
     /// Whether the selection is still the one the panel showed last: neither another document nor other art has been
-    /// selected since, which [`Model::focus`] clears it for on the next pass.
+    /// selected since, and File › Revert has not replaced the document, which [`Model::focus`] clears it for on the next
+    /// pass.
     fn selection_is_current(&self, app: &VectorcraftApp) -> bool {
         self.seen.as_ref().is_none_or(|(last, _)| Self::same_art(app, last))
     }
@@ -363,13 +367,12 @@ pub(crate) fn selected(app: &VectorcraftApp) -> Vec<String> {
 }
 
 /// Selects the swatches `names` of the active document ([`Model::set_swatches`]), also when the last pass of the panel saw
-/// another document or other art.
+/// another document or other art, or the panel has not been shown.
 pub(crate) fn select_swatches(app: &mut VectorcraftApp, names: Vec<String>) {
     let art = Model::art(app);
     let model = &mut app.ui.swatches_panel;
-    if let Some((seen, _)) = &mut model.seen {
-        *seen = art;
-    }
+    let swatch = model.seen.take().and_then(|(_, swatch)| swatch);
+    model.seen = Some((art, swatch));
     model.set_swatches(names);
 }
 
@@ -389,8 +392,8 @@ fn selected_in(app: &VectorcraftApp, model: &Model, index: &SwatchIndex) -> Vec<
 
 /// Keeps [`vectorcraft_engine::DocState::selected_swatches`] current before a command or a script runs: the selected
 /// swatches and those of the selected color groups in the active document, and none in the others. A selection the
-/// next pass clears, since other art or another document has been selected, counts as none. A script drops an open
-/// dialog's preview before it runs, so the groups' swatches are those of the document beneath the preview.
+/// next pass clears ([`Model::selection_is_current`]) counts as none. A script drops an open dialog's preview before it
+/// runs, so the groups' swatches are those of the document beneath the preview.
 pub(crate) fn remember_selection(app: &mut VectorcraftApp) {
     let mut names = BTreeSet::new();
     let model = &app.ui.swatches_panel;
@@ -1520,7 +1523,7 @@ pub(crate) fn follow_swatch_edit(app: &mut VectorcraftApp, uid: u64, edit: &vect
     use vectorcraft_engine::swatch_state::SwatchEdit;
     let model = &mut app.ui.swatches_panel;
     let document = match &model.seen {
-        Some((art, _)) => art.as_ref().map(|(uid, _)| *uid),
+        Some((art, _)) => art.as_ref().map(|((uid, _), _)| *uid),
         None => app.session.active().map(|st| st.uid),
     };
     if document != Some(uid) {

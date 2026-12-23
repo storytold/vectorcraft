@@ -131,6 +131,41 @@ fn get_selected_follows_what_the_script_does_to_the_swatches() {
     );
 }
 
+/// Several swatches can have one name in an opened file, and the name finds the first: deleting or merging that one ends
+/// its selection instead of leaving it to the next, also after Undo, and deleting a later one keeps it.
+#[test]
+fn a_deleted_swatch_does_not_leave_its_selection_to_another_of_its_name() {
+    use vectorcraft_color::{Swatch, SwatchGroup};
+    let named = |name: &str| Swatch { name: name.into(), paint: Paint::solid(Color::rgb(0.0, 0.5, 0.5)), global: true, spot: false };
+    for (command, params, left) in [
+        ("swatch.delete", json!({"name": "Second"}), "Echo|Pair|Twin"),
+        ("swatch.delete", json!({"name": "First"}), "Echo|Twin"),
+        // The color group and the first swatch of the name.
+        ("swatch.delete", json!({"name": "Twin"}), "Echo|Pair"),
+        // Both color groups of the name.
+        ("swatch.delete", json!({"name": "Mix"}), "Pair|Twin"),
+        ("swatch.merge", json!({"names": ["Red", "Twin"]}), "Echo|Pair"),
+    ] {
+        let (mut s, _) = doc();
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        d.swatches.push(named("Twin"));
+        let groups: [(&str, &[&str]); 6] =
+            [("First", &["Twin", "Pair"]), ("Second", &["Twin", "Pair"]), ("Twin", &[]), ("Mix", &[]), ("Mix", &["Echo"]), ("Last", &["Echo"])];
+        for (group, swatches) in groups {
+            d.swatch_groups.push(SwatchGroup { name: group.into(), swatches: swatches.iter().map(|n| named(n)).collect() });
+        }
+        select_swatches(&mut s, &["Echo", "Pair", "Twin"]);
+        let selected = |s: &Session| s.active().unwrap().selected_swatches.iter().cloned().collect::<Vec<_>>().join("|");
+        s.execute(command, &params).unwrap();
+        for name in ["Echo", "Pair", "Twin"] {
+            assert!(s.doc().unwrap().doc.swatch(name).is_some(), "{command} {params} leaves a swatch named {name}");
+        }
+        assert_eq!(selected(&s), left, "{command} {params}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(selected(&s), left, "Undo of {command} {params}");
+    }
+}
+
 #[test]
 fn swatches_add_saves_a_gradient_fill_as_a_gradient() {
     let (mut s, _) = doc();

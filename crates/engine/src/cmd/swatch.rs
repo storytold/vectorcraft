@@ -1,6 +1,6 @@
 //! The Swatches panel: new, delete and duplicate swatches, colour groups and sorting.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientMethod, GradientStop, Paint, Swatch, SwatchGroup, tint_percent};
@@ -383,15 +383,22 @@ fn swatch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let by_name = swatches_by_name(d);
     // Global swatches going away (named ones and those in named groups): their links are dropped.
     let mut global: HashSet<String> = HashSet::new();
+    // The names whose first swatch, the one the name finds, goes away.
+    let mut removed: BTreeSet<String> = BTreeSet::new();
     for n in &names {
-        let swatches: Vec<&Swatch> = match d.swatch_groups.iter().find(|g| g.name == *n) {
-            Some(g) => g.swatches.iter().collect(),
-            None => vec![by_name.get(n.as_str()).copied().ok_or_else(|| bad(C, format!("no swatch or colour group `{n}`")))?],
+        // Every group of the name goes away, and the swatch of the name too.
+        let mut groups = d.swatch_groups.iter().filter(|g| g.name == *n).peekable();
+        let swatch = by_name.get(n.as_str()).copied();
+        let swatches: Vec<&Swatch> = if groups.peek().is_some() {
+            groups.flat_map(|g| g.swatches.iter()).chain(swatch.filter(|w| !w.is_reserved())).collect()
+        } else {
+            vec![swatch.ok_or_else(|| bad(C, format!("no swatch or colour group `{n}`")))?]
         };
         if swatches.iter().any(|w| w.is_reserved()) {
             return Err(bad(C, format!("`{n}` can't be deleted")));
         }
         global.extend(swatches.iter().filter(|w| w.global).map(|w| w.name.clone()));
+        removed.extend(swatches.iter().filter(|w| by_name.get(w.name.as_str()).is_some_and(|f| std::ptr::eq(*f, **w))).map(|w| w.name.clone()));
     }
     if !bool_or(p, "unlink", true) {
         global.clear();
@@ -407,6 +414,7 @@ fn swatch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
         Ok(unlinked)
     })?;
+    s.record_swatch_replacements(removed.iter())?;
     map_default_paints(s, &mut unlink)?;
     Ok(json!({"deleted": names, "unlinked": unlinked}))
 }
@@ -1457,6 +1465,7 @@ fn swatch_merge(s: &mut Session, p: &Value) -> Result<Value> {
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad(C, e))?;
         Ok(relinked)
     })?;
+    s.record_swatch_replacements(merged)?;
     map_default_paints_by(s, &mut |p| {
         let unplated = drop_stop_plates(p, &merged_names);
         p.map_links(&mut relink) | unplated
