@@ -137,12 +137,14 @@ fn japanese(class: MojikumiClass) -> bool {
 
 /// The em the gap between two characters is measured in when it is the space of a mark, at the scale
 /// the mark is set at: a middle dot's, else that of the closing mark before the gap, else that of
-/// the opening bracket after it. `None` for a gap without a mark. `scale` is the Desired glyph scaling.
+/// the opening bracket after it. Between two middle dots, each with a quarter em of its own there, it
+/// is the mean of theirs. `None` for a gap without a mark. `scale` is the Desired glyph scaling.
 fn mark_em(left: &SGlyph, right: &SGlyph, scale: f64) -> Option<f64> {
     let em = |glyph: &SGlyph| glyph.spacing_em * scale;
     let dot = |glyph: &SGlyph| (glyph.ch == '・').then(|| dot_quarter(glyph).map_or(em(glyph), |quarter| quarter * 4.0));
     let bracket = |glyph: &SGlyph, kind| (punct(glyph.ch) == Some(kind)).then(|| punct_half(glyph, kind).map_or(em(glyph), |half| half * 2.0));
-    dot(left).or_else(|| dot(right)).or_else(|| bracket(left, Punct::Closing)).or_else(|| bracket(right, Punct::Opening))
+    let dots = dot(left).zip(dot(right)).map(|(left, right)| (left + right) * 0.5);
+    dots.or_else(|| dot(left)).or_else(|| dot(right)).or_else(|| bracket(left, Punct::Closing)).or_else(|| bracket(right, Punct::Opening))
 }
 
 /// Removes the difference between the glyph's remaining leading space and the custom line-start gap.
@@ -184,7 +186,8 @@ pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advan
 ///
 /// In a left-to-right paragraph (`rtl` false) a preset takes the space before an opening bracket off
 /// the bracket itself, once the space after the character before it is used up: each keeps its ink
-/// in its own advance. A bracket that starts a line is flush there with these presets.
+/// in its own advance until a justified line closes the gap further. A bracket that starts a line is
+/// flush there with these presets. A middle dot is not, and keeps its own space.
 pub(super) fn space_pairs(
     rules: PairRules<'_>,
     sg: &mut [SGlyph],
@@ -214,7 +217,7 @@ pub(super) fn space_pairs(
         let [minimum, desired, maximum] = spacing.ems().map(|value| value * em);
         let rtl_pair = left.level.is_rtl();
         let available = if rtl_pair { right.adv.min(left.adv) } else { left.adv }.max(0.0);
-        let own = if preset && !rtl && !rtl_pair { before_right.min(right.adv.max(0.0)) } else { 0.0 };
+        let own = if preset && !rtl && !rtl_pair && punct(right.ch) == Some(Punct::Opening) { before_right.min(right.adv.max(0.0)) } else { 0.0 };
         let from_right = (existing - desired - after_left).max(0.0).min(own);
         let change = (desired - existing + from_right).max(-available);
         if change.is_finite() && from_right.is_finite() {

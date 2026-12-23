@@ -1577,8 +1577,9 @@ fn mojikumi_presets_measure_a_marks_space_in_its_own_em() {
 }
 
 /// The space an opening bracket loses after another bracket or a middle dot comes off the bracket's
-/// own advance, and the bracket is drawn that much earlier: every mark keeps its ink inside its
-/// advance, where the caret and the selection are. A bracket that starts a line is flush.
+/// own advance, and the bracket is drawn that much earlier: on a line that is not justified, every
+/// mark keeps its ink inside its advance, where the caret and the selection are. A bracket that
+/// starts a line is flush. A middle dot after another keeps its own advance.
 #[test]
 fn mojikumi_presets_take_the_space_before_a_bracket_off_the_bracket() {
     use vectorcraft_doc::Mojikumi;
@@ -1598,6 +1599,12 @@ fn mojikumi_presets_take_the_space_before_a_bracket_off_the_bracket() {
             assert!((along(&off) - along(&on) - 20.0).abs() < 0.01, "{at}: the second bracket is drawn an em earlier");
             assert_eq!(rounded_advances(&lay("一・「二", m, None)), [20.0, 15.0, 15.0, 20.0], "{at}");
             assert_eq!(rounded_advances(&lay("一・「二", m, Some(41.0))), [20.0, 20.0, 10.0, 20.0], "{at}: on two lines");
+            // Two middle dots of different sizes keep their own quarter ems between them.
+            let mut dots = full_width_type("・", m, vertical_type, None);
+            dots.runs[0].style.size = 10.0;
+            let large = CharStyle { size: 40.0, ..dots.runs[0].style.clone() };
+            dots.runs.push(TextRun::new("・", large));
+            assert_eq!(rounded_advances(&layout(&db, &dots)), [10.0, 40.0], "{at}: middle dots");
         }
     }
 }
