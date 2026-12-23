@@ -10868,12 +10868,13 @@ as their contents; a hidden or clipping layer, or one with opacity, a mask or an
 unlocked group, and template layers and ruler guides are left out. Hidden art and paths made into guides are
 kept but do not count in the size, and a save with nothing else is an error. Of the rest of the document, the graphic
 keeps the swatches, styles, symbols and other resources its art uses. `warnings` names a template layer left out, a
-layer that does not print, whose art prints in the graphic, and Page Isolated Blending or Page Knockout Group, which the graphic does not keep. Copies placed
-before stay as they are. Once the document is saved to a file of its own, or the graphic or its library is deleted (the
-document then counts as not saved), Save works as in any other document; scripts and plug-ins can't run the command, and
-a script's `document.save` never writes to a library. A `command.batch` that fails puts the document back, not the
-library: what a step saved there stays, and the document counts as not saved. A double click on a graphic in the panel,
-or Edit in its context menu, runs it; dragging the graphic to the canvas or Place places a copy
+layer that does not print, whose art prints in the graphic, and Page Isolated Blending or Page Knockout Group, which
+the graphic does not keep. Copies placed before stay as they are. Once the document is saved to a file of its own, or
+the graphic or its library is deleted (the document then counts as not saved), Save works as in any other document;
+scripts and plug-ins can't run the command, and a script's `document.save` never writes to a library. A `command.batch`
+that fails puts the document back, not the library: what a step saved there stays, and the document counts as not
+saved. A double click on a graphic in the panel, or Edit in its context menu, runs it; dragging the graphic to the
+canvas or Place places a copy
 ([help page](https://helpx.adobe.com/illustrator/using/creative-cloud-libraries-sync-share-assets.html)).
 `library.removeItem {library?, kind, item}` removes
 one. `library.addToCharacterStyles {library?, item}` adds a character style to the document's character styles without
