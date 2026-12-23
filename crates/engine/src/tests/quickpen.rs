@@ -741,6 +741,7 @@ fn a_click_on_another_subpath_of_the_path_joins_it() {
 }
 
 /// A locked or hidden path is not joined: the click adds a point where it is, and drawing goes on.
+/// The click is near enough to the path's end to join it, but too far for Snap to Point.
 #[test]
 fn a_locked_or_hidden_path_is_not_joined() {
     for command in ["object.lock", "object.hide"] {
@@ -749,10 +750,10 @@ fn a_locked_or_hidden_path_is_not_joined() {
         s.execute(command, &json!({"ids": [other.0]})).unwrap();
         quick_pen(&mut s);
         click(&mut s, 100.0, 100.0);
-        assert_eq!(s.cursor(pt(301.0, 200.0), Mods::default(), view()), Cursor::PenDrawing, "{command}");
-        click(&mut s, 301.0, 200.0);
+        assert_eq!(s.cursor(pt(303.0, 200.0), Mods::default(), view()), Cursor::PenDrawing, "{command}");
+        click(&mut s, 303.0, 200.0);
         let drawn = s.doc().unwrap().selection.objects[0];
-        assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(301.0, 200.0), "{command}");
+        assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0), "{command}");
         assert_eq!(paths(&s).len(), 2, "{command}");
         assert!(s.tool_ends_on_escape(view()), "still drawing, {command}");
     }
@@ -862,7 +863,8 @@ fn path_quick_pen_joins_and_closes_with_a_straight_segment() {
     );
 }
 
-/// A guide is not joined, by a click on its end or by `connect`.
+/// A guide is not joined, by a click on its end or by `connect`. The click is near enough to the end
+/// to join a path there, but too far for Snap to Point, which takes the ends of guides too.
 #[test]
 fn a_guide_is_not_joined() {
     let mut s = session();
@@ -875,9 +877,9 @@ fn a_guide_is_not_joined() {
     .unwrap();
     quick_pen(&mut s);
     click(&mut s, 100.0, 100.0);
-    click(&mut s, 301.0, 200.0);
+    click(&mut s, 303.0, 200.0);
     let drawn = s.doc().unwrap().selection.objects[0];
-    assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(301.0, 200.0));
+    assert_eq!(stored_path(&s, drawn).anchors.last().unwrap().p, pt(303.0, 200.0));
     let (before, undo) = (paths(&s), undo_steps(&s));
     let p = json!({"id": drawn.0, "connect": {"id": guide.0, "end": "start"}});
     assert!(s.execute("path.quickPen", &p).unwrap_err().to_string().contains("is a guide"));
