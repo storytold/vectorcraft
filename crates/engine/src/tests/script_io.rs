@@ -1255,8 +1255,9 @@ fn script_file_copy_of_an_open_file_has_its_changes() {
 }
 
 /// A script's change to a file makes a batch forget the contents it noted for that file, also when
-/// the file keeps its length, a renamed folder brings it, or the script writes it by another name
-/// (hard link) or removes it. The notes of other files stay.
+/// the file keeps its length, a renamed folder brings it, the file or its folder is renamed and given
+/// its name back, or the script writes it by another name (hard link) or removes it. The notes of
+/// other files stay.
 #[test]
 fn script_file_changes_forget_the_noted_contents() {
     use crate::file_access::{note_contents, with_written_contents, wrote_contents};
@@ -1271,6 +1272,8 @@ fn script_file_changes_forget_the_noted_contents() {
         ("rename", "vc.log(new File(d + '/set/image').remove() && new File(d + '/set/second').rename('image'));"),
         ("length", "var f = new File(d + '/set/image'); f.length = 1; f.length = 3; vc.log(f.length === 3);"),
         ("folder rename", "vc.log(new Folder(d + '/set').rename('old') && new Folder(d + '/other').rename('set'));"),
+        ("rename and back", "var f = new File(d + '/set/image'); vc.log(f.rename('away') && f.rename('image'));"),
+        ("folder rename and back", "var f = new Folder(d + '/set'); vc.log(f.rename('old') && f.rename('set'));"),
         ("hard link", "var f = new File(d + '/linked/alias'); vc.log(f.open('w') && f.write('two') && f.close());"),
     ] {
         for name in ["set", "other", "old", "linked"] {

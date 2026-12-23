@@ -8728,6 +8728,7 @@ already walks Image Trace. Short agent entry points:
   already. When Batch cannot read the file, the image is written again if the file is not read-only, still has the
   expected length, and was last written by this batch with the same bytes, and if no script has changed its contents
   since (a script that only sets or clears `readonly` does not count) and no later write to it has failed partway. A
+  script that renames the image, or a folder it is in, also ends this, even when it gives the old name back. A
   read-only file there fails the export or save. Any other write is checked as above, so it fails on a file the batch
   did not write, also one that holds the image's bytes. A link to a folder there is not replaced either.
 - Action set files: `ui.actionSet.save {set?: index, id?, path?}` writes the Actions panel's set at `set` (0 is the
