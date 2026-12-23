@@ -6,14 +6,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::{BezPath, union_opt};
-use vectorcraft_brush::Room;
+use vectorcraft_brush::{Brush, Room};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
 
 use super::bounds::{
-    apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, paints, ran, rasterize_stage,
-    spread, staged_reach, with_own_raster_reach, with_raster_reach,
+    apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, paints, places, ran,
+    rasterize_stage, spread, staged_reach, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::has_object_fx;
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -41,6 +41,7 @@ fn brush_art_bounds_within(symbols: &SymbolBoxes, n: &Node, placements: usize) -
     Measure {
         symbols,
         brushes: Default::default(),
+        brush_effects: Default::default(),
         left: &left,
         reach: Default::default(),
         depth: 0,
@@ -113,6 +114,8 @@ struct Measure<'a, 'd> {
     symbols: &'a SymbolBoxes<'d>,
     /// The brushes of the document `symbols` measures.
     brushes: vectorcraft_brush::BrushLookup,
+    /// [`Self::effects_past`] of the art of each brush in `brushes`, which keeps the brushes alive.
+    brush_effects: RefCell<HashMap<*const Brush, f64>>,
     /// The remaining budget for evaluating placements and live art.
     left: &'a Cell<usize>,
     /// The farthest the brushes measured can draw past the paths they follow.
@@ -212,7 +215,13 @@ impl Measure<'_, '_> {
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {
                 if let Some((stage, maps)) = rasterize_stage(doc, n) {
-                    return staged_reach(&maps, self.object(&stage)?);
+                    // The maps enlarge the brush art with the image they place.
+                    let previous = self.reach.take();
+                    let b = self.object(&stage);
+                    let scale = maps.iter().filter(|m| places(**m)).map(|m| geometric_scale(*m)).fold(0.0, f64::max);
+                    let reach = self.reach.replace(previous);
+                    self.record(reach.scaled(scale, 1.0, true));
+                    return staged_reach(&maps, b?);
                 }
                 let ran = ran(doc, n);
                 let b = self.strokes(n, &ran, &effected_path(doc, n, &node_bezpath(n)?))?;
@@ -369,6 +378,7 @@ impl Measure<'_, '_> {
         let file = Measure {
             symbols: &symbols,
             brushes: Default::default(),
+            brush_effects: Default::default(),
             left: self.left,
             reach: Default::default(),
             depth: self.depth + 1,
@@ -437,14 +447,25 @@ impl Measure<'_, '_> {
             // With the raster effects on the art, the most the brush can draw and what it draws here.
             // The effects of the brush's own art reach past the room, and those that follow the size
             // of the art farther on a larger copy.
-            let effects = brush.art().into_iter().map(|art| self.effects_past(art)).fold(0.0, f64::max);
-            let effects = effects * vectorcraft_brush::largest_copy(&brush, stroke).max(1.0);
+            let effects = self.brush_effects(&brush) * vectorcraft_brush::largest_copy(&brush, stroke).max(1.0);
             let most = Some(room.past()).filter(|p| *p > 0.0).map(|p| spread(self.symbols, &raster, frame.inflate(p + effects, p + effects)));
             let past = [most, art].into_iter().flatten().map(past).fold(0.0, f64::max);
             // An instance that lengthens the path can enlarge the art along it, and its effects with it.
             let whole = if effects > 0.0 { past } else { 0.0 };
             self.record(Reach { strokes: room.holding(past), whole, ..Default::default() });
             union_opt(acc, art)
+        })
+    }
+
+    /// The largest [`Self::effects_past`] of the art of `brush`, one of [`Self::brushes`], measured
+    /// once for all the strokes it paints.
+    fn brush_effects(&self, brush: &Arc<Brush>) -> f64 {
+        let key = Arc::as_ptr(brush);
+        let kept = self.brush_effects.borrow().get(&key).copied();
+        kept.unwrap_or_else(|| {
+            let past = brush.art().into_iter().map(|art| self.effects_past(art)).fold(0.0, f64::max);
+            self.brush_effects.borrow_mut().insert(key, past);
+            past
         })
     }
 
@@ -566,6 +587,7 @@ mod tests {
         let measure = Measure {
             symbols: &symbols,
             brushes: Default::default(),
+            brush_effects: Default::default(),
             left: &Cell::new(0),
             reach: Default::default(),
             depth: 0,
@@ -725,8 +747,64 @@ mod tests {
             let (exact, estimate) = exact_and_estimate(&d, &n);
             let (exact, estimate) = (exact.unwrap(), estimate.unwrap());
             assert_holds(estimate, exact, what);
-            assert!(exact.y0 - estimate.y0 < 40.0, "{what}: {estimate:?} for {exact:?}");
+            assert!(exact.y0 - estimate.y0 < 40.0, "above {what}: {estimate:?} for {exact:?}");
+            assert!(estimate.y1 - exact.y1 < 40.0, "below {what}: {estimate:?} for {exact:?}");
         }
+    }
+
+    /// Transform effects listed after a Rasterize effect enlarge the image with the brush art in it.
+    /// The copies of such a path past the placement budget are measured with the larger art.
+    #[test]
+    fn copies_past_the_budget_hold_brush_art_in_an_enlarged_image() {
+        let d = scatter_doc();
+        let (mut line, _) = least_scattered(&d);
+        for (id, params) in [("rasterize", serde_json::json!({})), ("distort.transform", serde_json::json!({"scaleH": 500, "scaleV": 500}))] {
+            line.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params, visible: true });
+        }
+        assert!(rasterize_stage(&d, &line).is_some(), "the Transform effect places an image");
+        let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(line)], 100.0, 100.0);
+        let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a grid repeat") };
+        (*rows, *cols) = (1, 64);
+        let (exact, estimate) = exact_and_estimate(&d, &Node::new(NodeId(3), NodeKind::Repeat(spec)));
+        // A copy lies up to 100 pt off its line, five times as far in the enlarged image.
+        let far = off_path(exact.unwrap());
+        assert!(far > 400.0, "a copy draws {far} pt away");
+        assert_holds(estimate.unwrap(), exact.unwrap(), "the repeat");
+    }
+
+    /// The effects of a brush's art are measured once for all the strokes the brush paints.
+    #[test]
+    fn the_effects_of_brush_art_are_measured_once_per_brush() {
+        let mut d = scatter_doc();
+        let mut brushes = vectorcraft_brush::library(&d);
+        for brush in &mut brushes {
+            let vectorcraft_brush::BrushKind::Scatter(s) = &mut brush.kind else { panic!("a scatter brush") };
+            let params = serde_json::json!({"radius": 40});
+            s.art.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params, visible: true });
+        }
+        vectorcraft_brush::store(&mut d, &brushes);
+        let symbols = d.symbol_boxes();
+        let measure = Measure {
+            symbols: &symbols,
+            brushes: Default::default(),
+            brush_effects: Default::default(),
+            left: &Cell::new(0),
+            reach: Default::default(),
+            depth: 0,
+            inline_depth: Cell::new(0),
+            symbol_brushes: Default::default(),
+            file_brushes: &RefCell::new(HashMap::new()),
+        };
+        measure.object(&scatter_line(0.0, 10.0));
+        // A second measurement takes what the first one kept.
+        for past in measure.brush_effects.borrow_mut().values_mut() {
+            assert!(*past > 1.0, "the blur reaches {past} pt");
+            *past = 5000.0;
+        }
+        measure.object(&scatter_line(50.0, 4.0));
+        assert_eq!(measure.brush_effects.borrow().len(), 1);
+        let past = measure.reach.get().past();
+        assert!(past > 5000.0, "{past}");
     }
 
     fn assert_holds(estimate: Rect, exact: Rect, what: &str) {
