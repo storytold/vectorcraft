@@ -500,7 +500,7 @@ fn white_subpaths_in_a_mask_share_their_appearance() {
                 let sharing = children.iter().filter(|c| Shared::ptr_eq(&c.appearance, &n.appearance)).count();
                 assert_eq!((children.len(), sharing), (3, 3), "{masks}");
                 let Paint::Gradient(g) = n.appearance.items[0].paint() else { panic!("{:?}", n.appearance) };
-                assert_eq!(g.gradient.stops.iter().map(|s| s.color.clone()).collect::<Vec<_>>(), [Color::WHITE; 2], "{g:?}");
+                assert_eq!(g.gradient.stops.iter().map(|s| s.color).collect::<Vec<_>>(), [Color::WHITE; 2], "{g:?}");
             }
         });
         assert_eq!(compounds, 1, "{masks}");
