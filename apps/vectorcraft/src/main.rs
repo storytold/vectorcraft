@@ -92,6 +92,7 @@ use craft::host::target::{Backend, ShellInfo};
 use craft::host::{AppInfo, Wake};
 use craft::settings::SharedSettings;
 use craft::ui::InstallSpec;
+use craft::ui::runtime::env::SystemReader;
 use craft::ui::shell::embed;
 use craft::window::Prefix;
 use craft::window::policy::decide_for;
@@ -572,12 +573,19 @@ fn desktop_shell_info(detected: Backend, forced_to_x11: bool) -> ShellInfo {
 /// The UI runtime's install spec for the main window: the app's id, and every `http`, `https` or `mailto` link the
 /// app asks to open (Help menu, About, credits, the updater, an object's URL) handed to `open_link`, which is
 /// [`host_services::open_link`] in the app.
+///
+/// The interface follows `system` for reduced motion and the text caret's blink. In an X11 window whose scale carries
+/// the desktop's text size (GNOME and Cinnamon), the runtime takes the text size a reader reports out of the interface
+/// scale, which would shrink the interface for larger text, so that window follows no reader.
 fn main_window_spec(
     shell_info: ShellInfo,
     windows: Arc<dyn craft::window::system::WindowSystem>,
+    system: SystemReader,
     open_link: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
 ) -> InstallSpec {
-    InstallSpec::new(shell_info, windows).app_id(vectorcraft_ui_egui::os_window::app_id()).open_links(open_link)
+    let text_in_window = shell_info.backend == Backend::X11 && system.text_in_window();
+    let system = if text_in_window { SystemReader::unwatched() } else { system };
+    InstallSpec::new(shell_info, windows).system(system).app_id(vectorcraft_ui_egui::os_window::app_id()).open_links(open_link)
 }
 
 /// The nightly channel this build is, as a string for the log.
@@ -1071,7 +1079,14 @@ fn main() -> std::process::ExitCode {
                 if let Some(window) = &winit_window {
                     restore_main_window(window, &windows.monitors(), &placement, settings.lock().get().ui.legacy_window, wayland);
                 }
-                let spec = main_window_spec(shell_info, windows, host_services::open_link).placement(Arc::new(Mutex::new(placement))).frame(decision);
+                // Installing the runtime waits up to a second for the reader's first answer, so the first frame has it.
+                let system = {
+                    let ctx = ctx.clone();
+                    SystemReader::start(move || ctx.request_repaint())
+                };
+                let spec = main_window_spec(shell_info, windows, system, host_services::open_link)
+                    .placement(Arc::new(Mutex::new(placement)))
+                    .frame(decision);
                 let mut services = services(winit_window.clone());
                 let (pen, wayland_reader) = start_pen(&winit_window);
                 let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, pen);

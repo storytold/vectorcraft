@@ -1509,11 +1509,18 @@ fn dragging_the_docked_tools_panels_scroll_bar_reaches_its_last_control() {
 
 /// In a window too short for the Tools panel, the controls under the tools scroll with them: the tool buttons fill
 /// the rail down to its bottom edge, Fill and Stroke starts out of view under them, and scrolling to the end brings
-/// Fill and Stroke into view under the last tool.
+/// Fill and Stroke into view under the last tool, at the regular and the largest Tool Icon Size.
 #[test]
 fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
+    scroll_a_short_tools_rail("regular");
+    scroll_a_short_tools_rail("extraLarge");
+}
+
+/// [`the_tools_panel_controls_scroll_with_the_tools_in_a_short_window`] at the Tool Icon Size `size`.
+fn scroll_a_short_tools_rail(size: &str) {
     let mut app = app_with(200, 200);
     let ctx = reader();
+    app.run("prefs.set", json!({ "key": "toolIconSize", "value": size })).unwrap();
     app.run("window.toolbarColumns", json!({ "double": false })).unwrap();
     let height = 560.0;
     let nodes = settled(&mut app, &ctx, 0.0, height);
@@ -1544,6 +1551,107 @@ fn the_tools_panel_controls_scroll_with_the_tools_in_a_short_window() {
     let last = cells(&app, &nodes).into_iter().filter(shown).max_by(|a, b| a.bottom().total_cmp(&b.bottom())).expect("the rail shows tools");
     assert!(shown(&proxy) && proxy.bottom() <= rail.bottom() + 0.5, "Fill and Stroke is in view after scrolling: {proxy:?} in {rail:?}");
     assert!(last.bottom() <= proxy.top(), "the last tool {last:?} stands above Fill and Stroke {proxy:?}");
+}
+
+/// What Tool Icon Size changes in a settled frame of the Tools panel, and what it leaves alone.
+struct SizedRail {
+    /// A tool's button and its glyph.
+    button: egui::Rect,
+    glyph: egui::Rect,
+    /// Every tool button together.
+    tools: egui::Rect,
+    /// The controls under the tools: the Fill and Stroke pair, the first color chip, a drawing mode, the screen mode and
+    /// Edit Toolbar.
+    footer: [egui::Rect; 5],
+    /// Change Screen Mode's glyph.
+    footer_glyph: egui::Rect,
+    /// A button of the panels' icon column.
+    panel_icon: egui::Rect,
+}
+
+/// The controls of [`SizedRail::footer`], by name.
+const SIZED_FOOTER: [&str; 5] = ["Fill and Stroke", "Color (, or Shift+,)", "Draw Normal (Shift+D)", "Change Screen Mode (F)", "Edit Toolbar"];
+
+/// `app`'s Tools panel at the Tool Icon Size `size`, set while the app runs, in a window tall enough for all of it.
+fn sized_rail(app: &mut VectorcraftApp, ctx: &egui::Context, t0: f64, size: &str) -> SizedRail {
+    app.run("prefs.set", json!({ "key": "toolIconSize", "value": size })).unwrap();
+    let height = 2000.0;
+    let nodes = settled(app, ctx, t0, height);
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, height)));
+    let out = crate::testing::app_frame(app, ctx, egui::RawInput { time: Some(t0 + 0.2), screen_rect, ..Default::default() });
+    let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+    let button = tool_rect(&nodes, "selection");
+    let swatches = tl!("Swatches").to_string();
+    let panel_icon = nodes.iter().find(|n| n.role() == Role::Button && n.label() == Some(swatches.as_str())).and_then(bounds);
+    SizedRail {
+        button,
+        glyph: glyph_square(&shapes, button),
+        footer_glyph: glyph_square(&shapes, named_rect(&nodes, "Change Screen Mode (F)")),
+        tools: cells(app, &nodes).into_iter().reduce(egui::Rect::union).expect("the rail shows tools"),
+        footer: SIZED_FOOTER.map(|label| named_rect(&nodes, label)),
+        panel_icon: panel_icon.expect("the icon column draws Swatches"),
+    }
+}
+
+/// User Interface › Tool Icon Size enlarges the Tools panel's buttons and glyphs together, and the controls under them,
+/// from one size to the next while the app runs: in one and two columns, with Compact Tools off and on and at UI scales
+/// 1 and 2. The glyph stays centered in its button, the controls stay inside the width of the tools and apart, the
+/// panels' icon column keeps its size, and going back to Regular restores the first layout.
+#[test]
+fn tool_icon_size_enlarges_the_tools_and_the_controls_under_them() {
+    for (scale, double, compact) in [(1.0, false, false), (1.0, true, true), (2.0, true, false), (2.0, false, true)] {
+        let mut app = app_with(200, 200);
+        let ctx = reader();
+        app.session.prefs.ui_scaling = scale;
+        app.run("window.toolbarColumns", json!({ "double": double })).unwrap();
+        app.run("window.toolbarCompact", json!({ "on": compact })).unwrap();
+        let [regular, large, largest, back] =
+            [(0.0, "regular"), (10.0, "large"), (20.0, "extraLarge"), (30.0, "regular")].map(|(t0, size)| sized_rail(&mut app, &ctx, t0, size));
+        let case = format!("scale {scale}, double {double}, compact {compact}");
+        for (small, big) in [(&regular, &large), (&large, &largest)] {
+            assert!(big.button.width() > small.button.width(), "{case}: the button grows: {:?} to {:?}", small.button, big.button);
+            assert!(big.glyph.width() > small.glyph.width(), "{case}: the glyph grows: {:?} to {:?}", small.glyph, big.glyph);
+            let (before, after) = (small.footer_glyph, big.footer_glyph);
+            assert!(after.width() > before.width(), "{case}: the glyphs under the tools grow: {before:?} to {after:?}");
+            assert!(big.tools.width() > small.tools.width(), "{case}: the panel widens: {:?} to {:?}", small.tools, big.tools);
+            for ((label, before), after) in SIZED_FOOTER.iter().zip(small.footer).zip(big.footer) {
+                assert!(after.width() > before.width(), "{case}: {label} grows: {before:?} to {after:?}");
+                let inside = after.left() >= big.tools.left() - 0.5 && after.right() <= big.tools.right() + 0.5;
+                assert!(shown(&after) && inside, "{case}: {label} {after:?} is inside the width of {:?}", big.tools);
+            }
+            for pair in big.footer.windows(2) {
+                assert!(pair[0].bottom() <= pair[1].top() + 0.5, "{case}: {:?} is above {:?}", pair[0], pair[1]);
+            }
+            assert!((big.glyph.center() - big.button.center()).length() < 0.01, "{case}: {:?} is centered in {:?}", big.glyph, big.button);
+            assert!((big.panel_icon.size() - small.panel_icon.size()).length() < 0.01, "{case}: the panels' icons keep their size");
+        }
+        for (percent, sized) in [(125.0, &large), (150.0, &largest)] {
+            let expected = regular.button.width() * percent / 100.0;
+            assert!((sized.button.width() - expected).abs() <= 1.0, "{case}: {:?} is {percent}% of {:?}", sized.button, regular.button);
+        }
+        assert_eq!((back.button, back.glyph, back.tools), (regular.button, regular.glyph, regular.tools), "{case}: Regular is restored");
+        assert_eq!((back.footer, back.footer_glyph), (regular.footer, regular.footer_glyph), "{case}: the controls are restored");
+        assert_eq!(app.ui.toolbar_compact, compact, "{case}: Compact Tools keeps its own setting");
+    }
+}
+
+/// Compact Tools packs the tools tighter at every Tool Icon Size: its buttons are smaller than the regular ones of the
+/// same size and larger than the compact ones of the size below.
+#[test]
+fn compact_tools_stay_the_tighter_layout_at_every_tool_icon_size() {
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    let mut t0 = 0.0;
+    let mut below = 0.0;
+    for size in ["regular", "large", "extraLarge"] {
+        let [compact, comfortable] = [true, false].map(|on| {
+            app.run("window.toolbarCompact", json!({ "on": on })).unwrap();
+            t0 += 10.0;
+            sized_rail(&mut app, &ctx, t0, size).button.width()
+        });
+        assert!(below < compact && compact < comfortable, "{size}: {below}, then {compact} compact and {comfortable} comfortable");
+        below = compact;
+    }
 }
 
 /// The tool rail's and the icon column's glyphs (`size.icon.lg`) are no larger than the framework's rail glyphs, cover
@@ -1717,7 +1825,7 @@ fn rail_scope_sets_the_ribbon_glyph_and_the_footer_puts_back_the_standard_place(
     let seen_in = Rc::clone(&seen);
     let mut fixture = Fixture::new(move |ui| {
         let lg = Env::of(ui).tokens.tokens().size.icon.lg;
-        let found = with_rail_glyph(ui, |ui| {
+        let found = with_rail_glyph(ui, RailDensity::Regular, |ui| {
             let place = Env::of(ui).get::<ControlPlace>();
             let small = Env::of(ui).get::<RibbonLook>().small;
             let rail = IconButton::new(IconId::new("more")).label("Rail").show(ui).response.rect;

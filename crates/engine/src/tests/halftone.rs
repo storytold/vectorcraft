@@ -1,6 +1,7 @@
 //! Object → Vector Halftone.
 
 use serde_json::json;
+use vectorcraft_doc::{AppearanceItem, Node};
 
 use crate::tests_adjust::{fill_hex, node, red_rect, session};
 use crate::tests_menucmds::{place_undecodable_png, warns_undecoded};
@@ -63,6 +64,240 @@ fn halftone_options() {
         let mut s = session();
         red_rect(&mut s);
         assert!(s.execute("object.vectorHalftone", &bad).is_err(), "{bad}");
+    }
+}
+
+/// The hex colors of the strokes in `n`, bottom to top.
+fn stroke_colors(n: &Node) -> Vec<String> {
+    let own = n.appearance.items.iter().filter_map(|i| match i {
+        AppearanceItem::Stroke(s) => s.paint.color().map(|c| c.to_hex()),
+        AppearanceItem::Fill(_) => None,
+    });
+    own.chain(n.children().into_iter().flatten().flat_map(|c| stroke_colors(c))).collect()
+}
+
+fn ids_in(n: &Node, ids: &mut Vec<u64>) {
+    ids.push(n.id.0);
+    n.children().into_iter().flatten().for_each(|c| ids_in(c, ids));
+}
+
+#[test]
+fn halftone_keeps_a_white_stroke_as_a_stroke() {
+    let mut s = session();
+    let a = red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    // A second rectangle covers a part of the stroke, which leaves the rest in a clip group.
+    let b = NodeId(s.execute("shape.rectangle", &json!({"x": 50, "y": 10, "width": 60, "height": 30})).unwrap()["id"].as_u64().unwrap());
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    let g = node(&s, NodeId(r["id"].as_u64().unwrap()));
+    let ch = g.children().unwrap();
+    assert_eq!(ch.len(), 2, "the dots and the stroke above them");
+    assert!(stroke_colors(&ch[0]).is_empty());
+    assert_eq!(stroke_colors(&ch[1]), ["#ffffff"]);
+    let mut ids = vec![];
+    ids_in(&g, &mut ids);
+    let count = ids.len();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "every object has an id of its own");
+
+    // Nothing but a white stroke, or one around a white fill: the stroke, and no dots.
+    for fill in [json!({"none": true}), json!({"color": "#ffffff"})] {
+        let mut s = session();
+        red_rect(&mut s);
+        s.execute("paint.setFill", &fill).unwrap();
+        s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+        assert_eq!(r["dots"], 0, "{fill}");
+        assert_eq!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))), ["#ffffff"], "{fill}");
+    }
+
+    // A black stroke is halftoned: no stroke is left.
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setStroke", &json!({"color": "#000000"})).unwrap();
+    let r = s.execute("object.vectorHalftone", &json!({"frequency": 18})).unwrap();
+    assert!(stroke_colors(&node(&s, NodeId(r["id"].as_u64().unwrap()))).is_empty());
+}
+
+#[test]
+fn a_live_halftones_white_stroke_is_exported_and_expanded() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
+    let svg = s.execute("document.serialize", &json!({"format": "svg"})).unwrap()["text"].as_str().unwrap().to_lowercase();
+    assert!(svg.contains("stroke=\"#fff"), "{svg}");
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+    let art = s.doc().unwrap().doc.layers.iter().flat_map(|l| stroke_colors(l)).collect::<Vec<_>>();
+    assert_eq!(art, ["#ffffff"]);
+}
+
+#[test]
+fn expanding_halftoned_symbol_instances_gives_each_stroke_its_own_id() {
+    let mut s = session();
+    red_rect(&mut s);
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    let first = s.execute("symbol.new", &json!({"name": "Outlined square"})).unwrap()["id"].as_u64().unwrap();
+    let second = s.execute("symbol.place", &json!({"name": "Outlined square", "x": 140, "y": 100})).unwrap()["id"].as_u64().unwrap();
+    let groups = [first, second].map(|id| {
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+    });
+    s.execute("select.set", &json!({"ids": groups})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
+    s.execute("effect.expandAppearance", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    for id in groups {
+        let group = doc.node(NodeId(id)).unwrap();
+        assert!(group.appearance.effects.is_empty());
+        assert_eq!(stroke_colors(group), ["#ffffff"]);
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut unique = |n: &Node| assert!(ids.insert(n.id), "duplicate ID {}", n.id.0);
+    doc.walk(&mut unique);
+    for symbol in &doc.symbols {
+        symbol.art.walk(&mut unique);
+    }
+}
+
+fn halftone_over_the_stroke_cut_limit() -> Session {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{FillLayer, StrokeLayer};
+
+    let mut s = session();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 8, "height": 8})).unwrap()["id"].as_u64().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let items = &mut doc.node_mut(NodeId(id)).unwrap().appearance.items;
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::WHITE), 1.0));
+    *items = vec![fill.clone(), stroke];
+    items.extend(std::iter::repeat_n(fill, 4097));
+
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18, "clip": false}})).unwrap();
+    s
+}
+
+#[test]
+fn expanding_a_halftone_warns_when_white_strokes_stay_in_the_dots() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let result = s.execute("effect.expandAppearance", &json!({})).unwrap();
+    assert_eq!(result["warning"], json!(UNCUT_STROKES_WARNING));
+    assert_eq!(result["warningDetails"], json!([UNCUT_STROKES_WARNING]));
+}
+
+#[test]
+fn exporting_a_halftone_to_svg_warns_when_white_strokes_stay_in_the_dots() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let result = halftone_over_the_stroke_cut_limit().execute("document.export", &json!({"format": "svg"})).unwrap();
+    assert!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)));
+}
+
+#[test]
+fn exports_warn_about_white_strokes_in_the_dots_only_for_the_art_they_show() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    s.execute("artboard.new", &json!({"x": 1000, "y": 0, "width": 200, "height": 200})).unwrap();
+    // A halftone whose white stroke is separated.
+    s.execute("shape.rectangle", &json!({"x": 1020, "y": 20, "width": 40, "height": 40})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    s.execute("paint.setStroke", &json!({"color": "#ffffff", "width": 4})).unwrap();
+    s.execute("effect.apply", &json!({"effect": "addon.color.halftone", "params": {"frequency": 18}})).unwrap();
+    // A brush whose art has no halftone.
+    s.execute("shape.rectangle", &json!({"x": 1100, "y": 100, "width": 40, "height": 40})).unwrap();
+    s.execute("brush.apply", &json!({"name": "Charcoal"})).unwrap();
+    for format in ["pdf", "eps", "emf", "svg"] {
+        for (artboard, warns) in [(0, true), (1, false)] {
+            let result = s.execute("document.export", &json!({"format": format, "artboard": artboard})).unwrap();
+            let warned = result["warnings"].as_array().is_some_and(|w| w.contains(&json!(UNCUT_STROKES_WARNING)));
+            assert_eq!(warned, warns, "{format}, artboard {artboard}: {}", result["warnings"]);
+        }
+    }
+}
+
+/// PDF 1.4 has no layers, so createLayers doesn't write a hidden layer there, except in a PDF/A file
+/// that a long page raises to PDF 1.6.
+#[test]
+fn a_pdf_warns_about_white_strokes_on_a_hidden_layer_only_when_it_writes_the_layer() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    let mut check = |width: f64, standard: &str, compatibility: &str, warns: bool| {
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, width, 600.0);
+        let p = json!({"format": "pdf", "createLayers": true, "preserveEditing": false, "standard": standard, "compatibility": compatibility});
+        let result = s.execute("document.export", &p).unwrap();
+        let warned = result["warnings"].as_array().is_some_and(|w| w.contains(&json!(UNCUT_STROKES_WARNING)));
+        assert_eq!(warned, warns, "{standard}, PDF {compatibility}, {width} pt wide: {}", result["warnings"]);
+    };
+    check(800.0, "none", "1.7", true);
+    check(800.0, "none", "1.4", false);
+    check(800.0, "pdfA2b", "1.4", false);
+    check(17_000.0, "pdfA2b", "1.4", true);
+}
+
+#[test]
+fn a_web_export_warns_about_white_strokes_in_the_dots_only_for_its_slices() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let mut slice = |at: f64| s.execute("object.slice.create", &json!({"x": at, "y": at, "width": 60, "height": 60})).unwrap()["id"].clone();
+    let (over, away) = (slice(0.0), slice(100.0));
+    for (id, warns) in [(over.clone(), true), (away, false)] {
+        s.execute("object.slice.select", &json!({"slices": [id.clone()]})).unwrap();
+        let layout = s.execute("slice.list", &json!({})).unwrap()["slices"].as_array().unwrap().clone();
+        let number = layout.iter().find(|a| a["id"] == id).unwrap()["number"].clone();
+        for (command, params) in [
+            ("document.exportForWeb", json!({"slices": "selected"})),
+            ("document.exportForWeb.preview", json!({"slice": number})),
+            ("webExport.optimizeToFileSize", json!({"desiredK": 100, "use": "currentSlice"})),
+        ] {
+            let result = s.execute(command, &params).unwrap();
+            assert_eq!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)), warns, "{command}");
+        }
+    }
+    let warned = |s: &mut Session, slices: &str| {
+        let result = s.execute("document.exportForWeb", &json!({"slices": slices, "output": "html"})).unwrap();
+        result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING))
+    };
+    // A slice without an image does not show the dots.
+    s.execute("object.slice.select", &json!({"slices": [over]})).unwrap();
+    s.execute("object.slice.options", &json!({"kind": "noImage"})).unwrap();
+    for slices in ["all", "selected"] {
+        assert!(!warned(&mut s, slices), "{slices}");
+    }
+    // Without slices the image shows them.
+    assert!(warned(&mut s, "none"));
+}
+
+#[test]
+fn a_web_export_gives_no_warning_about_white_strokes_on_a_template_layer() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let halftone = s.doc().unwrap().doc.layers[0].children().unwrap()[0].appearance.clone();
+    let layer = s.execute("layer.new", &json!({"name": "Trace"})).unwrap()["id"].clone();
+    let copy = s.execute("shape.rectangle", &json!({"x": 120, "y": 120, "width": 8, "height": 8})).unwrap()["id"].as_u64().unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(NodeId(copy)).unwrap().appearance = halftone;
+    let slice = s.execute("object.slice.create", &json!({"x": 100, "y": 100, "width": 60, "height": 60})).unwrap()["id"].clone();
+    for template in [false, true] {
+        s.execute("layer.setProps", &json!({"id": layer, "template": template})).unwrap();
+        s.execute("object.slice.select", &json!({"slices": [slice]})).unwrap();
+        let result = s.execute("document.exportForWeb", &json!({"slices": "selected"})).unwrap();
+        assert_eq!(result["warnings"].as_array().unwrap().contains(&json!(UNCUT_STROKES_WARNING)), !template);
     }
 }
 
@@ -443,7 +678,12 @@ fn halftone_cmyk_inks_take_their_own_angles_and_can_be_hidden() {
     red_rect(&mut s);
     let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false, "yellowVisible": false})).unwrap_err();
     assert!(err.to_string().contains("the shown inks have no dots"), "{err}");
+    // A white stroke that would be left alone does not hide that.
+    s.execute("paint.setStroke", &json!({"color": "#ffffff"})).unwrap();
+    let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false, "yellowVisible": false})).unwrap_err();
+    assert!(err.to_string().contains("the shown inks have no dots"), "{err}");
     // Art with no ink on any screen is too light, whichever inks are hidden.
+    s.execute("paint.setStroke", &json!({"none": true})).unwrap();
     s.execute("paint.setFill", &json!({"color": "#ffffff"})).unwrap();
     let err = s.execute("object.vectorHalftone", &json!({"mode": "cmyk", "magentaVisible": false})).unwrap_err();
     assert!(err.to_string().contains("too light for any dots"), "{err}");
