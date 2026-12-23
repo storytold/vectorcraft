@@ -4,8 +4,8 @@
 //! A marker that a VectorCraft list draws too makes its paragraph one of a list
 //! ([`ParaList`]): a number in Arabic digits, letters, roman numerals or two or three digits with
 //! a period after it, or a dot, circle, square or dash bullet, followed by a tab. Every other
-//! marker (`1)`, `2.1`, `Step 4:`) is placed as text at the start of the paragraph, at most a
-//! little over [`MAX_MARKER`] bytes of it. The definitions kept stop at [`MAX_LISTS`] bytes.
+//! marker (`1)`, `2.1`, `Step 4:`) is placed as text at the start of the paragraph, at most
+//! [`MAX_MARKER`] bytes of it. The definitions kept stop at [`MAX_LISTS`] bytes.
 
 use std::collections::HashMap;
 
@@ -103,6 +103,8 @@ pub(super) struct Marker {
     pub(super) right: bool,
     /// The level's run properties, which apply over the paragraph mark's.
     pub(super) run: RunProps,
+    /// The paragraph mark's font is a symbol font, which doesn't have the text's characters.
+    pub(super) not_in_mark_font: bool,
 }
 
 impl Lists {
@@ -164,20 +166,24 @@ impl Lists {
         Some(number)
     }
 
-    /// The marker of a paragraph at level `index` of list instance `num`, which it counts. `font`
-    /// is [`Reader::fonts`]. Its text is empty when the level is blank or hidden. None: the list
-    /// has no such level.
-    pub(super) fn marker(&mut self, num: usize, index: usize, fonts: &[String]) -> Option<Marker> {
+    /// The marker of a paragraph at level `index` of list instance `num`, which it counts. `fonts`
+    /// is [`Reader::fonts`] and `mark` the number there of the paragraph mark's font, which a level
+    /// without a font of its own has. Its text is empty when the level is blank or hidden. None:
+    /// the list has no such level.
+    pub(super) fn marker(&mut self, num: usize, index: usize, mark: Option<usize>, fonts: &[String]) -> Option<Marker> {
         let number = self.count(num, index)?;
         let level = self.level(num, index)?;
         let mut run = level.run;
         if run.hidden == Some(true) {
-            return Some(Marker { list: None, text: String::new(), suffix: level.suffix, right: false, run });
+            return Some(Marker { list: None, text: String::new(), suffix: level.suffix, right: false, run, not_in_mark_font: false });
         }
         let list_level = u8::try_from(index + 1).ok()?;
         let (mut other_number, mut other_bullet) = (false, false);
+        let name = |font: Option<usize>| font.and_then(|i| fonts.get(i)).map_or("", String::as_str);
         let (list, text) = if level.format == Format::Bullet {
-            match bullet(&level.text, run.font.and_then(|i| fonts.get(i)).map_or("", String::as_str)) {
+            match bullet(&level.text, name(run.font.or(mark))) {
+                // Spaces, also as a symbol font's code.
+                _ if level.text.chars().all(|c| matches!(c, ' ' | '\u{F020}')) => (None, String::new()),
                 Some((b, alike)) => {
                     // The bullet's own character is in the text's font.
                     run.font = None;
@@ -198,70 +204,89 @@ impl Lists {
             (drawn.then_some(list), text)
         };
         let list = list.filter(|_| level.suffix == "\t").map(|l| l.at_level(list_level));
-        let marker = Marker { list, text, suffix: level.suffix, right: level.right, run };
+        // A symbol font has only the characters at its own codes.
+        let symbols = text.chars().all(|c| matches!(c, '\0'..='\u{FF}' | '\u{F000}'..='\u{F0FF}'));
+        run.font = run.font.filter(|_| symbols || symbol_font(name(run.font)).is_none());
+        let not_in_mark_font = !symbols && symbol_font(name(mark)).is_some();
+        let marker = Marker { list, text, suffix: level.suffix, right: level.right, run, not_in_mark_font };
         self.other_numbers |= other_number;
         self.other_bullets |= other_bullet;
         Some(marker)
     }
 
     /// The marker of a paragraph numbered `number` at `level`, level `index` of list instance
-    /// `num`, cut after the character or number that takes it to [`MAX_MARKER`] bytes, and whether
-    /// a number in it is in Arabic digits instead of its own format.
+    /// `num`, cut before the character or number that would take it past [`MAX_MARKER`] bytes, and
+    /// whether a number in it is in Arabic digits instead of its own format.
     fn number_text(&self, num: usize, level: &Level, index: usize, number: u32) -> (String, bool) {
         let counts = self.nums.get(num).and_then(|n| self.definitions.get(n.definition)).map(|d| d.counts).unwrap_or_default();
         let (mut out, mut other) = (String::new(), false);
         let mut chars = level.text.chars().peekable();
         while let Some(c) = chars.next() {
-            if out.len() >= MAX_MARKER {
+            let placeholder = if c == '%' { chars.peek().and_then(|d| d.to_digit(10)).filter(|d| *d > 0) } else { None };
+            let (piece, in_arabic) = if let Some(digit) = placeholder {
+                chars.next();
+                let of = digit as usize - 1;
+                // A level's marker holds its own number and those of the levels before it.
+                let Some(l) = (if of == index { Some(level) } else { self.level(num, of) }).filter(|_| of <= index) else { continue };
+                let n = if of == index { number } else { counts.get(of).copied().flatten().unwrap_or_else(|| self.start(num, of)) };
+                match l.format {
+                    Format::Number(_) | Format::Other if level.legal => (n.to_string(), false),
+                    Format::Number(style) => (style.format(n), false),
+                    Format::Other => (n.to_string(), true),
+                    Format::Bullet | Format::None => continue,
+                }
+            } else {
+                (c.to_string(), false)
+            };
+            if out.len() + piece.len() > MAX_MARKER {
                 break;
             }
-            let placeholder = if c == '%' { chars.peek().and_then(|d| d.to_digit(10)).filter(|d| *d > 0) } else { None };
-            let Some(digit) = placeholder else {
-                out.push(c);
-                continue;
-            };
-            chars.next();
-            let of = digit as usize - 1;
-            // A level's marker holds its own number and those of the levels before it.
-            let Some(l) = (if of == index { Some(level) } else { self.level(num, of) }).filter(|_| of <= index) else { continue };
-            let n = if of == index { number } else { counts.get(of).copied().flatten().unwrap_or_else(|| self.start(num, of)) };
-            match l.format {
-                Format::Number(_) | Format::Other if level.legal => out.push_str(&n.to_string()),
-                Format::Number(style) => out.push_str(&style.format(n)),
-                Format::Other => {
-                    out.push_str(&n.to_string());
-                    other = true;
-                }
-                Format::Bullet | Format::None => {}
-            }
+            out.push_str(&piece);
+            other |= in_arabic;
         }
         (out, other)
     }
 }
 
+/// The symbol font that `font` names. Wingdings 2 and 3 are both "Wingdings 2": [`bullet`] knows no
+/// code of either.
+pub(super) fn symbol_font(font: &str) -> Option<&'static str> {
+    Some(match font.to_ascii_lowercase().as_str() {
+        "symbol" | "symbolmt" | "symbol mt" => "Symbol",
+        "wingdings" | "wingdings-regular" => "Wingdings",
+        "wingdings 2" | "wingdings2" | "wingdings 3" | "wingdings3" => "Wingdings 2",
+        "webdings" => "Webdings",
+        _ => return None,
+    })
+}
+
 /// The bullet of VectorCraft's lists that stands for the bullet character `text` in font `font`,
 /// and whether they are alike; None: the character is placed as it is. The characters of symbol
 /// fonts, whose codes are not what they draw (Symbol's and Wingdings' dots, circles and squares),
-/// are looked up by code, and the ones without a bullet of their own (arrows, check marks) are dots.
+/// are looked up by font and code, and the ones without a bullet of their own (arrows, check marks,
+/// Symbol's letters and card suits, Wingdings 2 and 3) are dots.
 fn bullet(text: &str, font: &str) -> Option<(Bullet, bool)> {
     let mut chars = text.chars();
     let (Some(c), None) = (chars.next(), chars.next()) else { return None };
-    let named = |name: &str| font.get(..name.len()).is_some_and(|f| f.eq_ignore_ascii_case(name));
     let private = ('\u{F000}'..='\u{F0FF}').contains(&c);
-    if private || (u32::from(c) < 0x100 && ["Symbol", "Wingdings", "Webdings"].into_iter().any(named)) {
-        return Some(match u32::from(c) & 0xFF {
-            0x2D => (Bullet::Dash, true),
-            0x6E | 0x6F | 0x71 | 0xA7 | 0xA8 => (Bullet::Square, true),
-            0xA1 => (Bullet::Circle, true),
-            0x6C | 0x9E | 0x9F | 0xB7 => (Bullet::Dot, true),
-            _ => (Bullet::Dot, false),
-        });
+    let family = symbol_font(font);
+    if private || (u32::from(c) < 0x100 && family.is_some()) {
+        // A code whose symbol font isn't named is Symbol's dot or dash, or one of Wingdings'.
+        let bullet = match (family, u32::from(c) & 0xFF) {
+            (Some("Symbol") | None, 0xB7) => Some(Bullet::Dot),
+            (Some("Symbol") | None, 0x2D) => Some(Bullet::Dash),
+            (Some("Wingdings") | None, 0x6E | 0x6F | 0x71 | 0xA7 | 0xA8) => Some(Bullet::Square),
+            (Some("Wingdings") | None, 0xA1) => Some(Bullet::Circle),
+            (Some("Wingdings") | None, 0x6C | 0x9E | 0x9F) | (Some("Webdings"), 0x6E) => Some(Bullet::Dot),
+            _ => None,
+        };
+        return Some(bullet.map_or((Bullet::Dot, false), |b| (b, true)));
     }
     let bullet = match c {
         '\u{2022}' | '\u{25CF}' | '\u{B7}' => Bullet::Dot,
         '\u{25E6}' | '\u{25CB}' => Bullet::Circle,
         // Word's second-level bullet.
-        'o' if named("Courier New") => Bullet::Circle,
+        'o' if font.get(.."Courier New".len()).is_some_and(|f| f.eq_ignore_ascii_case("Courier New")) => Bullet::Circle,
         '\u{25AA}' | '\u{25A0}' => Bullet::Square,
         '-' | '\u{2013}' | '\u{2014}' => Bullet::Dash,
         _ => return None,
@@ -451,10 +476,10 @@ mod tests {
             "%2".repeat(1000)
         ));
         assert_eq!(r.lists.definitions[0].levels.len(), 2);
-        assert_eq!(r.lists.marker(0, 0, &[]).unwrap().text, "é".repeat(MAX_MARKER / 2));
+        assert_eq!(r.lists.marker(0, 0, None, &[]).unwrap().text, "é".repeat(MAX_MARKER / 2));
         let letters = NumberStyle::UpperLetters.format(3999);
-        assert_eq!(r.lists.marker(0, 1, &[]).unwrap().text, letters.repeat(MAX_MARKER.div_ceil(letters.len())));
-        assert!(r.lists.marker(0, 9, &[]).is_none());
+        assert_eq!(r.lists.marker(0, 1, None, &[]).unwrap().text, letters.repeat(MAX_MARKER / letters.len()), "only whole numbers that fit");
+        assert!(r.lists.marker(0, 9, None, &[]).is_none());
     }
 
     #[test]
@@ -466,6 +491,18 @@ mod tests {
             ("\u{A7}", "Wingdings", Some((Bullet::Square, true))),
             ("\u{F0D8}", "Wingdings", Some((Bullet::Dot, false))),
             ("n", "Wingdings", Some((Bullet::Square, true))),
+            ("\u{F0A1}", "Wingdings", Some((Bullet::Circle, true))),
+            ("\u{F0A7}", "Calibri", Some((Bullet::Square, true))),
+            // A clock face, a club, a diamond, a Greek letter, a triangle and a disk.
+            ("\u{F0B7}", "Wingdings", Some((Bullet::Dot, false))),
+            ("\u{F0A7}", "Symbol", Some((Bullet::Dot, false))),
+            ("\u{F0A8}", "Symbol", Some((Bullet::Dot, false))),
+            ("l", "Symbol", Some((Bullet::Dot, false))),
+            ("\u{F071}", "Wingdings 3", Some((Bullet::Dot, false))),
+            ("n", "Webdings", Some((Bullet::Dot, true))),
+            ("*", "Symbola", None),
+            ("-", "Symbol", Some((Bullet::Dash, true))),
+            ("\u{F0B7}", "", Some((Bullet::Dot, true))),
             ("-", "Calibri", Some((Bullet::Dash, true))),
             ("\u{25CB}", "", Some((Bullet::Circle, true))),
             ("o", "Arial", None),

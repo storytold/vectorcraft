@@ -17194,15 +17194,17 @@ are separated by tabs and each row is a paragraph. A paragraph in a list, or in 
 list level's indents and its number. Numbers written with a period after them in Arabic digits, letters, roman numerals
 or two or three digits, and bullets that are a dot, circle, square or dash, place as a list (`list`, with its `start`
 where the list would count to another number); every other marker, such as `1)` or `2.1`, places as text at the start of
-the paragraph, and so do all markers inside a table, where a list doesn't indent its row. A space follows a marker placed
-as text in a table or in a right-aligned or right-to-left paragraph. A right-aligned marker followed by a tab, as a third
-level's often is, starts at least 18 pt before the text. A paragraph with a marker and no `w:bidi` is left to right. Two changes are named
-in `warnings`: a number in any other format is written in Arabic digits, and a symbol font's bullet with no list bullet
-like it is a dot. A paragraph whose mark is hidden or deleted goes on in the next one. Hidden and deleted text, field
-instructions, pictures, text boxes, headers, footers and notes are left out. A package with more than 10,000 files, a
-part that unpacks to more than 16 MiB or nests elements more than 256 deep, and a document with more than 4 MiB of text or 100,000
-paragraphs or runs are refused. List definitions past 16 MiB of them are ignored.
-`file.place` answers `format: "docx"`.
+the paragraph, and so do all markers inside a table, where a list doesn't indent its row. A marker placed as text keeps
+the formatting its list level gives the number; a list draws its marker in the formatting of the paragraph's first
+character. A tab after a marker placed as text is a space in a table and in a right-aligned or right-to-left paragraph.
+The marker of a paragraph that starts with a line break is on the first line with text. A right-aligned marker followed
+by a tab, as a third level's often is, starts at least 18 pt before the text. A paragraph with a marker and no `w:bidi`
+is left to right. Two changes are named in `warnings`: a number in any other format is written in Arabic digits, and a
+symbol font's bullet with no list bullet like it is a dot. A paragraph whose mark is hidden or deleted goes on in the
+next one. Hidden and deleted text, field instructions, pictures, text boxes, headers, footers and notes are left out. A
+package with more than 10,000 files, a part that unpacks to more than 16 MiB or nests elements more than 256 deep, and a
+document with more than 4 MiB of text or 100,000 paragraphs or runs are refused. List definitions past 16 MiB of them
+are ignored, and a marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default

@@ -768,6 +768,35 @@ fn docx_list_markers_the_lists_have_no_like_of_place_with_warnings() {
 }
 
 #[test]
+fn docx_symbol_bullets_are_read_in_the_font_of_their_level_or_paragraph_mark() {
+    let symbol = r#"<w:rPr><w:rFonts w:ascii="Symbol"/></w:rPr>"#;
+    let numbering = list_definition(1, &[lvl(0, "bullet", "\u{F0A7}", ""), lvl(1, "bullet", "\u{F0A7}", symbol)].concat());
+    let wingdings = r#"<w:rPr><w:rFonts w:ascii="Wingdings"/></w:rPr>"#;
+    let (square, club) = (list_para(1, 0, wingdings, &word_run("square")), list_para(1, 1, wingdings, &word_run("club")));
+    let (t, warnings) = placed_lists(&square, "", &numbering);
+    assert_eq!(list_markers(&t), [Some("\u{25AA}".to_string())], "a level without a font has the paragraph mark's");
+    assert!(!warnings.to_string().contains("dots"), "{warnings}");
+    let (t, warnings) = placed_lists(&club, "", &numbering);
+    assert_eq!(list_markers(&t), [Some("\u{2022}".to_string())]);
+    assert!(warnings.to_string().contains("dots"), "{warnings}");
+    let (t, _) = placed_lists(&format!("<w:tbl><w:tr><w:tc>{square}</w:tc></w:tr></w:tbl>"), "", &numbering);
+    assert_eq!(t.plain_text(), "\u{25AA} square");
+    assert_eq!(t.runs.len(), 1, "the bullet placed as text is in the text's font, not the symbol font of the paragraph mark");
+
+    // A check mark isn't at a symbol font's codes, also when the font is the paragraph style's or
+    // the level's, and a space draws nothing in one.
+    let levels = [lvl(0, "bullet", "\u{2713}", ""), lvl(1, "bullet", "\u{2713}", symbol), lvl(2, "bullet", " ", "")].concat();
+    let style = format!(r#"<w:style w:type="paragraph" w:styleId="W">{wingdings}</w:style>"#);
+    let calibri = r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr><w:t>text</w:t></w:r>"#;
+    let body: String = (0..3).map(|level| list_para(1, level, r#"<w:pStyle w:val="W"/>"#, calibri)).collect();
+    let (t, warnings) = placed_lists(&body, &style, &list_definition(1, &levels));
+    assert_eq!(t.plain_text(), "\u{2713}\ttext\n\u{2713}\ttext\ntext");
+    let marked: Vec<_> = t.runs.iter().filter(|r| r.text.contains('\u{2713}')).map(|r| r.style.font_family.as_str()).collect();
+    assert!(!marked.is_empty() && !marked.contains(&"Wingdings") && !marked.contains(&"Symbol"), "{marked:?}");
+    assert!(!warnings.to_string().contains("dots"), "{warnings}");
+}
+
+#[test]
 fn docx_styles_put_paragraphs_in_lists() {
     let indent = r#"<w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr>"#;
     let numbering = [

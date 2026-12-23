@@ -740,7 +740,8 @@ impl Reader {
     /// placed yet, before its first character (`empty`: at the end of a paragraph without text). A
     /// marker that would be text in the middle of a line, after a hidden paragraph mark, is left out.
     fn marker(&mut self, empty: bool) {
-        let Some(m) = self.numbered.take().and_then(|(num, level)| self.lists.marker(num, level, &self.fonts)) else { return };
+        let Some((num, level)) = self.numbered.take() else { return };
+        let Some(m) = self.lists.marker(num, level, self.mark.font, &self.fonts) else { return };
         let in_table = self.tables > 0;
         self.marked = true;
         if m.text.is_empty() {
@@ -779,6 +780,10 @@ impl Reader {
             }
         }
         let mut chars = self.mark;
+        if m.not_in_mark_font {
+            let symbol = |i: &usize| self.fonts.get(*i).is_some_and(|f| lists::symbol_font(f).is_some());
+            chars.font = self.base.font.filter(|i| !symbol(i));
+        }
         chars.apply(&m.run, false);
         // The marker isn't underlined or hidden like the paragraph's mark.
         (chars.underline, chars.hidden) = (m.run.underline.unwrap_or_default(), false);

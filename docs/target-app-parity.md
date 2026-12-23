@@ -1143,7 +1143,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - Save As for older `.ai` versions: the versions between 7 and the current form, apart from 14;
 
-- Word import leaves out list numbers, pictures and text boxes, and `.doc` also leaves out headers, footers, notes and comments;
+- Word import leaves out pictures, text boxes, headers, footers, notes and comments, and `.doc` also leaves out list numbers;
 
 - Multichannel PSD files are refused, and EPS CIDFonts that the file neither carries nor sets over a predefined CMap are not drawn
 
