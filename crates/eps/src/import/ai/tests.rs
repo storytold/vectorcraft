@@ -3762,6 +3762,19 @@ fn an_image_mask_ending_with_f_takes_the_fill_an_earlier_path_left() {
     assert!(matches!(image_colorize(&doc), Some(Paint::Solid { swatch: Some(s), .. }) if s == "White"), "{:?}", image_colorize(&doc));
 }
 
+/// The name written after an image mask's `F` is the image's, as one after another image's `N` is,
+/// and a later `N` that paints no path leaves the mask its color.
+#[test]
+fn an_image_mask_ending_with_f_takes_the_name_after_it() {
+    // GUARDS: the `F` ended the image, so the name after it was lost.
+    let text = String::from_utf8(masked_gray("0 0 0 0 (White) 0 x\n", 1, 1, 4, b"60")).unwrap();
+    let name = "%AI5_EndRaster\r\nF\r\n%_/ArtDictionary :\r\n%_/XMLUID : (Texture) ; (AI10_ArtUID) ,\r\n%_;\r\nN\r\n";
+    let text = text.replacen("%AI5_EndRaster\r\nF\r\n", name, 1);
+    let doc = read(text.as_bytes()).unwrap().doc;
+    assert_eq!(art(&doc)[0].name.as_deref(), Some("Texture"));
+    assert!(matches!(image_colorize(&doc), Some(Paint::Solid { swatch: Some(s), .. }) if s == "White"), "{:?}", image_colorize(&doc));
+}
+
 /// An image mask that ends with `N` is one Illustrator didn't colorize: its pixels paint black,
 /// whatever fill an earlier path left, and it stays an image mask a fill can colorize.
 #[test]
@@ -6596,6 +6609,9 @@ fn legacy_manual_pair_kerning_is_kept() {
     // Inside a run, the character before it takes the value alone.
     let runs = legacy_kerning(&point_type("(WAVE) Tx\n0 50 Tk", "S"));
     assert_eq!(runs, [(s("WAV"), None, 0.0), (s("E"), Some(50.0), 0.0), (s("S"), None, 0.0)]);
+    // A kanji and its variation selector take the kerning together.
+    let art = point_type("(\\223\\372\\214\\256) Tx\n0 50 Tk", "A").replace("/_Helvetica", "/Test-W3-83pv-RKSJ-H");
+    assert_eq!(legacy_kerning(&art), [(s("日"), None, 0.0), (s("鍵\u{e0100}"), Some(50.0), 0.0), (s("A"), None, 0.0)]);
     // `autoKern` 1 gives the pair the automatic kerning, whatever its value.
     let runs = legacy_kerning(&point_type("0 TA\n(AV) Tx\n1 -50 Tk", "A"));
     assert_eq!(runs, [(s("A"), Some(0.0), 0.0), (s("V"), None, 0.0), (s("A"), Some(0.0), 0.0)]);
@@ -8274,6 +8290,67 @@ fn non_native_art_is_drawn_from_its_pdf_fitted_to_its_bounds() {
     // Its ids are this document's.
     assert_ne!(group.id, paths[0].id);
     assert_ne!(paths[0].id, paths[1].id);
+}
+
+/// Art that loses or may lose mixed inks is noted: a placed PDF imported with a note on them or
+/// holding a gradient that mixes a spot ink with another ink, a gradient mesh that mixes a spot
+/// ink with another ink, in a layer, a pattern, a symbol or the art of a brush that is kept, and a
+/// placed file that shows only its preview.
+#[test]
+fn art_that_loses_its_mixed_inks_is_noted() {
+    use vectorcraft_testkit::pdf::{PdfPage, first_extra, pdf_with};
+
+    let foreign_pdf = |inks: &str, resources: &str, content: &str| {
+        let space = format!("[/DeviceN [{inks}] /DeviceCMYK {} 0 R]", first_extra(1));
+        let page = PdfPage { resources: resources.replace("SPACE", &space), ..PdfPage::new(10.0, 10.0, content) };
+        let function = "<< /FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1 0 1] /Length 7 >>\nstream\n{ 0 0 }\nendstream";
+        pdf_with(&[page], &[function], None)
+    };
+    let foreign = |pdf: &[u8]| {
+        let data = ascii85_comment_lines(pdf);
+        layer(&format!("/ForeignObject :\n1 /Version ,\n1 0 0 1 0 0  /RTransform ,\n10 20  /Origin ,\n1 2 5 8  /Bounds ,\n/Data ,\n{data};\n"))
+    };
+    let solid = |tints: &str| foreign(&foreign_pdf("/Harbor /Berry", "/ColorSpace << /CS0 SPACE >>", &format!("/CS0 cs {tints} scn 1 2 4 6 re f")));
+    // A gradient the PDF import keeps both inks of, without a note: its stops link to them until
+    // the art is placed.
+    let gradient = |inks: &str, from: &str, to: &str| {
+        let ramp = format!("<< /FunctionType 2 /Domain [0 1] /C0 [{from}] /C1 [{to}] /N 1 >>");
+        let shading = format!("/Shading << /Sh0 << /ShadingType 2 /ColorSpace SPACE /Coords [1 0 5 0] /Function {ramp} /Extend [true true] >> >>");
+        let pdf = foreign_pdf(inks, &shading, "q 1 2 4 6 re W n /Sh0 sh Q");
+        let r = vectorcraft_pdf::import_with_report(&pdf, &vectorcraft_pdf::ImportOptions::default()).unwrap();
+        assert!(!r.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)), "{inks} {from} to {to}: {:?}", r.warnings);
+        foreign(&pdf)
+    };
+    let mesh = |other: &str| {
+        let corners: String =
+            [(0, 0), (0, 40), (40, 40), (40, 0)].iter().map(|(x, y)| format!("%_[{other} 0.5 1 {x} {y} {x} {y} 1 {x} {y} 1] /N X#\n")).collect();
+        let inks = "[1 0 0 0 /DeviceCMYK (Harbor) /Separation] [0 1 0 0 /DeviceCMYK (Berry) /Separation] 2 /NChannel";
+        format!("/Mesh X!\n%_[{inks}] /CS X#\n%_[0 0] /P X#\n{corners}%_0 /E X#\n/End X!\n")
+    };
+    let pattern = |art: &str| format!("%AI3_BeginPattern: (Tile)\n(Tile) 0 0 40 40\n%_0 A\n%_0 Xw\n%_0 Ae\n{art}E\n%AI3_EndPattern\n{}", layer(""));
+    let symbol = |art: &str| format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(&symbol("Patch", art, 5)), layer(""));
+    let brush = |art: &str, kept: bool| {
+        let object = if kept { plugin_object(ART_BRUSH, "Ribbon", RIBBON) } else { String::new() };
+        format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{art}%AI8_EndBrushPattern\n{object}{}", layer(""))
+    };
+    for (what, body, other) in [
+        ("a placed PDF", solid("0.5 1"), solid("0 1")),
+        ("a placed PDF's gradient between inks", gradient("/Harbor /Berry", "1 0", "0 1"), gradient("/Harbor /Berry", "0 0", "0 1")),
+        ("a placed PDF's gradient over a plate", gradient("/Cyan /Harbor", "0.3 0.5", "0.3 1"), gradient("/Cyan /Harbor", "0 0.5", "0 1")),
+        ("a mesh", layer(&mesh("0.5")), layer(&mesh("0"))),
+        ("a pattern's mesh", pattern(&mesh("0.5")), pattern(&mesh("0"))),
+        ("a symbol's mesh", symbol(&mesh("0.5")), symbol(&mesh("0"))),
+        ("a brush's mesh", brush(&mesh("0.5"), true), brush(&mesh("0.5"), false)),
+    ] {
+        let r = read_ok(&body);
+        assert!(r.mixed_inks, "{what}: {:?} {:?}", r.warnings, r.doc);
+        assert!(!read_ok(&other).mixed_inks, "{what}");
+    }
+    let preview = [&b"2 1 12 32 17 "[..], &[255, 255, 0, 0, 128, 0, 64, 0, 9, 9, 9, 9]].concat();
+    let r = read(&placed(true, "[5 0 0 -5 0 200]", "/pics/shape.eps", Some(&preview), "")).unwrap();
+    assert!(r.mixed_inks, "a placed file showing its preview: {:?}", r.warnings);
+    let (_, _, _, r) = one_placed(&placed_eps_file(&red_eps(80, 50, "\n")));
+    assert!(!r.mixed_inks, "a placed EPS with included bytes: {:?}", r.warnings);
 }
 
 /// The usual placement, `/RTransform` `1 0 0 -1 …`, doesn't mirror (with the origin's flip its
@@ -10586,6 +10663,21 @@ fn a_styled_object_inside_a_drawn_look_survives_it() {
     assert_eq!(fill(&inner[0]).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
     let shadow = &inner[0].appearance.effects[0];
     assert_eq!((shadow.id.as_str(), shadow.params["x"].as_f64(), shadow.params["y"].as_f64()), ("stylize.dropShadow", Some(3.0), Some(4.0)));
+}
+
+#[test]
+fn a_styled_compound_path_inside_a_drawn_look_keeps_its_subpaths() {
+    // GUARDS: the compound path survived the enclosing look's strip, but its subpaths, also read on
+    // `%_` lines, were removed.
+    let ring = format!("*u\n{}f\n{}f\n*U\n", rect_path(0.0, 0.0, 10.0, 10.0), rect_path(3.0, 3.0, 7.0, 7.0));
+    let hidden_ring = ring.trim_end().replace('\n', "\n%_");
+    let art_ = format!("0 Ae\nu\n0 Ae\nu\n{RED}{ring}U\n%_{hidden_ring}\n1 (Blue) XW\nU\n%_0 Ae\n%_u\n%_{hidden_ring}\n%_U\n1 (Outer) XW\n");
+    let r = read_ok(&format!("{ART_STYLES}{}", layer(&art_)));
+    let a = art(&r.doc);
+    let [look] = a.as_slice() else { panic!("one drawn look: {a:#?}") };
+    let [object] = look.children().unwrap().as_slice() else { panic!("the styled object alone: {look:#?}") };
+    assert!(matches!(&object.kind, NodeKind::Compound { children, .. } if children.len() == 2), "{object:#?}");
+    assert_eq!(fill(object).color(), Some(Color::rgb(0.0, 0.0, 1.0)));
 }
 
 /// An object whose style's Drop Shadow has Darkness (`csrc` 1, `dark` 50) comes in as itself with

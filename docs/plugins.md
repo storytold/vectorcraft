@@ -71,9 +71,9 @@ removed elsewhere while they loaded are not listed.
 same permission and budget checks. A folder file's row in the folder report then moves to `loaded`, or keeps its new
 error. Each row of the reply says whether this retry installed the file. Under automation read roots, a file outside
 them is not read again and stays listed, and its row says why, naming the file and its folder by their names.
-On Linux, Android, Apple platforms and Windows a file is checked again by its real path once it is open, so a link put
-in its place is not read where it leads outside them. `plugin.list` then lists a file of the `Plug-ins` folder with a
-reason that names no path. On other systems, such as FreeBSD, only the file's path is checked, before it is opened.
+A file is checked again by its real path once it is open, so a link put in its place is not read where it leads outside
+them. `plugin.list` then lists a file of the `Plug-ins` folder with a reason that names no path. FreeBSD does not give
+the path of an open file, so there the path is looked up again and must lead to the open file, or the file is not read.
 Installing or removing a plug-in whose module is stored in a file that didn't load, or a later load that installs it,
 takes that file off the list. In Safe Mode `plugin.retry` returns an error. Object › Plug-ins › Plug-ins That Didn't
 Load… lists the files by name with why, and its Retry All loads them again under the read roots the list opened
@@ -127,7 +127,7 @@ Plug-ins**; live effects under **Effect › Plug-ins** and in the Appearance pan
 parameters gets a dialog generated from its schema (numbers, whole numbers, checkboxes, dropdowns, text, lists
 of numbers and colors, labelled, explained and sorted into sections as its manifest says) with a live preview; without
 parameters it runs at once. A filter's dialog opens with the parameters that filter last ran with in the session,
-else with its defaults. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
+else with its defaults; a [script's](#object-filters-in-scripts) runs don't change them. Object › Plug-ins starts with **Apply Last Filter** (`plugin.applyLastFilter`), which runs
 the filter that last ran again with the same parameters on the selection, without its dialog, as one undo step, and
 **Last Filter…** (`plugin.lastFilter`), which opens that filter's dialog with those parameters and runs on the current selection.
 Switching to a different document closes the dialog.
@@ -135,7 +135,8 @@ Once a filter has run they read **Apply** followed by the filter's name and the 
 ellipsis. A run counts once it succeeds: from its menu item, its dialog's OK, a shortcut, `plugin.run` or a
 `command.batch` step (each such step in the order the batch ran them, so the last one runs again), an Action Batch (`action.batch`) step once a file or data set
 ran it, and a background run once its
-result is applied. A preview, Cancel, a failed or canceled run, a plug-in's own commands and live effects don't count,
+result is applied. A preview, Cancel, a failed or canceled run, a filter that a
+[script](#object-filters-in-scripts) ran, a plug-in's own commands and live effects don't count,
 and neither does a batch step whose filter the batch installed when a later step of the batch installs or removes
 that same plug-in, or reloads plug-ins. Both items are grayed out with no document open, before any filter ran, and once the filter that
 ran last was removed, installed again (the same module too) or no longer takes those parameters as they are;
@@ -304,7 +305,8 @@ the web build installs from bytes). On the desktop, Browse… beside the field p
 picked or typed folder whose contents can't be listed, and `prefs.set` refuses such a folder too. A folder load reads at
 most 1,000 `.wasm` files, the first ones by file name (VectorCraft's own limit); its report counts the files left out
 (`leftOut`). An entry that is not a regular file, such as a subfolder or a named pipe with a `.wasm` name, is listed in
-the report and skipped, and the load does not wait on a named pipe.
+the report and skipped, and the load does not wait on a named pipe. When an automation client confined to folders set the
+preference, a file that is a link out of the folder is refused, in later sessions too.
 
 **Loading.** On the desktop, the plug-ins in the `Plug-ins` folder and the Additional Plug-ins Folder load on up to four
 worker threads and install in file-name order, whatever order their loads finish in; at most eight loaded modules wait
@@ -328,6 +330,24 @@ module at a time.
 Plug-ins are installed **per process**, not per document. Documents store a live effect as an ordinary effect record
 (`{"id": "plugin.<id>", "params": {…}}`): while the plug-in is installed it is drawn, exported and expanded; without it
 the object is drawn as if the effect weren't there, and the record is kept for when the plug-in comes back.
+
+### Object filters in scripts
+
+A script runs an installed object filter with `vc.run`, as in
+`vc.run('plugin.run', {id: 'org.vectorcraft.example.desaturate', params: {amount: 50}})`, and an action that
+`app.doScript` plays may hold a `plugin.run` step. `plugin.run` takes the parameters and returns the result that it
+does outside a script. These are VectorCraft's own rules:
+
+- The filter's changes, the edits of the commands it calls included, belong to the script run's one undo step. A run
+  of the filter that fails puts its own changes back and throws an error the script can catch. An error that ends the
+  script puts back everything the run changed in the documents.
+- The filter does what its granted permissions allow and nothing more. A script can't install, approve, turn on or
+  off, or remove a plug-in, and it can't run the other `plugin.*` commands, a plug-in's own commands
+  (`plugin.<plug-in id>.<command id>`) included.
+- [Settings and cache](#settings-and-cache) that the filter wrote stay written when the script fails or its step is
+  undone, as they do when a `plugin.run` outside a script is undone.
+- A filter that a script ran doesn't count for **Apply Last Filter** and **Last Filter…**, which keep the filter they
+  had, and the filter's own dialog doesn't open with the parameters the script gave.
 
 ### Panels
 
@@ -516,7 +536,8 @@ how much there is only once the run has ended.
   changed meanwhile: then nothing changes, and the status bar says to run it again. On the web it runs in a worker of
   its own, under the same instruction budget and 300 s limit ([The web build](#the-web-build)).
 - `plugin.run` itself runs a heavy filter where it is called, as it runs any filter: an MCP client waits for it, and
-  its `notifications/cancelled` stops it.
+  its `notifications/cancelled` stops it. A script waits for it too: the app draws no frame and
+  the script can't be stopped in it until the filter ends.
 
 ### The web build
 
@@ -1949,5 +1970,3 @@ per change of their input, parameters or paints (results are cached), not per fr
   paints itself, and placed importer files that stay linked to their source file.
 - Filters that add or delete type, images or symbol instances or change their pixels and other fields (a filter at
   `api` 3 changes [some of their fields](#writing-type-images-and-symbols)).
-- Scripts can't run object filters (`plugin.*` commands are refused there), so a script doesn't change what Apply
-  Last Filter runs.

@@ -689,6 +689,10 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
         let symbols = d.symbol_boxes();
         let boxes: Vec<Option<Rect>> = targets.iter().map(|id| d.node(*id).and_then(|n| n.geometric_bounds_with(&symbols))).collect();
         let own: Vec<Option<Rect>> = targets.iter().map(|id| own_box(d, *id, &symbols)).collect();
+        // Where blends draw the objects whose pattern tiles alone move, found before any paint changes.
+        let tiles_only = !objects && sc.patterns;
+        let drawn: HashMap<NodeId, Affine> =
+            if tiles_only { drawn_transforms(d, targets.iter().copied()).into_iter().collect() } else { HashMap::new() };
         let mut moves = vec![];
         for ((id, b), own) in targets.iter().zip(boxes).zip(own) {
             let Some(b) = b else { continue };
@@ -726,11 +730,10 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
             let scale = Affine::rotate(-k_rot.to_radians()) * refl * Affine::scale_non_uniform(k_sh.unwrap_or(1.0), k_sv.unwrap_or(1.0));
             let (shift, turn) = (Affine::translate((k_mh, k_mv)), about(o, frame.conjugate(scale)));
             let mut m = shift * turn;
-            if !objects && sc.patterns {
+            if tiles_only {
                 // On the canvas the pattern tiles turn and scale about the reference point
                 // where a blend draws the object.
-                let drawn = vectorcraft_doc::hit::drawn_transform(d, *id);
-                if drawn != Affine::IDENTITY {
+                if let Some(&drawn) = drawn.get(id) {
                     m = shift * drawn * turn * drawn.inverse();
                 }
                 moves.push((*id, m));
