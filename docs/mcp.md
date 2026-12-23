@@ -25693,8 +25693,10 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
   pixels, every pixel would be hidden, or the image is grayscale and colorized with a process color and the mask would
   hide some of its pixels), the mask keeps its settings and hides nothing.
 - After a recolor (Edit Colors, Recolor Artwork) the image shows its new colors, the pixels the mask hides stay hidden,
-  and no others are hidden. The mask's `colors` are recolored too, for when the mask is made again later: each takes its
-  own new color, or the most common new color of the pixels it hid when that color matches more of them. An image with
+  and no others are hidden. The mask's `colors` are recolored too, for when the mask is made again later (the new
+  pixels can then match differently). When some hidden pixels match none of them, common new colors of those pixels are
+  added, up to 16 colors in all. A color that also matches shown pixels is used only when the mask made with it is nearer
+  to what is hidden now, and a color that matches only shown pixels is left out unless it is the only one. An image with
   hidden pixels stays RGB when the new colors are CMYK, because a CMYK image can't be masked. A mask on a CMYK image,
   which hides nothing, is made again when a recolor makes the image RGB.
 - The command refuses, and changes nothing, when an object in `ids` is not an image, an image is CMYK, a linked image

@@ -583,39 +583,44 @@ pub(crate) fn levels(w: usize, h: usize, px: &dyn Fn(usize) -> [u16; 4], setting
         })
         .collect();
     if settings.contiguous {
-        // Out from the edges, through clear pixels and pixels that lose some alpha; the pixels it
-        // doesn't reach are kept.
-        let reaches = |out: &[u8], i: usize| out.get(i).is_some_and(|l| *l < 255) || px(i)[3] == 0;
-        let mut seen = vec![false; n];
-        let mut stack: Vec<u32> = vec![];
-        for i in border(w, h).filter(|&i| reaches(&out, i)) {
-            if let (Some(s), Ok(at)) = (seen.get_mut(i), u32::try_from(i)) {
+        keep_unreached(w, h, px, &mut out);
+    }
+    out
+}
+
+/// Sets the levels `out` of the pixels that no edge of the image reaches to 255 (kept): the search
+/// goes out from the edges through clear pixels and pixels that lose some alpha. `w`, `h` and `px`
+/// are as in [`levels`].
+fn keep_unreached(w: usize, h: usize, px: &dyn Fn(usize) -> [u16; 4], out: &mut [u8]) {
+    let reaches = |out: &[u8], i: usize| out.get(i).is_some_and(|l| *l < 255) || px(i)[3] == 0;
+    let mut seen = vec![false; out.len()];
+    let mut stack: Vec<u32> = vec![];
+    for i in border(w, h).filter(|&i| reaches(out, i)) {
+        if let (Some(s), Ok(at)) = (seen.get_mut(i), u32::try_from(i)) {
+            *s = true;
+            stack.push(at);
+        }
+    }
+    while let Some(at) = stack.pop() {
+        let i = at as usize;
+        let (x, y) = (i % w, i / w);
+        let next = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)];
+        for j in next.into_iter().flatten() {
+            if let Some(s) = seen.get_mut(j)
+                && !*s
+                && reaches(out, j)
+                && let Ok(at) = u32::try_from(j)
+            {
                 *s = true;
                 stack.push(at);
             }
         }
-        while let Some(at) = stack.pop() {
-            let i = at as usize;
-            let (x, y) = (i % w, i / w);
-            let next = [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)];
-            for j in next.into_iter().flatten() {
-                if let Some(s) = seen.get_mut(j)
-                    && !*s
-                    && reaches(&out, j)
-                    && let Ok(at) = u32::try_from(j)
-                {
-                    *s = true;
-                    stack.push(at);
-                }
-            }
-        }
-        for (l, s) in out.iter_mut().zip(&seen) {
-            if !*s {
-                *l = 255;
-            }
+    }
+    for (l, s) in out.iter_mut().zip(&seen) {
+        if !*s {
+            *l = 255;
         }
     }
-    out
 }
 
 /// The level of a pixel of color `c`: 0 within the tolerance of the nearest of `refs`, 255 from

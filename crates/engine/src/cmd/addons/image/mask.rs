@@ -329,37 +329,41 @@ pub(crate) fn hides_its_colors(m: &ColorMask) -> bool {
 /// Color mask `m` for an image recolored pixel by pixel: `own` are the image's pixels, `shown` the
 /// masked ones and `new` the recolored ones. Gives the new masked pixels, `new` with as much of each
 /// pixel hidden as `shown` hides of `own`, and the mask's colors. When the mask hides the colors it
-/// lists, each is recolored on its own by `recolor` (given the colors, the image's ICC profile and
-/// whether it is gray), unless the most common new color of the pixels it hid matches more of them
-/// (a recolor can change a pixel's color and leave a slightly different key color alone).
-/// `None` when an image can't be read or no pixel would be left.
+/// lists, `recolor` recolors them (given the colors, the image's ICC profile and whether it is
+/// gray), and [`covering`] makes them suit the new pixels: a recolor can change a pixel's color and
+/// leave a slightly different key color alone. An image whose file has an EXIF orientation hides
+/// what the mask's settings hide of `own`: its `shown` can come from a version that turned the
+/// pixels. `None` when an image can't be read, or no pixel would be left.
 pub(crate) fn recolored(m: &ColorMask, recolor: &RecolorColors<'_>, [own, shown, new]: [&ImageBlob; 3]) -> Option<(Vec<[u8; 3]>, ImageBlob)> {
     let read = |blob: &ImageBlob| decode(blob, None, COLOR_MASK).ok();
     let (old, old_gray, old_icc) = read(own)?;
     let (w, h) = old.dimensions();
-    let levels: Vec<u8> = {
-        let shown = read(shown)?.0;
-        if shown.dimensions() != (w, h) {
-            return None;
+    let settings = Settings::of(m);
+    let levels: Vec<u8> = match &settings {
+        Some(settings) if vectorcraft_doc::cmyk::exif_orientation(&own.bytes).is_some() => {
+            super::levels(w as usize, h as usize, &|i| old.rgba16(i), settings)
         }
-        let level = |i: usize| match (u32::from(old.rgba16(i)[3]), u32::from(shown.rgba16(i)[3])) {
-            (0, _) => 255,
-            (a, s) => ((s * 255 + a / 2) / a).min(255) as u8,
-        };
-        (0..w as usize * h as usize).map(level).collect()
+        _ => {
+            let shown = read(shown)?.0;
+            if shown.dimensions() != (w, h) {
+                return None;
+            }
+            let level = |i: usize| match (u32::from(old.rgba16(i)[3]), u32::from(shown.rgba16(i)[3])) {
+                (0, _) => 255,
+                (a, s) => ((s * 255 + a / 2) / a).min(255) as u8,
+            };
+            (0..w as usize * h as usize).map(level).collect()
+        }
     };
+    drop(old);
     let (px, gray, icc) = read(new)?;
     if px.dimensions() != (w, h) {
         return None;
     }
-    let colors = match Settings::of(m) {
-        Some(settings) if hides_its_colors(m) => {
-            let to = recolor(&m.colors, old_icc.as_deref(), old_gray);
-            matching(&settings, &m.colors, to, &old, &px, &levels)
-        }
+    let colors = match &settings {
+        Some(settings) if hides_its_colors(m) => covering(settings, recolor(&m.colors, old_icc.as_deref(), old_gray), &px, &levels),
         _ => m.colors.clone(),
     };
-    drop(old);
     let blob = match leveled(new, Arc::try_unwrap(px).unwrap_or_else(|px| Pixels::clone(&px)), gray, icc, &levels, COLOR_MASK).ok()? {
         Some(out) => out.blob,
         None => new.clone(),
@@ -367,48 +371,138 @@ pub(crate) fn recolored(m: &ColorMask, recolor: &RecolorColors<'_>, [own, shown,
     Some((colors, blob))
 }
 
-/// The new color of each of a mask's colors `from`, given `to` ([`recolored`]): `old` and `px` are
-/// the image's pixels before and after, and `levels` how much of each the mask shows. A hidden
-/// pixel counts for the color of `from` nearest to it.
-fn matching(settings: &Settings, from: &[[u8; 3]], to: Vec<[u8; 3]>, old: &Pixels, px: &Pixels, levels: &[u8]) -> Vec<[u8; 3]> {
-    let wide = |c: &[u8; 3]| c.map(|v| u16::from(v) * 257);
-    let from: Vec<[u16; 3]> = from.iter().map(wide).collect();
-    // The hidden pixels: the color of `from` each counts for, with its new color.
-    let hidden = || {
-        levels.iter().enumerate().filter(|(_, l)| **l == 0).filter_map(|(i, _)| {
-            let ([r, g, b, _], [nr, ng, nb, a]) = (old.rgba16(i), px.rgba16(i));
-            let gap = |c: &[u16; 3]| super::gap([r, g, b], *c, settings.measure);
-            let at = (0..from.len()).min_by(|&x, &y| gap(&from[x]).total_cmp(&gap(&from[y])))?;
-            (a > 0).then_some((at, [nr, ng, nb]))
-        })
+/// The colors of a mask after a recolor: `colors` are its colors recolored on their own, `px` the
+/// recolored pixels and `want` how much of each the mask shows ([`super::levels`]). The hidden
+/// pixels that no color matches without matching shown ones too give up to [`MAX_COLORS`] more
+/// ([`common_color`]). A color that matches only hidden pixels is used, one that matches both when
+/// the mask made with it is nearer `want` than without it, and one of `colors` that matches neither
+/// while there is room: at most [`MAX_COLORS`] in all, listed in the order of `colors` with the new
+/// ones last. `colors` stay as they are when none would be left.
+fn covering(settings: &Settings, colors: Vec<[u8; 3]>, px: &Pixels, want: &[u8]) -> Vec<[u8; 3]> {
+    let wide = |c: [u8; 3]| c.map(|v| u16::from(v) * 257);
+    let level = |key: [u8; 3], c: [u16; 3]| super::level(c, &[wide(key)], settings);
+    // How many mostly hidden pixels each of `keys` hides at least half of, and how many it hides
+    // more of than the mask does (a small part more aside, which a recolor gives soft edges),
+    // wherever they are.
+    let counts = |keys: &[[u8; 3]]| {
+        let mut out = vec![(0u64, 0u64); keys.len()];
+        for (i, &l) in want.iter().enumerate() {
+            let [r, g, b, a] = px.rgba16(i);
+            if a > 0 {
+                for (key, (hidden, shown)) in keys.iter().zip(&mut out) {
+                    let made = level(*key, [r, g, b]);
+                    if l.saturating_sub(made) > 32 {
+                        *shown += 1;
+                    } else if l < 128 && made < 128 {
+                        *hidden += 1;
+                    }
+                }
+            }
+        }
+        out
     };
-    let matches = |c: [u16; 3], key: &[u8; 3]| super::level(c, &[wide(key)], settings) == 0;
-    if hidden().all(|(at, c)| to.get(at).is_some_and(|key| matches(c, key))) {
-        return to;
-    }
-    // As `edge_color` groups colors: by 16 levels a channel, the largest group's average.
-    let mut groups: HashMap<(usize, [u16; 3]), (u64, [u64; 3])> = HashMap::new();
-    for (at, c) in hidden() {
-        let e = groups.entry((at, c.map(|v| v >> 12))).or_default();
-        e.0 += 1;
-        for (s, v) in e.1.iter_mut().zip(c) {
-            *s += u64::from(v);
+    let mut keys: Vec<[u8; 3]> = vec![];
+    for c in &colors {
+        if !keys.contains(c) {
+            keys.push(*c);
         }
     }
-    let common: Vec<Option<[u8; 3]>> = (0..from.len())
-        .map(|at| {
-            let (_, (n, sums)) = groups.iter().filter(|(k, _)| k.0 == at).max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.0.cmp(a.0)))?;
-            Some(sums.map(|s| ((s + n * 257 / 2) / (n * 257)) as u8))
-        })
-        .collect();
-    // How many of its pixels each color matches: recolored on its own, and as the common color.
-    let mut matched = vec![[0u64; 2]; from.len()];
-    for (at, c) in hidden() {
-        for (n, key) in matched[at].iter_mut().zip([to.get(at), common[at].as_ref()]) {
-            *n += u64::from(key.is_some_and(|key| matches(c, key)));
+    let listed = keys.len();
+    let mut found = counts(&keys);
+    // The colors of the hidden pixels to find more keys for. A recolored image has 8 bits a channel.
+    let mut left: HashMap<[u8; 3], u64> = HashMap::new();
+    for (i, _) in want.iter().enumerate().filter(|(_, l)| **l == 0) {
+        let [r, g, b, a] = px.rgba16(i);
+        if a > 0 {
+            *left.entry([r, g, b].map(|v| (v >> 8) as u8)).or_default() += 1;
         }
     }
-    to.into_iter().zip(common).zip(matched).map(|((own, common), [a, b])| common.filter(|_| b > a).unwrap_or(own)).collect()
+    // Each round takes colors that do not match each other. The pixels of one that matches shown
+    // pixels too are looked at again in the next, for a color near it that does not.
+    for _ in 0..3 {
+        left.retain(|c, _| !keys.iter().zip(&found).any(|(key, (_, shown))| key == c || (*shown == 0 && level(*key, wide(*c)) == 0)));
+        let (known, mut rest) = (keys.len(), left.clone());
+        while keys.len() < listed + MAX_COLORS
+            && let Some(key) = common_color(&rest)
+        {
+            keys.push(key);
+            rest.retain(|c, _| *c != key && level(key, wide(*c)) != 0);
+        }
+        if keys.len() == known {
+            break;
+        }
+        found.extend(counts(&keys[known..]));
+    }
+    // Those that match only hidden pixels, the most first.
+    let mut used: Vec<usize> = (0..keys.len()).filter(|&k| found[k].0 > 0 && found[k].1 == 0).collect();
+    used.sort_by_key(|&k| std::cmp::Reverse(found[k].0));
+    used.truncate(MAX_COLORS);
+    // Those that match both, the ones that match the most hidden pixels for the shown ones first.
+    let mut both: Vec<usize> = (0..keys.len()).filter(|&k| found[k].0 > 0 && found[k].1 > 0).collect();
+    both.sort_by_key(|&k| std::cmp::Reverse(i128::from(found[k].0) - i128::from(found[k].1)));
+    if !both.is_empty() {
+        // Each pixel's level with these keys (the nearest one's), before Contiguous.
+        let with = |mut made: Vec<u8>, k: usize| {
+            for (i, l) in made.iter_mut().enumerate() {
+                let [r, g, b, _] = px.rgba16(i);
+                *l = level(keys[k], [r, g, b]).min(*l);
+            }
+            made
+        };
+        // How far the mask made with these levels is from `want`.
+        let off = |mut made: Vec<u8>| -> u64 {
+            if settings.contiguous {
+                let (w, h) = px.dimensions();
+                super::keep_unreached(w as usize, h as usize, &|i| px.rgba16(i), &mut made);
+            }
+            let gap = |(i, (made, want)): (usize, (&u8, &u8))| if px.rgba16(i)[3] > 0 { u64::from(made.abs_diff(*want)) } else { 0 };
+            made.iter().zip(want).enumerate().map(gap).sum()
+        };
+        let mut made = used.iter().fold(vec![255; want.len()], |made, &k| with(made, k));
+        let mut least = off(made.clone());
+        // Until none helps, as Contiguous can reach the pixels of one color only through those of a
+        // later one.
+        loop {
+            let before = used.len();
+            for &k in &both {
+                if least == 0 || used.len() == MAX_COLORS || used.contains(&k) {
+                    continue;
+                }
+                let next = with(made.clone(), k);
+                let n = off(next.clone());
+                if n < least {
+                    (made, least) = (next, n);
+                    used.push(k);
+                }
+            }
+            if used.len() == before {
+                break;
+            }
+        }
+    }
+    let room = MAX_COLORS - used.len();
+    used.extend((0..listed).filter(|&k| found[k] == (0, 0)).take(room));
+    used.sort_unstable();
+    if used.is_empty() { colors } else { used.into_iter().map(|k| keys[k]).collect() }
+}
+
+/// The most common of `colors` (each with how many pixels have it), grouped by 16 levels a channel:
+/// the one nearest the average of the largest group. `None` when there are none.
+fn common_color(colors: &HashMap<[u8; 3], u64>) -> Option<[u8; 3]> {
+    let group = |c: &[u8; 3]| c.map(|v| v >> 4);
+    let mut groups: HashMap<[u8; 3], (u64, [u64; 3])> = HashMap::new();
+    for (c, n) in colors {
+        let (count, sums) = groups.entry(group(c)).or_default();
+        *count += n;
+        for (sum, v) in sums.iter_mut().zip(c) {
+            *sum += n * u64::from(*v);
+        }
+    }
+    // Equal groups and equally near colors go by color, so the result doesn't depend on the order.
+    let (largest, (n, sums)) = groups.into_iter().max_by(|a, b| a.1.0.cmp(&b.1.0).then(b.0.cmp(&a.0)))?;
+    let mean = sums.map(|s| (s + n / 2) / n.max(1));
+    let gap = |c: &[u8; 3]| -> u64 { c.iter().zip(mean).map(|(v, m)| u64::from(*v).abs_diff(m).pow(2)).sum() };
+    colors.keys().filter(|c| group(c) == largest).min_by_key(|c| (gap(c), **c)).copied()
 }
 
 /// After an edit from `before` (`None`: everything is new, as after a document's links are read):
