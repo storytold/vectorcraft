@@ -77,8 +77,8 @@ pub struct HitOptions {
     /// frames by their geometry.
     pub painted_coverage: bool,
     /// For [`hit_test_hiding_art`], with [`Self::fill_only`]: also find type and placed documents by
-    /// their boxes, and pass over template layers, images that their layer dims, and objects and fill
-    /// rows that show what lies below them: an opacity below 100% or a blend mode other than Normal.
+    /// their boxes, and pass over objects and fill rows that show what lies below them: an opacity
+    /// below 100% or a blend mode other than Normal.
     pub hides_below: bool,
     /// Omit template layers from the point hit walk when the view hides them.
     pub hide_templates: bool,
@@ -132,11 +132,9 @@ impl Default for HitOptions {
 
 impl HitOptions {
     fn reaches_visible(self, n: &Node, editable_only: bool) -> bool {
-        n.visible
-            && (!self.painted_coverage || n.opacity > 0.0)
-            && !(editable_only && n.locked)
-            && !((editable_only || self.hide_templates || self.hides_below) && n.is_template())
-            && (!self.hides_below || paints_over(n.opacity, n.blend) || AroundHidden::holds(n.id))
+        let paints =
+            if self.hides_below { paints_over(n.opacity, n.blend) || AroundHidden::counts(n.id) } else { !self.painted_coverage || n.opacity > 0.0 };
+        n.visible && paints && !(editable_only && n.locked) && !((editable_only || self.hide_templates) && n.is_template())
     }
 
     fn hits_fill(self, appearance: &crate::Appearance) -> bool {
@@ -1093,15 +1091,16 @@ pub fn hit_test_covering_art(doc: &Document, p: Point, opt: HitOptions) -> Optio
 /// Topmost visible art at `p` that would hide object `hidden` below it there, passing over the nodes
 /// `skip` names (and their contents): as [`hit_test_covering_art`], and type and placed documents by
 /// their boxes. Locked artwork participates. Art that shows what is below it does not: an object, a
-/// container or a fill with an opacity below 100% or a blend mode other than Normal. A container that
-/// holds `hidden` too is drawn with it, so its own opacity and blend mode do not count. Pictures to
-/// trace do not participate either: template layers, and images that their layer dims. `None` in
-/// outline, which hides nothing.
+/// container or a fill with an opacity below 100% or a blend mode other than Normal. The opacity and
+/// blend mode of a container that holds `hidden` too do not count, since the two fade together, nor
+/// do those of an element that knocks `hidden` out of a knockout group. An image that its layer dims
+/// participates: it is drawn under white, which hides as much. So does a template layer, unless
+/// [`HitOptions::hide_templates`] is set. `None` in outline, which hides nothing.
 pub fn hit_test_hiding_art(doc: &Document, hidden: NodeId, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
     if opt.outline {
         return None;
     }
-    let _around = AroundHidden::of(doc, hidden);
+    let _around = AroundHidden::of(doc, hidden, None);
     hit_test_visible_skipping(doc, p, hiding(opt), skip)
 }
 
@@ -1135,78 +1134,73 @@ pub fn still_hides(doc: &Document, id: NodeId, hidden: NodeId, p: Point, opt: Hi
     if holders.iter().any(|n| n.is_compound_shape() || drawn_art(&symbols, n, false).is_some()) {
         return false;
     }
-    let _around = AroundHidden::of(doc, hidden);
+    let _around = AroundHidden::of(doc, hidden, Some(&nodes));
     if nodes.iter().any(|n| !hiding(opt).reaches_visible(n, false)) {
         return false;
     }
-    let _dimmed = ImagesDimmed::by(holders);
     let _walk = ArtWalk::open();
     hit_leaf(&shown, p, hiding(opt), &symbols).is_some() && ancestor_clips_contain(doc, id, p, opt)
 }
 
 thread_local! {
-    /// The containers that hold the object whose cover is looked for ([`AroundHidden`]).
-    static AROUND_HIDDEN: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+    /// The objects whose own opacity and blend mode do not count ([`AroundHidden`]).
+    static AROUND_HIDDEN: RefCell<HashSet<NodeId>> = RefCell::default();
 }
 
-/// While a guard lives, the containers that hold one object count as hiding it whatever their own
-/// opacity and blend mode ([`HitOptions::hides_below`]): art in them that covers the object is
-/// drawn over it before they fade or blend the two together.
+/// While a guard lives, these count as hiding one object whatever their own opacity and blend mode
+/// ([`HitOptions::hides_below`]):
+/// - the containers that hold the object: art in them that covers it is drawn over it before they
+///   fade or blend the two together;
+/// - the elements of each knockout group that holds the object ([`Node::knockout_elements`]), and of
+///   a knockout page: each erases what the elements below it drew before it is drawn itself. An
+///   element whose opacity and mask define its knockout shape erases only as far as these show it.
 struct AroundHidden {
-    was: Vec<NodeId>,
+    was: HashSet<NodeId>,
 }
 
 impl AroundHidden {
-    fn of(doc: &Document, hidden: NodeId) -> Self {
-        let mut holders = doc.ancestry(hidden).unwrap_or_default();
-        holders.pop();
-        Self { was: AROUND_HIDDEN.replace(holders) }
+    /// The guard for `hidden`, looking for its cover among all art, or among `only`: one object with
+    /// the containers that hold it, outermost first.
+    fn of(doc: &Document, hidden: NodeId, only: Option<&[&Node]>) -> Self {
+        let mut ids = HashSet::new();
+        // `depth`: how many containers hold `children`.
+        let mut knock_out = |children: &[Arc<Node>], depth: usize| {
+            let erases = |c: &Node| !c.knockout_shape || c.opacity >= 1.0 && c.extras().mask.as_deref().is_none_or(|m| m.disabled);
+            match only {
+                Some(chain) => ids.extend(chain.iter().skip(depth).find(|c| !c.passes_knockout_through()).filter(|c| erases(c)).map(|c| c.id)),
+                None => ids.extend(Node::knockout_elements(children).into_iter().filter(|c| erases(c)).map(|c| c.id)),
+            }
+        };
+        let nodes = lineage(doc, hidden).unwrap_or_default();
+        let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
+        // A pattern being edited is drawn without the page, and the art of an opacity mask being
+        // edited apart from it.
+        let in_mask = doc.mask_edit.is_some_and(|m| holders.first().is_some_and(|n| n.id == m.layer));
+        let mut knockout = doc.page_knockout && doc.pattern_edit.is_none() && !in_mask;
+        if knockout {
+            knock_out(&doc.layers, 0);
+        }
+        for (i, n) in holders.iter().enumerate() {
+            if only.is_some_and(|chain| chain.get(i).is_none_or(|c| c.id != n.id)) {
+                break;
+            }
+            knockout = n.knocks_out(knockout);
+            if knockout && let Some(children) = n.children() {
+                knock_out(children, i + 1);
+            }
+        }
+        ids.extend(holders.iter().map(|n| n.id));
+        Self { was: AROUND_HIDDEN.replace(ids) }
     }
 
-    fn holds(id: NodeId) -> bool {
-        AROUND_HIDDEN.with_borrow(|holders| holders.contains(&id))
+    fn counts(id: NodeId) -> bool {
+        AROUND_HIDDEN.with_borrow(|ids| ids.contains(&id))
     }
 }
 
 impl Drop for AroundHidden {
     fn drop(&mut self) {
         AROUND_HIDDEN.replace(std::mem::take(&mut self.was));
-    }
-}
-
-thread_local! {
-    /// Whether the art being tested is on a layer that dims its images ([`ImagesDimmed`]).
-    static IMAGES_DIMMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// While a guard lives, the art being tested is on a layer that dims its images, or on one inside
-/// it: an image there is one to trace, and does not count as hiding art ([`HitOptions::hides_below`]).
-struct ImagesDimmed {
-    was: bool,
-}
-
-impl ImagesDimmed {
-    /// The guard for what `parent` holds.
-    fn enter(parent: &Node) -> Self {
-        Self::by(&[parent])
-    }
-
-    /// The guard for what the innermost of `holders` holds.
-    fn by(holders: &[&Node]) -> Self {
-        let dims = |n: &&Node| matches!(n.kind, NodeKind::Layer { dim_images: Some(percent), .. } if percent < 100);
-        let was = IMAGES_DIMMED.get();
-        IMAGES_DIMMED.set(was || holders.iter().any(dims));
-        Self { was }
-    }
-
-    fn on() -> bool {
-        IMAGES_DIMMED.get()
-    }
-}
-
-impl Drop for ImagesDimmed {
-    fn drop(&mut self) {
-        IMAGES_DIMMED.set(self.was);
     }
 }
 
@@ -2996,7 +2990,6 @@ fn hit_children(
     let clip = children.first().filter(|_| parent.clips());
     // A template layer keeps its masks in Outline view ([`MasksKept`]).
     let _kept = MasksKept::enter(parent, opt.ignore_layer_preview);
-    let _dimmed = ImagesDimmed::enter(parent);
     // The selection tools in isolation mode within a clip group (or a layer with a clipping mask)
     // hit what it holds outside its clipping mask too.
     let edited = clip.is_some() && opt.clip_outlines && editable_only && edits_inside(parent, opt.scope);
@@ -3209,7 +3202,6 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
             // A layer with Preview off is clicked in outline, as [`hit_children`] clicks it.
             let opt = HitOptions { outline, ..opt };
             let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
-            let _dimmed = ImagesDimmed::enter(n);
             if n.clips()
                 && let Some(clip) = children.first()
             {
@@ -3438,8 +3430,7 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
         // own fills and strokes paint ([`image_paint`]) except in outline mode.
         NodeKind::Image(_) => {
             if opt.fill_only {
-                let frame_counts = opt.painted_coverage && !(opt.hides_below && ImagesDimmed::on());
-                if frame_counts && n.image_frame().is_some_and(|frame| fill_contains(&frame, FillRule::NonZero, p)) {
+                if opt.painted_coverage && n.image_frame().is_some_and(|frame| fill_contains(&frame, FillRule::NonZero, p)) {
                     return Some(HitKind::Fill);
                 }
                 return hit_painted(n, p, opt, symbols);
@@ -3816,7 +3807,6 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
         // A frame background paints outside its own glyph clip, as in hit_children.
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
             let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
-            let _dimmed = ImagesDimmed::enter(n);
             if *clip && let Some(c) = children.first() {
                 if let Some(kind) = clip_background_hit(c, p, opt, symbols, false) {
                     return Some(kind);
@@ -4052,7 +4042,6 @@ impl FindPart<'_> {
         }
         // A template layer in the art keeps its masks in Outline view ([`MasksKept`]).
         let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
-        let _dimmed = ImagesDimmed::enter(n);
         let whole = self.art.whole(n, whole);
         if n.clips()
             && let Some(first) = children.first()

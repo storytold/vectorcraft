@@ -348,6 +348,11 @@ fn a_join_leaves_an_end_under_locked_art() {
 /// Whether a join finds the end of an open path that art on a layer above lies over: `cover` puts that
 /// art, on the square (250, 350)–(350, 450), into the document on the empty layer it is given.
 fn joins_an_end_under(cover: impl FnOnce(&mut vectorcraft_doc::Document, NodeId, craft_geom::Rect)) -> bool {
+    joins_an_end_in_view(false, cover)
+}
+
+/// [`joins_an_end_under`] with template layers hidden by the view or not.
+fn joins_an_end_in_view(hide_templates: bool, cover: impl FnOnce(&mut vectorcraft_doc::Document, NodeId, craft_geom::Rect)) -> bool {
     let end = Point::new(300.0, 400.0);
     let line = |a: Point, b: Point| craft_geom::SubPath::polyline(&[a, b], false);
     let (mut d, id, s) = drawing(line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)));
@@ -357,7 +362,7 @@ fn joins_an_end_under(cover: impl FnOnce(&mut vectorcraft_doc::Document, NodeId,
     let above = d.add_layer(Some("Above"));
     cover(&mut d, above, craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0));
     let paint = paint();
-    let c = cx(&d, &s, &paint);
+    let c = ToolContext { hide_templates, ..cx(&d, &s, &paint) };
     let found = open_end_at(&c, end, c.point_tol(), Some((id, 0)));
     assert!(found.is_none() || found == Some((other, 0, true)), "{found:?}");
     found.is_some()
@@ -375,8 +380,8 @@ fn photo(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_
     vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
 }
 
-/// The end of a path under a locked photo is joined where the photo is half-transparent or its layer
-/// dims its images. An opaque photo covers the end.
+/// The end of a path under a locked photo is joined where the photo is half-transparent. An opaque photo
+/// covers the end, also when its layer dims its images, which draws white over them.
 #[test]
 fn a_join_takes_an_end_under_a_faded_locked_image() {
     let joins = |opacity, dim| {
@@ -390,14 +395,15 @@ fn a_join_takes_an_end_under_a_faded_locked_image() {
     };
     assert!(!joins(1.0, None), "an opaque image");
     assert!(joins(0.5, None), "a half-transparent image");
-    assert!(joins(1.0, Some(50)), "a dimmed image");
+    assert!(!joins(1.0, Some(50)), "a dimmed image");
 }
 
-/// The art of a template layer covers no end: the end of a path under it is joined.
+/// The art of a template layer covers an end while the view shows template layers. With them hidden, the
+/// end of a path under it is joined.
 #[test]
-fn a_join_takes_an_end_under_a_template_layer() {
-    let joins = |on: bool| {
-        joins_an_end_under(|d, layer, r| {
+fn a_join_leaves_an_end_under_a_shown_template_layer() {
+    let joins = |on, hide_templates| {
+        joins_an_end_in_view(hide_templates, |d, layer, r| {
             let art = photo(d, r);
             d.insert(Some(layer), 0, art).unwrap();
             let n = d.node_mut(layer).unwrap();
@@ -407,8 +413,35 @@ fn a_join_takes_an_end_under_a_template_layer() {
             }
         })
     };
-    assert!(joins(true));
-    assert!(!joins(false), "a locked layer that is not a template");
+    assert!(!joins(true, false), "a template layer");
+    assert!(joins(true, true), "a hidden template layer");
+    assert!(!joins(false, true), "a locked layer that is not a template");
+}
+
+/// In a knockout group, a half-transparent shape erases what is below it in that group, so it covers an
+/// end there. The end of a path below the group shows through it and is joined.
+#[test]
+fn a_join_leaves_an_end_that_a_knockout_group_erases() {
+    use vectorcraft_doc::Knockout;
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::SubPath::polyline(&[a, b], false);
+    let node = |id, sp| vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art());
+    let (mut d, id, s) = drawing(line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)));
+    let layer = d.layers[0].id;
+    let (low, held, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let art = vectorcraft_doc::Node { opacity: 0.5, ..sheet(&mut d, craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0)) };
+    let children = vec![std::sync::Arc::new(node(held, line(end, Point::new(300.0, 480.0)))), std::sync::Arc::new(art)];
+    d.insert(Some(layer), 2, vectorcraft_doc::Node::group(group, children)).unwrap();
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document| {
+        let c = cx(d, &s, &paint);
+        open_end_at(&c, end, c.point_tol(), Some((id, 0)))
+    };
+    assert_eq!(found(&d), Some((held, 0, true)), "a group that does not knock out");
+    d.node_mut(group).unwrap().knockout = Knockout::On;
+    assert_eq!(found(&d), None, "the shape erases the end in its knockout group");
+    d.insert(Some(layer), 2, node(low, line(end, Point::new(380.0, 400.0)))).unwrap();
+    assert_eq!(found(&d), Some((low, 0, true)), "the end below the group shows through it");
 }
 
 /// The end of a path shows through a filled shape in a half-transparent group, on a half-transparent

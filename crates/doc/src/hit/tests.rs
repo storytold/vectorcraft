@@ -2915,8 +2915,9 @@ fn hit_hiding_art_counts_type_by_its_box() {
 
 /// Art that shows what is below it hides nothing, whether it is looked for or asked about again: with
 /// an opacity below 100% or a blend mode other than Normal, its own, its fill's or that of a group or
-/// layer around it, and on a template layer. A group or layer that holds the object below too fades
-/// both, and an opaque fill still hides under a translucent one. [`hit_test_covering_art`] takes them all.
+/// layer around it. A group or layer that holds the object below too fades both, and an opaque fill
+/// still hides under a translucent one. A template layer hides what is below it unless the view hides
+/// template layers. [`hit_test_covering_art`] takes them all.
 #[test]
 fn art_that_shows_what_is_below_it_hides_nothing() {
     let mut blank = Document::new(200.0, 200.0);
@@ -2954,7 +2955,10 @@ fn art_that_shows_what_is_below_it_hides_nothing() {
     if let NodeKind::Layer { template, .. } = &mut d.node_mut(layer).unwrap().kind {
         *template = true;
     }
-    assert!(!hides(&d, sheet, below), "a template layer");
+    assert!(hides(&d, sheet, below), "a template layer");
+    let hidden = HitOptions { hide_templates: true, ..SELECTING };
+    assert_eq!(hit_test_hiding_art(&d, below, p, hidden, &|id| id == below).map(|h| h.leaf), None, "a hidden template layer");
+    assert!(!still_hides(&d, sheet, below, p, hidden));
 
     // Both squares in one group.
     let mut d = blank.clone();
@@ -2968,10 +2972,73 @@ fn art_that_shows_what_is_below_it_hides_nothing() {
     }
 }
 
-/// An image counts as hiding art, not where its layer or a layer around that one dims its images. A
-/// path there still counts, and so does an image whose layer shows its images at 100%.
+/// In a knockout group each element erases what the elements below it drew, so it hides them whatever
+/// its own opacity and blend mode. Its fill's opacity counts, and so does its own where its opacity and
+/// mask define its knockout shape. An object below the group still shows through a translucent element.
 #[test]
-fn a_dimmed_image_is_not_hiding_art() {
+fn an_element_of_a_knockout_group_hides_the_elements_below_it() {
+    use crate::Knockout;
+    let mut blank = Document::new(200.0, 200.0);
+    let layer = blank.layers[0].id;
+    let [under, held, inner, over, sub, both] = std::array::from_fn(|_| blank.alloc_id());
+    let square = |id| Arc::new(Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art()));
+    blank.insert(Some(layer), 0, Node::clone(&square(under))).unwrap();
+    let parts = vec![square(held), Arc::new(Node::group(sub, vec![square(inner), square(over)]))];
+    blank.insert(Some(layer), 1, Node::group(both, parts)).unwrap();
+    let p = Point::new(50.0, 50.0);
+    let hides = |d: &Document, below| {
+        let found = hit_test_hiding_art(d, below, p, SELECTING, &|id| [under, held, inner].contains(&id)).is_some();
+        assert_eq!(still_hides(d, over, below, p, SELECTING), found);
+        found
+    };
+    let with = |knockout, opacity, blend| {
+        let mut d = blank.clone();
+        d.node_mut(both).unwrap().knockout = knockout;
+        let n = d.node_mut(over).unwrap();
+        (n.opacity, n.blend) = (opacity, blend);
+        d
+    };
+    for (opacity, blend) in [(0.5, BlendMode::Normal), (0.0, BlendMode::Normal), (1.0, BlendMode::Multiply)] {
+        let plain = with(Knockout::Off, opacity, blend);
+        assert!(!hides(&plain, inner) && !hides(&plain, held), "no knockout, {opacity} {blend:?}");
+        let mut d = with(Knockout::On, opacity, blend);
+        assert!(hides(&d, inner), "in the plain group in it, {opacity} {blend:?}");
+        assert!(hides(&d, held), "below that plain group, {opacity} {blend:?}");
+        assert!(!hides(&d, under), "below the knockout group, {opacity} {blend:?}");
+        d.node_mut(sub).unwrap().knockout = Knockout::Off;
+        assert!(!hides(&d, inner), "in a group that does not knock out, {opacity} {blend:?}");
+    }
+
+    // The page as the knockout group.
+    let mut d = with(Knockout::Neutral, 0.5, BlendMode::Normal);
+    d.page_knockout = true;
+    assert!(hides(&d, inner) && hides(&d, under), "a knockout page");
+    d.pattern_edit = Some(crate::PatternEdit { pattern: "Dots".into(), layer, original: None });
+    assert!(!hides(&d, inner), "a pattern being edited is drawn without the page");
+    d.pattern_edit = None;
+    d.mask_edit = Some(crate::MaskEdit { object: under, layer });
+    assert!(!hides(&d, inner), "the art of a mask being edited is drawn apart from the page");
+
+    let mut d = with(Knockout::On, 0.5, BlendMode::Normal);
+    d.node_mut(over).unwrap().knockout_shape = true;
+    assert!(!hides(&d, inner), "the opacity defines the knockout shape");
+    let mut d = with(Knockout::On, 1.0, BlendMode::Multiply);
+    d.node_mut(over).unwrap().knockout_shape = true;
+    assert!(hides(&d, inner), "the blend mode does not");
+    let art = square(d.alloc_id());
+    let mask = crate::OpacityMask { art, clip: true, invert: false, disabled: false, linked: true };
+    d.node_mut(over).unwrap().extras_mut().mask = Some(Box::new(mask));
+    assert!(!hides(&d, inner), "the mask defines the knockout shape");
+
+    let mut d = with(Knockout::On, 1.0, BlendMode::Normal);
+    d.node_mut(over).unwrap().appearance.fill_mut().unwrap().opacity = 0.5;
+    assert!(!hides(&d, inner), "a translucent fill erases half");
+}
+
+/// An image counts as hiding art, also where its layer or a layer around that one dims its images: it
+/// is drawn under white, which hides what is below it as much.
+#[test]
+fn a_dimmed_image_is_hiding_art() {
     let mut d = Document::new(200.0, 200.0);
     let below = d.alloc_id();
     let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
@@ -3000,13 +3067,9 @@ fn a_dimmed_image_is_not_hiding_art() {
         dim(&mut d, layer, Some(100));
         assert!(hides(&d, image), "shown at 100% by {layer:?}");
         dim(&mut d, layer, Some(50));
-        assert!(!hides(&d, image), "dimmed by {layer:?}");
+        assert!(hides(&d, image), "dimmed by {layer:?}");
         dim(&mut d, layer, None);
     }
-    dim(&mut d, inner, Some(50));
-    let sheet = d.alloc_id();
-    d.insert(Some(inner), 1, square(sheet)).unwrap();
-    assert!(hides(&d, sheet), "a path on a layer that dims its images");
 }
 
 /// Whether art hides another point is told from that art alone: by its fill, inside the masks that

@@ -35,7 +35,7 @@ use std::collections::HashSet;
 
 use craft_geom::{Anchor, BezPath, Point, Vec2};
 use serde_json::json;
-use vectorcraft_doc::hit::{ancestor_clips_show_anchor, click_reaches, hit_test, hit_test_hiding_art, still_hides, walk_drawn};
+use vectorcraft_doc::hit::{HitOptions, ancestor_clips_show_anchor, click_reaches, hit_test, hit_test_hiding_art, still_hides, walk_drawn};
 use vectorcraft_doc::{AnchorRef, Node, NodeId, NodeKind, Selection};
 
 use crate::direct::{above, hit_handle_over};
@@ -215,9 +215,9 @@ pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(
 /// An end is hidden where a clipping mask that holds its path cuts it off, or where art above the path
 /// covers it ([`hit_test_hiding_art`]), locked art included. Strokes do not cover: an end often lies on a
 /// line that crosses it. Nor does art with an opacity below 100% or a blend mode other than Normal, which
-/// shows the end, a template layer, or an image that its layer dims. The path being drawn and its compound
-/// path do not count, nor does art outside the isolated object or the pattern being edited. Outline view
-/// hides nothing.
+/// shows the end, except in a knockout group that holds the end too. A template layer covers while the view
+/// shows it. The path being drawn and its compound path do not count, nor does art outside the isolated
+/// object or the pattern being edited. Outline view hides nothing.
 fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> Option<(NodeId, usize, bool)> {
     let scope = cx.isolation.or_else(|| cx.doc.pattern_edit.as_ref().map(|edit| edit.layer));
     let open = |n: &Node| matches!(&n.kind, NodeKind::Path { path, guide: false, .. } if path.subpaths.iter().any(|sp| !sp.closed));
@@ -247,7 +247,7 @@ fn end_to_join(cx: &ToolContext, p: Point, tol: f64, drawn: (NodeId, usize)) -> 
     let around = compound(drawn.0);
     let holders = scope.and_then(|id| cx.doc.ancestry(id)).unwrap_or_default();
     let passed = |id: NodeId| id == drawn.0 || Some(id) == around || !holders.contains(&id) && !crate::in_isolation(cx.doc, scope, id);
-    let opt = cx.hit_options();
+    let opt = HitOptions { hide_templates: cx.hide_templates, ..cx.hit_options() };
     // The art that covered the ends looked at so far, and the art on top at the last one, for the paths of
     // its container. Ends this near each other mostly share their cover, so many of them take few hit tests.
     let mut covers: Vec<NodeId> = vec![];
