@@ -639,6 +639,10 @@ pub struct Scaling {
     /// to the new boundary. A Repeater in the source of another Repeat, or in a graph's art and
     /// masks, scales whole.
     pub repeater_extent: bool,
+    /// The bounding box keeps the angle it has: a shear slants the axes instead of turning them,
+    /// so no single angle describes them. Set for shear operations; every other transform tracks
+    /// where it takes the object's x axis, as before.
+    pub keep_box_angle: bool,
 }
 
 impl Scaling {

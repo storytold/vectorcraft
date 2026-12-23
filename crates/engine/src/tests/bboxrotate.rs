@@ -170,6 +170,42 @@ fn free_transform_shears_along_the_turned_side() {
     }
 }
 
+/// A committed vertical shear keeps the page-aligned box: the box used to tilt by -atan(slant)
+/// (#14215). The shear opts into keeping the angles; every other transform tracks where it
+/// takes the x-axis, as before.
+#[test]
+fn vertical_shear_keeps_the_page_aligned_box() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    s.execute("object.shear", &json!({"axis": "vertical", "angle": 20})).unwrap();
+    assert_eq!(angle(&s, a), 0.0);
+    // About the center the slanted shape is 100 wide and taller by the slant on each side.
+    let slant = 20f64.to_radians().tan();
+    let b = selection_box(&s);
+    assert!(near(b.angle, 0.0) && near(b.rect.width(), 100.0), "{b:?}");
+    assert!(near(b.rect.height(), 100.0 * (1.0 + slant)), "{b:?}");
+}
+
+/// A non-uniform scale along rotated axes tracks the x-axis image, as before: only a shear
+/// opts out and keeps the box angle. A group turned 45° with a child reset to 0° takes the
+/// child to atan(1/3) under the scale a scale tool commits along the turned box.
+#[test]
+fn oblique_scale_tracks_the_x_axis_image() {
+    let mut s = session();
+    let a = rect(&mut s, 0.0, 0.0, 100.0, 100.0);
+    sel(&mut s, &[a]);
+    let g = id_of(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("object.rotate", &json!({"angle": 45})).unwrap();
+    sel(&mut s, &[a]);
+    s.execute("object.resetBoundingBox", &json!({})).unwrap();
+    assert_eq!(angle(&s, a), 0.0);
+    assert!(near(angle(&s, g), 45.0));
+    sel(&mut s, &[g]);
+    s.execute("object.transform", &json!({"matrix": [1.5, -0.5, -0.5, 1.5, 0.0, 0.0]})).unwrap();
+    assert!(near(angle(&s, a).abs(), (1.0 / 3.0f64).atan().to_degrees()), "{} vs 18.43", angle(&s, a));
+}
+
 #[test]
 fn free_transform_distort_starts_from_the_turned_box() {
     let mut s = session();

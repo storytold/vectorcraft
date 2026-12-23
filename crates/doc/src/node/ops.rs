@@ -911,7 +911,7 @@ impl Node {
         // A distorted image's placement nearest its corners, before they are transformed (`None`
         // within when its stored corners are refused, and `None` for anything else).
         let image_before = self.extras().image_quad.is_some().then(|| crate::image_quad::nearest_affine(self));
-        if !self.is_layer() {
+        if !self.is_layer() && !sc.keep_box_angle {
             self.bbox_angle = crate::orient::transformed_angle(self.bbox_angle, a);
         }
         // Type and symbols in perspective keep looking the same, moved by `a`.

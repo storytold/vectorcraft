@@ -72,17 +72,10 @@ impl OrientedBox {
 
 /// The angle (counter-clockwise degrees) of an object's axes after `a`: where `a` takes its x axis.
 /// A mirroring `a` allows two boxes 180° apart: the one nearer the old angle (then the smaller
-/// angle) is kept, so flipping an upright object keeps it upright. A shear keeps the old angle:
-/// sheared axes are no longer perpendicular, so no single angle describes them, and tilting the
-/// box to the x-axis image would turn a page-aligned box by -atan(slant) on a vertical shear.
+/// angle) is kept, so flipping an upright object keeps it upright.
 pub fn transformed_angle(angle: f64, a: Affine) -> f64 {
     let [m0, m1, m2, m3, _, _] = a.as_coeffs();
     if (m0, m1, m2, m3) == (1.0, 0.0, 0.0, 1.0) {
-        return angle;
-    }
-    let (u, w) = (Vec2::new(m0, m1), Vec2::new(m2, m3));
-    let (lu, lw) = (u.hypot(), w.hypot());
-    if lu > 1e-12 && lw > 1e-12 && lu.is_finite() && lw.is_finite() && (u.dot(w) / (lu * lw)).abs() > 1e-9 {
         return angle;
     }
     let (s, c) = (-angle.to_radians()).sin_cos();
@@ -749,42 +742,25 @@ mod tests {
         assert!(b.center().distance(c) < 1e-9);
     }
 
-    /// A shear keeps the box's angle: sheared axes are no longer perpendicular, so no single
-    /// angle describes them. A vertical edge shear no longer tilts a page-aligned box (by
-    /// -atan(slant)), and a rotated box keeps its angle too, mirrored shears included.
+    /// `Scaling::keep_box_angle` keeps the box angle through a shear, and its absence tracks the
+    /// x-axis image as before: shear operations opt in, everything else is unchanged.
     #[test]
-    fn shears_keep_the_box_angle() {
-        let h = Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]);
-        let v = Affine::new([1.0, 0.2, 0.0, 1.0, 0.0, 0.0]);
-        let mirror = Affine::scale_non_uniform(-1.0, 1.0);
-        for shear in [h, v, mirror * v, Affine::scale_non_uniform(1.0, -1.0) * h] {
-            assert_eq!(transformed_angle(0.0, shear), 0.0, "{shear:?}");
-            assert_eq!(transformed_angle(30.0, shear), 30.0, "{shear:?}");
-        }
-    }
-
-    /// A non-uniform page-axis scale of a rotated box keeps its angle too: scaling turned axes
-    /// shears them, so the same rule applies.
-    #[test]
-    fn oblique_scales_keep_the_box_angle() {
-        let oblique = Affine::scale_non_uniform(2.0, 0.5) * rot(20.0);
-        assert_eq!(transformed_angle(30.0, oblique), 30.0);
-        assert_eq!(transformed_angle(0.0, oblique), 0.0);
-    }
-
-    /// Shearing a rectangle keeps its page-aligned selection box: the committed vertical edge
-    /// shear used to tilt the box by -atan(slant).
-    #[test]
-    fn a_sheared_rectangle_keeps_its_page_aligned_box() {
+    fn keep_box_angle_freezes_the_box_angle() {
         let mut d = Document::new(500.0, 500.0);
         let l = d.layers[0].id;
+        let shear =
+            Affine::translate(Vec2::new(100.0, 50.0)) * Affine::new([1.0, 0.2, 0.0, 1.0, 0.0, 0.0]) * Affine::translate(-Vec2::new(100.0, 50.0));
         let id = d.alloc_id();
         d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
-        let about =
-            Affine::translate(Vec2::new(100.0, 50.0)) * Affine::new([1.0, 0.2, 0.0, 1.0, 0.0, 0.0]) * Affine::translate(-Vec2::new(100.0, 50.0));
-        d.node_mut(id).unwrap().transform(about, false);
+        let keep = crate::node::Scaling { keep_box_angle: true, ..Default::default() };
+        d.node_mut(id).unwrap().transform(shear, keep);
         let b = d.oriented_bounds(&[id], false).unwrap();
         assert_eq!(b.angle, 0.0);
         assert!(close(b.rect.width(), 100.0) && close(b.rect.height(), 120.0), "{b:?}");
+        // Without the flag the box tracks the shear, as before.
+        let id2 = d.alloc_id();
+        d.insert(Some(l), 1, Node::path(id2, shapes::rectangle(Rect::new(200.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
+        d.node_mut(id2).unwrap().transform(shear, crate::node::Scaling::default());
+        assert!(close(d.oriented_bounds(&[id2], false).unwrap().angle, -(0.2f64).atan().to_degrees()));
     }
 }

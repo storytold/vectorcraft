@@ -311,7 +311,12 @@ impl FreeTransformTool {
             }
         };
         self.quad = Some(bx.corners().map(|c| xf * c));
-        Action::Preview("object.transform".into(), transform_on_canvas(cx, json!({ "matrix": matrix_json(xf), "copy": false })))
+        let mut preview = json!({ "matrix": matrix_json(xf), "copy": false });
+        if matches!(d.op, Op::Shear(_)) {
+            // The committed shear keeps the boxes' angles (a shear slants the axes).
+            preview["keepBoxAngle"] = json!(true);
+        }
+        Action::Preview("object.transform".into(), transform_on_canvas(cx, preview))
     }
 }
 

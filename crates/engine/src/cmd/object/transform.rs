@@ -587,6 +587,8 @@ fn apply_transform_moving_guides(
     let c = xf.as_coeffs();
     let is_translation = is_translation(xf);
     sc.repeater_extent = can_resize_repeater_extent(xf) && repeater_extent(s, p);
+    // Shear operations keep the boxes' angles (a shear slants the axes instead of turning them).
+    sc.keep_box_angle = bool_or(p, "keepBoxAngle", false);
     if sc.repeater_extent {
         s.note_journal("repeaterExtent", json!(true));
     }
@@ -770,6 +772,10 @@ fn apply_transform_moving_guides(
         // Transform Again reads a missing repeaterExtent as false.
         if sc.repeater_extent {
             options["repeaterExtent"] = json!(true);
+        }
+        // A shear's repeat keeps the boxes' angles too.
+        if sc.keep_box_angle {
+            options["keepBoxAngle"] = json!(true);
         }
         // Only non-translations need the guide options for Transform Again.
         if !is_translation {
@@ -1205,7 +1211,11 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("object.shear", format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`")));
         }
     };
-    apply_transform(s, "Shear", ids, about(o, m), p, true)
+    // A shear slants the axes instead of turning them: the boxes keep their angles, here and on
+    // replay (the flag is recorded with the repeat options below).
+    let mut p = p.clone();
+    p["keepBoxAngle"] = json!(true);
+    apply_transform(s, "Shear", ids, about(o, m), &p, true)
 }
 
 /// The largest angle, either way from horizontal, of the axis `object.shear` takes in degrees.
