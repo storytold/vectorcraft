@@ -777,8 +777,8 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 - **Implemented:** limiting snapping to the active artboard or to the isolated group (#10310).
 - **Missing:** floating-panel parity is unverified
   (the Control bar's Snapping quick access and View › Snapping submenu are done, see [ui-parity.md](ui-parity.md)). The Smart Guides snapping tolerance and 30.0's Snap to
-  Tangent and Snap to Perpendicular are done. Not yet checked: snapping to the endpoints, midpoints and centers of
-  rotated objects and the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
+  Tangent and Snap to Perpendicular are done, and so is snapping to the endpoints, midpoints and centers of rotated
+  objects. Not yet checked: the reworked Snap to Pixel feedback. Artboard colors in exports and print are done (#4991).
 - **Done:** The Artboard tool's canvas context menu includes Cut, Copy, Paste, Undo, Redo, New Artboard, Duplicate Artboards,
   Rename, Delete Artboards, Delete Empty Artboards, Select All Artboards, Lock and Unlock Artboards, Rearrange,
   Fit to Artwork Bounds, Switch Orientation, Artboard Options and Export, with selection and document state controlling
@@ -1023,9 +1023,9 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 ## G17 Ecosystem: third-party plug-ins
 
 - **Missing:** Illustrator's ecosystem is a C++ plug-in SDK and a large commercial plug-in market. VectorCraft
-  has sandboxed WebAssembly plug-ins for object filters, live effects, file formats it writes or reads and panels
-  ([plugins.md](plugins.md)) and MCP; missing are tool plug-ins, a drawing surface a panel paints itself, a plug-in
-  directory and any third-party plug-ins (#710).
+  has sandboxed WebAssembly plug-ins for object filters, live effects, file formats it writes or reads, panels and
+  tools ([plugins.md](plugins.md)) and MCP; missing are a drawing surface a panel paints itself, a plug-in directory
+  and any third-party plug-ins (#710).
 - **Done:** API 7 object filters can declare active-layer or document input. Last Filter uses the current selection.
 - **Done:** panel plug-ins (`"kind": "panel"`). A plug-in has a panel of its own, `plugin:<id>`, that Window ›
   Plug-ins shows and hides as the Window menu does the other panels; it floats, docks and tabs. The plug-in declares
@@ -1092,7 +1092,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
 
 - **Partial coverage.** AccessKit is on by default for egui widgets. The canvas describes selected artwork and announces selection changes. A headless test checks the AccessKit tree of each built-in panel body across three documents with a selected rectangle, selected point type or pattern editing active. In those states, the controls shown have names, and each field, slider and stepper reports its value. The test does not cover other panel states, such as Links rows for placed images. It also does not cover library or plug-in panels. Manual checks with VoiceOver, Narrator or Orca remain open, along with keyboard-only canvas operation and following the system's contrast setting automatically (Preferences › User Interface › Contrast offers a manual High choice).
   Illustrator's own accessibility is limited, so this is mostly beyond parity.
-- **Done:** PDF export writes `/ViewerPreferences << /DisplayDocTitle true >>` when File Info has a Document Title (or an explicit export title is supplied), so viewers and accessibility checkers use that title instead of the file name (#3646). It writes the document language chosen in Document Setup as the catalog's `/Lang` (its BCP 47 tag, `en-US` by default) and the XMP packet's `dc:language`, so screen readers and checkers know the language (#3644). Tagged PDF (structure tree, `/MarkInfo`) is still missing (#3643).
+- **Done:** PDF export writes `/ViewerPreferences << /DisplayDocTitle true >>` when File Info has a Document Title (or an explicit export title is supplied), so viewers and accessibility checkers use that title instead of the file name (#3646). It writes the document language chosen in Document Setup as the catalog's `/Lang` (its BCP 47 tag, `en-US` by default) and the XMP packet's `dc:language`, so screen readers and checkers know the language (#3644). With `tagged: true` it writes a structure tree with one paragraph for each type object in reading order and marks everything else as an artifact (#3643). Heading levels, links in the tree and a control in the Save PDF dialog and its presets are still missing.
 - **Estimate:** 15–25 h.
 
 ## Highlighted-text Eyedropper (2026-10-21)
