@@ -131,6 +131,26 @@ fn a_stroke_written_as_stroked_glyph_outlines_is_the_types_stroke() {
     assert_eq!(d.layers[0].children().unwrap().len(), 2);
 }
 
+/// Type across two artboards that touch, over its stroke, in a layer that holds the art of both
+/// pages: each page draws it at the same place, clipped to the page, and keeps its own stroke.
+#[test]
+fn type_across_two_pages_of_a_layer_keeps_its_stroke_on_each() {
+    let on_page = |x: f64| format!("/OC /MC0 BDC 0 0 1 RG 0.5 w {}BT 1 0 0 rg /F1 24 Tf {x} 50 Td (H) Tj ET EMC", outline('H', x, 50.0));
+    let (objs, catalog, resources) = groups(2);
+    let pages = [90.0, -10.0].map(|x| PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, &on_page(x)) });
+    let bytes = pdf_with_catalog(&pages, &[&objs[0], &objs[1]], &catalog, None);
+    let d = import_with_report(&bytes, &ImportOptions { artboard_gap: 0.0, ..Default::default() }).unwrap().document;
+    let art = d.layers[0].children().unwrap();
+    assert_eq!(art.len(), 2, "one object for each page: {art:?}");
+    for n in art {
+        let NodeKind::Group { children, clip: true } = &n.kind else { panic!("clipped to its page: {:?}", n.kind) };
+        assert!(matches!(children[1].kind, NodeKind::Text(_)), "{children:?}");
+        let ap = &children[1].appearance;
+        assert!(matches!(ap.items.as_slice(), [AppearanceItem::Stroke(_)]), "{ap:?}");
+        assert_eq!(ap.contents_at(), 1, "the stroke stays below the characters");
+    }
+}
+
 /// A `.ai` page moved right in the row, so its art past the artboard clears the page before it
 /// (#1528), still has the stroke drawn on its type's glyphs read as the type's stroke.
 #[test]
@@ -512,6 +532,26 @@ fn lines_join_where_one_object_draws_what_they_did() {
     assert_eq!(plain(&texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap())), ["Tackle", "Hooks\nSwivels\nLeads"]);
 }
 
+/// Lines at the page's edge join as other lines do, in one clip to the page: where only the second
+/// reaches past the edge, and where see-through lines lie within the page but their strokes, drawn
+/// after both, reach past it.
+#[test]
+fn lines_at_the_pages_edge_join_in_one_clip_to_the_page() {
+    let fade = "/ExtGState << /G0 << /ca 0.5 /CA 0.5 >> >> ";
+    for (what, content) in [
+        ("the second line past the edge", "20 14 Td (HHH) Tj 0 -12 Td (HHH) Tj"),
+        ("strokes past the edge", "/G0 gs 0 0 1 RG 2 w 1 j 0.5 60 Td (HHH) Tj 0 -12 Td (HHH) Tj 1 Tr 0 12 Td (HHH) Tj 0 -12 Td (HHH) Tj"),
+    ] {
+        let content = format!("BT /F1 10 Tf {content} ET");
+        let page = PdfPage { resources: format!("{fade}{SOURCE_SANS_H}"), ..PdfPage::new(100.0, 100.0, &content) };
+        let d = import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap();
+        assert_eq!(plain(&texts(&d)), ["HHH\nHHH"], "{what}");
+        let art = d.layers[0].children().unwrap();
+        assert_eq!(art.len(), 1, "{what}: {art:?}");
+        assert!(matches!(&art[0].kind, NodeKind::Group { children, clip: true } if children.len() == 2), "{what}: {art:?}");
+    }
+}
+
 #[test]
 fn lines_filled_with_a_tiling_pattern_stay_lines() {
     let p = first_extra(1);
@@ -537,23 +577,32 @@ fn unwrapped_lines_stay_lines_when_unpainted_or_painted_in_different_ways() {
 }
 
 /// A stroke drawn as outlines over (or under) see-through type keeps its own opacity: the type's
-/// opacity goes to a fill of the object's own, not to the stroke too.
+/// opacity goes to a fill of the object's own, not to the stroke too. At the page's edge, where the
+/// type and its stroke reach past it, the one object is in one clip to the page.
 #[test]
 fn a_stroke_on_the_glyph_outlines_of_see_through_type_keeps_its_opacity() {
     let resources = format!("/ExtGState << /G0 << /ca 0.5 >> /G1 << /ca 1 >> >> {HELVETICA}");
-    let text = "/G0 gs BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET /G1 gs";
-    let stroke = format!("0 0 1 RG 0.5 w {}{}", outline('H', 10.0, 50.0), outline('i', 10.0 + 0.722 * 24.0, 50.0));
-    for (content, over) in [(format!("{text} {stroke}"), true), (format!("{stroke} {text}"), false)] {
-        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, &content) };
-        let d = import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap();
-        let art = d.layers[0].children().unwrap();
-        assert_eq!(art.len(), 1, "over {over}: {art:?}");
-        assert_eq!(plain(&texts(&d)), ["Hi"]);
-        let (below, above) = art[0].appearance.split_contents();
-        let (stroke, fill) = if over { (above.last(), above.first()) } else { (below.first(), above.first()) };
-        assert_eq!(art[0].opacity, 1.0, "over {over}");
-        assert!(matches!(stroke, Some(AppearanceItem::Stroke(s)) if s.opacity == 1.0), "over {over}: {stroke:?}");
-        assert!(matches!(fill, Some(AppearanceItem::Fill(f)) if (f.opacity - 0.5).abs() < 0.01), "over {over}: {fill:?}");
+    for (y, clipped) in [(50.0, false), (0.1, true)] {
+        let text = format!("/G0 gs BT 1 0 0 rg /F1 24 Tf 10 {y} Td (Hi) Tj ET /G1 gs");
+        let stroke = format!("0 0 1 RG 0.5 w {}{}", outline('H', 10.0, y), outline('i', 10.0 + 0.722 * 24.0, y));
+        for (content, over) in [(format!("{text} {stroke}"), true), (format!("{stroke} {text}"), false)] {
+            let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, &content) };
+            let d = import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap();
+            let art = d.layers[0].children().unwrap();
+            assert_eq!(art.len(), 1, "at {y}, over {over}: {art:?}");
+            assert_eq!(plain(&texts(&d)), ["Hi"]);
+            let n = match &art[0].kind {
+                NodeKind::Group { children, clip: true } if clipped => &children[1],
+                _ => &art[0],
+            };
+            assert!(matches!(n.kind, NodeKind::Text(_)), "at {y}, over {over}: {art:?}");
+            assert_eq!(std::sync::Arc::ptr_eq(n, &art[0]), !clipped, "at {y}, over {over}: {art:?}");
+            let (below, above) = n.appearance.split_contents();
+            let (stroke, fill) = if over { (above.last(), above.first()) } else { (below.first(), above.first()) };
+            assert_eq!(n.opacity, 1.0, "at {y}, over {over}");
+            assert!(matches!(stroke, Some(AppearanceItem::Stroke(s)) if s.opacity == 1.0), "at {y}, over {over}: {stroke:?}");
+            assert!(matches!(fill, Some(AppearanceItem::Fill(f)) if (f.opacity - 0.5).abs() < 0.01), "at {y}, over {over}: {fill:?}");
+        }
     }
 }
 

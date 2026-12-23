@@ -223,6 +223,8 @@ pub(super) struct Builder<'p> {
     pub(super) last_fill: Option<(NodeId, BezPath)>,
     /// What each line of type made tells beyond its text object ([`crate::import_lines`]).
     pub(super) lines: HashMap<NodeId, LineFacts>,
+    /// Which page each object is on, and which are clipped to it.
+    pub(super) pages: crate::import_lines::PageArt,
 }
 
 pub(super) fn blend(b: craft::pdf::interpret::BlendMode) -> BlendMode {

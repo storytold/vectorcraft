@@ -121,6 +121,7 @@ impl<'p> Builder<'p> {
             white_images: false,
             last_fill: None,
             lines: HashMap::new(),
+            pages: Default::default(),
         }
     }
 

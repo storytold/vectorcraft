@@ -541,7 +541,7 @@ fn rebuilt(d: &mut Document, lines: Vec<(Node, crate::import_text::LineFacts)>, 
     let mut g = Node::new(d.alloc_id(), NodeKind::Group { children, clip: false });
     group(&mut g);
     let mut nodes = vec![std::sync::Arc::new(g)];
-    crate::import_lines::rebuild(&mut nodes, &facts);
+    crate::import_lines::rebuild(&mut nodes, &facts, &Default::default());
     nodes[0].children().unwrap().to_vec()
 }
 
@@ -647,6 +647,27 @@ fn slanted_translucent_type_is_one_object_where_the_files_pen_is_round() {
         let content = format!("{ctm} cm /G gs 1 0 0 rg 0 0 1 RG {width} w BT /F1 20 Tf 2 Tr {text_matrix} Tm (A) Tj 0 Tr ET");
         let d = import(&crate::tests::reader_compat::text_pdf_with("/ca 0.5 /CA 0.5", &content)).unwrap();
         assert_eq!(type_looks(&d), *want, "{content}");
+    }
+}
+
+/// See-through type filled and stroked at the page's edge is one object in one clip to the page,
+/// where both the filled and the stroked type reach past the edge or the stroke alone does.
+#[test]
+fn translucent_type_past_the_pages_edge_is_one_object_clipped_to_the_page() {
+    const HALF: f32 = 128.0 / 255.0;
+    for (y, clipped) in [(20.0, false), (5.5, true), (1.0, true)] {
+        let content = format!("/G gs 1 0 0 rg 0 0 1 RG 2 w BT /F1 20 Tf 2 Tr 1 0 0 1 10 {y} Tm (AB) Tj 0 Tr ET");
+        let d = import(&crate::tests::reader_compat::text_pdf_with("/ca 0.5 /CA 0.5", &content)).unwrap();
+        assert_eq!(type_looks(&d), [own_paint("AB", HALF, HALF)], "{content}");
+        let art = d.layers[0].children().unwrap();
+        assert_eq!(art.len(), 1, "{content}: {art:?}");
+        let NodeKind::Group { children, clip: true } = &art[0].kind else {
+            assert!(!clipped, "{content}: {art:?}");
+            continue;
+        };
+        assert!(clipped, "{content}: {art:?}");
+        assert!(matches!(children[0].kind, NodeKind::Path { clipping: true, .. }), "{content}: {children:?}");
+        assert!(matches!(children[1].kind, NodeKind::Text(_)) && children.len() == 2, "{content}: {children:?}");
     }
 }
 

@@ -16,7 +16,7 @@
 //!
 //! Other lines stay objects of their own.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::shapes;
@@ -30,31 +30,105 @@ use vectorcraft_text::{PositionedGlyph, TextLayout};
 
 use crate::import_text::{LineFacts, median};
 
-/// Rebuild the type among `nodes` (and in their groups) from what its lines tell (`lines`).
-pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) {
+/// Which page each imported object is on, and which are clipped to it.
+#[derive(Default)]
+pub(crate) struct PageArt {
+    /// The first id of each page's objects, in the order the pages are read.
+    pub starts: Vec<NodeId>,
+    /// The groups that each clip one object to the page it reaches past.
+    pub clips: HashSet<NodeId>,
+}
+
+impl PageArt {
+    /// The page of object `id`.
+    fn page(&self, id: NodeId) -> usize {
+        self.starts.partition_point(|start| *start <= id)
+    }
+}
+
+/// Rebuild the type among `nodes` (and in their groups) from what its lines tell (`lines`), each
+/// page's apart: a layer holds the art of every page.
+pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, pages: &PageArt) {
     if !lines.is_empty() {
-        rebuild_in(nodes, lines, false);
+        rebuild_in(nodes, lines, pages, false);
     }
 }
 
 /// [`rebuild`] for nodes that knock each other out (`knockout`: they are in a knockout group) or
 /// not.
-fn rebuild_in(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, knockout: bool) {
+fn rebuild_in(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, pages: &PageArt, knockout: bool) {
     for n in nodes.iter_mut() {
         let inside = n.knockout.resolve(knockout);
         if n.children().is_some_and(|c| !c.is_empty())
             && let Some(children) = Arc::make_mut(n).children_mut()
         {
-            rebuild_in(children, lines, inside);
+            rebuild_in(children, lines, pages, inside);
         }
     }
-    join_strokes(nodes, lines, knockout);
+    let mut rest = std::mem::take(nodes).into_iter().peekable();
+    while let Some(first) = rest.next() {
+        let page = pages.page(first.id);
+        let mut art = vec![first];
+        while let Some(n) = rest.next_if(|n| pages.page(n.id) == page) {
+            art.push(n);
+        }
+        rebuild_page(&mut art, lines, &pages.clips, knockout);
+        nodes.append(&mut art);
+    }
+}
+
+/// [`rebuild_in`] for `nodes` of one page, their groups rebuilt.
+fn rebuild_page(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, page_clips: &HashSet<NodeId>, knockout: bool) {
+    // Near the page's edge type can lie within the page while its stroke or its next line reaches
+    // past it, or each has a clip of its own: they are matched without their clips.
+    let mut clips = PageClips::lift(nodes, page_clips);
+    join_strokes(nodes, lines, knockout, &mut clips);
     // In a knockout group the stroked type hides the fill below it, which a stroke of the same
     // object lets show through.
     if !knockout {
-        join_fills_and_strokes(nodes, lines);
+        join_fills_and_strokes(nodes, lines, &mut clips);
     }
-    join_paragraphs(nodes, lines);
+    join_paragraphs(nodes, lines, &mut clips);
+    clips.restore(nodes);
+}
+
+/// The groups that clip objects to their page, taken off them: each by the object it clips.
+struct PageClips(HashMap<NodeId, Arc<Node>>);
+
+impl PageClips {
+    /// Put the object of each group of `page_clips` among `nodes` in the group's place.
+    fn lift(nodes: &mut [Arc<Node>], page_clips: &HashSet<NodeId>) -> Self {
+        let mut clips = HashMap::new();
+        for n in nodes.iter_mut().filter(|n| page_clips.contains(&n.id)) {
+            // The clipping path, then the object.
+            let art = Arc::make_mut(n).children_mut().filter(|c| c.len() == 2).and_then(Vec::pop);
+            if let Some(art) = art {
+                clips.insert(art.id, std::mem::replace(n, art));
+            }
+        }
+        Self(clips)
+    }
+
+    /// Object `from` is now part of object `into`: its clip is that one's, unless that has one.
+    fn join(&mut self, from: NodeId, into: NodeId) {
+        if let Some(clip) = self.0.remove(&from) {
+            self.0.entry(into).or_insert(clip);
+        }
+    }
+
+    /// Put the objects among `nodes` back in their groups.
+    fn restore(mut self, nodes: &mut [Arc<Node>]) {
+        if self.0.is_empty() {
+            return;
+        }
+        for n in nodes.iter_mut() {
+            let Some(clip) = self.0.remove(&n.id) else { continue };
+            let art = std::mem::replace(n, clip);
+            if let Some(children) = Arc::make_mut(n).children_mut() {
+                children.push(art);
+            }
+        }
+    }
 }
 
 /// The stroke paths `nodes` draw when they are the outlines of the glyphs whose ink boxes are
@@ -79,8 +153,9 @@ fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect]) -> Option<AppearanceItem> {
 /// (or right before it) takes that stroke above (or below) its characters, and the paths go. The
 /// stroke keeps its own opacity: see-through type gets a fill of its own at its opacity
 /// ([`with_own_fill`]). The paths stay where it can't, where the type is blended or masked, and in
-/// a `knockout` group where the type or the stroke is see-through.
-fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, knockout: bool) {
+/// a `knockout` group where the type or the stroke is see-through. A path's clip to the page
+/// (`clips`) goes to the type.
+fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, knockout: bool, clips: &mut PageClips) {
     let mut i = 0;
     while i < nodes.len() {
         let ink = nodes
@@ -97,7 +172,8 @@ fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, 
             if let Some(stroke) = nodes.get(i + 1..i + 1 + k).and_then(stroke_of) {
                 if let Some(mut t) = nodes.get(i).and_then(own) {
                     Arc::make_mut(&mut t).appearance.items.push(stroke);
-                    nodes.splice(i..i + 1 + k, [t]);
+                    let into = t.id;
+                    nodes.splice(i..i + 1 + k, [t]).skip(1).for_each(|path| clips.join(path.id, into));
                 }
             } else if let Some(stroke) = i.checked_sub(k).and_then(|from| nodes.get(from..i)).and_then(stroke_of)
                 && let Some(mut t) = nodes.get(i).and_then(own)
@@ -105,7 +181,8 @@ fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, 
                 let ap = &mut Arc::make_mut(&mut t).appearance;
                 ap.items.insert(0, stroke);
                 ap.set_contents_at(1);
-                nodes.splice(i - k..=i, [t]);
+                let into = t.id;
+                nodes.splice(i - k..=i, [t]).take(k).for_each(|path| clips.join(path.id, into));
                 i -= k;
             }
         }
@@ -230,8 +307,9 @@ fn painted_area(n: &Node, lines: &HashMap<NodeId, LineFacts>) -> Option<Rect> {
 /// Type filled and the same type stroked over it among `nodes`, at least one of them see-through,
 /// become one object ([`filled_and_stroked`]) where the filled one was. Type drawn between them
 /// has to be clear of the stroked one, which would otherwise go below it. Type stroked with a pen
-/// that leans as it does stays apart ([`LineFacts::leaning_pen`]).
-fn join_fills_and_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) {
+/// that leans as it does stays apart ([`LineFacts::leaning_pen`]). The stroked type's clip to the
+/// page (`clips`) goes to the one object.
+fn join_fills_and_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, clips: &mut PageClips) {
     if !nodes.iter().any(|n| n.opacity < OPAQUE && lines.contains_key(&n.id)) {
         return;
     }
@@ -254,6 +332,7 @@ fn join_fills_and_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, Li
             continue;
         };
         if let Some((below, under)) = kept.get_mut(i) {
+            clips.join(n.id, both.id);
             *below = Arc::new(both);
             *under = under.zip(area).map(|(a, b)| a.union(b));
         }
@@ -717,8 +796,8 @@ fn join(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>, b: &mut Block) 
 }
 
 /// Lines of type in a row among `nodes` that were one type object in the file's editor become one
-/// again (see [`join`]).
-fn join_paragraphs(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) {
+/// again (see [`join`]). A line's clip to the page (`clips`) goes to that object.
+fn join_paragraphs(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, clips: &mut PageClips) {
     let old = std::mem::take(nodes);
     nodes.reserve(old.len());
     let mut rest = old.as_slice();
@@ -730,6 +809,7 @@ fn join_paragraphs(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts
             if let Some((joined, text)) = join(rest, lines, &mut b) {
                 let mut head = head.clone();
                 Arc::make_mut(&mut head).kind = NodeKind::Text(Box::new(text));
+                rest.iter().take(joined).skip(1).for_each(|line| clips.join(line.id, head.id));
                 nodes.push(head);
                 rest = rest.get(joined..).unwrap_or_default();
                 continue;
