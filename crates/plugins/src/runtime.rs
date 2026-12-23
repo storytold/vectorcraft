@@ -12,6 +12,7 @@ use wasmparser::{CompositeInnerType, Parser, Payload, Validator, WasmFeatures};
 use crate::host::{self, Bridge, CallFailure, Deadline, Host, Import, Report, Run};
 use crate::manifest::{MANIFEST_SECTION, MAX_MANIFEST_BYTES, Manifest, Runtime};
 use crate::permissions::Permission;
+use crate::picked::PickedFiles;
 use crate::{Error, Kind, Result};
 
 /// The plug-in ABI version this host implements (`vc_abi_version` must return it).
@@ -861,7 +862,7 @@ impl Plugin {
     /// [`vectorcraft_doc::cancel::scope`] its progress goes to the scope's sink (a live effect's
     /// doesn't) and `vc_cancelled` sees the scope's Cancel.
     pub fn run_reporting(&self, input: &[u8], params: &[u8], limits: &Limits) -> (Result<Vec<u8>>, Report) {
-        self.run_guarded(input, params, limits, None)
+        self.run_picked(input, params, limits, None, None)
     }
 
     /// [`Plugin::run_reporting`] for a filter whose manifest's `commandAllowlist` names commands:
@@ -869,11 +870,22 @@ impl Plugin {
     /// waits. A failed call fails the run, also when the plug-in goes on and returns an output; the
     /// error names the command.
     pub fn run_calling(&self, input: &[u8], params: &[u8], limits: &Limits, bridge: &mut Bridge<'_>) -> (Result<Vec<u8>>, Report) {
-        self.run_guarded(input, params, limits, Some(bridge))
+        self.run_picked(input, params, limits, None, Some(bridge))
     }
 
-    fn run_guarded(&self, input: &[u8], params: &[u8], limits: &Limits, mut bridge: Option<&mut Bridge<'_>>) -> (Result<Vec<u8>>, Report) {
-        let (mut job, mut step) = self.begin_run(input, params, limits, bridge.is_some());
+    /// [`Plugin::run_reporting`], or with a `bridge` [`Plugin::run_calling`], of a run that a person
+    /// picked `files` for: `vc_file_read` reads those files, by the handles that the parameters give
+    /// ([`PickedFiles::param`]), until the run ends. Files picked for another installation of the
+    /// plug-in read as no files.
+    pub fn run_picked(
+        &self,
+        input: &[u8],
+        params: &[u8],
+        limits: &Limits,
+        files: Option<&Arc<PickedFiles>>,
+        mut bridge: Option<&mut Bridge<'_>>,
+    ) -> (Result<Vec<u8>>, Report) {
+        let (mut job, mut step) = self.begin_picked(input, params, limits, files, bridge.is_some());
         loop {
             match step {
                 Step::Done(out, report) => return (out, report),
@@ -896,10 +908,15 @@ impl Plugin {
     /// ends the step with [`Step::Call`], and [`Plugin::resume_run`] goes on with the answer. The
     /// run's time budget runs on while it waits. In Safe Mode nothing runs ([`Error::SafeMode`]).
     pub fn begin_run(&self, input: &[u8], params: &[u8], limits: &Limits, calls: bool) -> (RunJob, Step) {
+        self.begin_picked(input, params, limits, None, calls)
+    }
+
+    fn begin_picked(&self, input: &[u8], params: &[u8], limits: &Limits, files: Option<&Arc<PickedFiles>>, calls: bool) -> (RunJob, Step) {
         if let Err(e) = crate::safe_mode::check() {
             return (RunJob::default(), Step::Done(Err(e), Report::default()));
         }
-        let (paused, step) = guarded(|| self.begin_inner(input, params, limits, calls));
+        let files = files.filter(|f| f.serial() == self.serial);
+        let (paused, step) = guarded(|| self.begin_inner(input, params, limits, files, calls));
         (RunJob { paused }, step)
     }
 
@@ -918,7 +935,7 @@ impl Plugin {
         step
     }
 
-    fn begin_inner(&self, input: &[u8], params: &[u8], limits: &Limits, calls: bool) -> (Option<Paused>, Step) {
+    fn begin_inner(&self, input: &[u8], params: &[u8], limits: &Limits, files: Option<&Arc<PickedFiles>>, calls: bool) -> (Option<Paused>, Step) {
         if !input.len().checked_add(params.len()).is_some_and(|b| self.takes(b)) {
             return (None, Step::Done(Err(Error::Limit(SELECTION_TOO_LARGE.into())), Report::default()));
         }
@@ -944,6 +961,10 @@ impl Plugin {
         // Calls can be made from `vc_run` on, not from the start function.
         if calls {
             live.store.data_mut().run.allow_calls(m.command_allowlist.clone());
+        }
+        // Nor does the start function read the run's files.
+        if let Some(files) = files {
+            live.store.data_mut().run.give_files(Arc::clone(files));
         }
         // What the start function left of its slice, and the rest of the budget.
         let mut left = start_fuel.saturating_sub(FUEL_SLICE).saturating_add(live.store.get_fuel().unwrap_or(0));
