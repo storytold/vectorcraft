@@ -9982,12 +9982,13 @@ has a visible 3D effect, when an object's solid can't be built or the canvas dra
 
 Rotate, Extrude & Bevel, their 3D (Classic) forms and Inflate outline a stroke before they turn or extrude it, so by
 default a stroked shape gives the edges of both sides of its stroke. `singleLineStrokes: true` uses the path each
-stroke follows instead, whatever the stroke's weight, alignment, dashes, width profile or brush, and leaves out its
-arrowheads. Rotate and Rotate (Classic) then give the shape's own path, once, as it is turned: open where the shape is
-open and has no fill. Extrude & Bevel, Extrude & Bevel (Classic) and Inflate give the edges of the solid of the area
-inside the path. A shape keeps the edges of its outlined strokes there when it has an open or a straight subpath,
-which encloses no area, or when parts of its path run along each other, as two squares that share a side do. A stroke
-in a clipping group also keeps both sides, with any effect, as the clip cuts its outline. Revolve sweeps the path
+stroke follows instead, whatever the stroke's weight, alignment, dashes, width profile or brush.
+Rotate and Rotate (Classic) then give the shape's own path, once and without arrowheads, as it is turned: open where
+the shape is open and has no fill. Extrude & Bevel, Extrude & Bevel (Classic) and Inflate give the edges of the solid
+of the area inside the path. A shape keeps the edges of its outlined strokes there, arrowheads included, when it has
+an open or a straight subpath, which encloses no area, or when parts of its path run along each other, as two squares
+that share a side do. A stroke in a clipping group also keeps both sides and its arrowheads, with any effect, as the
+clip cuts its outline. Revolve sweeps the path
 itself, so its edges are the same either way. The object keeps the center it turns about on the canvas, and geometry
 effects after the 3D effect measure the art with its outlined strokes. With Perspective, Inflate moves the viewpoint
 back for a high puff, and the area inside a path puffs higher than its stroke, so all the object's edges can then lie

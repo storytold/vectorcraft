@@ -1,3 +1,4 @@
+use craft_geom::kurbo::{Circle, Shape};
 use craft_geom::{BezPath, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::color::{Color, Paint};
@@ -768,6 +769,29 @@ fn a_solid_that_would_lose_an_edge_keeps_the_stroke_s_band() {
         let n = stroked(id, two(150.0, 150.0), Paint::None, &json!({}));
         assert_ne!(single(&n), three_d_wireframe_in(None, &n).unwrap(), "{id}: crossing");
     }
+}
+
+/// The check for lost edges does not depend on the size of the shape: squares of 0.005 pt that lie
+/// on each other or share a side lose edges as large ones do, and crossing shapes, curved ones too,
+/// lose none.
+#[test]
+fn lost_edges_are_found_at_any_size() {
+    let circle = |x: f64, size: f64| PathData::from_bezpath(&Circle::new((x, 100.0), size / 2.0).to_path(1e-6));
+    let two = |mut a: PathData, b: PathData| {
+        a.subpaths.extend(b.subpaths);
+        a
+    };
+    for size in [0.005, 0.02, 1.0, 100.0] {
+        let beside = |x: f64, y: f64| two(square(100.0, 100.0, size), square(100.0 + x * size, 100.0 + y * size, size));
+        assert!(!keeps_edges(&beside(0.0, 0.0)), "{size}: one square drawn twice");
+        assert!(!keeps_edges(&beside(1.0, 0.0)), "{size}: a shared side");
+        assert!(keeps_edges(&beside(0.5, 0.5)), "{size}: crossing squares");
+        assert!(keeps_edges(&circle(100.0, size)), "{size}: a circle");
+        assert!(keeps_edges(&two(circle(100.0, size), circle(100.0 + size / 2.0, size))), "{size}: crossing circles");
+    }
+    // The inner circle reaches 1.4e-6 pt past the outer one.
+    let touching = two(circle(100.0, 100.0), circle(125.0 + 1.4e-6, 50.0));
+    assert!(keeps_edges(&touching), "a sliver too thin for the area is not an edge");
 }
 
 /// A subpath of one anchor draws nothing, so it does not stand in the way of the solid.

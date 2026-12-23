@@ -186,9 +186,9 @@ pub enum WireStrokes {
     #[default]
     Outlined,
     /// The path each stroke follows, once, whatever the stroke's weight, alignment, dashes, width
-    /// profile or brush, and without its arrowheads: Rotate and Rotate (Classic) turn the path
-    /// itself, and the other effects build the solid of the area inside it. A shape keeps its
-    /// strokes' bands in those solids when a subpath bounds no area (an open or a straight one) or
+    /// profile or brush: Rotate and Rotate (Classic) turn the path itself, without its arrowheads,
+    /// and the other effects build the solid of the area inside it. A shape keeps its strokes'
+    /// bands, arrowheads included, in those solids when a subpath bounds no area (an open or a straight one) or
     /// when parts of its path run along each other, as the solid would lose the edges there. A
     /// stroke in a clipping group keeps its band too: the clip cuts it to an area first. The object
     /// turns about the center it is drawn about, its strokes' bands included, and later geometry
@@ -473,15 +473,22 @@ fn trace_strokes(shapes: &[Profile], parts: &mut Vec<Part<'_>>) {
 /// that run along each other cancel there: two shapes that share a side, or one drawn twice. The
 /// area is worked out as the solids work it out for a path whose parts meet, and one the boolean
 /// refuses is built from the path as it is.
+///
+/// The boolean drops slivers thinner than 1e-6 pt, whose edges can be some hundredths of a point
+/// long (two circles that all but touch). So the area's edge may be shorter than the path by 0.05 pt
+/// or 1% of the path's length, whichever is less, plus a millionth of that length.
 fn keeps_edges(path: &PathData) -> bool {
     let length = |p: &PathData| -> f64 {
         let drawn = p.subpaths.iter().filter(|sp| sp.anchors.len() >= 2);
-        drawn.flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i).arclen(1e-3))).sum()
+        drawn
+            .flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i)))
+            .map(|c| c.arclen(((c.p0.distance(c.p1) + c.p1.distance(c.p2) + c.p2.distance(c.p3)) * 1e-7).max(1e-12)))
+            .sum()
     };
     match craft_pathops::try_unite_all_with(&[(path, FillRule::EvenOdd)], 1e-6) {
         Ok(area) => {
             let whole = length(path);
-            whole - length(&area) <= 0.05 + whole * 1e-6
+            whole - length(&area) <= (whole * 0.01).min(0.05) + whole * 1e-6
         }
         Err(_) => true,
     }

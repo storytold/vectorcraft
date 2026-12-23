@@ -283,8 +283,6 @@ fn inflate_keeps_the_curves_of_its_outline() {
     }
 }
 
-/// A shape of straight edges gets no curves; a tiny circle and a twisted, tapered Inflate keep
-/// theirs without points that are not finite.
 /// The path itself, turned, lies on the edges of the plane inside it, with and without perspective.
 #[test]
 fn plane_lines_are_the_edges_of_the_plane() {
@@ -327,6 +325,8 @@ fn plane_lines_keep_open_ends_and_refuse_what_a_plane_refuses() {
     assert!(plane_lines(&long, false, bounds, front()).is_err());
 }
 
+/// A shape of straight edges gets no curves; a tiny circle and a twisted, tapered Inflate keep
+/// theirs without points that are not finite.
 #[test]
 fn straight_tiny_and_twisted_solids_keep_their_curves_bounded() {
     let (p, b) = shape(&square(0.0, 0.0, 100.0));
