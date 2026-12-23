@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use crate::history::RepeatBaseline;
-use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState};
+use crate::interaction::{BatchUndoStep, HistoryMove, JoinedScope, MovedState, NewTypeStart};
 use crate::{BatchStepGroups, History, HistoryEntry, swatch_state::Delivery};
 
 use super::{Arc, BatchSteps, Document, Selection, Session, UndoGroup, UndoScope, Value, cmd, deselect_hidden};
@@ -84,7 +84,7 @@ impl Session {
                 isolation,
                 isolation_changes,
                 transform_again,
-                new_type_attrs: st.chosen_new_type_attrs().clone(),
+                new_type: NewTypeStart::of(st),
             });
         }
     }
@@ -122,7 +122,7 @@ impl Session {
                     isolation,
                     isolation_changes,
                     transform_again,
-                    new_type_attrs: st.chosen_new_type_attrs().clone(),
+                    new_type: NewTypeStart::of(st),
                 });
             }
         }
@@ -210,9 +210,9 @@ impl Session {
         if cancel {
             cmd::repeater::last::refresh(self);
             let canceled = self.docs.iter().filter(|st| only.is_none_or(|uid| uid == st.uid));
-            let settings: Vec<_> = canceled.filter_map(|st| Some((st.uid, st.undo_group.as_ref()?.new_type_attrs.clone()))).collect();
-            for (uid, attrs) in settings {
-                self.restore_new_type_attrs(uid, 0, &attrs);
+            let settings: Vec<_> = canceled.filter_map(|st| Some((st.uid, st.undo_group.as_ref()?.new_type.clone()))).collect();
+            for (uid, start) in settings {
+                self.restore_new_type_attrs(uid, 0, &start);
             }
         }
         let mut journal: Vec<(usize, Option<usize>)> = vec![];
@@ -506,7 +506,7 @@ impl Session {
         let isolation = st.isolation;
         let isolation_changes = st.isolation_changes;
         let symbol_edit_return = st.history.symbol_edit_return.clone();
-        let new_type_attrs = st.chosen_new_type_attrs().clone();
+        let new_type = NewTypeStart::of(st);
         let transform_again = RepeatBaseline::capture(st);
         let group_transform_again = st.undo_group.as_ref().map(|g| g.transform_again.clone());
         let step_selections = match &st.undo_group {
@@ -530,7 +530,7 @@ impl Session {
             uid,
             id,
             outer_scopes,
-            new_type_attrs,
+            new_type,
             appearance_item,
             row_metadata,
             row_remaps,
@@ -675,7 +675,7 @@ impl Session {
         let kept = own.kept.clone();
         scope.journal = own.journal;
         if cancel {
-            self.restore_new_type_attrs(uid, scope.journal, &scope.new_type_attrs);
+            self.restore_new_type_attrs(uid, scope.journal, &scope.new_type);
         }
         self.end_joined_scope(scope, joined, kept, cancel);
         if let Some(g) = self.document_mut(uid).and_then(|st| st.undo_group.as_mut()) {
@@ -686,10 +686,10 @@ impl Session {
         }
     }
 
-    /// Puts back the character settings for new type `attrs` in document `uid`, ends an open preview of
-    /// others, and removes the entries and batch steps that chose others from its undo group's part of
-    /// the journal, from entry `from` on.
-    fn restore_new_type_attrs(&mut self, uid: u64, from: usize, attrs: &Arc<serde_json::Map<String, Value>>) {
+    /// Puts back the character settings for new type `start` in document `uid`, ends an open preview of
+    /// others, and removes the entries and batch steps that chose others from the interaction in
+    /// progress and from its undo group's part of the journal, from entry `from` on.
+    fn restore_new_type_attrs(&mut self, uid: u64, from: usize, start: &NewTypeStart) {
         let Some(st) = self.docs.iter_mut().find(|d| d.uid == uid) else { return };
         // A preview over a step of the group, or with commands run in it, is left to the group's cancel
         // or its own.
@@ -698,10 +698,16 @@ impl Session {
         if !stepped && st.interaction.as_ref().is_some_and(alone) {
             st.discard_interaction();
         }
-        st.new_type_attrs.clone_from(attrs);
-        // The next preview and a cancel start from the interaction's own.
+        st.new_type_attrs.clone_from(&start.attrs);
         if let Some(it) = &mut st.interaction {
-            it.new_type_attrs.clone_from(attrs);
+            st.new_type_attrs = it.cancel_new_type(start);
+        }
+        // One set aside for the command that cancels goes on from the same settings.
+        if let Some(held) = self.held_interaction.as_mut().filter(|held| held.uid == uid) {
+            let attrs = held.interaction.cancel_new_type(start);
+            held.state.new_type_attrs.clone_from(&attrs);
+            held.new_type_shown.clone_from(&attrs);
+            st.new_type_attrs = attrs;
         }
         let Some(g) = &st.undo_group else { return };
         let (mut entries, mut steps) = (vec![], vec![]);

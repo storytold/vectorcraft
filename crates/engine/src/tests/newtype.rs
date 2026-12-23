@@ -264,20 +264,76 @@ fn a_cancel_takes_the_choice_out_of_a_mixed_batch() {
     }
 }
 
-/// A cancel takes the settings that a kept preview and a command run in it chose out of the journal,
-/// where they are one batch.
+/// A cancel takes the settings that a kept preview chose out of the journal, also when a command run
+/// in the preview made it a batch.
 #[test]
 fn a_cancel_takes_a_kept_preview_out_of_the_journal() {
     let mut s = session();
+    run(&mut s, "variable.define", json!({"name": "A", "kind": "text"}));
     run(&mut s, "edit.undoGroup.begin", json!({}));
     s.begin_interaction("Font").unwrap();
     s.preview(ID, &json!({"tracking": 50})).unwrap();
-    run(&mut s, ID, json!({"size": 40}));
+    run(&mut s, "variable.highlight", json!({"variable": "A"}));
     s.commit_interaction().unwrap();
     run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
     assert_eq!(chosen(&mut s), json!({}));
-    assert!(!s.journal.iter().any(|(_, p)| p.to_string().contains(ID)), "{:?}", s.journal);
-    assert!(!s.journal.iter().any(|(id, _)| id == ID), "{:?}", s.journal);
+    assert!(!s.journal.iter().any(|(id, p)| id == ID || p.to_string().contains(ID)), "{:?}", s.journal);
+}
+
+/// Keeping a preview of something else does not journal a choice made in it that a scope canceled, and
+/// journals one made before the scope.
+#[test]
+fn a_canceled_choice_is_not_journaled_with_the_preview_it_was_made_in() {
+    for before in [false, true] {
+        let mut s = session();
+        run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
+        s.begin_interaction("Bounds").unwrap();
+        s.preview("object.setBounds", &json!({"width": 150})).unwrap();
+        if before {
+            run(&mut s, ID, json!({"size": 30}));
+        }
+        let scope = s.begin_undo_scope().unwrap();
+        run(&mut s, ID, json!({"size": 40}));
+        s.end_undo_scope(scope, true);
+        s.commit_interaction().unwrap();
+        assert_eq!(chosen(&mut s), if before { json!({"size": 30.0}) } else { json!({}) }, "chosen before {before}");
+        let journal: String = s.journal.iter().map(|(_, p)| p.to_string()).collect();
+        assert_eq!(journal.contains("\"size\":30"), before, "{journal}");
+        assert!(!journal.contains("\"size\":40"), "{journal}");
+    }
+}
+
+/// A preview that replaces the one a choice was made in drops the choice, and a scope begun before it
+/// does not bring the choice, or the settings previewed then, back.
+#[test]
+fn a_canceled_scope_does_not_bring_back_a_replaced_preview() {
+    let mut s = session();
+    s.begin_interaction("Font").unwrap();
+    s.preview(ID, &json!({"tracking": 50})).unwrap();
+    run(&mut s, ID, json!({"size": 30}));
+    let scope = s.begin_undo_scope().unwrap();
+    s.preview(ID, &json!({"tracking": 60})).unwrap();
+    run(&mut s, ID, json!({"size": 40}));
+    s.end_undo_scope(scope, true);
+    assert_eq!(Value::Object((*s.doc().unwrap().new_type_attrs).clone()), json!({}));
+    s.commit_interaction().unwrap();
+    assert!(!s.journal.iter().any(|(id, p)| id == ID || p.to_string().contains(ID)), "{:?}", s.journal);
+}
+
+/// A command from outside a dialog that cancels the group also cancels the settings the dialog
+/// previews, which was set aside while it ran.
+#[test]
+fn a_group_canceled_under_a_dialog_does_not_bring_its_settings_back() {
+    let mut s = session();
+    run(&mut s, ID, json!({"size": 30}));
+    run(&mut s, "edit.undoGroup.begin", json!({}));
+    s.begin_interaction("Font").unwrap();
+    s.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+    s.preview(ID, &json!({"size": 40})).unwrap();
+    run(&mut s, "edit.undoGroup.end", json!({"cancel": true}));
+    assert_eq!(Value::Object((*s.doc().unwrap().new_type_attrs).clone()), json!({"size": 30.0}));
+    s.commit_interaction().unwrap();
+    assert_eq!(chosen(&mut s), json!({"size": 30.0}));
 }
 
 /// Settings chosen while something else is previewed are from before a scope begun after them.
@@ -285,7 +341,7 @@ fn a_cancel_takes_a_kept_preview_out_of_the_journal() {
 fn a_canceled_scope_keeps_settings_chosen_before_it_in_a_preview() {
     let mut s = session();
     run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 50}));
-    s.begin_interaction("Opacity").unwrap();
+    s.begin_interaction("Bounds").unwrap();
     s.preview("object.setBounds", &json!({"width": 150})).unwrap();
     run(&mut s, ID, json!({"size": 30}));
     let scope = s.begin_undo_scope().unwrap();

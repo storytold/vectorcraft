@@ -153,6 +153,37 @@ impl Interaction {
         self.preview.as_ref().is_some_and(|(id, _)| id == crate::cmd::newtype::ID)
     }
 
+    /// The parameters of each `text.newTypeStyle` run in the interaction beside its preview. A batch
+    /// is never one of these commands, as it ends the interaction first.
+    fn new_type_choices(&self) -> impl Iterator<Item = &Value> {
+        self.preview_commands.iter().filter(|(id, _)| id == crate::cmd::newtype::ID).map(|(_, p)| p)
+    }
+
+    /// Takes out the settings for new type chosen since `start`, the start of a canceled undo group or
+    /// scope → the settings to put back.
+    pub(crate) fn cancel_new_type(&mut self, start: &NewTypeStart) -> Arc<serde_json::Map<String, Value>> {
+        let made = start.choices.as_ref().filter(|(id, _)| *id == self.id).map(|(_, choices)| choices);
+        // A later preview drops the choices made before it.
+        let kept = made.filter(|made| self.new_type_choices().take(made.len()).eq(made.iter())).map_or(0, Vec::len);
+        // The places of the commands stay, as `screen_exports_written` counts them.
+        for (_, p) in self.preview_commands.iter_mut().filter(|(id, _)| id == crate::cmd::newtype::ID).skip(kept) {
+            *p = serde_json::json!({});
+        }
+        while self.preview_commands.last().is_some_and(|(id, p)| id == crate::cmd::newtype::ID && crate::cmd::newtype::only_reads(p)) {
+            self.preview_commands.pop();
+        }
+        if kept > 0 {
+            return start.attrs.clone();
+        }
+        if made.is_none() {
+            self.new_type_attrs.clone_from(&start.attrs);
+        }
+        if self.previews_new_type() {
+            self.preview = None;
+        }
+        self.new_type_attrs.clone()
+    }
+
     pub(crate) fn clear_preview_commands(&mut self) {
         self.preview_commands.clear();
         self.screen_exports_written.clear();
@@ -219,6 +250,23 @@ pub(crate) struct HeldInteraction {
     pub(crate) undo_grouped: bool,
     /// The command returned an error.
     pub(crate) refused: bool,
+}
+
+/// The character settings for new type when an undo group or scope began.
+#[derive(Clone, Debug)]
+pub(crate) struct NewTypeStart {
+    /// Those chosen, with a preview on show when a command run in it had chosen some too.
+    pub(crate) attrs: Arc<serde_json::Map<String, Value>>,
+    /// The [`Interaction::id`] of the interaction in progress and the choices made in it by then, if any.
+    choices: Option<(u64, Vec<Value>)>,
+}
+
+impl NewTypeStart {
+    pub(crate) fn of(st: &crate::DocState) -> Self {
+        let choices = st.interaction.as_ref().map(|it| (it.id, it.new_type_choices().cloned().collect::<Vec<_>>())).filter(|(_, c)| !c.is_empty());
+        let attrs = if choices.is_some() { &st.new_type_attrs } else { st.chosen_new_type_attrs() };
+        NewTypeStart { attrs: attrs.clone(), choices }
+    }
 }
 
 /// The per-document state an interaction puts back when it is canceled, besides the document and
@@ -355,8 +403,8 @@ pub struct UndoGroup {
     /// the group. Cancellation restores it when it drops the group's journal entries, matching journal
     /// playback.
     pub(crate) transform_again: crate::history::RepeatBaseline,
-    /// [`crate::DocState::new_type_attrs`] when the group began, which a cancel puts back.
-    pub(crate) new_type_attrs: Arc<serde_json::Map<String, Value>>,
+    /// The character settings for new type when the group began, which a cancel puts back.
+    pub(crate) new_type: NewTypeStart,
 }
 
 /// An Undo or Redo of a step outside the open undo group ([`UndoGroup::history_moves`]).
@@ -421,8 +469,8 @@ pub struct UndoScope {
     pub(crate) id: Arc<()>,
     /// The group's [`UndoGroup::joined_scopes`] when the scope began.
     pub(crate) outer_scopes: Vec<JoinedScope>,
-    /// [`crate::DocState::new_type_attrs`] when the scope began, which canceling it puts back.
-    pub(crate) new_type_attrs: Arc<serde_json::Map<String, Value>>,
+    /// The character settings for new type when the scope began, which canceling it puts back.
+    pub(crate) new_type: NewTypeStart,
     /// The active Appearance row when the scope began.
     pub(crate) appearance_item: Option<crate::cmd::appearance::ActiveItem>,
     /// Enclosing step metadata, restored when a joined scope is canceled.
