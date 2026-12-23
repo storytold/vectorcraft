@@ -674,7 +674,8 @@ These rules are VectorCraft's own:
 - Export 3D Object writes the material's roughness and metallic factors into glTF (`roughnessFactor`,
   `metallicFactor`) and USD (`inputs:roughness`, and `inputs:metallic` when it is not 0). When the object uses a library
   material, USD has `inputs:metallic` at 0 too, and the MTL file of an OBJ has the factors as `Pr` and `Pm`
-  ([Material library](#material-library)).
+  ([Material library](#material-library)). An unlit library material has neither factor there: USD has `inputs:metallic`
+  at 1 and no `inputs:roughness`, and the MTL file leaves out `Pr` and `Pm`.
 - Without Shading (`shade` false) the scalar material has no effect. Library textures remain visible without lighting. In Wireframe mode the material does not change the
   drawn edges, and Export 3D Object still writes its factors.
 
@@ -714,17 +715,21 @@ glTF embeds the textures, USDZ stores them after the layer, and USDA and OBJ wri
 - OBJ writes `Kd`, `d` and `illum` with `map_Kd` and `map_d` (<http://paulbourke.net/dataformats/mtl/>), and `Pr`, `Pm`
   and `Ke` with `map_Pr`, `map_Pm`, `map_Ke` and `norm` from the format's PBR extension
   (<https://ben3d.ca/blog/extended-wavefront-obj-mtl-for-pbr>). `Kd` and `Ke` are in sRGB like the pictures, and the
-  sRGB curve continues past 1 for a brighter light. Factors, the alpha cutoff and the normal map's
+  sRGB curve continues past 1 for a brighter light. An unlit material has `illum 0` and only `Kd`, `d`, `map_Kd` and
+  `map_d`. Factors, the alpha cutoff and the normal map's
   strength are drawn into the pictures. A mirrored texture is drawn with its mirror image beside it, at most 4096 pixels
   along a side; a larger one is scaled down with a warning. An opacity map is a picture with a number of its own. The
   ambient occlusion map, and the edge pixels a clamped texture extends past its picture, are left out with a warning.
   These are VectorCraft's own rules.
+- glTF export is refused when a material whose alpha mode is Mask lies on art that is not opaque. OBJ, USDA and USDZ
+  export it.
 - The pictures of one asset take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64.
   In OBJ, USDA and USDZ, materials with equal maps share their pictures, and a shared picture counts once. There the
   PNG maps prepared for the pictures also take at most 128 MiB, and the pictures hold at most 536,870,912 pixels; an OBJ
   has a base color picture for each color of the art. Drawing the pictures takes at most 2,147,483,648 pixels, which
-  count a picture again when another color or factor gives an equal one. An asset past these limits, which are
-  VectorCraft's own, is refused.
+  count a picture again when another color or factor gives an equal one. When an asset passes these limits, which are
+  VectorCraft's own, an export that drew gradients or patterns without graphics is made again with them in one color and
+  a warning. It is refused when it still passes a limit, and so is any other export past these limits.
 
 Wireframe retains the editable effect and shows its edges.
 

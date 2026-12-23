@@ -9965,7 +9965,9 @@ material draws the surface as it was drawn before materials existed; in shaded r
 Wireframe) any other material shades it with glTF 2.0's metallic-roughness BRDF and screens the reflected light
 over each face. Export 3D Object writes the two values as glTF's `roughnessFactor` and `metallicFactor` and USD's
 `inputs:roughness`, and writes USD's `inputs:metallic` only when Metallic is not 0 (USD reads a missing value as 0). For
-an object with a library material it writes `inputs:metallic` at 0 too, and the MTL file of an OBJ has `Pr` and `Pm`. A `material` that
+an object with a library material it writes `inputs:metallic` at 0 too, and the MTL file of an OBJ has `Pr` and `Pm`. An
+unlit library material has neither factor there: USD has `inputs:metallic` at 1 and no `inputs:roughness`, and the MTL
+file leaves out `Pr` and `Pm`. A `material` that
 is not an object or that contains invalid surface parameters is refused before the document changes. The three
 Classic effects have their own surface settings. See [three-d.md](three-d.md#material-properties).
 
@@ -19213,7 +19215,8 @@ gradient that the clipping path shows. A contour gradient, a gradient along or a
 type or on art inside a clipping path, a gradient on art that a Transform, Free Distort or Warp effect changes before the
 3D effect, a pattern on art that a Transform effect with Transform Patterns changes before it, and the paint of a Revolve's
 side that carries graphics are exported in one color, the average of the gradient's stops, or gray for a pattern. So is
-a pattern that the document does not have.
+a pattern that the document does not have. A solid with a library surface has no texture of its gradient or pattern
+either: the surface's own base color replaces the paint, and a surface without one takes the paint's one color.
 Graphics mapped onto a plane or onto Extrude & Bevel's front or back cap (`threeD.mapGraphic`) are exported as a PNG
 texture of that face: the face's paint with its graphics drawn over it, flat and unlit, on a mesh of the face's own
 triangles with texture coordinates and a material that shows the texture. A face that is not opaque keeps its opacity
@@ -19224,11 +19227,11 @@ opacity applies to the face and its graphics together. glTF embeds the PNG as a 
 and an MTL `map_Kd`; OBJ and USDA write the PNG beside them as `<name>-texture-1.png`, `-texture-2.png` and so on
 (whitespace, `#` and `@` become `_`). USD reads a face's opacity from the texture's alpha (`outputs:a`), and an OBJ
 whose face is not opaque also gets `<name>-texture-1-opacity.png`, the alpha as gray levels, for the MTL's `map_d`.
-Faces with the same paint, graphics and bounds share one texture. `textureSize` (128 to
+Faces with the same paint, opacity, graphics and bounds share one texture. `textureSize` (128 to
 4096, default 1024, VectorCraft's own values) is the number of pixels along the longer side of each texture. The
-textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files, opacity pictures included, and
-graphics past either limit are refused. Gradients and patterns without graphics take at most half of each limit; past
-that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
+textures of one export hold at most 67,108,864 pixels and 128 MiB of encoded PNG files. A texture's opacity picture
+counts toward the bytes but not the pixels. Graphics past either limit are refused. Gradients and patterns without
+graphics take at most half of each limit; past that, or when the graphics or library materials would otherwise be refused, they are exported in one color and `warnings`
 says so. Graphics on Revolve's side are a texture
 of the side unrolled as the canvas lays it out (around the axis, the angle times the distance from the axis; along the
 profile, its length), on a mesh of the side's triangles; its end caps and cut sides stay plain, and a full turn's
@@ -19236,7 +19239,8 @@ texture is cut at the back, where the canvas cuts the graphics. In a group, the 
 with the longest profile. The layouts follow glTF 2.0, UsdPreviewSurface (<https://openusd.org/release/spec_usdpreviewsurface.html>)
 and OBJ/MTL (<https://www.loc.gov/preservation/digital/formats/fdd/fdd000508.shtml>).
 Library surfaces keep their supported PBR maps and UV transforms in all four formats, the pictures embedded, stored or
-beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). In an OBJ with a
+beside the file as above ([three-d.md](three-d.md#material-library) lists what each format holds). glTF export is refused
+when a surface whose alpha mode is Mask lies on art that is not opaque; OBJ, USDA and USDZ export it. In an OBJ with a
 library surface every picture has a number of its own, `<name>-texture-2.png` and so on, the `map_d` pictures too. If both normal and
 height maps are present, the export keeps the normal map and omits the height map. Retain an original texture package to
 keep both maps. OBJ has no place for an ambient occlusion map or for the edge pixels a clamped texture extends past its
@@ -19244,7 +19248,9 @@ picture, and leaves them out. The reply's `warnings` lists what an export change
 asset with a library surface take at most 128 MiB, and so does a whole `.gltf` file, which holds them as base64. In OBJ,
 USDA and USDZ, where a picture that several materials share counts once, they also hold at most 536,870,912 pixels, the
 PNG maps prepared for them take at most 128 MiB, and drawing them takes at most 2,147,483,648 pixels, equal pictures
-drawn for different colors or factors included. Past these limits the export is refused.
+drawn for different colors or factors included. An export past these limits that drew gradients or patterns without
+graphics is made again with them in one color, as above, and is refused when it still passes a limit. Any other export
+past these limits is refused.
 `material.export` separately exports the current library entry by name. An edited entry can differ from an earlier
 applied copy, and a deleted entry cannot be exported by name.
 With `zip`, the files go into one ZIP named after the document with `-3D` added (`Untitled-1-3D.zip`), or
