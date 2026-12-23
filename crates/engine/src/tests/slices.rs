@@ -194,6 +194,27 @@ fn a_layer_with_a_locked_guide_is_sliced_and_its_guide_stays_put() {
     assert_eq!((left(&s, a), left(&s, guide)), (15.0, 10.0));
 }
 
+/// With Lock Guides on, a group moves whole with the layer's slice, the paths made into guides in it
+/// too, as `object.move` moves the group.
+#[test]
+fn moving_a_layer_slice_moves_a_group_with_the_guide_in_it() {
+    let mut s = session();
+    let guide = rect(&mut s, 10.0, 200.0, 20.0, 20.0);
+    run(&mut s, "view.guides.make", json!({}));
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    run(&mut s, "select.set", json!({"ids": [guide, a]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "view.guides.lock", json!({"locked": true}));
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    run(&mut s, "object.slice.make", json!({"ids": [layer]}));
+    let left = |s: &Session, id: u64| s.doc().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap().x0;
+    run(&mut s, "object.slice.move", json!({"slices": [layer], "dx": 5, "dy": 0}));
+    assert_eq!((left(&s, a), left(&s, guide)), (15.0, 15.0));
+    run(&mut s, "select.set", json!({"ids": [group]}));
+    run(&mut s, "object.move", json!({"dx": 5, "dy": 0}));
+    assert_eq!((left(&s, a), left(&s, guide)), (20.0, 20.0));
+}
+
 /// Make acts on a targeted layer whose art is all locked, though its target selects no object.
 #[test]
 fn a_targeted_layer_with_only_locked_art_can_be_sliced() {

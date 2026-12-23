@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Make",
             ["Object", "Slice"],
             None,
-            "{ids?} make each selected object (or ids, which can name layers) an object slice: its slice follows the object's bounds; without ids, a targeted layer (layer.target) is sliced itself, not each object in it. A layer's slice follows the art the layer and its sublayers show (not hidden objects, guides or template sublayers), and a layer that is hidden, a template or shows no art has no slice area → {ids: the new object slices}",
+            "{ids?} make each selected object (or ids, which can name layers) an object slice: its slice follows the object's bounds; without ids, a targeted layer (layer.target) is sliced itself, not each object in it. An id inside another listed layer or object is left out, also when the outer one is sliced already. A layer's slice follows the art the layer and its sublayers show (not hidden objects, guides or template sublayers), and a layer that is hidden, a template or shows no art has no slice area → {ids: the new object slices}",
             can_make,
             make
         ),
@@ -37,7 +37,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release",
             ["Object", "Slice"],
             None,
-            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for a layer its visible, unlocked art (a layer released alone is targeted) → {ids}",
+            "{} release the selected slices: an object slice leaves its object as it was, a user slice becomes an unpainted rectangle; the objects end up selected, for a layer its visible, unlocked art (a visible, unlocked layer released alone is targeted); in isolation mode a layer that is not inside the isolated layer is not targeted, and only its art inside the isolated layer is selected (none with a group isolated) → {ids}",
             slices_targeted,
             release
         ),
@@ -164,7 +164,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Slices",
             [],
             None,
-            "{slices?: [id…] (default: the selected slices), dx, dy} move the slices: user slices move, object slices move their objects, and a layer's slice moves the layer's visible, unlocked art, without the paths made into guides while Lock Guides is on → {ids}",
+            "{slices?: [id…] (default: the selected slices), dx, dy} move the slices: user slices move, object slices move their objects, and a layer's slice moves the layer's visible, unlocked art, without the paths made into guides while Lock Guides is on (one in a group moves with its group) → {ids}",
             has_doc,
             move_slices
         ),
@@ -790,7 +790,7 @@ fn move_slices(s: &mut Session, p: &Value) -> Result<Value> {
     let mut moved = vec![];
     for id in &targets {
         match d.node(*id) {
-            // Lock Guides keeps the layer's guides where they are.
+            // Lock Guides keeps the layer's guides where they are; one in a group moves with its group.
             Some(n) if n.is_layer() => moved.extend(layer_art(d, *id).into_iter().filter(|id| !locked_guide(id))),
             _ => moved.push(*id),
         }

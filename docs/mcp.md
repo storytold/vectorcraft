@@ -17914,16 +17914,20 @@ width, height, options, selected}`, plus `clipToArtboard`, `hidden` and `locked`
 
 An object slice can belong to a layer too, and targeting the layer in the Layers panel selects that slice
 (https://web.archive.org/web/20210601162814/https://helpx.adobe.com/pdf/illustrator_reference.pdf#page=609).
-`object.slice.make` slices the layer that `layer.target` targets, or the layers its `ids` name. While a sliced layer is
-the target, the Object → Slice commands act on the layer's slice, not on slices of the objects in it. These are
-VectorCraft's own rules: the slice covers the art that the layer and its sublayers show, so hidden objects and
-sublayers, guides and template sublayers, in groups too, do not widen it. A clipping layer is measured by its clipping
-path. A layer that is hidden, is a template, is in such a layer or shows no art has no slice area and is not in `slice.list`;
-it keeps its slice options. `object.slice.duplicate` and `object.slice.divide` are errors when none of the selected
+`object.slice.make` slices the layer that `layer.target` targets, or the layers its `ids` name. An id inside another
+listed layer or object is left out: with a layer and its sublayer listed, only the layer is sliced, and neither is when
+the layer is sliced already. Slice the sublayer with a call of its own. While a sliced layer is the target, the
+Object → Slice commands that act on the selected slices act on the layer's slice, not on slices of the objects in it;
+`object.slice.deleteAll` still deletes every slice. These are VectorCraft's own rules: the slice covers the art that the
+layer and its sublayers show, so hidden objects and sublayers, guides and template sublayers, in groups too, do not
+widen it. A clipping layer is measured by its clipping path. A layer that is hidden, is a template, is in
+such a layer or shows no art has no slice area and is not in `slice.list`; it keeps its slice options. `object.slice.duplicate` and `object.slice.divide` are errors when none of the selected
 slices has an area, and `object.slice.combine` leaves a slice without an area as it is and needs two slices that have
 one. `object.slice.move` moves the layer's visible, unlocked art, without the paths made into guides while Lock Guides
-is on, and `object.slice.release` of one layer leaves the layer targeted. The slice of a symbol instance, or of a layer
-that holds one, covers the symbol's art.
+is on; one in a group moves with its group. `object.slice.release` of one visible, unlocked layer leaves the layer
+targeted. In isolation mode a layer that is not inside the isolated layer is not targeted: only its visible, unlocked art
+inside the isolated layer ends up selected, and nothing does when a group is isolated. The slice of a symbol instance,
+or of a layer that holds one, covers the symbol's art.
 
 The Object → Slice commands act on the selected slices: the ones `select.object.slices` (Select → Object → Slices)
 selects, and the selected objects that are object slices. `slice.list` reports both kinds as `selected`.
