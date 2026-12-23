@@ -357,9 +357,11 @@ impl<'a> Grid<'a> {
                 })
                 .unwrap_or(255)
         };
-        let share = |s: f64| (s.clamp(0.0, 1.0) * all as f64) as u64;
-        let low = if black > 0.0 { tone(share(black)).min(MIDDLE) } else { 0 };
-        let high = if white > 0.0 { tone(all.saturating_sub(share(white) + 1)).max(MIDDLE + 1) } else { 255 };
+        // How many cells lie before the last one in a share, counted from the share's end of the
+        // tones: a share that ends with a tone takes none of the next.
+        let before = |s: f64| ((s.clamp(0.0, 1.0) * all as f64 - 1e-6).ceil() as u64).saturating_sub(1);
+        let low = if black > 0.0 { tone(before(black)).min(MIDDLE) } else { 0 };
+        let high = if white > 0.0 { tone(all.saturating_sub(before(white) + 1)).max(MIDDLE + 1) } else { 255 };
         Some([low as f32, high as f32])
     }
 

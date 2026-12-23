@@ -5,7 +5,7 @@ use super::raster::{
     add_rasterize_band_fallbacks, band_work_fallbacks, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled,
     draws_in_bands, filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback,
     pan_margin, rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
-    transparent_bitmap,
+    transparent_bitmap, widest_pixel,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
@@ -326,7 +326,12 @@ impl Renderer {
         // raster grid (1 to 2400 ppi).
         let ppi = doc_raster_ppi(f.doc);
         let line = 72.0 / ppi;
-        let margin = chain.iter().try_fold(2.0, |m, fx| looks_around(fx, line).map(|d| m + d / f.px));
+        // The pixels an effect looks across whatever their size are wider in a raster over the budget.
+        let pixels: f64 = chain.iter().map(|fx| fx.pixels_around()).sum();
+        let margin = chain.iter().try_fold(2.0 + pixels, |m, fx| looks_around(fx, line).map(|d| m + d / f.px)).map(|m| {
+            let area = (screen.width() + 2.0 * m) * (screen.height() + 2.0 * m);
+            m + pixels * (widest_pixel(f.opts.dragging, area, budget) - 1.0)
+        });
         let linear = linear_key(f.view);
         let key = content.cache.map(|slot| self.raster_key(f, content.node, slot, ink));
         let band_request = BandRasterRequest::new(f, screen).filter(|_| self.rasterize_band.is_none());

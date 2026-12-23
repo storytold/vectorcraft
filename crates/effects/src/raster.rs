@@ -95,6 +95,14 @@ impl RasterFx {
             fx => fx.outset(bounds),
         }
     }
+    /// How many pixels more this effect looks across, whatever their size
+    /// ([`PixelFx::pixels_around`]).
+    pub fn pixels_around(&self) -> f64 {
+        match self {
+            RasterFx::Pixel(p) => p.pixels_around(),
+            _ => 0.0,
+        }
+    }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {
         match self {

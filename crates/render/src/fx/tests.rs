@@ -7009,6 +7009,52 @@ fn photoshop_filters_on_content_larger_than_the_budget() {
     }
 }
 
+/// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
+/// of part of an object too large to draw whole is drawn from more of it than the strokes are long.
+/// The step in tone lies 6 pixels right of the last one in view.
+#[test]
+fn a_zoomed_out_view_of_crosshatch_matches_the_whole_object() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    let mut d = Document::new(1600.0, 480.0);
+    let halves = [(0.0, 208.0, 128.0), (208.0, 1600.0, 255.0)].map(|(x0, x1, tone)| {
+        let half = shapes::rectangle(Rect::new(x0, 0.0, x1, 480.0));
+        let gray = Paint::solid(Color::rgb(tone / 255.0, tone / 255.0, tone / 255.0));
+        Arc::new(Node::path(d.alloc_id(), half, Appearance::basic(gray, Paint::None, 0.0)))
+    });
+    let mut group = Node::group(d.alloc_id(), halves.to_vec());
+    let params = json!({"strokeLength": 3, "sharpness": 20, "strength": 3});
+    group.appearance.effects.push(Effect { id: "brushStrokes.crosshatch".into(), params, visible: true });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, group).unwrap();
+    let opts = RenderOptions::default();
+    let whole = Renderer::new().render(&d, 200, 60, Affine::scale(0.125), &opts);
+    assert_ne!(whole.pixel(20, 30), whole.pixel(11, 30), "the step shows 6 pixels away");
+    let mut r = Renderer::new();
+    let budget = PIXEL_CONTENT_BUDGET.replace(5_000.0);
+    let part = r.render(&d, 10, 10, Affine::translate((-11.0, -25.0)) * Affine::scale(0.125), &opts);
+    PIXEL_CONTENT_BUDGET.set(budget);
+    assert!(r.stats.view_sized > 0, "the view draws part of the object");
+    for (x, y) in (0..10).flat_map(|x| (0..10).map(move |y| (x, y))) {
+        assert_eq!(part.pixel(x, y), whole.pixel(x + 11, y + 25), "at {x}, {y}");
+    }
+}
+
+/// The content drawn for the Brush Strokes filters after it holds the colors they carry into view,
+/// some pixels more than the strokes are long, and a raster over its budget has wider pixels.
+#[test]
+fn the_window_before_a_brush_stroke_filter_grows_by_its_pixels() {
+    use super::raster::{carried_window, widest_pixel};
+    let view = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
+    let after = vectorcraft_effects::raster_effects(&[crosshatch]);
+    let past = |px: f64| carried_window(view, &after, px).x1 - view.x1;
+    let (small, wide) = (past(1.0), past(8.0));
+    assert!(wide - small >= 7.0 * 8.0, "{small} with pixels a point wide, {wide} with 8 points");
+    assert_eq!(widest_pixel(false, PIXEL_BUDGET, PIXEL_BUDGET), 1.0);
+    assert_eq!(widest_pixel(false, 4.0 * PIXEL_BUDGET, PIXEL_BUDGET), 2.0);
+    assert_eq!(widest_pixel(true, 2.0 * DRAG_PIXEL_BUDGET, PIXEL_BUDGET), 2.0);
+}
+
 /// Glowing Edges scales every edge by the strongest one in the object, so a zoomed-in frame draws
 /// a point's glow as the whole object draws it. The object is a white 4 × 80 pt bar beside
 /// stripes 0.5 pt wide and 1 pt apart, whose edges lie close together and glow strongest, on

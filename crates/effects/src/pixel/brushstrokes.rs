@@ -90,6 +90,22 @@ pub(super) const TONE_REACH: f64 = 3.0 * TONE_SOFTNESS + MARGIN;
 /// The widest a [`Grid`] cell gets where it holds more than one pixel, on its diagonal (points).
 const CELL: f64 = 2.0;
 
+/// The cells by which a partly covered cell's color is settled when the grid is made.
+const SETTLE_CELLS: f64 = 2.0;
+
+/// The cells Accented Edges looks across at any size: a band is two cells wide at least, and each
+/// of its two squares reaches up to half a cell further than its size in points.
+pub(super) const ACCENT_CELLS: f64 = SETTLE_CELLS + 2.0;
+
+/// The cells Spatter and Sprayed Strokes look across at any size: a shift ends on a whole cell.
+pub(super) const SCATTER_CELLS: f64 = SETTLE_CELLS + 1.0;
+
+/// The cells that `passes` layers of diagonal strokes look across at any size, each layer rounded
+/// to whole cells, averaged and brought out against the cells [`BEYOND`].
+pub(super) fn diagonal_cells(passes: u32) -> f64 {
+    SETTLE_CELLS + 4.0 * f64::from(passes)
+}
+
 /// How far Accented Edges reaches for Edge Width `width` and Smoothness `smoothness`: the edges'
 /// square and the smoothing's, corner to corner.
 pub(super) fn accent_reach(width: f64, smoothness: f64) -> f64 {

@@ -785,6 +785,20 @@ impl PixelFx {
         }
     }
 
+    /// How many pixels, on top of [`Self::reach`] or [`Self::carries`], the effect looks across
+    /// whatever their size: the neighboring cells of the Brush Strokes filters are pixels where a
+    /// pixel is wider than a point, as in a view zoomed out.
+    pub fn pixels_around(&self) -> f64 {
+        match *self {
+            PixelFx::AccentedEdges { .. } => brushstrokes::ACCENT_CELLS,
+            PixelFx::AngledStrokes { .. } => brushstrokes::diagonal_cells(1),
+            PixelFx::Crosshatch { strength, .. } => brushstrokes::diagonal_cells(strength),
+            PixelFx::DarkStrokes { .. } | PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => brushstrokes::diagonal_cells(1),
+            PixelFx::Spatter { .. } | PixelFx::SprayedStrokes { .. } => brushstrokes::SCATTER_CELLS,
+            _ => 0.0,
+        }
+    }
+
     /// Run the effect on `data`, `w` × `h` premultiplied RGBA8 pixels lying in the document as
     /// `space` says. Does nothing when the sizes don't match.
     pub fn apply(&self, data: &mut [u8], w: usize, h: usize, space: &PixelSpace) {

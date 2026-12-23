@@ -218,6 +218,52 @@ fn intensities_turn_a_share_of_the_picture_black_and_white() {
     assert!(share(&most, black) > share(&some, black) && share(&most, white) > share(&some, white));
 }
 
+/// A share that ends just where a tone does takes that tone alone; one that ends within a tone
+/// takes all of it. In a raster one pixel high the strokes change nothing.
+#[test]
+fn a_share_takes_no_tone_past_its_end() {
+    let dark = |tones: [u8; 5], black: u8, white: u8| {
+        let d = run("darkStrokes", json!({"blackIntensity": black, "whiteIntensity": white}), &tones.map(gray), 5);
+        d.iter().map(|p| p[0]).collect::<Vec<u8>>()
+    };
+    let (one_dark, one_light) = ([50, 100, 100, 100, 100], [150, 150, 150, 150, 200]);
+    assert_eq!(dark(one_dark, 4, 0), [0, 62, 62, 62, 62], "20% is the darkest pixel");
+    assert_eq!(dark(one_dark, 5, 0), [0; 5], "25% reaches into the next tone");
+    assert_eq!(dark(one_light, 0, 4), [191, 191, 191, 191, 255], "20% is the lightest pixel");
+    assert_eq!(dark(one_light, 0, 5), [255; 5], "25% reaches into the next tone");
+}
+
+/// Where pixels are wider than a point the cells are pixels, and the filters look as many of them
+/// farther as they say.
+#[test]
+fn a_view_zoomed_out_looks_no_farther_than_the_reach_and_its_pixels() {
+    let (w, h) = (120, 24);
+    let cases = [
+        ("accentedEdges", json!({"edgeWidth": 1, "edgeBrightness": 50, "smoothness": 1})),
+        ("angledStrokes", json!({"strokeLength": 3, "sharpness": 10})),
+        ("crosshatch", json!({"strokeLength": 3, "sharpness": 20, "strength": 3})),
+        ("spatter", json!({"sprayRadius": 25})),
+        ("sprayedStrokes", json!({"sprayRadius": 25})),
+    ];
+    for (id, p) in cases {
+        let effects = raster_effects(&[Effect { id: format!("brushStrokes.{id}"), params: p.clone(), visible: true }]);
+        let Some(RasterFx::Pixel(fx)) = effects.first() else { panic!("{id}: {effects:?}") };
+        for px in [1.5, 8.0, 40.0] {
+            let Some(reach) = fx.reach(1.0) else { panic!("{id} looks at the whole object") };
+            let cut = 20 + (reach / px + fx.pixels_around()).ceil() as usize;
+            let space = PixelSpace { px, to_doc: Affine::scale(px), center: Point::new(60.0 * px, 12.0 * px), ..space(w, h) };
+            let art = |far: u8| {
+                let src = image(w, h, |x, y| gray(if x < cut { 100 + speckle(x, y) } else { far }));
+                run_in(id, p.clone(), &src, w, &space)
+            };
+            let (dark, light) = (art(0), art(255));
+            for (i, (a, b)) in dark.iter().zip(&light).enumerate().filter(|(i, _)| i % w < 20) {
+                assert_eq!(a, b, "{id} at pixel {}, {}, {px} points wide", i % w, i / w);
+            }
+        }
+    }
+}
+
 /// A light fill with a few dark lines stays light though more of it than the lines is to turn
 /// black, and a dark fill with a few light lines stays dark.
 #[test]

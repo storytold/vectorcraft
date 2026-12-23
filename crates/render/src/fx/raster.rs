@@ -606,6 +606,22 @@ pub(super) fn looks_around(fx: &RasterFx, line: f64) -> Option<f64> {
     }
 }
 
+/// How many device pixels wide the pixels of a raster get that covers `area` device pixels within
+/// `budget`: 1 or more. A drag's raster keeps to [`DRAG_PIXEL_BUDGET`] and may cover twice the view.
+pub(super) fn widest_pixel(dragging: bool, area: f64, budget: f64) -> f64 {
+    let over = if dragging { 2.0 * area / DRAG_PIXEL_BUDGET } else { area / budget };
+    over.sqrt().clamp(1.0, 64.0)
+}
+
+/// The part of the content (document units) whose colors the effects `after` it carry into
+/// `visible`, drawn with pixels `px` document units wide.
+pub(super) fn carried_window(visible: Rect, after: &[RasterFx], px: f64) -> Rect {
+    after.iter().fold(visible, |w, fx| {
+        let o = fx.carries(w) + fx.pixels_around() * px;
+        w.inflate(o, o)
+    })
+}
+
 /// The content of an object with Photoshop-style effects as filtered pixels, drawn at
 /// (`anchor`'s view position + `rel`) scaled by 1 / `k` (see [`Renderer::pixel_content`]).
 pub(crate) struct PixelEntry {
