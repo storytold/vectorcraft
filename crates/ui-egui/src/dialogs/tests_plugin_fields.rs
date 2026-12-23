@@ -194,6 +194,35 @@ fn an_incompatible_parameter_preset_is_renamed_and_deleted_from_the_preset_list(
     }
 }
 
+/// New… keeps a color as the hex the dialog shows, not in the numbers of the RGB space active then, and the Preset field
+/// names the new preset, also when the picked color was finer than the 8 bits a channel that were saved.
+#[test]
+fn a_new_parameter_preset_keeps_its_color_as_hex_and_is_the_current_one() {
+    use crate::tests::panel_harness::Panel;
+    let id = "test.ui.fields.preset_color";
+    let _guard = LayoutFixtureGuard::new(id);
+    let manifest =
+        format!(r##"{{"id":"{id}","name":"Tint Test","version":"1","kind":"filter","params":{{"tint":{{"type":"color","default":"#000000"}}}}}}"##);
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    let wasm = wat::parse_str(tpl::module(&manifest, tpl::ECHO, "", 1)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
+    let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+    panel.room(egui::vec2(900.0, 800.0));
+    panel.app().run("plugin.dialog", json!({"id": id})).unwrap();
+    panel.frame();
+    super::tests_export::set(&mut panel.app(), "tint", json!([0.5037, 0.2, 0.0]));
+    panel.click("New…");
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("Rust");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    let app = panel.app();
+    let saved = Map::from_iter([("tint".to_owned(), json!("#803300"))]);
+    assert_eq!(app.ui.plugin_presets.get(&format!("plugin/{id}")).and_then(|presets| presets.get("Rust")), Some(&saved));
+    assert_eq!(fields(&app)["preset"], "Rust", "the new preset is the current one");
+}
+
 #[test]
 fn a_declared_preset_parameter_keeps_its_existing_field() {
     let id = "test.ui.fields.preset_key";

@@ -46,14 +46,15 @@ use craft::menu::Node;
 use craft::ui::contract::{Bind, Show as _};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldOk, HoldsOk, Prompt, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, Param, ParamDialog};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog};
 use craft::ui::patterns::presets::{NamedPresetEvent, PresetRow};
 use craft::ui::runtime::windows::WindowHost;
 use craft::ui::sections::{DialogRole, FooterButton};
 use egui::Ui;
 use serde_json::{Map, Value, json};
+use vectorcraft_color::Color;
 use vectorcraft_engine::cmd::plugin::InstallApproval;
-use vectorcraft_plugins::{Budget, ContextMenu, ContextWhen, Kind, Manifest, Plugin, permissions, registry};
+use vectorcraft_plugins::{Budget, ContextMenu, ContextWhen, Kind, Manifest, ParamSpec, Plugin, permissions, registry};
 
 use super::form;
 use super::preview::LivePreview;
@@ -427,6 +428,13 @@ impl PresetTarget {
         self.manifest.resolve_params(&Value::Object(values.clone())).map_err(|error| error.to_string())
     }
 
+    /// The color parameters that `values` holds as display sRGB hex, as the dialog has them. [`Self::resolved`] gives a
+    /// color in the RGB space active then, so a preset is saved and shown with these instead.
+    fn hex_colors<'a>(&'a self, values: &'a Map<String, Value>) -> impl Iterator<Item = (&'a str, &'a str)> {
+        let colors = self.manifest.params.iter().filter(|(_, param)| matches!(param.spec, ParamSpec::Color { .. }));
+        colors.filter_map(|(name, _)| Some((name.as_str(), values.get(name)?.as_str()?)))
+    }
+
     fn show(&self, saved: &SavedPresets, params: &[Param], dialog: &mut HostedParamDialog) {
         // The hosted control exposes its picker under "preset", also a valid legacy parameter name.
         if params.is_empty() || params.iter().any(|param| param.key == "preset") {
@@ -439,7 +447,13 @@ impl PresetTarget {
             match self.resolved(value) {
                 Ok(resolved) => {
                     rows.push(row);
-                    values.push((name.clone(), form::fields_of(params, &resolved)));
+                    let mut fields = form::fields_of(params, &resolved);
+                    for (param, hex) in self.hex_colors(value) {
+                        if let Some(Color::Rgb { r, g, b }) = Color::from_hex(hex) {
+                            fields.set(param, FieldValue::Color([r, g, b]));
+                        }
+                    }
+                    values.push((name.clone(), fields));
                 }
                 Err(error) => rows.push(row.dimmed(true).tooltip(error)),
             };
@@ -481,8 +495,11 @@ impl PresetTarget {
             NamedPresetEvent::Create { name, .. } => {
                 let name = name.trim();
                 check_name(name, None)?;
-                let values = self.resolved(values)?;
-                presets.insert(name.to_owned(), values);
+                let mut saved = self.resolved(values)?;
+                for (param, hex) in self.hex_colors(values) {
+                    saved.insert(param.to_owned(), json!(hex));
+                }
+                presets.insert(name.to_owned(), saved);
             }
             NamedPresetEvent::Rename { key, text, .. } => {
                 let name = text.trim();
@@ -1374,9 +1391,15 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             form::open_help(app, &link);
         }
         let refresh_presets = !events.is_empty();
+        let mut created = None;
         for event in events {
-            if let Err(error) = open.presets.edit(&mut app.ui.plugin_presets, event, &values) {
-                app.status(error);
+            let name = match &event {
+                NamedPresetEvent::Create { name, .. } => Some(name.trim().to_owned()),
+                _ => None,
+            };
+            match open.presets.edit(&mut app.ui.plugin_presets, event, &values) {
+                Ok(()) => created = name.or(created),
+                Err(error) => app.status(error),
             }
         }
         // A command's dialog closes once its command is gone, or once another document is the
@@ -1394,6 +1417,10 @@ fn pump_dialog(app: &mut VectorcraftApp, ctx: &egui::Context) {
             dialogs.with(|host| {
                 if let Some(dialog) = host.get_mut_by_id::<HostedParamDialog>(id) {
                     open.presets.show(&app.ui.plugin_presets, &params, dialog);
+                }
+                // A saved color has 8 bits a channel, so the dialog takes the new preset's values to show its name.
+                if let Some(name) = created {
+                    let _ = host.set_json_field(ctx, id, "preset", json!(name));
                 }
             });
         }
