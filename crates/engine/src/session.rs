@@ -16,7 +16,7 @@ mod execute;
 mod plugin_art;
 mod undo;
 
-pub(crate) use edit::finish_snap_candidate;
 pub(crate) use edit::{EditValidation, TextAffinity};
+pub(crate) use edit::{committed_matrix_transform, finish_snap_candidate};
 #[cfg(test)]
 pub(crate) use edit::{previews_run, snap_candidate_refreshes};

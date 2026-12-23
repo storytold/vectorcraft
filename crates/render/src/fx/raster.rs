@@ -1,6 +1,8 @@
 use super::entries::{Drawn, Inputs, Made, raster_bytes};
 use super::work::RasterCharge;
-use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Vec2, effects, peniko};
+use super::{Affine, Document, EdgeMode, Filter, FilterPrimitive, Frame, RasterFx, Rect, RenderContext, Renderer, Vec2, effects, peniko};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) fn shadow_filter(dx: f64, dy: f64, blur: f64, color: peniko::Color) -> Filter {
     Filter::from_primitive(FilterPrimitive::DropShadowOnly {
@@ -70,6 +72,118 @@ pub(super) fn rasterize_budget() -> f64 {
 thread_local! {
     static BAND_WORK_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static RASTERIZE_BAND_FALLBACKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The images that hold a Rasterize band fallback while [`with_band_fallback_images`] runs.
+    static BAND_FALLBACK_IMAGES: std::cell::RefCell<Option<BandFallbackImages>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Images that hold a Rasterize band fallback, by the address of their encoded bytes, how many
+/// fallbacks were given to them, and the ones drawn since. A weak pointer keeps an address from
+/// being reused for other bytes while the scope runs.
+#[derive(Default)]
+struct BandFallbackImages {
+    images: std::collections::HashMap<*const Vec<u8>, std::sync::Weak<Vec<u8>>>,
+    given: u64,
+    drawn: std::collections::HashSet<*const Vec<u8>>,
+}
+
+/// Runs `f` while the images made in it record whether they hold a Rasterize band fallback
+/// ([`give_band_fallbacks`]). Drawing a recorded image counts as a fallback again
+/// ([`rasterize_band_fallbacks`]), so an image made from it holds one too, and the recolored copy
+/// that a color adjustment makes of a recorded image holds its fallbacks.
+pub fn with_band_fallback_images<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<BandFallbackImages>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BAND_FALLBACK_IMAGES.replace(self.0.take());
+        }
+    }
+    let _restore = Restore(BAND_FALLBACK_IMAGES.replace(Some(BandFallbackImages::default())));
+    crate::effects::with_recolored_images(carry_band_fallback, f)
+}
+
+/// Records that `to`, the encoded bytes of a recolored copy of the image whose bytes are `from`,
+/// holds the Rasterize band fallbacks of `from`, whose pixels count as drawn into it.
+fn carry_band_fallback(from: &std::sync::Arc<Vec<u8>>, to: &std::sync::Arc<Vec<u8>>) {
+    BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
+        if let Some(s) = scope
+            && s.images.contains_key(&std::sync::Arc::as_ptr(from))
+        {
+            s.drawn.insert(std::sync::Arc::as_ptr(from));
+            s.images.entry(std::sync::Arc::as_ptr(to)).or_insert_with(|| std::sync::Arc::downgrade(to));
+        }
+    });
+}
+
+/// Whether [`with_band_fallback_images`] is running on this thread.
+pub fn tracks_band_fallback_images() -> bool {
+    BAND_FALLBACK_IMAGES.with_borrow(Option::is_some)
+}
+
+/// How many Rasterize band fallbacks [`give_band_fallbacks`] gave to images since
+/// [`with_band_fallback_images`] began; 0 outside it.
+pub fn band_fallbacks_given() -> u64 {
+    BAND_FALLBACK_IMAGES.with_borrow(|scope| scope.as_ref().map_or(0, |s| s.given))
+}
+
+/// Records that the images whose encoded bytes are `images` hold `count` more Rasterize band
+/// fallbacks. Does nothing outside [`with_band_fallback_images`] or when `count` is 0.
+pub fn give_band_fallbacks<'a>(count: u64, images: impl IntoIterator<Item = &'a std::sync::Arc<Vec<u8>>>) {
+    BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
+        if let Some(scope) = scope
+            && count > 0
+        {
+            scope.given = scope.given.wrapping_add(count);
+            for bytes in images {
+                scope.images.entry(std::sync::Arc::as_ptr(bytes)).or_insert_with(|| std::sync::Arc::downgrade(bytes));
+            }
+        }
+    });
+}
+
+/// Whether the image whose encoded bytes are `bytes` holds a Rasterize band fallback
+/// ([`give_band_fallbacks`]).
+pub fn holds_band_fallback(bytes: &std::sync::Arc<Vec<u8>>) -> bool {
+    BAND_FALLBACK_IMAGES.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.images.contains_key(&std::sync::Arc::as_ptr(bytes))))
+}
+
+/// Forgets the images whose encoded bytes are `images`, which the export leaves out: they hold no
+/// Rasterize band fallback it writes ([`holds_band_fallback`]) and are not lost
+/// ([`band_fallback_image_lost`]).
+pub fn leave_out_band_fallback_images<'a>(images: impl IntoIterator<Item = &'a std::sync::Arc<Vec<u8>>>) {
+    BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
+        if let Some(scope) = scope {
+            for bytes in images {
+                scope.images.remove(&std::sync::Arc::as_ptr(bytes));
+            }
+        }
+    });
+}
+
+/// Whether an image given a Rasterize band fallback ([`give_band_fallbacks`]) has neither been
+/// drawn nor has its bytes among `present`: its pixels went into an image the scope did not
+/// record. `false` outside [`with_band_fallback_images`].
+pub fn band_fallback_image_lost(present: &std::collections::HashSet<*const Vec<u8>>) -> bool {
+    BAND_FALLBACK_IMAGES.with_borrow(|scope| scope.as_ref().is_some_and(|s| s.images.keys().any(|k| !s.drawn.contains(k) && !present.contains(k))))
+}
+
+/// Counts a Rasterize band fallback when the image drawn holds one ([`holds_band_fallback`]).
+pub(crate) fn note_band_fallback_image<'a>(bytes: impl FnOnce() -> Option<&'a std::sync::Arc<Vec<u8>>>) {
+    if !tracks_band_fallback_images() {
+        return;
+    }
+    let Some(bytes) = bytes() else { return };
+    let held = BAND_FALLBACK_IMAGES.with_borrow_mut(|scope| {
+        scope.as_mut().is_some_and(|s| {
+            let key = std::sync::Arc::as_ptr(bytes);
+            s.images.contains_key(&key) && {
+                s.drawn.insert(key);
+                true
+            }
+        })
+    });
+    if held {
+        add_rasterize_band_fallbacks(1);
+    }
 }
 
 /// Counts frame-dependent Rasterize fallbacks that prevent caching the resulting raster.
@@ -116,12 +230,14 @@ pub(crate) fn restore_rasterize_band_fallbacks(before: u64) {
 /// [`PIXEL_BUDGET`]: Object › Rasterize's limit. The bands together draw at most twice as many.
 pub(super) const BANDED_PIXELS: f64 = 64.0e6;
 
-/// Maximum source pixels planned for Rasterize bands in a frame or ink pass.
+/// Allowance of source pixels planned for Rasterize bands in a frame or ink pass, pattern tiles
+/// included. The passes of a transparent Bitmap start with the same pixels left and are all charged,
+/// so the last such Bitmap can go past it.
 const FRAME_BANDED_PIXELS: u64 = 256_000_000;
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static FRAME_BANDED_PIXEL_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(FRAME_BANDED_PIXELS) };
+    pub(crate) static FRAME_BANDED_PIXEL_BUDGET: std::cell::Cell<u64> = const { std::cell::Cell::new(FRAME_BANDED_PIXELS) };
 }
 
 pub(super) fn frame_banded_pixel_budget() -> u64 {
@@ -132,6 +248,199 @@ pub(super) fn frame_banded_pixel_budget() -> u64 {
     #[cfg(not(test))]
     {
         FRAME_BANDED_PIXELS
+    }
+}
+
+/// The two passes in which a transparent Bitmap draws its content.
+#[derive(Clone, Copy)]
+pub(super) enum BitmapPasses {
+    /// The CMY and K planes ([`Renderer::paint_in_inks`]).
+    Inks = 1,
+    /// The live and coverage draws ([`Renderer::bitmap_passes`]).
+    Coverage = 2,
+}
+
+/// The charge of one shared draw.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SharedCharge {
+    pixels: u64,
+    /// The kinds of [`BitmapPasses`] that charged this draw together with the other pass's own
+    /// draws, as a bit set. A later Bitmap with the same kind of passes reuses it free in both.
+    paired: u8,
+}
+
+/// The charges of shared draws (pattern tiles and Rasterize images), keyed by unique draw number.
+pub(crate) type SharedCharges = BTreeMap<u64, SharedCharge>;
+
+/// Add `charges` to `to`, counting each shared draw once.
+fn add_shared(to: &mut SharedCharges, charges: &SharedCharges) {
+    for (draw, charge) in charges {
+        to.entry(*draw).or_insert(*charge).paired |= charge.paired;
+    }
+}
+
+/// Source pixels planned for Rasterize bands by a frame, ink pass, raster or pattern tile.
+/// Each shared draw has a unique charge that cache reuses carry.
+#[derive(Clone, Default)]
+pub(crate) struct BandPixels {
+    /// Pixels planned outside the shared draw charges in `shared`.
+    own: u64,
+    /// The shared draws, each free to reuse in this pass. A draw that plans no pixels of its own has
+    /// an entry of its own only when it depends on the pixels that were left.
+    shared: SharedCharges,
+    /// How many transparent Bitmap passes hold what is being drawn.
+    bitmap_depth: u8,
+}
+
+impl BandPixels {
+    /// Pixels a frame or ink pass with these charges has left for more bands.
+    pub(super) fn left(&self) -> u64 {
+        let charged = self.shared.values().fold(self.own, |sum, draw| sum.saturating_add(draw.pixels));
+        frame_banded_pixel_budget().saturating_sub(charged)
+    }
+
+    /// Whether a pass with these charges has room for `charge`.
+    pub(crate) fn admits(&self, charge: &Self) -> bool {
+        let pixels = charge
+            .shared
+            .iter()
+            .filter(|(draw, _)| !self.shared.contains_key(*draw))
+            .fold(charge.own, |sum, (_, draw)| sum.saturating_add(draw.pixels));
+        pixels == 0 || pixels <= self.left()
+    }
+
+    /// Whether this pass can reuse every shared draw in `charge` free.
+    pub(crate) fn holds(&self, charge: &Self) -> bool {
+        charge.shared.keys().all(|draw| self.shared.contains_key(draw))
+    }
+
+    /// How many transparent Bitmap passes hold what is being drawn. Pattern tiles that depend on the
+    /// pixels left are kept apart for each depth.
+    pub(crate) fn bitmap_depth(&self) -> u8 {
+        self.bitmap_depth
+    }
+
+    /// Charge `pixels` planned outside shared draws.
+    pub(super) fn reserve(&mut self, pixels: u64) {
+        self.own = self.own.saturating_add(pixels);
+    }
+
+    /// Add `charge`, counting each shared draw once.
+    fn add(&mut self, charge: &Self) {
+        self.reserve(charge.own);
+        add_shared(&mut self.shared, &charge.shared);
+    }
+
+    /// Move the charge of shared draw `from` to number `to`.
+    pub(super) fn renumber(&mut self, from: u64, to: u64) {
+        if let Some(charge) = self.shared.remove(&from) {
+            self.shared.entry(to).or_insert(charge);
+        }
+    }
+
+    /// The charges each of a transparent Bitmap's `passes` starts with: the same pixels are left, and
+    /// the only shared draws free to reuse are those an earlier Bitmap charged in both its passes.
+    fn bitmap_start(&self, passes: BitmapPasses) -> Self {
+        let (shared, charged): (SharedCharges, SharedCharges) = self.shared.iter().partition(|(_, draw)| draw.paired & passes as u8 != 0);
+        let own = charged.values().fold(self.own, |sum, draw| sum.saturating_add(draw.pixels));
+        Self { own, shared, bitmap_depth: self.bitmap_depth.saturating_add(1) }
+    }
+}
+
+/// The number for a new shared draw.
+fn next_draw() -> u64 {
+    static NEXT_DRAW: AtomicU64 = AtomicU64::new(1);
+    NEXT_DRAW.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The start of a record of band pixels ([`Renderer::start_band_record`]).
+pub(super) struct BandRecord {
+    own: u64,
+    /// The shared draws in the record around this one.
+    outer: SharedCharges,
+}
+
+impl Renderer {
+    /// Start recording the band pixels that are charged.
+    pub(super) fn start_band_record(&mut self) -> BandRecord {
+        BandRecord { own: self.band_pixels.own, outer: std::mem::take(&mut self.band_shared) }
+    }
+
+    /// The band pixels charged since `record` started, including shared draws already charged to
+    /// this pass.
+    pub(super) fn end_band_record(&mut self, record: BandRecord) -> BandPixels {
+        let shared = std::mem::replace(&mut self.band_shared, record.outer);
+        add_shared(&mut self.band_shared, &shared);
+        BandPixels { own: self.band_pixels.own.saturating_sub(record.own), shared, ..Default::default() }
+    }
+
+    /// Run `draw` and return the band pixels it charges, including shared draws already charged
+    /// to this pass.
+    pub(crate) fn record_band_pixels<T>(&mut self, draw: impl FnOnce(&mut Self) -> T) -> (T, BandPixels) {
+        let record = self.start_band_record();
+        let out = draw(self);
+        (out, self.end_band_record(record))
+    }
+
+    /// Run one of a transparent Bitmap's `passes`, starting from the charges in `start`, and return
+    /// the band pixels it charges.
+    pub(super) fn bitmap_band_pass<T>(&mut self, start: &BandPixels, passes: BitmapPasses, draw: impl FnOnce(&mut Self) -> T) -> (T, BandPixels) {
+        self.band_pixels = start.bitmap_start(passes);
+        self.record_band_pixels(draw)
+    }
+
+    /// Restore the charges in `start` and add those of both `passes` of a transparent Bitmap.
+    pub(super) fn charge_bitmap_passes(&mut self, start: BandPixels, passes: BitmapPasses, drawn: [BandPixels; 2]) {
+        self.band_pixels = start;
+        for mut charge in drawn {
+            for draw in charge.shared.values_mut() {
+                draw.paired |= passes as u8;
+            }
+            self.replay_band_pixels(&charge);
+        }
+    }
+
+    /// Charge the band pixels of a reused raster, shared Rasterize image or pattern tile.
+    pub(crate) fn replay_band_pixels(&mut self, charge: &BandPixels) {
+        self.band_pixels.add(charge);
+        add_shared(&mut self.band_shared, &charge.shared);
+    }
+
+    /// Charge a shared draw's band pixels and return the charge for reuse.
+    /// Each draw gets a new number for its own pixels and carries the charges of nested shared draws.
+    /// A draw that `depends_on_left` pixels gets a number even when it plans none of its own.
+    pub(crate) fn charge_shared_draw(&mut self, drawn: BandPixels, depends_on_left: bool) -> BandPixels {
+        let mut charge = BandPixels { own: 0, ..drawn };
+        if drawn.own > 0 || depends_on_left {
+            charge.shared.insert(next_draw(), SharedCharge { pixels: drawn.own, paired: 0 });
+        }
+        self.replay_band_pixels(&charge);
+        charge
+    }
+
+    /// Convert a recorded draw's own pixels into a shared charge without charging them twice, and
+    /// return the charge with the number of the draw: `freed`'s when it was charged before.
+    pub(super) fn share_recorded_draw(&mut self, drawn: BandPixels, freed: Option<(u64, SharedCharge)>) -> (BandPixels, Option<u64>) {
+        self.band_pixels.own = self.band_pixels.own.saturating_sub(drawn.own);
+        let numbered = freed.or_else(|| (drawn.own > 0).then(|| (next_draw(), SharedCharge::default())));
+        let mut charge = BandPixels { own: 0, ..drawn };
+        if let Some((draw, held)) = numbered {
+            charge.shared.insert(draw, SharedCharge { pixels: held.pixels.max(drawn.own), ..held });
+        }
+        self.replay_band_pixels(&charge);
+        (charge, numbered.map(|(draw, _)| draw))
+    }
+
+    /// Free the pixels that this pass charged for shared draw `draw`, to draw it again.
+    pub(super) fn take_shared_draw(&mut self, draw: u64) -> (u64, SharedCharge) {
+        (draw, self.band_pixels.shared.remove(&draw).unwrap_or_default())
+    }
+
+    /// Charge the pixels again that [`Self::take_shared_draw`] freed.
+    pub(super) fn restore_shared_draw(&mut self, (draw, charge): (u64, SharedCharge)) {
+        if charge.pixels > 0 {
+            self.band_pixels.shared.insert(draw, charge);
+        }
     }
 }
 
@@ -351,10 +660,10 @@ pub(crate) struct PixelEntry {
     /// rasters made before their objects moved: only a frame rendered while interacting draws
     /// it.
     pub(super) moved: bool,
-    /// How many images in the content failed to decode while the raster was made
-    /// ([`crate::paint::decode_failures`]): each frame that draws the raster counts them
-    /// again ([`crate::paint::add_decode_failures`]).
-    pub(super) failed: u64,
+    /// The images in the content that failed to decode while the raster was made: each frame that
+    /// draws the raster counts them again ([`crate::paint::DecodeFailures::count_again`]). The raster
+    /// is made again when there is more room for them ([`crate::paint::DecodeFailures::has_more_room`]).
+    pub(super) failed: crate::paint::DecodeFailures,
     /// Whether a trimmed stroke fell back to keeping its lobes in the raster.
     pub(super) lobe_fallback: bool,
     /// How many Rasterize band fallbacks each draw of this raster reports.

@@ -26,6 +26,7 @@
 //! gradient behind the active proxy, keeping its placement (`gradient.presets.*`). Hide Presets in
 //! the panel menu leaves the row out.
 
+use std::cell::RefCell;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::{CancelReason, ColumnWidth, EditEvent, EditEvents, GestureId, IconId, Mixed};
@@ -43,7 +44,7 @@ use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::list::ThumbAspect;
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
 use craft::ui::notices::Notice;
-use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetSource};
+use craft::ui::patterns::presets::{PresetPicker, PresetRow, PresetRowMenu};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::access::PopupKind;
@@ -57,12 +58,14 @@ use vectorcraft_color::{
     Color, ContourDirection, ContourGradient, Freeform, FreeformMode, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread,
     GradientStop, Paint,
 };
+use vectorcraft_doc::inks::SpotInks;
 use vectorcraft_doc::{Document, Selection, StrokeGradientMode};
 use vectorcraft_engine::{GradientSelections, StopOwner};
 use vectorcraft_tools::params::stops_json;
 
 // PLAN: assumed hub-w2's `panels::{proxy(app, ui), part_hidden(app, key), set_part_hidden(app, key, on), live_run, Live}` (co.A2, op.A5).
 use super::color::{indicator_color, indicator_gradient};
+use super::rename_key::fixed_presets;
 use super::{Live, active_paint, live_run, part_hidden, set_part_hidden};
 use crate::VectorcraftApp;
 // PLAN: assumed color-w18's `dialogs::gradient_stop::{open_at(app, index, at: Anchor), Anchor::Opener(Rect)}` (co.A5).
@@ -779,7 +782,7 @@ fn midpoint_selectable(app: &VectorcraftApp) -> bool {
 fn drop_color(g: &Gradient, on: Option<usize>, offset: f32, c: Color, link: Option<(String, f32)>) -> (Vec<GradientStop>, usize) {
     let (mut v, i) = match on.filter(|i| *i < g.stops.len()) {
         Some(i) => (g.stops.clone(), i),
-        None => insert_stop(g, offset),
+        None => insert_stop(g, offset, None, false),
     };
     v[i].set_color(c, link);
     v[i].opacity = 1.0;
@@ -1105,14 +1108,14 @@ fn save_to_swatches(app: &mut VectorcraftApp, g: &GradientPaint) -> Result<(), S
 }
 
 /// The document's gradient swatches (groups included): name and gradient.
-fn gradient_swatches(app: &VectorcraftApp) -> Vec<(String, GradientPaint)> {
+fn gradient_swatches(app: &VectorcraftApp) -> Vec<(&str, &GradientPaint)> {
     let Some(st) = app.session.active() else { return vec![] };
     let d = &st.doc;
     d.swatches
         .iter()
         .chain(d.swatch_groups.iter().flat_map(|g| g.swatches.iter()))
         .filter_map(|s| match &s.paint {
-            Paint::Gradient(g) => Some((s.name.clone(), (**g).clone())),
+            Paint::Gradient(g) => Some((s.name.as_str(), g.as_ref())),
             _ => None,
         })
         .collect()
@@ -1456,11 +1459,11 @@ fn presets_picker(app: &mut VectorcraftApp, ui: &mut Ui, g: Option<&GradientPain
     let shown = g.and_then(|g| app.session.gradient_preset_name(&g.gradient)).map(PresetKey::Preset);
     let enabled = crate::menus::enabled(app, "gradient.presets.apply");
     let rows = preset_rows(app, ui.ctx());
-    let source = PresetSource::listed(&rows.rows);
+    let source = fixed_presets(&rows.rows);
     let mut picked = None;
     Row::new().enabled(enabled).show(ui, |ui, _| {
         Text::new(tl!("Presets:")).shade(Shade::Muted).show(ui);
-        picked = PresetPicker::new(tl!("Presets"), Bind::given(shown.clone()), &source, Bind::kept()).show(ui).picked;
+        picked = PresetPicker::new(tl!("Presets"), Bind::given(shown.clone()), &source, Bind::kept()).row_menu(PresetRowMenu::Off).show(ui).picked;
     });
     if let Some(PresetKey::Preset(name)) = picked {
         app.run("gradient.presets.apply", json!({ "name": name, "stroke": !app.session.fill_active })).ok();
@@ -1647,12 +1650,12 @@ fn fill_box(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: b
         if swatches.is_empty() {
             MenuItem::new(tl!("No gradient swatches")).enabled(false).show(ui);
         }
-        for (name, grad) in &swatches {
+        for (name, grad) in swatches {
             // The gradient swatch the gradient was applied from is checked.
             let face = paint_face(&indicator_gradient(app, grad));
-            let row = MenuItem::new(name.clone()).sample(ThumbAspect::SQUARE, face).check(g.swatch.as_ref() == Some(name));
+            let row = MenuItem::new(name.to_owned()).sample(ThumbAspect::SQUARE, face).check(g.swatch.as_deref() == Some(name));
             if row.show(ui).ran {
-                chosen = Some(name.clone());
+                chosen = Some(name.to_owned());
             }
         }
         Divider::horizontal().show(ui);
@@ -2053,17 +2056,26 @@ fn given_stops(shown: &[GradientStop], previewed: Option<&GradientStops>) -> Gra
 /// gradient `g`'s stops when the gesture began, else of its stops now). A tagged stop keeps its
 /// source's colour, model, swatch link and tint, and takes the editor's location, opacity and
 /// midpoint; a tag that appears twice (an Alt copy) keeps its source's for both, and a colour swap
-/// moves the tags with the colours. An added stop (tag 0) takes the colour `insert_stop` samples
-/// from `base` at its location, unlinked.
-pub(crate) fn app_stops(g: &Gradient, base: &[GradientStop], s: &GradientStops) -> Vec<GradientStop> {
+/// moves the tags with the colors. An added stop takes its unlinked color from the base gradient
+/// at its location, including any overlap of `spots`, sampled in the document color mode.
+/// The editor supplies its sampled opacity.
+pub(crate) fn app_stops(g: &Gradient, base: &[GradientStop], s: &GradientStops, spots: Option<&SpotInks>) -> Vec<GradientStop> {
+    app_stops_with_mix(g, base, s, spots).0
+}
+
+/// [`app_stops`], and whether a stop was added while `base` mixes two of the `spots`.
+fn app_stops_with_mix(g: &Gradient, base: &[GradientStop], s: &GradientStops, spots: Option<&SpotInks>) -> (Vec<GradientStop>, bool) {
     let mut from = g.clone();
     from.stops = base.to_vec();
-    s.color
+    let mut shown = None;
+    let stops = s
+        .color
         .iter()
         .map(|c| {
             let source = usize::try_from(c.tag).ok().and_then(|tag| tag.checked_sub(1)).and_then(|i| base.get(i)).cloned();
             let mut stop = source.unwrap_or_else(|| {
-                let (added, i) = insert_stop(&from, c.location);
+                let shown = shown.get_or_insert_with(|| spots.and_then(|spots| spots.mixed(&from)));
+                let (added, i) = insert_stop(&from, c.location, shown.as_ref(), spots.is_some_and(SpotInks::is_cmyk));
                 added.get(i).cloned().unwrap_or_else(|| GradientStop::new(c.location, Color::rgb(c.color.r, c.color.g, c.color.b)))
             });
             stop.offset = c.location;
@@ -2071,7 +2083,50 @@ pub(crate) fn app_stops(g: &Gradient, base: &[GradientStop], s: &GradientStops) 
             stop.midpoint = c.midpoint;
             stop
         })
-        .collect()
+        .collect();
+    (stops, shown.flatten().is_some())
+}
+
+/// The color and opacity at a location of a gradient slider's ramp. [`app_stops`] reads the same
+/// tags from `stored` and `shown`. Spot mixes use the stored colors and sample in the document
+/// color mode; other ramps use the shown colors, with added stops keeping any stored spot mix.
+/// The ramp keeps the gradient until the stops change.
+pub(crate) fn ramp_sampler(
+    gradient: Gradient,
+    stored: &[GradientStop],
+    shown: Vec<GradientStop>,
+    spots: Option<SpotInks>,
+) -> impl Fn(&GradientStops, f32) -> (Color, f32) + use<> {
+    let base_len = stored.len();
+    let stored = spots.as_ref().map(|_| stored.to_vec());
+    let kept = RefCell::new(None::<(GradientStops, Gradient, bool)>);
+    move |stops, at| {
+        let mut kept = kept.borrow_mut();
+        let (_, shown, in_inks) = match kept.take() {
+            Some(last) if last.0 == *stops => kept.insert(last),
+            _ => {
+                let given = spots.as_ref().zip(stored.as_ref()).map(|(inks, stored)| {
+                    let (stops, base_mixed) = app_stops_with_mix(&gradient, stored, stops, Some(inks));
+                    (Gradient { stops, ..gradient.clone() }, base_mixed)
+                });
+                let mixed = spots.as_ref().zip(given.as_ref()).and_then(|(inks, (given, _))| inks.mixed(given));
+                let in_inks = mixed.is_some() && spots.as_ref().is_some_and(SpotInks::is_cmyk);
+                let shown = mixed.unwrap_or_else(|| {
+                    let mut visible = app_stops(&gradient, &shown, stops, spots.as_ref());
+                    if let Some((given, true)) = given {
+                        for ((visible, given), stop) in visible.iter_mut().zip(given.stops).zip(&stops.color) {
+                            if usize::try_from(stop.tag).ok().is_none_or(|tag| tag == 0 || tag > base_len) {
+                                visible.color = given.color;
+                            }
+                        }
+                    }
+                    Gradient { stops: visible, ..gradient.clone() }
+                });
+                kept.insert((stops.clone(), shown, in_inks))
+            }
+        };
+        if *in_inks { shown.sample_keep_model(at) } else { shown.sample(at) }
+    }
 }
 
 /// The gradient slider: the framework's editor over the stops (one row, colour stops with their
@@ -2080,15 +2135,14 @@ pub(crate) fn app_stops(g: &Gradient, base: &[GradientStop], s: &GradientStops) 
 /// lands on or adds one; a stop's colour request opens the stop popover.
 fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_grad: bool) {
     let stops = &g.gradient.stops;
-    let base = shown_stops(app, app.ui.gradient_panel.begun.as_ref().unwrap_or(stops));
-    // The ramp and new stops sample the app's own gradient (its method, its colour models) in the
-    // colours the slider shows: `app_stops` gives an edit's stops their stored colours. The
-    // editor's sampler is a `'static` closure, so it owns its copy of the gradient.
-    let gradient = g.gradient.clone();
+    let stored = app.ui.gradient_panel.begun.as_ref().unwrap_or(stops);
+    let shown = shown_stops(app, stored);
+    // The ramp separates stored colors for spot mixes and otherwise uses the colors the slider shows.
+    // The editor's sampler is a `'static` closure, so it owns its copy of the gradient.
+    let spots = app.session.active().and_then(|st| SpotInks::of(&st.doc, &g.gradient));
+    let ramp = ramp_sampler(g.gradient.clone(), stored, shown, spots.clone());
     let sampler = move |s: &GradientStops, t: f32| {
-        let mut shown = gradient.clone();
-        shown.stops = app_stops(&gradient, &base, s);
-        let (c, o) = shown.sample(t);
+        let (c, o) = ramp(s, t);
         srgba(&c, o)
     };
     let selected = match selected_mid(app, stops.len()) {
@@ -2110,7 +2164,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     if !is_grad {
         // Apply the displayed ramp with its edited stops in one undo step.
         if let Some(edited) = events.committed() {
-            let stops = app_stops(&g.gradient, &g.gradient.stops, edited);
+            let stops = app_stops(&g.gradient, &g.gradient.stops, edited, spots.as_ref());
             if let Some(draft) = fill_draft(app) {
                 let mut ramp = draft.ramp(app);
                 if ramp.gradient.stops != stops {
@@ -2145,7 +2199,7 @@ fn stops_editor(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, is_gra
     }
     apply_edits(app, &out.edit, EditPath::Preview, |app, s: &GradientStops, phase| {
         let base = app.ui.gradient_panel.begun.clone().unwrap_or_else(|| stops.clone());
-        set_stops_keeping_models(app, &app_stops(&g.gradient, &base, s), None, phase);
+        set_stops_keeping_models(app, &app_stops(&g.gradient, &base, s, spots.as_ref()), None, phase);
         app.ui.gradient_panel.previewed = (phase == Live::Dragging).then(|| s.clone());
     });
     let selection_allowed = app.ui.gradient_panel.ramp.as_ref().is_none_or(|ramp| ramp_selection_unchanged(app, ramp, out.selected));

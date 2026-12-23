@@ -7,6 +7,7 @@
 //! proxy's paint command with the object's id) and onto the Gradient panel's ramp; a Fill/Stroke
 //! proxy or the Gradient panel's thumbnail dropped on the panel becomes a swatch (`swatch.new`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -32,7 +33,7 @@ use egui::{Color32, Painter, Rect, Response, Shape, Stroke, StrokeKind, Ui, pos2
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, GradientKind, Paint, Swatch};
-use vectorcraft_doc::{ColorMode, Document};
+use vectorcraft_doc::{ColorMode, Document, inks};
 
 use super::color::printable_paint;
 use super::library_panel::{self, LibraryKind};
@@ -400,10 +401,16 @@ fn highlighted(d: &Document, index: &SwatchIndex, sel: &[String]) -> BTreeSet<St
 /// a spot colour shows the colour its art shows (a Lab one's CMYK equivalent when the Spot Colors options use those).
 /// `index` holds the names of `d`.
 pub(crate) fn shown(d: &Document, index: &SwatchIndex, s: &Swatch) -> (Paint, bool, bool) {
+    let (paint, global, spot) = shown_paint(d, index, s);
+    (paint.into_owned(), global, spot)
+}
+
+/// Borrow the stored paint unless the displayed spot color needs conversion.
+fn shown_paint<'a>(d: &Document, index: &SwatchIndex, s: &'a Swatch) -> (Cow<'a, Paint>, bool, bool) {
     let (global, spot) = s.tint_of().and_then(|(base, _)| index.swatch(d, base)).map_or((s.global, s.spot), |b| (b.global, b.spot));
     let paint = match s.paint {
-        Paint::Solid { color, swatch: None, .. } if spot => Paint::solid(d.linked_color(color, true)),
-        _ => s.paint.clone(),
+        Paint::Solid { color, swatch: None, .. } if spot => Cow::Owned(Paint::solid(d.linked_color(color, true))),
+        _ => Cow::Borrowed(&s.paint),
     };
     (paint, global, spot)
 }
@@ -418,8 +425,8 @@ fn swatch_color(c: &Color) -> SwatchColor {
 }
 
 fn entry(d: &Document, index: &SwatchIndex, s: &Swatch) -> SwatchEntry {
-    let (paint, global, spot) = shown(d, index, s);
-    let held = match &paint {
+    let (paint, global, spot) = shown_paint(d, index, s);
+    let held = match paint.as_ref() {
         Paint::Solid { color, .. } => match s.tint_of() {
             Some((base, tint)) => SwatchPaint::Tint { base: base.to_string(), tint, color: swatch_color(color) },
             None => SwatchPaint::Color(swatch_color(color)),
@@ -614,7 +621,8 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
     }
     let active = active_swatch(app);
     let active = model.kept(app, active);
-    let focus = model.focus(app, active.as_deref());
+    // A measuring run scrolls nothing and leaves the change to the run that shows the swatches.
+    let focus = if super::measuring(ui) { None } else { model.focus(app, active.as_deref()) };
     let query = if model.show_find { model.state.browser.filter.clone() } else { String::new() };
     let data = groups(app, &index, model.kind, &query);
     let labels = localized_labels(&data);
@@ -993,9 +1001,9 @@ fn thumb(t: &Thumbs, cx: &ContentPainterCx<'_>, rect: Rect, info: ThumbInfo<'_, 
     paint_swatch(cx, rect, &paint, cmyk, selected, (global, spot), Some(&t.doc));
 }
 
-/// A swatch's tile: the framework's swatch face (its edge and selected ring) in the paint's colour, with a gradient,
-/// a pattern (its rendered tile from `pattern`'s document), None's slash or Registration's mark inside, and the corner
-/// of a global colour (with the dot of a spot one). `cmyk` is whether the document the paint is for is in CMYK color
+/// A swatch's tile: the framework's swatch face (its edge and selected ring) in the paint's colour, with a gradient
+/// (two spot inks of `doc` side by side printed over each other), a pattern (its rendered tile from `doc`), None's
+/// slash or Registration's mark inside, and the corner of a global colour (with the dot of a spot one). `cmyk` is whether the document the paint is for is in CMYK color
 /// mode: the tile then shows out-of-gamut colors, those of Lab spot inks too, as [`printable_paint`] gives them, since
 /// the canvas draws the art painted with them in CMYK.
 /// `kind` is (global, spot).
@@ -1006,9 +1014,10 @@ pub(super) fn paint_swatch(
     cmyk: bool,
     selected: bool,
     kind: (bool, bool),
-    pattern: Option<&Document>,
+    doc: Option<&Document>,
 ) {
-    let printable = printable_paint(cmyk, paint);
+    let shown = doc.map_or(Cow::Borrowed(paint), |doc| inks::shown_paint(doc, paint));
+    let printable = printable_paint(cmyk, &shown);
     let face = printable.color().filter(|_| !paint.is_registration()).map_or(Srgba::rgb(1.0, 1.0, 1.0), |c| super::srgba(&c));
     SwatchFace::new(face).selected(selected).paint(cx, rect);
     let inner = rect.shrink(cx.stroke_width(StrokeWidth::Medium));
@@ -1016,7 +1025,7 @@ pub(super) fn paint_swatch(
         _ if paint.is_registration() => registration_mark(cx, inner),
         Paint::Solid { .. } => {}
         Paint::None => none_slash(cx, inner),
-        Paint::Pattern { .. } if pattern.is_some_and(|doc| pattern_thumb_in(doc, cx, inner, paint)) => {}
+        Paint::Pattern { .. } if doc.is_some_and(|doc| pattern_thumb_in(doc, cx, inner, paint)) => {}
         _ => crate::paint_preview::paint_rect(cx, inner, &printable),
     }
     if kind.0 || kind.1 {

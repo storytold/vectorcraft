@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use vectorcraft_doc::pattern::place_art;
 use vectorcraft_doc::{AppearanceItem, LiveShape, StrokeAlign, changed_nodes};
 use vectorcraft_tools::addons::box3d::CustomShape;
 
@@ -91,11 +92,31 @@ pub(crate) fn keep_pixel_aligned_drawn(n: &mut Node, sc: Scaling, frame: Affine)
     aligned_within(n, &mut vec![], &mut found);
     let mut snapped = false;
     for at in found {
+        // The source art of a Repeat and the art of a graph scale whole, so a snap in them does too.
+        let repeater_extent = sc.repeater_extent && !in_art_scaled_whole(n, &at);
         if let Some(a) = node_at(n, &at) {
-            snapped |= snap_object_in(a, sc, frame);
+            snapped |= snap_object_in(a, Scaling { repeater_extent, ..sc }, frame);
         }
     }
     snapped
+}
+
+/// Whether `steps` from `n` go into the source art of a Repeat, or into the art or mask of a graph.
+fn in_art_scaled_whole(n: &Node, steps: &[Step]) -> bool {
+    let mut cur = n;
+    for step in steps {
+        if cur.extras().graph.is_some() {
+            return true;
+        }
+        let next = match step {
+            Step::Child(_) if matches!(cur.kind, NodeKind::Repeat(_)) => return true,
+            Step::Child(i) => cur.children().and_then(|children| children.get(*i)),
+            Step::Mask => cur.extras().mask.as_ref().map(|mask| &mask.art),
+        };
+        let Some(next) = next else { return false };
+        cur = next;
+    }
+    false
 }
 
 /// The move on the canvas of art that `frame` draws when its stored art moves by `m`.
@@ -107,6 +128,8 @@ fn framed(frame: Affine, m: Affine) -> Affine {
 fn transform_framed(n: &mut Node, m: Affine, sc: Scaling, frame: Affine) {
     if frame == Affine::IDENTITY || !sc.patterns {
         n.transform(m, sc);
+    } else if sc.repeater_extent {
+        n.transform(m, Scaling { pattern_frame: Some(frame), ..sc });
     } else {
         n.transform(m, Scaling { patterns: false, ..sc });
         vectorcraft_doc::pattern::transform_patterns_only(n, framed(frame, m));
@@ -341,47 +364,14 @@ pub(crate) fn snap_symbol_art(doc: &mut Document, name: &str) -> (bool, bool) {
     // Instances draw the art's strokes at their stored width, and the art of unlinked opacity
     // masks, which `Node::transform` leaves alone, at the natural size too.
     let mut art = (*sym.art).clone();
-    art.transform(natural, false);
-    transform_unlinked_masks(&mut art, natural);
+    place_art(&mut art, natural, false);
     let mut snapped = false;
     if !snap_art(&mut art, &mut snapped) {
         return (false, false);
     }
-    let inverse = natural.inverse();
-    art.transform(inverse, false);
-    transform_unlinked_masks(&mut art, inverse);
+    place_art(&mut art, natural.inverse(), false);
     sym.art = Arc::new(art);
     (true, snapped)
-}
-
-/// Transform the art of every unlinked opacity mask in `n` by `xf`, in the art of other masks
-/// too. Only what holds such a mask is copied for editing.
-fn transform_unlinked_masks(n: &mut Node, xf: Affine) {
-    if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
-        && holds_unlinked_mask(&m.art, !m.linked)
-    {
-        let linked = m.linked;
-        let art = Arc::make_mut(&mut m.art);
-        if !linked {
-            art.transform(xf, false);
-        }
-        transform_unlinked_masks(art, xf);
-    }
-    if let Some(children) = n.children_mut() {
-        for c in children.iter_mut() {
-            if holds_unlinked_mask(c, false) {
-                transform_unlinked_masks(Arc::make_mut(c), xf);
-            }
-        }
-    }
-}
-
-/// Whether `n` is the art of an unlinked mask (`unlinked`), or it or an object in it, in the art of
-/// its masks too, has an unlinked opacity mask.
-fn holds_unlinked_mask(n: &Node, unlinked: bool) -> bool {
-    unlinked
-        || n.extras().mask.as_ref().is_some_and(|m| holds_unlinked_mask(&m.art, !m.linked))
-        || n.children().is_some_and(|ch| ch.iter().any(|c| holds_unlinked_mask(c, false)))
 }
 
 /// Snap every path and compound path in `n` ([`can_align`]) with [`snap_object`], the art of
@@ -714,7 +704,8 @@ fn snap_path_node(n: &mut Node, half: bool, sc: Scaling, frame: Affine) -> bool 
     if xf == Affine::IDENTITY {
         return false;
     }
-    transform_framed(n, xf, Scaling { keep_corners: true, patterns: sc.patterns, ..Scaling::default() }, frame);
+    let snap = Scaling { keep_corners: true, patterns: sc.patterns, repeater_extent: sc.repeater_extent, ..Scaling::default() };
+    transform_framed(n, xf, snap, frame);
     true
 }
 
@@ -808,6 +799,12 @@ fn snapped_values(values: impl Iterator<Item = f64>, half: bool) -> Vec<(f64, f6
 /// whole point below it, so that switching between the two returns a coordinate to where it was.
 fn nearest(v: f64, half: bool) -> f64 {
     if half { (v + EPS).floor() + 0.5 } else { (v - 0.5 - EPS).ceil() }
+}
+
+/// The coordinate where [`nearest`] changes at the given half-point index. Even indices are
+/// crossings for half-point snapping and odd indices are crossings for whole-point snapping.
+pub(super) fn snap_crossing(half: f64) -> f64 {
+    half / 2.0 + if half % 2.0 == 0.0 { -EPS } else { EPS }
 }
 
 /// Where coordinate `v` snaps to, from [`snapped_values`] (`v` itself when it is not listed). A

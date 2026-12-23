@@ -6750,7 +6750,12 @@ fn the_styled_definitions_fuzz_data_opens_live() {
     let live = |n: &vectorcraft_doc::Node| matches!(n.kind, vectorcraft_doc::NodeKind::Path { .. }) && n.appearance.effects.len() == 1;
     for name in ["P", "Q"] {
         let tile = doc.pattern(name).map(|p| p.art.clone()).unwrap_or_else(|| panic!("{name}: {warnings:?}"));
-        assert!(tile.len() == 1 && live(&tile[0]), "{name}: {warnings:?} {tile:?}");
+        assert_eq!(tile.len(), 1, "{name}: {warnings:?} {tile:?}");
+        let vectorcraft_doc::NodeKind::Group { clip: true, children } = &tile[0].kind else { panic!("{name}: {warnings:?} {tile:?}") };
+        assert!(
+            matches!(children.as_slice(), [clip, n] if matches!(clip.kind, vectorcraft_doc::NodeKind::Path { clipping: true, .. }) && live(n)),
+            "{name}: {warnings:?} {tile:?}"
+        );
     }
     let lib = vectorcraft_brush::library(&doc);
     let brush = lib.iter().find(|b| b.name == "B").unwrap_or_else(|| panic!("{warnings:?}"));
@@ -8847,6 +8852,18 @@ fn deeply_nested_dxf_blocks_are_read_within_the_cap() {
         pairs.extend([pair(0, "ENDSEC"), pair(0, "SECTION"), pair(2, "ENTITIES"), pair(0, "INSERT"), pair(2, "B0"), pair(10, "0"), pair(20, "0")]);
         pairs.extend([pair(0, "LINE"), pair(10, "0"), pair(20, "0"), pair(11, "9"), pair(21, "9"), pair(0, "ENDSEC"), pair(0, "EOF")]);
         open_deep("blocks.dxf", dxf_text(&pairs).as_bytes()).expect("opens");
+    });
+}
+
+#[test]
+fn placed_eps_files_included_in_each_other_open_on_a_small_stack() {
+    on_a_small_stack(|| {
+        // A session reads placed documents' files when they are drawn.
+        let _ = vectorcraft_engine::Session::new();
+        let (doc, _) = open_deep("deep.eps", vectorcraft_testkit::ai::nested_included_eps(300).as_bytes()).expect("opens");
+        let mut placed = 0;
+        doc.visit_placed(|_, _| placed += 1);
+        assert_eq!(placed, 1);
     });
 }
 

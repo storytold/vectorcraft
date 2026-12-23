@@ -71,7 +71,7 @@ impl Document {
     pub fn paint_order(&self, ids: impl IntoIterator<Item = NodeId>) -> Vec<NodeId> {
         let ids: Vec<NodeId> = ids.into_iter().collect();
         let paths = self.index_paths(ids.iter().copied());
-        let mut v: Vec<(Vec<usize>, NodeId)> = ids.into_iter().filter_map(|id| paths.get(&id).map(|p| (p.clone(), id))).collect();
+        let mut v: Vec<(&[usize], NodeId)> = ids.into_iter().filter_map(|id| paths.get(&id).map(|p| (p.as_slice(), id))).collect();
         v.sort();
         v.into_iter().map(|(_, id)| id).collect()
     }
@@ -92,6 +92,7 @@ mod tests {
         doc.insert(Some(layer), 0, crate::Node::group(back, vec![])).unwrap();
         doc.insert(Some(back), 0, crate::Node::group(child, vec![])).unwrap();
         doc.insert(Some(layer), 1, crate::Node::group(front, vec![])).unwrap();
+        assert_eq!(doc.paint_order([front, child, back, child, missing]), vec![back, child, child, front]);
         for ids in [vec![], vec![missing], vec![back, child, missing], vec![front, child, back, child, missing]] {
             assert_eq!(doc.topmost_in_paint_order(ids.iter().copied()), doc.paint_order(ids).last().copied());
         }
