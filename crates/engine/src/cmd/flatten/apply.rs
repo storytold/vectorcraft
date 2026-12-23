@@ -1417,9 +1417,9 @@ fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Opt
 /// [`render_raster`] without noting its Rasterize band fallbacks.
 fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<Raster> {
     let gapped = around.gapped;
-    let mut raster = draw_image(doc, art, rect, ppi, around, o)?;
+    let (mut raster, coverage_bands) = draw_image(doc, art, rect, ppi, around, o)?;
     if gapped {
-        raster.painted = painted_pixels(doc, art, rect, ppi, o)?;
+        raster.painted = painted_pixels(doc, art, rect, ppi, coverage_bands, o)?;
     }
     Ok(raster)
 }
@@ -1433,12 +1433,13 @@ fn raster_region(rect: Rect, scale: f64) -> Rect {
 }
 
 /// The outline of the pixels `art` paints in its image of `rect` at `ppi` ([`painted_outline`]),
-/// `None` when it has too many corners. Fails on cancellation.
-fn painted_pixels(doc: &Document, art: &[Node], rect: Rect, ppi: f64, o: &FlattenOptions) -> Result<Option<PathData>> {
+/// `None` when it has too many corners. `coverage_bands` is how [`draw_image`] drew that image. Fails on
+/// cancellation.
+fn painted_pixels(doc: &Document, art: &[Node], rect: Rect, ppi: f64, coverage_bands: bool, o: &FlattenOptions) -> Result<Option<PathData>> {
     let scale = raster_scale(rect, ppi);
     let region = raster_region(rect, scale);
     let tmp = isolated_doc(doc, art.to_vec());
-    let opts = vectorcraft_render::RenderOptions { background: None, ..undecoded_options(o) };
+    let opts = vectorcraft_render::RenderOptions { background: None, coverage_bands, ..undecoded_options(o) };
     let img = vectorcraft_render::Renderer::new().render_region_with(&tmp, region, scale, &opts);
     vectorcraft_doc::cancel::check()?;
     let width = img.width as usize;
@@ -1449,8 +1450,9 @@ fn painted_pixels(doc: &Document, art: &[Node], rect: Rect, ppi: f64, o: &Flatte
     Ok(outline)
 }
 
-/// [`draw_raster`] without the outline of its painted pixels.
-fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<Raster> {
+/// [`draw_raster`] without the outline of its painted pixels, and whether the art was drawn with
+/// [`vectorcraft_render::RenderOptions::coverage_bands`].
+fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<(Raster, bool)> {
     let scale = raster_scale(rect, ppi);
     let clip = around.clip.map(|c| grown_clip(c, 1.0 / scale, po::Join::Miter));
     let region = raster_region(rect, scale);
@@ -1464,42 +1466,51 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         rasterize_bands: true,
         ..Default::default()
     };
-    // The pixels on edges shared with regions, and how much the art hides of the paper there.
-    let shared = match around.edges.and_then(|e| e.pixels(region, scale)) {
-        Some(shared) => {
-            let over_nothing = vectorcraft_render::RenderOptions { background: None, ..opts.clone() };
-            let alpha: Vec<u8> = alphas(&r.render_region_with(&tmp, shared.area, scale, &over_nothing).pixels).collect();
-            vectorcraft_doc::cancel::check()?;
-            Some((shared, alpha))
-        }
-        None => None,
+    // The pixels on edges shared with regions.
+    let shared = around.edges.and_then(|e| e.pixels(region, scale));
+    // Mends them in `image`, a draw of the art on `paper`, by how much the art hides there. `bands` is
+    // the image's `coverage_bands`, and `fell_back` whether a Rasterize image left its bands in it.
+    let mend = |r: &mut vectorcraft_render::Renderer, image: &mut [u8], paper: u8, bands: bool, fell_back: bool| -> Result<()> {
+        let Some(shared) = &shared else { return Ok(()) };
+        let over_nothing = vectorcraft_render::RenderOptions { background: None, coverage_bands: bands, ..opts.clone() };
+        // A draw of the shared area alone can have enough of the band allowance left for an image that
+        // fell back in the whole region, so the whole region is drawn again then.
+        let alpha: Vec<u8> = if fell_back {
+            shared.alpha_in(&r.render_region_with(&tmp, region, scale, &over_nothing).pixels)
+        } else {
+            alphas(&r.render_region_with(&tmp, shared.area, scale, &over_nothing).pixels).collect()
+        };
+        vectorcraft_doc::cancel::check()?;
+        shared.mend(image, paper, &alpha);
+        Ok(())
     };
+    let paper = if o.preserve_alpha { 0 } else { 255 };
+    let fallbacks = vectorcraft_render::rasterize_band_fallbacks;
     if no_alpha && doc.color_mode == ColorMode::Cmyk {
         // Drawn as inks over the paper: as screen colours, the file would separate them again,
         // and a CMYK colour comes back with other inks (K moves into C, M and Y).
+        let before = fallbacks();
         let mut inks = r.render_region_inks(&tmp, region, scale, &opts);
         vectorcraft_doc::cancel::check()?;
-        if let Some((shared, alpha)) = &shared {
-            shared.mend(&mut inks, 0, alpha);
-        }
+        mend(&mut r, &mut inks, 0, false, fallbacks() != before)?;
         let (width, height) = vectorcraft_render::region_pixels(region, scale);
         // Past the size of a CMYK image: drawn in screen colours, below.
         if let Some(blob) = Inks::new(width, height, inks).and_then(|i| ImageBlob::cmyk_tiff(&i)) {
-            return Ok(Raster { blob, width, height, xf, clip, painted: None });
+            return Ok((Raster { blob, width, height, xf, clip, painted: None }, false));
         }
     }
-    let mut img = r.render_region_with(&tmp, region, scale, &opts);
-    // The drawing stops early when cancelled: this image is not whole.
-    vectorcraft_doc::cancel::check()?;
-    if let Some((shared, alpha)) = &shared {
-        shared.mend(&mut img.pixels, if o.preserve_alpha { 0 } else { 255 }, alpha);
-    }
-    if no_alpha {
+    // The drawing stops early when cancelled, so each check below comes before its image is used.
+    let before = fallbacks();
+    let (img, coverage_bands) = if no_alpha {
         // Without transparency the clip alone shapes the image: it is opaque, over white (its
         // edge pixels too).
+        let mut img = r.render_region_with(&tmp, region, scale, &opts);
+        vectorcraft_doc::cancel::check()?;
+        mend(&mut r, &mut img.pixels, paper, false, fallbacks() != before)?;
         for p in img.pixels.as_chunks_mut::<4>().0 {
             p[3] = 255;
         }
+        (img, false)
     } else if !o.preserve_alpha || !o.anti_alias {
         // The art's coverage: drawn opaque, so only its own edges (and soft effects) are partial.
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&doc.composite_fonts);
@@ -1510,10 +1521,11 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
                 hook();
             }
         });
-        let coverage_opts = vectorcraft_render::RenderOptions { background: None, coverage_opacity, ..opts };
-        let mut cover = r.render_region_with(&coverage_doc, region, scale, &coverage_opts);
+        let drawn = r.render_region_and_coverage(&tmp, &coverage_doc, region, scale, &opts, coverage_opacity);
         vectorcraft_doc::cancel::check()?;
-        if let Some((shared, _)) = &shared {
+        let vectorcraft_render::RegionCoverage { art: mut img, coverage: mut cover, coverage_bands } = drawn;
+        mend(&mut r, &mut img.pixels, paper, coverage_bands, fallbacks() != before)?;
+        if let Some(shared) = &shared {
             let alpha = shared.alpha_in(&cover.pixels);
             shared.mend(&mut cover.pixels, 0, &alpha);
         }
@@ -1539,7 +1551,13 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
                 px[3] = k2;
             }
         }
-    }
+        (img, coverage_bands)
+    } else {
+        let mut img = r.render_region_with(&tmp, region, scale, &opts);
+        vectorcraft_doc::cancel::check()?;
+        mend(&mut r, &mut img.pixels, paper, false, fallbacks() != before)?;
+        (img, false)
+    };
     // The PNG is written with fast compression: the exports that flatten (EPS, PDF 1.3) decode it
     // again right away.
     let raw = craft_image_codecs::Image::from_raw(
@@ -1553,7 +1571,8 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
     let png = craft_image_codecs::encode(&raw, craft_image_codecs::Format::Png, &opts)
         .map_err(|e| EngineError::Other(format!("Flatten Transparency: {e}")))?;
-    Ok(Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip, painted: None })
+    let raster = Raster { blob: ImageBlob::new("image/png", png), width: img.width, height: img.height, xf, clip, painted: None };
+    Ok((raster, coverage_bands))
 }
 
 /// Whether drawing `part` at the flattening raster's scale counts an image decode failure.

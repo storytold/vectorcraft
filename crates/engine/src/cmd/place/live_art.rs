@@ -18,9 +18,10 @@ use super::adopt::{adopt_beside, each_mut, placed_documents};
 /// in the opacity mask and effects of `n` itself, which stay live, are left out. The objects of
 /// that art get new ids in place of those in `own`, the ids `n` holds, and its random effects are
 /// fixed at the results they have on the canvas ([`settle_random`]). A file that can't be read shows
-/// its preview, as on the canvas. An error when resources can't join the document, when the files
-/// show each other or go more than [`MAX_DEPTH`] files deep, or when more than
-/// [`MAX_PLACED_READS`] nested files need to be read.
+/// its preview, as on the canvas. An error when the preview of a file placed in the objects
+/// themselves can't be read either, when resources can't join the document, when the files show each
+/// other or go more than [`MAX_DEPTH`] files deep, or when more than [`MAX_PLACED_READS`] nested
+/// files need to be read.
 /// [`super::adopt::copy_added`] brings the resources that the expanded art uses into `d`.
 pub(crate) fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd: &str) -> Result<Option<Document>> {
     if !super::super::links::with_brush_art(d).has_placed() {
@@ -30,6 +31,16 @@ pub(crate) fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd
     let mut waiting: VecDeque<_> = placed_documents(d, &content).into_iter().map(|p| (p, 0)).collect();
     if waiting.is_empty() {
         return Ok(None);
+    }
+    // The placed documents among the objects themselves are replaced by their art. Those in masks,
+    // patterns, brushes and symbols can stay as they are.
+    let mut direct = HashSet::new();
+    for c in &content {
+        c.walk(&mut |c| {
+            if let NodeKind::PlacedDocument(p) = &c.kind {
+                direct.insert(p.key.clone());
+            }
+        });
     }
     let mut doc = d.clone();
     let mut shown: BTreeMap<String, Shown> = BTreeMap::new();
@@ -68,6 +79,8 @@ pub(crate) fn with_placed_art(d: &Document, n: &Node, own: &HashSet<NodeId>, cmd
             let [mut art] = art;
             detach(&mut doc, &mut art, own);
             entry.art = Some((file, art));
+        } else if direct.contains(&p.key) {
+            return Err(bad(cmd, format!("{} and its preview can't be read", p.link.name())));
         }
         shown.insert(p.key.clone(), entry);
     }
@@ -228,17 +241,23 @@ mod tests {
     }
 
     /// The files in an envelope's own opacity mask, which stays live when the envelope expands,
-    /// are left out; those in its content are not.
+    /// are left out; those in its content are not. The document holds no copy or preview of the file
+    /// here, so reading it is an error.
     #[test]
     fn the_files_in_an_envelopes_own_mask_are_left_out() {
         let placed = |id: u64| file(id, "card");
         let mut d = Document::new(10.0, 10.0);
         d.insert(d.default_layer(), 0, placed(101)).unwrap();
-        let reads = |n: &Node| with_placed_art(&d, n, &HashSet::new(), "object.envelope.expand").unwrap().is_some();
+        let art = |n: &Node| with_placed_art(&d, n, &HashSet::new(), "object.envelope.expand");
 
         let mut masked = envelope(Node::group(NodeId(102), vec![]));
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed(103), true)));
-        assert!(!reads(&masked));
-        assert!(reads(&envelope(placed(104))));
+        assert!(art(&masked).unwrap().is_none());
+        let error = art(&envelope(placed(104))).unwrap_err().to_string();
+        assert!(error.contains("card.vectorcraft and its preview can't be read"), "{error}");
+        // The mask of an object in the envelope can keep the placed document as it is.
+        let mut content = Node::group(NodeId(105), vec![]);
+        content.extras_mut().mask = Some(Box::new(OpacityMask::new(placed(106), false)));
+        assert!(art(&envelope(content)).unwrap().is_some());
     }
 }

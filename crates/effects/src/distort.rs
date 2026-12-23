@@ -4,7 +4,7 @@ use craft_geom::kurbo::ParamCurveArclen;
 use craft_geom::{Affine, Anchor, ParamCurve, PathData, Point, Rect, SubPath, Vec2};
 use craft_pathops::addons::pathtools::insert_at;
 use serde_json::{Map, Value};
-use vectorcraft_doc::Appearance;
+use vectorcraft_doc::{Appearance, Effect};
 
 use crate::util::{
     catmull_rom, fit_piece, flag, map_handles_within, map_nonlinear_within, mean_size, noise, normal_at, num, pieces, seed, seg_cubic, smooth_points,
@@ -454,6 +454,35 @@ pub fn forget_reference_maps(look: &mut Appearance) {
             p.remove(REFERENCE_MAP);
         }
     }
+}
+
+/// Whether a placement gave a Transform effect of `look` a map ([`REFERENCE_MAP`]).
+pub fn has_reference_maps(look: &Appearance) -> bool {
+    let items = look.items.iter().flat_map(|i| i.effects());
+    look.effects.iter().chain(items).any(|e| e.id == "distort.transform" && e.params.get(REFERENCE_MAP).is_some())
+}
+
+/// Gives the Transform effects of `look`, which an object takes in place of `was`, the maps that a
+/// placement gave the object's own ([`REFERENCE_MAP`]), those of the fills and strokes apart: the
+/// first the map of the first, and so on, or, when their number changes, each the map of the first
+/// that has one. An effect about another reference point than that one's is left without a map, as
+/// in [`pick_reference`].
+pub fn keep_reference_maps(was: &Appearance, look: &mut Appearance) {
+    fn keep<'a>(was: impl Iterator<Item = &'a Effect>, now: impl Iterator<Item = &'a mut Effect>) {
+        let is_transform = |e: &Effect| e.id == "distort.transform";
+        let was: Vec<_> = was.filter(|e| is_transform(e)).map(|e| (reference(&e.params), e.params.get(REFERENCE_MAP))).collect();
+        let now: Vec<_> = now.filter(|e| is_transform(e)).collect();
+        let same_count = was.len() == now.len();
+        for (i, e) in now.into_iter().enumerate() {
+            let at = reference(&e.params);
+            let of = if same_count { was.get(i).filter(|w| w.0 == at) } else { was.iter().find(|w| w.0 == at && w.1.is_some()) };
+            if let (Some((_, Some(map))), Some(p)) = (of, e.params.as_object_mut()) {
+                p.insert(REFERENCE_MAP.into(), (*map).clone());
+            }
+        }
+    }
+    keep(was.effects.iter(), look.effects.iter_mut());
+    keep(was.items.iter().flat_map(|i| i.effects()), look.items.iter_mut().flat_map(|i| i.effects_mut()));
 }
 
 /// Can a Transform effect read `v` as the map of a placement (`moveMap`, `referenceMap`): four
