@@ -48,27 +48,50 @@ type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
 /// A piece of a mesh-warped image, a scale step, and the sides it stops at
 /// ([`Renderer::widened_piece`]).
 type WidenedKey = (usize, usize, Option<Sides>);
+/// The images of a knockout group, and the sides each of their pieces stops at.
+type WarpEdges = (Arc<WarpImages>, Arc<Vec<Sides>>);
 
 /// The pieces of mesh-warped images in a knockout group ([`Renderer::warp_images`]).
 pub(crate) struct WarpImages {
     pieces: Vec<Arc<Node>>,
-    /// The area they show together ([`crate::effects::warp_pieces_outline`]).
-    pub(crate) outline: BezPath,
-    /// The sides of its image that each piece must not be drawn past
-    /// ([`crate::effects::warp_pieces_edge_over`]).
-    pub(crate) edge_over: Vec<Sides>,
+    /// The image each piece is cut from ([`crate::effects::warp_piece_images`]).
+    pub(crate) image_of: Vec<Option<usize>>,
+    /// The area that the pieces of each image show together ([`crate::effects::warp_pieces_outline`]).
+    pub(crate) outlines: Vec<BezPath>,
 }
 
 impl WarpImages {
     pub(crate) fn new(pieces: Vec<Arc<Node>>) -> Self {
-        let outline = crate::effects::warp_pieces_outline(pieces.iter().map(|c| (&**c, fills_triangle(c))));
-        let edge_over = crate::effects::warp_pieces_edge_over(&pieces);
-        Self { pieces, outline, edge_over }
+        let image_of = crate::effects::warp_piece_images(&pieces);
+        let mut images: Vec<Vec<&Arc<Node>>> = vec![vec![]; image_of.iter().flatten().max().map_or(0, |last| last + 1)];
+        for (c, image) in pieces.iter().zip(&image_of) {
+            if let Some(image) = image.and_then(|i| images.get_mut(i)) {
+                image.push(c);
+            }
+        }
+        let outlines =
+            images.into_iter().map(|image| crate::effects::warp_pieces_outline(image.into_iter().map(|c| (&**c, fills_triangle(c))))).collect();
+        Self { pieces, image_of, outlines }
     }
 
     fn bytes(&self) -> usize {
-        lru::path_bytes(&self.outline) + self.pieces.iter().map(|c| lru::node_bytes(c)).sum::<usize>()
+        self.outlines.iter().map(lru::path_bytes).sum::<usize>() + self.pieces.iter().map(|c| lru::node_bytes(c)).sum::<usize>()
     }
+}
+
+/// How many device pixels a piece of a mesh-warped image is spread past its triangle: a pixel's
+/// diagonal, so a piece that touches a pixel fills it however the view is turned.
+const SPREAD: f64 = std::f64::consts::SQRT_2;
+
+/// The scale step of `f`'s view for the pieces of mesh-warped images, a quarter of a doubling each,
+/// and the points that at least one device pixel covers at it. `None` for a view that shows nothing.
+fn pixel_step(f: &Frame) -> Option<(usize, f64)> {
+    let scale = f.view.determinant().abs() / vectorcraft_doc::image_quad::max_stretch(f.view);
+    if !(scale.is_finite() && scale > 0.0) {
+        return None;
+    }
+    let step = (scale.log2() * 4.0).floor().clamp(-256.0, 256.0);
+    Some(((step + 256.0) as usize, (-step / 4.0).exp2()))
 }
 
 /// Is piece `c` of a mesh-warped image nothing but its image painted into its triangle, by a clip
@@ -113,6 +136,9 @@ pub(crate) struct LiveCache {
     /// The mesh-warped images of knockout groups, by the first piece in each group
     /// ([`Renderer::warp_images`]).
     warp_images: FrameCache<usize, Arc<WarpImages>>,
+    /// The sides those images' pieces stop at, by the first piece in the group and scale step
+    /// ([`Renderer::warp_edges`]).
+    warp_edges: FrameCache<(usize, usize), WarpEdges>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -131,6 +157,7 @@ impl Default for LiveCache {
             distorted: FrameCache::new(lru::LIVE_BUDGET, 256),
             widened: FrameCache::new(lru::LIVE_BUDGET, 256),
             warp_images: FrameCache::new(lru::LIVE_BUDGET, 8),
+            warp_edges: FrameCache::new(lru::LIVE_BUDGET, 8),
             #[cfg(test)]
             evaluated: 0,
             #[cfg(test)]
@@ -148,6 +175,7 @@ impl LiveCache {
         self.distorted.clear();
         self.widened.clear();
         self.warp_images.clear();
+        self.warp_edges.clear();
     }
 
     /// End of frame `stamp` (see [`FrameCache::sweep`]).
@@ -158,6 +186,7 @@ impl LiveCache {
         self.distorted.sweep(stamp);
         self.widened.sweep(stamp);
         self.warp_images.sweep(stamp);
+        self.warp_edges.sweep(stamp);
     }
 
     /// A cache whose evaluations take at most `budget` bytes.
@@ -659,20 +688,15 @@ impl Renderer {
         if f.opts.outline || !c.extras().warp_piece {
             return None;
         }
-        let scale = f.view.determinant().abs() / vectorcraft_doc::image_quad::max_stretch(f.view);
-        if !(scale.is_finite() && scale > 0.0) {
-            return None;
-        }
-        let step = (scale.log2() * 4.0).floor().clamp(-256.0, 256.0);
-        let key = (Arc::as_ptr(c) as usize, (step + 256.0) as usize, within);
+        let (step, pixel) = pixel_step(f)?;
+        let key = (Arc::as_ptr(c) as usize, step, within);
         if let Some(e) = self.live.widened.get(&key, self.stamp)
             && Arc::ptr_eq(&e.0, c)
         {
             return Some(e.1.clone());
         }
-        let pixel = (-step / 4.0).exp2();
         let piece = match within {
-            Some(sides) => crate::effects::spread_warp_piece(c, std::f64::consts::SQRT_2 * pixel, sides)?,
+            Some(sides) => crate::effects::spread_warp_piece(c, SPREAD * pixel, sides)?,
             None => crate::effects::widened_warp_piece(c, pixel)?,
         };
         let piece = Arc::new(piece);
@@ -693,6 +717,21 @@ impl Renderer {
         let images = Arc::new(WarpImages::new(pieces));
         self.live.warp_images.insert(key, images.clone(), images.bytes(), self.stamp);
         Some(images)
+    }
+
+    /// The sides of its image that each of the pieces of `images` stops at in frame `f`
+    /// ([`crate::effects::warp_pieces_edge_over`]), kept for each scale step.
+    pub(crate) fn warp_edges(&mut self, f: &Frame, images: &Arc<WarpImages>) -> Option<Arc<Vec<Sides>>> {
+        let (step, pixel) = pixel_step(f)?;
+        let key = (Arc::as_ptr(images.pieces.first()?) as usize, step);
+        if let Some(kept) = self.live.warp_edges.get(&key, self.stamp)
+            && Arc::ptr_eq(&kept.0, images)
+        {
+            return Some(kept.1.clone());
+        }
+        let sides = Arc::new(crate::effects::warp_pieces_edge_over(&images.pieces, &images.image_of, SPREAD * pixel));
+        self.live.warp_edges.insert(key, (images.clone(), sides.clone()), sides.len() * size_of::<Sides>(), self.stamp);
+        Some(sides)
     }
 
     /// The quads of mesh `a` (`m`) at subdivision `level`, kept while the node and the color
