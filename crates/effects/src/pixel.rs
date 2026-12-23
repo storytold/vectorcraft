@@ -23,6 +23,7 @@ mod edges;
 mod loaded;
 mod paint;
 mod pixelate;
+mod plaster;
 mod sharpen;
 mod sketch;
 mod sketch_ink;
@@ -42,6 +43,7 @@ pub use brushstrokes::{STROKE_DIRECTIONS, StrokeDirection};
 pub use distort::{GLASS_TEXTURES, GLASS_TEXTURES_LOADED, GlassTexture};
 pub use loaded::{LOADED, LoadedTexture, TEXTURE_IMAGE, texture};
 pub use pixelate::{MEZZOTINT_TYPES, Mezzotint};
+pub(crate) use plaster::PATCH_EXTRA;
 pub use sketch::{HALFTONE_TYPES, HalftonePattern};
 pub use texture::{GRAIN_TYPES, Grain, LIGHT_DIRECTIONS, Light, TEXTURES, TEXTURES_LOADED, Texture};
 
@@ -263,22 +265,22 @@ pub enum PixelFx {
     ColorHalftone { max_radius: f64, angles: [f64; 4] },
     /// Pixelate › Crystallize: polygons of solid colour around random points about `cell` apart.
     Crystallize { cell: f64 },
-    /// Pixelate › Mezzotint: every colour channel fully on or off against a random pattern.
+    /// Pixelate › Mezzotint: every colour channel fully on or off against one random pattern.
     Mezzotint { kind: Mezzotint },
-    /// Pixelate › Pointillize: random dots about `cell` across of the object's colours on a white
-    /// canvas.
+    /// Pixelate › Pointillize: closely packed random dots `cell` across of the object's colours,
+    /// each a little off, on a white canvas.
     Pointillize { cell: f64 },
-    /// Texture › Craquelure: cracked relief plaster, plates about `spacing` apart, cracks as deep
-    /// as `depth` (0..10), lit as brightly as `brightness` (0..10).
+    /// Texture › Craquelure: relief plaster lit from the top, cracks about `spacing` apart, as deep
+    /// as `depth` (0..10) and as light as `brightness` (0..10).
     Craquelure { spacing: f64, depth: f64, brightness: f64 },
     /// Texture › Grain: noise of `kind` as strong as `intensity` (0..100), the image's contrast
     /// set by `contrast` (0..100, 50 leaves it).
     Grain { intensity: f64, contrast: f64, kind: Grain },
-    /// Texture › Mosaic Tiles: irregular tiles about `tile` across with sunken grout `grout` / 2
-    /// wide (1..15), lightened by `lighten` (0..10).
+    /// Texture › Mosaic Tiles: rough square tiles `tile` across with sunken grout `grout` wide
+    /// (1..15), lightened by `lighten` (0..10), in relief lit from the top.
     MosaicTiles { tile: f64, grout: f64, lighten: f64 },
-    /// Texture › Patchwork: squares `square` across of the colour around their centres, raised by
-    /// up to `relief` (0..25).
+    /// Texture › Patchwork: squares `square` + 5 points across of the brightened colour around their
+    /// centres, lit from the top as strongly as `relief` (0..25).
     Patchwork { square: f64, relief: f64 },
     /// Texture › Stained Glass: panes about `cell` across leaded `border` / 2 wide (1..20) in
     /// black, lit at the centre by `light` (0..10).
@@ -681,13 +683,13 @@ impl PixelFx {
             | PixelFx::Craquelure { .. }
             | PixelFx::Grain { .. }
             | PixelFx::MosaicTiles { .. }
+            | PixelFx::Patchwork { .. }
+            | PixelFx::Pointillize { .. }
             | PixelFx::Texturizer { .. }
             | PixelFx::DeInterlace { .. }
             | PixelFx::NtscColors => 0.0,
-            // A crystal's, dot's or pane's point inside the object reaches out by up to its cell.
-            PixelFx::Crystallize { cell } | PixelFx::Pointillize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
-            // A square whose centre is on the object is drawn whole.
-            PixelFx::Patchwork { square, .. } => square.max(1.0),
+            // A crystal's or pane's point inside the object reaches out by up to its cell.
+            PixelFx::Crystallize { cell } | PixelFx::StainedGlass { cell, .. } => 1.5 * cell,
             PixelFx::Svg(ref f) => f.outset(bounds),
         }
     }
@@ -758,12 +760,14 @@ impl PixelFx {
             PixelFx::PosterEdges { thickness, .. } => Some(3.0 * (0.3 + 0.25 * thickness) + 1.0),
             PixelFx::Underpainting { brush_size, .. } => Some(3.0 * (0.1 * brush_size.max(0.25)) + 1.0),
             // The dots' points, and the softened colour around them.
-            PixelFx::Pointillize { cell } => Some(2.5 * cell),
-            // The softened tones around the pixel.
-            PixelFx::Craquelure { spacing, .. } => Some(3.0 * texture::CONTOUR_SOFTNESS * spacing),
-            PixelFx::Grain { .. } | PixelFx::MosaicTiles { .. } | PixelFx::Texturizer { .. } => Some(0.0),
-            // The square's or pane's point, and the softened colour around it.
-            PixelFx::Patchwork { square, .. } => Some(2.0 * square.max(1.0)),
+            PixelFx::Pointillize { cell } => Some(pixelate::pointillize_reach(cell)),
+            // The softened tones around the pixel, and the slope of the surface there.
+            PixelFx::Craquelure { spacing, .. } => Some(plaster::craquelure_reach(spacing)),
+            PixelFx::MosaicTiles { .. } => Some(plaster::RELIEF_REACH),
+            PixelFx::Grain { .. } | PixelFx::Texturizer { .. } => Some(0.0),
+            // The centres of the squares above and below, and the softened colour around them.
+            PixelFx::Patchwork { square, .. } => Some(plaster::patchwork_reach(square)),
+            // The pane's point, and the softened colour around it.
             PixelFx::StainedGlass { cell, .. } => Some(2.5 * cell),
             // The lines above and below.
             PixelFx::DeInterlace { .. } => Some(video::MAX_LINE),
@@ -851,10 +855,10 @@ impl PixelFx {
             PixelFx::Crystallize { cell } => pixelate::crystallize(px, w, h, space, cell),
             PixelFx::Mezzotint { kind } => pixelate::mezzotint(px, w, h, space, kind),
             PixelFx::Pointillize { cell } => pixelate::pointillize(px, w, h, space, cell),
-            PixelFx::Craquelure { spacing, depth, brightness } => texture::craquelure(px, w, h, space, spacing, depth, brightness),
+            PixelFx::Craquelure { spacing, depth, brightness } => plaster::craquelure(px, w, h, space, spacing, depth, brightness),
             PixelFx::Grain { intensity, contrast, kind } => texture::grain(px, w, h, space, intensity, contrast, kind),
-            PixelFx::MosaicTiles { tile, grout, lighten } => texture::mosaic_tiles(px, w, h, space, tile, grout, lighten),
-            PixelFx::Patchwork { square, relief } => texture::patchwork(px, w, h, space, square, relief),
+            PixelFx::MosaicTiles { tile, grout, lighten } => plaster::mosaic_tiles(px, w, h, space, tile, grout, lighten),
+            PixelFx::Patchwork { square, relief } => plaster::patchwork(px, w, h, space, square, relief),
             PixelFx::StainedGlass { cell, border, light } => texture::stained_glass(px, w, h, space, cell, border, light),
             PixelFx::Texturizer { ref texture, scaling, relief, light, invert, basis } => {
                 texture::texturizer_with_basis(px, w, h, space, texture, (scaling, relief, light, invert), basis)
@@ -1347,6 +1351,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 mod tests;
 #[cfg(test)]
 mod tests_paint;
+#[cfg(test)]
+mod tests_plaster;
 #[cfg(test)]
 mod tests_sketch;
 

@@ -1,0 +1,289 @@
+//! Texture › Craquelure, Mosaic Tiles and Patchwork: relief lit from the top, sizes in points, and
+//! the object's outline. Pointillize and Mezzotint in CMYK documents.
+
+use craft_geom::{Affine, Point};
+use serde_json::json;
+use vectorcraft_doc::Effect;
+
+use super::*;
+use crate::{RasterFx, raster_effects};
+
+/// The side of the square rasters.
+const W: usize = 96;
+
+/// A raster whose pixels are document points, of an object that fills it.
+fn space() -> PixelSpace {
+    let w = W as f64;
+    PixelSpace {
+        to_doc: Affine::IDENTITY,
+        px: 1.0,
+        center: Point::new(w / 2.0, w / 2.0),
+        size: craft_geom::Vec2::new(w, w),
+        channels: Channels::Rgb,
+        line: 1.0,
+        extent: 0.5 * w.hypot(w),
+    }
+}
+
+fn image(f: impl Fn(usize, usize) -> [u8; 4]) -> Vec<u8> {
+    (0..W).flat_map(|y| (0..W).map(move |x| (x, y))).flat_map(|(x, y)| f(x, y)).collect()
+}
+
+fn fx(id: &str, p: serde_json::Value) -> PixelFx {
+    let e = Effect { id: id.into(), params: p, visible: true };
+    match raster_effects(&[e]).first() {
+        Some(RasterFx::Pixel(p)) => p.clone(),
+        other => panic!("{id}: {other:?}"),
+    }
+}
+
+fn run(id: &str, p: serde_json::Value, src: &[u8]) -> Vec<u8> {
+    let mut out = src.to_vec();
+    fx(id, p).apply(&mut out, W, W, &space());
+    out
+}
+
+/// [`run`] on the raster of an object 40 points across in `colour`, `zoom` pixels a point, with two
+/// clear pixels around it, and the raster's size.
+fn run_zoomed(id: &str, p: serde_json::Value, colour: [u8; 4], zoom: usize) -> (Vec<u8>, usize) {
+    let n = 40 * zoom + 4;
+    let inside = 2..n - 2;
+    let mut d: Vec<u8> = (0..n * n).flat_map(|i| if inside.contains(&(i % n)) && inside.contains(&(i / n)) { colour } else { [0; 4] }).collect();
+    let (px, size) = (1.0 / zoom as f64, n as f64 / zoom as f64);
+    let space = PixelSpace { to_doc: Affine::scale(px), px, center: Point::new(size / 2.0, size / 2.0), ..space() };
+    fx(id, p).apply(&mut d, n, n, &space);
+    (d, n)
+}
+
+fn grey(v: u8) -> [u8; 4] {
+    [v, v, v, 255]
+}
+
+fn at(d: &[u8], x: usize, y: usize) -> [u8; 4] {
+    let i = (y * W + x) * 4;
+    [d[i], d[i + 1], d[i + 2], d[i + 3]]
+}
+
+/// Fraction of `d`'s pixels for which `f` holds.
+fn share(d: &[u8], f: impl Fn(&[u8; 4]) -> bool) -> f64 {
+    let px = d.as_chunks::<4>().0;
+    px.iter().filter(|p| f(p)).count() as f64 / px.len() as f64
+}
+
+/// The mean of channel 0 along row `y`.
+fn row(d: &[u8], y: usize) -> f64 {
+    (0..W).map(|x| f64::from(at(d, x, y)[0])).sum::<f64>() / W as f64
+}
+
+/// The mean of channel 0 down column `x`.
+fn column(d: &[u8], x: usize) -> f64 {
+    (0..W).map(|y| f64::from(at(d, x, y)[0])).sum::<f64>() / W as f64
+}
+
+/// A light tone stands higher than a dark one: where the surface falls away down the page the edge
+/// is in shade, and where it rises it is lit. Edges down the page stay as they are.
+#[track_caller]
+fn check_lit_from_the_top(id: &str, p: serde_json::Value) {
+    let tones = |down: bool, first: u8, then: u8| run(id, p.clone(), &image(|x, y| grey(if (if down { y } else { x }) < 30 { first } else { then })));
+    let falls = tones(true, 200, 100);
+    assert!(row(&falls, 29) < 30.0 && row(&falls, 30) < 30.0, "{id}: {} {}", row(&falls, 29), row(&falls, 30));
+    let rises = tones(true, 100, 200);
+    assert!(row(&rises, 29) > 230.0 && row(&rises, 30) > 230.0, "{id}: {} {}", row(&rises, 29), row(&rises, 30));
+    let across = tones(false, 200, 100);
+    assert!(column(&across, 29) > 170.0 && (70.0..130.0).contains(&column(&across, 30)), "{id}: {} {}", column(&across, 29), column(&across, 30));
+}
+
+#[test]
+fn craquelure_is_lit_from_the_top_of_the_page() {
+    check_lit_from_the_top("texture.craquelure", json!({"crackSpacing": 100}));
+}
+
+#[test]
+fn mosaic_tiles_are_lit_from_the_top_of_the_page() {
+    check_lit_from_the_top("texture.mosaicTiles", json!({"tileSize": 100, "groutWidth": 1}));
+}
+
+#[test]
+fn craquelure_spacing_and_depth_set_the_cracks() {
+    let tan = [180, 150, 110, 255];
+    let src = image(|_, _| tan);
+    let cracked = |p: serde_json::Value| share(&run("texture.craquelure", p, &src), |p| *p != tan);
+    let (close, wide) = (cracked(json!({"crackSpacing": 10})), cracked(json!({"crackSpacing": 60})));
+    assert!(close > 2.0 * wide && wide > 0.05, "{close} close, {wide} wide");
+    // Without depth there are no cracks and no relief, however light the cracks would be.
+    let ramp = image(|x, y| [(x * 2) as u8, (y * 2) as u8, 90, 255]);
+    for brightness in [0, 10] {
+        assert_eq!(run("texture.craquelure", json!({"crackDepth": 0, "crackBrightness": brightness}), &ramp), ramp);
+    }
+    // The cracks and their edges keep the colour's hue.
+    let d = run("texture.craquelure", json!({}), &src);
+    assert!(d.as_chunks::<4>().0.iter().all(|p| p[0] >= p[1] && p[1] >= p[2]));
+}
+
+#[test]
+fn mosaic_grout_is_as_wide_as_asked_in_the_tiles_own_colour() {
+    let blue = [40, 60, 160, 255];
+    let src = image(|_, _| blue);
+    let run = |grout: u32, lighten: u32| run("texture.mosaicTiles", json!({"tileSize": 12, "groutWidth": grout, "lightenGrout": lighten}), &src);
+    // Grout as wide as the tiles covers at least the 3/4 of the picture that a square grid leaves
+    // between tiles, less what the relief lights.
+    let faces = |d: &[u8]| share(d, |p| *p == blue);
+    let (thin, wide) = (faces(&run(1, 9)), faces(&run(12, 9)));
+    assert!(thin > 0.4 && wide < 0.25, "{thin} of thin grout's picture is tile, {wide} of wide grout's");
+    // Grout is a darker tone of the art, not a grey of its own, and lighter when asked.
+    let (dark, light) = (run(12, 0), run(12, 10));
+    assert!(light.as_chunks::<4>().0.iter().all(|p| p[2] >= 3 * p[0].saturating_sub(2)));
+    let mean = |d: &[u8]| d.as_chunks::<4>().0.iter().map(|p| f64::from(p[2])).sum::<f64>() / (W * W) as f64;
+    assert!(mean(&light) > 1.4 * mean(&dark), "{} light, {} dark", mean(&light), mean(&dark));
+}
+
+#[test]
+fn patchwork_squares_are_five_points_wider_than_square_size() {
+    // A ramp across the page: each square takes one tone, so tones change at the squares' edges.
+    let ramp = image(|x, _| grey(100 + x as u8));
+    let d = run("texture.patchwork", json!({"squareSize": 8, "relief": 0}), &ramp);
+    // The centre (48) is a corner: the next squares start at 61 and 74, with a darker seam.
+    let tone = |x: usize| at(&d, x, 55)[0];
+    assert!((49..60).all(|x| tone(x) == tone(54)) && (62..73).all(|x| tone(x) == tone(67)));
+    assert!(tone(54) < tone(67) && tone(60) < tone(54) && tone(61) < tone(54));
+    // Squares are lighter than the art; black and white stay.
+    let face = |v: u8| at(&run("texture.patchwork", json!({"squareSize": 8, "relief": 0}), &image(|_, _| grey(v))), 54, 54)[0];
+    assert!(face(128) > 180 && face(0) == 0 && face(255) == 255, "{} {} {}", face(128), face(0), face(255));
+}
+
+#[test]
+fn patchwork_squares_stand_as_high_as_they_are_bright() {
+    // Squares of 13 points from the centre (48): the row from 48 to 61 beside the one above it.
+    let tones = |above: u8, below: u8| {
+        run("texture.patchwork", json!({"squareSize": 8, "relief": 8}), &image(|_, y| grey(if y < 48 { above } else { below })))
+    };
+    let falls = tones(220, 60);
+    let rises = tones(60, 220);
+    let level = tones(60, 60);
+    // The last point above the edge.
+    assert!(row(&falls, 47) < 60.0, "{}", row(&falls, 47));
+    assert!(row(&rises, 47) > row(&level, 47) + 40.0, "{} {}", row(&rises, 47), row(&level, 47));
+}
+
+/// The three filters draw nothing outside the object, and leave its coverage as it is.
+#[test]
+fn relief_textures_keep_the_objects_outline() {
+    let disc = image(|x, y| {
+        let r = (x as f64 - 47.5).hypot(y as f64 - 47.5);
+        let a = ((38.0 - r + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+        [0, 0, (u32::from(a) * 160 / 255) as u8, a]
+    });
+    for id in ["texture.craquelure", "texture.mosaicTiles", "texture.patchwork"] {
+        let d = run(id, json!({}), &disc);
+        assert!(d.iter().zip(&disc).skip(3).step_by(4).all(|(a, b)| a == b), "{id}: coverage stays");
+        assert!(d.as_chunks::<4>().0.iter().all(|p| p[0].max(p[1]).max(p[2]) <= p[3]), "{id}: premultiplied");
+    }
+}
+
+/// Around the object lies white: its top edge falls away from it, its bottom edge rises to it.
+#[test]
+fn craquelure_shades_the_objects_top_edge() {
+    let src = image(|_, y| if (20..76).contains(&y) { grey(100) } else { [0; 4] });
+    let d = run("texture.craquelure", json!({"crackSpacing": 100}), &src);
+    assert!(row(&d, 20) < 30.0 && row(&d, 75) > 200.0, "{} {}", row(&d, 20), row(&d, 75));
+    // Also up close, where the raster ends half a point past the object.
+    let (d, n) = run_zoomed("texture.craquelure", json!({"crackSpacing": 100}), grey(100), 4);
+    let first = &d[2 * n * 4..3 * n * 4];
+    let dark = first.as_chunks::<4>().0.iter().filter(|p| p[3] > 0 && p[0] < 30).count();
+    assert!(dark > n / 2, "{dark} of {n} dark");
+}
+
+/// Patchwork's squares at the object's edge take in the same share of the white around it at any
+/// zoom and any opacity.
+#[test]
+fn patchwork_edge_squares_keep_their_colour_at_any_zoom_and_opacity() {
+    // Squares of 8 points from the centre (20): the last has its middle on the object's edge (40).
+    let edge = |colour: [u8; 4], zoom: usize| {
+        let (d, n) = run_zoomed("texture.patchwork", json!({"squareSize": 3, "relief": 0}), colour, zoom);
+        let i = ((20 * zoom + 2 + 4 * zoom) * n + 38 * zoom + 2) * 4;
+        f64::from(d[i]) / f64::from(d[i + 3])
+    };
+    let near = edge(grey(40), 1);
+    assert!((0.7..0.95).contains(&near), "half white, brightened: {near}");
+    let far = edge(grey(40), 8);
+    assert!((near - far).abs() < 0.08, "{near} at 1 px a point, {far} at 8");
+    let faint = edge([8, 8, 8, 51], 1);
+    assert!((near - faint).abs() < 0.03, "{near} opaque, {faint} at a fifth");
+}
+
+#[test]
+fn relief_leaves_dark_colours_their_hue() {
+    let red = [20, 0, 0, 255];
+    let d = run("texture.mosaicTiles", json!({"tileSize": 30}), &image(|_, _| red));
+    let faces = share(&d, |p| *p == red);
+    assert!(faces > 0.4, "{faces} of the picture is tile in the art's own colour");
+}
+
+#[test]
+fn median_takes_the_middle_of_the_covered_window() {
+    let (w, h) = (23, 17);
+    let v: Vec<f32> = (0..w * h).map(|i| ((i * 97 + i * i * 31) % 256) as f32 / 255.0).collect();
+    let px: Vec<[u8; 4]> = (0..w * h).map(|i| if i % 7 == 0 { [0; 4] } else { [255; 4] }).collect();
+    // A window inside the picture, and one as large as it.
+    for r in [2, 20] {
+        let got = plaster::median(&v, &px, w, h, r);
+        for (i, got) in got.iter().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let mut near: Vec<f32> =
+                (0..w * h).filter(|k| (k % w).abs_diff(x) <= r && (k / w).abs_diff(y) <= r && px[*k][3] > 0).map(|k| v[k]).collect();
+            near.sort_by(f32::total_cmp);
+            assert!((got - near[near.len() / 2]).abs() < 1e-6, "({x}, {y}) within {r}");
+        }
+    }
+}
+
+/// Half a grey's Mezzotint is black in a CMYK document as in an RGB one.
+#[test]
+fn mezzotint_keeps_greys_as_dark_in_cmyk_documents() {
+    for channels in [Channels::Rgb, Channels::Cmyk, Channels::KPlane] {
+        let mut d = image(|_, _| grey(128));
+        fx("pixelate.mezzotint", json!({})).apply(&mut d, W, W, &PixelSpace { channels, ..space() });
+        let black = share(&d, |p| p[..3] == [0; 3]);
+        assert!((0.45..0.55).contains(&black), "{channels:?}: {black}");
+    }
+}
+
+/// The two rasters of a CMYK document don't share a pattern: half coloured ink under half black ink
+/// leaves a quarter of the picture white.
+#[test]
+fn mezzotint_sets_black_ink_apart_from_the_others() {
+    let plane = |channels| {
+        let mut d = image(|_, _| grey(128));
+        fx("pixelate.mezzotint", json!({})).apply(&mut d, W, W, &PixelSpace { channels, ..space() });
+        d
+    };
+    let (colours, black) = (plane(Channels::CmyPlane), plane(Channels::KPlane));
+    let both = colours.as_chunks::<4>().0.iter().zip(black.as_chunks::<4>().0).filter(|(a, b)| a[0] > 0 && b[0] > 0).count();
+    let white = both as f64 / (W * W) as f64;
+    assert!((0.2..0.3).contains(&white), "{white} of the picture is white");
+}
+
+/// On the K plane of a CMYK document, art without black ink is white and stays white: the other
+/// plane carries the dots, cracks, grout and shade.
+#[test]
+fn pure_colours_get_no_black_ink() {
+    let white = image(|_, _| grey(255));
+    for id in ["pixelate.pointillize", "pixelate.mezzotint", "texture.craquelure", "texture.mosaicTiles", "texture.patchwork"] {
+        let plane = |v: u8| {
+            let mut d = image(|_, _| grey(v));
+            fx(id, json!({})).apply(&mut d, W, W, &PixelSpace { channels: Channels::KPlane, ..space() });
+            d
+        };
+        assert!(plane(255) == white, "{id}");
+        let half = plane(128);
+        assert!(share(&half, |p| p[0] == p[1] && p[1] == p[2]) == 1.0 && share(&half, |p| p[0] != 128) > 0.2, "{id}: one ink, drawn as a grey");
+    }
+}
+
+#[test]
+fn craquelure_fills_in_specks_and_thin_lines() {
+    let src = image(|x, y| if y == 40 || (x, y) == (20, 60) { grey(0) } else { grey(255) });
+    let d = run("texture.craquelure", json!({"crackSpacing": 100, "crackBrightness": 10}), &src);
+    // The line is gone but for a crack that crosses it.
+    assert!(row(&d, 40) > 200.0, "{}", row(&d, 40));
+}

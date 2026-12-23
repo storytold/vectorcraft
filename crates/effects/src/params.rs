@@ -358,7 +358,9 @@ pub fn scale_effect(e: &mut Effect, s: f64) {
             if !e.params.is_object() {
                 e.params = Value::Object(Map::new());
             }
-            e.params[k] = json!(v * s);
+            // Patchwork's squares are wider than their size says: the whole square scales.
+            let extra = if e.id == "texture.patchwork" { crate::pixel::PATCH_EXTRA } else { 0.0 };
+            e.params[k] = json!((v + extra) * s - extra);
         }
     }
 }
