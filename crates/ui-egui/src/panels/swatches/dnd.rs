@@ -39,17 +39,18 @@ pub(super) enum Drop {
 }
 
 impl Drop {
-    /// What releasing `d` before or `after` row `target` (`None`: at the end) with `mods` held does:
-    /// move the rows it carries (Alt: a swatch grabbed may replace `target`), make a swatch of a
-    /// paint dragged from elsewhere (Cmd/Ctrl: a spot color), or a pattern swatch of art dragged off
-    /// the canvas (appearances: nothing).
-    fn of(d: &PanelDrag, target: Option<String>, after: bool, mods: Mods) -> Option<Self> {
+    /// What releasing `d` on the panel of document `document` (its uid) before or `after` row `target`
+    /// (`None`: at the end) with `mods` held does: move the rows it carries (Alt: a swatch grabbed may
+    /// replace `target`), make a swatch of a paint dragged from elsewhere (Cmd/Ctrl: a spot color; from
+    /// another document, the colors it shows without links to that document's swatches), or a pattern
+    /// swatch of art dragged off the canvas (appearances: nothing).
+    fn of(d: &PanelDrag, document: u64, target: Option<String>, after: bool, mods: Mods) -> Option<Self> {
         match d {
             PanelDrag::Paint { rows: Some(r), .. } => {
                 let with = (mods.alt && !r.groups).then(|| r.grabbed.clone());
                 Some(Drop::Move { names: r.names.clone(), target, after, with })
             }
-            PanelDrag::Paint { paint, .. } => Some(Drop::New { paint: paint.clone(), target, replace: mods.alt, spot: mods.cmd }),
+            PanelDrag::Paint { .. } => Some(Drop::New { paint: d.paint_in(document)?, target, replace: mods.alt, spot: mods.cmd }),
             PanelDrag::Art { ids, .. } => Some(Drop::Pattern { ids: ids.iter().map(|id| id.0).collect(), target, replace: mods.alt }),
             _ => None,
         }
@@ -75,7 +76,7 @@ pub(super) fn drag_of(start: &DragStart, key: &SwatchKey, names: Vec<String>) ->
     let held = Arc::new(start.rows(&names));
     let groups = matches!(key, SwatchKey::Group(_));
     let rows = SwatchRows { document: start.uid, reverts: start.reverts, grabbed: name.to_string(), names, groups, unlinked_process_color, held };
-    PanelDrag::Paint { paint, params, rows: Some(rows), library: None }
+    PanelDrag::Paint { paint, params, rows: Some(rows), library: None, source: None }
 }
 
 /// A row dragged from the list as it was when the drag started: its swatch or its colour group.
@@ -328,11 +329,9 @@ fn place(shown: &[SwatchKey], at: &DropAt<SwatchKey>) -> (Option<String>, bool) 
 /// `drag` dropped onto a swatch or between rows of the `shown` list (ap.AP2 `Dropped`); a gap with no
 /// row under the pointer is the end of the list.
 pub(super) fn on_dropped(app: &mut VectorcraftApp, shown: &[SwatchKey], at: &DropAt<SwatchKey>, drag: &PanelDrag, mods: Mods) {
-    if !app.session.active().is_some_and(|st| accepts(drag, st.uid, st.reverts)) {
-        return;
-    }
+    let Some(document) = app.session.active().filter(|st| accepts(drag, st.uid, st.reverts)).map(|st| st.uid) else { return };
     let (target, after) = place(shown, at);
-    if let Some(drop) = Drop::of(drag, target, after, mods) {
+    if let Some(drop) = Drop::of(drag, document, target, after, mods) {
         apply_drop(app, drop);
     }
 }
@@ -343,11 +342,20 @@ pub(super) fn on_reorder(app: &mut VectorcraftApp, shown: &[SwatchKey], mv: &Reo
     let Some(d) = app.session.active().map(|st| &st.doc) else { return };
     let names: Vec<String> = mv.keys.iter().map(|k| name_of(k).to_string()).collect();
     let rest: Vec<&SwatchKey> = shown.iter().filter(|s| !mv.keys.iter().any(|k| name_of(k) == name_of(s))).collect();
-    let (target, after) = match rest.get(mv.to) {
-        Some(k) => (Some(name_of(k)), false),
-        None => (rest.last().map(|k| name_of(k)), true),
+    let (target, after) = if let Some(SwatchKey::Group(group)) = &mv.parent {
+        // At the end of a folder, the following library row may belong to a different folder.
+        // Place the swatch after the preceding swatch of this folder, or before its first swatch.
+        let in_group = |k: &&SwatchKey| matches!(k, SwatchKey::Swatch(name) if d.swatch_group_of(name).map_or("", |i| d.swatch_groups[i].name.as_str()) == group);
+        match mv.to.checked_sub(1).and_then(|i| rest.get(i)).filter(|k| in_group(k)) {
+            Some(k) => (Some(name_of(k)), true),
+            None => (rest.get(mv.to).filter(|k| in_group(k)).map(|k| name_of(k)).or_else(|| (!group.is_empty()).then_some(group.as_str())), false),
+        }
+    } else {
+        match rest.get(mv.to) {
+            Some(k) => (Some(name_of(k)), false),
+            None => (rest.last().map(|k| name_of(k)), true),
+        }
     };
-    let target = target.or_else(|| mv.parent.as_ref().map(name_of));
     if let Some(p) = move_params(d, &names, target, after)
         && let Err(e) = app.run("swatch.move", p)
     {
@@ -451,7 +459,17 @@ fn move_params(d: &Document, names: &[String], target: Option<&str>, after: bool
     };
     let movable: Vec<&String> =
         names.iter().filter(|n| d.swatch(n).is_some_and(|w| !w.paint.is_none() && (group.is_none() || w.paint.color().is_some()))).collect();
-    (!movable.is_empty()).then(|| json!({"names": movable, "to": to, "group": group}))
+    (!movable.is_empty()).then(|| {
+        // Left out, `to` is the end of the list and `group` the swatches outside any group.
+        let mut p = json!({"names": movable});
+        if let Some(to) = to {
+            p["to"] = json!(to);
+        }
+        if let Some(group) = group {
+            p["group"] = json!(group);
+        }
+        p
+    })
 }
 
 /// Are both paints colours, gradients or patterns?

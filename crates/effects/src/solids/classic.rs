@@ -3,10 +3,10 @@
 //! color. Rotate (Classic): the plane Rotate turns, drawn with the No Shading and Diffuse surfaces.
 use std::sync::Arc;
 
+use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_doc::color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, Node};
-use vectorcraft_geom::Rect;
 use vectorcraft_three_d::{Bevel, ClassicShading, ClassicSurface, Extrude, Facet, Light};
 
 use super::graphics::map_art::{self, MapArt, MapBudget, SolidLayout};
@@ -199,11 +199,10 @@ fn shaded(c: Color, tone: f64, spec: f64, shade: Option<Color>) -> Color {
     let base = c.to_rgb();
     let dark = shade.map_or(base, |s| s.to_rgb());
     let (tone, spec) = (tone as f32, spec as f32);
-    let [r, g, b] = [0, 1, 2].map(|i| {
+    Color::from_display_rgb([0, 1, 2].map(|i| {
         let mixed = dark[i] + (base[i] - dark[i]) * tone;
         (mixed + (1.0 - mixed) * spec).clamp(0.0, 1.0)
-    });
-    Color::rgb(r, g, b)
+    }))
 }
 
 /// Whether Preserve Spot Colors applies with parameters `p`: `preserveSpotColors` is on and the
@@ -343,7 +342,7 @@ pub(crate) fn surface(
     group.blend = blend;
     if let Some(mask) = mask {
         let bounds = group.visual_bounds().unwrap_or(Rect::ZERO).inflate(1.0, 1.0);
-        let coverage = Node::path(n.id, vectorcraft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
+        let coverage = Node::path(n.id, craft_geom::shapes::rectangle(bounds), Appearance::basic(mask, Paint::None, 0.0));
         group.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(coverage, true)));
     }
     (group, invisible, dropped)

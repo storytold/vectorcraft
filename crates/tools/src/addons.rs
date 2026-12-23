@@ -3,8 +3,9 @@
 //! submenu selects them. Tool gestures emit engine commands. Four tools are the exceptions: the
 //! Trim at Crossings Tool is in the Scissors tool's group, the Enclosing Lasso and Polygonal Lasso
 //! tools are in the Lasso tool's group and the Smart Pen Tool is in the Pen tool's group
-//! ([`crate::TOOL_GROUPS`]), where the toolbars and the All Tools drawer show them, as well as in
-//! their add-ons' submenus.
+//! ([`crate::TOOL_GROUPS`]), where the toolbars and the All Tools drawer show them. The Trim at
+//! Crossings and Smart Pen tools are also in their add-ons' submenus; the Enclosing Lasso and
+//! Polygonal Lasso tools have no submenu.
 
 pub mod anchor_eraser;
 pub mod box3d;

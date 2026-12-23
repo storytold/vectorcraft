@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use vectorcraft_geom::{BezPath, FillRule, PathData, Point, Rect};
+use craft_geom::{BezPath, FillRule, PathData, Point, Rect};
 
 use crate::solid::{Face3, Keep, extrude_faces, inflate_faces, plane_faces};
 use crate::{Extrude, Face, Facet, Inflate, MAX_SOLID_FACES, Revolve, V3, View, finite, perspective_scale};

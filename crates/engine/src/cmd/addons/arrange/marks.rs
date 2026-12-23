@@ -9,10 +9,10 @@ mod tests;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use craft_geom::{PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind};
-use vectorcraft_geom::{PathData, Point, Rect, SubPath, shapes};
 use vectorcraft_render::drawn_bounds_with;
 
 use super::super::super::edit::selected_roots;

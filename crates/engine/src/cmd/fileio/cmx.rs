@@ -8,12 +8,12 @@
 
 use craft_cdr::Limits;
 use craft_cdr::model as cd;
+use craft_geom::{BezPath, FillRule, Point};
 use kurbo::PathEl;
 use serde_json::Value;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{Document, LineCap, LineJoin, StrokeLayer};
-use vectorcraft_geom::{BezPath, FillRule, Point};
 use vectorcraft_metafile::Painted;
 
 use super::super::{Result, bad};

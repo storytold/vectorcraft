@@ -3,10 +3,10 @@
 //! pattern fills into their tiles inside a clip group, and Create Gradient Mesh taking a gradient
 //! fill's colours.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -80,7 +80,7 @@ fn fill_color(n: &Node) -> Color {
 fn render(s: &Session) -> vectorcraft_render::Rendered {
     let doc = s.doc().unwrap().doc.clone();
     let opts = vectorcraft_render::RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
-    vectorcraft_render::Renderer::new().render(&doc, 200, 200, vectorcraft_geom::Affine::IDENTITY, &opts)
+    vectorcraft_render::Renderer::new().render(&doc, 200, 200, craft_geom::Affine::IDENTITY, &opts)
 }
 
 /// The mean difference of the colour channels of two renders.
@@ -628,7 +628,7 @@ fn a_conic_gradient_becomes_wedges_or_a_mesh_that_paint_it() {
     let (_, wedges) = clip_parts(&g);
     assert_eq!(wedges.len(), 180);
     let first = wedges[0].path_data().unwrap().subpaths[0].anchors[0].p;
-    assert!(first.distance(vectorcraft_geom::Point::new(100.0, 100.0)) < 1e-9, "wedges start at the center: {first:?}");
+    assert!(first.distance(craft_geom::Point::new(100.0, 100.0)) < 1e-9, "wedges start at the center: {first:?}");
     let after = render(&s);
     assert!(differing(&before, &after, 48) < 200, "{}", differing(&before, &after, 48));
     assert!(mean_diff(&before, &after) < 2.0, "{}", mean_diff(&before, &after));
@@ -672,7 +672,7 @@ fn a_mirrored_or_flat_conic_expands_as_the_canvas_draws_it() {
             let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             let n = d.node_mut(id).unwrap();
             let Paint::Gradient(mut g) = n.appearance.fill_paint().clone() else { panic!("a gradient fill") };
-            let (start, end) = (vectorcraft_geom::Point::new(90.0, 110.0), vectorcraft_geom::Point::new(130.0, 80.0));
+            let (start, end) = (craft_geom::Point::new(90.0, 110.0), craft_geom::Point::new(130.0, 80.0));
             g.geom = Some(vectorcraft_color::GradientGeom { start, end, aspect, focal: None });
             n.appearance.set_fill(Paint::Gradient(g));
             let before = render(&s);
@@ -703,7 +703,7 @@ fn a_diamond_gradient_becomes_nested_squares_or_a_mesh_that_paint_it() {
     let corners = |n: &Node| n.path_data().unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect::<Vec<_>>();
     let (outer, inner) = (corners(squares[0]), corners(squares[119]));
     assert_eq!((outer.len(), inner.len()), (4, 4));
-    let reach = |pts: &[vectorcraft_geom::Point]| pts.iter().map(|p| p.distance(vectorcraft_geom::Point::new(100.0, 100.0))).fold(0.0, f64::max);
+    let reach = |pts: &[craft_geom::Point]| pts.iter().map(|p| p.distance(craft_geom::Point::new(100.0, 100.0))).fold(0.0, f64::max);
     assert!(reach(&outer) > reach(&inner) * 100.0, "largest first: {outer:?} then {inner:?}");
     let after = render(&s);
     assert!(differing(&before, &after, 48) < 200, "{}", differing(&before, &after, 48));
@@ -743,7 +743,7 @@ fn a_turned_or_flat_diamond_expands_as_the_canvas_draws_it() {
             let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
             let n = d.node_mut(id).unwrap();
             let Paint::Gradient(mut g) = n.appearance.fill_paint().clone() else { panic!("a gradient fill") };
-            let (start, end) = (vectorcraft_geom::Point::new(90.0, 110.0), vectorcraft_geom::Point::new(130.0, 80.0));
+            let (start, end) = (craft_geom::Point::new(90.0, 110.0), craft_geom::Point::new(130.0, 80.0));
             g.geom = Some(vectorcraft_color::GradientGeom { start, end, aspect, focal: None });
             n.appearance.set_fill(Paint::Gradient(g));
             let before = render(&s);
@@ -1824,13 +1824,14 @@ fn an_expanded_pattern_fill_keeps_its_transparency_and_the_stroke_on_top() {
 #[test]
 fn a_gradient_that_cannot_be_expanded_leaves_the_object_as_it_was() {
     // A freeform gradient on a path of one anchor has no outline to shape a mesh to.
-    let mut s = session();
-    let id = NodeId(run(&mut s, "path.create", json!({"anchors": [{"x": 50, "y": 50}]}))["id"].as_u64().unwrap());
-    run(&mut s, "select.set", json!({"ids": [id.0]}));
-    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "freeform"}}));
-    let before = node(&s, id);
-    assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
-    assert_eq!(node(&s, id), before);
+    for mut s in [session(), cmyk_session()] {
+        let id = NodeId(run(&mut s, "path.create", json!({"anchors": [{"x": 50, "y": 50}]}))["id"].as_u64().unwrap());
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        run(&mut s, "paint.setFill", json!({"gradient": {"kind": "freeform"}, "keepModel": true}));
+        let before = node(&s, id);
+        assert!(s.execute("object.expand", &json!({"object": false, "stroke": false})).is_err(), "nothing to expand");
+        assert_eq!(node(&s, id), before);
+    }
 }
 
 #[test]
@@ -1864,6 +1865,25 @@ fn create_gradient_mesh_keeps_the_inks_of_freeform_points() {
     let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!() };
     for p in &m.points {
         assert!(close_inks(inks(p.color), [0.5, 0.2, 0.0, 0.1]), "{:?}", p.color);
+    }
+}
+
+/// In a CMYK document, Create Gradient Mesh mixes freeform points in different models as inks, as
+/// the canvas draws them: cyan and a Gray (black ink) give mesh points of cyan and black ink only,
+/// with both inks in the middle.
+#[test]
+fn create_gradient_mesh_mixes_points_in_different_models_as_inks() {
+    let mut s = cmyk_session();
+    let (cyan, gray) = (json!({"c": 1.0, "m": 0.0, "y": 0.0, "k": 0.0}), json!({"gray": 0.5}));
+    let id = freeform_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), [cyan.clone(), cyan, gray.clone(), gray]);
+    run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2}));
+    let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!() };
+    assert!(!m.points.is_empty());
+    let mixed = m.points.iter().map(|p| inks(p.color)).filter(|[c, _, _, k]| *c > 0.05 && *k > 0.05).count();
+    assert!(mixed > 0, "a point between cyan and the Gray carries both inks");
+    for p in &m.points {
+        let [_, m, y, _] = inks(p.color);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "{:?}", p.color);
     }
 }
 
@@ -1928,13 +1948,209 @@ fn a_freeform_gradient_expands_with_the_inks_of_its_points() {
     for c in expanded(&mut s, 1.0) {
         assert!(close_inks(inks(c), [0.5, 0.2, 0.0, 0.1]), "{c:?}");
     }
-    // Points in different models mix in display RGB, stored in a CMYK document as CMYK.
+    // Points in different models in a CMYK document mix as inks, as the canvas draws them: cyan and
+    // a Gray (black ink) give cyan and black ink only.
     let (cyan, gray) = (ink(1.0, 0.0, 0.0, 0.0), json!({"gray": 0.5}));
     let mut s = cmyk_session();
     freeform_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), [cyan.clone(), cyan, gray.clone(), gray]);
     for c in expanded(&mut s, 2.5) {
-        inks(c);
+        let [_, m, y, _] = inks(c);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "{c:?}");
     }
+}
+
+/// Shared RGB and Lab points keep their authoring model, including in a CMYK document.
+#[test]
+fn freeform_points_in_a_shared_model_expand_as_the_canvas_draws_them() {
+    let parts = |c: Color| match c {
+        Color::Rgb { r, g, b } => [r, g, b],
+        Color::Lab { l, a, b } => [l, a, b],
+        c => panic!("an RGB or Lab color expected: {c:?}"),
+    };
+    for cmyk in [false, true] {
+        for (a, b) in [(Color::rgb(0.1, 0.8, 0.9), Color::rgb(0.9, 0.2, 0.1)), (Color::lab(60.0, -30.0, -20.0), Color::lab(45.0, 50.0, 30.0))] {
+            for create in [false, true] {
+                let mut s = if cmyk { cmyk_session() } else { session() };
+                let id = gradient_rect(&mut s, Rect::new(20.0, 20.0, 180.0, 180.0), json!({"kind": "freeform"}), false);
+                for (i, color) in [a, a, b, b].into_iter().enumerate() {
+                    run(&mut s, "paint.freeform.setPoint", json!({"index": i, "color": color, "keepModel": true, "stroke": false}));
+                }
+                let before = render(&s);
+                if create {
+                    run(&mut s, "object.mesh.create", json!({"rows": 16, "cols": 16}));
+                } else {
+                    run(&mut s, "object.expand", json!({}));
+                }
+                let result = if create { node(&s, id) } else { selected(&s) };
+                let NodeKind::Mesh(m) = &result.kind else { panic!("a mesh: {:?}", result.kind) };
+                assert!(!m.points.is_empty());
+                for p in &m.points {
+                    assert_eq!(p.color.model(), a.model(), "shared authoring model");
+                    for ((v, a), b) in parts(p.color).into_iter().zip(parts(a)).zip(parts(b)) {
+                        assert!(v >= a.min(b) - 1e-5 && v <= a.max(b) + 1e-5, "a mix between the sources: {:?}", p.color);
+                    }
+                }
+                let diff = mean_diff(&before, &render(&s));
+                assert!(diff < 2.5, "{a:?}, cmyk={cmyk}, create={create}: mean channel difference {diff}");
+            }
+        }
+    }
+}
+
+/// Native models and automatic-point generation are preserved in either document mode.
+#[test]
+fn freeform_sampling_keeps_native_models_and_handles_automatic_points() {
+    use craft_geom::Point;
+    use vectorcraft_color::{Freeform, FreeformPoint, Gradient, GradientKind, GradientPaint};
+    for mode in [vectorcraft_doc::ColorMode::Rgb, vectorcraft_doc::ColorMode::Cmyk] {
+        let d = vectorcraft_doc::Document::new_with_mode(20.0, 10.0, mode);
+        let bounds = Rect::new(0.0, 0.0, 20.0, 10.0);
+        for c in [Color::rgb(0.2, 0.6, 0.3), Color::lab(60.0, -30.0, 20.0), Color::gray(0.5), Color::cmyk(0.2, 0.4, 0.0, 0.1)] {
+            let mut g = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+            g.set_freeform(Freeform { points: vec![FreeformPoint::new(Point::ORIGIN, c)], ..Default::default() });
+            let (got, opacity) = cmd::expand::gradient_sampler(&g, bounds, &d)(Point::new(10.0, 5.0));
+            assert_eq!(got, c, "{mode:?}, {c:?}");
+            assert_eq!(opacity, 1.0);
+        }
+        let mut unplaced = GradientPaint::new(Gradient::new(GradientKind::Freeform, vec![]));
+        unplaced.set_freeform(Freeform::default());
+        let (color, opacity) = cmd::expand::gradient_sampler(&unplaced, bounds, &d)(Point::ORIGIN);
+        assert_eq!(color.model(), vectorcraft_color::cms::Model::Rgb, "automatic points keep their stops' model");
+        let [r, g, b] = color.to_rgb();
+        assert!(r.is_finite() && g.is_finite() && b.is_finite());
+        assert_eq!(opacity, 1.0, "an unplaced gradient seeds automatic points");
+    }
+}
+
+/// A CMYK document with a selected rectangle filled with a linear gradient through `stops`, RGB
+/// stops kept as RGB.
+fn cmyk_gradient(stops: Value) -> (Session, NodeId) {
+    let mut s = cmyk_session();
+    let id = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 140, "height": 120}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setFill", json!({"gradient": {"kind": "linear", "stops": stops}, "keepModel": true}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    (s, NodeId(id))
+}
+
+fn cyan_to_rgb_red() -> Value {
+    json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": "#ff0000"}])
+}
+
+/// Native stops with an off-center midpoint have an RGB midpoint color on the canvas.
+#[test]
+fn native_gradient_midpoints_expand_as_the_canvas_draws_them() {
+    for (a, b) in [(json!({"c": 1, "m": 0, "y": 0, "k": 0}), json!({"c": 0, "m": 0, "y": 0, "k": 1})), (json!({"gray": 0}), json!({"gray": 1}))] {
+        for command in ["objects", "mesh", "create"] {
+            let (mut s, id) = cmyk_gradient(json!([{"offset": 0, "midpoint": 0.3, "color": a}, {"offset": 1, "color": b}]));
+            let before = render(&s);
+            match command {
+                "objects" => {
+                    run(&mut s, "object.expand", json!({"steps": 255}));
+                }
+                "mesh" => {
+                    run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+                }
+                _ => {
+                    run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 16}));
+                }
+            }
+            let diff = mean_diff(&before, &render(&s));
+            let limit = if command == "objects" { 0.5 } else { 1.5 };
+            assert!(diff < limit, "{a}, {command}: mean channel difference {diff}");
+            let result = if command == "create" { node(&s, id) } else { selected(&s) };
+            if command == "objects" {
+                let (_, strips) = clip_parts(&result);
+                assert!(!strips.is_empty());
+                for strip in strips {
+                    inks(fill_color(strip));
+                }
+            } else {
+                let mesh = if command == "create" { &result } else { clip_parts(&result).1[0] };
+                let NodeKind::Mesh(m) = &mesh.kind else { panic!("a mesh: {:?}", mesh.kind) };
+                assert!(!m.points.is_empty());
+                for p in &m.points {
+                    inks(p.color);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_gradient_with_rgb_stops_expands_as_its_inks_draw_in_a_cmyk_document() {
+    let (mut s, _) = cmyk_gradient(cyan_to_rgb_red());
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    for strip in strips {
+        inks(fill_color(strip));
+    }
+}
+
+#[test]
+fn a_cyan_to_gray_gradient_expands_to_a_mesh_as_its_inks_draw_in_a_cmyk_document() {
+    let stops = json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"gray": 0.6}}]);
+    let (mut s, _) = cmyk_gradient(stops);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"gradient": "mesh"}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 1.5, "the mesh draws as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, content) = clip_parts(&g);
+    let NodeKind::Mesh(m) = &content[0].kind else { panic!("a mesh: {:?}", content[0].kind) };
+    for p in &m.points {
+        let [_, m, y, _] = inks(p.color);
+        assert!(m.abs() < 1e-5 && y.abs() < 1e-5, "cyan and black ink only: {:?}", p.color);
+    }
+}
+
+#[test]
+fn create_gradient_mesh_takes_a_mixed_gradient_as_its_inks_draw_in_a_cmyk_document() {
+    let (mut s, id) = cmyk_gradient(cyan_to_rgb_red());
+    let before = render(&s);
+    run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 16}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 1.5, "the mesh draws as the gradient did: {diff}");
+    let NodeKind::Mesh(m) = &node(&s, id).kind else { panic!("a mesh: {:?}", node(&s, id).kind) };
+    for p in &m.points {
+        inks(p.color);
+    }
+}
+
+#[test]
+fn a_hue_gradient_of_cmyk_stops_expands_to_inks_in_a_cmyk_document() {
+    let mut s = cmyk_session();
+    let stops = json!([{"offset": 0, "color": {"c": 1, "m": 0, "y": 0, "k": 0}}, {"offset": 1, "color": {"c": 0, "m": 1, "y": 0, "k": 0}}]);
+    gradient_rect(&mut s, Rect::new(20.0, 20.0, 160.0, 140.0), json!({"kind": "linear", "method": "hue-clockwise", "stops": stops}), false);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    assert_eq!(strips.len(), 255);
+    for strip in strips {
+        inks(fill_color(strip));
+    }
+}
+
+/// In an RGB document the canvas mixes the stops' display colors, and the strips are those mixes,
+/// in display RGB.
+#[test]
+fn a_gradient_with_rgb_stops_expands_to_display_mixes_in_an_rgb_document() {
+    let mut s = session();
+    gradient_rect(&mut s, Rect::new(20.0, 20.0, 160.0, 140.0), json!({"kind": "linear", "stops": cyan_to_rgb_red()}), false);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"steps": 255}));
+    let diff = mean_diff(&before, &render(&s));
+    assert!(diff < 0.5, "the strips draw as the gradient did: {diff}");
+    let g = selected(&s);
+    let (_, strips) = clip_parts(&g);
+    assert_eq!(strips.len(), 255);
+    assert!(strips.iter().all(|n| matches!(fill_color(n), Color::Rgb { .. })), "mixed in display RGB");
 }
 
 #[test]
@@ -2013,13 +2229,15 @@ fn expand_refuses_an_option_of_the_wrong_type() {
         (json!({"gradient": true}), "`gradient` must be a string".to_string()),
         (json!({"steps": "16"}), "`steps` must be a number, not \"16\"".to_string()),
         (json!({"steps": [16]}), "`steps` must be a number, not [16]".to_string()),
+        (json!({"object": null}), "`object` must be true or false".to_string()),
+        (json!({"steps": null}), "`steps` must be a number, not null".to_string()),
     ] {
         let r = s.execute("object.expand", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if *msg == want), "{p}: {r:?}");
         assert_eq!((state(&s), node(&s, id)), before, "{p}");
     }
-    // Null options take their defaults: Object, Fill and Stroke on, 255 solid strips.
-    run(&mut s, "object.expand", json!({"object": null, "fill": null, "stroke": null, "gradient": null, "steps": null}));
+    // Options left out take their defaults: Object, Fill and Stroke on, 255 solid strips.
+    run(&mut s, "object.expand", json!({}));
     let g = selected(&s);
     let NodeKind::Group { children, .. } = &g.kind else { panic!("{:?}", g.kind) };
     let (clip, strips) = clip_parts(&children[0]);
@@ -2121,8 +2339,8 @@ fn expand_info_counts_two_fills_but_not_a_plain_rectangle() {
 /// and the stroke's.
 #[test]
 fn a_shadow_before_a_skipped_transform_expands_with_its_own_offset() {
+    use craft_geom::{Anchor, PathData, Point, SubPath};
     use vectorcraft_doc::{Appearance, Effect};
-    use vectorcraft_geom::{Anchor, PathData, Point, SubPath};
     let anchors = (0..=30_000)
         .map(|i| {
             let x = 2.0 * f64::from(i);
@@ -2154,7 +2372,7 @@ fn a_shadow_before_a_skipped_transform_expands_with_its_own_offset() {
     assert_eq!(shadow(moved.effects()), (10.0, 5.0, 4.0), "the fill's shadow");
     let mut stroke = Node::path(NodeId(3), path.clone(), basic);
     *stroke.appearance.items[1].effects_mut() = effects();
-    let outlined = crate::cmd::pathops::outline_strokes(&mut d, &[], &stroke).unwrap();
+    let outlined = crate::cmd::pathops::try_outline_strokes(&mut d, &[], &stroke).unwrap().unwrap();
     let mut drawn = vec![];
     outlined.walk(&mut |n| {
         for item in &n.appearance.items {
@@ -2164,4 +2382,205 @@ fn a_shadow_before_a_skipped_transform_expands_with_its_own_offset() {
         }
     });
     assert_eq!(drawn, [(10.0, 5.0, 4.0)], "the stroke's shadow");
+}
+
+/// A selected `rows` × `cols` gradient mesh on the square `r`, its points shading from dark to light along both sides.
+fn mesh_square(s: &mut Session, r: Rect, rows: u32, cols: u32) -> NodeId {
+    let id = run(s, "shape.rectangle", json!({"x": r.x0, "y": r.y0, "width": r.width(), "height": r.height()}))["id"].as_u64().unwrap();
+    run(s, "paint.setStroke", json!({"none": true}));
+    run(s, "object.mesh.create", json!({"rows": rows, "cols": cols}));
+    for row in 0..=rows {
+        for col in 0..=cols {
+            let color = format!("#{:02x}{:02x}80", col * 255 / cols, row * 255 / rows);
+            run(s, "object.mesh.setPointColor", json!({"id": id, "index": row * (cols + 1) + col, "color": color}));
+        }
+    }
+    NodeId(id)
+}
+
+/// How many gradient meshes the document holds.
+fn meshes(s: &Session) -> usize {
+    let mut count = 0;
+    for layer in &s.doc().unwrap().doc.layers {
+        layer.walk(&mut |c| count += usize::from(matches!(c.kind, NodeKind::Mesh(_))));
+    }
+    count
+}
+
+#[test]
+fn object_expand_turns_a_mesh_into_flat_pieces_in_its_place() {
+    let mut s = session();
+    let below = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+    let mesh = mesh_square(&mut s, Rect::new(40.0, 40.0, 160.0, 160.0), 3, 3);
+    let above = run(&mut s, "shape.rectangle", json!({"x": 130, "y": 130, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [mesh.0]}));
+    assert_eq!(run(&mut s, "object.expand.info", json!({}))["object"], json!(true), "Object has the mesh to expand");
+    assert!(crate::cmd::expand::has_expandable(&s));
+    let place = s.doc().unwrap().doc.position(mesh).map(|(parent, index, _)| (parent, index));
+    let before = render(&s);
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, "object.expand", json!({}));
+    let g = node(&s, mesh);
+    let NodeKind::Group { children, .. } = &g.kind else { panic!("a group of pieces: {:?}", g.kind) };
+    assert!(children.len() > 9, "the shaded patches are cut into pieces: {}", children.len());
+    for c in children {
+        assert!(matches!(c.kind, NodeKind::Path { .. }), "{:?}", c.kind);
+        assert!(matches!(c.appearance.fill_paint(), Paint::Solid { .. }), "a flat fill");
+    }
+    assert_eq!(meshes(&s), 0, "the mesh is gone");
+    assert_eq!(s.doc().unwrap().doc.position(mesh).map(|(parent, index, _)| (parent, index)), place, "the group takes the mesh's place");
+    for other in [below, above] {
+        assert!(matches!(node(&s, NodeId(other)).kind, NodeKind::Path { .. }), "the unselected objects stay as they are");
+    }
+    assert_eq!(s.doc().unwrap().selection.objects, vec![mesh]);
+    let after = render(&s);
+    // Inside the mesh's square the pieces paint what the mesh painted; the canvas draws a live mesh's
+    // edge pixels a little wider than its outline, so the band of pixels on the outline is left out.
+    let off = (42..158u32)
+        .flat_map(|y| (42..158u32).map(move |x| (x, y)))
+        .filter(|&(x, y)| before.pixel(x, y).iter().zip(after.pixel(x, y)).any(|(p, q)| p.abs_diff(q) > 24))
+        .count();
+    assert_eq!(off, 0, "the expanded pieces paint the mesh's colors");
+    assert!(mean_diff(&before, &after) < 1.5, "{}", mean_diff(&before, &after));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(matches!(node(&s, mesh).kind, NodeKind::Mesh(_)), "undo brings the mesh back");
+}
+
+#[test]
+fn object_expand_covers_the_seams_of_an_opaque_mesh() {
+    let mut s = session();
+    let bounds = Rect::from_origin_size((40.3, 40.7), (101.3, 101.3));
+    mesh_square(&mut s, bounds, 1, 1);
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({}));
+    assert_eq!(meshes(&s), 0);
+    let after = render(&s);
+    let inside = bounds.inflate(-2.0, -2.0);
+    let columns = inside.x0.ceil() as u32..inside.x1.floor() as u32;
+    let rows = inside.y0.ceil() as u32..inside.y1.floor() as u32;
+    assert!(!columns.is_empty() && !rows.is_empty(), "sampled mesh interior contains pixels");
+    for y in rows {
+        for x in columns.clone() {
+            let (live, expanded) = (before.pixel(x, y), after.pixel(x, y));
+            let worst = live.into_iter().zip(expanded).map(|(a, b)| a.abs_diff(b)).max().expect("a pixel has four channels");
+            assert!(worst <= 24, "pixel ({x}, {y}): largest channel difference {worst}, {live:?} vs {expanded:?}");
+        }
+    }
+}
+
+fn assert_mesh_expands_without_new_knockout(command: &str) {
+    let render_mesh = |command, knockout| {
+        let mut s = session();
+        let mesh = mesh_square(&mut s, Rect::new(40.0, 40.0, 160.0, 160.0), 1, 2);
+        // The translucent second patch folds back over the first. Its pieces should composite
+        // over the first patch without erasing any of it.
+        for (index, y) in [(2, 40.0), (5, 160.0)] {
+            run(&mut s, "object.mesh.movePoint", json!({"id": mesh.0, "index": index, "x": 70.0, "y": y}));
+        }
+        run(&mut s, "object.mesh.setPointColor", json!({"id": mesh.0, "points": [0, 1, 2, 3, 4, 5], "opacity": 0.45}));
+        run(&mut s, "object.setProps", json!({"id": mesh.0, "knockout": knockout}));
+        assert!(!node(&s, mesh).knocks_out(false), "the live mesh is a leaf");
+        let before = render(&s);
+        run(&mut s, command, json!({}));
+        let expanded = node(&s, mesh);
+        assert!(matches!(expanded.kind, NodeKind::Group { .. }));
+        (before, render(&s), expanded.knocks_out(false))
+    };
+
+    let (mesh_neutral, expanded_neutral, _) = render_mesh(command, "neutral");
+    let (mesh_on, expanded_on, pieces_knock_out) = render_mesh(command, "on");
+    assert_eq!(differing(&mesh_neutral, &mesh_on, 0), 0, "knockout is inert on the live mesh");
+    assert_eq!(differing(&expanded_neutral, &expanded_on, 0), 0, "{command} should preserve compositing");
+    assert!(!pieces_knock_out, "{command} must not activate an inert knockout flag");
+}
+
+#[test]
+fn object_expand_does_not_enable_knockout_between_mesh_pieces() {
+    assert_mesh_expands_without_new_knockout("object.expand");
+}
+
+#[test]
+fn expand_gradient_mesh_does_not_enable_knockout_between_its_pieces() {
+    assert_mesh_expands_without_new_knockout("object.mesh.expand");
+}
+
+#[test]
+fn object_expand_keeps_the_middle_of_a_wrapping_mesh_covered() {
+    let mut s = session();
+    let text = NodeId(
+        run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Area type", "area": {"width": 180, "height": 180}}))["id"].as_u64().unwrap(),
+    );
+    let bounds = Rect::new(40.0, 40.0, 160.0, 160.0);
+    let mesh = mesh_square(&mut s, bounds, 1, 1);
+    run(&mut s, "object.textWrap.make", json!({"offset": 0}));
+    run(&mut s, "select.set", json!({"ids": [mesh.0]}));
+    run(&mut s, "object.expand", json!({}));
+
+    let NodeKind::Text(t) = node(&s, text).kind else { panic!("expected area type") };
+    let [wrap] = t.wrap.as_slice() else { panic!("expected one wrap shape") };
+    assert!(wrap.path.subpaths.len() > 1, "the wrap shape follows the group's pieces");
+    // Sample inside a quad near the middle, where overlap from the left and above would cancel.
+    let p = bounds.center() + craft_geom::Vec2::new(bounds.width() / 16.0, bounds.height() / 16.0);
+    assert!(craft_geom::hit::fill_contains(&wrap.path.to_bezpath(), craft_geom::FillRule::EvenOdd, t.xf.inverse() * p));
+}
+
+#[test]
+fn object_expand_reaches_meshes_in_groups_and_blends() {
+    let mut s = session();
+    let a = mesh_square(&mut s, Rect::new(10.0, 10.0, 40.0, 40.0), 1, 1);
+    let b = mesh_square(&mut s, Rect::new(150.0, 10.0, 180.0, 40.0), 1, 1);
+    run(&mut s, "select.set", json!({"ids": [a.0, b.0]}));
+    let blend = run(&mut s, "object.blend.make", json!({"steps": 2}))["id"].as_u64().unwrap();
+    let c = mesh_square(&mut s, Rect::new(60.0, 100.0, 140.0, 180.0), 2, 2);
+    let path = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 120, "width": 30, "height": 30}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [c.0, path]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [blend, group]}));
+    assert!(meshes(&s) >= 3);
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, "object.expand", json!({}));
+    assert_eq!(meshes(&s), 0, "the blend's steps and the grouped mesh are expanded too");
+    assert!(matches!(node(&s, c).kind, NodeKind::Group { .. }), "the grouped mesh keeps its id");
+    let steps = node(&s, NodeId(blend));
+    let steps = steps.children().expect("the blend became a group");
+    assert_eq!(steps.len(), 4, "both keys and two steps");
+    assert!(steps.iter().all(|n| n.children().is_some_and(|c| !c.is_empty())), "each a group of pieces");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step");
+}
+
+#[test]
+fn object_expand_reaches_meshes_in_repeats_and_envelopes() {
+    for (command, params, copies) in
+        [("object.repeat.radial", json!({"instances": 3, "radius": 45}), 3), ("object.envelope.makeWithWarp", json!({"style": "arc", "bend": 25}), 1)]
+    {
+        let mut s = session();
+        mesh_square(&mut s, Rect::new(70.0, 70.0, 120.0, 120.0), 1, 1);
+        let root = NodeId(run(&mut s, command, params)["id"].as_u64().unwrap());
+        assert_eq!(meshes(&s), 1, "{command} keeps a live mesh as its source");
+        run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
+        let expanded = node(&s, root);
+        assert_eq!(expanded.children().unwrap().len(), copies, "{command}");
+        let mut filled_paths = 0;
+        expanded.walk(&mut |child| {
+            if matches!(child.kind, NodeKind::Path { .. }) && matches!(child.appearance.fill_paint(), Paint::Solid { .. }) {
+                filled_paths += 1;
+            }
+        });
+        assert!(filled_paths > copies, "{command} preserves the mesh artwork as flat pieces");
+        assert_eq!(meshes(&s), 0, "{command}");
+    }
+}
+
+#[test]
+fn object_expand_without_object_leaves_a_mesh() {
+    let mut s = session();
+    let path = run(&mut s, "shape.rectangle", json!({"x": 10, "y": 120, "width": 30, "height": 30}))["id"].as_u64().unwrap();
+    run(&mut s, "paint.setStroke", json!({"color": "#ff0000", "width": 4}));
+    let mesh = mesh_square(&mut s, Rect::new(60.0, 100.0, 140.0, 180.0), 1, 1);
+    run(&mut s, "select.set", json!({"ids": [path, mesh.0]}));
+    let undo = s.doc().unwrap().history.undo.len();
+    run(&mut s, "object.expand", json!({"object": false, "stroke": true}));
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "the path's stroke was expanded");
+    assert!(matches!(node(&s, mesh).kind, NodeKind::Mesh(_)));
 }

@@ -27,12 +27,16 @@ mod dirs;
 mod face;
 mod glyph_pen;
 mod gsub;
+mod host;
 mod installed;
+mod kern_order;
 mod lookup;
 mod names;
+mod opened;
 mod scan;
 mod stylistic_sets;
 mod traits;
+mod unavailable;
 mod wanted;
 
 #[cfg(test)]
@@ -44,22 +48,23 @@ pub use build::style_weight;
 #[cfg(test)]
 use cache::GlyphCache;
 use cache::{CanonicalNames, GlyphColours, GlyphImages};
-pub use composite::{CompositeCoverage, LentCompositeFonts};
+pub use composite::{CompositeCoverage, LentCompositeFonts, with_deep_stack};
 use craft::font_catalog::Catalog;
-pub use db::FontWatch;
 pub use dirs::{
     PlatformFontFiles, app_font_dir, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete, set_user_font_dirs,
     set_user_font_dirs_confined, system_font_dirs, user_font_dirs,
 };
 #[cfg(test)]
-pub(crate) use dirs::{REGISTERED_IN_TESTS, sfnt_of, uses_font_service};
+pub(crate) use dirs::{sfnt_of, uses_font_service};
 use face::Instances;
 pub(crate) use face::PathAlignHeights;
+pub(crate) use face::inter_regular;
 pub use face::{FALLBACK_FAMILY, FontFace, IcfMargins, OutlineFormat};
 #[cfg(test)]
 pub(crate) use face::{MAX_LIVE_INSTANCES, MAX_OUTLINE_VISITS, outline_glyphs_read};
 pub(crate) use glyph_pen::FlipPen;
 pub use gsub::{GlyphCategory, GlyphCategoryKind, GlyphOrigin, JoiningPosition, Substitution, SubstitutionKind};
+pub use host::{FaceRequest, HostIndexError, Refusal, Settled};
 pub use installed::{InstalledFace, UnloadedFile};
 #[cfg(not(target_arch = "wasm32"))]
 use names::SysFallback;
@@ -67,6 +72,7 @@ use names::SysFallback;
 pub use names::THAI_FAMILIES;
 #[cfg(test)]
 use names::{native_family_name, norm, pick_native_label};
+pub use opened::OpenedFont;
 #[cfg(all(not(target_arch = "wasm32"), test))]
 pub(crate) use scan::file_face_names_within;
 #[cfg(test)]
@@ -78,6 +84,9 @@ use traits::{Alias, FaceKeys, face_names};
 pub use traits::{FontClass, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIES, is_generic_family};
 #[cfg(test)]
 pub(crate) use traits::{alias_lists, face_styles, on_faces_published};
+pub use unavailable::{
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, UnavailableFonts, for_each_text,
+};
 pub use wanted::{WantedFont, WantedFonts};
 
 /// Weak indexes of live file-font resources, by content hash (collisions checked by bytes) and id.
@@ -95,18 +104,16 @@ pub const MAX_FILE_FACES: usize = 4096;
 /// Process-wide font database.
 pub struct FontDb {
     faces: RwLock<Vec<Arc<FontFace>>>,
+    bundled: std::sync::OnceLock<()>,
     outlines: Mutex<HashMap<(u32, u32), Arc<BezPath>>>,
     /// [`FontDb::glyph_image`]'s answers per (face, glyph), misses too.
     images: Mutex<GlyphImages>,
     colours: Mutex<GlyphColours>,
     /// The installed fonts: the system font scan's faces, found by any of their names
     /// ([`FontDb::catalog`]). Lookups by family name wait for its first scan, so what they find
-    /// never depends on what ran before them. It also holds the bundled faces, added when the
-    /// database is made and read from the binary in place.
+    /// never depends on what ran before them. The first lookup registers the bundled faces,
+    /// read from the binary in place.
     catalog: Arc<Catalog>,
-    /// The registry's fonts as the catalog's last scan saw them, when the catalog does not compare
-    /// them itself ([`FontDb::installed_fonts_changed`]).
-    registered: Option<Arc<dirs::RegisteredFonts>>,
     /// Fonts files carried for their type ([`vectorcraft_doc::FileFonts`]): apart from the faces,
     /// so no family name, font menu, fallback or PostScript name lookup finds them.
     pub(super) file_faces: RwLock<FileFaces>,
@@ -114,7 +121,8 @@ pub struct FontDb {
     /// families until fonts are added or rescanned.
     canonical_cache: Mutex<CanonicalNames>,
     /// Families (lowercased) whose installed files were all loaded to find other versions of their
-    /// faces (see [`FontDb::versions`]); a rescan forgets them.
+    /// faces (see [`FontDb::versions`]), or a face nearer a style than a loaded one standing in for
+    /// it; a rescan forgets them.
     #[cfg(not(target_arch = "wasm32"))]
     version_scanned: RwLock<std::collections::HashSet<String>>,
     /// [`FontDb::family_list`] with the catalog's family list it was built from, built on demand
@@ -136,6 +144,11 @@ pub struct FontDb {
     /// The lookups of the custom character sets of the composite fonts held or lent, each built
     /// when first used.
     custom_classes: Mutex<composite::CustomClasses>,
+    /// The font indexes a host gave and the faces of them type asked for (RFC-0034, [`host`]).
+    host: Mutex<host::HostFonts>,
+    /// Whether a host's indexes list any family: layout asks nothing of the host, and takes no
+    /// lock for it, until one does.
+    host_families_given: std::sync::atomic::AtomicBool,
 }
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
@@ -384,7 +397,7 @@ mod race_tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
         let db: &'static FontDb = Box::leak(Box::new(FontDb::with_font_dirs(vec![dir])));
         // Only the catalog knows Inter (the bundled faces are dropped).
-        db.faces.write().unwrap().retain(|f| f.family != "Inter");
+        db.write_faces().retain(|f| f.family != "Inter");
         let threads: Vec<_> = (0..8).map(|_| std::thread::spawn(move || db.face("Inter", "Regular").map(|f| f.family.clone()))).collect();
         for t in threads {
             assert_eq!(t.join().unwrap().as_deref(), Some("Inter"));
@@ -401,11 +414,12 @@ mod bundled_catalog_tests {
     }
 
     #[test]
-    fn the_bundled_fonts_are_in_the_catalog_from_the_start() {
+    fn the_first_font_lookup_registers_the_bundled_faces() {
         let db = FontDb::with_font_dirs(Vec::new());
-        assert!(!db.read_faces().is_empty(), "the database draws with its bundled faces from the start");
+        assert_eq!(bundled_in_catalog(&db.catalog), 0, "creating the database does not inspect bundled fonts");
+        assert!(!db.read_faces().is_empty(), "the first drawing lookup sees the bundled faces");
         let added = bundled_in_catalog(&db.catalog);
-        assert!(added > 0, "making the database adds the bundled fonts to the catalog");
+        assert!(added > 0, "the drawing lookup also registers the bundled faces for font pickers");
         // The catalog reads each bundled face from the bytes in the binary, not from a copy.
         let embedded: Vec<*const u8> = super::face::BUNDLED.iter().map(|b| b.as_ptr()).collect();
         for face in db.catalog.faces().iter().filter(|f| f.source == craft::font_catalog::Source::Bundled) {
@@ -421,6 +435,11 @@ mod bundled_catalog_tests {
         // A lookup that only the catalog answers finds a bundled face.
         assert_eq!(db.by_postscript_name("SourceSans3-Bold"), Some(("Source Sans 3".to_string(), "Bold".to_string())));
         assert!(db.catalog().families().iter().any(|f| f == "Inter"), "font pickers list a bundled family");
+        let document = crate::craft_fonts::document_fonts();
+        assert!(!document.is_empty() || std::env::var_os("CRAFT_FONTS_REQUIRED").is_none(), "a required build has the folder's faces");
+        for face in document {
+            assert!(db.catalog().families().iter().any(|f| f == face.family), "font pickers list {} from the font folder", face.family);
+        }
         assert_eq!(bundled_in_catalog(db.catalog()), added, "later reads add them no second time");
     }
 }

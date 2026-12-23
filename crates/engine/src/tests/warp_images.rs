@@ -1,9 +1,9 @@
 //! Effect › Warp on placed images: the pixels bend with the frame, in the canvas and in exports.
 
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_doc::live::{WarpNet, WarpStyle, uses_net, warp_version};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::{Affine, Point, Rect};
 
 use crate::*;
 
@@ -231,9 +231,9 @@ fn a_warped_image_keeps_its_bend_in_png() {
 }
 
 /// A group the user made of two clip groups of the same image, each clipped by a rectangle, writes
-/// the image once for each: only the pieces of a warp share one.
+/// the image once, as the pieces of a warp do, and draws it for each.
 #[test]
-fn svg_writes_an_image_clipped_twice_in_a_users_group_twice() {
+fn svg_writes_an_image_clipped_twice_in_a_users_group_once() {
     let mut s = session();
     let im = quarters(&mut s);
     s.edit("Clip twice", |d, _| {
@@ -241,7 +241,7 @@ fn svg_writes_an_image_clipped_twice_in_a_users_group_twice() {
         let mut clipped = vec![];
         for x in [FRAME.x0, FRAME.x0 + 40.0] {
             let mut clip =
-                Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(x, FRAME.y0, x + 30.0, FRAME.y0 + 30.0)), Default::default());
+                Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x, FRAME.y0, x + 30.0, FRAME.y0 + 30.0)), Default::default());
             if let NodeKind::Path { clipping, .. } = &mut clip.kind {
                 *clipping = true;
             }
@@ -257,7 +257,7 @@ fn svg_writes_an_image_clipped_twice_in_a_users_group_twice() {
     .unwrap();
     let svg = s.execute("document.export", &json!({"format": "svg"})).unwrap();
     let text = String::from_utf8(decoded(&svg)).unwrap();
-    assert_eq!(text.matches("<image").count(), 2, "{text}");
+    assert_eq!((text.matches("<image").count(), text.matches("<use").count()), (1, 2), "{text}");
 }
 
 /// Expand Appearance of a warped image gives objects that draw as the canvas did, with ids of

@@ -19,6 +19,49 @@ fn an_explicit_graphics_choice_keeps_its_renderer_on_a_fallback_start() {
     }
 }
 
+/// Files macOS asked a start to open before it started again on another renderer reach the new
+/// start through the handoff file, names with spaces, newlines and a leading '-' included; the
+/// file is removed once read, and a missing file hands over nothing.
+#[test]
+fn a_restart_hands_on_the_files_it_was_asked_to_open() {
+    let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
+    let paths = vec!["/tmp/a b.ai".to_string(), "-c.svg".to_string(), "/tmp/two\nlines.pdf".to_string()];
+    let file = write_open_handoff(dir.path(), &paths).unwrap();
+    let second = write_open_handoff(dir.path(), &paths).unwrap();
+    assert_ne!(file, second);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(read_open_handoff(&second).unwrap(), paths);
+    assert_eq!(read_open_handoff(&file).unwrap(), paths);
+    assert!(!file.exists());
+    assert!(read_open_handoff(&file).unwrap().is_empty());
+}
+
+/// A handoff file that exists but can't be read (here a folder in its place) is an error, not
+/// an empty list, so the start can say the files it was asked to open were lost.
+#[test]
+fn an_unreadable_handoff_file_is_an_error() {
+    let dir = tempfile::Builder::new().prefix("vectorcraft-open-handoff-").tempdir().unwrap();
+    let file = dir.path().join("vectorcraft-open-folder");
+    std::fs::create_dir(&file).unwrap();
+    assert!(read_open_handoff(&file).is_err());
+    assert!(file.exists());
+}
+
+/// A restart keeps requests the first UI frame took before presentation and requests still queued.
+#[test]
+fn a_restart_keeps_taken_and_queued_finder_requests_without_duplicates() {
+    let taken = vec!["/tmp/first.ai".to_string(), "/tmp/shared.svg".to_string(), "/tmp/first.ai".to_string()];
+    let queued = vec!["/tmp/shared.svg".to_string(), "/tmp/later.pdf".to_string(), "/tmp/later.pdf".to_string()];
+    assert_eq!(open_handoff_paths(&taken, &[]), ["/tmp/first.ai", "/tmp/shared.svg"]);
+    assert_eq!(open_handoff_paths(&taken, &queued), ["/tmp/first.ai", "/tmp/shared.svg", "/tmp/later.pdf"]);
+    assert_eq!(open_handoff_paths(&[], &queued), ["/tmp/shared.svg", "/tmp/later.pdf"]);
+    assert!(open_handoff_paths(&[], &[]).is_empty());
+}
+
 /// #1459: a 9048 px wide window (two display scales' ratio past 8192) fits an adapter that
 /// takes 16384 px textures.
 #[test]

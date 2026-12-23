@@ -24,6 +24,35 @@ fn picture() -> Vec<u8> {
 }
 
 #[test]
+fn a_wrapped_drawing_wins_only_while_readable() {
+    // The first Macintosh chunk contains a complete PICT. The second holds the drawing.
+    for version in 8..=11 {
+        let mut bytes = picture();
+        let size = u32::try_from(bytes.len() - 9).unwrap();
+        bytes[..5].copy_from_slice(&[0x1c, 0, 1, 0x80, 4]);
+        bytes[5..9].copy_from_slice(&size.to_be_bytes());
+        let drawing = vectorcraft_freehand::synth::demo_at(version);
+        bytes.extend([0x1c, 8, 10, 0x80, 4]);
+        bytes.extend(u32::try_from(drawing.len()).unwrap().to_be_bytes());
+        let start = bytes.len();
+        bytes.extend(drawing);
+        assert!(vectorcraft_metafile::is_pict(&bytes));
+        assert_eq!(load("drawing.pct", &bytes).unwrap().format.id, "freehand");
+
+        // Keep the dictionary and record list intact. Damage only the first record
+        // (its length in FH8, the zlib header in later versions).
+        bytes[start + 12..start + 16].fill(0xff);
+        assert!(vectorcraft_freehand::read(&bytes, vectorcraft_freehand::Limits::default()).is_err());
+        let mut s = Session::new();
+        let p = json!({"name": "picture.fh11", "dataBase64": b64(&bytes)});
+        for cmd in ["document.open", "file.place.info", "file.place"] {
+            let result = s.execute(cmd, &p).unwrap();
+            assert_eq!(result["format"], "pict", "{cmd} after FH{version}");
+        }
+    }
+}
+
+#[test]
 fn document_open_reads_a_picture() {
     let mut s = Session::new();
     let r = s.execute("document.open", &json!({"name": "logo.pct", "dataBase64": b64(&picture())})).unwrap();
@@ -116,7 +145,7 @@ fn document_export_writes_a_picture_that_opens_again() {
     });
     assert_eq!(paths.len(), 1);
     let b = paths[0].geometric_bounds().unwrap();
-    let want = vectorcraft_geom::Rect::new(10.0, 20.0, 40.0, 60.0);
+    let want = craft_geom::Rect::new(10.0, 20.0, 40.0, 60.0);
     assert!([b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().all(|d| d.abs() < 0.07), "{b:?}");
     assert_eq!(paths[0].appearance.fill().and_then(|f| f.paint.color()).map(|c| c.to_rgba8(1.0)), Some([255, 0, 0, 255]));
     // Use Artboards: one picture each.

@@ -75,6 +75,55 @@ fn show_returns_at_once_and_the_palette_stays_after_the_run() {
 }
 
 #[test]
+fn palette_draw_errors_reach_the_console_once_per_distinct_error() {
+    let mut s = one_doc();
+    let report = run(
+        &mut s,
+        "#targetengine drawing\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
+         b.onDraw = function () { throw new Error('initial drawing'); }; \
+         b.onClick = function () { b.onDraw = function () { throw new Error('changed drawing'); }; }; p.show();",
+    )
+    .unwrap();
+    let count = |report: &Value, error: &str| {
+        report["console"]["lines"].as_array().unwrap().iter().filter(|entry| entry.as_str().is_some_and(|line| line.contains(error))).count()
+    };
+    assert_eq!(count(&report, "initial drawing"), 1, "{report}");
+
+    let id = only_palette(&s);
+    let click = json!({"palette": id, "event": "click", "control": "Go"});
+    let report = s.execute("script.palette.event", &click).unwrap();
+    assert_eq!(count(&report, "changed drawing"), 1, "{report}");
+    let report = s.execute("script.palette.event", &click).unwrap();
+    assert_eq!(count(&report, "changed drawing"), 0, "{report}");
+}
+
+#[test]
+fn palette_draw_error_only_before_dispatch_reaches_the_console() {
+    let mut s = one_doc();
+    run(
+        &mut s,
+        "#targetengine drawing\nvar p = new Window('palette'); var b = p.add('button', undefined, 'Go'); \
+         var slider = p.add('slider', undefined, 0, 0, 100); \
+         b.onClick = function () { slider.minvalue = 0; vc.log('clicked'); }; p.show();",
+    )
+    .unwrap();
+    run(
+        &mut s,
+        "#targetengine drawing\nvar drawsAfterArming = 0; b.onDraw = function () { \
+         if (++drawsAfterArming === 2) { slider.minvalue = 200; throw new Error('pre-dispatch only'); } };",
+    )
+    .unwrap();
+
+    let id = only_palette(&s);
+    let report = s.execute("script.palette.event", &json!({"palette": id, "event": "click", "control": "Go"})).unwrap();
+    assert_eq!(report["log"], json!(["clicked"]));
+    assert!(
+        report["console"]["lines"].as_array().unwrap().iter().any(|entry| entry.as_str().is_some_and(|line| line.contains("pre-dispatch only"))),
+        "{report}"
+    );
+}
+
+#[test]
 fn update_in_a_palette_s_handler_runs_and_the_palette_shows_the_last_value() {
     let mut s = one_doc();
     run(
@@ -219,7 +268,7 @@ fn a_handler_keeps_the_file_grants_of_the_script_that_showed_the_palette() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("picked")).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
     let data = base.join("picked/data.txt");
     std::fs::write(&data, "hello").unwrap();
     let path = serde_json::to_string(&data.to_string_lossy()).unwrap();
@@ -426,7 +475,7 @@ fn a_handler_keeps_the_file_access_scope_of_the_request_that_gave_its_event() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(base.join("main")).unwrap();
     std::fs::create_dir_all(base.join("other")).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
     std::fs::write(base.join("main/data.txt"), "hello").unwrap();
     let main = base.join("main/main.jsx");
     let path = serde_json::to_string(&base.join("main/data.txt").to_string_lossy()).unwrap();
@@ -861,7 +910,7 @@ fn a_handler_s_error_keeps_its_file_when_a_palette_getter_throws_after_it() {
     let base = std::env::temp_dir().join(format!("vc-script-palette-place-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let base = std::fs::canonicalize(&base).unwrap();
+    let base = crate::cmd::findfiles::plain(std::fs::canonicalize(&base).unwrap());
     let first = base.join("first.jsx");
     std::fs::write(
         &first,

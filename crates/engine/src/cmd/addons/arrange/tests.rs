@@ -1,9 +1,9 @@
 //! Arrange Tools' commands: the geometry each one leaves, one undo step each, when they are off,
 //! and bad params refused without a change.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
-use vectorcraft_geom::Rect;
 
 use crate::Session;
 
@@ -668,7 +668,7 @@ fn match_turns_the_others_about_their_reference_point() {
     for (id, corner) in [(a, (0.0, 0.0)), (c, (200.0, 0.0))] {
         let o = s.transform_box(&[id]).unwrap();
         assert!((o.angle - 30.0).abs() < 1e-6, "{id:?} turned to {}", o.angle);
-        let at = o.to_doc() * vectorcraft_geom::reference_point(o.rect, 0);
+        let at = o.to_doc() * craft_geom::reference_point(o.rect, 0);
         assert!((at.x - corner.0).abs() < 1e-6 && (at.y - corner.1).abs() < 1e-6, "{id:?} turned about its top-left corner: {at:?}");
     }
 }
@@ -993,7 +993,7 @@ fn match_turns_art_with_a_moving_effect_about_its_measured_point() {
     s.execute("effect.apply", &json!({"ids": [b.0], "effect": "distort.transform", "params": {"moveH": 30}})).unwrap();
     let center = |s: &Session| {
         let bx = s.transform_box(&[b]).unwrap();
-        bx.to_doc() * vectorcraft_geom::reference_point(bx.rect, 4)
+        bx.to_doc() * craft_geom::reference_point(bx.rect, 4)
     };
     let before = center(&s);
     select(&mut s, &[a, b]);
@@ -1018,7 +1018,7 @@ fn match_checks_a_pixel_aligned_symbols_measured_point_after_snapping() {
             s.execute("effect.apply", &json!({"ids": [target.0], "effect": "distort.transform", "params": {"moveH": 30}})).unwrap();
             let center = |s: &Session| {
                 let b = s.transform_box(&[target]).unwrap();
-                b.to_doc() * vectorcraft_geom::reference_point(b.rect, 4)
+                b.to_doc() * craft_geom::reference_point(b.rect, 4)
             };
             let at = center(&s);
             select(&mut s, &[source, target]);
@@ -1087,7 +1087,7 @@ fn match_turns_art_with_a_moving_fill_effect_about_its_measured_point() {
         };
         let center = |s: &Session| {
             let bx = s.transform_box(&[b]).unwrap();
-            bx.to_doc() * vectorcraft_geom::reference_point(bx.rect, 4)
+            bx.to_doc() * craft_geom::reference_point(bx.rect, 4)
         };
         let before = center(&s);
         select(&mut s, &[a, b]);
@@ -1874,13 +1874,13 @@ fn group_rows_refuses_non_object_params_without_an_edit() {
 
 #[test]
 fn group_rows_reads_the_symbol_index_once_for_all_members() {
+    use craft_geom::Affine;
     use std::sync::Arc;
     use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol};
-    use vectorcraft_geom::Affine;
 
     let mut d = Document::new(400.0, 300.0);
     for i in 0..200 {
-        let art = Node::path(d.alloc_id(), vectorcraft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
         d.symbols.push(Symbol { dynamic: false, name: format!("Mark {i}"), art: Arc::new(art) });
     }
     let layer = d.layers[0].id;

@@ -24,11 +24,11 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::Revision;
+use craft_geom::kurbo::BezPath;
+use craft_geom::{Affine, Point};
 use egui::{Color32, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{CharClass, CharStyle, CompositeClass, CompositeFont, FontHeightReference, TextObject};
-use vectorcraft_geom::kurbo::BezPath;
-use vectorcraft_geom::{Affine, Point};
 use vectorcraft_text::FontDb;
 
 /// The text the sample sets: two Kanji, two kana, two punctuation marks, a symbol, Roman letters
@@ -302,7 +302,7 @@ pub(super) fn show(ui: &mut Ui, fields: &mut Map<String, Value>, f: &CompositeFo
     let render = || image(f, zoom_now, &marks, ppp, ink);
     let entries: Vec<Entry<u64>> = ZOOMS.iter().map(|z| Entry::new(*z, format!("{z}%"))).collect();
     Row::new().show(ui, |ui, _| {
-        Picture::new(tl!("Sample"), PICTURE_KEY, &render)
+        Picture::new(tl!("Sample"), PICTURE_KEY, render)
             .revision(revision)
             .aspect(ThumbAspect::new(WIDTH as u16, HEIGHT as u16))
             .extent(PictureSize::Sample(ThumbSize::Large))

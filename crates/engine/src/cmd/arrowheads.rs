@@ -12,11 +12,11 @@
 
 use std::sync::Arc;
 
+use craft_geom::{Affine, FillRule, PathData, Point, SubPath};
+use craft_pathops::BoolOp;
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, CustomArrowhead, Document, Node, NodeId, NodeKind, Symbol, SymbolRegistration};
-use vectorcraft_geom::{Affine, FillRule, PathData, Point, SubPath};
-use vectorcraft_pathops::BoolOp;
 
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd};
 
@@ -99,6 +99,11 @@ pub struct Read {
 
 /// The heads of document `doc`: one per symbol, up to [`MAX_HEADS`] (see the module docs).
 pub fn heads_of(doc: &Document) -> Read {
+    vectorcraft_render::effects::stroke::with_trim_inner_lobes(false, || heads_with_lobes(doc))
+}
+
+/// Convert the document's symbols while keeping the inner lobes of its strokes.
+fn heads_with_lobes(doc: &Document) -> Read {
     let mut d = doc.clone();
     let brushes = vectorcraft_brush::library(&d);
     let mut out = Read::default();
@@ -177,7 +182,7 @@ struct Shapes {
     anchors: usize,
     /// More anchors were asked for than fit; the shapes past the limit were not made.
     too_detailed: bool,
-    /// A clip group's art could not be combined or clipped, so a shape it paints is missing.
+    /// A stroke outline or clip group operation failed, leaving a painted shape missing.
     failed: bool,
 }
 
@@ -196,7 +201,7 @@ impl Shapes {
     /// The shapes united, or `None` when one of them could not be (the union would miss it).
     fn united(&self) -> Option<PathData> {
         let refs: Vec<(&PathData, FillRule)> = self.list.iter().map(|(p, r)| (p, *r)).collect();
-        vectorcraft_pathops::try_unite_all(&refs).ok()
+        craft_pathops::try_unite_all(&refs).ok()
     }
     /// The shapes of `inside` clipped to `outline` (filled under `rule`), added as one.
     fn push_clipped(&mut self, inside: Shapes, outline: &PathData, rule: FillRule) {
@@ -206,7 +211,7 @@ impl Shapes {
         }
         self.failed |= inside.failed;
         let clip = |art: PathData| {
-            vectorcraft_pathops::try_boolean(&art, FillRule::NonZero, outline, rule, BoolOp::Intersect, vectorcraft_pathops::DEFAULT_PRECISION).ok()
+            craft_pathops::try_boolean(&art, FillRule::NonZero, outline, rule, BoolOp::Intersect, craft_pathops::DEFAULT_PRECISION).ok()
         };
         let Some(clipped) = inside.united().and_then(clip) else {
             self.failed = true;
@@ -234,8 +239,10 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {
             fills(n, out);
             // The outline holds a copy of the path for each fill too, which adds nothing new.
-            if let Some(o) = super::pathops::outline_strokes(d, brushes, n) {
-                fills_in(&o, out);
+            match super::pathops::try_outline_strokes_with_retry(d, brushes, n) {
+                Ok((Some(o), _)) => fills_in(&o, out),
+                Ok((None, _)) => {}
+                Err(_) => out.failed = true,
             }
         }
         NodeKind::Group { children, clip: true } => {
@@ -259,7 +266,7 @@ fn painted(d: &mut Document, brushes: &[vectorcraft_brush::Brush], n: &Node, out
 /// path gives neither.
 fn clip_paint(clip: &Node) -> Vec<Node> {
     let paint = clip.clip_paint();
-    [paint.fill, paint.stroke].into_iter().flatten().collect()
+    [paint.background, paint.fill, paint.stroke].into_iter().flatten().collect()
 }
 
 /// The areas the shown paths and gradient meshes in `n` (an outlined stroke) fill, clipped by its
@@ -478,4 +485,30 @@ fn edit(s: &mut Session, _: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"path": path, "created": created}))
+}
+
+/// Tests for converting the arrowheads file's symbols.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{BezPath, kurbo};
+    use vectorcraft_render::effects::stroke::with_trim_inner_lobes;
+
+    /// A live Outline Stroke effect in arrowhead art always keeps its inner lobe.
+    #[test]
+    fn arrowhead_effects_keep_lobes_under_both_settings() {
+        let center = Point::new(150.0, 150.0);
+        let mut arc = BezPath::new();
+        arc.move_to(center + (30.0, 0.0));
+        kurbo::Arc::new(center, (30.0, 30.0), 0.0, 1.5 * std::f64::consts::PI, 0.0).to_cubic_beziers(0.01, |a, b, c| arc.curve_to(a, b, c));
+        let mut doc = Document::new(300.0, 300.0);
+        let mut art = Node::path(doc.alloc_id(), PathData::from_bezpath(&arc), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: json!({"width": 150.0}), visible: true });
+        doc.symbols.push(Symbol { name: "Arc".into(), art: Arc::new(art), dynamic: false });
+
+        let off = with_trim_inner_lobes(false, || heads_of(&doc));
+        let on = with_trim_inner_lobes(true, || heads_of(&doc));
+        assert_eq!(off.heads.len(), 1, "{:?}", off.skipped);
+        assert_eq!(on.heads, off.heads);
+    }
 }

@@ -16,7 +16,8 @@ use craft::theme::variant::Tone;
 use craft::theme::{ModelValues, Rgba, Srgba};
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::{SwatchSpacing, SwatchTable};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Bind, CollectionEvent, Entry, Gap, LabelScheme, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::form::FieldGroup;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem, PanelRow};
@@ -30,8 +31,8 @@ use craft::ui::tabs::{Tab, TabKind, TabStrip};
 use craft::ui::text::{HexField, TextField};
 use egui::{Rect, Ui, vec2};
 use serde_json::{Value, json};
-use vectorcraft_color::Color;
 use vectorcraft_color::harmony::{self, Harmony, THEME_SIZE, in_model_of, move_on_wheel};
+use vectorcraft_color::{Color, rgb_to_hsb};
 use vectorcraft_engine::cmd::colortheme::ColorTheme;
 
 use super::color::{color_of_values, working_rgb};
@@ -178,9 +179,9 @@ fn shown_themes(app: &VectorcraftApp) -> impl Iterator<Item = &ColorTheme> {
 
 /// The saved theme picked on the My Themes tab, while the list shows it: a theme that the find
 /// field hides stays picked, but nothing acts on it until the list shows it again.
-fn picked(app: &VectorcraftApp) -> Option<String> {
-    let name = app.ui.color_themes_panel.picked.as_ref()?;
-    shown_themes(app).any(|t| t.name == *name).then(|| name.clone())
+fn picked(app: &VectorcraftApp) -> Option<&str> {
+    let name = app.ui.color_themes_panel.picked.as_deref()?;
+    (matches(name, &app.ui.color_themes_panel.query()) && app.session.prefs.color_themes.iter().any(|t| t.name == name)).then_some(name)
 }
 
 /// The mode of the sliders: the one last picked from their Color Mode menu while the app runs, or
@@ -235,8 +236,7 @@ fn values_in(c: &Color, mode: ColorPanelMode) -> ModelValues {
             vec![lab.l, lab.a, lab.b]
         }
         _ => {
-            let [r, g, b] = rgb();
-            let [h, s, v] = Color::rgb(r, g, b).to_hsb();
+            let [h, s, v] = rgb_to_hsb(rgb());
             vec![h, s * 100.0, v * 100.0]
         }
     };
@@ -299,29 +299,32 @@ fn sliders(ui: &mut Ui, d: &mut Draft, mode_pick: &mut Option<ColorPanelMode>, h
         .filter(|h| h.sel == d.sel && h.color == color && h.values.model == model_of(mode))
         .map_or_else(|| values_in(&color, mode), |h| h.values);
     let mut set: Option<ModelValues> = None;
-    for (n, &(letter, lo, hi)) in channels(mode).iter().enumerate() {
-        let value = shown.values.get(n).copied().map_or(0.0, f64::from);
-        let track: Vec<_> = (0..TRACK_STOPS)
-            .map(|i| {
-                let mut probe = shown;
-                if let Some(x) = probe.values.get_mut(n) {
-                    *x = (lo + (hi - lo) * i as f64 / (TRACK_STOPS - 1) as f64) as f32;
+    // One group gives the rows' letters one column, so the rails start at the same x.
+    FieldGroup::new(mode_label(mode)).labels(LabelScheme::Inspector).gap(Gap::Tight).show(ui, |ui, _| {
+        for (n, &(letter, lo, hi)) in channels(mode).iter().enumerate() {
+            let value = shown.values.get(n).copied().map_or(0.0, f64::from);
+            let track: Vec<_> = (0..TRACK_STOPS)
+                .map(|i| {
+                    let mut probe = shown;
+                    if let Some(x) = probe.values.get_mut(n) {
+                        *x = (lo + (hi - lo) * i as f64 / (TRACK_STOPS - 1) as f64) as f32;
+                    }
+                    srgba(&color_of_values(&probe))
+                })
+                .collect();
+            let rule = if mode == ColorPanelMode::CmykSliders { super::ink_steps(ui, lo..=hi) } else { super::whole_steps(lo..=hi) };
+            let Some(row) = ChannelRow::new(letter, Bind::given(value), rule).short(letter).track(track).show(ui) else { continue };
+            for event in row.events {
+                if let Some(&nv) = event.value().filter(|v| v.is_finite()) {
+                    let mut next = set.take().unwrap_or(shown);
+                    if let Some(x) = next.values.get_mut(n) {
+                        *x = nv.clamp(lo, hi) as f32;
+                    }
+                    set = Some(next);
                 }
-                srgba(&color_of_values(&probe))
-            })
-            .collect();
-        let rule = super::whole_steps(lo..=hi);
-        let Some(row) = ChannelRow::new(letter, Bind::given(value), rule).short(letter).track(track).show(ui) else { continue };
-        for event in row.events {
-            if let Some(&nv) = event.value().filter(|v| v.is_finite()) {
-                let mut next = set.take().unwrap_or(shown);
-                if let Some(x) = next.values.get_mut(n) {
-                    *x = nv.clamp(lo, hi) as f32;
-                }
-                set = Some(next);
             }
         }
-    }
+    });
     if let Some(values) = set {
         d.set_selected(color_of_values(&values));
         if let Some(&color) = d.colors.get(d.sel) {
@@ -388,10 +391,9 @@ fn delete(app: &mut VectorcraftApp, name: &str) {
 /// Whether command `id` can run now: Edit, Delete and (on My Themes) Add to Swatches need a shown pick,
 /// Add to Swatches a document. The menu rows and the footer buttons read this one rule.
 fn enabled(app: &VectorcraftApp, id: &str) -> bool {
-    let pick = picked(app).is_some();
     match id {
-        ADD_TO_SWATCHES => app.session.active().is_some() && (app.ui.color_themes_panel.tab == CREATE || pick),
-        EDIT | DELETE => pick,
+        ADD_TO_SWATCHES => app.session.active().is_some() && (app.ui.color_themes_panel.tab == CREATE || picked(app).is_some()),
+        EDIT | DELETE => picked(app).is_some(),
         _ => true,
     }
 }
@@ -423,7 +425,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
         return None;
     }
     if enabled(app, id) {
-        let pick = picked(app);
+        let pick = picked(app).map(str::to_owned);
         match (id, pick) {
             (SAVE, _) => save(app),
             (ADD_TO_SWATCHES, _) if app.ui.color_themes_panel.tab == CREATE => add_draft_to_swatches(app),
@@ -511,7 +513,7 @@ fn create(app: &mut VectorcraftApp, ui: &mut Ui) {
 fn create_controls(app: &mut VectorcraftApp, ui: &mut Ui, d: &mut Draft) {
     let before = d.clone();
     let (mut mode, mut held) = (app.ui.color_themes_panel.mode, app.ui.color_themes_panel.held.clone());
-    let labels: Vec<&str> = std::iter::once("Custom").chain(Harmony::ALL.into_iter().map(harmony::label)).collect();
+    let labels: Vec<&str> = std::iter::once(tl!("Custom")).chain(Harmony::ALL.into_iter().map(harmony::label).map(crate::i18n::t)).collect();
     let at = d.rule.and_then(|r| Harmony::ALL.iter().position(|h| *h == r)).map_or(0, |i| i + 1);
     // A rule makes the theme from the selected colour; Custom frees the colours.
     if let Some(i) = select(ui, tl!("Rule:"), at, &labels) {
@@ -586,21 +588,22 @@ fn my_themes(app: &mut VectorcraftApp, ui: &mut Ui) {
         TextField::search(tl!("Find"), Bind::bound(&mut find)).show(ui);
         app.ui.color_themes_panel.find = find;
     }
-    let rows: Vec<(String, Vec<Color>)> = shown_themes(app).map(|t| (t.name.clone(), t.colors.clone())).collect();
+    // Only the rows the list draws need owned thumbnail colours.
+    let rows: Vec<&ColorTheme> = shown_themes(app).collect();
     if app.session.prefs.color_themes.is_empty() {
         Notice::new(Tone::Neutral, tl!("No saved themes")).lines([tl!("Make a theme on Create and save it.")]).show(ui);
     } else if rows.is_empty() {
         Notice::new(Tone::Neutral, tl!("No matches.")).show(ui);
     } else {
         let document = app.session.active().map(|st| st.uid);
-        let selection = picked(app).map_or_else(Selection::default, Selection::single);
+        let selection = picked(app).map(str::to_owned).map_or_else(Selection::default, Selection::single);
         let out = List::new(tl!("My Themes"))
             .id(ui.scope_id().with(("my-themes", document)))
             .select(craft::ui::contract::SelectMode::Single)
             .selection(Bind::given(selection))
             .row_menu()
-            .show_items(ui, &keyed(&rows, |(name, _)| name.clone()), &mut |name, icx| {
-                let colors = rows[icx.at].1.clone();
+            .show_items(ui, &keyed(&rows, |theme| theme.name.clone()), &mut |name, icx| {
+                let colors = rows[icx.at].colors.clone();
                 ListRow::new(name.clone()).thumb(ThumbSize::Small, move |cx, rect| {
                     let w = rect.width() / colors.len().max(1) as f32;
                     cx.data_shapes(colors.iter().enumerate().map(|(i, c)| {
@@ -803,7 +806,7 @@ mod tests {
         save(&mut app);
         assert_eq!(themes(&app).iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Theme 1", "Mine"]);
         assert!(themes(&app)[1].rule.is_none());
-        assert_eq!(picked(&app).as_deref(), Some("Mine"), "the theme just saved is picked");
+        assert_eq!(picked(&app), Some("Mine"), "the theme just saved is picked");
     }
 
     #[test]
@@ -840,7 +843,7 @@ mod tests {
         app.ui.color_themes_panel.picked = Some("Forest".into());
         let mut panel = Panel::new(app, show);
         panel.secondary_click("Harvest");
-        assert_eq!(picked(&panel.app()).as_deref(), Some("Harvest"));
+        assert_eq!(picked(&panel.app()), Some("Harvest"));
         panel.app().ui.color_themes_panel.find = "vest".into();
         panel.frame();
         panel.click_menu_item("Delete Theme");
@@ -927,10 +930,10 @@ mod tests {
         assert_eq!(undo_len(&app), undo, "Add to Swatches is off");
         // Cleared, the field lists Forest again and it is picked as before.
         app.ui.color_themes_panel.find.clear();
-        assert_eq!(picked(&app).as_deref(), Some("Forest"));
+        assert_eq!(picked(&app), Some("Forest"));
         app.ui.color_themes_panel.find = "har".into();
         app.ui.color_themes_panel.show_find = false;
-        assert_eq!(picked(&app).as_deref(), Some("Forest"), "the field turned off lists it too");
+        assert_eq!(picked(&app), Some("Forest"), "the field turned off lists it too");
         app.ui.color_themes_panel.show_find = true;
         // A theme the field shows is acted on.
         app.ui.color_themes_panel.picked = Some("Harvest".to_string());
@@ -956,6 +959,20 @@ mod tests {
         for id in [EDIT, ADD_TO_SWATCHES, DELETE] {
             assert!(on(&app, id), "{id} with the pick shown");
         }
+    }
+
+    /// The HSB sliders' numbers for an RGB color make that color again in a working RGB space other
+    /// than sRGB.
+    #[test]
+    fn the_hsb_sliders_give_back_the_color_they_show_in_a_wide_working_space() {
+        use vectorcraft_color::cms;
+        let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+        cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), || {
+            let c = Color::rgb(0.5, 0.3, 0.4);
+            let back = color_of_values(&values_in(&c, ColorPanelMode::HsbSliders));
+            let (got, want) = (working_rgb(&back), working_rgb(&c));
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-3), "{back:?}, not {c:?}");
+        });
     }
 
     /// A Custom theme of five different colours with the third selected.
@@ -1153,6 +1170,23 @@ mod tests {
         assert_eq!((now.colors, now.sel), (harmony::theme(Harmony::Triad, base), 0));
     }
 
+    /// The channel rails start at one x in every mode, whatever the width of each row's letter.
+    #[test]
+    fn the_channel_rails_line_up() {
+        let modes =
+            [(ColorPanelMode::RgbSliders, 3), (ColorPanelMode::CmykSliders, 4), (ColorPanelMode::LabSliders, 3), (ColorPanelMode::HsbSliders, 3)];
+        for (mode, count) in modes {
+            let app = Rc::new(RefCell::new(app()));
+            five_colors(&mut app.borrow_mut());
+            app.borrow_mut().ui.color_themes_panel.mode = Some(mode);
+            let fx = fixture(&app);
+            let rails = rails(&fx);
+            let lefts: Vec<f32> = rails.get(1..).unwrap_or_default().iter().map(|r| r.rect.left()).collect();
+            assert_eq!(lefts.len(), count, "{mode:?}: one rail per channel");
+            assert_eq!(lefts, vec![lefts[0]; count], "{mode:?}: the rails start at one x");
+        }
+    }
+
     /// A CMYK edit keeps the color CMYK, through Save and Add to Swatches in a CMYK document.
     #[test]
     fn cmyk_and_lab_slider_edits_keep_their_models() {
@@ -1171,5 +1205,106 @@ mod tests {
         add_draft_to_swatches(&mut app);
         let g = app.session.doc().unwrap().doc.swatch_groups.last().expect("the group");
         assert_eq!(g.swatches.iter().filter_map(|w| w.paint.color()).collect::<Vec<_>>(), colors);
+    }
+
+    #[test]
+    fn color_themes_rule_captions_follow_interface_language() {
+        use crate::i18n::{Lang, LangExt, set_current, tr};
+        use crate::tests::panel_harness::Panel;
+        use egui::{Key, Modifiers};
+
+        let harmony = Harmony::Complementary;
+        let english_harmony = harmony::label(harmony);
+        for language in ["en", "fr", "de", "el"] {
+            let lang = <Lang as LangExt>::from_code(language).expect("supported interface language");
+            let caption = tr(lang, "Rule:");
+            let custom = tr(lang, "Custom");
+            let localized_harmony = tr(lang, english_harmony);
+            for width in [300.0, 340.0] {
+                let mut app = app();
+                app.session.prefs.interface_language = language.into();
+                let starting = five_colors(&mut app);
+                set_current(lang);
+                let mut panel = Panel::new(app, show);
+                panel.room(vec2(width, 700.0)).frame();
+                let displayed_custom = panel.value_role(caption, Role::COMBO_BOX);
+                panel.click_role(caption, Role::COMBO_BOX);
+                let shows_translated_option = panel.shows(localized_harmony);
+                panel.key(Key::ArrowDown, Modifiers::NONE);
+                panel.key(Key::Enter, Modifiers::NONE);
+                let displayed_harmony = panel.value_role(caption, Role::COMBO_BOX);
+                let chosen = draft(&mut panel.app());
+                set_current(Lang::EN);
+
+                assert_eq!(displayed_custom.as_deref(), Some(custom), "{language} at {width}: the Rule field translates Custom");
+                assert!(shows_translated_option, "{language} at {width}: the Rule menu shows {localized_harmony}");
+                assert_eq!(displayed_harmony.as_deref(), Some(localized_harmony), "{language} at {width}: the Rule field translates the selection");
+                assert_eq!(chosen.rule, Some(harmony));
+                assert_eq!(chosen.colors, harmony::theme(harmony, starting.colors[starting.sel]));
+            }
+        }
+    }
+
+    /// The German catalog names the harmony rules of the Rule menu.
+    #[test]
+    fn german_names_the_harmony_rules() {
+        use crate::i18n::{Lang, LangExt, tr};
+
+        let de = <Lang as LangExt>::from_code("de").expect("supported interface language");
+        let rules = [
+            Harmony::Complementary,
+            Harmony::Complementary2,
+            Harmony::SplitComplementary,
+            Harmony::LeftComplement,
+            Harmony::RightComplement,
+            Harmony::Analogous,
+            Harmony::Analogous2,
+            Harmony::Monochromatic,
+            Harmony::Shades,
+            Harmony::Triad,
+            Harmony::Triad2,
+            Harmony::Triad3,
+            Harmony::Tetrad,
+            Harmony::Tetrad2,
+            Harmony::Tetrad3,
+            Harmony::Compound,
+            Harmony::Compound2,
+            Harmony::HighContrast,
+            Harmony::HighContrast2,
+            Harmony::HighContrast3,
+            Harmony::Pentagram,
+        ];
+        let untranslated: Vec<&str> = rules.into_iter().map(harmony::label).filter(|english| tr(de, english) == *english).collect();
+        assert!(untranslated.is_empty(), "de has no row for {untranslated:?}");
+    }
+
+    /// A CMYK percent typed with two decimals keeps them, as the Color panel's does; the RGB numbers stay whole.
+    #[test]
+    fn a_cmyk_slider_takes_two_decimals_and_rgb_stays_whole() {
+        use crate::tests::panel_harness::Panel;
+
+        for (mode, name, typed, kept) in [(ColorPanelMode::CmykSliders, "C", "12.34", 12.34_f32), (ColorPanelMode::RgbSliders, "R", "12.34", 12.0)] {
+            let cmyk = mode == ColorPanelMode::CmykSliders;
+            let mut app = app();
+            if cmyk {
+                app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+            }
+            five_colors(&mut app);
+            app.ui.color_themes_panel.mode = Some(mode);
+            let mut panel = Panel::new(app, show);
+            panel.click_role(name, Role::SPIN_BUTTON);
+            panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+            panel.type_text(typed);
+            panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+            panel.frame();
+            let held = panel.app().ui.color_themes_panel.held.clone().expect("the edit holds its numbers");
+            assert!((held.values.values[0] - kept).abs() < 1e-4, "{mode:?}: {typed} keeps {kept}, got {}", held.values.values[0]);
+            if cmyk {
+                let edited = draft(&mut panel.app()).colors.get(2).cloned().expect("the selected color");
+                assert!(matches!(edited, Color::Cmyk { .. }), "the edited color stays CMYK: {edited:?}");
+                let cyan = edited.to_cmyk()[0];
+                assert!((cyan - 0.1234).abs() < 2e-6, "the theme's color takes 12.34% cyan, got {cyan}");
+            }
+        }
     }
 }

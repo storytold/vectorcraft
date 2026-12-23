@@ -814,6 +814,9 @@ fn editing_swatch_colors_is_charged_for_the_swatches_each_change_compares() {
 #[test]
 fn a_swatch_color_converts_through_the_profiles_of_its_own_document() {
     use vectorcraft_color::{Color, cms};
+    if !super::in_own_process("tests::script_dom_resources::a_swatch_color_converts_through_the_profiles_of_its_own_document") {
+        return;
+    }
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();

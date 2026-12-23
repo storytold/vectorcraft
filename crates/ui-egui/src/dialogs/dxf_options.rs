@@ -29,7 +29,7 @@ use crate::{VectorcraftApp, io};
 pub(super) const KIND: &str = "dxfOptions";
 
 /// Fields that are not remembered between exports (they belong to one export).
-const PER_EXPORT: [&str; 7] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly"];
+const PER_EXPORT: [&str; 8] = ["format", "path", "useArtboards", "range", "artboard", "artboards", "selectedOnly", io::EXPORT_SELECTION];
 
 /// The preset field (the `dxfPreset` param).
 const PRESET: &str = "dxfPreset";
@@ -152,7 +152,7 @@ fn rows(selection: bool, has_selection: bool, note: bool, dwg: bool) -> Vec<Para
 pub(crate) fn scale_param(disabled_when: Option<(&str, FieldValue)>) -> Param {
     let row = Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
         let units: Vec<Entry<String>> =
-            Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(u.label().to_string(), u.label())).collect();
+            Unit::ALL.iter().filter(|u| **u != Unit::FeetInches).map(|u| Entry::new(u.label().to_string(), tl!(u.label()))).collect();
         let mut unit = fields.text("unit").map_or_else(|| Unit::Millimeters.label().to_string(), str::to_string);
         let mut scale = Some(fields.number("scale").unwrap_or(1.0));
         let (lo, hi) = (*vectorcraft_cad::SCALE_RANGE.start(), *vectorcraft_cad::SCALE_RANGE.end());
@@ -190,6 +190,17 @@ pub fn open(app: &mut VectorcraftApp, params: &Value) {
 
 /// [`open`] for Export Selection when `selection` is set: the options then write the selected art alone.
 pub fn open_with(app: &mut VectorcraftApp, params: &Value, selection: bool) {
+    // Export Selection's flag in `params` says what the options write: it is no option. A flag
+    // that is not true or false stays, for the export to refuse.
+    let mut params = params.clone();
+    let asked = params.get(io::EXPORT_SELECTION).and_then(Value::as_bool);
+    if asked.is_some()
+        && let Some(o) = params.as_object_mut()
+    {
+        o.remove(io::EXPORT_SELECTION);
+    }
+    let selection = selection || asked == Some(true);
+    let params = &params;
     let dwg = is_dwg(params.get("format").and_then(Value::as_str));
     let mut fields = defaults();
     if let Some(o) = app.ui.dxf_options.as_object() {

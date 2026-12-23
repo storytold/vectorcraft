@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+use craft_geom::{Affine, Point, Vec2};
 use kurbo::{BezPath, ParamCurve, ParamCurveDeriv, PathEl, PathSeg, Shape};
 use vectorcraft_doc::Justify;
-use vectorcraft_geom::{Affine, Point, Vec2};
 
 use craft_dxf::acis;
 use craft_dxf::model::{self, EntityRecord, Groups, HatchEdge, HatchPath};

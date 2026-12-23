@@ -7,10 +7,10 @@ use craft::ui::buttons::Button;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, Sizing, clicked};
 use craft::ui::display::Text;
 use craft::ui::pickers::Select;
+use craft_geom::shapes::CornerKind;
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::LiveCorners;
-use vectorcraft_geom::shapes::CornerKind;
 use vectorcraft_tools::addons::corner_tool::{ID, MAX_RADIUS, RADIUS};
 
 use super::{row, run, typed};

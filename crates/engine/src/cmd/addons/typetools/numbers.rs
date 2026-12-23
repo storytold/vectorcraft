@@ -7,10 +7,10 @@
 #[cfg(test)]
 mod tests;
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
 use vectorcraft_doc::{CharStyle, NodeId, NodeKind, TextObject, TextRun};
-use vectorcraft_geom::Rect;
 use vectorcraft_render::effects;
 use vectorcraft_text::edit;
 use vectorcraft_text::retype::is_combining_mark;

@@ -253,7 +253,7 @@ fn release_type_on_a_path_keeps_the_drawn_size() {
 }
 
 /// 12 pt point type at (100, 100), selected, with its layout bounds.
-fn point(s: &mut Session, content: &str) -> (NodeId, vectorcraft_geom::Rect) {
+fn point(s: &mut Session, content: &str) -> (NodeId, craft_geom::Rect) {
     let r = s.execute("text.create", &json!({"x": 100, "y": 100, "text": content, "size": 12})).unwrap();
     let id = NodeId(r["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -262,7 +262,7 @@ fn point(s: &mut Session, content: &str) -> (NodeId, vectorcraft_geom::Rect) {
 }
 
 /// Type on a path's path, start bracket and end bracket.
-fn on_path(t: &TextObject) -> (vectorcraft_geom::PathData, f64, Option<f64>) {
+fn on_path(t: &TextObject) -> (craft_geom::PathData, f64, Option<f64>) {
     match &t.kind {
         vectorcraft_doc::TextKind::OnPath { path, start, end } => (path.clone(), *start, *end),
         k => panic!("not type on a path: {k:?}"),

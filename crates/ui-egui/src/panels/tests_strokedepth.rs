@@ -154,8 +154,8 @@ fn the_active_stroke_row_decides_whether_the_dropdown_is_dimmed() {
     assert!(!dimmed(&panel));
 }
 
-/// A selected group with a brushed stroke of its own dims the select, though the panel shows its
-/// first member's plain stroke: the list edits the group's stroke.
+/// A selected group with a brushed stroke of its own dims the select: the panel shows the group's
+/// stroke, which the list edits, not its members' plain strokes.
 #[test]
 fn a_groups_own_brushed_stroke_dims_the_dropdown() {
     let mut panel = panel();
@@ -173,7 +173,7 @@ fn a_groups_own_brushed_stroke_dims_the_dropdown() {
         })
         .unwrap();
     run(&mut panel.app(), "select.set", json!({"ids": [g]}));
-    assert!(current_stroke(&panel.app()).is_some_and(|s| s.brush.is_none()), "the panel shows a member's plain stroke");
+    assert!(current_stroke(&panel.app()).is_some_and(|s| s.brush.is_some()), "the panel shows the group's own stroke");
     assert!(dimmed(&panel));
     assert_eq!(listed(&mut panel), Vec::<&str>::new());
 }
@@ -270,7 +270,7 @@ fn every_arrowhead_preview_draws_its_head() {
     // Rendered on transparent: the head adds ink to its half of the preview.
     let ink = |a: Option<Arrowhead>, start: bool| {
         let d = stroke::arrow_doc(a, start, 56.0, 22.0).unwrap();
-        let img = vectorcraft_render::Renderer::new().render_region(&d, vectorcraft_geom::Rect::new(0.0, 0.0, 56.0, 22.0), 2.0, false);
+        let img = vectorcraft_render::Renderer::new().render_region(&d, craft_geom::Rect::new(0.0, 0.0, 56.0, 22.0), 2.0, false);
         let xs = if start { 0..56 } else { 56..112 };
         xs.flat_map(|x| (0..44).map(move |y| (x, y))).filter(|&(x, y)| img.pixel(x, y)[3] > 64).count()
     };
@@ -280,8 +280,8 @@ fn every_arrowhead_preview_draws_its_head() {
         assert!(ink(Some(a.clone()), true) > plain.1 + 20, "{a:?} at the start");
     }
     // So does a custom head: a 4 × 4 square behind its tip.
-    let pts = [(0.0, -2.0), (4.0, -2.0), (4.0, 2.0), (0.0, 2.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let square = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let pts = [(0.0, -2.0), (4.0, -2.0), (4.0, 2.0), (0.0, 2.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let square = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     let custom = Arrowhead::Custom(std::sync::Arc::new(vectorcraft_doc::CustomArrowhead::new("Square".into(), square)));
     assert!(ink(Some(custom.clone()), false) > plain.0 + 20);
     assert!(ink(Some(custom), true) > plain.1 + 20);
@@ -291,16 +291,16 @@ fn every_arrowhead_preview_draws_its_head() {
 fn a_long_custom_arrowhead_preview_fits_in_its_box() {
     use vectorcraft_doc::Arrowhead;
     // 40 units long and 4 wide, reaching 4 units past its tip.
-    let pts = [(-4.0, -2.0), (36.0, -2.0), (36.0, 2.0), (-4.0, 2.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let bar = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let pts = [(-4.0, -2.0), (36.0, -2.0), (36.0, 2.0), (-4.0, 2.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let bar = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     // 120 units across: smaller than the smallest head weight can draw it.
-    let pts = [(0.0, -60.0), (4.0, -60.0), (4.0, 60.0), (0.0, 60.0)].map(|(x, y)| vectorcraft_geom::Point::new(x, y));
-    let wall = vectorcraft_geom::PathData::single(vectorcraft_geom::SubPath::polyline(&pts, true));
+    let pts = [(0.0, -60.0), (4.0, -60.0), (4.0, 60.0), (0.0, 60.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+    let wall = craft_geom::PathData::single(craft_geom::SubPath::polyline(&pts, true));
     let heads = [bar, wall].map(|p| Arrowhead::Custom(std::sync::Arc::new(vectorcraft_doc::CustomArrowhead::new("Bar".into(), p))));
     for (head, start) in heads.iter().flat_map(|h| [(h, false), (h, true)]) {
         let d = stroke::arrow_doc(Some(head.clone()), start, 56.0, 22.0).unwrap();
         // Rendered well beyond the 56 × 22 pt box, at 1 pixel a point: all the ink is inside it.
-        let img = vectorcraft_render::Renderer::new().render_region(&d, vectorcraft_geom::Rect::new(-100.0, -50.0, 156.0, 72.0), 1.0, false);
+        let img = vectorcraft_render::Renderer::new().render_region(&d, craft_geom::Rect::new(-100.0, -50.0, 156.0, 72.0), 1.0, false);
         let ink: Vec<(u32, u32)> = (0..256).flat_map(|x| (0..122).map(move |y| (x, y))).filter(|&(x, y)| img.pixel(x, y)[3] > 64).collect();
         assert!(ink.len() > 40, "start {start}: the line and head draw");
         let outside: Vec<&(u32, u32)> = ink.iter().filter(|&&(x, y)| !(100..156).contains(&x) || !(50..72).contains(&y)).collect();
@@ -319,6 +319,36 @@ fn arrowhead_select_lists_the_notched_arrow_after_arrow() {
     assert!(arrow.center().y < notched.center().y && notched.center().y < open.center().y, "{arrow:?} {notched:?} {open:?}");
     panel.click("Notched Arrow");
     assert_eq!(current_stroke(&panel.app()).and_then(|s| s.end_arrow), Some(vectorcraft_doc::Arrowhead::NotchedArrow));
+}
+
+/// Where the open Profile list paints `name` inside the row of that name, and whether each run is cut.
+/// The closed control may paint the same name.
+fn names_in_row(panel: &Panel, name: &str) -> Vec<(egui::Rect, bool)> {
+    let row = panel.rect(name);
+    panel.painted_runs(name).into_iter().filter(|(at, _, _)| row.contains(at.center())).map(|(at, _, cut)| (at, cut)).collect()
+}
+
+/// A saved name too long for the list ends in an ellipsis inside its row, and a rest on the row shows it whole.
+#[test]
+fn dropdown_cuts_a_long_saved_name_and_shows_it_whole_on_hover() {
+    use craft::ui::contract::Role;
+    let mut app = app_with_line();
+    set_profile(&mut app, custom());
+    let name = "Tapered ribbon with a late swell ".repeat(4).trim_end().to_owned();
+    run(&mut app, "stroke.widthProfile.add", json!({"name": name}));
+    let mut panel = Panel::new(app, stroke::profile_select);
+    panel.click_role("Profile", Role::COMBO_BOX);
+    let (row, window) = (panel.rect(&name), panel.ctx().content_rect());
+    assert!(row.width() < window.width() / 2.0, "the list does not grow with the name: {row:?} in {window:?}");
+    let shown = names_in_row(&panel, &name);
+    let [(at, true)] = shown.as_slice() else { panic!("the row shows the name once, cut: {shown:?}") };
+    assert!(row.contains_rect(*at), "the cut name stays inside its row: {at:?} in {row:?}");
+    panel.hover(&name);
+    panel.advance(craft::ui::contract::tooltip::DELAY);
+    panel.frame();
+    panel.frame();
+    let runs = panel.painted_runs(&name);
+    assert!(runs.iter().any(|(at, clip, cut)| !cut && clip.contains_rect(*at)), "a rest on the row shows the whole name: {runs:?}");
 }
 
 #[test]
@@ -354,8 +384,8 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
     panel.click_role("Profile", Role::COMBO_BOX);
     assert!(!panel.enabled("Delete Profile"), "Uniform profile cannot be deleted");
 
-    // Custom profile: Add to Profiles asks for a name and saves the profile under it, and user-added rows hide
-    // their text captions in the dropdown.
+    // Custom profile: Add to Profiles asks for a name and saves the profile under it, and the dropdown shows
+    // the saved name beside its thumbnail.
     panel.app().session.execute("stroke.widthPoint.set", &serde_json::json!({"id": id, "t": 0.35, "left": 12.0, "right": 3.0})).unwrap();
     panel.frame();
     assert_eq!(panel.value_role("Profile", Role::COMBO_BOX).as_deref(), Some("Custom"));
@@ -374,10 +404,11 @@ fn dropdown_footer_manages_profiles_and_confirms_reset() {
         panel.click_role("Profile", Role::COMBO_BOX);
     }
     assert!(panel.enabled("Delete Profile"), "the saved profile the stroke uses can be deleted");
-    let face_rect = panel.rect("Profile");
-    let popup_captions: Vec<_> = panel.painted(&saved_label).into_iter().filter(|r| !face_rect.contains(r.center())).collect();
-    assert!(popup_captions.is_empty(), "user-added profile shows no caption text in the pulldown: {popup_captions:?}");
-    assert!(!panel.painted("Wave").is_empty(), "built-in profile still shows its caption text");
+    let (saved_names, built_in_names) = (names_in_row(&panel, &saved_label), names_in_row(&panel, "Wave"));
+    let ([(saved_name, false)], [(built_in_name, false)]) = (saved_names.as_slice(), built_in_names.as_slice()) else {
+        panic!("each row shows its profile's name once and whole: {saved_names:?} {built_in_names:?}");
+    };
+    assert!((saved_name.left() - built_in_name.left()).abs() < 0.5, "saved and built-in names line up: {saved_name:?} {built_in_name:?}");
 
     // No three-dot menu buttons appear next to any profile row.
     assert!(!panel.shows("More (Uniform)"));

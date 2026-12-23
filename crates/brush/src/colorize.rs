@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, Paint, hsb_to_rgb};
 use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
 
 use crate::Colorization;
@@ -18,6 +18,22 @@ fn lightness(c: &Color) -> f32 {
     match *c {
         Color::Cmyk { c, m, y, k } if c == 0.0 && m == 0.0 && y == 0.0 => 1.0 - k,
         _ => luminance(c),
+    }
+}
+
+/// Whether a solid tile's mapped color depends on the stroke key. Endpoint tints and
+/// shades, and hue shifts of neutral colors, can be independent of that key.
+pub(crate) fn uses_stroke(c: &Color, mode: Colorization) -> bool {
+    let light = lightness(c);
+    match mode {
+        Colorization::None => true, // Calligraphic and bristle pieces already use the stroke paint.
+        Colorization::Tints => light < 1.0,
+        Colorization::TintsAndShades => light > 0.0 && light < 1.0,
+        Colorization::HueShift { key } => {
+            let near_key = c.to_rgb().iter().zip(key.to_rgb()).map(|(a, b)| (a - b).abs()).sum::<f32>() < 0.02;
+            let [_, saturation, value] = c.to_hsb();
+            near_key || (saturation > 0.0 && value > 0.0)
+        }
     }
 }
 
@@ -46,7 +62,7 @@ fn map_color(c: &Color, mode: Colorization, key: &Color) -> Color {
             if (c.to_rgb().iter().zip(art_key.to_rgb()).map(|(a, b)| (a - b).abs()).sum::<f32>()) < 0.02 {
                 return *key;
             }
-            Color::from_hsb((h + th - kh).rem_euclid(360.0), s, v)
+            Color::from_display_rgb(hsb_to_rgb([(h + th - kh).rem_euclid(360.0), s, v]))
         }
     }
 }
@@ -97,10 +113,17 @@ pub fn colorize(n: &mut Node, mode: Colorization, stroke: &Paint) {
                 }
             }
         }
-        if let (Some(k), NodeKind::Text(t)) = (&key, &mut n.kind) {
-            for r in &mut t.runs {
-                map_paint(&mut r.style.fill, mode, k, link);
-                map_paint(&mut r.style.stroke, mode, k, link);
+        if let NodeKind::Text(t) = &mut n.kind {
+            for item in t.type_path_paint.iter_mut().flat_map(|appearance| &mut appearance.items) {
+                if let AppearanceItem::Stroke(stroke) = item {
+                    stroke.brush = None;
+                }
+            }
+            if let Some(k) = &key {
+                for r in &mut t.runs {
+                    map_paint(&mut r.style.fill, mode, k, link);
+                    map_paint(&mut r.style.stroke, mode, k, link);
+                }
             }
         }
         if let Some(ch) = n.children_mut() {
@@ -303,7 +326,7 @@ fn recolor_solids(n: &mut Node, adjust: &dyn Fn(&Color) -> Option<Color>) {
 
 /// Strip the brushes from every stroke under `n`, its masks' art included.
 fn strip_brushes(n: &mut Node) {
-    for it in &mut n.appearance.items {
+    for it in crate::brush_paint_items(n) {
         if let AppearanceItem::Stroke(s) = it {
             s.brush = None;
         }

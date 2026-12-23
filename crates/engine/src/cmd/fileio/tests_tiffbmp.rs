@@ -207,7 +207,7 @@ fn targa_files_open_and_place() {
         let tga = export(&mut s, json!({"format": "tga", "depth": depth}));
         let r = s.execute("document.open", &json!({"name": "art.tga", "dataBase64": b64(&tga)})).unwrap();
         assert_eq!((&r["format"], &r["warnings"]), (&json!("tga"), &json!([])), "{depth} bits: {r}");
-        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), vectorcraft_geom::Size::new(60.0, 40.0));
+        assert_eq!(s.doc().unwrap().doc.artboards[0].rect.size(), craft_geom::Size::new(60.0, 40.0));
         let px = stored_pixels(&s);
         assert_eq!(px.dimensions(), (60, 40));
         let corner = if depth == 24 { [255; 4] } else { [0, 0, 0, 0] };
@@ -277,13 +277,18 @@ fn dib_rle_and_pns_files_open_and_place() {
     let (bitmap, png) = (("BMP", &["bmp", "dib", "rle"][..]), ("PNG", &["png", "pns"][..]));
     assert!(open_filters().any(|f| f == bitmap) && place_filters().any(|f| f == bitmap));
     assert!(open_filters().any(|f| f == png) && place_filters().any(|f| f == png));
-    // Exports still write `.png` and `.bmp` only: an export to one of the other names is refused
-    // as before, and save panels don't offer them.
+    // An export picks BMP or PNG by extension only for `.bmp` and `.png`: an export to one of the
+    // other names is refused as before, and save panels don't offer them. An explicit `format`
+    // writes that format to any name except `.dws` and `.dwt`, which are refused with their hint.
     let named: Vec<&str> = export_extensions().into_iter().filter(|e| ["bmp", "dib", "rle", "png", "pns"].contains(e)).collect();
     assert_eq!(named, ["png", "bmp"]);
-    for name in ["x.dib", "x.rle", "x.pns"] {
+    for (name, id) in [("x.dib", "bmp"), ("x.rle", "bmp"), ("x.pns", "png")] {
         assert!(format_for_name(name).is_none() && writable_format(None, Some(name)).is_err(), "{name}");
+        assert_eq!(writable_format(Some(id), Some(name)).map(|f| f.id), Ok(id), "{name}");
         assert!(s.execute("document.export", &json!({"path": name})).is_err(), "{name}");
+    }
+    for id in ["bmp", "png"] {
+        assert!(writable_format(Some(id), Some("x.dwt")).is_err_and(|e| e.contains(".dwt")), "{id}");
     }
 }
 

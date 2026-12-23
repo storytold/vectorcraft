@@ -1,0 +1,1 @@
+SVG export writes an object's opacity mask around its shadows, glows, blurs, feathers and SVG filter, so the mask cuts them off as it does on the canvas. The object's blend mode is on the group that has the mask, so a masked object blends with the art below it. The object's opacity stays on the object, or on the group of its outermost filter, inside the mask.

@@ -2,9 +2,9 @@
 //! File → Place of a drawing (fitted, centred or at its origin), the format table, binary files,
 //! a drawing `document.export` wrote opened again, and the image files a drawing links to.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Node, NodeKind};
-use vectorcraft_geom::Rect;
 
 use super::*;
 
@@ -117,6 +117,23 @@ fn leaves(s: &Session) -> Vec<Node> {
 const MM: f64 = 72.0 / 25.4;
 
 #[test]
+fn document_open_warns_when_a_truncated_dxf_has_complete_tag_pairs() {
+    let bytes = plan();
+    let mut s = Session::new();
+    let complete = open(&mut s, &bytes, json!({})).unwrap();
+    assert_eq!(complete["warnings"], json!([]));
+    let entity_count = leaves(&s).len();
+    assert!(entity_count > 0);
+
+    for suffix in [b"  0\nEOF\n".as_slice(), b"  0\nENDSEC\n  0\nEOF\n".as_slice()] {
+        let truncated = bytes.strip_suffix(suffix).unwrap();
+        let result = open(&mut s, truncated, json!({})).unwrap();
+        assert_eq!(leaves(&s).len(), entity_count);
+        assert_eq!(result["warnings"], json!(["the DXF end-of-file marker is missing: the drawing may be incomplete"]));
+    }
+}
+
+#[test]
 fn document_open_reads_a_dxf_drawing() {
     let mut s = Session::new();
     let r = open(&mut s, &plan(), json!({})).unwrap();
@@ -201,7 +218,7 @@ fn a_copied_dxf_drawing_pastes_as_its_objects() {
     s.execute("edit.paste", &json!({"center": [300, 200]})).unwrap();
     let doc = &s.doc().unwrap().doc;
     let pasted: Vec<_> = doc.layers.iter().flat_map(|l| l.children().into_iter().flatten()).collect();
-    let b = pasted.iter().fold(None, |b, n| vectorcraft_geom::union_opt(b, n.geometric_bounds())).unwrap();
+    let b = pasted.iter().fold(None, |b, n| craft_geom::union_opt(b, n.geometric_bounds())).unwrap();
     assert!((b.width() - 200.0 * MM).abs() < 1e-6 && (b.height() - 100.0 * MM).abs() < 1e-6, "{b:?}");
     assert!((b.center().x - 300.0).abs() < 1e-6 && (b.center().y - 200.0).abs() < 1e-6, "{b:?}");
     let mut refused = |p: Value| s.execute("clipboard.importCad", &p).unwrap_err().to_string();

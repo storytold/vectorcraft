@@ -130,6 +130,7 @@ fn bug_huge_transform_makes_document_unloadable() {
         ("object.scale", json!({"sx": 1e308})),
         ("object.transformEach", json!({"scaleH": 1e308})),
         ("object.distributeSpacing", json!({"spacing": 1e308})),
+        ("object.pushTogether", json!({"spacing": 1e308})),
     ] {
         let mut s = Fixture::Multi.session();
         if no_panic(s.execute(id, &p)).is_ok() {
@@ -403,7 +404,13 @@ const NOT_LOCATIONS: &[&str] = &[
     "alterPaths",
     "compoundPaths",
     "includeLinkedFiles",
+    "requireSavePath",
     "linksFolder",
+    "typePath",
+    "alongPath",
+    "offsetPath",
+    "rotateByPath",
+    "scaledPath",
 ];
 
 /// Commands and the key in [`LOCATION_KEYS`] that, at the top of their params, names part of the
@@ -668,6 +675,7 @@ fn structured_junk() {
         ("paint.setFill", json!({"color": [1e308, -1e308, 2]})),
         ("paint.setFill", json!({"color": {"c": 200, "m": -1, "y": 0, "k": 1e9}})),
         ("paint.setGradientGeom", json!({"start": [0, 0], "end": [0, 0]})),
+        ("gradient.selectMidpoint", json!({"index": u64::MAX})),
         ("stroke.set", json!({"weight": -5, "dash": [0, 0, 0], "miterLimit": -1})),
         ("stroke.set", json!({"weight": 1e308, "dash": [-1, -2], "dashOffset": 1e308})),
         ("stroke.set", json!({"dash": [1e-12]})),
@@ -766,6 +774,14 @@ fn structured_junk() {
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 1e308, "angle": -1e308, "shape": "star", "mode": "rgb"}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": 300, "invert": true, "clip": false, "fromArt": true}})),
         ("effect.apply", json!({"effect": "addon.color.halftone", "params": {"frequency": -1e308, "mode": "cmyk", "color": "#123456", "target": 3}})),
+        (
+            "effect.apply",
+            json!({"effect": "addon.color.halftone", "params": {"screening": "scattered", "spread": 100, "seed": 999_999, "frequency": 300, "invert": true, "clip": false, "fromArt": true}}),
+        ),
+        (
+            "effect.apply",
+            json!({"effect": "addon.color.halftone", "params": {"screening": "scattered", "spread": 0, "frequency": 1e308, "mode": "cmyk"}}),
+        ),
         ("effect.apply", json!({"effect": "addon.color.duotone", "params": {"tones": "x", "skipSpot": "yes"}})),
         // Effect › SVG Filters: hostile filters are refused or drawn within their bounds.
         ("effect.apply", json!({"effect": "svg.filter", "params": {"xml": "<filter id=\"a\"><feTurbulence numOctaves=\"1e308\"/></filter>"}})),
@@ -878,6 +894,9 @@ fn structured_junk() {
         ("object.distribute", json!({"vertical": "center", "bounds": "geometric"})),
         ("object.distribute", json!({"horizontal": "right", "to": "artboard", "artboard": u64::MAX, "bounds": "preview"})),
         ("object.distributeSpacing", json!({"axis": "vertical", "to": "artboard", "artboard": -1, "spacing": null})),
+        ("object.pushTogether", json!({"axis": "horizontal", "spacing": 1e308, "bounds": "preview"})),
+        ("object.pushTogether", json!({"axis": "vertical", "spacing": -1e308, "bounds": "geometric"})),
+        ("object.pushTogether", json!({"axis": 1, "spacing": null})),
         ("artboard.setProps", json!({"index": 0, "width": -1, "height": 0})),
         ("artboard.setProps", json!({"index": 0, "width": 1e300, "height": 1e-300, "scaleArt": true, "strokes": true, "corners": true})),
         ("artboard.setProps", json!({"index": 0, "x": -1e308, "width": 0, "height": 1, "scaleArt": true, "patterns": true})),
@@ -978,6 +997,10 @@ fn structured_junk() {
         ("addon.pathtools.shape.set", json!({"id": 2, "center": [1, 2, 3], "radius": "big"})),
         ("addon.pathtools.shape.convert", json!({"ids": [0, 1, 2, 3, u64::MAX]})),
         ("addon.pathtools.shape.convert", json!({"ids": "all"})),
+        ("addon.pathtools.shape.reverseSlice", json!({"ids": [0, 1, 2, 3, u64::MAX, 2]})),
+        ("addon.pathtools.shape.reverseSlice", json!({"ids": {"a": 1}})),
+        ("addon.pathtools.shape.duplicateReverseSlice", json!({"ids": [0, 1, 2, 3, u64::MAX, 2]})),
+        ("addon.pathtools.shape.duplicateReverseSlice", json!({"ids": null})),
         // Path Precision Tools: the Corner Tool and Slide Anchor Along Path.
         ("addon.pathtools.cornerSet", json!({"ids": [2], "radius": 1e6, "kind": "chamfer"})),
         ("addon.pathtools.cornerSet", json!({"ids": [2, 3], "anchors": [0, 1, u64::MAX], "radius": 5})),
@@ -1631,8 +1654,8 @@ fn text_commands_with_junk_params_on_inline_graphics() {
 /// transform) with junk rows and columns: never a panic or a broken tree.
 #[test]
 fn gradient_mesh_from_images_with_junk_params() {
+    use craft_geom::Affine;
     use vectorcraft_doc::{ImageBlob, ImageObject, LinkInfo, Node, NodeKind};
-    use vectorcraft_geom::Affine;
     let img = image::RgbaImage::from_fn(5, 3, |x, y| image::Rgba([x as u8 * 50, y as u8 * 90, 7, if x == 2 { 0 } else { 255 }]));
     let mut png = vec![];
     {

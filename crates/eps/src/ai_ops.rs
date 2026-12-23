@@ -3,9 +3,9 @@
 //! Format Specification, version 7.0, §5.3, §5.4 and §6), and the colors they write in place of
 //! the paint they can't hold.
 
+use craft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
 use vectorcraft_color::{Color, Gradient};
 use vectorcraft_doc::{LAYER_COLORS, LayerColor, LineCap, LineJoin, StrokeLayer};
-use vectorcraft_geom::{Affine, Anchor, AnchorKind, PathData, Point, Shape, SubPath};
 
 use crate::ps;
 

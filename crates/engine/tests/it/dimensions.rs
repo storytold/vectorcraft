@@ -237,7 +237,7 @@ fn an_angular_dimension_can_take_its_vertex_from_an_anchor() {
     assert_eq!(text(&s, id), "90.0°");
     run(&mut s, "select.set", json!({"ids": [line]}));
     run(&mut s, "object.move", json!({"dx": 18, "dy": 0}));
-    assert!(near(recipe(&s, id).vertex, vectorcraft_geom::Point::new(118.0, 100.0)));
+    assert!(near(recipe(&s, id).vertex, craft_geom::Point::new(118.0, 100.0)));
 
     let mut invalid = request.clone();
     invalid["vertex"] = json!("bad point");
@@ -657,6 +657,42 @@ fn a_preview_bounds_dimension_of_a_compound_member_measures_only_its_own_arrowhe
     assert!(span(&s) > bare + 1.0, "{}", span(&s));
 }
 
+/// With Use Preview Bounds, a dimension of a compound path's member measures the end arrowhead on
+/// the member that holds the subpath the stroke names for it, not on the last member.
+#[test]
+fn a_preview_bounds_dimension_measures_an_end_arrowhead_on_the_subpath_its_stroke_names() {
+    use craft_geom::{FillRule, PathData, Point, SubPath};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Arrowhead, Node, StrokeLayer};
+    let subpaths = |ys: &[f64]| {
+        let lines = ys.iter().map(|&y| SubPath::polyline(&[Point::new(100.0, y), Point::new(200.0, y)], false));
+        PathData::new(lines.collect())
+    };
+    let mut d = Document::new(600.0, 600.0);
+    let ids: Vec<NodeId> = (0..3).map(|_| d.alloc_id()).collect();
+    let member = |id: NodeId, ys: &[f64]| std::sync::Arc::new(Node::path(id, subpaths(ys), Appearance::default()));
+    let children = vec![member(ids[0], &[100.0]), member(ids[1], &[200.0, 240.0]), member(ids[2], &[400.0])];
+    let mut compound = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero });
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0);
+    *ap.stroke_mut().unwrap() = StrokeLayer { end_arrow: Some(Arrowhead::Triangle), end_arrow_subpath: Some(1), ..ap.stroke().unwrap().clone() };
+    compound.appearance = ap.into();
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, compound).unwrap();
+    let mut s = session();
+    s.add_document(d, None);
+    let mut across = |node: NodeId| {
+        let source = json!({"kind":"extent","node":node.0,"preview":true});
+        let id = run(&mut s, "dimension.create", json!({"source":source,"orientation":"vertical","offset":-30}))["id"].as_u64().unwrap();
+        let r = recipe(&s, id);
+        (r.a.y, r.b.y)
+    };
+    assert_eq!(across(ids[0]), (98.0, 102.0));
+    assert_eq!(across(ids[2]), (398.0, 402.0));
+    // The head is on the second member's first line, the plain stroke on its second.
+    let (top, bottom) = across(ids[1]);
+    assert!(top < 197.0 && bottom == 242.0, "{top} to {bottom}");
+}
+
 /// A dimension of a whole path measures the segments the path draws: an anchor that starts no
 /// segment does not widen it. Its line stays clear of the whole path when only parts other than
 /// its measured points move, also when it is aligned or is scaled together with the path, when the
@@ -728,7 +764,7 @@ fn a_dimension_of_a_whole_path_stays_clear_of_the_path_it_draws() {
         .unwrap();
     run(&mut s, "dimension.update", json!({"ids":[id],"orientation":"aligned"}));
     let (a, b) = recipe(&s, id).line_ends();
-    let side = |x: f64, y: f64| (b - a).cross(vectorcraft_geom::Point::new(x, y) - a) / (b - a).hypot();
+    let side = |x: f64, y: f64| (b - a).cross(craft_geom::Point::new(x, y) - a) / (b - a).hypot();
     let sides = [side(300.0, 100.0), side(400.0, 100.0), side(400.0, 160.0), side(300.0, 160.0)];
     assert!(sides.iter().all(|v| *v > 1e-6) || sides.iter().all(|v| *v < -1e-6), "{a:?} to {b:?}: {sides:?}");
     let nearest = sides.iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min);
@@ -996,11 +1032,11 @@ fn dimension_anchor_links_and_native_file_survive_source_moves() {
 }
 
 /// The anchors of path `id`'s first subpath.
-fn anchors(s: &Session, id: u64) -> Vec<vectorcraft_geom::Point> {
+fn anchors(s: &Session, id: u64) -> Vec<craft_geom::Point> {
     let doc = &s.doc().unwrap().doc;
     doc.node(NodeId(id)).unwrap().path_data().unwrap().subpaths[0].anchors.iter().map(|a| a.p).collect()
 }
-fn near(p: vectorcraft_geom::Point, q: vectorcraft_geom::Point) -> bool {
+fn near(p: craft_geom::Point, q: craft_geom::Point) -> bool {
     p.distance(q) < 1e-6
 }
 /// Clicks with the Dimension tool at each point in turn.
@@ -1048,7 +1084,7 @@ fn a_dimension_to_a_point_off_the_art_moves_with_the_art() {
     run(&mut s, "select.set", json!({"ids":[rect]}));
     run(&mut s, "object.move", json!({"dx":40,"dy":-30}));
     let d = recipe(&s, id);
-    let v = vectorcraft_geom::Vec2::new(40.0, -30.0);
+    let v = craft_geom::Vec2::new(40.0, -30.0);
     assert!(near(d.a, before.a + v) && near(d.b, before.b + v), "{before:?} → {d:?}");
     assert!((d.length - before.length).abs() < 1e-6 && (d.offset - before.offset).abs() < 1e-6);
     run(&mut s, "object.scale", json!({"sx":200,"sy":200}));
@@ -1089,7 +1125,7 @@ fn a_linked_dimension_of_reflected_art_has_its_line_on_the_reflected_side() {
         let mut s = session();
         let rect = run(&mut s, "shape.rectangle", json!({"x":100,"y":100,"width":100,"height":100}))["id"].as_u64().unwrap();
         let at = anchors(&s, rect);
-        let top = |p: vectorcraft_geom::Point| (p.y - 100.0).abs() < 1e-9;
+        let top = |p: craft_geom::Point| (p.y - 100.0).abs() < 1e-9;
         let (i, j) = (at.iter().position(|p| top(*p)).unwrap(), at.iter().rposition(|p| top(*p)).unwrap());
         let anchor = |anchor: usize| json!({"node":rect,"subpath":0,"anchor":anchor});
         let src = json!({"kind":"points","a":anchor(i),"b":anchor(j)});
@@ -1126,7 +1162,7 @@ fn a_dimension_of_art_reflected_across_its_points_changes_sides() {
     run(&mut s, "select.set", json!({"ids":[curve]}));
     run(&mut s, "object.reflect", json!({"axis":"horizontal","origin":[0,200]}));
     let d = recipe(&s, id);
-    assert_eq!((d.a, d.b), (vectorcraft_geom::Point::new(100.0, 200.0), vectorcraft_geom::Point::new(200.0, 200.0)));
+    assert_eq!((d.a, d.b), (craft_geom::Point::new(100.0, 200.0), craft_geom::Point::new(200.0, 200.0)));
     assert!((d.line_ends().0.y - 230.0).abs() < 1e-6, "below with the arch: {:?}", d.line_ends());
     // Reflected together with the art, it ends in the same place.
     run(&mut s, "edit.undo", json!({}));
@@ -1208,7 +1244,7 @@ fn a_dimension_to_a_point_off_a_line_follows_the_line() {
     let at = anchors(&s, line);
     let (o, u) = (at[0], at[1] - at[0]);
     // 50 along the line and 60 across it before, now in the line's new frame at twice the size.
-    let want = o + u * 0.5 + vectorcraft_geom::Vec2::new(-u.y, u.x) * 0.6;
+    let want = o + u * 0.5 + craft_geom::Vec2::new(-u.y, u.x) * 0.6;
     let d = recipe(&s, id);
     assert!(near(d.a, o) && near(d.b, want), "{d:?} want {want:?}");
     assert!((d.length - 2.0 * (50.0f64.hypot(60.0))).abs() < 1e-6);
@@ -1221,15 +1257,15 @@ fn a_point_on_a_segment_stays_on_it_when_the_segment_curves() {
     let rect = run(&mut s, "shape.rectangle", json!({"x":100,"y":100,"width":100,"height":100}))["id"].as_u64().unwrap();
     let id = clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0), (120.0, 90.0)]);
     let at = anchors(&s, rect);
-    assert!(near(at[1], vectorcraft_geom::Point::new(200.0, 100.0)) && near(at[2], vectorcraft_geom::Point::new(200.0, 200.0)), "{at:?}");
-    let a = |p: vectorcraft_geom::Point| json!({"x":p.x,"y":p.y});
+    assert!(near(at[1], craft_geom::Point::new(200.0, 100.0)) && near(at[2], craft_geom::Point::new(200.0, 200.0)), "{at:?}");
+    let a = |p: craft_geom::Point| json!({"x":p.x,"y":p.y});
     let mut curved = vec![a(at[0]), a(at[1]), a(at[2]), a(at[3])];
     curved[1]["out"] = json!([240, 110]);
     curved[2]["in"] = json!([240, 190]);
     run(&mut s, "path.setAnchors", json!({"id":rect,"subpaths":[{"anchors":curved,"closed":true}]}));
     let d = recipe(&s, id);
     assert!(d.source.is_some(), "still linked");
-    assert!(near(d.b, vectorcraft_geom::Point::new(230.0, 150.0)), "on the curve: {:?}", d.b);
+    assert!(near(d.b, craft_geom::Point::new(230.0, 150.0)), "on the curve: {:?}", d.b);
 }
 
 /// The line of a linked dimension of a curved two-anchor path goes to the reflected side when the
@@ -1264,18 +1300,18 @@ fn a_point_off_an_arch_is_reflected_with_the_arch() {
     let id = clicks(&mut s, &[(100.0, 200.0), (150.0, 120.0), (60.0, 120.0)]);
     let d = recipe(&s, id);
     assert!(d.source.as_ref().is_some_and(|src| src.nodes() == vec![NodeId(curve), NodeId(curve)]), "{:?}", d.source);
-    assert!(near(d.b, vectorcraft_geom::Point::new(150.0, 120.0)), "{:?}", d.b);
+    assert!(near(d.b, craft_geom::Point::new(150.0, 120.0)), "{:?}", d.b);
     run(&mut s, "select.set", json!({"ids":[curve]}));
     run(&mut s, "object.reflect", json!({"axis":"horizontal","origin":[0,200]}));
     let d = recipe(&s, id);
-    assert!(near(d.a, vectorcraft_geom::Point::new(100.0, 200.0)), "{:?}", d.a);
-    assert!(near(d.b, vectorcraft_geom::Point::new(150.0, 280.0)), "below with the arch: {:?}", d.b);
+    assert!(near(d.a, craft_geom::Point::new(100.0, 200.0)), "{:?}", d.a);
+    assert!(near(d.b, craft_geom::Point::new(150.0, 280.0)), "below with the arch: {:?}", d.b);
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "select.set", json!({"ids":[curve]}));
     run(&mut s, "object.reflect", json!({"axis":"vertical","origin":[150,0]}));
     let d = recipe(&s, id);
-    assert!(near(d.a, vectorcraft_geom::Point::new(200.0, 200.0)), "{:?}", d.a);
-    assert!(near(d.b, vectorcraft_geom::Point::new(150.0, 120.0)), "above with the arch: {:?}", d.b);
+    assert!(near(d.a, craft_geom::Point::new(200.0, 200.0)), "{:?}", d.a);
+    assert!(near(d.b, craft_geom::Point::new(150.0, 120.0)), "above with the arch: {:?}", d.b);
 }
 
 /// A point beside a curve that is almost straight is still held against it.
@@ -1290,7 +1326,7 @@ fn a_point_beside_an_almost_straight_curve_follows_it() {
     run(&mut s, "select.set", json!({"ids":[curve]}));
     run(&mut s, "object.move", json!({"dx":40,"dy":-30}));
     let d = recipe(&s, id);
-    assert!(near(d.b, vectorcraft_geom::Point::new(190.0, 120.0)), "{:?}", d.b);
+    assert!(near(d.b, craft_geom::Point::new(190.0, 120.0)), "{:?}", d.b);
 }
 
 /// A point off a loop whose two anchors are in one place is held against the loop's handles.
@@ -1305,7 +1341,7 @@ fn a_point_off_a_loop_with_its_anchors_in_one_place_follows_it() {
     run(&mut s, "select.set", json!({"ids":[curve]}));
     run(&mut s, "object.move", json!({"dx":40,"dy":-30}));
     let d = recipe(&s, id);
-    assert!(near(d.b, vectorcraft_geom::Point::new(140.0, 30.0)), "{:?}", d.b);
+    assert!(near(d.b, craft_geom::Point::new(140.0, 30.0)), "{:?}", d.b);
 }
 
 /// Beside a straight two-anchor line, a point is moved by a reflection as a half turn would move
@@ -1319,8 +1355,8 @@ fn a_point_beside_a_reflected_line_moves_as_a_half_turn_would() {
     run(&mut s, "object.reflect", json!({"axis":"vertical","origin":[150,0]}));
     let d = recipe(&s, id);
     assert!(d.source.is_some());
-    assert!(near(d.a, vectorcraft_geom::Point::new(200.0, 100.0)), "{:?}", d.a);
-    assert!(near(d.b, vectorcraft_geom::Point::new(150.0, 40.0)), "{:?}", d.b);
+    assert!(near(d.a, craft_geom::Point::new(200.0, 100.0)), "{:?}", d.a);
+    assert!(near(d.b, craft_geom::Point::new(150.0, 40.0)), "{:?}", d.b);
 }
 
 /// Opening a closed path that a dimension measures leaves the dimension where it was, no longer
@@ -1332,7 +1368,7 @@ fn a_dimension_whose_art_is_opened_stays_where_it_was() {
     let id = clicks(&mut s, &[(100.0, 100.0), (200.0, 150.0), (120.0, 90.0)]);
     let before = recipe(&s, id);
     let label = text(&s, id);
-    let a = |p: vectorcraft_geom::Point| json!({"x":p.x,"y":p.y});
+    let a = |p: craft_geom::Point| json!({"x":p.x,"y":p.y});
     let open: Vec<Value> = anchors(&s, rect).into_iter().map(a).collect();
     run(&mut s, "path.setAnchors", json!({"id":rect,"subpaths":[{"anchors":open,"closed":false}]}));
     let d = recipe(&s, id);
@@ -1378,7 +1414,7 @@ fn free_points_survive_a_native_file() {
     run(&mut reopened, "select.set", json!({"ids":[rect]}));
     run(&mut reopened, "object.move", json!({"dx":40,"dy":-30}));
     let d = recipe(&reopened, id);
-    let v = vectorcraft_geom::Vec2::new(40.0, -30.0);
+    let v = craft_geom::Vec2::new(40.0, -30.0);
     assert!(near(d.a, before.a + v) && near(d.b, before.b + v), "{before:?} → {d:?}");
 }
 
@@ -2031,6 +2067,127 @@ fn dimension_options_are_persistent_and_invalid_updates_report_errors() {
 }
 
 #[test]
+fn dimension_measurement_defaults_can_follow_each_saved_document() {
+    let mut s = session();
+    let set = |session: &mut Session, units, precision, scale| {
+        session.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":units,"precision":precision,"scale":scale}}})).unwrap();
+    };
+    let measure = |s: &Session| {
+        let style = &s.tool_options_of("dimension")["style"];
+        (style["units"].clone(), style["precision"].clone(), style["scale"].clone())
+    };
+    set(&mut s, "pt", 2, "1:1");
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    set(&mut s, "mm", 3, "1:10");
+    let first = measure(&s);
+    s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"mode":"angular"}})).unwrap();
+    let saved = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    run(&mut s, "file.new", json!({"width":600,"height":500}));
+    assert_eq!(measure(&s), (json!("pt"), json!(2), json!("1:1")));
+    set(&mut s, "in", 1, "2:1");
+    let second = measure(&s);
+    assert!(s.set_active(0));
+    assert_eq!(measure(&s), first);
+    assert!(s.set_active(1));
+    assert_eq!(measure(&s), second);
+    s.add_document(vectorcraft_format::load(&saved).unwrap(), None);
+    assert_eq!(measure(&s), first);
+    let dim = run(&mut s, "dimension.create", json!({"a":[100,100],"b":[172,100]}));
+    assert_eq!(dim["label"], "254.000 mm");
+
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":false}));
+    set(&mut s, "cm", 4, "1:5");
+    let global = measure(&s);
+    assert!(s.set_active(0));
+    assert_eq!(measure(&s), global);
+    assert!(s.set_active(1));
+    assert_eq!(measure(&s), global);
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    assert_eq!(measure(&s), second);
+}
+
+/// A saved Dimension style that reads but fails validation is not reported as the style in use
+/// when the measurement defaults follow each document.
+#[test]
+fn an_invalid_saved_dimension_style_falls_back_to_the_defaults() {
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    let mut style = serde_json::to_value(vectorcraft_engine::doc::dimension::DimensionOptions::default()).unwrap();
+    style["lineWeight"] = json!(500.0);
+    s.prefs.tool_settings.entry("dimension".into()).or_default().insert("style".into(), style);
+    let reported: vectorcraft_engine::doc::dimension::DimensionOptions =
+        serde_json::from_value(s.tool_options_of("dimension")["style"].clone()).unwrap();
+    assert_eq!(reported.validate(), Ok(()));
+    // A saved precision out of range is replaced by the document's, and the rest of the style stays.
+    s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":"mm","precision":1,"scale":"1:1"}}})).unwrap();
+    let saved = s.prefs.tool_settings.get_mut("dimension").and_then(|settings| settings.get_mut("style")).unwrap();
+    saved["precision"] = json!(9);
+    saved["lineWeight"] = json!(3.0);
+    let style = s.tool_options_of("dimension")["style"].clone();
+    assert_eq!((style["precision"].clone(), style["lineWeight"].clone()), (json!(1), json!(3.0)));
+}
+
+/// Keep Dimension Tool Options with Each Document turned on during a press that is then dropped:
+/// the next dimension drawn uses the document's measurement units.
+#[test]
+fn a_dropped_dimension_press_keeps_the_style_the_preference_gave_during_it() {
+    let plain = ViewInfo::default();
+    let mut s = session();
+    let set = |s: &mut Session, units| {
+        s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":units,"precision":0,"scale":"1:1"}}})).unwrap();
+    };
+    set(&mut s, "pt");
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    set(&mut s, "mm");
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":false}));
+    s.select_tool("dimension", plain).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Down, 300.0, 300.0), plain).unwrap();
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    s.drop_tool_press(plain).unwrap();
+    s.pointer(&PointerEvent::new(PointerKind::Up, 300.0, 300.0), plain).unwrap();
+    linear_click(&mut s, plain, 100.0, 100.0);
+    linear_click(&mut s, plain, 172.0, 100.0);
+    linear_click(&mut s, plain, 136.0, 80.0);
+    let id = s.doc().unwrap().selection.objects[0].0;
+    assert_eq!(text(&s, id), "25 mm");
+}
+
+#[test]
+fn dimension_measurement_can_return_to_its_initial_units_during_a_panel_interaction() {
+    let mut s = session();
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    let set = |s: &mut Session, units| {
+        s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":units,"precision":0,"scale":"1:1"}}})).unwrap();
+    };
+    set(&mut s, "pt");
+    s.begin_interaction("Panel").unwrap();
+    set(&mut s, "mm");
+    assert_eq!(s.tool_options_of("dimension")["style"]["units"], "mm");
+    set(&mut s, "pt");
+    s.commit_interaction().unwrap();
+    assert_eq!(s.tool_options_of("dimension")["style"]["units"], "pt");
+}
+
+/// Measurement defaults saved while a Dimension drag is open stay with the document after
+/// Escape cancels the drag.
+#[test]
+fn dimension_measurement_saved_during_a_drag_survives_its_cancel() {
+    let mut s = session();
+    edge(&mut s);
+    run(&mut s, "prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true}));
+    s.select_tool("dimension", ViewInfo::default()).unwrap();
+    let before = s.doc().unwrap().doc.node_count();
+    ev(&mut s, PointerKind::Move, 130.0, 100.0);
+    ev(&mut s, PointerKind::Down, 130.0, 100.0);
+    ev(&mut s, PointerKind::Drag, 130.0, 70.0);
+    assert!(s.in_interaction());
+    s.set_tool_option_cmd(&json!({"tool":"dimension","values":{"style":{"units":"mm","precision":1,"scale":"1:1"}}})).unwrap();
+    s.tool_key(ToolKey::Escape, Mods::default(), ViewInfo::default()).unwrap();
+    assert_eq!(s.doc().unwrap().doc.node_count(), before);
+    assert_eq!(s.tool_options_of("dimension")["style"]["units"], "mm");
+}
+
+#[test]
 fn dimension_unlinked_geometry_scales_and_updates_its_label() {
     let mut s = session();
     let id = run(&mut s, "dimension.create", json!({"a":[100,100],"b":[172,100],"options":{"units":"in","precision":0}}))["id"].as_u64().unwrap();
@@ -2228,7 +2385,7 @@ const CURVED_TOP: &str = "M130 358 C185 358 230 315 230 260 L425 260 C490 260 54
 
 /// Where the next Linear click lands (the last marker the overlays draw, and its size) and the
 /// labels shown, with the pointer at (`x`, `y`).
-fn linear_marker(s: &mut Session, view: ViewInfo, x: f64, y: f64) -> (Option<(vectorcraft_geom::Point, f32)>, Vec<String>) {
+fn linear_marker(s: &mut Session, view: ViewInfo, x: f64, y: f64) -> (Option<(craft_geom::Point, f32)>, Vec<String>) {
     use vectorcraft_engine::tools::Overlay;
     s.pointer(&PointerEvent::new(PointerKind::Move, x, y), view).unwrap();
     let o = s.overlays(view);
@@ -2254,7 +2411,7 @@ fn linear_picks_land_on_anchors_paths_and_drawn_dimensions() {
     run(&mut s, "path.create", json!({"d": CURVED_TOP}));
     run(&mut s, "select.none", json!({}));
     s.select_tool("dimension", plain).unwrap();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let hover = |s: &mut Session, view: ViewInfo, x: f64, y: f64| {
         let (at, labels) = linear_marker(s, view, x, y);
         (at.map(|(p, _)| p), labels)
@@ -2302,7 +2459,7 @@ fn an_anchor_beside_a_drawn_dimension_takes_the_point() {
     run(&mut s, "path.create", json!({"d": CURVED_TOP}));
     run(&mut s, "select.none", json!({}));
     s.select_tool("dimension", plain).unwrap();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     linear_click(&mut s, plain, 130.0, 358.0);
     linear_click(&mut s, plain, 230.0, 260.0);
     linear_click(&mut s, plain, 180.0, 207.0);
@@ -2352,7 +2509,7 @@ fn an_anchor_beside_a_drawn_dimension_takes_the_point() {
 }
 
 /// The Smart Guide lines a pointer move at (`x`, `y`) shows, as their ends.
-fn guide_lines(s: &mut Session, view: ViewInfo, x: f64, y: f64) -> Vec<(vectorcraft_geom::Point, vectorcraft_geom::Point)> {
+fn guide_lines(s: &mut Session, view: ViewInfo, x: f64, y: f64) -> Vec<(craft_geom::Point, craft_geom::Point)> {
     use vectorcraft_engine::tools::Overlay;
     s.pointer(&PointerEvent::new(PointerKind::Move, x, y), view).unwrap();
     s.overlays(view).into_iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some((a, b)) } else { None }).collect()
@@ -2361,7 +2518,7 @@ fn guide_lines(s: &mut Session, view: ViewInfo, x: f64, y: f64) -> Vec<(vectorcr
 /// An edge with anchors at x 100, 200 and 300, and a dimension from 100 to 200 placed 30 points
 /// above it, with the Dimension tool active and nothing selected: the session and the dimension.
 fn level_start(view: ViewInfo) -> (Session, u64) {
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let mut s = session();
     run(&mut s, "path.create", json!({"d": "M100 200 L200 200 L300 200 L300 300 L100 300 Z"}));
     run(&mut s, "select.none", json!({}));
@@ -2376,7 +2533,7 @@ fn level_start(view: ViewInfo) -> (Session, u64) {
 }
 
 /// The next dimension, from 200 to 300, placed with the pointer at `y`: where its line lies.
-fn level_next(s: &mut Session, view: ViewInfo, y: f64) -> (vectorcraft_geom::Point, vectorcraft_geom::Point) {
+fn level_next(s: &mut Session, view: ViewInfo, y: f64) -> (craft_geom::Point, craft_geom::Point) {
     linear_click(s, view, 200.0, 200.0);
     linear_click(s, view, 300.0, 200.0);
     linear_click(s, view, 250.0, y);
@@ -2392,7 +2549,7 @@ fn level_next(s: &mut Session, view: ViewInfo, y: f64) -> (vectorcraft_geom::Poi
 fn a_dimension_line_placed_beside_another_lands_on_its_level() {
     let plain = ViewInfo::default();
     let off = ViewInfo { smart_guides: false, ..plain };
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     // 2.5 points below the first line's level, and 3.5 above it: on the level.
     for y in [172.5, 166.5] {
         let (mut s, _) = level_start(plain);
@@ -2426,7 +2583,7 @@ fn a_dimension_line_placed_beside_another_lands_on_its_level() {
 #[test]
 fn a_dimension_line_on_another_level_shows_one_guide_across_both() {
     let plain = ViewInfo::default();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let (mut s, _) = level_start(plain);
     linear_click(&mut s, plain, 200.0, 200.0);
     linear_click(&mut s, plain, 300.0, 200.0);
@@ -2458,7 +2615,7 @@ fn a_dimension_line_on_another_level_shows_one_guide_across_both() {
 #[test]
 fn dragging_a_placed_dimension_with_the_dimension_tool_moves_its_line() {
     let plain = ViewInfo::default();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let (mut s, first) = level_start(plain);
     let (count, label) = (s.doc().unwrap().doc.node_count(), text(&s, first));
     let drag = |s: &mut Session, from: (f64, f64), to: (f64, f64)| {
@@ -2512,7 +2669,7 @@ fn dragging_a_placed_dimension_with_the_dimension_tool_moves_its_line() {
 #[test]
 fn a_dimension_moved_beside_another_lands_on_its_level() {
     let plain = ViewInfo::default();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let (mut s, first) = level_start(plain);
     linear_click(&mut s, plain, 200.0, 200.0);
     linear_click(&mut s, plain, 300.0, 200.0);
@@ -2552,7 +2709,7 @@ fn dimension_update_at_moves_the_line_through_the_point() {
     let radius = run(&mut s, "dimension.create", json!({"mode":"radius","source":{"kind":"circle","node":circle}}))["id"].as_u64().unwrap();
     run(&mut s, "dimension.update", json!({"ids":[radius],"at":[172,400]}));
     let d = recipe(&s, radius);
-    assert!(d.b.distance(vectorcraft_geom::Point::new(172.0, 244.0)) < 1e-6, "turned toward the point: {:?}", d.b);
+    assert!(d.b.distance(craft_geom::Point::new(172.0, 244.0)) < 1e-6, "turned toward the point: {:?}", d.b);
     assert!((d.a.distance(d.b) - 72.0).abs() < 1e-6, "the radius stays");
     let before = recipe(&s, linear);
     for bad in [json!([1]), json!("x"), json!([0, 1e12])] {
@@ -2587,7 +2744,7 @@ fn a_dragged_dimension_follows_the_part_grabbed() {
     assert!((d.a.distance(d.b) - 72.0).abs() < 1e-6, "the radius stays");
     // Grabbed at the center: it turns toward the pointer.
     drag(&mut s, (172.0, 172.0), (172.0, 100.0));
-    assert!(recipe(&s, diameter).b.distance(vectorcraft_geom::Point::new(172.0, 100.0)) < 1e-6, "{:?}", recipe(&s, diameter).b);
+    assert!(recipe(&s, diameter).b.distance(craft_geom::Point::new(172.0, 100.0)) < 1e-6, "{:?}", recipe(&s, diameter).b);
     // Grabbed 10° from the arc's start and dragged 20 points straight away from the vertex.
     let (sin, cos) = 10f64.to_radians().sin_cos();
     drag(&mut s, (400.0 + 60.0 * cos, 400.0 + 60.0 * sin), (400.0 + 80.0 * cos, 400.0 + 80.0 * sin));
@@ -2602,7 +2759,7 @@ fn a_dragged_dimension_follows_the_part_grabbed() {
 fn a_dimension_is_dragged_only_where_the_canvas_hits_it() {
     use vectorcraft_engine::tools::Overlay;
     let plain = ViewInfo::default();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let at_170 = (pt(100.0, 170.0), pt(200.0, 170.0));
     let drag = |s: &mut Session, from: (f64, f64), to: (f64, f64)| {
         for (kind, (x, y)) in [(PointerKind::Move, from), (PointerKind::Down, from), (PointerKind::Drag, to), (PointerKind::Up, to)] {
@@ -2680,10 +2837,10 @@ fn a_dimension_is_dragged_only_where_the_canvas_hits_it() {
     for (kind, y) in [(PointerKind::Move, 170.0), (PointerKind::Down, 170.0), (PointerKind::Drag, 110.0)] {
         s.pointer(&PointerEvent::new(kind, 150.0, y), plain).unwrap();
     }
-    let boxes: Vec<vectorcraft_geom::Rect> = s
+    let boxes: Vec<craft_geom::Rect> = s
         .overlays(plain)
         .into_iter()
-        .filter_map(|o| if let Overlay::Path { path, .. } = o { Some(vectorcraft_geom::kurbo::Shape::bounding_box(&path)) } else { None })
+        .filter_map(|o| if let Overlay::Path { path, .. } = o { Some(craft_geom::kurbo::Shape::bounding_box(&path)) } else { None })
         .collect();
     assert!(boxes.iter().any(|r| r.y0 < 111.0 && r.y1 > 109.0 && r.width() >= 99.0), "the dragged dimension is outlined at its new place");
     assert!(!boxes.iter().any(|r| r.x1 > 399.0), "the rectangle is not outlined: {boxes:?}");
@@ -2694,7 +2851,7 @@ fn a_dimension_is_dragged_only_where_the_canvas_hits_it() {
 #[test]
 fn a_geometry_effect_on_another_part_keeps_the_dimension_in_place() {
     let plain = ViewInfo::default();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let (mut s, first) = level_start(plain);
     let extension = {
         let doc = &s.doc().unwrap().doc;
@@ -2718,7 +2875,7 @@ fn a_geometry_effect_on_another_part_keeps_the_dimension_in_place() {
 #[test]
 fn art_outside_isolation_does_not_take_the_press_on_a_dimension() {
     let plain = ViewInfo::default();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let (mut s, first) = level_start(plain);
     // A line across the dimension line, outside the group isolated below. The press, a point below
     // the dimension line, is nearer to it than to the dimension line.
@@ -2761,7 +2918,7 @@ fn a_dimension_pasted_into_another_document_is_dragged() {
 #[test]
 fn a_dimension_in_a_file_saved_without_the_flag_is_dragged() {
     let plain = ViewInfo::default();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let (s, first) = level_start(plain);
     let mut doc = s.doc().unwrap().doc.as_ref().clone();
     doc.dimensions = false;
@@ -2780,7 +2937,7 @@ fn a_dimension_in_a_file_saved_without_the_flag_is_dragged() {
 #[test]
 fn a_dimension_of_the_same_points_lines_up_and_the_line_follows_the_pointer() {
     let plain = ViewInfo::default();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     let (mut s, first) = level_start(plain);
     linear_click(&mut s, plain, 100.0, 200.0);
     linear_click(&mut s, plain, 200.0, 200.0);
@@ -2839,7 +2996,7 @@ fn a_dimension_placed_after_a_command_lines_up_with_the_committed_document() {
 #[test]
 fn a_dimension_dragged_out_beside_another_lands_on_its_level() {
     let plain = ViewInfo::default();
-    let pt = vectorcraft_geom::Point::new;
+    let pt = craft_geom::Point::new;
     // The bottom edge dragged out to 2 points below the level of the first line, 130 points
     // above the edge: on the level.
     let (mut s, _) = level_start(plain);

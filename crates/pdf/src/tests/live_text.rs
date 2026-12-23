@@ -363,10 +363,29 @@ fn text_in_a_missing_font_stays_live_type() {
     }
 }
 
+/// Type in a font the file only names, whose family is installed without that style, shows in
+/// another style of the family, and a warning names the style. The style installed gives none.
+#[test]
+fn text_in_a_style_its_family_lacks_is_named_in_a_warning() {
+    let font = vectorcraft_text::test_fonts::named_copy(false, ("Pdfgap Sans", "Regular", "1.0", "PdfgapSans-Regular")).unwrap();
+    assert_eq!(vectorcraft_text::FontDb::global().add_font(font), 1);
+    let named = format!("{}: Pdfgap Sans Bold", vectorcraft_text::MISSING_STYLES_NOTE);
+    for (name, want) in [("PdfgapSans-Bold", vec![named]), ("PdfgapSans-Regular", vec![])] {
+        let font = format!("<< /Type /Font /Subtype /Type1 /BaseFont /{name} >>");
+        let bytes = super::actual_text::custom_pdf("(Hamburg) Tj", font.as_bytes(), "", &[]);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let t = texts(&r.document);
+        assert_eq!(t.iter().map(TextObject::plain_text).collect::<String>(), "Hamburg", "{name}");
+        assert_eq!(t[0].first_style().font_family, "Pdfgap Sans", "{name}");
+        let notes: Vec<&String> = r.warnings.iter().filter(|w| vectorcraft_text::UnavailableFonts::is_note(w)).collect();
+        assert_eq!(notes, want.iter().collect::<Vec<_>>(), "{name}");
+    }
+}
+
 #[test]
 fn a_single_upright_glyph_comes_in_as_vertical_type_and_takes_no_horizontal_glyphs() {
     use crate::import_text::{Look, Placement, TextLine, Upright};
-    use vectorcraft_geom::{Point, Vec2};
+    use craft_geom::{Point, Vec2};
     let look = Look {
         font: 1,
         family: "Source Sans 3".into(),
@@ -391,7 +410,7 @@ fn a_single_upright_glyph_comes_in_as_vertical_type_and_takes_no_horizontal_glyp
 #[test]
 fn letter_spaced_vertical_type_keeps_its_characters_together() {
     use crate::import_text::{Look, Placement, TextLine, Upright};
-    use vectorcraft_geom::{Point, Vec2};
+    use craft_geom::{Point, Vec2};
     let look = Look {
         font: 1,
         family: "Source Sans 3".into(),
@@ -442,7 +461,7 @@ fn a_tagged_span_inside_a_line_leaves_the_line_whole() {
 /// Advance of `text` in `font` at `size` (from the bundled Source Sans 3, as laid out).
 fn ink_width_of(_font: &Font, size: f32, text: &str) -> f32 {
     let style = vectorcraft_doc::CharStyle { font_family: "Source Sans 3".into(), size: f64::from(size), ..Default::default() };
-    ink_width(&TextObject::point(vectorcraft_geom::Point::ZERO, text, style)) as f32
+    ink_width(&TextObject::point(craft_geom::Point::ZERO, text, style)) as f32
 }
 
 /// Hebrew drawn by a PDF (in visual order, as VectorCraft's own export draws it) comes back as type
@@ -450,19 +469,16 @@ fn ink_width_of(_font: &Font, size: f32, text: &str) -> f32 {
 #[test]
 fn hebrew_comes_back_in_logical_order() {
     let db = vectorcraft_text::FontDb::global();
-    let Some(face) =
-        ["Arial", "Noto Sans Hebrew", "DejaVu Sans", "Liberation Sans"].into_iter().filter_map(|f| db.face(f, "Regular")).find(|f| f.covers('ש'))
-    else {
+    let Some(face) = super::hebrew_face() else {
+        eprintln!("SKIPPED: hebrew_comes_back_in_logical_order; no font covers Hebrew");
         return;
     };
     for text in ["שלום עולם", "שלום 123", "Hello שלום"] {
         let style = vectorcraft_doc::CharStyle { font_family: face.family.clone(), size: 24.0, ..Default::default() };
         let mut d = Document::new(300.0, 200.0);
         let l = d.layers[0].id;
-        let n = vectorcraft_doc::Node::new(
-            d.alloc_id(),
-            NodeKind::Text(Box::new(TextObject::point(vectorcraft_geom::Point::new(20.0, 60.0), text, style))),
-        );
+        let n =
+            vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(20.0, 60.0), text, style))));
         d.insert(Some(l), 0, n).unwrap();
         let settings: PdfSettings = serde_json::from_value(serde_json::json!({"advanced": {"outlineText": false}})).unwrap();
         let bytes = export_with_report(&d, &PdfOptions { settings, ..Default::default() }).unwrap().bytes;
@@ -473,7 +489,7 @@ fn hebrew_comes_back_in_logical_order() {
             let plain = t.plain_text();
             vectorcraft_text::layout(db, t).glyphs.iter().filter_map(|g| plain.get(g.byte..)?.chars().next()).collect()
         };
-        let original = TextObject::point(vectorcraft_geom::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
+        let original = TextObject::point(craft_geom::Point::ZERO, text, vectorcraft_doc::CharStyle::default());
         assert_eq!(shown(&t[0]), shown(&original), "{text}");
     }
 }
@@ -511,7 +527,8 @@ fn arabic_ligatures_keep_their_letters_in_order() {
         .filter_map(|f| db.face(f, "Regular"))
         .find(|f| f.covers('\u{0644}') && f.covers('\u{0627}') && ligates(f))
     else {
-        return; // No such font on this host.
+        eprintln!("SKIPPED: arabic_ligatures_keep_their_letters_in_order; no font draws lam-alef as one glyph");
+        return;
     };
     for text in ["لا", "بلال", "السلام عليكم", "لا إله إلا الله"] {
         assert_eq!(imported_texts(&face, text), [text], "in {}", face.family);

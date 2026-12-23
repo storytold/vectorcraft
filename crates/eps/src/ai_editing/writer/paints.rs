@@ -1,14 +1,15 @@
 //! Gradients and patterns: their definitions in the setup, gradient instances on paths and the
 //! pattern operators (see [`crate::ai_editing`] for the form).
 
-use std::collections::HashMap;
+use std::cell::OnceCell;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
+use craft_geom::{Affine, BezPath, Rect, Shape, Vec2};
 use vectorcraft_color::gradient::GradientGeom;
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
-use vectorcraft_doc::{AppearanceItem, FillLayer, PatternDef, StrokeLayer, TileType};
-use vectorcraft_geom::{Affine, BezPath, Rect, Shape, Vec2};
+use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeKind, PatternDef, StrokeLayer, SymbolBoxes, TileType};
 
 use super::{MAX_NEST, Writer, Xy};
 use crate::ai_ops::{self, average, unit};
@@ -39,12 +40,49 @@ pub(super) struct GradientDef {
     used: bool,
 }
 
-/// A pattern definition written: its name, its text (`%AI3_BeginPattern` to `%AI3_EndPattern`)
-/// and whether the art uses it.
+/// The longest name, in bytes, that a pattern definition is written under; a longer one is cut
+/// ([`written_name`]).
+pub(in crate::ai_editing) const MAX_NAME: usize = 31;
+
+/// A pattern definition written: the document's name for it, the name it is written under
+/// ([`written_name`]), its text (`%AI3_BeginPattern` to `%AI3_EndPattern`) and whether the art
+/// uses it.
 pub(super) struct PatternOut {
     name: String,
+    written: String,
     text: String,
     used: bool,
+}
+
+/// `name` cut to at most `max` bytes, at a character boundary.
+fn cut_name(name: &str, max: usize) -> &str {
+    let mut end = max.min(name.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    &name[..end]
+}
+
+/// The name a pattern definition named `name` is written under: `name` itself when it
+/// is no longer than [`MAX_NAME`] bytes, else its first bytes cut at a character boundary,
+/// numbered ` 2`, ` 3`, … within the limit while `taken` returns true for it.
+pub(in crate::ai_editing) fn written_name(name: &str, mut taken: impl FnMut(&str) -> bool) -> String {
+    if name.len() <= MAX_NAME {
+        return name.to_string();
+    }
+    let first = cut_name(name, MAX_NAME);
+    if !taken(first) {
+        return first.to_string();
+    }
+    let mut n: u64 = 2;
+    loop {
+        let suffix = format!(" {n}");
+        let candidate = format!("{}{suffix}", cut_name(name, MAX_NAME.saturating_sub(suffix.len())));
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
 }
 
 #[cfg(test)]
@@ -135,9 +173,21 @@ pub(super) struct PatternDefs {
     list: Vec<PatternOut>,
     /// Each definition's place in `list`, by its name (no two definitions share one).
     names: HashMap<String, usize>,
+    /// The names the definitions are written under (no two share one).
+    written: HashSet<String>,
 }
 
 impl PatternDefs {
+    /// Is `name` the name a definition is written under?
+    fn has_written(&self, name: &str) -> bool {
+        self.written.contains(name)
+    }
+
+    /// The name pattern `name`'s definition is written under.
+    fn written_name(&self, name: &str) -> Option<&str> {
+        self.find(name).and_then(|i| self.list.get(i)).map(|p| p.written.as_str())
+    }
+
     /// The place of pattern `name`'s definition.
     fn find(&self, name: &str) -> Option<usize> {
         #[cfg(test)]
@@ -150,6 +200,7 @@ impl PatternDefs {
     /// Add `p`, whose name no definition has.
     fn push(&mut self, p: PatternOut) {
         self.names.insert(p.name.clone(), self.list.len());
+        self.written.insert(p.written.clone());
         self.list.push(p);
     }
 }
@@ -162,7 +213,7 @@ pub(in crate::ai_editing) const SPREAD: &str = "gradients that repeat or reflect
 /// than the `.ai` reader reads; a conic is written linear, [`CONIC`], and a diamond radial,
 /// [`DIAMOND`])?
 fn writable_gradient(g: &Gradient) -> bool {
-    g.kind != GradientKind::Freeform && !g.stops.is_empty() && g.stops.len() <= crate::import::MAX_GRADIENT_STOPS
+    !matches!(g.kind, GradientKind::Freeform | GradientKind::Contour) && !g.stops.is_empty() && g.stops.len() <= crate::import::MAX_GRADIENT_STOPS
 }
 
 /// `g` as the data holds its colors: one mixed by the Perceptual method or around the hue wheel
@@ -236,7 +287,7 @@ impl Writer<'_> {
     /// The name of the definition of `g`: the swatch `swatch` names when it is a gradient swatch
     /// of the same gradient, else a definition of the same gradient that no swatch names, else a
     /// new one ([`free_gradient_name`]: `Gradient`, numbered when taken by another definition, a
-    /// swatch or a pattern).
+    /// swatch, a pattern or the name a pattern definition is written under).
     fn define_gradient(&mut self, g: &Gradient, swatch: Option<&str>) -> String {
         let used = !self.in_palette;
         let found = self.gradients.find(g, swatch);
@@ -244,9 +295,10 @@ impl Writer<'_> {
             d.used |= used;
             return d.name.clone();
         }
-        let (doc, gradients) = (self.doc, &self.gradients);
-        let name =
-            free_gradient_name(&mut self.next_gradient, |name| gradients.has_name(name) || doc.swatch(name).is_some() || doc.pattern(name).is_some());
+        let (doc, gradients, patterns) = (self.doc, &self.gradients, &self.patterns);
+        let name = free_gradient_name(&mut self.next_gradient, |name| {
+            gradients.has_name(name) || patterns.has_written(name) || doc.swatch(name).is_some() || doc.pattern(name).is_some()
+        });
         self.gradients.push(GradientDef { name: name.clone(), gradient: g.clone(), swatch: false, used });
         name
     }
@@ -300,6 +352,10 @@ impl Writer<'_> {
         }
         let finite = [geom.start.x, geom.start.y, geom.end.x, geom.end.y, geom.aspect].iter().all(|v| v.is_finite());
         let radial = written_radial(g.gradient.kind);
+        if g.gradient.kind == GradientKind::Contour {
+            self.warn("editable contour gradients are replaced with a flat color");
+            return Paint::solid(average(&g.gradient));
+        }
         if g.gradient.kind == GradientKind::Freeform {
             self.warn(GRADIENTS);
             return Paint::solid(average(&g.gradient));
@@ -589,12 +645,20 @@ impl Writer<'_> {
         if self.patterns.find(name).is_some() {
             return true;
         }
-        self.doc.pattern(name).is_some_and(tile_holds_art)
+        let mut checked = self.pattern_tiles_fit.borrow_mut();
+        let tiles = checked.entry(std::ptr::from_ref(self.doc)).or_default();
+        if let Some(&fits) = tiles.get(name) {
+            return fits;
+        }
+        let fits = self.doc.pattern(name).is_some_and(|def| tile_holds_art(def, self.doc));
+        tiles.insert(name.to_string(), fits);
+        fits
     }
 
-    /// Write pattern `name`'s definition, once: `%AI3_BeginPattern: (name)`, `(name) llx lly urx
-    /// ury` (the tile, y up), the tile's box (an unpainted path whose dictionary marks it,
-    /// `AIPattern_Editor_Backing_Tile_Rect`) and the art on `%_` lines, `E`, `%AI3_EndPattern`.
+    /// Write pattern `name`'s definition, once, under its written name ([`written_name`]):
+    /// `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury` (the tile, y up), the tile's box (an
+    /// unpainted path whose dictionary marks it, `AIPattern_Editor_Backing_Tile_Rect`) and the art
+    /// on `%_` lines, `E`, `%AI3_EndPattern`.
     /// False when it can't be ([`Self::pattern_writable`]), or when its box and art don't all fit
     /// within the object limit ([`Self::take_objects`]).
     fn define_pattern(&mut self, name: &str) -> bool {
@@ -608,7 +672,7 @@ impl Writer<'_> {
         }
         let doc = self.doc;
         // The tile's box is an object of the definition ([`Self::take_objects`]).
-        let (before, bound) = (self.charges(), self.bound.len());
+        let (before, bound, assets) = (self.charges(), self.bound.len(), self.asset_order.len());
         let Some(def) = doc.pattern(name) else { return false };
         // A pattern is a separate global resource, even when first discovered in symbol art.
         // Charge its objects outside the symbol-art budget and isolate parent dictionaries.
@@ -636,7 +700,7 @@ impl Writer<'_> {
         // The tile's box first, unpainted and marked as the box: the tile is that box.
         self.state(false, false);
         self.line("0 XR");
-        if let Some(sp) = vectorcraft_geom::shapes::rectangle(def.tile).subpaths.first() {
+        if let Some(sp) = craft_geom::shapes::rectangle(def.tile).subpaths.first() {
             crate::ai_ops::subpath(&mut self.body, self.to_art, sp);
         }
         self.line("n\n%_/ArtDictionary :\n%_1 /Bool (AIPattern_Editor_Backing_Tile_Rect) ,\n%_;\n%_");
@@ -666,25 +730,30 @@ impl Writer<'_> {
         if self.left_out_since(before) {
             self.give_back(before, &art);
             self.bound.truncate(bound);
+            self.assets_back(assets);
             return false;
         }
         self.keep_since(before);
         let tile = Affine::FLIP_Y.transform_rect_bbox(def.tile);
-        let quoted = ps::bytes(name.as_bytes());
+        // A long name is cut, and numbered when another pattern, a swatch or a gradient definition
+        // has the cut name; a name the document gives another pattern stays that pattern's.
+        let (patterns, gradients) = (&self.patterns, &self.gradients);
+        let written = written_name(name, |w| patterns.has_written(w) || gradients.has_name(w) || doc.pattern(w).is_some() || doc.swatch(w).is_some());
+        let quoted = ps::bytes(written.as_bytes());
         let mut text = format!("%AI3_BeginPattern: {quoted}\n{quoted} ");
         ps::push_nums(&mut text, &[tile.x0, tile.y0, tile.x1, tile.y1]);
         text.pop();
         text.push('\n');
         super::hide(&art, &mut text);
         text.push_str("E\n%AI3_EndPattern\n");
-        self.patterns.push(PatternOut { name: name.to_string(), text, used });
+        self.patterns.push(PatternOut { name: name.to_string(), written, text, used });
         true
     }
 
     /// Set the fill (or with `stroke`, the stroke) to pattern `name` placed by `xf` (the pattern's
-    /// space → the document): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke), the
-    /// matrix taking the pattern's space (y up, the tile's lower left corner its origin) to the
-    /// art's. A pattern that can't be defined paints mid gray.
+    /// space → the document): `(name) 0 0 1 1 0 0 0 0 0 [matrix] p` (`P` for the stroke; the name
+    /// its definition is written under), the matrix taking the pattern's space (y up, the tile's
+    /// lower left corner its origin) to the art's. A pattern that can't be defined paints mid gray.
     pub(super) fn pattern_paint(&mut self, name: &str, xf: Affine, stroke: bool) {
         let height = self.doc.pattern(name).map(|d| d.tile.height());
         let Some(h) = height.filter(|_| self.define_pattern(name)) else {
@@ -702,8 +771,8 @@ impl Writer<'_> {
         // Indirect pattern paint (for example in brush art) also prevents a live symbol
         // instance: the canvas keeps its pattern phase fixed when placing that instance.
         self.wrote_pattern = true;
-        let _ =
-            writeln!(self.body, "{} 0 0 1 1 0 0 0 0 0 {} {}", ps::bytes(name.as_bytes()), super::images::matrix(m), if stroke { 'P' } else { 'p' });
+        let written = ps::bytes(self.patterns.written_name(name).unwrap_or(name).as_bytes());
+        let _ = writeln!(self.body, "{written} 0 0 1 1 0 0 0 0 0 {} {}", super::images::matrix(m), if stroke { 'P' } else { 'p' });
     }
 
     /// The definitions, in the setup before the palette: the gradients the art uses (`n Bn`, then
@@ -771,7 +840,8 @@ impl Writer<'_> {
                 if *xf != Affine::IDENTITY {
                     self.warn(SWATCH_PLACEMENT);
                 }
-                let _ = writeln!(s, "{} 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p", ps::bytes(pattern.as_bytes()));
+                let written = ps::bytes(self.patterns.written_name(pattern).unwrap_or(pattern).as_bytes());
+                let _ = writeln!(s, "{written} 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p");
                 true
             }
             _ => false,
@@ -847,17 +917,108 @@ fn placement(geom: &GradientGeom, radial: bool, path: &BezPath, canvas: Affine) 
     Placement { bg, transform: m, focal }
 }
 
-/// Do `def`'s tiles make a grid, with its art (something) within the tile? Art past the tile would
-/// be cut off at the tile's edge.
-fn tile_holds_art(def: &PatternDef) -> bool {
+/// The most objects of symbol and brush art, including opacity mask art, placed to see whether a pattern's art is within its tile.
+const MAX_TILE_CHECKS: u64 = 20_000;
+
+/// Do `def`'s tiles make a grid, with its art (something) within the tile, symbol instances and
+/// brushed strokes measured by the art of `doc` they show? Art past the tile would be cut off at
+/// the tile's edge. False too for a tile whose instances and brushed strokes together place more
+/// than [`MAX_TILE_CHECKS`] objects.
+fn tile_holds_art(def: &PatternDef, doc: &Document) -> bool {
     let t = def.tile;
     let tile_ok = [t.x0, t.y0, t.x1, t.y1].iter().all(|v| v.is_finite()) && t.width() > 0.0 && t.height() > 0.0;
-    tile_ok
-        && def.tile_type == TileType::Grid
-        && def.art_bounds().is_some_and(|b| {
-            let room = t.inflate(1e-6, 1e-6);
-            b.x0 >= room.x0 && b.y0 >= room.y0 && b.x1 <= room.x1 && b.y1 <= room.y1
-        })
+    if !tile_ok || def.tile_type != TileType::Grid {
+        return false;
+    }
+    let symbols = doc.symbol_boxes();
+    let symbol_brushes = doc.symbol_boxes().with_brush_art();
+    let check = TileCheck { doc, symbols: &symbols, symbol_brushes: &symbol_brushes, room: t.inflate(1e-6, 1e-6), brushes: OnceCell::new() };
+    let mut left = MAX_TILE_CHECKS;
+    def.art.iter().any(|n| n.visual_bounds_with(&symbols).is_some()) && def.art.iter().all(|n| check.holds(n, &mut left, 0))
+}
+
+/// What [`tile_holds_art`] measures a pattern's art with: the document, its symbols' boxes with
+/// and without brush art, and the tile, with the brush library read on demand.
+struct TileCheck<'a, 'b> {
+    doc: &'a Document,
+    symbols: &'b SymbolBoxes<'a>,
+    symbol_brushes: &'b SymbolBoxes<'a>,
+    room: Rect,
+    brushes: OnceCell<Vec<vectorcraft_brush::Brush>>,
+}
+
+impl TileCheck<'_, '_> {
+    /// Is what `n` draws within the tile, including hidden objects when shown? `left` is how many
+    /// more objects of symbol and brush art may be placed, and `nest` how many symbols and brushes
+    /// `n` is in. Live art other than symbol instances, and a group with brushed strokes of its own,
+    /// count as reaching as far as their brush art can ([`vectorcraft_brush::reach_within`]).
+    /// Live art also accounts for brush art in nested symbols and is rejected if a stroke
+    /// override could add paint beyond the measured bounds.
+    fn holds(&self, n: &Node, left: &mut u64, nest: u32) -> bool {
+        let Some(b) = n.visual_bounds_with(self.symbols) else { return true };
+        let fits = |o: f64| b.x0 - o >= self.room.x0 && b.y0 - o >= self.room.y0 && b.x1 + o <= self.room.x1 && b.y1 + o <= self.room.y1;
+        match &n.kind {
+            NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
+                // The clip keeps the other members within the clipping path.
+                let drawn = if *clip { children.get(..1).unwrap_or_default() } else { &children[..] };
+                fits(vectorcraft_brush::reach(n)) && drawn.iter().filter(|c| !c.is_guide()).all(|c| self.holds(c, left, nest))
+            }
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol) else { return fits(0.0) };
+                let mut take = |count: u64| left.checked_sub(count).map(|rest| *left = rest).is_some();
+                if !fits(0.0) || nest >= MAX_NEST || !take(sym.art.count_with_masks() as u64) {
+                    return false;
+                }
+                let shown = vectorcraft_brush::instance_art(&sym.art, n);
+                let placed = self.doc.place_symbol_art_reserving(symbol, &shown, *xf, &mut take);
+                placed.is_some_and(|art| self.holds(&art, left, nest + 1))
+            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+                if !fits(0.0) {
+                    return false;
+                }
+                let mut strokes = n.appearance.painted_strokes().filter_map(|st| Some((st, st.brush.as_deref()?))).peekable();
+                if nest >= MAX_NEST || strokes.peek().is_none() {
+                    return true;
+                }
+                let Some(bp) = vectorcraft_brush::node_bezpath(n) else { return true };
+                let brushes = self.brushes.get_or_init(|| vectorcraft_brush::library(self.doc));
+                strokes.all(|(st, name)| {
+                    let Some(brush) = brushes.iter().find(|b| b.name == name) else { return true };
+                    let pieces = vectorcraft_brush::stroke_pieces(self.doc, brush, &bp, st);
+                    let Some(rest) = left.checked_sub(pieces.iter().map(|p| p.count_with_masks() as u64).sum()) else { return false };
+                    *left = rest;
+                    pieces.iter().all(|p| self.holds(p, left, nest + 1))
+                })
+            }
+            _ => {
+                if !fits(vectorcraft_brush::reach_within(n)) || !n.visual_bounds_with(self.symbol_brushes).is_some_and(|b| self.room.contains_rect(b))
+                {
+                    return false;
+                }
+                // Symbol brush padding measures definition strokes; overrides can paint additional
+                // strokes. Reject those conservatively, including overrides inside definitions.
+                let mut pending = vec![n];
+                let mut seen = HashSet::new();
+                while let Some(part) = pending.pop() {
+                    if let NodeKind::SymbolInstance { symbol, .. } = &part.kind {
+                        if part.extras().symbol_overrides.iter().any(|o| o.stroke.as_ref().is_some_and(|p| !p.is_none())) {
+                            return false;
+                        }
+                        if seen.insert(symbol)
+                            && let Some(sym) = self.doc.symbols.iter().find(|s| &s.name == symbol)
+                        {
+                            pending.push(&sym.art);
+                        }
+                    }
+                    if let Some(children) = part.children() {
+                        pending.extend(children.iter().map(|c| c.as_ref()));
+                    }
+                }
+                true
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -945,7 +1106,7 @@ mod tests {
         let mut defs = PatternDefs::default();
         assert_eq!(defs.find("Dots"), None);
         for name in ["Dots", "Checks"] {
-            defs.push(PatternOut { name: name.into(), text: String::new(), used: false });
+            defs.push(PatternOut { name: name.into(), written: name.into(), text: String::new(), used: false });
         }
         assert_eq!((defs.find("Dots"), defs.find("Checks"), defs.find("Stripes")), (Some(0), Some(1), None));
     }

@@ -7,14 +7,16 @@
 //! object is written as its drawn look alone. Style texts are kept parsed for the save, up to a
 //! limit ([`Parsed`]).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
+use craft_geom::bez::subpaths;
+use craft_geom::{BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer};
-use vectorcraft_geom::{BezPath, FillRule, Rect, Shape};
 
 use super::{Writer, Xy, blend_code, compound_path, hide};
 use crate::ai_ops;
@@ -47,7 +49,7 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// The objects of `doc`'s layers and of their opacity masks' art that may be written with an art
 /// style ([`Writer::styled_object`]), by id (a mask's art root shown, as [`Writer::mask`] writes
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
-/// style or (paths and compound paths) with a brush on a stroke, and images with one Warp
+/// style or (paths and compound paths) with a solid paint stack or a brush on a stroke, and images with one Warp
 /// ([`warped_image`]), without Opacity & Mask Define
 /// Knockout Shape (the reader takes an object's transparency
 /// from its look, which doesn't carry it). A group's members are paths, compound paths or such
@@ -112,7 +114,7 @@ fn bakes_members(n: &Node) -> bool {
 /// Whether `n` may be written with an art style ([`styled_objects`]).
 fn candidate(n: &Node) -> bool {
     let brushed = brushed(n) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let styled = !n.appearance.effects.is_empty() || n.extras().graphic_style.is_some() || brushed;
+    let styled = !n.appearance.effects.is_empty() || n.extras().graphic_style.is_some() || brushed || solid_paint_stack(n);
     if !styled || n.knockout_shape {
         return false;
     }
@@ -141,8 +143,27 @@ fn brushed(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none()))
 }
 
+/// Multiple solid fills or strokes on one outline can be written as an editable art style.
+fn solid_paint_stack(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !n.appearance.effects.is_empty() {
+        return false;
+    }
+    let (mut fills, mut strokes) = (0, 0);
+    for item in n.appearance.items.iter().filter(|i| !i.paint().is_none()) {
+        if !matches!(item.paint(), Paint::Solid { .. }) || item.opacity() < 1.0 || item.blend() != BlendMode::Normal || !item.effects().is_empty() {
+            return false;
+        }
+        match item {
+            AppearanceItem::Fill(_) => fills += 1,
+            AppearanceItem::Stroke(stroke) if stroke.brush.is_none() => strokes += 1,
+            AppearanceItem::Stroke(_) => return false,
+        }
+    }
+    fills > 1 || strokes > 1
+}
+
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
-fn has_points(path: &vectorcraft_geom::PathData) -> bool {
+fn has_points(path: &craft_geom::PathData) -> bool {
     path.subpaths.iter().any(|sp| !sp.anchors.is_empty())
 }
 
@@ -399,14 +420,36 @@ impl Writer<'_> {
 
     /// A stroke's basic filter: a color, its line style, and its width profile as the arrays
     /// `BSVariableWidthTValuesArray`, `BSLeftWidthsArray` and `BSRightWidthsArray`; a stroke with a
-    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint.
-    fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool) -> Option<()> {
+    /// brush, the brush's filter ([`Self::brush_filter`]). `None` for other paint or a shifted
+    /// profile that cannot be expressed in path coordinates.
+    fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
             return self.brush_filter(s, st, visible);
         }
         if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
             return None;
         }
+        let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {
+            None => None,
+            Some(p) => {
+                let ps = st.profile_start_norm();
+                if ps == 0.0 {
+                    Some(Cow::Borrowed(p))
+                } else {
+                    match closed {
+                        Some(true) => {
+                            let shifted = p.shifted_by(ps);
+                            if shifted.points.len() > 1024 {
+                                return None;
+                            }
+                            Some(Cow::Owned(shifted))
+                        }
+                        Some(false) => Some(Cow::Borrowed(p)),
+                        None => return None,
+                    }
+                }
+            }
+        };
         let ops = self.color_ops(&st.paint, true);
         basic(s, "Stroke Style Filter", false, visible);
         s.push_str("2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n");
@@ -414,12 +457,18 @@ impl Writer<'_> {
         s.push_str("0 1 0 0 0 Xy\n");
         ai_ops::line_style(s, st);
         s.push_str("0 XR\n1 0 Xd\n/Def ; \n (StrokeStyle) ,\n");
-        if let Some(p) = &st.profile {
+        if let Some(p) = &rotated {
+            // Written in full: ends are told apart from a smooth seam by whether they have the width
+            // of the curve through the other points, and rounding could take them on or off it.
             let array = |s: &mut String, key: &str, values: &mut dyn Iterator<Item = f64>| {
                 s.push_str("/Array :");
                 for v in values {
                     s.push(' ');
-                    ps::push_num(s, v);
+                    if v.is_finite() {
+                        let _ = write!(s, "{v}");
+                    } else {
+                        ps::push_num(s, v);
+                    }
                     s.push_str(" /Real ,");
                 }
                 let _ = writeln!(s, " ; {} ,", ps::bytes(key.as_bytes()));
@@ -451,7 +500,7 @@ impl Writer<'_> {
         let visible = item.visible() || !plain;
         match item {
             AppearanceItem::Fill(f) => self.fill_filter(&mut basic_text, f, visible, on)?,
-            AppearanceItem::Stroke(st) => self.stroke_filter(&mut basic_text, st, visible)?,
+            AppearanceItem::Stroke(st) => self.stroke_filter(&mut basic_text, st, visible, on.and_then(|(bp, _)| bezpath_closure(bp)))?,
         }
         if plain {
             s.push_str(&basic_text);
@@ -789,7 +838,8 @@ impl Writer<'_> {
             return Some(name.clone());
         }
         let brushed = brushed(orig);
-        if (orig.appearance.effects.is_empty() && !brushed) || !(own_style_holds(&orig.appearance) || warped_image(orig)) {
+        if (orig.appearance.effects.is_empty() && !brushed && !solid_paint_stack(orig)) || !(own_style_holds(&orig.appearance) || warped_image(orig))
+        {
             return None;
         }
         let graded = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
@@ -917,7 +967,7 @@ impl Writer<'_> {
             // The reader checks the object only when it is an image, not its gray outline.
             NodeKind::Image(im) => {
                 let was = std::mem::replace(&mut self.styled_copy, on_layers);
-                if self.image(&self.doc.shown_image(orig, im), xy) {
+                if self.image(orig, &self.doc.shown_image(orig, im), xy) {
                     self.checks_left = self.checks_left.saturating_sub(1);
                 }
                 self.styled_copy = was;
@@ -942,7 +992,7 @@ impl Writer<'_> {
 
     /// A styled path's or compound path's points: painted with nothing, or with its gradient fill
     /// (which its style's gradient fill is), placed on `fit` (the outline's bounds when `None`).
-    fn styled_outline(&mut self, orig: &Node, path: &vectorcraft_geom::PathData, rule: vectorcraft_geom::FillRule, fit: Option<Rect>, xy: Xy) {
+    fn styled_outline(&mut self, orig: &Node, path: &craft_geom::PathData, rule: craft_geom::FillRule, fit: Option<Rect>, xy: Xy) {
         let bounds = fit.unwrap_or_else(|| path.to_bezpath().bounding_box());
         let gradient = orig.appearance.items.iter().find_map(|i| match i {
             AppearanceItem::Fill(f) if matches!(f.paint, Paint::Gradient(_)) => Some(f),
@@ -1037,7 +1087,7 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object, filled by the non-zero rule when the style fills it,
+/// path with a style it reads on any object or a solid paint stack, filled by the non-zero rule when the style fills it,
 /// or a group with no fills or strokes of its own, with effects that move the outline only where the
 /// reader reads them ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a
 /// style of one Warp? The reader takes such an image's Warp where it draws as its drawn look.
@@ -1049,7 +1099,7 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let group = matches!(n.kind, NodeKind::Group { .. });
     let image = matches!(n.kind, NodeKind::Image(_));
     if (image && !(read.image_warp && warped_image(n)))
-        || (!image && !read.simple)
+        || (!image && !(read.simple || read.stacked && solid_paint_stack(n)))
         || (group && !read.appearance.items.is_empty())
         || (!group && read.pathfinder)
         || !crate::import::parsed_moves_with(st, n)
@@ -1064,7 +1114,84 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
         // A path's contents are nothing: the reader keeps the object's own.
         read.appearance.contents_index = n.appearance.contents_index;
     }
-    same_appearance(&read.appearance, &n.appearance)
+    let expected = appearance_in_path_coords(&n.appearance, node_closure(n));
+    same_appearance(&read.appearance, &expected)
+}
+
+/// Whether every subpath of `bp` is closed (`Some(true)`), every subpath is open (`Some(false)`),
+/// or the path is empty or mixes open and closed subpaths (`None`).
+fn bezpath_closure(bp: &BezPath) -> Option<bool> {
+    let subs = subpaths(bp);
+    if subs.is_empty() {
+        return None;
+    }
+    let first = subs[0].1;
+    subs.iter().all(|&(_, closed)| closed == first).then_some(first)
+}
+
+/// Uniform closure of path/compound node `n`: `Some(true)` when all subpaths are closed,
+/// `Some(false)` when all are open, `None` when empty, mixed, or not a path/compound.
+fn node_closure(n: &Node) -> Option<bool> {
+    let mut saw = false;
+    let mut all_closed = true;
+    let mut any_closed = false;
+    let mut visit = |path: &craft_geom::PathData| {
+        for sp in &path.subpaths {
+            saw = true;
+            any_closed |= sp.closed;
+            all_closed &= sp.closed;
+        }
+    };
+    match &n.kind {
+        NodeKind::Path { path, .. } => visit(path),
+        NodeKind::Compound { children, .. } => {
+            for c in children {
+                if let NodeKind::Path { path, .. } = &c.kind {
+                    visit(path);
+                }
+            }
+        }
+        _ => return None,
+    }
+    if !saw {
+        None
+    } else if all_closed {
+        Some(true)
+    } else if !any_closed {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Appearance with closed strokes' `profile_start` rotated into path coordinates (and open
+/// strokes' ignored `profile_start` zeroed) to match `.ai` style read-back.
+fn appearance_in_path_coords(ap: &Appearance, closed: Option<bool>) -> Cow<'_, Appearance> {
+    let needs = ap.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.profile_start_norm() > 0.0));
+    if !needs {
+        return Cow::Borrowed(ap);
+    }
+    let mut out = ap.clone();
+    for item in &mut out.items {
+        if let AppearanceItem::Stroke(st) = item {
+            let ps = st.profile_start_norm();
+            if ps > 0.0 {
+                match closed {
+                    Some(true) => {
+                        if let Some(p) = &st.profile {
+                            st.profile = Some(p.shifted_by(ps));
+                            st.profile_start = 0.0;
+                        }
+                    }
+                    Some(false) => {
+                        st.profile_start = 0.0;
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+    Cow::Owned(out)
 }
 
 /// Do appearances `a` and `b` draw the same, as the reader reads one written from the other: the

@@ -1,11 +1,11 @@
 //! The Quick Pen toolbar: it shows while the Quick Pen tool is active, its buttons set the tool's
-//! action and flip the last sharp-corner arc, it follows the drawing beside the path's last point,
+//! action and flip arcs, it follows the drawing beside the path's last point,
 //! and its More Options menu's commands hide it, pin it and reset its place.
 
+use craft_geom::{Point, SubPath};
 use egui::{Event, PointerButton, Pos2, Rect, Vec2, vec2};
 use serde_json::json;
 use vectorcraft_doc::NodeKind;
-use vectorcraft_geom::{Point, SubPath};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use super::taskbar::{Rig, on_canvas};
@@ -74,8 +74,8 @@ fn escape(rig: &Rig) {
     app.session.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
 }
 
-/// The toolbar shows only with the Quick Pen tool, at the bottom center of the canvas while no path
-/// is being drawn; its action buttons set the tool's action without drawing on the canvas under
+/// The toolbar shows only with the Quick Pen tool, at the bottom center of the canvas above the
+/// horizontal scroll bar while no path is being drawn; its action buttons set the tool's action without drawing on the canvas under
 /// them; Window › Quick Pen Toolbar hides and shows it.
 #[test]
 fn the_toolbar_shows_with_the_tool_and_its_buttons_set_the_action() {
@@ -88,6 +88,8 @@ fn the_toolbar_shows_with_the_tool_and_its_buttons_set_the_action() {
         let flip = rig.target("Flip Arc").unwrap();
         assert!(rig.fx.tree().is_disabled_key(flip.node), "Flip Arc waits for an arc");
         assert!(rests(rig, r), "{r:?} rests at the bottom center of the canvas");
+        let horizontal = rig.target("Horizontal scroll bar").expect("the horizontal scroll bar shows").rect;
+        assert!(r.bottom() <= horizontal.top(), "{r:?} reaches over the horizontal scroll bar {horizontal:?}");
 
         let action = |rig: &Rig| rig.app().session.tool_options()["action"].clone();
         rig.click("Sharp Corner Arc");
@@ -218,6 +220,35 @@ fn the_toolbar_follows_the_drawing_and_flips_the_last_arc() {
     });
 }
 
+/// The toolbar can flip the first Continuous Arc before placement, and reports the chosen preview side.
+#[test]
+fn the_toolbar_reports_the_preview_side_and_disables_tangent_flips() {
+    use craft::behavior::Mixed;
+    let mut app = app();
+    on_canvas(&mut app, |rig| {
+        rig.click("Continuous Arc");
+        click_doc(rig, 100.0, 150.0);
+        let flip = rig.target("Flip Arc").unwrap();
+        assert!(!rig.fx.tree().is_disabled_key(flip.node));
+        assert_eq!(rig.fx.tree().toggled_of(flip.node), Some(Mixed::Same(false)));
+        rig.click("Flip Arc");
+        let flip = rig.target("Flip Arc").unwrap();
+        assert_eq!(rig.fx.tree().toggled_of(flip.node), Some(Mixed::Same(true)));
+        click_doc(rig, 200.0, 150.0);
+        assert!(paths(&rig.app())[0].anchors[1].p.y > 150.0);
+        rig.click("Flip Arc");
+        let flip = rig.target("Flip Arc").unwrap();
+        assert_eq!(rig.fx.tree().toggled_of(flip.node), Some(Mixed::Same(false)), "the state follows the placed arc too");
+        assert!(paths(&rig.app())[0].anchors[1].p.y < 150.0);
+        let mut app = rig.app();
+        let view = app.view_info();
+        app.session.pointer(&PointerEvent::new(PointerKind::Move, 250.0, 190.0), view).unwrap();
+        drop(app);
+        let flip = rig.target("Flip Arc").unwrap();
+        assert!(rig.fx.tree().is_disabled_key(flip.node), "the next arc has to follow the incoming tangent");
+    });
+}
+
 /// Near the bottom of the canvas, a path heading down gets its toolbar above its end, not over it; near
 /// the top, one heading up gets it below.
 #[test]
@@ -330,4 +361,48 @@ fn more_options_rows_read_as_their_commands() {
         rig.click(pin);
         assert!(rig.app().ui.quick_pen_bar_place.place.pinned, "Pin Toolbar Position pins the toolbar");
     });
+}
+
+/// Remote flips report no change during a length drag and work again after release.
+#[test]
+fn flip_arc_reports_no_change_during_a_length_drag() {
+    let mut app = app();
+    app.run("tool.setOption", json!({"key": "action", "value": "sharpArc"})).unwrap();
+    let v = app.view_info();
+    for (kind, x, y) in [
+        (PointerKind::Down, 100.0, 150.0),
+        (PointerKind::Up, 100.0, 150.0),
+        (PointerKind::Down, 200.0, 150.0),
+        (PointerKind::Up, 200.0, 150.0),
+        (PointerKind::Down, 200.0, 170.0),
+        (PointerKind::Drag, 180.0, 200.0),
+    ] {
+        app.session.pointer(&PointerEvent::new(kind, x, y), v).unwrap();
+    }
+    let before = paths(&app);
+    let undo = app.session.active().unwrap().history.undo.len();
+    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(false));
+    assert_eq!(paths(&app), before);
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
+    app.session.pointer(&PointerEvent::new(PointerKind::Up, 180.0, 200.0), v).unwrap();
+    let released = paths(&app);
+    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(true));
+    assert_ne!(paths(&app), released);
+}
+
+/// A rejected remote flip reports false and leaves its geometry and toggle untouched.
+#[test]
+fn flip_arc_reports_rejected_geometry() {
+    let mut app = app();
+    app.run("tool.setOption", json!({"key": "action", "value": "continuousArc"})).unwrap();
+    let v = app.view_info();
+    for (kind, x) in [(PointerKind::Down, 100.0), (PointerKind::Up, 100.0), (PointerKind::Down, 500.0), (PointerKind::Up, 500.0)] {
+        app.session.pointer(&PointerEvent::new(kind, x, 3_999_900.0), v).unwrap();
+    }
+    let before = paths(&app);
+    let undo = app.session.active().unwrap().history.undo.len();
+    assert_eq!(app.run("tool.quickPen.flipArc", json!({})).unwrap(), json!(false));
+    assert_eq!(paths(&app), before);
+    assert_eq!(app.session.tool_key_toggle_state(ToolKey::Letter('c'), v), Some(false));
+    assert_eq!(app.session.active().unwrap().history.undo.len(), undo);
 }

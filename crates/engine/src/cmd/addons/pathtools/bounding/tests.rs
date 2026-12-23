@@ -3,9 +3,9 @@
 //! shapes of no size, clip groups and clipping sublayers, paths of compound paths, huge curves and
 //! small loops, and the errors that leave the document as it was.
 
+use craft_geom::{CubicBez, Point, Rect, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{LiveShape, Node, NodeId, NodeKind};
-use vectorcraft_geom::{CubicBez, Point, Rect, Vec2, shapes};
 
 use super::{CIRCLE, COMPACT_AT, Gathered, RECTANGLE, Splits};
 use crate::Session;
@@ -235,7 +235,7 @@ fn the_circle_holds_huge_curves() {
         let mut farthest: f64 = 0.0;
         for seg in path.segments() {
             for i in 0..=4000 {
-                let p = vectorcraft_geom::ParamCurve::eval(&seg, f64::from(i) / 4000.0);
+                let p = craft_geom::ParamCurve::eval(&seg, f64::from(i) / 4000.0);
                 farthest = farthest.max(p.distance(center));
             }
         }
@@ -262,6 +262,35 @@ fn clip_groups_count_by_their_clipping_paths() {
     let id = id_of(&s.execute(RECTANGLE, &json!({})).unwrap());
     assert_eq!(s.doc().unwrap().doc.parent_of(id), Some(layer));
     assert!(rect_near(bounds(&s, id), Rect::new(10.0, 10.0, 60.0, 60.0), 1e-6));
+}
+
+/// The circle around a clip group whose clipping path is a group leaves out the members that do not
+/// clip, a symbol instance and a hidden path. When the group clips to where its members overlap, the
+/// circle holds the box of the overlap.
+#[test]
+fn a_clip_group_counts_by_the_members_of_its_clipping_path_that_clip() {
+    use std::sync::Arc;
+    let square = |id: u64, r: Rect| Node::path(NodeId(id), shapes::rectangle(r), Default::default());
+    let art = Arc::new(square(1, Rect::new(0.0, 0.0, 300.0, 300.0)));
+    let shape = Arc::new(square(2, Rect::new(20.0, 20.0, 30.0, 30.0)));
+    let xf = craft_geom::Affine::translate((200.0, 200.0));
+    let instance = Arc::new(Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Dot".into(), xf }));
+    let mut hidden = square(4, Rect::new(200.0, 0.0, 210.0, 10.0));
+    hidden.visible = false;
+    let hidden = Arc::new(hidden);
+    let left = Arc::new(square(5, Rect::new(0.0, 20.0, 30.0, 30.0)));
+    let right = Arc::new(square(6, Rect::new(20.0, 20.0, 60.0, 30.0)));
+    let s = session();
+    let symbols = s.doc().unwrap().doc.symbol_boxes();
+    for (overlap, members) in [(false, vec![shape, instance, hidden.clone()]), (true, vec![left, right, hidden])] {
+        let mut mask = Node::group(NodeId(7), members);
+        mask.extras_mut().clip_intersect = overlap;
+        let clip = Node::new(NodeId(8), NodeKind::Group { children: vec![Arc::new(mask), art.clone()], clip: true });
+        let mut g = Gathered::new();
+        super::outline_points(&clip, &symbols, &mut g, 0);
+        let (center, r) = shapes::enclosing_circle(&g.points).unwrap();
+        assert!(center.distance(Point::new(25.0, 25.0)) < 1e-3 && (r - 5.0 * 2f64.sqrt()).abs() < 1e-3, "overlap: {overlap}: {center:?} {r}");
+    }
 }
 
 /// A sublayer that clips its contents counts by its clipping path, and the hidden objects of a
@@ -361,14 +390,14 @@ fn a_curve_past_the_halvings_counts_by_its_hull_inside_its_bounding_box() {
     // With nothing left, `curve_points` takes no halving, so `none` stays as it is.
     let mut none = Splits { any: 0, early: 0 };
     let c = CubicBez::new((0.0, 0.0), (20.0, 400.0), (380.0, 500.0), (400.0, 0.0));
-    let b = vectorcraft_geom::kurbo::ParamCurveExtrema::bounding_box(&c);
+    let b = craft_geom::kurbo::ParamCurveExtrema::bounding_box(&c);
     let mut out = vec![];
     super::curve_points(c, 0, &mut out, &mut none);
     assert!(out.len() >= 4 && out.iter().all(|p| b.inflate(1e-9, 1e-9).contains(*p)), "{out:?} in {b:?}");
     assert!(out.iter().any(|p| (p.y - b.y1).abs() < 1e-9), "the curve's lowest point is reached: {out:?}");
     let (center, r) = shapes::enclosing_circle(&out).unwrap();
     for i in 0..=1000 {
-        let p = vectorcraft_geom::ParamCurve::eval(&c, f64::from(i) / 1000.0);
+        let p = craft_geom::ParamCurve::eval(&c, f64::from(i) / 1000.0);
         assert!(p.distance(center) <= r + 1e-9, "{p:?} outside");
     }
     // The handle at x = 4,000,000 stays out: the curve reaches x = 16,000,000 / 9.
@@ -514,7 +543,7 @@ fn a_large_circle_near_the_canvas_edge_gets_a_close_circle() {
     let mut farthest: f64 = 0.0;
     for seg in node(&s, e).path_data().unwrap().to_bezpath().segments() {
         for i in 0..=4000 {
-            farthest = farthest.max(vectorcraft_geom::ParamCurve::eval(&seg, f64::from(i) / 4000.0).distance(center));
+            farthest = farthest.max(craft_geom::ParamCurve::eval(&seg, f64::from(i) / 4000.0).distance(center));
         }
     }
     assert!(w / 2.0 >= farthest && w / 2.0 < farthest + 0.05, "radius {} for curves reaching {farthest}", w / 2.0);

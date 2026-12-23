@@ -1,10 +1,10 @@
 //! Common Tangents: the lines for circles, turned ellipses and convex paths, the centerline,
 //! the paint, one undo step, the cases with no tangent, and refused selections and params.
 
+use craft_geom::{Point, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{AppearanceItem, NodeId, NodeKind};
-use vectorcraft_geom::{Point, Vec2};
 
 use crate::Session;
 
@@ -90,6 +90,27 @@ fn two_circles_get_four_tangents_at_the_exact_points_as_one_undo_step() {
     assert!(ids.iter().all(|id| s.doc().unwrap().doc.node(*id).is_none()), "one undo step removes them all");
 }
 
+/// A live ellipse of 3 or 5 anchors is measured as drawn, like the plain path with the same outline:
+/// its curves are fitted to the bounds and stray from the exact ellipse, so lines to that would miss
+/// them.
+#[test]
+fn a_live_ellipse_of_another_anchor_count_than_four_is_measured_as_drawn() {
+    for anchors in [3, 5] {
+        let found = [true, false].map(|live| {
+            let mut s = session();
+            let a = circle(&mut s, 100.0, 200.0, 20.0);
+            let p = json!({"x": 260, "y": 120, "width": 200, "height": 160, "anchors": anchors, "live": live});
+            let b = id_of(&s.execute("shape.ellipse", &p).unwrap());
+            assert_eq!(s.doc().unwrap().doc.node(b).unwrap().live_shape().is_some(), live);
+            select(&mut s, &[a, b]);
+            let r = s.execute(C, &json!({})).unwrap();
+            lines(&s, &r)
+        });
+        assert_eq!(found[0].len(), 4, "{anchors} anchors: {found:?}");
+        assert!(found[0].iter().all(|(p, q)| has_line(&found[1], *p, *q)), "{anchors} anchors: {found:?}");
+    }
+}
+
 #[test]
 fn turned_ellipses_are_measured_exactly() {
     let mut s = session();
@@ -105,7 +126,7 @@ fn turned_ellipses_are_measured_exactly() {
     // Each end lies on its ellipse, where the ellipse runs along the line: turned back about the
     // center, (x/rx)² + (y/ry)² = 1 and the gradient is square to the line.
     let on = |p: Point, center: Point, rx: f64, ry: f64, deg: f64, dir: Vec2| {
-        let turn = vectorcraft_geom::kurbo::Affine::rotate(-deg.to_radians());
+        let turn = craft_geom::kurbo::Affine::rotate(-deg.to_radians());
         // `object.rotate` turns counter-clockwise on the page (y down): undo it in page terms.
         let page = |v: Vec2| Vec2::new(v.x, -v.y);
         let q = page((turn * page(p - center).to_point()).to_vec2());
@@ -147,7 +168,7 @@ fn a_convex_bezier_path_and_the_centerline() {
     let points = |id: NodeId| {
         let sp = d.node(id).unwrap().path_data().unwrap().subpaths[0].clone();
         let segments: Vec<_> = (0..sp.segment_count()).map(|k| sp.segment(k)).collect();
-        segments.iter().flat_map(|seg| (0..200).map(|j| vectorcraft_geom::kurbo::ParamCurve::eval(seg, j as f64 / 200.0))).collect::<Vec<_>>()
+        segments.iter().flat_map(|seg| (0..200).map(|j| craft_geom::kurbo::ParamCurve::eval(seg, j as f64 / 200.0))).collect::<Vec<_>>()
     };
     let (pa, pb) = (points(blob), points(round));
     for (p, q) in &found[..4] {
@@ -356,7 +377,7 @@ fn bad_selections_and_params_are_refused() {
 }
 
 /// The one closed outline of path `id`.
-fn outline(s: &Session, id: NodeId) -> vectorcraft_geom::SubPath {
+fn outline(s: &Session, id: NodeId) -> craft_geom::SubPath {
     let n = s.doc().unwrap().doc.node(id).unwrap();
     let NodeKind::Path { path, .. } = &n.kind else { panic!("not a path") };
     let [sp] = path.subpaths.as_slice() else { panic!("{} subpaths", path.subpaths.len()) };

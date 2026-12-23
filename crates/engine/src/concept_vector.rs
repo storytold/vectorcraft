@@ -19,7 +19,7 @@ mod tests;
 
 use std::sync::Arc;
 
-use vectorcraft_geom::{PathData, Point};
+use craft_geom::{PathData, Point};
 
 /// The most styles one request may ask for.
 pub const MAX_STYLES: usize = 8;

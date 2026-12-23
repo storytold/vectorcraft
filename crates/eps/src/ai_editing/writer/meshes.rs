@@ -24,9 +24,9 @@
 
 use std::fmt::Write;
 
+use craft_geom::{Affine, Point, Vec2};
 use vectorcraft_color::Color;
 use vectorcraft_doc::live::{GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, MeshPoint};
-use vectorcraft_geom::{Affine, Point, Vec2};
 
 use super::{Writer, Xy};
 use crate::ai_ops::unit;

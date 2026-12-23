@@ -1,5 +1,5 @@
 //! The Variable Width Profile dropdown (`ProfileSelect`): a combo box whose popup shows the width
-//! profile list with built-in labels and captionless user-added thumbnails, rows that drag to a new
+//! profile list with a small thumbnail and the name of each built-in and saved profile, rows that drag to a new
 //! place below Uniform, a right-click Rename… (in place) and Delete Profile on saved rows, and a
 //! footer bar with Add to Profiles…, Delete Profile, and Reset Profiles.
 
@@ -15,15 +15,15 @@ use craft::behavior::{
 use craft::ui::contract::overlay::OverlayFit;
 use craft::ui::contract::{
     Access, ActivateOn, Bind, BindMut, CollectionEvent, ColumnSpec, Common, Component, Cx, Edit as _, EditResponse, Focus as _, HoverLead, Input,
-    LeadOnOpen, LeadSource, MeasureCx, Numeric, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup, PopupHandle,
-    Props, ReorderRule, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, request_rename,
+    LeadOnOpen, LeadSource, LeastWidth, MeasureCx, Numeric, Outcome, Overlay, OverlayUi, Overlays as _, PaintUi, PartsCx, Pointer as _, Popup,
+    PopupHandle, Props, ReorderRule, Role, Show as _, ShowCollection as _, ShowContainer as _, WordSetCx as _, request_rename,
 };
 use craft::ui::layout_components::Stack;
 use craft::ui::list::{List, ListRow, RowEvent, ThumbAspect, ThumbSize};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::pickers::{SelectFace, toggle_on_key};
 use craft::ui::primitives::ContentPainterCx;
-use craft::ui::runtime::env::Label;
+use craft::ui::runtime::env::{InBar, Label};
 use craft::ui::runtime::focus::{FocusMove, KeyUse};
 use craft::ui::runtime::memory::Remember as _;
 use craft::ui::runtime::overlay::CloseReason;
@@ -33,16 +33,13 @@ use egui::{Rect, Response, Vec2};
 
 const PROFILE_COL: ColumnKey = ColumnKey::new("profile");
 /// The narrowest the closed control and the open list get, in points: room for a built-in's thumbnail and its
-/// longest label.
+/// longest English label.
 const DROPDOWN_MIN_WIDTH: f32 = 132.0;
-/// The widest the closed control gets, in points, however long the picked profile's name.
+/// The widest a saved profile's name makes the closed control, in points, however long the name. A built-in's label
+/// widens it as far as the label needs, up to a field length.
 const CLOSED_MAX_WIDTH: f32 = 145.0;
 /// The rows Page Up and Page Down step the closed control by.
 const PAGE_ROWS: isize = 12;
-/// The size of a saved profile's thumbnail in the open list, in points.
-const SAVED_THUMB: Vec2 = Vec2::new(80.0, 20.0);
-/// The space left above and below a saved profile's thumbnail inside its row, in points.
-const SAVED_THUMB_INSET: f32 = 2.0;
 const FACE: PartKey = PartKey::new("face");
 const POPUP: &str = "list";
 const LIST_SALT: &str = "items";
@@ -80,74 +77,16 @@ fn profile_thumb_aspect() -> ThumbAspect {
     ThumbAspect::new(14, 5)
 }
 
-#[derive(Clone, Debug, PartialEq, ComponentStyle)]
-struct ProfileGraphicStyle {
-    #[style(metrics)]
-    metrics: Metrics,
-}
-
-/// Passive width-profile graphic for captionless user-added rows (`Sense::empty()` lets clicks and
-/// reorder drags go straight through to the list row).
-#[derive(Component, Props)]
-#[component(content_painter, sample = ProfileGraphic::sample)]
-struct ProfileGraphic {
-    #[common]
-    common: Common,
-    points: Option<Vec<ProfileSample>>,
-    paint: ProfilePaint,
-    size: Vec2,
-}
-
-impl ProfileGraphic {
-    fn new(paint: ProfilePaint, points: Option<Vec<ProfileSample>>, size: Vec2) -> Self {
-        Self { common: Common::new(), points, paint, size }
-    }
-
-    fn sample() -> Self {
-        Self::new(|_, _, _| {}, None, SAVED_THUMB)
-    }
-}
-
-impl Component for ProfileGraphic {
-    const ROLE: Role = Role::None;
-    const PARTS: bool = false;
-    const STOPS: bool = false;
-    const OVERLAYS: bool = false;
-    type Style = ProfileGraphicStyle;
-    type Output = Response;
-
-    fn style(_: &StyleCx<'_>, _: ProfileGraphicStyleKey) -> ProfileGraphicStyle {
-        ProfileGraphicStyle { metrics: Metrics::new() }
-    }
-
-    fn sense(&self) -> Sense {
-        Sense::empty()
-    }
-
-    fn measure(&mut self, _: &MeasureCx<'_, Self>) -> Vec2 {
-        self.size
-    }
-
-    fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
-        let painter = ui.content_painter(cx);
-        (self.paint)(&painter, cx.rect.shrink2(Vec2::new(0.0, SAVED_THUMB_INSET)), self.points.as_deref());
-    }
-
-    fn finish(self, cx: Cx<'_, Self>) -> Response {
-        cx.response.clone()
-    }
-}
-
 /// One entry in the Variable Width Profile dropdown.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct ProfileOption {
     /// Engine preset id (`"uniform"`, `"lens"`, …) or saved profile name.
     pub id: String,
-    /// Display label shown in the closed face, and in the dropdown row for built-in profiles.
+    /// Display label shown in the closed face and in the dropdown row.
     pub label: String,
     /// Profile silhouette samples (`None` for Uniform).
     pub points: Option<Vec<ProfileSample>>,
-    /// Built-in profiles keep their text captions in the dropdown and cannot be renamed or deleted.
+    /// Built-in profiles cannot be renamed or deleted.
     pub built_in: bool,
 }
 
@@ -279,10 +218,12 @@ impl ProfileSelect {
         (tl!("Mixed").to_owned(), None, true)
     }
 
-    fn face(&self, current: Option<&String>) -> SelectFace<'static> {
+    /// The closed control's face for the pick `current`. In a bar (`in_bar`) it shows the profile's picture alone; the
+    /// name stays the control's value, and the tooltip `profile_select` gives it names the profile.
+    fn face(&self, current: Option<&String>, in_bar: bool) -> SelectFace<'static> {
         let (text, points, placeholder) = self.display_for(current);
         let paint = self.paint;
-        let face = SelectFace::new(text).fit(true).thumb(profile_thumb_aspect(), move |cx, rect| paint(cx, rect, points.as_deref()));
+        let face = SelectFace::new(text).fit(true).thumb(profile_thumb_aspect(), move |cx, rect| paint(cx, rect, points.as_deref())).name(!in_bar);
         if placeholder { face.placeholder() } else { face }
     }
 
@@ -370,7 +311,14 @@ impl Component for ProfileSelect {
     }
 
     fn measure(&mut self, cx: &MeasureCx<'_, Self>) -> Vec2 {
-        let mut size = cx.face(self.face(cx.value()));
+        let in_bar = cx.env.get::<InBar>().0;
+        let mut size = cx.face(self.face(cx.value(), in_bar));
+        // A picture alone is as wide for every pick, so a bar's control takes only its own width.
+        if in_bar {
+            return size;
+        }
+        // Only a saved profile's name is capped; the built-ins below keep the room their labels need in any language.
+        size.x = size.x.min(CLOSED_MAX_WIDTH);
         let paint = self.paint;
         let aspect = profile_thumb_aspect();
         for entry in self.entries.iter().filter(|e| e.built_in) {
@@ -380,7 +328,7 @@ impl Component for ProfileSelect {
             size.x = size.x.max(measured.x);
             size.y = size.y.max(measured.y);
         }
-        Vec2::new(size.x.clamp(DROPDOWN_MIN_WIDTH, CLOSED_MAX_WIDTH), size.y)
+        Vec2::new(size.x.max(DROPDOWN_MIN_WIDTH), size.y)
     }
 
     fn parts(&mut self, rect: Rect, cx: &mut PartsCx<'_, Self>) {
@@ -471,6 +419,8 @@ impl Component for ProfileSelect {
             .fit(OverlayFit::Content)
             .min_width(MinWidth::None)
             .min_size(Vec2::new(DROPDOWN_MIN_WIDTH, 0.0))
+            // A longer saved name ends in an ellipsis, and its row's tooltip shows it whole.
+            .most_width(LeastWidth::Popover)
             .body_scroll(false)
             .list(list_id);
         overlay.dismiss.on_activate = false;
@@ -531,7 +481,7 @@ impl Component for ProfileSelect {
     }
 
     fn paint(&mut self, ui: &mut PaintUi<'_>, cx: &Cx<'_, Self>) {
-        ui.face(FACE, self.face(cx.value()));
+        ui.face(FACE, self.face(cx.value(), cx.env.get::<InBar>().0));
     }
 
     fn finish(mut self, cx: Cx<'_, Self>) -> ProfileSelectOutput {
@@ -545,9 +495,9 @@ impl ProfileSelect {
             return;
         }
         // While a row's rename field is open, and in the passes that open and end it, the keys belong to the field. Opening
-        // it moves the lead to the row as an arrow key does, the Enter that ends it (with or without a new name) also
-        // reaches the list as an activation, and in the pass after a rename the lead moves from the old name to the new
-        // one; none of these picks a profile.
+        // it moves the lead to the row as an arrow key does, and in the pass after a rename the lead moves from the old
+        // name to the new one; neither picks a profile. The list itself activates no row with the Enter that ends a
+        // rename.
         let renaming = cx.memory::<PickerMemory>().renaming || events.iter().any(|event| matches!(event, CollectionEvent::Rename(_)));
         // A refused rename leaves the old name listed, and the lead has no new row to move to.
         let renamed = cx.memory::<PickerMemory>().renamed.take().filter(|(from, _)| self.option(from).is_none()).map(|(_, to)| to);
@@ -559,7 +509,6 @@ impl ProfileSelect {
                     cx.memory::<PickerMemory>().previewed = true;
                     cx.propose(key.clone());
                 }
-                CollectionEvent::Activate(ProfileRowKey::Profile(_)) if renaming => {}
                 CollectionEvent::Activate(ProfileRowKey::Profile(key))
                 | CollectionEvent::Item(ProfileRowKey::Profile(key), RowEvent::ThumbClicked { .. }) => {
                     cx.propose(key.clone());
@@ -616,7 +565,7 @@ fn show_popup_body(
     let rows = ProfileRows { entries: &picker.entries, separator: picker.has_separator() };
     let paint = picker.paint;
     let actions = picker.actions;
-    let builtin_aspect = profile_thumb_aspect();
+    let aspect = profile_thumb_aspect();
 
     Stack::new()
         .fill_width()
@@ -653,19 +602,10 @@ fn show_popup_body(
                     return ListRow::spacer();
                 };
                 let points = entry.points.clone();
-                if entry.built_in {
-                    ListRow::new(entry.label.clone()).option().cells(icx.cells()).thumb_aspect(
-                        ThumbSize::Small,
-                        builtin_aspect,
-                        move |painter, rect| paint(painter, rect, points.as_deref()),
-                    )
-                } else {
-                    ListRow::new("").accessible_name(entry.label.clone()).option().cells(icx.cells()).cell_field(
-                        PROFILE_COL,
-                        ProfileGraphic::new(paint, points, SAVED_THUMB),
-                        |_| {},
-                    )
-                }
+                ListRow::new(entry.label.clone())
+                    .option()
+                    .cells(icx.cells())
+                    .thumb_aspect(ThumbSize::Small, aspect, move |painter, rect| paint(painter, rect, points.as_deref()))
             });
             events = out.events;
             list_resp = Some(out.response);

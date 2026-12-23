@@ -593,6 +593,14 @@ pub const FORMATS: &[Format] = &[
     // Layered raster `.pcraft` documents, read by `pcraftread` as one image: the full-size
     // composite, the layers combined, or the preview with a note. Exports don't write them.
     reader("pcraft", "PCRAFT", &["pcraft"], "application/x-pcraft", true),
+    // FreeHand templates share the drawing format. Never written.
+    reader(
+        "freehand",
+        "FreeHand",
+        &["fh", "fh3", "fh4", "fh5", "fh7", "fh8", "fh9", "fh10", "fh11", "ft8", "ft9", "ft10", "ft11"],
+        "application/x-freehand",
+        false,
+    ),
     // DWG drawings, converted to DXF by craft-dwg (`vectorcraft_cad::dwg`) and read by the DXF
     // reader with the DXF import options; `.dws` drawing standards files are DWG drawings too.
     // Exports write the DXF writer's drawing, converted by craft-dwg, as versions 2000 to 2018,
@@ -631,6 +639,9 @@ pub const OPEN_EXTS: &[&str] = &[
     "jpg",
     "jpeg",
     "jpe",
+    "jfif",
+    "jfi",
+    "jif",
     "gif",
     "webp",
     "tif",
@@ -678,6 +689,19 @@ pub const OPEN_EXTS: &[&str] = &[
     "cdt",
     "cmx",
     "pcraft",
+    "fh",
+    "fh3",
+    "fh4",
+    "fh5",
+    "fh7",
+    "fh8",
+    "fh9",
+    "fh10",
+    "fh11",
+    "ft8",
+    "ft9",
+    "ft10",
+    "ft11",
     "dwg",
     "dws",
     "dwt",
@@ -686,14 +710,14 @@ pub const OPEN_EXTS: &[&str] = &[
 /// Extensions in [`OPEN_EXTS`] the packaging declares no type for: Photoshop documents belong to
 /// raster editors, so Finder and file managers don't offer a vector app for them, and there is no
 /// `.epsf`, `.ps`, Targa, PCX, Pixar, JPEG 2000, HEIC/HEIF, JPEG XL, `.cdr` or `.cmx` type, nor one for the `.pns`, `.dib`, `.rle` and `.jpe`
-/// names of PNG, BMP and JPEG files (File › Open and Place still read them all). On Linux the desktop
-/// entry's EPS and JPEG types (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers
-/// offer VectorCraft for them.
-/// The packaging declares no type for HP-GL plot files, PICT pictures, CGM files, layered raster
-/// `.pcraft` documents or DWG drawings (`.dwg`, `.dws` and `.dwt`) either.
+/// names of PNG, BMP and JPEG files, or the JFIF names `.jfif`, `.jfi` and `.jif` of JPEG files
+/// (File › Open and Place still read them all). On Linux the desktop entry's EPS and JPEG types
+/// (shared-mime-info's) also cover `.epsf` and `.jpe`, so file managers offer VectorCraft for them.
+/// The packaging declares no type for PICT pictures, CGM files or layered raster `.pcraft` documents
+/// either.
 pub const UNASSOCIATED_EXTS: &[&str] = &[
-    "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx", "jp2", "j2k", "j2c",
-    "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "plt", "hpgl", "hgl", "hpg", "pct", "pic", "pict", "cgm", "pcraft", "dwg", "dws", "dwt",
+    "psd", "pdd", "psb", "epsf", "ps", "pns", "dib", "rle", "jpe", "jfif", "jfi", "jif", "tga", "vda", "icb", "vst", "pcx", "pxr", "jpf", "jpx",
+    "jp2", "j2k", "j2c", "jpc", "heic", "heif", "jxl", "cdr", "cdt", "cmx", "pct", "pic", "pict", "cgm", "pcraft",
 ];
 
 /// The extension that picks each writable format when exporting (the format's first; PNG-8 shares
@@ -748,6 +772,9 @@ pub const PLACE_EXTS: &[&str] = &[
     "jpg",
     "jpeg",
     "jpe",
+    "jfif",
+    "jfi",
+    "jif",
     "gif",
     "webp",
     "tif",
@@ -795,6 +822,19 @@ pub const PLACE_EXTS: &[&str] = &[
     "cdt",
     "cmx",
     "pcraft",
+    "fh",
+    "fh3",
+    "fh4",
+    "fh5",
+    "fh7",
+    "fh8",
+    "fh9",
+    "fh10",
+    "fh11",
+    "ft8",
+    "ft9",
+    "ft10",
+    "ft11",
     "dwg",
     "dws",
     "dwt",
@@ -805,10 +845,10 @@ pub const PLACE_EXTS: &[&str] = &[
 ];
 
 /// The extensions File › Open and Place read PNG, JPEG, BMP and Photoshop files by: the format's
-/// own, then the other names its files have (`.pns`, `.jpe`, `.dib` and `.rle`, `.pdd`). Exports
-/// write only the format's own extensions.
+/// own, then the other names its files have (`.pns`, `.jpe` and the JFIF names `.jfif`, `.jfi` and
+/// `.jif`, `.dib` and `.rle`, `.pdd`). Exports write only the format's own extensions.
 const READ_ALIASES: &[(&str, &[&str])] =
-    &[("png", &["png", "pns"]), ("jpg", &["jpg", "jpeg", "jpe"]), ("bmp", &["bmp", "dib", "rle"]), ("psd", &["psd", "pdd"])];
+    &[("png", &["png", "pns"]), ("jpg", &["jpg", "jpeg", "jpe", "jfif", "jfi", "jif"]), ("bmp", &["bmp", "dib", "rle"]), ("psd", &["psd", "pdd"])];
 
 /// The extensions File › Open and Place read format `f` by: its own, and for PNG, JPEG, BMP and
 /// PSD those of [`READ_ALIASES`].

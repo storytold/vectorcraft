@@ -8,17 +8,18 @@ mod curvature;
 mod family;
 mod gesture;
 
+use craft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
+use craft_pathops as po;
+use craft_pathops::{Cap, Join};
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeId, NodeKind};
-use vectorcraft_geom::{Affine, Anchor, AnchorKind, BezPath, PathData, Point, SubPath, Vec2};
-use vectorcraft_pathops as po;
-use vectorcraft_pathops::{Cap, Join};
 
-use crate::{Action, PenPose, Tool, ToolContext};
+use crate::{Action, PenPose, Tool, ToolContext, drawn};
 
 pub use anchor::AnchorTool;
 pub use curvature::{
-    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_remove, curvature_smooth,
+    CurvatureTool, EndCurve, curvature_close, curvature_extend, curvature_insert, curvature_move, curvature_move_reflow, curvature_remove,
+    curvature_smooth,
 };
 pub use family::FamilyTool;
 pub use gesture::{GestureTool, can_smooth};
@@ -38,6 +39,12 @@ pub const MIN_FIT_TOLERANCE: f64 = MIN_FIDELITY / 640.0;
 /// Fidelity the tools and their Tool Options take (100 px) at the lowest zoom (3.13 %), about 3195 pt.
 /// A change to either range changes this bound with it.
 pub const MAX_FIT_TOLERANCE: f64 = 100.0 / 0.0313;
+
+/// How near (points) the other end of the path it continues a closing `path.freehand` stroke fitted
+/// at `fidelity` ends on that end: four Fidelities, at least 6 pt and at most 400 pt.
+pub fn closing_reach(fidelity: f64) -> f64 {
+    (fidelity * 4.0).clamp(6.0, 400.0)
+}
 
 /// The lowest Fidelity (screen pixels) the Smooth tool takes.
 pub const SMOOTH_MIN_FIDELITY: f64 = 0.05;
@@ -89,6 +96,21 @@ pub fn pressure_size(size: f64, variation: f64, pressure: f64) -> f64 {
     (size + variation * (2.0 * pressure.clamp(0.0, 1.0) - 1.0)).max(MIN_BRUSH_SIZE)
 }
 
+/// The status message when a stroke that varies with pressure could not follow the pen because it
+/// read full pressure at every point, as with a mouse or a pen whose driver sends no pressure.
+pub const NO_PEN_PRESSURE: &str = "No pen pressure arrived, so the stroke did not follow the pen's pressure. On Windows, pen pressure needs Windows Ink turned on in the tablet settings";
+
+/// Show [`NO_PEN_PRESSURE`] when a released stroke that varies with pressure read full pressure at
+/// every point (`Some(false)`). Clear it when any point
+/// read less (`Some(true)`). Return no action when the release kept no pressure samples (`None`).
+/// The input comes from [`GestureTool::released_light`].
+pub fn pressure_status(released_light: Option<bool>) -> Option<Action> {
+    match released_light? {
+        false => Some(Action::Status(NO_PEN_PRESSURE.into())),
+        true => Some(Action::ClearStatus(NO_PEN_PRESSURE.into())),
+    }
+}
+
 /// The narrowest a Blob Brush or Eraser stroke gets, in points (their Size field's minimum).
 pub const MIN_BRUSH_SIZE: f64 = 0.1;
 
@@ -120,7 +142,7 @@ pub(crate) fn pen_bearing(q: PenPose) -> Option<f64> {
 /// Stylus Wheel reads the pen's wheel (0..1). What the pen does not give reads ½, the value itself.
 pub(crate) fn pen_controls(pressure: f64, pose: Option<PenPose>, bearing: Option<f64>) -> [f64; 5] {
     let tilt = pose.and_then(|q| q.tilt).map_or(0.5, |t| 1.0 - pen_lean(t).1 / 90.0);
-    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + vectorcraft_geom::normalize_deg(-f64::from(r)) / 360.0);
+    let rotation = pose.and_then(|q| q.rotation).map_or(0.5, |r| 0.5 + craft_geom::normalize_deg(-f64::from(r)) / 360.0);
     let bearing = bearing.map_or(0.5, |b| 0.5 + b / 360.0);
     let wheel = pose.and_then(|q| q.wheel).map_or(0.5, f64::from);
     [pressure, tilt, bearing, rotation, wheel].map(|c| if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.5 })
@@ -465,22 +487,19 @@ fn shown(cx: &ToolContext, path_type: bool) -> Vec<NodeId> {
     v
 }
 
-/// Nearest anchor within `tol`: (path, subpath, anchor).
-pub(crate) fn hit_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
-    anchor_in(cx, candidate_paths(cx), p, tol)
-}
-
-/// [`hit_anchor`] on the [`anchor_owners`], selected type on a path's path included.
+/// Nearest anchor within `tol` on the [`anchor_owners`], selected type on a path's path included:
+/// (path, subpath, anchor).
 pub(crate) fn hit_owner_anchor(cx: &ToolContext, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     anchor_in(cx, anchor_owners(cx), p, tol)
 }
 
 /// Nearest anchor within `tol` on the first of `ids` that has one: (path, subpath, anchor). Type on
-/// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]).
+/// a path among `ids` offers its path's anchors ([`vectorcraft_doc::Node::anchor_path`]). Each
+/// anchor is picked where the canvas draws it ([`crate::drawn`]).
 pub(crate) fn anchor_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize)> {
     let mut best: Option<((NodeId, usize, usize), f64)> = None;
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
+        let Some(pd) = drawn::anchor_path(cx.doc, id) else { continue };
         for (si, ai, a) in pd.anchors() {
             let d = a.p.distance(p);
             if d <= tol && best.is_none_or(|b| d < b.1 - 1e-9) {
@@ -505,10 +524,11 @@ pub(crate) fn hit_owner_segment(cx: &ToolContext, p: Point, tol: f64) -> Option<
 }
 
 /// Nearest point within `tol` on a segment of the first of `ids` that passes there: (path,
-/// subpath, segment, t). Type on a path among `ids` offers its path's segments.
+/// subpath, segment, t). Type on a path among `ids` offers its path's segments. Each segment is
+/// picked where the canvas draws it.
 pub(crate) fn segment_in(cx: &ToolContext, ids: impl IntoIterator<Item = NodeId>, p: Point, tol: f64) -> Option<(NodeId, usize, usize, f64)> {
     for id in ids {
-        let Some(pd) = cx.doc.node(id).and_then(|n| n.anchor_path()) else { continue };
+        let Some(pd) = drawn::anchor_path(cx.doc, id) else { continue };
         if let Some((si, seg, t, _, d)) = pd.nearest(p)
             && d <= tol
         {
@@ -523,7 +543,7 @@ pub(crate) fn insert_anchor((id, si, seg, t): (NodeId, usize, usize, f64)) -> Ac
     Action::Exec("path.insertAnchor".into(), json!({"id": id.0, "subpath": si, "segment": seg, "t": t}))
 }
 
-/// Delete the anchor [`hit_anchor`] or [`anchor_in`] found.
+/// Delete the anchor [`hit_owner_anchor`] or [`anchor_in`] found.
 pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
     Action::Exec("path.removeAnchor".into(), json!({"id": id.0, "subpath": si, "anchor": ai}))
 }
@@ -531,7 +551,7 @@ pub(crate) fn remove_anchor((id, si, ai): (NodeId, usize, usize)) -> Action {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vectorcraft_geom::ParamCurve;
+    use craft_geom::ParamCurve;
 
     /// A segment is straight only when its handles lie on its line between its ends; a bend of 50 pt
     /// on a segment 100,000,000 pt long is a curve.

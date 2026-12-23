@@ -15,9 +15,9 @@
 //! within reach the nearer one, else the first of left, top, right and bottom; Escape during the
 //! drag puts the guide back.
 
+use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_doc::{EditedNineSlice, NineSliceGuide};
-use vectorcraft_geom::Point;
 
 use crate::{Action, PointerEvent, ToolContext};
 
@@ -106,8 +106,8 @@ mod tests {
     use crate::select::SelectionTool;
     use crate::testutil::*;
     use crate::{PointerKind, Tool};
+    use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_doc::{Appearance, Document, Node, Selection, Symbol, SymbolEdit, SymbolNineSlice};
-    use vectorcraft_geom::{Affine, Rect, shapes};
 
     /// A 100 × 100 symbol "S" with 9-slice guides `guides`, edited in symbol editing mode with its
     /// art, a filled square, at (100, 100) on the editing layer: its guides lie at x and y = 125

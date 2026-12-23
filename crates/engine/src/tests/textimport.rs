@@ -1,9 +1,9 @@
 //! File → Place of a text file (Text Import Options), an RTF file or a Word document: the text set
 //! as area type.
 
+use craft_geom::Rect;
 use serde_json::{Value, json};
 use vectorcraft_doc::{NodeKind, TextKind};
-use vectorcraft_geom::Rect;
 
 use crate::*;
 
@@ -562,17 +562,23 @@ fn malformed_docx_fails_cleanly() {
         let deep = format!("{}<w:p><w:r><w:t>deep</w:t></w:r></w:p>{}", "<w:sdt><w:sdtContent>".repeat(n), "</w:sdtContent></w:sdt>".repeat(n));
         store(&[("word/document.xml", document(&format!("{deep}<w:p><w:r><w:t>shallow</w:t></w:r></w:p>")).as_bytes())])
     };
-    let r = place(&mut s, "a.docx", &nested(100)).unwrap();
-    assert_eq!(placed(&s, &r).0, "shallow");
-    let e = place(&mut s, "a.docx", &nested(5000)).unwrap_err();
+    let (text, e, steps) = vectorcraft_testkit::with_stack(1 << 20, || {
+        let mut s = session();
+        let r = place(&mut s, "a.docx", &nested(100)).unwrap();
+        let text = placed(&s, &r).0;
+        let e = place(&mut s, "a.docx", &nested(5000)).unwrap_err();
+        (text, e, s.doc().unwrap().history.undo.len())
+    });
+    assert_eq!(text, "shallow");
     assert!(e.contains("nests elements more than 256 deep"), "{e}");
+    assert_eq!(steps, 1, "only the placed file's undo step");
     // A font name is cut to 256 bytes.
     let long = format!(r#"<w:p><w:r><w:rPr><w:rFonts w:ascii="{}"/></w:rPr><w:t>font</w:t></w:r></w:p>"#, "é".repeat(1000));
     let r = place(&mut s, "a.docx", &store(&[("word/document.xml", document(&long).as_bytes())])).unwrap();
     let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
     let NodeKind::Text(t) = &n.kind else { panic!("not type") };
     assert_eq!(t.runs[0].style.font_family, "é".repeat(128));
-    assert_eq!(s.doc().unwrap().history.undo.len(), 2, "failed places leave no undo step");
+    assert_eq!(s.doc().unwrap().history.undo.len(), 1, "failed places leave no undo step");
 }
 
 #[test]
@@ -988,6 +994,20 @@ fn doc_tables_breaks_and_other_stories_place_as_paragraphs_and_tabs_with_warning
 }
 
 #[test]
+fn a_renamed_doc_needs_a_word_document_stream_in_the_directory() {
+    let mut s = session();
+    let place = |s: &mut Session, bytes: &[u8]| {
+        s.execute("file.place", &json!({"name": "letter.dot", "dataBase64": vectorcraft_format::base64_encode(bytes)}))
+    };
+    let doc = Word97 { pieces: vec![("Letter\r", true)], ..Word97::default() }.build();
+    let r = place(&mut s, &doc).unwrap();
+    assert_eq!(r["format"], "doc");
+    let unrelated = compound_file(&[("WordDocumentSuffix", &utf16("WordDocument", true))]);
+    let e = place(&mut s, &unrelated).unwrap_err().to_string();
+    assert!(e.contains("not a format VectorCraft reads"), "{e}");
+}
+
+#[test]
 fn malformed_doc_fails_cleanly() {
     let mut s = session();
     let place = |s: &mut Session, name: &str, bytes: &[u8]| {
@@ -1216,6 +1236,17 @@ fn open_makes_a_new_document_of_a_text_file_with_its_options() {
     open_text(&mut s, "order.txt", "Café\r\nau lait".as_bytes(), json!({})).unwrap();
     assert_eq!(opened_text(&s).0, "Café\nau lait");
     assert_eq!(s.documents().len(), 2, "each open is a document of its own");
+}
+
+#[test]
+fn a_doc_extension_still_allows_rtf_and_docx_content() {
+    let mut s = Session::new();
+    let r = open_text(&mut s, "letter.doc", LETTER_RTF.as_bytes(), json!({})).unwrap();
+    assert_eq!(r["format"], "rtf");
+    let body = "<w:p><w:r><w:t>Minutes</w:t></w:r></w:p>";
+    let r = open_text(&mut s, "minutes.doc", &docx(body, STYLES), json!({})).unwrap();
+    assert_eq!(r["format"], "docx");
+    assert_eq!(opened_text(&s).0, "Minutes");
 }
 
 #[test]

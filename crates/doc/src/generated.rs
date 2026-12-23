@@ -19,9 +19,9 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use craft_geom::Affine;
 use serde::Serialize;
 use serde_json::{Map, Value};
-use vectorcraft_geom::Affine;
 
 use crate::Effect;
 use crate::node::{Node, NodeKind, Scaling};
@@ -103,7 +103,7 @@ impl GeneratedArt {
             }
         }
         if sc.patterns {
-            self.pattern_transform = a * self.pattern_transform;
+            self.pattern_transform = sc.pattern_motion(a) * self.pattern_transform;
         }
     }
 
@@ -350,9 +350,9 @@ pub(crate) fn read(v: Value, kind: &mut NodeKind) -> Option<Box<GeneratedArt>> {
 mod tests {
     use super::*;
     use crate::node::NodeId;
+    use craft_geom::{Rect, shapes};
     use serde_json::json;
     use std::sync::Arc;
-    use vectorcraft_geom::{Rect, shapes};
 
     fn art() -> Node {
         let square = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Default::default());

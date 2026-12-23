@@ -16,10 +16,10 @@
 //! click changes nothing. The Selection and Blend tools hit the widgets and the canvas draws them
 //! from the same geometry.
 
+use craft_geom::{Point, Rect, Vec2};
 use serde_json::json;
 use vectorcraft_doc::live::{Spine, blend_layout_line};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
-use vectorcraft_geom::{Point, Rect, Vec2};
 
 use crate::{Action, Overlay, PointerEvent, ToolContext};
 
@@ -116,7 +116,7 @@ impl BlendWidget {
         let reach = lift.hypot() * (CLEAR_STEPS + 1) as f64 + f64::from(RADIUS_PX) / zoom;
         let boxes = boxes_near(doc, *id, Rect::new(on.x - reach, on.y - reach, on.x + reach, on.y + reach));
         let clear = |side: Vec2| {
-            let crowded = |p: Point| boxes.iter().filter(|b| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).count() >= CROWDED;
+            let crowded = |p: Point| boxes.iter().filter(|b| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).nth(CROWDED - 1).is_some();
             (1..=CLEAR_STEPS + 1).map(|k| on + side * k as f64).find(|p| !crowded(*p)).unwrap_or(on + side)
         };
         let value = |v: f64, control: BlendControl| {
@@ -271,10 +271,10 @@ mod tests {
     use crate::select::SelectionTool;
     use crate::testutil::*;
     use crate::{Mods, PointerKind, Tool, ToolKey};
+    use craft_geom::{PathData, Rect, SubPath, shapes};
     use std::sync::Arc;
     use vectorcraft_doc::live::{BlendEase, BlendEaseType, BlendOrientation, BlendSpec};
     use vectorcraft_doc::{Appearance, Node};
-    use vectorcraft_geom::{PathData, Rect, SubPath, shapes};
 
     const UP: Vec2 = Vec2::new(0.0, -1.0);
 
