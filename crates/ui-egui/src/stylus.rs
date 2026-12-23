@@ -142,7 +142,8 @@ pub(crate) fn sync_pen_use(app: &mut VectorcraftApp) {
         return;
     }
     let st = app.session.active();
-    let stands_in = app.pen_end.before.is_some();
+    // With no document open there is nothing to draw on, and the tool comes back with the next one.
+    let stands_in = st.is_some() && app.pen_end.before.is_some();
     let key = (
         st.map(|s| (s.uid, s.revision)),
         st.and_then(|s| vectorcraft_brush::current(&s.doc)),
@@ -305,10 +306,14 @@ mod tests {
         pen.set(reading(true));
         assert!(sync_eraser_tool(&mut app));
         assert_eq!(frame(&mut app), [false, true], "while the eraser end stands in for the Paintbrush");
+        app.session.execute("file.close", &json!({})).unwrap();
+        assert_eq!(frame(&mut app), [false, true, false], "no document is open");
+        app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        assert_eq!(frame(&mut app), [false, true, false, true], "it still stands in");
         app.select_tool(ERASER);
-        assert_eq!(frame(&mut app), [false, true, false], "the Eraser chosen as a tool");
+        assert_eq!(frame(&mut app), [false, true, false, true, false], "the Eraser chosen as a tool");
         app.session.set_tool_option("sizeMode", &json!("pressure"));
         app.session.set_tool_option("sizeVariation", &json!(4));
-        assert_eq!(frame(&mut app), [false, true, false, true], "its size on Pressure");
+        assert_eq!(frame(&mut app), [false, true, false, true, false, true], "its size on Pressure");
     }
 }

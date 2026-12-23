@@ -108,13 +108,24 @@ impl Router {
         self.mouse = true;
         self.moved = true;
         if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
-            // The pen's touch can be read before its press, or both of two quick taps in one frame.
-            let contact = self.touching || self.press.is_some_and(|press| press.contact);
-            self.press = Some(Press { contact, ..Press::default() });
+            // The pen's touch can be read before its press.
+            self.press = Some(Press { contact: self.touching, ..Press::default() });
         } else if wparam & MK_LBUTTON == 0
             && let Some(press) = &mut self.press
         {
+            // The touch ended with it, though its last reading may not have been read yet.
             press.released = true;
+            self.touching = false;
+        }
+    }
+
+    /// The main window lost the keyboard focus and has it back ([`refocused`]), and no frame saw it
+    /// away, as when it was minimized: the reader is chosen afresh all the same.
+    fn came_back(&mut self) {
+        if self.route != Route::Wintab {
+            self.route = Route::Unknown;
+            self.missing = false;
+            self.mouse = self.moved;
         }
     }
 
@@ -225,6 +236,13 @@ impl Router {
     }
 }
 
+/// Whether one frame's `events` hold the main window's loss of the focus and its return. A loss alone
+/// says little: another window of this app can have taken it.
+fn refocused(events: &[egui::Event]) -> bool {
+    let lost = events.iter().position(|event| *event == egui::Event::WindowFocused(false));
+    lost.is_some_and(|at| events[at..].contains(&egui::Event::WindowFocused(true)))
+}
+
 /// Whether both readings are of a pen that stays above the tablet with the same end down.
 fn at_rest(sample: Option<PointerSample>, current: Option<PointerSample>) -> bool {
     matches!((sample, current), (Some(new), Some(old)) if old.pressure == 0.0 && new.eraser == old.eraser)
@@ -269,10 +287,15 @@ pub fn writes() -> bool {
 
 /// Before each frame reads its input ([`Router::frame`]).
 #[cfg(all(windows, not(target_vendor = "win7")))]
-pub fn frame() {
+pub fn frame(raw: &egui::RawInput) {
     static CLOCK: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
     let now = CLOCK.elapsed();
-    with_host(|host| host.router.frame(crate::windows_wintab::is_active(), now, host.driver.as_mut(), &host.pen));
+    with_host(|host| {
+        if refocused(&raw.events) {
+            host.router.came_back();
+        }
+        host.router.frame(crate::windows_wintab::is_active(), now, host.driver.as_mut(), &host.pen);
+    });
 }
 
 /// Closes the context as the app exits, while the framework's own thread state still exists.
@@ -563,6 +586,40 @@ mod tests {
         assert_eq!(rig.frame(&[]), Some(0.0), "the pen may still touch");
         rig.wait();
         assert_eq!(rig.frame(&[]), None);
+    }
+
+    #[test]
+    fn a_mouse_press_right_after_a_pens_release_is_not_the_pens() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.frame(&[0.5]);
+        rig.up();
+        rig.down();
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "the pen's lift, read with the mouse's press");
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None);
+    }
+
+    #[test]
+    fn the_app_coming_back_without_a_frame_away_chooses_the_reader_afresh() {
+        let focused = egui::Event::WindowFocused;
+        assert!(refocused(&[focused(false), egui::Event::PointerGone, focused(true)]));
+        assert!(!refocused(&[focused(false)]), "a floating panel can have the focus");
+        assert!(!refocused(&[focused(true), focused(false)]), "it left again");
+
+        let mut rig = Rig::new();
+        assert!(rig.pen_message(), "Windows Ink is on");
+        rig.moved(false);
+        rig.frame(&[]);
+        assert_eq!(rig.tablet.asked, 0);
+        rig.router.came_back();
+        rig.frame(&[]);
+        assert_eq!(rig.tablet.asked, 0, "the earlier mouse message says nothing about now");
+        rig.moved(false);
+        rig.frame(&[]);
+        assert!(rig.tablet.open, "Windows Ink was turned off meanwhile");
+        rig.router.came_back();
+        assert!(rig.tablet.open && rig.router.route == Route::Wintab, "a pen's pointer message closes it");
     }
 
     #[test]

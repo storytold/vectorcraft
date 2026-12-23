@@ -12918,8 +12918,8 @@ In the desktop app, when a Blob Brush or Eraser stroke with a value on Pressure 
 Paintbrush stroke with a brush that varies with pressure (a Bristle brush always does), has full pressure at every
 point (a mouse, or a pen whose driver sends no pressure), the status bar says that no pen pressure arrived, so the
 stroke did not follow the pen's pressure. For Windows it says to install the tablet maker's driver or to turn on
-Windows Ink in the tablet settings: the app reads the pen through Windows Ink, or through the driver's Wintab
-interface when Windows Ink is off. The next such stroke that reads pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
+Windows Ink in the tablet settings: the app reads the pen through Windows Ink, or, except in the Windows 7 build,
+through the driver's Wintab interface when Windows Ink is off. The next such stroke that reads pressure clears the message. In Tool Options and Brush Options, a value on a mode other than Fixed with a Variation
 of 0 shows "At a Variation of 0, the value does not change." under its Variation field. These are VectorCraft's own rules.
 
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside

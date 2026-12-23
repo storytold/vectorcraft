@@ -50,7 +50,7 @@ impl eframe::App for App {
         // A pen whose tablet driver has Windows Ink turned off moves the mouse cursor: its readings
         // go into the pen source before the frame's moves and presses take them.
         #[cfg(all(windows, not(target_vendor = "win7")))]
-        super::windows_tablet::frame();
+        super::windows_tablet::frame(raw);
         // Hidden windows run logic without a UI pass, so track caption focus on the input path too.
         super::window_frame::caption_layout_input(ctx, raw);
         // winit gives the window its caption back when it changes the window's flags (maximize,
