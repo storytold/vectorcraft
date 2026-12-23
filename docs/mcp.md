@@ -10427,10 +10427,17 @@ and edited color groups to the document's model. A row's own `model` (the same v
 place of the command's for that row's colors. Invalid values fail before editing. The Recolor
 Artwork dialog gives a row `model: "new"` when its color sliders edit the row's new color in a color
 mode. A returned `note` reports a model conversion in `keep` mode.
+Color keys round, so `recolor.apply` compares a color with its new color as keys. A color whose key stays the same
+keeps the value, tint and swatch link stored in the art, unless its row links it to another swatch or gives it another
+tint of its swatch, or `group` rewrites its swatch with another color. A map that gives each color itself changes
+nothing and records no undo step when no `swatch`, `limitTo`, `tint`, `model`, `globalAdjust` or `group` changes
+anything. In a rewritten `group`, a swatch whose new color, after the Global Adjust, is the color its own key names
+keeps its color unrounded, whether the color was given as a key or as numbers.
 
 `method` says how a row's colours take its new colour: `exact`, `preserveTints` (tints of the row's darkest colour
 stay tints), `scaleTints` (every colour becomes a tint as light, relative to the darkest), `tintsShades` (lighter and
-darker than the row's average become tints and shades) or `hueShift` (the most saturated colour takes the new colour,
+darker than the row's average become tints and shades; while the new color is the one of the row's colors nearest that
+average, lightness is measured from that color, which stays as it is) or `hueShift` (the most saturated colour takes the new colour,
 the others turn by the same hue). `limitTo` snaps new colours to a swatch library's nearest colour;
 `recolor.randomize {map, order?, saturationBrightness?, seed?}` shuffles or varies new colours; a row with
 `exclude: true` keeps its colours. A row's `from` may be an empty list: the row recolors nothing, adds no library swatch with
@@ -10482,7 +10489,9 @@ or to black (below 0); temperature adds 0.2 × temperature/100 to red and subtra
 lightness that share of the way to 100 or to 0 and keeps Lab a and b, so the hue stays. Each color keeps its own
 model, and a changed color is no longer linked to its swatch. The colors a `group` is rewritten with take the same
 change. With `limitTo`, each row's new color takes the change before it snaps to the library, so the art still takes
-the library's colors. Colors that no row holds, such as preserved White and Black, and excluded rows stay as they are.
+the library's colors. Without `limitTo`, `model: "document"` converts the rows' and the group's new colors before the
+change. With it, the group's colors are converted after they snap, and art that takes the library's swatch keeps that swatch's own
+model. Colors that no row holds, such as preserved White and Black, and excluded rows stay as they are.
 
 ```json
 {"name":"run_command","arguments":{"command":"recolor.apply","params":{"map":{"#ff0000":"#ff0000","#0000ff":"#0000ff"},"globalAdjust":{"saturation":-40,"temperature":25}}}}
