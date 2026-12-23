@@ -62,6 +62,19 @@ fn fitted(bounds: Rect) -> Option<GradientGeom> {
     g.geom
 }
 
+/// Are gradients placed at `a` and `b` in the same place, but for rounding?
+fn same_place(a: Option<GradientGeom>, b: Option<GradientGeom>) -> bool {
+    let values = |g: GradientGeom| {
+        let mut v = vec![g.start.x, g.start.y, g.end.x, g.end.y, g.aspect];
+        v.extend(g.focal.into_iter().flat_map(|p| [p.x, p.y]));
+        v
+    };
+    match (a.map(values), b.map(values)) {
+        (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| (p - q).abs() <= 1e-9),
+        (a, b) => a.is_none() && b.is_none(),
+    }
+}
+
 /// Where the gradient of the first mesh of `n` is placed; `None` for a mesh in one color.
 fn mesh_gradient(n: &Node) -> Option<GradientGeom> {
     match three_d_meshes(n).unwrap().into_iter().next().unwrap().paint?.paint {
@@ -108,7 +121,8 @@ fn a_mesh_takes_the_gradient_as_the_art_shows_it_without_the_effect() {
         [("distort.transform", json!({"rotate": 90.0, "objects": false})), ("distort.transform", json!({})), ("warp.arch", json!({"bend": 0.0}))];
     for (id, params) in idle {
         let n = with(square(red_to_blue(), Paint::None), id, params);
-        assert_eq!(mesh_gradient(&with(n, EXTRUDE, json!({}))), whole, "{id}");
+        let placed = mesh_gradient(&with(n, EXTRUDE, json!({})));
+        assert!(same_place(placed, whole), "{id}: {placed:?}, not {whole:?}");
     }
     // A freeform gradient, which spreads by the size of the area it paints, takes one color in a clip.
     let mut freeform = square(red_to_blue(), Paint::None);
