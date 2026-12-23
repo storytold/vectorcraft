@@ -160,6 +160,30 @@ fn a_color_passed_over_leaves_the_elements_other_colors_in_charge() {
 }
 
 #[test]
+fn a_value_that_only_looks_readable_is_passed_over() {
+    let (doc, warnings) = open(
+        r##"<style>path { fill: blue; fill: redicc-color(x) }</style><style>fill:lab(1 2 3);path{stroke:red}</style>
+        <path id="p" d="M0 0h9v9z"/>"##,
+    );
+    assert_eq!(fill(&doc, "p"), rgb(0, 0, 255), "not the red of another word");
+    assert_eq!(named(&doc, "p").appearance.stroke_paint(), Paint::None, "a declaration outside a block spoils the selector after it");
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn a_paint_server_link_is_read_in_any_case() {
+    let (doc, warnings) = open(
+        r##"<linearGradient id="g"><stop offset="0" stop-color="#f00"/><stop offset="1" stop-color="#00f"/></linearGradient>
+        <path id="style" d="M0 0h9v9z" style="fill:#f00;fill:URL(#g) red"/>
+        <path id="attribute" d="M0 0h9v9z" fill="URL(#g)"/>"##,
+    );
+    for name in ["style", "attribute"] {
+        assert!(matches!(fill(&doc, name), Paint::Gradient(_)), "{name}: {:?}", fill(&doc, name));
+    }
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
 fn an_unreadable_current_color_is_named_only_where_it_paints() {
     let body = |fill: &str| format!(r##"<g style="color:#f00;color:lab(1 2 3)"><path id="p" d="M0 0h9v9z" fill="{fill}"/></g>"##);
     let (doc, warnings) = open(&body("currentcolor"));

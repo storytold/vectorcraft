@@ -69,6 +69,18 @@ fn current_color_and_context_colours_are_the_texts() {
         let (art, coloured) = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).unwrap();
         assert!(coloured && fills(&art).contains(&Paint::solid(BLUE)), "{keyword}: {:?}", fills(&art));
     }
+    // Nor an element's name.
+    for element in [
+        "<CONTEXT-FILL/>",
+        "<context-fill></context-fill>",
+        r#"<m:CONTEXT-FILL xmlns:m="urn:m"/>"#,
+        r#"<m:context-stroke xmlns:m="urn:m"></m:context-stroke>"#,
+        r#"<m.context-fill.x/>"#,
+    ] {
+        let doc = plain.replace("fill=\"#f00\"", "style=\"fill:context-fill\"").replace("</g>", &format!("{element}</g>"));
+        let art = glyph_art(doc.as_bytes(), 1, 1000.0, BLUE, None).map(|(art, _)| fills(&art));
+        assert!(art.as_ref().is_some_and(|f| f.contains(&Paint::solid(BLUE))), "{element}: {art:?}");
+    }
 }
 
 #[test]

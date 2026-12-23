@@ -120,19 +120,27 @@ fn unquoted(text: &str, c: char) -> Option<usize> {
     found.next().map(|(at, _)| at)
 }
 
-/// A paint server and what stands in for it, `v` starting with `url(`. A fallback that can't be
-/// read is left out, so that the paint server stays.
+/// A paint server and what stands in for it, `v` starting with `url(` in any case: usvg reads it in
+/// lowercase alone. A fallback that can't be read is left out, so that the paint server stays.
 fn read_url(v: &str) -> Reading {
     let Some((link, fallback)) = unquoted(v, ')').and_then(|end| v.split_at_checked(end + 1)) else { return Reading::Unread };
-    let fallback = fallback.trim();
-    if fallback.is_empty() {
-        return Reading::Kept;
-    }
-    match read("color", fallback) {
-        Reading::Kept => Reading::Kept,
-        _ if fallback.eq_ignore_ascii_case("none") => Reading::As(format!("{link} none")),
-        _ if fallback.eq_ignore_ascii_case("currentColor") => Reading::As(format!("{link} currentColor")),
-        _ => Reading::As(color(fallback).map_or_else(|| link.to_string(), |c| format!("{link} {c}"))),
+    let link = format!("url({}", link.get(4..).unwrap_or_default());
+    let paint = match read_fallback(fallback.trim()) {
+        Some(fallback) => format!("{link} {fallback}"),
+        None => link,
+    };
+    if paint == v { Reading::Kept } else { Reading::As(paint) }
+}
+
+/// What stands in for a paint server (`none` or a color) as usvg reads it. `None` when it can't be
+/// read.
+fn read_fallback(v: &str) -> Option<String> {
+    let lower = v.to_ascii_lowercase();
+    match lower.as_str() {
+        "none" => Some(lower),
+        "currentcolor" => Some("currentColor".into()),
+        _ if lower.contains("var(") => Some(v.into()),
+        _ => color(v),
     }
 }
 
@@ -143,8 +151,7 @@ fn lost_fallback(v: &str) -> Option<&str> {
     let end = v.get(..4).filter(|s| s.eq_ignore_ascii_case("url(")).and_then(|_| unquoted(v, ')'))?;
     let id = v.get(4..end)?.trim().trim_matches(['"', '\'']).strip_prefix('#').unwrap_or_default();
     let fallback = v.get(end + 1..)?.trim();
-    let lost = !fallback.is_empty() && !fallback.eq_ignore_ascii_case("none") && read("color", fallback) == Reading::Unread;
-    lost.then_some(id)
+    (!fallback.is_empty() && read_fallback(fallback).is_none()).then_some(id)
 }
 
 /// The ids of the paint servers of `xml`.
@@ -167,7 +174,13 @@ fn read_in(servers: &HashSet<&str>, prop: &str, value: &str) -> Reading {
 /// `icc-color()` (<https://www.w3.org/TR/SVG11/types.html#DataTypeColor>).
 fn color(v: &str) -> Option<String> {
     let v = match v.to_ascii_lowercase().find("icc-color(") {
-        Some(at) => v.get(..at)?.trim_end(),
+        Some(at) => {
+            let (srgb, icc) = v.split_at_checked(at)?;
+            // A name of its own, and the end of the value.
+            let apart = srgb.ends_with(|c: char| c.is_ascii_whitespace() || c == ')');
+            let ends = unquoted(icc, ')').is_some_and(|end| end + 1 == icc.len());
+            (apart && ends).then(|| srgb.trim_end())?
+        }
         None => v,
     };
     let c = svgtypes::Color::from_str(v).ok().or_else(|| svgtypes::Color::from_str(&with_number_alpha(v)?).ok())?;
@@ -241,19 +254,32 @@ fn declaration(text: &str) -> Option<(String, String, bool)> {
     parse_decls(text).into_iter().next().filter(|_| is_color)
 }
 
-/// `css` (a style sheet, or a `style` attribute) without the declarations of colors that `reading`
-/// says can't be read, and with the others written as it says. `None` when it has nothing to
-/// change.
-fn readable_css(css: &str, reading: impl Fn(&str, &str) -> Reading) -> Option<String> {
+/// `css` without the declarations of colors that `reading` says can't be read, and with the others
+/// written as it says. For a style sheet, `blocks` is how many blocks are open where `css` starts,
+/// and becomes how many are where it ends: outside them are selectors, not declarations. It is
+/// `None` for a `style` attribute. `None` when `css` has nothing to change.
+fn readable_css(css: &str, mut blocks: Option<&mut usize>, reading: impl Fn(&str, &str) -> Reading) -> Option<String> {
+    // Each segment, and whether it is where declarations are.
+    let mut parts = vec![];
+    for (range, end) in segments(css) {
+        parts.push((range, end, blocks.as_ref().is_none_or(|open| **open > 0)));
+        if let Some(open) = blocks.as_deref_mut() {
+            *open = match end {
+                Some('{') => *open + 1,
+                Some('}') => open.saturating_sub(1),
+                _ => *open,
+            };
+        }
+    }
     // What replaces each declaration, from the last back.
     let mut edits: Vec<(Range<usize>, String)> = vec![];
     // The properties a later declaration of the block sets.
     let mut later = HashSet::new();
-    for (range, end) in segments(css).into_iter().rev() {
+    for (range, end, declares) in parts.into_iter().rev() {
         if end != Some(';') {
             later.clear();
         }
-        let Some(text) = css.get(range.clone()).filter(|_| end != Some('{')) else { continue };
+        let Some(text) = css.get(range.clone()).filter(|_| declares && end != Some('{')) else { continue };
         let Some((prop, value, important)) = declaration(text) else { continue };
         let new = match reading(&prop, &value) {
             Reading::Unread => String::new(),
@@ -389,8 +415,10 @@ impl Pass<'_> {
 
     /// Edit the style sheet `<style>` element `n` holds.
     fn sheet(&mut self, n: XNode) {
+        // A block goes on past an XML comment.
+        let mut blocks = 0;
         for text in n.children().filter(XNode::is_text) {
-            let Some(css) = text.text().and_then(|css| readable_css(css, |prop, v| self.read(prop, v))) else { continue };
+            let Some(css) = text.text().and_then(|css| readable_css(css, Some(&mut blocks), |prop, v| self.read(prop, v))) else { continue };
             // The text up to the next node: character data in several pieces is one node, with
             // the range of the first.
             let start = text.range().start;
@@ -424,7 +452,7 @@ impl Pass<'_> {
             Reading::As(v) if is_root && v == "inherit" => Reading::As(initial(prop).into()),
             reading => reading,
         };
-        let Some(css) = readable_css(a.value(), reading) else { return };
+        let Some(css) = readable_css(a.value(), None, reading) else { return };
         if !self.tells("style", Some(a.value()), Some(&css)) {
             self.edits.set_value(a, &crate::xml_escape(&css));
             self.inherits_color |= css.contains("color:inherit");
@@ -532,7 +560,7 @@ impl Unread {
         // elements those are isn't asked: a rule usvg matches and `Styles` doesn't may say so.
         let current = ["currentcolor", "drop-shadow"].iter().any(|k| after.input_text().to_ascii_lowercase().contains(k));
         let servers = servers(before);
-        // A sheet that is all removed leaves no text: only the elements of the two pair up.
+        // The elements of the two pair up.
         let elements = before.descendants().filter(XNode::is_element).zip(after.descendants().filter(XNode::is_element));
         for (b, a) in elements.filter(|(b, _)| is_colored(b)) {
             for prop in COLORS.into_iter().filter(|p| current || *p != "color") {
@@ -578,6 +606,11 @@ mod tests {
         assert_eq!(fill("RGB(255 0 0 / 50%)").as_deref(), Some("#ff000080"));
         assert_eq!(fill("rgb(0 0 255 / 250%)").as_deref(), Some("#0000ff"));
         assert_eq!(fill("#cd853f icc-color(acmecmyk, 0.11, 0.48, 0.83, 0.00)").as_deref(), Some("#cd853f"));
+        assert_eq!(fill("rgb(255,0,0)ICC-Color(a, 1)").as_deref(), Some("#ff0000"));
+        // An `icc-color()` is a word of its own and the last one.
+        for v in ["redicc-color(x)", "#cd853ficc-color(x)", "red icc-color(x", "red icc-color(x) blue", "red icc-color(x))", "icc-color(x)"] {
+            assert_eq!(fill(v), None, "{v}");
+        }
         // The third number of three is a channel, not an alpha.
         assert_eq!(fill("rgb(1,2,50%)"), None);
         assert_eq!(fill("rgb(1 2 / 50%)"), None);
@@ -607,6 +640,15 @@ mod tests {
         assert_eq!(fill("url(#g) lab(50% 0 0)").as_deref(), Some("url(#g)"));
         assert_eq!(fill("url(other.svg#g)").as_deref(), Some("url(other.svg#g)"));
         assert_eq!(fill("url(#g"), None);
+        // The link is written in lowercase.
+        assert_eq!(fill("URL(#G)").as_deref(), Some("url(#G)"));
+        assert_eq!(fill("Url(#g) red").as_deref(), Some("url(#g) #ff0000"));
+        assert_eq!(fill("URL(#g) lab(50% 0 0)").as_deref(), Some("url(#g)"));
+        assert_eq!(fill("URL(#g"), None);
+        // A fallback is `none` or a color, not another keyword.
+        assert_eq!(fill("url(#g) inherit").as_deref(), Some("url(#g)"));
+        assert_eq!(lost_fallback("URL(#g) inherit"), Some("g"));
+        assert_eq!(lost_fallback("url(#g) currentcolor"), None);
         // A `)` in quotes is the id's.
         assert_eq!(fill("url('#a)b') lab(50% 0 0)").as_deref(), Some("url('#a)b')"));
         assert_eq!(lost_fallback("url('#a)b') lab(50% 0 0)"), Some("a)b"));
@@ -621,7 +663,8 @@ mod tests {
 
     #[test]
     fn unreadable_declarations_are_taken_out_of_css() {
-        let css = |s: &str| readable_css(s, read);
+        let css = |s: &str| readable_css(s, None, read);
+        let sheet = |s: &str| readable_css(s, Some(&mut 0), read);
         assert_eq!(css("fill:#f00;fill:color(display-p3 1 0 0);opacity:.5").as_deref(), Some("fill:#f00;opacity:.5"));
         assert_eq!(css("fill:red; FILL : lab(1 2 3) !important").as_deref(), Some("fill:red; "));
         assert_eq!(css("stroke:rgba(0,0,0,50%)!important").as_deref(), Some("stroke:#00000080!important"));
@@ -629,26 +672,30 @@ mod tests {
         assert_eq!(css("fill:unset;stroke:unset;fill:#00f").as_deref(), Some("stroke:inherit;fill:#00f"));
         assert_eq!(css("fill:unset!important;fill:#00f").as_deref(), Some("fill:inherit!important;fill:#00f"));
         assert_eq!(css("fill:unset;fill:lab(1 2 3)").as_deref(), Some("fill:inherit;"));
-        assert_eq!(css(".a{fill:unset}.b{fill:#00f}").as_deref(), Some(".a{fill:inherit}.b{fill:#00f}"));
+        assert_eq!(sheet(".a{fill:unset}.b{fill:#00f}").as_deref(), Some(".a{fill:inherit}.b{fill:#00f}"));
         // Comments, strings, parentheses and selectors are no declarations.
         assert_eq!(css("/* ; */fill/**/:/*}*/lab(1 2 3);x:y").as_deref(), Some("x:y"));
         assert_eq!(css("fill:url(\"a;fill:lab()\");font-family:';fill:lab()'"), None);
-        assert_eq!(css(".a{fill:red}.color:hover{stroke:#00f}"), None);
-        assert_eq!(css("@media print{.a{fill:lab(1 2 3);stroke:red}}.b{fill:lab(").as_deref(), Some("@media print{.a{stroke:red}}.b{"));
+        assert_eq!(sheet(".a{fill:red}.color:hover{stroke:#00f}"), None);
+        assert_eq!(sheet("@media print{.a{fill:lab(1 2 3);stroke:red}}.b{fill:lab(").as_deref(), Some("@media print{.a{stroke:red}}.b{"));
         // Braces end a declaration whose parentheses are never closed.
-        assert_eq!(css(".a{fill:lab(1}.b{fill:red}").as_deref(), Some(".a{}.b{fill:red}"));
+        assert_eq!(sheet(".a{fill:lab(1}.b{fill:red}").as_deref(), Some(".a{}.b{fill:red}"));
+        // Outside a block of a style sheet it is part of a selector.
+        assert_eq!(css("fill:lab(1 2 3);stroke:red").as_deref(), Some("stroke:red"));
+        assert_eq!(sheet("fill:lab(1 2 3);path{stroke:red}"), None);
+        assert_eq!(sheet(".a{fill:lab(1 2 3)}}fill:unset;path{stroke:red}").as_deref(), Some(".a{}}fill:unset;path{stroke:red}"));
     }
 
     #[test]
     fn style_sheets_are_changed_where_they_are_written() {
-        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>/*<![CDATA[*/ g > .a { fill: lab(1 2 3) } /*]]>*/<!-- note -->.b{stroke:rgb(0 0 0/50%)}</style><path fill="lab(1 2 3)"/><animate fill="freeze"/><x:p xmlns:x="urn:x" fill="solid"/></svg>"#;
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>/*<![CDATA[*/ g > .a { fill: lab(1 2 3) } /*]]>*/<!-- note -->.b{stroke:rgb(0 0 0/50%);<!-- on -->color:lab(1 2 3)}</style><path fill="lab(1 2 3)"/><animate fill="freeze"/><x:p xmlns:x="urn:x" fill="solid"/></svg>"#;
         let xml = roxmltree::Document::parse(svg).unwrap();
         let (text, unread) = readable(svg, &xml);
         assert!(unread);
         let text = text.unwrap();
         let xml = roxmltree::Document::parse(&text).unwrap();
         let sheet: Vec<_> = xml.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect();
-        assert_eq!(sheet, ["/**/ g > .a { } /**/", ".b{stroke:#00000080}"]);
+        assert_eq!(sheet, ["/**/ g > .a { } /**/", ".b{stroke:#00000080;", "}"]);
         assert!(text.contains("<!-- note -->"), "{text}");
         let fill = |tag: &str| xml.descendants().find(|n| n.tag_name().name() == tag).and_then(|n| n.attribute("fill"));
         assert_eq!((fill("path"), fill("animate"), fill("p")), (None, Some("freeze"), Some("solid")));
@@ -697,7 +744,7 @@ mod tests {
     fn a_fallback_for_a_paint_server_that_is_missing_is_named() {
         let named = |link: &str| {
             let svg = format!(
-                r#"<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"/><style>fill:lab(9 9 9)</style><path fill="url({link}) lab(1 2 3)"/></svg>"#
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"/><style>.a{{fill:lab(9 9 9)}}</style><path fill="url({link}) lab(1 2 3)"/></svg>"#
             );
             let before = roxmltree::Document::parse(&svg).unwrap();
             let text = readable(&svg, &before).0.unwrap();
