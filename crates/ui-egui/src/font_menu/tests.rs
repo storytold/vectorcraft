@@ -343,9 +343,10 @@ impl FontPickerStore for DefaultStore {
 }
 
 /// The family fields that share one dropdown size, the bars' and the Character controls' in the Properties panel, and
-/// between them the picker of a Composite Fonts table cell.
+/// between them the picker of a Composite Fonts table cell. They are as wide as a docked panel in a window of any width.
 fn family_fields(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     use craft::ui::contract::{Bind, Show as _};
+    ui.set_width(crate::tests::panel_harness::ROOM.x);
     super::font_fields(app, ui);
     let sets = super::family_sets(None, &[]);
     super::family_picker_with_store("Table font", Bind::given("Inter".to_owned()), &DefaultStore, &sets).show(ui);
@@ -364,6 +365,9 @@ fn the_family_dropdowns_share_a_dragged_size_and_a_table_cells_does_not_take_it(
     let mut app = app_with_type(&["Inter"]);
     app.run("select.all", serde_json::json!({})).unwrap();
     let mut panel = Panel::new(app, family_fields);
+    // A drag may take a dropdown to the window's edge, while one that opens keeps a margin there. This window has room
+    // for the dragged size and the margin, so the two sizes compare exactly.
+    panel.room(vec2(1600.0, 1600.0));
     let popup = |panel: &Panel| {
         let popups = open_popups(panel.ctx());
         assert_eq!(popups.len(), 1, "the family dropdown is the one open popup: {popups:?}");
@@ -394,6 +398,11 @@ fn the_family_dropdowns_share_a_dragged_size_and_a_table_cells_does_not_take_it(
     }
     let dragged = popup(&panel);
     assert!((dragged.size() - start.size()).min_elem() > 50.0, "the corner resizes the dropdown: {start:?} -> {dragged:?}");
+    let window = panel.ctx().content_rect();
+    assert!(
+        window.shrink(20.0).contains(dragged.right_bottom()),
+        "the dragged dropdown stays clear of the window's edges: {dragged:?} in {window:?}"
+    );
     close(&mut panel);
 
     let bar = open(&mut panel, "Font Family");
