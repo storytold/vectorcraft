@@ -136,15 +136,18 @@ fn double_clicking_the_corner_tool_opens_its_panel_at_the_radius() {
 }
 
 /// The other tools whose options are in a panel focus their first option too, here from a panel closed from a column
-/// collapsed to icons, whose flyout opens.
+/// collapsed to icons, whose flyout opens. The Smart Pen's is the segment chosen, not the first of the two.
 #[test]
 fn double_clicking_a_tool_focuses_the_first_option_in_its_panel() {
-    for (tool, panel, option) in [
-        (vectorcraft_tools::addons::shared_edge::ID, INSPECTOR, (Role::SpinButton, "Diameter")),
-        (vectorcraft_tools::addons::parametric_shape::ID, crate::addons::pathtools::shape::ID, (Role::ComboBox, "Shape")),
-        (vectorcraft_tools::addons::smart_pen::ID, crate::addons::pen::ID, (Role::RadioButton, "Straight")),
+    use vectorcraft_tools::addons::{parametric_shape, shared_edge, smart_pen};
+    for (tool, options, panel, option) in [
+        (shared_edge::ID, json!({}), INSPECTOR, (Role::SpinButton, "Diameter")),
+        (parametric_shape::ID, json!({}), crate::addons::pathtools::shape::ID, (Role::ComboBox, "Shape")),
+        (smart_pen::ID, json!({"next": "straight"}), crate::addons::pen::ID, (Role::RadioButton, "Straight")),
+        (smart_pen::ID, json!({"next": "curved"}), crate::addons::pen::ID, (Role::RadioButton, "Curved")),
     ] {
         let mut h = Harness::new();
+        h.app.run("tool.setOption", json!({"tool": tool, "values": options})).unwrap();
         add_tool(&mut h, tool);
         h.app.run("window.panel.dock", json!({"panel": panel, "icon": true})).unwrap();
         h.app.run("window.panel.close", json!({"panel": panel})).unwrap();

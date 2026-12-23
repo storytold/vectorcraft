@@ -3,12 +3,13 @@
 //! a straight or a curved segment, and the point and path edits it shares with the tool. Everything
 //! acts through `addon.pen.*` and the `addon.pathtools.*` anchor edits.
 
-use craft::behavior::IconId;
+use craft::behavior::{IconId, PartKey};
 use craft::menu::Node;
 use craft::ui::buttons::Button;
 use craft::ui::choice::Segmented;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _};
 use craft::ui::display::{Shade, Text};
+use craft::ui::runtime::focus::{self, FocusTarget};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_tools::addons::smart_pen;
@@ -20,6 +21,9 @@ use crate::panels::empty_state;
 
 /// The Smart Pen panel's id (`window.panel {panel: "smartPen"}`).
 pub const ID: &str = "smartPen";
+
+/// The key a segmented strip gives each of its segments, numbered from 0.
+const SEGMENT: PartKey = PartKey::new("segment");
 
 /// Object › Plug-ins › Smart Pen.
 pub fn menu() -> Vec<Node> {
@@ -48,14 +52,13 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut curved = shown;
     let mut action: Option<(&str, Value)> = None;
     let segments = [Entry::new(false, tl!("Straight")).icon(IconId::new("dc-line")), Entry::new(true, tl!("Curved")).icon(IconId::new("spline"))];
-    let focus = options_focus::take(app, ui, smart_pen::ID);
+    let asked = options_focus::take(app, ui, smart_pen::ID).is_some();
     crate::panels::section(tl!("Next Segment")).show(ui, |ui, _| {
-        let segmented = Segmented::new(tl!("Next Segment"), Bind::bound(&mut curved), &segments);
-        let segmented = match focus {
-            Some(focus) => segmented.request_focus(focus),
-            None => segmented,
-        };
-        segmented.show(ui);
+        let strip = Segmented::new(tl!("Next Segment"), Bind::bound(&mut curved), &segments).show(ui);
+        // A request for the strip itself goes to its first segment, where Enter would change the choice.
+        if asked {
+            focus::request(ui.ctx(), FocusTarget::Part(strip.response.id, SEGMENT.at(u64::from(shown))));
+        }
     });
     if curved != shown {
         action = Some(("addon.pen.nextSegment", json!({ "curved": curved })));
