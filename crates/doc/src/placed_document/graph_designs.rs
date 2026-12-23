@@ -86,11 +86,12 @@ fn designs_in<'a>(n: &'a Node, f: &mut impl FnMut(&'a str)) {
     });
 }
 
-/// The names that the symbols and the patterns of the placed file of `key` have in prepared document `d`.
+/// The names that the symbols and the patterns of the placed file of `key` have in prepared document
+/// `d`, without those that name resources of the document's own.
 fn resources(d: &Document, key: &str, read: &ReadDocument) -> [BTreeSet<String>; 2] {
     let prefix = d.placed_prefix(key);
-    let symbols = read.doc.symbols.iter().map(|s| format!("{prefix}{}", s.name)).collect();
-    [symbols, read.doc.patterns.iter().map(|p| format!("{prefix}{}", p.name)).collect()]
+    let symbols = read.doc.symbols.iter().map(|s| format!("{prefix}{}", s.name)).filter(|name| d.mounted_symbol(name)).collect();
+    [symbols, read.doc.patterns.iter().map(|p| format!("{prefix}{}", p.name)).filter(|name| d.mounted_pattern(name)).collect()]
 }
 
 /// The designs that graphs of `d` itself, not those of the placed `files`, name and `d` does not have.
@@ -300,6 +301,31 @@ mod tests {
         let chart = d.symbols.iter().find(|s| s.name == "placed:older-designs/Chart").unwrap();
         assert_eq!(designs(&chart.art), ["Coin 2", "Dot"]);
         assert_eq!(designs(&d.pattern("placed:older-designs/Tile").unwrap().art[0]), ["Dot", "Coin 2"]);
+    }
+
+    /// The document's own symbols and patterns, those with the names that the placed file's take
+    /// included, name its designs still.
+    #[test]
+    fn designs_saved_for_older_versions_leave_the_documents_named_resources() {
+        let chart = |marker: &str| (Arc::new(graph(marker, "Coin")), vec![Arc::new(graph(marker, "Coin"))]);
+        let give_chart = |d: &mut Document, name: &str, marker: &str| {
+            let (art, tile) = chart(marker);
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+            d.patterns.push(PatternDef::new(name, tile));
+        };
+        let mut file = Document::new(40.0, 20.0);
+        file.graph_designs = vec![design("Coin", square(Color::BLACK)), design("Lost", square(Color::BLACK))];
+        give_chart(&mut file, "Chart", "Lost");
+        let mut d = Document::new(200.0, 200.0);
+        d.graph_designs = vec![design("Coin", square(Color::WHITE))];
+        // The document lacks the design `Lost`.
+        give_chart(&mut d, "placed:older-own/Chart", "Lost");
+        give(&mut d, ["older-own"; 2], file, vec![graph("Lost", "Coin")]);
+        let d = older(d, vec![placed_node(10, "older-own")]);
+        assert_eq!(held(&d), ["Coin", "Coin 2", "Lost 2"]);
+        assert_eq!(designs(&d.layers[0]), ["Lost 2", "Coin 2"]);
+        assert_eq!((d.symbols.len(), d.patterns.len()), (1, 1));
+        assert_eq!([designs(&d.symbols[0].art), designs(&d.patterns[0].art[0])], [["Lost", "Coin"], ["Lost", "Coin"]]);
     }
 
     /// The objects of the designs that a placed file brings get new ids where the document or its own

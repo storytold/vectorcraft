@@ -1419,6 +1419,17 @@ impl Document {
         Some(PlacedBrushIdentity(self.placed_reads.files.clone(), self.placed_reads.brush_art.clone()))
     }
 
+    /// Whether [`Self::with_placed_art`] added the symbol `name` to this prepared document. One of
+    /// the document's own can have such a name too.
+    pub(crate) fn mounted_symbol(&self, name: &str) -> bool {
+        self.placed_reads.mounted.symbols.contains(name)
+    }
+
+    /// [`Self::mounted_symbol`] for the pattern swatch `name`.
+    pub(crate) fn mounted_pattern(&self, name: &str) -> bool {
+        self.placed_reads.mounted.patterns.contains(name)
+    }
+
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).
     /// The document's own resources stay, those under such names included.
     pub fn drop_placed_resources(&mut self) {
@@ -2112,6 +2123,36 @@ mod tests {
         let connector = shown[1].extras().connector.unwrap();
         assert_eq!((connector.start.map(|b| b.object), connector.end), (Some(NodeId(60)), None));
         assert_eq!(shown[2].extras().dimension.as_ref().unwrap().source, None);
+    }
+
+    /// The document's own symbols and patterns keep their ids before the art of a placed document,
+    /// those that an earlier save for an older version named for a placed document included.
+    #[test]
+    fn groups_for_older_versions_leave_the_ids_of_the_documents_named_resources() {
+        fn give(d: &mut Document, name: &str, ids: [u64; 2]) {
+            let [symbol, tile] = ids.map(|id| Arc::new(Node::group(NodeId(id), vec![])));
+            d.symbols.push(Symbol { dynamic: false, name: name.into(), art: symbol });
+            d.patterns.push(PatternDef::new(name, vec![tile]));
+        }
+        let mut file = Document::new(40.0, 20.0);
+        give(&mut file, "Own", [60, 61]);
+        give(&mut file, "Added", [60, 61]);
+        let art = Node::group(NodeId(0), [60, 61].map(|id| Arc::new(Node::group(NodeId(id), vec![]))).to_vec());
+        let blob = ImageBlob::new("application/json", b"own names".to_vec());
+        prime(&placed("own-names"), blob.bytes.clone(), (file, art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let mut d = Document::new(200.0, 200.0);
+        d.images.insert("own-names".into(), blob);
+        give(&mut d, "placed:own-names/Own", [60, 61]);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(placed("own-names"))))).unwrap();
+        let mut older = d.with_placed_art().into_owned();
+        older.placed_as_groups();
+        let names: Vec<&str> = older.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["placed:own-names/Own", "placed:own-names/Added"]);
+        assert_eq!((older.symbols[0].art.id, older.patterns[0].art[0].id), (NodeId(60), NodeId(61)));
+        let mut seen = BTreeSet::new();
+        older.visit_stored(|n, _| assert!(n.id.0 != 0 && seen.insert(n.id), "{:?} repeats or is missing", n.id));
+        assert_eq!(seen.len(), 9);
     }
 
     /// A document can hold resources of its own under names that placed documents' take, as a save for
