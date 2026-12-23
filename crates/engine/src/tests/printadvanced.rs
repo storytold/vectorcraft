@@ -1530,10 +1530,13 @@ fn simulated_character_outlines_budget_row_effect_expansion() {
     }
 }
 
+/// `content` in an Arc envelope that maps type from its glyphs, as a session's envelopes do.
 fn print_envelope(doc: &mut Document, content: Vec<Arc<Node>>, bend: f64) -> Node {
     use vectorcraft_doc::EnvelopeKind;
     use vectorcraft_doc::live::EnvelopeOptions;
 
+    // Print evaluation registers this too, so art expanded before it would map from other bounds.
+    vectorcraft_text::register_envelope_ink();
     Node::new(
         doc.alloc_id(),
         NodeKind::Envelope {
