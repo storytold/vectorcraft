@@ -77,8 +77,23 @@ pub(super) struct TileRun {
     /// ([`Exporter`]'s `mounted_origin`): the patterns in the symbol, brush and live art they draw
     /// move by it too.
     pub(super) origin: Vec2,
-    /// The objects, each with the box it draws in, if any, moved with it.
-    pub(super) art: Vec<(vectorcraft_doc::Node, Option<Rect>)>,
+    /// The objects, each with its [`written_box`], moved with it.
+    pub(super) art: Vec<(vectorcraft_doc::Node, Rect)>,
+}
+
+/// A box round the coordinates object `n` is written with, which can lie far outside the box it
+/// shows in: the members a clipping path hides are written, and so are the control points of
+/// curves. On each axis those of a cubic lie within 5 times half its box's side from the box's
+/// center. Art hidden inside a symbol is not counted.
+fn written_box(n: &vectorcraft_doc::Node, symbols: &SymbolBoxes) -> Rect {
+    let mut b = n.visual_bounds_with(symbols);
+    n.walk(&mut |group| {
+        for member in group.children().into_iter().flatten().filter(|_| group.clips()) {
+            b = craft_geom::union_opt(b, member.visual_bounds_with(symbols));
+        }
+    });
+    let b = b.unwrap_or_default();
+    b.inflate(2.0 * b.width(), 2.0 * b.height())
 }
 
 /// Object `n` of a tile's art moved so that `origin` ([`tile_origin`]) lies at 0.
@@ -96,7 +111,7 @@ pub(super) fn tile_art(def: &vectorcraft_doc::PatternDef, symbols: &SymbolBoxes)
     for n in def.tile_art() {
         let origin = tile_origin(def.tile, &n, symbols);
         let n = drawn_about(n, origin);
-        let b = n.visual_bounds_with(symbols);
+        let b = written_box(&n, symbols);
         match runs.last_mut() {
             Some(run) if run.origin == origin => run.art.push((n, b)),
             _ => runs.push(TileRun { origin, art: vec![(n, b)] }),
@@ -112,15 +127,15 @@ pub(super) fn may_move_tiles(at: Affine) -> bool {
     !at.as_coeffs()[..4].iter().all(|v| v.abs() <= 1e3)
 }
 
-/// Whether object `n` of `def`'s tile may be drawn already placed because its box goes past
-/// [`MAX_COORD`] about `origin` ([`tile_origin`]): it reaches more than 100,000 pt from there in a
+/// Whether object `n` of `def`'s tile may be drawn already placed because its [`written_box`] goes
+/// past [`MAX_COORD`] about `origin` ([`tile_origin`]): it reaches more than 100,000 pt from there in a
 /// tile instance. In the `cell` of a tiling pattern, whose tiles are only moved to their offsets,
 /// one that shows in the cell and reaches no farther than half of what the period leaves of
 /// [`MAX_COORD`] stays within it.
 pub(super) fn may_move_object(def: &vectorcraft_doc::PatternDef, n: &vectorcraft_doc::Node, origin: Vec2, cell: bool, symbols: &SymbolBoxes) -> bool {
     let (pw, ph) = def.period();
     let most = if cell { (MAX_COORD - pw.max(ph)) / 2.0 } else { 1e5 };
-    let b = n.visual_bounds_with(symbols).unwrap_or_default() - origin;
+    let b = written_box(n, symbols) - origin;
     ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= most)
 }
 
@@ -1050,7 +1065,7 @@ mod tests {
         def.tile = Rect::new(0.0, 0.0, 30.0, 20.0);
         let doc = vectorcraft_doc::Document::new(10.0, 10.0);
         let symbols = &doc.symbol_boxes();
-        let run = |run: &TileRun| (run.origin.x, run.art.iter().filter_map(|(_, b)| b.map(|b| b.x0)).collect::<Vec<_>>());
+        let run = |run: &TileRun| (run.origin.x, run.art.iter().filter_map(|(n, _)| n.visual_bounds_with(symbols).map(|b| b.x0)).collect::<Vec<_>>());
         let runs: Vec<_> = tile_art(&def, symbols).iter().map(run).collect();
         assert_eq!(runs, [(0.0, vec![3.0]), (1e7, vec![0.0]), (-1e7 + 20.0, vec![-20.0]), (0.0, vec![5.0])]);
         // Each is small about its own point, however far apart they are.

@@ -1281,7 +1281,7 @@ impl Exporter<'_> {
             for run in &runs {
                 let placed = instance * Affine::translate(run.origin);
                 let local_area = placed.inverse().transform_rect_bbox(area);
-                let fits: Vec<bool> = run.art.iter().map(|(_, b)| writable(s, placed, b.unwrap_or_default())).collect();
+                let fits: Vec<bool> = run.art.iter().map(|(_, b)| writable(s, placed, *b)).collect();
                 let mut art = run.art.iter();
                 for same in fits.chunk_by(|a, b| a == b) {
                     let art = art.by_ref().take(same.len());

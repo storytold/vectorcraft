@@ -142,19 +142,37 @@ fn tiles_past_the_number_limits_are_drawn_already_placed() {
 }
 
 /// Art that reaches past a PDF's number limits where it is stored, but not where one of the tiles in
-/// a tiling pattern's cell puts it, is written there.
+/// a tiling pattern's cell puts it, is written there. So is art that shows within the limits, but
+/// has control points or clipped members past them.
 #[test]
 fn oversized_art_that_a_tile_brings_within_the_limits_is_written_in_a_cell() {
-    let mut d = Document::new(40.0, 40.0);
+    let look = || Paint::solid(Color::rgb8(255, 0, 0));
     // The tile to the right of the first spans x = -1e9 to 5e8 + 10, all of the cell.
-    let mut def = PatternDef::new("Tile", vec![Arc::new(filled(Rect::new(-1.5e9, 0.0, 10.0, 20.0), Paint::solid(Color::rgb8(255, 0, 0))))]);
-    def.tile = Rect::new(0.0, 0.0, 5e8, 20.0);
-    d.patterns.push(def);
-    let xf = Affine::scale_non_uniform(1e-7, 1.0);
-    add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf }));
-    let report = export_with_report(&d, &PdfOptions::default()).unwrap();
-    assert!(!report.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", report.warnings);
-    assert!(red(&render_artboard(&crate::import(&report.bytes).unwrap()), 20, 10));
+    let wide = filled(Rect::new(-1.5e9, 0.0, 10.0, 20.0), look());
+    // It reaches x = 8.25e8. The tile to the left of the first holds its control points.
+    let mut arc = craft_geom::BezPath::new();
+    arc.move_to((0.0, 0.0));
+    arc.curve_to((1.1e9, 0.0), (1.1e9, 20.0), (0.0, 20.0));
+    arc.close_path();
+    let curve = Node::path(NodeId(0), craft_geom::PathData::from_bezpath(&arc), Appearance::basic(look(), Paint::None, 0.0));
+    // The tile to the right of the first shows it from x = 0 to 1e8.
+    let mask = filled(Rect::new(-5e8, 0.0, -4e8, 20.0), Paint::None);
+    let children = vec![Arc::new(mask), Arc::new(filled(Rect::new(-1.45e9, 0.0, 10.0, 20.0), look()))];
+    let clipped = Node::new(NodeId(0), NodeKind::Group { children, clip: true });
+    for (name, art, width, shows) in
+        [("wide", wide, 5e8, [true, true]), ("curve", curve, 2e8, [true, true]), ("clipped", clipped, 5e8, [true, false])]
+    {
+        let mut d = Document::new(40.0, 40.0);
+        let mut def = PatternDef::new("Tile", vec![Arc::new(art)]);
+        def.tile = Rect::new(0.0, 0.0, width, 20.0);
+        d.patterns.push(def);
+        let xf = Affine::scale_non_uniform(1e-7, 1.0);
+        add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf }));
+        let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+        assert!(!report.warnings.iter().any(|w| w.contains("written as their tiles")), "{name}: {:?}", report.warnings);
+        let image = render_artboard(&crate::import(&report.bytes).unwrap());
+        assert_eq!([5, 15].map(|x| red(&image, x, 10)), shows, "{name}");
+    }
 }
 
 /// One object of a tile that is past the number limits where it is stored shows where a tile brings
