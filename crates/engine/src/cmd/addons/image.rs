@@ -10,7 +10,7 @@ mod mask;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use mask::refresh as refresh_color_masks;
+pub(crate) use mask::{hides_its_colors, recolored as recolored_color_mask, refresh as refresh_color_masks};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
@@ -399,10 +399,17 @@ pub(crate) fn clear(blob: &ImageBlob, settings: &Settings, mut kept: Option<&mut
         None => decode(blob, kept, cmd)?,
     };
     // The pixels kept for the next run stay as they are; ones not kept are worked on in place.
-    let mut px = Arc::try_unwrap(source).unwrap_or_else(|kept| Pixels::clone(&kept));
+    let px = Arc::try_unwrap(source).unwrap_or_else(|kept| Pixels::clone(&kept));
     let (w, h) = px.dimensions();
     let levels = levels(w as usize, h as usize, &|i| px.rgba16(i), settings);
-    let Some(cleared) = apply(&mut px, &levels) else { return Ok(None) };
+    leveled(blob, px, gray, icc, &levels, cmd)
+}
+
+/// `blob`, decoded as `px`, `gray` and `icc` ([`decode`]), with each pixel's alpha scaled by its
+/// level: the image [`clear`] gives, with its errors, or `None` when no pixel changes.
+fn leveled(blob: &ImageBlob, mut px: Pixels, gray: bool, icc: Option<Vec<u8>>, levels: &[u8], cmd: &str) -> Result<Option<Cleared>> {
+    let (w, h) = px.dimensions();
+    let Some(cleared) = apply(&mut px, levels) else { return Ok(None) };
     let left = match &px {
         Pixels::Eight(img) => img.pixels().any(|p| p.0[3] > 0),
         Pixels::Sixteen(img) => img.pixels().any(|p| p.0[3] > 0),
@@ -488,6 +495,8 @@ fn decode(blob: &ImageBlob, kept: Option<&mut DecodedImages>, cmd: &str) -> Resu
     }
     let mut opts = craft_image_codecs::DecodeOptions::default();
     opts.limits.max_alloc = MAX_RASTER_ALLOC;
+    // As stored, which is how an image is drawn: an EXIF orientation does not turn it.
+    opts.keep_orientation = true;
     let img = craft_image_codecs::decode_with(&blob.bytes, &opts).map_err(|e| match e {
         // Within the allowance from its header: a file that can't hold the pixels it declares.
         craft_image_codecs::CodecError::LimitExceeded(_) if header.is_none() => bad(cmd, "the image is too large to change"),

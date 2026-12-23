@@ -10202,7 +10202,8 @@ with one gray channel, so a PDF writes it in gray.
 A CMYK embedded image is recolored from its inks, and it stays a CMYK image (8 bits per ink, keeping its CMYK ICC
 profile) when every new color is CMYK, as with `edit.colors.invert`, `edit.colors.saturate` and
 `edit.colors.adjustBalance` without `convert`. `edit.colors.toCMYK` stores an opaque RGB image as a CMYK image, and
-leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB.
+leaves a CMYK image unchanged. An RGB image with transparent pixels stays RGB, and so does one whose Color Mask
+hides pixels, because a CMYK image can't be masked.
 `edit.colors.toRGB`, and any other pass that gives RGB colors, stores a CMYK image as an RGB image.
 `includePatterns: false` leaves patterns out. The Blend commands also grade gradient meshes, which keep their shading.
 The `edit.colors.*` commands, including the Blend commands, and `recolor.apply`, `paint.invert`, `paint.complement`,
@@ -25687,10 +25688,15 @@ profile and resolution). PDF's color key masking hides chosen colors of an image
 - Running the command again on a masked image replaces its mask. All the images change in one undo step. An image whose
   mask does not change is left as it is, and when none changes the command adds no undo step and returns `changed: 0`.
   `hidden` counts the pixels made fully clear in the images that changed.
-- When the image's own pixels are replaced later (Update Link, Relink, Crop Image, a recolor, or a linked file read
-  again when the document opens), the mask is made again for the new pixels. When the new pixels can't be masked (CMYK
-  pixels, missing pixels, every pixel would be hidden, or the image is grayscale and colorized with a process color
-  and the mask would hide some of its pixels), the mask keeps its settings and hides nothing.
+- When the image's own pixels are replaced later (Update Link, Relink, Crop Image, or a linked file read again when the
+  document opens), the mask is made again for the new pixels. When the new pixels can't be masked (CMYK pixels, missing
+  pixels, every pixel would be hidden, or the image is grayscale and colorized with a process color and the mask would
+  hide some of its pixels), the mask keeps its settings and hides nothing.
+- After a recolor (Edit Colors, Recolor Artwork) the image shows its new colors, the pixels the mask hides stay hidden,
+  and no others are hidden. The mask's `colors` are recolored too, for when the mask is made again later: each takes its
+  own new color, or the most common new color of the pixels it hid when that color matches more of them. An image with
+  hidden pixels stays RGB when the new colors are CMYK, because a CMYK image can't be masked. A mask on a CMYK image,
+  which hides nothing, is made again when a recolor makes the image RGB.
 - The command refuses, and changes nothing, when an object in `ids` is not an image, an image is CMYK, a linked image
   shows its preview (embed or relink it first), an image would need more than the decode allowance, or the mask would
   hide every pixel of an image.
