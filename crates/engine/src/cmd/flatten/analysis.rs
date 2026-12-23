@@ -2698,11 +2698,16 @@ mod tests {
             (1.0, 1.0, Knockout::Off, true, true, true),
             (1.0, 1.0, Knockout::Off, false, true, false),
             (1.0, 0.0, Knockout::Off, true, true, false),
+            (0.0, 1.0, Knockout::Off, true, true, false),
+            (0.0, 1.0, Knockout::On, true, true, false),
+            // The same clipping path in a clip group with a Drop Shadow.
+            (0.0, 1.0, Knockout::Off, true, true, false),
             // The same object in a group that has its opacity: the group's shape is that of the masked object.
             (0.0, 1.0, Knockout::Off, true, false, false),
             (0.0, 1.0, Knockout::On, true, false, true),
         ];
-        const GROUPED: usize = 8;
+        const SHADOWED: usize = 10;
+        const GROUPED: usize = 11;
         for (case, symbol) in (0..cases.len()).flat_map(|case| [(case, false), (case, true)]) {
             let (opacity, in_mask, knockout, paints, clips, counts) = cases[case];
             let mut source = Document::new(100.0, 50.0);
@@ -2722,6 +2727,10 @@ mod tests {
             let beside = black_square(&mut source, Rect::new(0.0, 0.0, 12.0, 12.0));
             art = Node { knockout, ..Node::group(source.alloc_id(), vec![Arc::new(art), Arc::new(beside)]) };
             art.set_clips(clips);
+            if case == SHADOWED {
+                let params = json!({"x": 2, "y": 2, "blur": 0});
+                art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params, visible: true });
+            }
             if symbol {
                 source.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
                 art = instance(&mut source, "Masked");

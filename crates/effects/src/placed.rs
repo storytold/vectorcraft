@@ -145,6 +145,16 @@ fn member_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option
     move |i| inside.filter(|_| !(clips && i == 0))
 }
 
+/// [`member_knockout`] for the opacity masks on the members of `n`. A clipping path at 0% opacity
+/// still gives its region, but what it paints does not show through its mask, as with an object at
+/// 0% opacity in a knockout group. A geometry effect on `n`, such as a Pathfinder effect, can make
+/// other art from the path, so `None` keeps its mask then.
+fn mask_knockout(n: &Node, knockout: Option<bool>) -> impl Fn(usize) -> Option<bool> + use<> {
+    let (clips, inside) = (n.clips(), member_knockout(n, knockout));
+    let clip = knockout.filter(|_| !crate::has_geometry(&n.appearance.effects)).map(|_| true);
+    move |i| if clips && i == 0 { clip } else { inside(i) }
+}
+
 /// [`draw_mask_art`] with the instances' art from `outline`, `depth` masks deep, for the objects that
 /// [`draws`] keeps with `knockout` and `owner` shows.
 fn masks_as_art(
@@ -159,7 +169,7 @@ fn masks_as_art(
     if depth >= vectorcraft_doc::depth::MAX_DEPTH || !masks_change(n, knockout) {
         return;
     }
-    let inside = member_knockout(n, knockout);
+    let inside = mask_knockout(n, knockout);
     let shows = shows_through_mask(n, knockout);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|m| shows && !m.disabled && (owner.shown)(&owner.place)) {
         let mut art = Node::group(NodeId(0), vec![mask.drawn_art()]);
@@ -257,7 +267,7 @@ fn holds_instance(n: &Node) -> bool {
 /// Whether an enabled opacity mask on an object in `n` that [`draws`] with `knockout` shows a symbol
 /// instance or a geometry effect, which [`draw_mask_art`] replaces by what they draw.
 fn masks_change(n: &Node, knockout: Option<bool>) -> bool {
-    let inside = member_knockout(n, knockout);
+    let inside = mask_knockout(n, knockout);
     let clips = knockout.is_some() && n.clips();
     let member_changes = |(i, c): (usize, &Arc<Node>)| masks_change(c, inside(i)) && !(clips && i == 0 && !paints_as_clip(c));
     draws(n, knockout) && (own_mask_changes(n, knockout) || n.children().into_iter().flatten().enumerate().any(member_changes))
