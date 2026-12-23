@@ -11047,11 +11047,12 @@ fn type_that_lost_its_look_is_noted_beside_type_whose_paints_are_all_transparent
         let (on_layer, _, layer_noted, layer_notes) = open_styled_type_in(doc, &styles, &body);
         let (tag, symbol_noted, symbol_notes) = open_symbol_type_in(doc, &styles, &body);
         let (in_symbol, _) = tag.unwrap_or_else(|| panic!("{what}: the symbol was left out: {symbol_notes:?}"));
-        for (place, mut found, noted, notes) in
-            [("layer", on_layer, layer_noted, layer_notes), ("symbol", in_symbol, symbol_noted, symbol_notes)]
-        {
+        for (place, mut found, noted, notes) in [("layer", on_layer, layer_noted, layer_notes), ("symbol", in_symbol, symbol_noted, symbol_notes)] {
             found.sort_unstable();
-            assert!(matches!(found.as_slice(), [(a, _), (b, n)] if a == "Bang" && b == "Side" && *n >= items), "{what}, {place}: {found:?} {notes:?}");
+            assert!(
+                matches!(found.as_slice(), [(a, _), (b, n)] if a == "Bang" && b == "Side" && *n >= items),
+                "{what}, {place}: {found:?} {notes:?}"
+            );
             assert_eq!(noted, expected, "{what}, {place}: {notes:?}");
         }
     }
