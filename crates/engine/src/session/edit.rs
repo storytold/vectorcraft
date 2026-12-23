@@ -34,28 +34,29 @@ struct EditChecks<U, V> {
     keep_peer_profiles: bool,
 }
 
-/// Restore each Global Edit peer's own stroke `profile` and `profile_start` from `before`
-/// when a geometry-dependent cut rewrote the selected path's profile.
+/// Restore each Global Edit peer's own stroke `profile`, `profile_start` and
+/// `brush_uses_width_profile` from `before` when a geometry-dependent cut rewrote the selected path's profile.
 fn restore_peer_profiles(before: &Document, doc: &mut Document, edited: &[NodeId]) {
     use vectorcraft_doc::AppearanceItem;
     for &id in edited {
         let (Some(orig), Some(node)) = (before.node(id), doc.node_mut(id)) else { continue };
-        let strokes: Vec<(Option<vectorcraft_doc::WidthProfile>, f64)> = orig
+        let strokes: Vec<(Option<vectorcraft_doc::WidthProfile>, f64, bool)> = orig
             .appearance
             .items
             .iter()
             .filter_map(|it| match it {
-                AppearanceItem::Stroke(st) => Some((st.profile.clone(), st.profile_start)),
+                AppearanceItem::Stroke(st) => Some((st.profile.clone(), st.profile_start, st.brush_uses_width_profile)),
                 _ => None,
             })
             .collect();
         let mut s_idx = 0;
         for it in &mut node.appearance.items {
             if let AppearanceItem::Stroke(st) = it
-                && let Some((profile, profile_start)) = strokes.get(s_idx)
+                && let Some((profile, profile_start, brush_uses_width_profile)) = strokes.get(s_idx)
             {
                 st.profile = profile.clone();
                 st.profile_start = *profile_start;
+                st.brush_uses_width_profile = *brush_uses_width_profile;
                 s_idx += 1;
             }
         }
@@ -842,6 +843,7 @@ impl Session {
                 || !objects_in_range(&st.doc, &held_ids)
                 || !objects_in_range(&st.doc, trimmed.unwrap_or_default())
                 || !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
+                || st.doc.breaks_pattern_placement(&before)
             {
                 return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
             }

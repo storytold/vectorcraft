@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use vectorcraft_color::blend::{cmyk_planes, planes_cmyk};
 use vectorcraft_color::cms::{self, Cms, CmykLut, ProofLut, lab};
+use vectorcraft_color::gradient::SpotMix;
 use vectorcraft_color::{Color, Freeform, Gradient};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{ColorMode, Document, ImageBlob};
@@ -336,6 +337,47 @@ fn q(v: f32) -> u8 {
 /// Black ink alone at 100%: what Appearance of Black calls pure CMYK black.
 fn is_pure_black([c, m, y, k]: [f32; 4]) -> bool {
     c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0
+}
+
+impl crate::Frame<'_> {
+    /// The gradient this frame samples for `g`, painted with this frame's ink's [`Ink::base`]: its
+    /// two spot inks side by side printed over each other ([`Self::spot_mixes`]), then its stops
+    /// darkened ([`Ink::gradient`]), so darkness changes the overprint's color as it changes a
+    /// stop's. `None` when it samples `g` as it is.
+    pub(crate) fn gradient(&self, g: &Gradient) -> Option<Gradient> {
+        let mixed = self.spot_mixes(g);
+        self.ink.gradient(mixed.as_ref().unwrap_or(g)).or(mixed)
+    }
+
+    /// `g` with the stops that show two spot inks printed over each other
+    /// ([`Gradient::with_spot_mixes`]), overlapped in CMYK on an ink plane. `None` when nothing is
+    /// added, and for black coverage, which only its stops give. Separations Preview draws the
+    /// visible plates' share of each stop, process plates as the proof shows them: on one plate a
+    /// tint runs straight, and plates that are hidden take no part.
+    pub(crate) fn spot_mixes(&self, g: &Gradient) -> Option<Gradient> {
+        if self.ink.base() == Ink::BlackCoverage || !g.links_two_inks() {
+            return None;
+        }
+        let spot_ink = |name: &str| vectorcraft_doc::inks::spot_color(self.doc, name);
+        let separations = self.opts.proof.as_ref().and_then(|p| Some((p, p.separations.as_deref()?)));
+        match separations {
+            None => g.with_spot_mixes(spot_ink, if self.ink.is_plane() { SpotMix::Inks(&inks) } else { SpotMix::Color }),
+            Some((_, [_])) => None,
+            Some((proof, visible)) => {
+                let mut g = g.clone();
+                for plates in g.stops.iter_mut().filter_map(|s| s.plates.as_mut()) {
+                    for (amount, name) in plates.iter_mut().zip(cms::PROCESS_PLATES) {
+                        if !visible.iter().any(|v| v == name) {
+                            *amount = 0.0;
+                        }
+                    }
+                }
+                let shown = |name: &str| spot_ink(name).map(|c| if visible.iter().any(|v| v == name) { c } else { Color::WHITE });
+                let cms = cms::active();
+                g.with_spot_mixes(shown, SpotMix::Proof(&|plates| cms.proof_cmyk_to_srgb(plates, proof)))
+            }
+        }
+    }
 }
 
 impl Renderer {

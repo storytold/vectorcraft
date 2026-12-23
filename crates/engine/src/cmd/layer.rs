@@ -1590,9 +1590,10 @@ fn rect_map(from: Rect, to: Rect) -> Option<Affine> {
 
 /// Each artboard of `index` or `indices` (default: the first) fits the art on it that exports
 /// draw ([`vectorcraft_render::encode::art_bounds_on`]): hidden objects and layers, guides and
-/// template layers don't count. An artboard with no art on it, or a locked one, stays as it is,
-/// and the command fails when every one it names is locked or none has art. The fits are one undo
-/// step named Artboard Options.
+/// template layers don't count, nor do template sublayers in the Pathfinder effect of the layer that
+/// holds them or in the effects of a clipping one. An artboard with no art on it, or a locked one,
+/// stays as it is, and the command fails when every one it names is locked or none has art. The fits
+/// are one undo step named Artboard Options.
 fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let indices =
@@ -1604,13 +1605,15 @@ fn artboard_fit_art(s: &mut Session, p: &Value) -> Result<Value> {
     let mut fits = vec![];
     // One renderer measures every artboard: each 3D solid is built once.
     let mut renderer = vectorcraft_render::Renderer::new();
+    let art = d.without_template_sublayers();
     for i in unlocked {
-        let was = d.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
-        if let Some(b) = renderer.art_bounds_on(d, was) {
+        let was = art.artboards.get(i).map(|a| a.rect).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
+        if let Some(b) = renderer.art_bounds_on(&art, was) {
             // At least 1 pt a side, as `rect_from` makes Artboard Options' sizes.
             fits.push((i, was, Rect::new(b.x0, b.y0, b.x0 + b.width().max(1.0), b.y0 + b.height().max(1.0))));
         }
     }
+    drop(art);
     if fits.is_empty() {
         return Err(EngineError::Other("no artwork".into()));
     }
