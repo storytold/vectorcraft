@@ -309,8 +309,8 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 /// Fit to Artwork Bounds measures the full swept stroke, including inner lobes.
 /// The bounds of an object, piece or contour hold the brush art its brushed strokes draw, as
 /// [`output_bounds`] measures it, and it is on `rect` when that art alone overlaps it. A member that
-/// a Pathfinder effect takes draws none: the pieces do. A piece or clip whose brush draws random
-/// values, or a clip with effects that draws brush art, is not split into its contours.
+/// a Pathfinder effect takes draws none: the pieces do. A clip with effects that draws brush art is
+/// not split into its contours.
 pub fn art_bounds_on(doc: &Document, rect: Rect) -> Option<Rect> {
     art_bounds_on_with(doc, rect, None, false)
 }
@@ -331,7 +331,8 @@ pub(crate) type KeptBrushArt = crate::PtrMap<usize, (Arc<Node>, Option<Rect>)>;
 /// Measures brush art for a pass over one artboard, each object once for all artboards of a renderer.
 struct BrushArt<'a> {
     measure: &'a dyn Fn(&Node) -> Option<Rect>,
-    lookup: &'a vectorcraft_brush::BrushLookup,
+    /// Starts and ends measuring the contours of a path ([`fx::with_brush_art_bounds`]).
+    contours: &'a dyn Fn(Option<&Node>),
     kept: &'a RefCell<KeptBrushArt>,
     /// Set once no more brush art is needed.
     done: &'a Cell<bool>,
@@ -391,17 +392,19 @@ impl Measures<'_, '_> {
         self.brushes.and_then(|b| fx::clip_brush_art_bounds(clip, |part| b.of(part)))
     }
 
-    /// [`piece_bounds`] of `c`, as one part when a brush draws random values for it: they come from
-    /// the whole path, not from each contour.
+    /// [`piece_bounds`] of `c`, whose contours' brush art has the random values it has in the whole
+    /// path. `measure` measures the brush art of each part once.
     fn piece_bounds(self, c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &mut dyn FnMut(&Node) -> Option<Rect>) -> Option<Rect> {
-        let random = |brushes: &BrushArt| {
-            c.appearance.items.iter().any(|item| {
-                let vectorcraft_doc::AppearanceItem::Stroke(stroke) = item else { return false };
-                crate::effects::paints(item)
-                    && brushes.lookup.stroke(self.symbols.document(), stroke).is_some_and(|brush| vectorcraft_brush::varies_at_random(&brush, stroke))
-            })
-        };
-        if self.brushes.is_some_and(random) { measure(c).and_then(keep) } else { piece_bounds(c, keep, measure) }
+        let parts = contour_parts(c);
+        let brushes = self.brushes.filter(|_| parts.len() > 1);
+        if let Some(brushes) = brushes {
+            (brushes.contours)(Some(c));
+        }
+        let b = part_bounds(c, &parts, keep, measure);
+        if let Some(brushes) = brushes {
+            (brushes.contours)(None);
+        }
+        b
     }
 }
 
@@ -748,11 +751,10 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
         on.then_some(b)
     };
     let kept = RefCell::new(renderer.as_deref_mut().map(|r| std::mem::take(&mut r.pass_brushes)).unwrap_or_default());
-    let lookup = vectorcraft_brush::BrushLookup::default();
     // Each layer has a brush art budget of its own, as in `output_bounds`.
     let bounds = doc.layers.iter().fold(None, |acc, l| {
-        let b = fx::with_brush_art_bounds(&symbols, |measure| {
-            let brushes = BrushArt { measure, lookup: &lookup, kept: &kept, done: &done };
+        let b = fx::with_brush_art_bounds(&symbols, |measure, contours| {
+            let brushes = BrushArt { measure, contours, kept: &kept, done: &done };
             on(Measures { symbols: &symbols, brushes: Some(&brushes) }, l, &mut keep, renderer.as_deref_mut())
         });
         craft_geom::union_opt(acc, b)
@@ -767,6 +769,20 @@ fn art_bounds_on_with(doc: &Document, rect: Rect, mut renderer: Option<&mut crat
 /// measured by `measure`: each contour of a path or compound path without effects is a part of its
 /// own, and any other object is one part.
 fn piece_bounds(c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &mut dyn FnMut(&Node) -> Option<Rect>) -> Option<Rect> {
+    part_bounds(c, &contour_parts(c), keep, measure)
+}
+
+/// [`piece_bounds`] of `c` with its [`contour_parts`].
+fn part_bounds(c: &Node, parts: &[Node], keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &mut dyn FnMut(&Node) -> Option<Rect>) -> Option<Rect> {
+    if parts.len() < 2 {
+        return measure(c).and_then(keep);
+    }
+    parts.iter().fold(None, |acc, p| craft_geom::union_opt(acc, measure(p).and_then(&mut *keep)))
+}
+
+/// The contours of `c`, a path or compound path without effects, each as an object of its own. Empty
+/// for any other object and for a path with one contour.
+fn contour_parts(c: &Node) -> Vec<Node> {
     fn with_kind(n: &Node, kind: NodeKind) -> Node {
         Node {
             id: n.id,
@@ -793,7 +809,7 @@ fn piece_bounds(c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &
     }
     let has_effects =
         c.appearance.effects.iter().any(|e| e.visible) || c.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(|e| e.visible));
-    let parts: Vec<Node> = match &c.kind {
+    match &c.kind {
         _ if has_effects => vec![],
         NodeKind::Path { path, .. } if path.subpaths.len() > 1 => path.subpaths.iter().filter_map(|sp| contour(c, sp)).collect(),
         NodeKind::Compound { children, rule } if children.iter().all(|p| p.path_data().is_some()) => children
@@ -802,11 +818,7 @@ fn piece_bounds(c: &Node, keep: &mut dyn FnMut(Rect) -> Option<Rect>, measure: &
             .filter_map(|(p, sp)| contour(p, sp).map(|part| with_kind(c, NodeKind::Compound { children: vec![Arc::new(part)], rule: *rule })))
             .collect(),
         _ => vec![],
-    };
-    if parts.len() < 2 {
-        return measure(c).and_then(keep);
     }
-    parts.iter().fold(None, |acc, p| craft_geom::union_opt(acc, measure(p).and_then(&mut *keep)))
 }
 
 /// Bounds of what an export draws of object `n` ([`art_bounds`]): `None` when `n` is hidden, a

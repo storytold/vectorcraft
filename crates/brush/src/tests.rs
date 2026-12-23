@@ -3999,6 +3999,45 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
 }
 
 #[test]
+fn contours_drawn_one_by_one_have_the_random_values_of_the_whole_path() {
+    let doc = Document::new(300.0, 100.0);
+    let contours = [line(0.0, 10.0, 100.0, 10.0), line(150.0, 40.0, 250.0, 60.0)];
+    let mut whole = BezPath::new();
+    whole.extend(contours.iter().flatten());
+    let mut scatter = scatter_brush(100.0);
+    let BrushKind::Scatter(sc) = &mut scatter.kind else { panic!("scatter brush") };
+    (sc.size, sc.scatter) = ((50.0, 150.0), (-200.0, 200.0));
+    let mut nib = calli(0.0, 50.0, 12.0);
+    let BrushKind::Calligraphic(c) = &mut nib.kind else { panic!("calligraphic brush") };
+    c.variation = [90.0, 0.0, 10.0];
+    let bristle = Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle::default()) };
+    for brush in [&scatter, &nib, &bristle] {
+        let mut values = ContourValues::default();
+        let mut parts = vec![];
+        for contour in &contours {
+            parts.extend(contour_pieces(&doc, brush, &whole, contour, &stroke(1.0), &mut values));
+        }
+        let (parts, drawn) = (bounds(&parts), bounds(&stroke_pieces(&doc, brush, &whole, &stroke(1.0))));
+        assert!(near(parts.x0, drawn.x0, 1e-6) && near(parts.y0, drawn.y0, 1e-6), "{}: {parts:?}, {drawn:?}", brush.name);
+        assert!(near(parts.x1, drawn.x1, 1e-6) && near(parts.y1, drawn.y1, 1e-6), "{}: {parts:?}, {drawn:?}", brush.name);
+    }
+}
+
+#[test]
+fn contours_drawn_one_by_one_share_the_limit_on_anchors() {
+    let doc = Document::new(300.0, 100.0);
+    let contours = [line(0.0, 10.0, 100.0, 10.0), line(150.0, 40.0, 250.0, 60.0)];
+    let mut whole = BezPath::new();
+    whole.extend(contours.iter().flatten());
+    for brush in [scatter_brush(100.0), scaled_pattern(PatternFit::Stretch, false, 100.0, None, None)] {
+        // Room for one more piece.
+        let mut values = ContourValues { anchors: 1_999_999, ..Default::default() };
+        let drawn = contours.each_ref().map(|contour| contour_pieces(&doc, &brush, &whole, contour, &stroke(1.0), &mut values).len());
+        assert_eq!(drawn, [1, 0], "{}", brush.name);
+    }
+}
+
+#[test]
 fn art_and_pattern_brushes_use_explicit_profile_sides() {
     let bp = line(0.0, 0.0, 100.0, 0.0);
     let doc = Document::new(100.0, 100.0);

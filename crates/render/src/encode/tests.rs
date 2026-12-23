@@ -954,15 +954,25 @@ fn with_brush_kind(mut d: Document, kind: impl FnOnce(&mut vectorcraft_brush::Br
     d
 }
 
-/// The random values of a brush come from the whole path, so an artboard with one contour of a
-/// Pathfinder piece fits the whole piece, as it is drawn. Without random values each contour counts alone.
+/// The random values of a brush come from the whole path. Each contour of a Pathfinder piece counts
+/// alone, with the brush art it has in the whole piece, and an artboard between them has no art.
 #[test]
-fn artboard_bounds_measure_a_randomly_brushed_piece_as_a_whole() {
-    for by in [0.0, 10.0] {
-        let mut d = with_brush_kind(nib_doc(), |kind| {
-            let vectorcraft_brush::BrushKind::Calligraphic(c) = kind else { panic!("the 3 pt. Round brush") };
-            (c.variation, c.modes) = ([0.0, 0.0, by], None);
-        });
+fn artboard_bounds_measure_each_contour_of_a_randomly_brushed_piece() {
+    use vectorcraft_brush::{Bristle, BrushKind, Scatter};
+    type SetKind = fn(&mut BrushKind);
+    let calligraphic = |kind: &mut BrushKind| {
+        let BrushKind::Calligraphic(c) = kind else { panic!("the 3 pt. Round brush") };
+        (c.variation, c.modes) = ([0.0, 0.0, 10.0], None);
+    };
+    let scatter = |kind: &mut BrushKind| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), look);
+        *kind = BrushKind::Scatter(Scatter { art, size: (50.0, 150.0), scatter: (-200.0, 200.0), ..Default::default() });
+    };
+    let bristle = |kind: &mut BrushKind| *kind = BrushKind::Bristle(Bristle { size: 10.0, ..Default::default() });
+    let kinds: [(&str, SetKind); 3] = [("calligraphic", calligraphic), ("scatter", scatter), ("bristle", bristle)];
+    for (what, kind) in kinds {
+        let mut d = with_brush_kind(nib_doc(), kind);
         let l = d.layers[0].id;
         for (i, x) in [30.0, 120.0].into_iter().enumerate() {
             let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
@@ -973,13 +983,14 @@ fn artboard_bounds_measure_a_randomly_brushed_piece_as_a_whole() {
         let params = serde_json::json!({});
         let layer = Arc::make_mut(&mut d.layers[0]);
         layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params, visible: true });
-        let b = art_bounds_on(&d, Rect::new(0.0, 0.0, 90.0, 100.0)).unwrap();
-        if by == 0.0 {
-            assert!((b.x0 - 20.0).abs() < 0.5 && (b.x1 - 60.0).abs() < 0.5, "one contour: {b:?}");
-        } else {
-            assert_eq!(Some(b), output_bounds(&d), "the whole piece");
-            assert!(b.x1 > 140.0, "the other contour too: {b:?}");
-        }
+        let on = |x0: f64, x1: f64| art_bounds_on(&d, Rect::new(x0, 0.0, x1, 100.0));
+        let (left, right) = (on(0.0, 60.0).unwrap(), on(110.0, 200.0).unwrap());
+        assert!(left.x1 < 84.0 && right.x0 > 86.0, "{what}, each contour alone: {left:?}, {right:?}");
+        let (parts, whole) = (left.union(right), output_bounds(&d).unwrap());
+        let off =
+            [parts.x0 - whole.x0, parts.y0 - whole.y0, parts.x1 - whole.x1, parts.y1 - whole.y1].iter().fold(0.0, |most: f64, o| most.max(o.abs()));
+        assert!(off < 1e-6, "{what}, the contours as the whole piece draws them: {parts:?}, {whole:?}");
+        assert_eq!(on(84.5, 85.5), None, "{what}, between the contours");
     }
 }
 

@@ -265,8 +265,7 @@ fn source_fraction(source: &[(f64, f64)], distance: f64) -> f64 {
     if d1 - d0 < 1e-9 { f1 } else { f0 + (f1 - f0) * ((distance - d0) / (d1 - d0)) }
 }
 
-pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
-    let mut rng = Rng::new(seed);
+pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng) -> Vec<Node> {
     let size = b.size.max(0.1) * weight;
     let strands = (3.0 + b.density.clamp(1.0, 100.0) / 100.0 * 13.0).round() as usize;
     let thick = (size * b.thickness.clamp(1.0, 100.0) / 100.0 * 0.45).max(0.15);
@@ -293,7 +292,7 @@ pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLay
             let off = if flat { lane } else { lane.signum() * lane.abs().powf(1.4) } * size / 2.0 + rng.range(-wobble, wobble) * size * 0.08;
             let edge = 1.0 - lane.abs();
             let trim = |r: &mut Rng| r.unit() * ragged * size * (1.2 - edge) * 0.8;
-            let (t0, t1) = (trim(&mut rng), trim(&mut rng));
+            let (t0, t1) = (trim(rng), trim(rng));
             let (t0, t1) = (t0.min(l * 0.3), t1.min(l * 0.3));
             let sp = if posed {
                 posed_bristle_track(&t, off, t0, t1, size, stroke, pose_varies)

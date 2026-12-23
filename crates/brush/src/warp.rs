@@ -1000,13 +1000,13 @@ pub(crate) fn scatter_can_place(sc: &Scatter, art_width: f64, bp: &BezPath, weig
     tracks(bp, TRACK_TOL).iter().any(|t| step / 2.0 <= t.len() + 1e-9)
 }
 
-pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
+/// `anchors`: those of the stroke's art so far, to which the copies add theirs.
+pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng, anchors: &mut usize) -> Vec<Node> {
     let Some(b) = sc.art.geometric_bounds() else { return vec![] };
     let aw = spacing_width(&sc.art, b);
     let ah = b.height().max(1e-3);
-    let mut rng = Rng::new(seed);
     let [size_mode, spacing_mode, scatter_mode, rotation_mode] = sc.modes();
-    let mut out = Budget::default();
+    let mut out = Budget { out: vec![], anchors: *anchors };
     for t in tracks(bp, TRACK_TOL) {
         if out.full() {
             break;
@@ -1023,8 +1023,8 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
             }
             // Size and spacing place the next copy, so they take the pen at the last one.
             let p = pen_at(s.unwrap_or(0.0));
-            let size = vary(&mut rng, sc.size, size_mode, p).max(1.0) / 100.0 * weight;
-            let spacing = vary(&mut rng, sc.spacing, spacing_mode, p).max(1.0) / 100.0;
+            let size = vary(rng, sc.size, size_mode, p).max(1.0) / 100.0 * weight;
+            let spacing = vary(rng, sc.spacing, spacing_mode, p).max(1.0) / 100.0;
             let step = aw * size * spacing;
             let pos = match s {
                 None => step / 2.0,
@@ -1035,8 +1035,8 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
             }
             s = Some(pos);
             let p = pen_at(pos);
-            let off = vary(&mut rng, sc.scatter, scatter_mode, p) / 100.0 * ah * size;
-            let rot = vary(&mut rng, sc.rotation, rotation_mode, p).to_radians();
+            let off = vary(rng, sc.scatter, scatter_mode, p) / 100.0 * ah * size;
+            let rot = vary(rng, sc.rotation, rotation_mode, p).to_radians();
             let (p, tg) = t.frame(pos);
             let place = p + crate::track::normal(tg) * off;
             // Page rotation is counter-clockwise on screen (y-down), like the calligraphic angle.
@@ -1050,6 +1050,7 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
             }
         }
     }
+    *anchors = out.anchors;
     out.out
 }
 
@@ -1694,8 +1695,9 @@ fn pattern_runs(corners: &[(usize, f64)], length: f64, closed: bool) -> Vec<Patt
 /// A pattern brush's tiles along `bp`. With a scale that follows the pen (its pressure, tilt,
 /// bearing, rotation or wheel), the tiles are as tall as what `stroke` recorded at each point gives
 /// (half way without a recording), each tile and the gap after it as long as the scale at its
-/// middle, and each corner tile at the scale at its corner.
-pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2) -> Vec<Node> {
+/// middle, and each corner tile at the scale at its corner. `anchors`: those of the stroke's art so
+/// far, to which the tiles add theirs.
+pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &StrokeLayer, origin: Vec2, anchors: &mut usize) -> Vec<Node> {
     // The corner artwork arms point along the tile axes, as left by its flips.
     let arms = Vec2::new(if pb.flip_along { -1.0 } else { 1.0 }, if pb.flip_across { -1.0 } else { 1.0 });
     let arm_angle = arms.y.atan2(arms.x);
@@ -1715,7 +1717,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
     // Each kind of corner takes its own art, else its source, else the other kind's art.
     let outer_tile = outer.as_ref().map(Corner::Art).or(pb.outer_source.map(Corner::Source));
     let inner_tile = inner.as_ref().map(Corner::Art).or(pb.inner_source.map(Corner::Source));
-    let mut out = Budget::default();
+    let mut out = Budget { out: vec![], anchors: *anchors };
     for t in tracks_at(bp, TRACK_TOL, origin) {
         if out.full() {
             break;
@@ -1899,6 +1901,7 @@ pub(crate) fn pattern(pb: &PatternBrush, bp: &BezPath, weight: f64, stroke: &Str
             }
         }
     }
+    *anchors = out.anchors;
     out.out
 }
 
