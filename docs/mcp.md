@@ -10619,7 +10619,9 @@ category `patterns`, hold pattern swatches drawn in code; adding one also adds i
 New art takes no pattern that the document in front lacks. After an `edit.undo` that removes the pattern, or a switch to
 a document without it, the fill or stroke for new art is the last one before it that the document can draw (no paint
 when there was none). VectorCraft looks back over up to 30 patterns, then takes the paint from before them. `edit.redo` of that step, or a switch back, restores the pattern unless another fill or stroke was
-chosen, or taken from a selected object, in the meantime.
+chosen, or taken from a selected object, in the meantime. When the earlier paint is the default white fill or black
+stroke, it comes in the document's color mode ([New art](#new-art)). In a document changed from RGB to CMYK with
+`convert: false`, undoing a fill pattern gives CMYK white, and the stroke stays RGB black.
 `swatch.resetDefaults {replace?}` brings back the missing default swatches.
 
 ```json
@@ -15863,6 +15865,11 @@ a pin back restores the original; every pin must be on the art's mesh, and empty
 
 Initially (and after `paint.default`, `file.new` and `file.newFromTemplate`) new art has a white fill and a 1 pt black
 stroke, or the look of the document's Default Graphic Style when that style was redefined.
+The white fill and the black stroke are RGB in an RGB document, and CMYK white and process black in a CMYK document.
+When a document of the other color mode comes to the front (a switch, an open, a close or a revert), each of the two
+that is still the default changes to that document's colors. A fill or stroke chosen since the last reset keeps its
+color, also when the chosen color is white or black. Selecting an object that shows the current default paint leaves
+that paint the default, unless New Art Has Basic Appearance is off.
 New objects take the fill and stroke proxies (`paint.setFill` / `paint.setStroke` and the weight, whatever is
 selected) on top of a template. With nothing selected, `stroke.set` / `stroke.setAdvanced` (cap, join, dashes,
 arrowheads, profile…) and `graphicStyle.apply` (every fill, stroke and effect, opacity, blend mode, isolate, knockout and
@@ -16082,8 +16089,10 @@ Default Graphic Style.
 the new document's own starting look, as `paint.default` does with nothing selected: the fill, stroke and stroke
 options, the graphic style link, effects, opacity and blend mode set before do not carry into it.
 The look belongs to the app, so going back to a document that was already open keeps the current look.
-`document.open`, `document.activate` and `edit.newDocumentFromState` do not reset it. The exception is a fill or stroke
-whose pattern the document in front lacks: an earlier paint stands in for it ([Swatch libraries](#swatch-libraries)).
+`document.open`, `document.activate` and `edit.newDocumentFromState` do not reset it. There are two exceptions. An
+earlier paint stands in for a fill or stroke whose pattern the document in front lacks
+([Swatch libraries](#swatch-libraries)). The default white fill and black stroke take the color mode of the document
+that comes to the front ([New art](#new-art)).
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
