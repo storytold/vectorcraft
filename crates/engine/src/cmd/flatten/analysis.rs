@@ -295,8 +295,8 @@ impl Scratch {
         self.clip_refused = clip_refused;
     }
 
-    /// [`Self::prepare_patterns`] to look for transparency in: the tiles hold [`Self::inspected_art`],
-    /// so nothing may be drawn from them.
+    /// [`Self::prepare_patterns`] to look for transparency in, as [`Self::inspected_art`] prepares
+    /// art: the tiles are then not what the patterns draw.
     pub(super) fn inspect_patterns(&mut self) {
         let previous = std::mem::replace(&mut self.inspecting, true);
         self.prepare_patterns();
@@ -733,6 +733,11 @@ impl Scratch {
                     // Only the first child of a nested clip group gives its region: the others do not show.
                     if clipping && matches!(m.kind, NodeKind::Group { clip: true, .. }) && i > 0 {
                         return c.clone();
+                    }
+                    if self.inspecting && boundary && i + 1 == ch.len() {
+                        let mut unpainted = (**c).clone();
+                        unpainted.appearance.items.clear();
+                        return Arc::new(unpainted);
                     }
                     if !parent_knockout {
                         self.ancestor_opacity *= m.opacity;
