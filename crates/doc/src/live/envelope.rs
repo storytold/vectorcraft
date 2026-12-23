@@ -877,7 +877,7 @@ pub(super) fn expand_envelope(
         hidden: false,
         scope: MaskScope::default(),
     };
-    members.map(|c| map_node(c, &w)).collect::<Option<Vec<_>>>().unwrap_or_default()
+    members.map(|c| map_node(c, &Warper { hidden: hooks.skips(c), ..w })).collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Geometric content measurement with the envelope's glyph and blank-type rules.

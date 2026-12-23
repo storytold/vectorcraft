@@ -149,6 +149,10 @@ pub(crate) struct Exporter<'a> {
     /// Characters with neither fill nor stroke, or whose fill is drawn as art (outlines filled
     /// with an image or pattern), were written as text in forms marked invisible.
     pub invisible: bool,
+    /// Whether type objects are marked for the structure tree ([`crate::tags`]).
+    pub tagging: crate::tags::Tagging,
+    /// The type objects marked so far.
+    pub tags: Vec<crate::tags::Tag>,
     /// Inline graphics being drawn inside inline graphics (text in a symbol shown inline in
     /// text…): deeper ones are left out.
     inline_depth: u32,
