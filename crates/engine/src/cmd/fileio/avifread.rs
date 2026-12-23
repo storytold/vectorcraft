@@ -5,7 +5,8 @@
 //! HEIF images are ([`super::heifread`]).
 //!
 //! The decoder reads the primary item as one `av01` picture or a `grid` of them, at 8, 10 or 12
-//! bits, with an alpha auxiliary image, and applies the container's `clap`, `irot` and `imir`.
+//! bits, with an alpha auxiliary image, and applies the container's `clap`, `irot` and `imir`. The
+//! tiles grids list are counted against the pixel allowance before they are decoded.
 //! Colors become sRGB. The decoder gives a PQ or HLG image as linear light, which is clipped at SDR
 //! reference white; an ICC profile beside it is not applied. In every other image an embedded RGB
 //! ICC profile is converted by the color engine and wins over an `nclx` box. Without one, the
@@ -65,66 +66,19 @@ pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, 
 /// container that can't be read is not turned.
 #[cfg(any(test, all(feature = "avif", not(target_arch = "wasm32"))))]
 pub(super) fn quarter_turned(bytes: &[u8]) -> bool {
-    use super::jp2read::boxes;
-    let turned = || -> Option<bool> {
-        let (_, meta) = boxes(bytes).find(|(t, _)| *t == b"meta")?;
-        // `meta` is a full box: its version and flags come before its children.
-        let children = meta.get(4..)?;
-        let (_, pitm) = boxes(children).find(|(t, _)| *t == b"pitm")?;
-        let primary = match pitm.first()? {
-            0 => u32::from(u16::from_be_bytes(pitm.get(4..6)?.try_into().ok()?)),
-            _ => u32::from_be_bytes(pitm.get(4..8)?.try_into().ok()?),
-        };
-        let (_, iprp) = boxes(children).find(|(t, _)| *t == b"iprp")?;
-        let (_, ipco) = boxes(iprp).find(|(t, _)| *t == b"ipco")?;
-        let properties: Vec<_> = boxes(ipco).collect();
-        let mut quarters = 0u32;
-        for (_, ipma) in boxes(iprp).filter(|(t, _)| *t == b"ipma") {
-            let (version, wide_index) = (*ipma.first()?, ipma.get(3)? & 1 == 1);
-            let count = u32::from_be_bytes(ipma.get(4..8)?.try_into().ok()?);
-            let mut at = 8usize;
-            for _ in 0..count {
-                let id = if version < 1 {
-                    let id = u16::from_be_bytes(ipma.get(at..at + 2)?.try_into().ok()?);
-                    at += 2;
-                    u32::from(id)
-                } else {
-                    let id = u32::from_be_bytes(ipma.get(at..at + 4)?.try_into().ok()?);
-                    at += 4;
-                    id
-                };
-                let associations = *ipma.get(at)?;
-                at += 1;
-                for _ in 0..associations {
-                    let index = if wide_index {
-                        let v = u16::from_be_bytes(ipma.get(at..at + 2)?.try_into().ok()?) & 0x7fff;
-                        at += 2;
-                        usize::from(v)
-                    } else {
-                        let v = *ipma.get(at)? & 0x7f;
-                        at += 1;
-                        usize::from(v)
-                    };
-                    // Index 0 means no property; the others count from 1.
-                    if id != primary || index == 0 {
-                        continue;
-                    }
-                    if let Some((b"irot", irot)) = properties.get(index - 1).map(|(t, d)| (*t, *d)) {
-                        quarters += u32::from(irot.first()? & 3);
-                    }
-                }
-            }
-        }
-        Some(quarters % 2 == 1)
-    };
-    turned().unwrap_or(false)
+    let Some(container) = super::avifbox::Container::read(bytes) else { return false };
+    let quarters = container.properties(container.primary, b"irot").filter_map(|irot| irot.first());
+    // Odd when an odd number of the turns are odd ones.
+    quarters.filter(|q| *q & 1 == 1).count() % 2 == 1
 }
 
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 mod decoder {
-    use craft_image_codecs::{ChannelLayout, Cicp, CodecError, DecodeOptions, Format, Limits, SampleType};
+    use craft_image_codecs::{ChannelLayout, Cicp, CodecError, DecodeOptions, Format, Image, Limits, SampleType};
     use vectorcraft_color::cms::{IccProfile, Intent, ProfileKind};
 
+    use super::super::avifbox::Container;
+    use super::super::jp2read::boxes;
     use super::{UNREADABLE, UNSUPPORTED};
 
     /// `nclx` color primaries, ITU-T H.273: BT.2020 and Display P3 (SMPTE EG 432-1, D65). BT.709
@@ -141,14 +95,60 @@ mod decoder {
     /// Linear Display P3 RGB to linear BT.709 RGB (both D65).
     const P3_TO_709: [[f32; 3]; 3] = [[1.224_940_2, -0.224_940_2, 0.0], [-0.042_056_9, 1.042_056_9, 0.0], [-0.019_637_6, -0.078_636_1, 1.098_273_7]];
 
+    const TOO_LARGE: &str = "an image is too large to draw";
+
+    /// The file's primary image within `limits`.
+    fn picture(bytes: &[u8], limits: &Limits, keep_orientation: bool) -> Result<Image, CodecError> {
+        craft_image_codecs::decode_as_with(Format::Avif, bytes, &DecodeOptions { limits: *limits, keep_orientation })
+    }
+
+    /// What to say of a file that can't be read.
+    fn message(e: &CodecError) -> String {
+        match e {
+            CodecError::LimitExceeded(_) => TOO_LARGE,
+            CodecError::Unsupported { .. } => UNSUPPORTED,
+            _ => UNREADABLE,
+        }
+        .into()
+    }
+
+    /// Refuse an image when a grid of it, the color or the alpha one, lists more pixels of tiles
+    /// than `limits` allow. The decoder decodes a tile as often as a grid lists it and bounds each
+    /// picture on its own, so a small file could make it decode one tile up to 65,536 times.
+    ///
+    /// All the tiles of a grid have the size of the first; the decoder stops at one that hasn't. The
+    /// size that tile declares (`ispe`, which every image item must have) is counted first, before
+    /// anything is decoded. The decoder doesn't compare it with a tile's picture as it does for a
+    /// single picture, so each grid's first tile is then decoded alone, which refuses one that
+    /// declares another size than it has.
+    fn check_grids(bytes: &[u8], limits: &Limits) -> Result<(), String> {
+        // Without a `meta` box there are no items; the decoder says what the file is.
+        if !boxes(bytes).any(|(t, _)| t == b"meta") {
+            return Ok(());
+        }
+        let container = Container::read(bytes).ok_or(UNREADABLE)?;
+        let grids = container.grids().ok_or(UNREADABLE)?;
+        for tiles in &grids {
+            let (w, h) = tiles.first().and_then(|tile| container.size(*tile)).ok_or(UNREADABLE)?;
+            if (u64::from(w) * u64::from(h)).saturating_mul(tiles.len() as u64) > limits.max_pixels {
+                return Err(TOO_LARGE.into());
+            }
+        }
+        for tile in grids.iter().filter(|tiles| tiles.len() > 1).filter_map(|tiles| tiles.first()) {
+            match picture(&container.only(*tile).ok_or(UNREADABLE)?, limits, true) {
+                // A coding the decoder doesn't read, which it says of the grid too, or, once the
+                // size has been compared, a color matrix that the grid's own `nclx` box may replace.
+                Ok(_) | Err(CodecError::Unsupported { .. }) => {}
+                Err(e) => return Err(message(&e)),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, Option<(f64, f64)>), String> {
         let limits = Limits { max_alloc, max_pixels: max_alloc / 4, ..Limits::default() };
-        let opts = DecodeOptions { limits, keep_orientation: false };
-        let image = craft_image_codecs::decode_as_with(Format::Avif, bytes, &opts).map_err(|e| match e {
-            CodecError::LimitExceeded(_) => "an image is too large to draw".to_string(),
-            CodecError::Unsupported { .. } => UNSUPPORTED.to_string(),
-            _ => UNREADABLE.to_string(),
-        })?;
+        check_grids(bytes, &limits)?;
+        let image = picture(bytes, &limits, false).map_err(|e| message(&e))?;
         let (w, h) = (image.width(), image.height());
         let too_large = || format!("an image of {w} × {h} pixels is too large to draw");
         let pixels = u64::from(w).checked_mul(u64::from(h)).ok_or_else(too_large)?;

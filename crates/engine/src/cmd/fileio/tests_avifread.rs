@@ -183,18 +183,68 @@ struct Parts<'a> {
     ppi: Option<[(u32, u32); 2]>,
 }
 
-/// An AVIF file with the 32 × 32 lossless picture of `tones.avif` and `parts`, its item data in
-/// `idat`.
+/// The version and flags of a full box, all zero.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+const FULL: [u8; 4] = [0; 4];
+
+/// A box of `kind`.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn bx(kind: &[u8; 4], body: &[&[u8]]) -> Vec<u8> {
+    let body = body.concat();
+    [&(body.len() as u32 + 8).to_be_bytes()[..], kind, &body].concat()
+}
+
+/// An `ispe` box.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn ispe(w: u32, h: u32) -> Vec<u8> {
+    bx(b"ispe", &[&FULL, &w.to_be_bytes(), &h.to_be_bytes()])
+}
+
+/// The AV1 data of the 32 × 32 lossless picture of `tones.avif`.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn picture() -> &'static [u8] {
+    super::jp2read::boxes(TONES).find(|(kind, _)| *kind == b"mdat").unwrap().1
+}
+
+/// An item of [`container`]: its id, type, data and properties, counted from 1.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+type Item<'a> = (u16, &'a [u8; 4], &'a [u8], &'a [u8]);
+
+/// An AVIF file whose primary item is 1, with the items' data in `idat`, and references between
+/// items: a type, the item that refers and the items it refers to.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn container(items: &[Item], properties: &[Vec<u8>], references: &[(&[u8; 4], u16, &[u16])]) -> Vec<u8> {
+    let count = (items.len() as u16).to_be_bytes();
+    let (mut infos, mut places, mut data, mut associations) = (vec![], vec![], vec![], vec![]);
+    for (id, kind, bytes, props) in items {
+        infos.extend(bx(b"infe", &[&[2, 0, 0, 0], &id.to_be_bytes(), &[0, 0], *kind, &[0]]));
+        // Construction method 1 (`idat`), data reference 0, one extent.
+        places.extend([&id.to_be_bytes()[..], &[0, 1, 0, 0, 0, 1], &(data.len() as u32).to_be_bytes(), &(bytes.len() as u32).to_be_bytes()].concat());
+        data.extend_from_slice(bytes);
+        associations.extend([&id.to_be_bytes()[..], &[props.len() as u8], props].concat());
+    }
+    let mut refs = vec![];
+    for (kind, from, to) in references {
+        let to_ids: Vec<u8> = to.iter().flat_map(|id| id.to_be_bytes()).collect();
+        refs.extend(bx(kind, &[&from.to_be_bytes(), &(to.len() as u16).to_be_bytes(), &to_ids]));
+    }
+    let ipma = bx(b"ipma", &[&FULL, &(items.len() as u32).to_be_bytes(), &associations]);
+    let meta = [
+        bx(b"hdlr", &[&FULL, b"\0\0\0\0pict", &[0; 13]]),
+        bx(b"pitm", &[&FULL, &[0, 1]]),
+        bx(b"iloc", &[&[1, 0, 0, 0, 0x44, 0], &count, &places]),
+        bx(b"iinf", &[&FULL, &count, &infos]),
+        bx(b"iref", &[&FULL, &refs]),
+        bx(b"iprp", &[&bx(b"ipco", &[&properties.concat()]), &ipma]),
+        bx(b"idat", &[&data]),
+    ];
+    [bx(b"ftyp", &[b"avif\0\0\0\0avifmif1miaf"]), bx(b"meta", &[&FULL, &meta.concat()])].concat()
+}
+
+/// An AVIF file with the 32 × 32 lossless picture of `tones.avif` and `parts`.
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 fn tones(parts: &Parts) -> Vec<u8> {
-    let bx = |kind: &[u8; 4], body: &[&[u8]]| -> Vec<u8> {
-        let body = body.concat();
-        [&(body.len() as u32 + 8).to_be_bytes()[..], kind, &body].concat()
-    };
-    let full = [0u8; 4];
-    let (_, picture) = super::jp2read::boxes(TONES).find(|(kind, _)| *kind == b"mdat").unwrap();
-    let side = 32u32.to_be_bytes();
-    let mut properties = vec![bx(b"ispe", &[&full, &side, &side]), bx(b"av1C", &[&[0x81, 0x20, 0, 0]])];
+    let mut properties = vec![ispe(32, 32), bx(b"av1C", &[&[0x81, 0x20, 0, 0]])];
     if let Some((primaries, transfer)) = parts.nclx {
         properties.push(bx(b"colr", &[b"nclx", &primaries.to_be_bytes(), &transfer.to_be_bytes(), &[0, 0, 0x80]]));
     }
@@ -220,31 +270,133 @@ fn tones(parts: &Parts) -> Vec<u8> {
             exif.extend(value.to_le_bytes());
         }
     }
-    let mut items = vec![(1u16, b"av01", picture)];
-    if !exif.is_empty() {
-        items.push((2, b"Exif", exif.as_slice()));
+    let mut items: Vec<Item> = vec![(1, b"av01", picture(), &associations)];
+    if exif.is_empty() {
+        return container(&items, &properties, &[]);
     }
-    let count = (items.len() as u16).to_be_bytes();
-    let (mut infos, mut places, mut data) = (vec![], vec![], vec![]);
-    for (id, kind, bytes) in &items {
-        infos.extend(bx(b"infe", &[&[2, 0, 0, 0], &id.to_be_bytes(), &[0, 0], *kind, &[0]]));
-        // Construction method 1 (`idat`), data reference 0, one extent.
-        places.extend([&id.to_be_bytes()[..], &[0, 1, 0, 0, 0, 1], &(data.len() as u32).to_be_bytes(), &(bytes.len() as u32).to_be_bytes()].concat());
-        data.extend_from_slice(bytes);
-    }
-    let mut meta = vec![
-        bx(b"hdlr", &[&full, b"\0\0\0\0pict", &[0; 13]]),
-        bx(b"pitm", &[&full, &[0, 1]]),
-        bx(b"iloc", &[&[1, 0, 0, 0, 0x44, 0], &count, &places]),
-        bx(b"iinf", &[&full, &count, &infos]),
+    items.push((2, b"Exif", &exif, &[]));
+    container(&items, &properties, &[(b"cdsc", 2, &[1])])
+}
+
+/// What [`grids`] writes: 32 × 32 images made of the 32 × 32 picture of `tones.avif`, which their
+/// grids list again and again, so all but the first listing fall outside the image.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+struct Grids {
+    /// Rows of 16 tiles in the color grid; 0 for a single picture.
+    color: u8,
+    /// Rows of 16 tiles in the alpha grid; 0 for no alpha image.
+    alpha: u8,
+    /// The width and height the tile declares.
+    tile: u32,
+    /// Give the tile an alpha image of its own, a grid that lists the tile once though it is made
+    /// of two.
+    tile_alpha: bool,
+}
+
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn grids(g: &Grids) -> Vec<u8> {
+    let properties = [
+        ispe(32, 32),
+        bx(b"av1C", &[&[0x81, 0x20, 0, 0]]),
+        bx(b"auxC", &[&FULL, b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0"]),
+        ispe(g.tile, g.tile),
     ];
-    if !exif.is_empty() {
-        meta.push(bx(b"iref", &[&full, &bx(b"cdsc", &[&[0, 2, 0, 1, 0, 1]])]));
+    // Version, flags, rows and columns less one, then the image's 16-bit size.
+    let grid = |rows: u8, columns: u8| [0, 0, rows.saturating_sub(1), columns - 1, 0, 32, 0, 32];
+    let (color, alpha, broken) = (grid(g.color, 16), grid(g.alpha, 16), grid(1, 2));
+    let mut items: Vec<Item> = vec![(2, b"av01", picture(), &[4, 2])];
+    let lists = [g.color, g.alpha].map(|rows| vec![2u16; usize::from(rows) * 16]);
+    let mut references: Vec<(&[u8; 4], u16, &[u16])> = vec![];
+    if g.color > 0 {
+        items.push((1, b"grid", &color, &[1]));
+        references.push((b"dimg", 1, &lists[0]));
+    } else {
+        items.push((1, b"av01", picture(), &[1, 2]));
     }
-    let ipma = bx(b"ipma", &[&full, &[0, 0, 0, 1, 0, 1, associations.len() as u8], &associations]);
-    meta.push(bx(b"iprp", &[&bx(b"ipco", &[&properties.concat()]), &ipma]));
-    meta.push(bx(b"idat", &[&data]));
-    [bx(b"ftyp", &[b"avif\0\0\0\0avifmif1miaf"]), bx(b"meta", &[&full, &meta.concat()])].concat()
+    if g.alpha > 0 {
+        items.push((3, b"grid", &alpha, &[1, 3]));
+        references.extend([(b"dimg", 3, &lists[1][..]), (b"auxl", 3, &[1][..])]);
+    }
+    if g.tile_alpha {
+        items.push((4, b"grid", &broken, &[1, 3]));
+        references.extend([(b"dimg", 4, &[2][..]), (b"auxl", 4, &[2][..])]);
+    }
+    container(&items, &properties, &references)
+}
+
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn the_tiles_of_every_grid_count_against_the_allowance() {
+    // 256 tiles of 32 × 32 in the larger grid, at 4 bytes a pixel.
+    let allowance = 256 * 32 * 32 * 4;
+    for (color, alpha) in [(16, 0), (0, 16), (16, 16), (1, 16)] {
+        let file = grids(&Grids { color, alpha, tile: 32, tile_alpha: false });
+        let (image, _) = super::avifread::decode(&file, allowance).unwrap_or_else(|e| panic!("{color} and {alpha} rows: {e}"));
+        assert_eq!(image.dimensions(), (32, 32));
+        let [r, g, b, _] = image.get_pixel(8, 8).0;
+        assert!(close([r, g, b, 255], [200, 100, 50, 255], 1), "{color} and {alpha} rows: {r} {g} {b}");
+        let refused = super::avifread::decode(&file, allowance - 4).unwrap_err();
+        assert!(refused.contains("too large to draw"), "{color} and {alpha} rows: {refused}");
+    }
+}
+
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn a_grid_whose_tile_declares_another_size_than_it_has_is_refused() {
+    for (color, alpha) in [(2, 0), (0, 2)] {
+        let refused = super::avifread::decode(&grids(&Grids { color, alpha, tile: 1, tile_alpha: false }), MAX_RASTER_ALLOC).unwrap_err();
+        assert!(refused.contains("the AVIF file can't be read"), "{color} and {alpha} rows: {refused}");
+    }
+}
+
+/// The grid is what is shown: a tile's own alpha image isn't read, here one that can't be.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn an_alpha_image_of_a_grids_tile_is_not_decoded() {
+    let file = grids(&Grids { color: 2, alpha: 0, tile: 32, tile_alpha: true });
+    let (image, _) = super::avifread::decode(&file, MAX_RASTER_ALLOC).unwrap();
+    assert_eq!(image.get_pixel(24, 24).0[3], 255);
+}
+
+/// Only Open and Place convert an AVIF file's colors and orientation, so its bytes are refused
+/// where a stored image is read, even with the decoder in the build.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn avif_bytes_are_not_read_as_a_stored_image() {
+    use vectorcraft_doc::decode::{decode_image, decode_stored, decode_within};
+    assert!(craft_image_codecs::decode(QUADRANTS).is_ok(), "the build has the decoder");
+    assert_eq!(vectorcraft_doc::header_size(QUADRANTS), None);
+    let errors = [
+        decode_within(QUADRANTS, MAX_RASTER_ALLOC).err(),
+        decode_image(craft_image_codecs::Format::Avif, QUADRANTS, MAX_RASTER_ALLOC).err(),
+        decode_stored(QUADRANTS, &Default::default()).err(),
+    ];
+    for e in errors {
+        assert!(matches!(e, Some(craft_image_codecs::CodecError::Unsupported { .. })), "{e:?}");
+    }
+    assert!(matches!(vectorcraft_trace::Raster::decode(QUADRANTS), Err(vectorcraft_trace::TraceError::Decode(_))));
+    assert!(matches!(vectorcraft_trace::Raster::decode_to_fit(QUADRANTS), Err(vectorcraft_trace::TraceError::Decode(_))));
+    assert!(matches!(vectorcraft_trace::decode_alpha(QUADRANTS), Err(vectorcraft_trace::TraceError::Decode(_))));
+}
+
+/// An SVG's link to an AVIF file keeps a placeholder and says so.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn an_svg_link_to_an_avif_file_becomes_a_placeholder() {
+    use vectorcraft_doc::{LinkInfo, NodeKind};
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image href="turned.avif" width="16" height="32"/></svg>"#;
+    let read = |path: &str| path.ends_with("turned.avif").then(|| (ROTATED.to_vec(), LinkInfo::new(path)));
+    let options = vectorcraft_svg::ImportOptions { folder: Some("art"), read: Some(&read) };
+    let (doc, warnings) = vectorcraft_svg::import_with(svg, &options).unwrap();
+    assert!(warnings.iter().any(|w| w.contains("turned.avif") && w.contains("placeholder")), "{warnings:?}");
+    let mut keys = vec![];
+    doc.walk(|n| {
+        if let NodeKind::Image(im) = &n.kind {
+            keys.push(im.key.clone());
+        }
+    });
+    let [key] = &keys[..] else { panic!("one image: {keys:?}") };
+    assert!(doc.images[key].is_proxy(), "a placeholder, not the file's pixels");
 }
 
 /// The gray tone (128 in the file) of [`tones`] with `nclx` color primaries and transfer.

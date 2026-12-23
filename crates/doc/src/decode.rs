@@ -1,6 +1,31 @@
 //! Images decoded through craft-image-codecs as the image crate gave them (#778): the renderer,
 //! File › Open and Place, SVG import, and embedded and linked images read their pixels with
 //! [`decode_image`] and [`decode_within`], and size them from their header with [`decoded_layout`].
+//! Code that wants craft-image-codecs's own image decodes stored bytes with [`decode_stored`].
+//! All of them refuse AVIF files ([`refused`]).
+
+/// The error for a format these functions don't read though craft-image-codecs may: AVIF. File ›
+/// Open and Place read AVIF files with their own reader, which applies the container's color
+/// description and stores the image as PNG, so no document holds AVIF bytes. A build with that
+/// reader turns on craft-image-codecs's AVIF decoder for every caller; without this check, bytes
+/// from an SVG, a material or a document file would show with unconverted colors, and only in the
+/// builds that have the decoder.
+fn refused(format: craft_image_codecs::Format) -> Result<(), craft_image_codecs::CodecError> {
+    if format == craft_image_codecs::Format::Avif {
+        let reason = "only File › Open and File › Place read AVIF images".into();
+        return Err(craft_image_codecs::CodecError::Unsupported { format, reason });
+    }
+    Ok(())
+}
+
+/// `bytes` decoded with `opts` in the format they are in, as [`craft_image_codecs::decode_with`]
+/// decodes them, except that AVIF is refused: for the bytes of an image a document stores, and for
+/// other files that are not read by File › Open or Place.
+pub fn decode_stored(bytes: &[u8], opts: &craft_image_codecs::DecodeOptions) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
+    let format = craft_image_codecs::detect(bytes).ok_or(craft_image_codecs::CodecError::UnknownFormat)?;
+    refused(format)?;
+    craft_image_codecs::decode_as_with(format, bytes, opts)
+}
 
 thread_local! {
     /// Images [`decode_image`] and [`decode_tiff_with_photoshop_layers`] have decoded, or tried, on
@@ -49,6 +74,7 @@ fn decode_source(
     bytes: &[u8],
     allowance: u64,
 ) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
+    refused(format)?;
     DECODES.with(|n| n.set(n.get() + 1));
     let opts = craft_image_codecs::DecodeOptions {
         limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: allowance },
@@ -71,6 +97,7 @@ fn decoded_image(mut img: craft_image_codecs::Image) -> Result<DecodedImage, cra
 /// pixels can't be decoded (a cut-short file, or one the decoder refuses as a decompression bomb).
 pub fn decode_within(bytes: &[u8], max: u64) -> Result<Option<DecodedImage>, craft_image_codecs::CodecError> {
     let format = craft_image_codecs::detect(bytes).ok_or(craft_image_codecs::CodecError::UnknownFormat)?;
+    refused(format)?;
     if exceeds_decode_limit(bytes, format, max)? {
         return Ok(None);
     }

@@ -506,7 +506,7 @@ fn rgba_pixels(b: &ImageBlob, w: u32, h: u32, max: usize, charged: &mut usize) -
     let mut opts = craft_image_codecs::DecodeOptions::default();
     // The decoder's own buffers besides the RGBA it gives.
     opts.limits.max_alloc = 64 << 20;
-    let img = craft_image_codecs::decode_with(&b.bytes, &opts).ok()?;
+    let img = vectorcraft_doc::decode::decode_stored(&b.bytes, &opts).ok()?;
     (img.dimensions() == (w, h)).then(|| img.to_rgba8())
 }
 

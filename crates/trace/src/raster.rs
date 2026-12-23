@@ -40,8 +40,12 @@ pub(crate) fn trace_header(bytes: &[u8], max_pixels: u64, max_alloc: u64) -> Res
     if gif_first_frame_pixels(bytes).is_some_and(|pixels| pixels > max_pixels) {
         return Err(TraceError::TooLarge { width: 0, height: 0, max: max_pixels >> 20 });
     }
-    if craft_image_codecs::detect(bytes) != Some(Format::Png) {
-        return craft_image_codecs::inspect_raster(bytes).map_err(decode_err);
+    match craft_image_codecs::detect(bytes) {
+        Some(Format::Png) => {}
+        // Read only by file import, which converts its colors: another crate can turn on the
+        // decoder for the whole build.
+        Some(Format::Avif) => return Err(TraceError::Decode("AVIF images can't be traced from their file".into())),
+        _ => return craft_image_codecs::inspect_raster(bytes).map_err(decode_err),
     }
     let (width, height) = craft_image_codecs::probe_allocation_size(bytes).map_err(decode_err)?;
     if u64::from(width) * u64::from(height) > max_pixels {

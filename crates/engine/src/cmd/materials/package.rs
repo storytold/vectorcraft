@@ -213,7 +213,7 @@ fn standalone_alpha(doc: &Document, surface: &SurfaceMaterial) -> ReadResult<Opt
         limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: MAX_MAP_ALLOC },
         keep_orientation: true,
     };
-    let base = craft_image_codecs::decode_with(&blob.bytes, &options).map_err(failure)?;
+    let base = vectorcraft_doc::decode::decode_stored(&blob.bytes, &options).map_err(failure)?;
     if !base.has_translucency() {
         return Ok(None);
     }

@@ -8,5 +8,6 @@ VectorCraft's own rules:
 - PQ and HLG images are clipped at SDR reference white, and their ICC profile is not applied.
 - EXIF resolution tags from 1 to 100,000 ppi size the image. Other images take 72 ppi.
 - An image sequence opens as its primary still image.
+- Material maps, and the images an SVG links to, can't be AVIF files: a material map is refused with a message, and the SVG's image becomes a placeholder with a warning.
 
-Layered images, and sequences without a still image, are refused with a message. The web build and builds without the feature do not list `.avif`, leave the files to an installed importer plug-in that reads them, and otherwise refuse them with a message. The decoder checks the image size before allocating (`crates/engine/src/cmd/fileio/tests_avifread.rs`).
+Layered images, and sequences without a still image, are refused with a message. The web build and builds without the feature do not list `.avif`, leave the files to an installed importer plug-in that reads them, and otherwise refuse them with a message. The image size is checked before allocating, and the tiles that a grid lists, the alpha grid's included, are counted against the same pixel allowance before they are decoded (`crates/engine/src/cmd/fileio/tests_avifread.rs`).
