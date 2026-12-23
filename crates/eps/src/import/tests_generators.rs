@@ -1078,6 +1078,63 @@ fn a_tint_transform_that_runs_too_long_between_the_stops_of_a_gradient_keeps_the
     assert_eq!(colors, [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 0.0)]);
 }
 
+/// `shfill` of a gradient in two inks whose tint transform runs `middle` for the colors in the
+/// middle, not for those of the two ends.
+fn shfill_with(middle: &str) -> String {
+    format!(
+        "<< /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
+         {{ pop dup 0.4 gt 1 index 0.6 lt and {{ {middle} }} if 0 0 }}] /Coords [0 0 100 0] \
+         /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill"
+    )
+}
+
+/// The width of the last object of `program`, whose gradient warned that its colors may differ.
+fn last_width_after_a_cut_gradient(program: &str) -> f64 {
+    let r = read(program);
+    assert!(r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{program}: {:?}", r.warnings);
+    bounds(objects(&r.document).last().unwrap()).width()
+}
+
+/// A tint transform stopped before it put the graphics state or the dictionary stack back leaves
+/// them as they were before the gradient.
+#[test]
+fn a_stopped_tint_transform_leaves_the_graphics_state_and_the_dictionary_stack() {
+    let forever = "1000000000 { 0 pop } repeat";
+    let scaled = shfill_with(&format!("2 2 scale {forever} 0.5 0.5 scale"));
+    // The states saved before the gradient are there for the program's own `grestore`.
+    let all = shfill_with(&format!("grestoreall {forever}"));
+    let ended = shfill_with(&format!("end {forever} mine begin"));
+    for program in [
+        format!("{scaled} 0 0 10 10 rectfill"),
+        format!("gsave 2 2 scale gsave 2 2 scale {all} grestore 0 0 5 5 rectfill"),
+        format!("/mine 1 dict def mine begin /w 10 def {ended} 0 0 w 10 rectfill"),
+    ] {
+        let width = last_width_after_a_cut_gradient(&program);
+        assert!((width - 10.0).abs() < 1e-6, "{program}: {width}");
+    }
+}
+
+/// A `def` that finds no memory left to note the old value for `restore` changes nothing, so a
+/// tint transform stopped there leaves the dictionaries as they were at its `save`.
+#[test]
+fn a_tint_transform_that_runs_out_of_memory_in_a_def_leaves_the_dictionaries() {
+    // The strings leave room for some of the entries only.
+    let fill = shfill_with("save 15 { 4194304 string pop } repeat 0 { dup 1 def 1 add } loop");
+    let program = format!("/before 0 def /before userdict length def {fill} 0 0 userdict length before sub 1 add 10 rectfill");
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 1.0).abs() < 1e-6, "{width}");
+}
+
+/// A gradient that a tint transform draws while its own gradient is sampled has no budget of its
+/// own for the colors between its stops: `n` counts the ones worked out.
+#[test]
+fn a_gradient_drawn_by_a_tint_transform_does_not_spend_the_budget_again() {
+    let inner = shfill_with("/n n 1 add def");
+    let program = format!("/n 0 def {} 0 0 n 1 add 10 rectfill", shfill_with(&inner));
+    let width = last_width_after_a_cut_gradient(&program);
+    assert!((width - 1.0).abs() < 1e-6, "{width}");
+}
+
 /// A malformed stitching function with a single piece but thousands of bounds is sampled, not
 /// turned into thousands of stops. This is the one case the stop-count `.filter` catches on its
 /// own: the one piece is under the Functions-length guard, so only the bound count is out of range.
@@ -1198,6 +1255,8 @@ fn restore_puts_dictionaries_back() {
     // A save restored (itself, or through an outer one) is no longer valid: `invalidrestore`.
     super::tests::check("save dup restore { restore } stopped");
     super::tests::check("save save exch restore { restore } stopped");
+    // Nor does a later `save` make it valid: an array keeps it, as `restore` leaves arrays alone.
+    super::tests::check("/kept 1 array def kept 0 save put kept 0 get restore save pop { kept 0 get restore } stopped");
     // `cachestatus` gives a device's cache sizes; its last, the most bytes one cached glyph may
     // take, is positive (chapter 8), and programs divide by it.
     super::tests::check("cachestatus 7 1 roll 6 { pop } repeat 0 gt");

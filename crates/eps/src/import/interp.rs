@@ -98,6 +98,8 @@ pub(crate) struct Interp<'a> {
     seed: u32,
     /// The `save`s not restored yet, oldest first.
     saves: Vec<SaveMark>,
+    /// The number the next `save` gets.
+    next_save: usize,
     /// What dictionary entries were before they changed since the oldest `save` (dictionary,
     /// key, old value): `restore` puts them back, as restoring local VM does (PLRM 3rd ed.,
     /// §3.7.3 "Save and Restore": composite objects get the values they had at the `save`).
@@ -163,15 +165,17 @@ const FAULT_PROCS: usize = 3;
 
 /// What is left of a budget apart from the program's (see [`Interp::on_spare`]): operations, and
 /// bytes asked for.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Spare {
     pub ops: u64,
     pub memory: usize,
 }
 
-/// Where a `save` was made: the graphics states saved and the journal's length then.
+/// Where a `save` was made: the graphics states saved and the journal's length then, and the number
+/// its save object ([`Obj::Save`]) has, which no other `save` of the program gets.
 #[derive(Clone, Copy, Debug)]
 struct SaveMark {
+    id: usize,
     gstates: usize,
     journal: usize,
 }
@@ -273,6 +277,7 @@ impl<'a> Interp<'a> {
             allocated: 0,
             seed: 1,
             saves: vec![],
+            next_save: 0,
             journal: vec![],
             fault: None,
             glyph_width: None,
@@ -486,26 +491,34 @@ impl<'a> Interp<'a> {
 
     /// What `f` gives on the budget `spare`, which goes down by what `f` takes; `None` when `f`
     /// fails or needs more, which isn't an error of the program. It leaves the program's own budget
-    /// as it was, and nothing `f` pushed on the stacks: a `save` or `gsave` it didn't get to the
-    /// `restore` or `grestore` of is undone.
+    /// as it was, and nothing `f` pushed on the operand stack: a `save` it didn't get to the
+    /// `restore` of is undone, and the graphics state, the ones saved and the dictionary stack are
+    /// what they were. `f` starts without a current path.
     pub(super) fn on_spare<R>(&mut self, spare: &mut Spare, f: impl FnOnce(&mut Self) -> Res<R>) -> Option<R> {
-        let (depth, stack, dicts, fault) = (self.depth, self.stack.len(), self.dicts.len(), self.fault.clone());
-        let (saved, saves) = (self.saved.len(), self.saves.len());
+        let (depth, stack, fault, saves) = (self.depth, self.stack.len(), self.fault.clone(), self.saves.len());
+        let saved = std::mem::take(&mut self.saved);
         let ops = std::mem::replace(&mut self.ops, 0);
         let max_ops = std::mem::replace(&mut self.max_ops, spare.ops);
         let allocated = std::mem::replace(&mut self.allocated, MAX_MEMORY.saturating_sub(spare.memory));
-        let r = f(self).ok();
+        // The path can be long, and `f` doesn't need it: it is put aside, not copied. `spare` pays
+        // for the time the other copies take.
+        let (cur, start) = (self.g.cur, self.g.start);
+        let path = self.take_path();
+        let copied = std::mem::size_of_val(self.g.clips.as_slice()) + std::mem::size_of_val(self.dicts.as_slice());
+        let r = self.spend_bytes(copied).and_then(|()| {
+            let (g, dicts) = (self.g.clone(), self.dicts.clone());
+            let r = f(self);
+            (self.g, self.dicts) = (g, dicts);
+            r
+        });
+        (self.g.path, self.g.cur, self.g.start) = (path, cur, start);
         spare.ops = self.ops_left();
         spare.memory = MAX_MEMORY.saturating_sub(self.allocated);
         (self.ops, self.max_ops, self.allocated) = (ops, max_ops, allocated);
         self.stack.truncate(stack);
-        self.dicts.truncate(dicts);
         self.undo_save(saves);
-        while self.saved.len() > saved {
-            self.grestore();
-        }
-        (self.depth, self.fault) = (depth, fault);
-        r
+        (self.saved, self.depth, self.fault) = (saved, depth, fault);
+        r.ok()
     }
 
     /// Put the dictionaries back as they were at the save at `i` of [`Self::saves`], and drop it and
@@ -1319,14 +1332,17 @@ impl<'a> Interp<'a> {
             }
             Save => {
                 self.gsave()?;
-                self.push(Obj::Save(self.saves.len()))?;
-                self.saves.push(SaveMark { gstates: self.saved.len(), journal: self.journal.len() });
+                let id = self.next_save;
+                self.push(Obj::Save(id))?;
+                self.next_save += 1;
+                self.saves.push(SaveMark { id, gstates: self.saved.len(), journal: self.journal.len() });
             }
             Restore => {
-                let Obj::Save(i) = self.pop()? else { return ps_err("typecheck", "") };
+                let Obj::Save(id) = self.pop()? else { return ps_err("typecheck", "") };
                 // A save restored already (or through an outer one) is no longer valid: §3.7.3,
-                // `invalidrestore`.
-                let mark = self.undo_save(i).ok_or(PsError::Ps("invalidrestore", String::new()))?;
+                // `invalidrestore`. The numbers of the open ones go up.
+                let i = self.saves.binary_search_by_key(&id, |m| m.id).ok();
+                let mark = i.and_then(|i| self.undo_save(i)).ok_or(PsError::Ps("invalidrestore", String::new()))?;
                 while self.saved.len() >= mark.gstates && !self.saved.is_empty() {
                     self.grestore();
                 }
@@ -1547,20 +1563,26 @@ impl<'a> Interp<'a> {
     }
 
     /// Put `v` under `k` in `d` (`None`: remove it), within [`MAX_ALLOC`] entries; while a `save`
-    /// is open the old value is kept for `restore`.
+    /// is open the old value is kept for `restore`. On an error `d` is as it was.
     pub fn insert(&mut self, d: &DictRef, k: Key, v: Option<Obj>) -> Res {
-        let old = {
-            let mut dm = d.borrow_mut();
-            if v.is_some() && dm.len() >= MAX_ALLOC && !dm.contains_key(&k) {
+        if v.is_some() {
+            let dm = d.borrow();
+            if dm.len() >= MAX_ALLOC && !dm.contains_key(&k) {
                 return Err(PsError::Limit("a dictionary grew too large"));
             }
+        }
+        let journaled = !self.saves.is_empty();
+        if journaled {
+            self.alloc(2 * std::mem::size_of::<Obj>())?;
+        }
+        let old = {
+            let mut dm = d.borrow_mut();
             match v {
                 Some(v) => dm.insert(k.clone(), v),
                 None => dm.remove(&k),
             }
         };
-        if !self.saves.is_empty() {
-            self.alloc(2 * std::mem::size_of::<Obj>())?;
+        if journaled {
             self.journal.push((d.clone(), k, old));
         }
         Ok(())

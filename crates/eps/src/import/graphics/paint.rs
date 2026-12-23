@@ -356,7 +356,9 @@ impl Interp<'_> {
                 let steps = least.max(((t - from) * SHADING_SAMPLES as f64).ceil() as usize);
                 let share = |i: usize| i as f64 / steps as f64;
                 let at = |i: usize| from + (t - from) * share(i);
-                let mut spare = self.out.curve_budget;
+                // A gradient the tint transform itself draws finds nothing left, so it can't spend
+                // the balance a second time.
+                let mut spare = std::mem::take(&mut self.out.curve_budget);
                 let between = self.on_spare(&mut spare, |it| {
                     (1..steps).map(|i| Ok(stop(it.function_paint(&f, &space, d0 + (d1 - d0) * at(i))?, offset_of(at(i))))).collect::<Res<Vec<_>>>()
                 });

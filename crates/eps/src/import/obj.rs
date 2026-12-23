@@ -211,7 +211,7 @@ pub(crate) enum Obj {
         stream: Rc<RefCell<Stream>>,
         exec: bool,
     },
-    /// A `save` level (the graphics state depth it restores to).
+    /// What `save` gives `restore`: the number of the `save`.
     Save(usize),
     /// A graphics state object (`gstate`, `currentgstate`).
     GState(Rc<GState>),
