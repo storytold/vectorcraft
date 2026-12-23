@@ -12774,8 +12774,11 @@ The key runs `brush.options {name, params: {opacity}}` on the brush the tool pai
 the brush update too. That is one undo step, and none when the brush already has that opacity. The keys do nothing
 while a stroke is being painted and in Presentation Mode, and while the perspective grid shows, 1 to 4 pick its planes
 and the other number keys set no opacity. The page does not cover those cases, so these are VectorCraft's own rules. With a modifier, a
-number key keeps its shortcut, such as Cmd+3 (Hide Selection), also while the perspective grid shows. As with the other tools' keys, the tool takes a plain
-number key before a command assigned to it in Keyboard Shortcuts.
+number key keeps its shortcut, such as Cmd+3 (Hide Selection), also while the perspective grid shows. While the
+tool is busy with a gesture of its own (a stroke or a move being dragged, or a tool waiting for its next click),
+headless `press_key` gives a number key to the tool whatever modifiers are held, so with the grid shown Cmd+3 picks
+the right plane and does not run Hide Selection. As with the other tools' keys, the tool takes a plain number key
+before a command assigned to it in Keyboard Shortcuts.
 
 `path.eraseRegion {rect: [x, y, width, height]}` takes a rectangle in place of `points` and erases everything inside
 it from the paths (selected, or all), as an Alt-drag with the Eraser does ([Eraser tool
