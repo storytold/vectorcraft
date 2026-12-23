@@ -1986,6 +1986,28 @@ fn window_menu_floats_open_tall_enough_for_their_content() {
     }
 }
 
+/// Export 3D Object opens Asset Export large enough to show its export settings, down to the 3D format, above the
+/// Export button, and no larger than a small laptop's window.
+#[test]
+fn export_3d_object_opens_asset_export_with_its_settings_in_view() {
+    let mut h = Harness::new();
+    h.screen = Rect::from_min_max(Pos2::ZERO, pos2(1366.0, 768.0));
+    h.app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 80, "height": 80})).unwrap();
+    h.app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {}})).unwrap();
+    h.frames(3);
+    crate::panels::three_d::export_3d_object(&mut h.app).unwrap();
+    h.frames(3);
+    let window = floating_window(&h.layout(), "assetExport").expect("the panel floats").rect;
+    assert!(h.screen.contains_rect(window), "the panel opens at {window:?}, inside {:?}", h.screen);
+    let export = h.nodes.iter().find(|(_, node)| node.label() == Some("Export")).and_then(|(_, node)| node.bounds()).expect("Export is drawn");
+    // What is painted, against its clip: the accessibility bounds are clipped to the scroll area, so a cut off row passes.
+    for label in ["+ Add Scale", "3D Format:"] {
+        let (text, clip) = painted_text(&h, |text| text == label).unwrap_or_else(|| panic!("{label} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{label} at {text:?} is cut off at {clip:?}");
+        assert!(text.bottom() <= export.y0 as f32 + 0.5, "{label} at {text:?} is above Export at {export:?}");
+    }
+}
+
 /// In a small laptop's window, shorter than the size 3D and Materials floats at, the panel opens inside the window.
 #[test]
 fn the_three_d_panel_opens_inside_a_small_window() {

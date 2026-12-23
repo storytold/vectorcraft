@@ -145,7 +145,7 @@ fn insert_aki_is_saved_only_when_set() {
     let mut d = crate::Document::new(100.0, 100.0);
     let attrs = serde_json::json!({"akiLeft": 5000, "akiRight": -1});
     d.char_styles.push(TextStyleDef { name: "Spaced".into(), attrs: attrs.as_object().cloned().unwrap_or_default() });
-    d.keep_type_values_in_range();
+    d.keep_values_in_range();
     assert_eq!((d.char_styles[0].attrs["akiLeft"].as_f64(), d.char_styles[0].attrs["akiRight"].as_f64()), (Some(MAX_AKI), Some(0.0)));
 }
 
@@ -180,7 +180,7 @@ fn diacritic_positions_are_saved_only_when_set() {
     let mut d = crate::Document::new(100.0, 100.0);
     let attrs = serde_json::json!({"diacriticHorizontal": 5000, "diacriticVertical": -5000});
     d.char_styles.push(TextStyleDef { name: "Moved".into(), attrs: attrs.as_object().cloned().unwrap_or_default() });
-    d.keep_type_values_in_range();
+    d.keep_values_in_range();
     let kept = |key: &str| d.char_styles[0].attrs[key].as_f64();
     assert_eq!((kept("diacriticHorizontal"), kept("diacriticVertical")), (Some(MAX_DIACRITIC_POSITION), Some(-MAX_DIACRITIC_POSITION)));
 }
@@ -209,7 +209,7 @@ fn tsume_is_saved_only_when_set_and_kept_in_range() {
         let attrs = serde_json::json!({ "tsume": tsume });
         d.char_styles.push(TextStyleDef { name: format!("Tight {tsume}"), attrs: attrs.as_object().cloned().unwrap_or_default() });
     }
-    d.keep_type_values_in_range();
+    d.keep_values_in_range();
     assert_eq!((d.char_styles[0].attrs["tsume"].as_f64(), d.char_styles[1].attrs["tsume"].as_f64()), (Some(MAX_TSUME), Some(0.0)));
 }
 
@@ -234,7 +234,7 @@ fn warichu_break_chars_are_saved_only_when_set_and_kept_in_range() {
     let mut d = crate::Document::new(100.0, 100.0);
     let attrs = serde_json::json!({"warichuCharsBefore": 2.6, "warichuCharsAfter": 99, "warichuLines": 0});
     d.char_styles.push(TextStyleDef { name: "Breaks".into(), attrs: attrs.as_object().cloned().unwrap_or_default() });
-    d.keep_type_values_in_range();
+    d.keep_values_in_range();
     let kept = |key: &str| d.char_styles[0].attrs[key].as_u64();
     assert_eq!((kept("warichuCharsBefore"), kept("warichuCharsAfter"), kept("warichuLines")), (Some(3), Some(10), Some(1)));
 }
