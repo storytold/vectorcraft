@@ -1081,13 +1081,19 @@ fn prepare_container(doc: Option<&Document>, n: &Node) -> Option<PreparedContain
 /// symbols' art from `doc`. A Transform effect that makes copies with raster effects listed before
 /// it gives each copy those raster effects ([`copied_container`]).
 pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
+    evaluate_container_carrying(doc, n).map(|(art, _)| art)
+}
+
+/// [`evaluate_container`], and the Transform effects of `n` left out of the art
+/// ([`crate::Carry::hide_skipped`]).
+fn evaluate_container_carrying(doc: Option<&Document>, n: &Node) -> Option<(Node, crate::Carry)> {
     if !is_container(n) {
         return None;
     }
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         return Some(copied_container(doc, n, t));
     }
-    let PreparedContainer { mut m, guides, paint, .. } = prepare_container(doc, n)?;
+    let PreparedContainer { mut m, guides, paint, carry } = prepare_container(doc, n)?;
     if paint {
         // A clip group whose clipping type paints strokes is now a group of a clip group and those
         // strokes ([`crate::reshape::paint_type_clip`]): its own fills and strokes paint inside
@@ -1116,7 +1122,7 @@ pub fn evaluate_container(doc: Option<&Document>, n: &Node) -> Option<Node> {
     if let Some(ch) = m.children_mut() {
         ch.extend(guides);
     }
-    Some(m)
+    Some((m, carry))
 }
 
 /// The exact pre-copy source shared by rendering and stored gradient placement.
@@ -1146,13 +1152,14 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize) -> (Node,
 /// transparency and opacity mask of `n` and the raster effects from `t` on, which paint once around
 /// all the copies; a clip group's or clipping layer's copies each clip, and the art itself does not.
 /// Its ruler guides, those in its sublayers and groups included, go once above the copies, hidden
-/// and locked as their containers were.
-fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
+/// and locked as their containers were. The [`crate::Carry`] with the art lists the Transform
+/// effects of `n` left out of it ([`crate::Carry::hide_skipped`]).
+fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> (Node, crate::Carry) {
     let (mut m, guides, source) = copied_container_source(doc, n, t);
-    let mut piece = evaluate_container(doc, &source).unwrap_or_else(|| {
+    let (mut piece, mut left) = evaluate_container_carrying(doc, &source).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects);
-        p
+        (p, crate::Carry::default())
     });
     // The piece is one copy: the transparency, opacity mask and guides stay on the art.
     piece.name = None;
@@ -1167,7 +1174,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
-    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, bounds);
+    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, bounds, &mut left);
     let copies = art.children().cloned().unwrap_or_default();
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
         *children = copies;
@@ -1179,7 +1186,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize) -> Node {
     if let Some(ch) = m.children_mut() {
         ch.extend(guides);
     }
-    m
+    (m, left)
 }
 
 /// Freeze representable fitted own paints to the box the container pass gives them, retaining

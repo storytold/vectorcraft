@@ -268,14 +268,26 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
 /// one piece. The copies stop where [`copy_art`]'s do, each with its raster effects. The copies
 /// inside `piece` that an earlier copying Transform effect of `n` made, which carry `n`'s id, have
 /// their raster effects moved, turned, reflected and scaled with each copy in the same way
-/// ([`follow_carried`]). The copies are made about `bounds`, the piece's bounds. Returns the art
-/// and the raster effects from `t` on, as they ran.
-pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, piece: Node, bounds: Option<Rect>) -> (Node, Vec<Effect>) {
-    let rest = n.appearance.effects.get(t..).unwrap_or_default();
+/// ([`follow_carried`]). The copies are made about `bounds`, the piece's bounds, and `left` lists
+/// the Transform effects left out of the piece ([`crate::Carry::hide_skipped`]); those left out
+/// after `t` are added to it. Returns the art and the raster effects from `t` on, as they ran.
+pub(crate) fn copied_container_art(
+    doc: Option<&Document>,
+    n: &Node,
+    t: usize,
+    piece: Node,
+    bounds: Option<Rect>,
+    left: &mut crate::Carry,
+) -> (Node, Vec<Effect>) {
+    // The Transform effects from `t` on measure the raster effects before them, listed or stored, as
+    // the Transform effects that ran left them.
+    let mut ran = n.appearance.effects.clone();
+    left.hide_skipped(&mut ran);
     let own = piece.appearance.effects.clone();
     let original = piece.clone();
     let mut art = Node::group(n.id, vec![Arc::new(piece)]);
-    if let (Some(params), Some(bounds)) = (crate::raster::copying_params(&n.appearance.effects, t, &own), bounds) {
+    if let (Some(e), Some(bounds)) = (ran.get(t), bounds) {
+        let params = crate::raster::geometry_params(&ran, e, None);
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
         let max = Budget::EFFECTS.at_least(art_cost(&art));
         copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max);
@@ -300,13 +312,11 @@ pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, p
             }
         }
     }
-    let later: Vec<&Effect> = rest.iter().skip(1).filter(|e| e.visible && is_geometry(&e.id)).collect();
-    let carry = reshape_leaves_apart(&mut art, &later, &n.appearance.effects, Budget::EFFECTS, (false, false), doc);
-    let mut ran = n.appearance.effects.clone();
-    if carry.skipped() {
-        carry.hide_skipped(&mut ran);
-    }
+    let later: Vec<&Effect> = ran.iter().skip(t + 1).filter(|e| e.visible && is_geometry(&e.id)).collect();
+    let carry = reshape_leaves_apart(&mut art, &later, &ran, Budget::EFFECTS, (false, false), doc);
+    carry.hide_skipped(&mut ran);
     let effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default());
+    left.push(carry);
     (art, effects)
 }
 
@@ -2488,12 +2498,27 @@ fn as_art_opts(
     symbol_art: Option<&Node>,
     outline: OutlineHook,
     nodes: &SymbolNodes,
-    (apart, mut complete): (bool, Option<&mut bool>),
+    flags: (bool, Option<&mut bool>),
 ) -> Option<Node> {
+    as_art_carrying(symbols, paint_doc, n, symbol_art, outline, nodes, flags).map(|(art, _)| art)
+}
+
+/// [`as_art_opts`], and the Transform effects of `n` left out of the art
+/// ([`crate::Carry::hide_skipped`]).
+fn as_art_carrying(
+    symbols: Option<&Document>,
+    paint_doc: Option<&Document>,
+    n: &Node,
+    symbol_art: Option<&Node>,
+    outline: OutlineHook,
+    nodes: &SymbolNodes,
+    (apart, mut complete): (bool, Option<&mut bool>),
+) -> Option<(Node, crate::Carry)> {
     let is_type = matches!(n.kind, NodeKind::Text(_));
     if let Some(t) = copied_raster_at(n) {
-        let outlined = |s: &Node| as_art_opts(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, None));
-        return copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None).map(|art| with_attributes(dressed_keeping_effects(art, n), n));
+        let outlined = |s: &Node| as_art_carrying(symbols, paint_doc, s, symbol_art, outline, nodes, (apart, None));
+        let (art, left) = copied_raster_art(paint_doc, n, t, (apart, true), &outlined, None)?;
+        return Some((with_attributes(dressed_keeping_effects(art, n), n), left));
     }
     let fx = geometry_effects(n);
     let mut art = match &n.kind {
@@ -2608,7 +2633,7 @@ fn as_art_opts(
         carry.hide_skipped(&mut ran);
         art.appearance.effects = crate::raster::without_geometry(&ran);
     }
-    Some(with_attributes(art, n))
+    Some((with_attributes(art, n), carry))
 }
 
 /// `art`, the art made of `n`, with `n`'s attributes (its URL, SVG id, classes, data and events
@@ -2667,30 +2692,32 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
 /// instance are without its attributes. The copies stop where [`copy_art`]'s do, each with
 /// its raster effects. With `apart`, the Transform effects before `t` make each copy of a path an
 /// object of its own ([`copy_leaf`]). Type, an image or a symbol instance becomes its art through
-/// `outlined` ([`as_art_opts`]) before it is copied: type as its outlines, an image in its frame
+/// `outlined` ([`as_art_carrying`]) before it is copied: type as its outlines, an image in its frame
 /// and an instance as its symbol's art, whose members take their own geometry effects first
 /// ([`crate::group::members_as_drawn`]). With `items`, the pieces a path's fills and strokes make
 /// of it ([`transform_items`]) are made before it is copied; without, its fills and strokes keep
 /// their effects for their own stage. Given `check`, a budget and a flag, the art keeps to that
 /// budget in place of [`Budget::EFFECTS`], and the flag is set to `false` when an effect leaves a
 /// path with its shape or makes fewer copies than it asks for ([`reshape_leaves_checked`]); the
-/// art is then incomplete. `None` when `outlined` gives no art.
+/// art is then incomplete. The [`crate::Carry`] with the art lists the Transform effects left out of
+/// it ([`crate::Carry::hide_skipped`]) and nothing of the copies' maps. `None` when `outlined` gives
+/// no art.
 fn copied_raster_art(
     doc: Option<&Document>,
     n: &Node,
     t: usize,
     (apart, items): (bool, bool),
-    outlined: &dyn Fn(&Node) -> Option<Node>,
+    outlined: &dyn Fn(&Node) -> Option<(Node, crate::Carry)>,
     mut check: Option<(Budget, &mut bool)>,
-) -> Option<Node> {
+) -> Option<(Node, crate::Carry)> {
     let budget = check.as_ref().map_or(Budget::EFFECTS, |(b, _)| *b);
-    let (before, rest) = n.appearance.effects.split_at(t);
     let mut source = n.clone();
-    source.appearance.effects = before.to_vec();
-    let piece = match copied_raster_at(&source) {
+    source.appearance.effects.truncate(t);
+    // The Transform effects before `t` that were left out, by their index in `n`'s list too.
+    let (piece, mut left) = match copied_raster_at(&source) {
         Some(at) => copied_raster_art(doc, &source, at, (apart, items), outlined, check.as_mut().map(|(b, c)| (*b, &mut **c)))?,
         None if needs_outline(&source) => {
-            let mut art = outlined(&source)?;
+            let (mut art, carry) = outlined(&source)?;
             if matches!(source.kind, NodeKind::SymbolInstance { .. }) && geometry_effects(&source).is_empty() {
                 // The copying Transform effect reshapes what the symbol's members draw.
                 crate::group::members_as_drawn(doc, &mut art);
@@ -2701,7 +2728,7 @@ fn copied_raster_art(
             let mut extras = art.extras_mut();
             (extras.mask, extras.attrs) = (None, None);
             drop(extras);
-            art
+            (art, carry)
         }
         None => {
             let mut art = one_piece(&source);
@@ -2720,10 +2747,14 @@ fn copied_raster_art(
                 carry.hide_skipped(&mut ran);
             }
             art.appearance.effects = crate::raster::without_geometry(&ran);
-            art
+            (art, carry)
         }
     };
-    let params = crate::raster::copying_params(&n.appearance.effects, t, &piece.appearance.effects);
+    // The Transform effects from `t` on measure the raster effects before them, listed or stored, as
+    // the Transform effects that ran left them.
+    let mut ran = n.appearance.effects.clone();
+    left.hide_skipped(&mut ran);
+    let params = ran.get(t).map(|e| crate::raster::geometry_params(&ran, e, None));
     let mut art = Node::group(n.id, vec![Arc::new(piece)]);
     // Type's effects measure its letters.
     let is_type = matches!(n.kind, NodeKind::Text(_));
@@ -2758,15 +2789,13 @@ fn copied_raster_art(
             }
         }
     }
-    let later: Vec<&Effect> = rest.iter().skip(1).filter(|e| e.visible && is_geometry(&e.id)).collect();
+    let later: Vec<&Effect> = ran.iter().skip(t + 1).filter(|e| e.visible && is_geometry(&e.id)).collect();
     let rows = has_copied_row_raster(n);
-    let carry = reshape_leaves_checked(&mut art, &later, &n.appearance.effects, budget, (apart, rows, is_type), doc, check.map(|(_, c)| c));
-    let mut ran = n.appearance.effects.clone();
-    if carry.skipped() {
-        carry.hide_skipped(&mut ran);
-    }
+    let carry = reshape_leaves_checked(&mut art, &later, &ran, budget, (apart, rows, is_type), doc, check.map(|(_, c)| c));
+    carry.hide_skipped(&mut ran);
     art.appearance.effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default());
-    Some(art)
+    left.push(carry);
+    Some((art, left))
 }
 
 /// The effects of `n` that paint around its whole art: all of its own, or from the Transform effect
@@ -2842,7 +2871,7 @@ pub(crate) fn own_effects_art(doc: Option<&Document>, n: &Node) -> Option<Node> 
         return None;
     }
     if let Some(t) = copied_raster_at(n) {
-        return copied_raster_art(doc, n, t, (false, true), &|_| None, None).map(|art| dressed_keeping_effects(art, n));
+        return copied_raster_art(doc, n, t, (false, true), &|_| None, None).map(|(art, _)| dressed_keeping_effects(art, n));
     }
     if n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects())) {
         // One element: its pieces never knock each other out.
@@ -4738,7 +4767,7 @@ pub(crate) fn dress_piece(one: &mut Node, look: &vectorcraft_plugins::painted::L
     if let Some(t) = copied_raster_at(&probe) {
         let before = art_cost(one);
         let mut complete = true;
-        let art = copied_raster_art(doc, &probe, t, (false, false), &|_| None, Some((room.plus(before), &mut complete)))?;
+        let (art, _) = copied_raster_art(doc, &probe, t, (false, false), &|_| None, Some((room.plus(before), &mut complete)))?;
         #[cfg(test)]
         DRESSED.with(|d| d.set(d.get().plus(art_cost(&art))));
         extra = art_cost(&art).minus(before);
@@ -5238,15 +5267,18 @@ fn transform_piece(
                 sub
             };
             // `item`, the `k`th fill or stroke, alone on the leaf's path with effect `e` applied
-            // within `room`, what its paths cost and whether `e` was left incomplete on them
-            // ([`crate::trial_effects`]); `None` when it failed or found no room.
+            // within `room`, what its paths cost, whether `e` was left incomplete on them
+            // ([`crate::trial_effects`]) and whether they took `e`, a Transform effect: `at` is told
+            // only of a result that a placing keeps. `None` when it failed or found no room.
             let apply = |item: &AppearanceItem, k: usize, e: &Effect, room: Budget| {
                 let painted = painted_plugin(e).is_some();
                 let room = if painted { room } else { room.minus(piece_share()) };
                 let mut sub = alone(item);
+                let before = at.took.replace(false);
                 let (made, partial) = crate::trial_effects(|| piece_stage(&mut sub, e, &at, (&appearance, k), room));
+                let took = at.took.replace(before);
                 let made = made?;
-                Some((sub, if painted { made } else { made.plus(piece_share()) }, partial))
+                Some((sub, if painted { made } else { made.plus(piece_share()) }, partial, took))
             };
             // Each fill's or stroke's live-effect plug-in run. A result is kept only while a
             // placing places it on a path of its own; one that does not fit is dropped, with what
@@ -5260,10 +5292,10 @@ fn transform_piece(
             // Each placing gives the paths, whether `used` counts each of the paths they hold at
             // `piece_cost` (all of a painted run's, and the first of any other result's), what
             // the art then spends, and whether a fill or stroke took its effect incompletely or not
-            // at all.
+            // at all. `at` is told when a result it placed took a Transform effect.
             let mut split = |reserve: bool| -> Option<(Vec<Node>, Vec<bool>, Budget, bool)> {
                 let mut spent = base;
-                let mut incomplete = false;
+                let (mut incomplete, mut took) = (false, false);
                 let mut out: Vec<Node> = vec![];
                 let mut counts: Vec<bool> = vec![];
                 for (k, (item, ran)) in appearance.items.iter().zip(runs.iter_mut()).enumerate() {
@@ -5290,8 +5322,8 @@ fn transform_piece(
                                     PLUGIN_RUNS.with(|n| n.set(n.get() + 1));
                                     *ran = match apply(item, k, &e, max.minus(base)) {
                                         None => PluginRun::Failed,
-                                        Some((sub, cost, _)) if !room.fits(cost) && !merges(&sub) => PluginRun::Left(cost),
-                                        Some((sub, cost, partial)) => {
+                                        Some((sub, cost, ..)) if !room.fits(cost) && !merges(&sub) => PluginRun::Left(cost),
+                                        Some((sub, cost, partial, _)) => {
                                             kept_cost = kept_cost.plus(cost);
                                             PluginRun::Kept(sub, cost, partial)
                                         }
@@ -5300,7 +5332,7 @@ fn transform_piece(
                                 match ran {
                                     PluginRun::Kept(sub, cost, partial) if room.fits(*cost) || merges(sub) => {
                                         taken = Some(*cost);
-                                        Some((sub.clone(), *cost, *partial))
+                                        Some((sub.clone(), *cost, *partial, false))
                                     }
                                     PluginRun::Kept(_, cost, _) => {
                                         let cost = *cost;
@@ -5318,11 +5350,11 @@ fn transform_piece(
                                 let made = apply(item, k, &e, room);
                                 let short = match &made {
                                     None => true,
-                                    Some((sub, cost, _)) => !merges(sub) && (!room.fits(*cost) || same_path(sub, leaf)),
+                                    Some((sub, cost, ..)) => !merges(sub) && (!room.fits(*cost) || same_path(sub, leaf)),
                                 };
                                 match out.last() {
                                     Some(_) if short => match apply(item, k, &e, max.minus(base)) {
-                                        Some((sub, cost, partial)) if merges(&sub) => Some((sub, cost, partial)),
+                                        Some(again) if merges(&again.0) => Some(again),
                                         _ => made,
                                     },
                                     _ => made,
@@ -5331,8 +5363,9 @@ fn transform_piece(
                         }
                     };
                     let placed = match result {
-                        Some((sub, cost, partial)) if room.fits(cost) || merges(&sub) => {
+                        Some((sub, cost, partial, moved)) if room.fits(cost) || merges(&sub) => {
                             incomplete |= partial;
+                            took |= moved;
                             Some((sub, cost, paints))
                         }
                         _ => {
@@ -5369,6 +5402,9 @@ fn transform_piece(
                     }
                     #[cfg(test)]
                     HELD_PEAK.with(|p| p.set(p.get().at_least(kept_cost)));
+                }
+                if took {
+                    at.took.set(true);
                 }
                 Some((out, counts, spent, incomplete))
             };
@@ -6484,6 +6520,40 @@ mod review11_marks {
                 assert_eq!(leaf.children().map(Vec::len), (allowance == 3).then_some(3));
                 assert_eq!(left, 0);
             }
+        }
+    }
+
+    /// Two fills, the first with a shadow 10 pt to the right, a doubling and a reflection: with room
+    /// for the doubled circle but not for the second fill's circle beside it, the doubling is left
+    /// out, and the reflection measures the shadow at its own distance.
+    #[test]
+    fn a_transform_result_that_is_not_placed_does_not_move_the_next_reference_point() {
+        let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let (one, doubled) = (piece_cost(&circle), piece_cost(&circle.transformed(Affine::scale(2.0))));
+        assert!(doubled.lines > one.lines);
+        let both = doubled.plus(one);
+        // Room for two plain circles, and one line too few for the doubled circle and a plain one.
+        let short = Budget { lines: both.lines - 1, ..both };
+        // Left out, the doubling leaves the circle at 0..100 and its shadow to 110: reflected about
+        // 55. Doubled about (55, 50), they go to -55..145 and 165: reflected about 55 again.
+        for (max, want) in [(short, Rect::new(10.0, 0.0, 110.0, 100.0)), (both.plus(one), Rect::new(-35.0, -50.0, 165.0, 150.0))] {
+            let black = || vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+            let mut first = AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(black()));
+            *first.effects_mut() = vec![
+                fx("stylize.dropShadow", serde_json::json!({"x": 10, "y": 0, "blur": 0})),
+                fx("distort.transform", serde_json::json!({"scaleH": 200, "scaleV": 200})),
+                fx("distort.transform", serde_json::json!({"reflectX": true})),
+            ];
+            crate::raster::pin_list(first.effects_mut());
+            let second = AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(black()));
+            let look = Appearance { items: vec![first, second], ..Appearance::default() };
+            let mut piece = Node::path(NodeId(1), circle.clone(), look);
+            let mut used = Budget::of(&circle);
+            transform_piece(&mut piece, (1, 0, &[0, 1, 2]), 0, false, max, &mut used, None);
+            let art = piece.children().and_then(|c| c.first()).and_then(|c| c.geometric_bounds()).unwrap();
+            let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+            assert!(near(art.x0, want.x0) && near(art.x1, want.x1) && near(art.y0, want.y0) && near(art.y1, want.y1), "{art:?}, not {want:?}");
         }
     }
 

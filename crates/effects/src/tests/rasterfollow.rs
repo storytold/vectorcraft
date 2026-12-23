@@ -1960,7 +1960,18 @@ fn a_skipped_transform_leaves_the_next_ones_reference_point_in_every_pass() {
     let member = || path_node(45, path.clone(), vec![]);
     let reflected = || after(thousandfold(), json!({"reflectX": true}));
     let copied = || after(thousandfold(), json!({"reflectX": true, "copies": 1}));
+    // The Transform effects store a shadow 10 pt to the right, and the one listed is 20 pt away.
+    let kept = |copies: usize| {
+        let stored = json!([shadow(10.0, 0.0, 0.0), thousandfold()]);
+        let last = transform(json!({"reflectX": true, "copies": copies, "_rasterEffects": stored}));
+        vec![shadow(20.0, 0.0, 0.0), thousandfold(), last]
+    };
     let reshaped = |n: Node| crate::reshape(None, &n, None).unwrap();
+    let instance_copies = {
+        let mut n = Node::new(NodeId(47), NodeKind::SymbolInstance { symbol: "Wavy".into(), xf: Affine::IDENTITY });
+        n.appearance.effects = kept(1);
+        crate::reshape(None, &n, Some(&member())).unwrap()
+    };
     let pinned = |mut n: Node| {
         crate::pin_transforms(&mut n);
         n
@@ -2003,6 +2014,10 @@ fn a_skipped_transform_leaves_the_next_ones_reference_point_in_every_pass() {
         ("a path's copies", reshaped(path_node(44, path.clone(), copied())), vec![moved, b]),
         ("a group's copies", evaluated(copied()), vec![moved, b]),
         ("a path's copies, stored", reshaped(pinned(path_node(44, path.clone(), copied()))), vec![moved, b]),
+        ("a path, another shadow stored", baked(path_node(44, path.clone(), kept(0))), vec![moved]),
+        ("a path's copies, another shadow stored", reshaped(path_node(44, path.clone(), kept(1))), vec![moved, b]),
+        ("a group's copies, another shadow stored", evaluated(kept(1)), vec![moved, b]),
+        ("an instance's copies, another shadow stored", instance_copies, vec![moved, b]),
     ];
     for (what, art, want) in cases {
         let mut got = vec![];
