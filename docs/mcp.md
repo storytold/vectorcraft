@@ -11218,9 +11218,9 @@ repeat that shows does not fit in it, the command fails without changes: "Flatte
 and repeats make too many objects". The symbol art in the opacity masks
 of a placed file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry
 effects and the objects that effects such as Transform add to the masks. The mask of an
-object at 0% opacity does not count, unless that object is in a blend, envelope or repeat or in a group with effects
-(for the clipping path of a clip group, an effect that changes shapes). In EPS, PDF and print output that flattens
-transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
+object at 0% opacity does not count, unless that object is in a blend, envelope, repeat or compound path or in a group
+with effects (for the clipping path of a clip group, an effect that changes shapes). In EPS, PDF and print output
+that flattens transparency, only the masks of objects in the exported area count. Where the placed file or a group around it has an
 effect that does more than change colors or move the art, such as a Drop Shadow or a Transform with copies, and the
 file reaches that area, the masks of all its objects count. The same goes for the objects under such an effect inside
 the file. In a blend, envelope or repeat of the file, the masks of the copies and steps in the exported area count, or
