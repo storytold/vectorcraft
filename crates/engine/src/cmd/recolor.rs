@@ -1792,8 +1792,17 @@ impl ColorMap {
         let rewritten = self.rewrites(link.as_deref(), *tint, *c);
         if same && !rewritten {
             match l {
-                // The color is linked to the row's swatch already, at its tint.
-                Some(l) if l.global && l.tint >= 1.0 && link.as_deref() == Some(l.name.as_str()) && near(l.color.tinted(*tint), *c) => return false,
+                // The color is linked to the row's swatch already, at its tint. Exact asks for the
+                // swatch in full, which the color alone does not show: every tint of white is white.
+                Some(l)
+                    if l.global
+                        && l.tint >= 1.0
+                        && link.as_deref() == Some(l.name.as_str())
+                        && (*tint >= 1.0 || !row.in_full())
+                        && near(l.color.tinted(*tint), *c) =>
+                {
+                    return false;
+                }
                 Some(_) => {}
                 None => {
                     if row.converts(*c) {

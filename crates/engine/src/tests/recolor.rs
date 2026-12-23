@@ -1093,6 +1093,30 @@ fn art_linked_to_its_rows_swatch_already_changes_nothing() {
     assert_eq!(solid(&s, plain), (color, Some("Ink".into()), 1.0));
 }
 
+/// Every tint of a white spot ink shows white, so the color stays the same when Exact gives the art
+/// the ink in full: the tint changes anyway. Scale Tints keeps it, and so does a row with no swatch,
+/// also when the ink's color group is rewritten with its own color.
+#[test]
+fn exact_gives_a_white_spot_ink_in_full() {
+    let mut s = session();
+    let [_, half] = inked(&mut s, Color::cmyk(0.0, 0.0, 0.0, 0.0), "spot", 50.0);
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]}));
+    let before = solid(&s, half);
+    assert_eq!(before.2, 0.5);
+    run(&mut s, "select.set", json!({"ids": [half.0]}));
+    let key = "cmyk 0 0 0 0";
+    let picked = json!([{"from": [key], "to": key, "swatch": {"name": "Ink"}}]);
+    let own = json!([{"from": [key], "to": key}]);
+    for params in [json!({"map": own}), json!({"map": own, "group": "Inks"}), json!({"map": picked, "method": "scaleTints"})] {
+        let r = run(&mut s, "recolor.apply", params);
+        assert_eq!(r["changed"], 0, "{r}");
+        assert_eq!(solid(&s, half), before);
+    }
+    let r = run(&mut s, "recolor.apply", json!({"map": picked, "method": "exact"}));
+    assert_eq!(r["changed"], 1, "{r}");
+    assert_eq!(solid(&s, half), (before.0, Some("Ink".into()), 1.0));
+}
+
 /// A row that leaves its color as it is still loses the link to a swatch that the color group's
 /// rewrite gives another color, and the art keeps its stored color.
 #[test]

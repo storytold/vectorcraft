@@ -394,6 +394,11 @@ impl RowMap {
         !self.own_model && c.model() != self.to.model()
     }
 
+    /// Whether every current color takes the new color in full (Exact), whatever tint it was.
+    pub fn in_full(&self) -> bool {
+        self.method == Method::Exact
+    }
+
     /// The colour of the row the new colour stands for.
     pub fn key(&self) -> Color {
         self.key
