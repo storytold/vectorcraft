@@ -5,6 +5,7 @@ use super::{
 };
 use crate::import_fonts::FileFontGlyphs;
 use crate::import_scan::ImageScope;
+use vectorcraft_doc::MAX_COORD;
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
 pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
@@ -318,21 +319,27 @@ pub(super) fn stroke_layer(paint: Paint, opacity: f32, p: &StrokeProps, scale: f
     };
     st.miter_limit = p.miter_limit as f64;
     // (Every stroke keeps its own copy: a dash array has a few entries, and one with thousands is cut.)
-    let dash = Dash {
-        pattern: p.dash_array.iter().take(MAX_DASH_ENTRIES).map(|v| *v as f64 * scale).collect(),
+    let mut dash = Dash {
+        pattern: p.dash_array.iter().take(MAX_DASH_ENTRIES).map(|v| (*v as f64 * scale).min(MAX_COORD)).collect(),
         offset: p.dash_offset as f64 * scale,
         align_corners: false,
     };
-    // An invalid dash array (a negative value, or all zeros) strokes solid.
-    st.dash = dash.is_dashed().then_some(dash);
+    // A phase beyond [`MAX_COORD`] is its remainder after whole repeats of the pattern: twice its
+    // length, as an odd one repeats with dashes and gaps swapped.
+    if dash.offset.abs() > MAX_COORD {
+        dash.offset = dash.offset.rem_euclid(2.0 * dash.pattern.iter().sum::<f64>());
+    }
+    // An invalid dash array (a negative value, or all zeros) strokes solid, and so does a phase
+    // too large for the reader's numbers: a document can't save an infinite one.
+    st.dash = (dash.offset.is_finite() && dash.is_dashed()).then_some(dash);
     st
 }
 
-/// The stroke `p` draws type with in `paint` at `scale`: width, cap, join and miter limit as
-/// [`stroke_layer`] takes them (#7741).
+/// The stroke `p` draws type with in `paint` at `scale`: width, cap, join, miter limit and dashes
+/// as [`stroke_layer`] takes them (#7741).
 pub(super) fn type_stroke(paint: Paint, p: &StrokeProps, scale: f64) -> TypeStroke {
     let st = stroke_layer(paint, 1.0, p, scale);
-    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit }
+    TypeStroke { paint: st.paint, width: st.width, cap: st.cap, join: st.join, miter_limit: st.miter_limit, dash: st.dash }
 }
 
 /// The most entries of a dash array kept (an even count keeps it a pattern of dashes and gaps).
@@ -358,7 +365,7 @@ pub(super) fn stroke_outline(path: &BezPath, transform: Affine, p: &StrokeProps,
     // A dash pattern far finer than the path would cut it into countless pieces. Preserve the
     // existing solid approximation for shading meshes; an editable stroke can retain its dashes.
     let period: f64 = dashes.iter().sum();
-    if dash.is_dashed() {
+    if dash.offset.is_finite() && dash.is_dashed() {
         // The outline expander skips zero-length dash segments. A live stroke preserves their
         // round or square caps, including dots in an otherwise positive dash pattern.
         if !allow_solid_dash_fallback && dashes.contains(&0.0) {
