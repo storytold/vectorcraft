@@ -8,8 +8,8 @@ use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
 use super::paint::{StrokePlan, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
-    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, Node, NodeKind, Paint, PathData, Props, Rect,
-    StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke, xml_escape,
+    Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, Node, NodeKind, Paint, PathData, Props, Rect,
+    StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, blend_css, css, fmt_num, stroke,
 };
 
 #[cfg(test)]
@@ -416,28 +416,6 @@ fn contour_art(n: &Node) -> bool {
 /// The editable path marker for the first element that `allowed` lets carry it.
 fn editable_marker(slot: &mut bool, allowed: bool) -> String {
     if allowed && std::mem::take(slot) { format!(" {}=\"true\"", crate::source::PATH_KEY) } else { String::new() }
-}
-
-/// Are `children` the pieces of a raster mesh warp ([`vectorcraft_doc::live::mesh_warp_image`]):
-/// more than one, each a clip group of a triangle and one and the same image, or that image masked
-/// by a triangle (Preserve Shape Using Transparency)?
-fn image_pieces(children: &[std::sync::Arc<Node>]) -> bool {
-    let mut first: Option<(&str, u32, u32)> = None;
-    children.len() > 1
-        && children.iter().all(|c| {
-            let (shape, im) = match (&c.kind, c.extras().mask.as_deref()) {
-                (NodeKind::Group { children, clip: true }, _) => match children.as_slice() {
-                    [clip, im] => (&**clip, &**im),
-                    _ => return false,
-                },
-                (NodeKind::Image(_), Some(m)) => (&*m.art, &**c),
-                _ => return false,
-            };
-            let (NodeKind::Path { path, .. }, NodeKind::Image(im)) = (&shape.kind, &im.kind) else { return false };
-            let triangle = path.subpaths.len() == 1 && path.anchor_count() == 3;
-            let image = (im.key.as_str(), im.width, im.height);
-            triangle && *first.get_or_insert(image) == image
-        })
 }
 
 /// Art about to be written moved by `m.inverse()` (a symbol instance's): map what the canvas
@@ -1582,10 +1560,6 @@ impl Writer<'_> {
         match &n.kind {
             NodeKind::Layer { template: true, .. } => {}
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-                // The pieces a Warp effect cuts an image into share its pixels, as an envelope's do.
-                if image_pieces(children) {
-                    self.share_images(n);
-                }
                 let id = self.id_attr(n);
                 let a = self.attrs(&self.group_props(n));
                 self.line(&format!("<g{id}{a}>"));
@@ -1717,18 +1691,8 @@ impl Writer<'_> {
                     props.push(("image-rendering", "pixelated".into()));
                 }
                 let a = self.attrs(&props);
-                if let Some(shared) = self.shared_images.get(&self.shared_image_key(im)) {
-                    let shared = shared.clone();
-                    self.line(&format!("<use{id} transform=\"{m}\"{a} xlink:href=\"#{shared}\"/>"));
-                    return;
-                }
-                let Some(href) = self.image_href(im) else { return };
-                self.line(&format!(
-                    "<image{id} width=\"{}\" height=\"{}\" transform=\"{m}\" preserveAspectRatio=\"none\"{a} xlink:href=\"{}\"/>",
-                    im.width,
-                    im.height,
-                    xml_escape(&href)
-                ));
+                let Some(ImageTag { name, size, aspect, href }) = self.placed_image_tag(im) else { return };
+                self.line(&format!("<{name}{id}{size} transform=\"{m}\"{aspect}{a} xlink:href=\"{href}\"/>"));
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let doc = self.doc;
@@ -1838,7 +1802,6 @@ impl Writer<'_> {
                 {
                     *only = std::sync::Arc::new(art);
                 }
-                self.share_images(&g);
                 self.node_body(&g);
             }
         }

@@ -743,6 +743,22 @@ impl Brush {
         }
     }
 
+    /// Does the brush draw art of its own, which a stroke painted with a gradient or a pattern
+    /// leaves in its own colors? Calligraphic and Bristle brushes draw with the stroke's paint.
+    pub fn has_art(&self) -> bool {
+        !self.art().is_empty()
+    }
+
+    /// What the brush draws of its own art for `stroke`: its pieces along `path`, taken off `left`
+    /// ([`stroke_pieces_within`]), or without a path the art they are made of. `None` for a brush
+    /// without art of its own ([`Self::has_art`]).
+    pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
+        self.has_art().then(|| match path {
+            Some(path) => stroke_pieces_within(doc, self, path, stroke, left),
+            None => self.art().into_iter().cloned().collect(),
+        })
+    }
+
     /// [`Brush::art`], to change (relink the resources it uses).
     pub fn art_mut(&mut self) -> Vec<&mut Node> {
         match &mut self.kind {
@@ -1168,6 +1184,11 @@ impl BrushLookup {
             })
             .clone()
     }
+
+    /// [`Brush::art_along`] for the stroke's brush; `None` without one.
+    pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
+        self.stroke(doc, stroke)?.art_along(doc, path, stroke, left)
+    }
 }
 
 /// Give placed brushes the file's resource namespace and mount the links used by those brushes.
@@ -1435,7 +1456,7 @@ pub fn drawing_pieces_with_budget(
     budget: &mut BrushSymbolBudget<'_>,
 ) -> (Vec<Node>, BlendMode) {
     let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
-    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, budget)
+    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut { usize::MAX }))
 }
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
@@ -1446,6 +1467,15 @@ pub fn drawing_pieces_with_budget(
 /// ([`Brush::with_stroke_options`]); settings that do not read draw the brush as it is.
 pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer) -> Vec<Node> {
     drawing_pieces(doc, brush, bp, stroke, None).0
+}
+
+/// [`stroke_pieces`] of a brush with art of its own ([`Brush::has_art`]) for a caller that looks at
+/// no more than `left` objects and anchors: the pieces come off it as they are made, and none is
+/// made once it is 0. The last piece can hold more than was left.
+pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, left)).0
 }
 
 /// Whether any track can draw a pattern brush's start or end tile.
@@ -1484,7 +1514,7 @@ fn stroke_pieces_at(
     stroke: &StrokeLayer,
     plate: Option<&vectorcraft_doc::BrushPlate>,
     (origin, source_path): (craft_geom::Vec2, Option<&BezPath>),
-    budget: &mut BrushSymbolBudget<'_>,
+    (budget, room): (&mut BrushSymbolBudget<'_>, &mut usize),
 ) -> (Vec<Node>, BlendMode) {
     let brush = with_stroke_settings(brush, stroke);
     let brush = brush.as_ref();
@@ -1501,9 +1531,9 @@ fn stroke_pieces_at(
     let mut out = match &brush.kind {
         BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, seed_of(name)),
         BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(name)),
-        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin),
-        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed()),
-        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin),
+        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
+        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed(), room),
+        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, room),
     };
     let colorization = brush.kind.colorization();
     // Attribution follows only solid paints that colorization changes. Gradient and pattern

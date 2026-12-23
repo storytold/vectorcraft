@@ -260,8 +260,8 @@ fn restore_or_import(
 /// Decode a native file and install its colour profiles, preserving profile and depth warnings.
 /// The caller must assemble any external resources and bind file fonts before layout.
 pub(crate) fn decode_native_file(bytes: &[u8]) -> Result<(Document, vectorcraft_format::FileInfo, Vec<String>)> {
-    let f = vectorcraft_format::load_file(bytes).map_err(err)?;
-    let mut warnings = super::native::install_profiles(f.profiles);
+    let mut f = vectorcraft_format::load_file(bytes).map_err(err)?;
+    let mut warnings = super::native::install_profiles(&mut f.doc, f.profiles);
     warnings.extend(f.depth_notes);
     Ok((f.doc, f.info, warnings))
 }
@@ -270,6 +270,35 @@ pub(crate) fn decode_native_file(bytes: &[u8]) -> Result<(Document, vectorcraft_
 /// a path's folder is where an SVG's relative image links are found).
 pub fn load(name: &str, bytes: &[u8]) -> Result<Loaded> {
     load_with(name, bytes, &LoadOptions::default())
+}
+
+/// What reading a file's PDF part told of the CMYK profile its colours carry, which holds for the
+/// document read from the editing data too.
+struct PdfCmyk {
+    profile: Option<String>,
+    owners: vectorcraft_color::cms::ProfileOwners,
+    /// Why the profile couldn't be taken.
+    notes: Vec<String>,
+}
+
+impl PdfCmyk {
+    fn of(doc: &Document, warnings: &[String]) -> Self {
+        let notes = warnings.iter().filter(|w| vectorcraft_pdf::is_cmyk_profile_note(w)).cloned().collect();
+        Self { profile: doc.color_profiles.cmyk.clone(), owners: doc.profile_owners.clone(), notes }
+    }
+
+    /// Give `doc`, unless it has a CMYK profile of its own, the profile, and `warnings` the notes.
+    fn give(self, doc: &mut Document, warnings: &mut Vec<String>) {
+        if doc.color_profiles.cmyk.is_some() {
+            return;
+        }
+        (doc.color_profiles.cmyk, doc.profile_owners) = (self.profile, self.owners);
+        for note in self.notes {
+            if !warnings.contains(&note) {
+                warnings.push(note);
+            }
+        }
+    }
 }
 
 /// A PDF-compatible `.ai`, or a PDF saved with the editing data, read through the editor's own copy
@@ -288,13 +317,15 @@ fn through_editing_data(
     let Some(layers) = layers else { return Ok((doc, warnings, false)) };
     let layers = if opts.explicit_crop_box { layers.with_pdf_crop_box() } else { layers };
     let outlined = opts.text_as == vectorcraft_pdf::TextAs::Outlines;
-    let (doc, mut warnings, read) =
+    let cmyk = PdfCmyk::of(&doc, &warnings);
+    let (mut doc, mut warnings, read) =
         vectorcraft_eps::layered_ai_from(layers, doc, warnings, outlined, opts.trust_editing_data, unit, opts.legacy_names)
             .map_err(|_| EngineError::Cancelled)?;
     // The layers weren't read (or couldn't be): the notes of reading the PDF part still hold.
     if !read {
         return Ok((doc, warnings, false));
     }
+    cmyk.give(&mut doc, &mut warnings);
     // The layers' text objects hold type and the stroked paths around it, which can include stroked
     // glyphs the PDF part kept as outlines: without any such glyph in the document, the warnings on
     // outlines are dropped.
@@ -948,6 +979,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                                 (doc, warnings) = refitted;
                             }
                             doc.setup.bleed = pages.bleed;
+                            // The CMYK profile the PDF part's colours carry is the editing data's too.
+                            if doc.color_profiles.cmyk.is_none() {
+                                o.adopt_cmyk_profile(&mut doc, &mut warnings);
+                            }
                             vectorcraft_doc::cancel::check()?;
                             editing_data = true;
                             return Ok((doc, warnings));
@@ -988,7 +1023,10 @@ pub fn load_with(name: &str, bytes: &[u8], opts: &LoadOptions) -> Result<Loaded>
                             .map(|(doc, warnings)| outlined_if_asked(doc, warnings, opts));
                         vectorcraft_doc::cancel::check()?;
                         let (doc, warnings, read) = match alone {
-                            Some((doc, warnings)) => (doc, warnings, true),
+                            Some((mut doc, mut warnings)) => {
+                                PdfCmyk::of(&r.document, &r.warnings).give(&mut doc, &mut warnings);
+                                (doc, warnings, true)
+                            }
                             None => {
                                 let layers = layers
                                     .or_else(|| private.map(|p| vectorcraft_eps::AiLayers::decoded(p).with_page_widths(widths())))

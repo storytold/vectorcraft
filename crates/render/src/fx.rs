@@ -84,7 +84,7 @@ pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 #[cfg(test)]
 pub(crate) use entries::Drawn;
 pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};
-pub(crate) use pixels::paint_names;
+pub(crate) use pixels::{DrawWork, paint_names};
 pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, plain_in_outline, without_member_effects, without_own_effects};
 pub(crate) use raster::{
     BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, add_rasterize_band_fallbacks, band_work_fallbacks, draws_in_bands, linear_key,
