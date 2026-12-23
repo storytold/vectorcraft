@@ -369,7 +369,14 @@ fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) ->
             }
         }
     }
-    let pattern = |n: &Node| n.appearance.items.iter().any(|i| i.visible() && matches!(i.paint(), Paint::Pattern { .. }));
+    let patterned = |p: &Paint| matches!(p, Paint::Pattern { .. });
+    // The characters of type have fills and strokes of their own.
+    let pattern = |n: &Node| {
+        n.appearance.items.iter().any(|i| i.visible() && patterned(i.paint()))
+            || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| {
+                patterned(&r.style.fill) || (r.style.stroke_width > 0.0 && patterned(&r.style.stroke))
+            }))
+    };
     for f in &plan.flat {
         r.affected.extend(&f.roots);
         r.vector += f.regions.len();

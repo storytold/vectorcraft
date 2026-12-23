@@ -330,7 +330,7 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     // A call that fails on its params leaves the typing in progress.
     switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
     let targets = target_roots(s, p)?;
-    if targets.roots.is_empty() && targets.clip_layers.is_empty() {
+    if targets.roots.is_empty() && see_through_clip_layers(&s.doc()?.doc, &targets.clip_layers, &o)?.is_empty() {
         return Err(EngineError::Other(SELECT_OBJECTS.into()));
     }
     // The plan is made of the document with the typed text, which the edit applies it to.
