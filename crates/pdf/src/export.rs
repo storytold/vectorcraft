@@ -48,7 +48,7 @@ use exporter::{MAX_COORD, writable, xf};
 #[cfg(test)]
 use images::png_16_bit;
 #[cfg(test)]
-pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
+pub(crate) use nodes::{GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES};
 #[cfg(test)]
 pub(crate) use paint::INK_COVERAGE;
 pub(crate) use writer::{Sheet, Writer};
@@ -96,6 +96,8 @@ pub(crate) struct Exporter<'a> {
     knockout: bool,
     /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.
     lab_spots: Vec<(String, vectorcraft_color::cms::Lab)>,
+    /// Spot colors written with an RGB alternate ([`crate::rgb_spot`]).
+    rgb_spots: Vec<crate::rgb_spot::RgbSpot>,
     /// Images may ask viewers to smooth them (not in PDF/A).
     interpolate: bool,
     /// PDF 1.3 page images must be opaque. Raster edge coverage uses a clipping path.
@@ -181,7 +183,11 @@ pub(crate) struct Exporter<'a> {
     /// Whether a knockout mask is being drawn: [`Self::symbol_nodes`] then counts
     /// [`Self::mask_symbol_nodes`].
     in_knockout_mask: bool,
-    /// Whether a knockout mask left out symbol art because the objects its copies may hold ran out.
+    /// Objects the masks of the knockout group being drawn hold, those of the knockout groups
+    /// inside the art they draw included.
+    mask_objects: usize,
+    /// Whether a knockout mask left out symbol art, or drew a knockout group without its masks,
+    /// because the objects its copies may hold ran out.
     mask_art_left_out: bool,
 }
 
