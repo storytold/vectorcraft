@@ -1558,7 +1558,7 @@ fn template_layers_in_a_filled_group_are_emptied_inside_a_template_layer_too() {
 
 /// The art of an opacity mask on a path or a layer is emptied by its own appearances alone.
 #[test]
-fn template_sublayers_in_opacity_masks_are_emptied() {
+fn template_sublayers_in_the_mask_of_a_path_or_layer_are_emptied() {
     use vectorcraft_color::{Color, Paint};
 
     for on_layer in [false, true] {
