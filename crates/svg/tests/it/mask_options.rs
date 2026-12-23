@@ -580,6 +580,13 @@ fn knockout_masks_stay_where_the_elements_are_not_enough() {
     assert!(edited != svg && edited.contains(marked), "{svg}");
     let (back, _) = import_with_report(&edited).unwrap();
     assert_eq!((on(&back), masks(&back).len()), (0, 1), "{edited}");
+    // Text in the metadata is no change either; a style sheet there applies to the art, so it is one.
+    for (added, want) in [("<note>Proofed</note>", (1, 0)), ("<style>.proof{opacity:1}</style>", (0, 1))] {
+        let edited = svg.replace("</svg>", &format!("<metadata>{added}</metadata></svg>"));
+        assert!(edited != svg && edited.contains(marked), "{svg}");
+        let (back, _) = import_with_report(&edited).unwrap();
+        assert_eq!((on(&back), masks(&back).len()), want, "{edited}");
+    }
 }
 
 #[test]

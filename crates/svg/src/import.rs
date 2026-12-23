@@ -155,7 +155,9 @@ pub(crate) fn import_finding(
         return Err(too_deep());
     }
     let xml = parse(svg)?;
-    let intact = crate::export::knockouts_intact(svg);
+    // The hash leaves the metadata out, but a style sheet in it, which export never writes, applies.
+    let styled = |m: roxmltree::Node| m.tag_name().name() == "metadata" && m.descendants().any(|n| n.tag_name().name() == "style");
+    let intact = crate::export::knockouts_intact(svg) && !xml.descendants().any(styled);
     // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
     // each element it reads; measured again below on the text usvg reads when that differs.
     let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;

@@ -59,7 +59,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Homography, Point, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{Appearance, Document, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
+use vectorcraft_doc::{Appearance, Document, ImageObject, Knockout, LinkInfo, Node, NodeId, NodeKind, PageBox, Scaling, SliceOptions, SymbolBoxes};
 use vectorcraft_pdf::CropTo;
 
 use super::fileio::{self, Format, RasterImage};
@@ -531,6 +531,9 @@ fn load_into(
         doc = filled;
     }
     let board = doc.artboards.first().map(|a| a.rect).filter(|_| anchored);
+    if matches!(format.id, "svg" | "svgz") {
+        group_knockout_layers(&mut doc);
+    }
     let layers = std::mem::take(&mut doc.layers);
     let drawn = doc.without_template_sublayers();
     let symbols = drawn.symbol_boxes();
@@ -825,6 +828,27 @@ fn layer_art(layers: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
         NodeKind::Layer { clip: true, .. } => std::slice::from_ref(l),
         _ => l.children().map_or(&[][..], Vec::as_slice),
     })
+}
+
+/// Puts the art of each placeable knockout layer of `doc` in one group with the layer's look, for
+/// the readers that leave the layers out: the objects alone would no longer knock each other out.
+/// The group of a clipping layer clips in its place.
+pub(super) fn group_knockout_layers(doc: &mut Document) {
+    for i in 0..doc.layers.len() {
+        let layer = &doc.layers[i];
+        if layer.knockout != Knockout::On || !placeable(layer) {
+            continue;
+        }
+        let mut groups = art_of(std::iter::once(layer));
+        for group in &mut groups {
+            group.id = doc.alloc_id();
+        }
+        let layer = Arc::make_mut(&mut doc.layers[i]);
+        layer.set_clips(false);
+        if let Some(children) = layer.children_mut() {
+            *children = groups.into_iter().map(Arc::new).collect();
+        }
+    }
 }
 
 /// A clipping path of rectangle `r`, with id `id`.

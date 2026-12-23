@@ -3,10 +3,10 @@
 
 use std::sync::Arc;
 
-use craft_geom::Rect;
+use craft_geom::{Rect, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Node, NodeKind};
+use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Knockout, Node, NodeKind};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
 use crate::*;
@@ -1795,4 +1795,46 @@ fn a_clipped_top_level_group_stays_clipped() {
     let NodeKind::Group { children, clip: false } = &placed.kind else { panic!("{:?}", placed.kind) };
     let [inner] = children.as_slice() else { panic!("one object: {children:?}") };
     assert!(matches!(&inner.kind, NodeKind::Group { children, clip: true } if children.len() == 2), "{:?}", inner.kind);
+}
+
+/// The knockout setting of an exported layer comes along when Place and `clipboard.importSvg` leave
+/// the layer out: its objects arrive in one knockout group, a clip group for a clipping layer.
+#[test]
+fn an_exported_knockout_layer_is_placed_and_pasted_as_a_knockout_group() {
+    for clip in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        if clip {
+            let unpainted = Appearance::basic(Paint::None, Paint::None, 0.0);
+            let path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(18.0, 18.0, 82.0, 82.0)), unpainted);
+            d.insert(Some(layer), usize::MAX, path).unwrap();
+        }
+        for (inset, color) in [(10.0, Color::rgb(1.0, 0.0, 0.0)), (25.0, Color::rgb(0.0, 0.0, 1.0))] {
+            let look = Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset)), look);
+            n.opacity = 0.5;
+            d.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        let l = Arc::make_mut(&mut d.layers[0]);
+        l.knockout = Knockout::On;
+        l.set_clips(clip);
+        let svg = vectorcraft_svg::export(&d, &vectorcraft_svg::ExportOptions::default());
+        assert!(svg.contains("data-vc-knockout"), "{svg}");
+
+        let mut placed = session();
+        place(&mut placed, "glass.svg", svg.as_bytes(), json!({"link": false}));
+        let mut pasted = session();
+        let count = pasted.execute("clipboard.importSvg", &json!({"svg": svg})).unwrap()["count"].clone();
+        assert_eq!(count, 1, "{svg}");
+        pasted.execute("edit.pasteInPlace", &json!({})).unwrap();
+        for (what, s) in [("placed", &placed), ("pasted", &pasted)] {
+            let mut groups = vec![];
+            s.doc().unwrap().doc.walk(|n| {
+                if n.knockout == Knockout::On {
+                    groups.push((matches!(n.kind, NodeKind::Group { clip: c, .. } if c == clip), n.children().map_or(0, Vec::len)));
+                }
+            });
+            assert_eq!(groups, [(true, if clip { 3 } else { 2 })], "{what}, clip {clip}: {svg}");
+        }
+    }
 }
