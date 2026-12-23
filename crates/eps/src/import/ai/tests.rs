@@ -8248,8 +8248,10 @@ fn a_placed_pdfs_objects_count_toward_the_objects_read() {
     let in_symbol =
         |content: &str| stream(&format!("%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n{}{}", symbols(&symbol("Placed", &placed(content), 5)), layer("")));
     let read = |data: String| objects_read(data.as_bytes()).unwrap();
-    assert_eq!(read(on_layer(two)), read(on_layer(one)) + 1);
-    assert_eq!(read(in_symbol(two)), read(in_symbol(one)) + 1);
+    let (more, fewer) = (read(on_layer(two)), read(on_layer(one)));
+    assert_eq!(more, fewer + 1, "on a layer");
+    let (more, fewer) = (read(in_symbol(two)), read(in_symbol(one)));
+    assert_eq!(more, fewer + 1, "in a symbol");
 }
 
 /// The content of a placed PDF in a symbol's art stays in the symbol, under ids of the document and
