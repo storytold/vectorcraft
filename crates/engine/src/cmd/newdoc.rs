@@ -757,6 +757,8 @@ pub(crate) fn grid_origins_rc(
 /// `lines` is the column count of a grid by row and the row count of a grid by column (kept to 1
 /// to the artboard count). `order` puts the first column at the left or at the right, or, in one
 /// column, the first artboard at the top or at the bottom; a vertical order changes no other layout.
+/// A `spacing` below minus a row's height or a column's width reverses the step past it, and
+/// `origin` is still the top-left of the cell in the first row and column.
 /// Returns each artboard's top-left corner and the grid's rows and columns.
 pub fn rearrange_grid(
     sizes: &[(f64, f64)],

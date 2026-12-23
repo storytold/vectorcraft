@@ -16906,9 +16906,13 @@ lay out every artboard at once.
 `artboard.rearrange {layout: "column"}` takes two more values of `order`: `topToBottom` puts the first artboard at the
 top, as `leftToRight` and `rightToLeft` do with one column, and `bottomToTop` puts it at the bottom. With `at`, the last
 artboard's cell is then at the grid's top-left; without `at`, the first artboard stays where it is and the column goes up
-from it. A locked artboard stays where it is and keeps its cell. Both values are refused with any other layout. In the dialog, Layout Order offers Top to Bottom and Bottom to
-Top while Layout is Arrange by Column (field `order`), and the other layouts keep their own Left-to-Right or
-Right-to-Left choice. The vertical order is VectorCraft's own.
+from it. A locked artboard stays where it is and keeps its cell. A negative `spacing` is accepted: below minus an
+artboard's height, the step past that artboard reverses, so with `spacing: -200` and artboards 100 pt high,
+`topToBottom` goes up from the first artboard and `bottomToTop` goes down from it. `at` is then still the top-left of the
+same cell (the first artboard's with `topToBottom`, the last one's with `bottomToTop`), and the other cells are above it.
+Both values are refused with any other layout. In the dialog, Layout Order offers Top to Bottom and Bottom to Top while
+Layout is Arrange by Column (field `order`), and the other layouts keep their own Left-to-Right or Right-to-Left choice.
+The vertical order is VectorCraft's own.
 
 Locked artboards: `artboard.setProps {index, locked: true}` locks an artboard and `{index, locked: false}` unlocks it,
 each in one undo step. The Artboards panel's lock column, left of a row's options icon, shows a lock on a locked
