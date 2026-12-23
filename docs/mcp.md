@@ -8218,7 +8218,8 @@ The Selection, Direct Selection and Group Selection tools pick a guide within th
 (an anchor on it comes first with Direct Selection), and drag the selected guides: `mods.alt` copies them,
 `mods.shift` snaps the dragged guide to the ruler's ticks, and otherwise it snaps to whole pixels, the grid or, with
 Smart Guides, the edges, centres (so the sides' midpoints) and anchors of the art and of the artboards; with Smart
-Guides off, View › Snap to Point pulls it onto anchors. In the desktop app a guide dragged out of a ruler snaps the
+Guides off, View › Snap to Point pulls it onto anchors. The `up` event places the guides with its own position and
+`mods`, and the undo step is Copy Guide or Move Guide by whether Alt is down then. In the desktop app a guide dragged out of a ruler snaps the
 same way and is made where it is released over the canvas (with the Artboard tool, as an artboard guide of the
 active artboard), a guide dropped off the canvas onto its ruler is deleted, and hidden guides (View › Guides › Hide
 Guides) can't be picked. An artboard guide is picked, drawn and snapped to across its artboard only.
