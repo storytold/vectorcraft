@@ -155,7 +155,8 @@ to the target triple, so host build scripts aren't affected.
   see `packaging/windows/INSTALLATION.md`) with a plain (not advertised) Start Menu shortcut
   that shows the icon in `vectorcraft.exe`
   and an App Paths entry (Win+R `vectorcraft`). Same-version upgrades are allowed, so release
-  candidates replace each other.
+  candidates replace each other. An update keeps the shortcuts, so a taskbar pin stays, and an update
+  that fails puts the old version back.
 - Double-clicking the MSI opens a setup wizard (WixUI_InstallDir without the licence page; the scope page appears only for a new full-UI install, not for
   maintenance, uninstall or reduced and silent runs):
   a scope page ("Only for me" or "Everyone on this computer"), Welcome, install folder (remembered for

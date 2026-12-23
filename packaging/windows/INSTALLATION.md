@@ -15,8 +15,22 @@ and are outside this installer's ownership.
 The Start menu and desktop shortcuts are plain links to `vectorcraft.exe` and show the icon
 embedded in it, so a taskbar pin made from one does not depend on the MSI's ProductCode, which
 every update changes.
-An update does not change an existing pin: one made from a shortcut of an older release has to
-be unpinned and pinned again once.
+Windows takes a pin off the taskbar when the shortcut that it was made from is deleted. An update
+leaves the old version's shortcuts and replaces them, so the pin stays. An uninstall deletes them.
+VectorCraft has to be pinned again in two cases:
+
+- After the first update from 0.27.0 or older. Those releases delete their shortcuts during an update.
+- After the app's own updater moves a per-user copy to an install for everyone. The move uninstalls
+  the per-user copy first.
+
+Windows Installer names an all-users shortcut `vectorcraft` when it replaces one. The
+`RestoreShortcutNames` action changes the name back to `VectorCraft`.
+
+An update with the desktop shortcut box cleared deletes the desktop shortcut that the old version
+installed. A version that stops installing a shortcut has to delete it in the same way.
+
+An update removes the old version and installs the new one in one transaction. If the update fails,
+Windows Installer puts the old version and its shortcuts back.
 
 ## Repeatable metadata tests
 
@@ -30,7 +44,9 @@ The script builds x64, x86 and arm64 packages with deliberately non-executable p
 uses the actual package source and compiled database. A safe Windows Installer session checks
 24 scope/registration/maintenance cases, remembered and explicit custom folders, sequencing,
 upgrade identity and the registration and shortcut inventory recorded in `install-policy.json`.
-It fails on a shortcut that is advertised or names an MSI icon.
+It fails on a shortcut that is advertised or names an MSI icon, on an update that does not remove the
+old version first and inside its transaction, and on an update that deletes the old version's
+shortcuts.
 The release packaging script runs the compiled checker before signing. Packaging CI runs the
 small fixture builds without compiling the Rust application.
 

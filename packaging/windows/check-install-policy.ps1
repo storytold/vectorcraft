@@ -375,6 +375,22 @@ try {
     }
   }
   if ($shortcuts.Count -ne @($policy.shortcuts).Count) { throw 'The package has a shortcut that install-policy.json does not list.' }
+  # The old version goes first: removed after the new one, it deletes new files whose paths it installed with other component GUIDs.
+  # It goes inside the transaction, so an update that fails puts it back.
+  if (-not ($execute['InstallInitialize'] -lt $execute['RemoveExistingProducts'] -and $execute['RemoveExistingProducts'] -lt $execute['ProcessComponents'])) {
+    throw 'An update must remove the old version inside its transaction and before it installs the new one.'
+  }
+  # Deleting a shortcut takes its pin off the taskbar, so an update leaves the shortcuts for the next version to replace. An uninstall removes them.
+  $removal = @(Read-Rows $database 'SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action` = ''RemoveShortcuts''' 1)[0]
+  foreach ($case in @(@('', $true), @('{00000000-0000-0000-0000-000000000001}', $false))) {
+    Set-SessionProperty $session 'UPGRADINGPRODUCTCODE' $case[0]
+    # An empty condition evaluates to 3 (none), which runs the action.
+    if (($session.EvaluateCondition($removal[0]) -ne 0) -ne $case[1]) { throw "RemoveShortcuts must run in an uninstall and not in an update (condition: '$($removal[0])')." }
+  }
+  # Windows Installer names an all-users shortcut in lowercase when it replaces one, so its name is restored afterwards.
+  if (-not ($execute['CreateShortcuts'] -lt $execute['RestoreShortcutNames'] -and $execute['RestoreShortcutNames'] -lt $execute['InstallFinalize'])) {
+    throw 'RestoreShortcutNames must run between CreateShortcuts and InstallFinalize.'
+  }
   Write-Output "PASS $($policy.name): $cases scope cases, folder preservation, action sequencing, registry and shortcut contract. No installation performed."
 } finally {
   foreach ($com in @($session, $database, $installer)) {
