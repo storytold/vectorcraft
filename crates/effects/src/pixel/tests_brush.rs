@@ -90,9 +90,39 @@ fn an_antialiased_disc_of_one_color_keeps_it() {
         let a = (16.0 - r + 0.5).clamp(0.0, 1.0);
         [99.0, 123.0, 133.0, 255.0].map(|v| (v * a).round() as u8)
     });
+    for id in ["accentedEdges", "darkStrokes", "inkOutlines", "sumiE"] {
+        let d = run(id, json!({"smoothness": 1, "edgeBrightness": 50}), &src, w);
+        for (i, (a, b)) in d.iter().zip(&src).enumerate().filter(|(_, (_, b))| b[3] == 255) {
+            assert_eq!(a, b, "{id} at {i}");
+        }
+    }
+}
+
+/// Art painted at a low opacity has its tones stretched as opaque art has.
+#[test]
+fn translucent_art_turns_black_too() {
+    let (src, w) = ramp_picture();
+    let faint: Vec<[u8; 4]> = src.iter().map(|p| p.map(|v| (u32::from(v) * 102 / 255) as u8)).collect();
     for id in ["darkStrokes", "inkOutlines", "sumiE"] {
-        let d = run(id, json!({}), &src, w);
-        assert_eq!(d[20 * w + 20], src[20 * w + 20], "{id}");
+        let d = run(id, json!({}), &faint, w);
+        let black = d.iter().filter(|p| **p == [0, 0, 0, 102]).count();
+        assert!(black > src.len() / 20, "{id}: {black}");
+    }
+}
+
+/// The strokes stay in their place when rounding puts the object's center a hair to the other
+/// side of a pixel's edge.
+#[test]
+fn strokes_stay_when_the_center_is_rounded() {
+    let w = 90;
+    let src = image(w, w, |x, y| gray(90 + speckle(x, y)));
+    let at =
+        |nudge: f64| PixelSpace { px: 1.0 / 3.0, to_doc: Affine::scale(1.0 / 3.0), center: Point::new(15.0 + nudge, 15.0 - nudge), ..space(30, 30) };
+    for id in ["crosshatch", "darkStrokes"] {
+        let d = run_in(id, json!({}), &src, w, &at(0.0));
+        for nudge in [1e-12, -1e-12] {
+            assert_eq!(run_in(id, json!({}), &src, w, &at(nudge)), d, "{id} moved by {nudge}");
+        }
     }
 }
 

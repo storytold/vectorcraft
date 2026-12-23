@@ -568,14 +568,14 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "brushStrokes.darkStrokes",
             "Dark Strokes…",
             BRUSH_STROKES,
-            "{balance: 0..10 (5; the higher, the more of the object counts as dark), blackIntensity: 0..10 (6; the darkest 5% of the object per step turn black), whiteIntensity: 0..10 (2; the lightest 5% per step turn as light as their hue allows)} paints the dark areas in short strokes and the light areas in long ones, and stretches the tones to black and white. Colors lighter than mid gray never turn black, nor darker ones white. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
+            "{balance: 0..10 (5; the higher, the more of the object counts as dark), blackIntensity: 0..10 (6; the darkest 5% of the object per step turn black), whiteIntensity: 0..10 (2; the lightest 5% per step turn as light as their hue allows)} paints the dark areas in short strokes and the light areas in long ones, and stretches the tones to black and white. A flat fill turns as a whole, and one lighter than mid gray darkens without turning fully black. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
             json!({"balance": 5.0, "blackIntensity": 6.0, "whiteIntensity": 2.0}),
         ),
         r(
             "brushStrokes.inkOutlines",
             "Ink Outlines…",
             BRUSH_STROKES,
-            "{strokeLength: pt 1..50 (4), darkIntensity: 0..50 (20; the darkest percent of the object that turn black), lightIntensity: 0..50 (10; the lightest percent that turn as light as their hue allows)} redraws the object in pen and ink: fine strokes over its detail, and its strong edges, where the brightest channel changes, as a black line with a finer one beside it. Colors lighter than mid gray never turn black, nor darker ones white. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
+            "{strokeLength: pt 1..50 (4), darkIntensity: 0..50 (20; the darkest percent of the object that turn black), lightIntensity: 0..50 (10; the lightest percent that turn as light as their hue allows)} redraws the object in pen and ink: fine strokes over its detail, and its strong edges, where the brightest channel changes, as a black line with a finer one beside it. A flat fill turns as a whole, and one lighter than mid gray darkens without turning fully black. At 0 an intensity leaves its end of the tones alone, and an object of a single tone keeps its color",
             json!({"strokeLength": 4.0, "darkIntensity": 20.0, "lightIntensity": 10.0}),
         ),
         r(

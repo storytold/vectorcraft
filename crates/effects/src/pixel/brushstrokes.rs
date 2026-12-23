@@ -329,7 +329,8 @@ pub(super) fn accented_edges(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
     let gain = (if from > 0.0 { 0.25 } else { 0.12 } * from) as f32;
     for (c, (low, high)) in grid.rgb.iter_mut().zip(near) {
         let d = f32::from(high.saturating_sub(low));
-        if d > 0.0 {
+        // The colors of partly covered cells are rounded by up to 1 either way.
+        if d > 2.0 {
             *c = toned(*c, f32::from(brightest(*c)) + gain * d);
         }
     }

@@ -13,9 +13,7 @@ use super::pixelate::Place;
 /// too coarse to use.
 const LEAST_COVER: u64 = 8;
 
-/// An object is of a single tone when the cells with at least this average coverage (0..255)
-/// differ by no more than [`PLAIN_SPREAD`].
-const PLAIN_COVER: u64 = 128;
+/// An object is of a single tone when its firm cells differ by no more than this.
 const PLAIN_SPREAD: u8 = 3;
 
 /// The lightest tone of the dark half of the tones.
@@ -39,6 +37,9 @@ pub(super) struct Grid<'a> {
     pub(super) rgb: Vec<[u8; 3]>,
     /// Whether each cell holds paint.
     solid: Vec<bool>,
+    /// Whether each cell is covered at least half as much as the most covered one. The color of a
+    /// cell with less paint, as along an antialiased outline, is too coarse to compare.
+    firm: Vec<bool>,
     /// Whether the object was of a single tone to start with.
     plain: bool,
 }
@@ -51,7 +52,9 @@ impl<'a> Grid<'a> {
         let step = (1.0 / place.px).round().clamp(1.0, 4096.0) as usize;
         let center = place.to_px * Point::ORIGIN;
         // Cells start at the pixel holding the center, whatever part of the object the raster holds.
-        let start = |c: f64| if c.is_finite() { c.floor().clamp(-1e15, 1e15) as i64 } else { 0 };
+        // Rounded to 2^-20 pixels first, so a center on a pixel's edge falls to the same side in
+        // every view.
+        let start = |c: f64| if c.is_finite() { ((c * 1_048_576.0).round() / 1_048_576.0).floor().clamp(-1e15, 1e15) as i64 } else { 0 };
         let (cx, cy) = (start(center.x), start(center.y));
         let phase = |c: i64| (-c).rem_euclid(step as i64) as usize;
         let phase = (phase(cx), phase(cy));
@@ -73,11 +76,13 @@ impl<'a> Grid<'a> {
         let solid = sums.iter().map(|s| s[3] > 0 && s[3] >= LEAST_COVER * s[4]).collect();
         let rgb: Vec<[u8; 3]> =
             sums.iter().map(|s| [s[0], s[1], s[2]].map(|v| (v * 255 + s[3] / 2).checked_div(s[3]).unwrap_or(0).min(255) as u8)).collect();
-        // The color of a cell with little paint is coarse, so the antialiased edge doesn't count.
-        let covered = rgb.iter().zip(&sums).filter(|(_, s)| s[3] >= PLAIN_COVER * s[4]).map(|(c, _)| brightest(*c));
-        let (least, most) = covered.fold((255, 0), |(a, b): (u8, u8), v| (a.min(v), b.max(v)));
+        let cover = |s: &[u64; 5]| s[3].checked_div(s[4]).unwrap_or(0);
+        let most = sums.iter().map(cover).max().unwrap_or(0);
+        let firm: Vec<bool> = sums.iter().map(|s| most > 0 && 2 * cover(s) >= most).collect();
+        let tones = rgb.iter().zip(&firm).filter(|(_, firm)| **firm).map(|(c, _)| brightest(*c));
+        let (least, most) = tones.fold((255, 0), |(a, b): (u8, u8), v| (a.min(v), b.max(v)));
         let plain = most.saturating_sub(least) <= PLAIN_SPREAD;
-        Some(Self { place, w: gw, h: gh, step, phase, anchor, rgb, solid, plain })
+        Some(Self { place, w: gw, h: gh, step, phase, anchor, rgb, solid, firm, plain })
     }
 
     /// A cell's side in document units.
@@ -197,11 +202,10 @@ impl<'a> Grid<'a> {
         out
     }
 
-    /// Each cell's least and greatest value among the painted cells of `src` in the `size` ×
-    /// `size` square about it.
+    /// Each cell's least and greatest value among the firm cells of `src` in the `size` ×
+    /// `size` square about it; (255, 0) where there are none.
     pub(super) fn extremes(&self, src: &[[u8; 1]], size: usize) -> Vec<(u8, u8)> {
-        // A cell without paint is neither the least nor the greatest.
-        let start: Vec<(u8, u8)> = src.iter().zip(&self.solid).map(|(v, s)| if *s { (v[0], v[0]) } else { (255, 0) }).collect();
+        let start: Vec<(u8, u8)> = src.iter().zip(&self.firm).map(|(v, s)| if *s { (v[0], v[0]) } else { (255, 0) }).collect();
         if size <= 1 || start.len() != self.solid.len() {
             return start;
         }
@@ -292,9 +296,10 @@ impl<'a> Grid<'a> {
     }
 
     /// The tones below which `black` (0..1) of the object lies and above which `white` of it lies,
-    /// for [`Self::stretch`]; a share of 0 leaves that end of the tones as it is. The light half
-    /// of the tones never turns black and the dark half never white, so a light fill with a few
-    /// dark lines stays light. `None` for an object of a single tone.
+    /// for [`Self::stretch`]; a share of 0 leaves that end of the tones as it is, and all of a tone
+    /// goes along with any part of it. The light half of the tones never turns fully black nor the
+    /// dark half as light as it can be, so a light fill with a few dark lines stays lighter than
+    /// they are. `None` for an object of a single tone.
     pub(super) fn levels(&self, black: f64, white: f64) -> Option<[f32; 2]> {
         if self.plain {
             return None;
