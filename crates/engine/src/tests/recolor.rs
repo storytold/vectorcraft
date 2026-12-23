@@ -1108,6 +1108,20 @@ fn an_untouched_color_finer_than_its_key_is_unlinked_by_a_group_rewrite() {
     assert_eq!(s.doc().unwrap().doc.swatch("Ink").unwrap().paint.color(), Some(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
 }
 
+/// A group rewrite to the next color key is another color too: art its row leaves alone keeps its
+/// color and loses the link.
+#[test]
+fn an_untouched_color_is_unlinked_by_a_group_rewrite_one_key_step_away() {
+    let mut s = session();
+    let color = Color::cmyk(0.0, 0.0, 0.0, 0.4);
+    let [full, _] = inked(&mut s, color, "global", 43.0);
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]}));
+    run(&mut s, "select.set", json!({"ids": [full.0]}));
+    let key = vectorcraft_color::recolor::ColorKey::of(&color).to_string();
+    run(&mut s, "recolor.apply", json!({"map": [{"from": [key], "to": key}], "group": "Inks", "groupColors": ["cmyk 0 0 0 40.01"]}));
+    assert_eq!(solid(&s, full), (color, None, 1.0));
+}
+
 /// A Global Adjust and a color model still change a color whose row gives it its own color.
 #[test]
 fn a_global_adjust_or_a_model_still_changes_a_color_mapped_to_itself() {
