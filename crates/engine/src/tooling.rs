@@ -901,6 +901,7 @@ impl Session {
             rotation_angle_ticks: self.prefs.rotation_angle_ticks,
             rotation_level_guides: self.prefs.rotation_level_guides,
             snap_to_last_location: self.prefs.snap_to_last_location,
+            snap_moved_nearest: self.prefs.snap_moved_nearest,
             snap_scope: vectorcraft_tools::guides::SnapScope {
                 // Pattern, opacity mask and symbol editing draw on a layer of their own, which may
                 // lie off every artboard: the artboard limit leaves them alone.

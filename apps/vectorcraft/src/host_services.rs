@@ -632,15 +632,23 @@ fn route_clipboard_keys(events: &mut Vec<egui::Event>, typing: bool, mut text: i
 /// session's picks chose, so a pick of this one starts where that ended.
 pub(crate) fn file_service(wake: Wake, folders: HashMap<String, PathBuf>) -> (FileService, FilePanels) {
     let (service, panels) = FileService::new(wake);
-    let panels = panels.extension_policy(ExtensionPolicy::AS_TYPED).show_hook(marking_dialogs(&BEACON));
+    let hook = marking_dialogs(&BEACON, showing_dialog_on(std::env::consts::OS));
+    let panels = panels.extension_policy(ExtensionPolicy::AS_TYPED).show_hook(hook);
     (service.with_last_folders(folders), panels)
 }
 
-/// A hook that marks `beacon` as in a dialog while the dialog shows: it waits for the user, so the
-/// hang report (`hang_watch`) doesn't take the wait for a stall. Making the dialog stays timed.
-fn marking_dialogs(beacon: &'static Beacon) -> ShowHook {
+/// What the interface thread does during a dialog's show on `os` ([`std::env::consts::OS`]). On
+/// macOS the show makes the panel and begins it, then returns before the user answers, so all of it
+/// is timed. Elsewhere a show may last until the user answers.
+fn showing_dialog_on(os: &str) -> Activity {
+    if os == "macos" { Activity::DialogOpening } else { Activity::Dialog }
+}
+
+/// A hook that marks `beacon` as in `showing` ([`showing_dialog_on`]) during a dialog's show, for
+/// the hang report (`hang_watch`).
+fn marking_dialogs(beacon: &'static Beacon, showing: Activity) -> ShowHook {
     Box::new(move |show: &mut dyn FnMut()| {
-        let _mark = beacon.activity(Activity::Dialog);
+        let _mark = beacon.activity(showing);
         show();
     })
 }
@@ -685,13 +693,36 @@ pub(crate) fn start_pen(window: &Parent) -> (Option<PenSource>, Option<WaylandPe
 
 #[cfg(test)]
 #[test]
-fn a_dialog_is_marked_while_it_shows_and_not_after() {
-    let beacon: &'static Beacon = Box::leak(Box::new(Beacon::new()));
-    let mut hook = marking_dialogs(beacon);
-    let mut showing = None;
-    hook(&mut || showing = Some(beacon.sample().activity));
-    assert_eq!(showing, Some(Activity::Dialog), "a dialog waiting for the user is not a stall");
-    assert_eq!(beacon.sample().activity, Activity::None, "the mark ends with the dialog");
+fn a_dialog_that_is_slow_to_open_is_a_stall_on_macos_and_a_wait_for_the_user_elsewhere() {
+    use super::hang_watch::{Event, STALL, Watch};
+    use std::time::Duration;
+    use vectorcraft_ui_egui::hang_beacon::Stage;
+
+    // What the watch finds during a show on `os` that lasts STALL, and the activity it reads then.
+    let slow_show = |os: &str| {
+        let beacon: &'static Beacon = Box::leak(Box::new(Beacon::new()));
+        beacon.enter(Stage::Interface);
+        let mut watch = Watch::new(STALL);
+        let mut hook = marking_dialogs(beacon, showing_dialog_on(os));
+        let mut found = None;
+        hook(&mut || {
+            assert_eq!(watch.check(Duration::ZERO, beacon.sample()), None, "{os}: the show has just begun");
+            found = Some((watch.check(STALL, beacon.sample()), beacon.sample().activity));
+        });
+        assert_eq!(beacon.sample().activity, Activity::None, "{os}: the mark ends with the show");
+        // The frame ends with the dialog open, and the window waits for the user.
+        beacon.enter(Stage::Idle);
+        watch.check(STALL * 2, beacon.sample());
+        assert_eq!(watch.check(STALL * 4, beacon.sample()), None, "{os}: an open dialog that waits for the user");
+        found
+    };
+    let (stall, activity) = slow_show("macos").unwrap();
+    assert_eq!(stall, Some(Event::Stalled(STALL)), "the system does not finish opening the panel");
+    let opening = activity.describe().unwrap();
+    assert!(opening.contains("opening") && !opening.contains("user"), "the report says the dialog is opening: {opening}");
+    for os in ["windows", "linux"] {
+        assert_eq!(slow_show(os), Some((None, Activity::Dialog)), "{os}: the show may be waiting for the user");
+    }
 }
 
 /// File → Show in Folder: select `path` in Finder / Explorer, or open its folder elsewhere.
