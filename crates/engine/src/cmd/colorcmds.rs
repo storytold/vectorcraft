@@ -840,9 +840,9 @@ impl Indexing {
         })
     }
 
-    /// Image `b` as an indexed-color PNG; `None` when it can't be decoded, when it has more than
-    /// [`Self::MAX_PIXELS`] pixels (noted in `too_large`), or when it is an indexed PNG already and
-    /// every pixel would show as it does.
+    /// Image `b` as an indexed-color PNG at the resolution its file declares; `None` when it can't
+    /// be decoded, when it has more than [`Self::MAX_PIXELS`] pixels (noted in `too_large`), or when
+    /// it is an indexed PNG already and every pixel would show as it does.
     fn convert(&self, b: &ImageBlob) -> Option<ImageBlob> {
         let (w, h) = b.pixel_size()?;
         if u64::from(w) * u64::from(h) > Self::MAX_PIXELS {
@@ -859,7 +859,7 @@ impl Indexing {
         }
         // The PNG writer's buffers take the place of the pixels.
         drop(rgba);
-        Some(ImageBlob::png(encode_indexed(&ix, &PngOptions::default()).ok()?))
+        Some(b.png_at_own_resolution(encode_indexed(&ix, &PngOptions::default()).ok()?))
     }
 }
 
