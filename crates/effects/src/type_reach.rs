@@ -153,16 +153,38 @@ fn reach_past(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64 {
     past_box(drawn, n.visual_bounds_with(symbols))
 }
 
+/// The objects in `n` whose type counts: the source art of a Repeat, and with `clips` only the
+/// clipping path of a clip group or clipping layer.
+fn counted_children(n: &Node, clips: bool) -> &[Arc<Node>] {
+    match &n.kind {
+        NodeKind::Repeat(r) => r.repeated(),
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if clips => children.get(..1).unwrap_or_default(),
+        _ => n.children().map_or(&[][..], |c| c.as_slice()),
+    }
+}
+
+/// Visits `n` and the objects in it that count ([`counted_children`]), at any depth.
+fn walk_counted(n: &Node, clips: bool, f: &mut impl FnMut(&Node)) {
+    f(n);
+    counted_children(n, clips).iter().for_each(|c| walk_counted(c, clips, f));
+}
+
+/// Whether the object at `path` in symbol art `art` counts ([`counted_children`]).
+fn counts_at(art: &Node, path: &[u32], clips: bool) -> bool {
+    path.iter().try_fold(art, |n, &i| counted_children(n, clips).get(i as usize).map(|c| &**c)).is_some()
+}
+
 /// Bounds the character strokes of interpolated type using the largest weight, stroke shape
 /// factor, contour margin and transform stretch among the keys, and the type in its inline graphics
 /// using their largest reach and scale and the largest font size of any run. A step interpolates the
-/// font sizes and takes the graphic and its scale from one key.
+/// font sizes and takes the graphic and its scale from one key. With [`Measure::clips`], of a clip
+/// group only the clipping path counts: the steps between clip groups clip as well.
 fn blend_type_reach(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64 {
     let (mut weight, mut factor, mut contour, mut stretch) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     let (mut inline, mut size, mut scale) = (0.0_f64, 0.0_f64, 0.0_f64);
     let mut stroked = false;
     let bounds = symbols.document().inline_bounds();
-    n.walk_art(&mut |c| {
+    walk_counted(n, how.clips, &mut |c| {
         let NodeKind::Text(t) = &c.kind else { return };
         stretch = stretch.max(max_stretch(t.xf));
         let t = bounds.resolve(t);
@@ -261,7 +283,10 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64
                 // Override paths step through groups and layers only, so they cannot change type inside a live object or nested instance.
                 symbols
                     .measure_art(symbol, |art| {
-                        changed_parts(art, overrides)
+                        // A copy of a clipped object no longer shows the clip it is in.
+                        let counted = overrides.iter().filter(|o| counts_at(art, &o.path, clips));
+                        counted
+                            .flat_map(|o| changed_parts(art, std::slice::from_ref(o)))
                             .filter(|part| matches!(part.kind, NodeKind::Text(_)))
                             .map(|part| placed_type_reach_inner(symbols, &part, how))
                             .fold(reach, f64::max)
@@ -282,10 +307,7 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64
             let reach = members(children).max(blend_type_reach(symbols, n, how));
             if spec.orientation == BlendOrientation::AlignToPath { reach * std::f64::consts::SQRT_2 } else { reach }
         }
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if clips => {
-            members(children.get(..1).unwrap_or_default())
-        }
-        _ => n.children().map_or(0.0, |c| members(c)),
+        _ => members(counted_children(n, clips)),
     }
 }
 
@@ -293,7 +315,8 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64
 /// what does not reach its page: that of type itself ([`type_reach_past`]), of type in symbol art
 /// and live objects as `n` places it ([`placed_type_reach`]), and the largest of the members of
 /// other objects. Of a group or layer with a clipping path, in symbol art and live objects too, only
-/// the clipping path counts, as the clip keeps its members' type inside it.
+/// the clipping path counts, as the clip keeps its members' type inside it. That holds for a format
+/// without clipping too: a clip group whose clipping path is off the page shows nothing on it.
 pub fn type_reach_within(symbols: &SymbolBoxes, n: &Node) -> f64 {
     reach_within(symbols, n, Measure::new(OUTLINED, true))
 }
@@ -305,8 +328,7 @@ fn reach_within(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64 {
         NodeKind::Text(_) => return reach_past(symbols, n, how),
         NodeKind::SymbolInstance { .. } => return placed(),
         _ if live::is_live(n) => return placed(),
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if how.clips => children.get(..1).unwrap_or_default(),
-        _ => n.children().map_or(&[][..], |c| &c[..]),
+        _ => counted_children(n, how.clips),
     };
     members.iter().map(|c| reach_within(symbols, c, how)).fold(0.0, f64::max)
 }

@@ -602,7 +602,7 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
         if !has_pasteboard_art(&art) {
             return Ok(None);
         }
-        let (mut data, lost) = editor_data(cmd, &art)?;
+        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current)?;
         data.editable_pdf = true;
         Ok(Some((data, lost)))
     };
@@ -677,11 +677,13 @@ pub(super) fn encode_carrying(
     encode_carrying_at(cmd, doc, p, None, false, native, |_| private())
 }
 
-/// The editing copy for compatible editors, with any losses reported by its writer.
-pub(super) fn editor_data(cmd: &str, doc: &Document) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
+/// The editing copy for compatible editors in the form of `version`, with any losses reported by
+/// its writer.
+pub(super) fn editor_data(cmd: &str, doc: &Document, version: vectorcraft_eps::AiVersion) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
     let options = vectorcraft_eps::AiEditingOptions {
         title: doc.info_title().to_owned(),
         created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
+        version,
     };
     vectorcraft_eps::ai_private_data(doc, &options).map_err(|e| bad(cmd, e))
 }
@@ -714,6 +716,7 @@ fn encode_carrying_at(
     // A page the file can't hold fails the export before the thumbnails and the flattening.
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     }
@@ -728,6 +731,8 @@ fn encode_carrying_at(
     if neighbours {
         notes.push(Note::loss(NEIGHBOURING_BLEED));
     }
+    // The editing copy holds all of the art, whatever the pages show.
+    let before_copy = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
@@ -741,6 +746,7 @@ fn encode_carrying_at(
             notes.push(Note::setting(EDITING_NEEDS_EVERY_ARTBOARD));
         }
     }
+    let uncut_in_copy = vectorcraft_render::addons::halftone::uncut_strokes() != before_copy;
     let set = &opts.settings;
     if set.pdf13() {
         vectorcraft_doc::cancel::progress(0, 0, "Flattening transparency");
@@ -754,6 +760,13 @@ fn encode_carrying_at(
         .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
         .collect();
     let art = pdf_art(doc, set);
+    let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, &opts).map_err(|e| pdf_error(cmd, e))? {
+        super::export::HiddenArtwork::PdfLayers
+    } else {
+        super::export::HiddenArtwork::Omitted
+    };
+    // Count the type the pages draw, leaving out hidden type the file doesn't write.
+    let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
     // other artboards): the band warning covers the art they write.
     // The pages write the objects within 1 pt of their area.
@@ -762,7 +775,7 @@ fn encode_carrying_at(
         &art,
         &art,
         &shown,
-        if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted },
+        hidden,
         || write_pages(cmd, &art, &opts, p, &regions),
         |written| written.as_ref().ok().and_then(|(_, options, ..)| options.as_ref().map(|o| o.line_art_ppi.min(o.gradient_ppi))),
         |art| {
@@ -815,8 +828,16 @@ fn encode_carrying_at(
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
     notes.extend(drawn.or(band).map(Note::loss));
+    let uncut = if uncut_in_copy {
+        super::super::rasterfx::uncut_strokes_warning(uncut_before)
+    } else {
+        super::export::uncut_strokes_warning_over(&art, &regions, hidden == super::export::HiddenArtwork::PdfLayers, uncut_before)
+    };
+    if let Some(w) = uncut {
+        super::encode::add_note(&mut notes, Note::loss(w));
+    }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
-    notes.extend(crate::cmd::fonts::substitution_warning(doc).map(Note::loss));
+    notes.extend(substituted.map(Note::loss));
     Ok((r.bytes, notes))
 }
 

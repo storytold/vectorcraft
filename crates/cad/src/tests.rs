@@ -1474,6 +1474,46 @@ fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {
     assert!(written(Paint::None, 1.0).is_empty(), "nothing paints");
 }
 
+/// A brushed stroke without a paint writes no brush art, on a path and on type. With a paint the art
+/// is written.
+#[test]
+fn a_brushed_stroke_without_a_paint_writes_no_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter, store};
+    let (magenta, blue) = (Paint::solid(Color::rgb8(255, 0, 255)), Paint::solid(Color::rgb8(0, 0, 255)));
+    let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::basic(magenta, Paint::None, 0.0));
+    let brushes = [
+        ("Scatter", BrushKind::Scatter(Scatter { art: art.clone(), ..Default::default() })),
+        ("Art", BrushKind::Art(ArtBrush { art, colorization: vectorcraft_brush::Colorization::None, ..Default::default() })),
+    ];
+    for (brush, kind) in brushes {
+        for object in ["path", "type"] {
+            for painted in [false, true] {
+                let stroke = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                let mut d = if object == "path" {
+                    doc_with(|d| vec![path(d, shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), blue.clone(), stroke, 2.0)])
+                } else {
+                    let mut d = text_doc("H", 40.0);
+                    let id = d.layers[0].children().unwrap()[0].id;
+                    d.node_mut(id).unwrap().appearance = Appearance::basic(blue.clone(), stroke, 2.0).into();
+                    d
+                };
+                let id = d.layers[0].children().unwrap()[0].id;
+                d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = Some(brush.into());
+                store(&mut d, &[Brush { name: brush.into(), kind: kind.clone() }]);
+                // The color's group code and its values for magenta and blue: an index, or 24 bits.
+                for (version, colors, code, magenta, blue) in
+                    [(DxfVersion::R2000, ColorDepth::Aci8, 62, "6", "5"), (DxfVersion::R2018, ColorDepth::True, 420, "16711935", "255")]
+                {
+                    let out = entities(&export(&d, &DxfOptions { version, colors, ..opts(&d) }).unwrap());
+                    let name = format!("{brush} brush, {object}, painted: {painted}, {version:?}");
+                    assert!(out.iter().any(|e| get(e, code) == Some(blue)), "{name}: {out:?}");
+                    assert_eq!(out.iter().any(|e| get(e, code) == Some(magenta)), painted, "{name}: {out:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn alter_paths_writes_strokes_as_filled_outlines() {
     let fill = ["LWPOLYLINE", "HATCH"];
