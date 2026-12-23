@@ -114,6 +114,11 @@ impl Edits {
         }
     }
 
+    /// Put `text` (XML-escaped already) in place of `range`.
+    pub(super) fn replace(&mut self, range: std::ops::Range<usize>, text: String) {
+        self.list.push((range, text));
+    }
+
     /// Set the value of attribute `a` to `value` (XML-escaped already).
     pub(crate) fn set_value(&mut self, a: roxmltree::Attribute, value: &str) {
         self.list.push((a.range_value(), value.to_string()));

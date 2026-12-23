@@ -48,9 +48,12 @@ fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opt
         format!("#{r:02x}{g:02x}{b:02x}")
     };
     let Glyph { svg, whole, frame } = glyph(&text, &id, &hex(fill), reduce)?;
-    let coloured = ["currentColor", "currentcolor", "context-fill", "context-stroke"].iter().any(|k| svg.contains(k));
+    // The importer reads the keyword in any case.
+    let lower = svg.to_ascii_lowercase();
+    let coloured = ["currentcolor", "context-fill", "context-stroke"].iter().any(|k| lower.contains(k));
     // usvg resolves `context-fill` and `context-stroke` only for markers.
-    let svg = svg.replace("context-fill", &hex(fill)).replace("context-stroke", &stroke.map_or_else(|| "none".into(), hex));
+    let svg = replace_keyword(&svg, "context-fill", &hex(fill));
+    let svg = replace_keyword(&svg, "context-stroke", &stroke.map_or_else(|| "none".into(), hex));
     let (doc, _) = crate::import::import(&svg, &ImportOptions::default(), crate::MAX_NODES).ok()?;
     // A layer's art, its ruler guides left out.
     let art_of = |l: &Node| l.children().into_iter().flatten().filter(|c| !c.is_ruler_guide()).cloned().collect::<Vec<_>>();
@@ -80,6 +83,19 @@ fn glyph_art_with(document: &[u8], gid: u32, upem: f64, fill: Color, stroke: Opt
         art.transform(Affine::translate(((upem - w * s) / 2.0, (upem - h * s) / 2.0)) * Affine::scale(s), true);
     }
     Some((own_art(&art, &doc)?, coloured))
+}
+
+/// `text` with `new` in place of `keyword` (in lowercase), in any case.
+fn replace_keyword(text: &str, keyword: &str, new: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (at, _) in text.to_ascii_lowercase().match_indices(keyword) {
+        out.push_str(text.get(last..at).unwrap_or_default());
+        out.push_str(new);
+        last = at + keyword.len();
+    }
+    out.push_str(text.get(last..).unwrap_or_default());
+    out
 }
 
 /// A glyph's document made ready for the importer.

@@ -393,7 +393,7 @@ fn top_level_commas(list: &str) -> impl Iterator<Item = &str> {
 }
 
 /// `css` without its `/* … */` comments (those inside quoted strings stay).
-fn strip_comments(css: &str) -> String {
+pub(super) fn strip_comments(css: &str) -> String {
     let mut text = String::with_capacity(css.len());
     let mut chars = css.chars().peekable();
     let mut quote = None;

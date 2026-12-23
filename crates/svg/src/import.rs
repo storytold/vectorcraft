@@ -52,6 +52,7 @@ use prepass::{Extras, Label, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
+mod colors;
 mod css;
 mod css_transform;
 mod depth;
@@ -69,6 +70,50 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, SvgError> {
     }
     roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() })
         .map_err(|e| SvgError::Parse(e.to_string()))
+}
+
+/// An SVG as [`read`] gives it.
+struct Source<'t> {
+    svg: &'t str,
+    scan: depth::Prescan<'t>,
+    xml: roxmltree::Document<'t>,
+    /// What usvg would make of it.
+    spent: budget::Cost,
+    /// The colors that can't be read, where there is no other.
+    unread: colors::Unread,
+}
+
+impl<'t> Source<'t> {
+    /// `svg` as it is written. One nested too deep is refused before the XML reader, which
+    /// recurses, and one past [`budget`]'s limits before any style cascade.
+    fn of(svg: &'t str) -> Result<Self, SvgError> {
+        let scan = depth::prescan(svg);
+        if scan.too_deep {
+            return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
+        }
+        let xml = parse(svg)?;
+        let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+        Ok(Source { svg, scan, xml, spent, unread: colors::Unread::default() })
+    }
+}
+
+/// `svg` with only colors usvg reads ([`colors::readable`]): its text is in `colored` when it
+/// differs.
+fn read<'t>(svg: &'t str, colored: &'t mut Option<String>) -> Result<Source<'t>, SvgError> {
+    let mut source = Source::of(svg)?;
+    let (text, unread) = colors::readable(svg, &source.xml);
+    *colored = text;
+    let Some(text) = colored else {
+        if unread {
+            source.unread.find(&source.xml, &source.xml);
+        }
+        return Ok(source);
+    };
+    let mut readable = Source::of(text)?;
+    if unread {
+        readable.unread.find(&source.xml, &readable.xml);
+    }
+    Ok(readable)
 }
 
 /// Whether the root width establishes point-sized SVG export provenance.
@@ -118,15 +163,10 @@ fn convolve_matrices_ok(xml: &roxmltree::Document) -> Result<(), SvgError> {
 /// the limits on depth and entities that [`import`] reads documents with: up to `room`, leaving
 /// out the names `taken` says.
 pub(crate) fn svg_filters(svg: &str, room: usize, taken: impl Fn(&str) -> bool) -> Result<(Vec<(String, String)>, usize), SvgError> {
-    let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
-    if depth::prescan(svg).too_deep {
-        return Err(too_deep());
-    }
-    let xml = parse(svg)?;
-    // Before the style cascade of `depth::height`, as `import` measures it.
-    budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+    let mut colored = None;
+    let Source { svg, xml, .. } = read(svg, &mut colored)?;
     if depth::height(&xml, depth::MAX_ELEMENT_DEPTH).is_none() {
-        return Err(too_deep());
+        return Err(SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH));
     }
     Ok(vectorcraft_effects::svg_filter::filters_of(&xml, svg, room, taken))
 }
@@ -148,14 +188,10 @@ pub(crate) fn import_finding(
     // Before anything reads the tree: the XML reader, usvg, and what is made of its tree, all by
     // recursion.
     let too_deep = || SvgError::TooDeep(depth::MAX_ELEMENT_DEPTH);
-    let scan = depth::prescan(svg);
-    if scan.too_deep {
-        return Err(too_deep());
-    }
-    let xml = parse(svg)?;
     // Before the style cascade of `depth::height` and the prepass, which keeps the declarations of
     // each element it reads; measured again below on the text usvg reads when that differs.
-    let spent = budget::check(&xml, budget::Cost::limits(), depth::MAX_ELEMENT_DEPTH)?;
+    let mut colored = None;
+    let Source { svg, scan, xml, spent, unread } = read(svg, &mut colored)?;
     let Some(height) = depth::height(&xml, depth::MAX_ELEMENT_DEPTH) else {
         return Err(too_deep());
     };
@@ -244,7 +280,7 @@ pub(crate) fn import_finding(
     if im.files.nested_text() {
         im.warn("text inside an SVG image isn't imported".into());
     }
-    for note in im.files.left_out() {
+    for note in im.files.left_out().into_iter().chain(im.files.unread_colors(unread)) {
         im.warn(note);
     }
 

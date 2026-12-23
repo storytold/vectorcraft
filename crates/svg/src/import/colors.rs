@@ -1,0 +1,666 @@
+//! Colors usvg can't read, taken out of the SVG text before anything reads its styles.
+//!
+//! CSS ignores a declaration whose value it doesn't understand, so the one before it stands
+//! (<https://www.w3.org/TR/css-syntax-3/#error-handling>). That is how a file gives a Display P3
+//! color: `fill:#f00;fill:color(display-p3 1 0 0)`. usvg and the cascade of [`css`] keep the last
+//! declaration instead, and usvg then paints an unreadable fill black and leaves out an unreadable
+//! stroke (#14048). Such declarations are removed from `style` attributes and style sheets here, and
+//! such presentation attributes too when their property is inherited (usvg reads the others as the
+//! initial color), so every cascade after this one picks a color it can read. The sRGB forms usvg
+//! doesn't take (`rgba(255,0,0,50%)`, `currentcolor`, `unset`) are written in one it does.
+//!
+//! A value with a `var()` stays as it is: whether it can be read depends on the element. So does an
+//! attribute whose change a style sheet would tell (`[fill="currentcolor"]`).
+
+use std::cell::{Cell, OnceCell};
+use std::collections::HashSet;
+use std::ops::Range;
+use std::str::FromStr;
+
+use craft_svg::tree::usvg::roxmltree;
+
+use super::css::{Styles, XNode, parse_decls, strip_comments};
+use super::{Edits, SVG_NS};
+
+/// The properties that hold a color.
+const COLORS: [&str; 6] = ["fill", "stroke", "color", "stop-color", "flood-color", "lighting-color"];
+
+/// The elements whose `fill` says what an animation leaves behind.
+const ANIMATIONS: [&str; 5] = ["animate", "animateColor", "animateMotion", "animateTransform", "set"];
+
+/// What a color property's value is.
+#[derive(Debug, PartialEq)]
+enum Reading {
+    /// Read as it is written.
+    Kept,
+    /// Read when written this way.
+    As(String),
+    /// Not a color import can read.
+    Unread,
+}
+
+/// Is `prop` a paint: a color, a paint server or `none`?
+fn is_paint(prop: &str) -> bool {
+    matches!(prop, "fill" | "stroke")
+}
+
+/// Does an element without `prop` have its parent's?
+fn is_inherited(prop: &str) -> bool {
+    is_paint(prop) || prop == "color"
+}
+
+/// The initial value of color property `prop`.
+fn initial(prop: &str) -> &'static str {
+    match prop {
+        "stroke" => "none",
+        "lighting-color" => "white",
+        _ => "black",
+    }
+}
+
+/// The value an element has for `prop` when nothing sets it.
+fn unset(prop: &str) -> &'static str {
+    if is_inherited(prop) { "inherit" } else { initial(prop) }
+}
+
+/// `value` of property `prop` ([`COLORS`]).
+fn read(prop: &str, value: &str) -> Reading {
+    let v = value.trim();
+    let kept = match v {
+        "inherit" => true,
+        "currentColor" => prop != "color",
+        _ if is_paint(prop) => svgtypes::Paint::from_str(v).is_ok(),
+        _ => svgtypes::Color::from_str(v).is_ok(),
+    };
+    if kept {
+        return Reading::Kept;
+    }
+    let lower = v.to_ascii_lowercase();
+    if lower.contains("var(") {
+        return Reading::Kept;
+    }
+    match lower.as_str() {
+        "inherit" => return Reading::As("inherit".into()),
+        "initial" => return Reading::As(initial(prop).into()),
+        "unset" | "revert" | "revert-layer" => return Reading::As(unset(prop).into()),
+        // The color of the element is its parent's.
+        "currentcolor" if prop == "color" => return Reading::As("inherit".into()),
+        "currentcolor" => return Reading::As("currentColor".into()),
+        "none" | "context-fill" | "context-stroke" if is_paint(prop) => return Reading::As(lower),
+        _ => {}
+    }
+    if is_paint(prop) && lower.starts_with("url(") {
+        return read_url(v);
+    }
+    match color(v) {
+        Some(c) => Reading::As(c),
+        None => Reading::Unread,
+    }
+}
+
+/// A paint server and what stands in for it, `v` starting with `url(`. A fallback that can't be
+/// read is left out, so that the paint server stays.
+fn read_url(v: &str) -> Reading {
+    let Some((link, fallback)) = v.find(')').and_then(|end| v.split_at_checked(end + 1)) else { return Reading::Unread };
+    let fallback = fallback.trim();
+    if fallback.is_empty() {
+        return Reading::Kept;
+    }
+    match read("color", fallback) {
+        Reading::Kept => Reading::Kept,
+        _ if fallback.eq_ignore_ascii_case("none") => Reading::As(format!("{link} none")),
+        _ if fallback.eq_ignore_ascii_case("currentColor") => Reading::As(format!("{link} currentColor")),
+        _ => Reading::As(color(fallback).map_or_else(|| link.to_string(), |c| format!("{link} {c}"))),
+    }
+}
+
+/// The id paint `v` links to when it is `url(#id)` with a fallback [`read_url`] leaves out (empty
+/// when the link is to another file).
+fn lost_fallback(v: &str) -> Option<&str> {
+    let v = v.trim();
+    let end = v.get(..4).filter(|s| s.eq_ignore_ascii_case("url(")).and_then(|_| v.find(')'))?;
+    let id = v.get(4..end)?.trim().trim_matches(['"', '\'']).strip_prefix('#').unwrap_or_default();
+    let fallback = v.get(end + 1..)?.trim();
+    let lost = !fallback.is_empty() && !fallback.eq_ignore_ascii_case("none") && read("color", fallback) == Reading::Unread;
+    lost.then_some(id)
+}
+
+/// The ids of the paint servers of `xml`.
+fn servers<'a>(xml: &'a roxmltree::Document) -> HashSet<&'a str> {
+    let is_server = |n: &XNode| matches!(n.tag_name().name(), "linearGradient" | "radialGradient" | "pattern");
+    xml.descendants().filter(is_server).filter_map(|n| n.attribute("id")).collect()
+}
+
+/// [`read`] in a document whose paint servers are `servers`: a paint server it doesn't have, with a
+/// fallback that can't be read, can't be read either.
+fn read_in(servers: &HashSet<&str>, prop: &str, value: &str) -> Reading {
+    match lost_fallback(value).filter(|_| is_paint(prop)) {
+        Some(id) if !servers.contains(id) => Reading::Unread,
+        _ => read(prop, value),
+    }
+}
+
+/// The color `v` as `#rrggbb` or `#rrggbbaa`: what usvg reads, `rgb()` with a percentage for its
+/// alpha (<https://www.w3.org/TR/css-color-4/#rgb-functions>), and the sRGB color in front of an
+/// `icc-color()` (<https://www.w3.org/TR/SVG11/types.html#DataTypeColor>).
+fn color(v: &str) -> Option<String> {
+    let v = match v.to_ascii_lowercase().find("icc-color(") {
+        Some(at) => v.get(..at)?.trim_end(),
+        None => v,
+    };
+    let c = svgtypes::Color::from_str(v).ok().or_else(|| svgtypes::Color::from_str(&with_number_alpha(v)?).ok())?;
+    let alpha = if c.alpha == 255 { String::new() } else { format!("{:02x}", c.alpha) };
+    Some(format!("#{:02x}{:02x}{:02x}{alpha}", c.red, c.green, c.blue))
+}
+
+/// The `rgb()` or `rgba()` color `v` with the percentage that is its alpha as a number. `None` when
+/// it has none.
+fn with_number_alpha(v: &str) -> Option<String> {
+    if !v.get(..3)?.eq_ignore_ascii_case("rgb") {
+        return None;
+    }
+    let body = v.strip_suffix(')')?.trim_end().strip_suffix('%')?;
+    let at = body.rfind(['/', ','])?;
+    let (channels, alpha) = body.split_at_checked(at + 1)?;
+    // After commas, the alpha is the fourth number.
+    if channels.ends_with(',') && channels.matches(',').count() != 3 {
+        return None;
+    }
+    let alpha: f64 = alpha.trim().parse().ok().filter(|a: &f64| a.is_finite())?;
+    Some(format!("{channels}{})", (alpha / 100.0).clamp(0.0, 1.0)))
+}
+
+/// The ranges of `css` between its `;`s, `{`s and `}`s, each with the character that ends it (none
+/// for the last). Those in quotes, comments and parentheses end none, save a brace in parentheses:
+/// those were never closed.
+fn segments(css: &str) -> Vec<(Range<usize>, Option<char>)> {
+    let mut out = vec![];
+    let (mut start, mut depth, mut quote, mut escaped) = (0, 0usize, None::<char>, false);
+    let mut chars = css.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match (quote, c) {
+            (_, '\\') => escaped = true,
+            // A string ends with its line.
+            (Some(q), _) if c == q || c == '\n' => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '/') if chars.peek().is_some_and(|(_, c)| *c == '*') => {
+                chars.next();
+                let mut star = false;
+                for (_, c) in chars.by_ref() {
+                    if star && c == '/' {
+                        break;
+                    }
+                    star = c == '*';
+                }
+            }
+            (None, '(') => depth += 1,
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, '{' | '}' | ';') if c != ';' || depth == 0 => {
+                out.push((start..i, Some(c)));
+                start = i + 1;
+                depth = 0;
+            }
+            _ => {}
+        }
+    }
+    out.push((start..css.len(), None));
+    out
+}
+
+/// `css` (a style sheet, or a `style` attribute) without the declarations of colors that `reading`
+/// says can't be read, and with the others written as it says. `None` when it has nothing to
+/// change.
+fn readable_css(css: &str, reading: impl Fn(&str, &str) -> Reading) -> Option<String> {
+    let mut out = String::new();
+    let mut from = 0;
+    for (range, end) in segments(css) {
+        let Some(text) = css.get(range.clone()).filter(|_| end != Some('{')) else { continue };
+        let name = |s: &str| s.split_once(':').is_some_and(|(k, _)| COLORS.iter().any(|c| c.eq_ignore_ascii_case(k.trim())));
+        if !(if text.contains("/*") { name(&strip_comments(text)) } else { name(text) }) {
+            continue;
+        }
+        let Some((prop, value, important)) = parse_decls(text).into_iter().next() else { continue };
+        let new = match reading(&prop, &value) {
+            Reading::Kept => continue,
+            Reading::As(v) => format!("{prop}:{v}{}", if important { "!important" } else { "" }),
+            Reading::Unread => String::new(),
+        };
+        // The `;` of a declaration removed goes with it.
+        let past = if new.is_empty() && end == Some(';') { range.end + 1 } else { range.end };
+        let lead = text.len() - text.trim_start().len();
+        out.push_str(css.get(from..range.start + lead)?);
+        out.push_str(&new);
+        from = past;
+    }
+    if from == 0 {
+        return None;
+    }
+    out.push_str(css.get(from..)?);
+    Some(out)
+}
+
+/// Does usvg read colors on element `n`?
+fn is_colored(n: &XNode) -> bool {
+    let tag = n.tag_name();
+    n.is_element() && matches!(tag.namespace(), None | Some(SVG_NS)) && !ANIMATIONS.contains(&tag.name())
+}
+
+/// The `<style>` elements of `xml`.
+fn sheets<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+    xml.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style")
+}
+
+/// Attribute `.0` of an element, with its value (`None` without the attribute), for the
+/// [`selectors`] alone.
+struct Attribute<'a>(&'a str, Option<&'a str>);
+
+impl simplecss::Element for Attribute<'_> {
+    fn parent_element(&self) -> Option<Self> {
+        None
+    }
+
+    fn prev_sibling_element(&self) -> Option<Self> {
+        None
+    }
+
+    fn has_local_name(&self, _: &str) -> bool {
+        false
+    }
+
+    fn attribute_matches(&self, name: &str, operator: simplecss::AttributeOperator<'_>) -> bool {
+        name == self.0 && self.1.is_some_and(|v| operator.matches(v))
+    }
+
+    fn pseudo_class_matches(&self, _: simplecss::PseudoClass<'_>) -> bool {
+        false
+    }
+}
+
+/// The most different [`selectors`] edits are matched against.
+const MAX_SELECTORS: usize = 100;
+
+/// The attribute selectors (`[fill="red"]`) of the style sheets that are on a color or a `style`,
+/// each once. `None` when there are more than [`MAX_SELECTORS`]. One that doesn't parse
+/// (`[style*="red"]`) isn't here: neither usvg nor [`Styles`] matches it.
+fn selectors(xml: &roxmltree::Document) -> Option<HashSet<String>> {
+    let mut found = HashSet::new();
+    for css in sheets(xml).flat_map(|n| n.children()).filter_map(|t| t.text()).filter(|css| css.contains('[')) {
+        for (range, _) in segments(css).into_iter().filter(|(_, end)| *end == Some('{')) {
+            let selector = strip_comments(css.get(range).unwrap_or_default());
+            for part in selector.split('[').skip(1) {
+                let part = part.split(']').next().unwrap_or(part);
+                let name = part.split(['=', '~', '|']).next().unwrap_or(part).trim();
+                if name == "style" || COLORS.contains(&name) {
+                    found.insert(format!("*[{part}]"));
+                }
+                if found.len() > MAX_SELECTORS {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(found)
+}
+
+/// The edits [`readable`] makes.
+struct Pass<'s> {
+    svg: &'s str,
+    edits: Edits,
+    changed: bool,
+    /// The document's [`selectors`].
+    selectors: Option<Vec<simplecss::Selector<'s>>>,
+    /// The properties ([`COLORS`]) the style sheets mention.
+    in_sheets: HashSet<&'static str>,
+    /// The document's [`servers`].
+    servers: HashSet<&'s str>,
+    /// Something was written `color:inherit`.
+    inherits_color: bool,
+    /// A color can't be read.
+    unread: Cell<bool>,
+}
+
+impl Pass<'_> {
+    /// Would a style sheet match attribute `name` differently with the value `new` in place of
+    /// `old` (`None` without the attribute)? Yes when it has too many [`selectors`] to tell.
+    fn tells(&self, name: &str, old: Option<&str>, new: Option<&str>) -> bool {
+        let tells = |s: &simplecss::Selector| s.matches(&Attribute(name, old)) != s.matches(&Attribute(name, new));
+        self.selectors.as_ref().is_none_or(|all| all.iter().any(tells))
+    }
+
+    /// [`read_in`] the document, noting a color that can't be.
+    fn read(&self, prop: &str, value: &str) -> Reading {
+        let reading = read_in(&self.servers, prop, value);
+        if reading == Reading::Unread {
+            self.unread.set(true);
+        }
+        reading
+    }
+
+    /// Edit the style sheet `<style>` element `n` holds.
+    fn sheet(&mut self, n: XNode) {
+        for text in n.children().filter(XNode::is_text) {
+            let Some(css) = text.text().and_then(|css| readable_css(css, |prop, v| self.read(prop, v))) else { continue };
+            // The text up to the next node: character data in several pieces is one node, with
+            // the range of the first.
+            let start = text.range().start;
+            let end = match text.next_sibling() {
+                Some(next) => Some(next.range().start),
+                None => self.svg.get(..n.range().end).and_then(|s| s.rfind("</")),
+            };
+            if let Some(end) = end.filter(|end| n.range().start < start && start <= *end && *end <= n.range().end) {
+                self.edits.replace(start..end, crate::xml_escape(&css));
+                self.inherits_color |= css.contains("color:inherit");
+                self.changed = true;
+            }
+        }
+    }
+
+    /// Edit the `style` attribute `a` of element `n`.
+    fn style(&mut self, n: XNode, a: roxmltree::Attribute, is_root: bool) {
+        // The properties that have a color that can be read here or in an attribute.
+        let others = OnceCell::new();
+        let has_other = |prop: &str| {
+            let props: &HashSet<String> = others.get_or_init(|| {
+                let decls = parse_decls(a.value()).into_iter().map(|(k, v, _)| (k, v));
+                let attributes = n.attributes().filter(|a| a.namespace().is_none()).map(|a| (a.name().to_string(), a.value().to_string()));
+                decls.chain(attributes).filter(|(k, v)| COLORS.contains(&k.as_str()) && read(k, v) != Reading::Unread).map(|(k, _)| k).collect()
+            });
+            props.contains(prop)
+        };
+        let reading = |prop: &str, value: &str| match self.read(prop, value) {
+            // Read as the initial color, and kept to be edited in an SVG filter's text.
+            Reading::Unread if !is_inherited(prop) && !self.in_sheets.contains(prop) && !has_other(prop) => Reading::Kept,
+            Reading::As(v) if is_root && v == "inherit" => Reading::As(initial(prop).into()),
+            reading => reading,
+        };
+        let Some(css) = readable_css(a.value(), reading) else { return };
+        if !self.tells("style", Some(a.value()), Some(&css)) {
+            self.edits.set_value(a, &crate::xml_escape(&css));
+            self.inherits_color |= css.contains("color:inherit");
+            self.changed = true;
+        }
+    }
+
+    /// Edit the presentation attribute `a`, a color.
+    fn attribute(&mut self, a: roxmltree::Attribute, is_root: bool) {
+        let name = a.name();
+        let new = match self.read(name, a.value()) {
+            Reading::As(v) => v,
+            Reading::Unread if is_inherited(name) => "inherit".into(),
+            Reading::Kept | Reading::Unread => return,
+        };
+        let new = if is_root && new == "inherit" { initial(name).into() } else { new };
+        // `inherit` only where the attribute can't go: usvg takes the importance of the parent's
+        // color with it.
+        if is_inherited(name) && new == "inherit" && !self.tells(name, Some(a.value()), None) {
+            self.edits.replace(a.range(), String::new());
+        } else if !self.tells(name, Some(a.value()), Some(&new)) {
+            self.edits.set_value(a, &crate::xml_escape(&new));
+        } else {
+            return;
+        }
+        self.changed = true;
+    }
+}
+
+/// `svg`, whose XML is `xml`, with only colors usvg reads (see the module), `None` when it has
+/// nothing to change; and whether it has a color that can't be read ([`Unread::find`]).
+pub(super) fn readable(svg: &str, xml: &roxmltree::Document) -> (Option<String>, bool) {
+    let selectors = selectors(xml);
+    let sheet_text = || sheets(xml).flat_map(|n| n.children()).filter_map(|t| t.text()).map(str::to_ascii_lowercase);
+    let mut pass = Pass {
+        svg,
+        edits: Edits::default(),
+        changed: false,
+        selectors: selectors.as_ref().map(|all| all.iter().filter_map(|s| simplecss::Selector::parse(s)).collect()),
+        in_sheets: sheet_text().flat_map(|css| COLORS.into_iter().filter(move |prop| css.contains(prop))).collect(),
+        servers: servers(xml),
+        inherits_color: false,
+        unread: Cell::new(false),
+    };
+    let root = xml.root_element();
+    sheets(xml).for_each(|n| pass.sheet(n));
+    for n in xml.descendants().filter(is_colored) {
+        for a in n.attributes().filter(|a| a.namespace().is_none()) {
+            if a.name() == "style" {
+                pass.style(n, a, n == root);
+            } else if COLORS.contains(&a.name()) {
+                pass.attribute(a, n == root);
+            }
+        }
+    }
+    // usvg passes over `color:inherit` where no element above has a `color`: the root has the
+    // initial one when nothing sets it, or a style sheet takes it back.
+    if pass.inherits_color {
+        let written = root.attribute("color");
+        let inherits = |v: String| read("color", &v) == Reading::As("inherit".into());
+        let is_initial = written.is_none() || Styles::new(xml).own(root, "color").is_some_and(inherits);
+        if is_initial && !pass.tells("color", written, Some(initial("color"))) {
+            pass.edits.set(svg, root, "color", initial("color"));
+        }
+    }
+    (pass.changed.then(|| pass.edits.apply(svg).into_owned()), pass.unread.get())
+}
+
+/// The most colors a warning names.
+const NAMED: usize = 3;
+
+/// The longest a color is named, in characters.
+const NAMED_LEN: usize = 60;
+
+/// The colors that couldn't be read on elements that have no other, each once, for a warning: one
+/// more than it names.
+#[derive(Default)]
+pub(super) struct Unread(Vec<String>);
+
+impl Unread {
+    fn is_full(&self) -> bool {
+        self.0.len() > NAMED
+    }
+
+    fn add(&mut self, value: &str) {
+        let mut name: String = value.chars().take(NAMED_LEN).collect();
+        if name.len() < value.len() {
+            name.push('…');
+        }
+        if !self.is_full() && !self.0.contains(&name) {
+            self.0.push(name);
+        }
+    }
+
+    /// Add the colors of `other`.
+    pub(super) fn extend(&mut self, other: &Self) {
+        other.0.iter().for_each(|v| self.add(v));
+    }
+
+    /// Add the colors that decide how elements of `before` look and can't be read, where the
+    /// element has no other color in `after`, what [`readable`] made of `before`.
+    pub(super) fn find(&mut self, before: &roxmltree::Document, after: &roxmltree::Document) {
+        let (was, now) = (Styles::new(before), Styles::new(after));
+        // `color` only paints where something is `currentColor`.
+        let current = after.input_text().contains("currentColor");
+        let servers = servers(before);
+        // A sheet that is all removed leaves no text: only the elements of the two pair up.
+        let elements = before.descendants().filter(XNode::is_element).zip(after.descendants().filter(XNode::is_element));
+        for (b, a) in elements.filter(|(b, _)| is_colored(b)) {
+            for prop in COLORS.into_iter().filter(|p| current || *p != "color") {
+                if self.is_full() {
+                    return;
+                }
+                let unread = |v: &str| read_in(&servers, prop, v) == Reading::Unread;
+                if let Some(v) = was.own(b, prop).filter(|v| unread(v))
+                    && now.declared(a).get(prop).is_none_or(|v| unread(v))
+                    && b.attribute(prop).is_none_or(unread)
+                {
+                    self.add(&v);
+                }
+            }
+        }
+    }
+
+    /// The warning that names the colors; `None` when there are none.
+    pub(super) fn warning(&self) -> Option<String> {
+        let named = self.0.get(..NAMED).unwrap_or(&self.0).join(", ");
+        let more = if self.is_full() { " and others" } else { "" };
+        (!named.is_empty()).then(|| format!("colors that can't be read were left out: {named}{more}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn written(prop: &str, value: &str) -> Option<String> {
+        match read(prop, value) {
+            Reading::Kept => Some(value.to_string()),
+            Reading::As(v) => Some(v),
+            Reading::Unread => None,
+        }
+    }
+
+    #[test]
+    fn srgb_colors_are_written_for_usvg() {
+        let fill = |v: &str| written("fill", v);
+        // A percentage alpha, after a slash or as the fourth number.
+        assert_eq!(fill("rgba(255,0,0,50%)").as_deref(), Some("#ff000080"));
+        assert_eq!(fill("RGB(255 0 0 / 50%)").as_deref(), Some("#ff000080"));
+        assert_eq!(fill("rgb(0 0 255 / 250%)").as_deref(), Some("#0000ff"));
+        assert_eq!(fill("#cd853f icc-color(acmecmyk, 0.11, 0.48, 0.83, 0.00)").as_deref(), Some("#cd853f"));
+        // The third number of three is a channel, not an alpha.
+        assert_eq!(fill("rgb(1,2,50%)"), None);
+        assert_eq!(fill("rgb(1 2 / 50%)"), None);
+        assert_eq!(fill("oklch(70% 0.1 200)"), None);
+        assert_eq!(fill("50%"), None);
+        assert_eq!(fill(""), None);
+    }
+
+    #[test]
+    fn keywords_are_read_in_any_case() {
+        assert_eq!(written("fill", "currentcolor").as_deref(), Some("currentColor"));
+        assert_eq!(written("stroke", "NONE").as_deref(), Some("none"));
+        assert_eq!(written("stop-color", "none"), None, "a stop has a color");
+        assert_eq!(written("color", "currentColor").as_deref(), Some("inherit"));
+        assert_eq!(written("fill", "unset").as_deref(), Some("inherit"));
+        assert_eq!(written("stroke", "initial").as_deref(), Some("none"));
+        assert_eq!(written("lighting-color", "unset").as_deref(), Some("white"));
+        assert_eq!(written("fill", "var(--ink, lab(50% 0 0))").as_deref(), Some("var(--ink, lab(50% 0 0))"));
+    }
+
+    #[test]
+    fn a_paint_server_keeps_its_readable_fallback() {
+        let fill = |v: &str| written("fill", v);
+        assert_eq!(fill("url(#g) rgb(255 0 0 / 50%)").as_deref(), Some("url(#g) #ff000080"));
+        assert_eq!(fill("url(#g) currentcolor").as_deref(), Some("url(#g) currentColor"));
+        assert_eq!(fill("url(#g) None").as_deref(), Some("url(#g) none"));
+        assert_eq!(fill("url(#g) lab(50% 0 0)").as_deref(), Some("url(#g)"));
+        assert_eq!(fill("url(other.svg#g)").as_deref(), Some("url(other.svg#g)"));
+        assert_eq!(fill("url(#g"), None);
+    }
+
+    #[test]
+    fn unreadable_declarations_are_taken_out_of_css() {
+        let css = |s: &str| readable_css(s, read);
+        assert_eq!(css("fill:#f00;fill:color(display-p3 1 0 0);opacity:.5").as_deref(), Some("fill:#f00;opacity:.5"));
+        assert_eq!(css("fill:red; FILL : lab(1 2 3) !important").as_deref(), Some("fill:red; "));
+        assert_eq!(css("stroke:rgba(0,0,0,50%)!important").as_deref(), Some("stroke:#00000080!important"));
+        // Comments, strings, parentheses and selectors are no declarations.
+        assert_eq!(css("/* ; */fill/**/:/*}*/lab(1 2 3);x:y").as_deref(), Some("x:y"));
+        assert_eq!(css("fill:url(\"a;fill:lab()\");font-family:';fill:lab()'"), None);
+        assert_eq!(css(".a{fill:red}.color:hover{stroke:#00f}"), None);
+        assert_eq!(css("@media print{.a{fill:lab(1 2 3);stroke:red}}.b{fill:lab(").as_deref(), Some("@media print{.a{stroke:red}}.b{"));
+        // Braces end a declaration whose parentheses are never closed.
+        assert_eq!(css(".a{fill:lab(1}.b{fill:red}").as_deref(), Some(".a{}.b{fill:red}"));
+    }
+
+    #[test]
+    fn style_sheets_are_changed_where_they_are_written() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"><style>/*<![CDATA[*/ g > .a { fill: lab(1 2 3) } /*]]>*/<!-- note -->.b{stroke:rgb(0 0 0/50%)}</style><path fill="lab(1 2 3)"/><animate fill="freeze"/><x:p xmlns:x="urn:x" fill="solid"/></svg>"#;
+        let xml = roxmltree::Document::parse(svg).unwrap();
+        let (text, unread) = readable(svg, &xml);
+        assert!(unread);
+        let text = text.unwrap();
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        let sheet: Vec<_> = xml.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).collect();
+        assert_eq!(sheet, ["/**/ g > .a { } /**/", ".b{stroke:#00000080}"]);
+        assert!(text.contains("<!-- note -->"), "{text}");
+        let fill = |tag: &str| xml.descendants().find(|n| n.tag_name().name() == tag).and_then(|n| n.attribute("fill"));
+        assert_eq!((fill("path"), fill("animate"), fill("p")), (None, Some("freeze"), Some("solid")));
+        assert_eq!(readable(&text, &xml), (None, false), "nothing is left to change");
+    }
+
+    #[test]
+    fn an_edit_a_style_sheet_would_tell_is_not_made() {
+        let read = |sheet: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><style>{sheet}{{stroke:red}}</style><path fill="NONE" stroke="lab(1 2 3)" style="fill:red;fill:lab(1 2 3)"/></svg>"#
+            );
+            let (text, _) = readable(&svg, &roxmltree::Document::parse(&svg).unwrap());
+            let text = text.unwrap_or(svg);
+            let xml = roxmltree::Document::parse(&text).unwrap();
+            let path = xml.descendants().find(|n| n.tag_name().name() == "path").unwrap();
+            ["fill", "stroke", "style"].map(|name| path.attribute(name).unwrap_or("-").to_string())
+        };
+        let all = ["none", "-", "fill:red;"];
+        assert_eq!(read("path[data-fill][d], [fill='red']"), all);
+        assert_eq!(read("/* [rgb/p3] */ path"), all, "a comment selects nothing");
+        assert_eq!(read("path[fill='NONE']"), ["NONE", "-", "fill:red;"]);
+        assert_eq!(read("path[style]"), all, "there is still a style");
+        assert_eq!(read("path[stroke]"), ["none", "inherit", "fill:red;"], "there is still a stroke");
+        assert_eq!(read("path[style='fill:red;fill:lab(1 2 3)']"), ["none", "-", "fill:red;fill:lab(1 2 3)"]);
+        assert_eq!(read("path[style$='3)'], [class*='fill-']"), all, "selectors nothing here matches");
+        let many: Vec<String> = (0..=MAX_SELECTORS).map(|i| format!("[fill='{i}']")).collect();
+        assert_eq!(read(&many.join(",")), ["NONE", "lab(1 2 3)", "fill:red;fill:lab(1 2 3)"], "too many to tell");
+        assert_eq!(read(&many.join(",").replace("fill", "data-k")), all, "other attributes don't count");
+    }
+
+    #[test]
+    fn a_color_with_no_other_in_a_filter_stays_in_its_text() {
+        let flood = |attributes: &str| {
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><style>.a{{fill:red}}</style><feFlood {attributes}/></svg>"#);
+            readable(&svg, &roxmltree::Document::parse(&svg).unwrap())
+        };
+        assert_eq!(flood(r#"flood-color="lab(1 2 3)""#), (None, true));
+        assert_eq!(flood(r#"style="flood-color:lab(1 2 3)""#), (None, true));
+        for other in [r#"flood-color="red" style="flood-color:lab(1 2 3)""#, r#"style="flood-color:red;flood-color:lab(1 2 3)""#] {
+            assert!(flood(other).0.is_some_and(|text| !text.contains("lab(")), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_fallback_for_a_paint_server_that_is_missing_is_named() {
+        let named = |link: &str| {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><linearGradient id="g"/><style>fill:lab(9 9 9)</style><path fill="url({link}) lab(1 2 3)"/></svg>"#
+            );
+            let before = roxmltree::Document::parse(&svg).unwrap();
+            let text = readable(&svg, &before).0.unwrap();
+            let mut unread = Unread::default();
+            unread.find(&before, &roxmltree::Document::parse(&text).unwrap());
+            unread.0
+        };
+        assert_eq!(named("#missing"), ["url(#missing) lab(1 2 3)"]);
+        assert_eq!(named("other.svg#g"), ["url(other.svg#g) lab(1 2 3)"]);
+        assert!(named("#g").is_empty());
+    }
+
+    #[test]
+    fn a_warning_names_a_few_short_colors() {
+        let mut unread = Unread::default();
+        assert_eq!(unread.warning(), None);
+        unread.add("lab(1 2 3)");
+        unread.add("lab(1 2 3)");
+        assert_eq!(unread.warning().as_deref(), Some("colors that can't be read were left out: lab(1 2 3)"));
+        unread.add(&"é".repeat(NAMED_LEN + 1));
+        unread.add("c");
+        assert!(!unread.is_full());
+        unread.add("d");
+        unread.add("e");
+        let long = format!("{}…", "é".repeat(NAMED_LEN));
+        assert_eq!(unread.warning(), Some(format!("colors that can't be read were left out: lab(1 2 3), {long}, c and others")));
+    }
+}
