@@ -164,7 +164,7 @@ fn change_case(h: &Host, a: &[Data]) -> Answer {
         // `end` stay in place while the frames flow again.
         let mut end = p.end;
         while end > p.start {
-            let spans = with_doc(h, w.item.doc, |_, st| frame_spans(st, &w.frames));
+            let spans = with_doc(h, w.item.doc, |_, st| Ok::<_, HostError>(frame_spans(st, &charged_frames(h, st, w.item.id)?)))?;
             let Some(&(f, x, _)) = spans.iter().find(|(_, x, y)| *x < end && end <= *y) else { return Err(HostError::Error(STALE_RANGE.into())) };
             let from = p.start.max(x);
             command(h, "type.changeCase", &json!({"case": case, "id": f.0, "start": from - x, "end": end - x}))?;
