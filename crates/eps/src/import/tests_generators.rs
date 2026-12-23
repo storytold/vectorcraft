@@ -915,7 +915,9 @@ fn a_hatched_metafile_preview_keeps_its_hatch_on_the_art() {
     assert!(near(*shape, Rect::new(10.0, 10.0, 90.0, 90.0)), "{shape:?}");
     // The picture's inch, 72 points, goes to the 100 points of the box.
     let k = 100.0 / 72.0;
-    assert!(tile.iter().zip([k, 0.0, 0.0, k, 0.0, 0.0]).all(|(a, b)| (a - b).abs() < 1e-3), "{tile:?}");
+    for (a, b) in tile.iter().zip([k, 0.0, 0.0, k, 0.0, 0.0]) {
+        assert!((a - b).abs() < 1e-3, "{tile:?}");
+    }
 }
 
 /// An EPS file whose PostScript can't be read, over a box of 100 × 100 points, with `wmf` as its
