@@ -42,12 +42,12 @@ fn an_object_stroke_on_type_is_written_with_its_dashes() {
     }
 }
 
-/// The right edge of the region of the only `<filter>` in `svg`.
-fn filter_right(svg: &str) -> f64 {
+/// The number in attribute `name` of the only `<filter>` in `svg`.
+fn filter_attribute(svg: &str, name: &str) -> f64 {
     let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
     let filters: Vec<_> = xml.descendants().filter(|n| n.tag_name().name() == "filter").collect();
     assert_eq!(filters.len(), 1, "{svg}");
-    ["x", "width"].map(|a| filters[0].attribute(a).unwrap().parse::<f64>().unwrap()).iter().sum()
+    filters[0].attribute(name).unwrap().parse().unwrap()
 }
 
 /// A filter region cuts off what is outside it, so the region of a shadow, and that of an SVG
@@ -104,11 +104,35 @@ fn filter_regions_hold_the_miter_spikes_of_type() {
             n.appearance.effects.push(effect.clone());
             *d.node_mut(id).unwrap() = n;
             let svg = export(&d, &ExportOptions::default());
-            let right = filter_right(&svg);
+            let right = filter_attribute(&svg, "x") + filter_attribute(&svg, "width");
             assert!(right > 138.0, "{what}, {}: {right} in {svg}", effect.id);
             // The region measured against the object is as large as the canvas measures it.
             assert!(effect.id != "svg.filter" || right < 139.0, "{what}: {right} in {svg}");
         }
+    }
+}
+
+/// In the turned or unevenly scaled user space of an SVG filter, the region grows by a miter spike on
+/// the side the spike is on, and by the weight of the stroke on the opposite one.
+#[test]
+fn a_turned_filter_region_grows_by_a_miter_spike_on_one_side() {
+    let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+    let t = vectorcraft_text::test_fonts::wedge_type(Point::new(40.0, 100.0), style).unwrap();
+    let xml = r#"<filter id="m" filterUnits="userSpaceOnUse" x="0%" y="0%" width="100%" height="100%"><feOffset dx="0"/></filter>"#;
+    // The spike's point is at x = 138.3 in the document, and the type and its stroke start at x = 36.
+    // The y axis of the first filter points left, and the x axis of the second counts 2 pt a unit.
+    let turned = ([0.0, 1.0, -1.0, 0.0], ["y", "height"], -138.3, -36.0);
+    let uneven = ([2.0, 0.0, 0.0, 1.0], ["x", "width"], 18.0, 69.15);
+    for (axes, [at, size], from, to) in [turned, uneven] {
+        let mut d = text_doc(t.clone(), vec![]);
+        let id = d.layers[0].children().unwrap()[0].id;
+        let params = serde_json::json!({ "xml": xml, "axes": axes });
+        let effect = vectorcraft_doc::Effect { id: "svg.filter".into(), params, visible: true };
+        d.node_mut(id).unwrap().appearance.effects.push(effect);
+        let svg = export(&d, &ExportOptions::default());
+        let start = filter_attribute(&svg, at);
+        let end = start + filter_attribute(&svg, size);
+        assert!((start - from).abs() < 0.5 && (end - to).abs() < 0.5, "{at} from {start} to {end}, not {from} to {to}, in {svg}");
     }
 }
 

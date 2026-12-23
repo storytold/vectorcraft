@@ -3,12 +3,12 @@ use std::borrow::Cow;
 use super::nodes::{MASK, UNDECODED, doc_path, preserves_stroke_width};
 use super::output::sanitize_id;
 use super::{
-    Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, LineCap, LineJoin,
-    LinkedImage, Node, NodeKind, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape,
-    base64_encode, blend_css, css, fmt_num, stroke, xml_escape,
+    Affine, BezPath, BlendMode, Color, FillLayer, FillRule, GradientKind, GradientPaint, HashMap, ImageBlob, ImageMode, ImageTag, LineCap, LineJoin,
+    LinkedImage, Node, Paint, PathData, Point, Props, Rect, StrokeAlign, StrokeLayer, StrokeSpace, Writer, Written, WrittenShape, base64_encode,
+    blend_css, css, fmt_num, stroke,
 };
-use vectorcraft_doc::SymbolBoxes;
 use vectorcraft_doc::symbol_overrides::dynamic_art;
+use vectorcraft_doc::{NodeKind, SymbolBoxes};
 
 /// Image `b` as SVG viewers show it: PNG, JPEG, GIF, WebP and SVG as they are, other formats (a
 /// CMYK TIFF) as PNG.
@@ -50,22 +50,6 @@ pub(super) enum StrokePlan {
         /// The placed centerline when a scaled symbol needs its own stroke geometry.
         placed: Option<BezPath>,
     },
-}
-
-/// Visit `n` and the descendants the writer draws ([`Writer::node_body`]): a hidden layer or object
-/// and what it holds only with `hidden` (SVG Options › hidden layers kept), and a template layer's
-/// art never.
-fn walk_drawn<'a>(n: &'a Node, hidden: bool, f: &mut impl FnMut(&'a Node)) {
-    if !(n.visible || hidden) {
-        return;
-    }
-    f(n);
-    if matches!(n.kind, NodeKind::Layer { template: true, .. }) {
-        return;
-    }
-    for c in n.children().into_iter().flatten() {
-        walk_drawn(c, hidden, f);
-    }
 }
 
 type SourceInkList = std::sync::Arc<Vec<(Color, Option<String>)>>;
@@ -151,20 +135,6 @@ impl Writer<'_> {
         }
     }
 
-    pub(super) fn count_colorized_images(&mut self, art: &Node) {
-        walk_drawn(art, self.opts.hidden_layers, &mut |n| {
-            let NodeKind::Image(im) = &n.kind else { return };
-            let Some(Paint::Solid { color, .. }) = n.extras().colorize.as_deref() else { return };
-            let shown = self.doc.shown_image(n, im);
-            let im = &*shown;
-            if self.doc.image_blob(im).is_none_or(|blob| blob.gray_source().is_none()) {
-                return;
-            }
-            let key = self.colorized_key(im, *color, n.colorize_opaque());
-            *self.colorized_counts.entry(key).or_default() += 1;
-        });
-    }
-
     fn colorized_key(&self, im: &vectorcraft_doc::ImageObject, color: Color, opaque: bool) -> super::ColorizedKey {
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
         let source = opaque.then(|| match color {
@@ -185,8 +155,9 @@ impl Writer<'_> {
         let opaque = n.colorize_opaque();
         let key = self.colorized_key(im, color, opaque);
         let rgb = color.to_rgb().map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-        let (href, bilevel) = if let Some(href) = self.colorized_hrefs.get(&key) {
-            href.clone()
+        // An image with pixels of its own (a glyph's art) has a key that names no image of the document.
+        let (image, bilevel) = if let Some(made) = self.colorized.get(&key).filter(|_| im.pixels.is_none()) {
+            made.clone()
         } else {
             // An opaque image's darkness and its own alpha; another image's coverage, its alpha.
             let read = if opaque { blob.darkness_and_alpha() } else { blob.coverage().map(|(w, h, cover)| (w, h, cover, None)) };
@@ -231,8 +202,11 @@ impl Writer<'_> {
                 return;
             };
             let href = self.blob_href(&ImageBlob::png(png));
-            self.colorized_hrefs.insert(key.clone(), (href.clone(), bilevel));
-            (href, bilevel)
+            let image = self.image_tag(href, &im.width.to_string(), &im.height.to_string());
+            if im.pixels.is_none() {
+                self.colorized.insert(key, (image.clone(), bilevel));
+            }
+            (image, bilevel)
         };
         vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
         if let Some(observe) = self.observe_image {
@@ -241,26 +215,7 @@ impl Writer<'_> {
         if self.opts.images == ImageMode::Link && im.link.is_some() && blob.is_proxy() {
             self.warn("SVG colorizes a linked image using its saved preview");
         }
-        let shared = if self.opts.images == ImageMode::Embed && self.colorized_counts.get(&key).is_some_and(|count| *count > 1) {
-            if let Some(id) = self.shared_colorized.get(&key) {
-                Some(id.clone())
-            } else {
-                let id = self.fresh_id("colorize-image");
-                self.def(
-                    0,
-                    &format!(
-                        "<image id=\"{id}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
-                        im.width,
-                        im.height,
-                        xml_escape(&href)
-                    ),
-                );
-                self.shared_colorized.insert(key, id.clone());
-                Some(id)
-            }
-        } else {
-            None
-        };
+        let ImageTag { name, size, aspect, href } = image;
         let id = self.id_attr(n);
         let transform = self.matrix(self.xf * im.xf);
         // The node's own Pixelated setting is written as it is. A black-and-white one (a 1-bit
@@ -273,36 +228,17 @@ impl Writer<'_> {
             let mut props = css::transparency(n);
             props.extend(hard);
             let outer = self.attrs(&props);
-            if let Some(shared) = shared {
-                self.line(&format!("<use{id} transform=\"{transform}\"{outer}{pixelated} xlink:href=\"#{shared}\"/>"));
-            } else {
-                self.line(&format!(
-                    "<image{id} width=\"{}\" height=\"{}\" transform=\"{transform}\" preserveAspectRatio=\"none\"{outer}{pixelated} xlink:href=\"{}\"/>",
-                    im.width, im.height, xml_escape(&href)
-                ));
-            }
+            self.line(&format!("<{name}{id}{size} transform=\"{transform}\"{aspect}{outer}{pixelated} xlink:href=\"{href}\"/>"));
             return;
         }
         let outer = self.attrs(&css::transparency(n));
         let sampling = format!("{}{pixelated}", self.attrs(&hard));
         let mask = self.fresh_id("colorize-mask");
-        let size = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
-        let b = (self.xf * im.xf).transform_rect_bbox(size).inflate(1.0, 1.0);
+        let pixels = Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height));
+        let b = (self.xf * im.xf).transform_rect_bbox(pixels).inflate(1.0, 1.0);
         let (x, y, w, h) = (self.num(b.x0), self.num(b.y0), self.num(b.width()), self.num(b.height()));
         self.def(1, &format!("<mask id=\"{mask}\" {MASK} mask-type=\"alpha\" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\">"));
-        if let Some(shared) = shared {
-            self.def(2, &format!("<use transform=\"{transform}\"{sampling} xlink:href=\"#{shared}\"/>"));
-        } else {
-            self.def(
-                2,
-                &format!(
-                    "<image width=\"{}\" height=\"{}\" transform=\"{transform}\" preserveAspectRatio=\"none\"{sampling} xlink:href=\"{}\"/>",
-                    im.width,
-                    im.height,
-                    xml_escape(&href)
-                ),
-            );
-        }
+        self.def(2, &format!("<{name}{size} transform=\"{transform}\"{aspect}{sampling} xlink:href=\"{href}\"/>"));
         self.def(1, "</mask>");
         self.line(&format!("<g{id} mask=\"url(#{mask})\"{outer}>"));
         self.depth += 1;
@@ -319,63 +255,34 @@ impl Writer<'_> {
     /// missing), else its bytes. `None` when it has neither.
     pub(super) fn image_href(&mut self, im: &vectorcraft_doc::ImageObject) -> Option<String> {
         if let Some(link) = self.external_image_link(im) {
-            if let Some(observe) = self.observe_image {
-                observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
-            }
             return Some(link.path.clone());
         }
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty())?;
+        Some(self.blob_href(&web_image(blob)))
+    }
+
+    /// Report that image object `im` is written: each object that shows it, also those that share
+    /// one `<image>`.
+    pub(super) fn note_image(&self, im: &vectorcraft_doc::ImageObject) {
+        if let Some(link) = self.external_image_link(im) {
+            if let Some(observe) = self.observe_image {
+                observe(self.doc, &im.key, super::ImageSource::External { link, blob: self.doc.image_blob(im) });
+            }
+            return;
+        }
+        let Some(blob) = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty()) else { return };
         vectorcraft_effects::stroke::note_raster_lobe_fallback(|| Some(&blob.bytes));
         if let Some(observe) = self.observe_image {
             observe(self.doc, &im.key, super::ImageSource::Pixels(blob));
         }
-        Some(self.blob_href(&web_image(blob)))
     }
 
-    fn external_image_link<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a vectorcraft_doc::LinkInfo> {
+    /// The link the file names for image `im`: its own with [`ImageMode::Link`], or when its pixels
+    /// are missing. `None` when the file holds its pixels.
+    pub(super) fn external_image_link<'a>(&self, im: &'a vectorcraft_doc::ImageObject) -> Option<&'a vectorcraft_doc::LinkInfo> {
         let link = im.link.as_ref()?;
         let external = self.opts.images == ImageMode::Link || self.doc.image_blob(im).is_none_or(|blob| blob.bytes.is_empty());
         external.then_some(link)
-    }
-
-    pub(super) fn shared_image_key(&self, im: &vectorcraft_doc::ImageObject) -> super::SharedImageKey {
-        let link = self.external_image_link(im).map(|link| (link.path.clone(), link.hash.clone(), link.plate_names.clone()));
-        (im.key.clone(), im.width, im.height, link)
-    }
-
-    /// Images drawn more than once in `art` (the pieces of a distorted image) go into the defs
-    /// once; each piece then draws them with `<use>`.
-    pub(super) fn share_images(&mut self, art: &Node) {
-        self.count_colorized_images(art);
-        // Each image's count and its first piece, which shows what they all show.
-        let mut seen: HashMap<super::SharedImageKey, (usize, vectorcraft_doc::ImageObject)> = HashMap::new();
-        walk_drawn(art, self.opts.hidden_layers, &mut |c| {
-            if let NodeKind::Image(im) = &c.kind {
-                let shown = self.doc.shown_image(c, im);
-                let im = &*shown;
-                if matches!(c.extras().colorize.as_deref(), Some(Paint::Solid { .. }))
-                    && self.doc.image_blob(im).is_none_or(|b| b.gray_source().is_some())
-                {
-                    return;
-                }
-                seen.entry(self.shared_image_key(im)).or_insert_with(|| (0, im.clone())).0 += 1;
-            }
-        });
-        let mut repeated: Vec<_> = seen.into_iter().filter(|(k, (n, _))| *n > 1 && !self.shared_images.contains_key(k)).collect();
-        repeated.sort_by(|a, b| a.0.cmp(&b.0));
-        for (key, (_, im)) in repeated {
-            let Some(href) = self.image_href(&im) else { continue };
-            let id = self.fresh_id("image");
-            let (width, height) = (im.width, im.height);
-            self.def(
-                0,
-                &format!(
-                    "<image id=\"{id}\" width=\"{width}\" height=\"{height}\" preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
-                    xml_escape(&href)
-                ),
-            );
-            self.shared_images.insert(key, id);
-        }
     }
 
     /// A fill or stroke value. Gradients resolve unset geometry against `bounds` (the space
@@ -830,10 +737,8 @@ impl Writer<'_> {
             Some(href) => {
                 let (x, y, w, h) = (self.num(cover.x0), self.num(cover.y0), self.num(cover.width()), self.num(cover.height()));
                 let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
-                self.line(&format!(
-                    "<image x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr} preserveAspectRatio=\"none\" xlink:href=\"{}\"/>",
-                    xml_escape(&href)
-                ));
+                let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
+                self.line(&format!("<{name} x=\"{x}\" y=\"{y}\"{size}{tr}{aspect} xlink:href=\"{href}\"/>"));
             }
             None => match quadrants {
                 Some(quadrants) => {
@@ -910,9 +815,9 @@ impl Writer<'_> {
         }
         self.filter_context.note_filter_dependent_art();
         if self.filter_context.active {
-            let geometry = self.contour_rect_attrs(bounds);
+            let [x, y, w, h, tr] = self.contour_rect(bounds);
             let attrs = self.attrs(&vec![("fill-opacity", "0".into())]);
-            self.line(&format!("<rect{geometry}{attrs} pointer-events=\"none\"/>"));
+            self.line(&format!("<rect x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}{attrs} pointer-events=\"none\"/>"));
         }
     }
 
@@ -930,10 +835,11 @@ impl Writer<'_> {
         self.line(&format!("<path d=\"{d}\"{attrs} pointer-events=\"none\"/>"));
     }
 
-    fn contour_rect_attrs(&self, bounds: Rect) -> String {
-        let (x, y, w, h) = (self.num(bounds.x0), self.num(bounds.y0), self.num(bounds.width()), self.num(bounds.height()));
+    /// The values of the `x`, `y`, `width` and `height` of a contour gradient's `bounds`, and its
+    /// `transform` attribute (nothing for the identity).
+    fn contour_rect(&self, bounds: Rect) -> [String; 5] {
         let tr = if self.xf == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(self.xf)) };
-        format!(" x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\"{tr}")
+        [self.num(bounds.x0), self.num(bounds.y0), self.num(bounds.width()), self.num(bounds.height()), tr]
     }
 
     fn write_contour_image(&mut self, g: &GradientPaint, path: &BezPath, even_odd: bool, props: &Props, fill: bool) -> Option<()> {
@@ -958,9 +864,10 @@ impl Writer<'_> {
         self.warn("contour gradients are exported as raster images");
         self.note_gradient_paint(g);
         let href = self.blob_href(&ImageBlob::new("image/png", png));
-        let geometry = self.contour_rect_attrs(raster.bounds);
+        let [x, y, w, h, tr] = self.contour_rect(raster.bounds);
+        let ImageTag { name, size, aspect, href } = self.image_tag(href, &w, &h);
         let attrs = self.attrs(props);
-        self.line(&format!("<image{geometry}{attrs} preserveAspectRatio=\"none\" xlink:href=\"{}\"/>", xml_escape(&href)));
+        self.line(&format!("<{name} x=\"{x}\" y=\"{y}\"{size}{tr}{attrs}{aspect} xlink:href=\"{href}\"/>"));
         Some(())
     }
 
@@ -995,7 +902,15 @@ impl Writer<'_> {
             self.line(&format!("<g transform=\"{}\">", exact_matrix(space)));
             self.depth += 1;
         }
-        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects);
+        // The object's opacity and blend mode apply to it with its effects: SVG applies those of an
+        // element after its filter, so they go on the outermost filter's group. Without one they
+        // stay on the object.
+        let mut fade = Some(css::transparency(n).into_iter().filter(|(k, _)| matches!(*k, "opacity" | "mix-blend-mode")).collect());
+        let (opened, live_filter_written) = self.open_filters(n, &n.appearance.effects, &mut fade);
+        if fade.is_none() {
+            inner.opacity = 1.0;
+            inner.blend = BlendMode::Normal;
+        }
         let enclosing_filter = live_filter_written
             .then(|| std::mem::replace(&mut self.filter_context, super::FilterContext { active: true, symbol_depends_on_filter: None }));
         self.node_body(&inner);
@@ -1018,9 +933,10 @@ impl Writer<'_> {
     }
 
     /// Open one `<g filter>` per visible raster effect of `effects` (an object's, or one fill or
-    /// stroke's) on `n`, outermost last effect. Returns how many groups to close and whether
-    /// a live SVG filter was written.
-    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect]) -> (usize, bool) {
+    /// stroke's) on `n`, outermost last effect. The outermost one takes `fade`, the opacity and
+    /// blend mode of `n` ([`Self::open_filter`]); it is left when no filter is written. Returns how
+    /// many groups to close and whether a live SVG filter was written.
+    pub(super) fn open_filters(&mut self, n: &Node, effects: &[vectorcraft_doc::Effect], fade: &mut Option<Props>) -> (usize, bool) {
         use vectorcraft_effects::RasterFx;
         let fx = vectorcraft_effects::raster_effects(effects);
         if self.tiny() {
@@ -1057,30 +973,34 @@ impl Writer<'_> {
                 // Its box in the filter's user space: in a turned or skewed one, the box of the
                 // object's geometry turned into it, grown by what its strokes and other paint add
                 // around it in the document: a square that far to each side, as it measures in
-                // user space along each axis (a miter corner reaches that far along both).
+                // user space along each axis (a miter corner reaches that far along both). What type
+                // paints past its box is measured where it is, in user space.
                 let symbols = self.symbol_lookup.unmeasured();
-                let mut placements = MAX_BOX_PLACEMENTS;
-                let visual = if sf.measured() { box_with_type(&symbols, &input, &mut placements) } else { input.visual_bounds_with(&symbols) };
-                let visual = visual.unwrap_or_default();
+                let mut left = MAX_BOX_OBJECTS;
                 let user_box = if sf.moves_only() {
-                    visual - sf.origin()
+                    let visual = if sf.measured() { box_with_type(&symbols, &input, None, &mut left) } else { input.visual_bounds_with(&symbols) };
+                    visual.unwrap_or_default() - sf.origin()
                 } else {
+                    let visual = input.visual_bounds_with(&symbols).unwrap_or_default();
                     let geometric = input.geometric_bounds_with(&symbols).unwrap_or(visual);
                     let margin = [geometric.x0 - visual.x0, geometric.y0 - visual.y0, visual.x1 - geometric.x1, visual.y1 - geometric.y1]
                         .into_iter()
                         .fold(0.0, f64::max);
                     let to_user = sf.to_doc().inverse();
+                    let type_box = (sf.measured() && vectorcraft_effects::type_reach_within(&symbols, &input) > 0.0)
+                        .then(|| box_with_type(&symbols, &input, Some((to_user, false)), &mut left))
+                        .flatten();
                     input.transform(to_user, false);
                     let [a, b, c, d, _, _] = to_user.as_coeffs();
                     let turned = input.geometric_bounds_with(&symbols).unwrap_or_default();
-                    turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()))
+                    let painted = turned.inflate(margin * (a.abs() + c.abs()), margin * (b.abs() + d.abs()));
+                    type_box.map_or(painted, |b| painted.union(b))
                 };
                 let def = sf.written_xml(user_box).and_then(|xml| vectorcraft_effects::svg_filter::with_id(&xml, &fid));
                 if let Some(def) = &def {
                     self.def(1, def);
-                    self.line(&format!("<g filter=\"url(#{fid})\">"));
+                    self.open_filter(n, &fid, fade.take());
                     live_filter_written = true;
-                    self.depth += 1;
                     opened += 1;
                 }
                 // Inside the group of a turned user space ([`Self::filtered`]), the object and its
@@ -1188,11 +1108,24 @@ impl Writer<'_> {
                 _ => String::new(),
             };
             self.def(1, &format!("<filter id=\"{fid}\"{region_attr}{mode} color-interpolation-filters=\"sRGB\">{body}</filter>"));
-            self.line(&format!("<g filter=\"url(#{fid})\">"));
-            self.depth += 1;
+            self.open_filter(n, &fid, fade.take());
             opened += 1;
         }
         (opened, live_filter_written)
+    }
+
+    /// Open the group of filter `fid` on `n`. `fade` is the opacity and blend mode of `n` when this
+    /// group holds them; SVG Source finds the object's opacity by the marker on it.
+    fn open_filter(&mut self, n: &Node, fid: &str, fade: Option<Props>) {
+        let mut attrs = String::new();
+        if let Some(props) = fade {
+            if self.opts.editor_markers && !self.anonymous && !self.suppress_identity {
+                attrs = format!(" {}=\"{}\"", crate::source::OPACITY_KEY, n.id.0);
+            }
+            attrs.push_str(&self.attrs(&props));
+        }
+        self.line(&format!("<g filter=\"url(#{fid})\"{attrs}>"));
+        self.depth += 1;
     }
 
     pub(super) fn close_filters(&mut self, opened: usize) {
@@ -1248,46 +1181,174 @@ fn live_svg_filter(effects: &[vectorcraft_doc::Effect]) -> Option<vectorcraft_ef
     }
 }
 
-/// The most symbol instances and live objects expanded to measure the box of one filtered object
-/// ([`box_with_type`]). These placements can multiply through nesting.
-const MAX_BOX_PLACEMENTS: usize = 4096;
+/// The most objects that the symbol instances and live objects in one filtered object may expand to
+/// while its box is measured ([`box_with_type`]). Nesting can multiply them.
+const MAX_BOX_OBJECTS: usize = 65_536;
 
 /// The visual box of `n`, holding what the type in it draws past that box
 /// ([`vectorcraft_effects::type_reach_within`]): the type is measured by its glyph outlines, in
 /// the art of symbol instances and live objects too. Of a clip group or clipping layer only the
-/// clipping path counts. `placements` is how many more symbol instances and live objects may be
-/// expanded. Beyond that limit, the box grows by the conservative reach. Type itself uses no placements.
-fn box_with_type(symbols: &SymbolBoxes, n: &Node, placements: &mut usize) -> Option<Rect> {
-    use vectorcraft_effects::outline_art;
+/// clipping path counts. `left` is how many more objects symbol instances and live objects, those
+/// nested in them included, may expand to. The boxes of the first one that needs more and of all
+/// after it grow by the conservative reach instead. Type itself uses none of them.
+///
+/// With `to`, the box in the space its map takes the document to, and only of the objects that hold
+/// type painting past its box. The flag in `to` says that `n` is the outlines of such an object,
+/// which count whole.
+fn box_with_type(symbols: &SymbolBoxes, n: &Node, to: Option<(Affine, bool)>, left: &mut usize) -> Option<Rect> {
+    use vectorcraft_doc::live::{is_live, with_placement_work};
     let visual = n.visual_bounds_with(symbols);
     let reach = vectorcraft_effects::type_reach_within(symbols, n);
     if reach == 0.0 {
-        return visual;
+        return match to {
+            None => visual,
+            Some((_, false)) => None,
+            Some((to, true)) => painted_box_in(symbols, n, to),
+        };
     }
+    let base = if to.is_some() { None } else { visual };
     let members = match &n.kind {
         NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => children.iter().take(1).collect(),
         NodeKind::Group { .. } | NodeKind::Layer { .. } => n.drawn_children().collect(),
         _ => vec![],
     };
     if !members.is_empty() {
-        return members.into_iter().fold(visual, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, placements)));
+        return members.into_iter().fold(base, |b, c| craft_geom::union_opt(b, box_with_type(symbols, c, to, left)));
     }
-    if matches!(&n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) {
-        let Some(left) = placements.checked_sub(1) else { return visual.map(|b| b.inflate(reach, reach)) };
-        *placements = left;
-    }
-    let doc = Some(symbols.document());
-    let drawn = match &n.kind {
-        NodeKind::SymbolInstance { symbol, .. } => symbols.measure_art(symbol, |art| outline_art(doc, n, Some(&dynamic_art(art, n)))).flatten(),
-        _ => outline_art(doc, n, None),
+    let drawn = if matches!(&n.kind, NodeKind::SymbolInstance { .. }) || is_live(n) {
+        let grown = visual.map(|b| b.inflate(reach, reach)).map(|b| to.map_or(b, |(to, _)| to.transform_rect_bbox(b)));
+        if *left == 0 {
+            return grown;
+        }
+        let expanded = with_placement_work(left, || {
+            let drawn = outlined(symbols, n);
+            let objects = drawn.as_ref().map_or(1, Node::count_with_masks);
+            (drawn, objects)
+        });
+        let Some((drawn, _)) = expanded else {
+            // Nothing after it is counted or expanded either.
+            *left = 0;
+            return grown;
+        };
+        drawn
+    } else {
+        outlined(symbols, n)
     };
     // The outlines keep the symbol instances nested in the art, which can hold type as well.
-    craft_geom::union_opt(visual, drawn.and_then(|d| box_with_type(symbols, &d, placements)))
+    craft_geom::union_opt(base, drawn.and_then(|d| box_with_type(symbols, &d, to.map(|(to, _)| (to, true)), left)))
+}
+
+/// The visual box of `n` in the space `to` maps the document to: of each path in `n`, the part of its
+/// visual box in the document that its paint can reach from its geometry in that space.
+fn painted_box_in(symbols: &SymbolBoxes, n: &Node, to: Affine) -> Option<Rect> {
+    match &n.kind {
+        NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. } => {
+            n.drawn_children().fold(None, |b, c| craft_geom::union_opt(b, painted_box_in(symbols, c, to)))
+        }
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let painted = to.transform_rect_bbox(n.visual_bounds_with(symbols)?);
+            let mut placed = n.clone();
+            placed.transform(to, false);
+            let ([a, b, c, d, _, _], o) = (to.as_coeffs(), n.appearance.outset());
+            let near = placed.geometric_bounds_with(symbols)?.inflate(o * a.hypot(c), o * b.hypot(d));
+            Some(painted.intersect(near))
+        }
+        _ => n.visual_bounds_with(symbols).map(|b| to.transform_rect_bbox(b)),
+    }
+}
+
+/// `n` as its outlines ([`vectorcraft_effects::outline_art`]). In bounded placement
+/// ([`vectorcraft_doc::live::with_placement_work`]), the objects of a symbol instance's art are
+/// reserved before the art is copied, and the most that its 9-slice guides can cut the art into
+/// before it is cut. `None` when they do not fit.
+fn outlined(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
+    use vectorcraft_doc::live::reserve_placement_work;
+    use vectorcraft_effects::outline_art;
+    let doc = symbols.document();
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return outline_art(Some(doc), n, None) };
+    symbols
+        .measure_art(symbol, |art| {
+            let count = art.count_with_masks();
+            if !reserve_placement_work(|| count) {
+                return None;
+            }
+            let art = dynamic_art(art, n);
+            let pieces = || doc.symbol_slice_map(symbol, *xf).map_or(0, |map| map.most_placed(&art, doc));
+            let fits = reserve_placement_work(|| usize::try_from(pieces()).unwrap_or(usize::MAX).saturating_sub(count));
+            fits.then(|| outline_art(Some(doc), n, Some(&art))).flatten()
+        })
+        .flatten()
 }
 
 /// Any visible raster effect (shadow, glow, blur, feather) in `effects`?
 pub(super) fn has_raster(effects: &[vectorcraft_doc::Effect]) -> bool {
     effects.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id))
+}
+
+#[cfg(test)]
+mod box_with_type_tests {
+    use super::*;
+    use std::sync::Arc;
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, CharStyle, Document, NodeId, RepeatKind, RepeatSpec, Symbol, SymbolNineSlice};
+
+    /// Type at (0, `y`) whose character stroke paints a miter spike past its box.
+    fn wedge(id: u64, y: f64) -> Arc<Node> {
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 8.0, stroke_miter_limit: 10.0, ..Default::default() };
+        let t = vectorcraft_text::test_fonts::wedge_type(Point::new(0.0, y), style).unwrap();
+        Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(t))))
+    }
+
+    /// The pieces that 9-slice guides cut the art of a symbol instance into are reserved before the
+    /// art is cut, so an instance whose art fits in the limit but whose pieces do not is not placed.
+    #[test]
+    fn nine_slice_pieces_are_reserved_before_the_art_is_cut() {
+        // Each wedge crosses the guides, which cut it into several clip groups.
+        let crowd = Arc::new(Node::group(NodeId(1), (0..100).map(|i| wedge(10 + i, i as f64)).collect()));
+        let xf = Affine::scale_non_uniform(2.0, 1.0);
+        for (guides, limit, fits) in [(false, 500, true), (true, 500, false), (true, MAX_BOX_OBJECTS, true)] {
+            let mut d = Document::new(300.0, 300.0);
+            d.symbols.push(Symbol { dynamic: false, name: "Crowd".into(), art: crowd.clone() });
+            d.set_symbol_nine_slice("Crowd", guides.then(SymbolNineSlice::default));
+            let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "Crowd".into(), xf });
+            let (mut left, mut placed) = (limit, false);
+            vectorcraft_doc::live::with_placement_work(&mut left, || {
+                placed = outlined(&d.symbol_boxes(), &instance).is_some();
+                ((), 0)
+            });
+            assert_eq!(placed, fits, "guides: {guides}, limit: {limit}, {left} left");
+        }
+    }
+
+    /// The live objects inside a live object, and the art of a symbol instance, count toward the
+    /// objects that measuring may expand to.
+    #[test]
+    fn expanded_objects_count_toward_the_limit_wherever_they_are_nested() {
+        const LIMIT: usize = 500;
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() };
+        let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![wedge(1, 0.0), wedge(2, 200.0)], spec: Box::new(spec) });
+        // 100 copies of the blend, each with two keys and three steps.
+        let mut grid = RepeatSpec::grid(vec![Arc::new(blend.clone())], 10.0, 10.0);
+        let RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid") };
+        (*rows, *cols) = (10, 10);
+        let repeat = Node::new(NodeId(4), NodeKind::Repeat(grid));
+        let mut d = Document::new(300.0, 300.0);
+        let crowd = Node::group(NodeId(5), (0..LIMIT as u64).map(|i| wedge(10 + i, i as f64)).collect());
+        d.symbols.push(Symbol { dynamic: false, name: "Crowd".into(), art: Arc::new(crowd) });
+        let instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Crowd".into(), xf: Affine::IDENTITY });
+
+        let symbols = d.symbol_boxes();
+        for (what, n, fits) in [("blend", &blend, true), ("repeat of blends", &repeat, false), ("symbol", &instance, false)] {
+            let visual = n.visual_bounds_with(&symbols).unwrap();
+            let reach = vectorcraft_effects::type_reach_within(&symbols, n);
+            let grown = visual.inflate(reach, reach);
+            let mut left = LIMIT;
+            let measured = box_with_type(&symbols, n, None, &mut left).unwrap();
+            assert!(if fits { (1..LIMIT).contains(&left) } else { left == 0 }, "{what}: {left} left");
+            // The spikes reach past the visual box, but not as far as the reach allows for.
+            assert!(measured.x1 > visual.x1, "{what}: {measured:?} in {visual:?}");
+            assert_eq!(measured != grown, fits, "{what}: {measured:?}, {grown:?}");
+        }
+    }
 }
 
 #[cfg(test)]

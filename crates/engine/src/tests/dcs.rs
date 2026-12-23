@@ -1781,6 +1781,26 @@ fn dcs_transparency_skips_a_transparent_object_its_own_clipping_paths_hide() {
     let outer = rect(&mut s, x + 10.0, y, 20.0);
     make(&mut s, [group, outer]);
     assert!(!marked(&mut s), "the two clipping paths together hide the square");
+
+    // The clipping path is a group with a shape beside the square and a symbol instance over it,
+    // which does not clip, or the instance alone, which leaves nothing to show the square.
+    for with_shape in [true, false] {
+        let (mut s, x, y) = placed();
+        let over = square(&mut s, x, y);
+        let beside = rect(&mut s, x + 5.0, y, 2.0);
+        let group = NodeId(make(&mut s, [over, beside]));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let xf = craft_geom::Affine::translate((x, y));
+        let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf });
+        let mask = doc.alloc_id();
+        let members = doc.node_mut(group).unwrap().children_mut().unwrap();
+        let mut in_mask = vec![std::sync::Arc::new(instance)];
+        if with_shape {
+            in_mask.insert(0, members[0].clone());
+        }
+        members[0] = std::sync::Arc::new(Node::group(mask, in_mask));
+        assert!(!marked(&mut s), "a clipping path that shows none of the square, with a shape: {with_shape}");
+    }
 }
 
 #[test]
