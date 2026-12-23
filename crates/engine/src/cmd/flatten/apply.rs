@@ -36,6 +36,16 @@ pub(super) struct Plan {
     output_regions: Option<Vec<Rect>>,
 }
 
+impl Plan {
+    /// Leaves the layers of `d` that flattening keeps out of the kept objects: they paint nothing.
+    pub(super) fn without_kept_layers(mut self, d: &Document) -> Self {
+        let layer = |id: NodeId| d.node(id).is_some_and(Node::is_layer);
+        self.kept.retain(|id| !layer(*id));
+        self.work.retain(|k| !layer(k.id));
+        self
+    }
+}
+
 /// One group of overlapping objects with transparency and what replaces it.
 pub(super) struct Flat {
     /// Its objects in paint order; the result takes the place of the last.
@@ -511,7 +521,10 @@ fn split_placed_source_groups(
     let mut runs = vec![Run::default(); roots.len()];
     fn visit(n: &Node, selected: &HashMap<NodeId, usize>, ancestors: &HashSet<NodeId>, runs: &mut [Run], run: &mut Run) {
         if let Some(&index) = selected.get(&n.id) {
+            // A layer that flattens as one object keeps its flat art.
+            run.replacement += usize::from(n.is_layer());
             runs[index] = *run;
+            run.replacement += usize::from(n.is_layer());
         } else if ancestors.contains(&n.id) {
             // Layers have independent printability even if their compositing is neutral.
             let scope = usize::from(!n.passes_knockout_through());
@@ -931,11 +944,10 @@ fn clip_ancestors(d: &Document, id: NodeId) -> Vec<NodeId> {
     a.into_iter().rev().filter(|a| d.node(*a).is_some_and(Node::clips)).collect()
 }
 
-/// Whether the layers around object `id` of `d` all print, all show, and whether one is a
-/// template.
+/// Whether the layers around object `id` of `d`, itself included when it is a layer, all print, all
+/// show, and whether one is a template.
 fn layer_state(d: &Document, id: NodeId) -> (bool, bool, bool) {
-    let mut a = d.ancestry(id).unwrap_or_default();
-    a.pop();
+    let a = d.ancestry(id).unwrap_or_default();
     a.iter().filter_map(|a| d.node(*a)).fold((true, true, false), |(print, show, template), n| match &n.kind {
         NodeKind::Layer { printable, template: t, .. } => (print && *printable, show && n.visible, template || *t),
         _ => (print, show, template),
@@ -2967,21 +2979,7 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
             n.set_clips(false);
             changed |= has_transparency;
         } else {
-            let mut g = Node::group(d.alloc_id(), art);
-            if clips {
-                g.set_clips(true);
-            }
-            g.opacity = n.opacity;
-            g.blend = n.blend;
-            g.isolate = n.isolate;
-            g.knockout = n.knockout;
-            g.knockout_shape = n.knockout_shape;
-            g.appearance = n.appearance.clone();
-            g.extras_mut().mask = n.extras_mut().mask.take();
-
-            n.set_clips(false);
-            clear_transparency(n);
-
+            let g = group_with_look_of(n, d.alloc_id(), art);
             let mut new_children = vec![Arc::new(g)];
             new_children.extend(guides);
             if let Some(ch) = n.children_mut() {
@@ -2994,6 +2992,101 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
     }
 
     changed
+}
+
+/// Group `id` of `art` with the clipping, transparency and appearance of layer `n`, which `n` loses.
+fn group_with_look_of(n: &mut Node, id: NodeId, art: Vec<Arc<Node>>) -> Node {
+    let mut g = Node::group(id, art);
+    g.set_clips(n.clips());
+    g.opacity = n.opacity;
+    g.blend = n.blend;
+    g.isolate = n.isolate;
+    g.knockout = n.knockout;
+    g.knockout_shape = n.knockout_shape;
+    g.appearance = n.appearance.clone();
+    g.extras_mut().mask = n.extras_mut().mask.take();
+    n.set_clips(false);
+    clear_transparency(n);
+    g
+}
+
+/// Put the art of each layer that `plan` flattens as one object in a group in that layer
+/// ([`group_layer_art`]), for the flat art to take the group's place.
+pub(super) fn group_flattened_layers(d: &mut Document, plan: &mut Plan) -> Result<()> {
+    for root in plan.flat.iter_mut().flat_map(|f| &mut f.roots) {
+        if d.node(*root).is_some_and(Node::is_layer) {
+            *root = group_layer_art(d, *root)?;
+        }
+    }
+    Ok(())
+}
+
+/// Put the visible art of layer `id` in one group with the layer's clipping, transparency and
+/// appearance, which the layer loses. → the group. The guides in the layer and its sublayers stay
+/// in the layer. Hidden art goes above the group, in a hidden sublayer that keeps the layer's look
+/// ([`take_hidden`]).
+fn group_layer_art(d: &mut Document, id: NodeId) -> Result<NodeId> {
+    let mut layer = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let mut guides = vec![];
+    let hidden = take_hidden(d, &mut layer, &mut guides).map(|mut h| {
+        h.visible = false;
+        Arc::new(h)
+    });
+    // Ruler guides are the last children of a layer.
+    guides.sort_by_key(|g| g.is_ruler_guide());
+    let art = layer.children_mut().map(std::mem::take).unwrap_or_default();
+    let g = group_with_look_of(&mut layer, d.alloc_id(), art);
+    let group = g.id;
+    if let Some(ch) = layer.children_mut() {
+        *ch = [Arc::new(g)].into_iter().chain(hidden).chain(guides).collect();
+    }
+    *d.node_mut(id).ok_or(EngineError::NoNode(id))? = layer;
+    Ok(group)
+}
+
+/// Take the hidden objects of `layer` and its visible sublayers out of it, and their guides into
+/// `guides`. → a copy of the layer that holds the hidden objects alone, with an unpainted copy of
+/// the clipping path of a clipping layer; `None` without hidden objects.
+fn take_hidden(d: &mut Document, layer: &mut Node, guides: &mut Vec<Arc<Node>>) -> Option<Node> {
+    let clips = layer.clips();
+    let children = layer.children_mut().map(std::mem::take).unwrap_or_default();
+    let (mut shown, mut hidden) = (vec![], vec![]);
+    for (i, mut c) in children.into_iter().enumerate() {
+        if i == 0 && clips {
+            shown.push(c);
+        } else if c.is_guide() {
+            guides.push(c);
+        } else if !c.visible {
+            hidden.push(c);
+        } else {
+            if c.is_layer() {
+                hidden.extend(take_hidden(d, Arc::make_mut(&mut c), guides).map(Arc::new));
+            }
+            shown.push(c);
+        }
+    }
+    let copy = (!hidden.is_empty()).then(|| {
+        // The layer holds nothing here.
+        let mut copy = d.reid(layer);
+        let outline = shown.first().filter(|_| clips).and_then(|c| effects::clip_outline(c));
+        copy.set_clips(outline.is_some());
+        if let Some((path, fill_rule)) = outline {
+            let mut clip = shape_node(d, PathData::from_bezpath(&path), None);
+            if let NodeKind::Path { rule, .. } | NodeKind::Compound { rule, .. } = &mut clip.kind {
+                *rule = fill_rule;
+            }
+            clip.set_clipping_path(true);
+            hidden.insert(0, Arc::new(clip));
+        }
+        if let Some(ch) = copy.children_mut() {
+            *ch = hidden;
+        }
+        copy
+    });
+    if let Some(ch) = layer.children_mut() {
+        *ch = shown;
+    }
+    copy
 }
 
 fn sanitize_container_transparency(n: &mut Node) {
@@ -5268,6 +5361,22 @@ mod tests {
         doc.node_mut(source).unwrap().opacity = 0.0;
         let hidden = plan_placed_sources(&doc, &roots, &FlattenOptions::default(), false).unwrap();
         assert!(!hidden.flat.iter().any(|flat| !flat.regions.is_empty() || flat.area.is_some()));
+    }
+
+    #[test]
+    fn placed_source_flattening_keeps_overlapping_layers_apart() {
+        let mut doc = Document::new(100.0, 100.0);
+        let bottom = doc.default_layer().unwrap();
+        let top = doc.add_layer(None);
+        for (layer, x) in [(bottom, 0.0), (top, 20.0)] {
+            let id = doc.alloc_id();
+            let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            doc.insert(Some(layer), 0, Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), look)).unwrap();
+            doc.node_mut(layer).unwrap().opacity = 0.5;
+        }
+        let planned = plan_placed_sources(&doc, &[bottom, top], &FlattenOptions::default(), false).unwrap();
+        let roots: Vec<_> = planned.flat.iter().map(|f| f.roots.clone()).collect();
+        assert_eq!(roots, [vec![bottom], vec![top]], "each layer keeps its own flat art");
     }
 
     #[test]

@@ -6,7 +6,10 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
 use super::analysis::{draws_image, reach};
-use super::apply::{apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources};
+use super::apply::{
+    apply, apply_with_repeat_placement, group_flattened_layers, needs_selected_repeat_placement, place_selected_repeat_sources, plan,
+    plan_placed_sources,
+};
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::target_roots;
 use super::{
@@ -318,8 +321,15 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     if roots.is_empty() {
         return Err(EngineError::Other("Flatten Transparency: select objects to flatten".into()));
     }
-    let revision = s.doc()?.revision;
+    let st = s.doc()?;
+    let revision = st.revision;
+    let current = st.current_layer().and_then(|id| st.doc.ancestry(id)).unwrap_or_default();
     let mut out = with_trim_param(s, p, C, |s| flatten_roots(s, roots, o))?;
+    // A current sublayer that went into the flat art leaves the layer around it current.
+    let st = s.doc_mut()?;
+    if !current.is_empty() && st.current_layer().is_none() {
+        st.active_layer = current.into_iter().rev().find(|id| st.doc.node(*id).is_some_and(Node::is_layer)).or_else(|| st.doc.default_layer());
+    }
     // Planning can encounter a fallback even when there is no edit to apply.
     if s.doc()?.revision == revision
         && let Some(fields) = out.as_object_mut()
@@ -336,7 +346,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
-    let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?) };
+    let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?.without_kept_layers(&src)) };
     let planning_warnings = || {
         [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)]
             .into_iter()
@@ -347,19 +357,22 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
     let mut warnings = if place_sources { vec![] } else { planning_warnings() };
     let options = serde_json::to_value(&o).unwrap_or_default();
     if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
-        return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
+        let ids: Vec<u64> = roots.iter().filter(|id| !src.node(**id).is_some_and(Node::is_layer)).map(|i| i.0).collect();
+        return Ok(json!({ "ids": ids, "rasterized": 0, "vector": 0, "options": options }));
     }
     let (ids, vector, rasterized, linked) = s.edit_with_placed_backdrops("Flatten Transparency", |d, sel, placed| {
         let threaded = crate::cmd::threads::frames(d);
-        let out = if let Some(planned) = planned {
+        let out = if let Some(mut planned) = planned {
+            group_flattened_layers(d, &mut planned)?;
             apply(d, sel, planned, &o, placed)?
         } else {
             // The selected source roots become their placed copies before the plan measures or
             // replaces artwork. Keep all placements in the same bounded expansion operation.
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
-            let planned = plan_placed_sources(d, &roots, &o, true)?;
+            let mut planned = plan_placed_sources(d, &roots, &o, true)?.without_kept_layers(d);
             warnings = planning_warnings();
+            group_flattened_layers(d, &mut planned)?;
             let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {

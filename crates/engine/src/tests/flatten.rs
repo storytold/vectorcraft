@@ -1133,6 +1133,213 @@ fn opacity_masks_are_rasterized_with_their_look() {
     assert!(changed(&before, &picture(&s)) < 0.02);
 }
 
+/// The ids of what layer `id` holds, bottom first.
+fn held(s: &Session, id: u64) -> Vec<u64> {
+    node(s, id).children().unwrap().iter().map(|c| c.id.0).collect()
+}
+
+/// A layer with its own opacity, blend mode, opacity mask or clipping mask becomes flat art that
+/// looks the same in the layer, which is left without them. One undo brings all of it back.
+#[test]
+fn a_layer_flattens_with_its_own_transparency() {
+    let _settings = settings_lock();
+    for kind in ["opacity", "blend", "mask", "clip", "sublayer"] {
+        let mut s = session();
+        let mut layer = s.doc().unwrap().doc.layers[0].id.0;
+        if kind == "sublayer" {
+            layer = run(&mut s, "layer.newSublayer", json!({"parent": layer}))["id"].as_u64().unwrap();
+        }
+        let red = rect(&mut s, 20.0, 20.0, 80.0, 80.0, "#ff0000");
+        let green = rect(&mut s, 60.0, 60.0, 80.0, 80.0, "#20a040");
+        match kind {
+            "blend" => drop(run(&mut s, "transparency.set", json!({"ids": [layer], "blendMode": "multiply"}))),
+            "mask" => {
+                let white = rect(&mut s, 40.0, 40.0, 80.0, 80.0, "#ffffff");
+                run(&mut s, "transparency.makeOpacityMask", json!({"ids": [green, white]}));
+                s.edit("Mask the layer", |d, _| {
+                    let mask = d.node_mut(NodeId(green)).unwrap().extras_mut().mask.take();
+                    assert!(mask.is_some());
+                    d.node_mut(NodeId(layer)).unwrap().extras_mut().mask = mask;
+                    Ok(())
+                })
+                .unwrap();
+            }
+            _ => drop(run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": 50}))),
+        }
+        if kind == "clip" {
+            rect(&mut s, 40.0, 40.0, 80.0, 80.0, "#000000");
+            run(&mut s, "layer.clippingMask.toggle", json!({"id": layer}));
+        }
+        assert!(node(&s, layer).shows_own_transparency(), "{kind}");
+        let (before, doc) = (picture(&s), s.doc().unwrap().doc.clone());
+        let steps = s.doc().unwrap().history.undo.len();
+
+        let (ids, vector, rasterized) = flatten(&mut s, json!({"ids": [layer], "preset": "high"}));
+        assert_eq!((ids.len(), rasterized), (1, u64::from(kind == "mask")), "{kind}");
+        assert!(vector > 0 || kind == "mask", "{kind}");
+        assert_eq!(held(&s, layer), ids, "{kind}: the flat art is in the layer");
+        assert!(!exists(&s, red) && !exists(&s, green), "{kind}");
+        let left = node(&s, layer);
+        assert!(!left.shows_own_transparency() && !left.clips(), "{kind}: the layer has no transparency or clipping mask");
+        assert!(changed(&before, &picture(&s)) < 0.01, "{kind}: the picture changed");
+
+        assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1, "{kind}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc().unwrap().doc.layers, doc.layers, "{kind}");
+    }
+}
+
+/// Without `ids`, a layer targeted in the Layers panel flattens with its own opacity, also with a
+/// path made into a guide in it that Lock Guides keeps out of the selection. The same
+/// objects selected on their own leave the layer's opacity as it is.
+#[test]
+fn a_targeted_layer_flattens_with_its_own_opacity() {
+    let _settings = settings_lock();
+    for targeted in [true, false] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id.0;
+        let guide = rect(&mut s, 120.0, 120.0, 40.0, 40.0, "#0000ff");
+        run(&mut s, "select.set", json!({"ids": [guide]}));
+        run(&mut s, "view.guides.make", json!({}));
+        run(&mut s, "view.guides.lock", json!({"locked": true}));
+        let red = rect(&mut s, 20.0, 20.0, 80.0, 80.0, "#ff0000");
+        run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": 50}));
+        if targeted {
+            run(&mut s, "layer.target", json!({"id": layer}));
+        } else {
+            run(&mut s, "select.set", json!({"ids": [red]}));
+        }
+        flatten(&mut s, json!({}));
+        assert_eq!(node(&s, layer).opacity, if targeted { 1.0 } else { 0.5 }, "targeted: {targeted}");
+        assert_eq!(exists(&s, red), !targeted, "targeted: {targeted}");
+    }
+}
+
+/// Hidden objects of a flattened layer and its sublayers stay, in a hidden sublayer that shows them
+/// with the layer's opacity and clipping mask, and guides stay in the layer.
+#[test]
+fn a_flattened_layer_keeps_its_hidden_objects_and_guides() {
+    let _settings = settings_lock();
+    for clip in [false, true] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id.0;
+        let red = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        let near = rect(&mut s, 120.0, 20.0, 60.0, 60.0, "#0000ff");
+        let sublayer = run(&mut s, "layer.newSublayer", json!({"parent": layer}))["id"].as_u64().unwrap();
+        run(&mut s, "layer.setCurrent", json!({"id": sublayer}));
+        let green = rect(&mut s, 20.0, 120.0, 60.0, 60.0, "#20a040");
+        let deep = rect(&mut s, 120.0, 120.0, 60.0, 60.0, "#ffcc00");
+        if clip {
+            run(&mut s, "layer.setCurrent", json!({"id": layer}));
+            let path = rect(&mut s, 40.0, 40.0, 120.0, 120.0, "#000000");
+            s.edit("Rule", |d, _| {
+                if let NodeKind::Path { rule, .. } = &mut d.node_mut(NodeId(path)).unwrap().kind {
+                    *rule = craft_geom::FillRule::EvenOdd;
+                }
+                Ok(())
+            })
+            .unwrap();
+            run(&mut s, "layer.clippingMask.toggle", json!({"id": layer}));
+        }
+        run(&mut s, "layer.setCurrent", json!({"id": layer}));
+        let path_guide = rect(&mut s, 250.0, 20.0, 20.0, 20.0, "#000000");
+        run(&mut s, "select.set", json!({"ids": [path_guide]}));
+        run(&mut s, "view.guides.make", json!({}));
+        assert!(node(&s, path_guide).is_guide());
+        let guide = s
+            .edit("Guide", |d, _| {
+                Ok(d.add_ruler_guide(&vectorcraft_doc::Guide { layer: Some(NodeId(sublayer)), ..vectorcraft_doc::Guide::new(true, 100.0) }).0)
+            })
+            .unwrap();
+        run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": 50}));
+        let all_shown = picture(&s);
+        run(&mut s, "layer.setProps", json!({"ids": [near, deep], "visible": false}));
+        run(&mut s, "layer.setCurrent", json!({"id": sublayer}));
+        let before = picture(&s);
+
+        let (ids, _, _) = flatten(&mut s, json!({"ids": [layer], "preset": "high"}));
+        assert_eq!(s.doc().unwrap().current_layer(), Some(NodeId(layer)), "clip {clip}");
+        assert!(!exists(&s, red) && !exists(&s, green) && !exists(&s, sublayer), "clip {clip}");
+        assert_eq!(node(&s, layer).opacity, 1.0, "clip {clip}");
+        let inside = held(&s, layer);
+        assert_eq!(inside.len(), 4, "clip {clip}: the flat art, the hidden sublayer and the guides, the ruler guide last");
+        assert_eq!((inside[0], inside[2], inside[3]), (ids[0], path_guide, guide), "clip {clip}");
+        let kept = node(&s, inside[1]);
+        assert_eq!((kept.is_layer(), kept.visible, kept.opacity, kept.clips()), (true, false, 0.5, clip), "clip {clip}");
+        if clip {
+            let path = &kept.children().unwrap()[0];
+            assert!(path.is_clipping_path());
+            assert!(matches!(path.kind, NodeKind::Path { rule: craft_geom::FillRule::EvenOdd, .. }), "the fill rule of the clipping path");
+        }
+        for id in [near, deep] {
+            assert!(!node(&s, id).visible, "clip {clip}");
+            let around = s.doc().unwrap().doc.ancestry(NodeId(id)).unwrap();
+            assert!(around.contains(&kept.id), "clip {clip}");
+        }
+        assert!(changed(&before, &picture(&s)) < 0.01, "clip {clip}: the picture changed");
+
+        run(&mut s, "layer.setProps", json!({"ids": [kept.id.0, near, deep], "visible": true}));
+        assert!(changed(&all_shown, &picture(&s)) < 0.01, "clip {clip}: the hidden objects lost the layer's look");
+    }
+}
+
+/// A layer that holds visible locked art keeps its own opacity, and the locked art stays.
+#[test]
+fn a_layer_with_locked_art_keeps_its_own_opacity() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let shown = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    let locked = rect(&mut s, 120.0, 120.0, 60.0, 60.0, "#0000ff");
+    for id in [shown, layer] {
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+    }
+    run(&mut s, "object.lock", json!({"ids": [locked]}));
+    flatten(&mut s, json!({"ids": [layer]}));
+    assert_eq!(node(&s, layer).opacity, 0.5);
+    assert!(exists(&s, locked) && !exists(&s, shown), "the unlocked art is flattened in the layer");
+}
+
+/// A layer at 0% opacity and a template layer keep their art and their own opacity.
+#[test]
+fn a_hidden_look_or_template_layer_keeps_its_art() {
+    let _settings = settings_lock();
+    for (opacity, template) in [(0, false), (50, true)] {
+        let mut s = session();
+        let layer = s.doc().unwrap().doc.layers[0].id.0;
+        let art = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+        run(&mut s, "transparency.set", json!({"ids": [layer], "opacity": opacity}));
+        if template {
+            run(&mut s, "layer.setProps", json!({"id": layer, "template": true}));
+            run(&mut s, "layer.setProps", json!({"id": layer, "locked": false}));
+        }
+        let before = s.doc().unwrap().doc.layers.clone();
+        let (ids, _, _) = flatten(&mut s, json!({"ids": [layer], "balance": 0}));
+        assert_eq!(ids, [art], "opacity {opacity}");
+        assert_eq!(s.doc().unwrap().doc.layers, before, "opacity {opacity}");
+    }
+}
+
+/// Without `ids`, a targeted layer adds no art that isn't selected: a template sublayer stays.
+#[test]
+fn a_targeted_layer_leaves_its_template_sublayer() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    let red = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ff0000");
+    let sublayer = run(&mut s, "layer.newSublayer", json!({"parent": layer}))["id"].as_u64().unwrap();
+    let sketch = rect(&mut s, 120.0, 120.0, 60.0, 60.0, "#0000ff");
+    for id in [red, sketch, layer] {
+        run(&mut s, "transparency.set", json!({"ids": [id], "opacity": 50}));
+    }
+    run(&mut s, "layer.setProps", json!({"id": sublayer, "template": true}));
+    run(&mut s, "layer.setProps", json!({"id": sublayer, "locked": false}));
+    run(&mut s, "layer.target", json!({"id": layer}));
+    flatten(&mut s, json!({}));
+    assert!(exists(&s, sketch) && !exists(&s, red));
+    assert_eq!(node(&s, layer).opacity, 0.5);
+}
+
 #[test]
 fn flattened_constant_gradients_ignore_redundant_source_stops() {
     let _settings = settings_lock();
