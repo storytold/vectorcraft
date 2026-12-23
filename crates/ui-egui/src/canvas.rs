@@ -582,7 +582,9 @@ fn show_body(
         selection_widgets::show(app, ui, space, win, kind);
         out.edited = compass(app, ui, space).or_else(|| scroll_bars(app, ui, space, win));
         let bar_visibility = ui.scope_id().with("task-bar-visible");
-        let was_visible = ui.data(|data| data.get_temp::<bool>(bar_visibility).unwrap_or(false));
+        // The last pass that showed the bar. A pass that shows Home runs no body, so the bar appears again after it.
+        let pass = ui.ctx().cumulative_pass_nr();
+        let was_visible = ui.data(|data| data.get_temp::<u64>(bar_visibility)).is_some_and(|shown| shown + 1 >= pass);
         let mut task_bar_visible = false;
         if !app.ui.presenting() {
             let strip = crate::dialogs::simplify_slider::showing(app) || crate::dialogs::smooth_slider::showing(app);
@@ -608,7 +610,11 @@ fn show_body(
         }
         // A measuring run never shows the bar, so what the last run on screen kept stands.
         if !craft::ui::runtime::measure::active(ui.ctx()) {
-            ui.data_mut(|data| data.insert_temp(bar_visibility, task_bar_visible));
+            if task_bar_visible {
+                ui.data_mut(|data| data.insert_temp(bar_visibility, pass));
+            } else {
+                ui.data_mut(|data| data.remove_temp::<u64>(bar_visibility));
+            }
             // Only the loaded Place cursor needs the old bar's hit area cleared in this frame. An extra pass during
             // selection gestures can interrupt the held-back presses that complete a double-click.
             if was_visible && !task_bar_visible && app.session.tool_id() == "place" {

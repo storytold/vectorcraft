@@ -1938,15 +1938,19 @@ fn dialogs_keep_their_order_when_the_task_bar_appears() {
     assert_eq!(window_and_bar_order(&panel), vec![second, first, bar]);
 }
 
-/// A press in the frame the bar appears, or in the next one, brings what it hits to the front: the rear window above
-/// the other window and the bar, or the bar above both windows.
+/// A press in the frame the bar appears, or in the next one, brings the rear window it hits above the other window and
+/// the bar. The first frame of a new bar measures it unseen, so a press where it will show leaves it below the windows
+/// until a frame has drawn it. The next press brings it above both.
 #[test]
 fn a_press_while_the_task_bar_appears_keeps_its_target_in_front() {
     let [first, second, bar] = window_and_bar_layers();
     let (rear_window, bar_only) = (egui::pos2(80., 80.), egui::pos2(500., 240.));
-    for (frames_before, at, expected) in
-        [(0, rear_window, vec![bar, second, first]), (1, rear_window, vec![bar, second, first]), (1, bar_only, vec![first, second, bar])]
-    {
+    for (frames_before, at, expected) in [
+        (0, rear_window, vec![bar, second, first]),
+        (1, rear_window, vec![bar, second, first]),
+        (1, bar_only, vec![bar, first, second]),
+        (2, bar_only, vec![first, second, bar]),
+    ] {
         let (mut panel, visible) = windows_and_bar();
         visible.set(true);
         for _ in 0..frames_before {
@@ -2088,6 +2092,31 @@ fn the_task_bar_returns_below_the_windows_when_the_canvas_grows() {
             assert_eq!(floating.last(), Some(&egui::Id::unique("Floating window")), "{short:?}: the window is in front");
         });
     }
+}
+
+/// A bar that comes back after the Home screen, which draws no canvas, goes below the floating windows too.
+#[test]
+fn the_task_bar_returns_below_the_windows_after_the_home_screen() {
+    let mut app = app();
+    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
+    let show = |app: &mut VectorcraftApp, ui: &mut Ui| {
+        canvas::show(app, ui);
+        egui::Area::new(egui::Id::unique("Floating window")).fixed_pos(egui::pos2(0.0, 0.0)).show(ui.ctx(), |ui| {
+            ui.allocate_exact_size(vec2(6.0, 6.0), egui::Sense::click());
+        });
+    };
+    driven(&mut app, CANVAS_ROOM, show, |rig| {
+        assert!(rig.target(BAR).is_some(), "the bar initially shows");
+        let home = crate::menus::home_key(&rig.app());
+        rig.app().ui.home = Some(home);
+        assert!(rig.target(BAR).is_none(), "the Home screen shows no bar");
+        rig.app().ui.home = None;
+        assert!(rig.target(BAR).is_some(), "the bar shows with the canvas");
+        let front = rig.fx.ctx().memory(|m| {
+            m.layer_ids().filter(|layer| layer.order == egui::Order::Middle && m.areas().visible_last_frame(layer)).last().map(|layer| layer.id)
+        });
+        assert_eq!(front, Some(egui::Id::unique("Floating window")), "the window is in front");
+    });
 }
 
 /// A bar brought to the front stays there while a container measures the canvas before each run that shows it: a

@@ -567,6 +567,10 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
             }
             members::show(app, ui, &offer, &members, &mut picked);
         });
+    // A bar that lost its room still runs its body while it fades out, at the size it had. The half point allows for the
+    // rounding of the bar's own rect.
+    let rect = shown.output.rect;
+    let layer = layer.filter(|_| area.is_positive() && rect.height() <= area.height() + 0.5);
     if let Some(layer) = layer {
         place_among_windows(ui.ctx(), layer, ui.layer_id(), appeared, pressed);
     }
@@ -580,7 +584,7 @@ fn shown_task_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasSpace, ap
             Picked::Swatches => show_swatches = true,
         }
     }
-    let (rect, hide) = (shown.output.rect, shown.output.hide);
+    let hide = shown.output.hide;
     if local != before {
         app.ui.task_bar_place.set(key, local);
     }
