@@ -467,8 +467,9 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// the effect reads ([`check_effect_types`]), a `color` the effect can draw ([`check_effect_color`])
 /// a Levels or Curves `channel` the effect has ([`check_effect_channel`]) and a Drop Shadow's or
 /// glow's `mode` that names a blend mode ([`check_effect_blend`]). A stored `_textureBasis`
-/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse, and a
-/// Transform effect's stored `moveMap` and `referenceMap` four finite coefficients.
+/// for Angled Strokes or Texturizer must have four finite coefficients and a finite inverse, a
+/// Transform effect's stored `moveMap` and `referenceMap` four finite coefficients, and a stored
+/// `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers.
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
 /// and an unknown effect is the command's to report.
@@ -500,6 +501,9 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
             ["moveMap", "referenceMap"].into_iter().find(|k| given.get(*k).is_some_and(|m| !vectorcraft_render::effects::valid_placement_map(m)))
     {
         return Err(bad(id, format!("`{key}` must be four finite coefficients [a, b, c, d]")));
+    }
+    if given.get("_scaled").is_some_and(|v| vectorcraft_render::effects::pixel::valid_scaled(effect, v) == Some(false)) {
+        return Err(bad(id, "`_scaled` must be an object of the effect's sizes as numbers"));
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -649,8 +653,8 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
 /// and a Gaussian Blur's `linear` is true or false. A Pathfinder effect's `precision` is a number and
 /// its `removeRedundantPoints` and `removeUnpainted` are true or false. A Glass, Texturizer or Rough
 /// Pastels `textureImage`, an SVG filter's `name` and `xml`, a Warp's `version`, the `style` of Crop
-/// Marks and an Extrude & Bevel's custom `bevelName` and `bevelProfile` have checks of their own;
-/// they aren't listed.
+/// Marks, Mosaic Tiles' and Patchwork's `_scaled` and an Extrude & Bevel's custom `bevelName` and
+/// `bevelProfile` have checks of their own; they aren't listed.
 pub(crate) fn undefaulted_type(effect: &str, key: &str) -> Option<Value> {
     use vectorcraft_render::effects;
     let number = || Some(Value::from(0.0));

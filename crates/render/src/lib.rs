@@ -57,7 +57,7 @@ pub use changed::{Changed, DrawnAround, Moved, changed, moved_rigidly, placed_ar
 pub use effects::stroke::width_outline;
 pub use fx::{PluginEffectObjects, casts_alone, pinned_appearance_for_geometry_edit, plugin_overlays};
 pub use images::{IMAGE_CACHE_MAX, image_cache_bytes, installed_memory, newly_undecodable, set_image_cache_budget};
-pub use live::expand_live;
+pub use live::{JoinedPieces, expand_live, joined_warp_pieces};
 pub use pattern::{render_pattern_swatch, render_pattern_swatch_words, strict_pattern_nesting_failures};
 pub use stacked::STACK_WORK_BUDGET;
 pub use vectorcraft_effects as effects;
@@ -274,7 +274,8 @@ pub struct Renderer {
     /// Set while the CMY and K passes are drawn again: kept rasters draw only at the current
     /// sampling phase, as in an exact frame, and the rasters made are stored as the frame's own.
     ink_retry: bool,
-    /// Set while a transparent Bitmap effect paints its paired ink passes.
+    /// Set while an effect that reads whole colors, such as a transparent Bitmap, paints its paired
+    /// ink passes.
     bitmap_ink_pass: bool,
     /// Type drawn with an anti-aliasing method other than Sharp, per object and ink (see
     /// [`Self::draw_type_edges`]).
@@ -419,6 +420,9 @@ pub struct Renderer {
     /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
     /// ([`Self::cross_linked_image`]).
     in_warp_piece: bool,
+    /// Drawing the pieces of a mesh-warped image that run past its outer edge, inside a layer their
+    /// outline clips ([`Self::draw_warp_pieces`]): each one's image is painted past its frame too.
+    in_warp_run: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
     inline_depth: u32,

@@ -134,7 +134,7 @@ pub use solids::{
 };
 pub use solids::{
     GRAPHIC_MAX_OFFSET, GRAPHIC_SCALE_RANGE, GRAPHICS_NOT_TAKEN, SymbolArt, appearance_graphic_symbols, exports_three_d, graphic_fitting_scale,
-    graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol,
+    graphic_frame_at, graphic_side_size, graphics_reshaped_after, rename_appearance_graphic_symbol, shown_graphic_symbols,
 };
 pub use solids::{
     MAP_ART, MAP_ART_NOT_TAKEN, MAP_INVISIBLE, MAP_SHADE, MAX_MAP_SURFACE, MAX_MAPS, MapSurface, SurfaceKind, SurfaceMap, map_surfaces_at,
@@ -147,7 +147,9 @@ pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, map_version, warp_point, warp_version};
-pub use warp_pieces::widened_warp_piece;
+pub use warp_pieces::{
+    Sides, collapsed_warp_piece, spread_warp_piece, warp_piece_images, warp_pieces_edge_over, warp_pieces_outline, widened_warp_piece,
+};
 
 mod catalog;
 mod geometry;

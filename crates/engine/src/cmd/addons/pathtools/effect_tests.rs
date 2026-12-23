@@ -111,6 +111,13 @@ fn picking_a_reference_point_drops_the_map_of_a_placement() {
     s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"reference": 8, "referenceMap": map}})).unwrap();
     let params = node(&s, id).appearance.effects[0].params.clone();
     assert_eq!((params["reference"].as_u64(), params.get("referenceMap")), (Some(8), None), "another point");
+    // Numbers past 8 are point 8 too, so an edit from one to another keeps the map.
+    s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"referenceMap": map}})).unwrap();
+    for (reference, kept) in [(9, true), (12, true), (8, true), (7, false)] {
+        s.execute("effect.setParams", &json!({"index": 0, "item": null, "params": {"reference": reference}})).unwrap();
+        let params = node(&s, id).appearance.effects[0].params.clone();
+        assert_eq!((params["reference"].as_u64(), params.get("referenceMap")), (Some(reference), kept.then_some(&map)), "point {reference}");
+    }
 }
 
 /// The look of an object placed at an angle, copied to another object or kept as a graphic style,

@@ -12,8 +12,10 @@ use vectorcraft_doc::{
 
 use super::*;
 
+mod v14;
+
 fn opts() -> AiEditingOptions {
-    AiEditingOptions { title: "Sample".into(), created: Some(0) }
+    AiEditingOptions { title: "Sample".into(), created: Some(0), ..Default::default() }
 }
 
 /// The program written from `doc`, as text with its CR LF line ends read as LF.
@@ -1387,7 +1389,7 @@ fn brushed_strokes_are_written_as_their_brush_art() {
 fn type_is_written_as_create_outlines_makes_it() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
-    // A pattern fill: type the text document can't hold.
+    // The document has no pattern `Dots`, so no art style can hold the fill.
     let pattern = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
     let style = vectorcraft_doc::CharStyle { size: 18.0, fill: pattern, underline: true, ..vectorcraft_doc::CharStyle::default() };
     let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(10.0, 70.0), "Under", style);
@@ -5618,6 +5620,64 @@ fn an_image_mask_in_an_opacity_mask_is_on_hidden_lines() {
     assert!(text.contains("XI\n<4 bytes>%_%%EndData\n%_XH\n%_%AI5_EndRaster\n%_F\n"), "{text}");
 }
 
+/// The images in `art` and under it.
+fn images_under(art: &Node) -> Vec<Node> {
+    let mut found = vec![];
+    art.walk(&mut |n| {
+        if matches!(n.kind, NodeKind::Image(_)) {
+            found.push(n.clone());
+        }
+    });
+    found
+}
+
+/// An image colorized with a spot ink or Registration in an opacity mask's art, or in a pattern's
+/// tile, reads back with its ink and the tones it had, so the mask shows and hides what it did.
+#[test]
+fn an_ink_image_in_an_opacity_mask_or_a_tile_keeps_its_ink_and_tones() {
+    // GUARDS: on `%_` lines the image lost its ink, and its tints were read as gray levels, inverted.
+    let red = Color::rgb(0.8, 0.0, 0.2);
+    let registration = vectorcraft_color::swatch::REGISTRATION;
+    for (ink, paint) in [("Red Ink", linked("Red Ink", red, 1.0)), (registration, linked(registration, Color::cmyk(1.0, 1.0, 1.0, 1.0), 1.0))] {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        doc.swatches.push(Swatch { name: "Red Ink".into(), paint: solid(red), global: true, spot: true });
+        let board = colorized_image(&mut doc, &lines_pixels(), 10, paint.clone(), false);
+        let masked = masked_square(&mut doc, board);
+        doc.insert(Some(layer), usize::MAX, masked).unwrap();
+        let art = colorized_image(&mut doc, &lines_pixels(), 10, paint, false);
+        let mut pattern = vectorcraft_doc::PatternDef::new("Pic", vec![Arc::new(art)]);
+        pattern.tile = Rect::new(0.0, 0.0, 120.0, 40.0);
+        doc.patterns.push(pattern);
+        let filled = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(0.0, 60.0, 200.0, 100.0)),
+            Appearance::basic(Paint::Pattern { pattern: "Pic".into(), xf: Affine::IDENTITY }, Paint::None, 0.0),
+        );
+        doc.insert(Some(layer), usize::MAX, filled).unwrap();
+        assert!(program_shown(&doc).contains("%_%AI5_BeginRaster\n"), "{ink}: the images are on `%_` lines");
+
+        let back = read_back(&doc);
+        let mask = mask_art_in(&back.layers[0]).expect("the opacity mask");
+        let tile = back.pattern("Pic").expect("the pattern is defined");
+        for (place, found) in [("mask", images_under(&mask)), ("tile", tile.art.iter().flat_map(|n| images_under(n)).collect())] {
+            let [n] = found.as_slice() else { panic!("{ink}, {place}: {found:#?}") };
+            let NodeKind::Image(im) = &n.kind else { panic!("{ink}, {place}: {:?}", n.kind) };
+            let colorize = n.extras().colorize.as_deref();
+            assert!(matches!(colorize, Some(Paint::Solid { swatch: Some(s), .. }) if s == ink), "{ink}, {place}: {colorize:?}");
+            let pixels: Vec<u8> = back.images[&im.key].rgba().unwrap().2.chunks(4).map(|p| p[0]).collect();
+            assert_eq!(pixels, LINES, "{ink}, {place}");
+        }
+        // The square shows through the board's white fields more than through its dark ones.
+        let (saved, read) = (vectorcraft_testkit::raster::render_artboard(&doc), vectorcraft_testkit::raster::render_artboard(&back));
+        let (dark, white) = ((15, 15), (25, 15));
+        assert_ne!(saved.pixel(dark.0, dark.1), saved.pixel(white.0, white.1), "{ink}: the mask shows no tones");
+        for (x, y) in [dark, white] {
+            assert_eq!(read.pixel(x, y), saved.pixel(x, y), "{ink}: at {x}, {y}");
+        }
+    }
+}
+
 /// An image in an opacity mask's art inside a pattern's tile is hidden once: its samples end
 /// `%_%%EndData`.
 #[test]
@@ -6602,6 +6662,249 @@ fn type_written_as_outlines_leaves_no_style_for_its_colors() {
     let text = program(&doc);
     assert!(!text.contains("%AI11_BeginTextDocument"), "the thread was written as type");
     assert!(!text.contains("/SimpleStyle"), "{text}");
+}
+
+/// Pattern `name`, placed by `xf` in the space of what it paints.
+fn patterned(name: &str, xf: Affine) -> Paint {
+    Paint::Pattern { pattern: name.into(), xf }
+}
+
+/// A letter of type with its fill's and stroke's pattern and the matrix that places it in the
+/// document, `None` for other paint.
+type PatternedLetter = (char, [Option<(String, Affine)>; 2]);
+
+/// The letters of `doc`'s type, in order.
+fn patterned_letters(doc: &Document) -> Vec<PatternedLetter> {
+    let mut all = vec![];
+    paths(&doc.layers, &mut all);
+    let mut out = vec![];
+    for n in &all {
+        let NodeKind::Text(t) = &n.kind else { continue };
+        let placed = |p: &Paint| match p {
+            Paint::Pattern { pattern, xf } => Some((pattern.clone(), t.xf * *xf)),
+            _ => None,
+        };
+        for r in &t.runs {
+            let paints = [placed(&r.style.fill), placed(&r.style.stroke)];
+            out.extend(r.text.chars().filter(|c| c.is_alphabetic()).map(|c| (c, paints.clone())));
+        }
+    }
+    out
+}
+
+/// `got`'s type has the letters `want`'s has, each with the same patterns placed within a hundredth
+/// of a point of where `want` places them.
+fn assert_same_patterns(got: &Document, want: &Document) {
+    let (got, want) = (patterned_letters(got), patterned_letters(want));
+    let letters = |l: &[PatternedLetter]| l.iter().map(|(c, _)| *c).collect::<String>();
+    assert_eq!(letters(&got), letters(&want));
+    for ((c, got), (_, want)) in got.iter().zip(&want) {
+        for (got, want) in got.iter().zip(want) {
+            match (got, want) {
+                (None, None) => {}
+                (Some((a, at)), Some((b, to))) => {
+                    assert_eq!(a, b, "{c}");
+                    let apart = at.as_coeffs().iter().zip(to.as_coeffs()).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+                    assert!(apart < 0.01, "{c}: {at:?} for {to:?}");
+                }
+                _ => panic!("{c}: {got:?} for {want:?}"),
+            }
+        }
+    }
+}
+
+/// Point type painted with the pattern `Dots`: a run filled with it, a run filled with it turned and
+/// stroked with it, and a run in black; and, filled with it, point type turned and scaled, and area
+/// type and type on a path that are moved and scaled.
+fn patterned_type() -> Document {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject, TextRun};
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let turned = Affine::translate((3.0, 7.0)) * Affine::rotate(30f64.to_radians()) * Affine::scale(0.5);
+    let filled = CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(24.0, Color::BLACK) };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", style(24.0, Color::BLACK));
+    t.runs = vec![
+        TextRun::new("DOTS ", filled.clone()),
+        TextRun::new(
+            "TURNED ",
+            CharStyle { fill: patterned("Dots", turned), stroke: patterned("Dots", Affine::IDENTITY), stroke_width: 1.0, ..filled.clone() },
+        ),
+        TextRun::new("PLAIN", style(24.0, Color::BLACK)),
+    ];
+    let mut moved = TextObject::point(Point::ZERO, "Moved", filled.clone());
+    moved.xf = Affine::translate((150.0, 150.0)) * Affine::rotate(-std::f64::consts::FRAC_PI_6) * Affine::scale(2.0);
+    let mut area = TextObject::point(Point::ZERO, "Area", filled.clone());
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 30.0)) };
+    area.xf = Affine::translate((13.0, 107.0)) * Affine::scale(2.0);
+    let mut on_path = TextObject::point(Point::ZERO, "Path", filled);
+    on_path.kind = TextKind::OnPath { path: shapes::line(Point::new(0.0, 0.0), Point::new(80.0, 10.0)), start: 0.0, end: None };
+    on_path.xf = Affine::translate((160.0, 60.0)) * Affine::scale(1.5);
+    for t in [t, moved, area, on_path] {
+        let n = text_node(&mut doc, t);
+        put(&mut doc, n);
+    }
+    doc
+}
+
+/// Type filled and stroked with a pattern is written as type and reads back with the pattern where
+/// it was in the document, turned and scaled type too, with no warning: key 5 of a run's paint names
+/// an art style of one paint that holds the pattern, one style for each placement.
+#[test]
+fn type_painted_with_a_pattern_reads_back_with_the_pattern_in_place() {
+    let doc = patterned_type();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 4);
+    // `Dots` as the first object places it, turned there, and as each of the others places it.
+    assert_eq!(text.matches("/SimpleStyle").count(), 5, "{text}");
+    let letters = patterned_letters(&doc);
+    assert_eq!(letters.iter().filter(|(_, [fill, _])| fill.is_some()).count(), "DOTSTURNEDMovedAreaPath".len());
+    assert_eq!(letters.iter().filter(|(_, [_, stroke])| stroke.is_some()).count(), "TURNED".len());
+    assert_same_patterns(&read_back(&doc), &doc);
+}
+
+/// On a large canvas, whose art is written at a tenth of its size, type keeps its patterns where
+/// they were.
+#[test]
+fn type_painted_with_a_pattern_on_a_large_canvas_keeps_the_pattern_in_place() {
+    let doc = on_large_canvas(patterned_type());
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert_same_patterns(&read_back(&doc), &doc);
+}
+
+/// Threaded area type painted with a pattern keeps the pattern where each frame has it: the frames'
+/// matrices differ, so the same placement in their own spaces is two places in the document.
+#[test]
+fn threaded_type_painted_with_a_pattern_keeps_each_frames_placement() {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let filled = CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(12.0, Color::BLACK) };
+    let mut frame = |text: &str, at: (f64, f64)| {
+        let mut t = TextObject::point(Point::ZERO, text, filled.clone());
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+        t.xf = Affine::translate(at);
+        text_node(&mut doc, t)
+    };
+    let (first, second) = (frame("First\n", (20.0, 60.0)), frame("Second", (163.0, 67.0)));
+    doc.text_threads.push(vec![first.id, second.id]);
+    put(&mut doc, first);
+    put(&mut doc, second);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert_eq!(program(&doc).matches("/SimpleStyle").count(), 2);
+    assert_same_patterns(&read_back(&doc), &doc);
+}
+
+/// Threaded type with one frame whose pattern can't be written as a pattern is written as the
+/// outlines of all its frames.
+#[test]
+fn threaded_type_with_a_pattern_the_data_cant_hold_in_one_frame_is_all_outlines() {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = named_patterns(&["Dots", "Bricks"], vec![]);
+    for def in doc.patterns.iter_mut().filter(|p| p.name == "Bricks") {
+        def.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    }
+    let mut frame = |text: &str, pattern: &str, x: f64| {
+        let filled = CharStyle { fill: patterned(pattern, Affine::IDENTITY), ..style(12.0, Color::BLACK) };
+        let mut t = TextObject::point(Point::ZERO, text, filled);
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+        t.xf = Affine::translate((x, 60.0));
+        text_node(&mut doc, t)
+    };
+    let (first, second) = (frame("First\n", "Dots", 20.0), frame("Second", "Bricks", 160.0));
+    doc.text_threads.push(vec![first.id, second.id]);
+    put(&mut doc, first);
+    put(&mut doc, second);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert!(!text.contains("/AI11Text :"), "{text}");
+    assert!(!text.contains("/SimpleStyle"), "{text}");
+}
+
+/// Type painted with a pattern whose name is written cut to 31 bytes reads back painted with the
+/// pattern under that name, which the document defines.
+#[test]
+fn type_painted_with_a_long_named_pattern_reads_back_under_its_cut_name() {
+    let name = "ian_symbols_648e0e624a074074cd57a71a629a9338";
+    let mut doc = named_patterns(&[name], vec![]);
+    let filled = vectorcraft_doc::CharStyle { fill: patterned(name, Affine::IDENTITY), ..style(24.0, Color::BLACK) };
+    let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", filled);
+    let n = text_node(&mut doc, t);
+    put(&mut doc, n);
+    let back = read_back(&doc);
+    let cut = &name[..writer::MAX_NAME];
+    let names: Vec<String> = patterned_letters(&back).into_iter().filter_map(|(_, [fill, _])| fill).map(|(name, _)| name).collect();
+    assert_eq!(names, [cut; 4]);
+    assert!(back.pattern(cut).is_some_and(|p| !p.art.is_empty()));
+}
+
+/// Type painted with a pattern that can't be written as a pattern (its tiles in rows like bricks),
+/// and patterned type in an envelope's contents, is written as its outlines and leaves no style for
+/// its pattern behind.
+#[test]
+fn patterned_type_the_data_cant_hold_is_written_as_its_outlines() {
+    let filled = vectorcraft_doc::CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(24.0, Color::BLACK) };
+    let label = |doc: &mut Document| {
+        let t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", filled.clone());
+        text_node(doc, t)
+    };
+    let mut bricks = named_patterns(&["Dots"], vec![]);
+    for def in bricks.patterns.iter_mut() {
+        def.tile_type = vectorcraft_doc::TileType::BrickByRow { offset: 0.5 };
+    }
+    let n = label(&mut bricks);
+    put(&mut bricks, n);
+
+    let mut in_envelope = named_patterns(&["Dots"], vec![]);
+    let (_, kind) = live_envelope_kinds().remove(0);
+    let mut envelope = envelope_node(&mut in_envelope, kind, 50.0, false, vectorcraft_doc::live::EnvelopeOptions::NEW);
+    let t = label(&mut in_envelope);
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    content.push(Arc::new(t));
+    put(&mut in_envelope, envelope);
+
+    for (what, doc, warning) in [("bricks", bricks, writer::TYPE), ("an envelope", in_envelope, writer::ENVELOPES)] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == warning), "{what}: {:?}", out.warnings);
+        let text = program(&doc);
+        assert!(!text.contains("/AI11Text :"), "{what}: {text}");
+        assert!(!text.contains("/SimpleStyle"), "{what}: {text}");
+    }
+}
+
+/// Patterned type in a symbol's art is written as its outlines in the symbol's definition, with a
+/// warning. An instance of a symbol with pattern paint is written as its art, and the type of that
+/// art is type with the pattern where the instance shows it.
+#[test]
+fn patterned_type_in_a_symbols_art_is_outlined_in_its_definition() {
+    let filled = vectorcraft_doc::CharStyle { fill: patterned("Dots", Affine::IDENTITY), ..style(24.0, Color::BLACK) };
+    let mut doc = named_patterns(&["Dots"], vec![]);
+    let mut shown = doc.clone();
+    let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Dots", filled);
+    let place = Affine::translate((23.0, 27.0));
+    let art = text_node(&mut doc, label.clone());
+    doc.symbols.push(Symbol { dynamic: false, name: "Tag".into(), art: Arc::new(art) });
+    let one = instance(&mut doc, "Tag", place);
+    put(&mut doc, one);
+    let mut label = label;
+    label.transform(place);
+    let label = text_node(&mut shown, label);
+    put(&mut shown, label);
+
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    let back = read_back(&doc);
+    assert_eq!(back.symbols.len(), 1);
+    let mut definition = vec![];
+    paths(&[back.symbols[0].art.clone()], &mut definition);
+    assert!(!definition.is_empty());
+    assert!(!definition.iter().any(|n| matches!(n.kind, NodeKind::Text(_))), "{definition:?}");
+    assert_same_patterns(&back, &shown);
 }
 
 /// The text document holds no type path paint: area type whose type path has a fill is written
@@ -10288,8 +10591,8 @@ fn a_masks_art_with_an_effect_no_style_holds_is_written_as_it_draws() {
 
 /// On a large canvas no art style of an object is written (the reader scales the styles of a large
 /// canvas): objects with effects are written as their vector art with their geometry effects
-/// applied, with a warning. Type's colors keep their swatch links there: their styles hold no
-/// lengths.
+/// applied, with a warning. Type's colors keep their swatch links there: the styles of swatch links
+/// hold no lengths.
 #[test]
 fn a_large_canvas_writes_only_the_art_styles_of_type_colors() {
     let mut doc = Document::new(20000.0, 100.0);
@@ -11489,6 +11792,7 @@ fn an_image_on_hidden_lines_does_not_come_in_beside_its_look() {
     let art = back.layers[0].children().unwrap();
     assert_eq!(art.len(), 1, "{:#?}", lines(&back));
     assert!(matches!(art[0].kind, NodeKind::Group { .. }), "the drawn look: {:?}", art[0].kind);
+    assert!(!images_under(&art[0]).is_empty(), "the look keeps the photo's bent pieces: {:#?}", lines(&back));
     assert_eq!(art[0].name.as_deref(), Some("Photo"));
 }
 
@@ -11586,6 +11890,66 @@ fn the_pieces_of_an_opaque_warped_image_read_back_without_seams() {
             }
         }
         assert_eq!(light, vec![], "masked {masked}");
+    }
+}
+
+/// The pieces of an opaque warped image that follow each other are written in one clipping group cut
+/// by the image's outline. A piece whose clipping path was reshaped is written between two of them,
+/// and the pieces of an image whose pixels are small beside their reach are written each on its own.
+#[test]
+fn the_pieces_of_an_opaque_warped_image_are_cut_by_its_outline_as_one() {
+    // GUARDS: each piece written on its own added its share of a pixel on the image's outer edge, and
+    // the pieces after a hidden one, in a locked image, read back in a hidden and locked group.
+    for (scale, reshaped, members) in [(2.0, true, vec![14, 2, 19]), (0.2, false, vec![2; 32])] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let im = ImageObject { xf: Affine::new([scale, 0.0, 0.0, scale, 20.0, 10.0]), ..(**im).clone() };
+            let mut warped = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 4, false, false);
+            warped.locked = true;
+            if reshaped {
+                let piece = Arc::make_mut(&mut warped.children_mut().unwrap()[13]);
+                piece.visible = false;
+                let path = Arc::make_mut(&mut piece.children_mut().unwrap()[0]).path_data_mut().unwrap();
+                let mut corners: Vec<_> = path.subpaths[0].anchors.iter().map(|a| a.p).collect();
+                corners.push(corners[2].midpoint(corners[0]));
+                *path = PathData::single(craft_geom::SubPath::polyline(&corners, true));
+            }
+            warped
+        });
+        let back = read_back(&doc);
+        let group = &back.layers[0].children().unwrap()[0];
+        let parts: Vec<usize> = group.children().unwrap().iter().map(|c| c.children().map_or(0, Vec::len)).collect();
+        assert_eq!(parts, members, "scale {scale}");
+        assert!(group.children().unwrap().iter().all(|c| c.clips()), "scale {scale}");
+        let hidden: Vec<usize> = group.children().unwrap().iter().enumerate().filter(|(_, c)| !c.visible).map(|(i, _)| i).collect();
+        assert_eq!(hidden, if reshaped { vec![1] } else { vec![] }, "scale {scale}");
+        assert!(group.locked && group.children().unwrap().iter().all(|c| !c.locked), "scale {scale}");
+    }
+}
+
+/// Where the clipping group around the pieces of an opaque warped image would put their clipping
+/// paths too deep for the document that reads them, the pieces are written without it.
+#[test]
+fn the_pieces_of_a_deep_warped_image_keep_their_clipping_paths() {
+    // GUARDS: with one more group around them, the pieces read back without their clipping paths.
+    // Inside 28 groups on a layer, the clipping paths of the pieces are as deep as they may be.
+    for (around, members) in [(27, 33), (28, 32)] {
+        let doc = photo_doc(|d| {
+            let photo = speckled_photo(d);
+            let NodeKind::Image(im) = &photo.kind else { panic!("not an image") };
+            let warped = vectorcraft_doc::live::mesh_warp_image(&photo, im, &|p| p, 4, false, false);
+            (0..around).fold(warped, |n, _| Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(n)], clip: false }))
+        });
+        let back = read_back(&doc);
+        let mut group = &back.layers[0];
+        while let Some([only]) = group.children().map(Vec::as_slice) {
+            group = only;
+        }
+        let parts = group.children().unwrap();
+        assert_eq!(parts.len(), members, "inside {around} groups");
+        let pieces = parts.iter().filter(|c| c.clips() && c.children().is_some_and(|c| c.len() == 2)).count();
+        assert_eq!(pieces, 32, "inside {around} groups");
     }
 }
 

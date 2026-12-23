@@ -552,8 +552,7 @@ impl<'a, T> Held<'a, T> {
 }
 
 /// Prefer the original name, then only canonical numbered variants from `unique_name`, which
-/// start with `stem`.
-/// Another incoming name is never stolen.
+/// start with `stem`. Another incoming name is never stolen.
 fn matching_name<T>(base: &str, stem: &str, held: &Held<'_, T>, same: impl Fn(&T) -> bool) -> Option<String> {
     if held.definitions.get(base).is_some_and(&same) {
         return Some(base.to_string());
@@ -2558,9 +2557,9 @@ mod naming_tests {
             }
             (d, art)
         };
-        type File<'a> = &'a dyn Fn(u8) -> (Document, Vec<Node>);
-        let files: [(&str, File<'_>); 2] = [("designs", &designs), ("images", &images)];
-        for (kind, file) in files {
+        type SourceFile<'a> = &'a dyn Fn(u8) -> (Document, Vec<Node>);
+        let sources: [(&str, SourceFile<'_>); 2] = [("designs", &designs), ("images", &images)];
+        for (kind, file) in sources {
             let mut target = Document::new(10.0, 10.0);
             // The look of the file, the looks placed so far, and the number that a clashing `Star`, and
             // any other clashing name, gets.

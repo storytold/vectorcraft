@@ -3688,6 +3688,55 @@ fn expanding_an_envelope_brings_in_the_image_of_a_document_placed_in_the_placed_
     }
 }
 
+/// Convert to Symbol Set on a Repeater of an envelope around a Repeat and a placed document brings
+/// in the symbol that the document's art shows. The new symbol takes another name than that one.
+#[test]
+fn a_symbol_set_of_an_envelope_brings_in_the_resources_of_a_placed_document() {
+    use vectorcraft_doc::{OpacityMask, Symbol};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-envelope-symbol-set");
+    let src = dir.file("masked.vectorcraft");
+    let mut d = Document::new(100.0, 50.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Star".into(), art: Arc::new(rect(900, 0.0, 100.0, look([255; 3]))) });
+    let star = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Star".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut mask = OpacityMask::new(star, true);
+    mask.linked = false;
+    let mut masked = rect(902, 0.0, 100.0, look(BLUE));
+    masked.extras_mut().mask = Some(Box::new(mask));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, masked).unwrap();
+    d.raise_next_id(1000);
+    write(&src, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    let id = |v: Value| v["id"].as_u64().unwrap();
+    let placed = place(&mut s, &src);
+    let tile = id(s.execute("shape.rectangle", &json!({"x": 160, "y": 135, "width": 5, "height": 5})).unwrap());
+    let grid = json!({"ids": [tile], "rows": 1, "cols": 3, "hSpacing": 2, "vSpacing": 2});
+    let repeat = id(s.execute("object.repeat.grid", &grid).unwrap());
+    s.execute("select.set", &json!({"ids": [placed.0, repeat]})).unwrap();
+    let envelope = id(s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap());
+    // The mask stays as it is on the bent art.
+    s.execute("object.envelope.options", &json!({"distortAppearance": false})).unwrap();
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(NodeId(envelope)).unwrap().name = Some("Star".into());
+    let around = id(s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 200, "height": 100})).unwrap());
+    let options = json!({"ids": [envelope, around], "boundary": around, "clipped": false});
+    s.execute("object.repeater.make", &options).unwrap();
+    s.execute("object.repeater.toSymbolSet", &json!({})).unwrap();
+
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["Star", "Star 2"]);
+    let (mut files, mut masks) = (0, vec![]);
+    vectorcraft_doc::swatches::walk_with_masks(&doc.symbols[1].art, &mut |n| match &n.kind {
+        NodeKind::PlacedDocument(_) => files += 1,
+        NodeKind::SymbolInstance { symbol, .. } => masks.push(symbol.clone()),
+        _ => {}
+    });
+    assert_eq!(files, 0, "the new symbol holds the art of the file");
+    assert_eq!(masks, ["Star"], "the mask shows the symbol of the file");
+}
+
 /// Placing a file without Link, Break Link and Expand Envelope bring in the design that a graph of
 /// the file draws its columns with, under a free name where the document has another of that name,
 /// as one undo step. New data draws the columns with it again. A save for a version before placed
@@ -4521,7 +4570,9 @@ fn expanded_symbol_art_keeps_the_opacity_of_its_pieces_in_a_saved_file() {
 fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
     let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Folder::new("placed-expanded-transform");
-    let (random, long) = (json!({"moveH": 80, "scaleH": 150, "random": true}), json!({"moveH": 1.0e7}));
+    // Placing takes only the art that draws on the artboard. With a copy, the object stays there and
+    // the copy takes the long move.
+    let (random, long) = (json!({"moveH": 80, "scaleH": 150, "random": true}), json!({"moveH": 1.0e7, "copies": 1}));
     for (i, params) in [random, long].into_iter().enumerate() {
         for (angle, scale) in [(30.0_f64, 200), (90.0, 200)] {
             let mut d = Document::new(100.0, 50.0);
@@ -4543,10 +4594,12 @@ fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
             assert!(!doc.has_placed());
             let mut effects = vec![];
             doc.walk(|n| effects.extend(n.appearance.effects.iter().map(|e| e.params.clone())));
-            let [e] = effects.as_slice() else { panic!("one effect stays: {effects:?}") };
+            let [e] = effects.as_slice() else { panic!("{params}, turned by {angle}: one effect stays: {effects:?}") };
             for hidden in ["moveMap", "scaleSharesSwapped"] {
                 assert!(e.get(hidden).is_none(), "turned by {angle}: {e} has {hidden}");
             }
+            // The scale of the random effect has a reference point, which the bounds of turned art miss.
+            assert_eq!(e.get("referenceMap").is_some(), i == 0 && angle == 30.0, "turned by {angle}: {e}");
             let (h, v) = (e["moveH"].as_f64().unwrap().abs(), e["moveV"].as_f64().unwrap().abs());
             let (sin, cos) = angle.to_radians().sin_cos();
             let across = (h * sin - v * cos).abs();

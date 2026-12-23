@@ -2,13 +2,19 @@
 //! neighbors: a partly transparent image keeps its own alpha where they do.
 
 use crate::*;
-use craft_geom::Point;
+use craft_geom::{PathData, Point, SubPath};
+use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::live::mesh_warp_image;
-use vectorcraft_doc::{ImageBlob, ImageObject, Node, NodeKind};
+use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
 /// A 4 × 4 px red PNG, every pixel `alpha` opaque.
 fn png(alpha: u8) -> Vec<u8> {
-    let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, alpha]));
+    png_of(4, [255, 0, 0, alpha])
+}
+
+/// A square PNG of `side` pixels of color `rgba`.
+fn png_of(side: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(side, side, image::Rgba(rgba));
     let mut out = vec![];
     {
         let __dyn: image::DynamicImage = img.into();
@@ -152,6 +158,49 @@ fn no_seams_show_between_the_warp_pieces_at_a_pixel_a_point_or_less() {
     }
 }
 
+/// No seams show beside a piece that is drawn on its own, beside pieces the warp squeezed to a line,
+/// or when an object of the group blends with the art below it.
+#[test]
+fn no_seams_show_where_the_warp_pieces_are_drawn_apart() {
+    let same = |p: Point| p;
+    let squeezed = |p: Point| Point::new(p.x, 50.0 + (p.y - 50.0) * (90.0 - p.x) / 80.0);
+    for masked in [false, true] {
+        let another_look = warped(&same, masked, false, |g| Arc::make_mut(&mut g.children_mut().unwrap()[13]).opacity = 0.99);
+        let blending = warped(&same, masked, false, |g| {
+            let paint = Appearance::basic(Paint::solid(Color::rgb(0.0, 1.0, 0.0)), Paint::None, 0.0);
+            let mut n = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), paint);
+            n.blend = vectorcraft_color::BlendMode::Multiply;
+            g.children_mut().unwrap().push(Arc::new(n));
+        });
+        // A piece whose triangle got a fourth corner on one of its sides.
+        let reshaped = warped(&same, masked, false, |g| {
+            let piece = Arc::make_mut(&mut g.children_mut().unwrap()[13]);
+            let corners = |shape: &mut Arc<Node>| {
+                let path = Arc::make_mut(shape).path_data_mut().unwrap();
+                let mut corners: Vec<Point> = path.subpaths[0].anchors.iter().map(|a| a.p).collect();
+                corners.push(corners[2].midpoint(corners[0]));
+                *path = PathData::single(SubPath::polyline(&corners, true));
+            };
+            if masked {
+                corners(&mut piece.extras_mut().mask.as_deref_mut().unwrap().art);
+            } else {
+                corners(&mut piece.children_mut().unwrap()[0]);
+            }
+        });
+        let collapsed = warped(&squeezed, masked, false, |_| {});
+        let whole = Rect::new(10.0, 10.0, 90.0, 90.0);
+        let left = Rect::new(10.0, 32.0, 50.0, 68.0);
+        let cases = [("look", &another_look, whole), ("shape", &reshaped, whole), ("blend", &blending, whole), ("line", &collapsed, left)];
+        for (what, d, area) in cases {
+            for view in [(1.0, 0.0, 0.5), (1.0, 0.4, 0.0), (0.5, 0.7, 0.3)] {
+                let (off, looked) = uneven_at(d, view, area, 128);
+                assert_eq!(off, vec![], "{what}, masked {masked}, view {view:?}");
+                assert!(looked >= 100, "{what}, masked {masked}, view {view:?}: {looked} pixels");
+            }
+        }
+    }
+}
+
 /// The canvas draws an envelope around an opaque image without seams before Object › Expand cuts it.
 #[test]
 fn no_seams_show_in_an_image_a_live_envelope_bends() {
@@ -188,18 +237,142 @@ fn no_seams_show_in_an_image_a_live_envelope_bends() {
 /// The pieces reach into each other and not past the image's own edges.
 #[test]
 fn the_warp_pieces_do_not_widen_the_image() {
+    // GUARDS: with the clip of one piece larger than the image, the pieces beside it showed past the
+    // image's edges.
     let same = |p: Point| p;
-    for masked in [false, true] {
-        let d = warped(&same, masked, false, |_| {});
+    for (masked, large_clip) in [(false, false), (true, false), (false, true), (true, true)] {
+        let d = warped(&same, masked, false, |g| {
+            if !large_clip {
+                return;
+            }
+            // The first piece, so the others are drawn over it.
+            let piece = Arc::make_mut(&mut g.children_mut().unwrap()[0]);
+            let widen = |clip: &mut Arc<Node>| {
+                *Arc::make_mut(clip).path_data_mut().unwrap() = craft_geom::shapes::rectangle(Rect::new(-50.0, -50.0, 150.0, 150.0));
+            };
+            if masked {
+                widen(&mut piece.extras_mut().mask.as_deref_mut().unwrap().art);
+            } else {
+                widen(&mut piece.children_mut().unwrap()[0]);
+            }
+        });
+        let case = format!("masked {masked}, large clip {large_clip}");
         // The image covers (2.5, 2.5) to (22.5, 22.5).
         let r = Renderer::new().render(&d, 25, 25, Affine::scale(0.25), &RenderOptions { background: None, ..Default::default() });
         for i in 0..25 {
             for (x, y) in [(1, i), (23, i), (i, 1), (i, 23)] {
-                assert_eq!(r.pixel(x, y)[3], 0, "masked {masked}: ({x}, {y})");
+                assert_eq!(r.pixel(x, y)[3], 0, "{case}: ({x}, {y})");
             }
         }
-        assert!(r.pixel(12, 12)[3] > 120, "masked {masked}: the image draws");
+        assert!(r.pixel(12, 12)[3] > 120, "{case}: the image draws");
     }
+}
+
+/// The outer edge of a steeply bent image is as heavy as that of a path of its outline, also in
+/// the pixels where several pieces meet on it.
+#[test]
+fn the_outer_edge_of_a_bent_image_is_drawn_once() {
+    // GUARDS: each widened piece that reached a pixel on the edge added its own share of it, so a
+    // pixel the image covers by a fifth was drawn half covered.
+    let bend = |p: Point| Point::new(p.x, p.y - 40.0 * (1.0 - ((p.x - 50.0) / 40.0).powi(2)));
+    for masked in [false, true] {
+        let image = warped(&bend, masked, false, |_| {});
+        let pieces = image.layers[0].children().unwrap()[0].children().unwrap().to_vec();
+        let shape = PathData::from_bezpath(&crate::live::WarpImages::new(pieces).outlines[0]);
+        let mut path = Document::new(100.0, 100.0);
+        let mut n = Node::path(path.alloc_id(), shape, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
+        n.opacity = 128.0 / 255.0;
+        path.insert(Some(path.layers[0].id), 0, n).unwrap();
+        // The last view is around a corner of the cells on the image's top edge.
+        for (scale, angle, middle) in [(0.9, 0.0, (50.0, 30.0)), (0.6, 0.5, (50.0, 30.0)), (0.3, 0.0, (50.0, 30.0)), (4.0, 0.0, (30.0, -20.0))] {
+            let view = Affine::translate((60.3, 60.4)) * Affine::rotate(angle) * Affine::scale(scale) * Affine::translate((-middle.0, -middle.1));
+            let draw = |d: &Document| Renderer::new().render(d, 120, 120, view, &RenderOptions { background: None, ..Default::default() });
+            let (got, want) = (draw(&image), draw(&path));
+            let (mut off, mut edge) = (vec![], 0);
+            for (x, y) in (0..120).flat_map(|y| (0..120).map(move |x| (x, y))) {
+                let (a, b) = (got.pixel(x, y)[3], want.pixel(x, y)[3]);
+                edge += usize::from(b > 0 && b < 124);
+                if a.abs_diff(b) > 12 && off.len() < 8 {
+                    off.push((x, y, a, b));
+                }
+            }
+            assert_eq!(off, vec![], "masked {masked}, scale {scale}, angle {angle}");
+            assert!(edge > 40, "masked {masked}, scale {scale}: {edge} pixels on the edge");
+        }
+    }
+}
+
+/// A small image that touches the edge of a larger one in the same knockout group keeps its pixels
+/// where the larger one's pieces reach past their triangles.
+#[test]
+fn a_bent_image_does_not_paint_into_an_image_beside_it() {
+    // GUARDS: one outline clipped all the images of the group, so the red pieces, drawn after the
+    // green image and more than a pixel past their edge, covered the green pixels beside them.
+    let same = |p: Point| p;
+    for masked in [false, true] {
+        let mut d = warped(&same, masked, false, |g| {
+            let xf = Affine::translate((4.0, 33.0)) * Affine::scale_non_uniform(1.5, 1.0);
+            let im = ImageObject { key: "green".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
+            let n = Node::new(NodeId(900), NodeKind::Image(Box::new(im.clone())));
+            let green = mesh_warp_image(&n, &im, &same, 1, false, masked).children().unwrap().to_vec();
+            g.children_mut().unwrap().splice(0..0, green);
+        });
+        d.images.insert("green".into(), ImageBlob::png(png_of(4, [0, 255, 0, 255])));
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &RenderOptions { background: None, ..Default::default() });
+        // The green image covers (4, 33) to (10, 37). The red one starts at x = 10, and its stored
+        // pieces reach half a point past that.
+        for (x, y) in [(6, 35), (8, 34), (8, 35)] {
+            assert_eq!(r.pixel(x, y), [0, 255, 0, 255], "masked {masked}: ({x}, {y})");
+        }
+        let red = r.pixel(11, 35);
+        assert!(red[1] == 0 && red[3].abs_diff(128) <= 4, "masked {masked}: {red:?}");
+    }
+}
+
+/// An image placed far smaller than a point is drawn when the view is enlarged enough to show it.
+#[test]
+fn a_tiny_bent_image_shows_in_an_enlarged_view() {
+    // GUARDS: an image whose pixels were less than a millionth of a point wide was taken for one
+    // that the warp squeezed to a line, and left out.
+    for masked in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert("pic".into(), ImageBlob::png(png_of(400, [255, 0, 0, 128])));
+        let im = ImageObject {
+            key: "pic".into(),
+            width: 400,
+            height: 400,
+            xf: Affine::scale(9e-7),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+        d.insert(Some(d.layers[0].id), 0, mesh_warp_image(&n, &im, &|p| p, 4, false, masked)).unwrap();
+        // The image covers (20, 20) to (92, 92), in cells of 18 pixels.
+        let view = Affine::translate((20.0, 20.0)) * Affine::scale(2e5);
+        let r = Renderer::new().render(&d, 112, 112, view, &RenderOptions { background: None, ..Default::default() });
+        for (x, y) in (0..4).flat_map(|j| (0..4).map(move |i| (20 + 18 * i, 20 + 18 * j))) {
+            // Inside each of the cell's two triangles.
+            for (x, y) in [(x + 13, y + 5), (x + 5, y + 13)] {
+                let a = r.pixel(x, y)[3];
+                assert!(a.abs_diff(128) <= 4, "masked {masked}: ({x}, {y}) has alpha {a}");
+            }
+        }
+        assert_eq!(r.pixel(10, 50)[3], 0, "masked {masked}");
+    }
+}
+
+/// The paint of a clipping path shows over a piece whose image the warp squeezed to a line.
+#[test]
+fn a_painted_clipping_path_shows_over_a_squeezed_image() {
+    // GUARDS: a piece with a squeezed image was left out whole, the paint of its clipping path
+    // included.
+    let d = warped(&|p: Point| Point::new(p.x, 50.0), false, false, |g| {
+        let clip = Arc::make_mut(&mut Arc::make_mut(&mut g.children_mut().unwrap()[0]).children_mut().unwrap()[0]);
+        *clip.path_data_mut().unwrap() = craft_geom::shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0));
+        clip.appearance = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).into();
+    });
+    assert_eq!(drawn(&d).pixel(120, 120), [0, 0, 255, 255]);
 }
 
 /// A piece draws past its own bounds, over its neighbors: an edit of one piece draws the whole image
