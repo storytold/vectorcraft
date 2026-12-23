@@ -93,6 +93,32 @@ fn a_step_whose_params_only_name_objects_has_no_dialog() {
     assert_eq!(shown(&app, "onLayer"), None, "the layer has no field");
 }
 
+/// Text Flow of Area Type Options has its two choices in the step's dialog, also in a step that sets nothing else.
+#[test]
+fn a_step_that_sets_the_text_flow_has_a_dialog() {
+    let (mut app, _) = app_with_three_moves();
+    app.ui.actions = ActionList::new();
+    push_set(&mut app, "Set", vec![action("A", &[("text.areaOptions", json!({"flow": "columns"}))])]);
+    step_dialog(&mut app, 0, true);
+    play_first(&mut app);
+    let fields = app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.json_fields()));
+    assert_eq!(fields.expect("the step's dialog is open")["flow"], json!("columns"));
+}
+
+/// The numbers of a sequence are values to change, though other commands name places in the document `start` and `end`.
+#[test]
+fn a_number_sequence_shows_its_start_step_and_end() {
+    let (mut app, _) = app_with_three_moves();
+    app.ui.actions = ActionList::new();
+    let sequence = json!({"start": 1, "step": 2, "end": 9, "replace": "numbers"});
+    push_set(&mut app, "Set", vec![action("A", &[("addon.type.numbers", sequence)])]);
+    step_dialog(&mut app, 0, true);
+    play_first(&mut app);
+    assert_eq!(["start", "step", "end"].map(|field| shown(&app, field)), [Some(1.0), Some(2.0), Some(9.0)]);
+    let fields = app.dialogs().unwrap().with(|host| host.get::<HostedParamDialog>().and_then(|dialog| dialog.json_fields()));
+    assert_eq!(fields.expect("the step's dialog is open").get("replace"), None, "a word of the command has no text field");
+}
+
 #[test]
 fn a_set_keeps_its_dialogs_in_its_file_and_in_the_preferences() {
     let (mut app, _) = app_with_three_moves();
@@ -144,6 +170,25 @@ fn accelerated_playback_waits_for_the_dialog_and_plays_its_values() {
 }
 
 #[test]
+fn the_steps_dialog_waits_for_a_dialog_already_open() {
+    use super::tests_playback::{host_frame, on_host};
+    use crate::dialogs::action_playback::PlaybackDialog;
+    let (mut app, _) = app_with_three_moves();
+    step_dialog(&mut app, 0, true);
+    crate::dialogs::action_playback::open(&mut app);
+    // A dialog is open while the window shows its layer.
+    host_frame(&mut app, false);
+    assert_eq!(play_first(&mut app)["atDialog"], json!(true));
+    host_frame(&mut app, false);
+    let step_shown = |app: &VectorcraftApp| app.dialogs().unwrap().with(|host| host.is_open::<HostedParamDialog>());
+    assert!(!step_shown(&app), "the step's dialog waits");
+    on_host(&mut app, |host, ctx| host.cancel::<PlaybackDialog>(ctx));
+    host_frame(&mut app, false);
+    host_frame(&mut app, false);
+    assert!(step_shown(&app), "it opens once the other one closes");
+}
+
+#[test]
 fn canceling_a_steps_dialog_ends_the_playback() {
     let (mut app, x) = app_with_three_moves();
     step_dialog(&mut app, 1, true);
@@ -186,9 +231,12 @@ fn a_step_does_not_play_on_another_document_than_its_action() {
     step_dialog(&mut app, 1, true);
     play_first(&mut app);
     app.run("file.new", json!({"width": 50, "height": 50})).unwrap();
-    assert!(confirm_dialog::<HostedParamDialog>(&mut app).is_err());
+    let refused = confirm_dialog::<HostedParamDialog>(&mut app).unwrap_err();
+    assert_eq!(refused, "the step did not run: activate the document the action plays on, then try again");
     app.run("document.activate", json!({"index": 0})).unwrap();
     assert_eq!(x(&app), 1.0);
+    confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+    assert_eq!(x(&app), 7.0, "back on the action's document, OK plays on");
 }
 
 #[test]

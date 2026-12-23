@@ -96,6 +96,9 @@ pub(super) struct Setting {
     /// Hairline Slivers' widths: the stroke unit (Preferences › Units › Stroke), or points when
     /// that unit's field rounds the narrowest width to 0.
     sliver_units: LengthUnits,
+    /// The Type and Stroke units (Preferences › Units), for a recorded step's rows ([`step_units`]).
+    type_units: LengthUnits,
+    stroke_units: LengthUnits,
 }
 
 impl Setting {
@@ -105,6 +108,8 @@ impl Setting {
             // PLAN: assumed `canvas::rulers::general_lengths(&VectorcraftApp) -> LengthUnits` (cv.B5)
             units: crate::canvas::rulers::general_lengths(app),
             sliver_units: crate::canvas::rulers::lengths(app, sliver_unit(app.session.stroke_unit())),
+            type_units: crate::canvas::rulers::type_lengths(app),
+            stroke_units: crate::canvas::rulers::stroke_lengths(app),
         }
     }
 
@@ -534,21 +539,98 @@ fn command_params(command: &str, opening: &Map<String, Value>, setting: Setting)
 }
 
 /// The rows of the dialog that playback shows for a recorded step of `command` with `params`: one for each switch,
-/// number, color, listed choice and text in them. A param that names an object, a place in the document or the order
-/// ([`STEP_REFERENCES`]) and a word of the command's own have none, and stay as recorded.
+/// number, color, listed choice and text in them, a distance in the unit [`step_units`] gives. A param that names an
+/// object, a place in the document or the order ([`STEP_REFERENCES`]) and a word of the command's own have none, and
+/// stay as recorded.
 pub(super) fn step_rows(command: &str, params: &Map<String, Value>, setting: Setting) -> Vec<Param> {
     let mut rows = command_params(command, params, setting);
     rows.retain(|row| match params.get(&row.key) {
-        Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()),
+        Some(Value::Bool(_) | Value::Number(_)) => !STEP_REFERENCES.contains(&row.key.as_str()) || is_step_value(command, &row.key),
         Some(Value::String(text)) => {
-            STEP_TEXTS.contains(&row.key.as_str())
+            (STEP_TEXTS.contains(&row.key.as_str()) && !is_step_value(command, &row.key))
                 || hex_rgb(text).is_some()
                 || choices(command, &row.key).is_some()
+                || is_text_flow(command, &row.key)
                 || rasterize_color_models(command, &row.key, setting.cmyk).is_some()
         }
         _ => false,
     });
-    rows
+    let units_of = |key: &str| step_units(command, key, params, setting).filter(|_| params.get(key).is_some_and(Value::is_number));
+    let in_units = |row: Param| match units_of(&row.key) {
+        Some(units) => row.length(units),
+        None => row,
+    };
+    rows.into_iter().map(in_units).collect()
+}
+
+/// The units of distance `key` of a recorded step of `command` with `params`, for the distances that [`lengths`] does
+/// not list: no menu item opens this dialog on them. The place and size of what a step draws, moves or spaces are in
+/// the General unit, a stroke's weight in the Stroke unit, and a type size and baseline shift in the Type unit.
+fn step_units(command: &str, key: &str, params: &Map<String, Value>, setting: Setting) -> Option<LengthUnits> {
+    let general: &[&str] = match command {
+        "shape.rectangle" | "shape.ellipse" | "shape.rectangularGrid" | "shape.polarGrid" => &["x", "y", "width", "height", "radius"],
+        "shape.polygon" | "shape.star" | "shape.spiral" => &["cx", "cy", "radius", "radius1", "radius2", "edgeLength"],
+        "shape.line" | "shape.arc" => &["x1", "y1", "x2", "y2", "x", "y", "lengthX", "lengthY"],
+        "shape.flare" => &["cx", "cy", "x2", "y2"],
+        "object.move" | "edit.duplicate" | "artboard.move" | "path.moveAnchors" | "path.moveHandles" | "object.slice.duplicate" => &["dx", "dy"],
+        "guide.add" | "guide.move" => &["pos", "dx", "dy"],
+        "object.setBounds" | "artboard.new" | "artboard.setProps" | "addon.arrange.size" => &["x", "y", "width", "height"],
+        // Absolute scales are the size each object becomes.
+        "object.transformEach" if params.get("relative").and_then(Value::as_bool) == Some(false) => &["moveH", "moveV", "scaleH", "scaleV"],
+        "object.transformEach" => &["moveH", "moveV"],
+        "object.stepAndRepeat" => &["margin", "gap", "gapX", "gapY"],
+        "addon.arrange.grid" | "addon.arrange.offset" => &["gap", "gapX", "gapY"],
+        "object.path.splitIntoGrid" => &["gutter", "rowGutter", "columnGutter", "totalWidth", "totalHeight", "width", "height"],
+        "object.slice.divide" => &["rowHeight", "columnWidth"],
+        "object.createTrimMarks" => &["offset", "length", "bleed"],
+        "object.objectsOnPath.options" => &["spacing", "start"],
+        "object.setLength" => &["length"],
+        "object.setLiveShape" => &["radius", "polygonRadius", "sideLength", "lineLength"],
+        "object.distribute"
+        | "object.distributeSpacing"
+        | "object.pushTogether"
+        | "artboard.distribute"
+        | "artboard.distributeSpacing"
+        | "artboard.rearrange" => &["spacing"],
+        "object.path.offsetPath" | "object.textWrap.make" | "addon.arrange.artboardGuides" => &["offset"],
+        "object.path.simplify" => &["tolerance"],
+        "object.rasterize" | "document.rasterEffectsSettings" => &["addAround"],
+        "text.setFormat" => &["leftIndent", "rightIndent", "firstLineIndent", "spaceBefore", "spaceAfter"],
+        "object.repeat.radial" => &["radius"],
+        "object.repeat.grid" => &["hSpacing", "vSpacing"],
+        "object.repeat.mirror" => &["offset"],
+        "object.blend.make" | "object.blend.options" => &["distance"],
+        "text.create" => &["x", "y", "width", "height"],
+        _ => &[],
+    };
+    match key {
+        _ if general.contains(&key) => Some(setting.units),
+        "weight" if matches!(command, "stroke.set" | "appearance.setItem" | "object.createTrimMarks") => Some(setting.stroke_units),
+        "strokeWidth" if matches!(command, "text.setStyle" | "text.setRangeStyle") => Some(setting.stroke_units),
+        "size" | "leading" | "baselineShift"
+            if matches!(command, "text.create" | "text.createInPath" | "text.setStyle" | "text.setRangeStyle" | "text.setFormat") =>
+        {
+            Some(setting.type_units)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `key` is a value of `command` though [`STEP_REFERENCES`] or [`STEP_TEXTS`] lists its name: the first, step
+/// and last number of a sequence, a place along a path, and the word that says what a sequence replaces.
+fn is_step_value(command: &str, key: &str) -> bool {
+    match command {
+        "addon.type.numbers" => matches!(key, "start" | "step" | "end" | "replace"),
+        "addon.type.textTweaker" => matches!(key, "from" | "to"),
+        "type.pathOptions" => matches!(key, "start" | "end"),
+        "stroke.widthProfile.setStart" | "object.objectsOnPath.options" => key == "start",
+        _ => false,
+    }
+}
+
+/// Whether `key` is Area Type Options' Text Flow, whose two choices are radio buttons.
+fn is_text_flow(command: &str, key: &str) -> bool {
+    command == "text.areaOptions" && key == "flow"
 }
 
 /// The params of a recorded step that say which object, item or place it acts on ([`step_rows`]).
@@ -719,7 +801,7 @@ pub(crate) fn takes(command: &str, key: &str) -> bool {
     params.is_some_and(|params| vectorcraft_engine::check_keys(command, params, &serde_json::json!({ key: null })).is_ok())
 }
 
-/// The parameters of the commands this dialog and a step's dialog ([`step_rows`]) edit that are distances.
+/// The parameters of the commands this dialog edits that are distances.
 fn lengths(command: &str) -> &'static [&'static str] {
     match command {
         crate::addons::pathtools::CENTERLINE => &["tolerance", "minimumBranchLength"],
@@ -735,7 +817,6 @@ fn lengths(command: &str) -> &'static [&'static str] {
         "object.pathfinder.trap" => &["thickness"],
         crate::addons::cutting::BRIDGES => &["width"],
         "object.textWrap.options" => &["offset"],
-        "object.move" => &["dx", "dy"],
         crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE => &["offset"],
         "object.path.cleanUp" => &["sliverWidth"],
         "select.object.hairlineSlivers" => &["width"],

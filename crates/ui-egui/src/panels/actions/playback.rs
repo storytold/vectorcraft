@@ -580,8 +580,11 @@ struct AtDialog {
 /// The status of a playback that ends because its step's dialog was canceled or went away.
 const DIALOG_CANCELED: &str = "the action stopped playing: the dialog of its step was canceled";
 
-/// The status of a paced playback whose document is no longer the active one, and the refusal of its step's dialog.
+/// The status of a paced playback whose document is no longer the active one.
 const DOCUMENT_CHANGED: &str = "the action stopped playing: its document is no longer active";
+
+/// Why OK of a step's dialog keeps the dialog open while another document is active.
+const OTHER_DOCUMENT: &str = "the step did not run: activate the document the action plays on, then try again";
 
 /// Waits at the step that `playing` reached, for its dialog: OK runs the step ([`run_asked_step`])
 /// and Cancel ends the playback ([`cancel_asked_step`]).
@@ -634,7 +637,7 @@ fn run_asked_step(app: &mut VectorcraftApp, token: &Arc<()>, step: ActionStep) -
     let ran = if playing.doc == active_doc(app) {
         run_batch(app, playing.name(), &[row], command.as_slice()).map(drop)
     } else {
-        Err(DOCUMENT_CHANGED.into())
+        Err(OTHER_DOCUMENT.into())
     };
     if ran.is_err() {
         app.ui.action_playing = Some(playing);

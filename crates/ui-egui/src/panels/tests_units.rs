@@ -127,6 +127,36 @@ fn dialog_lengths_show_in_the_general_unit() {
     cancel_dialog(&mut window.app());
 }
 
+/// The dialog that playback shows for a recorded step has a shape's size in the General unit and a stroke's weight in
+/// the Stroke unit.
+#[test]
+fn a_recorded_steps_distances_show_in_their_units() {
+    use super::actions::tests_support::{action, push_set};
+    let mut app = app_with_rect();
+    general_mm(&mut app);
+    app.run("prefs.set", json!({"key": "unitsStroke", "value": "inches"})).unwrap();
+    app.ui.actions = Default::default();
+    let rectangle = action("Draw", &[("shape.rectangle", json!({"x": 0, "y": 0, "width": 37, "height": 41}))]);
+    let each = |relative: bool| action("Each", &[("object.transformEach", json!({"relative": relative, "scaleH": 53, "moveH": 43}))]);
+    push_set(&mut app, "Set", vec![rectangle, action("Stroke", &[("stroke.set", json!({"weight": 7}))]), each(false), each(true)]);
+    app.run(actions::STEP_DIALOGS, json!({"set": 0, "dialog": true})).unwrap();
+    let mut window = Panel::new(app, |app, ui| app.ui(ui));
+    window.room(egui::vec2(1440.0, 900.0));
+    // Transform Each's scales are sizes when they are absolute, and percentages when they are relative.
+    let mm = Unit::Millimeters;
+    let cases = [(0, mm, [37.0, 41.0], true), (1, Unit::Inches, [7.0, 7.0], true), (2, mm, [43.0, 53.0], true), (3, mm, [43.0, 53.0], false)];
+    for (at, unit, distances, second) in cases {
+        actions::play(&mut window.app(), 0, at).unwrap();
+        window.frame();
+        let shown = distances.map(|pt| window.shows_value_with(|v| reads(Some(v.to_owned()), unit, pt)));
+        assert_eq!(shown, [true, second], "action {at}: {distances:?} pt in {unit:?}");
+        cancel_dialog(&mut window.app());
+        // The frame after the close still began with the dialog's layer shown.
+        window.frame();
+        window.frame();
+    }
+}
+
 #[test]
 fn type_sizes_follow_units_type() {
     let mut app = app_with_rect();

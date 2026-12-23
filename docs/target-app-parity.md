@@ -469,7 +469,7 @@ Performance changes count as improvements to existing workflows.
 | Guides, grids and snapping | Smart Guides retain in-range spacing candidates ([#13311](https://github.com/storytold/vectorcraft/pull/13311)); nearest-point distance optimization ([#13308](https://github.com/storytold/vectorcraft/pull/13308)) | Comparison with 30.0's floating Snapping panel and Snap to Pixel feedback |
 | Export | Asset Export and 3D asset collection avoid unnecessary ID work ([#13402](https://github.com/storytold/vectorcraft/pull/13402), [#13465](https://github.com/storytold/vectorcraft/pull/13465)); the last successful format and artboard choices are remembered ([#13139](https://github.com/storytold/vectorcraft/pull/13139)) | Save for Web Output Settings |
 | Print and color management | Solo separation ink uses its ink color ([#11711](https://github.com/storytold/vectorcraft/pull/11711)); Smooth Color plate alignment ([#13497](https://github.com/storytold/vectorcraft/pull/13497)) | In-RIP Separations |
-| Automation | Actions, Variables and scripting workflows; type-path paint targets replay ([#13126](https://github.com/storytold/vectorcraft/pull/13126)) | More script members, AppleScript and VBScript, `.aia` steps with values, Toggle Dialog On/Off, two Batch options |
+| Automation | Actions, Variables and scripting workflows; type-path paint targets replay ([#13126](https://github.com/storytold/vectorcraft/pull/13126)) | More script members, AppleScript and VBScript, `.aia` steps with values, two Batch options |
 | UI chrome | Dockable Quick Actions and Attributes flyout correction ([#13351](https://github.com/storytold/vectorcraft/pull/13351), [#13423](https://github.com/storytold/vectorcraft/pull/13423)); Preferences size and profile default colors ([#13495](https://github.com/storytold/vectorcraft/pull/13495), [#13498](https://github.com/storytold/vectorcraft/pull/13498)) | More Properties controls per selection, context menus in the remaining panels, macOS Application Frame and Application Bar, Discover articles |
 | Libraries, Links and Package | Library selection avoids idle name copies ([#13382](https://github.com/storytold/vectorcraft/pull/13382)) | Place Linked, text assets, Color Themes, Copy To and Move To, editing and renaming graphics, Add To My Library |
 | Generative AI | Shared provider contracts provide groundwork | Provider availability and Turntable scope ([#4596](https://github.com/storytold/vectorcraft/issues/4596), [#6319](https://github.com/storytold/vectorcraft/issues/6319)) |
@@ -1314,8 +1314,6 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 - AppleScript and VBScript hosts;
 
 - action sets loaded from `.aia` files leave out most steps recorded with values, and recorded menu items;
-
-- Toggle Dialog On/Off in the Actions panel;
 
 - Batch: Place Object in Same Document;
 
