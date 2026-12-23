@@ -257,23 +257,30 @@ fn reading_a_part_checks_the_heap_first() {
     let mut realm = realm();
     let packet = list_packet("new Array(30001).join(\"<rdf:li ex:q='w'>v</rdf:li>\")");
     realm.run(&format!("new ExternalObject('lib:AdobeXMPScript'); {SETUP} {packet} 0")).unwrap();
-    for read in ["m.countArrayItems(NS, 'list')", "it.next(); it.next()"] {
+    let reads = || crate::xmp::tree::VALUE_READS.with(std::cell::Cell::get);
+    for read in ["m.countArrayItems(NS, 'list')", "it.next()"] {
         realm.set_limits(Limits::default());
         realm.run("var it = m.iterator(); 0").unwrap();
+        let before = reads();
+        realm.run(read).unwrap();
+        assert_eq!(reads() - before, 1, "{read}");
+        realm.run("it = m.iterator(); 0").unwrap();
         realm.interp().collect_for_room();
         let baseline = realm.interp().settled_heap_bytes();
         // The value has less than 1 MiB of text, and its 60,000 parsed elements and texts take more
         // than 4 MiB.
         realm.set_limits(Limits { heap_bytes: baseline + (4 << 20), ..Limits::default() });
+        let before = reads();
         let result = realm.run(read);
         assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Heap)), "{read}: {result:?}");
+        assert_eq!(reads() - before, 0, "{read}: the value was read");
     }
 }
 
 /// A text set in the `x-default` item is copied into each item that had its text. The copies take
-/// fuel before they are made.
+/// fuel and room before they are made.
 #[test]
-fn a_text_copied_into_many_languages_takes_fuel_first() {
+fn a_text_copied_into_many_languages_takes_fuel_and_room_first() {
     let mut realm = realm();
     let src = format!(
         "new ExternalObject('lib:AdobeXMPScript'); {SETUP} var items = \"<rdf:li xml:lang='x-default'>a</rdf:li>\";
@@ -283,10 +290,23 @@ fn a_text_copied_into_many_languages_takes_fuel_first() {
          var long = new Array(100001).join('x'); m.countArrayItems(NS, 'thing/ex:t')"
     );
     assert_eq!(realm.run(&src).unwrap(), JsValue::Number(2001.0));
-    realm.set_limits(Limits { fuel: 400_000, ..Limits::default() });
-    realm.run("m.setLocalizedText(NS, 'thing/ex:t', null, 'x-default', 'b'); 0").unwrap();
-    let result = realm.run("m.setLocalizedText(NS, 'thing/ex:t', null, 'x-default', long); 0");
-    assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(LimitKind::Fuel)), "{result:?}");
+    realm.interp().collect_for_room();
+    let baseline = realm.interp().settled_heap_bytes();
+    let copies = || crate::xmp_classes::TEXT_COPIES.with(std::cell::Cell::get);
+    // The copies of the long text take 200 MB.
+    for (limits, kind) in [
+        (Limits { fuel: 400_000, ..Limits::default() }, LimitKind::Fuel),
+        (Limits { heap_bytes: baseline + (32 << 20), ..Limits::default() }, LimitKind::Heap),
+    ] {
+        realm.set_limits(limits);
+        let before = copies();
+        realm.run("m.setLocalizedText(NS, 'thing/ex:t', null, 'x-default', 'b'); 0").unwrap();
+        assert_eq!(copies() - before, 2001, "{kind:?}");
+        let before = copies();
+        let result = realm.run("m.setLocalizedText(NS, 'thing/ex:t', null, 'x-default', long); 0");
+        assert!(matches!(result, Err(ref error) if error.kind == RunErrorKind::Limit(kind)), "{kind:?}: {result:?}");
+        assert_eq!(copies() - before, 0, "{kind:?}: the text was copied");
+    }
 }
 
 /// The strings a member has converted count toward the heap limit while the arguments after them run

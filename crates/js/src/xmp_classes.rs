@@ -1067,6 +1067,12 @@ fn set_localized_text(i: &mut Interp, this: Value, args: &[Value], _: bool) -> J
     Ok(Value::Undefined)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the items [`set_lang`] has copied a text of the `x-default` item into.
+    pub(crate) static TEXT_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Sets the item of `items` in `specific` to `value`, or, when there is none, the one item in the
 /// language `generic` or a variant of it. VectorCraft's own rule: the `x-default` item is first; it
 /// is added with the value when there is none, and follows a change to an item that had the same
@@ -1084,6 +1090,8 @@ fn set_lang(items: &mut Vec<Item>, generic: &str, specific: &str, value: String)
         match default.and_then(|d| items.get(d)).map(|i| i.text.clone()) {
             Some(old) => {
                 for item in items.iter_mut().filter(|i| i.text == old) {
+                    #[cfg(test)]
+                    TEXT_COPIES.with(|c| c.set(c.get() + 1));
                     item.text.clone_from(&value);
                 }
             }

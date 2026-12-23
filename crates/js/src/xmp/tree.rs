@@ -29,6 +29,12 @@ pub(crate) const MAX_TREE_NODES: usize = 1 << 16;
 /// `rdf:value` holds another.
 const MAX_TREE_ELEMENTS: usize = 4 * MAX_TREE_NODES;
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many values [`Tree::from_value`] was asked to read.
+    pub(crate) static VALUE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// A value and its qualifiers.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Tree {
@@ -634,6 +640,8 @@ impl Tree {
     /// The tree of `value`, or [`XmpError::TooLarge`] when it would hold more than [`MAX_TREE_NODES`]
     /// nodes or be read from more than [`MAX_TREE_ELEMENTS`] elements.
     pub(crate) fn from_value(value: &Value) -> Result<Tree, XmpError> {
+        #[cfg(test)]
+        VALUE_READS.with(|c| c.set(c.get() + 1));
         match value {
             Value::Simple { text, uri } => Ok(Tree::leaf(text.clone(), *uri)),
             Value::Array { form, items } => {
