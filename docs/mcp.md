@@ -17247,8 +17247,8 @@ its rendered alpha is at least 50%. Object › Rasterize bakes the selected art'
 fully covered black pixel at 40% opacity becomes transparent.
 Expand Appearance uses the Rasterize effect's own options when the effect is applied to the object itself, is the
 only visible raster effect still on that object, and makes an image of at most 64 million pixels and at most
-32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects onto
-those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
+32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects, and
+those of its own fills and strokes, onto those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
 so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
 object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and

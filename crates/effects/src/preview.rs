@@ -55,10 +55,10 @@ use crate::group::has_own_paint;
 use crate::reshape::{geometry_effects, leaf_geometry};
 use crate::stroke;
 use crate::{
-    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, crop_marks_art, evaluate_container, expanded_live_group,
-    has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry, has_pathfinder, has_revolve,
-    has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outer_effects, outline_art, paints, raster_effects, rasterize_stage,
-    reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
+    GeomContext, PixelFx, RasterFx, addons::halftone::has_halftone, apply_geometry_with, copies_carry_raster, crop_marks_art, evaluate_container,
+    expanded_live_group, has_adjustment, has_copied_row_raster, has_crop_marks, has_geometry, has_instance_row_raster, has_item_geometry,
+    has_pathfinder, has_revolve, has_solid, has_transform_art, item_effects_in, needs_bake, needs_outline, outline_art, paints, raster_effects,
+    rasterize_stage, reshape, revolve_art_in, solid_art_in, stage_maps, staged_effects,
 };
 
 /// Most symbol instances in one object whose art [`Drawn`] measures with geometry or 3D effects
@@ -952,7 +952,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         if leaf && !n.appearance.items.iter().any(paints) && !needs_extent(&raster_effects(&n.appearance.effects)) {
             return Painted::default();
         }
-        let copies = outer_effects(n).len() < n.appearance.effects.len() || has_copied_row_raster(n);
+        let copies = copies_carry_raster(n) || has_copied_row_raster(n);
         let container = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         if container {
             if (copies || (reshapes(n) || has_own_paint(n)) && (whole || self.has_raster_reach(n)))
@@ -1265,7 +1265,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let doc = Some(self.symbols.document());
         // Transform copies each carry the raster effects before their Transform effect.
-        let copies = outer_effects(n).len() < n.appearance.effects.len();
+        let copies = copies_carry_raster(n);
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             copies.then(|| self.charge_instance()).flatten()?;
             return self.member_extent(&reshape(doc, n, self.shown_symbol_art(n).as_deref())?);

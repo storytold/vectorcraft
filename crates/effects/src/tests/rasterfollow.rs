@@ -2164,3 +2164,109 @@ fn type_carries_its_fills_shadow_on_each_copy() {
         }
     }
 }
+
+/// `n` with one more fill of its own, or a 4 pt stroke with `stroke`, whose own effects are `row`.
+fn with_row(mut n: Node, stroke: bool, row: Vec<Effect>) -> Node {
+    n.appearance.items.extend(one_row(square(0, vec![]), stroke, row).appearance.items.iter().cloned());
+    n
+}
+
+/// Check that each copy in `art` has one shadow at the offset and blur `want` and `blurs` give it,
+/// the last copy first.
+fn assert_row_shadows(art: &Node, want: &[(f64, f64)], blurs: &[f64], what: &str) {
+    assert!(near(&shadows_in(art), want), "{what}: {:?}", shadows_in(art));
+    let b = shadow_blurs_in(art);
+    assert!(b.len() == blurs.len() && b.iter().zip(blurs).all(|(x, y)| (x - y).abs() < 1e-9), "{what}: blurs {b:?}");
+}
+
+/// Each copy that a group's or layer's Transform effect makes has the group's or layer's own fill or
+/// stroke, which carries its shadow moved, turned, reflected and scaled with that copy, once with
+/// Scale Strokes & Effects on: drawn and baked.
+#[test]
+fn each_copy_of_a_groups_or_layers_transform_carries_its_own_fills_or_strokes_shadow() {
+    for (params, want, blurs) in copying_cases() {
+        for (is_layer, stroke) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("layer {is_layer}, stroke {stroke}: {params}");
+            let (members, effects) = (vec![square(201, vec![])], vec![transform(params.clone())]);
+            let n = if is_layer { layer(200, members, effects) } else { group(200, members, effects) };
+            let n = with_row(n, stroke, vec![shadow(10.0, 0.0, 4.0)]);
+            assert!(crate::copies_carry_raster(&n), "{what}");
+            let art = crate::evaluate_container(None, &n).unwrap();
+            assert_eq!(art.children().map_or(0, Vec::len), want.len(), "{what}: the copies");
+            assert_eq!(paths_in(&art), 2 * want.len(), "{what}: a member and its paint in each copy");
+            assert_row_shadows(&art, &want, &blurs, &what);
+            assert_row_shadows(&baked(n), &want, &blurs, &format!("{what}, baked"));
+        }
+    }
+}
+
+/// The shadow of a group's own fill turns with each copy beside the group's own shadow listed before
+/// the Transform effect, under two Transform effects that both make copies, and with a guide among
+/// the group's members, which the copies leave out. A shadow listed after the Transform effect
+/// paints once around all the copies.
+#[test]
+fn a_groups_fill_shadow_turns_with_each_copy_beside_the_groups_other_effects() {
+    let turn = || transform(json!({"rotate": 90, "copies": 1}));
+    let mut guide = square(212, vec![]);
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let twice = [(0.0, -10.0), (0.0, -10.0), (10.0, 0.0), (10.0, 0.0)];
+    let cases = [
+        ("own shadow", vec![], vec![shadow(0.0, 20.0, 0.0), turn()], vec![(20.0, 0.0), (0.0, -10.0), (0.0, 20.0), (10.0, 0.0)]),
+        ("two copying effects", vec![], vec![transform(json!({"moveH": 100, "copies": 1})), turn()], twice.to_vec()),
+        ("a guide", vec![guide], vec![turn()], vec![(0.0, -10.0), (10.0, 0.0)]),
+        ("later shadow", vec![], vec![turn(), shadow(0.0, 5.0, 0.0)], vec![(0.0, 5.0), (0.0, -10.0), (10.0, 0.0)]),
+    ];
+    for (what, mut members, effects, want) in cases {
+        members.push(square(211, vec![]));
+        let g = with_row(group(210, members, effects), false, vec![shadow(10.0, 0.0, 0.0)]);
+        let art = crate::evaluate_container(None, &g).unwrap();
+        assert!(near(&shadows_in(&art), &want), "{what}: {:?}", shadows_in(&art));
+    }
+}
+
+/// Copies of a group that stop at the effect budget each keep the shadow of the group's own fill.
+#[test]
+fn a_painted_groups_copies_past_the_budget_each_keep_their_fills_shadow() {
+    let g = group(220, vec![path_node(221, wavy(30_000), vec![])], vec![transform(json!({"moveV": 50, "copies": 1000}))]);
+    let g = with_row(g, false, vec![shadow(1.0, 0.5, 0.0)]);
+    let art = crate::evaluate_container(None, &g).unwrap();
+    let copies = art.children().map_or(0, Vec::len);
+    assert!(copies > 1 && copies < 1001, "{copies}");
+    assert_eq!(shadows_in(&art).len(), copies);
+}
+
+/// Each copy that a Transform effect makes of type, an image or a symbol instance carries the shadow
+/// of the object's own fill, turned, reflected and scaled with that copy, the last copy lowest:
+/// drawn and expanded. An image's fill paints the shape that its Convert to Shape effect gives it,
+/// and an instance's fill passes its shadow on to the symbol's art. Built without fonts, type lays
+/// out no glyphs and only the image and the instance are checked.
+#[test]
+fn each_copy_of_type_an_image_or_a_symbol_instance_carries_its_fills_shadow() {
+    let fonts = fonts();
+    if !fonts {
+        eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+    }
+    let shape = || fx("convertToShape.rectangle", json!({"relative": true, "extraW": 0, "extraH": 0}));
+    for (params, want, blurs) in copying_cases() {
+        let effects = || vec![transform(params.clone())];
+        let row = || vec![shadow(10.0, 0.0, 4.0)];
+        let (inst, art) = instance(231, effects());
+        let mut objects = vec![
+            ("image", with_row(image(230, effects()), false, vec![shape(), shadow(10.0, 0.0, 4.0)]), None),
+            ("instance", with_row(inst, false, row()), Some(art)),
+        ];
+        if fonts {
+            objects.push(("type", with_row(type_node(232, effects()), false, row()), None));
+        }
+        for (kind, n, symbol) in objects {
+            assert!(crate::copies_carry_raster(&n), "{kind} {params}");
+            let symbol = symbol.as_ref();
+            for (how, drawn) in [("drawn", crate::reshape(None, &n, symbol)), ("expanded", expand_outlined(None, &n, symbol))] {
+                let drawn = drawn.unwrap_or_else(|| panic!("{kind} {params}: {how}"));
+                assert_row_shadows(&drawn, &want, &blurs, &format!("{kind} {params}: {how}"));
+            }
+        }
+    }
+}
