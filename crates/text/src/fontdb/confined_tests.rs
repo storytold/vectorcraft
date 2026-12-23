@@ -185,8 +185,8 @@ fn a_scan_during_a_change_of_the_font_folders_reads_no_confined_folder_unconfine
 /// follow anywhere inside the font folders.
 #[test]
 fn the_type1_search_reads_no_font_from_outside_a_confined_folder() {
-    // Other systems than Linux read no Type 1 file in a confined folder.
-    let reads = cfg!(any(target_os = "linux", target_os = "android"));
+    // Other systems than Linux, Android and Apple's read no Type 1 file in a confined folder.
+    let reads = cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple"));
     for (swapped, read) in [(Swapped::Nothing, reads), (Swapped::Subfolder, false), (Swapped::Folder, false)] {
         let root = TempDir::new(&format!("type1-{swapped:?}"));
         let (picked, outside) = (root.0.join("picked"), root.0.join("outside"));
@@ -209,7 +209,7 @@ fn the_type1_search_reads_no_font_from_outside_a_confined_folder() {
 /// path: a link put in the place of the folder or of that folder gives no font from outside.
 #[test]
 fn a_platform_font_folder_in_a_confined_folder_stays_confined_for_the_type1_search() {
-    let reads = cfg!(any(target_os = "linux", target_os = "android"));
+    let reads = cfg!(any(target_os = "linux", target_os = "android", target_vendor = "apple"));
     let cases = [
         ("picked", &["picked", "picked/sub", "alias/picked/sub", "link", "mid/sub", "deep/l/../picked/sub"][..]),
         ("given", &["alias/given", "alias/given/sub"][..]),

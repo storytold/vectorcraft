@@ -54,7 +54,7 @@ const MAX_FONT_BYTES: u64 = 4 << 20;
 const MAX_NAME_BYTES: usize = 127;
 
 /// Whether `path` names a Type 1 font file by its extension (`.pfb`, `.pfa` or `.t1`, in any case).
-fn is_type1_file(path: &Path) -> bool {
+pub(super) fn is_type1_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| ["pfb", "pfa", "t1"].iter().any(|x| e.eq_ignore_ascii_case(x)))
 }
 
@@ -118,8 +118,9 @@ pub(super) fn installed_type1_fonts(paths: &[(PathBuf, Option<PathBuf>)]) -> Vec
 /// The bytes of the regular file `path`, at most [`MAX_FONT_BYTES`]. It is opened without
 /// waiting, so a FIFO put in the place of the file can't hold the search. With `real`, the real
 /// path of the confined folder it was found in, only when the file opened is inside that folder,
-/// by the path the system gives the opened file, as the font catalog checks one; other systems
-/// than Linux can't be asked for it here, so there a confined folder's files aren't read.
+/// by the path the system gives the opened file, as the font catalog checks one: on Linux and
+/// Android through `/proc/self/fd`, on Apple systems through `F_GETPATH`. Other systems (Windows,
+/// the BSDs) can't be asked for it here, so there a confined folder's files aren't read.
 fn read_font(path: &Path, real: Option<&Path>) -> Option<Vec<u8>> {
     use std::io::Read;
     #[cfg(unix)]
@@ -134,15 +135,25 @@ fn read_font(path: &Path, real: Option<&Path>) -> Option<Vec<u8>> {
     }
     if let Some(real) = real {
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        {
+        let opened = {
             use std::os::fd::AsRawFd;
             let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
             // A file removed meanwhile is named with ` (deleted)` after its path.
-            if opened.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") || !opened.starts_with(real) {
+            if opened.as_os_str().as_encoded_bytes().ends_with(b" (deleted)") {
                 return None;
             }
+            opened
+        };
+        #[cfg(target_vendor = "apple")]
+        let opened = {
+            use std::os::unix::ffi::OsStringExt;
+            PathBuf::from(std::ffi::OsString::from_vec(rustix::fs::getpath(&file).ok()?.into_bytes()))
+        };
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        if !opened.starts_with(real) {
+            return None;
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
             let _ = real;
             return None;

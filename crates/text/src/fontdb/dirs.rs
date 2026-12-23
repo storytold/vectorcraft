@@ -151,6 +151,7 @@ static USER_FONT_DIRS: std::sync::RwLock<UserFontDirs> =
 
 /// The user's font folders ([`set_user_font_dirs`]).
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
 struct UserFontDirs {
     dirs: Vec<PathBuf>,
     /// They were chosen by a confined caller ([`set_user_font_dirs_confined`]).
@@ -289,8 +290,10 @@ pub(super) fn type1_roots() -> Vec<(PathBuf, Option<PathBuf>)> {
     let (mut platform, system): (Vec<PathBuf>, Vec<PathBuf>) =
         font_dirs(&env).into_iter().partition(|dir| env.home.as_deref().is_some_and(|home| dir.starts_with(home)));
     platform.extend(system);
-    platform.extend(bounded_platform_files(platform_font_files()));
-    let user = USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Only Type 1 files of the platform's list are read, so only they count towards its bound.
+    platform.extend(bounded_platform_files(platform_font_files().into_iter().filter(|file| super::type1::is_type1_file(file)).collect()));
+    // Copied out, so the folders are looked up on disk without the lock.
+    let user = USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     type1_roots_of(platform, app_font_dir().map(Path::to_path_buf), &user)
 }
 
