@@ -27,6 +27,7 @@ use vectorcraft_effects::{GRAPHICS, INFLATE, MATERIAL, MappedGraphic, PlanarFace
 
 use super::three_d::Data;
 use crate::panel_drag::PanelDrag;
+use crate::panels::symbols::SymbolKey;
 
 /// The field that holds what the panel runs after drawing the page ([`Action`]), as JSON. It is UI
 /// state and never enters the effect's parameters.
@@ -234,15 +235,20 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
     let mut action = None;
     let Some(doc) = data.doc.clone() else { return action };
     let source_drawing = data.document;
-    let names: Vec<String> = doc.symbols.iter().map(|s| s.name.clone()).collect();
+    // Keyed by the document too: a context menu open on a graphic closes when another document, or
+    // the contents File › Revert brings back, has a graphic of the same name.
+    let (uid, reverts) = source_drawing.unwrap_or_default();
+    let key = |name: &str| SymbolKey { doc: uid, reverts, name: name.to_string() };
+    let graphics: Vec<SymbolKey> = doc.symbols.iter().map(|s| key(&s.name)).collect();
     let keys = crate::panels::symbols::document_symbols(&doc, data.revision);
-    let source = keyed(&names[..], |name: &String| name.clone()).with_text(|name| Cow::Borrowed(name.as_str()));
+    let source = keyed(&graphics[..], SymbolKey::clone).with_text(|graphic| Cow::Borrowed(graphic.name.as_str()));
     let drop_art = DropAction::<PanelDrag>::new(move |drag| source_drawing.is_some_and(|(uid, reverts)| drag.artwork_for(uid, reverts).is_some()));
-    let held = picked.clone();
+    let held = picked.as_deref().map(key);
     let mut dropped = drop_art.show(ui, |ui, _| {
         let mut selection = held.clone().map_or_else(Selection::default, Selection::single);
         let grid = TileGrid::new(tl!("Graphics")).select(SelectMode::Single).activate(ActivateOn::Click).selection(Bind::bound(&mut selection));
-        let grid = grid.show_items(ui, &source, &mut |name, _| {
+        let grid = grid.show_items(ui, &source, &mut |graphic, _| {
+            let name = &graphic.name;
             let tip = if apply { name.clone() } else { format!("{name}: {}", tl!("Select a 3D object to map the graphic onto it.")) };
             let (doc, keys, name) = (doc.clone(), keys.clone(), name.clone());
             Tile::new(name.clone()).tooltip(tip).thumb(ThumbAspect::new(1, 1), move |painter, rect| {
@@ -251,7 +257,7 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
         });
         (grid, selection.lead)
     });
-    if names.is_empty() {
+    if graphics.is_empty() {
         Text::new(tl!("Add art with Add as Single Graphic, or drop art here.")).shade(Shade::Faint).show(ui);
     }
     let shown = dropped.settle(|_, (grid, lead)| {
@@ -259,18 +265,18 @@ fn library(ui: &mut Ui, data: &Data, apply: bool, picked: &mut Option<String>) -
         (std::mem::take(&mut grid.events), grid.menu.take(), grid.response.clone(), lead.take())
     });
     if let Some((events, menu, tiles, lead)) = shown {
-        *picked = lead;
+        *picked = lead.map(|graphic| graphic.name);
         for event in events {
-            if let CollectionEvent::Activate(name) = event
+            if let CollectionEvent::Activate(graphic) = event
                 && apply
             {
-                action = Some(Action::Map(name));
+                action = Some(Action::Map(graphic.name));
             }
         }
         if let Some(request) = menu {
-            Menu::context(request.key.clone(), &tiles).show(ui, |ui, _| {
+            Menu::context(request.key.name.clone(), &tiles).show(ui, |ui, _| {
                 if MenuItem::new(tl!("Delete Graphic")).show(ui).ran {
-                    action = Some(Action::Delete(request.key.clone()));
+                    action = Some(Action::Delete(request.key.name.clone()));
                 }
             });
         }

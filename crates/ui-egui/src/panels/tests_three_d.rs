@@ -1019,6 +1019,27 @@ fn a_right_click_deletes_a_graphic_without_mapping_it() {
 }
 
 #[test]
+fn switching_documents_dismisses_a_graphics_context_menu() {
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    app.run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    panel.secondary_click("Logo");
+    assert!(panel.shows_role("Delete Graphic", Role::MENU_ITEM));
+    panel.app().run("window.previousDocument", json!({})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert_eq!(symbols(&panel.app()), ["Logo"]);
+    assert!(!panel.shows_role("Delete Graphic", Role::MENU_ITEM), "the menu was opened on another document's graphic");
+}
+
+#[test]
 fn three_d_graphics_accepts_artwork_only_from_its_document() {
     use crate::panel_drag::PanelDrag;
     use crate::tests::panel_harness::Panel;
