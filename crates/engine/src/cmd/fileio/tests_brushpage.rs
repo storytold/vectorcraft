@@ -180,8 +180,11 @@ fn object_crops_match_the_crop_of_an_isolated_object() {
     for id in [top, nested_id, member_id, clip_id, hidden_id, layer, group, moved_id] {
         let expected = export_crop(&doc, &[id]);
         assert!(expected.is_some(), "{id:?}");
-        assert_eq!(crops.get(id), expected, "{id:?}");
+        assert_eq!(crops.get(id, false).map(|(crop, _)| crop), expected, "{id:?}");
     }
+    // The box that picks the artboard of a CSS rule leaves out the brush art.
+    let (crop, art) = crops.get(top, true).unwrap();
+    assert!(crop.width() > 19.0 && art.width() < 2.0, "{crop:?}, {art:?}");
 }
 
 /// The picture of a brushed line in exported CSS has the size its rule gives, so the page shows the

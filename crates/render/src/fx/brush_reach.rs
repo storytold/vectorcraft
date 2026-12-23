@@ -125,8 +125,15 @@ impl Measure<'_, '_> {
             }
             let previous = self.reach.replace(0.0);
             let mut scale = 1.0_f64;
-            for c in n.children().into_iter().flatten() {
-                let _ = self.object(c);
+            // The steps beside a key of a blend can draw what they make from its hidden art.
+            let steps = match &n.kind {
+                NodeKind::Blend { children, spec } if children.iter().any(|c| holds_hidden(c)) => vectorcraft_doc::blend::blend_steps(children, spec),
+                _ => vec![],
+            };
+            for (i, c) in n.children().into_iter().flatten().enumerate() {
+                let stepped = steps.iter().skip(i.saturating_sub(1)).take(if i == 0 { 1 } else { 2 }).any(|&s| s > 0);
+                let shown = (stepped && holds_hidden(c)).then(|| with_hidden_shown(c));
+                let _ = self.object(shown.as_ref().unwrap_or(c));
                 if let NodeKind::Repeat(r) = &n.kind
                     && let vectorcraft_doc::RepeatKind::Repeater(grid) = &r.kind
                     && grid.geometry == vectorcraft_doc::repeater::RepeaterGeometry::Grid
@@ -145,7 +152,9 @@ impl Measure<'_, '_> {
             return self.members(art.as_ref().unwrap_or(n)).map(|b| with_own_raster_reach(self.symbols, n, b));
         }
         if let Some(art) = painted_art(self.symbols, n) {
-            return self.pieces(&art).map(|b| with_raster_reach(self.symbols, n, b));
+            // `art` carries the raster effects of `n`, which `with_raster_reach` adds once.
+            let b = art.children().into_iter().flatten().fold(None, |acc, c| union_opt(acc, self.pieces(c)));
+            return b.map(|b| with_raster_reach(self.symbols, n, b));
         }
         if has_object_fx(n)
             && !matches!(n.kind, NodeKind::SymbolInstance { .. })
@@ -205,7 +214,7 @@ impl Measure<'_, '_> {
                 };
                 self.reach.set(self.reach.get().max(reach * geometric_scale(place)));
                 let b = b.map(|b| with_own_raster_reach(self.symbols, n, place.transform_rect_bbox(b)));
-                if exact { b } else { union_opt(crate::brush_fx::cull_bounds(self.symbols, n), b) }
+                if exact || b.is_none() { b } else { union_opt(crate::brush_fx::cull_bounds(self.symbols, n), b) }
             }
             _ => None,
         }
@@ -344,17 +353,19 @@ impl Measure<'_, '_> {
         }
     }
 
-    /// The brush art of the pieces in `art`, the art [`painted_art`] makes. A plug-in can return a
-    /// piece at 0% opacity, which draws none.
-    fn pieces(&self, art: &Node) -> Option<Rect> {
-        if !art.visible || art.opacity <= 0.0 {
+    /// The brush art of `piece`, a piece or a group of pieces in the art [`painted_art`] makes, with
+    /// the raster effects the plug-in gives it. A plug-in can return a piece at 0% opacity, which
+    /// draws none.
+    fn pieces(&self, piece: &Node) -> Option<Rect> {
+        if !piece.visible || piece.opacity <= 0.0 {
             return None;
         }
-        match &art.kind {
+        let b = match &piece.kind {
             NodeKind::Group { children, .. } => children.iter().fold(None, |acc, c| union_opt(acc, self.pieces(c))),
-            _ if vectorcraft_brush::has_brush(art) => self.strokes(art, art, &node_bezpath(art)?),
+            _ if vectorcraft_brush::has_brush(piece) => self.strokes(piece, piece, &node_bezpath(piece)?),
             _ => None,
-        }
+        };
+        b.map(|b| spread(self.symbols, effects::outer_effects(piece), b))
     }
 
     /// The brush art of the members of group or layer `n`: those a clip leaves whole, which is its
@@ -428,6 +439,23 @@ impl Measure<'_, '_> {
         self.left.set(left.saturating_sub(1));
         left > 0
     }
+}
+
+/// Whether `n` or an object in it is hidden.
+fn holds_hidden(n: &Node) -> bool {
+    let mut hidden = false;
+    n.walk(&mut |c| hidden |= !c.visible);
+    hidden
+}
+
+/// `n` with the hidden objects in it, itself included, shown.
+fn with_hidden_shown(n: &Node) -> Node {
+    let mut n = n.clone();
+    n.visible = true;
+    for c in n.children_mut().into_iter().flatten() {
+        *c = Arc::new(with_hidden_shown(c));
+    }
+    n
 }
 
 /// The largest axis-aligned expansion of a square under the linear transform.

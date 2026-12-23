@@ -834,8 +834,8 @@ fn art_crop(symbols: &SymbolBoxes, n: &Node, keep: &HashSet<NodeId>) -> Option<c
     vectorcraft_render::output_bounds_each(symbols, |measure| crop_of(n, keep, measure))
 }
 
-/// [`art_crop`] by plain paths and strokes, without brush art ([`page_uses_paths`]): HP-GL cuts what
-/// clipping paths clip.
+/// [`art_crop`] by plain paths and strokes, without brush art, as HP-GL measures a page
+/// ([`page_uses_paths`]): it cuts what clipping paths clip.
 fn plot_crop(symbols: &SymbolBoxes, n: &Node, keep: &HashSet<NodeId>) -> Option<craft_geom::Rect> {
     crop_of(n, keep, &|n| vectorcraft_render::effect_bounds(symbols, n))
 }
@@ -861,8 +861,9 @@ impl<'a> ObjectCrops<'a> {
         Self { doc, symbols: drawn.symbol_boxes(), holders: RefCell::new(HashMap::new()) }
     }
 
-    /// The [`export_crop`] of object `id` alone.
-    pub(crate) fn get(&self, id: NodeId) -> Option<craft_geom::Rect> {
+    /// The [`export_crop`] of object `id` alone, and with `art` the same bounds without brush art,
+    /// else the crop again.
+    pub(crate) fn get(&self, id: NodeId, art: bool) -> Option<(craft_geom::Rect, craft_geom::Rect)> {
         let doc = self.doc;
         let mut part = Arc::new(doc.node(id)?.clone());
         let mut holders = self.holders.borrow_mut();
@@ -875,7 +876,10 @@ impl<'a> ObjectCrops<'a> {
         }
         Document::empty_template_sublayers(std::slice::from_mut(&mut part));
         // Each crop has its own measurement limits, as in `isolated`.
-        art_crop(&self.symbols.unmeasured(), &part, &HashSet::from([id]))
+        let keep = HashSet::from([id]);
+        let crop = art_crop(&self.symbols.unmeasured(), &part, &keep)?;
+        let plain = if art { plot_crop(&self.symbols.unmeasured(), &part, &keep) } else { None };
+        Some((crop, plain.unwrap_or(crop)))
     }
 }
 
