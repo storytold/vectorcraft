@@ -91,8 +91,9 @@ const HALFTONE_KEYS: [&str; 3] = ["Default", "HalftoneType", "HalftoneName"];
 
 /// The page device entries that ask the output device to separate a page of `doc` into `inks`
 /// (PostScript Language Reference, third edition, 6.2.5): a CMYK device with separations, the spot
-/// inks it also has, and the inks it makes plates of, in the order listed. A device ignores an
-/// entry it doesn't know (6.2.7), as a Level 2 device does the last two.
+/// inks it also has, and the inks it makes plates of, in the order listed. All but `Separations`
+/// are LanguageLevel 3 entries, which a Level 2 device can lack. A device's usual policy is to
+/// ignore an entry it doesn't know (6.2.7).
 fn separation_request(doc: &Document, inks: &[DeviceInk]) -> String {
     let names = |shown: &dyn Fn(&DeviceInk) -> bool| {
         let names: Vec<String> = inks.iter().filter(|i| shown(i)).map(|i| i.colorant(doc)).collect();
@@ -375,7 +376,7 @@ fn print_inner(pages: &[PrintPage], order: &[usize], job: &PrintJob) -> Result<E
         setting_notes.push("Binary output sends Level 2 images placed more than once as ASCII85 text".into());
     }
     if job.level == Level::Two && job.device_inks.iter().any(|i| !i.print) {
-        setting_notes.push("a PostScript Level 2 output device can't leave out inks: the inks set not to print separate too".into());
+        setting_notes.push("a PostScript Level 2 output device might separate the inks set not to print too".into());
     }
     let mut binary = false;
     let drawn: Vec<Vec<u8>> = drawn

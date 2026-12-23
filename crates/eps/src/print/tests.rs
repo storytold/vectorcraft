@@ -1184,9 +1184,9 @@ fn an_in_rip_page_asks_the_device_for_its_plates_and_screens() {
     assert!(ps.contains(&spot) && ps.contains(&format!("{default}>> sethalftone\n")), "{ps}");
     assert!(!ps.contains("%%PlateColor") && !ps.contains("setscreen"), "one composite page: {ps}");
     assert!(out.setting_notes.is_empty(), "{:?}", out.setting_notes);
-    // Level 2 has no list of the plates to make.
+    // A Level 2 device can lack the list of the plates to make.
     let notes = in_rip(&d, output, Level::Two).setting_notes;
-    assert!(notes.iter().any(|n| n.contains("can't leave out inks")), "{notes:?}");
+    assert!(notes.iter().any(|n| n.contains("might separate the inks set not to print")), "{notes:?}");
     assert!(in_rip(&d, serde_json::json!({}), Level::Two).setting_notes.is_empty(), "every ink prints");
     // A composite job asks for nothing.
     let plain = text(&print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap());
@@ -1248,9 +1248,14 @@ fn overprinting_process_art_on_an_in_rip_page_paints_only_its_inks() {
     let ps = text(&in_rip(&over_cyan(Paint::solid(Color::cmyk(0.0, 0.5, 0.25, 0.0))), serde_json::json!({}), Level::Two));
     let art = overprinted(&ps);
     assert!(art.contains("VCdn0 setcolorspace 0.5 setcolor\n") && art.contains("VCdn1 setcolorspace 0.25 setcolor\n"), "{art}");
-    // White puts no ink down.
-    let ps = text(&in_rip(&over_cyan(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0))), serde_json::json!({}), Level::Three));
+    // White knocks out with Discard White Overprint, on by default. Without it, white puts no ink down.
+    let mut white = over_cyan(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)));
+    let ps = text(&in_rip(&white, serde_json::json!({}), Level::Three));
+    assert!(ps.contains("\n0 0 0 0 k\n") && !ps.contains("true op"), "{ps}");
+    white.setup.discard_white_overprint = false;
+    let ps = text(&in_rip(&white, serde_json::json!({}), Level::Three));
     assert_eq!(overprinted(&ps), "", "{ps}");
+    assert!(!ps.contains("\n0 0 0 0 k\n"), "{ps}");
     // Overprint Black marks black fills in the printed copy.
     let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 10.0, 180.0, 90.0)), Appearance::basic(black, Paint::None, 0.0));
     let d = over(Some(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))), &[art]);

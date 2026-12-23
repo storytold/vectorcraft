@@ -2016,6 +2016,8 @@ fn in_rip_separations_list_the_inks_and_print_one_page_a_sheet() {
     app.run("swatch.new", json!({"name": "Gold", "color": {"model": "cmyk", "c": 0, "m": 0.2, "y": 0.8, "k": 0.1}, "spot": true})).unwrap();
     app.run("file.print", json!({})).unwrap();
     pump(&mut app);
+    // Print as Bitmap takes input in composite output only.
+    set(&mut app, "advanced.printAsBitmap", json!(true));
     set(&mut app, "section", json!("Output"));
     set(&mut app, "output.mode", json!("inRipSeparations"));
     pump(&mut app);
@@ -2025,12 +2027,15 @@ fn in_rip_separations_list_the_inks_and_print_one_page_a_sheet() {
     assert_eq!(fields(&app)["output"]["overprintBlack"], true);
     assert_eq!(super::print::shown_plate(&app), None, "the preview shows the composite page");
     press(&mut app, "Advanced");
-    set(&mut app, "advanced.printAsBitmap", json!(true));
-    assert_eq!(bitmap_rows(&mut app).0, Some(false), "Print as Bitmap is for composite output");
+    assert!(try_set(&mut app, "advanced.printAsBitmap", json!(false)).is_err(), "Print as Bitmap is for composite output");
+    assert_eq!(bitmap_rows(&mut app).0, Some(false), "its resolution too");
     confirm(&mut app);
     assert!(!is_open(&app), "Print closes the dialog");
     let back = vectorcraft_pdf::import(&jobs.borrow()[0].2).unwrap();
     assert_eq!(back.artboards.len(), 3, "a page for each artboard");
+    let mut images = 0;
+    back.walk(|n| images += usize::from(matches!(n.kind, vectorcraft_doc::NodeKind::Image(_))));
+    assert_eq!(images, 0, "the art prints as it is");
 }
 
 #[test]
