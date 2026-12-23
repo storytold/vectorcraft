@@ -1157,8 +1157,8 @@ fn may_lose_strokes(n: &Node) -> bool {
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object or a paint stack ([`paint_stack`]), or a group with no
-/// fills or strokes of its own, with effects that move the outline only where the reader reads them
+/// path with a style it reads on any object or a paint stack ([`paint_stack`]), or a group with no fills or
+/// strokes of its own, with effects that move the outline only where the reader reads them
 /// ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a style of one Warp?
 /// The reader takes such an image's Warp where it draws as its drawn look. A path or compound path
 /// keeps its own fill rule, which the reader takes from the object and not from the style. A group
