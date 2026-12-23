@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use vectorcraft_pdf::{APP, ActiveProfiles, PdfPreset, builtin_preset, builtin_presets};
 
 use super::fileio::pdf::{find_preset, resolve};
-use super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, str_param};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, str_param};
 
 /// The `format` of a PDF presets file, also its extension.
 pub const PRESET_FORMAT: &str = "vcpdfpresets";
@@ -65,7 +65,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import PDF Presets",
             [],
             None,
-            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else imported ones whose name is taken get a number)} add the presets of a .vcpdfpresets file (as pdf.preset.export writes) to the saved ones → {imported: [names]}",
+            "{path? | data?: file text | dataBase64?, replace?: false (replace saved presets of the same names; else imported ones whose name is taken get a number)} add the presets of a .vcpdfpresets file (as pdf.preset.export writes) to the saved ones; an error names those whose files can't be written, and the others are imported → {imported: [names]}",
             always,
             import
         ),
@@ -126,6 +126,11 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({ "presets": rows.collect::<Vec<_>>() }))
 }
 
+/// The error for a preset the store could not write (its log record has the reason).
+fn unsaved(name: &str) -> EngineError {
+    EngineError::Other(format!("the PDF preset `{name}` could not be saved: its file can't be written"))
+}
+
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pdf.preset.save";
     let name = match str_param(p, "name").map(str::trim) {
@@ -154,7 +159,9 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let description = str_param(p, "description").map(str::to_string).or_else(|| saved.map(|old| old.description)).unwrap_or_default();
     let preset = PdfPreset { name: name.clone(), description, settings: settings.clone() };
-    s.store_pdf_preset(old_name.as_deref(), &preset);
+    if !s.store_pdf_preset(old_name.as_deref(), &preset) {
+        return Err(unsaved(&name));
+    }
     let changed = match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
         Some(slot) if *slot == preset => false,
         Some(slot) => {
@@ -179,9 +186,13 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{name}` is a built-in preset and stays")));
     }
     let i = s.pdf_saved_index(name).ok_or_else(|| bad(C, format!("no saved PDF preset named `{name}`")))?;
+    if let Some(preset) = s.prefs.pdf_presets.get(i)
+        && !s.unstore_pdf_preset(&preset.name)
+    {
+        return Err(EngineError::Other(format!("the PDF preset `{}` could not be deleted: its file can't be removed", preset.name)));
+    }
     let deleted = s.prefs.pdf_presets.remove(i).name;
     s.export_presets_changed();
-    s.unstore_pdf_preset(&deleted);
     Ok(json!({ "deleted": deleted }))
 }
 
@@ -213,6 +224,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "pdf.preset.import";
+    /// The most refused presets the error names.
+    const MAX_NAMED: usize = 10;
     let bytes = match (str_param(p, "path"), str_param(p, "data"), str_param(p, "dataBase64")) {
         (Some(path), ..) => super::fileio::read_file(path)?,
         (None, Some(text), _) => text.as_bytes().to_vec(),
@@ -235,23 +248,27 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     let mut next = std::collections::HashMap::new();
     // Compared one preset at a time: a file can name a preset twice and leave it as it was.
     let mut changed = false;
+    // The presets the store can't write; the others are imported.
+    let mut failed = vec![];
     for mut preset in file.presets {
         preset.settings.clear_passwords();
         let base = Some(preset.name.trim()).filter(|n| !n.is_empty()).unwrap_or("PDF Preset").to_string();
-        match s.pdf_saved_index(&base).filter(|_| replace) {
-            Some(i) => {
-                if let Some(slot) = s.prefs.pdf_presets.get_mut(i) {
-                    preset.name = slot.name.clone();
-                    imported.push(preset.name.clone());
-                    changed |= *slot != preset;
-                    *slot = preset.clone();
-                    s.store_pdf_preset(Some(&preset.name), &preset);
-                }
+        let at = s.pdf_saved_index(&base).filter(|_| replace);
+        preset.name = match at.and_then(|i| s.prefs.pdf_presets.get(i)) {
+            Some(saved) => saved.name.clone(),
+            None => super::unique_name_from(&base, &mut next, |n| s.pdf_preset_taken(n, None)),
+        };
+        if !s.store_pdf_preset(None, &preset) {
+            failed.push(preset.name);
+            continue;
+        }
+        imported.push(preset.name.clone());
+        match at.and_then(|i| s.prefs.pdf_presets.get_mut(i)) {
+            Some(slot) => {
+                changed |= *slot != preset;
+                *slot = preset;
             }
             None => {
-                preset.name = super::unique_name_from(&base, &mut next, |n| s.pdf_preset_taken(n, None));
-                imported.push(preset.name.clone());
-                s.store_pdf_preset(None, &preset);
                 s.prefs.pdf_presets.push(preset);
                 changed = true;
             }
@@ -259,6 +276,14 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if changed {
         s.export_presets_changed();
+    }
+    if !failed.is_empty() {
+        let mut names = failed.iter().take(MAX_NAMED).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+        if failed.len() > MAX_NAMED {
+            names.push_str(", …");
+        }
+        let done = imported.len();
+        return Err(EngineError::Other(format!("PDF presets not imported, because their files can't be written: {names} (others imported: {done})")));
     }
     Ok(json!({ "imported": imported }))
 }

@@ -52,13 +52,90 @@ fn a_rename_that_cannot_be_written_keeps_the_preset_under_its_old_name() {
     a.execute("pdf.preset.save", &json!({"name": "Web", "description": "for screens"})).unwrap();
     // The test puts a folder where the new name's file goes, so the write fails as it would on a full disk.
     std::fs::create_dir(dir.join(format!("{}.vcpdfpresets", file_stem("Screen")))).unwrap();
-    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "Screen"})).unwrap();
+    let revision = a.export_presets_revision();
+    let e = a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "Screen"})).unwrap_err().to_string();
+    assert!(e.contains("`Screen` could not be saved"), "{e}");
+    assert_eq!(saved_names(&mut a), ["Web"], "the session keeps the name the store has");
+    assert_eq!(a.export_presets_revision(), revision, "a refused rename is no change");
 
     let mut b = Session::new();
     b.attach_pdf_preset_store(dir.clone());
     assert_eq!(saved_names(&mut b), ["Web"]);
     assert_eq!(b.prefs.pdf_presets[0].description, "for screens");
     assert!(dir.join(format!("{}.vcpdfpresets", file_stem("Web"))).is_file());
+}
+
+/// A save, a delete, an import and a rename whose store change fails report it, and the session's
+/// presets stay as they were. The test puts folders where the preset files go.
+#[test]
+fn a_preset_change_the_store_refuses_fails_and_changes_no_preset() {
+    let root = fresh_dir("refused");
+    let dir = root.join("PDF Presets");
+    let path = |name: &str| dir.join(format!("{}.vcpdfpresets", file_stem(name)));
+    let mut s = Session::new();
+    s.attach_pdf_preset_store(dir.clone());
+    s.execute("pdf.preset.save", &json!({"name": "Web", "description": "for screens"})).unwrap();
+    s.execute("pdf.preset.save", &json!({"name": "Press"})).unwrap();
+    let presets = s.execute("pdf.preset.export", &json!({"names": ["Press", "Web"]})).unwrap()["data"].clone();
+    std::fs::remove_file(path("Web")).unwrap();
+    std::fs::create_dir(path("Web")).unwrap();
+    std::fs::create_dir(path("New")).unwrap();
+
+    let (before, revision) = (s.prefs.pdf_presets.clone(), s.export_presets_revision());
+    for (command, params, message) in [
+        ("pdf.preset.save", json!({"name": "New"}), "`New` could not be saved"),
+        ("pdf.preset.save", json!({"name": "Web", "description": "changed"}), "`Web` could not be saved"),
+        ("pdf.preset.save", json!({"name": "Web", "newName": "Screen"}), "`Screen` could not be saved"),
+        ("pdf.preset.delete", json!({"name": "Web"}), "`Web` could not be deleted"),
+        ("pdf.preset.import", json!({"data": presets, "replace": true}), "can't be written: `Web` (others imported: 1)"),
+    ] {
+        let e = s.execute(command, &params).unwrap_err().to_string();
+        assert!(e.contains(message), "{command} {params}: {e}");
+        assert_eq!(s.prefs.pdf_presets, before, "{command} {params}");
+        assert_eq!(s.export_presets_revision(), revision, "{command} {params}");
+    }
+    assert!(!path("Screen").exists(), "a rename whose old file can't be removed leaves no second file");
+
+    // Another session of the folder saved a preset of the new name: the refused rename leaves it.
+    let mut other = Session::new();
+    other.attach_pdf_preset_store(dir.clone());
+    other.execute("pdf.preset.save", &json!({"name": "Screen", "description": "from the other session"})).unwrap();
+    let saved = std::fs::read(path("Screen")).unwrap();
+    s.execute("pdf.preset.save", &json!({"name": "Web", "newName": "Screen"})).unwrap_err();
+    assert_eq!(std::fs::read(path("Screen")).unwrap(), saved);
+    // A file there that is too large to put back is not replaced either.
+    let mut oversized = saved;
+    oversized.resize(usize::try_from(MAX_PRESET_FILE).unwrap() + 1, b' ');
+    std::fs::write(path("Screen"), &oversized).unwrap();
+    s.execute("pdf.preset.save", &json!({"name": "Web", "newName": "Screen"})).unwrap_err();
+    assert_eq!(std::fs::read(path("Screen")).unwrap().len(), oversized.len());
+}
+
+/// An import leaves out the preset the store refuses and names it; the others are there in this
+/// session and the next.
+#[test]
+fn an_import_names_the_preset_the_store_refuses_and_keeps_the_others() {
+    let root = fresh_dir("import-refused");
+    let dir = root.join("PDF Presets");
+    let mut a = Session::new();
+    for name in ["First", "Second", "Third"] {
+        a.execute("pdf.preset.save", &json!({"name": name})).unwrap();
+    }
+    let presets = a.execute("pdf.preset.export", &json!({})).unwrap()["data"].clone();
+
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::create_dir(dir.join(format!("{}.vcpdfpresets", file_stem("Second")))).unwrap();
+    let mut b = Session::new();
+    b.attach_pdf_preset_store(dir.clone());
+    let revision = b.export_presets_revision();
+    let e = b.execute("pdf.preset.import", &json!({"data": presets})).unwrap_err().to_string();
+    assert!(e.contains("can't be written: `Second` (others imported: 2)"), "{e}");
+    assert_eq!(saved_names(&mut b), ["First", "Third"]);
+    assert_eq!(b.export_presets_revision(), revision + 1, "the presets that were imported count as a change");
+
+    let mut c = Session::new();
+    c.attach_pdf_preset_store(dir);
+    assert_eq!(saved_names(&mut c), ["First", "Third"]);
 }
 
 #[test]
@@ -96,8 +173,9 @@ fn a_rename_that_only_changes_case_and_cannot_be_written_keeps_the_old_file() {
     let mut read_only = writable.clone();
     read_only.set_readonly(true);
     std::fs::set_permissions(&old, read_only).unwrap();
-    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap();
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB"})).unwrap_err();
     std::fs::set_permissions(&old, writable).unwrap();
+    assert_eq!(saved_names(&mut a), ["Web"]);
 
     let mut b = Session::new();
     b.attach_pdf_preset_store(dir.clone());
@@ -116,7 +194,8 @@ fn a_rename_that_only_changes_case_and_cannot_be_moved_keeps_the_old_preset() {
     a.attach_pdf_preset_store(dir.clone());
     a.execute("pdf.preset.save", &json!({"name": "Web", "description": "for screens"})).unwrap();
     std::fs::create_dir(dir.join(format!("{}.vcpdfpresets", file_stem("WEB")))).unwrap();
-    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB", "description": "renamed"})).unwrap();
+    a.execute("pdf.preset.save", &json!({"name": "Web", "newName": "WEB", "description": "renamed"})).unwrap_err();
+    assert_eq!(saved_names(&mut a), ["Web"]);
 
     let mut b = Session::new();
     b.attach_pdf_preset_store(dir.clone());

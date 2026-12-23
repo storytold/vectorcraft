@@ -3666,7 +3666,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
 
 - **Saved PDF presets** (`pdf.preset.save`, `.delete`, `.import`): one `.vcpdfpresets` file per preset in
   `PDF Presets`, written as the command runs. Presets saved earlier are there at the next start and work as
-  `preset` in the PDF options.
+  `preset` in the PDF options. When the file can't be written or removed, the command reports an error and that
+  preset stays as it was. An import that reports such an error has imported the file's other presets.
 - **ICC profiles** (`color.loadProfile`): a copy of the file goes into `Color Profiles` (the result says
   `remembered: true`), and every profile there is registered again at the next start, before the first
   command, so `edit.colorSettings {"cmyk": "…"}` or a preset's output intent can name it in a later run. The

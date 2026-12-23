@@ -652,8 +652,8 @@ pub(crate) fn holds(old: impl Read, bytes: &[u8]) -> bool {
 }
 
 /// Write `bytes` to `dir/file`, making the folder; nothing is written when the file has them
-/// already. Only a regular file is read to compare. A failure is logged: remembering is best effort
-/// and never fails the command.
+/// already. Only a regular file is read to compare. A failure is logged, and the caller decides
+/// whether it fails the command.
 fn put(dir: &Path, file: &str, bytes: &[u8]) -> bool {
     let path = dir.join(file);
     if open_regular_for_read(&path).is_ok_and(|old| holds(old, bytes)) {
@@ -669,6 +669,12 @@ fn put(dir: &Path, file: &str, bytes: &[u8]) -> bool {
         log::warn!("can't save {}: {e}", path.display());
     }
     written.is_ok()
+}
+
+/// Write a preset's `bytes` to `dir/file` with [`put`] → whether the file has them. A file written
+/// in a folder that can't be flushed afterwards counts as written.
+fn put_preset(dir: &Path, file: &str, bytes: &[u8]) -> bool {
+    put(dir, file, bytes) || open_regular_for_read(&dir.join(file)).is_ok_and(|now| holds(now, bytes))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -848,19 +854,22 @@ impl Session {
             self.pdf_preset_dir = Some(dir);
         } else {
             self.pdf_preset_dir = Some(dir);
-            for preset in self.prefs.pdf_presets.clone() {
-                self.store_pdf_preset(None, &preset);
+            // A preset that can't be written stays saved for this session; the failure is logged.
+            for preset in &self.prefs.pdf_presets {
+                self.store_pdf_preset(None, preset);
             }
         }
     }
 
     /// Write the saved preset `preset` to the store, which held it as `old_name` when that is set
-    /// (a rename). A rename writes the new file first and removes the old one only when that write
-    /// succeeded: after a failed write the store still holds the preset under its old name. When
-    /// the two names differ only in case, the old file is written and then renamed to the new name;
-    /// when that rename fails, the old file gets its content back. Without a store, nothing happens.
-    pub(crate) fn store_pdf_preset(&self, old_name: Option<&str>, preset: &PdfPreset) {
-        let Some(dir) = &self.pdf_preset_dir else { return };
+    /// (a rename); `false` when it didn't go there. A rename writes the new file first and removes
+    /// the old one only when that write succeeded: after a failed write the store still holds the
+    /// preset under its old name. When the old file can't be removed, the new one is removed again,
+    /// or gets back what it held. When the two names differ only in case, the old file is written
+    /// and then renamed to the new name; when that rename fails, the old file gets its content
+    /// back. Without a store, nothing is written and the result is `true`.
+    pub(crate) fn store_pdf_preset(&self, old_name: Option<&str>, preset: &PdfPreset) -> bool {
+        let Some(dir) = &self.pdf_preset_dir else { return true };
         let mut clean = preset.clone();
         clean.settings.clear_passwords();
         let file = format!("{}.{PRESET_FORMAT}", file_stem(&clean.name));
@@ -868,7 +877,7 @@ impl Session {
             Ok(bytes) => bytes,
             Err(e) => {
                 log::warn!("can't save the PDF preset `{}`: {e}", preset.name);
-                return;
+                return false;
             }
         };
         match old_name.map(|o| format!("{}.{PRESET_FORMAT}", file_stem(o))).filter(|old| *old != file) {
@@ -876,33 +885,52 @@ impl Session {
             // ignores case holds them as one file, which removing the old name would delete.
             Some(old) if old.to_lowercase() == file.to_lowercase() => match read_capped(&dir.join(&old), MAX_PRESET_FILE) {
                 Ok(before) => {
-                    if put(dir, &old, &bytes)
-                        && let Err(e) = std::fs::rename(dir.join(&old), dir.join(&file))
-                    {
+                    if !put_preset(dir, &old, &bytes) {
+                        return false;
+                    }
+                    let renamed = std::fs::rename(dir.join(&old), dir.join(&file));
+                    if let Err(e) = &renamed {
                         log::warn!("can't rename {} to {file}: {e}", dir.join(&old).display());
                         put(dir, &old, &before);
                     }
+                    renamed.is_ok()
                 }
-                Err(_) => {
-                    put(dir, &file, &bytes);
-                }
+                Err(_) => put_preset(dir, &file, &bytes),
             },
             Some(old) => {
-                if put(dir, &file, &bytes) {
-                    take(dir, &old);
+                // Another process that shares the folder can have saved a preset of the new name.
+                // The rename is refused when that file can't be read, as it could not be put back.
+                let path = dir.join(&file);
+                let before = match open_regular_for_read(&path) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    opened => match opened.map_err(|e| e.to_string()).and_then(|f| read_opened_capped(f, MAX_PRESET_FILE)) {
+                        Ok(before) => Some(before),
+                        Err(e) => {
+                            log::warn!("can't rename {} to {}: {e}", dir.join(&old).display(), path.display());
+                            return false;
+                        }
+                    },
+                };
+                if !put_preset(dir, &file, &bytes) {
+                    return false;
                 }
+                let removed = take(dir, &old);
+                if !removed {
+                    // The next session would find the preset under both names.
+                    match before {
+                        Some(before) => put(dir, &file, &before),
+                        None => take(dir, &file),
+                    };
+                }
+                removed
             }
-            None => {
-                put(dir, &file, &bytes);
-            }
+            None => put_preset(dir, &file, &bytes),
         }
     }
 
-    /// Remove the preset `name` from the store.
-    pub(crate) fn unstore_pdf_preset(&self, name: &str) {
-        if let Some(dir) = &self.pdf_preset_dir {
-            take(dir, &format!("{}.{PRESET_FORMAT}", file_stem(name)));
-        }
+    /// Remove the preset `name` from the store; `false` when it is still there.
+    pub(crate) fn unstore_pdf_preset(&self, name: &str) -> bool {
+        self.pdf_preset_dir.as_deref().is_none_or(|dir| take(dir, &format!("{}.{PRESET_FORMAT}", file_stem(name))))
     }
 
     /// Keep the ICC profiles this session loads in `dir`, and register the ones already there.
