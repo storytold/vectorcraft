@@ -272,11 +272,12 @@ private editing data. VectorCraft:
   move, turn or scale their pattern, and the effects of objects written without an art style, other than geometry
   effects, are left out.
   The editing copy also holds the document's variables, data sets, the data set shown and the variables' lock as
-  the variable library the reader reads, with the objects bound to visibility variables, the type bound to text
-  variables and the linked images bound to image variables. Bindings to layers, to type written as outlines and to
-  graphs, graph values, values that don't fit their variable, linked files that aren't absolute paths, the path `/`
-  alone and paths from the root whose first part starts like a drive (`/C:`), drive and network paths with white
-  space at either end, values of variables whose names have a colon, and a data set shown that isn't one of the data
+  the variable library the reader reads, with the objects, layers and sublayers bound to visibility variables, the
+  type bound to text variables, the linked images bound to image variables and the graphs written with their data
+  bound to graph variables. Bindings to type written as outlines and to graphs written as their art, graph values,
+  values that don't fit their variable, linked files that aren't absolute paths, the path `/` alone and paths
+  from the root whose first part starts like a drive (`/C:`), drive and network paths with white space at either
+  end, values of variables whose names have a colon, and a data set shown that isn't one of the data
   sets written are left out, with a
   warning, as are variables and data sets whose names are empty, repeated, longer than 255 characters or start or
   end with white space, variables past 256, data sets past 1,000, bindings past 100,000 or to objects whose XML ids are

@@ -25,9 +25,11 @@ pub fn crop_marks_art(n: &Node) -> Option<Node> {
     let marks = TrimMarks::of(style).group(bounds, &mut || n.id);
     let mut object = n.clone();
     object.appearance.effects.retain(|e| e.id != CROP_MARKS);
-    // The group takes over the object's identity, transparency, mask and link.
+    // The group takes over the object's identity, hidden state, transparency, mask and link: shown
+    // again, it shows the object with its marks.
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
+    object.visible = true;
     g.name = object.name.take();
     g.opacity = std::mem::replace(&mut object.opacity, 1.0);
     g.blend = std::mem::take(&mut object.blend);
@@ -67,5 +69,10 @@ mod tests {
         n.transform(craft_geom::Affine::translate((40.0, 0.0)), false);
         let b2 = crop_marks_art(&n).unwrap().visual_bounds().unwrap();
         assert!((b2.x0 - b.x0 - 40.0).abs() < 1e-6);
+        // Hidden, the group alone is hidden.
+        n.visible = false;
+        let art = crop_marks_art(&n).unwrap();
+        let [object, marks] = art.children().unwrap().as_slice() else { panic!() };
+        assert_eq!([art.visible, object.visible, marks.visible], [false, true, true]);
     }
 }

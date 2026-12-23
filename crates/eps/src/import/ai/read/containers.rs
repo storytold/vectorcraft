@@ -539,6 +539,9 @@ impl<'a> Reader<'a> {
         layer.name = Some(a.name.clone());
         layer.visible = a.visible;
         layer.locked = a.locked;
+        if let Some(uid) = a.uid {
+            super::remember_xml_id(&mut self.xml_ids, &mut self.xml_id_bytes, uid, layer.id);
+        }
         // The layer's own opacity, blend and knockout, written after its art (#2003).
         if let Some((opacity, blend, isolate, knockout, shape)) = state {
             (layer.opacity, layer.blend, layer.isolate, layer.knockout, layer.knockout_shape) = (opacity, blend, isolate, knockout, shape);
@@ -673,6 +676,15 @@ impl<'a> Reader<'a> {
         let in_block = matches!(o.ty.as_str(), "ArtDictionary" | LEGACY_TEXT) && self.envelope_blocks.last() == Some(&depth);
         if !in_block && matches!(self.frames.last(), Some(Frame { kind: Kind::Obj(_), .. })) {
             return self.push(V::Obj(Rc::new(*o)));
+        }
+        // The dictionary right after a layer's name is the layer's: its XML id names the layer to the
+        // variable library's bindings.
+        if let Some(Frame { kind: Kind::Layer(a), children, .. }) = self.frames.last_mut()
+            && std::mem::take(&mut a.named)
+            && children.is_empty()
+            && o.ty == "ArtDictionary"
+        {
+            a.uid = o.xml_uid();
         }
         match o.ty.as_str() {
             "ArtDictionary" => {

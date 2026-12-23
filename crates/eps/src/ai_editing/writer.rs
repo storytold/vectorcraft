@@ -278,8 +278,10 @@ pub(super) struct Writer<'a> {
     styled_copy: bool,
     /// The type just written was written as type, not as its outlines.
     typed: bool,
-    /// The objects bound to variables so far, in the order they are written: each one's id, its XML
-    /// id and the variables it is bound to ([`Self::bound_variables`]).
+    /// The group just written is a graph's art, which its records go with ([`Self::graph_end`]).
+    graphed: bool,
+    /// The layers and objects bound to variables so far, in the order they are written: each one's
+    /// id, its XML id and the variables it is bound to ([`Self::bound_variables`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
     /// The text document: the stories of the type written as text.
     pub(super) texts: texts::TextDoc,
@@ -434,6 +436,7 @@ impl<'a> Writer<'a> {
             placed: false,
             styled_copy: false,
             typed: false,
+            graphed: false,
             bound: vec![],
             asset_ids: assets::art_ids(doc),
             asset_written: HashSet::new(),
@@ -662,10 +665,11 @@ impl<'a> Writer<'a> {
 
     /// A top-level layer. A layer that baking its effects made a group of the layer and the art an
     /// effect adds (Crop Marks) is written as that layer holding the added art too, and any other
-    /// object at the top level in a layer of its own.
+    /// object at the top level in a layer of its own. The layer written has the variables that `n`,
+    /// which has the document layer's id, is bound to.
     pub(super) fn layer(&mut self, n: &Node) {
         if n.is_layer() {
-            return self.write_layer(n, &[]);
+            return self.write_layer(n, n, &[]);
         }
         let members = n.children().map(Vec::as_slice).unwrap_or_default();
         self.effects(n);
@@ -674,23 +678,34 @@ impl<'a> Writer<'a> {
                 if Xy::of(n) != Xy::PLAIN || n.extras().mask.is_some() {
                     self.warn(GROUPED_LAYER);
                 }
-                // The group took the layer's name. The added art is outside the layer's clipping.
-                let layer = Node { name: l.name.clone().or_else(|| n.name.clone()), ..(**l).clone() };
+                // The group took the layer's name and hidden state. The added art is outside the
+                // layer's clipping.
+                let layer = Node { name: l.name.clone().or_else(|| n.name.clone()), visible: n.visible && l.visible, ..(**l).clone() };
                 let added: Vec<Arc<Node>> = members.iter().filter(|c| !c.is_layer()).cloned().collect();
-                self.write_layer(&layer, &added);
+                self.write_layer(&layer, n, &added);
             }
             None => {
                 let mut layer = Node::layer(n.id, n.name.as_deref().unwrap_or("Layer"), LayerColor::Preset(0));
                 (layer.visible, layer.locked) = (n.visible, n.locked);
-                self.write_layer(&layer, &[Arc::new(n.clone())]);
+                // The layer hides the object, so showing the layer again shows it.
+                let object = Node { visible: true, ..n.clone() };
+                let (from, taken) = (self.bound.len(), self.bound_variables(n, false, false, false));
+                self.write_layer(&layer, n, &[Arc::new(object)]);
+                // The object has the layer's id too: its visibility variables are bound to the layer alone.
+                if !taken.is_empty() {
+                    for (_, _, names) in self.bound.iter_mut().skip(from + 1).filter(|(id, _, _)| *id == n.id) {
+                        names.retain(|name| !taken.contains(name));
+                    }
+                }
             }
         }
     }
 
     /// A layer or sublayer: `%AI5_BeginLayer`, its options `Lb`, its name `Ln` and as an XML id, its art (its
     /// clipping path last, with `W`, when it clips), `after` (outside the clipping path), its transparency
-    /// (`Xy`, `0 0 Xd`, `7 () XW`) when it has any, `LB`, `%AI5_EndLayer--`.
-    fn write_layer(&mut self, n: &Node, after: &[Arc<Node>]) {
+    /// (`Xy`, `0 0 Xd`, `7 () XW`) when it has any, `LB`, `%AI5_EndLayer--`. `whole` is the
+    /// document's object that `n` is written for: its variables are bound to the layer.
+    fn write_layer(&mut self, n: &Node, whole: &Node, after: &[Arc<Node>]) {
         let NodeKind::Layer { color, template, printable, children, clip, preview, dim_images } = &n.kind else { return };
         let (index, [r, g, b]) = ai_ops::layer_color(*color);
         self.effects(n);
@@ -720,7 +735,11 @@ impl<'a> Writer<'a> {
             flag(clips),
             ps::bytes(name.as_bytes()),
         );
-        self.xml_id(if name.is_empty() { "Layer" } else { name });
+        let id = self.xml_id(if name.is_empty() { "Layer" } else { name });
+        let bound = self.bound_variables(whole, false, false, false);
+        if !bound.is_empty() {
+            self.bound.push((whole.id, id, bound));
+        }
         self.state = None;
         if clips {
             self.clipped(children);
@@ -827,7 +846,7 @@ impl<'a> Writer<'a> {
     fn node(&mut self, n: &Node) {
         let tag = self.series_tag.take();
         if let NodeKind::Layer { .. } = n.kind {
-            return self.write_layer(n, &[]);
+            return self.write_layer(n, n, &[]);
         }
         // Ruler guides are kept in the document's native copy only: no object, state or style.
         if n.is_ruler_guide() {
@@ -1003,6 +1022,7 @@ impl<'a> Writer<'a> {
                 self.graph_tags.push(self.body.len());
                 self.line(&t);
             }
+            self.graphed = graph.is_some();
             let mask_written = self.dictionary(n);
             if let Some(b) = block {
                 self.body.push_str(&b);
@@ -1017,7 +1037,7 @@ impl<'a> Writer<'a> {
             self.line(&envelopes::plugin_line());
         }
         if let Some(g) = graph {
-            self.graph_end(g, start, charged);
+            self.graph_end(n.id, g, start, charged);
         }
     }
 
@@ -1035,10 +1055,11 @@ impl<'a> Writer<'a> {
         crate::ai_graph::records(n, self.to_art)
     }
 
-    /// The graph whose art was written from `start` on, charged from `charged`, ends: its records go
-    /// before the art and `%_GS` after it, or, when art in it was left out ([`Self::take_objects`]),
-    /// its `Go` lines are taken out and it stays its art, with a warning.
-    fn graph_end(&mut self, records: crate::ai_graph::Records, start: usize, charged: Charges) {
+    /// Graph `id`, whose art was written from `start` on, charged from `charged`, ends: its records
+    /// go before the art and `%_GS` after it, or, when art in it was left out
+    /// ([`Self::take_objects`]), its `Go` lines are taken out and it stays its art, with a warning,
+    /// bound to no graph variable.
+    fn graph_end(&mut self, id: NodeId, records: crate::ai_graph::Records, start: usize, charged: Charges) {
         let tags = std::mem::take(&mut self.graph_tags);
         if self.body.len() > start && !self.left_out_since(charged) {
             self.body.insert_str(start, &records.head);
@@ -1050,6 +1071,7 @@ impl<'a> Writer<'a> {
                 self.body.replace_range(at..=at + len, "");
             }
         }
+        self.unbind_graph(id);
         self.warn(GRAPHS);
     }
 
@@ -1132,7 +1154,8 @@ impl<'a> Writer<'a> {
         let wrap = n.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look && !moved);
         let placed = std::mem::take(&mut self.placed);
         let typed = std::mem::take(&mut self.typed);
-        let bound = self.bound_variables(n, placed, typed);
+        let graphed = std::mem::take(&mut self.graphed);
+        let bound = self.bound_variables(n, placed, typed, graphed);
         let mut mask = n.extras().mask.as_deref();
         let mut mask_written = true;
         // Masks nested too deep are left out (an empty mask would hide the object).
@@ -1215,10 +1238,11 @@ impl<'a> Writer<'a> {
         let _ = writeln!(self.body, " /Real (AI11TextWrapOffset) ,\n%_{} /Bool (AI11TextWrapInvert) ,", u8::from(w.invert));
     }
 
-    /// An `/ArtDictionary` whose `AI10_ArtUID` is `name` as an XML id.
-    fn xml_id(&mut self, name: &str) {
+    /// An `/ArtDictionary` whose `AI10_ArtUID` is `name` as an XML id, which it returns.
+    fn xml_id(&mut self, name: &str) -> String {
         let id = self.take_id(name);
         let _ = writeln!(self.body, "%_/ArtDictionary :\n%_/XMLUID : {} ; (AI10_ArtUID) ,\n%_;\n%_", ps::bytes(id.as_bytes()));
+        id
     }
 
     /// `name` as an XML id no layer or object has yet, numbered (`_` and 20 digits, `_`) when one
@@ -1493,7 +1517,7 @@ impl<'a> Writer<'a> {
         let wrap = first.extras().wrap.filter(|_| self.drawn == 0 && !self.in_look);
         let wrap_outline = wrap.map(|_| vectorcraft_doc::text::wrap_outline(first)).filter(points);
         let named = first.name.as_deref().is_some_and(|s| !s.is_empty());
-        let bound = !self.bound_variables(first, false, false).is_empty();
+        let bound = !self.bound_variables(first, false, false, false).is_empty();
         if wrap_outline.is_none() && !named && !bound && first.extras().mask.is_none() {
             return;
         }
