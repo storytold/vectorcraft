@@ -313,6 +313,8 @@ pub(super) struct BrushArt {
     length: Option<f64>,
     /// [`Self::paints`], once a path in Tints and Shades has asked for them.
     paints: OnceCell<Option<ArtPaints>>,
+    /// [`Self::copy`], once a writer has asked for it.
+    copy: OnceCell<CopyWork>,
     /// A path opened with a brush that has the art ([`Self::take`]).
     taken: Cell<bool>,
 }
@@ -323,6 +325,33 @@ pub(super) struct BrushArt {
 pub(super) struct ArtPaints {
     pub(super) paints: Vec<Paint>,
     pub(super) shown: usize,
+}
+
+/// What comparing the colors of one copy of a brush's art in a drawn look takes, its hidden objects
+/// counted too: what [`Self::compared`] works the number out from.
+#[derive(Clone, Copy, Debug, Default)]
+struct CopyWork {
+    /// The objects visited.
+    objects: usize,
+    /// The paints that paint, repeats included.
+    paints: usize,
+    /// The sum of those paints' [`paint_work`].
+    paint_work: usize,
+}
+
+impl CopyWork {
+    /// The work of comparing a copy with `colors` colors, one more for the group the copy is in.
+    /// `solid`: the stroke is a solid color, which colors the art in shades that no swatch gives.
+    fn compared(self, colors: usize, solid: bool) -> usize {
+        let each = if solid { self.paints } else { self.paint_work };
+        each.saturating_mul(colors).saturating_add(self.objects).saturating_add(1)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects [`walk_painted`] has visited on this thread.
+    pub(crate) static PAINTED_VISITS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Take `n` off the work `left` ([`MAX_LOOK_COMPARISONS`]): with less than that left, nothing is
@@ -344,6 +373,8 @@ pub(super) fn paint_work(p: &Paint) -> usize {
 /// Visit `n` and the objects in it that paint until `f` breaks: `f` tells whether to visit what the
 /// object it is given holds. A compound path paints with its own paints and not with its members'.
 pub(super) fn walk_painted<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node) -> ControlFlow<(), bool>) -> ControlFlow<()> {
+    #[cfg(test)]
+    PAINTED_VISITS.set(PAINTED_VISITS.get() + 1);
     if f(n)? && !matches!(n.kind, NodeKind::Compound { .. }) {
         for c in n.children().into_iter().flatten() {
             walk_painted(c, f)?;
@@ -355,7 +386,24 @@ pub(super) fn walk_painted<'a>(n: &'a Node, f: &mut impl FnMut(&'a Node) -> Cont
 impl BrushArt {
     fn of(art: &Node) -> Self {
         let length = art.geometric_bounds().map(|b| b.width()).filter(|_| art_bends(art));
-        Self { weight: art_weight(art), length, paints: OnceCell::new(), taken: Cell::new(false) }
+        Self { weight: art_weight(art), length, paints: OnceCell::new(), copy: OnceCell::new(), taken: Cell::new(false) }
+    }
+
+    /// What a copy of the art `art` (the one this was worked out from) in a drawn look takes to
+    /// compare.
+    fn copy(&self, art: &Node) -> CopyWork {
+        *self.copy.get_or_init(|| {
+            let mut work = CopyWork::default();
+            let _ = walk_painted(art, &mut |n| {
+                work.objects += 1;
+                for p in vectorcraft_doc::swatches::node_paints(n).filter(|p| !p.is_none()) {
+                    work.paints += 1;
+                    work.paint_work = work.paint_work.saturating_add(paint_work(p));
+                }
+                ControlFlow::Continue(true)
+            });
+            work
+        })
     }
 
     /// Note that a path opened with a brush that has the art.
@@ -371,7 +419,8 @@ impl BrushArt {
     /// The solid paints of the art `art` (the one this was worked out from): `None` for art an Art
     /// brush doesn't draw as the file does, that draws with more than [`MAX_LOOK_COLORS`] (hidden ones
     /// past it are left out), or with more work than `left`, which collecting them the first time
-    /// takes its work off.
+    /// takes its work off. The answer is kept, `None` too: work left only goes down, so colors that
+    /// were too much to collect once stay so.
     fn paints(&self, art: &Node, left: &mut usize) -> Option<&ArtPaints> {
         self.length?;
         self.paints.get_or_init(|| Self::collect_paints(art, left)).as_ref()
@@ -579,9 +628,10 @@ fn opens_live(s: &ArtSettings, length: f64) -> bool {
 /// `name` with its drawn look, within the work `left`, which this takes the path's off? No for art
 /// with more than [`MAX_LOOK_COLORS`]. The work is worked out from the art, before the look is
 /// written: a copy of the art on each of the path's `parts` subpaths, in the color `stroke`, and its
-/// `fills`. A path with too much for what is left takes nothing off it: it is written without its
-/// brush, and the reader compares nothing for it. Settings other than Tints and Shades compare
-/// nothing.
+/// `fills`. A path with too much for what is left takes nothing off it but the collecting of the
+/// art's colors, once per section ([`BrushArt::paints`]): it is written without its brush, and the
+/// reader compares nothing for it. The art is looked at once per section, however many paths are
+/// asked about. Settings other than Tints and Shades compare nothing.
 fn shades_compare(
     s: &ArtSettings,
     name: &str,
@@ -601,16 +651,7 @@ fn shades_compare(
     };
     let colors = paints.len() + fills.len();
     let drawn = paints.iter().fold(0usize, |sum, p| sum.saturating_add(paint_work(p).max(paint_work(stroke))));
-    // A solid stroke colors the art in shades that no swatch gives.
-    let work = |p: &Paint| if stroke.color().is_some() { 1 } else { paint_work(p) };
-    // One more for the group each copy is in.
-    let mut copy = 1usize;
-    let _ = walk_painted(section, &mut |n| {
-        let paints = vectorcraft_doc::swatches::node_paints(n).filter(|p| !p.is_none());
-        let compared = paints.fold(0usize, |sum, p| sum.saturating_add(work(p).saturating_mul(colors)));
-        copy = copy.saturating_add(1).saturating_add(compared);
-        ControlFlow::Continue(true)
-    });
+    let copy = a.copy(section).compared(colors, stroke.color().is_some());
     let filled = fills.iter().fold(1usize, |sum, p| sum.saturating_add(1).saturating_add(paint_work(p).saturating_mul(colors)));
     let all = copy.saturating_mul(parts.max(1)).saturating_add(filled).saturating_add(drawn);
     all <= *left && spend(left, all)

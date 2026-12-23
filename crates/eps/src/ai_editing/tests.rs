@@ -12664,13 +12664,9 @@ fn brushes_in_tints_and_shades_are_read_back_in_them() {
     assert_eq!(n.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Shaded"));
 }
 
-/// Paths with an Art brush in Tints and Shades past the comparisons one import makes are written as
-/// their brush's art, with a warning, and those before them come back with the brush. One path with
-/// too many for a whole import doesn't keep the brush off the next.
-#[test]
-fn paths_in_tints_and_shades_past_the_readers_comparisons_are_written_as_art() {
+/// The Art brush `name` in Tints and Shades, its art blocks in as many colors as the reader compares.
+fn many_shades(name: &str) -> vectorcraft_brush::Brush {
     use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
-    // As many colors as the reader compares.
     let block = |i: u16| {
         let v = f32::from(i) / 255.0;
         let r = Rect::new(f64::from(i), 0.0, f64::from(i) + 1.0, 8.0);
@@ -12679,10 +12675,18 @@ fn paths_in_tints_and_shades_past_the_readers_comparisons_are_written_as_art() {
     };
     let grays = Node::group(vectorcraft_doc::NodeId(1), (0..256).map(block).collect());
     let art = ArtBrush { art: grays, colorization: Colorization::TintsAndShades, ..ArtBrush::default() };
+    Brush { name: name.into(), kind: BrushKind::Art(art) }
+}
+
+/// Paths with an Art brush in Tints and Shades past the comparisons one import makes are written as
+/// their brush's art, with a warning, and those before them come back with the brush. One path with
+/// too many for a whole import doesn't keep the brush off the next.
+#[test]
+fn paths_in_tints_and_shades_past_the_readers_comparisons_are_written_as_art() {
     // Which paths of so many lines each come back with the brush, and whether writing them warns.
     let written = |paths: &[usize]| {
         let mut doc = Document::new(300.0, 200.0);
-        vectorcraft_brush::store(&mut doc, &[Brush { name: "Shaded".into(), kind: BrushKind::Art(art.clone()) }]);
+        vectorcraft_brush::store(&mut doc, &[many_shades("Shaded")]);
         for (i, lines) in paths.iter().enumerate() {
             let line = |j: usize| {
                 let y = 20.0 + 20.0 * i as f64 + 2.0 * j as f64;
@@ -12703,6 +12707,39 @@ fn paths_in_tints_and_shades_past_the_readers_comparisons_are_written_as_art() {
     let (live, warned) = written(&[1; 8]);
     assert!(warned, "some are written as art");
     assert_eq!((live.first(), live.last()), (Some(&true), Some(&false)), "{live:?}");
+}
+
+/// A save looks at the art of a brush in Tints and Shades as often for many paths past the reader's
+/// comparisons as for few, whether the art's colors were collected before they were spent or were too
+/// much to collect by then. Every path past them is written as its brush's art.
+#[test]
+fn a_save_looks_at_the_art_of_shaded_paths_as_often_for_many_as_for_few() {
+    // The objects a save of `n` paths with each of two brushes visits, and which paths come back
+    // with their brushes.
+    let saved = |n: usize| {
+        let mut doc = Document::new(300.0, 600.0);
+        vectorcraft_brush::store(&mut doc, &[many_shades("First"), many_shades("Second")]);
+        for (i, brush) in ["First", "Second"].iter().flat_map(|b| std::iter::repeat_n(*b, n)).enumerate() {
+            let y = 20.0 + 20.0 * i as f64;
+            brushed(&mut doc, brush, (20.0, y), (280.0, y), 1.0);
+        }
+        crate::import::PAINTED_VISITS.set(0);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let visits = crate::import::PAINTED_VISITS.get();
+        assert!(!out.warnings.iter().any(|w| w == writer::BRUSHES), "both brushes are written: {:?}", out.warnings);
+        assert!(out.warnings.iter().any(|w| w == writer::STROKES), "some paths are written as art: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let live: Vec<bool> = back.layers[0].children().unwrap().iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect();
+        (visits, live)
+    };
+    let ((few, few_live), (many, many_live)) = (saved(6), saved(12));
+    assert!(few > 0);
+    assert_eq!(many, few, "objects visited for twice the paths");
+    // The first brush's paths take the comparisons, and leave too few to collect the second's colors.
+    let first = few_live.iter().take_while(|l| **l).count();
+    assert!((1..6).contains(&first), "{few_live:?}");
+    assert_eq!(few_live, [vec![true; first], vec![false; 12 - first]].concat());
+    assert_eq!(many_live, [vec![true; first], vec![false; 24 - first]].concat());
 }
 
 /// A compound path with the Calligraphic brush comes back as that compound path with the brush on its
