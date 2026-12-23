@@ -127,6 +127,9 @@ impl Document {
                     })
                     .sum::<usize>()
         });
+        n += shared(&self.mojikumi_sets, &newer.mojikumi_sets, |sets| {
+            vec_bytes(sets) + sets.iter().map(crate::MojikumiSet::heap_bytes).sum::<usize>()
+        });
         n += shared(&self.saved_selections, &newer.saved_selections, |s| {
             vec_bytes(s) + s.iter().map(|s: &SavedSelection| s.name.capacity() + vec_bytes(&s.objects)).sum::<usize>()
         });

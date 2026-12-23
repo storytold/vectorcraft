@@ -158,6 +158,9 @@ pub struct Services {
     /// Display Print Size at 100% Zoom is on, for the document windows floating in OS windows of
     /// their own ([`screen_ppi_at`]). Empty on the web.
     pub screens: Vec<ScreenDensity>,
+    /// Inverts the colors under selected text (Preferences › Type › Invert Colors Under Selected Text), in windows drawn
+    /// with wgpu. Without it a tint marks selected text.
+    pub invert_triangles: Option<crate::canvas::InvertTriangles>,
     /// The text Help › Copy Troubleshooting Info copies (desktop: the platform, the graphics
     /// processor, recent commands and frame times, and the hang reports of this session and the
     /// one before). Without it the command copies the version only ([`crate::troubleshooting`]).
