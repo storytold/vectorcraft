@@ -681,7 +681,8 @@ fn artwork_of(st: &DocState) -> Vec<NodeId> {
 /// symbol instances are measured by their art), with what the layers and groups that hold them
 /// apply (a clipping group or layer is measured by its clip) and without the template sublayers in
 /// them ([`Document::without_template_sublayers`]), `None` when they have none. An instance of a symbol
-/// whose only art is in template layers has none.
+/// whose only art is in template layers has none in any format: like an object on a template layer
+/// ([`selected_artwork`]), it is a guide, also for a legacy version 7 `.ai` file.
 pub(crate) fn export_crop(doc: &Document, ids: &[NodeId]) -> Option<craft_geom::Rect> {
     isolated_art(doc, ids).1
 }

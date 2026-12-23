@@ -1143,18 +1143,30 @@ fn symbol_instance_crops_leave_template_sublayers_out_of_symbol_art() {
 }
 
 /// An instance of a symbol whose only art is in a template sublayer has no crop, with and without an
-/// appearance that reads the sublayer, so it can't be exported alone.
+/// appearance that reads the sublayer, so it can't be exported alone, also from a clipping group.
 #[test]
 fn an_instance_of_template_art_alone_has_no_crop() {
-    for dressed in [true, false] {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Node};
+
+    for (dressed, clipped) in [(true, false), (false, false), (true, true), (false, true)] {
         for (sublayer, exported) in [(Sublayer::Art, true), (Sublayer::Template, false), (Sublayer::EmptyTemplate, false)] {
             let (mut doc, id, _) = dressed_instance("fill", sublayer);
-            let art = std::sync::Arc::make_mut(&mut doc.symbols[0].art);
+            let art = Arc::make_mut(&mut doc.symbols[0].art);
             art.children_mut().unwrap().remove(0);
             if !dressed {
                 art.appearance = Default::default();
             }
-            assert_eq!(super::isolated(&doc, &[id], "Part").is_some(), exported, "{sublayer:?}, with a fill: {dressed}");
+            if clipped {
+                let region = craft_geom::shapes::rectangle(craft_geom::Rect::new(50.0, 30.0, 90.0, 70.0));
+                let path = Arc::new(Node::path(doc.alloc_id(), region, Appearance::default()));
+                let group = doc.alloc_id();
+                let members = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+                let instance = members.remove(0);
+                members.push(Arc::new(Node::new(group, NodeKind::Group { children: vec![path, instance], clip: true })));
+            }
+            let what = format!("{sublayer:?}, with a fill: {dressed}, in a clipping group: {clipped}");
+            assert_eq!(super::isolated(&doc, &[id], "Part").is_some(), exported, "{what}");
         }
     }
 }
@@ -1176,6 +1188,43 @@ fn the_bleed_check_measures_symbol_art_as_the_page_draws_it() {
     // The right edge is at the side of the square that measures an instance without art.
     doc.artboards[0].rect = craft_geom::Rect::new(-100.0, -100.0, vectorcraft_doc::SYMBOL_HALF, 100.0);
     assert_eq!(short(&doc), 0, "symbol art that is all template art");
+}
+
+/// 9-slice guides cut the box of all of a symbol's art, template art included. The bleed check
+/// measures an instance where those guides place it, without the template art, which can also lie in
+/// a symbol that the art shows.
+#[test]
+fn the_bleed_check_places_9_slice_art_by_the_box_with_the_template_art() {
+    use craft_geom::{Affine, Point, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::{Node, Symbol, SymbolNineSlice};
+
+    // The green square lies in the top left cell, which keeps its size.
+    let guides = SymbolNineSlice::new(0.3, 0.45, 0.1, 0.1).unwrap();
+    for nested in [false, true] {
+        for (sublayer, count) in [(Sublayer::Art, 0), (Sublayer::Template, 1)] {
+            let (mut doc, id, _) = dressed_instance("fill", sublayer);
+            let art = Arc::make_mut(&mut doc.symbols[0].art);
+            art.appearance = Default::default();
+            if nested {
+                let notes = art.children_mut().unwrap().remove(1);
+                let (group, inner) = (doc.alloc_id(), doc.alloc_id());
+                doc.symbols.push(Symbol { name: "Notes".into(), art: Arc::new(Node::group(group, vec![notes])), dynamic: false });
+                let shown = Node::new(inner, NodeKind::SymbolInstance { symbol: "Notes".into(), xf: Affine::IDENTITY });
+                Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap().push(Arc::new(shown));
+            }
+            doc.set_symbol_nine_slice("S", Some(guides));
+            let wide = Affine::scale_non_uniform(3.0, 1.0);
+            if let NodeKind::SymbolInstance { xf, .. } = &mut doc.node_mut(id).unwrap().kind {
+                *xf = wide;
+            }
+            // The right edge of the page is where the page draws that of the green square.
+            let edge = doc.symbol_slice_map("S", wide).unwrap().map_point(Point::new(30.0, 20.0)).x;
+            assert!((edge - 50.0).abs() < 1e-6, "{sublayer:?}, nested: {nested}: {edge}");
+            doc.artboards[0].rect = Rect::new(0.0, 0.0, edge, 80.0);
+            assert_eq!(super::pdf::short_of_bleed(&doc, [9.0; 4], None, false), count, "{sublayer:?}, nested: {nested}");
+        }
+    }
 }
 
 /// Type in a missing font on a template sublayer, which no page draws, gives no substitution warning.

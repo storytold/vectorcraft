@@ -369,7 +369,7 @@ const EDGE_TOLERANCE: f64 = 0.5;
 /// in points) is set, but end before that side's bleed edge. The objects are the members of the
 /// visible layers and sublayers, a group counted as one, measured as [`drawn_bounds`] measures them
 /// and cut to the clipping paths of the layers they are on. Template layers, also those in groups and
-/// symbol art ([`Document::without_template_layers`]), layers with an opacity
+/// symbol art ([`Document::measuring_without_template_layers`]), layers with an opacity
 /// mask and, unless `non_printing`, layers whose Print option is off are left out. A side whose
 /// bleed is [`EDGE_TOLERANCE`] or less counts as having none. Each object counts once.
 pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool) -> usize {
@@ -386,9 +386,7 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
         return (0, false);
     }
     // The pages draw no template layers, and nothing for the instances of symbols without other art.
-    let doc = &*doc.without_template_layers();
-    let mut layers = doc.layers.clone();
-    doc.empty_artless_objects(&mut layers);
+    let doc = &doc.measuring_without_template_layers();
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),
@@ -407,7 +405,7 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
         }
     };
     // Each object with the clipping path of the layers above it.
-    let mut stack: Vec<(&Node, Option<craft_geom::Rect>)> = layers.iter().map(|l| (&**l, None)).collect();
+    let mut stack: Vec<(&Node, Option<craft_geom::Rect>)> = doc.layers.iter().map(|l| (&**l, None)).collect();
     while let Some((n, clip)) = stack.pop() {
         if let NodeKind::Layer { template, printable, children, clip: clipping, .. } = &n.kind {
             // An opacity mask decides what shows, so a masked layer's art is not measured.
