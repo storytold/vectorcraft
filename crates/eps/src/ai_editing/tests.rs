@@ -6909,6 +6909,43 @@ fn type_on_a_path_options_come_back() {
         assert_eq!(options(&back), (t.path_effect, t.path_align, r3(0.0)), "case {i}");
     }
 
+    // A bracket on a corner: the corner isn't under the type, so the side of the curve between the
+    // brackets gives the spacing. A shallow arc before a sharp corner the other way, bending either
+    // way, and an arch before a foot that bends the other way; flipped, the corner is at the start.
+    let joined = |first: &[[f64; 2]; 4], rest: &[[f64; 2]; 3], mirror: bool| {
+        let at = |[x, y]: [f64; 2]| Point::new(x, if mirror { 200.0 - y } else { y });
+        let curve = |[a, b, c]: [[f64; 2]; 3]| kurbo::PathEl::CurveTo(at(a), at(b), at(c));
+        let start = vec![kurbo::PathEl::MoveTo(at(first[0])), curve([first[1], first[2], first[3]])];
+        let whole: Vec<_> = start.iter().copied().chain([curve(*rest)]).collect();
+        let of = |els| PathData::from_bezpath(&kurbo::BezPath::from_vec(els));
+        let (start, whole) = (of(start), of(whole));
+        let corner = craft_geom::ArcPath::new(&start).len() / craft_geom::ArcPath::new(&whole).len();
+        (whole, corner)
+    };
+    let shallow = ([[40.0, 100.0], [100.0, 98.0], [160.0, 98.0], [220.0, 100.0]], [[222.0, 80.0], [224.0, 60.0], [226.0, 40.0]]);
+    let arch = ([[40.0, 150.0], [70.0, 60.0], [170.0, 60.0], [200.0, 150.0]], [[220.0, 140.0], [240.0, 140.0], [260.0, 150.0]]);
+    for (name, (first, rest)) in [("shallow", shallow), ("arch", arch)] {
+        for (mirror, flip) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (path, corner) = joined(&first, &rest, mirror);
+            let (warnings, _, _, back) = saved(path, &|t| {
+                let TextKind::OnPath { start, end, .. } = &mut t.kind else { panic!("on a path") };
+                (*start, *end) = (0.0, Some(corner));
+                t.path_spacing = 7.0;
+                assert!(!flip || t.flip_on_path());
+            });
+            let case = format!("{name}, mirrored {mirror}, flipped {flip}");
+            assert!(warnings.is_empty(), "{case}: {warnings:?}");
+            assert!((back.path_spacing - 7.0).abs() < 1e-6, "{case}: {}", back.path_spacing);
+        }
+    }
+    // One straight side of a rectangle, from corner to corner: no turn to space by.
+    let (warnings, _, _, back) = saved(shapes::rectangle(Rect::new(50.0, 50.0, 250.0, 150.0)), &|t| {
+        let TextKind::OnPath { start, end, .. } = &mut t.kind else { panic!("on a path") };
+        (*start, *end) = (0.0, Some(1.0 / 3.0));
+        t.path_spacing = 7.0;
+    });
+    assert_eq!((warnings, back.path_spacing), (vec![writer::TYPE_ATTRIBUTES.to_string()], 0.0));
+
     // Without options, and with the few hundredths of a point an imported file's fit leaves, the
     // frame has no key for them.
     let (_, plain, _, _) = saved(arc(), &|_| ());

@@ -479,19 +479,31 @@ fn spacing_number(t: &TextObject, scale: f64) -> Option<i64> {
     if t.path_effect != PathEffect::Rainbow || !shown || t.vertical {
         return None;
     }
-    let closes = bend(t)? == (spacing > 0.0);
+    let (path, span) = (shape(t)?, t.kind.path_span()?);
+    let turn = crate::import::turn_under(&path.to_bezpath(), span.0, span.1);
+    if turn.abs() <= crate::import::STRAIGHT_TURN || bends_both_ways(&path, span) {
+        return None;
+    }
+    let closes = turn * spacing > 0.0;
     let number = (spacing / crate::import::spacing_share(closes)).round();
     (1.0..=crate::import::MAX_SPACING_NUMBER).contains(&number.abs()).then_some(number as i64)
 }
 
-/// Whether the path of type on a path `t` bends away from the glyphs' tops between its brackets
-/// (else towards them). `None` where it is all but straight there, or bends the other way too by more than
-/// a twentieth as much.
-fn bend(t: &TextObject) -> Option<bool> {
-    /// How many steps the stretch between the brackets is measured in.
+/// Does `path` bend both ways between `from` and `to` (as [`TextKind::path_span`] gives them): one
+/// way by more than a twentieth of the other? A corner at either end doesn't count, as in
+/// [`crate::import::turn_under`], except once round a whole closed path.
+fn bends_both_ways(path: &PathData, (from, to): (f64, f64)) -> bool {
+    /// How many steps the stretch is measured in.
     const STEPS: u32 = 256;
-    let (path, (from, to)) = (ArcPath::new(&shape(t)?), t.kind.path_span()?);
-    let direction = |i: u32| path.at((from + (to - from) * f64::from(i) / f64::from(STEPS)) * path.len()).1;
+    let path = ArcPath::new(path);
+    let (from, to) = (from * path.len(), to * path.len());
+    // The first and last directions are those just inside the ends (`near`: what two measures of
+    // the path's length may differ by, a hair of a point), so a corner on an end lies outside. A
+    // whole lap ends just past its start, so it counts a corner there once.
+    let near = (2e-4 + path.len() * 1e-12).min((to - from) * 0.25);
+    let whole = path.is_closed() && to - from >= path.len() * (1.0 - 1e-12);
+    let (from, to) = (from + near, if whole { to + near } else { to - near });
+    let direction = |i: u32| path.at(from + (to - from) * f64::from(i) / f64::from(STEPS)).1;
     let (mut away, mut towards) = (0.0, 0.0);
     let mut last = direction(0);
     for i in 1..=STEPS {
@@ -504,8 +516,7 @@ fn bend(t: &TextObject) -> Option<bool> {
         }
         last = next;
     }
-    let (more, less) = if away > towards { (away, towards) } else { (towards, away) };
-    (more > 2e-3 && less <= more / 20.0).then_some(away > towards)
+    f64::min(away, towards) > f64::max(away, towards) / 20.0
 }
 
 /// The Type on a Path Options of `t` (key 11 of its frame) at `scale`, as the reader's

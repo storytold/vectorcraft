@@ -1938,12 +1938,16 @@ fn control_polygon(elements: &[PathEl], brackets: [f64; 2], length: f64, closed:
     out
 }
 
+/// The most a stretch of path turns ([`turn_under`]) and is still straight, where spacing changes
+/// nothing: less than a tenth of a degree.
+pub(crate) const STRAIGHT_TURN: f64 = 1e-3;
+
 /// How far `path` turns between `from` and `to` (fractions of its length, `to` up to 2 round a
 /// closed path, as [`TextKind::path_span`] gives them), in radians: positive where it turns from x
 /// towards y, as the text engine measures a turn away from the glyphs' tops. The complete path
 /// has the same distance order as `ArcPath`, and successive real segments supply the directions
 /// across a compound path's seam.
-fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
+pub(crate) fn turn_under(path: &BezPath, from: f64, to: f64) -> f64 {
     let outline = turn_outline(path, [from, to]);
     let Outline { directions, along, breaks, closed, .. } = &outline;
     let closed = *closed;
@@ -2397,8 +2401,7 @@ impl Story {
         let NodeKind::Text(t) = &mut node.kind else { return };
         let (TextKind::OnPath { path, .. }, Some((from, to))) = (&t.kind, t.kind.path_span()) else { return };
         let turn = turn_under(&path.to_bezpath(), from, to);
-        // Less than a tenth of a degree is a straight stretch, where spacing changes nothing.
-        if turn.abs() <= 1e-3 {
+        if turn.abs() <= STRAIGHT_TURN {
             return;
         }
         let share = spacing_share(turn * options.spacing > 0.0);
