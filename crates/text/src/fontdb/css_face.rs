@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
-use craft::font_catalog::FaceInfo;
+use craft::font_catalog::{FaceInfo, Source};
 use vectorcraft_doc::CharStyle;
 
 use super::build::{WEIGHT_WORDS, css_style_name, face_width, numbered_weight};
@@ -404,15 +404,26 @@ impl FontDb {
     /// A name of a face that is its family's too, in another spelling or language (`TimesNewRoman`),
     /// gives the style that `weight` and `italic` name. When the family has no such style, it gives
     /// the face, if that has the weight and slant.
+    ///
+    /// A face's own PostScript name gives that face, also when it reads as another family's name
+    /// without the spaces and hyphens (`ExampleSans-Inline` beside a family `Example Sans Inline`).
     pub fn css_named_face(&self, name: &str, weight: u16, italic: bool, axes: &BTreeMap<String, f64>) -> Option<(String, String)> {
         if self.composite_font(name).is_some() {
             return None;
         }
-        let (family, style) = self.canonical(name, "");
+        let (mut family, mut style) = self.canonical(name, "");
         if family.eq_ignore_ascii_case(name) {
             return None;
         }
-        let members = self.family_members(&family, axes);
+        let mut members = self.family_members(&family, axes);
+        let written = |own: Option<String>| own.is_some_and(|n| n.eq_ignore_ascii_case(name));
+        if !members.iter().any(|m| written(m.postscript()) || written(m.legacy_family()))
+            && let Some(face) = self.exact_postscript(name)
+            && !face.0.eq_ignore_ascii_case(&family)
+        {
+            (family, style) = face;
+            members = self.family_members(&family, axes);
+        }
         let key = norm(name);
         let asked = Asked { weight: f32::from(weight), width: asked_width(axes), italic };
         // Later versions answer only to a name that none of the first ones has.
@@ -433,7 +444,7 @@ impl FontDb {
         match found {
             Some(member) => {
                 let loaded_family = |m: &Member| matches!(m, Member::Loaded(f) if f.keys.families.contains(&key));
-                if self.catalog().family(name).is_some() || members.iter().any(loaded_family) {
+                if self.catalog().family(name).is_some_and(|f| f.eq_ignore_ascii_case(&family)) || members.iter().any(loaded_family) {
                     let style = css_style_name(weight, italic);
                     let wanted = norm(&style);
                     if let Some(member) = members.iter().find(|m| norm(m.style()) == wanted) {
@@ -449,6 +460,26 @@ impl FontDb {
             None if !style.is_empty() => Some((family, style)),
             None => None,
         }
+    }
+
+    /// The family and style of the loaded or installed face whose PostScript name is `name`,
+    /// ignoring only ASCII case: a bundled one when no installed one has it.
+    pub fn exact_postscript(&self, name: &str) -> Option<(String, String)> {
+        let key = norm(name);
+        let loaded = self
+            .read_faces()
+            .iter()
+            .filter(|f| f.keys.postscript.contains(&key))
+            .find(|f| Member::Loaded((*f).clone()).postscript().is_some_and(|p| p.eq_ignore_ascii_case(name)))
+            .map(|f| (f.family.clone(), f.style.clone()));
+        loaded.or_else(|| {
+            let catalog = self.catalog();
+            // The catalog finds one face of all whose names differ only in spaces and hyphens.
+            catalog.by_postscript_name(name)?;
+            let faces = catalog.faces();
+            let named = faces.iter().filter(|f| f.postscript_name.as_ref().is_some_and(|p| p.eq_ignore_ascii_case(name)));
+            named.min_by_key(|f| f.source == Source::Bundled).map(|f| (f.family.clone(), f.style.clone()))
+        })
     }
 }
 
@@ -517,6 +548,30 @@ mod tests {
         assert_eq!(reads(), before + 6);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// Of two installed faces, neither loaded, whose PostScript names differ only in a hyphen, each
+    /// name gives its own face, whichever file is scanned first.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_postscript_name_gives_its_own_face_of_two_spelled_alike() {
+        use crate::test_fonts::named_copy;
+        let hyphened = ("Aliketest Sans", "Inline", "Version 1.000", "AliketestSans-Inline");
+        let plain = ("Aliketest Sans Inline", "Regular", "Version 1.000", "AliketestSansInline");
+        for (order, files) in [("first", [hyphened, plain]), ("last", [plain, hyphened])] {
+            let dir = std::env::temp_dir().join(format!("vc-css-alike-{order}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            for (file, names) in ["a.ttf", "b.ttf"].into_iter().zip(files) {
+                std::fs::write(dir.join(file), named_copy(false, names).unwrap()).unwrap();
+            }
+            let db = FontDb::with_font_dirs(vec![dir.clone()]);
+            for (family, style, _, postscript) in files {
+                assert_eq!(db.exact_postscript(postscript), Some((family.to_string(), style.to_string())), "{order} {postscript}");
+            }
+            let found = db.css_named_face("AliketestSans-Inline", 400, false, &BTreeMap::new());
+            assert_eq!(found, Some(("Aliketest Sans".to_string(), "Inline".to_string())), "{order}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

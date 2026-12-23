@@ -169,7 +169,8 @@ fn postscript_style<'a>(postscript: &'a str, family: &str) -> Option<&'a str> {
 /// The family a `font-family` list gives type: its first, installed or not. The list can hold a
 /// face's own names before its family, as export writes them (`Mathlete Skinny, Mathlete-Skinny,
 /// Mathlete`). If `face`, what export says the names are of, was written for this list, the family
-/// and style are its, unless the first name is one of another installed family. Without it, when
+/// and style are its, unless the first name is one of another installed family. A PostScript name
+/// that only reads as another family's name without the spaces and hyphens isn't. Without it, when
 /// the first name isn't installed and the family is, they are the family and the style its
 /// PostScript name gives. `None` when the first is empty.
 fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<String>)> {
@@ -197,7 +198,9 @@ fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<
     if let Some(face) = face
         && face.first == *first
         && families.iter().any(|f| f.eq_ignore_ascii_case(&face.family))
-        && (missing || db.canonical(first, "").0.eq_ignore_ascii_case(&db.canonical(&face.family, "").0))
+        && (missing
+            || db.canonical(first, "").0.eq_ignore_ascii_case(&db.canonical(&face.family, "").0)
+            || (db.respelled_family(first).is_some() && db.exact_postscript(first).is_none()))
     {
         return Some((face.family, Some(face.style)));
     }

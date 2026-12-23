@@ -376,7 +376,8 @@ fn legacy_names_follow_the_requested_version() {
         let NodeKind::Text(t) = &mut d.node_mut(ids[0]).unwrap().kind else { panic!("text") };
         t.runs[0].style.font_version = Some(version.into());
         let o = export_full(&d, &ExportOptions::default(), None);
-        assert!(o.svg.contains(&format!("'{legacy}', LegacyversiontestSans-Inline, ")), "{}", o.svg);
+        // Attributes hold an apostrophe as `&apos;`.
+        assert!(o.svg.replace("&apos;", "'").contains(&format!("'{legacy}', LegacyversiontestSans-Inline, ")), "{}", o.svg);
         assert!(o.warnings.is_empty(), "{:?}", o.warnings);
         // The legacy name alone, without the family and style export writes beside it.
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="'{legacy}'">A</text></svg>"#);
@@ -480,7 +481,8 @@ fn a_face_nothing_names_is_warned_about() {
     assert!(missing("Skinny") && !missing("Light Italic"), "a weight and a slant are all of Light Italic");
 }
 
-/// A name of the face that another family has is left out: it would lead to that family.
+/// A name of the face that another family has is left out: it would lead to that family. Its
+/// PostScript name, which reads the same without the spaces and hyphens, leads back to the face.
 #[test]
 fn a_name_another_family_has_is_not_listed() {
     const FAMILY: &str = "Taketest Sans";
@@ -492,6 +494,38 @@ fn a_name_another_family_has_is_not_listed() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("Taketest Sans Inline") && warnings[0].contains("only by its PostScript name"));
     assert_eq!(css(FAMILY, "Block"), (format!("'Taketest Sans Block', TaketestSans-Block, '{FAMILY}', sans-serif"), None, vec![]));
+    let o = export_full(&doc(FAMILY, &["Inline"]).0, &ExportOptions::default(), None);
+    assert_eq!(read_back(&o.svg), [(FAMILY.to_string(), "Inline".to_string())], "{}", o.svg);
+    // Each name alone: the PostScript name the face's, in any weight, the other the other family's.
+    for (name, weight, family, style) in [
+        ("TaketestSans-Inline", 400, FAMILY, "Inline"),
+        ("TaketestSans-Inline", 700, FAMILY, "Inline"),
+        ("Taketest Sans Inline", 700, "Taketest Sans Inline", "Bold"),
+    ] {
+        let svg =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="'{name}'" font-weight="{weight}">A</text></svg>"#);
+        assert_eq!(read_back(&svg), [(family.to_string(), style.to_string())], "{name} {weight}");
+    }
+}
+
+/// Without the face, a list that starts with its PostScript name opens in the family and style
+/// export wrote beside it, also when another installed family's name reads the same without the
+/// spaces and hyphens. When another installed face has that PostScript name, the list opens in that face.
+#[test]
+fn a_missing_face_is_not_another_family_spelled_alike() {
+    for (family, style, postscript) in [
+        ("Losttest Sans Inline", "Regular", "LosttestOther-Regular"),
+        ("Losttest Sans Block", "Regular", "LosttestOther-Block"),
+        ("Losttest Cuts", "Cut", "LosttestSans-Block"),
+    ] {
+        FontDb::global().add_font(named_copy(false, (family, style, "Version 1.000", postscript)).unwrap());
+    }
+    for (style, found) in [("Inline", ("Losttest Sans", "Inline")), ("Block", ("Losttest Cuts", "Cut"))] {
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="LosttestSans-{style}, 'Losttest Sans', sans-serif" data-vc-face="'LosttestSans-{style}', 'Losttest Sans', '{style}', 400 normal">A</text></svg>"#
+        );
+        assert_eq!(read_back(&svg), [(found.0.to_string(), found.1.to_string())], "{style}");
+    }
 }
 
 /// A legacy family name that is another face's PostScript name leads to that other face.

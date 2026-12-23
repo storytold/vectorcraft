@@ -23,13 +23,14 @@ fn names_full_of_hyphens_are_read_a_few_times() {
 }
 
 /// The face a font name gives is looked up once for each weight, however many elements ask for it,
-/// those a `<use>` shows included.
+/// those a `<use>` shows in another font size, which makes a text of its own, included.
 #[test]
 fn a_font_name_is_looked_up_once_for_each_weight() {
     let lines: String = (1..=20).map(|i| format!(r#"<tspan x="0" y="{}" font-weight="{}">A</tspan>"#, i * 20, 400 + i % 2 * 300)).collect();
+    let uses = r##"<use href="#t" font-size="20"/><use href="#t" font-size="30"/>"##;
     let before = NAMED_FACE_LOOKUPS.get();
-    let (texts, _, warnings) = prepared(&format!(r##"<text id="t" font-family="Lookuptest-Bold">{lines}</text><use href="#t"/><use href="#t"/>"##));
-    assert_eq!(texts, 3, "{warnings:?}");
+    let (texts, _, warnings) = prepared(&format!(r#"<text id="t" font-family="Lookuptest-Bold">{lines}</text>{uses}"#));
+    assert_eq!(texts, 3, "the text and one per <use>: {warnings:?}");
     assert_eq!(NAMED_FACE_LOOKUPS.get() - before, 2);
 }
 
