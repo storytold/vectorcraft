@@ -111,10 +111,10 @@ impl<'a> Container<'a> {
     /// The `auxC` types of an alpha image: the AV1 and the older HEVC spelling.
     const ALPHA: [&'static [u8]; 2] = [b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha", b"urn:mpeg:hevc:2015:auxid:1"];
 
-    /// The most bytes of [`Self::tables`] the decoder may go through to look up the items that the
-    /// image is made of. It reads the tables from the start for each tile a grid lists, however
-    /// often it lists it, and for each auxiliary image. A color and an alpha grid of 4,096 tiles
-    /// each, all of them items of their own with a few properties, take about 0.7 of this.
+    /// The most bytes that looking up the items the image is made of may come to, counted as all of
+    /// [`Self::tables`] for each tile a grid lists, however often it lists it, and for each
+    /// auxiliary image. A color and an alpha grid of 4,096 tiles each, all of them items of their
+    /// own with a few properties, take about 0.7 of this.
     const MAX_LOOKUP_BYTES: u64 = 1 << 32;
 
     fn children_of(&self, kind: &'static [u8; 4]) -> impl Iterator<Item = &'a [u8]> {
@@ -168,8 +168,8 @@ impl<'a> Container<'a> {
         self.children_of(b"iinf").chain(self.children_of(b"iloc")).chain(ipma).map(<[u8]>::len).sum()
     }
 
-    /// What the primary image is made of. `None` when the items can't be read, or when looking them
-    /// up would take the decoder too long ([`Self::MAX_LOOKUP_BYTES`]).
+    /// What the primary image is made of. `None` when the items can't be read, or when there
+    /// is too much to look up ([`Self::MAX_LOOKUP_BYTES`]).
     pub(super) fn parts(&self) -> Option<Parts> {
         let types = self.types()?;
         let is_alpha =

@@ -116,8 +116,9 @@ mod decoder {
     }
 
     /// Refuse an image when a grid of it, the color or the alpha one, lists more pixels of tiles
-    /// than `limits` allow. The decoder decodes a tile as often as a grid lists it and bounds each
-    /// picture on its own, so a small file could make it decode one tile up to 65,536 times.
+    /// than `limits` allow. A tile counts as often as a grid lists it, up to 65,536 times. The
+    /// decoder decodes equal tiles once, skips the ones outside the image, and allows the others
+    /// four times the pixels of `limits` together.
     ///
     /// All the tiles of a grid have the size of the first; the decoder stops at one that hasn't. The
     /// size that tile declares (`ispe`, which every image item must have) is counted first, before

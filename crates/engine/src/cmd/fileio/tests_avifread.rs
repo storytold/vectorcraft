@@ -371,8 +371,8 @@ fn the_allowance_counts_the_copies_of_an_image() {
     }
 }
 
-/// The decoder goes through the tables of items and properties again for each tile a grid lists
-/// and for each auxiliary image.
+/// The tables of items and properties count once for each tile a grid lists and for each auxiliary
+/// image.
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 #[test]
 fn items_that_take_too_long_to_look_up_are_refused() {
