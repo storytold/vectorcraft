@@ -320,6 +320,58 @@ pub(super) fn without_unused_resources(doc: &Document, hidden: HiddenArtwork) ->
     Some(rest)
 }
 
+/// Take what clipping path `n` paints out of it: its fills and strokes, its opacity mask and its
+/// Vector Halftone, and those of its members. A file that leaves out a hidden clipping path still
+/// clips by its outline.
+pub(crate) fn keep_clip_outline(n: &mut Node) {
+    use vectorcraft_render::effects::addons::halftone::HALFTONE;
+
+    n.appearance.items.clear();
+    n.appearance.contents_index = None;
+    n.appearance.effects.retain(|e| e.id != HALFTONE);
+    if n.extras().mask.is_some() {
+        n.extras_mut().mask = None;
+    }
+    if let NodeKind::Text(t) = &mut n.kind {
+        t.type_path_paint = None;
+        for run in &mut t.runs {
+            (run.style.fill, run.style.stroke) = (vectorcraft_color::Paint::None, vectorcraft_color::Paint::None);
+        }
+    }
+    n.children_mut().into_iter().flatten().for_each(|c| keep_clip_outline(Arc::make_mut(c)));
+}
+
+/// `doc` without the disabled opacity masks in its layers, symbols and patterns, which draw nothing.
+/// `None` when it has none.
+fn without_disabled_masks(doc: &Document) -> Option<Document> {
+    fn has_any(n: &Node) -> bool {
+        n.extras().mask.as_ref().is_some_and(|m| m.disabled || has_any(&m.art)) || n.children().is_some_and(|ch| ch.iter().any(|c| has_any(c)))
+    }
+    fn strip(n: &mut Arc<Node>) {
+        if !has_any(n) {
+            return;
+        }
+        let n = Arc::make_mut(n);
+        if n.extras().mask.is_some() {
+            let mask = &mut n.extras_mut().mask;
+            mask.take_if(|m| m.disabled);
+            if let Some(m) = mask {
+                strip(&mut m.art);
+            }
+        }
+        n.children_mut().into_iter().flatten().for_each(strip);
+    }
+    let parts = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(doc.patterns.iter().flat_map(|p| &p.art));
+    if !parts.into_iter().any(|n| has_any(n)) {
+        return None;
+    }
+    let mut drawn = doc.clone();
+    drawn.layers.iter_mut().for_each(strip);
+    drawn.symbols.iter_mut().for_each(|s| strip(&mut s.art));
+    drawn.patterns.iter_mut().flat_map(|p| &mut p.art).for_each(strip);
+    Some(drawn)
+}
+
 /// The warning for white strokes left in halftone dots since the count was `before`, when the
 /// artwork of `doc` over `regions`, with only the symbols and patterns that artwork uses, may hold a
 /// live halftone that leaves them there. `hidden` says which hidden objects count. With no such
@@ -375,7 +427,11 @@ pub(crate) fn uncut_strokes_warning_over(doc: &Document, regions: &[craft_geom::
     }
 
     let warning = crate::cmd::rasterfx::uncut_strokes_warning(before)?;
-    let artwork = raster_art_over_any(doc, regions);
+    let mut artwork = raster_art_over_any(doc, regions);
+    // A symbol or pattern that only disabled masks name is not drawn.
+    if let Some(drawn) = without_disabled_masks(&artwork) {
+        artwork = Cow::Owned(drawn);
+    }
     let used = without_unused_resources(&artwork, hidden);
     let artwork = used.as_ref().unwrap_or(&*artwork);
     let tiles = artwork.patterns.iter().flat_map(|p| &p.art).map(|n| (n, false));

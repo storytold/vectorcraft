@@ -2695,7 +2695,8 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
 /// hidden layer or object is left out unless `hidden`, a template layer's art always, a disabled
 /// opacity mask's art, and with SVG Tiny 1.2 (`tiny`) every opacity mask's art. A placed document
 /// is the art the writer draws for it. Only layers and groups lose members; other objects keep
-/// theirs as they are.
+/// theirs as they are. A hidden clipping path that is left out still clips, so it stays without what
+/// it paints ([`super::fileio::keep_clip_outline`]).
 fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node> {
     if !(n.visible || hidden) {
         return None;
@@ -2711,10 +2712,19 @@ fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node>
     if n.extras().mask.is_some() {
         n.extras_mut().mask = mask;
     }
+    let clips = n.clips();
     match &mut n.kind {
         NodeKind::Layer { template: true, children, .. } => children.clear(),
         NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
-            *children = children.iter().filter_map(|c| svg_written(d, c, hidden, tiny)).map(std::sync::Arc::new).collect();
+            let member = |(i, c): (usize, &std::sync::Arc<Node>)| {
+                if clips && i == 0 && !c.visible && !hidden {
+                    let mut outline = Node::clone(c);
+                    super::fileio::keep_clip_outline(&mut outline);
+                    return Some(outline);
+                }
+                svg_written(d, c, hidden, tiny)
+            };
+            *children = children.iter().enumerate().filter_map(member).map(std::sync::Arc::new).collect();
         }
         _ => {}
     }

@@ -247,6 +247,10 @@ fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
         at += 1;
         clipping || ((shaping || paints(c)) && (c.visible || !omit))
     });
+    // One that paints nothing in the file still clips.
+    if let Some(clip) = children.first_mut().filter(|c| clips && (!c.visible && omit || !paints(c))) {
+        super::export::keep_clip_outline(Arc::make_mut(clip));
+    }
     for c in children {
         drop_unwritten(Arc::make_mut(c), omit, shaping);
     }

@@ -314,6 +314,52 @@ fn a_legacy_ai_warns_about_white_strokes_only_for_the_objects_it_writes() {
 }
 
 #[test]
+fn exports_ignore_white_strokes_in_the_dots_of_a_hidden_clipping_path() {
+    use vectorcraft_doc::NodeKind;
+
+    let (mut s, id) = halftone_beside_a_blur();
+    let square = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 8, "height": 8})).unwrap();
+    let square = NodeId(square["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut dots = doc.remove(id).unwrap();
+    std::sync::Arc::make_mut(&mut dots).visible = false;
+    let square = doc.remove(square).unwrap();
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![dots, square], clip: true });
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    assert!(!warns_uncut(&mut s, "document.export", json!({"format": "svg", "hiddenLayers": false})), "svg");
+    assert!(!warns_uncut(&mut s, "file.saveCopy", json!({"format": "ai", "aiVersion": "7", "hiddenObjects": "omit"})), "ai");
+}
+
+#[test]
+fn the_art_an_svg_writes_keeps_a_hidden_clipping_path_without_its_paint() {
+    use vectorcraft_doc::NodeKind;
+
+    let mut s = session();
+    let ids: Vec<NodeId> = (0..3)
+        .map(|i| {
+            let square = s.execute("shape.rectangle", &json!({"x": 20 + 10 * i, "y": 20, "width": 20, "height": 20})).unwrap();
+            NodeId(square["id"].as_u64().unwrap())
+        })
+        .collect();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut members: Vec<_> = ids.iter().map(|id| doc.remove(*id).unwrap()).collect();
+    // The clipping path and the last member are hidden.
+    for i in [0, 2] {
+        std::sync::Arc::make_mut(&mut members[i]).visible = false;
+    }
+    let group = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: true });
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    let written = crate::cmd::links::svg_written_art(doc, false, false).to_document();
+    let mut kept = vec![];
+    written.walk(|n| {
+        if n.clips() {
+            kept.extend(n.children().unwrap().iter().map(|c| (c.visible, c.appearance.items.is_empty())));
+        }
+    });
+    assert_eq!(kept, [(false, true), (true, false)]);
+}
+
+#[test]
 fn an_svg_tiny_warns_about_white_strokes_in_a_mask_drawn_into_an_image() {
     use vectorcraft_doc::{Effect, OpacityMask};
 
@@ -351,10 +397,15 @@ fn exports_count_white_strokes_in_enabled_masks_and_hidden_symbol_roots() {
         doc.node_mut(blurred).unwrap().extras_mut().mask = Some(Box::new(mask));
         assert_eq!(warns_uncut(&mut s, "document.export", json!({"format": "emf", "artboard": 1})), warns, "disabled {disabled}");
     }
+    // The dots are a symbol that only a disabled mask places, then one that is drawn.
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-    doc.node_mut(blurred).unwrap().extras_mut().mask = None;
     let xf = craft_geom::Affine::translate((1000.0, 0.0));
     let instance = Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Dots".into(), xf });
+    let mask = OpacityMask { disabled: true, ..OpacityMask::new(instance.clone(), false) };
+    doc.node_mut(blurred).unwrap().extras_mut().mask = Some(Box::new(mask));
+    assert!(!warns_uncut(&mut s, "document.export", json!({"format": "emf", "artboard": 1})), "symbol in a disabled mask");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(blurred).unwrap().extras_mut().mask = None;
     doc.insert(Some(layer), 0, instance).unwrap();
     assert!(warns_uncut(&mut s, "document.export", json!({"format": "emf", "artboard": 1})), "hidden symbol root");
 }
