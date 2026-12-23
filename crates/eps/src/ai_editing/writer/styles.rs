@@ -424,31 +424,14 @@ impl Writer<'_> {
     /// profile that cannot be expressed in path coordinates.
     fn stroke_filter(&mut self, s: &mut String, st: &StrokeLayer, visible: bool, closed: Option<bool>) -> Option<()> {
         if st.brush.is_some() {
-            return self.brush_filter(s, st, visible);
+            return self.brush_filter(s, st, visible, closed);
         }
         if !matches!(st.paint, Paint::Solid { .. }) || st.overprint || !ai_ops::dash_fits(st) {
             return None;
         }
-        let rotated: Option<Cow<'_, vectorcraft_doc::WidthProfile>> = match &st.profile {
+        let rotated = match &st.profile {
             None => None,
-            Some(p) => {
-                let ps = st.profile_start_norm();
-                if ps == 0.0 {
-                    Some(Cow::Borrowed(p))
-                } else {
-                    match closed {
-                        Some(true) => {
-                            let shifted = p.shifted_by(ps);
-                            if shifted.points.len() > 1024 {
-                                return None;
-                            }
-                            Some(Cow::Owned(shifted))
-                        }
-                        Some(false) => Some(Cow::Borrowed(p)),
-                        None => return None,
-                    }
-                }
-            }
+            Some(p) => Some(path_profile(st, p, closed)?),
         };
         let ops = self.color_ops(&st.paint, true);
         basic(s, "Stroke Style Filter", false, visible);
@@ -458,24 +441,9 @@ impl Writer<'_> {
         ai_ops::line_style(s, st);
         s.push_str("0 XR\n1 0 Xd\n/Def ; \n (StrokeStyle) ,\n");
         if let Some(p) = &rotated {
-            // Written in full: ends are told apart from a smooth seam by whether they have the width
-            // of the curve through the other points, and rounding could take them on or off it.
-            let array = |s: &mut String, key: &str, values: &mut dyn Iterator<Item = f64>| {
-                s.push_str("/Array :");
-                for v in values {
-                    s.push(' ');
-                    if v.is_finite() {
-                        let _ = write!(s, "{v}");
-                    } else {
-                        ps::push_num(s, v);
-                    }
-                    s.push_str(" /Real ,");
-                }
-                let _ = writeln!(s, " ; {} ,", ps::bytes(key.as_bytes()));
-            };
-            array(s, "BSVariableWidthTValuesArray", &mut p.points.iter().map(|q| q.0));
-            array(s, "BSLeftWidthsArray", &mut p.points.iter().map(|q| q.1));
-            array(s, "BSRightWidthsArray", &mut p.points.iter().map(|q| q.2));
+            real_array(s, "BSVariableWidthTValuesArray", p.points.iter().map(|q| q.0));
+            real_array(s, "BSLeftWidthsArray", p.points.iter().map(|q| q.1));
+            real_array(s, "BSRightWidthsArray", p.points.iter().map(|q| q.2));
         }
         s.push_str(END_BASIC);
         Some(())
@@ -849,7 +817,7 @@ impl Writer<'_> {
         let parts = path.as_ref().map_or(0, |p| subpaths(p).len());
         let text = self
             .style_text(&orig.appearance, Xy::of(orig), path.as_ref().map(|p| (p, rule)))
-            .filter(|t| object_reads(orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t, parts)));
+            .filter(|t| object_reads(orig, t, &mut self.styles.parsed) && (!brushed || self.brushed_style_reads(t, parts, orig)));
         let Some(text) = text else {
             if let Some(mark) = saved.0 {
                 self.gradient_rollback(mark);
@@ -1041,6 +1009,40 @@ impl Writer<'_> {
     }
 }
 
+/// Width profile `p` of stroke `st` along its path, from the path's start. `closed`: whether the
+/// path's subpaths are closed (`None`: some are). `None` for a profile that starts elsewhere on a path
+/// with open and closed subpaths, or that takes more points than the reader reads.
+pub(super) fn path_profile<'a>(
+    st: &StrokeLayer,
+    p: &'a vectorcraft_doc::WidthProfile,
+    closed: Option<bool>,
+) -> Option<Cow<'a, vectorcraft_doc::WidthProfile>> {
+    let start = st.profile_start_norm();
+    match closed {
+        _ if start == 0.0 => Some(Cow::Borrowed(p)),
+        Some(true) => Some(p.shifted_by(start)).filter(|p| p.points.len() <= 1024).map(Cow::Owned),
+        Some(false) => Some(Cow::Borrowed(p)),
+        None => None,
+    }
+}
+
+/// Array `key` of a filter's dictionary. The numbers are written in full: a profile's ends are told
+/// apart from a smooth seam by whether they have the width of the curve through the other points, and
+/// rounding could take them on or off it.
+pub(super) fn real_array(s: &mut String, key: &str, values: impl Iterator<Item = f64>) {
+    s.push_str("/Array :");
+    for v in values {
+        s.push(' ');
+        if v.is_finite() {
+            let _ = write!(s, "{v}");
+        } else {
+            ps::push_num(s, v);
+        }
+        s.push_str(" /Real ,");
+    }
+    let _ = writeln!(s, " ; {} ,", ps::bytes(key.as_bytes()));
+}
+
 /// The outline a path's or compound path's style places a gradient fill on.
 fn object_outline(n: &Node) -> Option<BezPath> {
     match &n.kind {
@@ -1091,8 +1093,9 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
 /// path with a style it reads on any object or a solid paint stack, filled by the non-zero rule when the style fills it,
 /// or a group with no fills or strokes of its own, with effects that move the outline only where the
 /// reader reads them ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a
-/// style of one Warp? The reader takes such an image's Warp where it draws as its drawn look.
-/// `parsed` holds the texts already parsed.
+/// style of one Warp? The reader takes such an image's Warp where it draws as its drawn look. A
+/// brushed stroke's own brush settings are [`Writer::brushed_style_reads`]'s to check. `parsed` holds
+/// the texts already parsed.
 fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let Some(st) = parsed.get(text) else { return false };
     let own = n.appearance.fill().map(|f| &f.paint).filter(|p| matches!(p, Paint::Gradient(_)));
@@ -1115,7 +1118,20 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
         // A path's contents are nothing: the reader keeps the object's own.
         read.appearance.contents_index = n.appearance.contents_index;
     }
-    let expected = appearance_in_path_coords(&n.appearance, node_closure(n));
+    let mut expected = appearance_in_path_coords(&n.appearance, node_closure(n));
+    let follows_none = |s: &StrokeLayer| s.brush_uses_width_profile && s.profile.is_none();
+    let own = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && (!s.brush_options.is_empty() || follows_none(s)));
+    if expected.items.iter().any(own) {
+        for item in &mut expected.to_mut().items {
+            if let AppearanceItem::Stroke(s) = item
+                && s.brush.is_some()
+            {
+                s.brush_options.clear();
+                // Without a profile, the brush draws the same whether it would follow one.
+                s.brush_uses_width_profile &= s.profile.is_some();
+            }
+        }
+    }
     same_appearance(&read.appearance, &expected)
 }
 

@@ -4071,6 +4071,40 @@ fn rebased_scatter_uses_the_source_path_at_a_seed_rounding_boundary() {
     }
 }
 
+/// [`draws_within`] never counts fewer anchors than a Calligraphic brush draws, and says so before
+/// drawing: a nib that follows the pen samples each subpath many times over.
+#[test]
+fn a_calligraphic_stroke_is_counted_before_it_is_drawn() {
+    let doc = Document::new(100.0, 100.0);
+    let mut zigzag = BezPath::new();
+    zigzag.move_to((0.0, 0.0));
+    for i in 1..40 {
+        zigzag.line_to((10.0 * f64::from(i), f64::from(i % 2) * 300.0));
+    }
+    zigzag.curve_to((900.0, 0.0), (0.0, 900.0), (900.0, 900.0));
+    let mut many = BezPath::new();
+    for i in 0..30 {
+        many.move_to((0.0, 10.0 * f64::from(i)));
+        many.line_to((400.0, 10.0 * f64::from(i)));
+    }
+    let mut pen = calli(30.0, 40.0, 6.0);
+    let BrushKind::Calligraphic(c) = &mut pen.kind else { panic!("calligraphic") };
+    (c.modes, c.variation) = (Some([Variation::Fixed, Variation::Fixed, Variation::Pressure]), [0.0, 0.0, 3.0]);
+    for brush in [calli(30.0, 40.0, 6.0), pen.clone()] {
+        for bp in [&zigzag, &many] {
+            let drawn: usize = stroke_pieces(&doc, &brush, bp, &stroke(1.0))
+                .iter()
+                .flat_map(|n| n.path_data().into_iter().flat_map(|p| p.subpaths.iter().map(|s| s.anchors.len())))
+                .sum();
+            assert!(drawn > 100, "{drawn}");
+            assert!(!draws_within(&brush, bp, &stroke(1.0), drawn - 1), "{drawn}");
+        }
+    }
+    assert!(draws_within(&calli(30.0, 40.0, 6.0), &many, &stroke(1.0), 10_000));
+    assert!(!draws_within(&pen, &many, &stroke(1.0), 10_000));
+    assert!(draws_within(&pen, &many, &stroke(1.0), 100_000));
+}
+
 #[test]
 fn art_and_pattern_brushes_use_explicit_profile_sides() {
     let bp = line(0.0, 0.0, 100.0, 0.0);

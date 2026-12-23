@@ -691,6 +691,8 @@ struct Reader<'a> {
     /// How many more strokes with dashes aligned to corners this import may draw to check
     /// ([`super::MAX_DASH_CHECKS`]).
     dash_checks: usize,
+    /// What this import may still spend checking paths drawn with their brushes.
+    brush_checks: super::brush::ChecksLeft,
     /// How much more work this import may do comparing colors with drawn looks
     /// ([`super::brush::MAX_LOOK_COMPARISONS`]).
     look_comparisons: usize,
@@ -1019,6 +1021,7 @@ impl<'a> Reader<'a> {
             envelope_spent: super::envelope::Spent::default(),
             page_cache: None,
             dash_checks: super::MAX_DASH_CHECKS,
+            brush_checks: super::brush::ChecksLeft::ALL,
             look_comparisons: super::brush::MAX_LOOK_COMPARISONS,
             defs_only: false,
             warped_type: Vec::new(),

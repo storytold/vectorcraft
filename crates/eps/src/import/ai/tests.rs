@@ -10,7 +10,7 @@ use vectorcraft_doc::{AppearanceItem, ColorMode, Document, Guide, Knockout, Laye
 use vectorcraft_testkit::raster::{diff, render_artboard};
 
 use super::*;
-use crate::import::tests_native::cut_art;
+use crate::import::tests_native::{cut_art, drawn_as_operators};
 
 /// [`super::read`] as an EPS reads it.
 fn read(data: &[u8]) -> Result<Structure, String> {
@@ -13886,8 +13886,8 @@ fn a_brushed_path_with_samples_of_the_pen_keeps_its_drawn_look() {
     assert_eq!(a[0].extras().graphic_style, Some(1), "linked to its style");
 }
 
-/// A brushed path keeps its drawn look when its stroke can't be read as the brush: the object's
-/// own settings differ from the brush's (Options of Selected Object), its angle follows the path,
+/// A brushed path keeps its drawn look when its stroke can't be read as the brush: the brush at the
+/// object's own settings (Options of Selected Object) draws something else, its angle follows the path,
 /// its filter holds an entry or a variable width that isn't read, or the file defines no brush of
 /// its name.
 #[test]
@@ -14404,9 +14404,302 @@ fn an_art_brush_tinting_with_a_spot_color_comes_in_brushed_in_tints_of_it() {
     assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
 }
 
+/// The path of [`brushed_path`] with the drawn look `look`.
+fn brushed_path_as(look: &str) -> String {
+    format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_20 20 m\n%_100 60 L\n%_n\n1 (Inked) XW\n")
+}
+
+/// The red stroke 1 pt wide of [`brushed_path`] with the brush `brush` at its own settings `options`,
+/// and at the width `widths` (position and width each side), as look operators: what the brush of
+/// that name in the file setup `def` draws along the path.
+fn drawn_with(def: &str, brush: &str, options: &serde_json::Value, widths: Option<&[(f64, f64, f64)]>) -> String {
+    let line = kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::new(20.0, 80.0)), kurbo::PathEl::LineTo(Point::new(100.0, 40.0))]);
+    drawn_along(&line, def, brush, options, widths)
+}
+
+/// [`drawn_with`] along `path`.
+fn drawn_along(path: &kurbo::BezPath, def: &str, brush: &str, options: &serde_json::Value, widths: Option<&[(f64, f64, f64)]>) -> String {
+    let r = read_ok(&format!("{def}{}", layer("")));
+    let lib = vectorcraft_brush::library(&r.doc);
+    let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 1.0);
+    stroke.brush = Some(brush.into());
+    stroke.brush_options = options.as_object().unwrap().clone();
+    stroke.profile = widths.map(|w| vectorcraft_doc::WidthProfile { points: w.to_vec() });
+    stroke.brush_uses_width_profile = widths.is_some();
+    let pieces = vectorcraft_brush::stroke_pieces(&r.doc, lib.iter().find(|b| b.name == brush).unwrap(), path, &stroke);
+    assert!(!pieces.is_empty());
+    let mut out = String::new();
+    for piece in &pieces {
+        piece.walk(&mut |n| {
+            if let Some(path) = n.path_data() {
+                let [r, g, b] = fill(n).color().unwrap().to_rgb();
+                let color = format!("{} {} {} 0 {r} {g} {b} Xa\n", 1.0 - r, 1.0 - g, 1.0 - b);
+                out += &drawn_as_operators(&path.to_bezpath()).replace("0 1 1 0 1 0 0 Xa\n", &color);
+            }
+        });
+    }
+    out
+}
+
+/// The one object of the file with the setup `def`, the style `style` and a brushed path with the
+/// look `look`, and how many looks the import checked.
+fn brushed_as(def: &str, style: &str, look: &str) -> (Arc<Node>, usize) {
+    brush::BRUSH_CHECKS_MADE.set(0);
+    let r = read_ok(&format!("{def}{style}{}", layer(&brushed_path_as(look))));
+    let a = art(&r.doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    let live = matches!(a[0].kind, NodeKind::Path { .. });
+    assert_eq!(live, !r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
+    (a[0].clone(), brush::BRUSH_CHECKS_MADE.get())
+}
+
+/// A path that gives its Calligraphic brush a diameter, roundness, angle, variations or channels of
+/// its own (Options of Selected Object) opens with the brush at those settings where that draws its
+/// look, and keeps the look where it draws something else. The brush in the panel keeps its own.
+#[test]
+fn a_path_with_its_own_calligraphic_settings_opens_with_them_where_they_draw_its_look() {
+    use vectorcraft_brush::{BrushKind, Variation};
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let cases = [
+        ("size", [(12.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6], serde_json::json!({"size": 12.0})),
+        (
+            "all of them",
+            [(14.0, 4.0), (100.0, 0.0), (-45.0, 90.0)],
+            [2, 5, 0],
+            serde_json::json!({
+                "size": 14.0, "roundness": 100.0, "angle": -45.0, "variation": [90.0, 0.0, 4.0],
+                "modes": [Variation::Fixed, Variation::Bearing, Variation::Pressure],
+            }),
+        ),
+        ("an angle past half a turn", [(12.0, 2.0), (40.0, 10.0), (300.0, 180.0)], [2, 5, 6], serde_json::json!({"size": 12.0, "angle": -60.0})),
+    ];
+    for (why, settings, codes, own) in cases {
+        let style = brushed_style("Six D", 1.0, settings, codes, 0);
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Six D", &own, None));
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (Some("Six D"), own), "{why}");
+        assert_eq!(checks, 1, "{why}");
+        // The look the brush draws at its own settings.
+        let (n, _) = brushed_as(&def, &style, &drawn_with(&def, "Six D", &serde_json::json!({}), None));
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+        let lib = vectorcraft_brush::library(&read_ok(&format!("{def}{style}{}", layer(""))).doc);
+        let BrushKind::Calligraphic(c) = brush_named(&lib, "Six D") else { panic!("calligraphic") };
+        assert_eq!((c.size, c.roundness, c.angle), (6.0, 40.0, 30.0), "{why}");
+    }
+    // The brush's own settings take no check.
+    let plain = brushed_style("Six D", 1.0, SIX_D_SETTINGS, [2, 5, 6], 0);
+    let (n, checks) = brushed_as(&def, &plain, &drawn_with(&def, "Six D", &serde_json::json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Path { .. }) && n.appearance.stroke().unwrap().brush_options.is_empty(), "{n:#?}");
+    assert_eq!(checks, 0);
+}
+
+/// A path that gives its Calligraphic brush settings no stroke has keeps the drawn look, without a
+/// check: an angle measured from the path, or a value outside the brush's range.
+#[test]
+fn calligraphic_settings_no_stroke_has_keep_the_look_without_a_check() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let own = [(12.0, 2.0), (40.0, 10.0), (30.0, 180.0)];
+    let look = drawn_with(&def, "Six D", &serde_json::json!({"size": 12.0}), None);
+    let with = |i: usize, v: (f64, f64)| {
+        let mut s = own;
+        s[i] = v;
+        brushed_style("Six D", 1.0, s, [2, 5, 6], 0)
+    };
+    let cases = [
+        ("an angle on the path", brushed_style("Six D", 1.0, own, [2, 5, 6], 1)),
+        ("a size below 0", with(0, (-12.0, 2.0))),
+        ("past the largest size", with(0, (1e6, 0.0))),
+        ("roundness past a circle", with(1, (140.0, 10.0))),
+        ("more than a turn", with(2, (1e9, 180.0))),
+        ("a variation past its range", with(0, (12.0, 1e6))),
+    ];
+    for (why, style) in cases {
+        let (n, checks) = brushed_as(&def, &style, &look);
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+        assert_eq!(checks, 0, "{why}");
+    }
+}
+
+/// A path that gives its Art brush a width, flips or a colorization of its own opens with the brush at
+/// those settings where that draws its look, and keeps the look where it draws something else.
+#[test]
+fn a_path_with_its_own_art_brush_settings_opens_with_them_where_they_draw_its_look() {
+    use vectorcraft_brush::Colorization;
+    let (def, _) = ribbon_with(&[]);
+    let cases = [
+        ("twice as wide", vec![(1, "2"), (7, "2"), (8, "2")], serde_json::json!({"width": 200.0})),
+        ("its art's colors", vec![(0, "0")], serde_json::json!({"colorization": Colorization::None})),
+        ("flipped both ways", vec![(4, "1"), (5, "1")], serde_json::json!({"flip_along": true, "flip_across": true})),
+    ];
+    for (why, changes, own) in cases {
+        let (_, style) = ribbon_with(&changes);
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &own, None));
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!((st.brush.as_deref(), serde_json::Value::Object(st.brush_options.clone())), (Some("Ribbon"), own), "{why}");
+        assert_eq!(checks, 1, "{why}");
+        let (n, _) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &serde_json::json!({}), None));
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+    }
+    // Guides elsewhere than the brush's are no setting of a stroke.
+    let (_, style) = ribbon_with(&[(10, "1"), (11, "5"), (12, "10")]);
+    let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &serde_json::json!({}), None));
+    assert!(matches!(n.kind, NodeKind::Group { .. }), "{n:#?}");
+    assert_eq!(checks, 0);
+}
+
+/// Array `key` of a filter, holding `values`.
+fn real_array(key: &str, values: &[f64]) -> String {
+    let values: String = values.iter().map(|v| format!("{v} /Real ,\n")).collect();
+    format!("/Array :\n{values}; ({key}) ,\n")
+}
+
+/// The width an Art brush takes along a path, `arrays` in its dictionary.
+fn varying(source: &str, version: &str, arrays: &str) -> String {
+    format!("/Dictionary : /NotRecorded ,\n{source}{version}{arrays}; (kAIBeautifulStrokesParamsDictKey) ,\n")
+}
+
+const FROM_WIDTHS: &str = "2 /Int (BSWidthSource) ,\n";
+const WIDTHS_VERSION: &str = "1 /Int (BSAdvStrokeDictionaryVersion) ,\n";
+
+/// A path whose Art brush follows a width that varies along it opens with the brush and that width
+/// profile where they draw its look, the same both sides or a width for each side. Where the look is
+/// drawn at an even width, it stays.
+#[test]
+fn a_path_whose_art_brush_follows_a_varying_width_opens_with_its_profile() {
+    let (def, _) = ribbon_with(&[]);
+    let at = real_array("BSVariableWidthTValuesArray", &[0.0, 0.5, 1.0]);
+    let cases = [
+        ("both sides", real_array("BSCenteredWidthsArray", &[2.0, 0.5, 1.0]), [(0.0, 2.0, 2.0), (0.5, 0.5, 0.5), (1.0, 1.0, 1.0)]),
+        (
+            "each side",
+            real_array("BSLeftWidthsArray", &[2.0, 2.0, 0.25]) + &real_array("BSRightWidthsArray", &[0.25, 1.0, 3.0]),
+            [(0.0, 2.0, 0.25), (0.5, 2.0, 1.0), (1.0, 0.25, 3.0)],
+        ),
+    ];
+    for (why, widths, points) in cases {
+        let style = art_style("Ribbon", 1.0, &STRETCHED, &varying(FROM_WIDTHS, WIDTHS_VERSION, &format!("{at}{widths}")));
+        let none = serde_json::json!({});
+        let (n, checks) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &none, Some(&points)));
+        assert!(matches!(n.kind, NodeKind::Path { .. }), "{why}: {n:#?}");
+        let st = n.appearance.stroke().unwrap();
+        assert_eq!(st.brush.as_deref(), Some("Ribbon"), "{why}");
+        assert_eq!(st.profile.as_ref().map(|p| p.points.as_slice()), Some(&points[..]), "{why}");
+        assert!(st.brush_uses_width_profile && st.brush_options.is_empty(), "{why}: {st:?}");
+        assert_eq!(checks, 1, "{why}");
+        let (n, _) = brushed_as(&def, &style, &drawn_with(&def, "Ribbon", &none, None));
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+    }
+}
+
+/// An Art brush's varying width that isn't written as the reader knows it keeps the drawn look,
+/// without a check.
+#[test]
+fn a_varying_width_that_isnt_read_keeps_the_look_without_a_check() {
+    let (def, _) = ribbon_with(&[]);
+    let look = drawn_with(&def, "Ribbon", &serde_json::json!({}), Some(&[(0.0, 2.0, 2.0), (1.0, 0.5, 0.5)]));
+    let at = real_array("BSVariableWidthTValuesArray", &[0.0, 1.0]);
+    let both = real_array("BSCenteredWidthsArray", &[2.0, 0.5]);
+    let whole = varying(FROM_WIDTHS, WIDTHS_VERSION, &format!("{at}{both}"));
+    let (n, checks) = brushed_as(&def, &art_style("Ribbon", 1.0, &STRETCHED, &whole), &look);
+    assert!(matches!(n.kind, NodeKind::Path { .. }), "{n:#?}");
+    assert_eq!(checks, 1);
+    let cases = [
+        ("another source of the width", varying("1 /Int (BSWidthSource) ,\n", WIDTHS_VERSION, &format!("{at}{both}"))),
+        ("no source", varying("", WIDTHS_VERSION, &format!("{at}{both}"))),
+        ("another version", varying(FROM_WIDTHS, "2 /Int (BSAdvStrokeDictionaryVersion) ,\n", &format!("{at}{both}"))),
+        ("no widths", varying(FROM_WIDTHS, WIDTHS_VERSION, &at)),
+        ("no positions", varying(FROM_WIDTHS, WIDTHS_VERSION, &both)),
+        (
+            "one position",
+            varying(FROM_WIDTHS, WIDTHS_VERSION, &(real_array("BSVariableWidthTValuesArray", &[0.0]) + &real_array("BSCenteredWidthsArray", &[2.0]))),
+        ),
+        ("fewer widths than positions", varying(FROM_WIDTHS, WIDTHS_VERSION, &(at.clone() + &real_array("BSCenteredWidthsArray", &[2.0])))),
+        ("positions out of order", varying(FROM_WIDTHS, WIDTHS_VERSION, &(real_array("BSVariableWidthTValuesArray", &[1.0, 0.0]) + &both))),
+        ("a position past the end", varying(FROM_WIDTHS, WIDTHS_VERSION, &(real_array("BSVariableWidthTValuesArray", &[0.0, 1.5]) + &both))),
+        ("a width below 0", varying(FROM_WIDTHS, WIDTHS_VERSION, &(at.clone() + &real_array("BSCenteredWidthsArray", &[2.0, -1.0])))),
+        ("one side alone", varying(FROM_WIDTHS, WIDTHS_VERSION, &(at.clone() + &real_array("BSLeftWidthsArray", &[2.0, 0.5])))),
+        (
+            "both sides' width and one side's",
+            varying(FROM_WIDTHS, WIDTHS_VERSION, &format!("{at}{both}{}", real_array("BSLeftWidthsArray", &[2.0, 0.5]))),
+        ),
+        ("another array", varying(FROM_WIDTHS, WIDTHS_VERSION, &format!("{at}{both}{}", real_array("Others", &[2.0, 0.5])))),
+    ];
+    for (why, more) in cases {
+        let (n, checks) = brushed_as(&def, &art_style("Ribbon", 1.0, &STRETCHED, &more), &look);
+        assert!(matches!(n.kind, NodeKind::Group { .. }), "{why}: {n:#?}");
+        assert_eq!(checks, 0, "{why}");
+    }
+}
+
+/// Which of the first layer's objects are paths.
+fn paths_among(d: &Document) -> Vec<bool> {
+    art(d).iter().map(|n| matches!(n.kind, NodeKind::Path { .. })).collect()
+}
+
+/// One import checks at most [`MAX_BRUSH_CHECKS`] paths with brush settings of their own against their
+/// looks: the next one keeps its look.
+#[test]
+fn paths_with_their_own_brush_settings_past_the_checks_keep_the_look() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let style = brushed_style("Six D", 1.0, [(12.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6], 0);
+    let path = brushed_path_as(&drawn_with(&def, "Six D", &serde_json::json!({"size": 12.0}), None));
+    brush::BRUSH_CHECKS_MADE.set(0);
+    let r = read_ok(&format!("{def}{style}{}", layer(&path.repeat(MAX_BRUSH_CHECKS + 1))));
+    assert_eq!(paths_among(&r.doc), [vec![true; MAX_BRUSH_CHECKS], vec![false]].concat());
+    assert_eq!(brush::BRUSH_CHECKS_MADE.get(), MAX_BRUSH_CHECKS);
+}
+
+/// Drawing brushed paths to check them is limited in one import (to
+/// [`brush::MAX_LOOK_COMPARISONS`]): with a brush of 500 blocks, that ends well before the checks do.
+/// The paths after it keep their looks.
+#[test]
+fn paths_with_their_own_settings_of_a_large_brush_past_the_work_keep_the_look() {
+    let (def, _) = ribbon_with(&[]);
+    let section = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n0 A\n{}%AI8_EndBrushPattern\n", blocks(&vec![[0.0; 3]; 500]));
+    let def = def.replace(&lopsided_art("Ribbon art"), &section);
+    let (_, style) = ribbon_with(&[(1, "2")]);
+    let path = brushed_path_as(&drawn_with(&def, "Ribbon", &serde_json::json!({"width": 200.0}), None));
+    // Each path takes at least the art's 501 objects and 2,000 corners twice: as the art and as drawn.
+    let n = brush::MAX_LOOK_COMPARISONS / 5000 + 2;
+    assert!(n < MAX_BRUSH_CHECKS, "{n}");
+    let live = paths_among(&read_ok(&format!("{def}{style}{}", layer(&path.repeat(n)))).doc);
+    let first = live.iter().take_while(|l| **l).count();
+    assert!((1..n).contains(&first), "{live:?}");
+    assert_eq!(live, [vec![true; first], vec![false; n - first]].concat());
+}
+
+/// A compound path whose brush could draw more than one check may ([`brush::MAX_PATH_WORK`]) keeps its
+/// look: each subpath of a stroke whose nib follows the pen counts for over 2,000 corners, so ten
+/// lines open with the brush and a hundred don't.
+#[test]
+fn a_path_whose_brush_could_draw_too_much_keeps_the_look() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let style = brushed_style("Six D", 1.0, [(12.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6], 0);
+    let live = |rows: u32| {
+        let mut path = kurbo::BezPath::new();
+        let mut lines = String::new();
+        for i in 0..rows {
+            let y = 10.0 + 0.5 * f64::from(i);
+            path.move_to((20.0, 100.0 - y));
+            path.line_to((100.0, 100.0 - y));
+            lines += &format!("%_20 {y} m\n%_100 {y} L\n%_n\n");
+        }
+        let look = drawn_along(&path, &def, "Six D", &serde_json::json!({"size": 12.0}), None);
+        let object = format!("0 Ae\nu\n{look}U\n0 0 Xd\n6 () XW\n%_*u\n{lines}%_*U\n1 (Inked) XW\n");
+        let r = read_ok(&format!("{def}{style}{}", layer(&object)));
+        let a = art(&r.doc);
+        assert_eq!(a.len(), 1, "{a:#?}");
+        a[0].appearance.stroke().is_some_and(|s| s.brush.is_some())
+    };
+    assert_eq!([live(10), live(100)], [true, false]);
+}
+
 /// An Art brushed path keeps its drawn look when the brush wouldn't draw it the way the file does:
-/// its settings differ from the brush's, the brush's are ones VectorCraft doesn't draw as the file
-/// does, its art isn't read, or the brush isn't one the panel keeps.
+/// its settings are ones no stroke has or draw something else than its look, the brush's are ones
+/// VectorCraft doesn't draw as the file does, its art isn't read, or the brush isn't one the panel
+/// keeps.
 #[test]
 fn an_art_brushed_path_the_brush_cant_draw_keeps_its_drawn_look() {
     let good = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));

@@ -282,7 +282,7 @@ const FIT_CHECKS: usize = 8;
 /// points and a few hundredths off between them, so a straight edge bends about as closely.
 const FIT_SHARE: f64 = 0.25;
 /// Tolerance paths are flattened to before art is laid along them.
-const TRACK_TOL: f64 = 0.05;
+pub(crate) const TRACK_TOL: f64 = 0.05;
 
 pub(crate) fn pattern_has_open_tracks(bp: &BezPath) -> bool {
     tracks(bp, TRACK_TOL).iter().any(|track| !track.closed)
@@ -1199,7 +1199,7 @@ pub(crate) fn scatter(sc: &Scatter, bp: &BezPath, weight: f64, stroke: &StrokeLa
 /// Anchors `n` and its children hold. Walked with a stack rather than by recursion, and a tree
 /// deeper or wider than [`MAX_WALK`] nodes is charged the whole budget rather than undercounted,
 /// so an art tile cannot buy room by nesting.
-fn anchors_of(n: &Node) -> usize {
+pub(crate) fn anchors_of(n: &Node) -> usize {
     let (mut total, mut seen) = (0usize, 0usize);
     let mut stack = vec![n];
     while let Some(n) = stack.pop() {

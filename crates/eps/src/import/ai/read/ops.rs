@@ -917,9 +917,6 @@ impl<'a> Reader<'a> {
             let copies = (!hidden).then_some(&self.hidden_ids);
             let appearance =
                 styled(object, look, st, &paints).filter(|_| shaded_as_look(object, look, st, &paints, copies, &mut self.look_comparisons));
-            if appearance.is_some() {
-                paints.take_art(st);
-            }
             appearance.map(|mut appearance| {
                 // Strokes and effects at the document's scale, as the art (a Large Canvas copy's is scaled up).
                 let k = space.determinant().abs().sqrt();
@@ -935,7 +932,9 @@ impl<'a> Reader<'a> {
         // with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, within
         // checks of its own ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page:
         // the envelopes' checks and share of the page check stay theirs alone. Type with such
-        // dashes keeps its drawn look, as before.
+        // dashes keeps its drawn look, as before. So is a stroke with a brush at settings of its own
+        // or a width that varies, drawn as its brush's pieces, within checks of its own
+        // ([`super::super::brush::ChecksLeft`]).
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => None,
             Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(|e| e.id.starts_with("warp.")) => {
@@ -961,9 +960,20 @@ impl<'a> Reader<'a> {
                 };
                 alike.then_some(ap)
             }
+            Some(ap) if brushes_apart(&ap) => {
+                let brush = |name: &str| kept_brush(&self.brush_drafts, &self.brushes_kept.kept, name);
+                let sources = (&self.brush_art, &self.brushes_kept.art);
+                let layer = self.doc.alloc_id();
+                let live = drawn_with_brushes((object, look), &ap, brush, sources, layer, &mut self.brush_checks);
+                let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
+                let mut spent = crate::import::ai::envelope::Spent::default();
+                let (hidden_ids, plain) = ((&self.hidden_ids, &self.kept_type), Appearance::default());
+                live.filter(|live| look_alike(live, &plain, look, hidden_ids, hidden, layer, &shared, &[], &mut spent)).map(|_| ap)
+            }
             other => other,
         };
         if let Some(appearance) = appearance {
+            take_art(&appearance, &self.brush_drafts, &self.brushes_kept.kept, &self.brushes_kept.art);
             let Some(mut object) = f.children.pop() else { return };
             let Some(look) = f.children.pop() else { return };
             let left_out = look.visual_bounds().filter(|_| !hidden && object.visible && look.visible);
@@ -1223,23 +1233,34 @@ struct StylePaints<'a> {
     space: Affine,
 }
 
+/// The brush of `drafts` that the Brushes panel keeps under `name`. `kept`: which of them are kept.
+fn kept_brush<'a>(drafts: &'a [super::super::brush::BrushDraft], kept: &[bool], name: &str) -> Option<&'a super::super::brush::BrushDraft> {
+    drafts.iter().zip(kept).find(|(d, kept)| **kept && d.name == name).map(|(d, _)| d)
+}
+
 impl StylePaints<'_> {
     /// The brush the Brushes panel keeps under `name`.
     fn brush(&self, name: &str) -> Option<&super::super::brush::BrushDraft> {
-        self.brushes.iter().zip(self.kept).find(|(d, kept)| **kept && d.name == name).map(|(d, _)| d)
+        kept_brush(self.brushes, self.kept, name)
     }
+}
 
-    /// Note that an object opens with style `st`, on the art of the Art brush its stroke has
-    /// ([`super::super::brush::BrushArt::take`]).
-    fn take_art(&self, st: &crate::import::ai::style::ArtStyle) {
-        use crate::import::ai::brush::DraftKind;
-        for item in &st.items {
-            if let crate::import::ai::style::StyleItem::Stroke { brush: Some((name, _)), .. } = item
-                && let Some(DraftKind::Art { art, .. }) = self.brush(name).map(|d| &d.kind)
-                && let Some(art) = self.art.get(art)
-            {
-                art.take();
-            }
+/// Note that an object opens with `appearance`, on the art of the Art brush its stroke has
+/// ([`super::super::brush::BrushArt::take`]). `drafts` and `kept`: the brushes, as [`kept_brush`] takes
+/// them; `art`: what is worked out about their art.
+fn take_art(
+    appearance: &Appearance,
+    drafts: &[super::super::brush::BrushDraft],
+    kept: &[bool],
+    art: &HashMap<String, super::super::brush::BrushArt>,
+) {
+    use crate::import::ai::brush::DraftKind;
+    for item in &appearance.items {
+        if let AppearanceItem::Stroke(StrokeLayer { brush: Some(name), .. }) = item
+            && let Some(DraftKind::Art { art: section, .. }) = kept_brush(drafts, kept, name).map(|d| &d.kind)
+            && let Some(art) = art.get(section)
+        {
+            art.take();
         }
     }
 }
@@ -1526,8 +1547,9 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
     matches!(object.kind, NodeKind::Image(_)) && object.extras().mask.is_none() && st.image_warp
 }
 
-/// Does `object` with `appearance` (an image's Warp, or a stroke with dashes aligned to corners)
-/// draw as `look`, its drawn look, compared over all that it draws, effects included
+/// Does `object` with `appearance` (an image's Warp, a stroke with dashes aligned to corners, or
+/// none on the pieces a brush draws, [`crate::import::ai::brush::as_drawn`]) draw as `look`, its
+/// drawn look, compared over all that it draws, effects included
 /// ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no other node has? Both
 /// are drawn shown, opaque and in the Normal mode; a hidden look is drawn with every object in it
 /// shown, as the hidden object's look holds them. Unless the look is on `%_` lines itself
@@ -1558,6 +1580,42 @@ fn look_alike(
         (n.visible, n.opacity, n.blend) = (true, 1.0, BlendMode::Normal);
     }
     crate::import::ai::envelope::warped_alike(&live, &plain, layer, shared, pages, spent)
+}
+
+/// Does `appearance` stroke with a brush at settings of the stroke's own or a width that varies
+/// ([`crate::import::ai::brush::drawn_apart`])?
+fn brushes_apart(appearance: &Appearance) -> bool {
+    appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if super::super::brush::drawn_apart(s)))
+}
+
+/// `object` as it draws with `appearance` ([`crate::import::ai::brush::as_drawn`], which takes `brush`
+/// and `sources`), to compare with `look`, its drawn look, on the layer `layer`. `None` when `left`
+/// has no path or work left for it.
+fn drawn_with_brushes<'a>(
+    (object, look): (&Node, &Node),
+    appearance: &Appearance,
+    brush: impl Fn(&str) -> Option<&'a super::super::brush::BrushDraft>,
+    sources: (&HashMap<String, Node>, &HashMap<String, super::super::brush::BrushArt>),
+    layer: NodeId,
+    left: &mut super::super::brush::ChecksLeft,
+) -> Option<Node> {
+    left.paths = left.paths.checked_sub(1)?;
+    #[cfg(test)]
+    super::super::brush::BRUSH_CHECKS_MADE.set(super::super::brush::BRUSH_CHECKS_MADE.get() + 1);
+    let first = NodeId(layer.0.wrapping_add(1));
+    let room = left.work.min(super::super::brush::MAX_PATH_WORK);
+    let mut rest = room;
+    let live = super::super::brush::as_drawn(object, appearance, brush, sources, first, &mut rest);
+    left.work -= room - rest;
+    let mut live = live?;
+    // The object's mask counts only where the look has one too: a look can be written without the
+    // mask the object has on its `%_` lines.
+    if look.extras().mask.is_some()
+        && let Some(mask) = &object.extras().mask
+    {
+        live.extras_mut().mask = Some(mask.clone());
+    }
+    Some(live)
 }
 
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
@@ -1657,26 +1715,28 @@ fn styled(object: &Node, look: &Node, st: &crate::import::ai::style::ArtStyle, p
                 AppearanceItem::Fill(FillLayer::new(paint))
             }
             StyleItem::Pattern { name, matrix, controls } => AppearanceItem::Fill(FillLayer::new(place_pattern(name, *matrix, controls)?)),
-            StyleItem::Stroke { brush, pattern, .. } => {
+            StyleItem::Stroke { brush, pattern, profile, .. } => {
                 // A brushed stroke draws as its look only with the brush the Brushes panel keeps
                 // under its name, at the object's settings, on a path, a compound path or type (an
                 // image draws no stroke). An Art brush is read on a path or a compound path with
-                // no effects.
+                // no effects. So is a brush at settings of the stroke's own or a width that varies:
+                // the caller compares the pieces it draws with the look, without effects.
+                let mut own = serde_json::Map::new();
                 if let Some((name, settings)) = brush {
-                    let draft = paints.brush(name)?;
-                    if !super::super::brush::draws_as(draft, settings, paints.art) {
-                        return None;
-                    }
-                    let art = matches!(settings, super::super::brush::PathBrush::Art(_));
+                    own = super::super::brush::own_settings(paints.brush(name)?, settings, paints.art)?;
+                    let path_only = matches!(settings, super::super::brush::PathBrush::Art(_)) || !own.is_empty() || profile.is_some();
                     let on_a_path = matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-                    if !on_a_path && (art || !slot) {
+                    if !on_a_path && (path_only || !slot) {
                         return None;
                     }
-                    if art && !st.effects.is_empty() {
+                    if path_only && !st.effects.is_empty() {
                         return None;
                     }
                 }
                 let mut layer = stroke_layer(item, paints.arrowheads)?;
+                if let AppearanceItem::Stroke(s) = &mut layer {
+                    s.brush_options = own;
+                }
                 if let (AppearanceItem::Stroke(s), Some((name, matrix, controls))) = (&mut layer, pattern) {
                     s.paint = place_pattern(name, *matrix, controls)?;
                 }
@@ -2016,9 +2076,10 @@ pub(crate) fn parsed_type_color(parsed: &ParsedStyle) -> Option<&Paint> {
 
 /// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with a
 /// style's one gradient fill as `own_gradient`, the object's own gradient, as [`styled`] reads it on
-/// objects other than type. A stroke that names a brush is read with that brush's name, as [`styled`]
-/// reads it on a path or compound path when the Brushes panel keeps that brush at those settings,
-/// which [`crate::import::ai::brush::BrushesRead::style_reads`] checks. `None` when the reader doesn't
+/// objects other than type. A stroke that names a brush is read with that brush's name and without
+/// brush settings of its own, as [`styled`] reads it on a path or compound path when the Brushes panel
+/// keeps that brush: [`crate::import::ai::brush::BrushesRead::style_reads`] says whether it does, and
+/// gives the settings. `None` when the reader doesn't
 /// read it, or it paints with a pattern or a gradient that isn't the object's own. `parsed` is left as
 /// it is, for the next object.
 pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Paint>) -> Option<StyleRead> {
@@ -2047,6 +2108,7 @@ pub(crate) fn read_parsed_style(parsed: &ParsedStyle, own_gradient: Option<&Pain
     for (item, brush) in appearance.items.iter_mut().zip(brushes) {
         if let (AppearanceItem::Stroke(s), Some(brush)) = (item, brush) {
             s.brush = Some(brush);
+            s.brush_uses_width_profile = s.profile.is_some();
         }
     }
     Some(StyleRead {
@@ -2077,6 +2139,7 @@ fn stroke_layer(item: &crate::import::ai::style::StyleItem, arrowheads: &HashMap
     let mut layer = StrokeLayer::new(paint.clone(), line_width(*width));
     (layer.cap, layer.join, layer.miter_limit, layer.dash, layer.profile, layer.align) = (*cap, *join, *miter, dash.clone(), profile.clone(), *align);
     layer.brush = brush.as_ref().map(|(name, _)| name.clone());
+    layer.brush_uses_width_profile = layer.brush.is_some() && layer.profile.is_some();
     if let Some(arrows) = arrows {
         let head = |end: &Option<(String, f64)>| -> Option<(Option<Arrowhead>, f64)> {
             let Some((name, pct)) = end else { return Some((None, 100.0)) };

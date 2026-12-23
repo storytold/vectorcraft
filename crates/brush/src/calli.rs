@@ -17,7 +17,7 @@ use crate::{Bristle, BristleShape, Calligraphic, PenAt, Variation, filled, toler
 
 /// The most pieces a varying nib cuts one segment of a subpath into, and about how many samples
 /// it takes along a whole subpath.
-const MAX_STEPS: f64 = 1024.0;
+pub(crate) const MAX_STEPS: f64 = 1024.0;
 
 /// An elliptical nib.
 #[derive(Clone, Copy, Debug)]

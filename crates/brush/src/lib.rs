@@ -1476,6 +1476,56 @@ pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke:
     stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, left)).0
 }
 
+/// Whether what `brush` draws along `bp` for `stroke` stays within `most` anchors, worked out before
+/// any of it is drawn: the flattened path is counted no further than that. The count can come out
+/// higher than what is drawn, never lower for a Calligraphic brush. For a brush with art of its own
+/// ([`Brush::has_art`]) it is one copy of the art with each anchor repeated at every point of the
+/// flattened path and of the stroke's width profile; [`stroke_pieces_within`] limits the number of
+/// copies.
+pub fn draws_within(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, most: usize) -> bool {
+    use kurbo::PathEl;
+    let brush = with_stroke_settings(brush, stroke);
+    // What each flattened point adds, what each end of a segment and each subpath add besides, and
+    // the tolerance the path is flattened to.
+    let (each, joint, subpath, tol) = match &brush.kind {
+        BrushKind::Calligraphic(c) => {
+            let samples = if c.uses_pen() { calli::MAX_STEPS as usize } else { 0 };
+            // Each point, each of up to 19 directions fanned in at a corner and each sample has an
+            // anchor on both sides; the caps have 15 each.
+            (2, 2 * 19, 2 * samples + 32, tolerance(0.0))
+        }
+        _ => {
+            let anchors = brush.art().into_iter().fold(1usize, |sum, n| sum.saturating_add(warp::anchors_of(n)));
+            let marks = stroke.profile.as_ref().map_or(0, |p| p.points.len());
+            (anchors, 0, anchors.saturating_mul(marks), warp::TRACK_TOL)
+        }
+    };
+    let mut count = 0usize;
+    let mut from = craft_geom::Point::ZERO;
+    let mut start = from;
+    for el in bp.iter() {
+        let mut points = 1usize;
+        let extra = if matches!(el, PathEl::MoveTo(_)) { subpath } else { joint };
+        if matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)) {
+            points = 0;
+            craft_geom::flatten([PathEl::MoveTo(from), el], tol, |_| points += 1);
+        }
+        count = count.saturating_add(points.saturating_mul(each)).saturating_add(extra);
+        if count > most {
+            return false;
+        }
+        from = match el {
+            PathEl::MoveTo(p) => {
+                start = p;
+                p
+            }
+            PathEl::LineTo(p) | PathEl::QuadTo(_, p) | PathEl::CurveTo(_, _, p) => p,
+            PathEl::ClosePath => start,
+        };
+    }
+    true
+}
+
 /// Whether any track can draw a pattern brush's start or end tile.
 pub fn pattern_has_open_tracks(bp: &BezPath) -> bool {
     warp::pattern_has_open_tracks(bp)
