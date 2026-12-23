@@ -27,7 +27,6 @@ use usvg::{ImageHrefResolver, ImageKind, roxmltree};
 use vectorcraft_doc::LinkInfo;
 use vectorcraft_doc::links::missing_placeholder;
 
-use super::prepass::{SHEET_TOO_LARGE, preserve_matches};
 use super::{Edits, budget, depth, href};
 use crate::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_SVGZ, SvgError};
 
@@ -74,8 +73,6 @@ pub(in crate::import) struct Files {
     too_big: AtomicBool,
     /// How many nested SVG images were decoded so far.
     svg_images: AtomicUsize,
-    /// The style sheet of an SVG image was left as it is ([`SHEET_TOO_LARGE`]).
-    sheet_too_large: AtomicBool,
     /// SVG images were left out for exceeding [`MAX_NESTED_SVG_IMAGES`].
     too_many_svg_images: AtomicBool,
     /// How many nested SVG images were read so far, decoded or not.
@@ -565,12 +562,9 @@ impl Files {
         self.text.load(Ordering::Relaxed)
     }
 
-    /// The warnings of the SVG images left out, and of those whose style sheet is too large.
+    /// The warnings of the SVG images left out.
     pub(in crate::import) fn left_out(&self) -> Vec<String> {
         let mut notes = vec![];
-        if self.sheet_too_large.load(Ordering::Relaxed) {
-            notes.push(SHEET_TOO_LARGE.to_string());
-        }
         if self.too_deep.load(Ordering::Relaxed) {
             notes.push(format!("SVG images were left out: with the SVGs around them, their elements nest more than {MAX_ELEMENT_DEPTH} deep"));
         }
@@ -830,24 +824,16 @@ impl Files {
         // usvg's parser would overflow on it, as on the SVG holding it (`import`).
         super::convolve_matrices_ok(&xml).ok()?;
         let mut edits = Edits::default();
-        let restyled = super::server_transform::write_inherited(text, &xml, &mut edits);
-        if restyled {
-            // The styles written count as text read, all images together.
-            let left = MAX_NESTED_SVG_TEXT.saturating_sub(self.svg_text.load(Ordering::Relaxed));
-            let mut notes = vec![];
-            if preserve_matches(text, &xml, &mut edits, &mut notes, usize::try_from(left).unwrap_or(usize::MAX)).is_err() {
-                return leave_out(&self.too_much_svg_read, true);
-            }
-            if !notes.is_empty() {
-                self.sheet_too_large.store(true, Ordering::Relaxed);
-            }
-        }
-        self.set_spent(spent.add(cost));
         self.take_data_urls(&xml, &mut edits);
+        super::server_transform::write_inherited(text, &xml, &mut edits);
         let keyed = edits.apply(text);
-        if restyled {
-            self.svg_text.fetch_add(keyed.len().saturating_sub(text.len()) as u64, Ordering::Relaxed);
+        // What the edits add counts as text read. They leave the elements and styles measured above.
+        let read = self.svg_text.load(Ordering::Relaxed).saturating_add(keyed.len().saturating_sub(text.len()) as u64);
+        if read > MAX_NESTED_SVG_TEXT {
+            return leave_out(&self.too_much_svg_read, true);
         }
+        self.svg_text.store(read, Ordering::Relaxed);
+        self.set_spent(spent.add(cost));
         self.depth.store(used + height, Ordering::Relaxed);
         let within = self.within.lock().ok().map(|mut w| w.push(file)).is_some();
         // usvg's `Tree::from_data_nested`, except that hrefs to files go to the resolver.
@@ -1552,6 +1538,20 @@ mod tests {
                 MAX_NESTED_SVG_TEXT >> 20
             )]
         );
+    }
+
+    /// The transforms written for linked gradients ([`super::super::server_transform`]) count toward
+    /// the text cap.
+    #[test]
+    fn what_is_written_in_svg_images_counts_toward_the_text_cap() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><linearGradient id="a" gradientTransform="scale(2)"/><linearGradient href="#a"/><rect width="1" height="1"/></svg>"##;
+        for (room, shown) in [(1000, true), (0, false)] {
+            let files = Files::default();
+            files.svg_text.store(MAX_NESTED_SVG_TEXT - svg.len() as u64 - room, Ordering::Relaxed);
+            let kind = (files.resolver(1).resolve_data)("image/svg+xml", Arc::new(svg.as_bytes().to_vec()), &usvg::Options::default());
+            assert_eq!(matches!(kind, Some(ImageKind::SVG(_))), shown, "{room}");
+            assert_eq!(files.left_out().is_empty(), shown, "{room}");
+        }
     }
 
     /// SVG import's pixels through craft-image-codecs (#778) are those the image crate decoded:

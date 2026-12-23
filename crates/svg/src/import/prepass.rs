@@ -6,7 +6,7 @@ use super::{
 };
 
 mod id_styles;
-pub(super) use id_styles::{SHEET_TOO_LARGE, preserve_matches, root_geometry_style};
+pub(super) use id_styles::root_geometry_style;
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -74,8 +74,13 @@ fn tried() {
 }
 
 impl Edits {
-    fn insert(&mut self, at: usize, text: String) {
+    pub(super) fn insert(&mut self, at: usize, text: String) {
         self.list.push((at..at, text));
+    }
+
+    /// Put `text` in place of `range`.
+    pub(super) fn replace(&mut self, range: std::ops::Range<usize>, text: String) {
+        self.list.push((range, text));
     }
 
     /// The id of element `n` (in `svg`), made up and written in when it has none. A made-up id is
@@ -303,16 +308,18 @@ pub(super) fn prepass<'s>(
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
     }
-    let transform_named = server_transforms && server_transform::write_inherited(svg, xml, &mut edits);
+    if server_transforms {
+        server_transform::write_inherited(svg, xml, &mut edits);
+    }
     if css_transform {
         edits.list.extend(css_transform::rewrites(svg, xml));
     }
-    if transform_named || (attribute_selectors && !edits.ids.is_empty()) {
+    if attribute_selectors && !edits.ids.is_empty() {
         if elements().any(|n| matches!(n.tag_name().name(), "text" | "flowRoot")) {
             let text_edits = Edits { list: edits.list.clone(), styles: edits.styles.clone(), ..Default::default() };
             found.text_source = Some(text_edits.apply(svg).into_owned());
         }
-        preserve_matches(svg, xml, &mut edits, &mut found.warnings, usize::try_from(crate::MAX_SVGZ).unwrap_or(usize::MAX))?;
+        id_styles::preserve_matches(svg, xml, &mut edits, &mut found.warnings)?;
     }
     Ok((edits.apply(svg), found))
 }
@@ -360,7 +367,7 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
 }
 
 /// Where the start tag of element `n` ends its name (where an attribute can go).
-fn tag_name_end(svg: &str, n: XNode) -> usize {
+pub(super) fn tag_name_end(svg: &str, n: XNode) -> usize {
     let start = n.range().start;
     svg.get(start + 1..).and_then(|s| s.find(|c: char| c.is_whitespace() || c == '/' || c == '>')).map_or(start + 2, |i| start + 1 + i)
 }

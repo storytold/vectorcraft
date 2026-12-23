@@ -6,6 +6,10 @@
 //! but reads the transform of the element itself only (#14046). Before it runs, the transform is
 //! written on each element that takes it over.
 //!
+//! A style sheet can select elements by that attribute (`linearGradient[gradientTransform]`), and
+//! its rules must match what they match in the file. Where one names it, the sheet gets another name
+//! for it ([`MARK`]), and each element that has the attribute in the file gets a copy under that name.
+//!
 //! usvg 0.51.0 makes this unnecessary: 0.49.0 takes the transform over, and 0.51.0 also when the
 //! element's own is empty or can't be read. Remove this module with that update.
 
@@ -16,6 +20,7 @@ use craft_svg::tree::usvg::roxmltree;
 
 use super::budget::{XLINK_NS, svg_name};
 use super::css::XNode;
+use super::prepass::tag_name_end;
 use super::{Edits, SVG_NS};
 
 /// The transform attribute of paint server `n`; `None` for other elements.
@@ -54,30 +59,67 @@ fn own(n: XNode, name: &str) -> Option<svgtypes::Transform> {
     svgtypes::Transform::from_str(value(n, name).filter(|v| !v.trim().is_empty())?).ok()
 }
 
-/// The element `n` links to inside the file, by its `href`, which wins over `xlink:href`.
-fn link<'a, 'i>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
+/// The link of element `n`: its `href`, which wins over `xlink:href`.
+fn href<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
     let href = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
-    let value = href(None).or_else(|| href(Some(XLINK_NS)))?.value();
-    ids.get(svgtypes::IRI::from_str(value).ok()?.0).copied()
+    href(None).or_else(|| href(Some(XLINK_NS)))
 }
 
-/// Write on each gradient and pattern of `xml` (the text `svg`) the transform it takes over. Whether
-/// a style sheet names an attribute written, so that its rules could match other elements than in
-/// the file ([`preserve_matches`](super::prepass::preserve_matches) keeps them to those).
-pub(super) fn write_inherited(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> bool {
+/// The element `n` links to inside the file.
+fn link<'a, 'i>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>) -> Option<XNode<'a, 'i>> {
+    ids.get(svgtypes::IRI::from_str(href(n)?.value()).ok()?.0).copied()
+}
+
+/// What goes before an attribute's name for the name style sheets select it by.
+const MARK: &str = "vectorcraft-";
+
+/// The quote around the value of attribute `a` in `svg`: one that can be written in the same tag, also
+/// where an entity holds the element and the other quote would end the entity. `None` when the value
+/// isn't found in the text.
+fn quote<'s>(svg: &'s str, a: roxmltree::Attribute) -> Option<&'s str> {
+    let start = a.range_value().start;
+    svg.get(start.checked_sub(1)?..start).filter(|q| matches!(*q, "'" | "\""))
+}
+
+/// Where the selectors of style sheet `css` name attribute `name` (`[name]`, `[ name="x"]`).
+fn selected(css: &str, name: &str) -> Vec<usize> {
+    let named = |at: &usize| {
+        let before = css.get(..*at).unwrap_or_default().trim_end().ends_with('[');
+        let after = css.get(at + name.len()..).and_then(|s| s.chars().next());
+        before && !after.is_some_and(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+    };
+    css.match_indices(name).map(|(at, _)| at).filter(named).collect()
+}
+
+/// The style sheets of `xml`.
+fn sheets<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+    xml.descendants().filter(|n| n.has_tag_name("style"))
+}
+
+/// Write on each gradient and pattern of `xml` (the text `svg`) the transform it takes over.
+pub(super) fn write_inherited(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) {
     let elements = elements(xml);
     let servers = || elements.iter().filter_map(|&n| attribute(n).map(|name| (n, name)));
     if !servers().any(|(n, name)| own(n, name).is_some()) {
-        return false;
+        return;
     }
     // Of two elements with one id the last, whose stops and lengths usvg takes over.
     let ids: HashMap<&str, XNode> = elements.iter().filter_map(|&n| Some((value(n, "id")?, n))).collect();
     // The transform each element has or takes over: no link is followed and no value read twice.
     let mut known: HashMap<roxmltree::NodeId, Option<svgtypes::Transform>> = HashMap::new();
-    // An element in an entity stays as it is: quotes written there could end the entity.
-    let content = xml.root_element().range().start;
-    let mut written = HashSet::new();
+    // A sheet that an entity or character references spell can't be made to name another attribute:
+    // no transform is written that its rules would see.
+    let spelled = |name: &str| {
+        let written = |n: XNode| svg.get(n.range()).map_or(0, |s| selected(s, name).len());
+        sheets(xml).any(|n| n.children().filter_map(|t| t.text()).map(|t| selected(t, name).len()).sum::<usize>() > written(n))
+    };
+    let spelled = [spelled("gradientTransform"), spelled("patternTransform")];
+    // The names written, and where: an entity used twice gives two elements in one place.
+    let (mut names, mut places) = (HashSet::new(), HashSet::new());
     for (n, name) in servers() {
+        if spelled[usize::from(name == "patternTransform")] {
+            continue;
+        }
         let (mut chain, mut at) = (vec![], n);
         let found = loop {
             if let Some(&t) = known.get(&at.id()) {
@@ -102,14 +144,42 @@ pub(super) fn write_inherited(svg: &str, xml: &roxmltree::Document, edits: &mut 
         let value = format!("matrix({:e} {:e} {:e} {:e} {:e} {:e})", t.a, t.b, t.c, t.d, t.e, t.f);
         for n in chain {
             known.insert(n.id(), found);
-            if n.range().start >= content {
-                edits.set(svg, n, name, &value);
-                written.insert(name);
+            let Some(q) = href(n).and_then(|a| quote(svg, a)).filter(|_| places.insert(n.range().start)) else { continue };
+            names.insert(name);
+            match n.attributes().find(|a| a.name() == name && a.namespace().is_none()) {
+                Some(a) if quote(svg, a).is_none() => {}
+                Some(a) => edits.replace(a.range_value(), value.clone()),
+                None => edits.insert(tag_name_end(svg, n), format!(" {name}={q}{value}{q}")),
             }
         }
     }
-    let mut sheets = xml.descendants().filter(|n| n.has_tag_name("style")).flat_map(|n| n.children()).filter_map(|n| n.text());
-    // The styles would go on every element, and one in an entity can't take any either.
-    let in_entity = xml.descendants().any(|n| n.is_element() && n.range().start < content);
-    !written.is_empty() && !in_entity && sheets.any(|css| written.iter().any(|name| css.contains(name)))
+    for name in names {
+        rename_in_sheets(svg, xml, name, edits);
+    }
+}
+
+/// Where a style sheet of `xml` (the text `svg`) names attribute `name`, make it name [`MARK`] and
+/// `name`, and give each element that has the attribute in the file a copy of it under that name.
+fn rename_in_sheets(svg: &str, xml: &roxmltree::Document, name: &str, edits: &mut Edits) {
+    // Each place once: an entity used twice gives two elements in one place.
+    let mut places = HashSet::new();
+    for sheet in sheets(xml) {
+        for at in selected(svg.get(sheet.range()).unwrap_or_default(), name) {
+            if places.insert(sheet.range().start + at) {
+                edits.insert(sheet.range().start + at, MARK.to_string());
+            }
+        }
+    }
+    if places.is_empty() {
+        return;
+    }
+    for n in xml.descendants() {
+        // By the local name, as selectors are matched.
+        let Some(a) = n.attribute_node(name) else { continue };
+        if let (Some(value), Some(q)) = (svg.get(a.range_value()), quote(svg, a))
+            && places.insert(n.range().start)
+        {
+            edits.insert(tag_name_end(svg, n), format!(" {MARK}{name}={q}{value}{q}"));
+        }
+    }
 }

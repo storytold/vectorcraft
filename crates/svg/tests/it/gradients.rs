@@ -211,11 +211,24 @@ fn a_linked_gradient_takes_the_transform_over() {
     assert_eq!(linked(DOWN, other), moved);
     let other = format!(r##"<linearGradient xmlns:x="urn:x" id="b" x:href="#a" {LINE}>{STOPS}</linearGradient>"##);
     assert_eq!(linked(DOWN, &other), unmoved);
-    // Style rules match what they match in the file: `b` has no transform there.
-    let rules = r#"<style>linearGradient[gradientTransform] stop{stop-color:red}</style>"#;
-    let own_stops = format!(r##"{rules}<linearGradient id="b" href="#a">{STOPS}</linearGradient>"##);
-    assert_eq!(linked(DOWN, &own_stops), moved);
-    assert_ne!(linked(DOWN, &format!(r##"{rules}<linearGradient id="b" href="#a"/>"##)), moved, "`a` has one");
+    // Style rules match what they match in the file, where `b` has no transform: also in CDATA after
+    // a line break, and in a file with many rules and elements.
+    let rule = "linearGradient[gradientTransform] stop{stop-color:red}";
+    let many = format!("<style>{rule}{}</style>{}", "circle[missing]{fill:red}".repeat(1001), "<g/>".repeat(1000));
+    for rules in [format!("<style>{rule}</style>"), format!("<style>\n<![CDATA[{rule}]]></style>"), many] {
+        let own_stops = linked(DOWN, &format!(r##"{rules}<linearGradient id="b" href="#a">{STOPS}</linearGradient>"##));
+        assert!(own_stops == moved, "{}", &rules[..80]);
+        let red = linked(DOWN, &format!(r##"{rules}<linearGradient id="b" href="#a"/>"##));
+        assert!(red != moved, "`a` has one: {}", &rules[..80]);
+    }
+    // Only attribute selectors are changed, not the same word elsewhere in a sheet.
+    let word = first_fill(&format!(
+        r##"<style>linearGradient[gradientTransform]{{color:red}} rect{{fill:url(#gradientTransform)}}</style><linearGradient id="a" {DOWN} {LINE}>{STOPS}</linearGradient><linearGradient id="gradientTransform" href="#a"/><rect width="200" height="200"/>"##
+    ));
+    assert_eq!(word, moved);
+    // The value a rule asks for is the one in the file.
+    let rule = r#"<style>linearGradient[gradientTransform="translate(0 100)"] stop{stop-color:red}</style>"#;
+    assert_ne!(linked(DOWN, &format!(r##"{rule}<linearGradient id="b" href="#a"/>"##)), moved);
     // Links in a circle.
     assert_eq!(linked(&format!(r##"href="#b" {DOWN}"##), r##"<linearGradient id="b" href="#a"/>"##), moved);
     assert_eq!(linked(r##"href="#b""##, r##"<linearGradient id="b" href="#a"/>"##), unmoved);
@@ -253,6 +266,24 @@ fn a_linked_pattern_takes_the_transform_over() {
         let linked = format!(r##"<pattern id="a" {TILE} patternTransform="rotate(30) scale(2)">{DOT}</pattern><pattern id="b" href="#a" {own}/>"##);
         assert_eq!(fill(&linked), expected, "{own}");
     }
+    // Type in a pattern takes the style rules that match it in the file.
+    let text = |own: &str| {
+        let d = import(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><style>pattern[patternTransform] text{{fill:red}}</style><pattern id="a" {TILE} patternTransform="scale(2)">{DOT}</pattern><pattern id="b" href="#a" {own}><text y="8" font-size="8">x</text></pattern><rect width="200" height="200" fill="url(#b)"/></svg>"##
+        ))
+        .unwrap();
+        let mut fills = vec![];
+        for n in &d.patterns.iter().find(|p| p.name == "b").unwrap().art {
+            n.walk(&mut |n: &Node| {
+                if let NodeKind::Text(t) = &n.kind {
+                    fills.push(t.runs[0].style.fill.clone());
+                }
+            });
+        }
+        fills
+    };
+    assert_eq!(text(""), [Paint::solid(Color::BLACK)]);
+    assert_eq!(text(r#"patternTransform="scale(3)""#), [Paint::solid(Color::rgb8(255, 0, 0))]);
 }
 
 /// The transform is taken over in an SVG shown as an image too.
@@ -278,17 +309,30 @@ fn a_linked_gradient_in_an_svg_image_takes_the_transform_over() {
     assert_eq!(image("linearGradient[gradientTransform] stop{stop-color:red}", "", stops), moved);
 }
 
-/// A gradient that an entity holds is not written on: the transform's quotes would end the entity,
-/// and the file would not open.
+/// Gradients that entities hold take the transform over too, and the quotes written there don't end
+/// the entity. Style rules match them as in the file.
 #[test]
-fn a_linked_gradient_in_an_entity_still_opens() {
-    let ruled = r##"<style>[gradientTransform],tspan{color:red}</style><linearGradient id="c" href="#a"/><text>&t;</text>"##;
-    for more in ["", ruled] {
+fn a_linked_gradient_in_an_entity_takes_the_transform_over() {
+    const STOPS: &str = "<stop stop-color='#ff0'/><stop offset='1' stop-color='#00f'/>";
+    let fill = |entities: &str, body: &str| {
         let svg = format!(
-            r##"<!DOCTYPE svg [<!ENTITY g "<linearGradient id='b' href='#a'/>"><!ENTITY t "<tspan>T</tspan>">]><svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><linearGradient id="a" gradientTransform="rotate(30)"><stop stop-color="#ff0"/><stop offset="1" stop-color="#00f"/></linearGradient>&g;{more}<rect width="200" height="200" fill="url(#b)"/></svg>"##
+            r#"<!DOCTYPE svg [{entities}]><svg xmlns="http://www.w3.org/2000/svg" width="200" height="200"><style>[gradientTransform] stop{{stop-color:red}}</style>{body}<rect width="200" height="200" fill="url(#b)"/></svg>"#
         );
-        assert_eq!(imported_gradients(&svg).len(), 1, "{more}");
-    }
+        import(&svg).unwrap().layers[0].children().unwrap()[0].appearance.fill_paint().clone()
+    };
+    let a = format!("<linearGradient id='a' gradientTransform='rotate(30)'>{STOPS}</linearGradient>");
+    let b = format!("<linearGradient id='b' href='#a'>{STOPS}</linearGradient>");
+    let plain = fill("", &format!("{a}{b}"));
+    assert_eq!(fill(&format!(r#"<!ENTITY a "{a}"><!ENTITY b "{b}">"#), "&a;&b;"), plain);
+    assert_eq!(fill(&format!(r#"<!ENTITY b "{b}">"#), &format!("{a}&b;&b;")), plain, "used twice");
+    // A sheet in an entity used twice, and one that an entity spells: no rule sees a written transform.
+    let rule = "[gradientTransform] stop{stop-color:red}";
+    assert_eq!(fill(&format!(r#"<!ENTITY s "<style>{rule}</style>">"#), &format!("&s;&s;{a}{b}")), plain);
+    let unmoved = fill(&format!(r#"<!ENTITY r "{rule}">"#), &format!("<style>&r;</style>{a}{b}"));
+    let (Paint::Gradient(unmoved), Paint::Gradient(plain_stops)) = (unmoved, &plain) else { panic!("gradients") };
+    assert_eq!(unmoved.gradient.stops, plain_stops.gradient.stops);
+    let double = |s: &str| s.replace('\'', "\"");
+    assert_eq!(fill(&format!("<!ENTITY a '{}'><!ENTITY b '{}'>", double(&a), double(&b)), "&a;&b;"), plain);
 }
 
 /// A file without the SVG namespace is read all the same.
