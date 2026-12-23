@@ -33,7 +33,7 @@ use vectorcraft_doc::{
 use crate::{ai_ops, ps};
 
 /// What the text document holds of type, and what it leaves out.
-pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid fill, solid stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
+pub(in crate::ai_editing) const TYPE_ATTRIBUTES: &str = "attributes of type other than its font, size, leading, tracking, baseline shift, character rotation, kerning, language, horizontal and vertical scale, solid or pattern fill, solid or pattern stroke and its weight, cap, join and miter limit, capitals, small capitals at the document's size, superscript and subscript at the document's proportions, Tate-chu-yoko, Standard Vertical Roman Alignment, Insert Aki, paragraph alignment, indents, space before and after, hyphenation, justification spacing and auto leading, tab stops, right-to-left direction, Kinsoku set, Kinsoku Shori Type, Burasagari and Bunri-Kinshi, type on a path's effect, alignment and its spacing where the path bends one way, and values of these past the limits of the editing data (for example too many tab stops in a paragraph or in the document, too many runs of kerning in a story, the kerning, language, hyphenation, justification and tab stops of type in a document too large to hold them, underline, kerning before a line's first character, languages the editing data has no number for, OpenType features, swatch links of its colors other than to spot colors, global process colors and Registration, character and paragraph styles, tab leaders, decimal tabs aligned on a character other than a period, single word justification, lists, optical margin alignment, area type's inset spacing, vertical alignment and flow, a minimum first baseline with the Ascent first baseline, the fill and stroke of a type path, type on a path's spacing other than above 0 at Baseline or below 0 at Ascender alignment, with an effect other than Rainbow, in vertical type, where the path is straight or bends both ways, or on a large canvas where a whole number would move it by more than a quarter of a point, and an end bracket at the very end of an open path) are left out of the editing data for other apps";
 
 /// The version of the text document's form (`/98 << /0 n >>`), as the newest files users sent have it.
 const STREAM_VERSION: u32 = 14;
@@ -192,8 +192,8 @@ fn set(resources: Vec<V>, display: bool) -> V {
 /// A paint: kind 0 gray (`[alpha, lightness]`), 1 RGB, 2 CMYK, as the reader's `paint` reads them.
 /// RGB values are an RGB color's own (in the working RGB space) and a Lab color's converted into
 /// the working RGB space ([`ai_ops::rgb_values`]). With `style`, the art style that links the color
-/// to its swatch (key 5, [`TextDoc::link`]): the reader takes the style's color, at its tint, in
-/// place of these values.
+/// to its swatch or paints a pattern (key 5, [`TextDoc::link`]): the reader takes the style's
+/// color, at its tint, or its pattern in place of these values.
 fn paint(c: &Color, style: Option<&str>) -> V {
     let (kind, values) = match *c {
         Color::Gray { k } => (0, vec![1.0 - f64::from(k.clamp(0.0, 1.0))]),
@@ -208,29 +208,75 @@ fn paint(c: &Color, style: Option<&str>) -> V {
     }
 }
 
-/// A color linked to a swatch, by the swatch's name and its tint ([`TextDoc::links`]).
-pub(in crate::ai_editing) type LinkKey = (String, u32);
+/// A paint of type that an art style holds ([`TextDoc::links`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum LinkKey {
+    /// A color linked to a swatch: the swatch's name and the tint's bits.
+    Swatch(String, u32),
+    /// A pattern: its name and the bits of its placement in the document.
+    Pattern(String, [u64; 6]),
+}
 
-/// The swatch and tint paint `p` is linked to, if it is.
-pub(in crate::ai_editing) fn link_key(p: &Paint) -> Option<LinkKey> {
+/// The art style paint `p` (a pattern placed in the document) needs, if it needs one.
+fn link_key(p: &Paint) -> Option<LinkKey> {
     match p {
-        Paint::Solid { swatch: Some(name), tint, .. } => Some((name.clone(), tint.to_bits())),
+        Paint::Solid { swatch: Some(name), tint, .. } => Some(LinkKey::Swatch(name.clone(), tint.to_bits())),
+        Paint::Pattern { pattern, xf } => Some(LinkKey::Pattern(pattern.clone(), xf.as_coeffs().map(f64::to_bits))),
         _ => None,
     }
 }
 
-/// The color of paint `p` when the text document can hold it (a solid color or none).
-fn solid(p: &Paint) -> Option<Option<Color>> {
+/// The color the text document holds for paint `p`, when it can hold the paint: a solid color, none,
+/// or for a pattern black, which the pattern's art style replaces ([`TextDoc::link`]).
+fn held_color(p: &Paint) -> Option<Option<Color>> {
     match p {
         Paint::Solid { color, .. } => Some(Some(*color)),
+        Paint::Pattern { .. } => Some(Some(Color::gray(1.0))),
         Paint::None => Some(None),
-        Paint::Gradient(_) | Paint::Pattern { .. } => None,
+        Paint::Gradient(_) => None,
     }
+}
+
+/// Paint `p` of type whose matrix is `xf`, a pattern's placement taken from the type's own space
+/// into the document's.
+fn placed_paint(p: &Paint, xf: Affine) -> Cow<'_, Paint> {
+    match p {
+        Paint::Pattern { pattern, xf: own } => Cow::Owned(Paint::Pattern { pattern: pattern.clone(), xf: xf * *own }),
+        p => Cow::Borrowed(p),
+    }
+}
+
+/// `run` of type whose matrix is `xf`, with its patterns placed in the document ([`placed_paint`]).
+fn placed_run(mut run: TextRun, xf: Affine) -> TextRun {
+    for p in [&mut run.style.fill, &mut run.style.stroke] {
+        if let Paint::Pattern { xf: own, .. } = p {
+            *own = xf * *own;
+        }
+    }
+    run
+}
+
+/// The fills and strokes of type `t`'s runs, patterns placed in the document ([`placed_paint`]).
+/// Runs without characters aren't written, so their patterns are left out.
+fn run_paints(t: &TextObject) -> impl Iterator<Item = Cow<'_, Paint>> {
+    t.runs.iter().flat_map(|r| {
+        [&r.style.fill, &r.style.stroke]
+            .into_iter()
+            .filter(|p| !r.text.is_empty() || !matches!(p, Paint::Pattern { .. }))
+            .map(|p| placed_paint(p, t.xf))
+    })
+}
+
+/// Has a character of type `t` a pattern fill or stroke?
+pub(in crate::ai_editing) fn patterned(t: &TextObject) -> bool {
+    let pattern = |p: &Paint| matches!(p, Paint::Pattern { .. });
+    t.runs.iter().any(|r| !r.text.is_empty() && (pattern(&r.style.fill) || pattern(&r.style.stroke)))
 }
 
 /// Can the text document hold type `t` of object `n` as it is: point type that isn't mirrored, or
 /// area type or type on a path that is only moved ([`shape`]); characters other than inline graphics
-/// and ruby; solid fills and strokes; no fills, strokes, effects or opacity mask of the object's
+/// and ruby; solid or pattern fills and strokes (each pattern needs an art style too,
+/// [`TextDoc::patterns_held`]); no fills, strokes, effects or opacity mask of the object's
 /// own; some text. Area type with wrap shapes only when `wrap_held` ([`wraps_held`]).
 pub(in crate::ai_editing) fn holds(n: &Node, t: &TextObject, wrap_held: bool) -> bool {
     let xf = t.xf.as_coeffs();
@@ -363,11 +409,12 @@ fn story_options(story: &mut V, block: bool, f: &mut dyn FnMut(&mut Entries, &[u
 }
 
 /// Are the runs of `t` characters (no inline graphics, and none of the characters a story ends its
-/// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors or nothing?
+/// paragraphs and lines with, `\r` and `\x03`) filled and stroked with solid colors, patterns or
+/// nothing?
 fn runs_held(t: &TextObject) -> bool {
-    t.runs
-        .iter()
-        .all(|r| r.inline.is_none() && !r.text.contains(['\r', '\u{3}']) && solid(&r.style.fill).is_some() && solid(&r.style.stroke).is_some())
+    t.runs.iter().all(|r| {
+        r.inline.is_none() && !r.text.contains(['\r', '\u{3}']) && held_color(&r.style.fill).is_some() && held_color(&r.style.stroke).is_some()
+    })
 }
 
 /// The story of a thread whose frames `texts` (in order) each hold a slice of it: their runs one
@@ -375,7 +422,7 @@ fn runs_held(t: &TextObject) -> bool {
 /// frame whose text before it doesn't end with a paragraph break continues that paragraph), and
 /// whether a paragraph split between two frames has other attributes in the second (left out:
 /// the story keeps the first's). Each frame's text has the word spacing its layout sets it in
-/// ([`block_spaced`]).
+/// ([`block_spaced`]). Patterns are placed in the document, each by its own frame's matrix.
 fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
     let spaced: Vec<Cow<TextObject>> = texts.iter().map(|t| block_spaced(t)).collect();
     let texts: &[&TextObject] = &spaced.iter().map(AsRef::as_ref).collect::<Vec<_>>();
@@ -394,7 +441,7 @@ fn joined(texts: &[&TextObject]) -> Option<(TextObject, bool)> {
             differs = true;
         }
         last = own.last();
-        whole.runs.extend(t.runs.iter().filter(|r| !r.text.is_empty()).cloned());
+        whole.runs.extend(t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| placed_run(r.clone(), t.xf)));
     }
     if whole.runs.is_empty() {
         whole.runs = texts.first()?.runs.clone();
@@ -1242,6 +1289,9 @@ pub(in crate::ai_editing) struct TextDoc {
     /// The threads (by their first frame) already planned, those that can't be written as one story
     /// among them: every frame of such a thread is written as its outlines.
     planned: HashSet<NodeId>,
+    /// Whether the patterns of each thread looked at (by its first frame) are held
+    /// ([`Self::patterns_held`]), one answer for all its frames.
+    threads_held: HashMap<NodeId, bool>,
     /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
     /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
     /// options ([`without_options`]).
@@ -1265,9 +1315,10 @@ pub(in crate::ai_editing) struct TextDoc {
     block: HashSet<usize>,
     /// The fonts of the styles written so far, as they resolve.
     resolved: ResolvedFonts,
-    /// The swatch links of type's colors looked at so far, by swatch and tint: the art style that
-    /// holds each (a style of one paint, the color with its swatch, which key 5 of a run's paint
-    /// names), `None` when the editing data can't hold it ([`super::Writer::link_type_colors`]).
+    /// The swatch links of type's colors, by swatch and tint, and type's patterns, by name and
+    /// placement in the document, looked at so far: the art style that holds each (a style of one
+    /// paint, the color with its swatch or the pattern, which key 5 of a run's paint names), `None`
+    /// for a color whose link the editing data can't hold ([`super::Writer::link_type_paints`]).
     links: HashMap<LinkKey, Option<String>>,
     /// The Superscript, Subscript and Small Caps proportions the text settings hold (keys 3 to 7),
     /// which type is read back at.
@@ -1311,26 +1362,44 @@ impl TextDoc {
         loses(t, &mut self.resolved, &self.links, self.scripts, self.canvas_scale)
     }
 
-    /// The colors of type whose swatch links are still to be looked at: the fills and strokes of
-    /// `texts`' runs that are linked to a swatch and not in [`Self::links`] yet, each once.
-    pub(in crate::ai_editing) fn unlooked_links<'t>(&self, texts: &[&'t TextObject]) -> Vec<&'t Paint> {
+    /// The paints of type whose art styles are still to be looked at: the fills and strokes of
+    /// `texts`' runs that are linked to a swatch or are patterns ([`run_paints`]) and not in
+    /// [`Self::links`] yet, each once.
+    pub(in crate::ai_editing) fn unlooked_links<'t>(&self, texts: &[&'t TextObject]) -> Vec<Cow<'t, Paint>> {
         let mut seen = HashSet::new();
-        texts
-            .iter()
-            .flat_map(|t| t.runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]))
-            .filter(|p| link_key(p).is_some_and(|k| !self.links.contains_key(&k) && seen.insert(k)))
-            .collect()
+        texts.iter().flat_map(|t| run_paints(t)).filter(|p| link_key(p).is_some_and(|k| !self.links.contains_key(&k) && seen.insert(k))).collect()
     }
 
-    /// Record the art style `style` that holds the swatch link of colors linked as `p` is, or
-    /// `None` when none does ([`Self::links`]).
+    /// Has every pattern of `texts`' characters an art style that holds it ([`Self::links`])?
+    pub(in crate::ai_editing) fn patterns_held(&self, texts: &[&TextObject]) -> bool {
+        texts.iter().flat_map(|t| run_paints(t)).all(|p| !matches!(*p, Paint::Pattern { .. }) || self.link(&p).is_some())
+    }
+
+    /// Record the art style `style` that holds the swatch link of colors linked as `p` is, or the
+    /// pattern `p` as placed, or `None` when none does ([`Self::links`]). A pattern without a style is
+    /// looked at again for the next type: whether it can be defined depends on how deep the type is
+    /// and on the room left for its tile's objects.
     pub(in crate::ai_editing) fn set_link(&mut self, p: &Paint, style: Option<String>) {
-        if let Some(k) = link_key(p) {
+        if let Some(k) = link_key(p).filter(|k| style.is_some() || matches!(k, LinkKey::Swatch(..))) {
             self.links.insert(k, style);
         }
     }
 
-    /// The art styles the stories written name for their runs' colors (key 5 of a paint).
+    /// Whether the patterns of `thread` (its frames in order) are held, when
+    /// [`Self::set_thread_held`] recorded it.
+    pub(in crate::ai_editing) fn thread_held(&self, thread: &[NodeId]) -> Option<bool> {
+        self.threads_held.get(thread.first()?).copied()
+    }
+
+    /// Record whether the patterns of `thread` are held: all its frames are written as type or all
+    /// as outlines.
+    pub(in crate::ai_editing) fn set_thread_held(&mut self, thread: &[NodeId], held: bool) {
+        if let Some(first) = thread.first() {
+            self.threads_held.insert(*first, held);
+        }
+    }
+
+    /// The art styles the stories written name for their runs' paints (key 5 of a paint).
     pub(in crate::ai_editing) fn named_styles(&self) -> HashSet<&str> {
         fn walk<'v>(v: &'v V, out: &mut HashSet<&'v str>) {
             match v {
@@ -1352,7 +1421,8 @@ impl TextDoc {
         out
     }
 
-    /// The art style that holds the swatch link of `p`, if one does.
+    /// The art style that holds the swatch link of `p`, or the pattern `p` as placed in the
+    /// document, if one does.
     fn link(&self, p: &Paint) -> Option<&str> {
         self.links.get(&link_key(p)?)?.as_deref()
     }
@@ -1374,8 +1444,9 @@ impl TextDoc {
         i as i64
     }
 
-    /// The character attributes of a run in style `st`, at `scale` (document points to a unit of
-    /// the text document), as the reader's `Texts::style` reads them.
+    /// The character attributes of a run in style `st` (its patterns placed in the document,
+    /// [`placed_run`]), at `scale` (document points to a unit of the text document), as the
+    /// reader's `Texts::style` reads them.
     fn char_features(&mut self, st: &CharStyle, scale: f64) -> V {
         let font = self.font(st);
         let num = |v: f64, d: f64| if v.is_finite() { v } else { d };
@@ -1436,11 +1507,11 @@ impl TextDoc {
                 d.push((key, real(v)));
             }
         }
-        let fill = solid(&st.fill).flatten();
+        let fill = held_color(&st.fill).flatten();
         // A stroke of no width keeps its paint.
-        let stroke = solid(&st.stroke).flatten();
-        // A color linked to a swatch names the art style that holds the link, the fill's for a
-        // stroke too (the reader's `Texts::with_paints`).
+        let stroke = held_color(&st.stroke).flatten();
+        // A color linked to a swatch and a pattern name the art style that holds them, the fill's
+        // for a stroke too (the reader's `Texts::with_paints`).
         if let Some(c) = &fill {
             d.push((53, paint(c, self.link(&st.fill))));
         }
@@ -1566,8 +1637,9 @@ impl TextDoc {
         dict(d)
     }
 
-    /// The story of type `t`: its characters, runs and the frames `frames` (indices into the
-    /// frame set). `scale`: document points to a unit of the text document.
+    /// The story of type `t`, its patterns placed in the document ([`placed_run`]): its characters,
+    /// runs and the frames `frames` (indices into the frame set). `scale`: document points to a unit
+    /// of the text document.
     fn story(&mut self, t: &TextObject, frames: &[usize], scale: f64) -> usize {
         let mut text = String::new();
         let mut char_runs = vec![];
@@ -1754,7 +1826,11 @@ impl TextDoc {
     /// text document's lengths with the art. Type that is scaled has its scale taken out of its
     /// frame's matrix, or put into its frame or path, and put into its lengths.
     pub(in crate::ai_editing) fn add(&mut self, t: &TextObject, canvas: Affine) -> Option<usize> {
-        self.place(&block_spaced(t), &[t], canvas, story_scale(t))
+        let mut whole = block_spaced(t);
+        if patterned(t) {
+            whole.to_mut().runs = t.runs.iter().map(|r| placed_run(r.clone(), t.xf)).collect();
+        }
+        self.place(&whole, &[t], canvas, story_scale(t))
     }
 
     /// The story of `whole`, whose lengths are at `scale`, with the frames of `texts` it flows
@@ -2127,6 +2203,26 @@ pub(in crate::ai_editing) fn stub(s: &mut String, story: usize, frame: usize, t:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A swatch link that no style holds is looked at once; a pattern without a style is looked at
+    /// again for the next type, and its style is kept once it has one.
+    #[test]
+    fn a_pattern_without_a_style_is_looked_at_again() {
+        let dots = Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY };
+        let brand = Paint::Solid { color: Color::BLACK, swatch: Some("Brand".into()), tint: 1.0 };
+        let style = CharStyle { fill: dots.clone(), stroke: brand.clone(), ..CharStyle::default() };
+        let t = TextObject::point(craft_geom::Point::ZERO, "Dots", style);
+        let unlooked = |doc: &TextDoc| doc.unlooked_links(&[&t]).iter().filter_map(|p| link_key(p)).collect::<Vec<_>>();
+        let mut doc = TextDoc::default();
+        assert_eq!(unlooked(&doc), [link_key(&dots).unwrap(), link_key(&brand).unwrap()]);
+        doc.set_link(&dots, None);
+        doc.set_link(&brand, None);
+        assert_eq!(unlooked(&doc), [link_key(&dots).unwrap()]);
+        assert!(!doc.patterns_held(&[&t]));
+        doc.set_link(&dots, Some("Style".into()));
+        assert!(unlooked(&doc).is_empty());
+        assert!(doc.patterns_held(&[&t]));
+    }
 
     /// A style's font resolved through [`ResolvedFonts`], the first time and again, is the font
     /// record and the check [`font_name`] and [`font_kept`] give for it: static and variable fonts,

@@ -459,9 +459,9 @@ A link keeps its file's modification time only when it reads the file at least 2
 
 ### Lists compared as sets
 
-`assert_eq!(names.iter().collect::<HashSet<_>>(), want.iter().collect())` passes when `names` holds a name twice. Compare a sorted `Vec` on each side, or assert the length of the list as well.
+`assert_eq!(names.iter().collect::<HashSet<_>>(), want.iter().collect())` passes when `names` holds a name twice. Compare a sorted `Vec` on each side. When the expected items are all different, you can keep the sets and assert the number of items as well: `assert_eq!(names.len(), 2)`.
 
-`set-compare` reports an `assert_eq!` in which one operand collects a list into a set and the test writes the other as a collection too (`.collect()`, `.into()`, `BTreeSet::from(…)`). It does not report a list whose length the test also asserts (`got.len() % 2` and `got.len() as u8` state no length, and a length does not count when the list changes between the two reads, in an operand of either assertion too), items that cannot repeat (map keys, a numbered list, a local that is a set), or a comparison with a set that the code under test returns. When a list repeats items by design, such as the colors of a mesh's vertices, collect it into a local first: `let colors: HashSet<_> = …`.
+`set-compare` reports an `assert_eq!` in which one operand collects a list into a set and the test writes the other as a collection too (`.collect()`, `.into()`, `BTreeSet::from(…)`). It does not report a list whose length the test also asserts (`got.len() % 2`, `got.len() as u8` and a comparison of the length with itself state no length, and a length does not count when the list changes between the two reads, in an operand of either assertion too, or when its assertion runs only inside an `if got.len() == 2`), items that cannot repeat (map keys, a numbered list, a local that is a set), or a comparison with a set that the code under test returns. When a list repeats items by design, such as the colors of a mesh's vertices, collect it into a local first: `let colors: HashSet<_> = …`.
 
 ### Tests that need a font
 
@@ -472,14 +472,16 @@ A test that returns when a font is missing passes without checking anything. `si
 - For any other font, print `SKIPPED: …` with the name of the font before the return.
 
 ```rust
-let Some(face) = db.face_covering('ب') else {
+if !db.has_family("Noto Sans Arabic") {
     assert!(std::env::var("CRAFT_FONTS_REQUIRED").as_deref() != Ok("1"), "Noto Sans Arabic is required");
-    eprintln!("SKIPPED: needs a font with Arabic");
+    eprintln!("SKIPPED: needs Noto Sans Arabic");
     return;
-};
+}
 ```
 
-The rule follows one function of the same file that looks the font up. It does not follow a function of another file.
+Ask for the font by its name: `db.face_covering('ب')` can find another Arabic font, and the test then runs in a build that lost its own.
+
+The rule reads a lookup on `FontDb::…`, on a local or a parameter declared with `FontDb`, or on a value called `db` or `…_db`. It follows one function of the same file that looks the font up. It does not follow a function of another file.
 
 ### Dialogs in the panel fixture
 
