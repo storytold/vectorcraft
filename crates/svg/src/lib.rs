@@ -323,7 +323,9 @@ pub struct ExportOptions {
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
-    /// embedding). Not with outlined text or the Tiny profile.
+    /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
+    /// carries is written as outlines, with a warning, unless the font is embedded here with every
+    /// glyph the type uses.
     pub embed_fonts: bool,
     /// Include Variable Data: write the document's text variables, its data sets and the object
     /// each text variable is bound to as a `variableSets` element, in the layout Load Variable
@@ -660,7 +662,7 @@ pub fn import_with(svg: &str, opts: &ImportOptions) -> Result<(Document, Vec<Str
 pub fn import_within(svg: &str, opts: &ImportOptions, max_nodes: usize) -> Result<(Document, Vec<String>), SvgError> {
     // usvg converts the tree by recursion, in large stack frames: the nesting it is given is
     // capped (`import::depth`), and it gets room for that cap whatever thread asks.
-    vectorcraft_doc::depth::with_deep_stack(|| import::import(svg, opts, max_nodes))
+    vectorcraft_text::with_deep_stack(|| import::import(svg, opts, max_nodes))
 }
 
 /// [`import_with`], also returning the object made of each element whose id `ids` lists (the
@@ -686,7 +688,7 @@ pub fn import_finding_with_sizing(
     ids: &std::collections::HashSet<String>,
     sizing: ImportSizing,
 ) -> Result<(Document, Vec<String>, Found), SvgError> {
-    vectorcraft_doc::depth::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
+    vectorcraft_text::with_deep_stack(|| import::import_finding(svg, opts, MAX_NODES, ids, sizing))
 }
 
 /// The object made of each element [`import_finding`] looked for, by element id.

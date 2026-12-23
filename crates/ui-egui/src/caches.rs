@@ -106,9 +106,9 @@ pub struct CanvasCache {
     pub view_sized_bounds: Option<craft_geom::Rect>,
     /// Scratch rendering for web patches and Color Picker, and the last UI patch's cost.
     pub(crate) patch_renderer: Option<PatchCache>,
-    /// The frame shown holds pixels the worker copied from its last frame, and when it was shown
-    /// (seconds, egui's input time): it renders whole once it has been shown for
-    /// [`canvas::STILL_SECS`] with the view unmoved.
+    /// The frame shown holds pixels the worker copied from its last frame, or drew from a drag's
+    /// layers ([`canvas::render_job`]), and when it was shown (seconds, egui's input time): it
+    /// renders whole once it has been shown for [`canvas::STILL_SECS`] with the view unmoved.
     pub reused: Option<f64>,
     /// The frame shown before isolation mode last changed ([`canvas::IsolationFrame`]).
     pub(crate) isolation_frame: Option<canvas::IsolationFrame>,
@@ -278,6 +278,8 @@ pub struct CanvasCache {
     pub(crate) value_said: Option<canvas::value_box::Said>,
     /// What the Contour bar's Distance edit in progress began with; `None` outside one.
     pub(crate) contour_edit: Option<canvas::contour_bar::DistanceEdit>,
+    /// The fonts Compare Fonts shows a text in, over the canvas; `None` while none are compared.
+    pub(crate) font_comparison: Option<canvas::font_comparison::FontComparison>,
     /// Window › Arrange › Tile: the renders the panes of the other documents draw.
     pub panes: canvas::Panes,
     /// Window › Arrange › Float in Window: what the floating document windows keep between frames.

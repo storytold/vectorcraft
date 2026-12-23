@@ -1256,6 +1256,29 @@ fn glyph_cell_name(face: &vectorcraft_text::FontFace, gid: u32) -> String {
     format!("{name}, glyph {gid}")
 }
 
+/// The grid scrolls to the selected character where the panel's container measures the panel first.
+#[test]
+fn a_measured_panel_scrolls_to_the_selected_character() {
+    let (mut app, _) = editing("A\u{FF}");
+    select(&mut app, 1, 1);
+    let mut panel = crate::tests::panel_harness::Panel::measured(app, super::show);
+    panel.exact_window(egui::vec2(300.0, 340.0));
+    panel.frame();
+    let far = "\u{FF}, U+00FF";
+    assert!(!panel.shows(far) || !panel.in_view(far), "the character's cell starts outside the grid's view");
+    select(&mut panel.app(), 3, 3);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(panel.shows(far) && panel.in_view(far), "the grid scrolls to the character's cell");
+    let cell = panel.rect(far).center();
+    panel.scroll_at(cell, 2000.0);
+    for _ in 0..4 {
+        panel.frame();
+    }
+    assert!(!panel.shows(far) || !panel.in_view(far), "scrolling away is kept while the character stays selected");
+}
+
 /// A right-click on an encoded cell offers Insert Glyph, and choosing it inserts that character in one undo step.
 #[test]
 fn right_clicking_a_glyph_cell_offers_insert_glyph() {

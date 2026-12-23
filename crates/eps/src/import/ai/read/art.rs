@@ -1,17 +1,20 @@
 use super::super::frames::object_frame;
 use super::containers::close;
 use super::document::TEXT_SLOT;
+use super::legacy_object::LEGACY_TEXT;
 use super::raster::{self, Limits, Shape};
 use super::types::{
     EPS_MIME, FLIP, Frame, GState, IMAGE_TOO_LARGE, Kind, LARGE_IMAGES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, MAX_PIXELS, MAX_PLACED_ELSEWHERE,
     MAX_POINTS, MAX_SIDE, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, PLACED_CROP, PLACED_PAGE, Place, PlacedEps, PlacedPage, PlacedTail,
 };
 use super::{
-    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BezPath, CANVAS_CENTRE, FillLayer, ImageBlob, ImageObject, Inks, Instance, LinkInfo, Node,
-    NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
+    Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
+    Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
+use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
+use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{PlacedDocument, cancel};
 use vectorcraft_pdf::is_postscript;
 
@@ -63,7 +66,7 @@ fn readable_eps(bytes: &[u8]) -> Option<Vec<String>> {
     #[cfg(any(test, feature = "work-count"))]
     crate::INCLUDED_EPS_READS.with(|n| n.set(n.get() + 1));
     let warnings = vectorcraft_doc::placed_document::with_previews(|| {
-        crate::import_names(bytes, true, false, crate::NameEncoding::default()).ok().map(|r| r.warnings)
+        crate::import::read_checked(bytes, true, false, crate::NameEncoding::default(), false).ok().map(|r| r.warnings)
     });
     EPS_CHECKS.with_borrow_mut(|c| {
         if c.len() >= MAX_EPS_CHECKS {
@@ -89,11 +92,15 @@ impl<'a> Reader<'a> {
 
     /// The text object whose frame (the `/Art` of its `/ConfiningPath`) is being read, and the frame's
     /// dictionary. Not one on `%_` lines (the look before it can draw the frame), or one in another
-    /// object's dictionary (an envelope's type).
+    /// object's dictionary (an envelope's type), unless that is in the art of text that was never
+    /// updated, which takes the text's place.
     fn text_frame(&mut self) -> Option<(&mut Frame, &mut Frame)> {
         let [around @ .., text, art] = self.frames.as_mut_slice() else { return None };
         let is = |f: &Frame, ty: &str| matches!(&f.kind, Kind::Obj(o) if o.ty == ty);
-        let own = is(text, "AI11Text") && is(art, "Art") && !text.hidden && !around.iter().any(|f| matches!(f.kind, Kind::Obj(_)));
+        // A dictionary's art is one frame in it.
+        let in_place = |f: &Frame, inner: Option<&Frame>| is(f, LEGACY_TEXT) && inner.is_some_and(|i| matches!(i.kind, Kind::LegacyText));
+        let mut dictionaries = around.iter().enumerate().filter(|(_, f)| matches!(f.kind, Kind::Obj(_)));
+        let own = is(text, "AI11Text") && is(art, "Art") && !text.hidden && dictionaries.all(|(i, f)| in_place(f, around.get(i + 1)));
         own.then_some((text, art))
     }
 
@@ -253,6 +260,7 @@ impl<'a> Reader<'a> {
         } else {
             Affine::translate((target.x0, target.y0)) * Affine::scale_non_uniform(target.width() / bbox.width(), target.height() / bbox.height())
         } * Affine::translate((-bbox.x0, -bbox.y0));
+        self.mixed_inks |= read.warnings.iter().any(|w| vectorcraft_pdf::is_inks_note(w)) || gradients_mix_inks(&read.document);
         for n in &mut art {
             n.transform(fit, true);
             // The PDF's swatches stay with it: its colours keep their values, unlinked.
@@ -450,6 +458,7 @@ impl<'a> Reader<'a> {
             self.unreadable("gradient meshes it can't read", hidden && self.pattern.is_none());
             return Ok(());
         }
+        self.mixed_inks |= m.mixes_inks();
         let gs = self.gs.clone();
         // One mesh where the patches join up into the grid they say they make; else each patch is
         // a mesh of its own, in a group.
@@ -1049,6 +1058,9 @@ impl<'a> Reader<'a> {
         node.opacity = gs.opacity;
         node.blend = gs.blend;
         node.knockout_shape = gs.knockout_shape;
+        if mask.is_some() {
+            self.alpha_masked.insert(node.id);
+        }
         node.extras_mut().mask = mask.map(Box::new);
         node.extras_mut().colorize_overprint = colorize.is_some() && gs.overprint_fill;
         node.extras_mut().colorize = colorize.map(Box::new);
@@ -1172,6 +1184,7 @@ impl<'a> Reader<'a> {
         // An included EPS file shows its preview only when an image variable binds it, which the
         // importer notes then.
         if deferred.is_none() {
+            self.mixed_inks = true;
             self.warn(LINKED_PREVIEWS);
         }
         let id = NodeId(self.doc.peek_next_id());
@@ -1479,6 +1492,33 @@ fn linked_key(blob: &ImageBlob, path: &str) -> String {
     format!("{}-{}", blob.content_key(), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 
+/// Does a gradient in `doc`, the art of opacity masks included, mix a spot ink with another ink, at
+/// a stop or between its stops? It loses that mix once its stops are unlinked.
+fn gradients_mix_inks(doc: &Document) -> bool {
+    let spots = doc.spot_ink_names();
+    // The inks a gradient paints with: each spot ink by name, and `None` for any process ink.
+    let mixes = |g: &Gradient| {
+        let mut inks = BTreeSet::new();
+        for s in &g.stops {
+            let spot = s.swatch.as_ref().filter(|n| spots.contains(*n));
+            if s.tint > 0.0 && spot.is_some() {
+                inks.insert(spot);
+            }
+            if s.plates.is_some_and(|p| p.iter().any(|v| *v > 0.0)) || (spot.is_none() && !is_white(&Paint::solid(s.color))) {
+                inks.insert(None);
+            }
+        }
+        inks.len() > 1
+    };
+    let mut found = false;
+    for layer in &doc.layers {
+        walk_with_masks(layer, &mut |n| {
+            found = found || n.appearance.items.iter().any(|it| matches!(it.paint(), Paint::Gradient(g) if mixes(&g.gradient)));
+        });
+    }
+    found
+}
+
 pub(super) fn sane(r: Rect) -> bool {
     [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite() && v.abs() <= MAX_SIDE)
 }
@@ -1531,7 +1571,37 @@ pub(crate) fn join_and(items: &[&str]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadingEps, readable_eps};
+    use super::super::Swatch;
+    use super::*;
+    use vectorcraft_color::Color;
+    use vectorcraft_color::gradient::{GradientKind, GradientPaint, GradientStop};
+
+    /// A gradient between two spot inks counts where an object paints with it and where the art of
+    /// the object's opacity mask does.
+    #[test]
+    fn a_masks_gradient_between_spot_inks_mixes_inks() {
+        let gradient = |to: &str| {
+            let stop =
+                |offset: f32, ink: &str| GradientStop { swatch: Some(ink.into()), ..GradientStop::new(offset, Color::cmyk(1.0, 0.0, 0.0, 0.0)) };
+            let stops = vec![stop(0.0, "Harbor"), stop(1.0, to)];
+            Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))))
+        };
+        let object = |id: u64, fill: Paint| Node::path(NodeId(id), PathData::default(), Appearance::basic(fill, Paint::None, 1.0));
+        let mixes = |fill: Paint, mask: Option<Paint>| {
+            let mut doc = Document::new(100.0, 100.0);
+            for name in ["Harbor", "Berry"] {
+                doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), global: true, spot: true });
+            }
+            let mut node = object(100, fill);
+            node.extras_mut().mask = mask.map(|paint| Box::new(OpacityMask::new(object(101, paint), true)));
+            doc.layers.push(Arc::new(node));
+            gradients_mix_inks(&doc)
+        };
+        let black = || Paint::solid(Color::BLACK);
+        assert!(mixes(gradient("Berry"), None), "an object's gradient");
+        assert!(mixes(black(), Some(gradient("Berry"))), "a mask's gradient");
+        assert!(!mixes(gradient("Harbor"), Some(gradient("Harbor"))), "one ink");
+    }
 
     /// Check results keep their warnings and failures, respect depth, and expire with the outer check.
     #[test]

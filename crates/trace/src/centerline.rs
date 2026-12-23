@@ -28,6 +28,7 @@ mod distance;
 mod graph;
 #[cfg(test)]
 mod mask_tests;
+mod outline;
 mod source;
 mod thin;
 
@@ -45,12 +46,18 @@ pub struct CenterlineBranch {
     pub width: f64,
     /// Normalized arc positions and diameter factors relative to `width` (empty for closed rings).
     pub widths: Vec<(f64, f64)>,
+    /// Normalized arc positions with the factors of the left and the right side, once
+    /// [`follow_outline`] has measured them. Empty until then and for closed rings.
+    /// After a split, [`follow_outline`] measures each piece again.
+    pub sides: Vec<(f64, f64, f64)>,
     /// Effective projecting-square caps. A disagreement requires two classified free ends.
     pub square_ends: [bool; 2],
     /// A source-supported sharp turn was pinned in the fit.
     pub sharp_corner: bool,
     /// Ends placed one local radius inside a source face found by probing the mask.
     faced: [bool; 2],
+    /// Ends carried on to the outline, whose profile closes there.
+    open_ends: [bool; 2],
     /// Anchor index and fitted arc fraction at a validated straight, constant-width seam.
     seam: Option<(usize, f64)>,
 }
@@ -73,8 +80,9 @@ impl CenterlineBranch {
     }
 
     /// Divide a mixed-cap branch at its validated seam. Both pieces keep the base diameter.
-    /// The profile is split through a plateau with equal knots on either side. The zero
+    /// The width profile is split through a plateau with equal knots on either side. The zero
     /// Hermite slopes at those knots and the seam are invariant under either affine remap.
+    /// Both pieces have empty `sides` until measured again with [`follow_outline`].
     pub fn split_mixed(mut self, mut cancelled: impl FnMut() -> bool) -> Result<Option<[Self; 2]>, crate::TraceError> {
         let Some((index, t)) = self.seam.take() else { return Ok(None) };
         if cancelled() {
@@ -115,13 +123,16 @@ impl CenterlineBranch {
         self.square_ends = [a; 2];
         let [left_faced, right_faced] = self.faced;
         self.faced = [left_faced, false];
+        self.sides.clear();
         let right = Self {
             path: PathData::single(craft_geom::SubPath::new(tail, false)),
             width: self.width,
             widths: right_widths,
+            sides: vec![],
             square_ends: [b; 2],
             sharp_corner: self.sharp_corner,
             faced: [false, right_faced],
+            open_ends: [false; 2],
             seam: None,
         };
         Ok(Some([self, right]))
@@ -211,6 +222,53 @@ pub fn mask_centerlines_watched(
     height: usize,
     tolerance: f64,
     minimum_branch_length: f64,
+    cancel_requested: impl FnMut() -> bool,
+) -> Result<Vec<CenterlineBranch>, crate::TraceError> {
+    extract(mask, width, height, tolerance, minimum_branch_length, false, cancel_requested)
+}
+
+/// [`mask_centerlines_watched`] for strokes of varying width: the lines are smooth enough for
+/// [`follow_outline`] to measure across them, and a free end with no recovered
+/// cap runs on to the outline.
+pub fn mask_outline_centerlines_watched(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    tolerance: f64,
+    minimum_branch_length: f64,
+    cancel_requested: impl FnMut() -> bool,
+) -> Result<Vec<CenterlineBranch>, crate::TraceError> {
+    extract(mask, width, height, tolerance, minimum_branch_length, true, cancel_requested)
+}
+
+/// Measure the `sides` of every branch of one shape: how far the shape in `mask`, the mask the
+/// branches came from, reaches on each side of a path. Closed rings stay as they are. The
+/// branches share one budget of probes.
+pub fn follow_outline(
+    lines: &mut [CenterlineBranch],
+    mask: &[bool],
+    width: usize,
+    mut cancel_requested: impl FnMut() -> bool,
+) -> Result<(), crate::TraceError> {
+    if width == 0 || !mask.len().is_multiple_of(width) {
+        return Err(crate::TraceError::Decode("invalid centerline mask".into()));
+    }
+    let mut cancellation_seen = false;
+    let mut cancelled = || {
+        cancellation_seen = cancellation_seen || cancel_requested();
+        cancellation_seen
+    };
+    let mut ink = source::Ink::for_outline(mask, width, &mut cancelled);
+    lines.iter_mut().try_for_each(|line| outline::follow(&mut ink, line))
+}
+
+fn extract(
+    mask: &[bool],
+    width: usize,
+    height: usize,
+    tolerance: f64,
+    minimum_branch_length: f64,
+    to_outline: bool,
     mut cancel_requested: impl FnMut() -> bool,
 ) -> Result<Vec<CenterlineBranch>, crate::TraceError> {
     // The watched passes can stop on cancellation or an internal error. Preserve a cancellation
@@ -276,7 +334,11 @@ pub fn mask_centerlines_watched(
     if branch_component_count(&graph).ok_or_else(complex)? < components {
         return Err(crate::TraceError::Decode("every branch of a component is shorter than the minimum branch length; lower it".into()));
     }
-    let style = Style { tol: tolerance, max_dev: tolerance.max(0.5), snap: false, restore: None, ..Style::default() };
+    // A stroke measured to the outline makes up for where its line strays, so a smooth curve is
+    // kept there where a stroke of the disc diameters needs the skeleton's own points.
+    let max_dev = if to_outline { 2.0 * tolerance } else { tolerance };
+    let style = Style { tol: tolerance, max_dev: max_dev.max(0.5), snap: false, restore: None, ..Style::default() };
+    let tight_style = Style { max_dev: tolerance.max(0.5), ..style };
     let mut result = vec![];
     let mut anchors = 0usize;
     let mut ink = source::Ink::new(mask, width, &mut cancelled);
@@ -291,8 +353,12 @@ pub fn mask_centerlines_watched(
             width += (2.0 * d - 1.0).max(1.0);
         }
         width /= branch.d.len().max(1) as f64;
-        let geometry = source::recover(&mut ink, &branch, free, width)?;
-        let line = source::fit(&mut ink, geometry, branch.closed, width, &style)?;
+        let mut geometry = source::recover(&mut ink, &branch, free, width, to_outline)?;
+        let line = if to_outline && !branch.closed {
+            outline::fit(&mut ink, geometry, free, width, &style, &tight_style)?
+        } else {
+            source::fit(&mut ink, &mut geometry, branch.closed, width, &style)?
+        };
         // A mixed branch that can split will duplicate just its seam anchor.
         anchors = anchors.checked_add(line.path.anchor_count() + usize::from(line.seam.is_some())).filter(|&n| n <= 200_000).ok_or_else(complex)?;
         result.push(line);
@@ -301,6 +367,13 @@ pub fn mask_centerlines_watched(
         return Err(crate::TraceError::Cancelled);
     }
     Ok(result)
+}
+
+/// Exact squared distances (in pixels²) from each pixel of a `w` × `h` grid to the nearest `seeds`
+/// pixel, a very large value everywhere when there is none. `None` for a grid under 3 × 3 or over
+/// [`crate::MAX_PIXELS`].
+pub fn squared_distances(seeds: &[bool], w: usize, h: usize) -> Option<Vec<f32>> {
+    distance::to_seeds(seeds, w, h)
 }
 
 /// Branches that share a node are in one component. A branch with no nodes is a component of its own.
