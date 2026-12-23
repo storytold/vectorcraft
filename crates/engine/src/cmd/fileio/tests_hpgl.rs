@@ -890,6 +890,32 @@ fn a_plot_of_the_arts_bounds_measures_an_instances_effect_by_its_whole_art() {
     }
 }
 
+/// A plain instance of a symbol with 9-slice guides, static or dynamic, is placed through the
+/// guides and measured without what the plot leaves out, beside an instance of the same symbol whose
+/// own effect takes in the symbol's whole art.
+#[test]
+fn a_plot_of_the_arts_bounds_places_a_plain_9_slice_instance_beside_one_with_an_effect() {
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{Document, Effect, SymbolNineSlice};
+
+    for dynamic in [false, true] {
+        let mut d = Document::new(400.0, 400.0);
+        let frame = plot_rect(&mut d, Rect::new(0.0, 0.0, 100.0, 100.0), false);
+        let square = plot_rect(&mut d, Rect::new(40.0, 40.0, 60.0, 60.0), true);
+        plot_symbol(&mut d, "Panel", vec![frame, square], dynamic);
+        d.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+        let mut changed = plot_instance(&mut d, "Panel", Affine::IDENTITY);
+        changed.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 0.0}), visible: true });
+        plot_on_layer(&mut d, changed);
+        let plain = plot_instance(&mut d, "Panel", Affine::translate((1000.0, 0.0)) * Affine::scale_non_uniform(2.0, 1.0));
+        plot_on_layer(&mut d, plain);
+        // Scaled 2 times across, the middle column maps x to 3x + 950: the plain instance's square
+        // ends at x 1130, and the frame that paints nothing at 1200.
+        let b = super::export_art_bounds(&d, "hpgl").unwrap();
+        assert!((b.x1 - 1130.0).abs() < 1e-6, "dynamic: {dynamic}, {b:?}");
+    }
+}
+
 /// The copies of a symbol that the bounds are measured on, for an instance's own effect and for the
 /// changes an instance makes to a dynamic symbol's art, never take the name of a symbol of the
 /// document, whatever characters its name holds.

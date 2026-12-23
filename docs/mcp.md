@@ -2775,9 +2775,11 @@ way. `document.exportPdf {useArtboards: false}` writes that one page as well, an
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
 art's bounds is measured without what the plot leaves out: non-printing layers, objects at 0% opacity, placed images,
 gradient meshes whose every point is at 0% opacity, and paths and type without effects whose fills and strokes paint nothing.
-A gradient whose every stop, or every point of its own in a freeform gradient, is at 0% opacity paints nothing, except on
-a stroke with a scatter, art or pattern brush. A layer or group whose own fill or stroke paints is measured with the paths
-and type in it that paint nothing, because that fill or stroke draws along them. One with a geometry, Pathfinder, 3D, Crop
+A gradient whose every stop is at 0% opacity paints nothing. In a freeform gradient with points of its own, the opacity of
+the points decides instead, whatever its stops are: one point above 0% opacity makes it paint, and with every point at 0%
+opacity it paints nothing. A stroke with a scatter, art or pattern brush paints under any gradient. A layer or group whose
+own fill or stroke paints is measured with the paths and type in it that paint nothing, because that fill or stroke draws
+along them. One with a geometry, Pathfinder, 3D, Crop
 Marks or Vector Halftone effect is measured with all it holds except non-printing sublayers and sublayers at 0% opacity,
 so the page can be larger than the plot. A Pathfinder, 3D or Vector Halftone effect, and a compound shape that paints,
 also take in the whole art of the symbol instances they hold. An instance with a geometry, Pathfinder, 3D, Crop Marks
