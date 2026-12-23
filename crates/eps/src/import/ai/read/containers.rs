@@ -24,7 +24,7 @@ impl<'a> Reader<'a> {
             self.ensure_space();
             self.check_symbols();
             if self.defs_only {
-                (self.envelope_checks, self.dash_checks) = (0, 0);
+                (self.envelope_checks, self.dash_checks, self.member_looks.left) = (0, 0, 0);
             }
         }
         let base = if matches!(kind, Kind::Obj(_)) { self.stack.len() } else { self.frames.last().map_or(0, |f| f.base) };
@@ -66,6 +66,8 @@ impl<'a> Reader<'a> {
         }
         if hidden {
             self.hidden_ids.insert(node.id);
+        } else {
+            self.member_looks.clear();
         }
         match self.frames.last_mut() {
             Some(f) => f.children.push(node),

@@ -658,7 +658,9 @@ const MIN_WIDTH_PIXELS: f64 = 2.0;
 
 /// The variable-width stroke of an object compared with its drawn look: the differences are weighed
 /// against the pixels where it shows, so the object's other paints, over it or under it, don't hide
-/// widths unlike the look's.
+/// widths unlike the look's. A group with drawn looks put back in it is weighed against those looks
+/// the same way (`read::member_looks`): then they are what `with` has and `without` doesn't paint,
+/// under the group's effects, and `width` is infinite.
 pub(super) struct VariedStroke {
     /// The object, shown, with its fills and strokes and no effects, this stroke without arrowheads
     /// and at half its opacity, so that one too faint for its edges to be compared doesn't show.
