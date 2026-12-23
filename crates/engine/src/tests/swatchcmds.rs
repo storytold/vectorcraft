@@ -997,14 +997,14 @@ fn rgb_documents_keep_colours_as_given_and_edits_keep_the_source_model() {
 #[test]
 fn malformed_swatch_parameters_leave_the_document_unchanged() {
     let mut s = session();
-    run(&mut s, "swatch.new", json!({"name":"Red","color":"#ff0000"}));
+    run(&mut s, "swatch.new", json!({"name":"Brick","color":"#ff0000"}));
     let before = undo_len(&s);
     for (command, params, key) in [
         ("swatch.new", json!({"color":"#f00","mode":5}), "mode"),
         ("swatch.new", json!({"color":"#f00","group":5}), "group"),
-        ("swatch.edit", json!({"name":"Red","color":"#0f0","mode":5}), "mode"),
+        ("swatch.edit", json!({"name":"Brick","color":"#0f0","mode":5}), "mode"),
         ("swatch.newGroup", json!({"colors":"#f00"}), "colors"),
-        ("swatch.newGroup", json!({"swatches":["Red", 5]}), "swatches"),
+        ("swatch.newGroup", json!({"swatches":["Brick", 5]}), "swatches"),
     ] {
         let error = s.execute(command, &params).unwrap_err().to_string();
         assert!(error.contains(key), "{command}: {error}");
