@@ -77,14 +77,14 @@ fn double_clicking_the_corner_tool_with_its_panel_in_view_selects_the_radius() {
     assert!((radius - 7.0).abs() < 1e-6, "typing replaces the 10 pt radius: {radius}");
 }
 
-/// The Anchor Inspector is docked and in front in a window too short for its Corners section: the double-click scrolls
-/// the section into view.
+/// The Anchor Inspector is in view, too short to reach down to its Corners section: the double-click scrolls the section
+/// into view.
 #[test]
 fn double_clicking_the_corner_tool_scrolls_its_section_into_view() {
     let mut h = Harness::new();
-    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 600.0));
     add_tool(&mut h, CORNER);
-    dock_in_front(&mut h);
+    h.app.run("window.panel.float", json!({"panel": INSPECTOR, "x": 500, "y": 200, "width": 300, "height": 200})).unwrap();
+    h.frames(3);
     assert!(visible(&h.app, INSPECTOR), "the panel is in view");
     assert!(!radius_shows(&h), "its Corners section is not");
     double_click(&mut h, CORNER);
