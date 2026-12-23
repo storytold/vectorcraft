@@ -17277,9 +17277,11 @@ Past that, or where the path is drawn through other art (for example, with a 3D 
 Rasterize makes one image of all the copies. Where each copy carries the image, Expand Appearance makes a group
 with the image in each place if Rasterize is the object's only visible raster effect and the image is within the
 size limits above. The group leaves out a copy that a Transform flattens to a line or a point, such as with
-`scaleH: 0`; when one place is left, the result is the image itself, without a group. A path whose Transform
-effects can't make all the copies they ask for stays as it is
-([Expand Appearance](#expand-appearance)).
+`scaleH: 0`; when one place is left, the result is that place's image, without a group around it. With
+`clippingMask`, the image in each place is in a clip group of its own with the art's outline, also when one place
+is left. An image that keeps spot inks is a group of images in each place, as described above; with
+`clippingMask`, each image in that group has its own clip group. A path whose Transform effects can't make all
+the copies they ask for stays as it is ([Expand Appearance](#expand-appearance)).
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is
 the only visible raster effect left on the parent and its grid fits within 64 million pixels and 32,768 pixels
