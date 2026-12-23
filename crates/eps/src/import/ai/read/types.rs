@@ -194,6 +194,9 @@ pub(super) enum Kind {
     Obj(Box<Obj>),
 }
 
+/// An object's transparency (`Xy`): opacity, blending mode, isolation, knockout and knockout shape.
+pub(super) type ObjectState = (f32, BlendMode, bool, Knockout, bool);
+
 #[derive(Debug)]
 pub(super) struct Frame {
     pub(super) kind: Kind,
@@ -229,7 +232,7 @@ pub(super) struct Frame {
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
-    pub(super) state: Option<(f32, BlendMode, bool, Knockout, bool)>,
+    pub(super) state: Option<ObjectState>,
 }
 
 /// An envelope whose dictionary was read, waiting for its drawn art and its plugin's `XP` (see

@@ -2,7 +2,8 @@ use super::containers::close;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, TypeLeftPlain, URL_TAG, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, TypeLeftPlain, URL_TAG,
+    line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -408,21 +409,7 @@ impl<'a> Reader<'a> {
             }
             // Transparency and state.
             "Xy" => self.transparency(&vals, mesh_ended),
-            // A group's own state (`Xd`, `6 () XW`) without an `Xy` keeps the current transparency, as
-            // the file's PDF part draws it. A look's group (`9 () XW`) has no state of its own.
-            "Xd" if group_ended => {
-                let gs = self.gs.clone();
-                let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
-                // Not `last_object`: a stroke style before the `Xd` ends what follows the group.
-                let last = self.frames.last_mut().and_then(|f| f.children.last_mut());
-                if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. })) {
-                    let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
-                    (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) =
-                        (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-                    // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-                    self.container_undo = in_layer.then_some((n.id, before));
-                }
-            }
+            "Xd" if group_ended => self.group_state_without_transparency(),
             // `0 Ae` can stand between a look's end and the `XP` of the plug-in group it is.
             "Ae" => self.look_ended = look_ended,
             "Xw" => self.gs.hidden = Self::nums(&vals).last() == Some(&1.0),
@@ -733,6 +720,22 @@ impl<'a> Reader<'a> {
         self.layer_state = Some(state);
     }
 
+    /// A group's own state (`Xd`, `6 () XW`) without an `Xy` keeps the current transparency, as
+    /// the file's PDF part draws it. A look's group (`9 () XW`) has no state of its own.
+    fn group_state_without_transparency(&mut self) {
+        let gs = &self.gs;
+        let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
+        let in_layer = matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. }));
+        // Not `last_object`: a stroke style before the `Xd` ends what follows the group.
+        let last = self.frames.last_mut().and_then(|f| f.children.last_mut());
+        if let Some(n) = last.filter(|n| matches!(n.kind, NodeKind::Group { .. } | NodeKind::Envelope { .. } | NodeKind::Blend { .. })) {
+            let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
+            (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = state;
+            // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
+            self.container_undo = in_layer.then_some((n.id, before));
+        }
+    }
+
     /// `mode opacity isolate knockout shape Xy`; after a group's end, a symbol instance or text that
     /// was never updated whose art is one clipping path ([`Reader::legacy_clip`]), theirs too, and
     /// right after a gradient mesh's `/End X!`, a blend's record or a plug-in group's `XP` (before
@@ -804,7 +807,7 @@ impl<'a> Reader<'a> {
 
     /// A dictionary's art set transparency `state` (see [`Self::note_state`]): it is the current
     /// one now, and the enclosing dictionary's.
-    pub(super) fn keep_state(&mut self, state: (f32, BlendMode, bool, Knockout, bool)) {
+    pub(super) fn keep_state(&mut self, state: ObjectState) {
         let gs = &mut self.gs;
         (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape) = state;
         self.note_state();
