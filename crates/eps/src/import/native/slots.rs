@@ -107,6 +107,8 @@ pub(super) struct SlotInfo {
     pub(super) look: Option<Rect>,
     /// The group it is in.
     pub(super) group: Option<NodeId>,
+    /// It is in a symbol's art, whose space isn't the document's.
+    pub(super) in_symbol: bool,
 }
 
 /// The text slots of the layers and objects, in order.
@@ -130,7 +132,8 @@ fn slots_in<'a>(
             let look = ai::is_look_slot(n.name.as_deref())
                 .then(|| groups.iter().rev().find_map(|g| *boxes.entry(g.id).or_insert_with(|| g.visual_bounds())).unwrap_or(Rect::ZERO));
             let group = groups.last().map(|g| g.id);
-            out.push(SlotInfo { id: n.id, story, frame: ai::slot_frame(n.name.as_deref()), shown, art_path: None, look, group });
+            let frame = ai::slot_frame(n.name.as_deref());
+            out.push(SlotInfo { id: n.id, story, frame, shown, art_path: None, look, group, in_symbol: false });
         } else if let Some(c) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) {
             groups.push(n);
             slots_in(c, shown, groups, boxes, out);

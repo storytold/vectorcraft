@@ -254,17 +254,12 @@ fn symbol_content(
         length = length.saturating_add(size).saturating_add(frame_len);
     }
     *budget = budget.checked_sub(length).ok_or(SYMBOL_TYPE_TOO_LONG)?;
-    let mut stories = read.stories(&infos);
+    let stories = read.stories(&infos);
     if stories.iter().any(Option::is_none) {
         return Err(SYMBOL_TYPE_UNREAD);
     }
-    // Gradients of type are placed in the document, not in the symbol's space.
-    for story in stories.iter_mut().flatten() {
-        if let Some(plain) = story.without_gradients().map(Arc::new) {
-            *story = plain;
-        }
-    }
     for info in &mut infos {
+        info.in_symbol = true;
         info.art_path = frames.get(&info.id).and_then(Option::as_ref).map(PathData::from_bezpath);
     }
     let to = to_symbol(template);

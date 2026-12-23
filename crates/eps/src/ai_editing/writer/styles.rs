@@ -299,6 +299,10 @@ fn xy_line(s: &mut String, xy: Xy) {
 /// The line style of a paint style that isn't a stroke's.
 const NO_LINE: &str = "0 J 0 j 1 w 10 M []0 d\n";
 
+/// The bytes counted for the name a gradient of type is defined under, past its swatch's: the reader
+/// gives the type that name (`Gradient 12`).
+const GRADIENT_NAME: usize = 32;
+
 /// A basic filter's start: its name and kind numbers (`1 0` for an effect, `0 0` for the
 /// style's own filters), `/Visible` and the dictionary's start.
 pub(super) fn basic(s: &mut String, name: &str, effect: bool, visible: bool) {
@@ -379,8 +383,15 @@ impl Writer<'_> {
     /// it is drawn there: one without a place is fitted to the box of the type's layout, a stroke's
     /// to that box with its weight around it, and the stops of one that repeats or reflects are
     /// repeated over what it paints ([`Self::placed_over`]). `None` when one can't be written as a
-    /// gradient, with the warning.
+    /// gradient, with the warning, and when the gradients of all the type take more than the reader
+    /// reads ([`Self::type_paint_room`]).
     pub(super) fn type_with_placed_gradients<'t>(&mut self, t: &'t TextObject) -> Option<Cow<'t, TextObject>> {
+        // The names of its patterns and swatches count too, but never make it outlines.
+        for p in t.runs.iter().filter(|r| !r.text.is_empty()).flat_map(|r| [&r.style.fill, &r.style.stroke]) {
+            if let Paint::Pattern { pattern: name, .. } | Paint::Solid { swatch: Some(name), .. } = p {
+                self.type_paint_room = self.type_paint_room.saturating_sub(name.len());
+            }
+        }
         let graded = |r: &TextRun| !r.text.is_empty() && [&r.style.fill, &r.style.stroke].into_iter().any(|p| matches!(p, Paint::Gradient(_)));
         if !t.runs.iter().any(graded) {
             return Some(Cow::Borrowed(t));
@@ -393,7 +404,14 @@ impl Writer<'_> {
             TextKind::OnPath { path, .. } => path.bounds(),
             TextKind::Point => None,
         };
-        let bounds = if ink.is_none() { shape.unwrap_or(layout.bounds) } else { layout.bounds };
+        let bounds = if ink.is_none() {
+            // A straight path across or down the page, and characters without a width, give a box
+            // that a gradient can't be fitted to: a point is enough where nothing is painted.
+            let on = shape.unwrap_or(layout.bounds);
+            Rect::from_center_size(on.center(), (on.width().max(1.0), on.height().max(1.0)))
+        } else {
+            layout.bounds
+        };
         let area = ink.map_or(bounds, |i| i.union(bounds));
         let mut placed = t.clone();
         for r in placed.runs.iter_mut().filter(|r| graded(r)) {
@@ -404,9 +422,8 @@ impl Writer<'_> {
             for (p, bounds, area) in [(&mut st.fill, bounds, area), (&mut st.stroke, stroke_box, area.inflate(reach, reach))] {
                 if matches!(p, Paint::Gradient(_)) {
                     *p = self.placed_over(p, bounds, area);
-                    if !matches!(p, Paint::Gradient(_)) {
-                        return None;
-                    }
+                    let Paint::Gradient(g) = &*p else { return None };
+                    self.type_paint_room = self.type_paint_room.checked_sub(crate::import::gradient_size(g).saturating_add(GRADIENT_NAME))?;
                 }
             }
         }

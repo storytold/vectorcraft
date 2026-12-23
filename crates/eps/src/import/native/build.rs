@@ -214,7 +214,7 @@ impl ReadText {
     fn texts_with(
         &mut self,
         data: &[u8],
-        paints: std::collections::HashMap<String, vectorcraft_color::Paint>,
+        paints: std::collections::HashMap<String, Arc<ai::TypePaint>>,
         page_widths: &vectorcraft_pdf::PageWidths,
     ) -> Option<&Texts> {
         self.forget_in_tests();
@@ -1899,6 +1899,7 @@ fn settle_blank_stories(
                 (story.tabs_left_out(), crate::import::ate::TABS_LEFT_OUT),
                 (story.kinsoku_sets_left_out(), crate::import::ate::KINSOKU_SETS_LEFT_OUT),
                 (story.mojikumi_sets_left_out(), crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
+                (story.paints_left_out(), ai::TYPE_PAINTS_LEFT_OUT),
             ] {
                 if left_out && !notes.iter().any(|n| n == note) {
                     notes.push(note.into());

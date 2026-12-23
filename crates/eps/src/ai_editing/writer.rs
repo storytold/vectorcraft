@@ -72,7 +72,7 @@ pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 /// [`vectorcraft_doc::MAX_DEPTH`].
 pub(super) const MAX_NEST: u32 = 8;
 
-pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), pattern-painted and gradient-painted type in a symbol's definition or an envelope's contents, type with a pattern that can't be written as a pattern or a gradient that can't be written as a gradient (a freeform or contour one, for example), and type with inline graphics or ruby, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
+pub(super) const TYPE: &str = "type in opacity masks, pattern tiles, large-canvas symbols and art cut to a clipping object, mirrored type, area type and type on a path that is turned or unevenly scaled or whose frame or path has several parts, area type in an open frame, type on an open path whose ends meet, area type whose text wrap cannot be preserved from the saved objects, type of only white space, threads of type on a path, threads whose frames differ in orientation or hold a frame written as outlines, type of sizes past what the reader reads, stories past what the reader reads (1,048,576 bytes a story, 16,777,216 bytes in all, and the size of text document it reads), gradients of type past what the reader reads (67,108,864 bytes in all, each run's counted), pattern-painted and gradient-painted type in a symbol's definition or an envelope's contents, type with a pattern that can't be written as a pattern or a gradient that can't be written as a gradient (a freeform or contour one, for example), and type with inline graphics or ruby, or fills, strokes, effects or an opacity mask of the object's own, is written as its outlines in the editing data for other apps";
 pub(super) const PATTERNS: &str = "pattern fills whose tiles aren't a grid or whose art reaches past the tile, pattern fills in another pattern's tile or in a large canvas's symbol, and pattern fills nested more than 8 deep are written as their tiles cut to the shape in the editing data for other apps";
 pub(super) const PATTERN_TILES: &str = "pattern fills with more tiles than a fill places are written filled gray in the editing data for other apps";
 pub(super) const PATTERN_PLACEMENT: &str =
@@ -274,6 +274,9 @@ pub(super) struct Writer<'a> {
     contents_level: Option<EnvelopeContents>,
     /// How many text objects were written as their outlines ([`Self::text`]).
     outlined: usize,
+    /// The bytes left for the paints of type that its art styles hold, each run's counted, which the
+    /// reader reads up to ([`crate::import::type_paint_limit`]).
+    type_paint_room: usize,
     /// The image just written was written as a placed file.
     placed: bool,
     /// The image being written is the copy of a styled object on the layers, on `%_` lines: linked,
@@ -434,6 +437,7 @@ impl<'a> Writer<'a> {
             mask_level: None,
             contents_level: None,
             outlined: 0,
+            type_paint_room: crate::import::type_paint_limit(),
             placed: false,
             styled_copy: false,
             typed: false,
@@ -1808,6 +1812,7 @@ impl<'a> Writer<'a> {
         // in: type painted with one there is written as its outlines, as is type with one that no style
         // holds.
         let mut own = Cow::Borrowed(t);
+        let type_paint_room = self.type_paint_room;
         let held = thread.and_then(|thread| self.texts.thread_held(thread)).unwrap_or_else(|| {
             let members: Vec<(NodeId, &TextObject)> = match thread {
                 Some(thread) => thread
@@ -1847,7 +1852,9 @@ impl<'a> Writer<'a> {
             self.texts.add(&own, self.canvas).map(|story| ((story, 0), self.texts.loses(&own)))
         };
         let Some(((story, frame), lost)) = placed else {
-            // The text document can't hold it: the outlines count their own objects.
+            // The text document can't hold it: the outlines count their own objects, and leave the
+            // room for the paints of type to other type.
+            self.type_paint_room = type_paint_room;
             self.objects -= stub;
             self.painted -= stub;
             self.outlined += 1;

@@ -6978,26 +6978,99 @@ fn threaded_type_painted_with_a_gradient_keeps_each_frames_gradient() {
     assert_same_gradients(&read_back(&doc), &doc);
 }
 
-/// Area type that draws nothing, filled with a gradient that fits its type, stays type: a frame of a
-/// thread that holds only a paragraph break, and a frame too short for its first line.
+/// Point type of `texts`, an object each, a run a letter, each filled with a gradient that fits its
+/// type.
+fn graded_runs(texts: &[&str]) -> Document {
+    let mut doc = Document::new(300.0, 200.0);
+    for (k, text) in texts.iter().enumerate() {
+        let filled = vectorcraft_doc::CharStyle { fill: gradient_paint(sunset(), None, None), ..style(12.0, Color::BLACK) };
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 40.0 + 40.0 * k as f64), "", filled.clone());
+        t.runs = text.chars().map(|c| vectorcraft_doc::TextRun::new(c.to_string(), filled.clone())).collect();
+        let n = text_node(&mut doc, t);
+        put(&mut doc, n);
+    }
+    doc
+}
+
+/// The letters whose fill is a gradient, and those whose fill is a plain color.
+fn graded_and_plain(doc: &Document) -> (String, String) {
+    let (graded, plain): (Vec<GradedLetter>, Vec<GradedLetter>) = graded_letters(doc).into_iter().partition(|(_, [fill, _])| fill.is_some());
+    let letters = |l: &[GradedLetter]| l.iter().map(|(c, _)| *c).collect();
+    (letters(&graded), letters(&plain))
+}
+
+/// The gradients that a file's type names are copied into its runs up to one limit for the file. The
+/// runs past it, in the same text object and in others, keep their plain color, with one warning.
+#[test]
+fn gradients_of_type_past_the_files_limit_come_in_as_plain_colors_with_one_warning() {
+    let doc = graded_runs(&["ABC", "DEF", "GHI"]);
+    let (p, _) = private_data(&doc, &opts()).unwrap();
+    let (whole, notes) = crate::ai_alone(&p.data).unwrap();
+    assert_eq!(graded_and_plain(&whole), ("ABCDEFGHI".into(), String::new()));
+    assert!(!notes.iter().any(|n| n == crate::import::TYPE_PAINTS_LEFT_OUT), "{notes:?}");
+    let size = graded_letters(&whole)[0].1[0].as_ref().map(crate::import::gradient_size).unwrap();
+    let (short, notes) = crate::import::with_type_paint_limit(4 * size + size / 2, || crate::ai_alone(&p.data)).unwrap();
+    let (graded, plain) = graded_and_plain(&short);
+    assert_eq!((graded.len(), plain.len()), (4, 5), "{graded} {plain}");
+    assert_eq!(notes.iter().filter(|n| *n == crate::import::TYPE_PAINTS_LEFT_OUT).count(), 1, "{notes:?}");
+}
+
+/// Type whose gradients take more than the reader reads is written as its outlines, with the warning.
+/// The type before it stays type, and so does the type after it that the room left holds; what is
+/// written as type reads back with all its gradients under the same limit.
+#[test]
+fn gradient_type_past_what_the_reader_reads_is_written_as_its_outlines() {
+    let doc = graded_runs(&["ABC", "DEF", "G"]);
+    // Room for five letters, with 32 bytes for the name of each one's gradient.
+    let limit = 5 * (crate::import::gradient_size(&GradientPaint::new(sunset())) + 32);
+    let (data, warnings, back, notes) = crate::import::with_type_paint_limit(limit, || {
+        let (p, warnings) = private_data(&doc, &opts()).unwrap();
+        let (back, notes) = crate::ai_alone(&p.data).unwrap();
+        (export_ai_editing(&doc, &opts()).unwrap().program, warnings, back, notes)
+    });
+    assert!(warnings.iter().any(|w| w == writer::TYPE), "{warnings:?}");
+    assert_eq!(String::from_utf8_lossy(&data).matches("/AI11Text :").count(), 2);
+    assert_eq!(graded_and_plain(&back), ("ABCG".into(), String::new()));
+    assert!(!notes.iter().any(|n| n == crate::import::TYPE_PAINTS_LEFT_OUT), "{notes:?}");
+    let whole = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(whole.warnings.is_empty(), "{:?}", whole.warnings);
+    assert_eq!(String::from_utf8_lossy(&whole.program).matches("/AI11Text :").count(), 3);
+}
+
+/// Type that draws nothing, filled with a gradient that fits its type, stays type: a frame of a
+/// thread that holds only a paragraph break, a frame too short for its first line, a straight path
+/// across or down the page that is too short for the type, and point type without a width.
 #[test]
 fn gradient_type_that_draws_nothing_stays_type() {
     let fitted = || gradient_paint(sunset(), None, None);
     let blank = graded_thread("First\n", "\n", [fitted(), fitted()]);
-    let mut short = Document::new(300.0, 200.0);
-    let mut t = vectorcraft_doc::TextObject::point(
-        craft_geom::Point::ZERO,
-        "Hidden",
-        vectorcraft_doc::CharStyle { fill: fitted(), ..style(24.0, Color::BLACK) },
-    );
-    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 25.0)) };
-    t.xf = Affine::IDENTITY;
-    let n = text_node(&mut short, t);
-    put(&mut short, n);
-    for (doc, objects) in [(blank, 2), (short, 1)] {
+    let alone = |text: &str, kind: vectorcraft_doc::TextKind| {
+        let mut doc = Document::new(300.0, 200.0);
+        let filled = vectorcraft_doc::CharStyle { fill: fitted(), ..style(24.0, Color::BLACK) };
+        let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, text, filled);
+        t.kind = kind;
+        let ink = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), &t).1;
+        assert!(ink.is_none(), "{text:?} draws in {ink:?}");
+        let n = text_node(&mut doc, t);
+        put(&mut doc, n);
+        doc
+    };
+    let on_path = |to: (f64, f64)| vectorcraft_doc::TextKind::OnPath {
+        path: shapes::line(craft_geom::Point::new(20.0, 20.0), craft_geom::Point::new(20.0 + to.0, 20.0 + to.1)),
+        start: 0.0,
+        end: None,
+    };
+    let area = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 25.0)) };
+    for (what, doc, objects) in [
+        ("a frame of a paragraph break", blank, 2),
+        ("a short frame", alone("Hidden", area), 1),
+        ("a path across", alone("Hidden", on_path((3.0, 0.0))), 1),
+        ("a path down", alone("Hidden", on_path((0.0, 3.0))), 1),
+        ("a zero-width space", alone("\u{200B}", vectorcraft_doc::TextKind::Point), 1),
+    ] {
         let out = export_ai_editing(&doc, &opts()).unwrap();
-        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
-        assert_eq!(program(&doc).matches("/AI11Text :").count(), objects);
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).matches("/AI11Text :").count(), objects, "{what}");
     }
 }
 
