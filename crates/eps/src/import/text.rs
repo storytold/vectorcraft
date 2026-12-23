@@ -808,10 +808,7 @@ impl Interp<'_> {
     /// width across and 880 units of 1000 above its origin 0 (PDF Reference 1.7, §5.6.3 "Glyph
     /// Metrics in CIDFonts", `DW2`).
     fn set_text_in(&mut self, text: &str, at: Point, vertical: bool) -> Res<(TextObject, TextLayout, Vec2)> {
-        // Laying out type costs about as much as 300 operations, and 64 more a character
-        // (measured), so `{ (a) stringwidth pop pop } loop` or `cshow` on a long string ends
-        // within the budget like any other loop instead of running for minutes.
-        self.spend((text.len() as u64).saturating_mul(64).saturating_add(300))?;
+        self.spend(layout_work(text.len()))?;
         let (name, f1) = self.font()?;
         // Text space (y down, `size` points an em) onto the document.
         let m = self.xf() * Affine::translate(at.to_vec2()) * f1;
@@ -845,7 +842,7 @@ impl Interp<'_> {
             return Ok(layout);
         }
         // Laid out twice: paid for again.
-        self.spend((t.runs.iter().map(|r| r.text.len()).sum::<usize>() as u64).saturating_mul(64).saturating_add(300))?;
+        self.spend(layout_work(t.runs.iter().map(|r| r.text.len()).sum()))?;
         for run in &mut t.runs {
             run.style.kerning = Some(0.0);
         }
@@ -1081,9 +1078,10 @@ impl Interp<'_> {
                 for run in &mut auto.runs {
                     run.style.kerning = None;
                 }
+                self.spend(layout_work(text.len()))?;
                 let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &auto);
                 let over = tracking_over(&advances(&layout, &starts));
-                if even(&over) || changes(&over) <= changes(&tracking) {
+                if even(&over) || changes(&over) < changes(&tracking) {
                     (t, tracking) = (auto, over);
                     t.cached_bounds = Some(layout.bounds);
                 }
@@ -1259,12 +1257,22 @@ impl Interp<'_> {
     }
 }
 
+/// The operations laying out type of `len` bytes counts as. It costs about as much as 300, and 64
+/// more a character (measured), so `{ (a) stringwidth pop pop } loop` or `cshow` on a long string
+/// ends within the budget like any other loop instead of running for minutes.
+fn layout_work(len: usize) -> u64 {
+    (len as u64).saturating_mul(64).saturating_add(300)
+}
+
 /// Is any glyph of `layout`, type `t` laid out, wider or narrower than its font says: did the font
-/// kern it?
+/// kern it? Glyphs that take no room (combining marks) and stand-ins for missing ones aren't kerned.
 fn kerned(layout: &TextLayout, t: &TextObject) -> bool {
     let db = vectorcraft_text::FontDb::global();
     let mut face: Option<Arc<vectorcraft_text::FontFace>> = None;
     layout.glyphs.iter().any(|g| {
+        if g.gid == 0 || g.advance == 0.0 {
+            return false;
+        }
         if face.as_ref().is_none_or(|f| f.id() != g.font_id) {
             face = db.face_by_id(g.font_id);
         }

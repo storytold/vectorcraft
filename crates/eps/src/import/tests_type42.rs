@@ -160,8 +160,8 @@ fn named_fonts_take_the_show_operators_spacing() {
     assert!(t[0].runs.len() == 1 && t[0].runs[0].style.tracking == 0.0, "{:?}", t[0].runs);
 }
 
-/// `show`, `stringwidth` and `charpath` move by each character's own width (PLRM 3rd ed., §5.4),
-/// so type in a font the file only names is as wide as its letters shown one by one (#14328), and
+/// `show` moves by each character's own width (PLRM 3rd ed., §5.4) and `stringwidth` and `charpath`
+/// measure by it, so type in a font the file only names is as wide as its letters shown one by one (#14328), and
 /// what follows it stays where the file puts it. Type the font has no kerning for stays automatic.
 #[test]
 fn type_in_a_named_font_is_not_kerned() {
@@ -177,7 +177,8 @@ fn type_in_a_named_font_is_not_kerned() {
     let one_by_one = "(AVAToYo) { 1 string dup 0 4 -1 roll put";
     let same = |whole: &str, each: &str| super::tests::check(&format!("{set} {whole} {set} {each} sub abs 0.01 lt"));
     same("(AVAToYo) stringwidth pop", &format!("0 {one_by_one} stringwidth pop add }} forall"));
-    same("(AVAToYo) show currentpoint pop", &format!("{one_by_one} show }} forall currentpoint pop"));
+    let at = "currentpoint pop grestore";
+    same(&format!("gsave nulldevice (AVAToYo) show {at}"), &format!("gsave nulldevice {one_by_one} show }} forall {at}"));
     let right = "pathbbox pop exch pop exch pop newpath";
     same(&format!("(AVAToYo) false charpath {right}"), &format!("{one_by_one} false charpath }} forall {right}"));
 
