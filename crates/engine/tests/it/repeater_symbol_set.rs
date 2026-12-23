@@ -515,6 +515,21 @@ fn grid_and_radial_repeats_in_turned_copies_are_refused() {
     }
 }
 
+/// The steps between a Repeater and another key fit the page boxes of the keys, which one symbol can't draw in turned
+/// copies.
+#[test]
+fn a_blend_of_a_repeater_in_turned_copies_is_refused() {
+    let mut s = session();
+    let inner = inner_repeater(&mut s, (20.0, 10.0), (4.0, 4.0), &json!({}));
+    let other = rect(&mut s, 30.0, 0.0, 10.0, 10.0);
+    let blend = id_of(&s.execute("object.blend.make", &json!({"ids": [inner.0, other.0], "steps": 1})).unwrap());
+    let outer = repeater_of(&mut s, &[blend], (100.0, 100.0));
+    s.execute("object.repeater.options", &json!({"ids": [outer.0], "copyRotation": 45})).unwrap();
+    s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
+    let error = s.execute(CONVERT, &json!({})).unwrap_err().to_string();
+    assert!(error.contains("a blend of a Repeat"), "{error}");
+}
+
 /// Turned copies of a Repeater that was stretched are skewed, which a Repeat in the shape follows only in part.
 #[test]
 fn a_repeat_in_skewed_copies_is_refused() {

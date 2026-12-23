@@ -30,7 +30,7 @@ pub(super) fn specs() -> [CommandSpec; 1] {
         "Convert to Symbol Set",
         ["Object", "Repeat"],
         None,
-        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. A Repeat in a shape becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps, and an envelope with one in its content becomes the art it draws. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in; none is kept in the art of a symbol, pattern or opacity mask being edited. In a Template Repeater, the set of a named Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies, that clips other art, that samples colors and has another that samples colors in the shapes it draws, or that turns or flips copies of a shape with a Grid or Radial Repeat, or stretches or skews copies of one with any Repeat, or a call that places more objects than one Expand Repeat may place, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
+        "{ids?: Repeaters (default: the selected ones)} replace each Repeater by a symbol set, a group named Symbol Set that holds one symbol instance per copy of each shape, where the copy was, for the symbolism tools to change. A shape that is not a symbol instance becomes a new symbol of the document, named after the shape, with a number when a symbol has that name; a symbol instance keeps its symbol, and a shape without bounds is left out. A Repeat in a shape becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps, and an envelope with one in its content becomes the art it draws. The boundary stays as a hidden object directly behind the set, or behind the outermost object the set is in; none is kept in the art of a symbol, pattern or opacity mask being edited. In a Template Repeater, the set of a named Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the boundary, unpainted, and the set. One undo step; a Repeater that draws no copies, that clips other art, that samples colors and has another that samples colors in the shapes it draws, or that turns or flips copies of a shape with a Grid or Radial Repeat or a blend of a Repeat, or stretches or skews copies of one with any Repeat, or a call that places more objects than one Expand Repeat may place, is an error → {ids: the sets, selected; symbols: names of the new symbols}",
         has_repeater,
         convert
     )]
@@ -106,8 +106,7 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
             && !is_instance(source)
             && holds_repeat(source, |_| true)
         {
-            let level = holds_repeat(source, |kind| matches!(kind, RepeatKind::Grid { .. } | RepeatKind::Radial { .. }));
-            laid_out.insert(symbol.clone(), (*xf, level));
+            laid_out.insert(symbol.clone(), (*xf, holds_level_layout(source)));
         }
         drawn.push(instance);
     }
@@ -122,7 +121,7 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
     }
     drop(copies);
     // A Repeat lays its copies out again when it is stretched or skewed, and a Grid or Radial Repeat
-    // when it is turned or flipped too. The copies in a symbol follow the instance.
+    // or a blend of Repeats when it is turned or flipped too. The copies in a symbol follow the instance.
     for instance in &instances {
         let NodeKind::SymbolInstance { symbol, xf } = &instance.kind else { continue };
         let Some((placed, level)) = laid_out.get(symbol) else { continue };
@@ -134,7 +133,7 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
         }
         if *level && !stays_level(moved) {
             return Err(EngineError::Other(format!(
-                "{LABEL}: a Repeater that turns or flips its copies can't be converted with a Grid or Radial Repeat in its shapes: expand that Repeat first"
+                "{LABEL}: a Repeater that turns or flips its copies can't be converted with a Grid or Radial Repeat, or a blend of a Repeat, in its shapes: expand that object first"
             )));
         }
     }
@@ -255,10 +254,21 @@ fn scales_evenly(xf: Affine) -> bool {
     (across - down).abs() <= 1e-6 * across && (a * c + b * d).abs() <= 1e-6 * across * down
 }
 
-/// Whether `xf` neither turns nor flips, to within rounding.
+/// Whether `n` holds a Repeat that is placed from page axes, which don't turn with it: a Grid
+/// Repeat keeps its rows level, a Radial Repeat keeps its start angle and direction, and a blend
+/// fits the steps between a Repeat and another key to their page boxes.
+fn holds_level_layout(n: &Node) -> bool {
+    let mut found = holds_repeat(n, |kind| matches!(kind, RepeatKind::Grid { .. } | RepeatKind::Radial { .. }));
+    walk_with_masks(n, &mut |n| {
+        found |= matches!(&n.kind, NodeKind::Blend { children, .. } if children.iter().any(|key| holds_repeat(key, |_| true)));
+    });
+    found
+}
+
+/// Whether `xf` neither turns nor flips, to within rounding. A copy scaled to nothing does neither.
 fn stays_level(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
-    a > 0.0 && d > 0.0 && b.abs() <= 1e-6 * a && c.abs() <= 1e-6 * d
+    a >= 0.0 && d >= 0.0 && b.abs() <= 1e-6 * a && c.abs() <= 1e-6 * d
 }
 
 fn is_instance(n: &Node) -> bool {
@@ -328,4 +338,25 @@ fn stains_in_full(art: &Node) -> bool {
             }
             _ => false,
         }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A copy scaled to nothing is neither stretched nor turned, and a turned or flipped one is not level.
+    #[test]
+    fn placements_are_told_apart() {
+        for (xf, even, level) in [
+            (Affine::translate((5.0, 3.0)) * Affine::scale(0.5), true, true),
+            (Affine::scale(0.0), true, true),
+            (Affine::rotate(std::f64::consts::FRAC_PI_2), true, false),
+            (Affine::rotate(std::f64::consts::PI), true, false),
+            (Affine::FLIP_X, true, false),
+            (Affine::scale_non_uniform(2.0, 1.0), false, true),
+            (Affine::skew(0.5, 0.0), false, false),
+        ] {
+            assert_eq!((scales_evenly(xf), stays_level(xf)), (even, level), "{xf:?}");
+        }
+    }
 }
