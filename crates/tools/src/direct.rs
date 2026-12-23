@@ -848,6 +848,19 @@ pub(crate) fn above(cx: &ToolContext, p: Point, id: NodeId, other: NodeId) -> bo
     a[at] > b[at]
 }
 
+/// Where in the paint order `id` is at `p`, a point as `doc` stores it (not where a blend draws it), for
+/// sorting many objects: greater for what lies on top, by the same rule as [`above`]. For each object from its layer down, the tier an Intertwine group draws it at there
+/// (0 in other containers) and its index. Empty for an object that is not in the document.
+pub(crate) fn paint_order(doc: &vectorcraft_doc::Document, p: Point, id: NodeId) -> Vec<(usize, usize)> {
+    let (mut siblings, mut tiered, mut order) = (Some(&doc.layers), false, vec![]);
+    for i in doc.index_path(id).unwrap_or_default() {
+        let Some(n) = siblings.and_then(|s| s.get(i)) else { break };
+        order.push((if tiered { vectorcraft_doc::intertwine::tier_at(n, p) } else { 0 }, i));
+        (siblings, tiered) = (n.children(), matches!(n.kind, NodeKind::Intertwine { .. }));
+    }
+    order
+}
+
 fn anchor_in_fill(cx: &ToolContext, id: NodeId, p: Point, tol: f64, fill: &Hit) -> bool {
     id == fill.leaf || fill.ancestry.contains(&id) || compound_part_hit(cx.doc, fill.leaf, p, tol) == Some(id)
 }
