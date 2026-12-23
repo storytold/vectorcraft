@@ -476,10 +476,10 @@ fn style_colors_and_weights_refuse_bad_values_with_nothing_changed() {
         ("a.fillColor = undefined;", "fillColor must be a color object"),
         ("a.strokeColor = 'red';", "strokeColor must be a color object"),
         ("a.strokeColor = rgb(300, 0, 0);", "RGBColor.red"),
-        ("a.fillColor = rgb(NaN, 0, 0);", "RGBColor.red"),
+        ("a.fillColor = rgb(NaN, 0, 0);", "red is not a finite number"),
         ("a.strokeWeight = -1;", "strokeWeight must be from 0 to 1000"),
         ("a.strokeWeight = 1001;", "strokeWeight must be from 0 to 1000"),
-        ("a.strokeWeight = Infinity;", "strokeWeight must be a finite number"),
+        ("a.strokeWeight = Infinity;", "strokeWeight: argument[0] is not a finite number"),
         ("a.strokeWeight = 'thick';", "strokeWeight must be a finite number"),
     ] {
         let e = failure(&mut s, &format!("{DOC}{COLORS}{vars} {src}"));
@@ -488,7 +488,9 @@ fn style_colors_and_weights_refuse_bad_values_with_nothing_changed() {
     assert_eq!(undo_steps(&s), steps);
     assert_eq!(s.active().unwrap().doc.char_styles, defs);
     // Both sides of each member throw once the style is gone.
-    for member in ["a.fillColor;", "a.fillColor = rgb(1, 2, 3);", "a.strokeColor = new NoColor();", "a.strokeWeight = 2;"] {
+    for member in
+        ["a.fillColor;", "a.fillColor = rgb(1, 2, 3);", "a.strokeColor;", "a.strokeColor = new NoColor();", "a.strokeWeight;", "a.strokeWeight = 2;"]
+    {
         let e = failure(&mut s, &format!("{DOC}{COLORS} var x = cs.add('Gone'), a = x.characterAttributes; x.remove(); {member}"));
         assert!(e.contains("Stale style"), "{member}: {e}");
     }
