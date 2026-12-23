@@ -14,11 +14,12 @@
 //! image on the page included.
 //!
 //! A click that hits no visible art samples the artboard's paper color, as the canvas draws it,
-//! when it is inside an artboard (`paint.sampleColor`). A drop shadow or another live effect
-//! outside its object is not hit, so the paper under it is sampled. That includes a gap inside a layer's
-//! bounding box and a transparent part of an image or a placed document. An armed pick (a gradient
-//! stop, say) still waits for an object, Alt has nothing to paint onto, picked mesh points keep
-//! their fills, and a click on the transparency grid or outside every artboard does nothing.
+//! when it is inside an artboard (`paint.sampleColor`). That includes a gap inside a layer's
+//! bounding box and a transparent part of an image or a placed document (unless a fill, a stroke or
+//! a live effect of it or of its container may paint there). A drop shadow outside its object is
+//! not hit, so the paper under it is sampled. An armed pick (a gradient stop, say) still waits for
+//! an object, Alt has nothing to paint onto, picked mesh points keep their fills, and a click on
+//! the transparency grid or outside every artboard does nothing.
 //!
 //! With a gradient mesh selected, a click on one of its points gives that point the current solid
 //! fill color, and a click inside one of its patches gives it to the patch's four points
@@ -510,11 +511,11 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
             continue;
         }
         // Image and placement sampling report known empty pixels separately. Other kinds
-        // can miss for reasons other than transparency, including an unsupported paint. The fills
-        // and strokes of an image, a placement or a container that holds one are not sampled and
-        // may paint there. Live effects outside the art are passed over, as hit tests pass over them.
-        let painted = |id: &NodeId| doc.node(*id).is_some_and(has_visible_paint);
-        if !matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) || has_visible_paint(n) || h.ancestry.iter().any(painted) {
+        // can miss for reasons other than transparency, including an unsupported paint. The fills,
+        // strokes and live effects of an image, a placement or a container that holds one are not
+        // sampled and may paint there.
+        let paints = |id: &NodeId| doc.node(*id).is_some_and(paints_besides_contents);
+        if !matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)) || paints_besides_contents(n) || h.ancestry.iter().any(paints) {
             s.coverage_unknown = true;
         }
         if !passed.insert(id) {
@@ -523,9 +524,11 @@ fn color_under(s: &mut Sampler, doc: &Document, levels: &mut [Option<Document>],
     }
 }
 
-/// Has the appearance of `n` a visible fill or stroke that paints?
-fn has_visible_paint(n: &Node) -> bool {
-    n.appearance.items.iter().any(|item| item.visible() && item.opacity() > 0.0 && !item.paint().is_none())
+/// Can the appearance of `n` paint where its contents are empty: has it a visible fill or stroke,
+/// or a visible live effect (a drop shadow)?
+fn paints_besides_contents(n: &Node) -> bool {
+    n.appearance.effects.iter().any(|effect| effect.visible)
+        || n.appearance.items.iter().any(|item| item.visible() && item.opacity() > 0.0 && !item.paint().is_none())
 }
 
 /// Path paint opacity is composited for both native and placed art. Each layer retains
@@ -1343,21 +1346,21 @@ impl EyedropperTool {
         }
         let board = cx.doc.artboards.iter().rev().find(|board| board.rect.contains(p))?;
         let paper = if cx.doc.setup.simulate_paper { cx.doc.setup.paper() } else { Color::WHITE };
-        let color = if cx.outline {
-            Color::WHITE
-        } else if cx.show_artboards && cx.show_transparency_grid {
+        if cx.outline {
+            return Some(Click::Paper(Color::WHITE));
+        }
+        if cx.show_artboards && cx.show_transparency_grid {
             return None;
-        } else if !cx.show_artboards || board.color.is_none() {
-            paper
-        } else if cx.doc.setup.simulate_paper {
-            let [r, g, b, _] = paper.to_rgba8(1.0);
-            let display = board.canvas_paper_rgb([r, g, b]).map(|v| f32::from(v) / 255.0);
-            let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb(display);
-            Color::rgb(r, g, b)
-        } else {
-            board.color.unwrap_or(Color::WHITE)
-        };
-        Some(Click::Paper(color))
+        }
+        let Some(own) = board.color.filter(|_| cx.show_artboards) else { return Some(Click::Paper(paper)) };
+        let [r, g, b, _] = paper.to_rgba8(1.0);
+        // White paper leaves the artboard's color as it is, inks included.
+        if [r, g, b] == [255; 3] {
+            return Some(Click::Paper(own));
+        }
+        let display = board.canvas_paper_rgb([r, g, b]).map(|v| f32::from(v) / 255.0);
+        let [r, g, b] = vectorcraft_color::cms::active().srgb_to_rgb(display);
+        Some(Click::Paper(Color::rgb(r, g, b)))
     }
 
     /// What a click at `p` with `mods` does, or None when it does nothing.
@@ -1527,11 +1530,20 @@ mod tests {
         let expected = Color::rgb8(29, 82, 118);
         assert_eq!(tinted, vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&expected)}))]);
 
+        let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
+        let mut tool = EyedropperTool::default();
+        let black_ink = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+        doc.artboards[0].color = Some(black_ink);
+        doc.setup.grid_colors[0] = Color::WHITE;
+        assert_eq!(
+            tool.pointer(&cx(&doc, &selection, &paint), &click),
+            vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&black_ink)}))],
+            "white simulated paper keeps the artboard's inks"
+        );
+
         doc.artboards[0].color = None;
         let inks = Color::cmyk(0.2, 0.2, 0.2, 0.0);
         doc.setup.grid_colors[0] = inks;
-        let click = PointerEvent::new(PointerKind::Down, at.x, at.y);
-        let mut tool = EyedropperTool::default();
         assert_eq!(
             tool.pointer(&cx(&doc, &selection, &paint), &click),
             vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&inks)}))]
@@ -2816,11 +2828,11 @@ mod tests {
     }
 
     /// A click on a transparent pixel of an image samples the paper that shows through it, but not
-    /// where a fill of the image or of its group may paint there, nor where its pixels can't be
-    /// read.
+    /// where a fill or a live effect of the image or of its group may paint there, nor where its
+    /// pixels can't be read.
     #[test]
     fn a_transparent_image_pixel_samples_the_artboard_that_shows_through() {
-        use vectorcraft_doc::{Appearance, ImageObject};
+        use vectorcraft_doc::{Appearance, Effect, ImageObject};
         let mut doc = Document::new(500.0, 500.0);
         let paper = Color::rgb8(35, 166, 80);
         doc.artboards[0].color = Some(paper);
@@ -2853,6 +2865,12 @@ mod tests {
         group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         grouped.insert(Some(grouped.layers[0].id), 0, group).unwrap();
         assert!(sampled(&grouped).is_empty(), "the group's fill shows there, not the paper");
+        let mut shadowed = doc.clone();
+        let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"x": 0, "y": 0, "blur": 0}), visible: true };
+        shadowed.node_mut(id).unwrap().appearance.effects.push(shadow);
+        assert!(sampled(&shadowed).is_empty(), "a live effect may paint there");
+        shadowed.node_mut(id).unwrap().appearance.effects[0].visible = false;
+        assert_eq!(sampled(&shadowed), sampled(&doc), "a hidden effect paints nothing");
         doc.images.insert("clear".into(), ImageBlob::png(b"not an image".to_vec()));
         assert!(sampled(&doc).is_empty(), "unreadable pixels cannot prove the paper is visible");
     }
