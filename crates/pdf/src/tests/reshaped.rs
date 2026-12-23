@@ -238,15 +238,23 @@ fn a_mark_without_an_advance_stays_with_its_line() {
     assert_eq!(outlines(&report.document), 1, "both glyphs, as one path");
 }
 
-/// Dashed glyphs drawn out of reading order keep their dashes, as outlines: type would stroke them
-/// solid.
+/// Dashed glyphs drawn out of reading order are read in it as any others are, and every character
+/// of the type keeps the dashes.
 #[test]
 fn dashed_glyphs_drawn_out_of_reading_order_keep_their_dashes() {
     let bytes = page_with(|id| format!("1 Tr 2 w [3 2] 0 d {} Tj {} Tj {} Tj", id(KA), id(SIGN_I), id(KA)), "", &[], None);
     let report = open(&bytes);
-    assert_eq!(texts(&report.document), [""; 0]);
-    assert_eq!(outlines(&report.document), 1);
-    assert!(report.warnings.iter().any(|w| w == RESHAPED_TEXT_NOTE), "{:?}", report.warnings);
+    assert_eq!(texts(&report.document), [format!("{KA}{KA}{SIGN_I}")]);
+    assert_eq!(outlines(&report.document), 0);
+    assert!(!report.warnings.iter().any(|w| is_outlines_note(w)), "{:?}", report.warnings);
+    let mut dashed = String::new();
+    report.document.walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            let runs = t.runs.iter().filter(|r| r.style.stroke_dash.as_ref().is_some_and(|d| d.pattern == [3.0, 2.0] && d.offset == 0.0));
+            dashed.extend(runs.map(|r| r.text.as_str()));
+        }
+    });
+    assert_eq!(dashed, format!("{KA}{KA}{SIGN_I}"), "the type stroked with the file's dashes");
 }
 
 /// The file's glyphs are outlines of one path when drawn alike, and a path each when a stroke

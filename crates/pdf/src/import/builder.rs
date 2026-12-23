@@ -840,9 +840,7 @@ impl<'p> Builder<'p> {
         let blank = (line.ink.is_empty() || (line.has_actual_text() && !line.has_painted_ink)) && glyphs.is_empty() && !line_type3;
         let conflict = line_conflict && (can_outline || blank);
         if let Some((mut t, opacity, mut facts)) = line.finish() {
-            // Type's stroke is solid, so a line of dashed glyphs is not made type by reordering it.
-            let dashed = glyphs.iter().any(|g| g.stroke.as_ref().is_some_and(|stroke| !stroke.dash_array.is_empty()));
-            let as_drawn = facts.as_drawn.take().filter(|_| !dashed);
+            let as_drawn = facts.as_drawn.take();
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
                 Some(CONFLICTING_GLYPHS_NOTE)
