@@ -203,6 +203,7 @@ fn write(
         instance_xf: Affine::IDENTITY,
         outer_xf: Affine::IDENTITY,
         placed_patterns: 0,
+        placed_symbols: 0,
         warp_patterns: HashMap::new(),
         stroke_instance_xf: Affine::IDENTITY,
         stroke_space: StrokeSpace::Placed,
@@ -212,6 +213,7 @@ fn write(
         symbol_nest: 0,
         symbol_nodes: 0,
         symbol_text: 0,
+        symbol_objects: 0,
         inline_graphic: false,
         fonts: Vec::new(),
         images: ImageLog::default(),
@@ -463,10 +465,13 @@ struct Writer<'a> {
     /// being written (document space; identity outside them and in symbol defs).
     instance_xf: Affine,
     /// How the user space being written in is placed on the page: the transforms of the pattern
-    /// tiles, groups and text elements around it (identity in symbol defs).
+    /// tiles, groups and text elements around it (in a symbol def, the size and turn it is written
+    /// for).
     outer_xf: Affine,
     /// How many pattern defs were written for a placement of their own ([`Writer::pattern_def`]).
     placed_patterns: u32,
+    /// How many symbol defs were written for a size or turn of their own ([`Writer::symbol_use`]).
+    placed_symbols: u32,
     /// Whether the art of each pattern looked at so far can hold the pieces of a bent image.
     warp_patterns: HashMap<String, bool>,
     /// The full instance placement, including inline graphics, relative to the current definition.
@@ -489,6 +494,8 @@ struct Writer<'a> {
     /// The text that copies of symbol art have added to the file
     /// ([`Writer::start_symbol_copy`]).
     symbol_text: usize,
+    /// The objects in those copies, which count as a byte each toward the same limit.
+    symbol_objects: usize,
     /// An inline graphic in type is being written: its symbol's 9-slice guides do not apply, as
     /// on the canvas.
     inline_graphic: bool,

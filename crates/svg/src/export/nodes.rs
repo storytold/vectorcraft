@@ -5,7 +5,7 @@ use craft_geom::kurbo::PathEl;
 use vectorcraft_doc::{MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{StrokePlan, has_raster, pixel_gradient};
+use super::paint::{StrokePlan, exact_matrix, has_raster, pixel_gradient};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, FillRule, FilterContext, HashMap, ImageTag, Node, NodeKind, Paint, PathData, Props, Rect,
@@ -28,8 +28,10 @@ pub(super) struct SymbolDef {
     /// The art can hold the pieces of a mesh-warped image ([`holds_warp_pieces`]) and the file
     /// writes them wider ([`Writer::page_pieces`]).
     warp_pieces: bool,
-    /// The regular definition and, when needed, one that retains clear bounds for live filters.
-    written: [Option<WrittenSymbol>; 2],
+    /// The regular definition and, when needed, one that retains clear bounds for live filters: for
+    /// the symbol's own size and axes (`None`) and, when the art holds `warp_pieces`, for each
+    /// other size and turn on the page (the bits of the placement's rounded linear part).
+    written: HashMap<Option<[u32; 4]>, [Option<WrittenSymbol>; 2]>,
 }
 
 struct WrittenSymbol {
@@ -106,7 +108,7 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
     let bends = |e: &vectorcraft_doc::Effect| e.visible && (e.id.starts_with("warp.") || e.id.starts_with("distort."));
     let (mut stack, mut symbols, mut patterns) = (art, HashSet::new(), HashSet::new());
     while let Some(n) = stack.pop() {
-        if n.extras().warp_piece || matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_)) {
+        if n.extras().warp_piece || n.is_distorted_image() || matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_)) {
             return true;
         }
         let mut show = |name: &'d str| {
@@ -152,9 +154,15 @@ pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Op
 /// How deep symbols may sit in one another's art (deeper instances are left out).
 const MAX_SYMBOL_NEST: u32 = 8;
 
+/// How many symbol defs an export writes for a size or turn of their own because the symbol holds a
+/// bent image ([`holds_warp_pieces`]). Further sizes and turns use the symbol's regular def.
+const MAX_PLACED_SYMBOLS: u32 = 256;
+
 /// How much text (in bytes) copies of symbol art add to one file before no more are started, as
 /// much as an EPS file may hold: each instance that can't share a definition writes its symbol's
 /// art again, with every such instance nested in it, so nesting depth alone doesn't bound the file.
+/// The text of a copy counts when the copy ends, so copies nested in it can start after its own text
+/// has passed the limit.
 const MAX_SYMBOL_TEXT: usize = 256 << 20;
 
 /// What an export that reaches [`MAX_SYMBOL_TEXT`] leaves out.
@@ -164,12 +172,12 @@ const SYMBOL_TEXT: &str = "the symbol art is too large for SVG: symbol instances
 struct SymbolCopy {
     /// [`Writer::symbol_text`] before the copy's own text.
     counted: usize,
-    /// [`Writer::text_len`] before the copy.
-    start: usize,
+    /// The length of the body before the copy.
+    body: usize,
     /// [`Writer::shared_len`] before the copy.
     shared: usize,
-    /// How many times the copy's text counts: once, and once for each knockout shape that will
-    /// repeat it. 0 in such a shape.
+    /// How many times the copy's text in the body counts: once, and once for each knockout shape
+    /// that will repeat it. 0 in such a shape.
     times: usize,
 }
 
@@ -1905,8 +1913,9 @@ impl Writer<'_> {
                     }
                     let m = self.xf * *xf;
                     let stroke_xf = self.stroke_instance_xf * *xf;
-                    if let Some(def) = self.symbol_use(sym, n, m, stroke_xf, inline) {
-                        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
+                    if let Some((def, exact)) = self.symbol_use(sym, n, m, stroke_xf, inline) {
+                        let matrix = if exact { exact_matrix(m) } else { self.matrix(m) };
+                        let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{matrix}\"") };
                         self.line(&format!("<use{id} xlink:href=\"#{def}\"{tr}{a}/>"));
                         break 'instance_art;
                     }
@@ -1977,15 +1986,11 @@ impl Writer<'_> {
         }
     }
 
-    /// How much is written to the body and the definitions.
-    fn text_len(&self) -> usize {
-        self.body.len() + self.defs.len()
-    }
-
-    /// The images and the style declarations (CSS classes or style entities) made for that text.
-    /// The file holds each once, however often the art is repeated.
-    pub(super) fn shared_len(&self) -> usize {
-        self.images.made + self.class_text
+    /// How much is written to the definitions, and the images and the style declarations (CSS
+    /// classes or style entities) made so far. A knockout shape uses those its element was written
+    /// with, so they count as often as they are written.
+    fn shared_len(&self) -> usize {
+        self.defs.len() + self.images.made + self.class_text
     }
 
     /// Starts a copy of `art`, a symbol's art that is written again for an instance. `None`, with a
@@ -2005,7 +2010,7 @@ impl Writer<'_> {
                 *left -= 1;
                 true
             }
-            None => self.symbol_text < limit,
+            None => self.symbol_text.saturating_add(self.symbol_objects) < limit,
         };
         if !fits {
             self.warn(SYMBOL_TEXT);
@@ -2013,14 +2018,14 @@ impl Writer<'_> {
         }
         self.masks.copies += 1;
         let times = self.masks.shapes + usize::from(self.masks.copies_again.is_none());
-        self.symbol_text = self.symbol_text.saturating_add(art.count_with_masks().saturating_mul(times));
-        Some(SymbolCopy { counted: self.symbol_text, start: self.text_len(), shared: self.shared_len(), times })
+        self.symbol_objects = self.symbol_objects.saturating_add(art.count_with_masks().saturating_mul(times));
+        Some(SymbolCopy { counted: self.symbol_text, body: self.body.len(), shared: self.shared_len(), times })
     }
 
-    /// Counts the text written since `copy` started. The copies in it are part of that text and
-    /// count once.
+    /// Counts the text written since `copy` started. The text of the copies in it is part of that
+    /// text and counts once. Their objects were counted when they started.
     fn end_symbol_copy(&mut self, copy: SymbolCopy) {
-        let written = self.text_len().saturating_sub(copy.start).saturating_mul(copy.times);
+        let written = self.body.len().saturating_sub(copy.body).saturating_mul(copy.times);
         let written = written.saturating_add(self.shared_len().saturating_sub(copy.shared));
         self.symbol_text = self.symbol_text.max(copy.counted.saturating_add(written));
     }
@@ -2030,7 +2035,9 @@ impl Writer<'_> {
     /// transform after those of the instances it sits in), written on first use. Instances whose
     /// appearance ([`SymbolAppearance::of`]) or transform ([`Reuse`]) prevents reuse get their own
     /// art. When trimming, check stroke placement even when writing into a transformed definition.
-    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<String> {
+    /// The flag is set for a bent image at a size or turn of its own, whose transform is written
+    /// exactly: rounded, it would move the image and change the overlap of its pieces.
+    fn symbol_use(&mut self, sym: &vectorcraft_doc::Symbol, inst: &Node, xf: Affine, stroke_xf: Affine, inline: bool) -> Option<(String, bool)> {
         // SVG Tiny has no `<symbol>`.
         if self.tiny() {
             return None;
@@ -2051,10 +2058,10 @@ impl Writer<'_> {
             let reuse = Reuse::of(self.doc, &find, art);
             let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
             let warp_pieces = !self.opts.editor_markers && holds_warp_pieces(self.doc, &find, vec![art]);
-            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, warp_pieces, written: [None, None] });
+            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, warp_pieces, written: HashMap::new() });
         }
         let def = self.symbols.get(&key)?;
-        if !def.reuse.allows(xf) || (def.warp_pieces && !keeps_page_axes(self.outer_xf * xf)) {
+        if !def.reuse.allows(xf) {
             return None;
         }
         if trim {
@@ -2070,11 +2077,30 @@ impl Writer<'_> {
                 return None;
             }
         }
+        // The pieces of a bent image are written for their size and turn on the page. Past the
+        // limit, further sizes and turns share the def written for the symbol's own.
+        let placed = self.outer_xf * xf;
+        let (mut def_xf, mut placement) = (Affine::IDENTITY, None);
+        let own_placement = def.warp_pieces && !keeps_page_axes(placed);
+        if own_placement {
+            let [a, b, c, d, ..] = placed.as_coeffs();
+            // Rounded, so that transforms composed in another order give the same def.
+            let least = [a, b, c, d].iter().fold(0.0_f64, |m, v| m.max(v.abs())) * 1e-9;
+            let own = Some([a, b, c, d].map(|v| if v.abs() > least { (v as f32).to_bits() } else { 0 }));
+            let known = def.written.contains_key(&own);
+            if known || self.placed_symbols < MAX_PLACED_SYMBOLS {
+                self.placed_symbols += u32::from(!known);
+                (def_xf, placement) = (Affine::new([a, b, c, d, 0.0, 0.0]), own);
+            } else {
+                self.warn("some symbol instances that hold bent images share a definition at another size or turn, so faint lines can show");
+            }
+        }
+        let defs = self.symbols.get_mut(&key)?.written.entry(placement).or_default();
         let active = self.filter_context.active;
         let variant = usize::from(active);
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
         // the instance's own art, which leaves out the instances that don't fit.
-        if let Some(written) = def.written[variant].as_ref().or_else(|| def.written[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
+        if let Some(written) = defs[variant].as_ref().or_else(|| defs[1 - variant].as_ref().filter(|w| !w.filter_dependent)) {
             let nodes = written.nodes;
             if nodes > 0 && vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, nodes, || ((), nodes)).is_none() {
                 return None;
@@ -2082,16 +2108,17 @@ impl Writer<'_> {
             if written.filter_dependent {
                 self.filter_context.note_filter_dependent_art();
             }
-            return Some(written.id.clone());
+            return Some((written.id.clone(), own_placement));
         }
         // A knockout shape shares its element's definitions, so they are no copies it repeats. Where
         // the element took the one written for use in a live filter, the shape's own holds the same
         // copies and uses its masks.
-        let first = self.masks.copies_again.and_then(|_| def.written[1 - variant].as_ref());
+        let first = self.masks.copies_again.and_then(|_| defs[1 - variant].as_ref());
         let again = first.map(|w| (w.copies, VecDeque::from(w.masks.clone())));
-        // Nested instances multiply the appearances a symbol is defined with, as they multiply its
-        // copies. The base definition is written once.
-        let copy = if appearance == SymbolAppearance::Base {
+        // Nested instances multiply the appearances a symbol is defined with, and the sizes and turns
+        // a bent image is defined for, as they multiply its copies. The base definition at the
+        // symbol's own size is written once.
+        let copy = if appearance == SymbolAppearance::Base && placement.is_none() {
             None
         } else {
             let start = MaskLog { copies_again: again.as_ref().map(|_| 1), shapes: usize::from(again.is_some()), ..MaskLog::default() };
@@ -2112,7 +2139,11 @@ impl Writer<'_> {
         let saved = (self.xf, self.instance_xf, std::mem::take(&mut self.knockout), std::mem::take(&mut self.names), self.anonymous);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
-        let saved_outer_xf = std::mem::replace(&mut self.outer_xf, Affine::IDENTITY);
+        let saved_outer_xf = std::mem::replace(&mut self.outer_xf, def_xf);
+        // An enlarged def keeps the page's precision, or its overlap could be rounded away.
+        let extra = (vectorcraft_doc::image_quad::max_stretch(def_xf).log10() - 1e-9).ceil().clamp(0.0, 6.0) as u8;
+        let saved_decimals = self.decimals;
+        self.decimals = saved_decimals.max(self.opts.decimals.saturating_add(extra));
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
@@ -2136,7 +2167,7 @@ impl Writer<'_> {
         let nodes = self.symbol_nodes.saturating_sub(before);
         self.symbol_nest -= 1;
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
-        self.outer_xf = saved_outer_xf;
+        (self.outer_xf, self.decimals) = (saved_outer_xf, saved_decimals);
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
         // Restore the base symbol's name on import. Modified art has its own name.
@@ -2154,10 +2185,10 @@ impl Writer<'_> {
         if let Some(copy) = copy {
             self.end_symbol_copy(copy);
         }
-        if let Some(def) = self.symbols.get_mut(&key) {
-            def.written[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes, copies, masks });
+        if let Some(defs) = self.symbols.get_mut(&key).and_then(|def| def.written.get_mut(&placement)) {
+            defs[variant] = Some(WrittenSymbol { id: id.clone(), filter_dependent, nodes, copies, masks });
         }
-        Some(id)
+        Some((id, own_placement))
     }
 }
 
@@ -2545,6 +2576,139 @@ mod symbol_copy_tests {
         assert!(whole.linked[0].bytes.len() > limit, "one file is past the limit");
         let (out, warned) = export_images_within(limit, &doc, crate::ImageMode::Link);
         assert_eq!((out.linked.len(), warned), (1, true));
+    }
+
+    /// A `size` × `size` pixel PNG in shades of gray that compress badly.
+    fn gray_noise(size: u32) -> vectorcraft_doc::ImageBlob {
+        let mut seed = 1_u32;
+        let image = image::GrayImage::from_fn(size, size, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Luma([(seed >> 24) as u8])
+        });
+        // Through the image crate, so a gray image stays gray (colorizing reads gray images only).
+        let mut png = vec![];
+        image::DynamicImage::ImageLuma8(image).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        vectorcraft_doc::ImageBlob::png(png)
+    }
+
+    fn image_object(key: &str, size: u32) -> vectorcraft_doc::ImageObject {
+        let placement = Default::default();
+        vectorcraft_doc::ImageObject { key: key.into(), width: size, height: size, xf: Affine::IDENTITY, link: None, placement, pixels: None }
+    }
+
+    /// SVG Tiny has no symbols and holds a colorized image in its color, so each color in copied art
+    /// is an image of its own. The first of four reaches a limit that the text of all four stays
+    /// under, in the file or next to it.
+    #[test]
+    fn colorized_images_in_symbol_copies_count_toward_the_limit() {
+        let mut doc = Document::new(300.0, 200.0);
+        doc.images.insert("noise".into(), gray_noise(64));
+        for i in 0..4_u8 {
+            let mut art = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(image_object("noise", 64))));
+            art.extras_mut().colorize = Some(Box::new(Paint::solid(Color::rgb8(60 * i, 0, 200))));
+            let name = format!("Mark {i}");
+            add_symbol(&mut doc, &name, art);
+            add_instance(&mut doc, &name, Affine::translate((f64::from(i) * 70.0, 0.0)));
+        }
+        let limit = 3_000;
+        for images in [crate::ImageMode::Embed, crate::ImageMode::Link] {
+            let opts = crate::ExportOptions { profile: crate::Profile::Tiny12, images, ..Default::default() };
+            let drawn = |out: &crate::Output| out.svg.matches("<image").count();
+            let (whole, warned) = export_options_within(MAX_SYMBOL_TEXT, &doc, &opts);
+            assert_eq!((drawn(&whole), warned), (4, false), "{images:?}");
+            if images == crate::ImageMode::Link {
+                assert!(whole.svg.len() < limit, "the text stays under the limit: {}", whole.svg.len());
+                assert_eq!(whole.linked.len(), 4);
+                assert!(whole.linked[0].bytes.len() > limit, "one file is past the limit");
+            }
+            let (out, warned) = export_options_within(limit, &doc, &opts);
+            assert_eq!((drawn(&out), warned), (1, true), "{images:?}");
+        }
+    }
+
+    /// A symbol that holds the pieces of a bent image has a definition for each size on the page.
+    /// The first of four sizes reaches the limit, and an instance at the symbol's own size is still
+    /// written.
+    #[test]
+    fn definitions_of_bent_images_for_a_size_of_their_own_stop_at_the_limit() {
+        let mut doc = Document::new(300.0, 200.0);
+        doc.images.insert("noise".into(), gray_noise(8));
+        let im = image_object("noise", 8);
+        let photo = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+        let art = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 4, false, false);
+        add_symbol(&mut doc, "Mark", art);
+        for i in 0..4 {
+            add_instance(&mut doc, "Mark", Affine::translate((f64::from(i) * 60.0, 0.0)) * Affine::scale(2.0 + f64::from(i)));
+        }
+        add_instance(&mut doc, "Mark", Affine::translate((0.0, 100.0)));
+        let drawn = |svg: &str| (svg.matches("<symbol ").count(), svg.matches("xlink:href=\"#Mark").count());
+        let (svg, warned) = export_within(MAX_SYMBOL_TEXT, &doc);
+        assert_eq!((drawn(&svg), warned), ((5, 5), false), "{svg}");
+        let (svg, warned) = export_within(1, &doc);
+        assert_eq!((drawn(&svg), warned), ((2, 2), true), "{svg}");
+    }
+
+    /// A knockout shape uses the definitions its element was written with, so they count once: here
+    /// one with nearly all the text of a copy. A limit of one and a half times that definition holds
+    /// a copy in a knockout group and one after it.
+    #[test]
+    fn a_definition_in_a_copy_counts_once_with_a_knockout_shape() {
+        let mut doc = Document::new(300.0, 200.0);
+        let mut squares = vec![];
+        for _ in 0..60 {
+            squares.push(Arc::new(square(&mut doc)));
+        }
+        let art = Node::group(doc.alloc_id(), squares);
+        add_symbol(&mut doc, "Big", art);
+        // At twice its size, the stroked parent can't share a definition, while the art in it is
+        // back at its own size.
+        let members = vec![Arc::new(square(&mut doc)), Arc::new(placed(doc.alloc_id(), "Big", Affine::scale(0.5)))];
+        let art = Node::group(doc.alloc_id(), members);
+        add_symbol(&mut doc, "Parent", art);
+        let below = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let below = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), below);
+        let top = placed(doc.alloc_id(), "Parent", Affine::translate((10.0, 10.0)) * Affine::scale(2.0));
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(below), Arc::new(top)]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        doc.insert(Some(doc.layers[0].id), usize::MAX, group).unwrap();
+        add_instance(&mut doc, "Parent", Affine::translate((200.0, 100.0)) * Affine::scale(2.0));
+
+        let (svg, warned) = export_within(MAX_SYMBOL_TEXT, &doc);
+        // The definition, used by the element, its shape and the copy after the group.
+        assert_eq!((svg.matches("<symbol ").count(), svg.matches("xlink:href=\"#Big\"").count(), warned), (1, 3, false), "{svg}");
+        let from = svg.find("<symbol ").expect("a definition");
+        let definition = svg[from..].find("</symbol>").expect("its end");
+        assert!(definition > 3_000, "{definition}");
+        assert!(!export_within(definition * 3 / 2, &doc).1);
+        assert!(export_within(definition, &doc).1);
+    }
+
+    /// The objects of a copy nested in another add to the text of the outer one: here 3,000 hidden
+    /// squares and the text of 40 squares, which together reach a limit that neither reaches.
+    #[test]
+    fn objects_of_a_nested_copy_add_to_the_text_around_it() {
+        let mut doc = Document::new(300.0, 200.0);
+        let shown = square(&mut doc);
+        let mut hidden = square(&mut doc);
+        hidden.visible = false;
+        let mut members = vec![Arc::new(hidden); 3_000];
+        members.push(Arc::new(shown));
+        let art = Node::group(doc.alloc_id(), members);
+        add_symbol(&mut doc, "Child", art);
+        let mut members = vec![Arc::new(placed(doc.alloc_id(), "Child", Affine::scale(2.0)))];
+        for _ in 0..40 {
+            members.push(Arc::new(square(&mut doc)));
+        }
+        let art = Node::group(doc.alloc_id(), members);
+        add_symbol(&mut doc, "Parent", art);
+        add_instance(&mut doc, "Parent", Affine::scale(2.0));
+        let alone = export_within(MAX_SYMBOL_TEXT, &doc).0;
+        assert_eq!(alone.matches("<rect").count(), 41);
+        let mark = square(&mut doc);
+        add_symbol(&mut doc, "Mark", mark);
+        add_instance(&mut doc, "Mark", Affine::translate((200.0, 100.0)) * Affine::scale(2.0));
+        let (svg, warned) = export_within(3_000 + alone.len() / 2, &doc);
+        assert_eq!((svg.matches("<rect").count(), warned), (41, true), "{}", alone.len());
     }
 
     /// An instance written in a knockout group is written in its knockout shape too, also when it

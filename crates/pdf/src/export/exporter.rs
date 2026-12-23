@@ -61,6 +61,7 @@ impl<'a> Exporter<'a> {
             placed_xf: Affine::IDENTITY,
             knockout: doc.page_knockout,
             lab_spots: vec![],
+            rgb_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,
             pdf13: set.pdf13(),
             translucent_contour: false,

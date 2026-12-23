@@ -292,7 +292,7 @@ impl Writer<'_> {
                 if let Some((image, to_text)) = g.placed_image() {
                     let image_xf = xf * to_text;
                     let m = if scale.is_some() { super::paint::exact_matrix(image_xf) } else { self.matrix(image_xf) };
-                    let href = self.blob_href(&image.blob);
+                    let href = self.made_href(&image.blob);
                     let ImageTag { name, size, aspect, href } = self.image_tag(href, &image.width.to_string(), &image.height.to_string());
                     self.line(&format!("<{name}{size} transform=\"{m}\"{aspect} xlink:href=\"{href}\"/>"));
                 }
