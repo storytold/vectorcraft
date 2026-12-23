@@ -952,11 +952,34 @@ fn same_path((p, a): (&PathData, kurbo::Affine), (q, b): (&PathData, kurbo::Affi
 }
 
 /// Do two character styles, each at the scale its type is drawn at, set the same characters in the
-/// same font, size, place and paint?
+/// same font, size, place and paint, with the same glyphs and line breaks?
 fn same_char_style((a, ka): (&CharStyle, f64), (b, kb): (&CharStyle, f64)) -> bool {
     let near = |x: f64, y: f64| (x - y).abs() <= TYPE_TOLERANCE;
+    // Type without a language is in English: USA.
+    fn language(s: &CharStyle) -> &str {
+        s.language.as_deref().unwrap_or("en-US")
+    }
     a.font_family == b.font_family
         && a.font_style == b.font_style
+        && a.font_version == b.font_version
+        && a.font_axes == b.font_axes
+        && a.features == b.features
+        && a.glyph_alternate == b.glyph_alternate
+        && a.glyph_form == b.glyph_form
+        && a.font_height_reference == b.font_height_reference
+        && a.proportional_metrics == b.proportional_metrics
+        && language(a) == language(b)
+        && a.no_break == b.no_break
+        && a.char_align == b.char_align
+        && a.char_direction == b.char_direction
+        && a.kashidas == b.kashidas
+        && a.digits == b.digits
+        && near(a.diacritic_horizontal, b.diacritic_horizontal)
+        && near(a.diacritic_vertical, b.diacritic_vertical)
+        && near(a.tsume, b.tsume)
+        && near(a.kerning_before, b.kerning_before)
+        && same_warichu((a, ka), (b, kb))
+        && a.overprint_fill == b.overprint_fill
         && near(a.size * ka, b.size * kb)
         && near(a.effective_leading() * ka, b.effective_leading() * kb)
         && near(a.baseline_shift * ka, b.baseline_shift * kb)
@@ -967,6 +990,7 @@ fn same_char_style((a, ka): (&CharStyle, f64), (b, kb): (&CharStyle, f64)) -> bo
         && near(a.aki_left, b.aki_left)
         && near(a.aki_right, b.aki_right)
         && a.tate_chu_yoko == b.tate_chu_yoko
+        && (!a.tate_chu_yoko || (near(a.tcy_up_down * ka, b.tcy_up_down * kb) && near(a.tcy_left_right * ka, b.tcy_left_right * kb)))
         && a.standard_vertical_roman == b.standard_vertical_roman
         && a.kerning == b.kerning
         && a.optical_kerning == b.optical_kerning
@@ -980,11 +1004,25 @@ fn same_char_style((a, ka): (&CharStyle, f64), (b, kb): (&CharStyle, f64)) -> bo
         && (!a.has_stroke()
             || (same_fill(paint(&a.stroke), paint(&b.stroke))
                 && near(a.stroke_width * ka, b.stroke_width * kb)
+                && a.stroke_align == b.stroke_align
                 && a.stroke_cap == b.stroke_cap
                 && a.stroke_join == b.stroke_join
                 && near(a.stroke_miter_limit, b.stroke_miter_limit)
                 && a.overprint_stroke == b.overprint_stroke
                 && same_dashes((a.stroke_dash.as_ref(), ka), (b.stroke_dash.as_ref(), kb))))
+}
+
+/// Do two character styles, each at the scale its type is drawn at, both set warichu the same way,
+/// or neither of them any?
+fn same_warichu((a, ka): (&CharStyle, f64), (b, kb): (&CharStyle, f64)) -> bool {
+    a.warichu == b.warichu
+        && (!a.warichu
+            || (a.warichu_lines == b.warichu_lines
+                && (a.warichu_gap * ka - b.warichu_gap * kb).abs() <= TYPE_TOLERANCE
+                && (a.warichu_scale - b.warichu_scale).abs() <= TYPE_TOLERANCE
+                && a.warichu_align == b.warichu_align
+                && a.warichu_chars_before == b.warichu_chars_before
+                && a.warichu_chars_after == b.warichu_chars_after))
 }
 
 /// Are two strokes, each at the scale it is drawn at, dashed alike?
@@ -1411,9 +1449,10 @@ mod tests {
         }
     }
 
-    /// Type whose paragraphs, Area Type Options or frame lay its lines out otherwise isn't the same,
-    /// though its characters are; the name of a paragraph style doesn't count, and lengths count at
-    /// the scale they are drawn at.
+    /// Type whose paragraphs, Area Type Options or frame lay its lines out otherwise, or whose
+    /// characters have other glyphs, spacing or line breaks, isn't the same, though its letters are;
+    /// the name of a paragraph style and the settings of warichu, tate-chu-yoko and a stroke that are
+    /// off don't count, and lengths count at the scale they are drawn at.
     #[test]
     fn type_whose_lines_are_laid_out_otherwise_is_not_the_same() {
         type Change = fn(&mut TextObject);
@@ -1426,8 +1465,34 @@ mod tests {
             t
         };
         let plain = area(|_| {});
-        let changes: [(&str, bool, Change); 14] = [
+        let changes: [(&str, bool, Change); 37] = [
             ("nothing", true, |_| {}),
+            ("the default language by name", true, |t| t.runs[0].style.language = Some("en-US".into())),
+            ("the settings of no warichu", true, |t| t.runs[0].style.warichu_lines = 3),
+            ("a language", false, |t| t.runs[0].style.language = Some("de-DE".into())),
+            ("No Break", false, |t| t.runs[0].style.no_break = true),
+            ("an OpenType feature", false, |t| t.runs[0].style.features = vec!["dlig".into()]),
+            ("a font axis", false, |t| t.runs[0].style.font_axes = [("wght".to_string(), 700.0)].into()),
+            ("the font's version", false, |t| t.runs[0].style.font_version = Some("2".into())),
+            ("tsume", false, |t| t.runs[0].style.tsume = 50.0),
+            ("the space before a line", false, |t| t.runs[0].style.kerning_before = 100.0),
+            ("Proportional Metrics", false, |t| t.runs[0].style.proportional_metrics = true),
+            ("a glyph form", false, |t| t.runs[0].style.glyph_form = vectorcraft_doc::GlyphForm::Jis78),
+            ("the digits", false, |t| t.runs[0].style.digits = vectorcraft_doc::Digits::Farsi),
+            ("the character alignment", false, |t| t.runs[0].style.char_align = vectorcraft_doc::CharAlign::EmBoxCenter),
+            ("the place of no tate-chu-yoko", true, |t| t.runs[0].style.tcy_up_down = 2.0),
+            ("the alignment of no stroke", true, |t| t.runs[0].style.stroke_align = vectorcraft_doc::StrokeAlign::Inside),
+            ("warichu", false, |t| t.runs[0].style.warichu = true),
+            ("the marks' place across", false, |t| t.runs[0].style.diacritic_horizontal = 50.0),
+            ("the marks' place up", false, |t| t.runs[0].style.diacritic_vertical = 50.0),
+            ("the direction", false, |t| t.runs[0].style.char_direction = Some(vectorcraft_doc::ParaDirection::RightToLeft)),
+            ("another glyph", false, |t| {
+                let glyph = vectorcraft_doc::GlyphChoice { ch: 'O', gid: 7, font: "SourceSans3-Regular".into(), version: String::new() };
+                t.runs[0].style.glyph_alternate = Some(glyph);
+            }),
+            ("no kashidas", false, |t| t.runs[0].style.kashidas = false),
+            ("Overprint Fill", false, |t| t.runs[0].style.overprint_fill = true),
+            ("the font height", false, |t| t.runs[0].style.font_height_reference = vectorcraft_doc::FontHeightReference::CapHeight),
             ("the gutter of one column", true, |t| t.area.gutter = 30.0),
             ("the paint of the frame", false, |t| {
                 let red = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
@@ -1450,6 +1515,25 @@ mod tests {
         for (what, alike, change) in changes {
             assert_eq!(same_type(&plain, &area(change), true), alike, "{what}");
             assert_eq!(same_type(&area(change), &plain, true), alike, "{what}, the other way");
+        }
+        // Settings that count once what they are of is on.
+        let settings: [(&str, Change, Change); 9] = [
+            ("the stroke's alignment", |t| stroke_type(t, None), |t| t.runs[0].style.stroke_align = vectorcraft_doc::StrokeAlign::Inside),
+            ("up and down", |t| t.runs[0].style.tate_chu_yoko = true, |t| t.runs[0].style.tcy_up_down = 2.0),
+            ("left and right", |t| t.runs[0].style.tate_chu_yoko = true, |t| t.runs[0].style.tcy_left_right = 2.0),
+            ("warichu lines", |t| t.runs[0].style.warichu = true, |t| t.runs[0].style.warichu_lines = 3),
+            ("warichu gap", |t| t.runs[0].style.warichu = true, |t| t.runs[0].style.warichu_gap = 1.0),
+            ("warichu scale", |t| t.runs[0].style.warichu = true, |t| t.runs[0].style.warichu_scale = 60.0),
+            ("warichu alignment", |t| t.runs[0].style.warichu = true, |t| t.runs[0].style.warichu_align = vectorcraft_doc::WarichuAlign::Center),
+            ("before a warichu break", |t| t.runs[0].style.warichu = true, |t| t.runs[0].style.warichu_chars_before = 2),
+            ("after a warichu break", |t| t.runs[0].style.warichu = true, |t| t.runs[0].style.warichu_chars_after = 2),
+        ];
+        for (what, on, change) in settings {
+            let base = area(on);
+            let mut changed = base.clone();
+            change(&mut changed);
+            assert!(same_type(&base, &base.clone(), true), "{what}: itself");
+            assert!(!same_type(&base, &changed, true), "{what}");
         }
         let dashes = [Some(3.0), Some(9.0), None].map(|dash| {
             let mut t = plain.clone();

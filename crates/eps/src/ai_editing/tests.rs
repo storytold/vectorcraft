@@ -18901,6 +18901,36 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
     assert!(failed.is_empty(), "failed: {failed:?}");
 }
 
+/// A blend of type filled or stroked with a pattern is written as its steps with a warning, without
+/// laying it out as the reader would; the steps are type painted with the pattern. The same blend
+/// in black is laid out and written live.
+#[test]
+fn a_blend_of_type_painted_with_a_pattern_is_written_as_its_steps() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    let dots = || patterned("Dots", Affine::IDENTITY);
+    let filled = CharStyle { fill: dots(), ..style(24.0, Color::BLACK) };
+    let stroked = CharStyle { stroke: dots(), stroke_width: 1.0, ..style(24.0, Color::BLACK) };
+    for (what, look, pattern) in [("fill", filled, Some(0)), ("stroke", stroked, Some(1)), ("black", style(24.0, Color::BLACK), None)] {
+        let mut doc = named_patterns(&["Dots"], vec![]);
+        let keys = [20.0, 220.0].map(|x| type_key(&mut doc, TextObject::point(craft_geom::Point::new(x, 120.0), "A", look.clone())));
+        let n = blend_of(&mut doc, keys.to_vec(), BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+        put(&mut doc, n);
+        let (laid, _) = crate::import::blend_work();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let laid = crate::import::blend_work().0 - laid;
+        assert_eq!(laid == 0, pattern.is_some(), "{what}: {laid} objects laid out");
+        assert_eq!(out.warnings.iter().any(|w| w == writer::BLENDS), pattern.is_some(), "{what}: {:?}", out.warnings);
+        assert_eq!(program(&doc).contains("ShapeBlendPathType"), pattern.is_none(), "{what}");
+        if let Some(place) = pattern {
+            let letters = patterned_letters(&read_back(&doc));
+            assert_eq!(letters.len(), 3, "{what}: {letters:?}");
+            for (_, paints) in &letters {
+                assert_eq!(paints[place].as_ref().map(|(name, _)| name.as_str()), Some("Dots"), "{what}: {letters:?}");
+            }
+        }
+    }
+}
+
 /// The blend `make` makes, alone on a layer: written live when `what` is "live", else written as its
 /// steps with a warning, as many as the PDF part draws, each where it draws it.
 fn written_as_steps(what: &str, make: &dyn Fn(&mut Document) -> Node) {
