@@ -763,6 +763,15 @@ mod tests {
         }
     }
 
+    /// A non-uniform page-axis scale of a rotated box keeps its angle too: scaling turned axes
+    /// shears them, so the same rule applies.
+    #[test]
+    fn oblique_scales_keep_the_box_angle() {
+        let oblique = Affine::scale_non_uniform(2.0, 0.5) * rot(20.0);
+        assert_eq!(transformed_angle(30.0, oblique), 30.0);
+        assert_eq!(transformed_angle(0.0, oblique), 0.0);
+    }
+
     /// Shearing a rectangle keeps its page-aligned selection box: the committed vertical edge
     /// shear used to tilt the box by -atan(slant).
     #[test]
