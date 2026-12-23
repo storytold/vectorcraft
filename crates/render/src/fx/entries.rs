@@ -42,7 +42,8 @@ pub(crate) struct Kept {
     /// The view and pixel size of the split's frame, when the image is over
     /// [`Renderer::rasterize_image`]'s limits: the content is then drawn in that frame.
     pub(super) frame: Option<(Affine, f64)>,
-    /// The kept pixels in live and opacity-normalized draws, respectively.
+    /// The kept pixels in live draws and in those that plan Rasterize bands for coverage
+    /// ([`crate::RenderOptions::plans_coverage`]), respectively.
     images: [std::cell::RefCell<Option<KeptImage>>; 2],
     /// The symbols that making each of them charged.
     works: [std::cell::Cell<RasterWork>; 2],

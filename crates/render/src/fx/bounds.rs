@@ -301,7 +301,7 @@ pub(super) fn painted_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
 
 /// Calls `f` on each object in `art`, the art [`painted_art`] makes, that has a visible brushed
 /// stroke, looking into the visible members of its groups. Hidden objects are left out.
-pub(super) fn each_brushed_piece(art: &Node, f: &mut impl FnMut(&Node)) {
+fn each_brushed_piece(art: &Node, f: &mut impl FnMut(&Node)) {
     if !art.visible {
         return;
     }
