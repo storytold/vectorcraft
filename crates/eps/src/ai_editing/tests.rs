@@ -2859,10 +2859,8 @@ fn a_clipping_paths_other_paint_keeps_its_mask_and_variable() {
     let normal = BlendMode::Normal;
     let fill = |opacity: f32| clear_fill(solid(Color::BLACK), opacity, normal);
     // Each clipping path's paint, and the places of the masked objects in the clipping group read.
-    let cases = [
-        (vec![fill(0.5), clear_stroke(solid(Color::BLACK), 0.75, BlendMode::Multiply)], vec![0, 1, 3]),
-        (vec![fill(1.0), fill(0.5)], vec![0, 1]),
-    ];
+    let cases =
+        [(vec![fill(0.5), clear_stroke(solid(Color::BLACK), 0.75, BlendMode::Multiply)], vec![0, 1, 3]), (vec![fill(1.0), fill(0.5)], vec![0, 1])];
     for (items, want) in cases {
         let mut doc = Document::new(200.0, 100.0);
         let mut clip = clipping(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)));
