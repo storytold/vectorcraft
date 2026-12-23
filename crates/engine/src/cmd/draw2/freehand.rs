@@ -527,7 +527,7 @@ fn no_stroke(name: &str) -> EngineError {
 fn set_brush(d: &mut Document, id: NodeId, name: &str) {
     if let Some(st) = d.node_mut(id).and_then(|n| n.appearance.stroke_mut()) {
         if st.brush.as_deref() != Some(name) {
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
         st.brush = Some(name.to_string());
     }
@@ -548,7 +548,7 @@ fn dot_strokes(items: &mut [vectorcraft_doc::AppearanceItem]) {
             st.start_arrow = None;
             st.end_arrow = None;
             st.brush = None;
-            st.brush_options.clear();
+            st.clear_brush_options();
         }
     }
 }
@@ -922,6 +922,9 @@ fn adjacent_to_topmost(doc: &Document, touched: &[NodeId], paint: &Paint) -> Vec
 pub(super) fn blob(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.blob";
     let samples = samples_param(p, "points", C)?;
+    if samples.iter().any(|q| !within_input_bound(q.pt)) {
+        return Err(bad(C, "x and y must be finite"));
+    }
     let size = ranged(p, "size", 10.0, SIZES, C)?;
     let angle = number_or(p, "angle", 0.0, C)?;
     if !(-180.0..=180.0).contains(&angle) {

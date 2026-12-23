@@ -654,12 +654,15 @@ fn new_type_that_text_wrap_moves_takes_the_styles_gradient_on_the_frame_it_ends_
 #[test]
 fn new_art_in_another_document_is_not_linked_to_a_style_of_the_same_name() {
     let mut s = session();
+    // The other document is open before the style is picked, as a new one resets the look.
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
     fancy(&mut s);
     run(&mut s, "transparency.set", json!({"knockout": "on", "isolate": true}));
     run(&mut s, "graphicStyle.new", json!({"name": "Shared"}));
     run(&mut s, "select.none", json!({}));
     run(&mut s, "graphicStyle.apply", json!({"name": "Shared"}));
-    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(1);
     rect(&mut s, 20.0);
     run(&mut s, "graphicStyle.new", json!({"name": "Shared"}));
     for (make, p) in
@@ -681,13 +684,16 @@ fn new_art_in_another_document_is_not_linked_to_a_style_of_the_same_name() {
 #[test]
 fn new_type_in_another_document_takes_a_basic_styles_look_and_transparency() {
     let mut s = session();
+    // The other document is open before the style is picked, as a new one resets the look.
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(0);
     let src = painted(&mut s, 20.0, "#ff0000", "#0000ff", 2.0);
     let red = node(&s, src).appearance.fill_paint();
     run(&mut s, "transparency.set", json!({"opacity": 50, "blend": "multiply"}));
     run(&mut s, "graphicStyle.new", json!({"name": "Red"}));
     run(&mut s, "select.none", json!({}));
     run(&mut s, "graphicStyle.apply", json!({"name": "Red"}));
-    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(1);
     let n = new_type(&mut s, json!({"x": 200, "y": 200, "text": "k"}));
     assert_eq!(n.appearance.fill_paint(), red, "the style's fill");
     assert_eq!((n.opacity, n.blend), (0.5, BlendMode::Multiply), "the style's transparency");
@@ -923,6 +929,8 @@ fn switching_documents_keeps_the_earlier_patterns_for_undo() {
 #[test]
 fn converting_the_color_mode_of_a_document_without_the_pattern_keeps_it_for_its_own_document() {
     let mut s = session();
+    // Both other documents are open before the pattern is picked, as a new one resets the look.
+    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
     run(&mut s, "file.new", json!({"width": 400, "height": 300}));
     s.set_active(0);
     run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
@@ -934,7 +942,7 @@ fn converting_the_color_mode_of_a_document_without_the_pattern_keeps_it_for_its_
     run(&mut s, "file.documentColorMode", json!({"mode": "cmyk"}));
     let converted = s.paint.fill.clone();
     assert_ne!(converted, red, "the stand-in is converted");
-    run(&mut s, "file.new", json!({"width": 400, "height": 300}));
+    s.set_active(2);
     assert_eq!(s.paint.fill, converted, "in a third document without the pattern");
     s.set_active(0);
     assert!(is_pattern(&s.paint.fill, "Polka Dots"));

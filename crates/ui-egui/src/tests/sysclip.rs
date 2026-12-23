@@ -561,9 +561,9 @@ fn a_copy_from_another_vectorcraft_process_pastes_from_its_private_flavour() {
     copy_elsewhere(&board, formats);
     // Read off the UI thread, as a Paste the user gives reads it.
     let make = app.adopt_system_clipboard_or_defer(true).unwrap().expect("read off the UI thread");
-    let (Ok(Some(SystemPaste::Copy(clip, report))), _) = make() else { panic!("not a copy") };
-    assert_eq!(*clip, copied);
-    assert!(report.is_empty(), "{:?}", report.dropped());
+    let (Ok(Some(SystemPaste::Copy(copy))), _) = make() else { panic!("not a copy") };
+    assert_eq!(*copy.clip, copied);
+    assert!(copy.report.is_empty(), "{:?}", copy.report.dropped());
 }
 
 #[test]

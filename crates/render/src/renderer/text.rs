@@ -1,7 +1,7 @@
 use super::{
-    Affine, AppearanceItem, Arc, BezPath, BlendMode, FillRule, Frame, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, Node, NodeKind, PlacedEntry,
-    PlacedKey, Rect, RenderContext, Renderer, SUBSTITUTED, Shape, TextGeom, TextObject, blend_mode, blob_pixmap, depends_on_document, fx, holds_type,
-    image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
+    Affine, AppearanceItem, Arc, BezPath, FillRule, Frame, MAX_INLINE_DEPTH, MISSING_INLINE_LOGGED, Node, NodeKind, PlacedEntry, PlacedKey,
+    PlacedSlice, Rect, RenderContext, Renderer, SUBSTITUTED, Shape, TextGeom, TextObject, blend_mode, blob_pixmap, depends_on_document, fx,
+    holds_type, image_mip, ink, kurbo, lru, peniko, place, proof, stain_bits, text_geom, text_geom_snapped, vello_cpu,
 };
 use super::{AntiAlias, Pixmap, single_threaded_context};
 use crate::paint;
@@ -102,10 +102,12 @@ impl Renderer {
     /// ([`vectorcraft_doc::NineSliceMap::place`], stained by the instance), and whether it is kept,
     /// when the frame's symbol budget (`used`, see [`vectorcraft_doc::charge_symbol_art`]) has room
     /// for it. The art is kept between frames as [`Self::placed_art`] keeps it, under the same key
-    /// and only with the same map. Kept art is charged by its own object count, the art of its
-    /// opacity masks included ([`Node::count_with_masks`]), and is not placed
-    /// again; other art is charged by [`vectorcraft_doc::NineSliceMap::most_placed`] before it is
-    /// placed.
+    /// and only with the same map and, for art that shows pattern, symbol or brush art, the same
+    /// patterns ([`PlacedSlice`]); kept art is not placed again. Kept and new art both need room
+    /// for the most objects placing can make ([`vectorcraft_doc::NineSliceMap::most_placed`]), so
+    /// whether an instance fits does not depend on the art kept from earlier frames. Both are
+    /// charged by the placed art's own object count, the art of its opacity masks included
+    /// ([`Node::count_with_masks`]).
     pub(super) fn sliced_art(
         &mut self,
         doc: &vectorcraft_doc::Document,
@@ -127,12 +129,18 @@ impl Renderer {
             && let Some(e) = self.placed_arts.get(&key, self.stamp)
             && std::ptr::eq(e.art.as_ptr(), Arc::as_ptr(art))
             && e.fonts.is_none_or(|g| g == vectorcraft_text::layout_inputs())
-            && e.slice.as_ref() == Some(map)
+            && let (Some(PlacedSlice { map: was, most, patterns }), placed) = (e.slice.clone(), e.placed.clone())
+            && was == *map
+            && patterns.is_none_or(|p| p.same_patterns(&self.doc_inputs(doc)))
         {
-            match e.placed.clone() {
+            match placed {
                 Some(placed) => {
-                    let count = placed.count_with_masks() as u64;
-                    return vectorcraft_doc::charge_symbol_art(used, count, || ((placed, true), count));
+                    let placed = vectorcraft_doc::charge_symbol_art(used, most, || {
+                        let count = placed.count_with_masks() as u64;
+                        ((placed, true), count)
+                    })?;
+                    self.note_symbols_admitted(most);
+                    return Some(placed);
                 }
                 None => keeps = false,
             }
@@ -144,14 +152,19 @@ impl Renderer {
             let count = placed.count_with_masks() as u64;
             (placed, count)
         })?;
-        let kept = keeps && self.keep_placed(key, art, &placed, Some(*map));
+        self.note_symbols_admitted(most);
+        let kept = keeps && {
+            let patterns = fx::Reads::of(art).shows_definitions().then(|| self.doc_inputs(doc));
+            self.keep_placed(key, art, &placed, Some(PlacedSlice { map: *map, most, patterns }))
+        };
         Some((placed, kept))
     }
 
-    /// Keep `placed`, symbol art `art` as placed under `key` (through 9-slice map `slice`, when it
-    /// has one), unless `art` depends on the document ([`depends_on_document`]): then the entry
-    /// records that it is placed again in every frame. Whether `placed` is kept.
-    fn keep_placed(&mut self, key: PlacedKey, art: &Arc<Node>, placed: &Arc<Node>, slice: Option<vectorcraft_doc::NineSliceMap>) -> bool {
+    /// Keep `placed`, symbol art `art` as placed under `key` (through 9-slice guides when `slice`
+    /// is given, see [`PlacedEntry::slice`]), unless `art` depends on the document
+    /// ([`depends_on_document`]): then the entry records that it is placed again in every frame.
+    /// Whether `placed` is kept.
+    fn keep_placed(&mut self, key: PlacedKey, art: &Arc<Node>, placed: &Arc<Node>, slice: Option<PlacedSlice>) -> bool {
         let kept = (!depends_on_document(art)).then(|| placed.clone());
         let keeps = kept.is_some();
         let fonts = (keeps && holds_type(art)).then(vectorcraft_text::layout_inputs);
@@ -281,9 +294,10 @@ impl Renderer {
         {
             return;
         }
+        let darken = |on: bool| if on { vectorcraft_color::BlendMode::Darken } else { vectorcraft_color::BlendMode::Normal };
         let overprint = |ctx: &mut RenderContext, on: bool| {
             if overprints {
-                ctx.set_blend_mode(if on { blend_mode(vectorcraft_color::BlendMode::Darken) } else { BlendMode::default() });
+                ctx.set_blend_mode(blend_mode(darken(on)));
             }
         };
         // The object's own fills and strokes paint the whole outline: those below the Characters
@@ -352,14 +366,29 @@ impl Renderer {
             {
                 overprint(ctx, run.style.overprint_fill);
                 self.draw_contour(ctx, f, gradient, path, FillRule::NonZero, true);
-            } else if paint::set_fill_paint(ctx, fill, g.bounds, f, &mut self.stats.contour_fallbacks) {
-                self.fold_alpha(ctx, f.ink, fill);
-                overprint(ctx, overprint_fill);
-                ctx.fill_path(path);
+            } else {
+                let blend = darken(overprint_fill);
+                let probed = f.probes_paint(fill, blend);
+                overprint(ctx, overprint_fill && !probed);
+                let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
+                    ctx.set_transform(f.view * t.xf);
+                    ctx.set_fill_rule(peniko::Fill::NonZero);
+                    if paint::set_fill_paint(ctx, fill, g.bounds, f, r) {
+                        r.fold_alpha(ctx, f.ink, fill);
+                        ctx.fill_path(path);
+                    }
+                };
+                if probed {
+                    self.paint_probe(ctx, f, (1.0, blend), t.xf.transform_rect_bbox(path.bounding_box()), &mut draw);
+                } else {
+                    draw(self, ctx, &f.paint_frame(fill, blend));
+                }
             }
             if run.style.has_stroke() {
                 // Character strokes are drawn in text space, with their cap, join and dashes.
-                overprint(ctx, overprint_stroke);
+                let blend = darken(overprint_stroke);
+                let probed = f.probes_paint(&run.style.stroke, blend);
+                overprint(ctx, overprint_stroke && !probed);
                 let chars = kept.then_some((g, i));
                 let stroke = g.stroke(Some(i));
                 let mut layer = run.style.stroke_layer();
@@ -367,7 +396,16 @@ impl Renderer {
                     (layer.opacity, layer.blend) = vectorcraft_doc::coverage::composite(layer.opacity, layer.blend);
                     vectorcraft_doc::coverage::normalize_paint(&mut layer.paint);
                 }
-                self.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
+                let mut draw = |r: &mut Self, ctx: &mut RenderContext, f: &Frame| {
+                    r.draw_stroke(ctx, f, t.xf, &stroke, FillRule::NonZero, &layer, chars, g.bounds);
+                };
+                if probed {
+                    let reach = super::paint::stroke_probe_reach(&layer, f.px, t.xf);
+                    let area = t.xf.transform_rect_bbox(stroke.bounding_box().inflate(reach, reach));
+                    self.paint_probe(ctx, f, (1.0, blend), area, &mut draw);
+                } else {
+                    draw(self, ctx, &f.paint_frame(&run.style.stroke, blend));
+                }
             }
         }
         overprint(ctx, false);
@@ -484,25 +522,30 @@ impl Renderer {
             let (iw, ih) = (f64::from(e.image.width()), f64::from(e.image.height()));
             let holds = ox <= x0 && oy <= y0 && ox + iw >= x0 + f64::from(w) && oy + ih >= y0 + f64::from(h);
             let fits = e.linear == linear && e.settings == settings && whole(d.x) && whole(d.y) && holds && e.inputs == *inputs && e.node == *n;
-            fits.then(|| {
+            (fits && self.band_pixels.admits(&e.band_pixels)).then(|| {
                 if e.lobe_fallback {
                     crate::effects::stroke::note_lobe_fallback();
                 }
-                (e.image.clone(), ox, oy, e.contour_fallbacks)
+                fx::add_rasterize_band_fallbacks(e.rasterize_band_fallbacks);
+                (e.image.clone(), ox, oy, e.contour_fallbacks, e.band_pixels.clone())
             })
         });
         let (image, ox, oy) = match kept {
-            Some((image, x, y, fallbacks)) => {
+            Some((image, x, y, fallbacks, band_pixels)) => {
                 self.stats.contour_fallbacks += fallbacks;
+                self.replay_band_pixels(&band_pixels);
                 (image, x, y)
             }
             None => {
                 let before = self.stats.contour_fallbacks;
-                let (pm, lobe_fallback) =
-                    crate::effects::stroke::with_lobe_fallback(|| self.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold));
+                let (band_fallbacks, work_fallbacks) = (fx::rasterize_band_fallbacks(), fx::band_work_fallbacks());
+                let ((pm, lobe_fallback), band_pixels) = self.record_band_pixels(|r| {
+                    crate::effects::stroke::with_lobe_fallback(|| r.draw_type_pixels(&frame, n, t, g, geom_kept, (w, h), threshold))
+                });
                 self.stats.type_edges += 1;
                 let image = Arc::new(pm);
-                if let Some(inputs) = inputs {
+                // Type whose pattern tiles depend on the frame's remaining band work is not kept.
+                if let Some(inputs) = inputs.filter(|_| fx::band_work_fallbacks() == work_fallbacks) {
                     let bytes = usize::from(w) * usize::from(h) * 4 + lru::node_bytes(n);
                     let contour_fallbacks = self.stats.contour_fallbacks - before;
                     let e = TypeEdgeEntry {
@@ -515,6 +558,8 @@ impl Renderer {
                         lobe_fallback,
                         image: image.clone(),
                         contour_fallbacks,
+                        rasterize_band_fallbacks: fx::rasterize_band_fallbacks().wrapping_sub(band_fallbacks),
+                        band_pixels,
                     };
                     self.type_edges.insert(key, e, bytes, self.stamp);
                 }
@@ -664,23 +709,17 @@ impl Renderer {
                     if fl.opacity <= 0.0 {
                         continue;
                     }
-                    let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_color::BlendMode::Normal;
-                    if layered {
-                        ctx.set_transform(Affine::IDENTITY);
-                        ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
-                    }
-                    ctx.set_transform(f.view);
-                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
-                        && g.contour().is_some()
-                    {
-                        self.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
-                    } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, &mut self.stats.contour_fallbacks) {
-                        ctx.set_fill_rule(peniko::Fill::NonZero);
-                        ctx.fill_path(all);
-                    }
-                    if layered {
-                        ctx.pop_layer();
-                    }
+                    self.paint_layer(ctx, f, &fl.paint, (fl.opacity, fl.blend), || all.bounding_box(), &mut |r, ctx, f| {
+                        ctx.set_transform(f.view);
+                        if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                            && g.contour().is_some()
+                        {
+                            r.draw_contour(ctx, f, g, all, FillRule::NonZero, true);
+                        } else if paint::set_fill_paint(ctx, &fl.paint, tb, f, r) {
+                            ctx.set_fill_rule(peniko::Fill::NonZero);
+                            ctx.fill_path(all);
+                        }
+                    });
                 }
                 AppearanceItem::Stroke(st) if st.width > 0.0 => {
                     if st.brush.is_none() || !self.draw_brush(ctx, f, n, stroke, st, item) {

@@ -87,9 +87,15 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
                 *region = path.bounds();
             }
             TextKind::OnPath { path: on, .. } => {
-                // Stretched type on a path keeps its path in its own (unstretched) space, and stands
-                // off it by as much as the stretch takes it.
-                *on = closed_where_ends_meet(path.clone()).transformed(text.xf.inverse());
+                // Stretched or mirrored type on a path keeps its path in its own space, and stands
+                // off it by as much as the stretch takes it. The brackets are places on the frame's
+                // path: an own path that is the same curve drawn from another anchor would carry
+                // them elsewhere, so the frame's path is kept, with its start and direction, as the
+                // page draws it (#13186).
+                let own = closed_where_ends_meet(path.clone()).transformed(text.xf.inverse());
+                if !redrawn_from_elsewhere(on, &own) {
+                    *on = own;
+                }
                 let reach = size * 1.5 * text.xf.spectral_norm();
                 *region = path.bounds().map(|r| r.inflate(reach, reach));
             }
@@ -98,8 +104,70 @@ fn frame_text_from_art(info: &SlotInfo, node: &mut Node, region: &mut Option<Rec
     }
 }
 
+/// How near (in points) an own path's control points must lie to its frame's for the two to count
+/// as one curve ([`redrawn_from_elsewhere`]).
+const SAME_CURVE: f64 = 0.05;
+
+/// The most segments an own path is compared with its frame's in [`redrawn_from_elsewhere`]: type
+/// paths have far fewer, and a longer one keeps its own path, as before.
+const MAX_SAME_CURVE_SEGMENTS: usize = 512;
+
+/// Is `own`, a text object's own path in the art, the closed curve of `frame`, the text document's
+/// path for it, drawn from another anchor (either way round)? Each is one closed subpath; the same
+/// segments, in turn from some anchor, forwards or backwards, with their control points within
+/// [`SAME_CURVE`], make the same curve. A straight segment counts as its ends, wherever its handles
+/// lie along it, and a segment that goes nowhere (no point of it farther than [`SAME_CURVE`] from its
+/// start, such as a line back to the start before the path closes) isn't counted. An own path that
+/// starts at the frame's start anchor is not one, even when it runs the other way: nothing yet shows
+/// whether the page follows the frame or the own path there, so it is taken as before.
+fn redrawn_from_elsewhere(frame: &craft_geom::PathData, own: &craft_geom::PathData) -> bool {
+    use kurbo::PathSeg;
+    let cubics = |p: &craft_geom::PathData| -> Option<Vec<[Point; 4]>> {
+        let [sub] = p.subpaths.as_slice() else { return None };
+        if !sub.closed || sub.anchors.len() > MAX_SAME_CURVE_SEGMENTS {
+            return None;
+        }
+        // Handles on the chord between its ends make a straight segment.
+        let straight = |c: &[Point; 4]| {
+            let line = kurbo::Line::new(c[0], c[3]);
+            [c[1], c[2]].iter().all(|h| kurbo::ParamCurveNearest::nearest(&line, *h, 1e-9).distance_sq.sqrt() <= SAME_CURVE)
+        };
+        let c: Vec<[Point; 4]> = p
+            .to_bezpath()
+            .segments()
+            .map(|s| match s {
+                PathSeg::Line(l) => [l.p0, l.p0, l.p1, l.p1],
+                PathSeg::Quad(q) => {
+                    let c = q.raise();
+                    [c.p0, c.p1, c.p2, c.p3]
+                }
+                PathSeg::Cubic(c) => [c.p0, c.p1, c.p2, c.p3],
+            })
+            .map(|c| if straight(&c) { [c[0], c[0], c[3], c[3]] } else { c })
+            .filter(|c| c.iter().any(|p| p.distance(c[0]) > SAME_CURVE))
+            .collect();
+        let finite = c.iter().flatten().all(|p| p.x.is_finite() && p.y.is_finite());
+        (finite && c.len() >= 2).then_some(c)
+    };
+    // The paths' own first anchors, before any short segment is left out of the comparison.
+    let start = |p: &craft_geom::PathData| p.subpaths.first().and_then(|s| s.anchors.first()).map(|a| a.p);
+    match (start(frame), start(own)) {
+        (Some(a), Some(b)) if a.distance(b) > SAME_CURVE => {}
+        _ => return false,
+    }
+    let (Some(f), Some(o)) = (cubics(frame), cubics(own)) else { return false };
+    if f.len() != o.len() {
+        return false;
+    }
+    let near = |a: &[Point; 4], b: &[Point; 4]| a.iter().zip(b).all(|(p, q)| p.distance(*q) <= SAME_CURVE);
+    let back: Vec<[Point; 4]> = o.iter().rev().map(|c| [c[3], c[2], c[1], c[0]]).collect();
+    let n = f.len();
+    // Only the anchors where the frame's first segment could start are tried.
+    [&o, &back].into_iter().any(|o| (0..n).filter(|&k| near(&f[0], &o[k])).any(|k| (0..n).all(|i| near(&f[i], &o[(i + k) % n]))))
+}
+
 /// Each of `infos`' slots' type made from the file's text document, once: `None` where the text
-/// document can't make it (no story, a frame of a kind it doesn't read, mirrored type, no text).
+/// document can't make it (no story, a frame of a kind it doesn't read, type with no size, no text).
 pub(super) fn make_slots(
     infos: &[SlotInfo],
     stories: &[Option<Arc<Story>>],
@@ -184,6 +252,43 @@ fn placed(info: &SlotInfo, story: &Story, mut node: Node, template: (f64, f64), 
 pub(super) fn readable_all(infos: &[SlotInfo], made: &[Option<Made>]) -> bool {
     let counted = |i: &SlotInfo| i.shown && i.look.is_none();
     infos.iter().any(counted) && infos.iter().zip(made).all(|(i, m)| !counted(i) || m.is_some())
+}
+
+/// Can the original type account for the visible text except for plain empty point
+/// insertions? Never let an empty insertion on its own qualify a file, nor guess about
+/// a missing story, a path or the type of an appearance.
+pub(super) fn only_empty_points_missing(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], made: &[Option<Made>]) -> bool {
+    if infos.len() != stories.len() || infos.len() != made.len() {
+        return false;
+    }
+    let (mut words, mut empty) = (false, false);
+    for ((info, story), item) in infos.iter().zip(stories).zip(made) {
+        if info.look.is_some() {
+            return false;
+        }
+        if item.is_some() {
+            words |= info.shown;
+        } else if info.shown && info.art_path.is_none() && story.as_ref().is_some_and(|s| s.plain_blank_point(info.frame)) {
+            empty = true;
+        } else {
+            return false;
+        }
+    }
+    words && empty
+}
+
+/// Reading several objects as one is fine, but a missing sign, a decimal point or
+/// a second copy is not. The usual word check ignores those distinctions.
+pub(super) fn same_page_characters(infos: &[SlotInfo], made: &[Option<Made>], shown: &[Vec<Arc<Node>>]) -> bool {
+    fn characters(n: &Node) -> impl Iterator<Item = char> + '_ {
+        let runs = match &n.kind {
+            NodeKind::Text(t) => t.runs.as_slice(),
+            _ => &[],
+        };
+        runs.iter().flat_map(|r| r.text.chars())
+    }
+    let native = infos.iter().zip(made).filter(|(i, _)| i.shown).filter_map(|(_, m)| m.as_ref()).flat_map(|(n, _)| characters(n));
+    native.eq(shown.iter().flatten().flat_map(|n| characters(n)))
 }
 
 /// Actual flowed glyph regions of visible threaded paths, by their story and frame.
@@ -762,6 +867,14 @@ fn compare_page_type(
     compare_page_type_measured(content, boxes, shown, count, &mut std::collections::HashMap::new())
 }
 
+/// The box a piece of the page's type is matched by: its type's, without its strokes. The visual box
+/// allows for mitered corners as long as the miter limit, so round a wide stroke it can be more than
+/// twice as large as the type, and the text object with that type held less than half of it. Type whose
+/// box has no area keeps its visual box.
+fn piece_box(n: &Node) -> Option<Rect> {
+    n.geometric_bounds().filter(|r| !r.is_zero_area()).or_else(|| n.visual_bounds())
+}
+
 fn compare_page_type_measured(
     content: &mut [Content],
     boxes: &mut Vec<Option<[Rect; 2]>>,
@@ -777,7 +890,7 @@ fn compare_page_type_measured(
             (
                 o.iter()
                     .enumerate()
-                    .filter_map(|(piece, n)| if matches!(n.kind, NodeKind::Text(_)) { n.visual_bounds().map(|r| (piece, r)) } else { None })
+                    .filter_map(|(piece, n)| if matches!(n.kind, NodeKind::Text(_)) { piece_box(n).map(|r| (piece, r)) } else { None })
                     .collect(),
                 if count.is_some() { placed_words(o) } else { vec![] },
                 false,
@@ -2620,6 +2733,29 @@ fn fill_hidden(infos: &[SlotInfo], stories: &[Option<Arc<Story>>], content: &mut
 mod tests {
     use super::*;
 
+    /// An own path that starts at the frame's start anchor is not one redrawn from elsewhere, even
+    /// when the frame's first segments are too short to be compared: the start is the paths' own
+    /// first anchor, not the first one left after those segments. The same path reversed from
+    /// another anchor is.
+    #[test]
+    fn an_own_path_from_the_frames_start_anchor_is_not_redrawn_after_short_first_segments() {
+        let polygon = |points: &[(f64, f64)]| {
+            let mut bp = kurbo::BezPath::new();
+            for (i, (x, y)) in points.iter().enumerate() {
+                let p = Point::new(*x, *y);
+                if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+            }
+            bp.close_path();
+            craft_geom::PathData::from_bezpath(&bp)
+        };
+        let frame = polygon(&[(0.0, 0.0), (0.04, 0.0), (0.08, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)]);
+        let reversed_from_start = polygon(&[(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (0.08, 0.0), (0.04, 0.0)]);
+        assert!(!redrawn_from_elsewhere(&frame, &frame.clone()));
+        assert!(!redrawn_from_elsewhere(&frame, &reversed_from_start));
+        let reversed_from_corner = polygon(&[(100.0, 100.0), (100.0, 0.0), (0.08, 0.0), (0.04, 0.0), (0.0, 0.0), (0.0, 100.0)]);
+        assert!(redrawn_from_elsewhere(&frame, &reversed_from_corner));
+    }
+
     fn made_only(
         infos: &[SlotInfo],
         stories: &[Option<Arc<Story>>],
@@ -2669,6 +2805,26 @@ mod tests {
         let mut few = WordChecks(one_word_everywhere);
         assert_eq!(has_made_words(&present, &content, &[], &spelled, &mut few, None), Some(true));
         assert!(one_word_everywhere - few.0 < one_word_everywhere / 2, "{} searches", one_word_everywhere - few.0);
+    }
+
+    /// The page's type is matched by its own box, not by how far the mitered corners of its stroke
+    /// could reach: the text object with that type holds it, and one beside it still doesn't.
+    #[test]
+    fn a_wide_mitered_stroke_doesnt_keep_the_page_s_type_from_its_text_object() {
+        use vectorcraft_color::{Color, Paint};
+        let left_out = |made_at: Point| {
+            let style = CharStyle { font_family: "Source Sans 3".into(), font_style: "Regular".into(), size: 60.0, ..CharStyle::default() };
+            let mut page = Node::new(NodeId(2), NodeKind::Text(Box::new(TextObject::point(Point::new(100.0, 100.0), "TOP", style.clone()))));
+            page.appearance = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 10.0).into();
+            let (own, reach) = (page.geometric_bounds().unwrap(), page.visual_bounds().unwrap());
+            assert!(own.area() < 0.25 * reach.area(), "the stroke's corners could reach far past the type: {own:?} {reach:?}");
+            let made = Node::new(NodeId(1), NodeKind::Text(Box::new(TextObject::point(made_at, "TOP", style))));
+            let mut warn = vec![];
+            let _ = made_only(&[slot_info(Some(0), 0)], &[None], vec![Some((Box::new(made), None))], [&[vec![Arc::new(page)]], &[]], &mut warn);
+            warn.iter().any(|w| w == PAGE_TYPE_LEFT_OUT)
+        };
+        assert!(!left_out(Point::new(100.0, 100.0)));
+        assert!(left_out(Point::new(300.0, 100.0)));
     }
 
     /// Made type on a path holds the page's type where its glyphs draw and along its path, not in

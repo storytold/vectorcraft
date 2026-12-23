@@ -596,17 +596,25 @@ pub(crate) fn transform_anchors(
         whole.iter().any(|id| ancestors.contains(id)).then(|| (by(), sc))
     };
     let mesh_effect = super::globaledit::MeshEffect::Transform(&transform_mesh);
+    let extent_check = super::object::RepeaterExtentCheck::default();
     let edit = |doc: &mut Document, live: &mut Selection| {
+        let before_extent = sc.repeater_extent.then(|| Document::clone(doc));
         let mut snapped = false;
         for (by, part) in &parts {
             let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames };
             snapped |= transform_selected_in_frame(doc, part, live, &BTreeSet::new(), motion, sc, interpolate)?;
         }
+        if let Some(before) = before_extent {
+            let mut extent_targets = super::edit::outermost(&before, sel.objects.clone());
+            extent_targets.retain(|id| !sel.anchors.contains_key(id));
+            extent_check.record(before, extent_targets);
+        }
         let guides = if is_translation { vec![] } else { doc.transform_ruler_guides(live, xf, angled) };
         Ok((guides, snapped))
     };
     let held = if drawn { sel.objects.clone() } else { vec![] };
-    let ((guides, snapped), refreshed) = holding(s, held, |s| s.edit_reporting_snap(label, mesh_effect, edit))?;
+    let ((guides, snapped), refreshed) =
+        holding(s, held, |s| s.edit_reporting_snap_validated(label, mesh_effect, edit, |stage| extent_check.validate(stage, label)))?;
     Ok((guides, snapped || refreshed))
 }
 
@@ -628,6 +636,20 @@ pub(super) fn transform_selected(
 ) -> Result<bool> {
     let motion = SelectionTransform { stored: xf, canvas: xf, frames: &HashMap::new() };
     transform_selected_in_frame(doc, sel, live_sel, plain, motion, sc, interpolate)
+}
+
+/// Move the selection `live_sel` of `doc` by `d` on the canvas, as an arrow nudge does without segments
+/// selected: its direct-selected anchors with their handles, and the objects selected whole.
+/// `live_sel` follows the anchors of recut Live Corners.
+pub(super) fn move_drawn(doc: &mut Document, live_sel: &mut Selection, d: Vec2, interpolate: bool) -> Result<()> {
+    let sel = live_sel.clone();
+    let parts = by_offset(doc, &sel, d, |doc, id| stored_offset(doc, id, d));
+    let frames: HashMap<_, _> = drawn_transforms(doc, sel.whole()).into_iter().collect();
+    for (by, part) in &parts {
+        let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
+        transform_selected_in_frame(doc, part, live_sel, &BTreeSet::new(), motion, Scaling::default(), interpolate)?;
+    }
+    Ok(())
 }
 
 struct SelectionTransform<'a> {
@@ -2179,11 +2201,12 @@ fn average(s: &mut Session, p: &Value) -> Result<Value> {
         anchor_targets(s)?
     };
     let paths = placed_anchors(&st.doc, &t);
-    let pts: Vec<Point> = paths.iter().flat_map(|path| path.points.iter().map(|(_, q)| *q)).collect();
-    if pts.is_empty() {
+    let points = || paths.iter().flat_map(|path| path.points.iter().map(|(_, q)| *q));
+    let Some(first) = points().next() else {
         return ok();
-    }
-    let c = Point::new(pts.iter().map(|p| p.x).sum::<f64>() / pts.len() as f64, pts.iter().map(|p| p.y).sum::<f64>() / pts.len() as f64);
+    };
+    let count = paths.iter().map(|path| path.points.len()).sum::<usize>() as f64;
+    let c = Point::new(points().map(|p| p.x).sum::<f64>() / count, points().map(|p| p.y).sum::<f64>() / count);
     let axis = str_param(p, "axis").unwrap_or("both");
     let offset = |q: Point| match axis {
         "horizontal" => Vec2::new(0.0, c.y - q.y),
@@ -2192,9 +2215,8 @@ fn average(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Anchors that already agree along the axis change nothing. They are compared with each other,
     // since the sum that gives the average can round away from a shared coordinate.
-    let first = pts[0];
-    let same_x = pts.iter().all(|q| (q.x - first.x).abs() <= 1e-9);
-    let same_y = pts.iter().all(|q| (q.y - first.y).abs() <= 1e-9);
+    let same_x = points().all(|q| (q.x - first.x).abs() <= 1e-9);
+    let same_y = points().all(|q| (q.y - first.y).abs() <= 1e-9);
     let agree = match axis {
         "horizontal" => same_y,
         "vertical" => same_x,

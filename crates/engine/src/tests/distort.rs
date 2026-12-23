@@ -448,6 +448,29 @@ fn puppet_warp_satisfies_pins_and_keeps_area() {
     assert!(s.execute("object.puppetWarp", &json!({"id": a.0, "pins": [[1, 1]], "moved": []})).is_err());
 }
 
+/// Puppet Warp warps an object listed twice in `ids` as far as one listed once. With `rest`, the
+/// second warp starts from the rest shape the pins of the first one keep.
+#[test]
+fn puppet_warp_warps_an_object_listed_twice_once() {
+    let mut s = session();
+    let a = rect(&mut s, 100.0, 100.0, 300.0, 100.0);
+    let mut warp = |ids: &[u64], rest: bool, undo: bool| {
+        let pins = json!([[120, 150], [250, 150], [380, 150]]);
+        let params = json!({"ids": ids, "rest": rest, "pins": pins, "moved": [[120, 150], [250, 150], [370, 90]]});
+        let r = s.execute("object.puppetWarp", &params).unwrap();
+        assert_eq!(r["ids"], json!([a.0]));
+        let warped = path(&s, a);
+        if undo {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        warped
+    };
+    let once = warp(&[a.0], false, true);
+    assert_eq!(warp(&[a.0, a.0], false, true), once);
+    let from_rest = warp(&[a.0], true, false);
+    assert_eq!(warp(&[a.0, a.0], true, false), from_rest, "warps from the rest shape do not add up");
+}
+
 /// Puppet Warp and Puppet Warp Pins refuse an `expand` given as text or as another value that is not
 /// a number, and Puppet Warp refuses an angle that is not a number or null, such as "90": the art and
 /// the undo history stay as they were; so does a null `expand`.

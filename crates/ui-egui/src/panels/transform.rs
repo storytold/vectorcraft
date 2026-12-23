@@ -186,6 +186,8 @@ pub struct PanelReference {
     /// none of the box's nine points, as on a sheared instance, or on one turned by an angle that is
     /// not a multiple of 90° in the box square to the page).
     shift: Vec2,
+    /// Whether the page reference is a projected symbol registration point.
+    projected: bool,
 }
 
 impl PanelReference {
@@ -195,9 +197,9 @@ impl PanelReference {
     }
 
     /// The `origin` of `object.setBounds` that keeps [`Self::point`] in place while the selection is sized; `None`
-    /// when the point is the box's own reference point, which `object.setBounds` keeps.
+    /// when the point is the box's own unprojected reference point, which `object.setBounds` keeps.
     fn kept_origin(&self) -> Option<serde_json::Value> {
-        (self.shift != Vec2::ZERO).then(|| self.origin())
+        (self.shift != Vec2::ZERO || self.projected).then(|| self.origin())
     }
 
     /// The `origin` param of the rotations, shears and reflections: [`Self::point`].
@@ -214,15 +216,15 @@ impl PanelReference {
 /// the box square to the page ([`VectorcraftApp::selection_page_box`]); the rotations, shears and flips go
 /// by the bounding box, which turns with the art, so a selection turned and turned back is where it was.
 pub fn panel_reference(app: &VectorcraftApp, bx: &OrientedBox) -> PanelReference {
-    let Some(q) = symbol_registration(app) else {
+    let Some((q, projected)) = symbol_registration(app) else {
         let index = app.ui.transform_panel.reference_point;
-        return PanelReference { index, point: bx.reference_point(index), shift: Vec2::ZERO };
+        return PanelReference { index, point: bx.reference_point(index), shift: Vec2::ZERO, projected: false };
     };
     // The nearest of the box's nine points, measured in the box's own frame.
     let (local, r) = (bx.to_local(q), bx.rect);
     let third = |v: f64, start: f64, len: f64| if len > 1e-9 { ((v - start) / len * 2.0).round().clamp(0.0, 2.0) as usize } else { 1 };
     let index = third(local.y, r.y0, r.height()) * 3 + third(local.x, r.x0, r.width());
-    PanelReference { index, point: q, shift: q - bx.reference_point(index) }
+    PanelReference { index, point: q, shift: q - bx.reference_point(index), projected }
 }
 
 /// The page point the selection's reference is at, as the `origin` param of scaling, rotations, shears and
@@ -241,19 +243,16 @@ fn gesture_origin(app: &mut VectorcraftApp) -> Value {
 }
 
 /// Where the registration point of the one selected symbol instance is on the page, while Use
-/// Registration Point for Symbol is on: the point of the symbol's art box on the 9-point grid,
-/// placed by the instance's transform.
-fn symbol_registration(app: &VectorcraftApp) -> Option<Point> {
+/// Registration Point for Symbol is on ([`vectorcraft_doc::Document::instance_registration_point`]).
+fn symbol_registration(app: &VectorcraftApp) -> Option<(Point, bool)> {
     if !app.session.prefs.use_registration_point_for_symbol {
         return None;
     }
     let st = app.session.active()?;
     let [id] = st.selection.objects.as_slice() else { return None };
     let shown = drawn_object(&st.doc, *id)?;
-    let NodeKind::SymbolInstance { symbol, xf } = &shown.kind else { return None };
-    let own = Node::new(*id, NodeKind::SymbolInstance { symbol: symbol.clone(), xf: craft_geom::Affine::IDENTITY });
-    let art = own.geometric_bounds_with(&st.doc.symbol_boxes())?;
-    Some(*xf * craft_geom::reference_point(art, usize::from(st.doc.symbol_registration(symbol).0)))
+    let (flat, projected) = st.doc.instance_registration_points(&shown, &st.doc.symbol_boxes())?;
+    Some((projected.unwrap_or(flat), projected.is_some() && st.selection.anchors.is_empty()))
 }
 
 /// The Transform panel menu's choices for what the panel transforms: the value of the
@@ -342,8 +341,8 @@ fn live_artboard(app: &mut VectorcraftApp, index: usize, refi: usize, xywh: [Opt
     if !app.session.in_interaction() {
         app.ui.transform_panel.gesture_boards = app.session.active().map(|d| d.doc.artboards.iter().map(|a| a.rect).collect()).unwrap_or_default();
     }
-    let rects = app.ui.transform_panel.gesture_boards.clone();
-    if let Some(p) = artboard_props(app, index, refi, xywh, link, &rects) {
+    let rects = &app.ui.transform_panel.gesture_boards;
+    if let Some(p) = artboard_props(app, index, refi, xywh, link, rects) {
         const CMD: &str = "artboard.setProps";
         let label = vectorcraft_engine::find_command(CMD).map_or(CMD, |spec| spec.label);
         super::live_run(app, label, CMD, p, live);
@@ -417,10 +416,10 @@ fn document_target(app: &VectorcraftApp) -> Option<(u64, u64, u64, u64)> {
     app.session.active().map(|st| (st.uid, st.reverts, st.history_restores, st.rollbacks))
 }
 
-/// The target of X, Y, W and H includes the document, selected objects, anchors, ruler guides,
-/// the selected symbol part or Objects on Path member, and selected type paths.
+/// The target of X, Y, W and H, and of the Path Length panel's field, includes the document, selected objects,
+/// anchors, segments, ruler guides, the selected symbol part or Objects on Path member, and selected type paths.
 /// The cache uses the active document's ID and revision.
-fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
+pub(super) fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
     let Some(st) = app.session.active() else { return IdSalt::new(None::<()>) };
     let key = (st.uid, st.revision);
     if let Some((k, target)) = app.ui.transform_panel.selection_edit_target
@@ -434,6 +433,7 @@ fn selection_target(app: &mut VectorcraftApp) -> IdSalt {
         document,
         selection.objects.as_slice(),
         &selection.anchors,
+        &selection.segments,
         selection.guides.as_slice(),
         &selection.symbol_part,
         selection.on_path_member,
@@ -1002,12 +1002,21 @@ fn option_check(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, key:
 /// or a compound path). `None` with nothing selected.
 fn pixel_aligned_state(app: &VectorcraftApp) -> Option<PixelAligned> {
     let st = app.session.active()?;
-    let nodes: Vec<&Node> = st.selection.objects.iter().filter_map(|id| st.doc.node(*id)).collect();
-    let first = nodes.first()?.extras().pixel_aligned;
-    let value = nodes.iter().all(|n| n.extras().pixel_aligned == first).then_some(first);
+    let mut nodes = st.selection.objects.iter().filter_map(|id| st.doc.node(*id));
+    let first = nodes.next()?;
+    let first_value = first.extras().pixel_aligned;
     let in_compound = |n: &Node| st.doc.parent_of(n.id).and_then(|p| st.doc.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-    let alignable = nodes.iter().all(|n| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && !in_compound(n));
-    Some((value, alignable))
+    let is_alignable = |n: &Node| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && !in_compound(n);
+    let mut same = true;
+    let mut alignable = is_alignable(first);
+    for node in nodes {
+        same = same && node.extras().pixel_aligned == first_value;
+        alignable = alignable && is_alignable(node);
+        if !same && !alignable {
+            break;
+        }
+    }
+    Some((same.then_some(first_value), alignable))
 }
 
 /// [`pixel_aligned_state`], measured once per (document uid, revision)

@@ -313,14 +313,16 @@ impl ProfileOwnerState {
 
 /// Runtime ownership of the carried profiles a document version or clipboard needs.
 /// Each clone has its own handles, and adopts newly available data before making a snapshot.
+/// Boxed, as every document holds one and few carry a profile: documents opened within each other
+/// each have theirs on the stack.
 #[derive(Default)]
-pub struct ProfileOwners(Mutex<ProfileOwnerState>);
+pub struct ProfileOwners(Box<Mutex<ProfileOwnerState>>);
 
 impl Clone for ProfileOwners {
     fn clone(&self) -> Self {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh();
-        Self(Mutex::new(ProfileOwnerState { names: state.names.clone(), owners: state.owners.clone() }))
+        Self(Box::new(Mutex::new(ProfileOwnerState { names: state.names.clone(), owners: state.owners.clone() })))
     }
 }
 
@@ -342,8 +344,12 @@ impl Extend<DocumentProfile> for ProfileOwners {
     fn extend<T: IntoIterator<Item = DocumentProfile>>(&mut self, profiles: T) {
         let state = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
         for profile in profiles {
-            state.names.push(profile.0.name.clone());
-            state.owners.push(profile);
+            if !state.names.contains(&profile.0.name) {
+                state.names.push(profile.0.name.clone());
+            }
+            if !state.owners.iter().any(|o| o.0.name == profile.0.name) {
+                state.owners.push(profile);
+            }
         }
     }
 }
@@ -888,9 +894,58 @@ impl Cms {
         matches!(self.rgb, RgbSpace::Srgb)
     }
 
-    /// Whether these RGB numbers already use the ICC profile held by this context.
+    /// Whether RGB numbers in `profile` already use the ICC profile held by this context. A built-in
+    /// space also matches the file [`icc_bytes`] writes for it, whose name and copyright tags the
+    /// profile held here doesn't have.
     pub fn uses_rgb_icc(&self, profile: &IccProfile) -> bool {
-        matches!(&self.rgb, RgbSpace::Icc(own) if own.identity() == profile.identity())
+        matches!(&self.rgb, RgbSpace::Icc(own) if own.identity() == profile.identity() || profile.is_file_of_builtin(&own.name))
+    }
+
+    /// Convert tagged device values to the destination RGB space with its conversion options. RGB
+    /// numbers already in that space stay as they are.
+    pub fn tagged_to_rgb(&self, source: &IccProfile, values: &[f32]) -> Option<[f32; 3]> {
+        if self.uses_rgb_icc(source) || (self.rgb_is_srgb() && source.is_file_of_builtin(SRGB)) {
+            return values.try_into().ok();
+        }
+        let destination = match &self.rgb {
+            RgbSpace::Srgb => builtin_rgb_cache(SRGB)?,
+            RgbSpace::Icc(profile) => Arc::clone(profile),
+        };
+        source.to_rgb_of(&destination, values, self.settings.intent, self.settings.bpc)
+    }
+
+    /// Convert inks from a carried CMYK profile into this context's CMYK space with its conversion
+    /// options. Inks already in that space stay as they are. `None` when the profile has no
+    /// transform for the rendering intent.
+    pub fn tagged_cmyk(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Option<Color> {
+        let matches_destination = match &self.cmyk {
+            CmykSpace::Icc(own) => Arc::ptr_eq(own, profile) || own.identity() == profile.identity(),
+            CmykSpace::Device | CmykSpace::Generic(_) => profile.is_builtin_cmyk(&self.settings.cmyk),
+        };
+        if matches_destination {
+            let [c, m, y, k] = values;
+            return Some(Color::cmyk(c, m, y, k));
+        }
+        let (intent, bpc) = (self.settings.intent, self.settings.bpc);
+        let inks = values.map(|v| v.clamp(0.0, 1.0));
+        // A built-in press separates the profile's own Lab, so inks outside sRGB keep their color.
+        let [c, m, y, k] = match &self.cmyk {
+            CmykSpace::Generic(press) => {
+                profile.to_d50_lab(&inks, intent, bpc).map(|(lab, bpc_skipped)| press.from_lab(lab, intent, bpc && !bpc_skipped))
+            }
+            // A profile without an inverse has no measurable black: it converts uncompensated.
+            CmykSpace::Device => builtin_rgb_cache(SRGB)
+                .and_then(|srgb| profile.to_rgb_of(&srgb, &inks, intent, bpc).or_else(|| profile.to_rgb_of(&srgb, &inks, intent, false)))
+                .map(naive_rgb_to_cmyk),
+            CmykSpace::Icc(dest) => profile.to_cmyk_of(dest, &inks, intent, bpc),
+        }?;
+        Some(Color::cmyk(c, m, y, k))
+    }
+
+    /// Convert untagged sRGB values to the destination RGB space as the same values tagged sRGB
+    /// convert ([`Self::tagged_to_rgb`]).
+    pub fn assumed_srgb_to_rgb(&self, srgb: [f32; 3]) -> Option<[f32; 3]> {
+        self.tagged_to_rgb(builtin_rgb_cache(SRGB)?.as_ref(), &srgb)
     }
 
     /// Pin a named proof device once for a table or render operation, including a failed

@@ -160,11 +160,14 @@ pub struct RenderOptions {
     /// in bands, except while interacting or dragging. Each row of the output raster must read at
     /// most 8.4 million image pixels. Up to 32 bands draw at most 128 million pixels in total,
     /// with each band at most 32,768 pixels on a side. Each drawing of the export has its own symbol
-    /// and image-stack allowances, as does each pattern tile. When this is off, past a limit, or
-    /// when a band meets an incomplete opacity mask or is denied work, the image uses the drawing's
-    /// resolution and the allowances it had before its bands. A completed banded image charges the
-    /// drawing for one draw. Repeated and discarded bands can spend one extra allowance of each
-    /// kind per drawing or tile. Once either is spent, later large images use that drawing's resolution.
+    /// and image-stack allowances, as does each pattern tile. The bands of a drawing or ink plane
+    /// share an allowance of 256 million pixels, those in its pattern tiles included. Both ink passes
+    /// of a transparent Bitmap are charged to it, each starting with the same pixels left, so the last
+    /// such Bitmap can go past it. When this is off, past a limit, or when a band meets an incomplete
+    /// opacity mask or is denied work, the image uses the drawing's resolution and the allowances
+    /// it had before its bands. A completed banded image charges the drawing for one draw. Repeated
+    /// and discarded bands can spend one extra allowance of each kind per drawing or tile. Once
+    /// either is spent, later large images use that drawing's resolution.
     /// Skipped or discarded eligible bands increment [`crate::rasterize_band_fallbacks`] so the
     /// export can warn when the image uses the drawing's resolution.
     /// A larger Rasterize inside one drawn in bands is made from the art drawn at the band's resolution.

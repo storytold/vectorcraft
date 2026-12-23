@@ -22,6 +22,15 @@ pub(super) fn clear_contour(g: &vectorcraft_color::GradientPaint, opacity: f32) 
     opacity <= 0.0 || g.has_only_transparent_stops()
 }
 
+/// Whether pattern `def`, placed by `at` and drawn under `depth` other patterns, is written as a
+/// PDF tiling pattern. One nested deeper than [`MAX_PATTERN_DEPTH`], with a period or placement
+/// beyond [`super::exporter::MAX_COORD`], or with a placement that flattens the tiles, is written
+/// as its tile instances.
+pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine, depth: u32) -> bool {
+    let (pw, ph) = def.period();
+    depth < MAX_PATTERN_DEPTH && in_range(&[pw, ph]) && in_range(&at.as_coeffs()) && at.determinant().abs() > 1e-12
+}
+
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
 fn average_color(g: &vectorcraft_color::Gradient) -> Color {
     let n = g.stops.len().max(1) as f32;
@@ -464,15 +473,14 @@ impl Exporter<'_> {
     /// pattern (ISO 32000-1, 8.7.3.1): one period of the tiling ([`vectorcraft_doc::PatternDef::period`],
     /// what the canvas repeats too) with every tile instance reaching into it, in paint order, so
     /// brick and hex tilings and overlapping tiles repeat as they are; clipped to the period when
-    /// art reaches out of it. `None` for a pattern nested deeper than [`MAX_PATTERN_DEPTH`], a period
-    /// or placement beyond [`MAX_COORD`] or a placement that flattens the tiles.
+    /// art reaches out of it. `None` for a missing pattern, or where [`writes_tiling`] is false.
     pub(super) fn tiling(&mut self, s: &mut Surface, name: &str, at: Affine) -> Option<krilla::paint::Paint> {
         let doc = self.doc;
         let def = doc.pattern(name)?;
-        let (pw, ph) = def.period();
-        if self.pattern_depth >= MAX_PATTERN_DEPTH || !in_range(&[pw, ph]) || !in_range(&at.as_coeffs()) || at.determinant().abs() <= 1e-12 {
+        if !writes_tiling(def, at, self.pattern_depth) {
             return None;
         }
+        let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
         let tiles = def.instances_in(Affine::IDENTITY, cell);
         let mut sb = s.stream_builder();
@@ -485,11 +493,13 @@ impl Exporter<'_> {
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
         let mounted_origin = std::mem::replace(&mut self.mounted_origin, craft_geom::Vec2::ZERO);
+        let tagging = std::mem::take(&mut self.tagging);
         self.pattern_depth += 1;
         for t in &tiles {
             self.node(&mut cs, t, cell, true);
         }
         self.pattern_depth -= 1;
+        self.tagging = tagging;
         self.mounted_origin = mounted_origin;
         self.knockout = knockout;
         if clip.is_some() {
@@ -696,6 +706,7 @@ impl Exporter<'_> {
 
     /// Draw a contour in its path's space, using the first stop when the image cannot be written.
     /// In an opacity mask, a failed image makes the mask art incomplete.
+    #[inline(never)]
     pub(super) fn contour_image(
         &mut self,
         s: &mut Surface,

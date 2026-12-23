@@ -189,6 +189,8 @@ pub(super) enum Kind {
     Compound,
     Clip,
     Mask,
+    /// The art that stands for text that was never updated ([`super::legacy_object`]).
+    LegacyText,
     Obj(Box<Obj>),
 }
 
@@ -200,6 +202,10 @@ pub(super) struct Frame {
     pub(super) hidden: bool,
     /// [`Reader::after_object`] when it opened.
     pub(super) after: bool,
+    /// [`Reader::legacy_apart`] when it opened.
+    pub(super) legacy_apart: Option<(NodeId, bool)>,
+    /// [`Reader::legacy_clip`] when it opened.
+    pub(super) legacy_clip: Option<NodeId>,
     /// [`Reader::mesh_ended`] when it opened.
     pub(super) mesh_ended: bool,
     /// The state when it opened (a container's lock and visibility; a dictionary's state to go
@@ -279,6 +285,8 @@ pub(super) struct BrushArtColors {
     /// Its colors set in each model.
     pub(super) cmyk: usize,
     pub(super) rgb: usize,
+    /// It lost inks that its colors mix ([`super::Structure::mixed_inks`]).
+    pub(super) mixed_inks: bool,
 }
 
 impl BrushArtColors {
@@ -361,6 +369,19 @@ pub(super) struct PlacedTail {
     pub(super) fresh: bool,
     /// The frames open when it was read: its dictionary closes at the same depth.
     pub(super) depth: usize,
+}
+
+/// Type whose art style wasn't taken as its appearance and whose drawn look was copies of the type,
+/// which are gone. The importer notes it ([`TYPE_STYLE_UNREAD`]) when the type comes in, unless
+/// type in `beside` does too.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeLeftPlain {
+    /// The type's text slot.
+    pub slot: NodeId,
+    /// The text slots its look showed beside a single copy: with one of them filled, that copy was
+    /// the characters themselves, not the style's drawing. Empty when the look had several copies,
+    /// which are noted whatever is beside them, and past the reader's budget for these lists.
+    pub beside: Vec<NodeId>,
 }
 
 /// A placed file the dictionary after it says is a page of a PDF or `.ai` file. Its linked image
@@ -468,6 +489,10 @@ pub const VERSIONED_UNENDED: &str = "versioned content that doesn't end was read
 /// The note for a style list (`%AI9_BeginArtStyleList`) that lists something but yields no graphic
 /// style: the art styles it names are missing or can't be read, so the default graphic styles stay.
 pub const STYLES_UNREAD: &str = "the graphic styles its style list names couldn't be read: the default graphic styles stay in their place";
+
+/// The note for type whose art style isn't taken as its appearance when its drawn look is copies of
+/// the type, which the import doesn't keep: the type comes in with its characters' own paint alone.
+pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be kept came in with only its characters' own fill and stroke: its other fills, strokes and effects were left out";
 
 /// The note for a `/ForeignObject` (non-native art, the content of a placed PDF, which the editor
 /// shows but doesn't edit) whose PDF can't be read.
