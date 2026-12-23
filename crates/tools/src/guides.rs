@@ -50,11 +50,13 @@ impl HandleHover {
 
 mod bitangent;
 pub(crate) mod level;
+mod moved;
 mod snap;
 mod targets;
 pub(crate) mod ticks;
 
 pub(crate) use bitangent::TangentLine;
+pub(crate) use moved::{MovedArt, Search};
 pub use snap::{
     DEFAULT_CONSTRUCTION_ANGLES, DrawSnap, HandleSnap, Leave, PointSnap, construction_angles, distance_guides, snap_draw, snap_pick, square,
 };

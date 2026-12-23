@@ -1020,6 +1020,412 @@ fn a_move_grabbed_by_an_anchor_lands_it_where_a_path_crosses_a_ruler_guide() {
     assert_eq!(label.as_deref(), Some("path"));
 }
 
+/// The object `id` of `d` pressed inside at `press` and dragged by `by` with `mods`, Smart Guides ›
+/// Snap Moved Objects by Nearest Point on (`nearest`) or off: how far it (or with Alt its copy) goes,
+/// and the label shown.
+fn moved_from_inside(
+    d: &vectorcraft_doc::Document,
+    id: NodeId,
+    press: (f64, f64),
+    by: (f64, f64),
+    mods: Mods,
+    nearest: bool,
+) -> (Vec2, Option<String>) {
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let c = ToolContext { snap_moved_nearest: nearest, ..cx(d, &s, &p) };
+    moved_with(&c, &c, press, by, mods)
+}
+
+/// A press at `press` with `down`'s settings and a drag by `by` with `drag`'s: the move, and the label
+/// shown.
+fn moved_with(down: &ToolContext, drag: &ToolContext, press: (f64, f64), by: (f64, f64), mods: Mods) -> (Vec2, Option<String>) {
+    let mut t = SelectionTool::default();
+    t.pointer(down, &ev(PointerKind::Down, press.0, press.1));
+    dragged_with(&mut t, drag, press, by, mods)
+}
+
+/// A drag of `t`, pressed at `press`, to `by` from there with `drag`'s settings: the move, and the
+/// label shown.
+fn dragged_with(t: &mut SelectionTool, drag: &ToolContext, press: (f64, f64), by: (f64, f64), mods: Mods) -> (Vec2, Option<String>) {
+    let a = t.pointer(drag, &ev(PointerKind::Drag, press.0 + by.0, press.1 + by.1).with_mods(mods));
+    let Some(Action::Preview(_, v)) = a.iter().find(|a| matches!(a, Action::Preview(..))) else { panic!("{a:?}") };
+    let label = t.overlays(drag).iter().find_map(|o| match o {
+        Overlay::Label { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    (Vec2::new(v["matrix"][4].as_f64().unwrap(), v["matrix"][5].as_f64().unwrap()), label)
+}
+
+/// The ends of a straight path.
+type Ends = ((f64, f64), (f64, f64));
+
+/// `d` with open paths along `lines` added, and an artboard whose edges and center are out of reach.
+fn with_lines(mut d: vectorcraft_doc::Document, lines: &[Ends]) -> vectorcraft_doc::Document {
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 1100.0, 1100.0);
+    let l = d.layers[0].id;
+    for &(a, b) in lines {
+        let n = d.alloc_id();
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::from(a), Point::from(b)], false));
+        d.insert(Some(l), 1, vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    }
+    d
+}
+
+/// Snap Moved Objects by Nearest Point: a triangle dragged from inside it lands its nearest anchor on
+/// another path's end, and with no anchor in reach its nearest edge on that end, square to the edge.
+/// With the option off, or beyond Snapping Tolerance, neither happens.
+#[test]
+fn a_move_from_inside_lands_the_nearest_anchor_or_edge_on_an_anchor() {
+    let (d, id) = doc_with_tilted_triangle();
+    let d = with_lines(d, &[((300.0, 400.0), (400.0, 450.0))]);
+    let none = Mods::default();
+    let moved = |by: (f64, f64), nearest: bool| moved_from_inside(&d, id, (140.0, 140.0), by, none, nearest);
+    // The anchor (200, 130), which is not at a corner of the bounds, comes to (298, 399).
+    let (m, label) = moved((98.0, 269.0), true);
+    assert!(moved_by(m, (100.0, 270.0)), "{m:?}");
+    assert_eq!(label.as_deref(), Some("anchor"));
+    let (m, _) = moved((98.0, 269.0), false);
+    assert!(moved_by(m, (100.0, 269.0)), "{m:?}: with the option off only the right side lines up with it");
+    // At (295, 397) it is 5.8 pt from the end of the path.
+    let (m, label) = moved((95.0, 267.0), true);
+    assert!(moved_by(m, (95.0, 267.0)), "{m:?}: out of reach");
+    assert_eq!(label, None);
+    // The middle of the edge from (200, 130) to (140, 200) comes to (299, 399), 1.4 pt from the end
+    // along the edge's normal (70, 60).
+    let (m, label) = moved((129.0, 234.0), true);
+    let way = Vec2::new(70.0, 60.0) * (130.0 / 8500.0);
+    assert!(moved_by(m, (129.0 + way.x, 234.0 + way.y)), "{m:?}");
+    assert_eq!(label.as_deref(), Some("anchor"));
+    let (m, _) = moved((129.0, 234.0), false);
+    assert!(moved_by(m, (129.0, 234.0)), "{m:?}: with the option off");
+}
+
+/// Snap Moved Objects by Nearest Point: a square dragged from inside it lands its nearest corner on a
+/// slanted path, slides along the path until its side lines up with another path, and lands where the
+/// path crosses a ruler guide. A point of the path under the pointer does not pull it.
+#[test]
+fn a_move_from_inside_lands_the_nearest_anchor_on_a_path() {
+    let slope = ((300.0, 400.0), (500.0, 300.0));
+    let (square, id) = doc_with_rect();
+    let none = Mods::default();
+    let press = (130.0, 160.0);
+    // The bottom right corner comes to (440, 328), 2 pt above the slope.
+    let d = with_lines(square.clone(), &[slope]);
+    let (m, label) = moved_from_inside(&d, id, press, (240.0, 128.0), none, true);
+    assert!(moved_by(m, (240.8, 129.6)), "{m:?}");
+    assert_eq!(label.as_deref(), Some("path"));
+    let (m, _) = moved_from_inside(&d, id, press, (240.0, 128.0), none, false);
+    assert!(moved_by(m, (240.0, 128.0)), "{m:?}: with the option off");
+    // The right side at x 443, the corner still on the slope.
+    let beside = with_lines(square.clone(), &[slope, ((443.0, 100.0), (443.0, 150.0))]);
+    let mut guided = d.clone();
+    guided.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 443.0));
+    for (d, text) in [(&beside, "path"), (&guided, "intersect")] {
+        let (m, label) = moved_from_inside(d, id, press, (240.0, 128.0), none, true);
+        assert!(moved_by(m, (243.0, 128.5)), "{m:?} on {text}");
+        assert_eq!(label.as_deref(), Some(text));
+    }
+    // The pointer ends 1 pt above a path that passes 30 pt or more from every corner of the square.
+    let across = with_lines(square, &[((260.0, 290.0), (660.0, 330.0))]);
+    let (m, label) = moved_from_inside(&across, id, (130.0, 159.0), (290.0, 146.0), none, true);
+    assert!(moved_by(m, (290.0, 146.0)), "{m:?}: the pressed point is on no edge");
+    assert_eq!(label, None);
+}
+
+/// Snap Moved Objects by Nearest Point: the slanted edge of a triangle lands on the corner of an image
+/// that is not turned, where no bounds line up.
+#[test]
+fn a_move_from_inside_lands_its_edge_on_the_corner_of_an_upright_image() {
+    let (d, id) = doc_with_tilted_triangle();
+    let mut d = with_lines(d, &[]);
+    let xf = craft_geom::Affine::translate((300.0, 165.0));
+    let image =
+        vectorcraft_doc::ImageObject { key: "k".into(), width: 160, height: 160, xf, link: None, placement: Default::default(), pixels: None };
+    let (l, n) = (d.layers[0].id, d.alloc_id());
+    d.insert(Some(l), 1, vectorcraft_doc::Node::new(n, vectorcraft_doc::NodeKind::Image(Box::new(image)))).unwrap();
+    // The middle (170, 165) of the edge from (200, 130) to (140, 200) comes to 1.5 pt from the corner.
+    let short = Vec2::new(70.0, 60.0).normalize() * 1.5;
+    let by = (130.0 - short.x, -short.y);
+    let (m, label) = moved_from_inside(&d, id, (140.0, 140.0), by, Mods::default(), true);
+    assert!(moved_by(m, (130.0, 0.0)), "{m:?}");
+    assert_eq!(label.as_deref(), Some("corner"));
+    let (m, _) = moved_from_inside(&d, id, (140.0, 140.0), by, Mods::default(), false);
+    assert!(moved_by(m, by), "{m:?} with the option off");
+}
+
+/// Snap Moved Objects by Nearest Point: of the bounds lining up with other art and the art landing on
+/// it, the nearer happens, and the bounds line up when both are as near. With one axis in line, the
+/// art also slides along the other onto other art.
+#[test]
+fn a_move_from_inside_lines_up_or_lands_whichever_is_nearer() {
+    let (square, id) = doc_with_rect();
+    let press = (130.0, 160.0);
+    // The bottom right corner comes to (440, 328), 1.8 pt from the first slope and 2 pt from the
+    // second, whose nearest point is (441.2, 329.6). The other paths lie far off, in line with the
+    // right side or the bottom.
+    let by = (240.0, 128.0);
+    let (slope, two_away) = (((300.0, 400.0), (500.0, 300.0)), ((281.2, 449.6), (521.2, 269.6)));
+    let upright = |x: f64| ((x, 100.0), (x, 150.0));
+    let level = |y: f64| ((700.0, y), (750.0, y));
+    let cases = [
+        (vec![slope, upright(441.0), level(328.5)], (241.0, 128.5), None, "in line on both axes 1.1 pt away"),
+        (vec![slope, upright(441.0)], (241.0, 129.5), Some("path"), "in line 1 pt away, then down onto the slope"),
+        (vec![slope, level(329.0)], (242.0, 129.0), Some("path"), "in line 1 pt away, then right onto the slope"),
+        (vec![slope, upright(443.0)], (243.0, 128.5), Some("path"), "on the slope, then along it into line"),
+        (vec![two_away, upright(442.0), level(328.0)], (242.0, 128.0), None, "in line 2 pt away, as near as the slope"),
+        (vec![two_away, upright(442.5), level(328.0)], (242.5, 128.625), Some("path"), "in line 2.5 pt away: the slope is nearer"),
+    ];
+    for (lines, want, text, what) in cases {
+        let d = with_lines(square.clone(), &lines);
+        let (m, label) = moved_from_inside(&d, id, press, by, Mods::default(), true);
+        assert!(moved_by(m, want), "{m:?}: {what}");
+        assert_eq!(label.as_deref(), text, "{what}");
+    }
+    let mut d = with_lines(square, &[slope]);
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 441.0));
+    let (m, _) = moved_from_inside(&d, id, press, by, Mods::default(), true);
+    assert!(moved_by(m, (241.0, 129.5)), "{m:?}: on a ruler guide 1 pt away, then down onto the slope");
+}
+
+/// Snap Moved Objects by Nearest Point leaves lining up by the center alone, and the guide that shows
+/// it reaches the art where it ends up after it slid onto other art.
+#[test]
+fn a_move_from_inside_still_lines_up_by_its_center() {
+    let (square, id) = doc_with_rect();
+    let press = (130.0, 160.0);
+    // The center comes to (390, 278), 1 pt beside the middle of a level path.
+    let d = with_lines(square.clone(), &[((371.0, 700.0), (411.0, 700.0))]);
+    for nearest in [true, false] {
+        let (m, _) = moved_from_inside(&d, id, press, (240.0, 128.0), Mods::default(), nearest);
+        assert!(moved_by(m, (241.0, 128.0)), "{m:?}, nearest {nearest}");
+    }
+    // The bottom right corner goes 1 pt right into line and 1.5 pt down onto the slope.
+    let d = with_lines(square, &[((300.0, 400.0), (500.0, 300.0)), ((441.0, 100.0), (441.0, 150.0))]);
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let c = cx(&d, &s, &p);
+    let (m, guides) = MoveSnap::new(&c).snap(&c, Point::from(press), Vec2::new(240.0, 128.0), false);
+    assert!(moved_by(m, (241.0, 129.5)), "{m:?}");
+    let ends: Vec<_> = guides.iter().filter_map(|o| if let Overlay::Line { a, b, .. } = o { Some((*a, *b)) } else { None }).collect();
+    let [(a, b)] = ends[..] else { panic!("{ends:?}") };
+    assert!((a.x - b.x).abs() < 1e-9 && (a.y.max(b.y) - (200.0 + m.y)).abs() < 1e-9, "down to the bottom of the art: {a:?} {b:?}");
+}
+
+/// Snap Moved Objects by Nearest Point changes nothing for a selection pressed on an anchor or an
+/// edge: the pressed point lands, and no other point of the art does.
+#[test]
+fn a_move_by_an_anchor_or_an_edge_is_the_same_with_nearest_point() {
+    let (d, id) = doc_with_rect();
+    // 1.8 pt from the bottom right corner when the square goes by (240, 128).
+    let d = with_lines(d, &[((300.0, 400.0), (500.0, 300.0))]);
+    let (s, p) = (Selection::default(), paint());
+    let mut picked = Selection::default();
+    picked.add(id);
+    let moved = |press: (f64, f64), nearest: bool| {
+        let set = |s| ToolContext { snap_moved_nearest: nearest, ..cx(&d, s, &p) };
+        moved_with(&set(&s), &set(&picked), press, (240.0, 128.0), Mods::default())
+    };
+    for nearest in [true, false] {
+        let (m, label) = moved((200.0, 200.0), nearest);
+        assert!(moved_by(m, (240.8, 129.6)), "{m:?}: by the corner, nearest {nearest}");
+        assert_eq!(label.as_deref(), Some("path"));
+        let (m, label) = moved((200.0, 170.0), nearest);
+        assert!(moved_by(m, (240.0, 128.0)), "{m:?}: by the right side, nearest {nearest}");
+        assert_eq!(label, None);
+    }
+}
+
+/// Snap Moved Objects by Nearest Point: a Shift move stops where the bounds line up when that is
+/// nearer than where the art meets other art, and where they meet when that is nearer.
+#[test]
+fn a_shift_move_from_inside_lines_up_or_lands_whichever_is_nearer() {
+    let (triangle, id) = doc_with_tilted_triangle();
+    let shift = Mods { shift: true, ..Mods::default() };
+    // The lowest anchor meets the slope 2 pt on; the right side, at x 298, is in line 1 or 3 pt on.
+    for (x, want, text) in [(299.0, 99.0, None), (301.0, 100.0, Some("path"))] {
+        let d = with_lines(triangle.clone(), &[((190.0, 100.0), (290.0, 300.0)), ((x, 700.0), (x, 750.0))]);
+        let (m, label) = moved_from_inside(&d, id, (140.0, 140.0), (98.0, 0.0), shift, true);
+        assert!(moved_by(m, (want, 0.0)), "{m:?} with a path at {x}");
+        assert_eq!(label.as_deref(), text, "with a path at {x}");
+    }
+    // In line where it is, it stays there, also while the guides that show it are off.
+    let d = with_lines(triangle, &[((190.0, 100.0), (290.0, 300.0)), ((298.0, 700.0), (298.0, 750.0))]);
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    for alignment_guides in [true, false] {
+        let c = ToolContext { alignment_guides, ..cx(&d, &s, &p) };
+        let (m, _) = moved_with(&c, &c, (140.0, 140.0), (98.0, 0.0), shift);
+        assert!(moved_by(m, (98.0, 0.0)), "{m:?}, alignment guides {alignment_guides}");
+    }
+}
+
+/// Snap Moved Objects by Nearest Point: a level Shift move slides on until an anchor of the art meets
+/// a path, or its edge meets an anchor.
+#[test]
+fn a_shift_move_from_inside_slides_until_the_art_meets_other_art() {
+    let shift = Mods { shift: true, ..Mods::default() };
+    let (triangle, id) = doc_with_tilted_triangle();
+    // The lowest anchor (140, 200) meets the first path at (240, 200); the edge from (200, 130) to
+    // (140, 200) meets the end of the second at (300, 165). The lowest anchor meets the end of the
+    // third at (240, 200).
+    for (line, by, want, text) in [
+        (((190.0, 100.0), (290.0, 300.0)), 98.0, 100.0, "path"),
+        (((300.0, 165.0), (400.0, 165.0)), 128.0, 130.0, "anchor"),
+        (((240.0, 200.0), (240.0, 400.0)), 98.5, 100.0, "anchor"),
+    ] {
+        let d = with_lines(triangle.clone(), &[line]);
+        let (m, label) = moved_from_inside(&d, id, (140.0, 140.0), (by, 0.0), shift, true);
+        assert!(moved_by(m, (want, 0.0)), "{m:?} on {text}");
+        assert_eq!(label.as_deref(), Some(text));
+        let (m, _) = moved_from_inside(&d, id, (140.0, 140.0), (by, 0.0), shift, false);
+        assert!(moved_by(m, (by, 0.0)), "{m:?} on {text} with the option off");
+    }
+}
+
+/// Snap Moved Objects by Nearest Point: an Alt copy lands its anchor on an anchor of the original it
+/// leaves behind; a move has no original to land on.
+#[test]
+fn a_copy_from_inside_lands_its_nearest_anchor_on_the_original() {
+    let (d, id) = doc_with_tilted_triangle();
+    let d = with_lines(d, &[]);
+    // The copy's top left anchor comes to (201, 131), beside the original's (200, 130).
+    let (press, by) = ((140.0, 140.0), (101.0, 31.0));
+    let (m, label) = moved_from_inside(&d, id, press, by, Mods { alt: true, ..Mods::default() }, true);
+    assert!(moved_by(m, (100.0, 30.0)), "{m:?}");
+    assert_eq!(label.as_deref(), Some("anchor"));
+    let (m, label) = moved_from_inside(&d, id, press, by, Mods::default(), true);
+    assert!(moved_by(m, by), "{m:?}");
+    assert_eq!(label, None);
+}
+
+/// Snap Moved Objects by Nearest Point gives way to View › Snap to Pixel, which puts the bounds on
+/// whole pixels, does not land on hidden art, and stops when it or Smart Guides is turned off during
+/// a drag.
+#[test]
+fn a_move_from_inside_lands_on_nothing_hidden_or_switched_off() {
+    let (triangle, id) = doc_with_tilted_triangle();
+    let d = with_lines(triangle.clone(), &[((300.4, 400.4), (400.0, 450.0))]);
+    let (mut s, p) = (Selection::default(), paint());
+    s.add(id);
+    let on = ToolContext { snap_moved_nearest: true, ..cx(&d, &s, &p) };
+    let (press, by, none) = ((140.0, 140.0), (299.0 - 170.0, 399.0 - 165.0), Mods::default());
+    // The drag lands with everything on, then goes on with `drag`'s settings.
+    let moved = |drag: &ToolContext| {
+        let mut t = SelectionTool::default();
+        t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+        dragged_with(&mut t, &on, press, by, none);
+        dragged_with(&mut t, drag, press, by, none)
+    };
+    let (m, label) = moved(&on);
+    assert!(!moved_by(m, by), "{m:?}");
+    assert_eq!(label.as_deref(), Some("anchor"));
+    for (drag, what) in [(ToolContext { snap_moved_nearest: false, ..on }, "the option"), (ToolContext { smart_guides: false, ..on }, "Smart Guides")]
+    {
+        let (m, label) = moved(&drag);
+        assert!(moved_by(m, by), "{m:?}: {what} off");
+        assert_eq!(label, None, "{what} off");
+    }
+    let pixels = ToolContext { snap_to_pixel: true, ..on };
+    let (m, label) = moved_with(&pixels, &pixels, press, by, none);
+    assert!(moved_by(m, by), "{m:?}: the bounds are on whole pixels already");
+    assert_eq!(label, None);
+    // A level Shift move whose edge comes to 2 pt from the end of a path.
+    let level = with_lines(triangle, &[((300.0, 165.0), (400.0, 165.0))]);
+    let shift = Mods { shift: true, ..none };
+    let pixels = ToolContext { doc: &level, ..pixels };
+    let (m, label) = moved_with(&pixels, &pixels, press, (128.0, 0.0), shift);
+    assert!(moved_by(m, (128.0, 0.0)), "{m:?}: a Shift move");
+    assert_eq!(label, None);
+
+    let mut hidden = d.clone();
+    let line = hidden.layers[0].children().unwrap()[1].id;
+    hidden.node_mut(line).unwrap().visible = false;
+    let (m, label) = moved_from_inside(&hidden, id, press, by, none, true);
+    assert!(moved_by(m, by), "{m:?}: onto hidden art");
+    assert_eq!(label, None);
+}
+
+/// Snap Moved Objects by Nearest Point: the anchor of a guide object in the moved selection lands on
+/// other art while the guides show, and stops landing once they are hidden during the drag, also with
+/// Shift.
+#[test]
+fn a_guide_hidden_during_a_move_from_inside_stops_landing() {
+    let (square, id) = doc_with_rect();
+    // The guide's end (130, 130), inside the square, comes 1.4 pt and 2 pt from the end of the path,
+    // which is out of reach of the square's corners, edges and center.
+    for (end, by, want, shift) in [((371.0, 259.0), (240.0, 128.0), (241.0, 129.0), false), ((372.0, 130.0), (240.0, 0.0), (242.0, 0.0), true)] {
+        let mut d = with_lines(square.clone(), &[(end, (600.0, 560.0))]);
+        let (l, n) = (d.layers[0].id, d.alloc_id());
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(130.0, 130.0), Point::new(160.0, 145.0)], false));
+        let mut line = vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art());
+        if let NodeKind::Path { guide, .. } = &mut line.kind {
+            *guide = true;
+        }
+        d.insert(Some(l), 1, line).unwrap();
+        let (mut s, p) = (Selection::default(), paint());
+        s.add(id);
+        s.add(n);
+        let on = cx(&d, &s, &p);
+        let (press, mods) = ((130.0, 160.0), Mods { shift, ..Mods::default() });
+        let mut t = SelectionTool::default();
+        t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+        let (m, label) = dragged_with(&mut t, &on, press, by, mods);
+        assert!(moved_by(m, want), "{m:?}: guides shown, shift {shift}");
+        assert_eq!(label.as_deref(), Some("anchor"), "shift {shift}");
+        // The same drag goes on with the guides hidden.
+        let hidden = ToolContext { guides: false, guides_visible: false, ..on };
+        let (m, label) = dragged_with(&mut t, &hidden, press, by, mods);
+        assert!(moved_by(m, by), "{m:?}: guides hidden during the drag, shift {shift}");
+        assert_eq!(label, None, "shift {shift}");
+    }
+}
+
+/// Snap Moved Objects by Nearest Point: Lock Guides during the drag deselects a guide object, which
+/// stays behind, so its anchor stops landing, until the guides are unlocked again. A guide object in a
+/// selected group still moves with the group, so its anchor still lands.
+#[test]
+fn a_guide_locked_during_a_move_from_inside_stops_landing() {
+    let (square, id) = doc_with_rect();
+    for (end, by, want, shift) in [((371.0, 259.0), (240.0, 128.0), (241.0, 129.0), false), ((372.0, 130.0), (240.0, 0.0), (242.0, 0.0), true)] {
+        for grouped in [false, true] {
+            let name = format!("shift {shift}, grouped {grouped}");
+            let mut d = with_lines(square.clone(), &[(end, (600.0, 560.0))]);
+            let (l, n) = (d.layers[0].id, d.alloc_id());
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(130.0, 130.0), Point::new(160.0, 145.0)], false));
+            let mut line = vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art());
+            if let NodeKind::Path { guide, .. } = &mut line.kind {
+                *guide = true;
+            }
+            if grouped {
+                line = vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(line)]);
+            }
+            let held = line.id;
+            d.insert(Some(l), 1, line).unwrap();
+            let (mut s, p) = (Selection::default(), paint());
+            s.add(id);
+            let mut after_lock = s.clone();
+            s.add(held);
+            if grouped {
+                after_lock.add(held);
+            }
+            let on = cx(&d, &s, &p);
+            let locked = ToolContext { guides: false, selection: &after_lock, ..on };
+            let (press, mods) = ((130.0, 160.0), Mods { shift, ..Mods::default() });
+            let mut t = SelectionTool::default();
+            t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+            let (m, _) = dragged_with(&mut t, &on, press, by, mods);
+            assert!(moved_by(m, want), "{m:?}: guides unlocked, {name}");
+            // The same drag goes on with the guides locked, then unlocked again.
+            let (m, label) = dragged_with(&mut t, &locked, press, by, mods);
+            assert!(moved_by(m, if grouped { want } else { by }), "{m:?}: guides locked during the drag, {name}");
+            assert_eq!(label.as_deref(), grouped.then_some("anchor"), "{name}");
+            let (m, _) = dragged_with(&mut t, &on, press, by, mods);
+            assert!(moved_by(m, want), "{m:?}: guides unlocked again, {name}");
+        }
+    }
+}
+
 /// #3716: a press a few pixels from an anchor grabs the object by that anchor, but the drag
 /// threshold counts from where the pointer went down. A click that wobbles by a pixel selects
 /// the object without moving it, instead of jumping the anchor onto the pointer.
