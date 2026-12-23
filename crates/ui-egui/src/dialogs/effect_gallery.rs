@@ -842,7 +842,7 @@ impl ScaledSample {
     }
 
     /// The picture at `w` by `h` pixels, RGBA. The size used longest ago is dropped. The picture is scaled outside the
-    /// lock, so the preview does not wait for a thumbnail job; two jobs that miss together both scale it.
+    /// lock, so the preview does not wait while a thumbnail job scales it; two jobs that miss together both scale it.
     fn at(&self, w: usize, h: usize) -> Arc<[u8]> {
         if let Some(pixels) = self.kept(w, h) {
             return pixels;
@@ -1235,10 +1235,11 @@ mod tests {
         assert_eq!(picture.height() as usize, super::picture_height(picture.width() as usize));
         let ctx = crate::testing::ui_context();
         let mut points = 0.0;
-        let _ = ctx.run_ui(Default::default(), |ui| {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
             use craft::ui::contract::LeastWidth;
             points = LeastWidth::SideMenu.points(craft::ui::runtime::env::Env::of(ui).tokens.tokens());
         });
+        out.textures_delta.clear();
         let preview = super::PreviewSample::new(points, 2.0);
         assert!(points > 0.0 && picture.width() as usize >= preview.width, "{} {preview:?}", picture.width());
         let clear = picture.pixels().filter(|p| p[3] != 255).count();
