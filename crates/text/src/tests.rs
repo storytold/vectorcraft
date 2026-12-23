@@ -832,6 +832,66 @@ fn a_files_lines_that_do_not_suit_the_frame_are_composed_again() {
     }
 }
 
+/// Justified type keeps a line that fits only with its word spaces closed, inside the frame, and
+/// with it the paragraph's other lines.
+#[test]
+fn a_tight_justified_line_keeps_its_files_lines() {
+    let made = |width: f64, justify| {
+        let mut t = area(LOREM, style(12.0), Rect::new(0.0, 0.0, width, 400.0), justify);
+        t.para.composer = Composer::SingleLine;
+        t
+    };
+    let kept = |width: f64, justify, ends: &[usize]| {
+        let mut t = made(width, justify);
+        t.keep_source_lines(ends.to_vec(), vec![]);
+        t
+    };
+    // The lines of a frame a little wider, too long for this one unless their spaces close.
+    let (width, source) = (150..260)
+        .map(f64::from)
+        .map(|w| (w, line_ends(&made(w * 1.015, Justify::Left))))
+        .find(|(w, source)| line_ends(&kept(*w, Justify::Left, source)) != *source && line_ends(&kept(*w, Justify::JustifyLeft, source)) == *source)
+        .expect("a width whose lines fit only closed");
+    let t = kept(width, Justify::JustifyLeft, &source);
+    assert_ne!(line_ends(&made(width, Justify::JustifyLeft)), source, "the frame's own lines");
+    let inside = layout(db(), &t).lines.iter().filter(|l| l.x1 <= width + 0.01).count();
+    assert_eq!(inside, source.len(), "{width}: every line in the frame");
+}
+
+/// A line that ends at a soft hyphen draws the hyphen there.
+#[test]
+fn a_files_line_that_ends_at_a_soft_hyphen_draws_it() {
+    let text = "Small wooden har\u{ad}bor boats leave twice a day";
+    let end = text.find('\u{ad}').unwrap() + 2;
+    let first = |hyphens| {
+        let mut t = area(text, style(12.0), Rect::new(0.0, 0.0, 100.0, 400.0), Justify::Left);
+        let whole = line_ends(&t);
+        let mut ends = vec![end];
+        ends.extend(whole.into_iter().filter(|&e| e > end));
+        t.keep_source_lines(ends, hyphens);
+        let line = &layout(db(), &t).lines[0];
+        (line.end, line.x1)
+    };
+    let ((with, wide), (without, narrow)) = (first(vec![end]), first(vec![]));
+    assert_eq!((with, without), (end, end));
+    assert!(wide > narrow, "{wide} {narrow}");
+}
+
+/// A new frame of the file's own keeps its lines in use; after an edit put them out of use, it
+/// doesn't bring them back.
+#[test]
+fn a_reframed_type_keeps_its_files_lines_in_use() {
+    let frame = |w: f64| PathData::from_bezpath(&Rect::new(0.0, 0.0, w, 400.0).to_path(0.1));
+    let source = line_ends(&from_file(200.0, vec![], vec![]));
+    let mut t = from_file(200.0, source.clone(), vec![]);
+    assert!(t.reframe(frame(200.5)).is_some());
+    assert_eq!(t.source_lines_in_use().map(|l| &l.ends), Some(&source));
+    t.runs[0].text.push('!');
+    t.reframe(frame(201.0));
+    assert!(t.source_lines_in_use().is_none());
+    assert!(point("one", style(12.0)).reframe(frame(10.0)).is_none());
+}
+
 /// Type whose file broke it line by line takes the Single-line Composer and keeps the file's lines;
 /// type the Every-line Composer breaks as the file did stays as it is.
 #[test]

@@ -201,12 +201,11 @@ fn text_hash(t: &TextObject) -> u64 {
 }
 
 /// Does [`text_bytes`] and [`layout_bytes`] count everything `t` and `layout` hold? They do not count
-/// owned file-font resources, the lines a file laid type out in, the type path's own paint, a gradient's stops, or a glyph's bitmap or
+/// owned file-font resources, the type path's own paint, a gradient's stops, or a glyph's bitmap or
 /// color art.
 fn counts_its_memory(t: &TextObject, layout: &TextLayout) -> bool {
     let gradient = |p: &Paint| matches!(p, Paint::Gradient(_));
     t.file_fonts.is_none()
-        && t.source_lines.is_none()
         && t.type_path_paint.is_none()
         && !t.runs.iter().any(|r| gradient(&r.style.fill) || gradient(&r.style.stroke))
         && !layout.glyphs.iter().chain(&layout.ruby).any(|g| g.image.is_some() || g.colour.is_some())
@@ -260,6 +259,7 @@ fn text_bytes(t: &TextObject) -> usize {
         + para_bytes(&t.para)
         + t.paras.iter().map(|p| size_of_val(p) + para_bytes(p)).sum::<usize>()
         + size_of_val(t.cached_baselines.as_slice())
+        + t.source_lines.as_deref().map_or(0, |l| size_of_val(l) + size_of_val(l.ends.as_slice()) + size_of_val(l.hyphens.as_slice()))
         + t.wrap.iter().map(|w| size_of_val(w) + path_bytes(&w.path) + size_of_val(w.member_ends.as_slice())).sum::<usize>()
 }
 

@@ -33,6 +33,25 @@ fn a_kept_layout_is_taken_once() {
     assert_eq!(shelf.bytes(), 0);
 }
 
+/// Type that keeps the lines its file laid it out in has its layout kept, in use or not, and is
+/// another object than the same type without them.
+#[test]
+fn the_layout_of_type_with_its_files_lines_is_kept() {
+    let at = stamp(1, true, 1);
+    let mut plain = object("Small wooden boats");
+    plain.kind = TextKind::Area { frame: PathData::from_bezpath(&kurbo::Shape::to_path(&kurbo::Rect::new(0.0, 0.0, 80.0, 90.0), 0.1)) };
+    let mut t = plain.clone();
+    t.keep_source_lines(vec![6, 18], vec![]);
+    let mut edited = t.clone();
+    edited.runs[0].text.push('!');
+    for t in [&t, &edited] {
+        let mut shelf = TestShelf::default();
+        shelf.keep(t, at, at, laid_out(t), BUDGET);
+        assert!(shelf.take(&plain, at).is_none());
+        assert!(shelf.take(t, at).is_some());
+    }
+}
+
 #[test]
 fn equal_objects_take_a_layout_each() {
     let at = stamp(1, true, 1);
@@ -281,6 +300,8 @@ fn the_budget_counts_frames_paths_and_markers() {
     tabbed.para.tabs = vec![TabStop { position: 10.0, align: TabAlign::default(), leader: "x".repeat(1000), align_on: '.' }];
     let mut with_ruby = t.clone();
     with_ruby.ruby = vec![RubySpan::new(0, 1, "x".repeat(1000))];
+    let mut from_a_file = area.clone();
+    from_a_file.keep_source_lines((0..1000).collect(), (0..500).collect());
     let mut with_carets = laid_out(&t);
     let no_carets = bytes_of(&t, &with_carets);
     with_carets.glyphs[0].carets = vec![(0, 0.0); 1000];
@@ -297,6 +318,7 @@ fn the_budget_counts_frames_paths_and_markers() {
         ("a stroke's dashes", bytes_of(&dashed, &l) >= with_markers + 1000 * size_of::<f64>()),
         ("a tab's leader", bytes_of(&tabbed, &l) >= with_markers + 1000),
         ("ruby text", bytes_of(&with_ruby, &l) >= with_markers + 1000),
+        ("a file's lines", bytes_of(&from_a_file, &l) >= bytes_of(&area, &l) + 1500 * size_of::<usize>()),
         ("carets", bytes_of(&t, &with_carets) >= no_carets + 1000 * size_of::<(usize, f64)>()),
     ];
     let missed: Vec<&str> = counted.iter().filter(|(_, ok)| !ok).map(|(name, _)| *name).collect();

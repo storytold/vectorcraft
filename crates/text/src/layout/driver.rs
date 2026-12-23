@@ -70,10 +70,10 @@ pub fn fit_first_line(db: &FontDb, t: &mut TextObject) -> bool {
     } else {
         frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)))
     };
-    let short = std::mem::replace(&mut t.kind, TextKind::Area { frame: taller });
+    let Some(short) = t.reframe(taller) else { return false };
     // Something else keeps the line out (a frame narrower than a letter): as the source has it.
     if layout(db, t).lines.is_empty() {
-        t.kind = short;
+        t.reframe(short);
         return false;
     }
     true
@@ -102,12 +102,12 @@ pub fn fit_source_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
         return false;
     }
     let taller = frame.transformed(Affine::translate((0.0, b.y0)) * Affine::scale_non_uniform(1.0, by) * Affine::translate((0.0, -b.y0)));
-    let short = std::mem::replace(&mut t.kind, TextKind::Area { frame: taller });
+    let Some(short) = t.reframe(taller) else { return false };
     let now = layout(db, t).lines.len();
     if now > have && now <= lines {
         return true;
     }
-    t.kind = short;
+    t.reframe(short);
     false
 }
 

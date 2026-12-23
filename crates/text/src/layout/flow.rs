@@ -197,13 +197,19 @@ const SOURCE_LINE_RAG: f64 = 1.0 / 6.0;
 /// it, as [`compose_para`] gives them. None, so that the paragraph is composed, when the file has no
 /// break in it, a break falls inside a glyph, or the lines don't suit the room there is here: one
 /// runs past it (the type shows in a wider substitute font), or leaves so much of it that its next
-/// word would have fit (an object it wraps round in the file is hidden or was moved).
-fn source_breaks(
+/// word would have fit (an object it wraps round in the file is hidden or was moved). A line is as
+/// wide as it is set: a justified one with its spacing closed as far as `flex` lets it, an aligned
+/// one without the tracking after its last character, and each without what hangs outside it
+/// (`share`: how much of a glyph does at the margins).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn source_breaks(
     lines: &vectorcraft_doc::SourceLines,
     pr: &Range<usize>,
     marker: usize,
     sg: &[SGlyph],
     line_end: &[f64],
+    flex: &[Flex],
+    share: Option<fn(&SGlyph) -> f64>,
     para: &ParaStyle,
     pen: &Pen<'_>,
 ) -> Option<Vec<(usize, bool)>> {
@@ -225,7 +231,8 @@ fn source_breaks(
         }
         let m = Metrics::max(sg.get(from..end)?)?;
         let (ind_l, ind_r) = line_indents(para, from == 0, false);
-        let word = word_width(sg, from, line_end, kinsoku, para.burasagari);
+        let start_credit = sg.get(from).map_or(0.0, |g| line_start_credit(para, g, false));
+        let word = word_width(sg, from, line_end, kinsoku, para.burasagari) - start_credit;
         let Some((baseline, x0, x1, _)) = sim.place(m, ind_l, ind_r, word) else {
             placed = false;
             continue;
@@ -239,12 +246,56 @@ fn source_breaks(
         }
         let drawn: Vec<usize> = (from..trimmed).collect();
         let trim = trimmed.checked_sub(1).filter(|_| !hyphenated).map(|k| (k, line_end.get(k).copied().unwrap_or(0.0)));
-        let width = drawn_width(sg, &drawn, &para.tabs, para.tab_interval(), ind_l, trim);
-        let hyphen = if hyphenated { sg.get(end - 1).map_or(0.0, |g| hyphen_glyph(g).adv) } else { 0.0 };
-        if width + hyphen > room * (1.0 + SOURCE_LINE_OVERRUN) + EPS {
+        let forced = sg.get(end - 1).is_some_and(|g| g.ch == '\u{2028}');
+        // Actual lines start below a forced break, whatever room is left beside it.
+        if forced {
+            sim.queued.clear();
+        }
+        let hyphen = if hyphenated { sg.get(end - 1).map(hyphen_glyph) } else { None };
+        let last = trimmed.checked_sub(1).filter(|&k| k >= from).and_then(|k| sg.get(k));
+        let end_trim = trim.map_or(0.0, |(_, trim)| trim);
+        // The mark that may hang past the line's end, as `prepare_line_geometry` hangs it.
+        let hang = last
+            .filter(|g| hyphen.is_none() && trimmed > from + 1 && para.burasagari != Burasagari::None && hangs(g, kinsoku))
+            .map(|g| g.adv - end_trim);
+        let (opt_l, opt_r) = share.map_or((0.0, 0.0), |share| {
+            let adv = |j: usize, g: &SGlyph| if j < marker { 0.0 } else { g.adv - if j + 1 == trimmed { end_trim } else { 0.0 } };
+            let mut visible: Vec<(&SGlyph, f64)> = (from..trimmed).filter_map(|j| sg.get(j).map(|g| (g, adv(j, g)))).collect();
+            visible.extend(hyphen.as_ref().map(|h| (h, h.adv)));
+            let (left, right, ..) = optical_hangs(&visible, share);
+            (left, if hang.is_some() { 0.0 } else { right })
+        });
+        let last_of_para = end >= sg.len() && !forced;
+        let justified = match para.justify {
+            Justify::JustifyAll => true,
+            Justify::JustifyLeft | Justify::JustifyCenter | Justify::JustifyRight => !last_of_para,
+            _ => false,
+        };
+        // The tracking after its last character, which an aligned line is set without.
+        let tail = sg.get(trimmed..end).unwrap_or_default();
+        let aligned = matches!(para.justify, Justify::Center | Justify::Right | Justify::JustifyCenter | Justify::JustifyRight) && !justified;
+        let trailing = last
+            .filter(|g| aligned && hyphen.is_none() && hang.is_none() && opt_r == 0.0 && g.tracking.is_finite())
+            .filter(|_| ends_as_drawn(tail, end < sg.len()))
+            .map_or(0.0, |g| g.tracking);
+        let width = drawn_width(sg, &drawn, &para.tabs, para.tab_interval(), ind_l, trim) - start_credit - trailing;
+        // What justification may close of the line: nothing before its last tab or in a list
+        // marker, and nothing at all without a word space, as `justify_flow_line` closes it.
+        let closes = if justified {
+            let free = drawn.iter().rev().take_while(|&&j| j >= marker && sg.get(j).is_some_and(|g| g.ch != '\t'));
+            let (mut spaces, mut shrink) = (false, 0.0);
+            for &j in free {
+                spaces |= sg.get(j).is_some_and(is_word_space);
+                shrink += flex.get(j).map_or(0.0, Flex::shrink);
+            }
+            if spaces { shrink } else { 0.0 }
+        } else {
+            0.0
+        };
+        let least = width + hyphen.map_or(0.0, |h| h.adv) - hang.unwrap_or(0.0) - opt_l - opt_r - closes;
+        if least > room * (1.0 + SOURCE_LINE_OVERRUN) + EPS {
             return None;
         }
-        let forced = sg.get(end - 1).is_some_and(|g| g.ch == '\u{2028}');
         if end < sg.len() && !forced {
             let spaces: f64 = sg.get(trimmed..end)?.iter().map(|g| g.adv).sum();
             let next = word_width(sg, end, line_end, kinsoku, para.burasagari);
@@ -254,6 +305,23 @@ fn source_breaks(
         }
     }
     Some(out)
+}
+
+/// How much of a glyph hangs outside the margins of paragraph `para` of `t` where it starts or ends
+/// a line, with Optical Margin Alignment or Roman Hanging Punctuation on.
+fn margin_share(t: &TextObject, para: &ParaStyle) -> Option<fn(&SGlyph) -> f64> {
+    let share: fn(&SGlyph) -> f64 = if t.optical_margin { optical_share } else { roman_share };
+    (t.optical_margin || para.roman_hanging).then_some(share)
+}
+
+/// Is a line's last character the last one it draws, with `tail` after it: nothing, a forced line
+/// break alone, or the spaces it wraps at (its paragraph `goes_on`)?
+fn ends_as_drawn(tail: &[SGlyph], goes_on: bool) -> bool {
+    match tail.split_last() {
+        None => true,
+        Some((last, before)) if last.ch == '\u{2028}' => before.is_empty(),
+        Some(_) => goes_on,
+    }
 }
 
 /// The list marker of each of the paragraphs `paras` of `t` (None for none): bullets, and numbers
@@ -481,7 +549,10 @@ fn prepare_paragraph<'a, 'text>(
     let kept = if rtl || continued || cx.vertical || custom_pairs.is_some() || bidi.as_ref().is_some_and(|b| b.has_rtl()) {
         None
     } else {
-        t.source_lines.as_ref().and_then(|lines| source_breaks(lines, &pr, marker, &sg, &line_end, para, pen))
+        let share = margin_share(t, para);
+        t.source_lines.as_ref().and_then(|lines| {
+            super::shaped::Budget::check_source(pen, |pen| source_breaks(lines, &pr, marker, &sg, &line_end, &flex, share, para, pen))
+        })
     };
     let composed = kept.or_else(|| compose_para(cx, &sg, &flex, custom_pairs.as_deref(), &line_end, para, pen, rtl, continued));
     // Hyphenation options: the Hyphenation Zone applies with the Single-line Composer, and the
@@ -965,7 +1036,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
         (indices, glyphs)
     };
     // Optical Margin Alignment or Roman Hanging Punctuation: the share of a glyph that hangs.
-    let share = (t.optical_margin || para.roman_hanging).then_some(if t.optical_margin { optical_share } else { roman_share });
+    let share = margin_share(t, para);
     // Burasagari: a comma or full stop ending an area type line hangs outside it (Standard:
     // when it doesn't fit, counting what hangs at the line's start as room; Forced:
     // always). The rest of the line is aligned and justified without it, and it follows
@@ -1043,12 +1114,7 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
     // Text, Convert To Point Type) keeps the line where it was. A line a hyphen ends, one whose
     // last character hangs, and vertical and right-to-left lines keep the tracking.
     let tail = sg.get(trimmed..position.end).unwrap_or_default();
-    let ends_drawn = match tail.split_last() {
-        None => true,
-        Some((last, before)) if last.ch == '\u{2028}' => before.is_empty(),
-        // Spaces at a wrap: the paragraph goes on.
-        Some(_) => position.end < n,
-    };
+    let ends_drawn = ends_as_drawn(tail, position.end < n);
     let aligned_end = trimmed
         .checked_sub(1)
         .and_then(|k| sg.get(k))

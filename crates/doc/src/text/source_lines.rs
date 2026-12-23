@@ -149,6 +149,19 @@ impl TextObject {
         self.source_lines = self.line_break_inputs().map(|inputs| Box::new(SourceLines { ends, hyphens, inputs }));
     }
 
+    /// Give area type the frame `frame`, and return the one it had. The lines its file laid it out
+    /// in stay in use if they were: the frame is the file's own, or made to show the file's lines.
+    /// None, and nothing changes, for other type.
+    pub fn reframe(&mut self, frame: PathData) -> Option<PathData> {
+        let in_use = self.source_lines_in_use().is_some();
+        let TextKind::Area { frame: old } = &mut self.kind else { return None };
+        let old = std::mem::replace(old, frame);
+        if in_use && let Some(inputs) = self.line_break_inputs() {
+            self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        }
+        Some(old)
+    }
+
     /// The lines the file this type came from laid it out in, while what decides them is still as
     /// the file had it; none once that was edited, and for other type.
     pub fn source_lines_in_use(&self) -> Option<&SourceLines> {
