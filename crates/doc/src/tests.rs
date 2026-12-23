@@ -1760,6 +1760,15 @@ fn an_emptied_template_layer_keeps_the_9_slice_box_of_hidden_and_turned_art() {
             let out = d.without_template_sublayers().into_owned();
             let case = format!("hidden art {hides}, repeated {repeated}");
             assert_eq!(held_in(&out.symbols[1].art, id), Some(1), "{case}: one guide path");
+            if repeated {
+                let laid_out = |d: &Document| d.symbols[1].art.geometric_bounds();
+                assert_eq!(laid_out(&out), laid_out(&d), "{case}: the box of the copies as the repeat lays them out");
+                let copies = |d: &Document| match &d.symbols[1].art.children().unwrap()[0].kind {
+                    NodeKind::Repeat(r) => r.bounds(Some(d)),
+                    other => panic!("not a repeat: {other:?}"),
+                };
+                assert_eq!(copies(&out), copies(&d), "{case}: the box of the copies with the art of the symbols");
+            }
             let cut = |d: &Document| d.symbol_boxes().art_bounds("Outer");
             assert_eq!(cut(&out), cut(&d), "{case}: the box that the guides cut");
             if hides {

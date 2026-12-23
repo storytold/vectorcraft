@@ -250,6 +250,11 @@ pub struct NodeExtras {
     /// leaves in a template layer has it for the art that is hidden in the symbols the layer showed.
     /// Documents do not save it.
     pub slicing_box: Option<Rect>,
+    /// The box that a path stands for where a repeat measures its source to lay out its copies, when
+    /// it is not the box of the path. A repeat measures a symbol instance as a square, not by its art
+    /// ([`Node::geometric_bounds`]), so the guide path that stands for a template layer has the box
+    /// with those squares here. Documents do not save it.
+    pub layout_box: Option<Rect>,
 }
 
 /// No extras: what [`Node::extras`] gives for a node without any.
@@ -317,6 +322,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     clipping: false,
     repeater_copies: false,
     slicing_box: None,
+    layout_box: None,
 };
 
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal

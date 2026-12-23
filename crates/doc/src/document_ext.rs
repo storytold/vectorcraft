@@ -139,7 +139,8 @@ impl Document {
     /// ([`Self::appearance_symbols`]). In the art of a symbol with 9-slice guides, which cut the box of
     /// all of it, they are hidden only if they were before, and hold a guide path round the art they
     /// held, which counts as all of that art where the guides' box is measured
-    /// ([`crate::NodeExtras::slicing_box`]). A symbol without guides keeps its template layers for the
+    /// ([`crate::NodeExtras::slicing_box`]) and where a repeat lays out its copies
+    /// ([`crate::NodeExtras::layout_box`]). A symbol without guides keeps its template layers for the
     /// instances that no appearance reads when the box of one of them places other art
     /// ([`Self::with_read_symbols_apart`]). The emptied layers stay in their places. Borrowed when there
     /// are none; other template layers stay as they are.
@@ -863,6 +864,10 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
                 // cut the box of it too.
                 if let Some(cut) = boxes.slicing_box(n).filter(|cut| *cut != b) {
                     outline.extras_mut().slicing_box = Some(cut);
+                }
+                // A repeat lays out its copies by the squares that stand for symbol instances.
+                if let Some(square) = n.geometric_bounds().filter(|square| *square != b) {
+                    outline.extras_mut().layout_box = Some(square);
                 }
                 Arc::new(outline)
             });
