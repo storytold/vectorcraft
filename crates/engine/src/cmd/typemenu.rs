@@ -8,7 +8,8 @@ use std::ops::ControlFlow;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_doc::{
-    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, Quotes, TextKind, TextObject, TextRun,
+    AreaFit, CharStyle, Document, Justify, LockedArtboards, Node, NodeId, NodeKind, ParaStyle, Quotes, TabAlign, TabStop, TextKind, TextObject,
+    TextRun,
 };
 use vectorcraft_text::LineInfo;
 
@@ -46,7 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the frame, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
+            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, the frame holds the paragraphs' indents, which change where paragraphs are aligned to different sides, a line its alignment justifies stretches to the room between its indents, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Point), "select point type"),
             to_area
         ),
@@ -820,7 +821,7 @@ pub(super) fn point_to_area(t: &mut TextObject) {
         // paragraphs' indents keep them there. Lines too wide apart for that are aligned in the
         // frame.
         if anchors.mixed {
-            move_indents(t, &anchors, |anchor| match anchor {
+            move_indents(t, &lay.lines, &anchors, |anchor| match anchor {
                 Anchor::Start => (-x0, 0.0),
                 Anchor::Center => (0.0, x0 + x1),
                 Anchor::End => (0.0, x1),
@@ -888,6 +889,15 @@ struct Anchors {
     first: Anchor,
     /// Whether lines have different anchors.
     mixed: bool,
+}
+
+impl Anchors {
+    /// Each paragraph with its anchor, once: the lines of a paragraph are next to each other and
+    /// have one anchor.
+    fn paragraphs(&self) -> impl Iterator<Item = (usize, Anchor)> {
+        let mut last = None;
+        self.lines.iter().copied().filter(move |line| last.replace(line.0) != Some(line.0))
+    }
 }
 
 /// The anchors of the `lines` of `t`.
@@ -964,7 +974,8 @@ fn line_room(t: &TextObject, lines: &[LineInfo], anchors: &Anchors, slack: f64) 
     // The indent of a paragraph anchored at its start grows by the room before the origin: a whole
     // number of its default tab stops, which are measured from the frame's edge. That of a
     // right-to-left list paragraph anchored at its end, which its marker's tab is measured with,
-    // grows by the room after it in the same way.
+    // grows by the room after it in the same way. A paragraph whose default stops are at another
+    // distance than the first one's gets set stops ([`move_indents`]).
     let whole = |room: f64, interval: f64| Some((room / interval - 1e-6).ceil() * interval).filter(|w| w.is_finite()).map_or(room, |w| w.max(room));
     if let Some(interval) = start_interval(t, anchors) {
         x0 = -whole(-x0, interval);
@@ -995,8 +1006,8 @@ fn mixed_origin(t: &TextObject, anchors: &Anchors, (x0, x1): (f64, f64)) -> f64 
     let text = t.plain_text();
     let paragraphs: Vec<&str> = text.split('\n').collect();
     let shared = |anchor: Anchor| {
-        let lines = anchors.lines.iter().filter(|line| line.1 == anchor);
-        let indent = lines.map(|&(para, _)| {
+        let anchored = anchors.paragraphs().filter(|paragraph| paragraph.1 == anchor);
+        let indent = anchored.map(|(para, _)| {
             let style = t.para_at(para);
             let rtl = vectorcraft_text::paragraph_is_rtl(paragraphs.get(para).copied().unwrap_or_default(), style.direction);
             match (anchor, mirrors_indents(t, para, rtl)) {
@@ -1018,29 +1029,44 @@ fn mixed_origin(t: &TextObject, anchors: &Anchors, (x0, x1): (f64, f64)) -> f64 
 
 /// Adds to the indents at the left and at the right of each paragraph of `t` what `by` gives for
 /// its anchor in `anchors`. The tab stops of a paragraph, which are measured from the frame's left
-/// edge, move with its left indent. Changes nothing and returns false when an indent would be out of
-/// the range a paragraph's indents have.
-fn move_indents(t: &mut TextObject, anchors: &Anchors, by: impl Fn(Anchor) -> (f64, f64)) -> bool {
+/// edge, move with its left indent: the set ones, and the default ones that the paragraph's `lines`,
+/// as point type sets them, reach ([`moved_default_stops`]). Changes nothing and returns false when
+/// an indent would be out of the range a paragraph's indents have.
+fn move_indents(t: &mut TextObject, lines: &[LineInfo], anchors: &Anchors, by: impl Fn(Anchor) -> (f64, f64)) -> bool {
     const RANGE: std::ops::RangeInclusive<f64> = -vectorcraft_doc::text::MAX_PARA_DISTANCE..=vectorcraft_doc::text::MAX_PARA_DISTANCE;
     let text = t.plain_text();
     let mut styles = t.paragraph_styles();
     let paragraphs: Vec<&str> = text.split('\n').collect();
-    let mut moved = None;
-    for &(para, anchor) in &anchors.lines {
-        // The lines of a paragraph are next to each other and have one anchor.
-        if moved == Some(para) {
-            continue;
+    // How far from the origin the lines of each paragraph reach.
+    let mut reach = vec![0.0_f64; styles.len()];
+    for (l, &(para, _)) in lines.iter().zip(&anchors.lines) {
+        if let Some(reach) = reach.get_mut(para) {
+            *reach = reach.max(l.x1).max(-l.x0);
         }
-        moved = Some(para);
+    }
+    for (para, anchor) in anchors.paragraphs() {
         let (Some(style), Some(paragraph)) = (styles.get_mut(para), paragraphs.get(para)) else { continue };
+        let reach = reach.get(para).copied().unwrap_or_default();
+        let has_tab = paragraph.contains('\t');
         let (left, right) = by(anchor);
         if mirrors_indents(t, para, vectorcraft_text::paragraph_is_rtl(paragraph, style.direction)) {
+            // Only the marker's tab is measured with the mirrored indent: the stops move with it when
+            // the text has no tab of its own, which they would be wrong for.
+            if !has_tab {
+                let stops = moved_default_stops(style, right, reach);
+                for tab in &mut style.tabs {
+                    tab.position += right;
+                }
+                style.tabs.extend(stops);
+            }
             (style.left_indent, style.right_indent) = (style.left_indent + right, style.right_indent + left);
         } else {
+            let stops = if has_tab || style.list.is_some() { moved_default_stops(style, left, reach) } else { Vec::new() };
             (style.left_indent, style.right_indent) = (style.left_indent + left, style.right_indent + right);
             for tab in &mut style.tabs {
                 tab.position += left;
             }
+            style.tabs.extend(stops);
         }
         for indent in [&mut style.left_indent, &mut style.right_indent] {
             if !RANGE.contains(indent) {
@@ -1054,6 +1080,32 @@ fn move_indents(t: &mut TextObject, anchors: &Anchors, by: impl Fn(Anchor) -> (f
     }
     t.set_paragraph_styles(styles);
     true
+}
+
+/// The default tab stops of a paragraph styled `style`, up to the first one past `reach`, as set
+/// stops moved `by`. None when `by` is a whole number of them, which leaves the default stops where
+/// they are, when a set stop is past `reach`, or when the paragraph would have more stops than one
+/// can be given.
+fn moved_default_stops(style: &ParaStyle, by: f64, reach: f64) -> Vec<TabStop> {
+    const MOST: usize = 256;
+    let interval = style.tab_interval();
+    if !(by.is_finite() && reach.is_finite()) || (by - (by / interval).round() * interval).abs() < 1e-4 {
+        return Vec::new();
+    }
+    // Default stops come after the set ones. A list's marker goes to the left indent when no stop is
+    // before it.
+    let set = style.tabs.iter().map(|tab| tab.position).fold(0.0, f64::max);
+    let after = if style.list.is_some() { set.max(style.laid_out_left_indent()) } else { set };
+    let first = (after / interval).floor() + 1.0;
+    let count = (reach / interval).floor() + 2.0 - first;
+    if set > reach || !(1.0..=MOST.saturating_sub(style.tabs.len()) as f64).contains(&count) {
+        return Vec::new();
+    }
+    (0..count as usize)
+        .map(|n| (first + n as f64) * interval + by)
+        .filter(|position| *position > 0.0)
+        .map(|position| TabStop { position, align: TabAlign::Left, leader: String::new(), align_on: '.' })
+        .collect()
 }
 
 /// The indents at the left and at the right of `line`, of a paragraph styled `para` that the line
@@ -1272,7 +1324,7 @@ fn to_point(s: &mut Session, p: &Value) -> Result<Value> {
             };
             if anchors.mixed && x0.is_finite() && x1.is_finite() {
                 let origin = mixed_origin(t, &anchors, (x0, x1));
-                let moved = move_indents(t, &anchors, |anchor| match anchor {
+                let moved = move_indents(t, &point_lines, &anchors, |anchor| match anchor {
                     Anchor::Start => (x0 - origin, 0.0),
                     Anchor::Center => (0.0, 2.0 * origin - x0 - x1),
                     Anchor::End => (0.0, origin - x1),

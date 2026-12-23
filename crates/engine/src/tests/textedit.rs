@@ -3410,6 +3410,55 @@ fn convert_to_area_keeps_tabs_in_place_beside_a_right_aligned_paragraph() {
     }
 }
 
+/// Paragraphs with default tab stops at different distances, as a file can set them, keep the text
+/// after their tabs in place when a right-aligned paragraph moves the frame's edge, however often
+/// the type goes round: the edge moves by a whole number of the first distance, and a paragraph with
+/// another gets set stops where its default ones were.
+#[test]
+fn conversions_keep_default_tab_stops_at_different_distances_in_place() {
+    let mut s = session();
+    // The second paragraph has two tabs, the second of them past more than one stop, and a set stop
+    // before its default ones in the second case.
+    for tabs in [json!([]), json!([{"position": 15}])] {
+        let id = text(&mut s, "a\tb\nc\tdWaves\te\nWaves");
+        s.execute("text.setStyle", &json!({"id": id.0, "start": 15, "end": 20, "justify": "right"})).unwrap();
+        s.execute("text.setFormat", &json!({"id": id.0, "start": 4, "end": 14, "tabs": tabs})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("text") };
+        let mut styles = t.paragraph_styles();
+        for (style, interval) in styles.iter_mut().zip([36.0, 25.0]) {
+            style.default_tab_interval = Some(interval);
+        }
+        t.set_paragraph_styles(styles);
+        let origins = |t: &TextObject| -> Vec<Point> { laid(t).glyphs.iter().map(|g| t.xf * g.origin).collect() };
+        let before = origins(&obj(&s, id));
+        for round in 0..2 {
+            for command in ["type.convertToAreaType", "type.convertToPointType"] {
+                s.execute(command, &json!({"ids": [id.0]})).unwrap();
+                let after = origins(&obj(&s, id));
+                assert_eq!(after.len(), before.len(), "{tabs}, round {round}, {command}");
+                for (a, b) in after.iter().zip(&before) {
+                    assert!((*a - *b).hypot() < 0.01, "{tabs}, round {round}, {command}: {before:?} → {after:?}");
+                }
+            }
+        }
+        // The stops from the first round are the default ones, and later rounds add none.
+        let stops: Vec<f64> = obj(&s, id).paragraph_styles()[1].tabs.iter().map(|tab| tab.position).collect();
+        assert!(stops.iter().all(|at| tabs[0]["position"] == *at || (at / 25.0 - (at / 25.0).round()).abs() < 1e-6), "{tabs}: {stops:?}");
+    }
+
+    // The markers of right-to-left lists, wider than their hanging indent, go to default stops.
+    let id = text(&mut s, "Wave\nשלום\nעולם");
+    let list = json!({"id": id.0, "start": 5, "end": 22, "list": "number", "leftIndent": 6, "firstLineIndent": -6});
+    s.execute("text.setFormat", &list).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("text") };
+    let mut styles = t.paragraph_styles();
+    styles[2].default_tab_interval = Some(25.0);
+    t.set_paragraph_styles(styles);
+    assert_conversions_keep_lines(&mut s, id, "right-to-left lists");
+}
+
 #[test]
 fn convert_area_to_point_keeps_a_deeper_list_item_in_place() {
     let mut s = session();

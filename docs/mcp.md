@@ -20373,9 +20373,15 @@ inset, vertical alignment, first baseline) do not carry over. The frame's top is
 box top with em box leading, and the room its ruby takes), so letters that reach higher stand out of the frame. Along
 the lines, the frame holds each paragraph's indents, and it is wider than the largest ascent of its lines, since area
 type sets no line in less room. When paragraphs are aligned to different sides, both commands change their indents (and
-the set tab stops of those aligned left) so that every line stays where it is, unless an indent would pass 1296 pt.
-Area type justifies lines and point type does not: a line that its paragraph's alignment justifies, such as every line
-of a Justify All paragraph, stretches to the frame's width.
+the set tab stops of those aligned left) so that every line stays where it is, unless an indent would pass 1296 pt. A
+paragraph whose default tab stops are at another distance than the first left-aligned paragraph's gets set stops there.
+Area type counts the spaces typed at a line's end only as far as its frame has room, and point type counts them all.
+`type.convertToPointType` makes up for that with the paragraph's right indent. In a centered or right-aligned paragraph
+with a forced line break, where the frame left out more spaces on one line than on another, the indent stays as it is,
+and a line whose spaces were left out moves.
+Area type justifies lines and point type does not: a line that its paragraph's alignment justifies, such as a line of a
+Justify All paragraph, stretches to the room between its indents. A line of one word is aligned instead when the
+paragraph's `singleWordJustification` is `alignLeft`, `alignCenter` or `alignRight`.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.convertToAreaType","params":{"ids":[42]}}}
