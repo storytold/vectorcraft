@@ -15378,6 +15378,10 @@ fn pie_graphs_the_model_cant_keep_stay_plain_art() {
         ("equal totals with pies of two sizes", sized([15.0, 30.0, 30.0], ["1 3", "2 2", "16 0"])),
         ("a pie turned from the top", pie_graph(PIE_STYLE, ["1 3", "2 2", "4 0"], &turned(0), &turned(1))),
         ("wedges that aren't their values", pies.replace("Gc 1 3 (Q2)", "Gc 2 3 (Q2)")),
+        // The first curve's control points moved 10 pt, one each way, which leaves its ends and its middle
+        // on the circle.
+        ("a circle off its curve", pies.replace("281.5690 180.0000 295.0000 166.5690", "291.5690 180.0000 285.0000 166.5690")),
+        ("a wedge off its curve", pies.replace("216.5690 180.0000 230.0000 166.5690", "226.5690 180.0000 220.0000 166.5690")),
         ("a value without its wedge", pies.replace(&wedge_ops(200.0, 30.0, 2, 2), "")),
         ("a value with two wedges", pies.replace(&half, &half.repeat(2))),
         ("a wedge of another size than its pie", pies.replace(&half, &wedge_ops(200.0, 28.0, 0, 2))),

@@ -35,8 +35,8 @@ use super::legacy_object::only_kept;
 use super::types::{GRAPH_OPS, GRAPH_PLAIN, GRAPH_UNENDED, Kind, MAX_NODES};
 use super::{Affine, AppearanceItem, BlendMode, Node, NodeId, NodeKind, Paint, Reader, Rect, V, obj};
 use crate::ai_graph::{
-    axis_rows, axis_stroke, band_outline, columns_per_series, default_line_style, default_strokes, drawn_line_style, draws_design, draws_lines, flat,
-    framed_by, one_stroke, pie_layout, square,
+    axis_rows, axis_stroke, band_outline, columns_per_series, default_strokes, drawn_line_style, draws_design, draws_lines, flat, framed_by,
+    one_stroke, pie_layout, square,
 };
 
 /// Most cells of a graph's table, its label row and column included.
@@ -844,7 +844,7 @@ fn plainly_painted(p: &Node) -> bool {
 /// other filled path but a [`square`] marker or legend swatch is a band outlined otherwise. The
 /// other paths give the series' stroke, and without them the series has none. A series drawn as lines
 /// whose lines and marks have the strokes the graph draws by default
-/// ([`default_strokes`], [`default_line_style`]), and a series with a band and no stroke on its other
+/// ([`default_strokes`], [`drawn_line_style`]), and a series with a band and no stroke on its other
 /// paths, keep no stroke at all: the graph draws their lines in its own color and 1 pt wide, and
 /// their marks without a stroke. A series drawn with a graph design (`design`) has a group for each
 /// copy of it, which gives no paint, beside its lines and bands or its [`flat`]
@@ -890,7 +890,7 @@ fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, drawn: &dyn Fn(usize) 
         fills.iter().all(|(paint, _)| Some(paint) == fill.as_ref()).then_some(())?;
         (line || fills.len() == paths.len()).then_some(())?;
         slot.fill = fill;
-        if line && paths.iter().all(|p| default_line_style(p)) && default_strokes(series, &lines, &marks) {
+        if line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(series, &lines, &marks) {
             continue;
         }
         (slot.stroke, slot.stroke_width) = match one_stroke(&lines, &marks)? {
@@ -1263,15 +1263,22 @@ mod tests {
 
     /// A line graph's series whose lines are in the series' default color and 1 pt wide, beside
     /// markers without a stroke, keeps no stroke: the graph draws both so by default. A line of
-    /// another color or weight, or a marker with a stroke of its own, has no one stroke.
+    /// another color or weight, one whose miter limit cuts off a corner the graph draws pointed, or a
+    /// marker with a stroke of its own, has no one stroke.
     #[test]
     fn a_default_line_beside_unstroked_markers_keeps_no_stroke() {
         let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
         let marker = Appearance::basic(blue.clone(), Paint::None, 0.0);
+        // The lines turn at the middle point of three.
+        let mut bent = kurbo::BezPath::new();
+        bent.move_to((0.0, 0.0));
+        bent.line_to((50.0, 20.0));
+        bent.line_to((100.0, 0.0));
+        let bent = craft_geom::PathData::from_bezpath(&bent);
         // The second series of two: its default color isn't black.
         let kept = |line: Appearance, marker: &Appearance| {
             let series = |group: u64, line: &Appearance| {
-                let line = Node::path(NodeId(group + 1), shapes::line(Point::new(0.0, 0.0), Point::new(50.0, 20.0)), line.clone());
+                let line = Node::path(NodeId(group + 1), bent.clone(), line.clone());
                 let marker = Node::path(NodeId(group + 2), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), marker.clone());
                 Arc::new(Node::group(NodeId(group), vec![Arc::new(line), Arc::new(marker)]))
             };
@@ -1293,6 +1300,14 @@ mod tests {
         let mut round = line(default_series_color(1), 1.0);
         round.stroke_mut().expect("a stroke").cap = vectorcraft_doc::LineCap::Round;
         assert!(kept(round, &marker).is_none(), "round caps");
+        let mitered = |limit: f64| {
+            let mut line = line(default_series_color(1), 1.0);
+            line.stroke_mut().expect("a stroke").miter_limit = limit;
+            line
+        };
+        assert!(kept(mitered(1.0), &marker).is_none(), "a miter limit that cuts off the corner");
+        let paints = kept(mitered(4.0), &marker).expect("a miter limit that leaves the corner pointed");
+        assert_eq!((paints[1].stroke.as_ref(), paints[1].stroke_width), (None, None), "a miter limit of 4");
         let stroked = Appearance::basic(blue.clone(), blue.clone(), 1.0);
         assert!(kept(line(default_series_color(1), 1.0), &stroked).is_none(), "a stroked marker");
     }

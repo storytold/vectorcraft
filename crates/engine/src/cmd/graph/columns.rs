@@ -9,7 +9,8 @@ use super::{
     TextObject, Value, bad, json, refresh_bounds, shapes,
 };
 
-/// Most objects a graph's column designs may add (each column, repeated copy and legend swatch draws a copy).
+/// Most objects a graph's column designs may add (each column, repeated copy and legend swatch draws a copy, and each
+/// column is a group).
 const COLUMN_BUDGET: usize = 200_000;
 
 /// A series' column design (Object › Graph › Column): its options; its art without guide lines and without the totals
@@ -305,8 +306,12 @@ pub(super) fn column_art(
     };
     // The column's group: `parts`, then the totals, each showing `value` at its own size, moved as `a` moves the point it
     // is set from; with `sliding` (the kept part's map, the stretched part's map and the guide, as [`slide`] gives them),
-    // as the map of the part on its side of the guide moves it. One object each, and the art of its opacity masks.
+    // as the map of the part on its side of the guide moves it. One object each, and the art of its opacity masks. The
+    // group is one more.
     let group = |d: &mut Document, mut parts: Vec<Arc<Node>>, a: Affine, sliding: Option<(Affine, Affine, f64)>, left: &mut Allowance| {
+        if !left.take(1) {
+            return None;
+        }
         for t in &c.totals {
             if !left.take(t.count_with_masks()) {
                 return None;
