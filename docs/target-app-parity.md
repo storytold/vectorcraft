@@ -1225,7 +1225,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - score and hours unchanged.
 
-- PDF import: type filled and stroked by a `TJ` whose kerning starts a new line part way through comes in filled and stroked, a type object for each part, also where it draws a glyph again where it drew one, in an `ActualText` span too, where each part takes its share of the replacement text;
+- PDF import: type filled and stroked by a `TJ` whose kerning starts a new line part way through comes in filled and stroked, a type object for each part, also where it draws a glyph again where it drew one, in an `ActualText` span too, where the parts share the replacement text, or the first part that shows something keeps all of it when the glyphs go back along their line, or when they draw other characters than the text has and it has fewer words than parts;
 
 - a `TJ` over more than 65 lines (the 64 its fill pass finished, kept back, and the open one) stays a filled object and a stroked one for each part (#8543, `a_tj_whose_kerning_starts_a_new_line_is_filled_and_stroked`);
 

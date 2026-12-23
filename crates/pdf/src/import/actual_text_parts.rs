@@ -152,11 +152,17 @@ fn clusters(text: &str) -> Vec<Boundary> {
 fn drawn_by(text: &str, own: &str) -> Option<usize> {
     let mut rest = text;
     for c in own.chars() {
-        let next = rest.chars().next()?;
-        let alike = next == c || next.to_lowercase().eq(c.to_lowercase()) || (is_hyphen(next) && is_hyphen(c));
-        rest = if alike { rest.get(next.len_utf8()..)? } else { rest.strip_prefix(ligature(c)?)? };
+        rest = strip_alike(rest, c).or_else(|| ligature(c)?.chars().try_fold(rest, strip_alike))?;
     }
     Some(text.len() - rest.len()).filter(|len| *len > 0)
+}
+
+/// `text` without its first character, when `c` draws that one: the same character in either case,
+/// or a hyphen for a hyphen.
+fn strip_alike(text: &str, c: char) -> Option<&str> {
+    let next = text.chars().next()?;
+    let alike = next == c || next.to_lowercase().eq(c.to_lowercase()) || (is_hyphen(next) && is_hyphen(c));
+    if alike { text.get(next.len_utf8()..) } else { None }
 }
 
 fn is_hyphen(c: char) -> bool {
@@ -354,6 +360,11 @@ mod tests {
             parts("fi fi fi ab", &[(Line, "\u{fb01}"), (No, "\u{fb01}"), (No, "\u{fb01}"), (Line, "a"), (No, "b")]),
             [(0, "fi fi fi "), (3, "ab")]
         );
+        // The letters a ligature draws may be in another case.
+        for text in ["FIx", "Fix", "fIx"] {
+            assert_eq!(parts(text, &[(Line, "\u{fb01}"), (Along, "x")]), [(0, &text[..2]), (1, "x")]);
+        }
+        assert_eq!(parts("OFFICE", &[(Line, "o"), (Along, "\u{fb03}"), (Line, "c"), (No, "e")]), [(0, "O"), (1, "FFI"), (2, "CE")]);
         // Characters no glyph draws go with the last line.
         assert_eq!(parts("ab cd ef", &[(Line, "a"), (No, "b"), (Line, "c"), (No, "d")]), [(0, "ab "), (2, "cd ef")]);
     }

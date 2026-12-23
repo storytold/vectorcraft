@@ -526,7 +526,9 @@ fn actual_text_vertical_column_keeps_replacement_once() {
         let bytes = custom_pdf(&content, font, "", &extra);
         let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
         assert_eq!(plain(&report), expected);
-        assert!(texts(&report).iter().all(|text| text.vertical));
+        let found = texts(&report);
+        assert!(!found.is_empty(), "{replacement:?}: no type came in");
+        assert!(found.iter().all(|text| text.vertical), "{replacement:?}: type that isn't vertical");
     }
     // Two columns take a word each.
     let content = "/Span << /ActualText (one two) >> BDC <00010002> Tj 100 0 Td <00010002> Tj EMC";
