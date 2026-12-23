@@ -1160,9 +1160,7 @@ impl<'a> Printed<'a> {
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 let offset = print_move(n);
-                if moved && offset.is_none() {
-                    self.enter_drawn(n);
-                }
+                self.enter_drawn(n, moved, offset);
                 self.enter_container(offset, children, *clip);
                 if moved && (own_paint || offset.is_none()) {
                     self.children(children, None);
@@ -1182,10 +1180,7 @@ impl<'a> Printed<'a> {
                 }
             }
             _ => {
-                // A blend, envelope or Repeat draws its art elsewhere than it lies.
-                if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
-                    self.enter_live(n);
-                }
+                self.enter_live(n);
                 self.children(n.children().map(Vec::as_slice).unwrap_or_default(), None);
             }
         }
@@ -1327,12 +1322,13 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Inside group or layer `n` whose own effects do more than move it (scale, turn, warp…): the
-    /// type below it is measured in the art `n` draws ([`vectorcraft_render::effects::evaluate_container`]),
-    /// unless a container around it already draws it. A container whose effects leave its members
-    /// where they are (a drop shadow) gives no art.
-    fn enter_drawn(&mut self, n: &Node) {
-        if !self.own || self.pages.is_empty() || self.drawn.is_some() {
+    /// Inside group or layer `n` whose own effects (`moved`, [`vectorcraft_render::effects::has_container_appearance`])
+    /// do more than move it by `offset` (scale, turn, warp…): the type below it is measured in the
+    /// art `n` draws ([`vectorcraft_render::effects::evaluate_container`]), unless a container
+    /// around it already draws it. A container whose effects leave its members where they are (a
+    /// drop shadow) gives no art.
+    fn enter_drawn(&mut self, n: &Node, moved: bool, offset: Option<Vec2>) {
+        if !moved || offset.is_some() || !self.own || self.pages.is_empty() || self.drawn.is_some() {
             return;
         }
         if let Some(art) = vectorcraft_render::effects::evaluate_container(Some(self.d), n) {
@@ -1340,11 +1336,13 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Inside live object `n` (a blend, envelope or Repeat): the type below it is measured in the art
-    /// it draws ([`vectorcraft_render::effects::expand_live_for_drawing`]), where that art keeps the
-    /// type's id; type it doesn't find there isn't measured.
+    /// Inside `n`, when it is a blend, envelope or Repeat, which draws its art elsewhere than it
+    /// lies: the type below it is measured in the art it draws
+    /// ([`vectorcraft_render::effects::expand_live_for_drawing`]), where that art keeps the type's
+    /// id; type it doesn't find there isn't measured.
     fn enter_live(&mut self, n: &Node) {
-        if !self.own || self.pages.is_empty() || self.drawn.is_some() {
+        let live = matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_));
+        if !live || !self.own || self.pages.is_empty() || self.drawn.is_some() {
             return;
         }
         let art = vectorcraft_render::effects::expand_live_for_drawing(Some(self.d), n);
