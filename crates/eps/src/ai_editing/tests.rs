@@ -10689,13 +10689,13 @@ fn style_looks(doc: &Document) -> Vec<String> {
 #[test]
 fn graphic_styles_with_gradient_fills_come_back() {
     let mut doc = Document::new(200.0, 100.0);
-    doc.swatches.push(Swatch { name: "Sunset".into(), paint: gradient_paint(sunset(), None, None), global: false, spot: false });
+    doc.swatches.push(Swatch { name: "Evening".into(), paint: gradient_paint(sunset(), None, None), global: false, spot: false });
     let paint = |g: GradientPaint| Paint::Gradient(Box::new(g));
     let style = |name: &str, ap: Appearance| vectorcraft_doc::GraphicStyle::new(name, ap);
     let mut slant = style("Slant", Appearance::basic(paint(fitted_gradient(GradientKind::Linear, 30.0)), Paint::None, 0.0));
     slant.opacity = 0.5;
     let round = Appearance::basic(paint(fitted_gradient(GradientKind::Radial, 0.0)), solid(Color::BLACK), 2.0);
-    let linked = Appearance::basic(gradient_paint(sunset(), None, Some("Sunset")), Paint::None, 0.0);
+    let linked = Appearance::basic(gradient_paint(sunset(), None, Some("Evening")), Paint::None, 0.0);
     let mut top = FillLayer::new(paint(GradientPaint { angle: 90.0, ..GradientPaint::new(sunset()) }));
     (top.opacity, top.blend) = (0.5, BlendMode::Multiply);
     let stack = Appearance {
@@ -10712,7 +10712,7 @@ fn graphic_styles_with_gradient_fills_come_back() {
     assert!(!out.warnings.iter().any(|w| w == writer::PANEL_STYLES), "{:?}", out.warnings);
     let p = program(&doc);
     assert!(p.contains(") 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;"), "{p}");
-    assert!(p.contains("0 1 Xd\nBb\n2 (Sunset) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;"), "{p}");
+    assert!(p.contains("0 1 Xd\nBb\n2 (Evening) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n/Def ;"), "{p}");
     assert_eq!(style_looks(&read_back(&doc)), style_looks(&doc));
 }
 
