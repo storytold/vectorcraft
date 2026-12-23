@@ -3184,6 +3184,54 @@ fn a_visibility_variable_on_hidden_styled_type_binds_the_group_that_hides_it() {
     assert_eq!(vars.objects_of("v_text").first().copied(), type_id, "{notes:?}");
 }
 
+/// Clipping type that took the place of its group is bound to the variables of both. It has one
+/// visibility, so with a visibility variable on each, the first binds it and the note counts the
+/// other. A variable must also bind every other individually hidden object that joined the type.
+#[test]
+fn clipping_type_is_bound_to_the_variables_of_its_group() {
+    use vectorcraft_testkit::ai::{XmlValue, named, variable_library_data, xml_element, xml_node};
+    let declare = |name: &str, t: &str, id: &str| {
+        let uid = format!("/XMLUIDREF : ({id}) ;");
+        let attributes = [("trait", XmlValue::Str(t)), ("varName", XmlValue::Unicode(name)), ("docRef", XmlValue::Raw(&uid))];
+        xml_node(1, "variable", XmlValue::Str(""), &attributes, &[])
+    };
+    let (text, on_group) = (declare("v_text", "textcontent", "type_x5F_1"), declare("v_group", "visibility", "group_x5F_1"));
+    let on_type = |variable: &str| declare(variable, "visibility", "type_x5F_1");
+    let doc = text_document(&[("Bang\r", 0, (8200.0, 8180.0), (0.0, 0.0), 0.0)]);
+    for (declared, hidden, group_bound, skipped) in [
+        (vec![text.clone(), on_group.clone()], false, true, false),
+        (vec![text.clone(), on_group.clone(), on_type("v_group")], false, true, false),
+        (vec![text.clone(), on_group.clone()], true, false, true),
+        (vec![text.clone(), on_group.clone(), on_type("v_group")], true, true, false),
+        // The type's binding to a variable the group has too, declared later, is kept.
+        (vec![text.clone(), declare("v_first", "visibility", "group_x5F_1"), on_type("v_group"), on_group.clone()], false, true, false),
+        (vec![text, on_group, on_type("v_type")], false, true, true),
+    ] {
+        // The group opens while shown; only the text object is read with `Xw` set to 1.
+        let own = text_object(0) + &named("type_x5F_1");
+        let own = if hidden { format!("1 Xw\n{own}0 Xw\n") } else { own };
+        let typed = format!("u\nH\n{own}U\n{}", named("group_x5F_1"));
+        let clipped = format!("q\n0 0 1 0 k\n0 0 m\n100 0 L\n100 100 L\n0 100 L\nf\n{typed}Q\n");
+        let set = xml_element("variableSet", &[("locked", "none")], &[xml_element("variables", &[], &declared)]);
+        let library = variable_library_data(&xml_element("variableSets", &[], &[set]));
+        let art = native_with_text(&(library + &layer("Art", true, &clipped)), &doc);
+        let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
+        let a = d.layers[0].children().unwrap();
+        let [group] = a.as_slice() else { panic!("one group: {a:#?} {notes:?}") };
+        let text = group.children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).expect("the type");
+        assert_eq!(text.visible, !hidden, "{notes:?}");
+        let vars = &d.variables;
+        assert_eq!(vars.objects_of("v_text"), [text.id], "{notes:?}");
+        let expected = if group_bound { vec![text.id] } else { vec![] };
+        assert_eq!(vars.objects_of("v_group"), expected, "{notes:?}");
+        assert!(vars.objects_of("v_type").is_empty(), "{notes:?}");
+        assert_eq!(notes.iter().any(|n| n.contains("bindings skipped:")), skipped, "{notes:?}");
+        if skipped {
+            assert!(notes.iter().any(|n| n.contains("(bindings skipped: 1)")), "{notes:?}");
+        }
+    }
+}
+
 /// An EPS whose editing data can't be used, a palette with no layers among others, comes in as its
 /// page with the swatches and color groups of that palette in place of the defaults.
 #[test]
@@ -10264,8 +10312,9 @@ fn a_warp_of_type_opens_as_a_mesh_on_its_saved_grid_and_keeps_its_shape_when_its
 }
 
 /// In the layers, type from the text document made a clipping mask (a clipping group with no
-/// clipping path, the type last) clips the group's art as the page draws it: the type comes in as
-/// the group's clipping path, editable, and the art doesn't paint past it.
+/// clipping path, the type last, or last in a group of its own) clips the group's art as the page
+/// draws it: the type comes in as the group's clipping path, editable, and the art doesn't paint
+/// past it.
 #[test]
 fn type_made_a_clipping_mask_clips_its_group_in_the_layers() {
     use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions, envelope_content_bounds};
@@ -10285,18 +10334,24 @@ fn type_made_a_clipping_mask_clips_its_group_in_the_layers() {
         NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options, frame: Box::default() },
     );
     let (_, page) = drawn_envelope(&flat);
-    let clipped = format!("q\n0 0 1 0 k\n0 0 m\n100 0 L\n100 100 L\n0 100 L\nf\n{}Q\n", text_object(0));
-    let art = native_with_text(&layer("Art", true, &clipped), &doc);
-    let r = import(&eps(&page, &art)).unwrap();
-    // The layers are used, none of their art replaced with the page's (the note on how the type
-    // differs from the page is about the edges of its glyphs).
-    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
-    assert!(!r.warnings.iter().any(|w| w.contains("came in as its art") || w.contains("weren't read")), "{:?}", r.warnings);
-    let children = r.document.layers[0].children().unwrap();
-    let [group] = children.as_slice() else { panic!("{children:#?}") };
-    let NodeKind::Group { children, clip: true } = &group.kind else { panic!("not clipped: {group:#?}") };
-    let (NodeKind::Text(t), NodeKind::Path { .. }) = (&children[0].kind, &children[1].kind) else { panic!("{children:#?}") };
-    assert_eq!(t.plain_text(), "FLUX");
+    let text = text_object(0);
+    // The type directly in the clipping group, tagged, and in a group of its own that is tagged.
+    for (typed, tag) in [(format!("{text}/Kind (type) XT\n"), "type"), (format!("u\nH\n{text}U\n/Kind (group) XT\n"), "group")] {
+        let clipped = format!("q\n0 0 1 0 k\n0 0 m\n100 0 L\n100 100 L\n0 100 L\nf\n{typed}Q\n");
+        let art = native_with_text(&layer("Art", true, &clipped), &doc);
+        let r = import(&eps(&page, &art)).unwrap();
+        // The layers are used, none of their art replaced with the page's (the note on how the type
+        // differs from the page is about the edges of its glyphs).
+        assert_eq!(names(&r.document), ["Art"], "{typed}: {:?}", r.warnings);
+        assert!(!r.warnings.iter().any(|w| w.contains("came in as its art") || w.contains("weren't read")), "{typed}: {:?}", r.warnings);
+        let children = r.document.layers[0].children().unwrap();
+        let [group] = children.as_slice() else { panic!("{typed}: {children:#?}") };
+        let NodeKind::Group { children, clip: true } = &group.kind else { panic!("{typed}: not clipped: {group:#?}") };
+        let (NodeKind::Text(t), NodeKind::Path { .. }) = (&children[0].kind, &children[1].kind) else { panic!("{typed}: {children:#?}") };
+        assert_eq!(t.plain_text(), "FLUX", "{typed}");
+        let data = children[0].extras().attrs.as_ref().map(|a| a.data.clone());
+        assert_eq!(data, Some(vec![("Kind".to_string(), tag.to_string())]), "{typed}");
+    }
 }
 
 /// Type made a clipping mask in an envelope's contents (a clipping group with no clipping path, the

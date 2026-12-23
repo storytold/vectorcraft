@@ -520,6 +520,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
         let hidden = super::export::HiddenArtwork::Omitted;
         enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, hidden, uncut_before).map(str::to_owned));
     }
+    enc.areas = Some(regions);
     Ok(enc)
 }
 

@@ -758,11 +758,17 @@ fn encode_carrying_at(
         .map(|(_, a)| craft_geom::Rect::new(a.rect.x0 - left, a.rect.y0 - top, a.rect.x1 + right, a.rect.y1 + bottom))
         .collect();
     let art = pdf_art(doc, set);
+    let hidden = if vectorcraft_pdf::writes_hidden_layers(doc, &opts).map_err(|e| pdf_error(cmd, e))? {
+        super::export::HiddenArtwork::PdfLayers
+    } else {
+        super::export::HiddenArtwork::Omitted
+    };
+    // Count the type the pages draw, leaving out hidden type the file doesn't write.
+    let substituted = crate::cmd::fonts::substitution_warning(&art, &art.layers, Some(&regions), hidden);
     // The flattener and the pages prepare the raster effects of more art than the pages show (the
     // other artboards): the band warning covers the art they write.
     // The pages write the objects within 1 pt of their area.
     let shown: Vec<_> = regions.iter().map(|r| r.inflate(1.0, 1.0)).collect();
-    let hidden = if set.create_layers { super::export::HiddenArtwork::PdfLayers } else { super::export::HiddenArtwork::Omitted };
     let (written, band) = super::export::with_band_warning_over(
         &art,
         &art,
@@ -829,7 +835,7 @@ fn encode_carrying_at(
         super::encode::add_note(&mut notes, Note::loss(w));
     }
     notes.extend(r.setting_notes.into_iter().map(Note::setting));
-    notes.extend(crate::cmd::fonts::substitution_warning(doc).map(Note::loss));
+    notes.extend(substituted.map(Note::loss));
     Ok((r.bytes, notes))
 }
 
