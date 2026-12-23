@@ -63,8 +63,7 @@ impl Writer<'_> {
         let len = |v: f64| format!("{}{unit}", fmt_num(v, decimals));
         let face = self.face_names(st);
         let mut p = css::font_props(st, &face, &len);
-        // The face's own names don't say which family and style they are of once it isn't installed.
-        if face.families.len() > 1 {
+        if face.recorded {
             let names = [face.first(), &st.font_family, &st.font_style].map(css_string).join(", ");
             let slant = if face.italic { "italic" } else { "normal" };
             p.push((FACE, format!("{names}, {} {slant}", face.weight)));
@@ -916,8 +915,10 @@ fn direction_props(st: &CharStyle) -> Props {
 fn run_diff(base: &Props, run: Props) -> Props {
     let reset: Props =
         base.iter().filter(|(k, _)| !run.iter().any(|(r, _)| r == k)).filter_map(|(k, _)| initial_value(k).map(|v| (*k, v.to_string()))).collect();
-    // Keep the family list and face attribute together when either changes.
-    let names_changed = run.iter().any(|kv| matches!(kv.0, "font-family" | FACE) && !base.contains(kv));
+    // Keep the family list and face attribute together when either changes: import reads the
+    // attribute of the element that gives the list, so a run without one gives its list again.
+    let recorded = |props: &Props| props.iter().any(|kv| kv.0 == FACE);
+    let names_changed = (recorded(base) && !recorded(&run)) || run.iter().any(|kv| matches!(kv.0, "font-family" | FACE) && !base.contains(kv));
     run.into_iter().filter(|kv| !base.contains(kv) || (names_changed && matches!(kv.0, "font-family" | FACE))).chain(reset).collect()
 }
 

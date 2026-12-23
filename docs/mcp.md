@@ -2576,7 +2576,9 @@ identify it, and a style that isn't installed whose name says more than a weight
 `embedFonts: true` leaves these warnings out, also for a font whose licence forbids embedding, which gets the licence
 warning. Import reads these names back to the face's family and style. When the face isn't installed, the
 `data-vc-face` attribute that export writes next to the names gives them while the list's first name, weight and slant
-are the ones written and the family is still one of the list's first three names, unless the first name is another installed family's.
+are the ones written and the family is still one of the list's first three names, unless the first name is another
+installed family's. Export writes the attribute next to the family alone too, when the face has no name to list and
+import would read another installed style of the family from the weight and slant.
 `variableData: true` (SVG Options ›
 Include Variable Data) writes the document's text variables and data sets as a `variableSets` element in the layout
 `variable.loadLibrary` reads, so the SVG works as a data merge

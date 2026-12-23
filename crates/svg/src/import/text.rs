@@ -97,7 +97,8 @@ fn quoted_family(v: &str) -> Option<(String, &str)> {
 }
 
 /// Attribute our export writes on type whose `font-family` lists a face's own names before its
-/// family: the first name, family and style as three CSS strings, then the declared weight and slant.
+/// family, or only the family of a face that the weight and slant don't lead back to: the first
+/// name, family and style as three CSS strings, then the declared weight and slant.
 pub(crate) const FACE: &str = "data-vc-face";
 
 /// The face and the list, weight and slant it was written for.
@@ -195,8 +196,8 @@ fn listed_family(v: &str, face: Option<ExportedFace>) -> Option<(String, Option<
     // Another face of the family can share the first name: it is no sign that this face is installed.
     if let Some(face) = face
         && face.first == *first
-        && families.iter().skip(1).any(|f| f.eq_ignore_ascii_case(&face.family))
-        && (missing || db.canonical(first, "").0.eq_ignore_ascii_case(&face.family))
+        && families.iter().any(|f| f.eq_ignore_ascii_case(&face.family))
+        && (missing || db.canonical(first, "").0.eq_ignore_ascii_case(&db.canonical(&face.family, "").0))
     {
         return Some((face.family, Some(face.style)));
     }
@@ -1111,6 +1112,7 @@ impl Ctx {
         }
         let size = self.font_size(n);
         st.size = size;
+        let style_known = listed_style.is_some();
         st.font_style = listed_style.unwrap_or_else(|| css_style_name(weight, italic));
         // Inherited: `inherit`, `unset`, `revert` and a value CSS ignores leave the one inherited.
         let inherits = |v: &String| ["inherit", "unset", "revert", "revert-layer"].iter().any(|k| v.trim().eq_ignore_ascii_case(k));
@@ -1118,7 +1120,7 @@ impl Ctx {
         st.font_axes = self.lineage(n).find_map(own).unwrap_or_default();
         // A name of one face (its PostScript name or legacy family name), as export writes for a
         // style the weight and slant don't lead to: that face's own family and style.
-        if let Some((family, style)) = FontDb::global().css_named_face(&st.font_family, weight, italic, &st.font_axes) {
+        if !style_known && let Some((family, style)) = FontDb::global().css_named_face(&st.font_family, weight, italic, &st.font_axes) {
             (st.font_family, st.font_style) = (family, style);
         }
         let (fill, mut fill_url) = self.paint(n, "fill");

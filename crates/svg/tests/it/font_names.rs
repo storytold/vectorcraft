@@ -7,7 +7,7 @@ use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
 use vectorcraft_svg::{CssOptions, ExportOptions, Profile, Styling, css_rules, export_full, import};
 use vectorcraft_text::FontDb;
-use vectorcraft_text::test_fonts::{FamilyStyle, family_style, named_copy};
+use vectorcraft_text::test_fonts::{FamilyStyle, family_style, family_style_version, named_copy};
 
 /// Adds the faces of `family` in `faces` to the fonts.
 fn install(family: &str, faces: &[FamilyStyle<'_>]) {
@@ -358,6 +358,102 @@ fn font_names_follow_the_requested_version() {
         assert!(o.svg.contains(&format!("{postscript}, ")), "{}", o.svg);
     }
     assert_eq!(read_back(&o.svg), ["Inline", "Inline"].map(|s| (FAMILY.to_string(), s.to_string())), "{}", o.svg);
+}
+
+/// Each version of a face uses its own legacy family name, which leads back to the face.
+#[test]
+fn legacy_names_follow_the_requested_version() {
+    const FAMILY: &str = "Legacyversiontest Sans";
+    let face = |style, legacy, postscript| FamilyStyle { style, legacy: (legacy, "Regular"), postscript, weight: 400, italic: false };
+    install(FAMILY, &[face("Block", "Legacyversiontest Sans Block", "LegacyversiontestSans-Block")]);
+    let versions = [("Version 1.000", "Legacyversiontest Sans One"), ("Version 2.000", "Legacyversiontest Sans Two")];
+    for (version, legacy) in versions {
+        let bytes = family_style_version(FAMILY, face("Inline", legacy, "LegacyversiontestSans-Inline"), version).unwrap();
+        assert_eq!(FontDb::global().add_font(bytes), 1);
+    }
+    for (version, legacy) in versions {
+        let (mut d, ids) = doc(FAMILY, &["Inline"]);
+        let NodeKind::Text(t) = &mut d.node_mut(ids[0]).unwrap().kind else { panic!("text") };
+        t.runs[0].style.font_version = Some(version.into());
+        let o = export_full(&d, &ExportOptions::default(), None);
+        assert!(o.svg.contains(&format!("'{legacy}', LegacyversiontestSans-Inline, ")), "{}", o.svg);
+        assert!(o.warnings.is_empty(), "{:?}", o.warnings);
+        // The legacy name alone, without the family and style export writes beside it.
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="'{legacy}'">A</text></svg>"#);
+        assert_eq!(read_back(&svg), [(FAMILY.to_string(), "Inline".to_string())], "{legacy}");
+    }
+}
+
+/// Of the faces that share a legacy family name, the one drawn nearest to the weight is read: a
+/// style is drawn in its first version, whatever the weight of another.
+#[test]
+fn a_shared_legacy_name_leads_to_a_face_as_it_is_drawn() {
+    const FAMILY: &str = "Drawnversiontest Sans";
+    const LEGACY: &str = "Drawnversiontest Sans Cut";
+    let face = |style, postscript, weight| FamilyStyle { style, legacy: (LEGACY, "Regular"), postscript, weight, italic: false };
+    for (face, version) in [
+        (face("Inline", "DrawnversiontestSans-InlineOne", 400), "Version 1.000"),
+        (face("Inline", "DrawnversiontestSans-InlineTwo", 500), "Version 2.000"),
+        (face("Block", "DrawnversiontestSans-Block", 450), "Version 1.000"),
+    ] {
+        assert_eq!(FontDb::global().add_font(family_style_version(FAMILY, face, version).unwrap()), 1);
+    }
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="'{LEGACY}'" font-weight="500">A</text></svg>"#);
+    assert_eq!(read_back(&svg), [(FAMILY.to_string(), "Block".to_string())]);
+}
+
+/// A later version of a style, which type isn't drawn in, doesn't make another style ambiguous.
+#[test]
+fn a_later_version_of_a_style_is_no_rival() {
+    const FAMILY: &str = "Rivaltest Sans";
+    let face = |style, postscript, weight| FamilyStyle { style, legacy: (FAMILY, style), postscript, weight, italic: false };
+    install(FAMILY, &[face("Regular", "RivaltestSans-Regular", 400), face("Bold", "RivaltestSans-Bold", 700)]);
+    let later = family_style_version(FAMILY, face("Bold", "RivaltestSans-BoldTwo", 400), "Version 2.000").unwrap();
+    assert_eq!(FontDb::global().add_font(later), 1);
+    assert_eq!(css(FAMILY, "Regular"), (format!("'{FAMILY}', sans-serif"), None, vec![]));
+}
+
+/// The style export records beside a legacy family name that two faces share is read, not the one
+/// nearest to the weight.
+#[test]
+fn a_recorded_style_wins_over_a_shared_legacy_name() {
+    const LEGACY: &str = "Recordtest Sans Cut";
+    let face = |style, legacy, postscript, weight| FamilyStyle { style, legacy: (LEGACY, legacy), postscript, weight, italic: false };
+    install("Recordtest Sans", &[face("Inline", "Regular", "RecordtestSans-Inline", 400), face("Block", "Bold", "RecordtestSans-Block", 500)]);
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="'{LEGACY}'" data-vc-face="'{LEGACY}', '{LEGACY}', 'Bold', 400 normal">A</text></svg>"#
+    );
+    assert_eq!(read_back(&svg), [(LEGACY.to_string(), "Bold".to_string())]);
+}
+
+/// Faces that only their family's name names open in their own styles, also when their weights are
+/// those of other styles, and beside a run in the style that the weight and slant do lead to.
+#[test]
+fn faces_nothing_names_open_in_their_own_styles() {
+    let face = |family, style, weight| FamilyStyle { style, legacy: (family, "Regular"), postscript: "Unnamedtest", weight, italic: false };
+    // Skinny is nearest the weight 400 it is written with, which reads as Regular.
+    const HEAVY: &str = "Unnamedheavytest Sans";
+    install(HEAVY, &[face(HEAVY, "Skinny", 500), face(HEAVY, "Regular", 350)]);
+    assert_eq!(css(HEAVY, "Skinny"), (format!("'{HEAVY}', sans-serif"), None, vec![]));
+    const PLAIN: &str = "Unnamedplaintest Sans";
+    install(PLAIN, &[face(PLAIN, "Inline", 500), face(PLAIN, "Regular", 400)]);
+    for (family, styles) in [(HEAVY, ["Skinny", "Regular"]), (PLAIN, ["Inline", "Regular"])] {
+        let (mut d, ids) = doc(family, &styles[..1]);
+        let NodeKind::Text(t) = &mut d.node_mut(ids[0]).unwrap().kind else { panic!("text") };
+        let mut run = t.runs[0].clone();
+        run.style.font_style = styles[1].into();
+        t.runs.push(run);
+        for styling in [Styling::PresentationAttributes, Styling::InlineStyle, Styling::StyleEntities, Styling::InternalCss] {
+            let svg = export_full(&d, &ExportOptions { styling, ..Default::default() }, None).svg;
+            let mut found = vec![];
+            import(&svg).unwrap().walk(|n| {
+                if let NodeKind::Text(t) = &n.kind {
+                    found.extend(t.runs.iter().map(|r| (r.style.font_family.clone(), r.style.font_style.clone())));
+                }
+            });
+            assert_eq!(found, styles.map(|s| (family.to_string(), s.to_string())), "{svg}");
+        }
+    }
 }
 
 /// Faces that no name tells apart, and a style that isn't installed, are warned about: by the

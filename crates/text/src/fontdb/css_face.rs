@@ -50,6 +50,9 @@ pub struct CssFace {
     /// Why the declaration can lead to another face; `None` when family matching or a legacy
     /// family name identifies this one.
     pub gap: Option<CssFaceGap>,
+    /// No name of its own can be listed, and SVG import would read another installed style of the
+    /// family from the family, weight and slant.
+    pub style_unsaid: bool,
 }
 
 /// The face a CSS font declaration asks a family for.
@@ -176,6 +179,18 @@ impl Member {
         .filter(|n| !n.is_empty())
     }
 
+    /// Whether both, of one family and style, are the same installed face or go by the same legacy
+    /// family and PostScript names.
+    fn same_names(&self, other: &Member) -> bool {
+        let file = |m: &Member| match m {
+            Member::Loaded(f) => f.path.clone().map(|path| (path, f.index)),
+            Member::Cataloged(f, _) => f.path.clone().map(|path| (path, f.index)),
+        };
+        let same = |a: Option<String>, b: Option<String>| a.map(|n| norm(&n)) == b.map(|n| norm(&n));
+        file(self).is_some_and(|f| Some(f) == file(other))
+            || (same(self.legacy_family(), other.legacy_family()) && same(self.postscript(), other.postscript()))
+    }
+
     /// Whether `key` (normalized) is one of its PostScript names or full names.
     fn answers(&self, key: &str) -> bool {
         match self {
@@ -183,6 +198,13 @@ impl Member {
             Member::Cataloged(f, _) => f.postscript_name.iter().chain(&f.full_name).any(|n| norm(n) == key),
         }
     }
+}
+
+/// Whether each [`FontDb::family_members`] face, asked in order, is the first version of its style:
+/// the one drawn when no version is asked for.
+fn first_versions() -> impl FnMut(&Member) -> bool {
+    let mut styles = HashSet::new();
+    move |m| styles.insert(norm(m.style()))
 }
 
 /// Whether style name `style` says more than a weight and a slant, which a CSS declaration then
@@ -199,18 +221,35 @@ fn beyond_css(style: &str) -> bool {
 }
 
 impl FontDb {
-    /// The faces of `family` (its own name), loaded or installed, each style once.
+    /// The faces of `family` (its own name), loaded or installed: each style once, and again for
+    /// each version of it that goes by other names.
     fn family_members(&self, family: &str, axes: &BTreeMap<String, f64>) -> Vec<Member> {
         let mut members: Vec<Member> = Vec::new();
-        let mut styles = HashSet::new();
+        // The places in `members` of each style's versions.
+        let mut styles: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut is_new = |member: &Member, members: &[Member]| {
+            let versions = styles.entry(norm(member.style())).or_default();
+            let new = !versions.iter().any(|i| members.get(*i).is_some_and(|known| known.same_names(member)));
+            if new {
+                versions.push(members.len());
+            }
+            new
+        };
         let mut file_axes = HashMap::new();
         for f in self.read_faces().iter().filter(|f| f.family.eq_ignore_ascii_case(family)) {
-            if styles.insert(norm(&f.style)) {
-                members.push(Member::Loaded(f.clone()));
+            let member = Member::Loaded(f.clone());
+            if is_new(&member, &members) {
+                members.push(member);
             }
         }
         for f in self.catalog().styles(family) {
-            if f.family.eq_ignore_ascii_case(family) && styles.insert(norm(&f.style)) {
+            if !f.family.eq_ignore_ascii_case(family) {
+                continue;
+            }
+            let member = Member::Cataloged(Box::new(f), Vec::new());
+            if is_new(&member, &members)
+                && let Member::Cataloged(f, _) = member
+            {
                 // Read axis ranges only when settings matter.
                 let ranges = if f.variable && !axes.is_empty() {
                     f.path.as_ref().map_or_else(Vec::new, |path| {
@@ -229,7 +268,7 @@ impl FontDb {
                 } else {
                     Vec::new()
                 };
-                members.push(Member::Cataloged(Box::new(f), ranges));
+                members.push(Member::Cataloged(f, ranges));
             }
         }
         members
@@ -287,7 +326,7 @@ impl FontDb {
     ///
     /// A composite font and a generic family have no names and no gap.
     pub fn css_face(&self, st: &CharStyle, weight: u16, italic: bool) -> CssFace {
-        let plain = CssFace { italic, names: Vec::new(), gap: None };
+        let plain = CssFace { italic, names: Vec::new(), gap: None, style_unsaid: false };
         if super::is_generic_family(&st.font_family) || self.composite_font(&st.font_family).is_some() {
             return plain;
         }
@@ -305,7 +344,8 @@ impl FontDb {
         let slants_unsaid = face.italic && !italic;
         let target = Member::Loaded(face);
         let mut others = self.family_members(&family, axes);
-        others.retain(|m| norm(m.style()) != own && !m.same_design(&target, axes));
+        let mut drawn = first_versions();
+        others.retain(|m| drawn(m) && norm(m.style()) != own && !m.same_design(&target, axes));
         let leads = |italic: bool, among: &[&Member]| {
             let asked = Asked { weight: f32::from(weight), width, italic };
             let rank = target.rank(&asked, axes);
@@ -346,7 +386,7 @@ impl FontDb {
         if names.is_empty()
             && let Some(italic) = slants.iter().copied().find(|&slant| leads(slant, &all))
         {
-            return CssFace { italic, ..plain };
+            return CssFace { italic, style_unsaid: true, ..plain };
         }
         let gap = if names.is_empty() {
             Some(CssFaceGap::Shared)
@@ -355,7 +395,7 @@ impl FontDb {
         } else {
             None
         };
-        CssFace { italic, names, gap }
+        CssFace { italic, style_unsaid: names.is_empty(), names, gap }
     }
 
     /// The family and style of the installed face that a CSS declaration of family `name`, `weight`,
@@ -374,13 +414,21 @@ impl FontDb {
         let members = self.family_members(&family, axes);
         let key = norm(name);
         let asked = Asked { weight: f32::from(weight), width: asked_width(axes), italic };
-        let found = members.iter().find(|m| m.postscript().is_some_and(|p| p.eq_ignore_ascii_case(name))).or_else(|| {
-            members
-                .iter()
-                .filter(|m| m.legacy_family().is_some_and(|l| norm(&l) == key))
-                .min_by(|a, b| nearer(&a.rank(&asked, axes), &b.rank(&asked, axes)))
-                .or_else(|| members.iter().find(|m| m.answers(&key)))
-        });
+        // Later versions answer only to a name that none of the first ones has.
+        let mut drawn = first_versions();
+        let (drawn, others): (Vec<&Member>, Vec<&Member>) = members.iter().partition(|m| drawn(m));
+        let by_legacy_name = || {
+            [&drawn, &others].into_iter().find_map(|versions| {
+                let sharing = versions.iter().copied().filter(|m| m.legacy_family().is_some_and(|l| norm(&l) == key));
+                sharing.min_by(|a, b| nearer(&a.rank(&asked, axes), &b.rank(&asked, axes)))
+            })
+        };
+        let found = drawn
+            .iter()
+            .copied()
+            .find(|m| m.postscript().is_some_and(|p| p.eq_ignore_ascii_case(name)))
+            .or_else(by_legacy_name)
+            .or_else(|| members.iter().find(|m| m.answers(&key)));
         match found {
             Some(member) => Some((family, member.style().to_string())),
             None if !style.is_empty() => Some((family, style)),

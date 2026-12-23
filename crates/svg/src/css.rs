@@ -105,6 +105,10 @@ pub(crate) struct FaceNames {
     pub(crate) families: Vec<String>,
     /// The warning for a face that viewers can take another face of the family for.
     pub(crate) warning: Option<String>,
+    /// Whether SVG records the family and style beside the families ([`crate::import::FACE`]). It
+    /// does when a face's own name is listed, which says neither once the face isn't installed, and
+    /// when only the family is listed and import would read another of its styles.
+    pub(crate) recorded: bool,
 }
 
 impl FaceNames {
@@ -133,7 +137,8 @@ impl FaceNames {
                 )
             }
         });
-        Self { weight, italic: face.italic, families, warning }
+        let recorded = families.len() > 1 || face.style_unsaid;
+        Self { weight, italic: face.italic, families, warning, recorded }
     }
 
     /// The first family listed: the name an embedded copy of the face goes by.

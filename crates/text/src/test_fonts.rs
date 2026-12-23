@@ -2603,11 +2603,16 @@ pub struct FamilyStyle<'a> {
 /// styles beyond Regular, Italic, Bold and Bold Italic are: each such style has a legacy family of
 /// its own. `None` when it can't be built.
 pub fn family_style(family: &str, face: FamilyStyle<'_>) -> Option<Vec<u8>> {
+    family_style_version(family, face, "Version 1.000")
+}
+
+/// [`family_style`] in version `version` (name ID 5).
+pub fn family_style_version(family: &str, face: FamilyStyle<'_>, version: &str) -> Option<Vec<u8>> {
     const SOURCE: &[u8] = include_bytes!("../../../assets/fonts/SourceSans3-Regular.ttf");
     let font = skrifa::FontRef::new(SOURCE).ok()?;
     let full = format!("{family} {}", face.style);
     let (legacy_family, legacy_style) = face.legacy;
-    let names = [(1, legacy_family), (2, legacy_style), (4, &full), (6, face.postscript), (16, family), (17, face.style)];
+    let names = [(1, legacy_family), (2, legacy_style), (4, &full), (5, version), (6, face.postscript), (16, family), (17, face.style)];
     let mut os2 = font.table_data(skrifa::Tag::new(b"OS/2"))?.as_bytes().to_vec();
     os2.get_mut(4..6)?.copy_from_slice(&face.weight.to_be_bytes());
     // fsSelection: bit 0 is italic, bit 6 regular.
