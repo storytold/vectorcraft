@@ -280,12 +280,14 @@ pub(super) fn shows_made_words(infos: &[SlotInfo], made: &[Option<Made>]) -> boo
 /// compared too, unless the made type spells it another way: one made text object has all the piece's
 /// letters and digits, or the word beside it and another mark to stand for it ([`marks_have_makers`]).
 /// Pieces with only signs or marks are missing if made type, with the room strokes round it take,
-/// covers less than half of them, or if the made type itself does ([`covered`]) and has fewer of one
-/// of them. Pieces already kept aren't looked at.
+/// covers less than half of them, or if the made type itself does and has fewer of one of them. Made
+/// type draws in the two boxes it has in `boxes` ([`region_boxes`]), not between them. Pieces already
+/// kept aren't looked at.
 /// The second result says whether the check was left unfinished.
 fn words_with_unmade_marks(
     shown: &[Vec<Arc<Node>>],
     content: &[Content],
+    boxes: &[Option<[Rect; 2]>],
     stories: &[Option<Arc<Story>>],
     shown_in_frames: &std::collections::HashMap<usize, String>,
     kept: &BTreeMap<usize, Vec<bool>>,
@@ -321,7 +323,7 @@ fn words_with_unmade_marks(
         .enumerate()
         .filter_map(|(k, c)| {
             let Content::Made(node, Some(region), _) = c else { return None };
-            let drawn = region.inflate(OUTLINE_REACH, OUTLINE_REACH);
+            let drawn = region_boxes(boxes, k, *region);
             let in_frame = shown_in_frames.get(&k);
             let story = stories.get(k).and_then(Option::as_ref).filter(|_| in_frame.is_none());
             let text = match (in_frame, story) {
@@ -336,7 +338,7 @@ fn words_with_unmade_marks(
     let mut found = vec![];
     for (j, k, node, text) in pieces {
         let Some(r) = node.visual_bounds() else { continue };
-        let frames = || made.iter().filter(|m| !m.drawn.intersect(r).is_zero_area());
+        let frames = || made.iter().filter(|m| m.drawn.iter().any(|b| !b.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(r).is_zero_area()));
         let mut seen = std::collections::HashSet::new();
         let near: Vec<_> = frames().filter(|m| m.story.is_none_or(|s| seen.insert(s))).collect();
         // Do the made texts together have fewer of one of `counts`' marks? `None` past the budget.
@@ -356,9 +358,10 @@ fn words_with_unmade_marks(
             Some(false)
         };
         if !text.chars().any(char::is_alphanumeric) {
-            let inside: f64 = frames().map(|m| m.drawn.intersect(r).area()).sum();
-            let mut unmade = inside < 0.5 * r.area().max(1e-9);
-            if !unmade && !covered(std::slice::from_ref(node), content, &[], |_| true) {
+            let half = 0.5 * r.area().max(1e-9);
+            let inside = |reach: f64| frames().map(|m| area_in(m.drawn.map(|b| b.inflate(reach, reach)), r)).sum::<f64>();
+            let mut unmade = inside(OUTLINE_REACH) < half;
+            if !unmade && inside(0.0) < half {
                 let Some(missing) = too_few(marks(&text), &mut budget) else { return (found, true) };
                 unmade = missing;
             }
@@ -411,10 +414,16 @@ fn words_with_unmade_marks(
     (found, false)
 }
 
+/// The area of `r` that lies in either of two boxes.
+fn area_in(boxes: [Rect; 2], r: Rect) -> f64 {
+    let [a, b] = boxes.map(|x| x.intersect(r));
+    a.area() + b.area() - a.intersect(b).area()
+}
+
 /// Made type that shows, as [`words_with_unmade_marks`] compares it with the page's.
 struct MadeText<'a> {
-    /// Where it draws, with the room strokes round it take.
-    drawn: Rect,
+    /// The two boxes it draws in ([`region_boxes`]), without the room strokes round it take.
+    drawn: [Rect; 2],
     /// The story it has all the text of, to tell the frames of one story: not set for a frame that has
     /// only the text it shows.
     story: Option<*const Story>,
@@ -763,7 +772,16 @@ pub(super) fn made_only(
                 }
             }
         }
-        let (marked, unfinished) = words_with_unmade_marks(untaken, &content, stories, &comparison.shown_in_frames, &left);
+        let (mut boxes, mut shown_in_frames) = (comparison.boxes, comparison.shown_in_frames);
+        if comparison.unchecked {
+            // A comparison that ran out of work can lack what the frames show, and where: the stories
+            // are flowed with a budget of their own, so that signs no frame shows aren't counted.
+            let mut budget = MAX_PAIRS;
+            let shares = threaded_shares(infos, &content, &mut budget, true);
+            shares.set_glyph_boxes(&mut content, &mut boxes);
+            shown_in_frames.extend(shares.known);
+        }
+        let (marked, unfinished) = words_with_unmade_marks(untaken, &content, &boxes, stories, &shown_in_frames, &left);
         for (j, k) in marked {
             left.entry(j).or_insert_with(|| vec![false; untaken[j].len()])[k] = true;
         }
@@ -1250,23 +1268,27 @@ struct PageComparison {
     flowed_paths: Vec<(usize, FlowedRegion)>,
     /// The text each frame of a flowed story shows, by slot ([`ThreadedShares`]).
     shown_in_frames: std::collections::HashMap<usize, String>,
+    /// The slots' boxes, with those of the glyphs measured on flowed paths.
+    boxes: Vec<Option<[Rect; 2]>>,
 }
 
 fn see_page_type(content: &mut [Content], boxes: &[Option<[Rect; 2]>], shown: &[Vec<Arc<Node>>], count: Option<&[SlotInfo]>) -> PageComparison {
-    if shown.is_empty() {
-        return PageComparison { left_out: 0, left: vec![], unchecked: false, flowed_paths: vec![], shown_in_frames: Default::default() };
-    }
     let mut boxes = boxes.to_vec();
+    let nothing_left =
+        |unchecked| PageComparison { left_out: 0, left: vec![], unchecked, flowed_paths: vec![], shown_in_frames: Default::default(), boxes: vec![] };
+    if shown.is_empty() {
+        return PageComparison { boxes, ..nothing_left(false) };
+    }
     let mut measured = std::collections::HashMap::new();
     if let Some(result) = compare_page_type_measured(content, &mut boxes, shown, count, &mut measured) {
-        return result;
+        return PageComparison { boxes, ..result };
     }
     // If word comparison runs out of work, preserve coverage marks and the omissions that can
     // be established from geometry alone. The unavailable text comparisons remain unchecked.
     let retry = count.and_then(|_| compare_page_type_measured(content, &mut boxes, shown, None, &mut measured));
     match retry {
-        Some(result) => PageComparison { unchecked: true, ..result },
-        None => PageComparison { left_out: 0, left: vec![], unchecked: true, flowed_paths: vec![], shown_in_frames: Default::default() },
+        Some(result) => PageComparison { unchecked: true, boxes, ..result },
+        None => PageComparison { boxes, ..nothing_left(true) },
     }
 }
 
@@ -1365,10 +1387,7 @@ fn compare_page_type_measured(
     let pieces: usize = objects.iter().map(|o| o.0.len()).sum();
     let mut budget = MAX_PAIRS.checked_sub(content.len().checked_mul(pieces)?)?;
     // The area of `r` in either box, each grown as far as strokes round type reach.
-    let holds = |[a, b]: [Rect; 2], r: &Rect| {
-        let [a, b] = [a, b].map(|x| x.inflate(OUTLINE_REACH, OUTLINE_REACH).intersect(*r));
-        a.area() + b.area() - a.intersect(b).area() >= 0.5 * r.area().max(1e-9)
-    };
+    let holds = |parts: [Rect; 2], r: &Rect| area_in(parts.map(|x| x.inflate(OUTLINE_REACH, OUTLINE_REACH)), *r) >= 0.5 * r.area().max(1e-9);
     let shares = match count {
         Some(infos) => threaded_shares(infos, content, &mut budget, true),
         None => Default::default(),
@@ -1376,16 +1395,8 @@ fn compare_page_type_measured(
     measured.extend(
         shares.glyph_boxes.iter().filter_map(|(&slot, &glyphs)| Some((slot, FlowedRegion { text: shares.known.get(&slot)?.clone(), glyphs }))),
     );
-    // Preserve original path/region geometry. Extend only the glyph box measured on the flowed
-    // frame, so the geometry-only retry observes the same boxes without flowing a second time.
-    for (&slot, &glyphs) in &shares.glyph_boxes {
-        let Content::Made(node, region, _) = &mut content[slot] else { continue };
-        let path = region.map(|r| region_boxes(boxes, slot, r)[0]).or_else(|| node.visual_bounds()).unwrap_or(glyphs);
-        // region_boxes accepts the pair only when its union equals the recorded region.
-        *region = Some(path.union(glyphs));
-        boxes.resize(boxes.len().max(slot + 1), None);
-        boxes[slot] = Some([path, glyphs]);
-    }
+    // The geometry-only retry observes the same boxes without flowing a second time.
+    shares.set_glyph_boxes(content, boxes);
     // The made type holding each object, in order: where it draws and its words.
     let mut holders: Vec<Vec<PageHolder>> = vec![vec![]; objects.len()];
     // Establish a stable matching order before any frame or glyph-only region spends an occurrence.
@@ -1572,7 +1583,7 @@ fn compare_page_type_measured(
         })
         .collect();
     let unchecked = allocation_unchecked || !shares.unknown.is_empty();
-    Some(PageComparison { left_out: left.len(), left, unchecked, flowed_paths, shown_in_frames: shares.known })
+    Some(PageComparison { left_out: left.len(), left, unchecked, flowed_paths, shown_in_frames: shares.known, boxes: vec![] })
 }
 
 /// Made type the line pass looks at: its slot, where it draws, its words as it shows them, how many
@@ -2733,6 +2744,21 @@ struct ThreadedShares {
     glyph_boxes: std::collections::HashMap<usize, Rect>,
 }
 
+impl ThreadedShares {
+    /// Put the glyph boxes measured on the flowed path frames in `boxes` and in the regions of `content`.
+    /// The original path or region geometry is preserved: only the glyph box is extended.
+    fn set_glyph_boxes(&self, content: &mut [Content], boxes: &mut Vec<Option<[Rect; 2]>>) {
+        for (&slot, &glyphs) in &self.glyph_boxes {
+            let Content::Made(node, region, _) = &mut content[slot] else { continue };
+            let path = region.map(|r| region_boxes(boxes, slot, r)[0]).or_else(|| node.visual_bounds()).unwrap_or(glyphs);
+            // region_boxes accepts the pair only when its union equals the recorded region.
+            *region = Some(path.union(glyphs));
+            boxes.resize(boxes.len().max(slot + 1), None);
+            boxes[slot] = Some([path, glyphs]);
+        }
+    }
+}
+
 fn threaded_shares(infos: &[SlotInfo], content: &[Content], budget: &mut usize, measure_paths: bool) -> ThreadedShares {
     #[cfg(test)]
     tests::FLOWS.with(|n| n.set(n.get() + 1));
@@ -3723,9 +3749,28 @@ mod tests {
         let content: Vec<Content> = made.iter().zip(1..).map(|((s, _), id)| Content::Made(Box::new(text(id, s)), Some(everywhere), false)).collect();
         let stories: Vec<_> = made.iter().map(|(_, story)| story.clone()).collect();
         let (found, unfinished) =
-            words_with_unmade_marks(&[vec![Arc::new(text(1000, page))]], &content, &stories, &Default::default(), &BTreeMap::new());
+            words_with_unmade_marks(&[vec![Arc::new(text(1000, page))]], &content, &[], &stories, &Default::default(), &BTreeMap::new());
         assert!(!unfinished, "{page:?}");
         !found.is_empty()
+    }
+
+    /// A sign the page draws between the path of made type and its glyphs, where neither draws, isn't
+    /// that type's, though the box round both holds it. One over the glyphs is.
+    #[test]
+    fn a_sign_between_a_path_and_its_glyphs_is_not_the_made_type_s() {
+        let (path, glyphs) = (Rect::new(0.0, 0.0, 60.0, 100.0), Rect::new(300.0, 0.0, 400.0, 100.0));
+        let unmade = |x: f64| {
+            let mut content = vec![Content::Made(Box::new(text(1, "TOP -")), Some(path.union(glyphs)), false)];
+            // The page's text object has the made word too, over the path.
+            let page = [vec![review_page_piece(10, "TOP", 10.0), review_page_piece(11, "-", x)]];
+            let compared = see_page_type(&mut content, &[Some([path, glyphs])], &page, Some(&[slot_info(None, 0)]));
+            assert_eq!((compared.left_out, compared.unchecked), (0, false), "at {x}");
+            let (found, unfinished) = words_with_unmade_marks(&page, &content, &compared.boxes, &[None], &compared.shown_in_frames, &BTreeMap::new());
+            assert!(!unfinished, "at {x}");
+            found
+        };
+        assert_eq!(unmade(180.0), [(0, 1)]);
+        assert!(unmade(350.0).is_empty());
     }
 
     /// One made sign isn't two signs of the page's piece, also where each is part of a word that two
@@ -3764,7 +3809,8 @@ mod tests {
 
     /// A sign of a threaded story that no frame shows, or that only a frame elsewhere shows, isn't one
     /// the page draws in a frame: the page's "-2014" over a frame's "20" and another text object's "14"
-    /// goes to the blank text object, and a "2014" doesn't.
+    /// goes to the blank text object, and a "2014" doesn't. That also holds when words elsewhere use up
+    /// the comparison before it looks at the thread.
     #[test]
     fn a_threaded_story_s_overflow_has_no_sign_for_the_page_s_type() {
         let frame = |id: u64, s: &str, r: Rect| {
@@ -3776,21 +3822,28 @@ mod tests {
         // Each frame has room for one line, so the thread's frames show "20" and "TWO".
         let (first, second) = (Rect::new(0.0, 0.0, 250.0, 20.0), Rect::new(0.0, 200.0, 250.0, 220.0));
         let beside = Rect::new(100.0, 0.0, 350.0, 20.0);
-        let infos = [slot_info(Some(0), 0), slot_info(Some(0), 1), slot_info(Some(1), 0), slot_info(Some(2), 0)];
+        let elsewhere = Rect::new(0.0, 400.0, 250.0, 500.0);
+        let infos = [slot_info(Some(0), 0), slot_info(Some(0), 1), slot_info(Some(1), 0), slot_info(Some(2), 0), slot_info(None, 0)];
         let [thread, other, blank] = ["20\rTWO\r-\r", "14\r", " \r"].map(Story::of_characters).map(Arc::new).map(Some);
-        let stories = [thread.clone(), thread, other, blank];
-        let taken = |drawn: &str| {
-            let mut piece = text(10, drawn);
-            let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
-            t.xf = Affine::translate((150.0, 14.0));
-            let made = vec![frame(1, "20\nTWO\n-", first), frame(2, "", second), frame(3, "14", beside), None];
+        let stories = [thread.clone(), thread, other, blank, None];
+        let taken = |drawn: &str, long: &str| {
+            let piece = |id: u64, s: &str, y: f64| {
+                let mut piece = text(id, s);
+                let NodeKind::Text(t) = &mut piece.kind else { panic!("type") };
+                t.xf = Affine::translate((150.0, y));
+                vec![Arc::new(piece)]
+            };
+            let made = vec![frame(1, "20\nTWO\n-", first), frame(2, "", second), frame(3, "14", beside), None, frame(4, long, elsewhere)];
             let mut warn = vec![];
-            let content = made_only(&infos, &stories, made, [&[vec![Arc::new(piece)]], &[]], &mut warn);
-            assert!(!warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), "{drawn}: {warn:?}");
+            let content = made_only(&infos, &stories, made, [&[piece(10, drawn, 14.0), piece(11, "X X X X", 450.0)], &[]], &mut warn);
+            assert_eq!(warn.iter().any(|w| w == PAGE_TYPE_UNCHECKED), long.len() > 1, "{drawn}: {warn:?}");
             matches!(&content[3], Content::Page(parts) if parts.iter().any(|n| plain_text(n) == drawn))
         };
-        assert!(!taken("2014"));
-        assert!(taken("-2014"));
+        // Each of the four words elsewhere is looked for in the long type.
+        for long in ["X".to_string(), "X".repeat(MAX_PAIRS / 4 + 1)] {
+            assert!(!taken("2014", &long));
+            assert!(taken("-2014", &long));
+        }
     }
 
     /// The frames of a threaded story hold its signs once between them, however many of them the

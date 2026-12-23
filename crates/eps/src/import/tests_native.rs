@@ -12482,8 +12482,10 @@ fn an_empty_point_takes_no_copy_of_type_the_page_spells_with_another_sign() {
         ("(- 5555) show 60.5 61.5 moveto (77) show", &["+ 5555", "77"][..]),
         ("(- 5555 77) show", &["+ 5555", "77"]),
         ("(- 5555 - 77) show", &["+ 5555", "77", "- 5555 - 77"]),
-        // The "%" is beside "77", which has no sign.
-        ("(5555 77 %) show", &["+ 5555", "77", "5555 77 %"]),
+        // The "%" is beside "77", which has no sign. "+ " is 9.758 points wide: the page draws the
+        // numbers where the text objects have them, as a text object that the page draws elsewhere is
+        // left out.
+        ("9.758 0 rmoveto (5555 77 %) show", &["+ 5555", "77", "5555 77 %"]),
     ] {
         let page = format!("0 1 0 0 setcmykcolor /SourceSans3-Regular findfont 14 scalefont setfont 20 61.5 moveto {drawn}");
         let r = import(&eps(&page, &art)).unwrap();
@@ -12496,15 +12498,16 @@ fn an_empty_point_takes_no_copy_of_type_the_page_spells_with_another_sign() {
 /// spare sign of one text object doesn't stand for a sign beside another.
 #[test]
 fn an_empty_point_takes_page_signs_only_where_their_own_text_object_has_none() {
-    // A digit is 6.958 points wide, and "77" starts just past the first text object.
+    // A digit is 6.958 points wide. The second text object starts just past the first one, or, in the
+    // last two, where the page draws it: a text object that the page draws elsewhere can be left out.
     for (made, at, drawn, copied) in [
         (["+ 5555\r", "+ 77\r"], 8202.0, "- 5555 + 77", false),
         (["+ $ 5555\r", "77\r"], 8212.0, "- $ 5555 77", false),
         (["++5555\r", "77\r"], 8206.0, "- 5555 77 %", true),
         // "7777" isn't the "77" the "%" stands with, though it spells it.
-        (["7777+\r", "77$\r"], 8199.0, "7777 77 $ %", true),
+        (["7777+\r", "77 $\r"], 8192.1, "7777 77 $ %", true),
         // The one "-" of the layers is the one in "-20".
-        (["-20+\r", "14\r"], 8189.0, "-20 14 -", true),
+        (["-20+\r", "14\r"], 8182.6, "-20 14 -", true),
     ] {
         let stories = [
             (made[0], 0, (8161.5, 8180.0), (0.0, 0.0), 0.0),
