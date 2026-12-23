@@ -460,6 +460,9 @@ pub struct Prefs {
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
+    /// User Interface › Tool Icon Size: "regular" (the default), "large" or "extraLarge". The tool buttons of every
+    /// toolbar and their icons grow together, without UI Scaling.
+    pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
@@ -1133,6 +1136,7 @@ impl Default for Prefs {
             tool_strips_in_row: false,
             add_tool_submenus: false,
             ui_tool_icons: s("classic"),
+            tool_icon_size: s("regular"),
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,

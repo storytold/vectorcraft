@@ -881,6 +881,18 @@ fn a_pdf_gradient_between_two_spot_inks_is_a_device_n_shading() {
     assert!(!out.warnings.iter().any(|w| w.contains("spot")), "{:?}", out.warnings);
 }
 
+/// A midpoint stored outside 0.01..=0.99 is written where the gradient draws it.
+#[test]
+fn spot_gradients_write_a_midpoint_out_of_range_where_it_is_drawn() {
+    for (midpoint, bounds) in [(0.0, "/Bounds [0.01 ]"), (1.0, "/Bounds [0.99 ]")] {
+        let gold = GradientStop { midpoint, ..spot_stop(0.0, "Gold Ink", GOLD, 1.0) };
+        let d = spot_gradient_doc(vec![gold, spot_stop(1.0, "Leaf Ink", LEAF, 0.5)]);
+        let page = checked_page(&text(&export(&d, &opts(&d), None, None).unwrap()));
+        assert!(page.contains("/ColorSpace VCdn0") && page.contains(bounds), "midpoint {midpoint}: {page}");
+        assert!(page.contains("/C0 [1 0] /C1 [0.5 0.25]") && page.contains("/C0 [0.5 0.25] /C1 [0 0.5]"), "midpoint {midpoint}: {page}");
+    }
+}
+
 #[test]
 fn gradients_mixing_spot_inks_with_other_inks_are_device_n_shadings() {
     // Gold Ink, with its midpoint at 30%, to Leaf Ink at 50%.
@@ -1810,6 +1822,35 @@ fn a_contour_gradient_leaves_its_zero_ink_cells_clear_only_when_overprinting() {
     };
     assert!(page(true).contains("/ImageType 4"), "the plate's zero-ink cells are keyed out");
     assert!(!page(false).contains("/ImageType 4"), "the same cells knock out without overprint");
+}
+
+/// The image of a contour gradient between two spot inks shows them printed over each other, as the
+/// canvas draws it; with a process color at one end the two mix evenly.
+#[test]
+fn a_contour_gradient_between_two_spot_inks_prints_them_over_each_other() {
+    let halfway = |spot| {
+        let stops = vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)];
+        let mut d = spot_gradient_doc_of(Gradient::new(GradientKind::Contour, stops));
+        d.raster_effects_ppi = 144.0;
+        d.swatches.iter_mut().filter(|w| w.name == "Leaf Ink").for_each(|w| w.spot = spot);
+        let page = text(&export(&d, &EpsOptions { level: Level::Three, ..opts(&d) }, None, None).unwrap());
+        assert!(page.contains("/Width 320 /Height 200"), "two pixels a point: {page}");
+        let pixels = ps::inflate(&image_data(&page), 1 << 28).unwrap();
+        // About halfway from the left edge to the contour's 12 points, in three channels.
+        let at = (100 * 320 + 12) * 3;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    };
+    // The pixel's center is 6.25 points from the edge.
+    let v = 6.25 / 12.0;
+    // What the inks leave of the paper: yellow is in both, the others in one.
+    let overprint = Color::cmyk(v, 0.2 * (1.0 - v), 1.0 - (1.0 - 0.8 * (1.0 - v)) * (1.0 - v), 0.1 * (1.0 - v)).to_rgba8(1.0);
+    let (gold, leaf) = (GOLD.to_rgb(), LEAF.to_rgb());
+    let mix = [0, 1, 2].map(|i| ((gold[i] + (leaf[i] - gold[i]) * v) * 255.0).round() as u8);
+    let (over, even) = (halfway(true), halfway(false));
+    let near = |got: [u8; 3], want: &[u8]| got.iter().zip(want).all(|(g, w)| g.abs_diff(*w) <= 4);
+    assert!(!near(mix, &overprint), "the two mixes are apart: {mix:?}, {overprint:?}");
+    assert!(near(over, &overprint), "between spot inks: {over:?}, not {overprint:?}");
+    assert!(near(even, &mix), "to a process color: {even:?}, not {mix:?}");
 }
 
 /// With Discard White Overprint on, an overprinting colorized image in a tint of a spot ink whose

@@ -628,18 +628,23 @@ pub fn pattern_paint(name: &str) -> Paint {
 /// Does `n` (not its children) paint any fill/stroke with pattern `name` (any pattern for `None`)?
 /// Type counts with the fills and strokes of its characters and of its type path.
 pub fn uses_pattern(n: &Node, name: Option<&str>) -> bool {
+    items_use_pattern(n, name) || characters_use_pattern(n, name)
+}
+
+/// Whether `n` has a fill or stroke of pattern `name` (any pattern for `None`), those of type's type
+/// path included and those of its characters left out.
+fn items_use_pattern(n: &Node, name: Option<&str>) -> bool {
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[][..], |a| a.items.as_slice()),
         _ => &[],
     };
-    let items = n.appearance.items.iter().chain(type_path).any(|it| {
+    n.appearance.items.iter().chain(type_path).any(|it| {
         let p = match it {
             AppearanceItem::Fill(f) => &f.paint,
             AppearanceItem::Stroke(s) => &s.paint,
         };
         paints_with(p, name)
-    });
-    items || characters_use_pattern(n, name)
+    })
 }
 
 /// Whether `p` is pattern `name` (any pattern for `None`).
@@ -651,6 +656,23 @@ fn paints_with(p: &Paint, name: Option<&str>) -> bool {
 /// `None`). False for every other object.
 pub fn characters_use_pattern(n: &Node, name: Option<&str>) -> bool {
     matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| paints_with(&r.style.fill, name) || paints_with(&r.style.stroke, name)))
+}
+
+/// Whether [`transform_patterns_only`] or [`transform_character_patterns`] has something to change in
+/// `n`: a pattern paint, or generated art, which keeps the transform for the art it draws next. Its
+/// descendants and the art of the opacity masks that move with them ([`MaskScope`]) count too. The
+/// characters of type flattened to a line or a point do not: their tiles have no place to move to.
+pub fn keeps_pattern_transform(n: &Node) -> bool {
+    fn keeps(n: &Node, outer: MaskScope) -> bool {
+        let scope = outer.at(n);
+        let e = n.extras();
+        items_use_pattern(n, None)
+            || (characters_use_pattern(n, None) && matches!(&n.kind, NodeKind::Text(t) if t.xf.inverse().is_finite()))
+            || e.generated.is_some()
+            || e.mask.as_deref().is_some_and(|m| scope.moves(m) && keeps(&m.art, scope.mask_art()))
+            || n.children().into_iter().flatten().any(|c| keeps(c, scope))
+    }
+    keeps(n, MaskScope::default())
 }
 
 /// Whether the node, its descendants or the art of the opacity masks that move with them

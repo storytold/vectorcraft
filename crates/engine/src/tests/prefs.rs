@@ -3710,6 +3710,33 @@ fn tool_icons_default_to_classic_and_current_survives_a_restart() {
     assert_eq!(restarted.prefs.ui_tool_icons, "classic");
 }
 
+/// User Interface › Tool Icon Size is Regular by default and in preferences saved before it existed. A larger size, once
+/// set, is saved and read back by a new session. The English name shown in Preferences sets a size too, in any letter
+/// case; a value that is no size is refused and changes nothing.
+#[test]
+fn tool_icon_size_defaults_to_regular_and_a_larger_one_survives_a_restart() {
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert_eq!(older.tool_icon_size, "regular");
+
+    let mut first = Session::new();
+    for (size, shown) in [("large", "LARGE"), ("extraLarge", "extra large")] {
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": "regular"})).unwrap();
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": shown})).unwrap();
+        assert_eq!(first.prefs.tool_icon_size, size, "the shown name in another letter case is accepted");
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": size})).unwrap();
+        assert_eq!(first.prefs.tool_icon_size, size);
+        for bad in [json!("huge"), json!("extra"), json!(""), json!(true), json!(150)] {
+            assert!(first.execute("prefs.set", &json!({"key": "toolIconSize", "value": bad})).is_err(), "{bad}");
+            assert_eq!(first.prefs.tool_icon_size, size, "{bad} left the preference as it was");
+        }
+        let mut restarted = Session::new();
+        restarted.apply_prefs(serde_json::from_value(first.prefs.to_json()).unwrap());
+        assert_eq!(restarted.execute("prefs.get", &json!({"key": "toolIconSize"})).unwrap(), json!(size));
+        restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+        assert_eq!(restarted.prefs.tool_icon_size, "regular");
+    }
+}
+
 /// Preferences saved with `addToolMenuBeside`, a setting there no longer is, load with their other settings, and the key
 /// is not saved again.
 #[test]

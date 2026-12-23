@@ -273,6 +273,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "toolStripsInRow",
                     "addToolSubmenus",
                     "uiToolIcons",
+                    "toolIconSize",
                     "__taskBar",
                     "taskBarPaintPopover",
                     "hideStatusBarSnapping",

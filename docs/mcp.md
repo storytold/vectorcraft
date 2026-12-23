@@ -3484,12 +3484,13 @@ fills (`stroke: true` is refused):
 
 Method (the Gradient panel's menu): `classic` (the default) mixes the colours between stops in display RGB, except that
 neighboring stops linked to two different spot swatches show the two inks printed over each other, in any gradient but a
-freeform one. Vector art that SVG, CSS and metafile exports, Expand and transparency flattening write mixes the display
-colors evenly there. So does an image that SVG, PDF, EPS and metafile exports write for the gradient itself, such as an
-SVG export's image of a dithered fill. Raster exports in color show the overprint, and so does a color image a raster
-effect makes, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
-`Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch library's spot color of such a name shows the overprint when it takes a numbered name in the
-document, such as `Black 2`, because another swatch or a color group has its name.
+freeform one. Vector art that SVG and CSS exports, Expand and transparency flattening write mixes the display colors
+evenly there. Raster exports in color show the overprint, and so does an image that SVG, PDF, EPS and metafile exports
+write for the gradient itself, such as an SVG export's image of a dithered fill. A color image a raster effect makes
+shows it too, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
+`Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch
+library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as
+`Black 2`, because another swatch or a color group has its name.
 `perceptual` mixes a linear, radial, conic or diamond gradient's colors in OKLab so the steps look even. An RGB color a
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
@@ -7746,6 +7747,30 @@ The change shows at once and is saved with the preferences. Any other value is a
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"uiToolIcons","value":"current"}}}
 ```
 
+## Tool icon size
+
+Preferences › User Interface › Tool Icon Size (`prefs.set {key: "toolIconSize", value}`) enlarges the tools without UI
+Scaling. `regular` is the default, `large` draws the tool buttons at 125% and `extraLarge` at 150%, and the icons grow
+with them, rounded to whole points. The sizes are VectorCraft's own. The setting covers the Tools panel in one or two
+columns, docked or floating, torn-off tool groups and the toolbars made with New Toolbar. The icons in the tool flyouts
+and the drawing mode, screen mode and other buttons under the tools grow as well, and the Fill and Stroke wells take the
+width of the panel. Default Fill and Stroke, Swap Fill and Stroke, and a custom toolbar's command buttons that show a
+text label or a slot number keep their size. The panels and the rest of the window keep theirs. When the docked Tools
+panel is taller than the window, its tools and the buttons under them scroll.
+
+Compact Tools (`window.toolbarCompact`) is a separate choice and stays as it was set. With both, the Tools panel's cells
+grow with the icons and stay smaller than the regular cells of the same size, and an icon can be up to two points smaller
+in them.
+
+The change shows at once and is saved with the preferences. The web app keeps no preferences, so a reload returns to
+`regular`. Preferences saved without the key use `regular`. `value` can also be the English name shown in Preferences
+(`Extra Large`), whatever the interface language, and names and values match in any letter case. Any other value is an
+error and changes nothing.
+
+```json
+{"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"toolIconSize","value":"large"}}}
+```
+
 ## Interface direction
 
 Preferences › User Interface › Direction (`prefs.set {key: "uiDirection", value}`) chooses which way the interface is
@@ -9631,6 +9656,9 @@ style is applied to gets them at the same place relative to its own bounds.
 list (what dragging a style in the panel does). `graphicStyle.duplicate {name}` adds a copy of the style at the end
 of the list, named `<name> copy` (`<name> copy 2` and so on when that is taken), with no object linked to it; the
 panel menu's Duplicate Graphic Style and a style dropped on the panel's New Graphic Style button run it.
+`graphicStyle.rename {name, to}` renames a style in one undo step; an empty name and a name another style has return an
+error. Spaces around `to` are removed, and a `to` that is the style's name before or after that changes nothing and
+records no undo step.
 `graphicStyle.delete {name}` or `{names}` deletes styles in one undo step; objects linked to them keep their look and
 are no longer linked. The panel's Delete Graphic Style button and menu item, and a style dropped on the button, run it
 after asking; Alt held on the button, or on the drop, deletes without asking. Override Character Color (`graphicStyle.setOptions
@@ -10591,7 +10619,9 @@ category `patterns`, hold pattern swatches drawn in code; adding one also adds i
 New art takes no pattern that the document in front lacks. After an `edit.undo` that removes the pattern, or a switch to
 a document without it, the fill or stroke for new art is the last one before it that the document can draw (no paint
 when there was none). VectorCraft looks back over up to 30 patterns, then takes the paint from before them. `edit.redo` of that step, or a switch back, restores the pattern unless another fill or stroke was
-chosen, or taken from a selected object, in the meantime.
+chosen, or taken from a selected object, in the meantime. When the earlier paint is the default white fill or black
+stroke, it comes in the document's color mode ([New art](#new-art)). In a document changed from RGB to CMYK with
+`convert: false`, undoing a fill pattern gives CMYK white, and the stroke stays RGB black.
 `swatch.resetDefaults {replace?}` brings back the missing default swatches.
 
 ```json
@@ -11535,6 +11565,23 @@ counts as an operand for Intersect and for the base object in Minus Front and Mi
 empty result and leave the art unchanged. When a group of lines causes the empty result, the error names Outline Stroke.
 A preliminary group union that exceeds the budget reports a complexity error without the "select fewer objects"
 suffix and leaves the art unchanged.
+
+A group, layer or compound shape with a live Pathfinder effect takes part in the Shape Modes, the Pathfinder
+operations and Trap as the shapes that effect leaves, whether it is selected or inside a selected object. The shapes of
+a compound shape have its own fills, strokes, opacity and blend mode; those of a group or layer itself do not take part,
+with or without an effect. An object whose effect leaves nothing (such as
+Crop on a compound shape) is an operand without area: Intersect with it gives an empty result. When no other shape is
+left, the error says that the effects leave nothing. A hidden effect is ignored, and so is a Trap effect with no other
+Pathfinder effect after it; the traps of an earlier one are among the shapes the next effect combines. Past the limits
+of a live Pathfinder the canvas draws the members without the effect, and they take part without it: hidden ones too in
+the Shape Modes and Pathfinder operations, as in any group, but not in Trap. In a clipping layer
+inside a group, the clipping path is one of the shapes the effect combines and does not clip the result, as on the
+canvas; past those limits it clips the members that take part. Trap also takes a compound shape as its area in its own
+paint. The open lines that Outline leaves of a group take part as open paths: the Shape Modes close each one with a
+straight line, as they do with a result of the panel's own Outline, and warn when one encloses no area. Trim, Merge and
+Crop remove their strokes, as they do for any object, which leaves shapes without paint. The result of a Shape Mode
+takes the name of the member whose shape the effect leaves. These are VectorCraft's own rules.
+
 ```json
 {"name":"run_command","arguments":{"command":"object.pathfinder.options","params":{"precision":0.1,"removeUnpainted":true}}}
 ```
@@ -15087,12 +15134,17 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   the side of the step they go to, so Transform Again repeats the transformation the undo history now ends on. Undoing
   past the first transformation leaves nothing to repeat, and `object.transformAgain` then fails with "no previous
   transform". A step that transforms nothing keeps the transformation before it, and so does a transformation that
-  records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Run Script's step
-  keeps the one before the run. On or off, `edit.undoGroup.end {cancel: true}`, when the journal drops the group's
-  entries, puts back what Transform Again repeated before the group, as a played-back journal has it; a canceled drag
-  of a panel field does the same. An Undo or Redo in the group
-  of a step from before it stays after the cancel, and Transform Again then repeats what the last one that followed
-  the history put back. Canceling a group that recorded no undo step keeps what its entries set, such as a move by 0.
+  records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Without `copy`, a
+  transform with `objects: false` that moves no pattern tiles (`patterns` is off, the art has no pattern, the only
+  pattern is on the characters of type flattened to a line, or `object.transformEach` with `relative: false` asks for
+  the size that every object with a pattern already has) records
+  none either, and Transform Again keeps the one before it; generated art keeps such a transform with `patterns` on for
+  the art it draws next, which is an undo step. Run Script's step keeps the one before the run. On or off,
+  `edit.undoGroup.end {cancel: true}`, when the journal drops the group's entries, puts back what Transform Again
+  repeated before the group, as a played-back journal has it; a canceled drag of a panel field does the same. An Undo
+  or Redo in the group of a step from before it stays after the cancel, and Transform Again then repeats what the last
+  one that followed the history put back. Canceling a group that recorded no undo step keeps what its entries set, such
+  as a move by 0.
   Off, Undo and Redo do not change what Transform Again repeats: the last transformation made and not canceled, or what
   an earlier Undo or Redo with it on put back. `edit.undo` and `edit.redo` take `transformAgainFollowsHistory` (true or false, default:
   the preference) for one call; the journal records it when it is on, and a played-back entry without it acts as off.
@@ -15187,7 +15239,7 @@ left out. The canvas, Outline Stroke and the PDF, EPS, SVG and metafile exports 
 stroke with such a curve is written as its filled outline, and a stroke with a width profile leaves out the same
 lobes. Outline Stroke, Expand, Expand Appearance, Flatten Transparency, Create Outlines, Expand Envelope,
 Expand Compound Shape, Expand Brush Strokes, Rasterize, Arrange Intertwine Area, Fill Area, Weed Box and Lines,
-Fix All Issues and the Pathfinder operations from Unite through Minus Back accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
+Stencil Bridges, Fix All Issues, the Pathfinder operations from Unite through Minus Back and Trap accept a `trimInnerStrokeLobes` override, and the value used joins each command's journal entry.
 When a trimmed stroke outline is too complex to unite, it falls back to a simpler outline that keeps the lobes.
 These commands report the fallback in `warning` alongside any existing warning.
 A stroke that names a brush keeps its whole area for clicks and selection. Native `.ai` editing data keeps the
@@ -15813,6 +15865,11 @@ a pin back restores the original; every pin must be on the art's mesh, and empty
 
 Initially (and after `paint.default`, `file.new` and `file.newFromTemplate`) new art has a white fill and a 1 pt black
 stroke, or the look of the document's Default Graphic Style when that style was redefined.
+The white fill and the black stroke are RGB in an RGB document, and CMYK white and process black in a CMYK document.
+When a document of the other color mode comes to the front (a switch, an open, a close or a revert), each of the two
+that is still the default changes to that document's colors. A fill or stroke chosen since the last reset keeps its
+color, also when the chosen color is white or black. Selecting an object that shows the current default paint leaves
+that paint the default, unless New Art Has Basic Appearance is off.
 New objects take the fill and stroke proxies (`paint.setFill` / `paint.setStroke` and the weight, whatever is
 selected) on top of a template. With nothing selected, `stroke.set` / `stroke.setAdvanced` (cap, join, dashes,
 arrowheads, profile…) and `graphicStyle.apply` (every fill, stroke and effect, opacity, blend mode, isolate, knockout and
@@ -16032,8 +16089,10 @@ Default Graphic Style.
 the new document's own starting look, as `paint.default` does with nothing selected: the fill, stroke and stroke
 options, the graphic style link, effects, opacity and blend mode set before do not carry into it.
 The look belongs to the app, so going back to a document that was already open keeps the current look.
-`document.open`, `document.activate` and `edit.newDocumentFromState` do not reset it. The exception is a fill or stroke
-whose pattern the document in front lacks: an earlier paint stands in for it ([Swatch libraries](#swatch-libraries)).
+`document.open`, `document.activate` and `edit.newDocumentFromState` do not reset it. There are two exceptions. An
+earlier paint stands in for a fill or stroke whose pattern the document in front lacks
+([Swatch libraries](#swatch-libraries)). The default white fill and black stroke take the color mode of the document
+that comes to the front ([New art](#new-art)).
 Replaying a saved `file.new` command rounds legacy fractional row counts and caps them at 1000. New calls still
 require whole row counts from 1 to 1000.
 `file.newPresets {category?}` lists the categories and presets (Recent: the last sizes used; Saved: the user's presets,
@@ -17170,7 +17229,9 @@ places into the same folder. That file finds them by name,
 and Package warns when one is copied under another name: the copy then shows the file of that name, or its preview.
 Saving the file in the app updates the open documents that place it. `links.embed` (the Links panel's Break Link)
 turns one into the editable copy placing without link gives, its symbols, patterns, swatches and images joining
-the document; so does `object.expand`. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
+the document; so does `object.expand`. A tint or gradient swatch linked to a swatch that the document defines
+differently joins without that link. Another editable copy of the file uses the swatches, patterns and brushes that the
+first one brought. The strokes, effects, pattern tiles and opacity masks in the art of its symbols
 take the size and place of the placed art. When the placement scales width and height by different amounts, stroke
 widths and the distances of effects take the mean scale, the square root of the two multiplied, so a Transform effect
 that moves art along one axis can leave it in another place than the placed file shows. A symbol whose art changes
@@ -17242,10 +17303,12 @@ text is read; table cells are separated by tabs and each row is a paragraph, and
 and deleted text, field instructions, pictures and embedded objects, headers, footers, notes, comments and text boxes
 are left out, and `warnings` names each kind of content left out or changed once (pictures and objects, fields,
 tracked changes, tables, and the other stories the document has); a field with no result is left out with its own
-warning. Documents saved by Word 6.0 or Word 95, encrypted or password-protected documents and documents last saved with
-fast save are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
-16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles
-and property runs, or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
+warning. A document last saved with fast save places as it was last saved, with the formatting its piece table gives the
+changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
+are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
+16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
+property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
+that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
 placed type, one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
@@ -19851,7 +19914,14 @@ In PDF, EPS, SVG, EMF, WMF and the raster formats, the warnings of `document.exp
 `document.exportEps` give the ids in the same way for the visible objects that the export draws and whose text doesn't
 fit. The export draws the objects on the pages or artboards it writes; an EPS of the visible art and an SVG without
 chosen artboards draw all of them. A PDF leaves out the layers that don't print unless `includeNonPrinting` or
-`createLayers` is set. A `.ai` file keeps the whole text in its editing data and gives no such warning.
+`createLayers` is set. A `.ai` file keeps the whole text in its editing data and gives no such warning. As in print, the
+ids are of objects of the document only, not of type in the art of symbols, patterns, brushes, opacity masks or placed
+documents.
+
+PDF, EPS and SVG exports also say once when type that they draw has too much ruby to lay out, so it is drawn without its
+readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths, opacity masks and placed
+documents, also when an effect turns the art into an image. The symbols, patterns and brushes that a placed document
+draws from its own file count too.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"fit":"shrinkText","fitMinPercent":60}}}
@@ -20215,6 +20285,11 @@ text it holds, and the story flows through the other frames without that text; a
 longer a thread. Area type with Dynamic Text (Block) on becomes point type with Dynamic Text off, at the sizes Block
 set its lines to, as `type.dynamicText {on: false}` leaves them; converting it back to area type does not turn Block
 on again.
+
+The frame `type.convertToAreaType` makes has the default Area Type Options but for its `fit` (Auto Size, Shrink Text to
+Fit) and Dynamic Text's gaps (`wordGap` and `lineGap`), which the type keeps from an earlier frame: the others (columns,
+inset, vertical alignment, first baseline) do not carry over. The frame's top is as far above the first line as area type sets that line below it (its ascent, or its em
+box top with em box leading, and the room its ruby takes), so letters that reach higher stand out of the frame.
 
 ```json
 {"name":"run_command","arguments":{"command":"type.convertToAreaType","params":{"ids":[42]}}}
@@ -22770,7 +22845,13 @@ through `shape.flare`, or through `perspective.draw` with `at` on the active per
 and leaves the options unchanged. While the center is dragged out, each drag update in which the
 pointer's document y grows adds one degree per document point to `shape.flare`'s `rotation` (it turns
 only the rays), decreasing y subtracts the same rate, and unchanged y leaves it. This application rate is independent of event frequency; Shift held keeps
-the turn as it is. Space held keeps the turn as well. Once the center drag has passed its starting distance, and in the
+the turn as it is. Space held keeps the turn as well.
+With General › Constrain Angle (`prefs.set {key: "constrainAngle"}`) other than 0° or a whole turn, `rotation` starts
+from the Constrain Angle's negative and the drag adds to it, and `direction` is the option's plus the Constrain Angle,
+from 0° up to 360°. The click dialog's flare and an Alt-click's flare take the same `rotation` and `direction`, except
+on the active perspective plane, where a click's flare follows the plane's own axes; a flare dragged out there is
+turned within the plane, as dragged rectangles are. The options keep their values. A flare's bounding box turns only
+when `rotation` is the Constrain Angle's negative, as for `shape.polygon` and `shape.star`, and `shape.editFlare` keeps the box's angle. Once the center drag has passed its starting distance, and in the
 drag that places the rings' end point, Space held moves the flare at its current size. In the center drag, Up and Down
 Arrow add and remove rays, and Ctrl (Command on macOS; `mods.cmd`) keeps the center's diameter as the last drag showed
 it while the drag sizes the halo: the halo's radius keeps the ratio to the pointer's distance that it had when the key
@@ -24802,9 +24883,10 @@ away. A bridge is a strip of the sheet left uncut across the art, which keeps th
 ([stencil islands and bridges](https://en.wikipedia.org/wiki/Stencil)). The rules below are VectorCraft's own.
 
 - The art is measured by the area its outlines enclose, whatever their paint: paths and compound paths with their fill
-  rule (open paths closed as a fill closes them), groups by their members, and type by its glyph outlines. Hidden
-  objects, and the members of hidden groups, are left out. The type object itself is not converted. An outline that
-  encloses less than the square of the curve tolerance (below) counts as part of the area around it.
+  rule (open paths closed as a fill closes them), groups by their members, or by the shapes a live Pathfinder effect
+  on the group leaves, and type by its glyph outlines. Hidden objects, and the members of hidden groups, are left out.
+  The type object itself is not converted. An outline that encloses less than the square of the curve tolerance (below)
+  counts as part of the area around it.
 - Every island is joined to the area around the art, directly or through another island, by the shortest crossings
   that fit (among crossings of about the same length, the one nearest the middle of the island). Then each island gets
   more bridges, up to `count`: each at least two widths from the island's other bridges and no longer than twice the
@@ -24833,6 +24915,7 @@ away. A bridge is a strip of the sheet left uncut across the art, which keeps th
 | `count` | the bridges each island gets, a whole number from 1 to 16; fewer where it has no room, and more where other islands are joined to the sheet through it (1) |
 | `direction` | `vertical`, `horizontal`, or `shortest` (the shortest crossing among 12 directions 15° apart) (`vertical`) |
 | `keepOriginal` | true; false replaces the selected art |
+| `trimInnerStrokeLobes` | true or false, for the strokes that live effects outline (the General preference) |
 
 → `{id (the new path, or null), islands, bridges, unbridged, original (the hidden layer's id, or null), warning?}`.
 Stencil Bridges… opens the command dialog (`ui.paramDialog`) on Width, Count, Direction (Vertical, Horizontal, Shortest
