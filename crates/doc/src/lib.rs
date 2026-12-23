@@ -33,6 +33,7 @@ pub mod flare;
 pub mod generated;
 pub mod graph;
 mod halftone_radii;
+pub mod handles;
 pub mod hit;
 mod id_index;
 pub mod image_quad;
@@ -103,7 +104,7 @@ mod symbols;
 pub use symbols::SymbolBoxes;
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
-pub use symbols::symbols_read;
+pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 pub mod trace;
 pub mod twist;
