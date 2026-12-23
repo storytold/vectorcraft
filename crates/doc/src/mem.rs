@@ -510,7 +510,8 @@ mod tests {
         let d = doc_with_rects(10);
         let copy = d.clone();
         // Only the document itself and its own lists: no node, no shared resource.
-        assert!(d.retained_bytes(&copy) < 2048, "{}", d.retained_bytes(&copy));
+        let own = size_of::<Document>() + ALLOC + ARC + d.lists_bytes() + d.resources_bytes(&d);
+        assert_eq!(d.retained_bytes(&copy), own);
         assert_eq!(d.retained_bytes(&d), 0);
     }
 
