@@ -1711,7 +1711,7 @@ impl<'a> Reader<'a> {
             artboard,
             template: self.template,
             hidden_unread: self.hidden_unread,
-            unread: self.unread,
+            unread: self.unread.into_marks(),
             unread_elsewhere: self.unread_elsewhere,
             slot_names: self.slot_names,
             slot_frames: self.slot_frames,

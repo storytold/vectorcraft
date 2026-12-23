@@ -186,7 +186,11 @@ pub(crate) use raster::with_image_limits;
 pub(crate) use types::BLEND_BUDGET;
 pub(crate) use types::MAX_NODES;
 pub(crate) use types::TYPE_STYLE_UNREAD;
-use types::{BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead};
+#[cfg(test)]
+pub(crate) use types::unread_lookups;
+use types::{
+    BrushArtColors, FLIP, Frame, GState, Kind, MAX_PLACED_DOCUMENT, PatternHead, PendingEnvelope, Place, PlacedTail, Raster, SymbolHead, UnreadMarks,
+};
 #[cfg(test)]
 pub use types::{GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
 pub use types::{LINKED_PLACEHOLDERS, LINKED_PREVIEWS, PlacedEps, PlacedPage, STYLES_UNREAD, TypeLeftPlain};
@@ -622,7 +626,7 @@ struct Reader<'a> {
     unknown: BTreeSet<String>,
     /// What layers that don't show have that this reader doesn't read.
     hidden_unread: BTreeSet<String>,
-    unread: Vec<(NodeId, Vec<String>)>,
+    unread: UnreadMarks,
     /// The art boxes (symbol space) of symbols whose definition can be measured but not read
     /// whole, by their name in the file: their instances come in as the page draws them.
     symbol_bounds: HashMap<String, Rect>,
@@ -1003,7 +1007,7 @@ impl<'a> Reader<'a> {
             unsupported: BTreeSet::new(),
             unknown: BTreeSet::new(),
             hidden_unread: BTreeSet::new(),
-            unread: Vec::new(),
+            unread: UnreadMarks::default(),
             symbol_bounds: HashMap::new(),
             symbol_names: HashMap::new(),
             arrowheads: HashMap::new(),

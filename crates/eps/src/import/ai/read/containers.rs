@@ -237,7 +237,7 @@ impl<'a> Reader<'a> {
             if !node.visible || !self.shown() {
                 self.hidden_unread.extend(unread);
             } else {
-                self.unread.push((node.id, unread));
+                self.unread.push(node.id, unread);
             }
         }
         self.add(node, opened_hidden || hidden)?;
@@ -993,7 +993,7 @@ impl<'a> Reader<'a> {
         }
         self.add(node, hidden)?;
         if !in_container {
-            self.unread.push((id, vec![what.into()]));
+            self.unread.push(id, vec![what.into()]);
         }
         Ok(Some(id))
     }
@@ -1281,26 +1281,27 @@ impl<'a> Reader<'a> {
                 nested += drop_waiting_blends(n, &mut self.typed_blends);
             }
         }
+        if nested > 0 {
+            self.warn(crate::import::ai::blend::DRAWN);
+            return false;
+        }
+        // What rules a blend out without a look at its art comes first.
+        if !on_layer || record.is_none() || self.typed_blends.len() >= MAX_TYPED_BLENDS {
+            return false;
+        }
         let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return false };
         let roles: HashMap<_, _> = edit.children().into_iter().flatten().filter_map(|c| Some((c.id, self.blend_roles.get(&c.id)?.clone()))).collect();
         let mut slots = vec![];
         envelope_text_slots(edit, &mut slots);
         let slots: Vec<NodeId> = slots.into_iter().map(|s| s.id).collect();
         let waiting = self.typed_blends.iter().map(|b| b.slots.len()).sum::<usize>();
-        let waits = on_layer
-            && nested == 0
-            && !roles.is_empty()
+        let waits = !roles.is_empty()
             && !slots.is_empty()
             && matches!(edit.kind, NodeKind::Group { clip: false, .. })
             && matches!(steps.kind, NodeKind::Group { clip: false, .. })
-            && self.typed_blends.len() < MAX_TYPED_BLENDS
             && waiting.saturating_add(slots.len()) <= MAX_KEY_SLOTS
-            && {
-                let mut ids = HashSet::new();
-                node_ids(edit, &mut ids);
-                node_ids(steps, &mut ids);
-                !self.unread.iter().any(|(id, _)| ids.contains(id))
-            };
+            && !self.unread.any_in(steps)
+            && !self.unread.any_in(edit);
         let (edit, drawn) = (edit.id, steps.id);
         if waits
             && let Some(record) = record.take()
@@ -1309,9 +1310,6 @@ impl<'a> Reader<'a> {
             own.visible = false;
             self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots });
             return true;
-        }
-        for _ in 0..nested {
-            self.warn(crate::import::ai::blend::DRAWN);
         }
         false
     }
@@ -1370,18 +1368,11 @@ impl<'a> Reader<'a> {
         };
         // Objects the reader couldn't read come in as the page's art in their place: the envelope's
         // drawn art stays round them.
-        let mut ids = HashSet::new();
-        fn collect(n: &Node, ids: &mut HashSet<NodeId>) {
-            ids.insert(n.id);
-            for c in n.children().into_iter().flatten() {
-                collect(c, ids);
-            }
-        }
-        collect(drawn, &mut ids);
-        if let NodeKind::Envelope { content, .. } = &kind {
-            content.iter().for_each(|c| collect(c, &mut ids));
-        }
-        if self.unread.iter().any(|(id, _)| ids.contains(id)) {
+        let content = match &kind {
+            NodeKind::Envelope { content, .. } => content.as_slice(),
+            _ => &[],
+        };
+        if self.unread.any_in(drawn) || content.iter().any(|c| self.unread.any_in(c)) {
             self.warn(crate::import::ai::envelope::DRAWN);
             return;
         }
@@ -1436,17 +1427,9 @@ impl Reader<'_> {
     /// drawn art and its type, hidden.
     fn wait_for_type(&mut self, p: PendingEnvelope, at: usize) {
         let Some(drawn) = self.frames.last().and_then(|f| f.children.get(at)) else { return };
-        let mut ids = HashSet::new();
-        fn collect(n: &Node, ids: &mut HashSet<NodeId>) {
-            ids.insert(n.id);
-            for c in n.children().into_iter().flatten() {
-                collect(c, ids);
-            }
-        }
-        collect(drawn, &mut ids);
-        p.before.iter().chain(&p.inner).for_each(|n| collect(n, &mut ids));
-        let unread = self.unread.iter().any(|(id, _)| ids.contains(id));
-        if unread || self.typed_envelopes.len() >= crate::import::ai::envelope::MAX_CHECKED {
+        if self.typed_envelopes.len() >= crate::import::ai::envelope::MAX_CHECKED
+            || std::iter::once(drawn).chain(&p.before).chain(&p.inner).any(|n| self.unread.any_in(n))
+        {
             self.warn(crate::import::ai::envelope::TYPE_DRAWN);
             return;
         }

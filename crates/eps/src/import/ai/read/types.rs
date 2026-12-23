@@ -1,6 +1,18 @@
 use super::{
-    Affine, BlendMode, Dash, FillRule, HAIRLINE, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj, PageBox, Paint, Rect, V,
+    Affine, BlendMode, Dash, FillRule, HAIRLINE, HashSet, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj, PageBox, Paint, Rect, V,
 };
+
+#[cfg(test)]
+thread_local! {
+    /// The objects [`UnreadMarks::any_in`] has looked up on this thread: its work.
+    static UNREAD_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`UNREAD_LOOKUPS`] of this thread.
+#[cfg(test)]
+pub(crate) fn unread_lookups() -> usize {
+    UNREAD_LOOKUPS.get()
+}
 
 /// Deepest nesting of layers, groups and dictionaries.
 pub(super) const MAX_DEPTH: usize = 256;
@@ -262,6 +274,62 @@ pub(super) struct Frame {
     pub(super) unread: Vec<String>,
     /// A dictionary in the art: the transparency (`Xy`) its art set last, which stays after it.
     pub(super) state: Option<(f32, BlendMode, bool, Knockout, bool)>,
+}
+
+/// The marks of the objects that hold something unread, in reading order, each object marked once,
+/// and the objects' ids: art is looked up in those, not in each mark of the file.
+#[derive(Debug, Default)]
+pub(super) struct UnreadMarks {
+    marks: Vec<(NodeId, Vec<String>)>,
+    ids: HashSet<NodeId>,
+}
+
+impl UnreadMarks {
+    /// Mark object `id`, which holds the unread `kinds`.
+    pub(super) fn push(&mut self, id: NodeId, kinds: Vec<String>) {
+        self.marks.push((id, kinds));
+        self.ids.insert(id);
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.marks.is_empty()
+    }
+
+    /// Is the last mark that of `id`?
+    pub(super) fn last_is(&self, id: NodeId) -> bool {
+        self.marks.last().is_some_and(|(last, _)| *last == id)
+    }
+
+    /// Take the last mark off when it is that of one of `ids`: its kinds.
+    pub(super) fn pop_of(&mut self, ids: &HashSet<NodeId>) -> Option<Vec<String>> {
+        let (id, kinds) = self.marks.pop_if(|(id, _)| ids.contains(id))?;
+        self.ids.remove(&id);
+        Some(kinds)
+    }
+
+    /// The last mark, when it is that of `from`, becomes that of `to`.
+    pub(super) fn move_last(&mut self, from: NodeId, to: NodeId) {
+        if let Some((id, _)) = self.marks.last_mut().filter(|(id, _)| *id == from) {
+            *id = to;
+            self.ids.remove(&from);
+            self.ids.insert(to);
+        }
+    }
+
+    /// Is `n`, or an object in it, marked?
+    pub(super) fn any_in(&self, n: &Node) -> bool {
+        if self.ids.is_empty() {
+            return false;
+        }
+        #[cfg(test)]
+        UNREAD_LOOKUPS.with(|c| c.set(c.get() + 1));
+        self.ids.contains(&n.id) || n.children().into_iter().flatten().any(|c| self.any_in(c))
+    }
+
+    /// The marks, in reading order.
+    pub(super) fn into_marks(self) -> Vec<(NodeId, Vec<String>)> {
+        self.marks
+    }
 }
 
 /// An envelope whose dictionary was read, waiting for its drawn art and its plugin's `XP` (see
