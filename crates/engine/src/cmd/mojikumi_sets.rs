@@ -60,11 +60,20 @@ fn set(s: &mut Session, params: &Value) -> Result<Value> {
         if key.is_empty() || key.chars().count() > vectorcraft_doc::text::KINSOKU_NAME_MAX || key.chars().any(char::is_control) {
             return Err(bad(SET, "a Mojikumi set needs a name of 1 to 128 characters without control characters"));
         }
-        if matches!(
+        let preset = matches!(
             key.as_str(),
-            "none" | "lineendhalf" | "yakumonohankaku" | "gyomatsuyakumonohankaku" | "gyomatsuyakumonozenkaku" | "yakumonozenkaku"
-        ) || !names.insert(key.clone())
-        {
+            "none"
+                | "lineendhalf"
+                | "yakumonohankaku"
+                | "gyomatsuyakumonohankaku"
+                | "gyomatsuyakumonozenkaku"
+                | "yakumonozenkaku"
+                | "gyomatsuyakumonozenkakuorhankaku"
+                | "tsumegumi"
+                | "betagumi"
+        );
+        // A document saved with a set of its own under one of these names keeps it.
+        if (preset && !updates.contains_key(&key)) || !names.insert(key.clone()) {
             return Err(bad(SET, format!("`{}` is already a Mojikumi set name", set.name)));
         }
         if let Some(source) = source.or_else(|| updates.contains_key(&key).then_some(key)) {
@@ -141,6 +150,33 @@ mod tests {
         assert!(session.doc().unwrap().doc.mojikumi_sets.is_empty());
         for (before, after) in [("lineStart", "comma"), ("comma", "lineEnd")] {
             session.execute(SET, &sets(before, after)).unwrap();
+        }
+    }
+
+    /// A new custom set can't take a preset's name, in any case. One that a document already has
+    /// under such a name stays, and can be edited.
+    #[test]
+    fn a_preset_name_is_refused_for_a_new_mojikumi_set_and_kept_for_a_saved_one() {
+        let mut session = Session::new();
+        session.execute("file.new", &json!({"width": 300, "height": 300})).unwrap();
+        for name in ["TsumeGumi", "betaGumi", "GyomatsuYakumonoZenkakuOrHankaku", "YakumonoZenkaku"] {
+            assert!(session.execute(SET, &json!({"sets": [{"name": name, "base": "none"}]})).is_err(), "{name}");
+        }
+        assert!(session.doc().unwrap().doc.mojikumi_sets.is_empty());
+        let saved = MojikumiSet::new("TsumeGumi".into(), Mojikumi::YakumonoHankaku);
+        Arc::make_mut(&mut session.doc_mut().unwrap().doc).mojikumi_sets.push(saved);
+        session.execute(SET, &json!({"sets": [{"name": "TsumeGumi", "base": "tsumeGumi"}, {"name": "Editorial", "base": "betaGumi"}]})).unwrap();
+        let bases: Vec<Mojikumi> = session.doc().unwrap().doc.mojikumi_sets.iter().map(|set| set.base).collect();
+        assert_eq!(bases, [Mojikumi::TsumeGumi, Mojikumi::BetaGumi]);
+
+        // The preset's value chooses the preset, and the name in another case the document's set.
+        let own = MojikumiSet::new("betaGumi".into(), Mojikumi::None);
+        Arc::make_mut(&mut session.doc_mut().unwrap().doc).mojikumi_sets.push(own.clone());
+        let id = session.execute("text.create", &json!({"text": "一。", "x": 20, "y": 20})).unwrap()["id"].as_u64().unwrap();
+        for (name, base, set) in [("betaGumi", Mojikumi::BetaGumi, None), ("BETAGUMI", Mojikumi::None, Some(&own))] {
+            session.execute("text.setFormat", &json!({"id": id, "mojikumi": name})).unwrap();
+            let NodeKind::Text(text) = &session.doc().unwrap().doc.node(NodeId(id)).unwrap().kind else { panic!("not a text object") };
+            assert_eq!((text.para.mojikumi, text.para.mojikumi_set.as_deref()), (base, set), "{name}");
         }
     }
 

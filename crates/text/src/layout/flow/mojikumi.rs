@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
-use vectorcraft_doc::{MojikumiClass, MojikumiSet};
+use vectorcraft_doc::{Mojikumi, MojikumiClass, MojikumiSet, MojikumiSpacing, ParaStyle};
 
 use crate::justify::is_format_control;
 use crate::shape::{Punct, SGlyph, is_cjk, punct};
 
+use super::super::vertical::is_japanese_letter;
 use super::{dot_quarter, punct_half};
 
 fn class(glyph: &SGlyph) -> Option<MojikumiClass> {
@@ -31,6 +32,22 @@ fn class(glyph: &SGlyph) -> Option<MojikumiClass> {
     }
 }
 
+/// The class a preset spaces `glyph` by: its [`class`], or, for a character without one, Japanese
+/// text for a full-width digit or a character that [`is_japanese_letter`] takes (㎡, ㈱), and a Latin
+/// digit for another digit (①, ½, or another script's).
+fn preset_class(glyph: &SGlyph) -> Option<MojikumiClass> {
+    let own = class(glyph);
+    if own.is_some() || glyph.len == 0 || glyph.inline.is_some() || glyph.tcy.is_some() || glyph.wari.is_some() {
+        return own;
+    }
+    let digit = glyph.ch.is_numeric();
+    if is_japanese_letter(glyph.ch) || (digit && is_cjk(glyph.ch)) {
+        Some(MojikumiClass::Ideographic)
+    } else {
+        digit.then_some(MojikumiClass::WesternDigit)
+    }
+}
+
 fn trailing_space(glyph: &SGlyph, lost: bool) -> f64 {
     if lost { 0.0 } else { punct_half(glyph, Punct::Closing).or_else(|| dot_quarter(glyph)).unwrap_or(0.0) }
 }
@@ -38,6 +55,93 @@ fn trailing_space(glyph: &SGlyph, lost: bool) -> f64 {
 fn leading_space(glyph: &SGlyph) -> f64 {
     let space = punct_half(glyph, Punct::Opening).or_else(|| dot_quarter(glyph)).unwrap_or(0.0);
     (space - glyph.lead).max(0.0)
+}
+
+/// The spacing between the characters of a paragraph's lines: the rules of its custom set, then the
+/// ones of its preset ([`Mojikumi::pair_spacing`]).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PairRules<'a> {
+    custom: Option<&'a MojikumiSet>,
+    preset: Mojikumi,
+    /// Whether the preset spaces Latin text after and before Japanese text: not on a side where the
+    /// paragraph has its own Before or After Latin Text spacing.
+    latin: (bool, bool),
+}
+
+impl<'a> PairRules<'a> {
+    /// The rules of paragraph `para`; `None` without a custom set and with a preset that has none.
+    pub(super) fn of(para: &'a ParaStyle) -> Option<Self> {
+        // A preset with rules has one for the text after a comma.
+        let preset_spaces = para.mojikumi.pair_spacing(MojikumiClass::Comma, MojikumiClass::Ideographic).is_some();
+        (para.mojikumi_set.is_some() || preset_spaces).then(|| Self {
+            custom: para.mojikumi_set.as_deref(),
+            preset: para.mojikumi,
+            latin: (para.mojikumi_before_roman.is_none(), para.mojikumi_after_roman.is_none()),
+        })
+    }
+
+    /// The rule for two neighboring characters, and whether the preset gives it.
+    fn spacing(self, left: &SGlyph, right: &SGlyph) -> Option<(MojikumiSpacing, bool)> {
+        let custom = self.custom.and_then(|set| set.spacing(class(left)?, class(right)?));
+        if let Some(spacing) = custom {
+            return Some((spacing, false));
+        }
+        // A symbol without a class (…, ？, a quotation mark) is text next to a mark.
+        let text = |glyph| is_symbol(glyph).then_some(MojikumiClass::Ideographic);
+        let (before, after) = match (preset_class(left), preset_class(right)) {
+            (Some(before), Some(after)) => (before, after),
+            (Some(before), None) if mark(before) => (before, text(right)?),
+            (None, Some(after)) if mark(after) => (text(left)?, after),
+            _ => return None,
+        };
+        let spacing = self.preset.pair_spacing(before, after)?;
+        let western = |class| matches!(class, MojikumiClass::WesternLetter | MojikumiClass::WesternDigit);
+        let applies = if (western(after) && japanese(before)) || (western(before) && japanese(after)) {
+            // Korean takes no space next to Latin text.
+            if western(after) { self.latin.0 && is_japanese_letter(left.ch) } else { self.latin.1 && is_japanese_letter(right.ch) }
+        } else {
+            self.spaces_mark(left, before) && self.spaces_mark(right, after)
+        };
+        applies.then_some((spacing, true))
+    }
+
+    /// Whether the preset spaces `glyph` of class `class`: any text, a full-width mark that has its
+    /// own space, and with TsumeGumi one without it too. The other presets leave a mark that
+    /// Proportional Metrics set narrower at its width.
+    fn spaces_mark(self, glyph: &SGlyph, class: MojikumiClass) -> bool {
+        let own_space = match class {
+            MojikumiClass::OpeningBracket => punct_half(glyph, Punct::Opening),
+            MojikumiClass::ClosingBracket | MojikumiClass::Comma | MojikumiClass::FullStop => punct_half(glyph, Punct::Closing),
+            MojikumiClass::MiddleDot => dot_quarter(glyph),
+            _ => return true,
+        };
+        own_space.is_some() || (self.preset == Mojikumi::TsumeGumi && (punct(glyph.ch).is_some() || glyph.ch == '・'))
+    }
+}
+
+fn mark(class: MojikumiClass) -> bool {
+    use MojikumiClass::*;
+    matches!(class, OpeningBracket | ClosingBracket | Comma | FullStop | MiddleDot)
+}
+
+/// Whether `glyph` is a visible character set on its own in the line: not a space, a tab, a format
+/// control, an inline graphic, or part of a tate-chu-yoko or warichu block.
+fn is_symbol(glyph: &SGlyph) -> bool {
+    let alone = glyph.len > 0 && glyph.inline.is_none() && glyph.tcy.is_none() && glyph.wari.is_none();
+    alone && !glyph.ch.is_whitespace() && !glyph.ch.is_control() && !is_format_control(glyph.ch)
+}
+
+fn japanese(class: MojikumiClass) -> bool {
+    matches!(class, MojikumiClass::Hiragana | MojikumiClass::Katakana | MojikumiClass::Ideographic)
+}
+
+/// The em the gap between two characters is measured in when it is the space of a mark, at the scale
+/// the mark is set at: a middle dot's, else that of the closing mark before the gap, else that of
+/// the opening bracket after it. `None` for a gap without a mark.
+fn mark_em(left: &SGlyph, right: &SGlyph) -> Option<f64> {
+    let dot = |glyph: &SGlyph| (glyph.ch == '・').then(|| dot_quarter(glyph).map_or(glyph.spacing_em, |quarter| quarter * 4.0));
+    let bracket = |glyph: &SGlyph, kind| (punct(glyph.ch) == Some(kind)).then(|| punct_half(glyph, kind).map_or(glyph.spacing_em, |half| half * 2.0));
+    dot(left).or_else(|| dot(right)).or_else(|| bracket(left, Punct::Closing)).or_else(|| bracket(right, Punct::Opening))
 }
 
 /// Removes the difference between the glyph's remaining leading space and the custom line-start gap.
@@ -55,6 +159,9 @@ pub(super) struct PairSpacing {
     pub stretch: f64,
     pub shrink: f64,
     priority: u8,
+    /// The preset gives the gap its range: on a justified line it takes its share of the room left
+    /// once every gap is at its maximum. A custom set's gap stays at its maximum.
+    pub preset: bool,
 }
 
 /// Adjustment ranges for a line boundary already measured at its desired spacing.
@@ -67,12 +174,13 @@ pub(super) fn edge_spacing(set: &MojikumiSet, glyph: &SGlyph, start: bool, advan
         stretch: (maximum - desired).max(0.0),
         shrink: (desired - minimum).max(0.0).min(advance.max(0.0)),
         priority: rule.priority(),
+        preset: false,
     })
 }
 
 /// Applies preferred spacing between two characters of one line. Returns each change in advance
 /// so it can be removed when those characters end up on different lines.
-pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64]) -> Vec<Option<PairSpacing>> {
+pub(super) fn space_pairs(rules: PairRules<'_>, sg: &mut [SGlyph], compressed: &[bool], wakan: &[f64]) -> Vec<Option<PairSpacing>> {
     let mut pairs = vec![None; sg.len()];
     for (index, pair) in pairs.iter_mut().enumerate().take(sg.len().saturating_sub(1)) {
         let (left, right) = sg.split_at_mut(index + 1);
@@ -80,8 +188,12 @@ pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bo
         if left.byte == right.byte || left.keeps_next || left.level != right.level {
             continue;
         }
-        let Some(spacing) = class(left).zip(class(right)).and_then(|(left, right)| set.spacing(left, right)) else { continue };
-        let em = if is_cjk(right.ch) && !is_cjk(left.ch) { right.spacing_em } else { left.spacing_em };
+        let Some((spacing, preset)) = rules.spacing(left, right) else { continue };
+        let em = match mark_em(left, right).filter(|_| preset) {
+            Some(em) => em,
+            None if is_cjk(right.ch) && !is_cjk(left.ch) => right.spacing_em,
+            None => left.spacing_em,
+        };
         let existing =
             trailing_space(left, compressed.get(index).copied().unwrap_or(false)) + leading_space(right) + wakan.get(index).copied().unwrap_or(0.0);
         let [minimum, desired, maximum] = spacing.ems().map(|value| value * em);
@@ -96,6 +208,7 @@ pub(super) fn space_pairs(set: &MojikumiSet, sg: &mut [SGlyph], compressed: &[bo
                 stretch: (maximum - actual).max(0.0),
                 shrink: (actual - minimum).max(0.0).min((available + delta).max(0.0)),
                 priority: spacing.priority(),
+                preset,
             });
         }
     }
@@ -152,10 +265,10 @@ pub(super) fn fit_pairs(pairs: &[Option<PairSpacing>], room: f64) -> Vec<Option<
     pairs.iter().map(|pair| pair.map(|pair| capacity(pair) * shares[&pair.priority])).collect()
 }
 
-/// The adjustment removed from the final glyph to use this set's rule for the line boundary.
-/// If the set leaves that boundary alone, the built-in rule still applies.
-pub(super) fn end_credit(set: &MojikumiSet, glyph: &SGlyph, lost: bool, wakan: f64, existing_credit: f64, pair_change: f64) -> f64 {
-    let desired = class(glyph).and_then(|class| set.spacing(class, MojikumiClass::LineEnd));
+/// The adjustment removed from the final glyph to use the custom set's rule for the line boundary.
+/// If no custom set has a rule for that boundary, the built-in rule still applies.
+pub(super) fn end_credit(set: Option<&MojikumiSet>, glyph: &SGlyph, lost: bool, wakan: f64, existing_credit: f64, pair_change: f64) -> f64 {
+    let desired = set.zip(class(glyph)).and_then(|(set, class)| set.spacing(class, MojikumiClass::LineEnd));
     let edge_credit = desired.map_or(existing_credit, |spacing| trailing_space(glyph, lost) + wakan - spacing.ems()[1] * glyph.spacing_em);
     (edge_credit + pair_change).min(glyph.adv.max(0.0))
 }
@@ -238,7 +351,7 @@ mod tests {
 
     #[test]
     fn mojikumi_justification_uses_priorities_and_stays_within_each_pairs_range() {
-        let gap = |stretch, shrink, priority| Some(PairSpacing { change: 0.0, stretch, shrink, priority });
+        let gap = |stretch, shrink, priority| Some(PairSpacing { change: 0.0, stretch, shrink, priority, preset: false });
         let pairs = [gap(4.0, 1.0, 2), gap(2.0, 2.0, 1), None, gap(4.0, 4.0, 1), gap(0.0, 0.0, 0)];
         assert_eq!(fit_pairs(&pairs, 3.0), [Some(0.0), Some(1.0), None, Some(2.0), Some(0.0)]);
         assert_eq!(fit_pairs(&pairs, 15.0), [Some(4.0), Some(2.0), None, Some(4.0), Some(0.0)]);

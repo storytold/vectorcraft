@@ -1,0 +1,5 @@
+# Mojikumi presets that space a line by ranges
+
+The Paragraph panel's Mojikumi Set menu and `text.setFormat {mojikumi}` offer GyomatsuYakumonoZenkakuOrHankaku, TsumeGumi and BetaGumi. Each gives the gaps next to brackets, commas, full stops, middle dots and Latin text a minimum, preferred and maximum space with a priority, at the values published in the Japanese typography guide, pp. 38 to 40 (https://download.adobe.com/pub/adobe/jp/pdf/2604/Ai_Mojikumi_Guide.pdf). Justified lines close and open those gaps in priority order. In a paragraph with a comma or full stop that Burasagari may hang, a line closes them only for a character that Kinsoku Shori Type pushes in. With GyomatsuYakumonoZenkakuOrHankaku and BetaGumi, a closing mark ending a line is full width where it fits and half width where it does not.
+
+Native files, paragraph styles and custom sets based on a preset keep the three names, and an `.ai` file whose editing data names one of them opens with it. An `.ai` save still leaves out every set but Line-end Punctuation Half Width and reports it.

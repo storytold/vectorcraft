@@ -856,7 +856,9 @@ fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     if let Some((_, _, key)) = builtin.get(i as usize) {
         format(app, json!({"mojikumi": key}));
     } else if let Some(set) = (i as usize).checked_sub(builtin.len()).and_then(|i| custom.get(i)) {
-        format(app, json!({"mojikumi": set.name}));
+        // A built-in set's value chooses that set; in another case it chooses the document's own.
+        let name = if builtin.iter().any(|own| own.2 == set.name) { set.name.to_uppercase() } else { set.name.clone() };
+        format(app, json!({"mojikumi": name}));
     }
 }
 
@@ -1166,15 +1168,18 @@ fn set_kinsoku_type(app: &mut VectorcraftApp, key: &str) {
 }
 
 /// The Mojikumi Set menu's entries, translated: each one's label, its set and its `mojikumi` value
-/// for `text.setFormat`. The five predefined sets come first, then Line-end Punctuation Half Width,
+/// for `text.setFormat`. The eight predefined sets come first, then Line-end Punctuation Half Width,
 /// the set new type gets.
-fn mojikumi_sets() -> [(&'static str, Mojikumi, &'static str); 6] {
+fn mojikumi_sets() -> [(&'static str, Mojikumi, &'static str); 9] {
     [
         (tl!("None"), Mojikumi::None, "none"),
         (tl!("YakumonoHankaku"), Mojikumi::YakumonoHankaku, "yakumonoHankaku"),
         (tl!("GyomatsuYakumonoHankaku"), Mojikumi::GyomatsuYakumonoHankaku, "gyomatsuYakumonoHankaku"),
         (tl!("GyomatsuYakumonoZenkaku"), Mojikumi::GyomatsuYakumonoZenkaku, "gyomatsuYakumonoZenkaku"),
         (tl!("YakumonoZenkaku"), Mojikumi::YakumonoZenkaku, "yakumonoZenkaku"),
+        (tl!("GyomatsuYakumonoZenkakuOrHankaku"), Mojikumi::GyomatsuYakumonoZenkakuOrHankaku, "gyomatsuYakumonoZenkakuOrHankaku"),
+        (tl!("TsumeGumi"), Mojikumi::TsumeGumi, "tsumeGumi"),
+        (tl!("BetaGumi"), Mojikumi::BetaGumi, "betaGumi"),
         (tl!("Line-end Punctuation Half Width"), Mojikumi::LineEndHalf, "lineEndHalf"),
     ]
 }
