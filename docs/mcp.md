@@ -17053,6 +17053,14 @@ corner and the rules for locked artboards and art on other artboards are VectorC
 Rearrange All Artboards…, the Artboards panel's Rearrange All Artboards… and the Properties panel's Rearrange All still
 lay out every artboard at once.
 
+The Rearrange All Artboards dialog (key `artboard.rearrange` without `indices`) has a Preview checkbox, field `preview`,
+off when the dialog opens. While it is on, the artboards, and their art with `moveArtwork`, follow the fields on the
+canvas. Cancel or turning it off puts them back without a history step, and OK keeps them as one undo step, or records
+none when nothing moved. While it is off, the fields apply on OK only. Another document in front or File › Revert ends
+the preview. It starts again when the document the dialog opened on is in front; after a revert it does not, and OK asks
+for the dialog to be reopened. Rearrange for the selected artboards has no Preview checkbox. The checkbox is
+VectorCraft's own.
+
 Locked artboards: `artboard.setProps {index, locked: true}` locks an artboard and `{index, locked: false}` unlocks it,
 each in one undo step. The Artboards panel's lock column, left of a row's options icon, shows a lock on a locked
 artboard, and a click there runs this command. A locked artboard keeps its place and size. `artboard.setProps` with a
