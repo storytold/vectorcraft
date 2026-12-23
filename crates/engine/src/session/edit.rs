@@ -843,6 +843,7 @@ impl Session {
                 || !objects_in_range(&st.doc, &held_ids)
                 || !objects_in_range(&st.doc, trimmed.unwrap_or_default())
                 || !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
+                || st.doc.breaks_pattern_placement(&before)
             {
                 return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
             }
