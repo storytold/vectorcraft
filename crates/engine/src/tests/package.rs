@@ -342,30 +342,37 @@ fn a_package_never_replaces_the_file_an_import_left_things_out_of() {
 }
 
 /// A path that comes to lead to a kept file while the package is written is refused when its turn
-/// comes.
+/// comes, also when another program has saved the kept file again since.
 #[test]
 fn a_package_checks_each_file_right_before_writing_it() {
-    let dir = Folder::new("package-late-link");
-    let mut s = poster(&dir);
-    let original = dir.file("original.vectorcraft");
-    write(&original, b"the original");
-    s.doc_mut().unwrap().imported_from = Some(original.clone());
-    s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
-    let report = dir.0.join("handoff").join("poster Report.txt");
-    let package = s.prepare_package(&json!({"folder": dir.0, "name": "handoff"})).unwrap();
-    let mut written = vec![];
-    let e = package
-        .write(&mut |path, _| {
-            if written.is_empty() {
-                std::fs::hard_link(&original, &report).unwrap();
-            }
-            written.push(std::path::PathBuf::from(path));
-            Ok(())
-        })
-        .unwrap_err()
-        .to_string();
-    assert!(e.contains("poster Report.txt") && e.contains("would be overwritten"), "{e}");
-    assert!(!written.is_empty() && !written.contains(&report), "{written:?}");
+    for saved_again in [false, true] {
+        let dir = Folder::new("package-late-link");
+        let mut s = poster(&dir);
+        let original = dir.file("original.vectorcraft");
+        write(&original, b"the original");
+        s.doc_mut().unwrap().imported_from = Some(original.clone());
+        s.doc_mut().unwrap().import_losses = vec!["hidden layers".into()];
+        let report = dir.0.join("handoff").join("poster Report.txt");
+        let package = s.prepare_package(&json!({"folder": dir.0, "name": "handoff"})).unwrap();
+        let mut written = vec![];
+        let e = package
+            .write(&mut |path, _| {
+                if written.is_empty() {
+                    if saved_again {
+                        let newer = dir.file("newer.vectorcraft");
+                        write(&newer, b"saved again");
+                        std::fs::rename(newer, &original).unwrap();
+                    }
+                    std::fs::hard_link(&original, &report).unwrap();
+                }
+                written.push(std::path::PathBuf::from(path));
+                Ok(())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("poster Report.txt") && e.contains("would be overwritten"), "{e}");
+        assert!(!written.is_empty() && !written.contains(&report), "{written:?}");
+    }
 }
 
 #[test]

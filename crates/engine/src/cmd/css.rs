@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 use vectorcraft_svg::{CssOptions, CssSheet, css_rules};
 
-use super::fileio::{Note, check_files_not_lossy_overwrite, default_name, encode_with_notes, isolated, lossy_source, note_texts, write_file};
+use super::fileio::{
+    Note, check_files_not_lossy_overwrite, default_name, encode_with_notes, isolated, lossy_source, note_texts, write_export_file, write_file,
+};
 use super::{CommandSpec, Result, Session, bad, cmd, has_doc, named_ids, switch_or, targets};
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -141,12 +143,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             let folder = std::path::Path::new(path).parent();
             let beside = |name: &String| folder.map_or_else(|| name.clone(), |f| f.join(name).to_string_lossy().into_owned());
             let written: Vec<String> = images.iter().map(|(name, _)| beside(name)).collect();
-            if let Some(source) = lossy_source(s.doc()?, p) {
-                check_files_not_lossy_overwrite(&source, std::iter::once(path).chain(written.iter().map(String::as_str)), C)?;
+            let lossy = lossy_source(s.doc()?, p);
+            if let Some(source) = &lossy {
+                check_files_not_lossy_overwrite(source, std::iter::once(path).chain(written.iter().map(String::as_str)), C)?;
             }
             write_file(path, css.as_bytes())?;
             for (at, (_, bytes)) in written.iter().zip(&images) {
-                write_file(at, bytes)?;
+                // An image's path may have come to lead to that file since.
+                write_export_file(at, bytes, None, lossy.as_ref().map(|source| (source, C)))?;
             }
             Ok(json!({ "path": path, "bytes": css.len(), "rules": n, "images": written, "warnings": warnings }))
         }

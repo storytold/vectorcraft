@@ -392,7 +392,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
                     check_files_not_lossy_overwrite(source, [path.as_str()], C)?;
                 }
                 create_dir(dir)?;
-                if !super::fileio::write_export_file(&path, &archive, s.replace_check.as_ref())? {
+                if !super::fileio::write_export_file(&path, &archive, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
                     return Ok(replaces_reply(&[path]));
                 }
                 Ok(warned(json!({ "path": path, "bytes": archive.len(), "files": names })))
@@ -414,7 +414,7 @@ fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {
             }
             create_dir(dir)?;
             for (path, (_, bytes)) in paths.iter().zip(&files) {
-                if !super::fileio::write_export_file(path, bytes, s.replace_check.as_ref())? {
+                if !super::fileio::write_export_file(path, bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
                     return Ok(replaces_reply(std::slice::from_ref(path)));
                 }
             }

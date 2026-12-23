@@ -120,19 +120,6 @@ fn a_folder_still_to_be_made_does_not_hide_a_lossy_source() {
     assert!(!dir.join("new").exists(), "no folder is made before the check");
 }
 
-/// Once the source file was moved away, an export to its name replaces nothing.
-#[test]
-fn an_export_to_the_name_of_a_moved_lossy_source_writes() {
-    let dir = TempDir::new("lossy-exports-moved");
-    let mut s = session();
-    let p = json!({"folder": dir.to_string_lossy(), "formats": [{"format": "svg"}]});
-    let source = last_file(&run(&mut s, SCREENS, &p));
-    read_with_losses(&mut s, &source);
-    std::fs::remove_file(&source).unwrap();
-    run(&mut s, SCREENS, &p);
-    assert!(source.exists());
-}
-
 /// `acknowledgeLoss` holds for the export it is given to: the settings Export for Screens remembers
 /// leave it out, and the next export is refused again.
 #[test]
@@ -173,6 +160,42 @@ fn a_prepared_export_makes_a_lossy_source_only_for_a_caller_that_asks() {
         });
         assert_eq!(r.is_ok(), writes, "{r:?}");
         assert_eq!(given, if writes { written.clone() } else { vec![] });
+    }
+}
+
+/// Exports that write their files themselves check each one again too: the last file comes to lead
+/// to the source while the first is written.
+#[test]
+fn a_web_or_3d_export_checks_each_file_right_before_writing_it() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    for (id, mut p) in [("document.exportForWeb", json!({"format": "png24", "output": "html"})), ("assets.export3D", json!({}))] {
+        let dir = TempDir::new("lossy-exports-late-files");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        match id {
+            "document.exportForWeb" => p["path"] = json!(out.join("page.html").to_string_lossy()),
+            _ => p["folder"] = json!(out.to_string_lossy()),
+        }
+        let mut s = session();
+        let written = run(&mut s, id, &p)["files"].as_array().unwrap().iter().map(|f| f.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let [first, .., last] = written.as_slice() else { panic!("{id} writes several files: {written:?}") };
+        let source = dir.join("source.eps");
+        std::fs::write(&source, b"the original").unwrap();
+        read_with_losses(&mut s, &source);
+        // Asked about the first file before anything is written, then as it is written.
+        let (first, link, original, asked) = (first.clone(), last.clone(), source.clone(), AtomicUsize::new(0));
+        s.replace_check = Some(Arc::new(move |path| {
+            if path == first && asked.fetch_add(1, Ordering::Relaxed) == 1 {
+                std::fs::remove_file(&link).unwrap();
+                std::fs::hard_link(&original, &link).unwrap();
+            }
+            false
+        }));
+        let e = s.execute(id, &p).unwrap_err().to_string();
+        assert!(e.contains(id) && e.contains("left things out") && e.contains(last.as_str()), "{id}: {e}");
+        assert_eq!(std::fs::read(last).unwrap(), b"the original", "{id}");
     }
 }
 

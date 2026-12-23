@@ -2391,14 +2391,7 @@ pub fn lossy_source(st: &crate::DocState, p: &Value) -> Option<(String, Vec<Stri
 /// What writing the file `target` would lose for good, for a [`lossy_source`] taken earlier: its
 /// losses when `target` is its file. Checks a write after the document may have closed.
 pub fn source_overwrite_losses<'a>(source: &'a (String, Vec<String>), target: &str) -> Option<&'a [String]> {
-    replaces_source(source, target).then_some(source.1.as_slice())
-}
-
-/// Whether writing `target` replaces the file of `source` ([`lossy_source`]): not when nothing is
-/// there, as when that file was moved away.
-fn replaces_source(source: &(String, Vec<String>), target: &str) -> bool {
-    let gone = || std::fs::symlink_metadata(target).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
-    same_file(&source.0, target) && (real_file(target.as_ref()).is_some() || !gone())
+    same_file(&source.0, target).then_some(source.1.as_slice())
 }
 
 /// None of the files `targets` (every file a save writes, before any is written) is the
@@ -2408,7 +2401,7 @@ pub(crate) fn check_files_not_lossy_overwrite<'a>(
     targets: impl IntoIterator<Item = &'a str>,
     cmd: &str,
 ) -> Result<()> {
-    match targets.into_iter().find(|t| replaces_source(source, t)) {
+    match targets.into_iter().find(|t| same_file(&source.0, t)) {
         Some(target) => Err(lossy_overwrite(target, &source.1, cmd)),
         None => Ok(()),
     }
@@ -2484,10 +2477,16 @@ impl KnownFiles {
         Self { paths, ids }
     }
 
-    /// Whether the file `path`, when it is there, is one of them.
+    /// Whether the file `path`, when it is there, is one of them, or of the files that have
+    /// replaced them since at the same paths.
     pub(crate) fn contains(&self, path: &std::path::Path) -> bool {
         let Some(path) = real_file(path) else { return false };
-        self.paths.contains(&path) || file_id(&path).is_some_and(|id| self.ids.contains(&id))
+        if self.paths.contains(&path) {
+            return true;
+        }
+        let Some((id, names)) = file_identity(&path) else { return false };
+        // Only a file with several names can be one of them by another name.
+        self.ids.contains(&id) || (names > 1 && self.paths.iter().any(|p| file_id(p) == Some(id)))
     }
 }
 
@@ -2495,17 +2494,22 @@ impl KnownFiles {
 /// its volume serial number and file index on Windows, where it is opened for them with no read or
 /// write access. None where the system gives none.
 fn file_id(path: &std::path::Path) -> Option<(u64, u64)> {
+    file_identity(path).map(|(id, _)| id)
+}
+
+/// The [`file_id`] of the file at `path` and how many names it has.
+fn file_identity(path: &std::path::Path) -> Option<((u64, u64), u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+        std::fs::metadata(path).ok().map(|m| ((m.dev(), m.ino()), m.nlink()))
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
         let file = std::fs::OpenOptions::new().access_mode(0).open(path).ok()?;
         let info = winapi_util::file::information(&file).ok()?;
-        Some((info.volume_serial_number(), info.file_index()))
+        Some(((info.volume_serial_number(), info.file_index()), info.number_of_links()))
     }
     #[cfg(not(any(unix, windows)))]
     {

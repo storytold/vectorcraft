@@ -291,40 +291,47 @@ fn a_file_that_became_the_source_while_the_export_waited_asks_once() {
     assert_ne!(std::fs::read(&target).unwrap(), b"the original", "{}", app.ui.status);
 }
 
-/// Cancel while the first artboard's file is written ends the export: it doesn't ask about the
-/// second, which leads to the source file by then.
+/// Cancel while the first artboard's file is written ends the export: it doesn't write the second,
+/// or ask about it when it leads to the source file by then.
 #[test]
-fn a_canceled_artboard_export_does_not_ask_about_the_source() {
-    let dir = TempDir::new("lossy-exports-canceled");
-    let out = dir.join("out");
-    std::fs::create_dir(&out).unwrap();
-    let p = json!({"format": "png", "useArtboards": true, "path": out.join("Art.png").to_string_lossy()});
-    let mut app = app(true);
-    export(&mut app, "file.exportAs", &p);
-    let files = files_under(&out);
-    let [_, second] = files.as_slice() else { panic!("a file per artboard: {files:?}") };
-    let source = dir.join("source.eps");
-    std::fs::write(&source, b"the original").unwrap();
-    opened_with_losses(&mut app, &source);
-    files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+fn a_canceled_artboard_export_stops_before_the_next_file() {
+    for linked in [false, true] {
+        let dir = TempDir::new("lossy-exports-canceled");
+        let out = dir.join("out");
+        std::fs::create_dir(&out).unwrap();
+        let p = json!({"format": "png", "useArtboards": true, "path": out.join("Art.png").to_string_lossy()});
+        let mut app = app(true);
+        export(&mut app, "file.exportAs", &p);
+        let files = files_under(&out);
+        let [_, second] = files.as_slice() else { panic!("a file per artboard: {files:?}") };
+        let source = dir.join("source.eps");
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
 
-    let (writing, started) = std::sync::mpsc::channel();
-    let (resume, canceled) = std::sync::mpsc::channel::<()>();
-    let (link, original, canceled) = (second.clone(), source.clone(), std::sync::Mutex::new(canceled));
-    app.services.write_shared = Some(Arc::new(move |p, b| {
-        std::fs::write(p, b).map_err(|e| e.to_string())?;
-        std::fs::hard_link(&original, &link).map_err(|e| e.to_string())?;
-        writing.send(()).map_err(|e| e.to_string())?;
-        canceled.lock().unwrap().recv().map_err(|e| e.to_string())
-    }));
-    app.run("file.exportAs", p).unwrap();
-    started.recv().expect("the first file is written");
-    assert_eq!(crate::io::cancel_exports(&mut app)["cancelled"], 1);
-    resume.send(()).unwrap();
-    crate::background::wait_all(&mut app);
-    assert!(open_replace_files(&app).is_none(), "{:?}", open_replace_files(&app));
-    assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
-    assert_eq!(std::fs::read(second).unwrap(), b"the original");
+        let (writing, started) = std::sync::mpsc::channel();
+        let (resume, canceled) = std::sync::mpsc::channel::<()>();
+        let (link, original, canceled) = (second.clone(), source.clone(), std::sync::Mutex::new(canceled));
+        app.services.write_shared = Some(Arc::new(move |p, b| {
+            std::fs::write(p, b).map_err(|e| e.to_string())?;
+            if linked {
+                std::fs::hard_link(&original, &link).map_err(|e| e.to_string())?;
+            }
+            // Closed once the test has let the first file go on.
+            let _ = writing.send(());
+            let _ = canceled.lock().unwrap().recv();
+            Ok(())
+        }));
+        app.run("file.exportAs", p).unwrap();
+        started.recv().expect("the first file is written");
+        assert_eq!(crate::io::cancel_exports(&mut app)["cancelled"], 1);
+        drop(resume);
+        crate::background::wait_all(&mut app);
+        assert!(open_replace_files(&app).is_none(), "{:?}", open_replace_files(&app));
+        assert_eq!(app.ui.status, crate::io::EXPORT_CANCELLED);
+        let left = std::fs::read(second).ok();
+        assert_eq!(left, linked.then(|| b"the original".to_vec()), "the second file is not written");
+    }
 }
 
 /// A request that acknowledges the loss is asked only about the other files that are there, and the

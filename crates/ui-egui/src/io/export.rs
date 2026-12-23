@@ -265,6 +265,7 @@ fn write_export(app: &mut VectorcraftApp, export: Export, path: String) -> Resul
             let mut late = None;
             let ((), written) = crate::dialogs::export_as::record_write(export_as_scope, || {
                 for (at, (p, bytes)) in named.iter().enumerate() {
+                    cancel::check().map_err(|e| e.to_string())?;
                     // Checked again right before it is written: it may have come to lead to the file
                     // the document was read from while the ones before it were written.
                     if asks.loses(p) {

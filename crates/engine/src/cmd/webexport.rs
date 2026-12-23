@@ -1302,15 +1302,16 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if !replaced.is_empty() {
         return Ok(super::fileio::replaces_reply(&replaced));
     }
-    if let Some(source) = super::fileio::lossy_source(s.doc()?, p) {
-        super::fileio::check_files_not_lossy_overwrite(&source, targets.iter().map(String::as_str), C)?;
+    let lossy = super::fileio::lossy_source(s.doc()?, p);
+    if let Some(source) = &lossy {
+        super::fileio::check_files_not_lossy_overwrite(source, targets.iter().map(String::as_str), C)?;
     }
     if files.iter().any(|f| f.name.contains('/')) {
         super::fileio::create_dir(&format!("{dir}{IMAGES}"))?;
     }
     let mut written = vec![];
     for (f, target) in files.iter().zip(targets) {
-        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref())? {
+        if !super::fileio::write_export_file(&target, &f.bytes, s.replace_check.as_ref(), lossy.as_ref().map(|source| (source, C)))? {
             return Ok(super::fileio::replaces_reply(&[target]));
         }
         written.push(target);
