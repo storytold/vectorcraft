@@ -50,7 +50,7 @@ encoding_rs = { workspace = true }
 
 [dev-dependencies]
 vectorcraft-testkit = { workspace = true }
-vectorcraft-text = { workspace = true, features = ["test-fonts"] }
+vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }
 # Tests: a Group 4 encoder and the T.4 run codes, to write CCITT test images.
 fax = "0.2"
 # The counters vectorcraft-engine's tests turn on, also when this crate is tested without
