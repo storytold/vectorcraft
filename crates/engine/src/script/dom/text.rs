@@ -389,7 +389,7 @@ fn edit_text(h: &Host, item: Item, id: &str, params: &Value) -> std::result::Res
 
 /// Throws `Cannot edit` for the `class` object of `item` when it or a layer or group it is in is
 /// hidden or locked, or it is on a locked artboard.
-fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result::Result<(), HostError> {
+pub(super) fn refuse_protected(h: &Host, item: Item, class: &str) -> std::result::Result<(), HostError> {
     let (ok, on_locked) = with_doc(h, item.doc, |_, st| (editable(&st.doc, item.id), super::on_locked_artboard(h, st, item.id)));
     if !ok {
         return Err(HostError::Error(format!("Cannot edit {class} {}: it, or a layer or group it is in, is hidden or locked", item.id.0)));

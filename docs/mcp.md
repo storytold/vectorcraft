@@ -4913,7 +4913,12 @@ through `$`:
   clipping path, or any method on the clipping path itself. The one exception is `opacity` or `blendingMode` given the value the object already has, which
   changes nothing and does not throw; on a graph's mark or label whose series or kind keeps another opacity or blend mode, that
   value would still change the graph, so it throws `Cannot edit` as well. Its `name` and `note` still change, and an
-  object that is hidden or locked itself takes `hidden`, `locked`, `opacity` and `blendingMode` (VectorCraft's own rule). Position,
+  object that is hidden or locked itself takes `hidden`, `locked`, `opacity` and `blendingMode` (VectorCraft's own rule).
+  `sliced`, a Boolean, is whether the object is an object slice (see [Slices](#slices)): `true` runs
+  `object.slice.make` and `false` runs `object.slice.delete`, and the selected objects stay selected. An object inside a
+  group or a compound path can be one too. Changing it on an object that is hidden or locked, itself or by a layer or
+  group it is in, or on a locked artboard throws `Cannot edit`, and assigning the value it has runs no command
+  (VectorCraft's own rules). Position,
   size and stacking-order changes also require a selectable object. Other targets excluded by selection filtering,
   including guide paths while Lock Guides is on, throw `Cannot select`. `move` with the object itself
   as the relative object and `PLACEBEFORE` or `PLACEAFTER` leaves it where it is and adds no undo step. When `move`
