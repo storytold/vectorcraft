@@ -312,7 +312,7 @@ pub(crate) fn generated_black(doc: &Document, proof: &ProofSetup, art: &Arc<Node
         }
     });
     if changed {
-        // Opaque images and Bitmap inputs retain their source colors until the pixels are made.
+        // Opaque images and the inputs of effects that read whole colors retain their source colors until the pixels are made.
         restore_raster_sources(&mut made, art);
         Arc::new(made)
     } else {
@@ -320,23 +320,47 @@ pub(crate) fn generated_black(doc: &Document, proof: &ProofSetup, art: &Arc<Node
     }
 }
 
-/// Restore image and Bitmap source paints after mapping generated art without changing its structure.
+/// Restore image paints and the source paints of effects that read whole colors after mapping
+/// generated art without changing its structure.
 fn restore_raster_sources(mapped: &mut Node, source: &Node) {
-    if crate::fx::draws_transparent_bitmap(&source.appearance.effects) {
+    if crate::fx::draws_from_whole_color(&source.appearance.effects) {
         *mapped = source.clone();
         return;
     }
     if source.colorize_opaque() {
         mapped.extras_mut().colorize = source.extras().colorize.clone();
     }
-    for (mapped, source) in mapped.appearance.items.iter_mut().zip(&source.appearance.items) {
-        if crate::fx::draws_transparent_bitmap(source.effects()) {
-            *mapped = source.clone();
-        }
+    restore_source_items(&mut mapped.appearance, &source.appearance);
+    if let NodeKind::Text(t) = &source.kind {
+        restore_type_path_source(mapped, t.type_path_paint.as_deref());
     }
     if let (Some(mapped), Some(source)) = (mapped.children_mut(), source.children()) {
         for (mapped, source) in mapped.iter_mut().zip(source) {
             restore_raster_sources(Arc::make_mut(mapped), source);
+        }
+    }
+}
+
+/// Restore the fills and strokes of `source` whose effects read whole colors.
+fn restore_source_items(mapped: &mut vectorcraft_doc::Appearance, source: &vectorcraft_doc::Appearance) {
+    for (mapped, source) in mapped.items.iter_mut().zip(&source.items) {
+        if crate::fx::draws_from_whole_color(source.effects()) {
+            *mapped = source.clone();
+        }
+    }
+}
+
+/// Restore the paint of the area type frame or type path of type `mapped` from `source` where its
+/// effects, or those of one of its fills and strokes, read whole colors.
+fn restore_type_path_source(mapped: &mut Node, source: Option<&vectorcraft_doc::Appearance>) {
+    let Some(source) = source else { return };
+    if let NodeKind::Text(t) = &mut mapped.kind
+        && let Some(paint) = t.type_path_paint.as_deref_mut()
+    {
+        if crate::fx::draws_from_whole_color(&source.effects) {
+            *paint = source.clone();
+        } else {
+            restore_source_items(paint, source);
         }
     }
 }
@@ -751,18 +775,28 @@ impl How<'_> {
     /// darkens the others.
     fn apply(&self, a: &mut Arc<Node>) {
         darken_overprints(a, self.discard_white, &self.doc.images);
-        // A transparent Bitmap's cutoff uses the source paint, before mapping it to visible plates.
+        // A transparent Bitmap's cutoff and the filters that redraw the art from its tones use the
+        // source paint, before mapping it to visible plates.
         // Keep the overprint blend that has just been prepared along with that paint.
-        let bitmap_items: Vec<_> = if self.plates.is_some() {
+        let whole_color_items: Vec<_> = if self.plates.is_some() {
             a.appearance
                 .items
                 .iter()
                 .enumerate()
-                .filter(|(_, item)| crate::fx::draws_transparent_bitmap(item.effects()))
+                .filter(|(_, item)| crate::fx::draws_from_whole_color(item.effects()))
                 .map(|(i, item)| (i, item.clone()))
                 .collect()
         } else {
             Vec::new()
+        };
+        let type_path = match &a.kind {
+            NodeKind::Text(t) if self.plates.is_some() => {
+                let whole = |ap: &vectorcraft_doc::Appearance| {
+                    crate::fx::draws_from_whole_color(&ap.effects) || ap.items.iter().any(|i| crate::fx::draws_from_whole_color(i.effects()))
+                };
+                t.type_path_paint.clone().filter(|ap| whole(ap))
+            }
+            _ => None,
         };
         if self.white_characters(a)
             && let NodeKind::Text(t) = &mut Arc::make_mut(a).kind
@@ -780,9 +814,10 @@ impl How<'_> {
             if let Some(colorize) = colorize {
                 node.extras_mut().colorize = Some(colorize);
             }
-            for (i, item) in bitmap_items {
+            for (i, item) in whole_color_items {
                 node.appearance.items[i] = item;
             }
+            restore_type_path_source(node, type_path.as_deref());
         }
     }
 }
@@ -885,9 +920,10 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     {
         return made.clone();
     }
-    // An object-level transparent Bitmap first draws this whole subtree in its own source colors.
-    // The resulting image is separated after the cutoff, just as Object › Rasterize is.
-    if how.plates.is_some() && crate::fx::draws_transparent_bitmap(&n.appearance.effects) {
+    // An object-level transparent Bitmap, or a filter that redraws the art from its tones, first
+    // draws this whole subtree in its own source colors. The resulting image is separated
+    // afterward, just as Object › Rasterize's is.
+    if how.plates.is_some() && crate::fx::draws_from_whole_color(&n.appearance.effects) {
         // The prepared frame keeps a separate identity from the source node, even when its paints agree.
         let mut source = Arc::new(Node::clone(n));
         darken_overprints(&mut source, how.discard_white, &how.doc.images);

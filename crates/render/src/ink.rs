@@ -9,7 +9,9 @@
 //! groups, knockouts and effects composite the planes exactly as they composite RGB, which is CMYK
 //! blending. [`compose`] reads each pixel's inks back and shows them through the working CMYK
 //! profile (a cached 4-D lookup table). Opacity masks keep taking their luminance from screen
-//! colours; RGB colours and placed images are separated into the working CMYK space first.
+//! colours; RGB colours and placed images are separated into the working CMYK space first. An effect
+//! that chooses its pixels by the art's tone (a transparent Bitmap, most Sketch filters) reads the
+//! composed screen colours, and its finished pixels are separated.
 //! Rich Black adds a coverage pass for eligible vector black. Image pixels paint no eligibility,
 //! so identical inks from a placed image keep their profile color, including under transparency.
 //!
