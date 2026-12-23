@@ -11816,6 +11816,45 @@ fn a_distorted_image_in_a_mask_at_the_nesting_limit_keeps_its_pixels() {
     assert_eq!(distorted, plain);
 }
 
+/// The pieces of a distorted image in an opacity mask's art, and in a pattern's tile, are written as
+/// on the layers: the image whole once, then the part of it that each piece shows.
+#[test]
+fn the_pieces_of_a_distorted_image_on_hidden_lines_are_the_parts_they_show() {
+    // GUARDS: each piece there held all of the image's pixels (100 MB for this 64 × 64 image), so a
+    // few copies of the art went past the limit on image data and were left out.
+    for in_tile in [false, true] {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        let mut art = speckled_photo(&mut doc);
+        let q = [(40.0, 10.0), (100.0, 10.0), (148.0, 138.0), (20.0, 138.0)].map(|(x, y)| craft_geom::Point::new(x, y));
+        art.set_image_corners(q).unwrap();
+        let mut shape = square(&mut doc, Rect::new(0.0, 0.0, 180.0, 160.0), Color::gray(0.5));
+        if in_tile {
+            let mut def = vectorcraft_doc::PatternDef::new("Distorted", vec![Arc::new(art)]);
+            def.tile = Rect::new(0.0, 0.0, 180.0, 160.0);
+            doc.patterns.push(def);
+            shape.appearance = Appearance::basic(Paint::Pattern { pattern: "Distorted".into(), xf: Affine::IDENTITY }, Paint::None, 0.0).into();
+        } else {
+            shape.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+        }
+        doc.insert(Some(layer), usize::MAX, shape).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::IMAGE_DATA), "{:?}", out.warnings);
+        let sizes: Vec<usize> =
+            String::from_utf8_lossy(&out.program).lines().filter_map(|l| l.strip_prefix("%_%%BeginData: ")?.trim().parse().ok()).collect();
+        assert!(sizes.len() > 1000, "in a tile {in_tile}: {} images", sizes.len());
+        assert_eq!(sizes.iter().filter(|s| **s == SPECKLED_WHOLE).count(), 1, "in a tile {in_tile}");
+        assert!(sizes[1..].iter().all(|s| *s < SPECKLED_WHOLE / 4), "in a tile {in_tile}: {:?}", sizes[1..].iter().max());
+        let back = read_back(&doc);
+        let st = vectorcraft_testkit::raster::perceptual_diff(
+            &vectorcraft_testkit::raster::render_artboard(&doc),
+            &vectorcraft_testkit::raster::render_artboard(&back),
+            8.0,
+        );
+        assert!((st.bad_pixels as f64) < 0.005 * st.pixels as f64, "in a tile {in_tile}: {} of {} pixels differ", st.bad_pixels, st.pixels);
+    }
+}
+
 /// [`warped_photo`] linked to `/Users/someone/Job/art/photo.png`, in folder `art` next to the
 /// document's.
 fn linked_warped_photo(doc: &mut Document, effects: Vec<vectorcraft_doc::Effect>) -> Node {

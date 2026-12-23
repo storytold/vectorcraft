@@ -10,6 +10,9 @@ Copies of images that would bring the image data of the editing copy past 512 MB
 with a warning. The first copy of each image is always written, and so is the first use of an image with a live Warp, with
 its drawn pieces and its own pixels. A later image with a live Warp is written whole or left out,
 and a pattern definition is not written with some of its images missing: its fills are mid gray.
+In opacity masks and pattern tiles, the pieces of a warped or distorted image are written as on the layers: the image
+whole once, then the part of it that each piece shows.
 
 Tests: `ai_editing::tests::a_pattern_with_images_past_its_tile_is_defined_once`,
-`hex_and_brick_patterns_are_defined_by_one_repeat` and `copies_of_images_past_the_image_data_limit_are_left_out`.
+`hex_and_brick_patterns_are_defined_by_one_repeat`, `copies_of_images_past_the_image_data_limit_are_left_out` and
+`the_pieces_of_a_distorted_image_on_hidden_lines_are_the_parts_they_show`.

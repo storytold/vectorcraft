@@ -287,6 +287,9 @@ pub(super) struct Writer<'a> {
     /// The images being written are those of a styled image, checked against the limit on image
     /// data as a whole after writing ([`Self::styled_object`]).
     images_fit: bool,
+    /// The art being written is that of a piece of a warped or distorted image
+    /// ([`vectorcraft_doc::NodeExtras::warp_piece`]).
+    in_piece: bool,
     /// The type just written was written as type, not as its outlines.
     typed: bool,
     /// The objects bound to variables so far, in the order they are written: each one's id, its XML
@@ -449,6 +452,7 @@ impl<'a> Writer<'a> {
             placed: false,
             styled_copy: false,
             images_fit: false,
+            in_piece: false,
             typed: false,
             bound: vec![],
             asset_ids: assets::art_ids(doc),
@@ -901,7 +905,11 @@ impl<'a> Writer<'a> {
                     self.write_mesh(&record, xy);
                 }
             }
-            NodeKind::Group { children, clip: true } => self.clip_group(children, xy),
+            NodeKind::Group { children, clip: true } => {
+                let in_piece = std::mem::replace(&mut self.in_piece, n.extras().warp_piece);
+                self.clip_group(children, xy);
+                self.in_piece = in_piece;
+            }
             NodeKind::Group { children, clip: false } => {
                 if self.open_group("u") {
                     self.in_graph |= graph.is_some();

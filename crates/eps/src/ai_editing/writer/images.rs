@@ -423,8 +423,11 @@ impl Writer<'_> {
         let copied = self.image_written(data, placed);
         // An image written whole already: the part its region shows, placed where it is in the image
         // (the pieces of a warped image each show a small part of the same one). An object's
-        // editable original (on `%_` lines) and an image in an opacity mask's art are written whole.
-        let window = (copied && !placed && self.hidden == 0)
+        // editable original (on `%_` lines) and an image in an opacity mask's art or a pattern's
+        // tile are written whole, but the pieces of a warped or distorted image are not: each of
+        // them would hold all of the image's pixels.
+        let piece = self.in_piece || n.extras().warp_piece;
+        let window = (copied && !placed && (self.hidden == 0 || piece))
             .then(|| {
                 let clips: Vec<_> = self.shown.iter().cloned().chain(self.clip.iter().map(PathData::to_bezpath)).collect();
                 ai_ops::image_window(&clips, im.xf * fit, (samples.width, samples.height))
