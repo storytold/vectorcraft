@@ -31,7 +31,7 @@ mod clip;
 mod nest;
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, Point, Rect};
@@ -69,18 +69,10 @@ const MAX_MASK_POINTS: usize = if cfg!(test) { 10_000 } else { 10_000_000 };
 /// evaluation of live art may make ([`vectorcraft_doc::live::MAX_GENERATED`]).
 const MAX_GENERATED: u64 = if cfg!(test) { 1_000 } else { vectorcraft_doc::live::MAX_GENERATED as u64 };
 
-/// The names [`Walk::inner_effects_reach`] keeps the reach of a symbol's art under, by how many symbols
-/// deep it is measured.
-const REACH_AT_DEPTH: [&str; MAX_NEST as usize] = [
-    "raster effects reach",
-    "raster effects reach 1",
-    "raster effects reach 2",
-    "raster effects reach 3",
-    "raster effects reach 4",
-    "raster effects reach 5",
-    "raster effects reach 6",
-    "raster effects reach 7",
-];
+/// How many steps [`Walk::inner_effects_reach`] takes to double the size of the art it measures.
+const SIZE_STEPS: f64 = 4.0;
+/// The most steps it takes up or down from the art's own size: a million times larger or smaller.
+const MAX_SIZE_STEPS: i32 = 80;
 
 const TEXT_OUTLINES: &str = "type is plotted as its glyph outlines";
 const INLINE_GRAPHICS: &str = "inline graphics in type are left out";
@@ -263,6 +255,7 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         let range = Rect::new(o.x - span, o.y - span, o.x + span, o.y + span);
         let mut walk = Walk::new(doc, r.intersect(range), tolerance);
         walk.points = points;
+        walk.origin = Some(o);
         // Only a region past the range can have art the range cuts off.
         if r.intersect(range) != r {
             walk.range = Some((range, r));
@@ -273,17 +266,12 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         }
         points = walk.points;
         let Walk { runs, warnings, .. } = walk;
-        let to_plu = |p: Point| {
-            let x = ((p.x - o.x) * PLU_PER_PT).round().clamp(-(MAX_COORD as f64), MAX_COORD as f64) as i64;
-            let y = ((o.y - p.y) * PLU_PER_PT).round().clamp(-(MAX_COORD as f64), MAX_COORD as f64) as i64;
-            (x, y)
-        };
         let lines = runs
             .into_iter()
             .filter_map(|run| {
                 let mut pts: Vec<(i64, i64)> = Vec::with_capacity(run.points.len());
                 for p in run.points {
-                    let q = to_plu(p);
+                    let q = to_plu(p, o);
                     if pts.last() != Some(&q) {
                         pts.push(q);
                     }
@@ -335,6 +323,12 @@ fn warn(warnings: &mut Vec<String>, w: &str) {
     if !warnings.iter().any(|x| x == w) {
         warnings.push(w.to_string());
     }
+}
+
+/// `p` in plotter units from the origin `o`, y up.
+fn to_plu(p: Point, o: Point) -> (i64, i64) {
+    let unit = |v: f64| (v * PLU_PER_PT).round().clamp(-(MAX_COORD as f64), MAX_COORD as f64) as i64;
+    (unit(p.x - o.x), unit(o.y - p.y))
 }
 
 /// The corners of `r`, as a clipping ring.
@@ -563,6 +557,8 @@ struct Walk<'a> {
     range: Option<(Rect, Rect)>,
     /// The region asked for, to cut a line at before testing it against the range.
     asked: Option<Region>,
+    /// The point plotter units count from, to leave out lines shorter than one.
+    origin: Option<Point>,
     tolerance: f64,
     /// The clipping masks around the current object, outermost first.
     clips: Vec<Region>,
@@ -595,6 +591,9 @@ struct Walk<'a> {
     /// How many more objects may be copied to measure how far changed symbol art and placed documents
     /// paint. The plot spends none of it.
     copies_left: std::cell::Cell<usize>,
+    /// How far the raster effects in the art of each symbol paint past it, by how many symbols deep it
+    /// lies and how much larger it is placed ([`Walk::inner_effects_reach`]).
+    symbol_reaches: std::cell::RefCell<HashMap<(String, u32, i32), f64>>,
     /// What the walks of [`Walk::art_past_range`] have spent of limits of their own; the plot's while
     /// one runs. [`Walk::measured_effects_draw`] spends `look_left` of it too.
     range_walks: Spent,
@@ -625,6 +624,7 @@ impl<'a> Walk<'a> {
             edge: Region::new(vec![corners(region)], FillRule::NonZero),
             range: None,
             asked: None,
+            origin: None,
             tolerance,
             clips: vec![],
             mask_points: 0,
@@ -644,6 +644,7 @@ impl<'a> Walk<'a> {
             fill_clip: None,
             spread_asked: false,
             copies_left: std::cell::Cell::new(vectorcraft_effects::MAX_LOOKED_AT),
+            symbol_reaches: Default::default(),
             range_walks: Spent { points: 0, clip_tests: 0, symbol_nodes: 0, generated: 0, look_left: vectorcraft_effects::MAX_LOOKED_AT },
             range_walking: false,
             scratch: None,
@@ -827,6 +828,9 @@ impl<'a> Walk<'a> {
             {
                 return None;
             }
+            // Along its shape: a stroke's miter limit says how far its corners could reach, not how
+            // far these do.
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => n.visual_bounds()?,
             NodeKind::Text(_) if plots_nothing(self.doc, &self.brushes, n) => return None,
             NodeKind::Text(t) if n.projection().is_none() => {
                 let characters = vectorcraft_effects::glyphs_box(t, n.appearance.outset());
@@ -840,7 +844,7 @@ impl<'a> Walk<'a> {
             }
             _ => {
                 // Effects paint around the type that hangs past the box too, so the two add up.
-                let past = vectorcraft_effects::type_reach_within(&self.symbols, n) + self.inner_effects_reach(n, 0);
+                let past = vectorcraft_effects::type_reach_within(&self.symbols, n) + self.inner_effects_reach(n, 0, 0);
                 self.reach(n)?.inflate(past, past)
             }
         };
@@ -875,66 +879,85 @@ impl<'a> Walk<'a> {
         first + chained_reach(&n.appearance.effects, b.inflate(first, first))
     }
 
-    /// The art that placed document `n` shows, to measure it: none past the limit on copied art.
+    /// The art that placed document `n` shows, to measure it: none past the limit on copied art, where
+    /// the document counts by its box.
     fn placed_art(&self, n: &Node, placed: &vectorcraft_doc::PlacedDocument) -> Vec<Node> {
         if self.copies_left.get() == 0 {
             return vec![];
         }
-        let art = placed.art_in(n, Some(self.doc));
-        art.iter().for_each(|art| self.charge_copy(art));
-        art
+        if placed.art_read(Some(self.doc)).0.is_some_and(|read| !self.charge_copy(&read.art)) {
+            return vec![];
+        }
+        placed.art_in(n, Some(self.doc))
     }
 
-    /// Take the objects of `art`, a copy made to measure it, off [`Walk::copies_left`].
-    fn charge_copy(&self, art: &Node) {
-        self.copies_left.set(self.copies_left.get().saturating_sub(art.count_with_masks().max(1)));
+    /// Take the objects of `art`, which is about to be copied to measure it, off
+    /// [`Walk::copies_left`]. `false` when it holds more than are left: neither it nor any later art
+    /// is copied then.
+    fn charge_copy(&self, art: &Node) -> bool {
+        let (left, count) = (self.copies_left.get(), art.count_with_masks().max(1));
+        self.copies_left.set(left.saturating_sub(count));
+        count <= left
     }
 
     /// How far the raster effects of the objects in symbol instance or live object `n` can paint past
-    /// their art, `nest` symbols deep. An instance places its art without scaling its effects. Of a
-    /// group or layer with a clipping path only the stroke and type frame of that path count, as the
-    /// clip cuts what the effects of its fill and of the members paint. The paths of a compound path
-    /// have no look of their own.
-    fn inner_effects_reach(&self, n: &Node, nest: u32) -> f64 {
-        let with_own = |c: &Node, nest: u32| {
-            let inner = self.inner_effects_reach(c, nest);
-            let b = self.reach(c).unwrap_or_default().inflate(inner, inner);
+    /// their art, `nest` symbols deep. An instance places its art without scaling its effects, but an
+    /// effect such as a zoom blur reaches further from larger art. `steps` says how much larger the
+    /// symbols around `n` place it ([`SIZE_STEPS`]), rounded up; art they make smaller is measured at
+    /// its own size. Of a group or layer with a clipping path only the stroke and type frame of that
+    /// path count, as the clip cuts what the effects of its fill and of the members paint. The paths of
+    /// a compound path have no look of their own.
+    fn inner_effects_reach(&self, n: &Node, nest: u32, steps: i32) -> f64 {
+        let with_own = |c: &Node, nest: u32, steps: i32| {
+            let inner = self.inner_effects_reach(c, nest, steps);
+            let art = self.reach(c).unwrap_or_default();
+            // An SVG filter whose region has a size of its own reaches less far past larger art, so the
+            // art's own size counts too.
+            let placed = Rect::from_center_size(art.center(), art.size() * (f64::from(steps.max(0)) / SIZE_STEPS).exp2());
+            let reach = |effects: &[vectorcraft_doc::Effect], past: f64| {
+                chained_reach(effects, art.inflate(past, past)).max(chained_reach(effects, placed.inflate(past, past)))
+            };
             let rows = c.appearance.items.iter().filter(|i| vectorcraft_effects::draws_effects(c, i));
-            let first = rows.map(|i| chained_reach(i.effects(), b)).fold(0.0, f64::max);
-            inner + first + chained_reach(&c.appearance.effects, b.inflate(first, first))
+            let first = rows.map(|i| reach(i.effects(), inner)).fold(0.0, f64::max);
+            inner + first + reach(&c.appearance.effects, inner + first)
         };
         match &n.kind {
-            NodeKind::SymbolInstance { symbol, .. } if nest < MAX_NEST => {
-                let source = || self.doc.symbols.iter().find(|s| s.name == *symbol);
+            NodeKind::SymbolInstance { symbol, xf } if nest < MAX_NEST => {
+                let Some(source) = self.doc.symbols.iter().find(|s| s.name == *symbol) else { return 0.0 };
+                // Rounded up, so that a symbol placed at many sizes is measured at a few of them.
+                let stretch = match self.symbols.slice_map(symbol, *xf) {
+                    Some(cells) => cells.max_stretch(),
+                    None => vectorcraft_doc::image_quad::max_stretch(*xf),
+                };
+                let more = (stretch.log2() * SIZE_STEPS - 1e-9).ceil() as i32;
+                let steps = steps.saturating_add(more).clamp(-MAX_SIZE_STEPS, MAX_SIZE_STEPS);
                 // The instance's changes can show an object and the effects of its fill. Past the limit
                 // on copied art, the symbol's art stands for the changed art.
-                let changed = !n.extras().symbol_overrides.is_empty() && self.copies_left.get() > 0;
-                let reach = if changed {
-                    source().map(|s| {
-                        let art = vectorcraft_brush::instance_art(&s.art, n);
-                        self.charge_copy(&art);
-                        with_own(&art, nest + 1)
-                    })
-                } else {
-                    // Kept for each depth: art that nests too deep from here counts nothing.
-                    let kind = REACH_AT_DEPTH[nest as usize % REACH_AT_DEPTH.len()];
-                    self.symbols.measured_width(kind, symbol, || source().map(|s| with_own(&s.art, nest + 1)))
-                };
-                reach.unwrap_or(0.0)
+                if !n.extras().symbol_overrides.is_empty() && self.copies_left.get() > 0 && self.charge_copy(&source.art) {
+                    return with_own(&vectorcraft_brush::instance_art(&source.art, n), nest + 1, steps);
+                }
+                // Kept for each depth: art that nests too deep from here counts nothing.
+                let key = (symbol.clone(), nest, steps);
+                if let Some(reach) = self.symbol_reaches.borrow().get(&key) {
+                    return *reach;
+                }
+                let reach = with_own(&source.art, nest + 1, steps);
+                self.symbol_reaches.borrow_mut().insert(key, reach);
+                reach
             }
             // A clipped Repeater cuts what the effects of its copies paint.
             NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => 0.0,
-            NodeKind::Repeat(r) => shown(r.repeated()).map(|c| with_own(c, nest)).fold(0.0, f64::max),
+            NodeKind::Repeat(r) => shown(r.repeated()).map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
             // The steps between hidden keys show, with the effects of the keys.
-            NodeKind::Blend { children, .. } => children.iter().map(|c| with_own(c, nest)).fold(0.0, f64::max),
-            NodeKind::PlacedDocument(p) if nest < MAX_NEST => self.placed_art(n, p).iter().map(|c| with_own(c, nest + 1)).fold(0.0, f64::max),
+            NodeKind::Blend { children, .. } => children.iter().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
+            NodeKind::PlacedDocument(p) if nest < MAX_NEST => self.placed_art(n, p).iter().map(|c| with_own(c, nest + 1, steps)).fold(0.0, f64::max),
             NodeKind::SymbolInstance { .. } | NodeKind::Compound { .. } => 0.0,
             NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
                 let ClipPaint { background, stroke, .. } =
                     shown(children.get(..1).unwrap_or_default()).next().map(|c| c.clip_paint()).unwrap_or_default();
-                [background, stroke].iter().flatten().map(|c| with_own(c, nest)).fold(0.0, f64::max)
+                [background, stroke].iter().flatten().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max)
             }
-            _ => shown(n.editing_children()).map(|c| with_own(c, nest)).fold(0.0, f64::max),
+            _ => shown(n.editing_children()).map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
         }
     }
 
@@ -1383,6 +1406,13 @@ impl<'a> Walk<'a> {
                 return;
             }
             self.points += points.len();
+            // A piece that lies in one plotter unit isn't written, so it doesn't count as plotted. Its
+            // points still come off the budget, which bounds the work.
+            if let (Some(o), Some((&first, rest))) = (self.origin, points.split_first())
+                && rest.iter().all(|p| to_plu(*p, o) == to_plu(first, o))
+            {
+                continue;
+            }
             self.runs.push(Run { rgb, points });
         }
     }

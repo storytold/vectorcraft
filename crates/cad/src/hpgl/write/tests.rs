@@ -944,7 +944,8 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         d
     };
     let in_line = |layer: &mut Node, change: &dyn Fn(&mut Node)| change(Arc::make_mut(&mut layer.children_mut().unwrap()[0]));
-    let shadowed_line = near_with(-22.0, &|layer| in_line(layer, &|n| shadow(n, 10.0)));
+    // Either shadow alone ends 8 pt short of the artboard.
+    let shadowed_line = near_with(-18.0, &|layer| in_line(layer, &|n| shadow(n, 10.0)));
     let brushed_line = near_with(-30.0, &|layer| in_line(layer, &|n| n.appearance.stroke_mut().unwrap().brush = Some("3 pt. Round".into())));
     let hidden_shadow = near_with(-60.0, &|layer| {
         let mut items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
@@ -1088,6 +1089,21 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
         d
     };
+    // A 10 pt square placed at ten times its size, which ends 50 pt left of the artboard. A zoom blur
+    // reaches as far as 70 pt from the large square, and 7 pt from the small one.
+    let large_symbol = |effect: &str, params: serde_json::Value| {
+        let mut art = filled(&mut Document::new(200.0, 100.0), rect(-15.0, 0.0, -5.0, 10.0), Color::BLACK);
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: effect.into(), params, visible: true });
+        let mut d = symbol_doc(art, |n| {
+            if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
+                *xf = Affine::scale(10.0);
+            }
+        });
+        shadow(Arc::make_mut(&mut d.layers[0]), 10.0);
+        d
+    };
+    let zoomed_symbol = large_symbol("blur.radial", serde_json::json!({ "method": "zoom", "amount": 100.0 }));
+    let large_shadow = large_symbol("stylize.dropShadow", serde_json::json!({ "x": 20.0, "y": 0.0, "blur": 0.0 }));
     // The instance shows a square that is at 0% opacity in the symbol.
     let changed_symbol = |shows: bool| {
         let mut art = square(-25.0, 20.0);
@@ -1184,6 +1200,8 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
     };
     for (what, d, warned) in [
         ("a small instance of art with a shadow", small_symbol, true),
+        ("a large instance of art with a zoom blur", zoomed_symbol, true),
+        ("a large instance of art with a shadow", large_shadow, false),
         ("an instance that shows a clear square with a shadow", changed_symbol(true), true),
         ("an instance of a clear square with a shadow", changed_symbol(false), false),
         ("a blend between hidden keys with shadows", hidden_keys, true),
@@ -1216,8 +1234,9 @@ fn a_shadow_warns_only_when_it_can_fall_on_the_artboard() {
         ("a layer whose stroked clipping path has a shadow", clipped_by(&stroke), true),
         ("a symbol of hanging type with a shadow", hanging_symbol, true),
         ("a compound path with a shadow on one of its paths", compound, false),
-        ("two shadows on the layer", near_with(-22.0, &|layer| shadow(layer, 10.0)), true),
-        ("one shadow on the layer", near(-22.0), false),
+        ("two shadows on the layer", near_with(-18.0, &|layer| shadow(layer, 10.0)), true),
+        ("two shadows on the layer that end 2 pt short", near_with(-22.0, &|layer| shadow(layer, 10.0)), false),
+        ("one shadow on the layer", near(-18.0), false),
         ("type in a filled frame near the artboard", framed(Some(true)), true),
         ("type in a frame with a hidden fill", framed(Some(false)), false),
         ("type in an unpainted frame near the artboard", framed(None), false),
@@ -1357,6 +1376,97 @@ fn an_opacity_mask_gives_no_warning_where_a_triangle_clips_all_of_its_art() {
         let out = plot(&d, &opts(&d));
         assert_eq!(text(&out).contains("PD"), plotted, "at {y}: {}", text(&out));
         assert_warnings(&out, if plotted { &[MASKS, TEXT_OUTLINES] } else { &[] }, &format!("at {y}"));
+    }
+}
+
+/// The opacity mask of a line gives no warning when the clipping mask around it leaves less of the line
+/// than a plotter unit, which is not written.
+#[test]
+fn an_opacity_mask_gives_no_warning_where_less_than_a_plotter_unit_is_left_of_its_art() {
+    for (right, plotted) in [(50.02, false), (51.0, true)] {
+        let mut d = doc_with(|d| {
+            let clip = Node::path(d.alloc_id(), rect(50.0, 0.0, 150.0, 100.0), Appearance::default());
+            let mut art = stroked(d, line((20.0, 50.0), (right, 50.0)), Color::BLACK);
+            masked_and_blurred(&mut art);
+            art.appearance.effects.clear();
+            vec![clip, art]
+        });
+        Arc::make_mut(&mut d.layers[0]).set_clips(true);
+        let out = plot(&d, &opts(&d));
+        assert_eq!(text(&out).contains("PD"), plotted, "to {right}: {}", text(&out));
+        assert_warnings(&out, if plotted { &[MASKS] } else { &[] }, &format!("to {right}"));
+    }
+}
+
+/// A zoom blur of 100 reaches as far past a square as half its diagonal. In a symbol it is measured
+/// from the square as large as the instance places it, up to a fifth further: enlarged, enlarged in an
+/// instance that is made smaller, and in the center cell of 9-slice guides, which takes all of the
+/// stretch.
+#[test]
+fn a_zoom_blur_in_a_symbol_is_measured_from_the_square_as_placed() {
+    let instance = |symbol: &str, scale: f64| {
+        Node::new(vectorcraft_doc::NodeId(901), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::scale(scale) })
+    };
+    for (what, scale, sliced, nested, side) in [
+        ("natural size", 1.0, false, None, 20.0),
+        ("enlarged", 10.0, false, None, 200.0),
+        ("made smaller again", 16.0, false, Some(1.0 / 16.0), 20.0),
+        // The guides leave the outer 40 pt on each side as they are, so the center is 120 pt wide.
+        ("center cell", 2.0, true, None, 120.0),
+    ] {
+        let mut d = Document::new(200.0, 100.0);
+        let frame = Node::path(d.alloc_id(), rect(0.0, 0.0, 100.0, 100.0), Appearance::default());
+        let mut square = filled(&mut d, rect(40.0, 40.0, 60.0, 60.0), Color::BLACK);
+        let params = serde_json::json!({ "method": "zoom", "amount": 100.0 });
+        square.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.radial".into(), params, visible: true });
+        let art = Node::group(d.alloc_id(), vec![Arc::new(frame), Arc::new(square)]);
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "s".into(), art: Arc::new(art) });
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "outer".into(), art: Arc::new(instance("s", scale)) });
+        if sliced {
+            d.set_symbol_nine_slice("s", vectorcraft_doc::SymbolNineSlice::new(0.4, 0.4, 0.4, 0.4));
+        }
+        let walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        let placed = nested.map_or_else(|| instance("s", scale), |outer| instance("outer", outer));
+        let reach = walk.inner_effects_reach(&placed, 0, 0);
+        let expected = side * std::f64::consts::FRAC_1_SQRT_2;
+        assert!((expected - 1e-6..expected * 1.2).contains(&reach), "{what}: {reach}, not {expected}");
+    }
+}
+
+/// The points of a line shorter than a plotter unit come off the plot's budget, though the line is not
+/// kept to be written.
+#[test]
+fn a_line_shorter_than_a_plotter_unit_takes_its_points_off_the_budget() {
+    for (right, kept) in [(50.02, 0), (51.0, 1)] {
+        let d = doc_with(|d| vec![stroked(d, line((50.0, 50.0), (right, 50.0)), Color::BLACK)]);
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.origin = Some(Point::ZERO);
+        walk.node(&d.layers[0], false);
+        assert_eq!((walk.runs.len(), walk.points), (kept, 2), "to {right}");
+    }
+}
+
+/// Changed symbol art that holds more objects than may still be copied is not copied to measure it:
+/// the shadow in the symbol's own art counts, and nothing more is copied.
+#[test]
+fn changed_symbol_art_past_the_limit_on_copies_is_measured_as_the_symbol_has_it() {
+    for (left, warned) in [(1, true), (2, false)] {
+        let mut square = filled(&mut Document::new(200.0, 100.0), rect(-35.0, 40.0, -25.0, 50.0), Color::BLACK);
+        let params = serde_json::json!({ "x": 20.0, "y": 0.0, "blur": 0.0 });
+        let shadow = vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true };
+        square.appearance.effects.push(shadow.clone());
+        let mut d = symbol_doc(Node::group(vectorcraft_doc::NodeId(901), vec![Arc::new(square)]), |n| {
+            // The instance hides the square, which only a copy of its art shows.
+            let change = vectorcraft_doc::SymbolOverride { path: vec![0], opacity: Some(0.0), ..Default::default() };
+            n.extras_mut().symbol_overrides.push(change);
+        });
+        d.symbols[0].dynamic = true;
+        Arc::make_mut(&mut d.layers[0]).appearance.effects.push(shadow);
+        let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
+        walk.copies_left.set(left);
+        walk.node(&d.layers[0], false);
+        assert_eq!(walk.copies_left.get(), 0, "{left} left");
+        assert_eq!(walk.warnings.iter().any(|w| w == RASTER_FX), warned, "{left} left: {:?}", walk.warnings);
     }
 }
 
