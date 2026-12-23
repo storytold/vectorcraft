@@ -1844,9 +1844,9 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 pub(crate) struct SymbolNodes(std::cell::Cell<u64>);
 
 impl SymbolNodes {
-    /// Starts with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
-    pub(crate) fn with_left(left: u64) -> Self {
-        Self(std::cell::Cell::new(SYMBOL_ART_MAX_NODES.saturating_sub(left)))
+    /// Start the count again with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
+    pub(crate) fn restart_with(&self, left: u64) {
+        self.0.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));
     }
 
     /// The number of objects the count still takes, or zero after it refuses art.
@@ -3055,6 +3055,29 @@ pub(crate) fn geometry_effects(n: &Node) -> Vec<&Effect> {
 /// is listed by its index in `owner`, the effect list `fx` was taken from ([`reshape_leaves_apart`]).
 pub(crate) fn reshape_leaves(art: &mut Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
     reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false), doc);
+}
+
+/// [`reshape_leaves`] of `art`, plain paths that stand for `drawn`: each effect takes its reference
+/// box from `drawn`, which the effects before it reshaped the same way, on a budget of its own, or
+/// from `art` once those left nothing of `drawn`.
+pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
+    let copy_whole = copies_whole(art);
+    let mut used = art_cost(art);
+    let max = Budget::EFFECTS.at_least(used);
+    let wholes = HashMap::new();
+    let strict = crate::requires_whole_effects();
+    for (i, e) in fx.iter().enumerate() {
+        let Some(bounds) = WarpedImages::new().bounds(&drawn).or_else(|| WarpedImages::new().bounds(art)) else { break };
+        let params = merged_params(&e.id, &e.params);
+        let effect = owner.iter().position(|x| std::ptr::eq(x, *e));
+        let step = Step { e, params: &params, bounds, seed: art.id.0, effect, apart: false, rows: false, doc, wholes: &wholes, held: false, strict };
+        if !step.run(art, max, &mut used, copy_whole, None, false, 0).complete() && strict {
+            crate::note_incomplete_effect();
+        }
+        if i + 1 < fx.len() {
+            reshape_leaves(&mut drawn, &[e], owner, doc);
+        }
+    }
 }
 
 /// [`reshape_leaves`], and how gradients that paint the art as a whole (a group's own fills and

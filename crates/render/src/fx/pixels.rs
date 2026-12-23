@@ -200,7 +200,7 @@ impl Renderer {
     /// it read their content in screen colors, and as outermost ones blended in inks
     /// ([`Self::paint_in_inks`]).
     pub(super) fn raster_key(&self, f: &Frame, n: &Node, slot: usize, ink: Ink) -> crate::frame::RasterKey {
-        (std::ptr::from_ref(n) as usize, slot, ink, f.raster_neutral_marks(n), self.bitmap_ink_pass, f.opts.coverage_opacity)
+        (std::ptr::from_ref(n) as usize, slot, ink, f.raster_neutral_marks(n), self.bitmap_ink_pass, f.opts.plans_coverage())
     }
 
     /// Whether kept pixel rasters and view copies draw in frame `f` only at the current sampling
@@ -502,7 +502,7 @@ impl Renderer {
         let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
         let ((mut pm, grid), lobe_fallback) =
-            with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.coverage_opacity, |r| r.pixel_source(&draw, content, &chain, paint)));
+            with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.plans_coverage(), |r| r.pixel_source(&draw, content, &chain, paint)));
         let charge = self.end_raster_work(content, work);
         let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
@@ -548,10 +548,10 @@ impl Renderer {
         // Each placement of a copied image draws its own raster (`Kept::shared`).
         let split_place = content
             .kept
-            .filter(|kept| !kept.shared && kept.image(f.opts.coverage_opacity).borrow().is_none())
+            .filter(|kept| !kept.shared && kept.image(f.opts.plans_coverage()).borrow().is_none())
             .map(|kept| (kept, f.view.inverse() * Affine::translate((x0, y0)) * Affine::scale(1.0 / k)));
         if let Some((kept, place)) = split_place {
-            *kept.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Raster(
+            *kept.image(f.opts.plans_coverage()).borrow_mut() = Some(KeptImage::Raster(
                 image.clone(),
                 place,
                 failed.clone(),
@@ -631,12 +631,12 @@ impl Renderer {
             contour_fallbacks,
             band_fallbacks,
             work_fallback,
-        )) = content.kept.and_then(|k| k.image(f.opts.coverage_opacity).borrow().clone())
+        )) = content.kept.and_then(|k| k.image(f.opts.plans_coverage()).borrow().clone())
         else {
             return false;
         };
         if let Some(kept) = content.kept {
-            self.charge_kept_image(kept, f.opts.coverage_opacity);
+            self.charge_kept_image(kept, f.opts.plans_coverage());
         }
         note_band_work_fallback(work_fallback);
         crate::pattern::note_still_in_draft(showed_still);
@@ -731,10 +731,10 @@ impl Renderer {
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> Option<std::rc::Rc<RasterImage>> {
         if let Some(KeptImage::Grid(image, failed, image_left_out, showed_still, lobe_fallback, contour_fallbacks, band_fallbacks, work_fallback)) =
-            content.kept.and_then(|k| k.image(f.opts.coverage_opacity).borrow().clone())
+            content.kept.and_then(|k| k.image(f.opts.plans_coverage()).borrow().clone())
         {
             if let Some(kept) = content.kept {
-                self.charge_kept_image(kept, f.opts.coverage_opacity);
+                self.charge_kept_image(kept, f.opts.plans_coverage());
             }
             note_band_work_fallback(work_fallback);
             failed.count_again();
@@ -762,7 +762,7 @@ impl Renderer {
         if let (Some(k), Some(image)) = (content.kept, image.as_ref()) {
             let showed_still = crate::pattern::stills_in_draft() != stills;
             let work_fallback = band_work_fallbacks() != work_fallbacks;
-            *k.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Grid(
+            *k.image(f.opts.plans_coverage()).borrow_mut() = Some(KeptImage::Grid(
                 image.clone(),
                 crate::paint::DecodeFailures::since(failures),
                 left_out,
@@ -997,7 +997,8 @@ impl Renderer {
         std::mem::discriminant(&f.doc.color_mode).hash(&mut h);
         (doc.cms, f.opts.precise, f.opts.image_mips, std::mem::discriminant(&f.opts.anti_alias), self.knockout, f.doc.raster_effects_ppi.to_bits())
             .hash(&mut h);
-        (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid, f.opts.coverage_opacity).hash(&mut h);
+        (draws_in_bands(f.opts), self.rasterize_band.is_some(), self.rasterize_band_fixed_grid, f.opts.coverage_opacity, f.opts.coverage_bands)
+            .hash(&mut h);
         // Cached effects on containers can include paths made into guides, drawn in the guide
         // color and style, template layers, and sublayers drawn as their Layer Options show them.
         let o = f.opts;
@@ -1249,8 +1250,14 @@ impl Renderer {
         // A transparent Bitmap on its own grid reads live colors and opacity for its cutoff.
         // Pattern tiles inherit the output's banding mode and its band pixels, and use their own
         // symbol and image-stack allowances.
-        let bitmap_coverage = f.opts.coverage_opacity && transparent_bitmap(r);
-        let opts = crate::RenderOptions { anti_alias, coverage_opacity: f.opts.coverage_opacity && !bitmap_coverage, ..f.opts.clone() };
+        let live = transparent_bitmap(r);
+        let bitmap_coverage = f.opts.coverage_opacity && live;
+        let opts = crate::RenderOptions {
+            anti_alias,
+            coverage_opacity: f.opts.coverage_opacity && !live,
+            coverage_bands: f.opts.coverage_bands && !live,
+            ..f.opts.clone()
+        };
         // The image's pixels are the output's.
         let visible = whole_image.unwrap_or(rect);
         let frame = Frame { mt: false, exact_pans: true, view, visible, px: cell, opts: &opts, output: view, ..*f };
@@ -1277,7 +1284,8 @@ impl Renderer {
         Some((pixels, usize::from(w), usize::from(h)))
     }
 
-    /// Draw both Bitmap passes with the same starting work allowances and return the coverage result.
+    /// Draw both Bitmap passes with the same starting work allowances and return the second pass's result:
+    /// the coverage, or the live pixels again with [`crate::RenderOptions::coverage_bands`].
     /// A pattern tile charged earlier is free in a pass only when an earlier Bitmap charged it in both
     /// passes. The enclosing draw is charged for the band pixels of both passes and the larger charge
     /// of each other kind. Inside the coverage pass of another Bitmap, only the coverage pass counts
@@ -1288,13 +1296,16 @@ impl Renderer {
         let before = self.bitmap_work();
         let band_pixels = self.band_pixels.clone();
         let band = self.rasterize_band;
-        let live_opts = crate::RenderOptions { coverage_opacity: false, ..opts.clone() };
+        let live_opts = crate::RenderOptions { coverage_opacity: false, coverage_bands: false, ..opts.clone() };
         let (_, live_charge) = self.bitmap_band_pass(&band_pixels, BitmapPasses::Coverage, |r| draw(r, &live_opts));
         let live_work = self.bitmap_work();
         let live_band = self.rasterize_band;
         self.set_bitmap_work(before);
         self.rasterize_band = band;
-        let (coverage, coverage_charge) = self.bitmap_coverage_pass(&band_pixels, |r| draw(r, opts));
+        let (coverage, coverage_charge) = self.bitmap_coverage_pass(&band_pixels, |r| {
+            r.band_pixels.coverage_bands = opts.coverage_bands;
+            draw(r, opts)
+        });
         self.charge_bitmap_passes(&band_pixels, BitmapPasses::Coverage, [live_charge, coverage_charge]);
         let (symbols, stacks, band_symbols, band_stacks, twice_drawn) = self.bitmap_work();
         self.set_bitmap_work((
@@ -1342,7 +1353,7 @@ impl Renderer {
         chain: &[&RasterFx],
         paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
     ) -> (Pixmap, SourceGrid) {
-        let last_bitmap = if draw.plan.opts.coverage_opacity {
+        let last_bitmap = if draw.plan.opts.plans_coverage() {
             chain.iter().rposition(|fx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r)))
         } else {
             None
@@ -1372,7 +1383,8 @@ impl Renderer {
     }
 
     /// Record cutoffs through the last live Bitmap, then run the full coverage chain with those
-    /// cutoffs. An initial Rasterize can draw on its native grid unless it already fell back.
+    /// cutoffs, or the full live chain with [`crate::RenderOptions::coverage_bands`]. An initial
+    /// Rasterize can draw on its native grid unless it already fell back.
     fn bitmap_pixel_chain(
         &mut self,
         draw: &PixelDraw,
@@ -1386,6 +1398,8 @@ impl Renderer {
         let coverage = self.bitmap_passes(draw.plan.opts, |r, opts| {
             let (chain, coverage) = if opts.coverage_opacity {
                 (chain, ChainCoverage::Apply(&mut cutoffs))
+            } else if opts.coverage_bands {
+                (chain, ChainCoverage::Draw)
             } else {
                 (&chain[..=last_bitmap], ChainCoverage::Save(&mut cutoffs))
             };
@@ -1395,7 +1409,7 @@ impl Renderer {
             let image = (last_bitmap > 0).then(|| r.pixel_source_image(&draw, &content, chain, paint)).flatten();
             let (mut pm, grid) = image.unwrap_or_else(|| (r.content_raster(&output, chain, draw.size, paint), SourceGrid::Output));
             r.apply_pixel_chain(&output, &content, chain, draw.space, &mut pm, (grid, coverage));
-            opts.coverage_opacity.then_some(pm)
+            opts.plans_coverage().then_some(pm)
         });
         coverage.unwrap_or_else(|| Pixmap::new(draw.size.0, draw.size.1))
     }

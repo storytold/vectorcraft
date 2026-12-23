@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use super::geometry::region_pixels;
 use super::{Arc, NodeId, Rect, encode, proof};
@@ -12,23 +13,60 @@ pub const MAX_RASTER_SIDE: u32 = 32_768;
 /// contexts stay within the side raster exports are limited to.
 pub(crate) const MAX_CONTEXT_SIDE: u32 = MAX_RASTER_SIDE;
 
-/// Largest raster an export may ask for in total (16384², 1 GiB of RGBA pixels).
-pub const MAX_RASTER_PIXELS: u64 = 1 << 28;
+/// Largest raster an export may ask for in total: 24576 × 32768 (3 GiB of RGBA pixels, within the
+/// 4 GiB that TIFF and BMP address), or [`BASE_RASTER_PIXELS`] where the address space is 32-bit, as
+/// on the web. The computer's memory can set a lower limit ([`raster_pixel_limit`]).
+pub const MAX_RASTER_PIXELS: u64 = if cfg!(target_pointer_width = "64") { 3 << 28 } else { BASE_RASTER_PIXELS };
+
+/// The total every computer may ask for, whatever its memory (16384², 1 GiB of RGBA pixels).
+const BASE_RASTER_PIXELS: u64 = 1 << 28;
+
+/// Estimated peak bytes per pixel of an export: the picture, the renderer's buffers and the encoder's
+/// copies. Exports of 300 to 450 megapixels peaked at 13 to 19.
+pub(crate) const EXPORT_PEAK_BYTES: u64 = 20;
+
+/// [`EXPORT_PEAK_BYTES`] of a PSD, which also holds its planes, inks and layers: exports of 300
+/// megapixels peaked at 25 (RGB) and 36 (CMYK).
+pub(crate) const PSD_PEAK_BYTES: u64 = 40;
+
+/// The most pixels an export that peaks at `peak_bytes` per pixel may have on a computer with
+/// `memory` bytes: what fits in three quarters of it, the rest left to the system and the open
+/// documents, between [`BASE_RASTER_PIXELS`] and [`MAX_RASTER_PIXELS`]. The lower of the two where
+/// the memory isn't known.
+pub(crate) fn raster_pixel_limit(memory: Option<u64>, peak_bytes: u64) -> u64 {
+    memory.map_or(BASE_RASTER_PIXELS, |m| (m / 4 * 3 / peak_bytes).clamp(BASE_RASTER_PIXELS, MAX_RASTER_PIXELS))
+}
+
+/// An error when `w` × `h` pixels exceed [`MAX_RASTER_SIDE`] or, for an export that peaks at
+/// `peak_bytes` per pixel, what this computer's memory allows ([`raster_pixel_limit`]).
+pub(crate) fn check_raster_size(w: u32, h: u32, peak_bytes: u64) -> Result<(), String> {
+    static MEMORY: OnceLock<Option<u64>> = OnceLock::new();
+    check_raster_memory(w, h, peak_bytes, *MEMORY.get_or_init(crate::installed_memory))
+}
+
+/// [`check_raster_size`] on a computer with `memory` bytes. The error names that computer's limit,
+/// whether a side or the total is too large.
+pub(crate) fn check_raster_memory(w: u32, h: u32, peak_bytes: u64, memory: Option<u64>) -> Result<(), String> {
+    let limit = raster_pixel_limit(memory, peak_bytes);
+    if w <= MAX_RASTER_SIDE && h <= MAX_RASTER_SIDE && u64::from(w) * u64::from(h) <= limit {
+        return Ok(());
+    }
+    Err(format!(
+        "the image would be {w} × {h} pixels; raster exports are limited to {MAX_RASTER_SIDE} pixels per side and {} megapixels: lower the scale or resolution",
+        limit / 1_000_000
+    ))
+}
 
 /// Pixel size of `region` rendered at `scale` (as [`Renderer::render_region`] rounds it), or an error
-/// when it exceeds [`MAX_RASTER_SIDE`] / [`MAX_RASTER_PIXELS`]. Raster exports check this first,
-/// because the renderer can only clamp (wrong picture) or fail (abort) at those sizes.
+/// when it exceeds [`MAX_RASTER_SIDE`], [`MAX_RASTER_PIXELS`] or what this computer's memory allows.
+/// Raster exports check this first, because the renderer can only clamp (wrong picture) or fail
+/// (abort) at those sizes.
 pub fn raster_size(region: Rect, scale: f64) -> Result<(u32, u32), String> {
     if !(scale.is_finite() && scale > 0.0) {
         return Err(format!("invalid scale {scale}"));
     }
     let (w, h) = region_pixels(region, scale);
-    if !(w <= MAX_RASTER_SIDE && h <= MAX_RASTER_SIDE && u64::from(w) * u64::from(h) <= MAX_RASTER_PIXELS) {
-        return Err(format!(
-            "the image would be {w} × {h} pixels; raster exports are limited to {MAX_RASTER_SIDE} pixels per side and {} megapixels: lower the scale or resolution",
-            MAX_RASTER_PIXELS / 1_000_000
-        ));
-    }
+    check_raster_size(w, h, EXPORT_PEAK_BYTES)?;
     Ok((w, h))
 }
 
@@ -177,6 +215,18 @@ pub struct RenderOptions {
     /// Draw positive object and paint opacity at full strength with Normal blending.
     /// Opacity masks keep their luminance, and transparent Bitmaps keep their live cutoff.
     pub coverage_opacity: bool,
+    /// Draw the art as it is, and plan its Rasterize bands as [`Self::coverage_opacity`] does, so that
+    /// both draws make the same images in bands when they near the allowance of band pixels. A
+    /// pattern tile painted both inside and outside a transparent Bitmap is drawn and charged for each,
+    /// and a transparent Bitmap that uses the drawing's resolution draws and charges its art twice.
+    pub coverage_bands: bool,
+}
+
+impl RenderOptions {
+    /// Whether Rasterize bands are planned as for a coverage draw.
+    pub(crate) fn plans_coverage(&self) -> bool {
+        self.coverage_opacity || self.coverage_bands
+    }
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -269,6 +319,7 @@ impl Default for RenderOptions {
             shadows_only: false,
             rasterize_bands: false,
             coverage_opacity: false,
+            coverage_bands: false,
         }
     }
 }

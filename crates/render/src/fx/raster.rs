@@ -260,8 +260,8 @@ pub(super) enum BitmapPasses {
     Coverage = 2,
 }
 
-/// What a pattern tile shows, and whether it is drawn with coverage opacity
-/// ([`crate::RenderOptions::coverage_opacity`]). The live and coverage tiles of one pattern have the
+/// What a pattern tile shows, and whether its Rasterize bands are planned as for a coverage draw
+/// ([`crate::RenderOptions::plans_coverage`]). The live and coverage tiles of one pattern have the
 /// same `art`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TileId {
@@ -316,9 +316,17 @@ pub(crate) struct BandPixels {
     bitmap_depth: u8,
     /// Whether the coverage pass of a transparent Bitmap holds what is being drawn.
     coverage_pass: bool,
+    /// Whether that coverage pass draws the art as it is ([`crate::RenderOptions::coverage_bands`]).
+    pub(super) coverage_bands: bool,
 }
 
 impl BandPixels {
+    /// The coverage opacity and coverage bands options of the other draw of a pattern tile that has
+    /// `flags`: the live draw, or the draw of the coverage pass that holds the live one.
+    pub(crate) fn other_mode(&self, flags: (bool, bool)) -> (bool, bool) {
+        if flags == (false, false) { (!self.coverage_bands, self.coverage_bands) } else { (false, false) }
+    }
+
     /// The pixels these charges take from the allowance.
     fn charged(&self) -> u64 {
         let own = if self.coverage_pass { self.own } else { self.own.saturating_add(self.repeated) };
@@ -503,6 +511,7 @@ impl BandPixels {
             shared: SharedCharges::new(),
             bitmap_depth: self.bitmap_depth.saturating_add(1),
             coverage_pass: self.coverage_pass,
+            coverage_bands: self.coverage_bands,
         };
         for (draw, charge) in &self.shared {
             if charge.paired & passes as u8 == 0 {
