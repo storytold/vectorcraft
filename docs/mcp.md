@@ -23059,8 +23059,12 @@ art when Distort Appearance is on. The art of PDF, `.ai`, SVG, EPS, EMF, WMF, PI
 printing and Flatten Transparency differ from the canvas here: with the option on or off, they apply the geometry
 effects of the contents first and then fit the envelope to the result. There a Transform effect that moves all the
 contents of an envelope made with a mesh or a top object does not move them, because the mesh or the top object's path
-stays where it is. A warp envelope moves with its contents, by the full distance. With Distort Appearance, Distort
-Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles.
+stays where it is. A warp envelope moves with its contents, by the full distance. Three kinds of effects follow the
+canvas in these outputs too, so with Distort Appearance they bend with the art: those inside the art of a symbol
+instance that has no effects of its own, in HP-GL files, Flatten Transparency and output that flattens transparency;
+those in an envelope inside symbol art, in printing that flattens transparency and simulates overprint; and those in
+a linked opacity mask of an object in the envelope, in PDF and SVG files. With Distort Appearance, Distort Linear
+Gradients bends linear gradients and Distort Pattern Fills the pattern tiles.
 Type's strokes (its characters' and those on its own appearance) don't bend, with Distort Appearance or without:
 they paint along the bent glyph outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed
 or stretched envelope keeps them as wide as they are, also in an envelope inside an envelope (#6644). Their
