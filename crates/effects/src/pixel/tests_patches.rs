@@ -4,7 +4,7 @@
 use craft_geom::Affine;
 use serde_json::{Value, json};
 
-use super::patches::Canvas;
+use super::patches::{Canvas, within};
 use super::tests_paint::{fx, grey, image, run, space, survives, tone};
 use super::*;
 
@@ -70,9 +70,10 @@ fn coverage_is_kept_and_a_faint_fringe_is_not_read() {
     let (dull, bright) = (art([5, 5, 5, 12]), art([12, 0, 0, 12]));
     for (id, p) in cases() {
         let (a, b) = (run(id, p.clone(), &dull, w, h), run(id, p.clone(), &bright, w, h));
-        assert_eq!(a.len(), dull.len());
-        assert!(a.as_chunks::<4>().0.iter().zip(dull.as_chunks::<4>().0).all(|(o, s)| o[3] == s[3]), "{id} {p}: coverage");
-        assert!(a.as_chunks::<4>().0.iter().all(|p| p[3] > 0 || *p == [0; 4]), "{id} {p}: nothing painted outside");
+        let coverage = |d: &[u8]| d.as_chunks::<4>().0.iter().map(|p| p[3]).collect::<Vec<u8>>();
+        assert_eq!(coverage(&a), coverage(&dull), "{id} {p}: coverage");
+        let outside = a.as_chunks::<4>().0.iter().filter(|p| p[3] == 0 && **p != [0; 4]).count();
+        assert_eq!(outside, 0, "{id} {p}: painted outside");
         let inside: Vec<usize> = changed(&a, &b).into_iter().filter(|k| k % w != 6).collect();
         assert_eq!(inside, [0; 0], "{id} {p}: the fringe shows inside");
     }
@@ -181,8 +182,29 @@ fn wide_dabs_lie_across_the_document_in_a_turned_view() {
         out.as_chunks::<4>().0.iter().filter(|p| p[0] < 120).count()
     };
     assert!(dark(&space(w, h)) >= w);
-    let turned = PixelSpace { to_doc: Affine::rotate(std::f64::consts::FRAC_PI_2), ..space(w, h) };
-    assert_eq!(dark(&turned), 0);
+    let turned = |degrees: f64| PixelSpace { to_doc: Affine::rotate(degrees.to_radians()), ..space(w, h) };
+    assert_eq!(dark(&turned(90.0)), 0);
+    // Turning the view past the diagonal doesn't flip the dabs over.
+    let daubed = |degrees: f64| {
+        let mut out = src.clone();
+        daubs.apply(&mut out, w, h, &turned(degrees));
+        out
+    };
+    assert_eq!(daubed(44.9), daubed(45.1));
+    assert_ne!(daubed(0.0), daubed(90.0));
+}
+
+#[test]
+fn a_window_is_clipped_to_the_raster() {
+    assert_eq!(within((-16384, 16384), 8), (-7, 7));
+    assert_eq!(within((-2, 3), 8), (-2, 3));
+    // A thin raster under a window far larger than it is.
+    let (w, h) = (90, 3);
+    let src = image(w, h, |x, y| grey(if (x, y) == (89, 2) { 20 } else { 200 }));
+    let (px, _) = src.as_chunks::<4>();
+    let art = Canvas::new(px, w, h, &PixelSpace { px: 0.001, ..space(w, h) }).unwrap();
+    let tone = art.tone();
+    assert_eq!(art.darkest(&tone, &art.square(50.0)), [20; 270]);
 }
 
 #[test]

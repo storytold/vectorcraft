@@ -383,9 +383,11 @@ pub(super) fn paint_daubs(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
     }
     let (Some(place), Some(mut art)) = (Place::new(space, w, h), Canvas::new(px, w, h, space)) else { return };
     // Wide dabs lie across the document: along the raster's columns in a view turned on its side.
+    // In between, where a window can't be turned, they gradually become square.
     let (across, down) = paint_daub_window(size, kind);
     let [a, b, ..] = space.to_doc.as_coeffs();
-    art.colour = art.ranked(if b.abs() > a.abs() { (down, across) } else { (across, down) }, DAUB_SHARE);
+    let (cos, sin) = if a.hypot(b) > 0.0 { (a / a.hypot(b), b / a.hypot(b)) } else { (1.0, 0.0) };
+    art.colour = art.ranked(((across * cos).hypot(down * sin), (across * sin).hypot(down * cos)), DAUB_SHARE);
     let sharpness = sharpness.clamp(0.0, 40.0);
     let size = size.clamp(1.0, 50.0);
     match kind {

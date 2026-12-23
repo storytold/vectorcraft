@@ -114,7 +114,8 @@ Preview, which filters screen colors.
   busy areas darken, more with Texture. A tone that fills over four fifths of the object stays.
 - Paint Daubs (Brush Size 1–50, default 8; Sharpness 0–40, default 7; Brush Type): thick dabs in which lighter
   paint covers darker. The two rough brushes add light or dark bristle marks, the two wide ones paint flatter,
-  wider dabs, and Sparkle adds bright specks on light areas.
+  wider dabs, which become square as the view is rotated towards the diagonal, and Sparkle adds bright specks
+  on light areas.
 - Palette Knife (Stroke Size 1–50, default 25; Stroke Detail 1–3, default 3; Softness 0–10, default 0): broad
   patches, each of the commonest tone around it, their hues blended over as wide a window. Less Stroke Detail
   rounds their outlines and Softness blurs them.

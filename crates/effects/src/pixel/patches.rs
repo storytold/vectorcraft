@@ -187,6 +187,7 @@ impl Canvas {
         let mut line = vec![255u8; plane.len()];
         let mut last: Option<(isize, isize)> = None;
         for (across, down) in window {
+            let (across, down) = (&within(*across, self.w), &within(*down, self.h));
             // Two of the last one, side by side or overlapping, make up a window up to twice as wide.
             let grown = last.filter(|(lo, hi)| across.0 <= *lo && across.1 >= *hi && across.1 - across.0 < 2 * (hi - lo + 1));
             for (from, to) in plane.chunks_exact(self.w).zip(line.chunks_exact_mut(self.w)) {
@@ -483,6 +484,13 @@ impl Histogram {
 fn span(n: usize) -> (isize, isize) {
     let lo = -((n / 2) as isize);
     (lo, lo + n as isize - 1)
+}
+
+/// A window's offsets without those that lie outside a line of `n` pixels from each of them, so that
+/// what [`slide`] and [`slide_rows`] set aside is no more than three times the line.
+pub(super) fn within((lo, hi): (isize, isize), n: usize) -> (isize, isize) {
+    let far = n.saturating_sub(1) as isize;
+    (lo.clamp(-far, far), hi.clamp(-far, far))
 }
 
 /// What [`walk`] reports.
