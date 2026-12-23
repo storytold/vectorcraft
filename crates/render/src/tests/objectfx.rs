@@ -1571,6 +1571,53 @@ fn each_copy_of_an_intersection_draws_its_own_shadow() {
     }
 }
 
+/// Each copy of a group's Transform effect draws the drop shadow listed before the effect under
+/// itself, of the shape that the group's own fill makes with its own Offset Path. The red square
+/// (14..26) lies on the group's blue fill, which reaches 4 pt past it (10..30) and casts its green
+/// shadow 20 pt to its right. The copy scaled 200 % and moved 60 pt down (8..32 across, 68..92 down)
+/// lies on a fill that reaches 4 pt past it (4..36 across), whose shadow is 40 pt to its right. The
+/// copies and the fill are in the same places without the shadow, and the bounds reach as far as
+/// the copy's fill, or its shadow, and no further.
+#[test]
+fn each_copy_draws_the_shadow_of_its_groups_own_offset_fill() {
+    let shadow = fx("stylize.dropShadow", json!({"x": 20, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"}));
+    let copies = fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveV": 60, "copies": 1}));
+    let red = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+    let mut blue = FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+    blue.effects = vec![fx("path.offsetPath", json!({"offset": 4}))];
+    for shadowed in [true, false] {
+        let mut d = Document::new(100.0, 100.0);
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(14.0, 14.0, 26.0, 26.0)), red.clone());
+        let mut g = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+        g.appearance.items = vec![AppearanceItem::Fill(blue.clone())];
+        g.appearance.set_contents_at(1);
+        g.appearance.effects = shadowed.then(|| shadow.clone()).into_iter().chain([copies.clone()]).collect();
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, g).unwrap();
+        let img = render(&d);
+        let white = [255, 255, 255, 255];
+        let green = if shadowed { [0, 255, 0, 255] } else { white };
+        assert_eq!(img.pixel(20, 20), [255, 0, 0, 255], "shadowed {shadowed}: the square");
+        assert_eq!(img.pixel(12, 20), [0, 0, 255, 255], "shadowed {shadowed}: the fill past the square");
+        assert_eq!(img.pixel(45, 20), green, "shadowed {shadowed}: the fill's shadow");
+        assert_eq!(img.pixel(20, 80), [255, 0, 0, 255], "shadowed {shadowed}: the copy");
+        assert_eq!(img.pixel(6, 80), [0, 0, 255, 255], "shadowed {shadowed}: the fill past the copy");
+        assert_eq!(img.pixel(40, 80), white, "shadowed {shadowed}: between the copy's fill and its shadow");
+        assert_eq!(img.pixel(74, 80), green, "shadowed {shadowed}: the copy's shadow, 40 pt to its right");
+        assert_eq!(img.pixel(82, 80), white, "shadowed {shadowed}: past the copy's shadow");
+        let n = &d.layers[0].children().unwrap()[0];
+        let right = if shadowed { 76.0 } else { 36.0 };
+        for (what, b) in [
+            ("on the canvas", crate::brush_fx::cull_bounds(&d.symbol_boxes(), n)),
+            ("drawn", crate::drawn_bounds(&d, n)),
+            ("exported", crate::encode::drawn_bounds(&d.symbol_boxes(), n)),
+        ] {
+            let b = b.unwrap();
+            assert!((right - 0.1..right + 5.0).contains(&b.x1) && b.y1 >= 95.9, "shadowed {shadowed}, {what}: {b:?}");
+        }
+    }
+}
+
 /// Each copy of a Shaper group's Transform effect draws the drop shadow listed before the effect
 /// under itself, and its original shapes draw nothing: two red faces side by side (10..30 together)
 /// have one green shadow 20 pt to their right, and their copy scaled 200 % and moved 60 pt down

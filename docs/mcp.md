@@ -17228,6 +17228,8 @@ only visible raster effect still on that object, and makes an image of at most 6
 32,768 pixels per side. For a group or layer, a Transform that makes copies can move earlier raster effects onto
 those copies. For example, a Drop Shadow before the copying Transform becomes part of each copy's appearance,
 so a Rasterize after the Transform can be the group's only remaining raster effect and use its own options.
+Geometry effects on a fill or stroke of the group's own, such as Offset Path, then run on what that fill or stroke
+paints in each copy.
 With transparent Bitmap, this path applies the cutoff to the pixels going into the image and applies the target
 object's own opacity to the finished image. A fully covered pixel from a black rectangle with the effect and
 40% object opacity becomes opaque black in the image and is drawn at 40% opacity. If the effect is on a group

@@ -228,10 +228,11 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
 /// every other visible effect before it is a geometry effect, a Pathfinder effect or such a raster
 /// effect. A compound shape's operation and Pathfinder effects combine the members before every
 /// other effect, wherever they are listed. `None` otherwise, and for a linked opacity mask, a 3D
-/// effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints what it returns, a
-/// perspective, a fill or stroke that paints with geometry effects of its own, or a Shaper group
-/// with a fill or stroke of its own that paints and a geometry effect after the copies: that effect
-/// works about the shapes the group draws, and the fill or stroke paints its original shapes too.
+/// effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints what it returns (its own or
+/// on a fill or stroke that paints), a perspective, or a Shaper group with a fill or stroke of its
+/// own that paints and a geometry effect after the copies: that effect works about the shapes the
+/// group draws, and the fill or stroke paints its original shapes too. The geometry effects of a
+/// fill or stroke of its own run on that fill's or stroke's art in each copy.
 pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
@@ -255,10 +256,14 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
         || crate::has_crop_marks(n)
         || crate::addons::halftone::has_halftone(n)
         || effects.iter().any(|e| painted_plugin(e).is_some())
-        || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()))
+        || n.appearance.items.iter().any(|i| crate::paints(i) && i.effects().iter().any(|e| painted_plugin(e).is_some()))
         || n.projection().is_some();
     (carried && !excluded).then_some(t)
 }
+
+/// The most geometry effects listed after a container's copies that [`copied_container_art`] tries
+/// one after another when they pass the effect budget together; it leaves out those after them.
+const MAX_LATER_TRIALS: usize = 64;
 
 /// `piece`, the art that the effects of `n` (a group or layer whose own effects split at `t`,
 /// [`copied_container_raster_at`]) before the Transform effect at `t` make of it, with the raster
@@ -267,21 +272,24 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
 /// turned, reflected and scaled with it ([`crate::raster::follow_contents`]), once, whatever Scale
 /// Strokes & Effects says. The members' own raster effects in each copy stay as a Transform effect
 /// that copies a group leaves them. The geometry effects after `t` then reshape all the copies as
-/// one piece. The copies stop where [`copy_art`]'s do, each with its raster effects. The copies
-/// inside `piece` that an earlier copying Transform effect of `n` made, which carry `n`'s id, have
-/// their raster effects moved, turned, reflected and scaled with each copy in the same way
-/// ([`follow_carried`]). The copies are made about `bounds`, the piece's bounds. Returns the art
-/// and the raster effects from `t` on, as they ran.
+/// one piece, without an effect of whose result the live geometry effects in the copies would make
+/// more than the effect budget ([`live_effects_fit`]). The copies stop where
+/// [`copy_art`]'s do, each with its raster effects. The copies inside `piece` that an earlier
+/// copying Transform effect of `n` made, which carry `n`'s id, have their raster effects moved,
+/// turned, reflected and scaled with each copy in the same way ([`follow_carried`]). The copies are
+/// made about `bounds`, the piece's bounds. Returns the art and the raster effects from `t` on, as
+/// they ran.
 pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, piece: Node, bounds: Option<Rect>) -> (Node, Vec<Effect>) {
     let rest = n.appearance.effects.get(t..).unwrap_or_default();
     let own = piece.appearance.effects.clone();
     let original = piece.clone();
     let mut art = Node::group(n.id, vec![Arc::new(piece)]);
+    let mut max = Budget::EFFECTS.at_least(art_cost(&art));
     if let (Some(e), Some(bounds)) = (rest.first(), bounds) {
         let params = merged_params(&e.id, &e.params);
         let (m, copies) = crate::distort::transform_map(bounds, &params, n.id.0);
-        let max = Budget::EFFECTS.at_least(art_cost(&art));
-        copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max);
+        let made = copy_art(&mut art, m, copies, copy_scaling(crate::distort::TransformOptions::of(&params)), max);
+        max = max.at_least(made);
         if let Some(children) = art.children_mut() {
             // The original is last, and each copy above it is mapped once more by `m`.
             let step = m.with_translation(craft_geom::Vec2::ZERO);
@@ -304,10 +312,36 @@ pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, p
         }
     }
     let later: Vec<&Effect> = rest.iter().skip(1).filter(|e| e.visible && is_geometry(&e.id)).collect();
-    let carry = reshape_leaves_apart(&mut art, &later, &n.appearance.effects, Budget::EFFECTS, (false, false), doc);
+    let copied = (!later.is_empty()).then(|| art.clone());
     let mut ran = n.appearance.effects.clone();
-    if carry.skipped() {
-        carry.hide_skipped(&mut ran);
+    let run = |art: &mut Node, fx: &[&Effect], ran: &mut [Effect]| {
+        let carry = reshape_leaves_apart(art, fx, &n.appearance.effects, Budget::EFFECTS, (false, false), doc);
+        if carry.skipped() {
+            carry.hide_skipped(ran);
+        }
+    };
+    run(&mut art, &later, &mut ran);
+    // The fills and strokes of `n` run their geometry effects on what the later effects make of
+    // each copy. Past the budget, each later effect is tried on the copies with those before it that
+    // fit, all in one run, and the ones that pass the budget are left out.
+    if let Some(copied) = copied.filter(|_| !live_effects_fit(&art, max)) {
+        crate::note_incomplete_effect();
+        art = copied.clone();
+        ran.clone_from(&n.appearance.effects);
+        let mut kept: Vec<&Effect> = vec![];
+        for e in later.into_iter().take(MAX_LATER_TRIALS) {
+            kept.push(e);
+            let (mut tried, mut shown) = (copied.clone(), n.appearance.effects.clone());
+            run(&mut tried, &kept, &mut shown);
+            if live_effects_fit(&tried, max) {
+                (art, ran) = (tried, shown);
+            } else {
+                kept.pop();
+            }
+        }
+        for (e, own) in ran.iter_mut().zip(&n.appearance.effects).skip(t + 1).filter(|(e, _)| is_geometry(&e.id)) {
+            e.visible &= kept.iter().any(|k| std::ptr::eq(*k, own));
+        }
     }
     let effects = crate::raster::without_geometry(ran.get(t..).unwrap_or_default());
     (art, effects)
@@ -4456,6 +4490,46 @@ fn copy_cost(n: &Node) -> Budget {
     cost
 }
 
+/// What the live geometry effects of the visible paths under `n`, and of their fills and strokes, add
+/// to [`copy_cost`] when `n` is drawn ([`effects_cost`]): those of a group's own fills and strokes,
+/// which run on the art that these paint in each copy.
+fn live_effects_cost(n: &Node) -> Budget {
+    let mut cost = Budget { anchors: 0, lines: 0 };
+    each_live_cost(n, &mut |c| {
+        cost = cost.plus(c);
+        true
+    });
+    cost
+}
+
+/// Do the paths under `n` fit `budget` with what their live geometry effects make
+/// ([`live_effects_cost`])? The effects run one path at a time, up to the first that passes
+/// `budget`. Art without live geometry effects fits.
+fn live_effects_fit(n: &Node, budget: Budget) -> bool {
+    let mut cost = copy_cost(n);
+    each_live_cost(n, &mut |c| {
+        cost = cost.plus(c);
+        budget.fits(cost)
+    })
+}
+
+/// Call `f` with what the live geometry effects of each visible path under `n`, and of its fills and
+/// strokes, add to what the path costs ([`effects_cost`]), until `f` returns `false`. `false` when
+/// it did.
+fn each_live_cost(n: &Node, f: &mut impl FnMut(Budget) -> bool) -> bool {
+    if !n.visible {
+        return true;
+    }
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+        return n.children().into_iter().flatten().all(|c| each_live_cost(c, f));
+    }
+    let live = crate::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(|i| crate::paints(i) && crate::has_geometry(i.effects()));
+    match leaf_geometry(n).filter(|_| live && !n.is_guide()) {
+        Some((path, _)) => f(effects_cost(n, &path)),
+        None => true,
+    }
+}
+
 /// What the geometry effects of `leaf` (with geometry `path`) and of its fills and strokes add to
 /// what `path` costs when it is drawn. An effect that does not run in full here is not reported
 /// ([`crate::trial_effects`]): it runs again when the copy is drawn or baked.
@@ -4491,7 +4565,8 @@ fn without_guides(n: &mut Node) {
 
 /// Replace the members of `art` by groups of them: the original on top and `copies` more below it,
 /// each mapped once more by `m` than the last (with `scaling`), as a Transform effect copies a
-/// group, without its guides. The copies stop where [`copy_leaf`]'s would, before they pass `budget` or
+/// group, without its guides. The copies stop where [`copy_leaf`]'s would, before they pass `budget`
+/// with what the live geometry effects in each one make ([`live_effects_cost`]), or
 /// [`crate::distort::MAX_COPY_OBJECTS`] nodes in all, the art of opacity masks counted. Fewer copies
 /// than asked of art that has bounds fail an evaluation that requires whole effects
 /// ([`crate::try_whole_effects`]). A Shaper group's original shapes are not copied, and its art is no
@@ -4505,7 +4580,7 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
     if let Some(bounds) = art.clip_paint_bounds() {
         original.extras_mut().clip_paint_bounds = Some(Box::new(bounds.clone()));
     }
-    let mut made = copy_cost(&original);
+    let mut made = copy_cost(&original).plus(live_effects_cost(&original));
     let mut nodes = original.count_with_masks();
     if !vectorcraft_doc::live::reserve_placement_work(|| nodes) {
         crate::note_incomplete_effect();
@@ -4527,7 +4602,8 @@ fn copy_art(art: &mut Node, m: Affine, copies: usize, scaling: vectorcraft_doc::
         }
         let mut copy = drawn.clone();
         copy.transform(xf, scaling);
-        let cost = copy_cost(&copy);
+        // Each copy's live geometry effects make a different amount, as the copy and its effects scale.
+        let cost = copy_cost(&copy).plus(live_effects_cost(&copy));
         if !budget.fits(made.plus(cost)) || !copy.geometric_bounds().is_some_and(crate::distort::within_reach) {
             break;
         }

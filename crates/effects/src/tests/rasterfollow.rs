@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::repeater::BackdropMode;
 use vectorcraft_doc::{
-    Appearance, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, Document, Effect, Node, NodeId, NodeKind, PatternDef,
-    RepeatKind, RepeatSpec, StrokeLayer, Symbol,
+    Appearance, AppearanceItem, BlendEase, BlendEaseType, BlendOrientation, BlendSpacing, BlendSpec, Document, Effect, FillLayer, Node, NodeId,
+    NodeKind, PatternDef, RepeatKind, RepeatSpec, StrokeLayer, Symbol,
 };
 
 use crate::geometry::{Budget, MAX_EFFECT_LINES, apply_geometry_carrying_within};
@@ -1440,6 +1440,160 @@ fn a_compound_shapes_gradient_fits_each_copy_that_carries_its_shadow() {
     n.appearance.effects.push(transform(json!({"moveH": 100, "copies": 2})));
     let copied = crate::pinned_container_appearance(&doc, &n).unwrap();
     assert_eq!(copied.items, alone.items);
+}
+
+/// `n` with a blue fill of its own that has `effects`, or a 4 pt blue stroke.
+fn own_paint(mut n: Node, stroke: bool, effects: Vec<Effect>) -> Node {
+    let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+    let mut item = if stroke { AppearanceItem::Stroke(StrokeLayer::new(blue, 4.0)) } else { AppearanceItem::Fill(FillLayer::new(blue)) };
+    *item.effects_mut() = effects;
+    n.appearance.items = vec![item];
+    n
+}
+
+/// The bounds of each path that a group's own fill or stroke makes in `art`, with that fill's or
+/// stroke's geometry effects applied. Those paths have the group's id.
+fn own_art_bounds(art: &Node, id: u64) -> Vec<Rect> {
+    let mut out = vec![];
+    art.walk(&mut |m| {
+        if m.id == NodeId(id)
+            && let NodeKind::Path { path, .. } = &m.kind
+            && let (Some(b), [item]) = (path.bounds(), m.appearance.items.as_slice())
+        {
+            out.extend(crate::apply_geometry_with(item.effects(), path, b, &GeomContext::of(m).item(item)).bounds());
+        }
+    });
+    out
+}
+
+/// Each copy that the Transform effect of a group, a layer, a compound shape or a Pathfinder group
+/// makes carries the shadow listed before that effect when the group's own fill or stroke has a
+/// geometry effect: Offset Path, 10 pt, takes that fill or stroke 10 pt past each copy on every
+/// side. Without the shadow the fill or stroke covers the same area, and baked art holds the
+/// offset shapes with one shadow for each copy.
+#[test]
+fn each_copy_carries_the_shadow_when_the_groups_own_fill_or_stroke_has_a_geometry_effect() {
+    let offset = || fx("path.offsetPath", json!({"offset": 10}));
+    let moved = || transform(json!({"moveH": 100, "copies": 2}));
+    let cast = || shadow(10.0, 0.0, 4.0);
+    let mut compound = group(400, overlapping(401), vec![cast(), moved()]);
+    compound.extras_mut().compound_shape = true;
+    let cases = [
+        ("group", group(400, overlapping(401), vec![cast(), moved()])),
+        ("layer", layer(400, overlapping(401), vec![cast(), moved()])),
+        ("compound shape", compound),
+        ("Pathfinder group", group(400, overlapping(401), vec![fx("pathfinder.add", json!({})), cast(), moved()])),
+    ];
+    let union = |r: Vec<Rect>| r.into_iter().reduce(|a, b| a.union(b)).unwrap();
+    for (what, n) in cases {
+        for stroke in [false, true] {
+            let what = format!("{what}, stroke {stroke}");
+            let n = own_paint(n.clone(), stroke, vec![offset()]);
+            assert!(crate::outer_effects(&n).iter().all(|e| e.id != "stylize.dropShadow"), "{what}");
+            let art = crate::evaluate_container(None, &n).unwrap();
+            assert!(raster_effects(&art.appearance.effects).is_empty(), "{what}: {:?}", art.appearance.effects);
+            assert!(close_all(&copy_shadows(&art), &[(10.0, 0.0, 4.0); 3]), "{what}: {:?}", copy_shadows(&art));
+            assert_eq!(shadows_in(&art).len(), 3, "{what}: the fill, the stroke and the members draw none");
+            let drawn: Vec<Rect> = art.children().into_iter().flatten().map(|c| union(own_art_bounds(c, 400))).collect();
+            let want = [200.0, 100.0, 0.0].map(|x| Rect::new(x - 10.0, -10.0, x + 85.0, 60.0));
+            assert!(rects_close(&drawn, &want), "{what}: {drawn:?}");
+
+            let mut alone = n.clone();
+            alone.appearance.effects.retain(|e| e.id != "stylize.dropShadow");
+            let alone = crate::evaluate_container(None, &alone).unwrap();
+            let area = [union(own_art_bounds(&alone, 400))];
+            assert!(rects_close(&area, &[Rect::new(-10.0, -10.0, 285.0, 60.0)]), "{what}, no shadow: {area:?}");
+
+            let b = baked(n);
+            assert!(near(&shadows_in(&b), &[(10.0, 0.0); 3]), "{what} baked: {:?}", shadows_in(&b));
+            let mut live = 0;
+            b.walk(&mut |m| live += m.appearance.items.iter().filter(|i| crate::has_geometry(i.effects())).count());
+            assert_eq!(live, 0, "{what} baked: no geometry effect is left");
+            assert!(b.geometric_bounds().is_some_and(|r| r.x1 > 284.0 && r.y1 > 59.0), "{what} baked: {:?}", b.geometric_bounds());
+        }
+    }
+}
+
+/// The geometry effects of a group's own fill work on that fill's shape in each copy that carries a
+/// shadow: an ellipse and a turn each have the copy as their reference box, and an offset keeps its
+/// distance on a scaled copy unless Scale Strokes & Effects scales it with the copy's strokes. They
+/// run after the group's own effects, those listed after the copies included, and in the copies of
+/// copies too.
+#[test]
+fn a_groups_own_fill_takes_its_geometry_effects_in_each_copy_that_carries_a_shadow() {
+    let ellipse = || fx("convertToShape.ellipse", json!({"extraW": 0, "extraH": 0}));
+    let offset = || fx("path.offsetPath", json!({"offset": 10}));
+    let double = |strokes: bool| transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1, "strokes": strokes}));
+    let by = |key: &str, copies: usize| transform(json!({key: 100, "copies": copies}));
+    let square_at = |x: f64, y: f64, more: f64| Rect::new(x - more, y - more, x + 50.0 + more, y + 50.0 + more);
+    let cases = [
+        ("ellipse", ellipse(), vec![by("moveH", 1)], vec![square_at(100.0, 0.0, 0.0), square_at(0.0, 0.0, 0.0)]),
+        ("turn", transform(json!({"rotate": 90})), vec![by("moveH", 1)], vec![square_at(100.0, 0.0, 0.0), square_at(0.0, 0.0, 0.0)]),
+        // The copy is 75..175 across and -25..75 down.
+        ("offset", offset(), vec![double(false)], vec![Rect::new(65.0, -35.0, 185.0, 85.0), square_at(0.0, 0.0, 10.0)]),
+        ("scaled offset", offset(), vec![double(true)], vec![Rect::new(55.0, -45.0, 195.0, 95.0), square_at(0.0, 0.0, 10.0)]),
+        ("later move", offset(), vec![by("moveH", 1), by("moveV", 0)], vec![square_at(100.0, 100.0, 10.0), square_at(0.0, 100.0, 10.0)]),
+        (
+            "copies of copies",
+            offset(),
+            vec![by("moveH", 1), by("moveV", 1)],
+            vec![square_at(100.0, 100.0, 10.0), square_at(0.0, 100.0, 10.0), square_at(100.0, 0.0, 10.0), square_at(0.0, 0.0, 10.0)],
+        ),
+    ];
+    for (what, own, transforms, want) in cases {
+        let effects = std::iter::once(shadow(10.0, 0.0, 0.0)).chain(transforms).collect();
+        let art = crate::evaluate_container(None, &own_paint(group(410, vec![square(411, vec![])], effects), false, vec![own])).unwrap();
+        assert_eq!(shadows_in(&art).len(), want.len(), "{what}: one shadow for each copy");
+        let drawn = own_art_bounds(&art, 410);
+        assert!(rects_close(&drawn, &want), "{what}: {drawn:?}");
+    }
+}
+
+/// Copies that carry a shadow stop at the effect budget by what the group's own fill makes in each
+/// one: the fill's own Transform effect makes 1,000 copies of a square in every copy of the group.
+/// The copies made fit the budget, one more would not, and each has its shadow.
+#[test]
+fn a_groups_copies_keep_what_its_own_fills_effects_make_to_the_budget() {
+    let effects = vec![shadow(1.0, 0.5, 0.0), transform(json!({"moveV": 60, "copies": 1000}))];
+    let g = own_paint(group(420, vec![square(421, vec![])], effects), false, vec![transform(json!({"moveH": 1, "copies": 1000}))]);
+    let art = crate::evaluate_container(None, &g).unwrap();
+    let anchors = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)).anchor_count();
+    // The square, and the 1,001 squares that the fill paints.
+    let each = anchors + 1001 * anchors;
+    let made = art.children().map_or(0, Vec::len);
+    assert_eq!(made, Budget::EFFECTS.anchors / each);
+    assert!(made > 1 && made < 1001, "{made}");
+    assert_eq!(shadows_in(&art).len(), made);
+}
+
+/// A geometry effect listed after the copies runs when the art it makes, with what the group's own
+/// fill makes of that art, fits the effect budget, and is left out otherwise. Zig Zag gives each side
+/// of the 101 squares 9 points instead of 1. The fill's own Transform effect then makes 100 copies
+/// (fits: about 370,000 anchors) or 1,000 (about 3.6 million) of each square. The move listed before
+/// Zig Zag runs in both cases.
+#[test]
+fn an_effect_after_copies_that_carry_a_shadow_counts_what_the_groups_own_fill_makes() {
+    let ridges = || fx("distort.zigZag", json!({"size": 1, "ridges": 8, "points": "corner"}));
+    let square_anchors = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)).anchor_count();
+    for (own, runs) in [(100, true), (1000, false)] {
+        let effects = vec![shadow(1.0, 0.5, 0.0), transform(json!({"moveV": 60, "copies": 100})), transform(json!({"moveH": 500})), ridges()];
+        let g = own_paint(group(430, vec![square(431, vec![])], effects), false, vec![transform(json!({"moveH": 1, "copies": own}))]);
+        let art = crate::evaluate_container(None, &g).unwrap();
+        assert_eq!(shadows_in(&art).len(), 101, "{own}: every copy, with its shadow");
+        let (mut rows, mut total) = (0, 0);
+        art.walk(&mut |m| {
+            let NodeKind::Path { path, .. } = &m.kind else { return };
+            total += path.anchor_count();
+            if m.id == NodeId(430) {
+                rows += 1;
+                assert_eq!(path.anchor_count(), if runs { square_anchors * 9 } else { square_anchors }, "{own}");
+                assert!(path.bounds().is_some_and(|b| (b.x0 - 500.0).abs() < 1.5), "{own}: {:?}", path.bounds());
+                total += path.anchor_count() * own;
+            }
+        });
+        assert_eq!(rows, 101, "{own}: the group's own fill in each copy");
+        assert!(total <= Budget::EFFECTS.anchors, "{own}: {total}");
+    }
 }
 
 /// A Shaper group `id` that draws two red faces, 25 by 50 pt each and 25 pt apart (75 pt across

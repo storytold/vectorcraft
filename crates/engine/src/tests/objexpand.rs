@@ -449,6 +449,64 @@ fn each_copys_shadow_on_a_shaper_group_expands_as_the_canvas_draws_it() {
     }
 }
 
+/// Expand Appearance and Flatten Transparency of a group whose own fill has an Offset Path keep that
+/// offset, and the shadow that each copy of the group's Transform effect carries. The red square
+/// (30..50 across) lies on the group's blue fill, 5 pt larger on every side (25..55), whose shadow is
+/// 60 pt to its right (85..115). The copy scaled 50 % and moved 110 pt right (145..155) lies on a fill
+/// 5 pt larger (140..160), whose shadow is 30 pt to its right (170..190). No effects are left, and
+/// each object has an id of its own.
+#[test]
+fn each_copys_shadow_on_a_group_whose_own_fill_is_offset_expands_as_the_canvas_draws_it() {
+    for command in ["effect.expandAppearance", "object.flattenTransparency"] {
+        let mut s = session();
+        let square = run(&mut s, "shape.rectangle", json!({"x": 30, "y": 90, "width": 20, "height": 20}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"color": "#ff0000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "select.set", json!({"ids": [square]}));
+        let g = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+        s.edit("Own fill", |d, _| {
+            let n = d.node_mut(NodeId(g)).unwrap();
+            let mut blue = vectorcraft_doc::FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+            blue.effects = vec![vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true }];
+            n.appearance.items = vec![AppearanceItem::Fill(blue)];
+            n.appearance.set_contents_at(1);
+            Ok(())
+        })
+        .unwrap();
+        let shadow = json!({"x": 60, "y": 0, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+        run(&mut s, "effect.apply", json!({"effect": "stylize.dropShadow", "params": shadow, "ids": [g], "item": null}));
+        let copies = json!({"scaleH": 50, "scaleV": 50, "moveH": 110, "copies": 1});
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": copies, "ids": [g], "item": null}));
+        run(&mut s, "select.set", json!({"ids": [g]}));
+        let (red, green, blue, white) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255, 255, 255, 255]);
+        // The fill, the square and their shadow, a gap, then the copy's fill, square and shadow.
+        let want = [(27, blue), (40, red), (100, green), (127, white), (142, blue), (150, red), (165, white), (180, green)];
+        let before = render(&s);
+        for (x, color) in want {
+            assert_eq!(before.pixel(x, 100), color, "{command}, before, at {x}");
+        }
+        run(&mut s, command, json!({"ids": [g]}));
+        let after = render(&s);
+        for (x, color) in want {
+            let got = after.pixel(x, 100);
+            for (a, b) in got.iter().zip(color) {
+                assert!(a.abs_diff(b) < 32, "{command}, after, at {x}: {got:?}");
+            }
+        }
+        let doc = &s.doc().unwrap().doc;
+        let (mut seen, mut count, mut effects) = (std::collections::HashSet::new(), 0, 0);
+        for l in &doc.layers {
+            l.walk(&mut |n| {
+                seen.insert(n.id);
+                count += 1;
+                effects += n.appearance.effects.len() + n.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>();
+            });
+        }
+        assert_eq!(seen.len(), count, "{command}: each object has an id of its own");
+        assert_eq!(effects, 0, "{command}: no effects are left");
+    }
+}
+
 /// A member's random Transform effect takes its seed from the member's id, and the canvas draws
 /// every copy of the group with that id: Expand Appearance of a group with a stroke of its own, a
 /// shadow and a copying Transform effect gives each copy's symbol instance the same random move, so
