@@ -3276,8 +3276,8 @@ without giving the document a path. An export and `serialize` take these options
 editing copy in the older form of version 14, for apps that don't read the newer one. Type, layers, groups, live blends,
 symbols and Calligraphic and Scatter brushes stay as they are in the newer form. Artboard names are left out, linked images
 are embedded, strokes with a gradient or a width profile are written as filled outlines, strokes with an Art brush as the
-brush's art, and gradient meshes with see-through points as their drawn look, each with a warning. It needs every artboard, together within 16,381 pt by 16,381 pt, and
-`editingData`; it is refused otherwise, and for a `.ait` file. VectorCraft opens the document it carries, which is unchanged.
+brush's art, and gradient meshes with see-through points as their drawn look, each with a warning. It needs `editingData` and every
+artboard, at most 100 and together within 16,381 pt by 16,381 pt; it is refused otherwise, and for a `.ait` file. VectorCraft opens the document it carries, which is unchanged.
 `aiVersion: "7"` writes legacy `.ai` files of version 7 instead (the
 PostScript form, which keeps layers, groups, compound paths and clipping groups in apps that read it), one per artboard
 of `range` (default all; `{name}-{artboard}.ai` when several, listed in the result's `files`), with

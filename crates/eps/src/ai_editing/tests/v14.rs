@@ -50,9 +50,19 @@ fn artboards_are_crop_areas_and_read_back() {
     assert!(written(&doc).2.iter().any(|w| w == ARTBOARD_NAMES_14));
 }
 
-/// Artboards too far apart for the canvas are refused: version 14 has no large canvas.
+/// Artboards too far apart for the canvas are refused, version 14 having no large canvas, and so
+/// are more of them than it holds.
 #[test]
-fn artboards_past_the_canvas_are_refused() {
+fn artboards_version_14_cannot_hold_are_refused() {
+    let mut many = Document::new(10.0, 10.0);
+    while many.artboards.len() < 100 {
+        let mut board = many.artboards[0].clone();
+        board.id = many.artboards.len() as u32 + 1;
+        many.artboards.push(board);
+    }
+    assert!(private_data(&many, &opts_14()).is_ok());
+    many.artboards.push(many.artboards[0].clone());
+    assert_eq!(private_data(&many, &opts_14()).unwrap_err(), CANVAS_14);
     let doc = Document::new(20_000.0, 100.0);
     assert!(private_data(&doc, &opts()).is_ok());
     assert_eq!(private_data(&doc, &opts_14()).unwrap_err(), CANVAS_14);

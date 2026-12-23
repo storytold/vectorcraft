@@ -289,7 +289,12 @@ const ROUNDTRIP_STREAM_TYPE_14: u32 = 1;
 /// What starts the data streams of zlib-compressed data.
 const ZLIB_MARKER: &[u8] = b"%AI12_CompressedData";
 /// The error for artboards that version 14 data can't hold.
-const CANVAS_14: &str = "version 14 files hold artboards that fit together in 16,381 pt by 16,381 pt";
+const CANVAS_14: &str = "version 14 files hold at most 100 artboards, together within 16,381 pt by 16,381 pt";
+/// The most artboards in a document of version 14: its [scripting reference]'s range for a new
+/// document's artboards.
+///
+/// [scripting reference]: https://web.archive.org/web/20091122192732/https://www.adobe.com/devnet/illustrator/pdfs/illustrator_scripting_reference_javascript.pdf
+const MAX_ARTBOARDS_14: usize = 100;
 /// The warning for artboard names in version 14 data.
 const ARTBOARD_NAMES_14: &str = "artboard names are left out of the editing data for other apps: version 14 files don't hold them";
 /// `%%Canvassize`: the side of the canvas in points, as the files users sent have it.
@@ -410,7 +415,7 @@ fn export_held_inner(
     // Artboards that don't fit on the canvas are written on a large canvas, at 1/scale.
     let scale = canvas_scale(doc);
     let v14 = o.version == AiVersion::V14;
-    if v14 && scale != 1.0 {
+    if v14 && (scale != 1.0 || doc.artboards.len() > MAX_ARTBOARDS_14) {
         return Err(CANVAS_14.into());
     }
     // The objects that may keep their effects in an art style, as they are before baking (not on
