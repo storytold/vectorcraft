@@ -7740,6 +7740,37 @@ fn all_caps_type_along_a_line_the_page_draws_as_one_piece_takes_its_words_in_cap
     assert!(!r.warnings.iter().any(|w| crate::is_loss(w)), "{:?}", r.warnings);
 }
 
+/// Copies of two text objects stacked on a line: the page draws one of each as a piece of its own,
+/// its fill and then its stroke over it in the same place, and the other two as one string. That is
+/// two copies of each, not three: with both in the layers there's no loss note, and with one of them
+/// missing there is.
+#[test]
+fn stacked_copies_the_page_draws_in_part_as_one_piece_are_counted_one_to_one() {
+    let stroked = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 0.0 1.0 0.0 0.0 0.0 ] >> >> /54 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 0.0 0.0 1.0 ] >> >> /57 true /63 1.0";
+    let filled = "/53 << /99 /CAITextPaint /0 << /0 2 /1 [ 1.0 0.0 1.0 0.0 0.0 ] >> >>";
+    let open = |stories: &[Story<'_>]| {
+        // The first two stories, the copies at the back, are stroked too.
+        let doc = sans_text_document(stories).replacen(filled, stroked, 2);
+        let body: String = (0..stories.len() as u32).map(text_object).collect();
+        let piece = |s: &str, x: f64| {
+            format!(
+                "0 1 0 0 setcmykcolor {x} 61.5 moveto ({s}) show 0 0 0 1 setcmykcolor newpath {x} 61.5 moveto ({s}) false charpath 1 setlinewidth stroke"
+            )
+        };
+        let page = format!("{SANS_PAGE} {} {} 0 1 0 0 setcmykcolor 20 61.5 moveto (20          24) show", piece("20", 20.0), piece("24", 61.916));
+        import(&eps(&page, &native_with_text(&layer("Art", true, &body), &doc))).unwrap()
+    };
+    let left_out = |r: &crate::import::Imported| r.warnings.iter().any(|w| w.contains("some of the page's type has no text object in the layers"));
+    let at = |text: &'static str, x: f64| -> Story<'static> { (text, 0, (x, 8180.0), (0.0, 0.0), 0.0) };
+    let (one, two) = (at("20\r", 8161.5), at("24\r", 8203.5));
+    let r = open(&[one, two, one, two]);
+    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+    assert_eq!(text_of(&r.document.layers[0]).len(), 4, "{:?}", r.warnings);
+    assert!(!left_out(&r), "{:?}", r.warnings);
+    let r = open(&[one, two, one]);
+    assert!(left_out(&r), "{:?}", r.warnings);
+}
+
 /// Along a line the page draws as one piece, only the type the page draws there is its type: a
 /// text object in the gap, a copy stacked on a text object that already has the whole line, a copy
 /// stacked on one of two words spelled alike, text objects in the other order, and words written another way (marks, case) take none of it. What
