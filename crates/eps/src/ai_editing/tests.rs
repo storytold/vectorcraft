@@ -4662,10 +4662,12 @@ fn image_node(doc: &mut Document, blob: ImageBlob, (w, h): (u32, u32), xf: Affin
     Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im)))
 }
 
+/// The pixels of [`rgb_png`], row by row.
+const RGB_PIXELS: [[u8; 3]; 6] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [12, 34, 56]];
+
 /// A 3 × 2 RGB image, every pixel a different color.
 fn rgb_png() -> Vec<u8> {
-    let px = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [12, 34, 56]];
-    png_of(image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(3, 2, |x, y| image::Rgb(px[(y * 3 + x) as usize]))))
+    png_of(image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(3, 2, |x, y| image::Rgb(RGB_PIXELS[(y * 3 + x) as usize]))))
 }
 
 /// A document with spot swatch "Red Ink" (RGB) and "Navy" (CMYK) and a 3 × 1 grayscale image
@@ -11118,20 +11120,30 @@ fn the_masks_in_a_styled_group_are_written_as_they_draw() {
 /// color adjustment, though the group's drawn look has no such member.
 #[test]
 fn an_adjusted_image_in_the_mask_of_a_pathfinder_groups_member_is_written() {
-    let (got, warnings, program) = read_one(|doc| {
-        let mut art = image_node(doc, ImageBlob::png(rgb_png()), (3, 2), Affine::new([30.0, 0.0, 0.0, 40.0, 10.0, 10.0]), None);
-        art.appearance.effects = vec![fx("adjust.brightnessContrast", serde_json::json!({"brightness": 40.0}))];
-        let below = square(doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::BLACK);
-        let above = square(doc, Rect::new(30.0, 20.0, 70.0, 60.0), Color::BLACK);
-        let mut g = group(doc, vec![with_mask(below, art), above], false);
-        g.appearance.effects = vec![fx("pathfinder.add", serde_json::json!({}))];
-        g
-    });
-    assert!(matches!(got.kind, NodeKind::Group { .. }), "{program}");
-    assert_eq!(got.appearance.effects.len(), 1, "{program}");
+    let brighter = vec![fx("adjust.brightnessContrast", serde_json::json!({"brightness": 40.0}))];
+    let mut doc = Document::new(200.0, 100.0);
+    let mut art = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::new([30.0, 0.0, 0.0, 40.0, 10.0, 10.0]), None);
+    art.appearance.effects = brighter.clone();
+    let below = square(&mut doc, Rect::new(10.0, 10.0, 50.0, 50.0), Color::BLACK);
+    let above = square(&mut doc, Rect::new(30.0, 20.0, 70.0, 60.0), Color::BLACK);
+    let mut g = group(&mut doc, vec![with_mask(below, art), above], false);
+    g.appearance.effects = vec![fx("pathfinder.add", serde_json::json!({}))];
+    put(&mut doc, g);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
     assert!(!warnings.iter().any(|w| w == writer::EFFECTS || w == writer::IMAGES), "{warnings:?}");
-    let art = mask_art_in(&got).unwrap();
+    let back = read_back(&doc);
+    let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("{:?}", back.layers[0]) };
+    assert!(matches!(got.kind, NodeKind::Group { .. }), "{got:?}");
+    assert_eq!(got.appearance.effects.len(), 1, "{got:?}");
+    let art = mask_art_in(got).unwrap();
     assert!(matches!(art.kind, NodeKind::Image(_)), "{art:?}");
+    let map = vectorcraft_effects::color_map(&brighter).unwrap();
+    let rgba = |pixels: [[u8; 3]; 6]| -> Vec<u8> { pixels.iter().flat_map(|[r, g, b]| [*r, *g, *b, 255]).collect() };
+    let adjusted = rgba(RGB_PIXELS.map(|px| map.apply_rgb8(px)));
+    assert_ne!(adjusted, rgba(RGB_PIXELS), "the adjustment changes no pixel");
+    let written = images_of(&back);
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert!(written[0].ends_with(&format!("rgba {adjusted:?}")), "{written:?} for {adjusted:?}");
 }
 
 /// The art of a styled object's mask has Roughen, which no art style holds, and an opacity mask of
