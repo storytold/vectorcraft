@@ -440,6 +440,7 @@ impl CanvasTool for SessionTool<'_> {
             run_clicks(&mut app, pointer.clicks);
             // Where the art was grabbed, should a move carry it off the canvas.
             app.canvas.grab = Some(ev.pos);
+            app.canvas.kept_copy = false;
             app.canvas.last_drag = None;
         }
         if sampler || !intercepted {
