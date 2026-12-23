@@ -1883,8 +1883,9 @@ impl<'a> Scene<'a> {
             return Some(());
         }
         let scale = self.doc.raster_effects_ppi / 72.0;
+        let shown = vectorcraft_doc::inks::shown_gradient_paint(self.doc, g);
         let Some(mut raster) =
-            vectorcraft_effects::contour::ContourRaster::new(g, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb).ok()?
+            vectorcraft_effects::contour::ContourRaster::new(&shown, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb).ok()?
         else {
             return Some(());
         };
