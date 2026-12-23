@@ -160,6 +160,66 @@ thread_local! {
     static GROUP_EFFECTS_LOST: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the art that [`bake_object`] is baking shows.
     static SHOWS: std::cell::Cell<Shows> = const { std::cell::Cell::new(Shows::Visible) };
+    /// Where the object that [`bake_object`] bakes next is.
+    static PLACE: std::cell::Cell<Place> = const { std::cell::Cell::new(Place::Outside) };
+}
+
+/// Whether a blend's steps can show an object that is hidden or at 0% opacity, as in
+/// [`holds_distorted_repeater`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The object is not in a blend.
+    Outside,
+    /// The object is a key of a blend that draws, or in a group that is one.
+    InBlend,
+    /// The object is in another object that a blend's steps can show, such as an envelope that is a
+    /// key. The steps show it when it is itself neither hidden nor at 0% opacity.
+    InKey,
+    /// The object is in one that draws nothing ([`undrawn`]), so no blend in it draws either.
+    Undrawn,
+}
+
+/// Sets [`PLACE`] until it is dropped. Holds the place around.
+struct AtPlace(Place);
+
+impl AtPlace {
+    fn at(place: Place) -> Self {
+        Self(PLACE.with(|c| c.replace(place)))
+    }
+
+    /// The place of the members of object `n`.
+    fn enter(n: &Node) -> Self {
+        let around = PLACE.with(std::cell::Cell::get);
+        Self::at(match (around, &n.kind) {
+            (Place::Undrawn, _) => Place::Undrawn,
+            (Place::InBlend, NodeKind::Blend { .. } | NodeKind::Group { .. }) => Place::InBlend,
+            (Place::InBlend, _) => Place::InKey,
+            _ if undrawn(n) => Place::Undrawn,
+            (_, NodeKind::Blend { .. }) => Place::InBlend,
+            _ => around,
+        })
+    }
+
+    /// The place of the art of `n`'s opacity mask. A blend's steps do not show what is hidden there.
+    fn enter_mask(n: &Node) -> Self {
+        let around = Self::enter(n);
+        if Self::in_blend() {
+            PLACE.with(|c| c.set(Place::Outside));
+        }
+        around
+    }
+
+    /// Whether a blend's steps can show the object that was entered last, also when it is hidden or
+    /// at 0% opacity, or that object is a blend that draws.
+    fn in_blend() -> bool {
+        PLACE.with(|c| matches!(c.get(), Place::InBlend | Place::InKey))
+    }
+}
+
+impl Drop for AtPlace {
+    fn drop(&mut self) {
+        PLACE.with(|c| c.set(self.0));
+    }
 }
 
 /// Whether art shows, for the count of [`group_effects_left_out`].
@@ -293,6 +353,12 @@ impl Default for WrittenArt {
 /// blend, whose steps can show them. Of another Repeater's boundary only the opacity mask counts, when
 /// the boundary clips the copies.
 pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -> bool {
+    holds_repeater(doc, n, false, written)
+}
+
+/// [`holds_distorted_repeater`]. `in_blend`: `n` is in a blend, whose steps can show it when it is
+/// hidden or at 0% opacity.
+fn holds_repeater(doc: &Document, n: &Node, in_blend: bool, written: WrittenArt) -> bool {
     /// The placed document whose art is looked through, and what it was read as.
     type Within<'a> = Option<(&'a PlacedDocument, &'a Document)>;
     /// What the envelopes around an object take into their art. Outside an envelope, nothing.
@@ -511,7 +577,7 @@ pub fn holds_distorted_repeater(doc: &Document, n: &Node, written: WrittenArt) -
         }
     }
     let walk = &mut Walk { doc, written, files: HashSet::new(), symbols: HashSet::new(), patterns: HashSet::new() };
-    walk.holds(n, false, Bent::default(), None)
+    walk.holds(n, in_blend, Bent::default(), None)
 }
 
 /// Where the copies of distorted Repeaters are in the expanded art of a live object
@@ -608,16 +674,23 @@ fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
 /// for [`bake_around_repeaters`], and a writer finds the Repeater in it
 /// ([`holds_distorted_repeater`]). Nothing is charged for an `n` in which a writer finds none, when
 /// `evaluate` gives no art, or for a Repeater that a Pathfinder effect leaves live in that art
-/// ([`vectorcraft_doc::live::RepeaterCharges`]): it is charged when the art is baked.
+/// ([`vectorcraft_doc::live::RepeaterCharges`]): it is charged when the art is baked. Nothing is
+/// charged either for what draws nothing ([`undrawn`]), unless a blend's steps can show it
+/// ([`Place`]). `n` is the object that [`bake_object`] is baking.
 fn with_repeaters_charged(d: &Document, n: &Node, evaluate: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, RepeaterRefused> {
     let shown = WrittenArt { hidden: false, clear: false, masks: false, nested: true };
-    if IN_REPEATER.with(|c| c.get()) || UNWRITTEN.with(|c| c.get()) || !holds_distorted_repeater(d, n, shown) {
+    let place = PLACE.with(std::cell::Cell::get);
+    let omitted = !AtPlace::in_blend() && (UNWRITTEN.with(|c| c.get()) || place == Place::Undrawn);
+    // A hidden `n` that is not left out is a key. A shown one in an envelope that is a key is not,
+    // and the blend's steps do not show the hidden objects in it.
+    let in_blend = place == Place::InBlend || (place == Place::InKey && (!n.visible || n.opacity <= 0.0));
+    if IN_REPEATER.with(|c| c.get()) || omitted || !holds_repeater(d, n, in_blend, shown) {
         return Ok(evaluate());
     }
     let _budget = RepeaterBudget::enter();
     let mut left = REPEATER_LEFT.with(std::cell::Cell::get).unwrap_or_default();
     let _inside = InRepeater::enter();
-    let art = vectorcraft_doc::live::with_distorted_repeater_work(&mut left, unwritten, evaluate);
+    let art = vectorcraft_doc::live::with_distorted_repeater_work(&mut left, undrawn, in_blend, evaluate);
     if !matches!(art, Some(None)) {
         REPEATER_LEFT.with(|c| c.set(Some(left)));
     }
@@ -695,6 +768,15 @@ fn unwritten(n: &Node) -> bool {
             _ => !(n.visible || p.layers.hidden_objects),
         })
     })
+}
+
+/// Does `n` draw nothing outside a blend, so that a bake leaves it and everything in it out of what
+/// distorted Repeaters may generate? An object at 0% opacity and what the export does not write
+/// ([`unwritten`]). A bake that places no symbols does not know which layers its caller writes, so
+/// it leaves out the other hidden objects only.
+fn undrawn(n: &Node) -> bool {
+    let left_out = if PLACING.with(|p| p.borrow().is_some()) { unwritten(n) } else { !(n.visible || matches!(n.kind, NodeKind::Layer { .. })) };
+    left_out || n.opacity <= 0.0
 }
 
 /// Can `baked`, the baked art of a placed instance, take the instance's place [`LEVEL`] deep,
@@ -843,6 +925,7 @@ fn bake_node_inner(d: &mut Document, n: &Node) -> Option<Node> {
     let Some(slot) = out.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|s| Arc::ptr_eq(&s.art, &mask.art)) else {
         return changed.then_some(out);
     };
+    let _place = AtPlace::enter_mask(n);
     let Some(art) = one_deeper(|| bake_node(d, &mask.art)) else { return changed.then_some(out) };
     slot.art = Arc::new(art);
     Some(out)
@@ -859,6 +942,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         UNWRITTEN.with(|c| c.set(false));
         return out;
     }
+    let place = AtPlace::enter(n);
     // A cancelled export leaves the rest of the document as it is: the caller drops the result.
     // A ruler guide draws nothing and stays as it is, last in its layer.
     // An object whose own mask's art alone holds placed instances stays as it is here.
@@ -882,6 +966,8 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     if has_adjustment(n)
         && let Some(m) = adjust_in_document(d, n, None)
     {
+        // The recolored object takes the place of `n`.
+        let _around = AtPlace::at(place.0);
         let mut baked = bake_node(d, &m).unwrap_or(m);
         if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
             own_piece_ids(d, &mut baked);
@@ -890,6 +976,9 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     }
     // Crop marks: the object and its marks.
     if let Some(m) = crop_marks_art(n) {
+        // The group of the two takes the place of the object.
+        let _around = AtPlace::at(place.0);
+        let _members = AtPlace::enter(&m);
         return Some(bake_pieces(d, m));
     }
     // Vector Halftone: the object as its dots.
@@ -940,7 +1029,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         let reshaped = with_repeaters_charged(d, n, || reshape(Some(d), n, symbol.as_ref()));
         // Only a live object is refused: no Repeater is looked for in the art of an instance.
         if !instance && matches!(reshaped, Err(RepeaterRefused)) {
-            return Some(bake_around_repeaters(d, n));
+            return Some(bake_around_repeaters(d, n, place.0));
         }
         let Ok(Some(m)) = reshaped else {
             if nested {
@@ -1002,7 +1091,7 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
     match evaluated_container(d, n) {
         Ok(Some(m)) => return Some(bake_pieces(d, m)),
         Ok(None) => {}
-        Err(RepeaterRefused) => return Some(bake_around_repeaters(d, n)),
+        Err(RepeaterRefused) => return Some(bake_around_repeaters(d, n, place.0)),
     }
     if let Some(m) = bake_distorted_repeater(d, n) {
         return Some(m);
@@ -1079,8 +1168,8 @@ fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterR
 /// too much art. An object with no such paint keeps its effects, or stays a compound shape: writers
 /// write its members without them, and the canvas draws it with them. One that loses them is counted
 /// ([`group_effects_left_out`]), and either fails an evaluation that requires whole effects
-/// ([`crate::try_whole_effects`]).
-fn bake_around_repeaters(d: &mut Document, n: &Node) -> Node {
+/// ([`crate::try_whole_effects`]). `place`: where `n` is.
+fn bake_around_repeaters(d: &mut Document, n: &Node, place: Place) -> Node {
     crate::note_incomplete_effect();
     if has_own_paint(n) && SHOWS.with(std::cell::Cell::get) != Shows::Hidden {
         GROUP_EFFECTS_LOST.with(|c| c.set(c.get() + 1));
@@ -1092,6 +1181,7 @@ fn bake_around_repeaters(d: &mut Document, n: &Node) -> Node {
         m.extras_mut().compound_shape = false;
     }
     let _live = NoRepeaters::enter();
+    let _around = AtPlace::at(place);
     let mut m = bake_object(d, &m).unwrap_or(m);
     if !has_own_paint(n) {
         m.appearance.effects.clone_from(&n.appearance.effects);
