@@ -6,9 +6,9 @@ use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_render::draws_transparent_bitmap;
 
 use super::analysis::{
-    LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_unpainted_art, effects_source, finite,
-    flatten_groups, fully_transparent, has_effects, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn,
-    overlapping, painted, reach, shows_transparent_tiles,
+    LiveClipWork, OutlineOutput, Scratch, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path, clips_nothing_shown, clips_unpainted_art,
+    effects_source, finite, flatten_groups, has_effects, holds_live_type, masked, outline_text_in_place, outlined_clipping_text,
+    outlined_text_as_drawn, overlapping, painted, painted_clips, reach, shows_nothing, shows_transparent_tiles,
 };
 use super::compose::{
     Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PlacedRamp, Px, WHITE, grown_clip, painted_outline, smooth_region,
@@ -254,6 +254,7 @@ fn plan_keeping(
     let mut sc = Scratch::new(resources, o.clone());
     sc.alias_swatches = true;
     sc.placed_swatches = placed_swatches;
+    sc.painted_clips = painted_clips(src, roots);
     let (plain, diagnostics): (Vec<_>, Vec<_>) = art
         .iter()
         .zip(roots)
@@ -275,7 +276,7 @@ fn plan_keeping(
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
     for (i, error) in outline_errors.iter_mut().enumerate().filter(|(i, _)| clip_refused[*i]) {
         let shows = |r: Rect| r.area() > 0.0 && regions.is_none_or(|rs| rs.iter().any(|page| r.intersect(*page).area() > 0.0));
-        if error.is_none() && !fully_transparent(src, roots[i]) && reaches[i].is_some_and(shows) {
+        if error.is_none() && !shows_nothing(src, roots[i], &plain[i]) && reaches[i].is_some_and(shows) {
             *error = Some(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
         }
     }
@@ -936,7 +937,7 @@ fn clipped_roots(
     outlines: &mut ClipOutlines,
     (left, unshown_left): (&mut u64, &mut u64),
 ) -> (Vec<Node>, Vec<bool>) {
-    let unshown = |n: &Node, id| fully_transparent(src, id) || regions.is_some_and(|rs| !OutlineOutput::new(rs, src, id).reaches(|| reach(n)));
+    let unshown = |n: &Node, id| shows_nothing(src, id, n) || regions.is_some_and(|rs| !OutlineOutput::new(rs, src, id).reaches(|| reach(n)));
     let mut order: Vec<_> = plain.iter().zip(roots).enumerate().map(|(i, (n, &id))| (unshown(n, id), i, n, id)).collect();
     order.sort_by_key(|(unshown, i, ..)| (*unshown, *i));
     let mut clipped: Vec<_> = order
@@ -3202,7 +3203,7 @@ pub(super) fn apply_with_repeat_placement(
     // Grid, Radial and Repeater place copies using their source geometry. Outlining their
     // live type changes the geometry the copies depend on. Place affected copies first,
     // with one bounded expansion for the entire edit; a Mirror uses a fixed axis instead.
-    let mut live_clips = LiveClipWork::default();
+    let mut live_clips = LiveClipWork::for_output(plan.output_regions.clone());
     for k in plan.work {
         let k = k.place_outline_repeats(d, o, expansion)?;
         ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips)?);
@@ -3435,12 +3436,18 @@ fn outline_kept(
             let out = match outline_text_in_place(d, id, live_clips, &finish) {
                 Ok(out) => out,
                 // For output, the plan has reported each of these objects that shows on a page. As
-                // there, one that clips art at 0% opacity counts when strokes become outlines.
-                Err(TooManyLiveObjects) if regions.is_none() && d.is_visible(id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) => {
+                // there, one that clips for a group or layer at 0% opacity counts when strokes become
+                // outlines.
+                Err(TooManyLiveObjects)
+                    if regions.is_none()
+                        && d.is_visible(id)
+                        && !clips_nothing_shown(d, id)
+                        && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
+                {
                     return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
                 }
-                // One that is hidden, clips art that paints nothing or is outside the output stays
-                // live, its type included.
+                // One that is hidden, clips nothing that shows or is outside the output stays live, its
+                // type included.
                 Err(TooManyLiveObjects) => None,
             };
             if let Some(out) = out {
@@ -5078,6 +5085,13 @@ mod tests {
         d.node_mut(id).unwrap().opacity = 0.0;
         with_generation_budget(1, || plan(&d, &[id], &o, false, None).map(|_| ())).unwrap();
 
+        // An opaque group that holds only art at 0% opacity shows nothing either.
+        let art = d.node(id).unwrap().clone();
+        let member = Node { id: d.alloc_id(), ..art.clone() };
+        *d.node_mut(id).unwrap() = Node::group(id, vec![Arc::new(member)]);
+        with_generation_budget(1, || plan(&d, &[id], &o, false, None).map(|_| ())).unwrap();
+        *d.node_mut(id).unwrap() = art;
+
         d.node_mut(id).unwrap().opacity = 0.5;
         let group = d.remove(group_id).unwrap();
         let outer_clip = square(&mut d, Rect::new(100.0, 100.0, 140.0, 140.0));
@@ -5139,6 +5153,14 @@ mod tests {
         let budgets = (&mut left, &mut unshown_left);
         let (_, refused) = clipped_roots(&d, &roots[2..], &[hidden], None, &mut ClipOutlines::new(), budgets);
         assert_eq!((refused, left, unshown_left), (vec![false], one, one), "a hidden object needs no region");
+
+        // An opaque group shows nothing when all its art is at 0% opacity.
+        let art = Node { opacity: 0.0, ..plain[2].clone() };
+        let group = Node::group(roots[2], vec![Arc::new(art)]);
+        let (mut left, mut unshown_left) = (one, one);
+        let budgets = (&mut left, &mut unshown_left);
+        let (_, refused) = clipped_roots(&d, &roots[2..], &[group], None, &mut ClipOutlines::new(), budgets);
+        assert_eq!((refused, left, unshown_left), (vec![false], one, 0), "it takes from the budget of the art that cannot show");
     }
 
     /// The scan for opaque art expands nothing in art at 0% opacity, nor the art that a clip group

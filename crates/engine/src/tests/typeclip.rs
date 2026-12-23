@@ -572,6 +572,34 @@ fn outlining_type_in_a_clipping_repeat_refuses_too_many_objects() {
     .unwrap();
     with_generation_budget(1, || s.execute("object.flattenTransparency", &json!({"ids": [group], "textToOutlines": true}))).unwrap();
     assert!(s.doc().unwrap().doc.node(text).is_some(), "the hidden repeat keeps its type");
+
+    // A visible one that clips nothing that shows gives no error in the preview or the command.
+    s.edit("Show the repeat, hide the art", |d, _| {
+        let mask = d.node_mut(mask).unwrap();
+        mask.visible = true;
+        Arc::make_mut(&mut mask.children_mut().unwrap()[1]).visible = false;
+        Ok(())
+    })
+    .unwrap();
+    for command in ["flattener.preview", "object.flattenTransparency"] {
+        with_generation_budget(1, || s.execute(command, &json!({"ids": [group], "textToOutlines": true}))).unwrap();
+        assert!(s.doc().unwrap().doc.node(text).is_some(), "{command}: the repeat keeps its type");
+    }
+
+    // A fill of the clip group or of the group around it paints the region.
+    for painted in [mask, NodeId(group)] {
+        s.edit("Fill", |d, _| {
+            let fill = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            d.node_mut(painted).unwrap().appearance = fill.into();
+            Ok(())
+        })
+        .unwrap();
+        for command in ["flattener.preview", "object.flattenTransparency"] {
+            let error = with_generation_budget(1, || s.execute(command, &json!({"ids": [group], "textToOutlines": true}))).unwrap_err();
+            assert_eq!(error.to_string(), "Flatten Transparency: the blends, envelopes and repeats make too many objects", "{command}");
+        }
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 /// With strokes kept, Flatten Transparency leaves a clipping repeat that makes too many objects
@@ -903,7 +931,10 @@ fn creating_outlines_of_type_in_a_repeat_that_clips_selects_its_region() {
     let st = s.doc().unwrap();
     let region = st.doc.node(mask).unwrap().children().unwrap()[0].id;
     assert_eq!(r["ids"], json!([region.0]));
-    assert_eq!(st.selection.objects.iter().copied().collect::<std::collections::HashSet<_>>(), [region, art].into());
+    let (mut selected, mut want) = (st.selection.objects.clone(), [region, art]);
+    selected.sort();
+    want.sort();
+    assert_eq!(selected, want);
 }
 
 /// Painted frame of a thread that clips: its outlines leave the thread, and the other frame keeps
@@ -973,7 +1004,10 @@ fn creating_outlines_of_clipping_type_keeps_a_path_per_letter_and_selects_the_pi
     let before = Document::clone(&s.doc().unwrap().doc);
     let ids = create_outlines(&mut s, the_type(&before), "painted");
     let st = s.doc().unwrap();
-    assert_eq!(st.selection.objects.iter().copied().collect::<std::collections::HashSet<_>>(), ids.iter().copied().collect());
+    let (mut selected, mut want) = (st.selection.objects.clone(), ids.clone());
+    selected.sort();
+    want.sort();
+    assert_eq!(selected, want);
     let clips: Vec<_> = ids.iter().filter_map(|id| st.doc.node(*id)).filter(|n| n.is_clipping_path()).collect();
     let [clip] = clips.as_slice() else { panic!("one clipping path: {clips:?}") };
     let letters = clip.children().expect("a group of letters");
