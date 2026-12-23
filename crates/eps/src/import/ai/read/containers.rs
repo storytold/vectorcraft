@@ -1160,7 +1160,7 @@ impl<'a> Reader<'a> {
     /// contents are being edited, those contents (the mesh then is in the dictionary); either way the
     /// distorted art follows on plain lines. The source text in the contents stays, hidden, as the
     /// dictionary's does. The group is kept in [`Reader::envelope_art`] for the envelope to be made
-    /// of. Whether it was dropped.
+    /// of; a hidden envelope's is hidden, and what it holds isn't. Whether it was dropped.
     pub(super) fn drop_envelope_art(&mut self) -> bool {
         let Some(n) = self.last_object() else { return false };
         let id = n.id;
@@ -1169,8 +1169,9 @@ impl<'a> Reader<'a> {
         }
         let mut slots = vec![];
         if let Some(f) = self.frames.last_mut()
-            && let Some(group) = f.children.pop()
+            && let Some(mut group) = f.children.pop()
         {
+            show_look_members(&mut group, &self.own_states, &self.joined_hidden);
             envelope_text_slots(&group, &mut slots);
             for mut slot in slots {
                 slot.visible = false;
@@ -1227,6 +1228,8 @@ impl<'a> Reader<'a> {
         self.blend_budget = budget;
         let mut steps = f.children.remove(drawn);
         f.children.remove(at);
+        // A hidden blend's steps are hidden as one, and so is what its keys hold.
+        show_look_members(&mut steps, &self.own_states, &self.joined_hidden);
         match live {
             Some(kind) => {
                 // The steps the blend lays out count as the objects they draw, as its drawn steps
@@ -1242,6 +1245,7 @@ impl<'a> Reader<'a> {
                 if !self.hidden_ids.contains(&steps.id) {
                     keep_contents(&blend, &mut self.hidden_ids, &mut self.kept_type);
                 }
+                show_look_members(&mut blend, &self.own_states, &self.joined_hidden);
                 f.children.push(blend);
             }
             None => {
@@ -1268,14 +1272,19 @@ impl<'a> Reader<'a> {
         let Some(p) = self.envelopes.pop() else { return };
         let scale = self.space_scale();
         let pages = self.pages_in_doc();
-        let drawn = self.frames.last().and_then(|f| {
+        let drawn = self.frames.last_mut().and_then(|f| {
             let at = only_kept(&f.children, p.siblings, &self.legacy_left_out)?;
+            // Hidden drawn art is hidden as one: what it holds is compared with the envelope, and
+            // shows with it.
+            show_look_members(f.children.get_mut(at)?, &self.own_states, &self.joined_hidden);
             Some((at, f.children.get(at)?))
         });
         let Some((at, drawn)) = drawn else {
             self.warn(crate::import::ai::envelope::drawn_note(p.typed));
             return;
         };
+        // No page shows a hidden one.
+        let pages: &[super::Rect] = if drawn.visible { &pages } else { &[] };
         if p.typed {
             self.wait_for_type(p, at);
             return;
@@ -1313,7 +1322,7 @@ impl<'a> Reader<'a> {
         (shown.visible, shown.opacity) = (true, 1.0);
         let mut plain = drawn.clone();
         (plain.visible, plain.opacity) = (true, 1.0);
-        let mut alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, &pages, &mut self.envelope_spent);
+        let mut alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent);
         // In Edit Contents, a grid that draws the contents elsewhere than the drawn art is checked
         // again moved onto that art.
         if !alike
@@ -1322,7 +1331,7 @@ impl<'a> Reader<'a> {
         {
             self.envelope_checks -= 1;
             (envelope.kind, shown.kind) = (kind.clone(), kind);
-            alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, &pages, &mut self.envelope_spent);
+            alike = crate::import::ai::envelope::drawn_alike(&shown, &plain, layer, &shared, pages, &mut self.envelope_spent);
         }
         if !alike {
             self.warn(crate::import::ai::envelope::DRAWN);

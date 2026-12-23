@@ -10650,7 +10650,8 @@ fn type_envelope_editing(keys: &str, shape: &str, drawn: &str) -> String {
 /// While the contents of an envelope of type are edited, its grid is kept in its dictionary, and in
 /// some files it lies away from the drawn art by a move, the type with the drawn art. A warp of type
 /// whose saved grid draws the type as large as its drawn art but elsewhere opens live as a mesh
-/// envelope on that grid moved onto the drawn art (#3179).
+/// envelope on that grid moved onto the drawn art (#3179). So does a hidden one (`1 Xw`), its type
+/// shown in it.
 #[test]
 fn a_warp_of_type_in_edit_contents_whose_grid_stayed_behind_opens_on_its_drawn_art() {
     use vectorcraft_doc::live::EnvelopeKind;
@@ -10676,24 +10677,27 @@ fn a_warp_of_type_in_edit_contents_whose_grid_stayed_behind_opens_on_its_drawn_a
         },
     );
     let (drawn, page) = drawn_envelope(&shaped);
-    let art = native_with_text(
-        &layer("Art", true, &format!("{}\n{}", square(10, 10), type_envelope_editing(&arc_keys(0.3), &rising_grid(), &drawn))),
-        &doc,
-    );
-    let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
-    assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
-    let (envelopes, loose) = envelopes_and_type(&r.document);
-    assert_eq!(envelopes, [vec!["FLUX".to_string()]], "{:?}", r.warnings);
-    assert!(loose.is_empty(), "{loose:?}");
-    assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
-    let mut live = None;
-    r.document.walk(|n| {
-        if let NodeKind::Envelope { kind, editing, .. } = &n.kind {
-            live = Some(((**kind).clone(), *editing));
-        }
-    });
-    let Some((EnvelopeKind::Mesh { points, .. }, true)) = live else { panic!("not a mesh envelope in Edit Contents: {live:?}") };
-    assert!(points.iter().zip(&want).all(|(p, q)| (*p - *q).hypot() < 0.05), "{points:?}");
+    let envelope = type_envelope_editing(&arc_keys(0.3), &rising_grid(), &drawn);
+    // GUARDS: `1 Xw` hid the type and the drawn art alike, which then drew alike wherever they lay.
+    for (envelope, page, shown) in [(envelope.clone(), page.as_str(), true), (format!("1 Xw\n{envelope}0 Xw\n"), "", false)] {
+        let art = native_with_text(&layer("Art", true, &format!("{}\n{envelope}", square(10, 10))), &doc);
+        let r = import(&eps(&format!("{}\n{page}", page_square(10, 10)), &art)).unwrap();
+        assert_eq!(names(&r.document), ["Art"], "{:?}", r.warnings);
+        let (envelopes, loose) = envelopes_and_type(&r.document);
+        assert_eq!(envelopes, [vec!["FLUX".to_string()]], "{:?}", r.warnings);
+        assert!(loose.is_empty(), "{loose:?}");
+        assert!(super::tests::program_warnings(&r.warnings).is_empty(), "{:?}", r.warnings);
+        let mut live = None;
+        r.document.walk(|n| {
+            if let NodeKind::Envelope { kind, editing, .. } = &n.kind {
+                live = Some(((**kind).clone(), *editing, n.visible));
+            }
+        });
+        let Some((EnvelopeKind::Mesh { points, .. }, true, visible)) = live else { panic!("not a mesh envelope in Edit Contents: {live:?}") };
+        assert_eq!(visible, shown);
+        assert_eq!(points.len(), want.len());
+        assert!(points.iter().zip(&want).all(|(p, q)| (*p - *q).hypot() < 0.05), "{points:?}");
+    }
 }
 
 /// A warp of type tried again on its saved grid leaves a check for each envelope of type still to

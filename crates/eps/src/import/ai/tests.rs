@@ -13150,8 +13150,8 @@ fn a_blends_transparency_follows_its_record() {
     assert_eq!((a[0].opacity, a[0].blend), (1.0, BlendMode::Normal), "the blend's own state");
 }
 
-/// A live blend in the drawn look an object keeps still has its key objects, and in a hidden
-/// object's look, what the keys that are groups hold shows with the look.
+/// A live blend in the drawn look an object keeps still has its key objects. What a hidden blend's
+/// keys or drawn steps that are groups hold shows with the blend, on its own or in a hidden look.
 #[test]
 fn a_blend_in_a_kept_look_keeps_its_keys() {
     // GUARDS: the look lost the keys, which are on `%_` lines, and `1 Xw` hid what the keys hold.
@@ -13165,7 +13165,16 @@ fn a_blend_in_a_kept_look_keeps_its_keys() {
         let t = f64::from(i) / 4.0;
         blend += &grouped(t * 100.0, [1.0 - t, 0.0, t]);
     }
-    blend += &format!("U\n9 () XW\n0 Ae\n{}", blend_record(&['A', 'B']));
+    blend += "U\n9 () XW\n0 Ae\n";
+    // On its own, a hidden blend shows its keys or, where its record isn't read, its drawn steps.
+    let garbled = "(Adobe Path Blends) 1 0 16 XP\n%00112233445566778899AABBCCDDEEFF\n".to_string();
+    for (record, live, fills) in [(blend_record(&['A', 'B']), true, 2), (garbled, false, 5)] {
+        let r = read_ok(&layer(&format!("1 Xw\n{blend}{record}0 Xw\n")));
+        let b = &art(&r.doc)[0];
+        assert_eq!((matches!(b.kind, NodeKind::Blend { .. }), b.visible), (live, false), "{b:#?}");
+        assert_eq!(fills_when_shown(b).len(), fills, "{b:#?}");
+    }
+    blend += &blend_record(&['A', 'B']);
     let own = commented(&format!("{}f\n", rect_path(0.0, 40.0, 120.0, 60.0)));
     let object = format!("0 Ae\nu\n{blend}U\n9 () XW\n{own}1 (Unlisted) XW\n");
     for (hidden, body) in [(false, object.clone()), (true, format!("1 Xw\n{object}0 Xw\n"))] {
@@ -14789,18 +14798,8 @@ fn a_hidden_objects_drawn_look_shows_what_it_draws_when_it_is_shown() {
         assert!(matches!(look.kind, NodeKind::Group { .. }) && !look.visible, "{what}: {look:#?}");
         assert_eq!(fills_when_shown(look), expected, "{what}: {look:#?}");
     }
-    // An envelope shows, whether its contents are being edited or not. In Edit Contents it opens live,
-    // with contents that `1 Xw` hid.
-    let mesh = straight_mesh(1, 1, (120.0, 60.0));
-    for editing in [false, true] {
-        let envelope = mesh_envelope(&mesh, editing, &envelope_content(), &envelope_content());
-        let r = read_ok(&layer(&format!("1 Xw\n{}0 Xw\n", kept(&envelope, &own))));
-        let look = &art(&r.doc)[0];
-        let [e] = look.children().unwrap().as_slice() else { panic!("{editing}: {look:#?}") };
-        assert!(!editing || matches!(e.kind, NodeKind::Envelope { editing: true, .. }), "{look:#?}");
-        assert_eq!(fills_when_shown(look), [red], "{editing}: {look:#?}");
-    }
     // An envelope's source type stays hidden beside the envelope's drawn art.
+    let mesh = straight_mesh(1, 1, (120.0, 60.0));
     let envelope = envelope_of(&mesh, ENVELOPE_KEYS, &slot_object(3), 2, &envelope_content());
     let r = read_ok(&layer(&format!("1 Xw\n{}0 Xw\n", kept(&envelope, &own))));
     let look = &art(&r.doc)[0];
@@ -14812,6 +14811,35 @@ fn a_hidden_objects_drawn_look_shows_what_it_draws_when_it_is_shown() {
         }
     });
     assert_eq!(types, [(3, false)], "{look:#?}");
+}
+
+/// A hidden envelope, on its own or in the look a hidden object keeps, opens live where it draws as
+/// its drawn art and keeps that art where it doesn't, as a shown one does; either way showing it
+/// shows what it draws.
+#[test]
+fn a_hidden_envelope_is_checked_against_its_drawn_art_and_shows_when_it_is_shown() {
+    // GUARDS: `1 Xw` hid the drawn art and, in Edit Contents, the contents: one side or neither painted.
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let (mesh, _, drawn) = flat_mesh();
+    let apart = format!("0 0 0 0 0 0 1 Xa\n{}f\n", rect_path(40.0, 20.0, 80.0, 40.0));
+    let own = commented(&format!("{}f\n", rect_path(40.0, 20.0, 160.0, 80.0)));
+    for editing in [false, true] {
+        for (drawn, live, expected) in [(&drawn, true, red), (&apart, false, blue)] {
+            let envelope = mesh_envelope(&mesh, editing, &envelope_content(), drawn);
+            let what = format!("editing {editing}, live {live}");
+            let is_live = |n: &Node| matches!(n.kind, NodeKind::Envelope { .. });
+            let r = read_ok(&layer(&format!("1 Xw\n{envelope}0 Xw\n")));
+            let e = &art(&r.doc)[0];
+            assert_eq!((is_live(e), e.visible), (live, false), "{what}: {e:#?}");
+            assert_eq!(fills_when_shown(e), [expected], "{what}: {e:#?}");
+            let r = read_ok(&layer(&format!("1 Xw\n0 Ae\nu\n{envelope}U\n9 () XW\n{own}1 (Unlisted) XW\n0 Xw\n")));
+            let look = &art(&r.doc)[0];
+            assert!(!look.visible, "{what}: {look:#?}");
+            let [e] = look.children().unwrap().as_slice() else { panic!("{what}: {look:#?}") };
+            assert_eq!((is_live(e), e.visible), (live, true), "{what}: {e:#?}");
+            assert_eq!(fills_when_shown(look), [expected], "{what}: {look:#?}");
+        }
+    }
 }
 
 /// Each copy a Scatter brush places is its section's art turned over before the copy's rotation:

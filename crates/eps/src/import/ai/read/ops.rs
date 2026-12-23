@@ -1476,14 +1476,15 @@ pub(super) fn show_members(n: &mut Node) {
     }
 }
 
-/// Show what `look`, a hidden object's drawn look, holds where the state that hides the object hides
-/// that too, so that showing the look shows what it draws. `1 Xw` before a group lasts through the
-/// group until another `Xw`: a group whose members are all hidden has them hidden by it, and in one
-/// with a member that shows, the members have states of their own, which stay. Members in `own`
-/// ([`Reader::own_states`]) get the state there, and what they hold stays as it is; those in
-/// `joined` ([`Reader::joined_hidden`]) count as hidden. The groups, envelopes and blends in `look`
-/// are looked into while all beside them are hidden too, to the depth the reader nests them. A live
-/// blend shows its key objects whether they are hidden or not: what each holds is looked into.
+/// Show what `look` (a hidden object's drawn look, or what a hidden envelope or blend is made of)
+/// holds where the state that hides the object hides that too, so that showing the object shows what
+/// it draws. `1 Xw` before a group lasts through the group until another `Xw`: a group whose members
+/// are all hidden has them hidden by it, and in one with a member that shows, the members have states
+/// of their own, which stay. Members in `own` ([`Reader::own_states`]) get the state there, and what
+/// they hold stays as it is; those in `joined` ([`Reader::joined_hidden`]) count as hidden. The
+/// groups and blends in `look` are looked into while all beside them are hidden too, to the depth
+/// the reader nests them; a live envelope's contents show already. A live blend shows its key objects
+/// whether they are hidden or not: what each holds is looked into.
 pub(super) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, joined: &HashSet<NodeId>) {
     let hidden = |n: &Node| !n.visible || joined.contains(&n.id);
     if !hidden(look) || own.contains_key(&look.id) {
@@ -1491,11 +1492,7 @@ pub(super) fn show_look_members(look: &mut Node, own: &HashMap<NodeId, bool>, jo
     }
     let keys = matches!(look.kind, NodeKind::Blend { .. });
     // Clipping paths made one are a compound path; those of the file hold shown subpaths.
-    let (NodeKind::Group { children, .. }
-    | NodeKind::Compound { children, .. }
-    | NodeKind::Envelope { content: children, .. }
-    | NodeKind::Blend { children, .. }) = &mut look.kind
-    else {
+    let (NodeKind::Group { children, .. } | NodeKind::Compound { children, .. } | NodeKind::Blend { children, .. }) = &mut look.kind else {
         return;
     };
     if !keys && !children.iter().all(|c| hidden(c)) {
