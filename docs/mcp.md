@@ -19051,7 +19051,16 @@ PSD files (`.psd`, and `.psb`, the large document format) place as their merged 
 flattened picture every PSD file carries: Bitmap, Grayscale, Duotone, Indexed, RGB, CMYK
 (converted with the colour settings' CMYK) and Lab, at 1, 8, 16 and 32 bits per channel, sized by their resolution.
 A document with transparency keeps it. `file.place {path}` links the file like any image (`links.update` reads it
-again when it changes); Multichannel files are refused.
+again when it changes).
+
+A Multichannel file, at 8 or 16 bits per channel, opens and places as an opaque RGB image: its spot channels printed
+over white in channel order, each in its color, over the ones before it as its
+[solidity](https://helpx.adobe.com/photoshop/desktop/adjust-color/color-effects-techniques/work-with-spot-color-channels.html)
+says (0% multiplies, 100% covers). The inks do not keep plates of their own: `warnings` says so, and exporting over
+the opened file needs `acknowledgeLoss: true`. The rest are VectorCraft's own rules: an
+ink from a color book shows in the plain color the file stores as its alternate, or in black when it stores none; a
+channel the file does not describe is a black ink; saved selections stay out, and a file that holds only those shows
+its first channel in gray.
 
 `file.place` with `layers: true` embeds a PSD or PSB file's layers as objects instead, and `hiddenLayers: true`
 brings the hidden layers in, hidden. The
