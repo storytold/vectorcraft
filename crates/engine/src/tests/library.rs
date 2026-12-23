@@ -463,7 +463,7 @@ fn a_pattern_item_defines_its_pattern_in_a_new_document() {
     // Another document's own "Dots" stays; the library's comes in under another name.
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
     let sq = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 6, "height": 6}))["id"].clone();
-    // Not the library's pattern, which the default fill and stroke now name.
+    // Painted unlike the library's pattern, so that this document's "Dots" differs from it.
     run(&mut s, "paint.setFill", json!({"color": "#0044aa", "ids": [sq]}));
     run(&mut s, "paint.setStroke", json!({"none": true, "ids": [sq]}));
     make_pattern(&mut s, &sq, "Dots");
