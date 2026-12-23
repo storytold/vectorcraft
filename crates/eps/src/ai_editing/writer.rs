@@ -56,6 +56,7 @@ pub(super) use paints::{
     GRADIENT_COMPARISONS, GRADIENT_DITHER, GRADIENT_HUE, GRADIENT_PERCEPTUAL, GRADIENT_SHAPES, GRADIENTS, MAX_NAME, SCANNED_DEFINITIONS, STOP_LINKS,
     SWATCH_PLACEMENT, free_gradient_name, written_name,
 };
+pub(super) use symbols::redrawn;
 pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_decode};
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
@@ -90,6 +91,7 @@ pub(super) const DEEP_MASKS: &str =
 const GROUPED_LAYER: &str =
     "the transparency and opacity masks of layers that an effect made into a group are left out of the editing data for other apps";
 pub(super) const EFFECTS: &str = "live effects other than geometry effects are left out of the editing data for other apps";
+pub(super) const HIDDEN_EFFECTS: &str = "hidden objects in a group, layer or compound shape with a Pathfinder operation are written without the effects that change its shape or place, and those other than plain paths are left out of symbols and patterns, in the editing data for other apps";
 pub(super) const SWATCHES: &str = "freeform gradient swatches, gradient swatches of more than 256 stops, and pattern swatches whose patterns the data can't define, are left out of the editing data for other apps";
 pub(super) const SYMBOL_LIMIT: &str = "symbol instances past 16,000,000 objects of symbol art in all are left out of the editing data for other apps";
 pub(super) const OBJECT_LIMIT: &str = "art past 4,000,000 objects in all is left out of the editing data for other apps";
@@ -287,6 +289,9 @@ pub(super) struct Writer<'a> {
     pub(super) texts: texts::TextDoc,
     /// The area type with wrap shapes that may be written as type ([`texts::wraps_held`]).
     pub(super) wraps_held: HashSet<NodeId>,
+    /// The containers whose hidden members are kept without the geometry effects of the others, or
+    /// left out of a definition ([`super::moved_from_hidden`]).
+    pub(super) hidden_moved: HashSet<NodeId>,
     /// Area type with wrap shapes was written as type.
     wrapped_typed: bool,
     /// Symbol instances on the layers may be written as instances ([`Self::live_instance`]); false
@@ -444,6 +449,7 @@ impl<'a> Writer<'a> {
             asset_refused: HashSet::new(),
             texts: texts::TextDoc::for_setup(&doc.setup),
             wraps_held: HashSet::new(),
+            hidden_moved: HashSet::new(),
             wrapped_typed: false,
             cms: vectorcraft_color::cms::active(),
             body: String::new(),
@@ -817,11 +823,20 @@ impl<'a> Writer<'a> {
         self.block_end = self.body.len();
     }
 
-    /// Warn when `n` has effects the data leaves out.
+    /// Warn when hidden members of `n` are written without the geometry effects of its others, or
+    /// left out of the definition `n` is in.
+    fn hidden_effects(&mut self, n: &Node) {
+        if self.hidden_moved.contains(&n.id) {
+            self.warn(HIDDEN_EFFECTS);
+        }
+    }
+
+    /// Warn when `n` has effects the data leaves out, also on its hidden members alone.
     fn effects(&mut self, n: &Node) {
         if self.in_look {
             return;
         }
+        self.hidden_effects(n);
         let items = n.appearance.items.iter().filter(|i| i.visible()).flat_map(|i| i.effects());
         if n.appearance.effects.iter().chain(items).any(|e| e.visible) {
             self.warn(EFFECTS);
@@ -850,11 +865,9 @@ impl<'a> Writer<'a> {
         if !self.in_look
             && ((self.hidden == 0 && self.nest == 0 && !self.in_symbol) || self.mask_level == Some((self.hidden, self.nest)))
             && self.clip.is_none()
-            && let Some(orig) = self.styled.get(&n.id).cloned()
-            && self.check_left(&orig)
-            && let Some(name) = self.object_style(n, &orig)
+            && self.with_style(n)
         {
-            return self.styled_object(n, &orig, &name);
+            return;
         }
         self.effects(n);
         // A gradient mesh the reader reads as it is; else it is written as its drawn look.

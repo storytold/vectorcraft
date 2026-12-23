@@ -864,6 +864,55 @@ impl Writer<'_> {
         Some(self.styles.object_style(text))
     }
 
+    /// Write `n`, as baking left it, with an art style ([`Self::styled_object`]): the style of the
+    /// object as it was before baking ([`Self::object_style`]), else of what is left of a group
+    /// whose Pathfinder effects are applied ([`Self::applied_style`]). `false`, with nothing written, when
+    /// it isn't one of the [`styled_objects`] or has neither style.
+    pub(super) fn with_style(&mut self, n: &Node) -> bool {
+        let Some(orig) = self.styled.get(&n.id).cloned() else { return false };
+        if !self.check_left(&orig) {
+            return false;
+        }
+        if let Some(name) = self.object_style(n, &orig) {
+            self.styled_object(&pieces(n, &orig), &orig, &name);
+        } else if let Some((applied, name)) = self.applied_style(n, &orig) {
+            self.hidden_effects(n);
+            self.styled_object(&pieces(n, &orig), &applied, &name);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Group `n` as baking left it, with its Pathfinder effects applied, and the style of the effects it
+    /// still has, for a group `orig` whose own style isn't written ([`Self::object_style`]). `None`
+    /// when it has no effects left, or the reader wouldn't read the group of the pieces as it is
+    /// with that style, or the group or an object in it is bound to a variable: a group with a
+    /// style is read without its bindings, and one without a style keeps them. The link to a
+    /// graphic style that holds the Pathfinder effects is left out.
+    pub(super) fn applied_style(&mut self, n: &Node, orig: &Node) -> Option<(Node, String)> {
+        if !matches!(orig.kind, NodeKind::Group { clip: false, .. }) || !vectorcraft_effects::cuts_members(orig) || n.appearance.effects.is_empty() {
+            return None;
+        }
+        let bindings = &self.doc.variables.bindings;
+        if !bindings.is_empty() {
+            let mut bound = false;
+            n.walk(&mut |m| bound |= bindings.contains_key(&m.id));
+            if bound {
+                return None;
+            }
+        }
+        let mut applied = n.clone();
+        if applied.extras().graphic_style.is_some() {
+            applied.extras_mut().graphic_style = None;
+        }
+        if !candidate(&applied) {
+            return None;
+        }
+        let name = self.object_style(n, &applied)?;
+        Some((applied, name))
+    }
+
     /// Is member `m` of a styled group whose effects change its members' outlines (and each of its
     /// own members) written on the outline those effects draw on: every fill and stroke as the
     /// object paints it ([`Self::direct`], [`Self::direct_stroke`]), not as filled outlines, brush
@@ -1043,6 +1092,19 @@ impl Writer<'_> {
         }
         s.push_str("%AI9_EndArtStyleList\n%AI5_End_NonPrinting--\n");
     }
+}
+
+/// What the drawn look of `n`, as baking left `orig`, holds: a group whose Pathfinder effects are
+/// applied without the hidden members beside the pieces, which draw nothing.
+pub(super) fn pieces<'n>(n: &'n Node, orig: &Node) -> Cow<'n, Node> {
+    if !vectorcraft_effects::cuts_members(orig) || n.children().is_none_or(|c| c.iter().all(|m| m.visible)) {
+        return Cow::Borrowed(n);
+    }
+    let mut look = n.clone();
+    if let Some(children) = look.children_mut() {
+        children.retain(|m| m.visible);
+    }
+    Cow::Owned(look)
 }
 
 /// The outline a path's or compound path's style places a gradient fill on.

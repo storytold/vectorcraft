@@ -53,7 +53,7 @@ pub(in crate::ai_editing) const SYMBOL_COUNT: &str = "symbols past 4,096 are lef
 /// Whether the canvas works `n` itself (not its children) out again after placing an instance:
 /// type, live objects and shapes with rounded live corners, whose strokes, steps and corners depend
 /// on where the instance puts them.
-pub(super) fn redrawn(n: &Node) -> bool {
+pub(in crate::ai_editing) fn redrawn(n: &Node) -> bool {
     let rounded = |l: &vectorcraft_doc::LiveShape| match l {
         vectorcraft_doc::LiveShape::Rectangle { radii, .. } => radii.iter().any(|r| *r > 0.0),
         vectorcraft_doc::LiveShape::Polygon { radii, .. }
