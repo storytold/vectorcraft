@@ -8126,7 +8126,12 @@ already walks Image Trace. Short agent entry points:
   its clip group is an error. `dx` and `dy` are point offsets, defaulting to Paste Offset; both instances can be
   moved and transformed independently. Use `symbol.edit` to edit their shared artwork or `symbol.breakLink` to
   unlink one. The result includes `name`, `original` and `id`),
-  `symbol.options {name?, newName?, registration?, exportType?, nineSlice?, nineSliceGuides?, type?, alignToPixelGrid?}` (`nineSlice` bool turns
+  `symbol.options {name?, newName?, registration?, exportType?, nineSlice?, nineSliceGuides?, type?, alignToPixelGrid?}` (`newName`
+  renames the symbol in everything that shows it, in one undo step: its instances, inline graphics in type, and the
+  graphics and Map Art maps on 3D objects and type paths, in the layers, in the art of symbols, patterns, graph designs,
+  brushes and opacity masks, and in graphic styles. The areas of a Repeater's template that an unnamed instance fills by the
+  symbol's name take the new name too, or, when another object or area has that name, the instance takes the old one as its
+  object name, so the areas keep their art; `nineSlice` bool turns
   9-slice guides on or off; `nineSliceGuides` is `[left, top, right, bottom]`, fractions of the symbol size in from
   each edge, each -16..16 with `left + right < 1` and `top + bottom < 1`, a quarter each when none are given; below 0
   or above 1 puts a guide outside the art, and the art then scales by the cells it falls in; rows of `symbol.list` carry `nineSlice`: the guides or `null`; a scaled instance of
