@@ -348,9 +348,7 @@ fn encode_flattening(
             enc.warnings.push(warning);
         }
     }
-    // SVG Tiny 1.2 has no masks, but an image that preparation made can hold the art of one.
-    let checked = if flat.is_some() { ExportOptions { profile: vectorcraft_svg::Profile::Svg11, ..opts } } else { opts };
-    let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &checked, uncut_before);
+    let uncut = written_strokes_warning(source, regions.as_deref().unwrap_or_default(), &opts, uncut_before);
     enc.warnings.extend(uncut.map(str::to_owned));
     Ok(enc)
 }
@@ -358,15 +356,22 @@ fn encode_flattening(
 /// The warning for white strokes left in halftone dots since the count was `before`, in the art of
 /// `doc` over `regions` that an SVG with options `opts` writes ([`warning_art`]). Preparing the
 /// effects makes the dots of the whole document: other artboards, hidden objects and unused symbols
-/// too. An empty region list means the whole document.
+/// too. An empty region list means the whole document. SVG Tiny 1.2 has no masks, but the images and
+/// halftones that preparation makes hold the masked art inside their objects.
 fn written_strokes_warning(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions, before: u64) -> Option<&'static str> {
     use vectorcraft_render::effects::stroke::without_lobe_fallback;
 
     crate::cmd::rasterfx::uncut_strokes_warning(before)?;
+    let written = |over: &Document| {
+        if opts.profile == vectorcraft_svg::Profile::Tiny12 {
+            art_written_as(over, |art| crate::cmd::links::svg_tiny_source_art(art, opts.hidden_layers))
+        } else {
+            warning_art(over, &[], opts)
+        }
+    };
     // Placed files are drawn again to look at their art, which reports nothing of its own.
-    let artwork = without_lobe_fallback(|| {
-        vectorcraft_render::without_rasterize_band_fallbacks(|| warning_art(&super::export::raster_art_over_any(doc, regions), &[], opts))
-    });
+    let artwork =
+        without_lobe_fallback(|| vectorcraft_render::without_rasterize_band_fallbacks(|| written(&super::export::raster_art_over_any(doc, regions))));
     // The hidden objects still in that art are the ones the file keeps.
     super::export::uncut_strokes_warning_over(&artwork, &[], super::export::HiddenArtwork::Included, before)
 }
@@ -670,13 +675,16 @@ fn svg_and_emf_report_baked_fallbacks_in_rasterized_compound_members() {
 /// sources that reach `regions` only through raster padding are checked by
 /// [`padding_sources_report_outline`], which crops their prepared art as the writer does.
 fn warning_art(doc: &Document, regions: &[craft_geom::Rect], opts: &ExportOptions) -> Document {
-    use std::sync::Arc;
-
     let over = if regions.is_empty() { Cow::Borrowed(doc) } else { Cow::Owned(super::export::art_over_any(doc, regions)) };
-    let mut artwork = over.with_placed_art().into_owned();
     let tiny = opts.profile == vectorcraft_svg::Profile::Tiny12;
-    let written = crate::cmd::links::svg_written_art(&artwork, opts.hidden_layers, tiny);
-    artwork.layers = written.nodes.into_iter().map(Arc::new).collect();
+    art_written_as(&over, |art| crate::cmd::links::svg_written_art(art, opts.hidden_layers, tiny))
+}
+
+/// `doc` with its placed files mounted, holding only the art and resources that `written` returns.
+fn art_written_as(doc: &Document, written: impl FnOnce(&Document) -> crate::cmd::clipboard::Clipboard) -> Document {
+    let mut artwork = doc.with_placed_art().into_owned();
+    let written = written(&artwork);
+    artwork.layers = written.nodes.into_iter().map(std::sync::Arc::new).collect();
     artwork.symbols = written.symbols;
     artwork.patterns = written.patterns;
     artwork.graph_designs = written.graph_designs;

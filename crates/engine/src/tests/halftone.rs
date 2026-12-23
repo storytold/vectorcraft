@@ -442,6 +442,84 @@ fn an_svg_tiny_warns_about_white_strokes_in_a_mask_drawn_into_an_image() {
 }
 
 #[test]
+fn an_svg_tiny_ignores_white_strokes_in_masks_outside_its_images() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Effect, FillLayer, NodeKind, OpacityMask, Symbol};
+
+    // The dots on the first artboard and the blur on the second are prepared for every export. The
+    // masked square on the second artboard decides.
+    let (mut s, id) = halftone_beside_a_blur();
+    let square = NodeId(s.execute("shape.rectangle", &json!({"x": 1100, "y": 50, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let dots = doc.node(id).unwrap().clone();
+    let mut masked = doc.remove(square).unwrap();
+    std::sync::Arc::make_mut(&mut masked).extras_mut().mask = Some(Box::new(OpacityMask::new(dots, false)));
+    doc.symbols.push(Symbol { name: "Masked".into(), art: masked.clone(), dynamic: false });
+    let layer = doc.layers[0].id;
+    let group = NodeKind::Group { children: vec![masked], clip: false };
+    let instance = NodeKind::SymbolInstance { symbol: "Masked".into(), xf: craft_geom::Affine::IDENTITY };
+    // Only the fill of a group with a blurred fill is an image. Its members are not in it.
+    for (name, kind, blurred) in [
+        ("group", &group, "nothing"),
+        ("group", &group, "object"),
+        ("group", &group, "fill"),
+        ("symbol", &instance, "nothing"),
+        ("symbol", &instance, "object"),
+    ] {
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let mut art = Node::new(doc.alloc_id(), kind.clone());
+        let blur = Effect { id: "blur.radial".into(), params: json!({"amount": 4, "quality": "draft"}), visible: true };
+        match blurred {
+            "object" => art.appearance.effects.push(blur),
+            "fill" => {
+                let mut fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
+                fill.effects_mut().push(blur);
+                art.appearance.items.push(fill);
+            }
+            _ => {}
+        }
+        let id = art.id;
+        doc.insert(Some(layer), 0, art).unwrap();
+        for (profile, warns) in [("svg11", true), ("tiny12", blurred == "object")] {
+            let params = json!({"format": "svg", "artboard": 1, "profile": profile});
+            assert_eq!(warns_uncut(&mut s, "document.export", params), warns, "{name}, blurred {blurred}, {profile}");
+        }
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove(id).unwrap();
+    }
+}
+
+#[test]
+fn an_svg_tiny_checks_a_halftone_with_the_masks_its_dots_are_made_from() {
+    use vectorcraft_doc::OpacityMask;
+
+    let (mut s, id) = halftone_beside_a_blur();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    // A masked member's white strokes are only sampled for the dots of its group, never cut out.
+    let mut member = doc.node(id).unwrap().clone();
+    member.id = doc.alloc_id();
+    member.transform(craft_geom::Affine::translate((1080.0, 0.0)), false);
+    let halftone = std::mem::take(&mut member.appearance.effects);
+    let mut mask = Node::clone(&member);
+    mask.id = doc.alloc_id();
+    mask.appearance.items.truncate(1);
+    member.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, false)));
+    let mut group = Node::group(doc.alloc_id(), vec![std::sync::Arc::new(member)]);
+    group.appearance.effects = halftone;
+    let group_id = group.id;
+    doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+    for masked in [true, false] {
+        if !masked {
+            let group = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(group_id).unwrap();
+            std::sync::Arc::make_mut(&mut group.children_mut().unwrap()[0]).extras_mut().mask = None;
+        }
+        for profile in ["svg11", "tiny12"] {
+            let params = json!({"format": "svg", "artboard": 1, "profile": profile});
+            assert_eq!(warns_uncut(&mut s, "document.export", params), !masked, "masked {masked}, {profile}");
+        }
+    }
+}
+
+#[test]
 fn exports_count_white_strokes_in_enabled_masks_and_hidden_symbol_roots() {
     use vectorcraft_doc::{NodeKind, OpacityMask, Symbol};
 
