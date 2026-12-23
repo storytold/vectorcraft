@@ -10,7 +10,9 @@
 //! it touches. A message of another pointer, a pen leaving detection range or the window, or a
 //! mouse message that Windows did not make from a pen or a touch
 //! (<https://learn.microsoft.com/en-us/windows/win32/tablet/system-events-and-mouse-messages>)
-//! clears the source.
+//! clears the source. A pen whose driver has Windows Ink turned off sends no pointer messages:
+//! [`crate::windows_tablet`] reads it through Wintab, and while its context is open nothing here
+//! writes the source.
 //!
 //! The barrel button is the second-button flag of the pointer message ("analogous to a mouse right
 //! button down",
@@ -117,6 +119,9 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
         // SAFETY: `info` is a `POINTER_PEN_INFO` that lives for the call. The call fails for a
         // pointer that is not a pen.
         unsafe { GetPointerPenInfo(id, &mut info) }.ok()?;
+        if !crate::windows_tablet::pen_message() {
+            return None;
+        }
         let eraser = info.penFlags & (PEN_FLAG_INVERTED | PEN_FLAG_ERASER) != 0;
         // A normal update needs no allocation. Bound the history of an unusually delayed update.
         const MAX_HISTORY: u32 = 256;
@@ -140,9 +145,19 @@ pub fn msg_hook(msg: *const std::ffi::c_void) -> bool {
         previous.extend(earlier_readings(&history, count).map(sample));
         Some(sample(&info))
     };
-    // SAFETY: `GetMessageExtraInfo` reads the extra information of the thread's last message.
-    let from_mouse = || is_mouse(unsafe { GetMessageExtraInfo() }.0 as u32);
-    if let Some(sample) = feed_update(msg.message, msg.wParam.0, read_pen, from_mouse) {
+    let from_mouse = || {
+        // SAFETY: `GetMessageExtraInfo` reads the extra information of the thread's last message.
+        let mouse = is_mouse(unsafe { GetMessageExtraInfo() }.0 as u32);
+        if mouse {
+            crate::windows_tablet::mouse_message(msg.message, msg.wParam.0);
+        }
+        mouse
+    };
+    if let Some(sample) = feed_update(msg.message, msg.wParam.0, read_pen, from_mouse)
+        // With Windows Ink off the driver moves the cursor as a mouse does, and these messages say
+        // nothing about the pen that the Wintab context reads.
+        && !crate::windows_tablet::writes()
+    {
         // The barrel goes first: the contact's press reads it with the sample.
         pen.set_barrel(sample.is_some() && (msg.wParam.0 >> 16) & POINTER_MESSAGE_FLAG_SECONDBUTTON != 0);
         for reading in previous {

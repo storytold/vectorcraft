@@ -227,6 +227,10 @@ impl Tool for SymbolismTool {
     fn id(&self) -> &'static str {
         self.id
     }
+    /// With Use Pressure Pen, except the Sprayer, which does not use the pressure.
+    fn reads_pen(&self) -> bool {
+        self.use_pressure && self.id != "symbolSprayer"
+    }
     fn busy(&self) -> bool {
         self.active
     }
@@ -256,7 +260,7 @@ impl Tool for SymbolismTool {
                 let step = if self.id == "symbolSprayer" { (self.diameter * 0.15).max(cx.tol(3.0)) } else { cx.tol(3.0) };
                 // With Use Pressure Pen a change of pressure of at least 0.05 is kept where the pen
                 // stays (the Sprayer does not use the pressure).
-                let pressed = self.use_pressure && self.id != "symbolSprayer";
+                let pressed = self.reads_pen();
                 let thinned = self.points.last().is_some_and(|(l, f)| l.distance(p) < step && !(pressed && (sample.1 - f).abs() >= 0.05));
                 // Each preview carries every point so far: a long drag stops growing and previews less often.
                 if self.points.len() >= MAX_STROKE_SAMPLES || thinned {
@@ -535,6 +539,9 @@ impl Tool for BrushPaintTool {
     fn reads_wheel(&self, cx: &ToolContext) -> bool {
         self.chosen_brush(cx, &BrushLookup::default()).is_some_and(|brush| Self::brush_varies_with(&brush, Variation::StylusWheel))
     }
+    fn reads_pen(&self) -> bool {
+        self.inner.reads_pen()
+    }
     fn busy(&self) -> bool {
         self.inner.busy()
     }
@@ -741,6 +748,18 @@ mod tests {
         assert_eq!(stroke(true, [0.0, 1.0, 1.0]), json!([[5.0, 5.0, 0.0], [5.0, 5.0, 1.0]]));
         assert_eq!(stroke(true, [0.5, 0.52, 0.5]), json!([[5.0, 5.0, 0.5]]));
         assert_eq!(stroke(false, [0.0, 1.0, 1.0]), json!([[5.0, 5.0]]));
+    }
+
+    /// A symbolism tool reads the pen with Use Pressure Pen, and the Sprayer never does.
+    #[test]
+    fn use_pressure_pen_reads_the_pen_except_in_the_sprayer() {
+        for (id, reads) in [("symbolSizer", true), ("symbolSprayer", false)] {
+            let mut t = SymbolismTool::new(id);
+            assert!(!t.reads_pen(), "{id} without Use Pressure Pen");
+            t.set_option("usePressure", &json!(true));
+            assert_eq!(t.reads_pen(), reads, "{id} with Use Pressure Pen");
+        }
+        assert!(BrushPaintTool::default().reads_pen(), "the Paintbrush");
     }
 
     /// The Sprayer sends its six options as `attributes`, and the fill color only while Stain is

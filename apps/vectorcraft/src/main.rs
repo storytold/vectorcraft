@@ -80,6 +80,7 @@ mod windows_display_size;
 mod windows_explorer_icons;
 mod windows_stylus;
 mod windows_symbol_chars;
+mod windows_tablet;
 mod windows_wintab;
 mod xwayland;
 
@@ -1074,6 +1075,8 @@ fn main() -> std::process::ExitCode {
                 let spec = main_window_spec(shell_info, windows, host_services::open_link).placement(Arc::new(Mutex::new(placement))).frame(decision);
                 let mut services = services(winit_window.clone());
                 let (pen, wayland_reader) = start_pen(&winit_window);
+                #[cfg(all(windows, not(target_vendor = "win7")))]
+                windows_tablet::start(&winit_window, ctx);
                 let spec = vectorcraft_ui_egui::stylus::share_pen(spec, &mut services, pen);
                 let folders = settings.lock().get().ui.last_folders.clone();
                 let wake = {

@@ -1,0 +1,660 @@
+//! Windows: a pen whose tablet driver has Windows Ink turned off. Such a driver sends no pointer
+//! messages: it moves the mouse cursor, and the pen's pressure, tilt, rotation, finger wheel and
+//! eraser end come only through its Wintab interface
+//! (<https://developer-support.wacom.com/hc/en-us/articles/12844630619415-Windows-Ink>). The
+//! framework's WinTab reader (`craft::tablet::wintab`) reads them from a system context on the main
+//! window, once per frame, and [`Router`] writes them into the pen source that
+//! [`crate::windows_stylus`] writes with Windows Ink. Only one of the two writes at a time
+//! ([`Route`]).
+//!
+//! - The context opens at the first frame after a mouse message that Windows did not make from a pen
+//!   or a touch, while the app is active and the active tool takes something from a pen
+//!   ([`set_used`]). Until then `Wintab32.dll` is not loaded.
+//! - A pointer message of a pen closes it: Windows Ink is on, and the pointer messages carry the
+//!   readings. While the mouse button is held the reader stays the one it was.
+//! - It closes as well when another app becomes the active one and when the tool stops taking
+//!   anything from a pen. The app coming back starts the choice afresh, since the user can have
+//!   changed the driver's settings.
+//! - Without `Wintab32.dll` no context opens, and the library is not looked for again until the app
+//!   comes back from another one.
+//!
+//! The driver moves the cursor for the pen, so a mouse and a pen send the same messages, and a pen
+//! resting near the tablet keeps reporting while the mouse draws. Whose press it is is decided by
+//! its readings ([`Press`]): a press during which the pen touches the tablet is the pen's, and any
+//! other press draws as a mouse does. The touch can be read a little after the press
+//! ([`TOUCH_WAIT`]), so beside a resting pen a mouse's stroke starts with that pen's readings, its
+//! pressure of 0 included, for as long. A press that brings the app back opens the context itself: it
+//! starts at a pressure of 0 when the press before it was the pen's, and as a mouse's otherwise. As in [`crate::windows_wintab`], a finger wheel at 0 counts
+//! as none until the pen has reported another value since it came near or turned over. These rules
+//! are VectorCraft's own.
+#![cfg_attr(any(not(windows), target_vendor = "win7"), allow(dead_code))]
+
+use std::cell::RefCell;
+use std::time::Duration;
+
+use craft::behavior::PointerSample;
+use craft::ui::runtime::pen::PenSource;
+
+/// `WM_LBUTTONDOWN` and `WM_LBUTTONDBLCLK` (`winuser.h`).
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+/// `MK_LBUTTON` (`winuser.h`): in a mouse message's `wParam`, the left button is down.
+const MK_LBUTTON: usize = 0x0001;
+
+/// For how long from its first frame a press waits for the pen's touch, with the pen's last reading
+/// above the tablet in the source: a frame can come before the tablet's next report. VectorCraft's
+/// own value.
+const TOUCH_WAIT: Duration = Duration::from_millis(50);
+
+/// The tablet driver's Wintab context, as [`Router`] uses it.
+trait Driver {
+    /// Opens the context. False when the driver has no Wintab interface.
+    fn open(&mut self) -> bool;
+    fn close(&mut self);
+    /// The pen's readings since the last call, oldest first; `None` where the pen left.
+    fn poll(&mut self) -> Vec<Option<PointerSample>>;
+}
+
+/// Which of the two readers writes the pen source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Route {
+    /// No pen has shown which since the app became the active one: [`crate::windows_stylus`] writes.
+    #[default]
+    Unknown,
+    /// A pen sent a pointer message: [`crate::windows_stylus`] writes.
+    Ink,
+    /// The Wintab context is open, and its readings are written.
+    Wintab,
+}
+
+/// A press of the left mouse button.
+#[derive(Clone, Copy, Debug, Default)]
+struct Press {
+    /// The pen touched the tablet during it, so it is the pen's.
+    contact: bool,
+    /// When its first frame ran, once it has.
+    since: Option<Duration>,
+    /// The button is up again.
+    released: bool,
+}
+
+#[derive(Debug, Default)]
+struct Router {
+    route: Route,
+    /// The active tool takes something from a pen ([`set_used`]).
+    used: bool,
+    /// A mouse message came that Windows did not make from a pen or a touch.
+    mouse: bool,
+    /// One came since the last frame.
+    moved: bool,
+    /// The driver has no Wintab interface.
+    missing: bool,
+    /// The last reading had the pen touching the tablet.
+    touching: bool,
+    /// The end of the pen (`true` for the eraser end) whose finger wheel has reported a value other
+    /// than 0.
+    wheel: Option<bool>,
+    press: Option<Press>,
+    /// The end of the pen (`true` for the eraser end) that made the last press; `None` where a mouse
+    /// did.
+    last_end: Option<bool>,
+    /// The source holds a reading that stands in for the pen's first one ([`Router::frame`]).
+    assumed: bool,
+}
+
+impl Router {
+    /// A mouse message that Windows did not make from a pen or a touch.
+    fn mouse_message(&mut self, message: u32, wparam: usize) {
+        self.mouse = true;
+        self.moved = true;
+        if matches!(message, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK) {
+            // The pen's touch can be read before its press, or both of two quick taps in one frame.
+            let contact = self.touching || self.press.is_some_and(|press| press.contact);
+            self.press = Some(Press { contact, ..Press::default() });
+        } else if wparam & MK_LBUTTON == 0
+            && let Some(press) = &mut self.press
+        {
+            press.released = true;
+        }
+    }
+
+    /// A pointer message of a pen. Returns whether its readings are to be written, which they are not
+    /// during a press that the Wintab context reads.
+    fn pen_message(&mut self, driver: &mut dyn Driver, pen: &PenSource) -> bool {
+        if self.route == Route::Wintab && self.press.is_some() {
+            return false;
+        }
+        self.stop(driver, pen);
+        self.route = Route::Ink;
+        true
+    }
+
+    /// Closes the context, if it is open, and clears what it wrote.
+    fn stop(&mut self, driver: &mut dyn Driver, pen: &PenSource) {
+        if self.route == Route::Wintab {
+            driver.close();
+            pen.set(None);
+            self.touching = false;
+            self.wheel = None;
+            self.route = Route::Unknown;
+        }
+    }
+
+    /// Before a frame reads its input: opens or closes the context, and writes its readings. `active`
+    /// is whether this app is the active one, and `now` the time on a clock that never goes back.
+    fn frame(&mut self, active: bool, now: Duration, driver: &mut dyn Driver, pen: &PenSource) {
+        if !active || !self.used {
+            self.stop(driver, pen);
+        }
+        if !active {
+            *self = Self { used: self.used, last_end: self.last_end, ..Self::default() };
+            return;
+        }
+        if self.used && self.route == Route::Unknown && self.mouse && !self.missing {
+            if driver.open() {
+                self.route = Route::Wintab;
+                if let (Some(eraser), Some(_)) = (self.last_end, self.press) {
+                    // A tap that brought the app back: the pen's first reading comes after it.
+                    let mut sample = PointerSample::new(0.0);
+                    sample.eraser = eraser;
+                    pen.set(Some(sample));
+                    self.assumed = true;
+                }
+            } else {
+                self.missing = true;
+            }
+        }
+        if self.route == Route::Wintab {
+            self.write(driver.poll(), now, pen);
+        }
+        self.moved = false;
+        self.press = self.press.filter(|press| !press.released);
+    }
+
+    /// Writes the context's readings. A press takes them for [`TOUCH_WAIT`], and from the pen's first
+    /// touch on. One without a touch then leaves the source empty, so it draws at full pressure as a
+    /// mouse does.
+    ///
+    /// Before a touch, a reading above the tablet is written when the cursor moved with it, or when it
+    /// changes what the source says of the pen. The source keeps its readings for the next move, so
+    /// those of a pen at rest would gather there and thin the stroke of a mouse.
+    fn write(&mut self, readings: Vec<Option<PointerSample>>, now: Duration, pen: &PenSource) {
+        if self.assumed && (self.press.is_none() || !readings.is_empty()) {
+            self.assumed = false;
+            if readings.is_empty() {
+                // The press ended without a reading, so no pen made it.
+                self.last_end = None;
+                pen.set(None);
+            }
+        }
+        let mut contact = self.press.is_some_and(|press| press.contact);
+        let waited = self.press.as_mut().is_some_and(|press| now.saturating_sub(*press.since.get_or_insert(now)) >= TOUCH_WAIT);
+        for sample in readings {
+            let sample = self.with_wheel(sample);
+            self.touching = sample.is_some_and(|sample| sample.pressure > 0.0);
+            contact |= self.touching && self.press.is_some();
+            if contact || self.touching || (!waited && (self.moved || !at_rest(sample, pen.current()))) {
+                pen.set(sample);
+            }
+        }
+        if let Some(press) = &mut self.press {
+            press.contact = contact;
+            if waited && !contact {
+                self.last_end = None;
+            } else if let Some(sample) = pen.current().filter(|_| contact) {
+                self.last_end = Some(sample.eraser);
+            }
+        }
+        if waited && !contact {
+            pen.set(None);
+        }
+    }
+
+    /// `sample` without a finger wheel that has reported nothing but 0 since the pen came near or
+    /// turned over.
+    fn with_wheel(&mut self, sample: Option<PointerSample>) -> Option<PointerSample> {
+        self.wheel = self.wheel.filter(|end| sample.is_some_and(|sample| sample.eraser == *end));
+        let mut sample = sample?;
+        if sample.wheel.is_some_and(|wheel| wheel != 0.0) {
+            self.wheel = Some(sample.eraser);
+        }
+        if self.wheel.is_none() {
+            sample.wheel = None;
+        }
+        Some(sample)
+    }
+}
+
+/// Whether both readings are of a pen that stays above the tablet with the same end down.
+fn at_rest(sample: Option<PointerSample>, current: Option<PointerSample>) -> bool {
+    matches!((sample, current), (Some(new), Some(old)) if old.pressure == 0.0 && new.eraser == old.eraser)
+}
+
+/// The router with the driver and the source it works on.
+struct Host {
+    router: Router,
+    driver: Box<dyn Driver>,
+    pen: PenSource,
+}
+
+thread_local! {
+    /// The UI thread's host, once [`start`] has made it.
+    static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` on the thread's host; `None` before [`start`], or while the host is in a driver call.
+fn with_host<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
+    HOST.with(|host| host.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
+/// The app says whether the active tool takes anything from a pen besides its place.
+pub fn set_used(used: bool) {
+    with_host(|host| host.router.used = used);
+}
+
+/// A mouse message that Windows did not make from a pen or a touch, from winit's message hook.
+pub fn mouse_message(message: u32, wparam: usize) {
+    with_host(|host| host.router.mouse_message(message, wparam));
+}
+
+/// A pointer message of a pen, from winit's message hook ([`Router::pen_message`]).
+pub fn pen_message() -> bool {
+    with_host(|host| host.router.pen_message(host.driver.as_mut(), &host.pen)).unwrap_or(true)
+}
+
+/// Whether the Wintab context writes the pen source, so that nothing else may.
+pub fn writes() -> bool {
+    with_host(|host| host.router.route == Route::Wintab).unwrap_or(false)
+}
+
+/// Before each frame reads its input ([`Router::frame`]).
+#[cfg(all(windows, not(target_vendor = "win7")))]
+pub fn frame() {
+    static CLOCK: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    let now = CLOCK.elapsed();
+    with_host(|host| host.router.frame(crate::windows_wintab::is_active(), now, host.driver.as_mut(), &host.pen));
+}
+
+/// Closes the context as the app exits, while the framework's own thread state still exists.
+#[cfg(all(windows, not(target_vendor = "win7")))]
+pub fn stop() {
+    if let Some(mut host) = HOST.with(|host| host.try_borrow_mut().ok()?.take()) {
+        host.router.stop(host.driver.as_mut(), &host.pen);
+    }
+}
+
+/// How soon a frame follows a message of the driver. During a press that is at once, since a pen that
+/// only presses harder moves no cursor. Outside one, a pen at rest above the tablet keeps reporting,
+/// and only a change of its end or its leaving matters.
+fn wake_delay() -> Duration {
+    let resting = with_host(|host| host.router.press.is_none()).unwrap_or(false);
+    Duration::from_millis(if resting { 100 } else { 0 })
+}
+
+/// Reads pens through Wintab for `window` from the next frames on, into [`crate::windows_stylus`]'s
+/// source. `ctx` draws a frame after a message of the driver ([`wake_delay`]).
+#[cfg(all(windows, not(target_vendor = "win7")))]
+pub fn start(window: &crate::host_services::Parent, ctx: &egui::Context) {
+    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    let handle = window.as_ref().and_then(|window| window.window_handle().ok()).map(|handle| handle.as_raw());
+    let Some(RawWindowHandle::Win32(handle)) = handle else { return };
+    let driver = win::Context { hwnd: handle.hwnd.get(), ctx: ctx.clone(), monitor: None };
+    let host = Host { router: Router::default(), driver: Box::new(driver), pen: crate::windows_stylus::start() };
+    HOST.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = Some(host);
+        }
+    });
+}
+
+#[cfg(all(windows, not(target_vendor = "win7")))]
+mod win {
+    use std::cell::RefCell;
+
+    use craft::behavior::PointerSample;
+    use craft::tablet::{windows_ink::Monitor, wintab};
+
+    /// The framework's Wintab context on the window `hwnd`.
+    pub(super) struct Context {
+        pub hwnd: isize,
+        pub ctx: egui::Context,
+        /// The message hooks that pass the driver's notices on to the open context.
+        pub monitor: Option<Monitor>,
+    }
+
+    impl super::Driver for Context {
+        fn open(&mut self) -> bool {
+            let ctx = self.ctx.clone();
+            let wake = move || ctx.request_repaint_after(super::wake_delay());
+            let options = wintab::Options::new(vectorcraft_ui_egui::os_window::name(), Box::new(wake));
+            let opened = Monitor::install().and_then(|monitor| wintab::install(self.hwnd, options).map(|()| monitor));
+            match opened {
+                Ok(monitor) => {
+                    self.monitor = Some(monitor);
+                    true
+                }
+                Err(error) => {
+                    log::debug!("Pens are not read through Wintab: {error}");
+                    false
+                }
+            }
+        }
+
+        fn close(&mut self) {
+            wintab::uninstall();
+            self.monitor = None;
+        }
+
+        fn poll(&mut self) -> Vec<Option<PointerSample>> {
+            let readings = RefCell::new(Vec::new());
+            wintab::poll(true, &|sample| readings.borrow_mut().push(sample.map(vectorcraft_ui_egui::stylus::reading)));
+            readings.into_inner()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONUP: u32 = 0x0202;
+
+    /// A driver whose queue the test fills.
+    #[derive(Default)]
+    struct Tablet {
+        /// It has no `Wintab32.dll`.
+        missing: bool,
+        queue: Vec<Option<PointerSample>>,
+        open: bool,
+        /// How often the app asked for the context.
+        asked: usize,
+    }
+
+    impl Driver for Tablet {
+        fn open(&mut self) -> bool {
+            self.asked += 1;
+            self.open = !self.missing;
+            self.open
+        }
+        fn close(&mut self) {
+            assert!(self.open, "a closed context is not closed again");
+            self.open = false;
+            self.queue.clear();
+        }
+        fn poll(&mut self) -> Vec<Option<PointerSample>> {
+            assert!(self.open, "only an open context is read");
+            std::mem::take(&mut self.queue)
+        }
+    }
+
+    /// The app with a tool that takes the pen, and a tablet.
+    struct Rig {
+        router: Router,
+        tablet: Tablet,
+        pen: PenSource,
+        now: Duration,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let router = Router { used: true, ..Router::default() };
+            Self { router, tablet: Tablet::default(), pen: PenSource::default(), now: Duration::ZERO }
+        }
+
+        /// Lets a press's wait for the pen's touch run out.
+        fn wait(&mut self) {
+            self.now += TOUCH_WAIT;
+        }
+
+        /// One whose context a mouse message has opened.
+        fn reading() -> Self {
+            let mut rig = Self::new();
+            rig.moved(false);
+            rig.frame(&[]);
+            assert!(rig.tablet.open);
+            rig
+        }
+
+        fn moved(&mut self, held: bool) {
+            self.router.mouse_message(WM_MOUSEMOVE, usize::from(held));
+        }
+
+        fn down(&mut self) {
+            self.router.mouse_message(WM_LBUTTONDOWN, MK_LBUTTON);
+        }
+
+        fn up(&mut self) {
+            self.router.mouse_message(WM_LBUTTONUP, 0);
+        }
+
+        /// A frame before which the driver queued pen readings at `pressures`; returns the pressure the
+        /// source then holds, or `None` where a press draws as a mouse does.
+        fn frame(&mut self, pressures: &[f32]) -> Option<f32> {
+            self.tablet.queue.extend(pressures.iter().map(|p| Some(PointerSample::new(*p))));
+            self.frame_as(true)
+        }
+
+        fn frame_as(&mut self, active: bool) -> Option<f32> {
+            self.router.frame(active, self.now, &mut self.tablet, &self.pen);
+            self.pen.current().map(|sample| sample.pressure)
+        }
+
+        fn pen_message(&mut self) -> bool {
+            self.router.pen_message(&mut self.tablet, &self.pen)
+        }
+    }
+
+    #[test]
+    fn the_context_opens_for_a_tool_that_takes_the_pen_after_a_mouse_message() {
+        let mut rig = Rig::new();
+        rig.frame(&[]);
+        assert_eq!(rig.tablet.asked, 0, "nothing has moved the cursor");
+        rig.moved(false);
+        rig.router.used = false;
+        rig.frame(&[]);
+        assert_eq!(rig.tablet.asked, 0, "the tool takes nothing from a pen");
+        rig.router.used = true;
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "the pen hovers");
+        rig.frame(&[]);
+        assert_eq!(rig.tablet.asked, 1, "opened once");
+        rig.router.used = false;
+        assert_eq!(rig.frame(&[]), None, "the source is cleared with the context");
+        assert!(!rig.tablet.open, "another tool closes it");
+    }
+
+    #[test]
+    fn a_pens_pointer_message_closes_the_context_for_good() {
+        let mut rig = Rig::reading();
+        rig.frame(&[0.0]);
+        assert!(rig.pen_message(), "the pointer message's reading is written");
+        assert!(!rig.tablet.open && rig.pen.current().is_none(), "and the context's is gone");
+        rig.moved(false);
+        rig.frame(&[]);
+        assert_eq!(rig.tablet.asked, 1, "a mouse message does not open it again");
+        assert_eq!(rig.frame_as(false), None);
+        rig.moved(false);
+        rig.frame(&[]);
+        assert_eq!(rig.tablet.asked, 2, "the app coming back starts afresh");
+    }
+
+    #[test]
+    fn a_press_keeps_its_reader() {
+        let mut rig = Rig::reading();
+        rig.down();
+        assert_eq!(rig.frame(&[0.4]), Some(0.4));
+        assert!(!rig.pen_message(), "a pointer message during the stroke is not written");
+        assert_eq!(rig.frame(&[0.6]), Some(0.6), "the context still reads the stroke");
+        rig.up();
+        rig.frame(&[0.0]);
+        assert!(rig.pen_message() && !rig.tablet.open, "after the release it does");
+    }
+
+    #[test]
+    fn a_stroke_keeps_the_pens_pressure_between_packets() {
+        let mut rig = Rig::reading();
+        assert_eq!(rig.frame(&[0.0, 0.3]), Some(0.3), "the touch is read before the press");
+        rig.down();
+        assert_eq!(rig.frame(&[]), Some(0.3), "the press takes it");
+        rig.moved(true);
+        assert_eq!(rig.frame(&[]), Some(0.3), "a move without a packet keeps it");
+        assert_eq!(rig.frame(&[0.5, 0.7]), Some(0.7));
+        rig.up();
+        assert_eq!(rig.frame(&[]), Some(0.7), "the button is up before the lift is read");
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "the lift");
+        assert_eq!(rig.frame(&[]), Some(0.0), "the pen still hovers");
+    }
+
+    #[test]
+    fn a_resting_pens_readings_do_not_gather_in_the_source() {
+        let mut rig = Rig::reading();
+        rig.moved(false);
+        rig.frame(&[0.0]);
+        let mut tilted = PointerSample::new(0.0);
+        tilted.tilt = [0.5, 0.0];
+        rig.tablet.queue.push(Some(tilted));
+        rig.frame(&[]);
+        assert_eq!(rig.pen.current().map(|sample| sample.tilt), Some([0.0, 0.0]), "no move came with it");
+        rig.tablet.queue.push(Some(tilted));
+        rig.moved(false);
+        rig.frame(&[]);
+        assert_eq!(rig.pen.current().map(|sample| sample.tilt), Some([0.5, 0.0]), "the pen moved");
+        rig.down();
+        rig.frame(&[]);
+        tilted.tilt = [0.0, 0.5];
+        rig.tablet.queue.push(Some(tilted));
+        rig.frame(&[]);
+        assert_eq!(rig.pen.current().map(|sample| sample.tilt), Some([0.5, 0.0]), "nor while a press is held still");
+    }
+
+    #[test]
+    fn a_touch_read_after_its_press_makes_the_press_the_pens() {
+        let mut rig = Rig::reading();
+        rig.frame(&[0.0]);
+        rig.down();
+        assert_eq!(rig.frame(&[]), Some(0.0), "the press starts light, not at full pressure");
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "and waits for the touch");
+        assert_eq!(rig.frame(&[0.2]), Some(0.2));
+        assert_eq!(rig.frame(&[]), Some(0.2));
+    }
+
+    #[test]
+    fn a_mouse_draws_at_full_pressure_beside_a_hovering_pen() {
+        let mut rig = Rig::reading();
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "the pen rests above the tablet");
+        rig.down();
+        assert_eq!(rig.frame(&[]), Some(0.0), "the press may be the pen's");
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None, "no touch came");
+        assert_eq!(rig.frame(&[0.0, 0.0]), None, "the resting pen does not thin the rest of the stroke");
+        rig.up();
+        assert_eq!(rig.frame(&[0.0]), None, "to the release");
+        assert_eq!(rig.frame(&[0.0]), Some(0.0), "after it the pen hovers again");
+    }
+
+    #[test]
+    fn a_mouse_press_after_a_pens_stroke_is_not_the_pens() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.frame(&[0.5]);
+        rig.up();
+        rig.frame(&[0.0]);
+        rig.down();
+        assert_eq!(rig.frame(&[]), Some(0.0), "the pen may still touch");
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None);
+    }
+
+    #[test]
+    fn a_tap_that_brings_the_app_back_starts_light_after_a_pens_press() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.frame(&[0.5]);
+        rig.up();
+        rig.frame(&[0.0]);
+        rig.frame_as(false);
+        rig.down();
+        assert_eq!(rig.frame(&[]), Some(0.0), "the context opens with the press");
+        rig.wait();
+        assert_eq!(rig.frame(&[]), None, "it was the mouse");
+        rig.up();
+        rig.frame(&[]);
+        rig.frame_as(false);
+        rig.down();
+        assert_eq!(rig.frame(&[]), None, "after a mouse's press it starts as a mouse's");
+    }
+
+    #[test]
+    fn a_tap_that_brings_the_app_back_keeps_the_pens_end_until_it_is_over() {
+        let mut rig = Rig::reading();
+        let mut eraser = PointerSample::new(0.5);
+        eraser.eraser = true;
+        rig.down();
+        rig.tablet.queue.push(Some(eraser));
+        rig.frame(&[]);
+        rig.up();
+        rig.frame_as(false);
+        rig.down();
+        rig.up();
+        rig.frame(&[]);
+        assert!(rig.pen.current().is_some_and(|sample| sample.eraser), "the eraser end made the press before");
+        assert_eq!(rig.frame(&[]), None, "a short click without a reading leaves none behind");
+    }
+
+    #[test]
+    fn a_wheel_at_zero_is_none_until_it_has_moved() {
+        let mut rig = Rig::reading();
+        let mut read = |wheel: f32, eraser: bool| {
+            let mut sample = PointerSample::new(0.5);
+            (sample.wheel, sample.eraser) = (Some(wheel), eraser);
+            rig.tablet.queue.push(Some(sample));
+            rig.frame(&[]);
+            rig.pen.current().and_then(|sample| sample.wheel)
+        };
+        assert_eq!(read(0.0, false), None, "nothing says the wheel was used");
+        assert_eq!(read(0.4, false), Some(0.4));
+        assert_eq!(read(0.0, false), Some(0.0), "turned back to its end");
+        assert_eq!(read(0.0, true), None, "the pen turned over");
+    }
+
+    #[test]
+    fn the_eraser_end_and_a_pen_that_left_come_through() {
+        let mut rig = Rig::reading();
+        let mut eraser = PointerSample::new(0.0);
+        eraser.eraser = true;
+        rig.tablet.queue.push(Some(eraser));
+        rig.frame(&[]);
+        assert!(rig.pen.current().is_some_and(|sample| sample.eraser), "the pen turned over");
+        rig.frame(&[0.0]);
+        assert!(rig.pen.current().is_some_and(|sample| !sample.eraser), "and back");
+        rig.tablet.queue.push(None);
+        assert_eq!(rig.frame(&[]), None, "it left the tablet");
+    }
+
+    #[test]
+    fn a_missing_driver_is_looked_for_once_until_the_app_comes_back() {
+        let mut rig = Rig::new();
+        rig.tablet.missing = true;
+        for _ in 0..3 {
+            rig.moved(false);
+            assert_eq!(rig.frame(&[]), None);
+        }
+        assert_eq!(rig.tablet.asked, 1);
+        assert_eq!(rig.router.route, Route::Unknown, "pointer messages are still written");
+        rig.frame_as(false);
+        rig.moved(false);
+        rig.frame(&[]);
+        assert_eq!(rig.tablet.asked, 2);
+    }
+
+    #[test]
+    fn another_app_closes_the_context_and_ends_the_press() {
+        let mut rig = Rig::reading();
+        rig.down();
+        rig.frame(&[0.5]);
+        assert_eq!(rig.frame_as(false), None);
+        assert!(!rig.tablet.open && rig.router.press.is_none() && rig.router.used);
+        rig.frame(&[]);
+        assert!(!rig.tablet.open, "it waits for a mouse message");
+    }
+}
