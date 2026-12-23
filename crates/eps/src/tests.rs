@@ -1072,6 +1072,126 @@ fn spot_inks_named_like_process_inks_are_not_device_n_colorants() {
     }
 }
 
+const AZURE: Color = Color::Rgb { r: 0.2, g: 0.6, b: 0.9 };
+const ROSE: Color = Color::Rgb { r: 0.9, g: 0.3, b: 0.4 };
+
+fn spot_swatch(name: &str, color: Color) -> Swatch {
+    Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true }
+}
+
+/// A document with spot swatch `name` of `color`, a rectangle filled with `tint` of it, and one
+/// filled with the same color without a link to the swatch.
+fn spot_and_plain_doc(name: &str, color: Color, tint: f32) -> Document {
+    let mut d = doc_with(|d| {
+        let mut rect = |y: f64, fill: Paint| path(d, shapes::rectangle(Rect::new(20.0, y, 180.0, y + 40.0)), fill, Paint::None, 0.0);
+        let plain = color.tinted(tint);
+        vec![rect(20.0, Paint::Solid { color: plain, swatch: Some(name.into()), tint }), rect(100.0, Paint::solid(plain))]
+    });
+    d.swatches.retain(|s| s.name != name);
+    d.swatches.push(spot_swatch(name, color));
+    d
+}
+
+/// Whether `color` is RGB `want`, to within rounding.
+fn is_rgb(color: Color, want: [f32; 3]) -> bool {
+    matches!(color, Color::Rgb { r, g, b } if [r, g, b].iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3))
+}
+
+#[test]
+fn a_spot_ink_defined_in_rgb_has_the_color_of_a_plain_fill_in_an_rgb_document() {
+    for level in [Level::Two, Level::Three] {
+        for tint in [1.0, 0.4] {
+            let d = spot_and_plain_doc("Azure Ink", AZURE, tint);
+            let out = export(&d, &EpsOptions { level, ..opts(&d) }, None, None).unwrap();
+            let ps = text(&out);
+            assert!(ps.contains("/VCsp0 [/Separation (Azure Ink) cvn /DeviceRGB {"), "{ps}");
+            assert_eq!(dsc(&ps, "DocumentCustomColors").as_deref(), Some("(Azure Ink)"), "still an ink of its own");
+            let colors = fill_colors(&import(&out.bytes).unwrap().document);
+            let [spot, plain] = colors[..] else { panic!("two fills: {colors:?}") };
+            let Color::Rgb { r, g, b } = plain else { panic!("the plain fill is RGB: {plain:?}") };
+            assert!(is_rgb(spot, [r, g, b]), "{level:?} at {tint}: {spot:?}, plain {plain:?}");
+        }
+    }
+    // Plain Lab fills are written in RGB here, so a Lab ink has their color too.
+    let d = spot_and_plain_doc("Lab Ink", Color::Lab { l: 55.0, a: 30.0, b: -20.0 }, 1.0);
+    let colors = fill_colors(&import(&export(&d, &opts(&d), None, None).unwrap().bytes).unwrap().document);
+    let [spot, Color::Rgb { r, g, b }] = colors[..] else { panic!("two fills, the plain one RGB: {colors:?}") };
+    assert!(is_rgb(spot, [r, g, b]), "{colors:?}");
+}
+
+#[test]
+fn a_spot_ink_whose_plain_fill_is_not_rgb_keeps_its_cmyk_alternate() {
+    let cmyk = |d: &Document, o: EpsOptions, why: &str| {
+        let ps = text(&export(d, &o, None, None).unwrap());
+        assert!(ps.contains(") cvn /DeviceCMYK {dup ") && !ps.contains(") cvn /DeviceRGB"), "{why}: {ps}");
+    };
+    let azure = spot_and_plain_doc("Azure Ink", AZURE, 1.0);
+    cmyk(&azure, EpsOptions { cmyk: true, ..opts(&azure) }, "RGB colors written as CMYK");
+    let mut d = azure;
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    cmyk(&d, opts(&d), "a CMYK document");
+    let d = spot_and_plain_doc("Cyan", AZURE, 1.0);
+    cmyk(&d, opts(&d), "an ink that prints on a process plate");
+    let d = spot_and_plain_doc("Gold Ink", GOLD, 1.0);
+    cmyk(&d, opts(&d), "an ink defined in CMYK");
+    let mut d = spot_and_plain_doc("Lab Ink", Color::Lab { l: 55.0, a: 30.0, b: -20.0 }, 1.0);
+    d.spot_use_lab = false;
+    cmyk(&d, opts(&d), "a Lab ink that uses its CMYK values");
+}
+
+#[test]
+fn a_device_n_space_has_an_rgb_alternate_only_when_every_ink_has_one() {
+    let doc = |stops: Vec<GradientStop>| {
+        let mut d = spot_gradient_doc(stops);
+        d.swatches.extend([spot_swatch("Azure Ink", AZURE), spot_swatch("Rose Ink", ROSE)]);
+        d
+    };
+    let azure = || spot_stop(0.0, "Azure Ink", AZURE, 1.0);
+    let d = doc(vec![azure(), spot_stop(1.0, "Rose Ink", ROSE, 1.0)]);
+    let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+    assert!(ps.contains("/VCdn0 [/DeviceN [(Azure Ink) cvn (Rose Ink) cvn ] /DeviceRGB {2 array astore"), "{ps}");
+    assert!(checked_page(&ps).contains("/C0 [1 0] /C1 [0 1]"), "{ps}");
+    // Read back as bands: each ink's own color at its end, and halfway the light that half of one
+    // ink and half of the other leave.
+    let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
+    let colors = fill_colors(&import(&out.bytes).unwrap().document);
+    assert!(colors.iter().any(|c| is_rgb(*c, [0.2, 0.6, 0.9])) && colors.iter().any(|c| is_rgb(*c, [0.9, 0.3, 0.4])), "{colors:?}");
+    let half = [0.6 * 0.95, 0.8 * 0.65, 0.95 * 0.7];
+    let near = |c: &Color| matches!(*c, Color::Rgb { r, g, b } if [r, g, b].iter().zip(half).all(|(a, b)| (a - b).abs() < 1e-2));
+    assert!(colors.iter().any(near), "{colors:?}");
+
+    // With a process ink, or a spot ink defined in CMYK, the inks share a CMYK alternate.
+    for (last, colorants) in [
+        (GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.6, 0.0)), "/Yellow (Azure Ink) cvn "),
+        (spot_stop(1.0, "Gold Ink", GOLD, 1.0), "(Azure Ink) cvn (Gold Ink) cvn "),
+    ] {
+        let d = doc(vec![azure(), last]);
+        let ps = text(&export(&d, &opts(&d), None, None).unwrap());
+        assert!(ps.contains(&format!("/VCdn0 [/DeviceN [{colorants}] /DeviceCMYK {{2 array astore")), "{ps}");
+        checked_page(&ps);
+    }
+}
+
+#[test]
+fn an_image_colorized_with_a_spot_ink_defined_in_rgb_has_the_color_of_a_plain_one() {
+    let image = |paint: Paint, level: Level| {
+        let mut d = colorized_doc(vec![0, 255, 128], Some(paint));
+        d.swatches.push(spot_swatch("Azure Ink", AZURE));
+        let out = export(&d, &EpsOptions { level, ..opts(&d) }, None, None).unwrap();
+        let [pixels] = <[Vec<u8>; 1]>::try_from(imported_images(&out.bytes)).unwrap();
+        pixels
+    };
+    for level in [Level::Two, Level::Three] {
+        let spot = image(Paint::Solid { color: AZURE, swatch: Some("Azure Ink".into()), tint: 1.0 }, level);
+        let plain = image(Paint::solid(AZURE), level);
+        assert_eq!(spot.len(), plain.len());
+        // A clear pixel's color shows nowhere.
+        for (s, p) in spot.chunks(4).zip(plain.chunks(4)).filter(|(s, p)| s[3] > 0 || p[3] > 0) {
+            assert!(s.iter().zip(p).all(|(a, b)| a.abs_diff(*b) <= 2), "{level:?}: {spot:?}, plain {plain:?}");
+        }
+    }
+}
+
 #[test]
 fn a_device_n_space_has_at_most_32_colorants() {
     for (inks, device_n) in [(32, true), (33, false)] {

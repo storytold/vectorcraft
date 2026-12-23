@@ -17718,7 +17718,10 @@ is accepted); spot colours are Separation colour spaces, and overprinting fills 
 `overprints: "discard"`. With `discardWhiteOverprint` (`document.setup`, on by default) paper white ones knock out
 instead; a white linked to a spot swatch that has a color, at a tint above 0%, still overprints. RGB documents are
 written in CMYK unless
-`cmykPostScript: false`. A freeform gradient is
+`cmykPostScript: false`. An RGB document written in RGB gives a spot color defined in RGB, or in Lab with `useLab`
+(`swatch.spotOptions`), an RGB alternate space, so its art has the color of a plain fill (a tint of a Lab color is mixed
+in RGB); a gradient that mixes it with a process ink or another kind of spot color, and a spot color named Cyan,
+Magenta, Yellow or Black, use a CMYK alternate. A freeform gradient is
 written as an image, in CMYK when every point is CMYK or when every point is Gray in a file written in CMYK. When the file would hold an
 image that can't be decoded, the image is left out, and `warnings` carries "an image couldn't be decoded and is missing
 from the picture" once for all such images.
