@@ -482,11 +482,11 @@ impl Interp<'_> {
                         self.group_glyphs(start, &name);
                     }
                     None => {
-                        let ch = named_char(0, &name).unwrap_or('\u{2022}');
+                        let ch = (&*name != ".notdef").then(|| named_char(0, &name).unwrap_or('\u{2022}'));
                         // In a CIDFont only named, the character is set as it is, not read through
                         // the CMap.
                         if let Some(mut named) = self.named_cid_font()? {
-                            named.codes.push(0, Some(ch).filter(|c| !c.is_control()));
+                            named.codes.push(0, ch.filter(|c| !c.is_control()));
                             self.show_named_cid(&named, &Spacing::Plain, Draw::Fill)?;
                         } else {
                             self.show_glyph(&name, ch)?;
@@ -904,12 +904,13 @@ impl Interp<'_> {
 
     /// `glyphshow` of glyph `name`, which says character `ch`, in a font that isn't a Type 3 font:
     /// the glyph of that name in the font program the file carries, else `ch` as it is.
-    fn show_glyph(&mut self, name: &str, ch: char) -> Res {
+    fn show_glyph(&mut self, name: &str, ch: Option<char>) -> Res {
+        self.spend(16)?;
         let carried = match self.g.font.clone() {
             Some(font) => self.embedded(&font)?.map(|data| (font, data)),
             None => None,
         };
-        let Some((font, data)) = carried else { return self.show_chars(None, vec![Some(ch)], &[0], &Spacing::Plain) };
+        let Some((font, data)) = carried else { return self.show_chars(None, vec![ch], &[0], &Spacing::Plain) };
         let said = named_char(0, name);
         let gid = {
             let f = font.borrow();

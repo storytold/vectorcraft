@@ -257,7 +257,7 @@ fn glyphshow_sets_the_character_its_name_says() {
         shown
     };
     let set = "findfont 12 scalefont setfont 10 60 moveto";
-    assert_eq!(shown(&format!("/SourceSans3-Regular {set} /Agrave glyphshow /A glyphshow /hyphen glyphshow")), ["À", "A", "-"]);
+    assert_eq!(shown(&format!("/SourceSans3-Regular {set} /Agrave glyphshow /A glyphshow /.notdef glyphshow /hyphen glyphshow")), ["À", "A", "-"]);
     let (h, _) = super::tests_composite::glyph('H');
     let carried = super::tests_type42::font(&[h]);
     assert_eq!(shown(&format!("{carried} /Plain42 {set} /g1 glyphshow")), ["H"]);
