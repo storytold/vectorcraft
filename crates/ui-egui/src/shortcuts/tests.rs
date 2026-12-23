@@ -1667,6 +1667,198 @@ fn selected_vertical_area_and_path_type_use_vertical_spacing_chords() {
     }
 }
 
+#[test]
+fn optional_grid_nudge_uses_the_moving_axis_and_transform_reference() {
+    let mut app = new_app();
+    let id = app.session.execute("shape.rectangle", &json!({"x": 12, "y": 23, "width": 12, "height": 10})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.run("prefs.set", json!({"values": {"gridlineEvery": 50, "gridSubdivisions": 5}})).unwrap();
+    app.run("view.snapToGrid", json!({})).unwrap();
+    app.ui.transform_panel.reference_point = 2;
+    let bounds = |app: &VectorcraftApp| app.session.active().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap();
+    let ctx = ready(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
+    assert_eq!(bounds(&app).x1, 25.0, "off by default");
+    app.run("prefs.set", json!({"key": "snapKeyboardNudgesToGrid", "value": true})).unwrap();
+    for (key, expected) in [(Key::ArrowRight, 30.0), (Key::ArrowRight, 40.0), (Key::ArrowLeft, 30.0)] {
+        key_frame(&mut app, &ctx, tap(key, Modifiers::NONE));
+        assert_eq!((bounds(&app).x1, bounds(&app).y0), (expected, 23.0));
+    }
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::SHIFT));
+    assert_eq!(bounds(&app).x1, 40.0, "Shift keeps the keyboard increment");
+    app.run("prefs.set", json!({"key": "allowSnapping", "value": false})).unwrap();
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
+    assert_eq!(bounds(&app).x1, 41.0, "Allow Snapping also gates the keyboard preference");
+}
+
+#[test]
+fn optional_grid_nudge_moves_a_direct_selected_anchor_without_its_neighbors() {
+    let mut app = new_app();
+    let id = app.session.execute("path.create", &json!({"d": "M13 23 L27 35 L41 28"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.session.execute("select.anchors", &json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    app.run("prefs.set", json!({"values": {"gridlineEvery": 50, "gridSubdivisions": 5, "snapKeyboardNudgesToGrid": true}})).unwrap();
+    app.run("view.snapToGrid", json!({})).unwrap();
+    let ctx = ready(&mut app);
+    let anchors = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+            panic!("path expected");
+        };
+        path.subpaths[0].anchors.iter().map(|anchor| (anchor.p.x, anchor.p.y)).collect::<Vec<_>>()
+    };
+    key_frame(&mut app, &ctx, tap(Key::ArrowLeft, Modifiers::NONE));
+    assert_eq!(anchors(&app), [(10.0, 23.0), (27.0, 35.0), (41.0, 28.0)]);
+    key_frame(&mut app, &ctx, tap(Key::ArrowDown, Modifiers::NONE));
+    assert_eq!(anchors(&app)[0], (10.0, 30.0));
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(anchors(&app)[0], (10.0, 23.0));
+}
+
+#[test]
+fn optional_grid_nudge_steps_past_large_aligned_coordinates() {
+    let mut app = new_app();
+    let id = app.session.execute("path.create", &json!({"d": "M263877.686 23 L263878 35"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("directSelection");
+    app.session.execute("select.anchors", &json!({"id": id, "anchors": [[0, 0]], "mode": "set"})).unwrap();
+    app.run("prefs.set", json!({"values": {"gridlineEvery": 1, "gridSubdivisions": 1000, "snapKeyboardNudgesToGrid": true}})).unwrap();
+    app.run("view.snapToGrid", json!({})).unwrap();
+    let ctx = ready(&mut app);
+    let anchor_x = |app: &VectorcraftApp| {
+        let vectorcraft_doc::NodeKind::Path { path, .. } = &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind else {
+            panic!("path expected");
+        };
+        path.subpaths[0].anchors[0].p.x
+    };
+    for (key, expected) in [(Key::ArrowRight, 263877.687), (Key::ArrowLeft, 263877.686)] {
+        key_frame(&mut app, &ctx, tap(key, Modifiers::NONE));
+        assert!((anchor_x(&app) - expected).abs() < 1e-9);
+    }
+}
+
+/// An app with the grid at `every` points in `subdivisions` and both grid snapping options on.
+fn grid_nudge_app(every: f64, subdivisions: u32) -> VectorcraftApp {
+    let mut app = new_app();
+    let values = json!({"gridlineEvery": every, "gridSubdivisions": subdivisions, "snapKeyboardNudgesToGrid": true});
+    app.run("prefs.set", json!({ "values": values })).unwrap();
+    app.run("view.snapToGrid", json!({})).unwrap();
+    app.ui.transform_panel.reference_point = 0;
+    app
+}
+
+/// A closed 10-point square path with its top-left corner at (10, 10) and no stroke.
+fn unstroked_square(app: &mut VectorcraftApp) -> u64 {
+    let id = app.session.execute("path.create", &json!({"d": "M10 10 L20 10 L20 20 L10 20 Z"})).unwrap()["id"].as_u64().unwrap();
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    id
+}
+
+fn sides(app: &VectorcraftApp, id: u64) -> (f64, f64) {
+    let bounds = app.session.active().unwrap().doc.node(NodeId(id)).unwrap().geometric_bounds().unwrap();
+    (bounds.x0, bounds.x1)
+}
+
+#[test]
+fn optional_grid_nudge_moves_pixel_aligned_art_on_a_grid_finer_than_a_pixel() {
+    let mut app = grid_nudge_app(1.0, 10);
+    let id = unstroked_square(&mut app);
+    app.session.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    app.select_tool("selection");
+    let ctx = ready(&mut app);
+    for (key, expected) in [(Key::ArrowRight, (11.0, 21.0)), (Key::ArrowRight, (12.0, 22.0)), (Key::ArrowLeft, (11.0, 21.0))] {
+        key_frame(&mut app, &ctx, tap(key, Modifiers::NONE));
+        assert_eq!(sides(&app, id), expected);
+    }
+}
+
+#[test]
+fn optional_grid_nudge_takes_pixel_aligned_art_in_a_group_along() {
+    let mut app = grid_nudge_app(1.0, 10);
+    let id = unstroked_square(&mut app);
+    app.session.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    // The plain path in the group could move by any step.
+    let plain = app.session.execute("path.create", &json!({"d": "M10 40 L20 47"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id, plain]})).unwrap();
+    app.run("object.group", json!({})).unwrap();
+    let ctx = ready(&mut app);
+    // Half a point is enough to the left, where a tie goes to the pixel below, and not to the right.
+    for (key, aligned, other) in [(Key::ArrowLeft, 9.0, 9.5), (Key::ArrowRight, 10.0, 10.1)] {
+        key_frame(&mut app, &ctx, tap(key, Modifiers::NONE));
+        assert_eq!(sides(&app, id).0, aligned);
+        assert!((sides(&app, plain).0 - other).abs() < 1e-9, "{:?}", sides(&app, plain));
+    }
+}
+
+#[test]
+fn optional_grid_nudge_takes_pixel_aligned_art_of_a_linked_mask_along() {
+    let mut app = grid_nudge_app(1.0, 10);
+    let masked = app.session.execute("path.create", &json!({"d": "M10 10 L20 17"})).unwrap()["id"].as_u64().unwrap();
+    let mask = unstroked_square(&mut app);
+    app.session.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [masked, mask]})).unwrap();
+    app.session.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    app.session.execute("select.set", &json!({"ids": [masked]})).unwrap();
+    let mask_left = |app: &VectorcraftApp| {
+        let doc = &app.session.active().unwrap().doc;
+        doc.node(NodeId(masked)).unwrap().extras().mask.as_ref().unwrap().art.geometric_bounds().unwrap().x0
+    };
+    assert_eq!(mask_left(&app), 10.0);
+    let ctx = ready(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
+    assert_eq!(mask_left(&app), 11.0, "the mask leaves with the path it masks");
+    assert!((sides(&app, masked).0 - 10.6).abs() < 1e-9, "{:?}", sides(&app, masked));
+}
+
+#[test]
+fn optional_grid_nudge_moves_pixel_aligned_anchors_on_a_grid_finer_than_a_pixel() {
+    let mut app = grid_nudge_app(1.0, 10);
+    let id = unstroked_square(&mut app);
+    app.session.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    app.select_tool("directSelection");
+    app.session.execute("select.anchors", &json!({"id": id, "anchors": [[0, 1], [0, 2]], "mode": "set"})).unwrap();
+    let ctx = ready(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
+    assert_eq!(sides(&app, id), (10.0, 21.0), "the right side moves and the left one stays");
+}
+
+#[test]
+fn optional_grid_nudge_passes_a_gridline_that_pixel_alignment_cannot_reach() {
+    let mut app = grid_nudge_app(72.0, 8);
+    // Gridlines are 9 points apart and the center is at 35.5: half a point does not move the path to the one at 36.
+    let id = app.session.execute("path.create", &json!({"d": "M30 10 L41 10 L41 20 L30 20 Z"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    app.session.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    app.ui.transform_panel.reference_point = 4;
+    let ctx = ready(&mut app);
+    for expected in [(39.0, 50.0), (48.0, 59.0)] {
+        key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
+        assert_eq!(sides(&app, id), expected);
+    }
+}
+
+#[test]
+fn optional_grid_nudge_keeps_the_fine_grid_for_art_that_pixel_alignment_does_not_hold() {
+    let mut app = grid_nudge_app(1.0, 10);
+    // Without a horizontal or vertical segment, a pixel-aligned path has nothing to snap.
+    let id = app.session.execute("path.create", &json!({"d": "M10 10 L20 17"})).unwrap()["id"].as_u64().unwrap();
+    app.select_tool("selection");
+    app.session.execute("select.set", &json!({"ids": [id]})).unwrap();
+    app.session.execute("object.setPixelAligned", &json!({"on": true})).unwrap();
+    let ctx = ready(&mut app);
+    key_frame(&mut app, &ctx, tap(Key::ArrowRight, Modifiers::NONE));
+    let moved = sides(&app, id);
+    assert!((moved.0 - 10.1).abs() < 1e-9, "moves to the next gridline: {moved:?}");
+    for bad in [json!(null), json!([1]), json!("1")] {
+        assert!(app.session.execute("object.nudge", &json!({"dx": 1, "gridDelta": bad})).is_err(), "{bad} is no displacement");
+        assert_eq!(sides(&app, id), moved);
+    }
+}
+
 /// #5258: Ctrl/Cmd+arrow nudges the selection by a tenth of the keyboard increment, and Shift+Ctrl/Cmd+arrow by one
 /// increment, one undo step each.
 #[test]

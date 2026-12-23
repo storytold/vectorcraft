@@ -1,0 +1,1 @@
+SVG export writes an image that the file draws more than once (copies of a placed image, the tiles and placements of a pattern, symbol and opacity-mask art, repeated emoji, shapes with the same gradient pixels) once in the `<defs>` and draws it with `<use>`. An image drawn once is written where it is drawn (#13931, `crates/svg/tests/it/shared_images.rs`).

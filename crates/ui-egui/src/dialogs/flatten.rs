@@ -669,6 +669,7 @@ mod tests {
             save_mode: None,
             suggested_from: None,
             flattener: Some(FlattenOptions { line_art_ppi: 611.0, ..FlattenOptions::default() }),
+            tagged: false,
             selection: false,
             export_as_scope: None,
         };

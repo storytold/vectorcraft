@@ -966,6 +966,12 @@ impl<'a> Reader<'a> {
         {
             n.extras_mut().symbol_overrides = list.into_iter().filter(|s| !s.is_empty()).collect();
         }
+        if let Some(kind) = o.nums(crate::ai_editing::OPAQUE_INK_KEY).first().copied().filter(|v| *v == 1.0 || *v == 2.0)
+            && let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.extras().colorize.is_some())
+        {
+            n.extras_mut().colorize_opaque = true;
+            n.extras_mut().colorize_clear_on_screen = kind == 2.0;
+        }
         self.constraint_art(o);
         self.asset_art(o);
         self.placed_page(o);
@@ -1001,8 +1007,17 @@ impl<'a> Reader<'a> {
                 {
                     Arc::make_mut(&mut value.art).extras_mut().compact_unlinked_mask = true;
                 }
+                // An image's alpha channel is its opacity mask already: that mask's art takes this one,
+                // so both cover the image.
+                let alpha_masked = self.last_object().map(|n| n.id).is_some_and(|id| self.alpha_masked.contains(&id));
                 if let Some(n) = self.last_object().filter(|n| !matches!(n.kind, NodeKind::Layer { .. })) {
-                    n.extras_mut().mask = Some(Box::new(value.clone()));
+                    {
+                        let mut extras = n.extras_mut();
+                        match &mut extras.mask {
+                            Some(alpha) if alpha_masked => Arc::make_mut(&mut alpha.art).extras_mut().mask = Some(Box::new(value.clone())),
+                            mask => *mask = Some(Box::new(value.clone())),
+                        }
+                    }
                     self.each_linked_frame(|n| n.extras_mut().mask = Some(Box::new(value.clone())));
                 } else if !on("Disabled") {
                     self.unreadable("opacity masks without an owning object", false);
@@ -1394,6 +1409,7 @@ impl<'a> Reader<'a> {
             stops.push(colors.stop_spots);
             self.cmyk_colors += colors.cmyk;
             self.rgb_colors += colors.rgb;
+            self.mixed_inks |= colors.mixed_inks;
         }
         for n in stops.into_iter().flatten() {
             if brought.contains(&n.name) || brought.len() >= brush::MAX_BRUSH_ART_COLORS {
@@ -1721,8 +1737,10 @@ impl<'a> Reader<'a> {
             symbols_own_size: self.symbols_own_size,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
+            type_left_plain: self.type_left_plain,
             bindings,
             bindings_skipped,
+            mixed_inks: self.mixed_inks,
             warnings,
         })
     }

@@ -1927,6 +1927,33 @@ fn a_move_reaches_ruler_guides_within_the_snapping_tolerance() {
     assert_eq!(dx(&off, 337.0), 187.0);
 }
 
+/// With Snap to Slices on, the right edge of a moved, copied or resized selection lands on a user
+/// slice's left edge.
+#[test]
+fn a_selection_snaps_to_slices_with_snap_to_slices_on() {
+    let (mut d, id) = doc_with_rect();
+    let slice = d.alloc_id();
+    d.slices.push(vectorcraft_doc::Slice { id: slice, rect: Rect::new(260.0, 20.0, 290.0, 60.0), options: Default::default() });
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let alt = Mods { alt: true, ..Mods::default() };
+    for on in [false, true] {
+        let c = ToolContext { snap_to_slices: on, ..cx(&d, &s, &p) };
+        // Each takes the edge to x = 257, 3 pt left of the slice.
+        for (name, press, mods, entry, snapped, raw) in
+            [("move", 150.0, Mods::default(), 4, 60.0, 57.0), ("copy", 150.0, alt, 4, 60.0, 57.0), ("resize", 200.0, Mods::default(), 0, 1.6, 1.57)]
+        {
+            let mut t = SelectionTool::default();
+            t.pointer(&c, &ev(PointerKind::Down, press, 150.0));
+            let a = t.pointer(&c, &ev(PointerKind::Drag, press + 57.0, 150.0).with_mods(mods));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{name}: {a:?}") };
+            let expected = if on { snapped } else { raw };
+            assert!((v["matrix"][entry].as_f64().unwrap() - expected).abs() < 1e-9, "{name}, {on}: {v}");
+        }
+    }
+}
+
 /// Alt pressed during a move makes a copy, which snaps to the original it leaves behind (as
 /// gathered before the previews moved it); released, the move doesn't.
 #[test]

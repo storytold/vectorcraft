@@ -1,10 +1,11 @@
 use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 use super::raster::{
-    BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, ViewCrop, add_rasterize_band_fallbacks,
-    band_work_fallbacks, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands, filter_region,
-    filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
-    rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap, transparent_bitmap,
+    BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, ViewCrop,
+    add_rasterize_band_fallbacks, band_work_fallbacks, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled,
+    draws_in_bands, filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback,
+    pan_margin, rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
+    transparent_bitmap,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
@@ -109,6 +110,13 @@ struct PixelDraw<'a, 'f> {
 
 /// The work allowances besides band pixels that the live and coverage draws share.
 type BitmapWork = (u64, u64, u64, u64, u32);
+
+/// The work charged before draws of the same content that count once ([`Renderer::draw_work`]).
+pub(crate) struct DrawWork {
+    counters: BitmapWork,
+    band_pixels: BandPixels,
+    band_shared: SharedCharges,
+}
 
 const WIDE_DRAG_SHADOW_PIXEL_BUDGET: f64 = 500_000.0;
 const WIDE_DRAG_SHADOW_MIN_SIGMA: f64 = 64.0;
@@ -427,6 +435,7 @@ impl Renderer {
                 && e.node.is(content.node)
                 && Some(&e.inputs) == inputs.as_ref()
                 && (interacting || !e.moved)
+                && !e.failed.has_more_room()
         };
         // During a drag, what the frame shows of the content, against the content's anchor.
         let crop = keep_k.map(|d| (d, shown(full, screen, f.view * content.reach.origin(), d)));
@@ -444,7 +453,7 @@ impl Renderer {
             self.stats.moved += usize::from(e.moved);
             self.stats.contour_fallbacks += e.contour_fallbacks;
             let (image, at, k, charge) = (e.image.clone(), e.top_left(f.view, f.output), e.k, e.charge.clone());
-            crate::paint::add_decode_failures(e.failed);
+            e.failed.count_again();
             if e.lobe_fallback {
                 note_lobe_fallback();
             }
@@ -479,6 +488,7 @@ impl Renderer {
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible: to_doc.transform_rect_bbox(Rect::new(0.0, 0.0, w, h)), px, ..*f };
         let (before, decoded, fallbacks) = (self.stats.moved, crate::paint::decode_failures(), self.stats.contour_fallbacks);
+        let raster_room = crate::images::RasterRoom::start();
         let band_fallbacks = rasterize_band_fallbacks();
         let work = self.start_raster_work(content);
         let outer_image_left_out = self.image_left_out.replace(false);
@@ -494,7 +504,7 @@ impl Renderer {
         let ((mut pm, grid), lobe_fallback) =
             with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.coverage_opacity, |r| r.pixel_source(&draw, content, &chain, paint)));
         let charge = self.end_raster_work(content, work);
-        let failed = crate::paint::decode_failures() - decoded;
+        let failed = crate::paint::DecodeFailures::since(decoded).in_raster(raster_room);
         let band_fallbacks = rasterize_band_fallbacks().wrapping_sub(band_fallbacks);
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         let image_left_out = self.image_left_out.unwrap_or(false) || crate::pattern::images_left_out() > pattern_images_left_out;
@@ -544,7 +554,7 @@ impl Renderer {
             *kept.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Raster(
                 image.clone(),
                 place,
-                failed,
+                failed.clone(),
                 image_left_out,
                 showed_still,
                 lobe_fallback,
@@ -631,7 +641,7 @@ impl Renderer {
         note_band_work_fallback(work_fallback);
         crate::pattern::note_still_in_draft(showed_still);
         self.stats.contour_fallbacks += contour_fallbacks;
-        crate::paint::add_decode_failures(failed);
+        failed.count_again();
         if lobe_fallback {
             note_lobe_fallback();
         }
@@ -727,7 +737,7 @@ impl Renderer {
                 self.charge_kept_image(kept, f.opts.coverage_opacity);
             }
             note_band_work_fallback(work_fallback);
-            crate::paint::add_decode_failures(failed);
+            failed.count_again();
             if lobe_fallback {
                 note_lobe_fallback();
             }
@@ -754,7 +764,7 @@ impl Renderer {
             let work_fallback = band_work_fallbacks() != work_fallbacks;
             *k.image(f.opts.coverage_opacity).borrow_mut() = Some(KeptImage::Grid(
                 image.clone(),
-                crate::paint::decode_failures() - failures,
+                crate::paint::DecodeFailures::since(failures),
                 left_out,
                 showed_still,
                 lobe_fallback,
@@ -916,24 +926,28 @@ impl Renderer {
         let px = f.px / k;
         let frame = Frame { mt: false, exact_pans: true, view, visible, px, ..*f };
         let mut off = f.offscreen_context(w, h);
-        let fallbacks = self.stats.contour_fallbacks;
+        let (fallbacks, decoded, raster_room) = (self.stats.contour_fallbacks, crate::paint::DecodeMark::now(), crate::images::RasterRoom::start());
         let work = self.start_raster_work(content);
         self.inside_layer(|r| paint(r, &mut off, &frame));
-        // The frame charges the content once: when it draws the moved raster, or draws the content.
+        // The frame charges the content, and counts the images that failed to decode in it, once:
+        // when it draws the moved raster, or draws the content.
         let charge = self.end_raster_work(content, work);
         self.undo_raster_work(content, &charge);
+        let failed = decoded.take();
         let contour_fallbacks = self.stats.contour_fallbacks - fallbacks;
         self.stats.contour_fallbacks = fallbacks;
         off.flush();
         let mut pm = vello_cpu::Pixmap::new(w, h);
         off.render(&mut pm, &mut self.resources);
+        drop(off);
+        let failed = failed.in_raster(raster_room);
         if self.pixel_fx.get(&old).is_none_or(|e| e.made.pixels.as_slice() != pm.data_as_u8_slice()) {
             return;
         }
         let owner = content.owner.cloned().or_else(|| self.fx_owner.clone().filter(|o| std::ptr::eq(&**o, content.node)));
         if let Some(mut e) = self.pixel_fx.remove(&old) {
             (e.node, e.anchor, e.moved) = (Drawn::of(content.node, owner.as_ref()), anchor, true);
-            (e.contour_fallbacks, e.charge) = (contour_fallbacks, charge);
+            (e.contour_fallbacks, e.charge, e.failed) = (contour_fallbacks, charge, failed);
             self.pixel_fx.insert(key, e);
         }
     }
@@ -967,8 +981,9 @@ impl Renderer {
     /// return painted output and the document has patterns, the content also reads what pattern art
     /// can hold ([`Reads::with_definitions`]). It also reads whether 3D effects draw at Low quality
     /// ([`crate::RenderOptions::three_d_draft`]) when it holds a 3D effect or a placed document,
-    /// uses brushed strokes, or shows symbol or pattern art. Exact-pan frames share source rasters
-    /// with screen frames; fractional reuse is checked when drawing them.
+    /// uses brushed strokes, or shows symbol or pattern art, and the names and kinds of the
+    /// document's swatches when it has a gradient that can mix two spot inks or shows any of those.
+    /// Exact-pan frames share source rasters with screen frames; fractional reuse is checked when drawing them.
     pub(crate) fn raster_inputs(&mut self, f: &Frame, n: &Node, reads: Reads) -> Inputs {
         let doc = self.doc_inputs(f.doc);
         // The frame's brush library is found before asking whether its art has a plug-in effect.
@@ -999,7 +1014,7 @@ impl Renderer {
         if (f.neutral_editor_marks || f.editor_probe.is_some()) && crate::proof::raster_can_hold_editor_marks(f, n) {
             f.editor_reference.hash(&mut h);
             if let Some(probe) = f.editor_probe {
-                (probe, f.blending_editor_marks).hash(&mut h);
+                (probe, f.blending_editor_marks, f.neutral_editor_marks).hash(&mut h);
             }
         }
         // Cached effects can include dashed strokes drawn as solid lines.
@@ -1067,6 +1082,9 @@ impl Renderer {
         }
         if reads.three_d {
             self.three_d_draft.hash(&mut h);
+        }
+        if hashed.spots {
+            doc.names.hash(&mut h);
         }
         Inputs { reads, key: h.finish(), brush_plate: f.brush_plate.cloned(), _doc: doc }
     }
@@ -1291,6 +1309,18 @@ impl Renderer {
             _ => band,
         };
         coverage
+    }
+
+    /// Save the work charged so far, for draws of the same content that each start from it.
+    pub(crate) fn draw_work(&self) -> DrawWork {
+        DrawWork { counters: self.bitmap_work(), band_pixels: self.band_pixels.clone(), band_shared: self.band_shared.clone() }
+    }
+
+    /// Restore the work that [`Self::draw_work`] saved, the record of shared draws around it included.
+    pub(crate) fn set_draw_work(&mut self, work: &DrawWork) {
+        self.set_bitmap_work(work.counters);
+        self.band_pixels = work.band_pixels.clone();
+        self.band_shared = work.band_shared.clone();
     }
 
     /// Save the counters shared by the Bitmap's two passes.
@@ -1544,7 +1574,7 @@ impl Renderer {
         let mut total_charge = (0_u128, 0_u128);
         let live = (self.twice_drawn, self.offscreen_live, self.offscreen_budget);
         let (stats, image_left_out) = (self.stats, self.image_left_out);
-        let failures = crate::paint::decode_failures();
+        let failures = crate::paint::DecodeMark::now();
         let work_fallbacks = band_work_fallbacks();
         let band_fallbacks = rasterize_band_fallbacks();
         let tile_counts = (crate::pattern::images_left_out(), crate::pattern::stills_in_draft());
@@ -1603,7 +1633,7 @@ impl Renderer {
         self.band_extra_stack_work = self.band_extra_stack_work.saturating_add(extra_stacks);
         if let Some(rejection) = rejection {
             (self.stats, self.image_left_out) = (stats, image_left_out);
-            crate::paint::restore_decode_failures(failures);
+            failures.restore();
             restore_band_work_fallbacks(work_fallbacks);
             restore_rasterize_band_fallbacks(band_fallbacks);
             crate::pattern::restore_tile_counts(tile_counts.0, tile_counts.1);
@@ -1897,23 +1927,17 @@ impl Renderer {
                 if fl.opacity <= 0.0 {
                     return;
                 }
-                let layered = fl.opacity < 1.0 || fl.blend != vectorcraft_doc::color::BlendMode::Normal;
-                if layered {
-                    ctx.set_transform(Affine::IDENTITY);
-                    ctx.push_layer(None, Some(blend_mode(fl.blend)), Some(fl.opacity), None, None);
-                }
-                ctx.set_transform(f.view);
-                if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
-                    && g.contour().is_some()
-                {
-                    self.draw_contour(ctx, f, g, ig, rule, true);
-                } else if paint::set_paint(ctx, &fl.paint, ib, f, self) {
-                    ctx.set_fill_rule(fill_rule(rule));
-                    Self::fill_effect_path(ctx, f, ig);
-                }
-                if layered {
-                    ctx.pop_layer();
-                }
+                self.paint_layer(ctx, f, &fl.paint, (fl.opacity, fl.blend), || ig.bounding_box(), &mut |r, ctx, f| {
+                    ctx.set_transform(f.view);
+                    if let vectorcraft_color::Paint::Gradient(g) = &fl.paint
+                        && g.contour().is_some()
+                    {
+                        r.draw_contour(ctx, f, g, ig, rule, true);
+                    } else if paint::set_paint(ctx, &fl.paint, ib, f, r) {
+                        ctx.set_fill_rule(fill_rule(rule));
+                        Self::fill_effect_path(ctx, f, ig);
+                    }
+                });
             }
             AppearanceItem::Stroke(st) => {
                 if st.width <= 0.0 {

@@ -10,7 +10,9 @@
 //! exporters add a file format that `document.export` writes, and importers one that
 //! `document.open` reads (`fileio::plugin_formats`); a panel answers the events of its panel with
 //! `plugin.panelEvent`, its commands run as one `command.batch` (only those [`panel_may_run`]
-//! lets it run, with no file access).
+//! lets it run, with no file access). A script runs an installed object filter with `plugin.run`,
+//! as part of the run's one undo step, and no other command here
+//! ([`crate::script::refused_to_scripts`]).
 //!
 //! A filter may ask for a heavy budget (`Budget::Heavy`: minutes rather than a minute, for routing,
 //! packing or simulation). It installs only once a person agrees, which loading a folder doesn't
@@ -1189,6 +1191,7 @@ pub const DESKTOP_MENU_ITEMS: &[(&[&str], &str)] = &[
     (&["Type"], "Threaded Text"),
     (&["Type"], "Create Font…"),
     (&["Type"], "Find Font…"),
+    (&["Type"], "Compare Fonts…"),
     (&["Type"], "Change Case"),
     (&["Type"], "Bullets and Numbering"),
     (&["Type"], "Retype to Editable Text"),
@@ -2351,8 +2354,28 @@ fn start_folder(s: &Session, folder: &str, record: Option<u64>) -> FolderPending
 
 /// [`start_folder`] for the one file `only` of `folder` when it is given, without listing the
 /// folder ([`registry::FolderLoad::list_file`]).
+///
+/// The Additional Plug-ins Folder, when a caller confined to automation roots chose it, loads only
+/// the files inside it, whoever loads it and however `folder` names it: at startup, when the person
+/// loads it again, and under roots that hold more than the folder. Under roots the saved folder is
+/// looked up only inside them ([`crate::ConfinedFolder::roots_within`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn start_folder_files(s: &Session, folder: &str, only: Option<&std::path::Path>, record: Option<u64>) -> FolderPending {
+    let saved = s.prefs.plugins_folder_confined.as_ref();
+    let roots = match crate::file_access::current() {
+        None => saved.and_then(|c| c.roots_for(folder)),
+        Some(here) => match here.check_resolved(folder, crate::file_access::Access::Read) {
+            Ok(given) => saved.and_then(|c| c.roots_within(folder, &given, &here)).map(|chosen| chosen.intersect(&here)),
+            // Roots that refuse the folder itself refuse it in their own words.
+            Err(_) => return start_folder_files_here(s, folder, only, record),
+        },
+    };
+    crate::file_access::confine(roots.as_ref(), || start_folder_files_here(s, folder, only, record))
+}
+
+/// [`start_folder_files`] in the scope in force on this thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn start_folder_files_here(s: &Session, folder: &str, only: Option<&std::path::Path>, record: Option<u64>) -> FolderPending {
     let pending =
         |load| FolderPending { folder: folder.to_string(), store: s.plugin_dir.clone(), record, reload: false, load: Some(load), canceled: false };
     if let Err(e) = crate::file_access::check_read(folder) {
@@ -2754,8 +2777,8 @@ fn retry(s: &mut Session, p: &Value) -> Result<Value> {
 fn retry_stored(s: &mut Session, file: &str) -> std::result::Result<String, String> {
     let path = std::path::Path::new(file);
     // Under automation read roots, a file outside them is not read again, as a folder file isn't:
-    // its path is checked here, and the file is checked again once open, by its real path where the
-    // system names open files ([`stored_file_check`], [`registry::opened_path`]).
+    // its path is checked here, and the file is checked again once open, by its real path
+    // ([`stored_file_check`], [`registry::opened_path`]).
     crate::file_access::check_read(file)?;
     // The reply gives the check's refusal of the open file as the check gave it; the store keeps
     // [`RETRY_READ_REFUSED`].
@@ -3144,7 +3167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Retry Plug-in",
             [],
             None,
-            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them, by its path or, on Linux, Android, Apple platforms and Windows, by its real path once open, is not read and reports why, and plugin.list lists a stored file refused once open with a reason that names no path; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
+            "{file?: a file plugin.list's failed names (under automation read roots, a file outside them by the file name shown, when no other failed file has it)} load again the plug-in file that didn't load, or every file plugin.list's failed names when file is left out (desktop; a stored file loads as the plug-in store loads its files, and a folder file as plugin.reload loads the folder's, with the same checks; under automation read roots, a file outside them, by its path or by its real path once open, is not read and reports why, and plugin.list lists a stored file refused once open with a reason that names no path; a folder file's row in plugin.list's folder report changes to loaded or to its new error; an error in Safe Mode, or when file isn't one that failed) → {retried: [{file, loaded: bool, id? (the plug-in it installed), error? (why it didn't load again)}]}",
             always,
             retry
         ),

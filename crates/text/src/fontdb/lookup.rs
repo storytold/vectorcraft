@@ -175,9 +175,12 @@ impl FontDb {
     /// loaded family doesn't start the scan. A composite font takes its base font's. Its likeness
     /// is the one of its face nearest an upright Regular, loaded or installed.
     pub fn family_traits(&self, family: &str) -> FontTraits {
-        if let Some((base, _)) = self.composite_base(family) {
-            return self.family_traits(&base);
-        }
+        let base = self.composite_base(family);
+        self.installed_family_traits(base.as_ref().map_or(family, |(base, _)| base))
+    }
+
+    /// [`FontDb::family_traits`] of the font of the name, also when a composite font hides it.
+    pub fn installed_family_traits(&self, family: &str) -> FontTraits {
         let loaded = loaded_traits(&self.read_faces(), Some(family)).remove(&family.to_ascii_lowercase());
         // Of a loaded family, what the scan found once it has run, without starting it.
         let installed = if loaded.is_none() || self.catalog.is_ready() { self.installed_traits(family) } else { None };
@@ -188,7 +191,7 @@ impl FontDb {
     /// lowercase: a composite font's base font's.
     fn traits_key(&self, family: &str) -> String {
         match self.composite_base(family) {
-            Some((base, _)) => self.traits_key(&base),
+            Some((base, _)) => base.to_ascii_lowercase(),
             None => family.to_ascii_lowercase(),
         }
     }
@@ -238,11 +241,16 @@ impl FontDb {
     /// [`face`](Self::face) by any of the family's names ([`canonical`](Self::canonical)), and how
     /// it matched. A composite font matches as its base font does ([`Self::composite_base`]).
     pub fn resolve(&self, family: &str, style: &str) -> Option<(Arc<FontFace>, FontMatch)> {
-        if let Some((base, base_style)) = self.composite_base(family) {
-            return self.resolve(&base, &base_style);
+        match self.composite_base(family) {
+            Some((base, base_style)) => self.resolve_installed(&base, &base_style),
+            None => self.resolve_installed(family, style),
         }
+    }
+
+    /// [`Self::resolve`] of a loaded or installed font, also when a composite font has its name.
+    fn resolve_installed(&self, family: &str, style: &str) -> Option<(Arc<FontFace>, FontMatch)> {
         let (family, style) = self.canonical(family, style);
-        let f = self.face(&family, &style)?;
+        let f = self.installed_face(&family, &style)?;
         let m = if !f.family.eq_ignore_ascii_case(&family) {
             FontMatch::Missing
         } else if answers_style(&f.style, &style) || f.keys.styles.contains(&norm(&style)) {
@@ -265,7 +273,7 @@ impl FontDb {
             return Some(f);
         }
         let face = self.cataloged_postscript(name)?;
-        self.face(&face.family, &face.style)?;
+        self.installed_face(&face.family, &face.style)?;
         loaded(self)
     }
 
@@ -358,9 +366,16 @@ impl FontDb {
     /// the `bundled-fonts` feature and none was added), in which case text has no glyphs. A
     /// composite font gives its base font's face ([`Self::composite_base`]).
     pub fn face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
-        if let Some((base, base_style)) = self.composite_base(family) {
-            return self.face(&base, &base_style);
+        match self.composite_base(family) {
+            Some((base, base_style)) => self.installed_face(&base, &base_style),
+            None => self.installed_face(family, style),
         }
+    }
+
+    /// [`Self::face`] of a loaded or installed font, also when a composite font has its name. A
+    /// composite font's base is looked up here once, so one named like [`FALLBACK_FAMILY`], which
+    /// a part set in a composite font stands for, can't lead back to itself.
+    fn installed_face(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
         let (family, style) = self.canonical(family, style);
         let (family, style) = (family.as_str(), style.as_str());
         let found = self.named_face(family, style);
@@ -655,6 +670,17 @@ impl FontDb {
     pub fn has_installed_family(&self, family: &str) -> bool {
         let (family, _) = self.canonical(family, "");
         self.is_loaded(&family) || self.is_installed(&family)
+    }
+
+    /// The own name of the installed font that `family` names by another spelling: the same letters
+    /// and digits (in any case) with other spaces or punctuation. Programs that compare a name as
+    /// written need it. `None` for a font's own name, for its other names and for a composite font.
+    pub fn respelled_family(&self, family: &str) -> Option<String> {
+        if self.composite_font(family).is_some() {
+            return None;
+        }
+        let (own, _) = self.canonical(family, "Regular");
+        (!own.eq_ignore_ascii_case(family) && norm_chars(&own).eq(norm_chars(family))).then_some(own)
     }
 
     pub(crate) fn is_loaded(&self, family: &str) -> bool {
