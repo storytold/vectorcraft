@@ -20,7 +20,11 @@ impl Letters {
 }
 
 pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
-    let (bytes, warnings) = export_with_warnings(letters, family, pairs, format)?;
+    export_at(letters, family, pairs, format, vectorcraft_doc::metadata::output_time())
+}
+
+pub(crate) fn export_at(letters: &Letters, family: &str, pairs: &str, format: &str, timestamp: Option<i64>) -> Result<Vec<u8>, String> {
+    let (bytes, warnings) = export_with_warnings_at(letters, family, pairs, format, timestamp)?;
     if let Some(warning) = warnings.first() {
         return Err((*warning).to_owned());
     }
@@ -28,6 +32,16 @@ pub(crate) fn export(letters: &Letters, family: &str, pairs: &str, format: &str)
 }
 
 pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<(Vec<u8>, Vec<&'static str>), String> {
+    export_with_warnings_at(letters, family, pairs, format, vectorcraft_doc::metadata::output_time())
+}
+
+pub(crate) fn export_with_warnings_at(
+    letters: &Letters,
+    family: &str,
+    pairs: &str,
+    format: &str,
+    timestamp: Option<i64>,
+) -> Result<(Vec<u8>, Vec<&'static str>), String> {
     letters.check_format(format)?;
     let family = family.trim();
     for (&ch, (path, _)) in letters.iter() {
@@ -37,13 +51,13 @@ pub fn export_with_warnings(letters: &Letters, family: &str, pairs: &str, format
     }
     let mut warnings = Vec::new();
     let bytes = match format {
-        "ttf" => compile(letters, family, pairs),
-        "woff2" => crate::font_design::compile_woff2(letters, family, pairs),
-        "woff" => woff(&compile(letters, family, pairs)?, letters.plan.metadata.version_parts()?),
+        "ttf" => compile(letters, family, pairs, timestamp),
+        "woff2" => crate::font_design::compile_woff2(letters, family, pairs, timestamp),
+        "woff" => woff(&compile(letters, family, pairs, timestamp)?, letters.plan.metadata.version_parts()?),
         "otf" if !letters.plan.is_variable() && letters.len() + letters.named_glyphs.len() > 64609 => {
             Err("Use at most 64,609 mapped glyphs for OTF export.".into())
         }
-        "otf" => crate::font_design::compile_otf(letters, family, pairs),
+        "otf" => crate::font_design::compile_otf(letters, family, pairs, timestamp),
         "svg" | "ufoz" => {
             crate::font_design::validate_settings(letters, family, pairs)?;
             source(letters, family, pairs, format, &mut warnings)
@@ -61,10 +75,10 @@ pub(crate) struct WebFonts {
 }
 
 /// Compiles the TTF once and wraps it as WOFF, and compiles the WOFF2 file.
-pub(crate) fn web_fonts(letters: &Letters, family: &str, pairs: &str) -> Result<WebFonts, String> {
-    let ttf = export(letters, family, pairs, "ttf")?;
+pub(crate) fn web_fonts(letters: &Letters, family: &str, pairs: &str, timestamp: Option<i64>) -> Result<WebFonts, String> {
+    let ttf = export_at(letters, family, pairs, "ttf", timestamp)?;
     let woff = woff(&ttf, letters.plan.metadata.version_parts()?)?;
-    let woff2 = crate::font_design::compile_woff2(letters, family.trim(), pairs)?;
+    let woff2 = crate::font_design::compile_woff2(letters, family.trim(), pairs, timestamp)?;
     Ok(WebFonts { ttf, woff2, woff })
 }
 

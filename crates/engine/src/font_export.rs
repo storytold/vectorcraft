@@ -1377,8 +1377,18 @@ pub fn proof_sample(bytes: &[u8], sample: &str, letters: &Letters, features: &Fe
 /// opens from a local folder without a web server. The sample takes 1 to 20 lines of up to 80
 /// characters each.
 pub fn web_package_files(letters: &Letters, family: &str, pairs: &str, sample: &str) -> Result<Vec<(String, Vec<u8>)>, String> {
+    web_package_files_at(letters, family, pairs, sample, vectorcraft_doc::metadata::output_time())
+}
+
+fn web_package_files_at(
+    letters: &Letters,
+    family: &str,
+    pairs: &str,
+    sample: &str,
+    timestamp: Option<i64>,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
     let lines = web_sample_lines(sample)?;
-    let crate::font_formats::WebFonts { ttf, woff2, woff } = crate::font_formats::web_fonts(letters, family, pairs)?;
+    let crate::font_formats::WebFonts { ttf, woff2, woff } = crate::font_formats::web_fonts(letters, family, pairs, timestamp)?;
     let family = family.trim();
     let style = letters.plan.style;
     let stem = crate::cmd::library::file_stem_for(&format!("{family}-{}", style.label().replace(' ', "")));
@@ -1419,6 +1429,11 @@ pub fn web_package_files(letters: &Letters, family: &str, pairs: &str, sample: &
 /// The web font package as one ZIP archive.
 pub fn web_package(letters: &Letters, family: &str, pairs: &str, sample: &str) -> Result<Vec<u8>, String> {
     fileio::zip::store(&web_package_files(letters, family, pairs, sample)?)
+}
+
+/// Both fonts in the ZIP share one reading of the session clock.
+pub fn web_package_for_session(session: &crate::Session, letters: &Letters, family: &str, pairs: &str, sample: &str) -> Result<Vec<u8>, String> {
+    fileio::zip::store(&web_package_files_at(letters, family, pairs, sample, export_time(session))?)
 }
 
 /// The `@font-face` descriptors of a compiled face. A variable face lists its weight, width and
@@ -1669,11 +1684,36 @@ pub(crate) fn export_feature_file(session: &mut crate::Session, p: &Value) -> cr
     Ok(result)
 }
 
+/// Export without a session. OpenType dates use `SOURCE_DATE_EPOCH` when valid, otherwise the
+/// system clock. Without a usable system time (including on Wasm), both dates fall back to the Unix epoch.
 pub fn export(letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
     crate::font_formats::export(letters, family, pairs, format)
 }
 
 pub use crate::font_formats::export_with_warnings;
+
+/// Use the same clock as Export for Screens, including its `SOURCE_DATE_EPOCH` override.
+pub(crate) fn export_time(session: &crate::Session) -> Option<i64> {
+    use vectorcraft_doc::metadata::{now_unix, output_time_with_clock};
+
+    output_time_with_clock(|| session.recovery.host_time().or_else(now_unix))
+}
+
+/// Export a font or proof with the session clock.
+pub fn export_for_session(session: &crate::Session, letters: &Letters, family: &str, pairs: &str, format: &str) -> Result<Vec<u8>, String> {
+    crate::font_formats::export_at(letters, family, pairs, format, export_time(session))
+}
+
+/// Like [`export_with_warnings`], using the session clock for OpenType dates.
+pub fn export_with_warnings_for_session(
+    session: &crate::Session,
+    letters: &Letters,
+    family: &str,
+    pairs: &str,
+    format: &str,
+) -> Result<(Vec<u8>, Vec<&'static str>), String> {
+    crate::font_formats::export_with_warnings_at(letters, family, pairs, format, export_time(session))
+}
 
 pub(crate) fn command(session: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     let result = output(session, p, "document.exportFont", false)?;
@@ -1889,12 +1929,12 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         let default: String = letters.keys().take(80).collect();
         let sample = if (format == "csv" && p.get("sample").is_some()) || !sample.is_empty() { sample } else { &default };
         if format == "web" {
-            let files = web_package_files(&letters, family, pairs, sample).map_err(|e| bad(cmd, e))?;
+            let files = web_package_files_at(&letters, family, pairs, sample, export_time(session)).map_err(|e| bad(cmd, e))?;
             let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
             let zip = fileio::zip::store(&files).map_err(|e| bad(cmd, e))?;
             return fileio::write_or_return(path, &zip, json!({"format":format,"glyphs":letters.len()+letters.named_glyphs.len(),"files":names}));
         }
-        let ttf = export(&letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
+        let ttf = export_for_session(session, &letters, family, pairs, "ttf").map_err(|e| bad(cmd, e))?;
         let bytes = if format == "csv" {
             spacing_csv(&spacing_proof(&ttf, sample, &letters, &features).map_err(|e| bad(cmd, e))?)
         } else {
@@ -1902,7 +1942,7 @@ fn output(session: &crate::Session, p: &Value, cmd: &'static str, suggest: bool)
         };
         (bytes, Vec::new())
     } else {
-        export_with_warnings(&letters, family, pairs, format).map_err(|e| bad(cmd, e))?
+        export_with_warnings_for_session(session, &letters, family, pairs, format).map_err(|e| bad(cmd, e))?
     };
     let glyph_count = letters.len() + if format == "csv" { 0 } else { letters.named_glyphs.len() };
     let mut result = json!({"format":format,"glyphs":glyph_count});
@@ -1919,7 +1959,7 @@ pub fn saved_family_style(doc: &Document) -> Option<(String, Style)> {
 }
 
 /// Exports a drawing with its saved font settings, as `document.exportFont` does without overrides.
-pub(crate) fn export_saved(doc: &Document, format: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn export_saved(doc: &Document, format: &str, timestamp: Option<i64>) -> Result<Vec<u8>, String> {
     let settings: Settings = doc
         .unknown
         .get(KEY)
@@ -1935,7 +1975,7 @@ pub(crate) fn export_saved(doc: &Document, format: &str) -> Result<Vec<u8>, Stri
         &settings.features,
     )?;
     settings.features.apply(&mut letters)?;
-    export(&letters, &settings.family, &settings.pairs, format)
+    crate::font_formats::export_at(&letters, &settings.family, &settings.pairs, format, timestamp)
 }
 
 /// Colors available for palette replacement, including authored gradient stops.
@@ -6813,9 +6853,8 @@ mod tests {
 
     type FontTables = Vec<([u8; 4], Vec<u8>)>;
 
-    /// The tables of a WOFF file, or of a WOFF2 file with untransformed tables, with the `head`
-    /// table's checksum adjustment and created and modified times cleared.
-    fn tables_without_times(font: &[u8]) -> Result<FontTables, String> {
+    /// The tables of a WOFF file, or of a WOFF2 file with untransformed tables.
+    fn web_font_tables(font: &[u8]) -> Result<FontTables, String> {
         let be32 = |at: usize| -> Result<u32, String> {
             font.get(at..at + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])).ok_or_else(|| "Truncated font".to_owned())
         };
@@ -6862,6 +6901,11 @@ mod tests {
                 offset += length;
             }
         }
+        Ok(tables)
+    }
+
+    fn tables_without_times(font: &[u8]) -> Result<FontTables, String> {
+        let mut tables = web_font_tables(font)?;
         for (tag, data) in &mut tables {
             if tag == b"head" {
                 data[8..12].fill(0);
@@ -7435,6 +7479,46 @@ mod tests {
         session.add_document(Document::new(300., 500.), None);
         assert!(session.execute("document.suggestKerning", &json!({"sequence":"A","sample":"AA"})).is_err());
     }
+    #[test]
+    fn font_dates_use_the_host_clock_or_the_unix_epoch() -> Result<(), String> {
+        // A reproducible build would otherwise bypass the host clock entirely.
+        if !crate::tests::in_own_process_with("font_export::tests::font_dates_use_the_host_clock_or_the_unix_epoch", |child| {
+            child.env_remove("SOURCE_DATE_EPOCH");
+        }) {
+            return Ok(());
+        }
+
+        let path = shapes::rectangle(Rect::new(0., 0., 500., 700.)).to_bezpath();
+        let letters = Letters::from([('A', (path, 550))]);
+        let mut session = crate::Session::new();
+        let store = std::sync::Arc::new(crate::cmd::recovery::MemoryStore::without_locks());
+        let time = 1_023_235_200;
+        store.set_now(time);
+        session.recovery.set_store(store);
+        let hosted = export_for_session(&session, &letters, "Example", "", "ttf")?;
+        let standalone = crate::font_formats::export_at(&letters, "Example", "", "ttf", None)?;
+        // The OpenType head table counts seconds from 1904.
+        let unix_epoch = 2_082_844_800_i64;
+        let dates = |head: &[u8], expected: i64| {
+            assert_eq!(&head[20..28], &expected.to_be_bytes(), "created");
+            assert_eq!(&head[28..36], &expected.to_be_bytes(), "modified");
+        };
+        let (otf, _) = export_with_warnings_for_session(&session, &letters, "Example", "", "otf")?;
+        for (bytes, expected) in [(hosted, time + unix_epoch), (otf, time + unix_epoch), (standalone, unix_epoch)] {
+            let font = ttf_parser::RawFace::parse(&bytes, 0).map_err(|e| e.to_string())?;
+            let head = font.table(ttf_parser::Tag::from_bytes(b"head")).ok_or("Missing head")?;
+            dates(head, expected);
+        }
+        let zip = web_package_for_session(&session, &letters, "Example", "", "A")?;
+        let files = fileio::zip::entries(&zip)?;
+        for ext in [".woff", ".woff2"] {
+            let (_, bytes) = files.iter().find(|(name, _)| name.ends_with(ext)).ok_or("Missing web font")?;
+            let (_, head) = web_font_tables(bytes)?.into_iter().find(|(tag, _)| tag == b"head").ok_or("Missing head")?;
+            dates(&head, time + unix_epoch);
+        }
+        Ok(())
+    }
+
     #[test]
     fn font_command_unites_opposite_windings_and_rejects_clips() -> Result<(), String> {
         let mut doc = Document::new(600., 1000.);

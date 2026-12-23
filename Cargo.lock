@@ -9098,7 +9098,6 @@ dependencies = [
  "vectorcraft-tools",
  "vectorcraft-trace",
  "wat",
- "web-time",
  "windows-native-keyring-store",
  "write-fonts 0.48.1",
  "zbus-secret-service-keyring-store",

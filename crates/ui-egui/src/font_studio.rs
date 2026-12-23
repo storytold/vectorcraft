@@ -23,8 +23,8 @@ use vectorcraft_engine::font_export::GlyphFilter;
 use vectorcraft_engine::font_export::{
     ARTBOARD_NAME_MAPPING_GUIDANCE, CHARACTER_SETS, Features, GlyphMetrics, KEY, Letters, MAX_ADDED_GLYPH_ARTBOARDS, MAX_CUSTOM_CHARACTER_SETS,
     MAX_FONT_FEATURE_FILE_BYTES, MAX_KERNING_PAIRS, MAX_MAPPED_GLYPHS, Metric, MetricLink, Style, builtin_character_set, character_set_coverage,
-    collect_for_metric_defaults, collect_with_metrics, export, glyph_artboards, glyph_coverage, kerning_pairs, require_saved_artboard_name_mapping,
-    spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package,
+    collect_for_metric_defaults, collect_with_metrics, export, export_for_session, glyph_artboards, glyph_coverage, kerning_pairs,
+    require_saved_artboard_name_mapping, spacing_csv, validate_character_set, validate_png_sample, validate_web_sample, web_package_for_session,
 };
 use vectorcraft_engine::font_specimen::{COMMAND as SPECIMEN_COMMAND, DEFAULT_SIZES, check_sample_limits, specimen};
 
@@ -1036,7 +1036,7 @@ impl Studio {
         if app.files_host().files().browser_saves() {
             let mut specimen_sizes = None;
             let (bytes, warnings) = if ext == "png" {
-                let bytes = export(letters, &self.family, &self.pairs, "ttf")?;
+                let bytes = export_for_session(&app.session, letters, &self.family, &self.pairs, "ttf")?;
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
                 let image = vectorcraft_engine::font_export::proof_sample(&bytes, sample, letters, &self.features)?;
                 (image.encode_png().map_err(|e| e.to_string())?, Vec::new())
@@ -1046,9 +1046,9 @@ impl Studio {
                 (pdf.bytes, Vec::new())
             } else if ext == "web" {
                 let sample = if self.sample.is_empty() { &self.mapped } else { &self.sample };
-                (web_package(letters, &self.family, &self.pairs, sample)?, Vec::new())
+                (web_package_for_session(&app.session, letters, &self.family, &self.pairs, sample)?, Vec::new())
             } else {
-                vectorcraft_engine::font_export::export_with_warnings(letters, &self.family, &self.pairs, ext)?
+                vectorcraft_engine::font_export::export_with_warnings_for_session(&app.session, letters, &self.family, &self.pairs, ext)?
             };
             let uid = self.uid;
             // The bytes are already built, so the save does not depend on the active drawing.

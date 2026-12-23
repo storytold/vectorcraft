@@ -77,12 +77,13 @@ pub fn collection_documents(session: &crate::Session, format: &str, documents: O
 pub fn export_collection(session: &crate::Session, format: &str, documents: Option<&[usize]>) -> Result<FontCollection, String> {
     let face_format = face_format(format)?;
     let (documents, styles) = collection_documents(session, format, documents)?;
+    let timestamp = crate::font_export::export_time(session);
     let faces = documents
         .iter()
         .zip(&styles)
         .map(|(&index, style)| {
             // The style goes in the detail line, after the message that is translated when shown.
-            export_saved(&session.documents()[index].doc, face_format).map_err(|error| {
+            export_saved(&session.documents()[index].doc, face_format, timestamp).map_err(|error| {
                 let separator = if error.contains('\n') { ' ' } else { '\n' };
                 format!("{error}{separator}{}", face_detail(*style))
             })
