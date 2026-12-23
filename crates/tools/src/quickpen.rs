@@ -556,6 +556,9 @@ pub fn on_canvas(sp: &SubPath) -> bool {
         || PathData::new(vec![sp.clone()]).bounds().is_some_and(|b| [b.x0, b.y0, b.x1, b.y1].into_iter().all(within))
 }
 
+/// How near a path end, in document units, a snapped point lands on it.
+const LANDED: f64 = 1e-6;
+
 fn point_tol(cx: &ToolContext) -> f64 {
     cx.tol(5.0).max(cx.point_tol())
 }
@@ -792,20 +795,28 @@ impl QuickPenTool {
     /// joins nothing.
     fn join_end(&self, cx: &ToolContext, sp: &SubPath, p: Point, q: Point) -> Option<JoinEnd> {
         let on_last = sp.anchors.last().is_some_and(|l| l.p.distance(p) <= point_tol(cx));
-        self.join_end_at(cx, sp, p).or_else(|| if q == p || on_last { None } else { self.join_end_at(cx, sp, q) })
+        self.join_end_at(cx, sp, p, point_tol(cx)).or_else(|| if q == p || on_last { None } else { self.join_end_at(cx, sp, q, LANDED) })
     }
 
-    /// The path end at `p`: the first point of `sp`, the path being drawn, unless its last point is
-    /// nearer, or an end of another open path that can be edited.
-    fn join_end_at(&self, cx: &ToolContext, sp: &SubPath, p: Point) -> Option<JoinEnd> {
-        let tol = point_tol(cx);
-        let (first, last) = (sp.anchors.first()?.p, sp.anchors.last()?.p);
-        if sp.anchors.len() >= 2 && p.distance(first) <= tol && p.distance(first) <= p.distance(last) {
-            return Some(JoinEnd { at: first, other: None });
+    /// The path end within `tol` of `p`: the first point of `sp`, the path being drawn, or an end of
+    /// another open path that can be edited, whichever is nearest. None where the last point of `sp`
+    /// is nearer. At the same distance the points of `sp` come first.
+    fn join_end_at(&self, cx: &ToolContext, sp: &SubPath, p: Point, tol: f64) -> Option<JoinEnd> {
+        let within = |at: Point| Some(p.distance(at)).filter(|d| *d <= tol);
+        let first = sp.anchors.first()?.p;
+        let to_first = if sp.anchors.len() >= 2 { within(first) } else { None };
+        let to_last = within(sp.anchors.last()?.p);
+        let own = to_first.into_iter().chain(to_last).reduce(f64::min);
+        if let Some(end) = self.other_end_at(cx, p, tol)
+            && own.is_none_or(|d| p.distance(end.at) < d)
+        {
+            return Some(end);
         }
-        if p.distance(last) <= tol {
-            return None;
-        }
+        to_first.filter(|d| to_last.is_none_or(|l| *d <= l)).map(|_| JoinEnd { at: first, other: None })
+    }
+
+    /// An end of an open path other than the subpath being drawn within `tol` of `p`.
+    fn other_end_at(&self, cx: &ToolContext, p: Point, tol: f64) -> Option<JoinEnd> {
         let dr = self.drawing.as_ref()?;
         let (id, si, at_first) = open_end_at(cx, p, tol, Some((dr.id?, dr.si)))?;
         let other = drawn::subpath(cx.doc, id, si)?;
@@ -909,7 +920,7 @@ impl QuickPenTool {
         let tol = point_tol(cx);
         if let Some((id, sp)) = self.active(cx) {
             let Some(last) = sp.anchors.last().map(|a| a.p) else { return vec![] };
-            if let Some(end) = self.join_end_at(cx, &sp, p) {
+            if let Some(end) = self.join_end_at(cx, &sp, p, tol) {
                 return self.join_to(cx, end, &sp);
             }
             if p.distance(last) <= tol {
@@ -918,7 +929,7 @@ impl QuickPenTool {
             let from = self.leave(cx).map(|l| l.1);
             let snapped = self.snap.press(cx, p, &[id], from.as_ref());
             if snapped != p
-                && let Some(end) = self.join_end_at(cx, &sp, snapped)
+                && let Some(end) = self.join_end_at(cx, &sp, snapped, LANDED)
             {
                 return self.join_to(cx, end, &sp);
             }

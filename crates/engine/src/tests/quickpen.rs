@@ -623,6 +623,25 @@ fn a_click_on_an_end_of_another_path_joins_the_two() {
     }
 }
 
+/// The fill of the path being drawn can cover the other path's end: a click there still joins the
+/// two, with the Quick Pen and with the Pen.
+#[test]
+fn a_path_whose_fill_covers_another_paths_end_joins_it() {
+    for tool in ["quickPen", "pen"] {
+        let mut s = session();
+        unselected_path(&mut s, "M150 150 L400 300");
+        s.paint.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+        s.select_tool(tool, view()).unwrap();
+        for (x, y) in [(100.0, 100.0), (300.0, 100.0), (100.0, 300.0), (150.0, 150.0)] {
+            click(&mut s, x, y);
+        }
+        let all = paths(&s);
+        assert_eq!(all.len(), 1, "{tool}");
+        let points: Vec<Point> = all[0].1.subpaths[0].anchors.iter().map(|a| a.p).collect();
+        assert_eq!(points, [pt(100.0, 100.0), pt(300.0, 100.0), pt(100.0, 300.0), pt(150.0, 150.0), pt(400.0, 300.0)], "{tool}");
+    }
+}
+
 /// The other end can be on another open subpath of the path being drawn.
 #[test]
 fn a_click_on_another_subpath_of_the_path_joins_it() {

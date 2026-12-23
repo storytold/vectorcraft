@@ -166,23 +166,34 @@ fn endpoint_on(cx: &ToolContext, id: NodeId, p: Point, tol: f64, except: Option<
 /// under `p`, within `tol`: the path the Pen continues or joins to, and whether it's the path's first anchor.
 pub(crate) fn open_end_at(cx: &ToolContext, p: Point, tol: f64, except: Option<(NodeId, usize)>) -> Option<(NodeId, usize, bool)> {
     let mut best: Option<((NodeId, usize, bool), f64)> = None;
-    // 1. Shown paths (anchors visible because object, group, or compound path is selected).
-    for id in shown_paths(cx) {
+    let drawn = except.map(|(id, _)| id);
+    let around = drawn.and_then(|id| cx.doc.node(cx.doc.parent_of(id)?)).filter(|n| matches!(n.kind, NodeKind::Compound { .. }));
+    // 1. Shown paths (anchors visible because object, group, or compound path is selected), and the
+    // paths of the compound path that the path being drawn is in, which can be selected alone.
+    let siblings = around.and_then(|n| n.children()).into_iter().flatten().map(|c| c.id);
+    let siblings = siblings.filter(|id| crate::in_isolation(cx.doc, cx.isolation, *id));
+    for id in shown_paths(cx).into_iter().chain(siblings) {
         if let Some(cand) = endpoint_on(cx, id, p, tol, except)
             && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
         {
             best = Some(cand);
         }
     }
-    if best.is_some() {
+    // To go on from a path, a shown one comes first. To join the path being drawn, the nearest does.
+    if best.is_some() && except.is_none() {
         return best.map(|(res, _)| res);
     }
-    // 2. Hit-tested object (clicked directly on an unselected path, group, or compound path).
-    if let Some(hit) = vectorcraft_doc::hit::hit_test(cx.doc, p, cx.hit_options()) {
+    // 2. Hit-tested object (clicked directly on an unselected path, group, or compound path), below
+    // the path being drawn, whose fill can cover the other path's end. Step 1 has looked at that path
+    // and at its compound path.
+    let skip = |id: NodeId| Some(id) == drawn || around.is_some_and(|n| n.id == id);
+    if let Some(hit) = vectorcraft_doc::hit::hit_test_below(cx.doc, p, cx.hit_options(), &skip) {
         let leaf = hit.leaf;
         if cx.doc.is_editable(leaf) {
-            if let Some(cand) = endpoint_on(cx, leaf, p, tol, except) {
-                return Some(cand.0);
+            if let Some(cand) = endpoint_on(cx, leaf, p, tol, except)
+                && best.as_ref().is_none_or(|(_, d)| cand.1 < *d)
+            {
+                best = Some(cand);
             }
             if let Some(n) = cx.doc.node(leaf)
                 && let NodeKind::Compound { children, .. } = &n.kind

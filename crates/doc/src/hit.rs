@@ -1074,6 +1074,12 @@ pub fn hit_test_covering_art(doc: &Document, p: Point, opt: HitOptions) -> Optio
     hit_test_visible(doc, p, opt)
 }
 
+/// [`hit_test`] passing over the nodes `skip` names (and their contents): the editable object below
+/// them at `p`. A skipped clipping path still clips.
+pub fn hit_test_below(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
+    hit_test_skipping(doc, p, opt, skip, true)
+}
+
 /// [`hit_test_visible`] passing over the nodes `skip` names (and their contents): what lies below
 /// them at `p`. A skipped clipping path still clips.
 pub fn hit_test_visible_skipping(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {

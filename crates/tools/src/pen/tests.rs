@@ -185,6 +185,42 @@ fn raw_other_endpoint_wins_before_snapped_active_first_endpoint() {
     assert!(pen.pointer(&cx, &PointerEvent::new(PointerKind::Up, raw.x, raw.y)).is_empty());
 }
 
+/// The end of a compound path's other member is found while one member is drawn on, whether that
+/// member or the whole compound path is selected.
+#[test]
+fn an_end_of_another_member_of_the_compound_path_is_found() {
+    let (mut d, _) = doc_with_rect();
+    let (drawn, other, whole) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let end = Point::new(300.0, 400.0);
+    let member = |id: NodeId, a: Point, b: Point| {
+        let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[a, b], false));
+        std::sync::Arc::new(vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art()))
+    };
+    let children = vec![member(drawn, Point::new(10.0, 300.0), Point::new(60.0, 340.0)), member(other, end, Point::new(380.0, 340.0))];
+    let compound = vectorcraft_doc::Node::new(whole, NodeKind::Compound { children, rule: Default::default() });
+    d.insert(Some(d.layers[0].id), 1, compound).unwrap();
+    let p = paint();
+    for selected in [drawn, whole] {
+        let mut s = Selection::default();
+        s.set([selected]);
+        let c = cx(&d, &s, &p);
+        assert_eq!(open_end_at(&c, end, c.point_tol(), Some((drawn, 0))), Some((other, 0, true)), "{selected:?}");
+    }
+    let mut s = Selection::default();
+    s.set([drawn]);
+    let alone = ToolContext { isolation: Some(drawn), ..cx(&d, &s, &p) };
+    assert_eq!(open_end_at(&alone, end, alone.point_tol(), Some((drawn, 0))), None, "the other member is outside the isolated one");
+
+    // An end of a path outside the compound path that is nearer comes first.
+    let near = end + Vec2::new(0.0, 2.0);
+    let outside = d.alloc_id();
+    let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[near, near + Vec2::new(0.0, 80.0)], false));
+    d.insert(Some(d.layers[0].id), 2, vectorcraft_doc::Node::path(outside, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let c = cx(&d, &s, &p);
+    assert_eq!(open_end_at(&c, near, c.point_tol(), Some((drawn, 0))), Some((outside, 0, true)));
+    assert_eq!(open_end_at(&c, end, c.point_tol(), Some((drawn, 0))), Some((other, 0, true)));
+}
+
 /// A press too far from an open path to pick it, but within the snapping tolerance of its end, lands
 /// on the end: with nothing drawn yet the Pen goes on from it, and a path being drawn joins the
 /// other there. With Smart Guides and Snap to Point off, the press places an anchor where it is.

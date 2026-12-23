@@ -606,6 +606,42 @@ fn a_press_the_grid_puts_on_the_first_point_closes_the_path() {
     let want = json!({"id": id.0, "subpath": 0, "keep": 2, "closed": true, "pieces": [{"x": first.x, "y": first.y, "action": "line"}]});
     assert_eq!(pressed, vec![Action::Exec(COMMAND.into(), want)]);
     assert!(t.drawing.is_none());
+
+    // The grid point beside a first point that is off the grid is a new point, not the first one.
+    let (mut d, id, mut t) = drawing_line(pt(97.0, 300.0), pt(200.0, 400.0));
+    d.grid.spacing = 100.0;
+    d.grid.subdivisions = 1;
+    let mut sel = Selection::default();
+    sel.set([id]);
+    let cx = ToolContext { doc: &d, selection: &sel, ..cx };
+    t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 63.0, 303.0));
+    assert_eq!(t.drawing.unwrap().pieces.last().unwrap().to, pt(100.0, 300.0));
+}
+
+/// Where an end of another path and an end of the path being drawn both lie within reach of the
+/// pointer, a press takes the nearest: it joins the other path, closes the path, or adds nothing on
+/// its last point.
+#[test]
+fn a_press_takes_the_nearest_of_the_ends_within_reach() {
+    let (first, last) = (pt(100.0, 300.0), pt(200.0, 400.0));
+    for (own, near) in [(first, pt(97.0, 300.0)), (last, pt(203.0, 400.0))] {
+        let (mut d, id, mut t) = drawing_line(first, last);
+        let other = d.alloc_id();
+        let line = PathData::single(SubPath::polyline(&[near, near + Vec2::new(0.0, 80.0)], false));
+        d.insert(Some(d.layers[0].id), 0, Node::path(other, line, vectorcraft_doc::Appearance::default_art())).unwrap();
+        let mut sel = Selection::default();
+        sel.set([id]);
+        let paint = paint();
+        let cx = ToolContext { smart_guides: false, snap_to_point: false, ..cx(&d, &sel, &paint) };
+        let sp = t.active(&cx).unwrap().1.into_owned();
+        let tol = point_tol(&cx);
+        let joins = Some(JoinEnd { at: near, other: Some((other, 0, true)) });
+        assert_eq!(t.join_end_at(&cx, &sp, near, tol), joins);
+        let closes = (own == first).then_some(JoinEnd { at: first, other: None });
+        assert_eq!(t.join_end_at(&cx, &sp, own, tol), closes);
+        let pressed = t.pointer(&cx, &PointerEvent::new(PointerKind::Down, near.x, near.y));
+        assert!(matches!(pressed.as_slice(), [Action::Exec(_, p)] if p["connect"]["id"] == json!(other.0)), "{pressed:?}");
+    }
 }
 
 /// Size and action changes reject geometry before changing the piece or options.
