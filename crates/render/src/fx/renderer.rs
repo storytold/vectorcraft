@@ -5,9 +5,9 @@ use super::entries::{Content, Drawn, FX_RASTER_BUDGET, FxGeom, Inputs, Kept, Mad
 use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
-    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
-    doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, shade_filter,
-    shadow_filter, silhouette, transparent_bitmap,
+    BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, carried_window,
+    content_changing, doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin,
+    rasterize_band_fallbacks, shade_filter, shadow_filter, silhouette, transparent_bitmap, widest_pixel,
 };
 use super::work::ShortShadow;
 use super::{
@@ -1242,10 +1242,7 @@ impl Renderer {
                 // When the split comes after the Rasterize, the shadows and glows after it and the
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
-                let window = after.iter().fold(f.visible, |w, fx| {
-                    let o = fx.outset(w);
-                    w.inflate(o, o)
-                });
+                let window = carried_window(f.visible, after, f.px * widest_pixel(f.opts.dragging, f.visible.area() / (f.px * f.px), PIXEL_BUDGET));
                 let frame = last_over.then_some((f.view, f.px));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
