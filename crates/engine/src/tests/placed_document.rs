@@ -3348,6 +3348,95 @@ fn transform_moves_in_live_placed_art_follow_later_transforms() {
     }
 }
 
+/// In a file whose group turns by an eighth of a turn, which cannot follow a horizontal stretch, the
+/// moves in a document placed in that group end where the placement takes them, as those of the
+/// group's own objects do: in a document at the file's size, in one turned by 90 degrees, in a
+/// symbol's art and in a document that shows another. So they do when the group is evaluated before
+/// the document in it.
+#[test]
+fn transform_moves_in_nested_placed_documents_follow_the_transforms_around_them() {
+    use std::sync::Arc;
+    use vectorcraft_render::effects;
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-live-nested-transform");
+    let effect = |params| vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    let mut d = Document::new(100.0, 50.0);
+    let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 40.0)), look(RED));
+    art.appearance.effects.push(effect(json!({"moveH": 5, "moveV": 0})));
+    let badge = dir.file("badge.vectorcraft");
+    write_with_effect(&badge, d, art, "path");
+    // A document that shows the one at `src`, placed by `xf`, as `wrap` gives it.
+    let holding = |name: &str, src: &str, xf: craft_geom::Affine, wrap: &dyn Fn(&mut Document, Node) -> Node| {
+        let mut s = session();
+        let id = place(&mut s, src);
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+        let mut n = d.node(id).unwrap().clone();
+        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+        p.xf = xf;
+        let n = wrap(&mut d, n);
+        *Arc::make_mut(&mut d.layers[0]).children_mut().unwrap() = vec![Arc::new(n)];
+        let path = dir.file(&format!("{name}.vectorcraft"));
+        write(&path, &vectorcraft_format::save_file(&d));
+        path
+    };
+    let middle = holding("middle", &badge, craft_geom::Affine::translate((20.0, 10.0)), &|_, n| n);
+    let quarter_turn = craft_geom::Affine::new([0.0, 1.0, -1.0, 0.0, 200.0, 40.0]);
+    let here = craft_geom::Affine::translate((60.0, 40.0));
+    for (kind, src, xf, want) in [
+        ("plain", &badge, here, [12.5, 7.5]),
+        ("turned", &badge, quarter_turn, [7.5, 12.5]),
+        ("symbol", &badge, here, [12.5, 7.5]),
+        ("nested", &middle, here, [12.5, 7.5]),
+    ] {
+        let card = holding(kind, src, xf, &|d, mut n| {
+            if kind == "symbol" {
+                d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: Arc::new(n) });
+                n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::IDENTITY });
+            }
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+            group.appearance.effects.push(effect(json!({"rotate": 45})));
+            group
+        });
+        let stretch = craft_geom::Affine::scale_non_uniform(4.0, 1.0);
+        let live = live_art_placed_by(&card, stretch);
+        let mut moves = vec![];
+        live.walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                moves.extend(n.appearance.effects.iter().map(|e| ["moveH", "moveV"].map(|k| e.params[k].as_f64().unwrap())));
+            }
+        });
+        let close = |got: &[[f64; 2]]| got.len() == 1 && got[0].iter().zip(want).all(|(got, want)| (got - want).abs() < 1e-6);
+        assert!(close(&moves), "{kind}: {moves:?}, expected {want:?}");
+
+        // The same art, one level at a time: the group is evaluated with the document in it.
+        let mut s = session();
+        let id = place(&mut s, &card);
+        let doc = s.doc().unwrap().doc.with_placed_art();
+        let mut n = doc.node(id).unwrap().clone();
+        let NodeKind::PlacedDocument(p) = &mut n.kind else { panic!("a placed document") };
+        p.xf = stretch;
+        let shown = effects::expanded_live_group(Some(&doc), &n);
+        let drawn = |art: &Node| {
+            let mut found: Vec<Rect> = vec![];
+            art.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Group { .. }) && !n.appearance.effects.is_empty() {
+                    effects::evaluate_container(Some(&doc), n).unwrap().walk(&mut |n| {
+                        if matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.fill_paint().is_none() {
+                            found.extend(n.geometric_bounds());
+                        }
+                    });
+                }
+            });
+            found
+        };
+        let (whole, stepped) = (drawn(&live), drawn(&shown));
+        let gap = |a: &Rect, b: &Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().fold(0.0, |most: f64, d| most.max(d.abs()));
+        assert!(whole.len() == 1 && stepped.len() == 1, "{kind}: {whole:?}, {stepped:?}");
+        assert!(gap(&whole[0], &stepped[0]) < 1e-6, "{kind}, one level at a time: {stepped:?}, expected {whole:?}");
+    }
+}
+
 /// Live evaluation gives a symbol of a placed document as its art when the art has a pattern fill
 /// or an unlinked opacity mask, or shows another symbol whose art has a shadow: at 160%, each
 /// takes the scale.
