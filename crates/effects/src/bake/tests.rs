@@ -2136,11 +2136,88 @@ fn other_art_under_a_group_effect_costs_nothing() {
         ("a Repeater", hidden(distorted_repeater(960))),
         ("a Repeater in an envelope", beside_square(hidden(distorted_repeater(960)))),
         ("a group in an envelope", beside_square(hidden(Node::group(NodeId(953), vec![Arc::new(distorted_repeater(960))])))),
+        ("a key of a blend at 0% opacity", Node { opacity: 0.0, ..blend(hidden(distorted_repeater(960))) }),
     ] {
         let mut group = group.clone();
         group.children_mut().unwrap().insert(0, Arc::new(left_out));
-        let out = with_repeater_allowance(cost, || bake(&doc_with(group), Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
-        assert!(out.node(NodeId(900)).unwrap().appearance.effects.is_empty(), "hidden: {what}; the group's effect is applied");
+        let d = doc_with(group);
+        for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+            let what = format!("hidden: {what}, symbols placed: {}", placing.is_some());
+            let out = with_repeater_allowance(cost, || bake(&d, placing)).unwrap();
+            assert!(out.node(NodeId(900)).unwrap().appearance.effects.is_empty(), "{what}; the group's effect is applied");
+        }
+    }
+}
+
+fn blend(key: Node) -> Node {
+    Node::new(NodeId(810), NodeKind::Blend { children: vec![Arc::new(key)], spec: Default::default() })
+}
+
+/// The steps of a blend can show a key that is hidden or at 0% opacity, so the distorted Repeater in
+/// an object with an effect of its own that is such a key, or is in a group that is one, leaves no
+/// room for the object after the blend. Where the steps do not show it, it takes nothing.
+#[test]
+fn a_repeater_under_an_effect_that_a_blend_can_show_is_charged() {
+    let group = |n: Node| Node::group(NodeId(820), vec![Arc::new(n)]);
+    let hidden = |n: Node| Node { visible: false, ..n };
+    let clear = |n: Node| Node { opacity: 0.0, ..n };
+    // A layer cannot be a key.
+    for (what, wrap) in holders().into_iter().filter(|(what, _)| *what != "a layer") {
+        let key = wrap(900);
+        let mut cases = vec![
+            ("a hidden key", blend(hidden(key.clone())), true),
+            ("a key at 0% opacity", blend(clear(key.clone())), true),
+            ("in a hidden group that is a key", blend(hidden(group(key.clone()))), true),
+            ("hidden in a group that is a key", blend(group(hidden(key.clone()))), true),
+            ("in a hidden envelope that is a key", blend(hidden(envelope(key.clone(), false))), true),
+            ("hidden in an envelope that is a key", blend(envelope(hidden(key.clone()), false)), false),
+            ("a hidden key with crop marks", blend(hidden(with_effects(key.clone(), &[("cropMarks", json!({}))]))), true),
+            ("in a hidden blend", hidden(blend(hidden(key.clone()))), false),
+            ("in a blend at 0% opacity", clear(blend(clear(key.clone()))), false),
+            ("in a blend in a hidden group", hidden(group(blend(hidden(key.clone())))), false),
+            ("hidden outside a blend", hidden(key.clone()), false),
+        ];
+        // The effect of a group around the hidden object takes it in.
+        if what == "a group" {
+            let moved = |n: Node| with_effects(n, &[("distort.transform", json!({"moveV": 5}))]);
+            let repeater = || hidden(distorted_repeater(901));
+            cases.push(("hidden in the art of a key", blend(moved(group(repeater()))), true));
+            cases.push(("a hidden key in the art of a group", moved(group(blend(repeater()))), true));
+            let bent = envelope(moved(group(repeater())), false);
+            cases.push(("hidden in the art of a group in an envelope that is a key", blend(bent), false));
+        }
+        for (place, n, charged) in cases {
+            let mut d = doc_with(n);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 1, wrap(910)).unwrap();
+            // The copies in the first object get new ids, which must not include 910.
+            d.fix_next_id();
+            let cost = repeater_cost(&d, &wrap(910));
+            assert!(cost > 0, "{what}");
+            for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+                let out = with_repeater_allowance(cost, || bake(&d, placing)).unwrap();
+                let live = holds_live(out.node(NodeId(910)).unwrap());
+                assert_eq!(live, charged, "{what} {place}, symbols placed: {}", placing.is_some());
+            }
+        }
+    }
+}
+
+/// When the distorted Repeater in an object with an effect of its own that is a hidden key of a blend
+/// does not fit, the key keeps its effect and stays hidden, and a writer finds the live Repeater in
+/// the blend.
+#[test]
+fn a_hidden_key_whose_repeater_does_not_fit_keeps_it_live_under_its_effect() {
+    for (what, wrap) in holders().into_iter().filter(|(what, _)| *what != "a layer") {
+        let hidden = Node { visible: false, ..wrap(900) };
+        let d = doc_with(blend(hidden.clone()));
+        for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+            let out = with_repeater_allowance(0, || bake(&d, placing)).unwrap();
+            let key = out.node(NodeId(900)).unwrap();
+            assert!(holds_live(key) && !key.visible, "{what}: {key:?}");
+            assert_eq!(key.appearance.effects, hidden.appearance.effects, "{what}");
+            assert!(found(&out, out.node(NodeId(810)).unwrap()), "{what}: a writer finds the Repeater");
+        }
     }
 }
 

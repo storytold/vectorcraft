@@ -191,6 +191,7 @@ impl Warper<'_> {
             0
         };
         let prepaid = Cell::new(prepaid);
+        RepeaterWork::generated(node);
         map_node(node, &Warper { prepaid: Some(&prepaid), ..*self })
     }
 
@@ -1084,7 +1085,19 @@ struct RepeaterWork {
     refused: bool,
     /// Whether the caller leaves an object and everything in it out, so nothing in it is charged.
     left_out: fn(&Node) -> bool,
+    around: Around,
+}
+
+/// Where the evaluation of a [`with_distorted_repeater_work`] is.
+#[derive(Clone, Copy)]
+struct Around {
     charging: Charging,
+    /// Whether the objects entered next are in a blend, whose steps can show hidden ones, so
+    /// [`RepeaterWork::left_out`] does not tell them.
+    in_blend: bool,
+    /// The object entered last, or the art generated from it ([`RepeaterWork::generated`]), to tell
+    /// when that is entered next. Only compared.
+    object: *const Node,
 }
 
 /// The live objects that a [`with_distorted_repeater_work`] charges.
@@ -1112,12 +1125,20 @@ fn is_distorted_repeater(n: &Node) -> bool {
 }
 
 impl RepeaterWork {
+    /// `art`, generated from the object entered last, takes its place: entering it keeps what is
+    /// charged in that object, also when both are hidden.
+    fn generated(art: &Node) {
+        if let Some(work) = REPEATER_WORK.get() {
+            REPEATER_WORK.set(Some(RepeaterWork { around: Around { object: art, ..work.around }, ..work }));
+        }
+    }
+
     /// `expand`, the expansion of live object `n`, charged to the running
     /// [`with_distorted_repeater_work`]. Empty when it does not fit. `None`, with nothing expanded,
     /// for an object that is not charged and outside such a run.
     fn charged(n: &Node, expand: impl FnOnce() -> Vec<Node>) -> Option<Vec<Node>> {
         let work = REPEATER_WORK.get()?;
-        let charges = match work.charging {
+        let charges = match work.around.charging {
             Charging::Repeaters => is_distorted_repeater(n),
             Charging::All => is_drawn_live(n),
             Charging::Nothing => false,
@@ -1144,39 +1165,46 @@ impl RepeaterWork {
 
 /// What the running [`with_distorted_repeater_work`] charges for `n` and the objects in it, until it
 /// is dropped: holds what was charged around `n`.
-struct RepeaterCharging(Option<Charging>);
+struct RepeaterCharging(Option<Around>);
 
 impl RepeaterCharging {
     fn enter(n: &Node) -> Self {
-        let Some(work) = REPEATER_WORK.get() else { return Self(None) };
-        let charging = if (work.left_out)(n) {
+        // An object can be entered again on the way to its own expansion.
+        let Some(work) = REPEATER_WORK.get().filter(|work| !std::ptr::eq(work.around.object, n)) else { return Self(None) };
+        let around = work.around;
+        let charging = if !around.in_blend && (work.left_out)(n) {
             Charging::Nothing
-        } else if work.charging == Charging::Repeaters && is_distorted_repeater(n) {
+        } else if around.charging == Charging::Repeaters && is_distorted_repeater(n) {
             Charging::All
         } else {
-            work.charging
+            around.charging
         };
-        REPEATER_WORK.set(Some(RepeaterWork { charging, ..work }));
-        Self(Some(work.charging))
+        let in_blend = charging != Charging::Nothing
+            && (matches!(n.kind, NodeKind::Blend { .. }) || (around.in_blend && matches!(n.kind, NodeKind::Group { .. })));
+        REPEATER_WORK.set(Some(RepeaterWork { around: Around { charging, in_blend, object: n }, ..work }));
+        Self(Some(around))
     }
 }
 
 impl Drop for RepeaterCharging {
     fn drop(&mut self) {
-        if let Some(charging) = self.0
+        if let Some(around) = self.0
             && let Some(work) = REPEATER_WORK.get()
         {
-            REPEATER_WORK.set(Some(RepeaterWork { charging, ..work }));
+            REPEATER_WORK.set(Some(RepeaterWork { around, ..work }));
         }
     }
 }
 
 /// Run `evaluate` with the objects that live evaluation makes for the distorted Repeaters in it, the
 /// live objects in their copies included, charged to `left`. Other live objects are not charged, and
-/// neither is anything in an object that `left_out` tells. `None` when a Repeater does not fit; the
-/// ones after it are then not expanded. What was generated until then stays charged.
-pub fn with_distorted_repeater_work<T>(left: &mut usize, left_out: fn(&Node) -> bool, evaluate: impl FnOnce() -> T) -> Option<T> {
-    let work = RepeaterWork { left: *left, refused: false, left_out, charging: Charging::Repeaters };
+/// neither is anything in an object that `left_out` tells, except a key of a blend and what is in a
+/// group that is one: the blend's steps can show them. `in_blend`: the object that `evaluate`
+/// evaluates is itself such a key or in such a group. `None` when a Repeater does not fit; the ones
+/// after it are then not expanded. What was generated until then stays charged.
+pub fn with_distorted_repeater_work<T>(left: &mut usize, left_out: fn(&Node) -> bool, in_blend: bool, evaluate: impl FnOnce() -> T) -> Option<T> {
+    let around = Around { charging: Charging::Repeaters, in_blend, object: std::ptr::null() };
+    let work = RepeaterWork { left: *left, refused: false, left_out, around };
     let _restore = RestoreRepeaterWork(REPEATER_WORK.replace(Some(work)));
     let out = evaluate();
     let work = REPEATER_WORK.get()?;
@@ -1603,7 +1631,7 @@ mod tests {
         let group = || Node::group(NodeId(7), vec![Arc::new(repeater.clone())]);
         let cost = |expand: &dyn Fn()| {
             let mut left = MAX_GENERATED;
-            assert!(with_distorted_repeater_work(&mut left, |n| !n.visible, expand).is_some());
+            assert!(with_distorted_repeater_work(&mut left, |n| !n.visible, false, expand).is_some());
             MAX_GENERATED - left
         };
         let alone = cost(&|| drop(expand_deep(&repeater, None)));
@@ -1618,9 +1646,33 @@ mod tests {
             ("a group in an envelope", envelope(hidden(group()))),
         ] {
             let mut left = 0;
-            let art = with_distorted_repeater_work(&mut left, |n| !n.visible, || expand_live(&n));
+            let art = with_distorted_repeater_work(&mut left, |n| !n.visible, false, || expand_live(&n));
             assert!(art.is_some_and(|art| art == expand_live(&n)), "{what}: left out, so expanded without a charge");
         }
+        // The steps of a blend can show a hidden key, also in a group that is a key.
+        let blend = |n: Node| Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(n)], spec: Default::default() });
+        let nested = Node::group(NodeId(9), vec![Arc::new(hidden(repeater.clone()))]);
+        for (what, n, charged) in [
+            ("a hidden key", blend(hidden(repeater.clone())), true),
+            ("a hidden group that is a key", blend(hidden(group())), true),
+            ("in a group that is a key", blend(nested), true),
+            ("in an envelope that is a key", blend(envelope(hidden(repeater.clone()))), false),
+            ("a key of a hidden blend", hidden(blend(hidden(repeater.clone()))), false),
+        ] {
+            assert_eq!(cost(&|| drop(expand_deep(&n, None))), if charged { alone } else { 0 }, "{what}");
+        }
+        // Also when an envelope bends the art that the key is expanded into.
+        let grid = Node::new(NodeId(10), NodeKind::Repeat(crate::RepeatSpec::grid(vec![Arc::new(repeater.clone())], 200.0, 200.0)));
+        for (what, key) in [("a Repeater", repeater.clone()), ("a Repeater in a Grid Repeat", grid)] {
+            let bent = |key: Node| cost(&|| drop(expand_live(&envelope(blend(key.clone())))));
+            let shown = bent(key.clone());
+            assert!(shown >= alone, "{what}");
+            assert_eq!(bent(hidden(key)), shown, "{what} that is a hidden key in an envelope");
+        }
+        // The copies in a Grid Repeat, which all have the same id, keep a hidden Repeater left out.
+        let source = Arc::new(hidden(repeater.clone()));
+        let grid = Node::new(NodeId(10), NodeKind::Repeat(crate::RepeatSpec::grid(vec![source], 200.0, 200.0)));
+        assert_eq!(cost(&|| drop(expand_deep(&grid, None))), 0, "hidden in a Grid Repeat");
     }
 
     /// An envelope bends the unlinked opacity mask of a graph's copy of a design with the copy, also
