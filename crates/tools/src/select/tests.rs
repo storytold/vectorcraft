@@ -1675,6 +1675,51 @@ fn a_guide_hidden_during_a_move_from_inside_stops_landing() {
     }
 }
 
+/// Snap Moved Objects by Nearest Point: Lock Guides during the drag deselects a guide object, which
+/// stays behind, so its anchor stops landing, until the guides are unlocked again. A guide object in a
+/// selected group still moves with the group, so its anchor still lands.
+#[test]
+fn a_guide_locked_during_a_move_from_inside_stops_landing() {
+    let (square, id) = doc_with_rect();
+    for (end, by, want, shift) in [((371.0, 259.0), (240.0, 128.0), (241.0, 129.0), false), ((372.0, 130.0), (240.0, 0.0), (242.0, 0.0), true)] {
+        for grouped in [false, true] {
+            let name = format!("shift {shift}, grouped {grouped}");
+            let mut d = with_lines(square.clone(), &[(end, (600.0, 560.0))]);
+            let (l, n) = (d.layers[0].id, d.alloc_id());
+            let path = craft_geom::PathData::single(craft_geom::SubPath::polyline(&[Point::new(130.0, 130.0), Point::new(160.0, 145.0)], false));
+            let mut line = vectorcraft_doc::Node::path(n, path, vectorcraft_doc::Appearance::default_art());
+            if let NodeKind::Path { guide, .. } = &mut line.kind {
+                *guide = true;
+            }
+            if grouped {
+                line = vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(line)]);
+            }
+            let held = line.id;
+            d.insert(Some(l), 1, line).unwrap();
+            let (mut s, p) = (Selection::default(), paint());
+            s.add(id);
+            let mut after_lock = s.clone();
+            s.add(held);
+            if grouped {
+                after_lock.add(held);
+            }
+            let on = cx(&d, &s, &p);
+            let locked = ToolContext { guides: false, selection: &after_lock, ..on };
+            let (press, mods) = ((130.0, 160.0), Mods { shift, ..Mods::default() });
+            let mut t = SelectionTool::default();
+            t.pointer(&on, &ev(PointerKind::Down, press.0, press.1));
+            let (m, _) = dragged_with(&mut t, &on, press, by, mods);
+            assert!(moved_by(m, want), "{m:?}: guides unlocked, {name}");
+            // The same drag goes on with the guides locked, then unlocked again.
+            let (m, label) = dragged_with(&mut t, &locked, press, by, mods);
+            assert!(moved_by(m, if grouped { want } else { by }), "{m:?}: guides locked during the drag, {name}");
+            assert_eq!(label.as_deref(), grouped.then_some("anchor"), "{name}");
+            let (m, _) = dragged_with(&mut t, &on, press, by, mods);
+            assert!(moved_by(m, want), "{m:?}: guides unlocked again, {name}");
+        }
+    }
+}
+
 /// #3716: a press a few pixels from an anchor grabs the object by that anchor, but the drag
 /// threshold counts from where the pointer went down. A click that wobbles by a pixel selects
 /// the object without moving it, instead of jumping the anchor onto the pointer.

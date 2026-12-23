@@ -42,6 +42,10 @@ pub(crate) struct MovedArt {
     /// This art without its guide objects, for when the guides are hidden during the move; None when
     /// it holds none.
     without_guides: Option<Box<MovedArt>>,
+    /// This art without the guide objects selected themselves, for when the guides are locked during
+    /// the move: Lock Guides deselects those, so they stay behind, while one inside a selected group
+    /// still moves with it. None when it holds none.
+    without_locked: Option<Box<MovedArt>>,
 }
 
 impl MovedArt {
@@ -52,26 +56,34 @@ impl MovedArt {
         let doc = shown_selection(cx.doc, cx.selection);
         let selected: HashSet<NodeId> = cx.selection.objects.iter().copied().collect();
         let symbols = doc.symbol_boxes();
-        let gather = |guides: bool| {
-            let (mut art, mut has_guides) = (Self::default(), false);
+        let gather = |selected: &HashSet<NodeId>, guides: bool| {
+            let (mut art, mut held) = (Self::default(), HashSet::new());
             let shown = |n: &Node| n.visible && !n.hidden_by_view(cx.hide_templates, !guides);
-            each_selected(&doc.layers, &selected, &shown, &mut |n| {
-                has_guides |= n.is_guide();
+            each_selected(&doc.layers, selected, &shown, &mut |n| {
+                held.extend(n.is_guide().then_some(n.id));
                 art.push(n, &symbols);
             });
             if tangent {
                 art.outline = Outline::of(&art.segments);
             }
-            (art.index(), has_guides)
+            (art.index(), held)
         };
-        let (mut art, has_guides) = gather(cx.guides_visible);
-        art.without_guides = has_guides.then(|| Box::new(gather(false).0));
+        let (mut art, guides) = gather(&selected, true);
+        let unlocked: HashSet<NodeId> = selected.difference(&guides).copied().collect();
+        art.without_guides = (!guides.is_empty()).then(|| Box::new(gather(&selected, false).0));
+        art.without_locked = (unlocked.len() < selected.len()).then(|| Box::new(gather(&unlocked, true).0));
         art
     }
 
-    /// This art as `cx` shows it: without its guide objects once the guides are hidden.
+    /// This art as `cx` moves and shows it: without its guide objects while the guides are hidden, and
+    /// without the ones selected themselves while the guides are locked.
     pub(crate) fn shown(&self, cx: &ToolContext) -> &Self {
-        self.without_guides.as_deref().filter(|_| !cx.guides_visible).unwrap_or(self)
+        let left_out = match (cx.guides_visible, cx.guides) {
+            (false, _) => &self.without_guides,
+            (true, false) => &self.without_locked,
+            (true, true) => &None,
+        };
+        left_out.as_deref().unwrap_or(self)
     }
 
     /// Sort the points for searching, and measure the box round everything.
@@ -517,7 +529,7 @@ mod tests {
         let (mut s, p) = (Selection::default(), paint());
         s.add(id);
         let size = |art: &MovedArt| (art.points.len(), art.segments.len());
-        let (on, off) = (cx(&d, &s, &p), ToolContext { guides_visible: false, ..cx(&d, &s, &p) });
+        let (on, off) = (cx(&d, &s, &p), ToolContext { guides: false, guides_visible: false, ..cx(&d, &s, &p) });
         let shown = MovedArt::of(&on, false);
         assert_eq!(size(shown.shown(&on)), (16, 12), "the guide object too");
         assert_eq!(size(shown.shown(&off)), (12, 8), "the guides are hidden during the move");
@@ -525,6 +537,8 @@ mod tests {
         assert_eq!([&on, &off].map(|c| outlined.shown(c).outline.len()), [12, 8], "the outline for landing tangent follows");
         assert_eq!(shown.outline.len(), 0);
         let art = MovedArt::of(&off, false);
+        assert_eq!(size(art.shown(&on)), (16, 12), "the guides are shown during the move");
+        let art = art.shown(&off);
         let mut points: Vec<_> = art.points.iter().map(|(p, k)| (p.x, p.y, k.label())).collect();
         points.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let (a, c) = ("anchor", "corner");
