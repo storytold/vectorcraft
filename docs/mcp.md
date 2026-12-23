@@ -3090,7 +3090,9 @@ size opens the same way, and its warning gives both sizes in points, with the sc
 file's page (1:10 for a tenth of its size) when their sides are in proportion.
 `warnings` also names the fonts of the type read from the editing data that aren't available: families shown in the
 fallback font, styles an available family lacks (shown in the closest style of the family), and those drawn in the
-fonts the file embeds. For editing data that a PDF file holds (a `.ai` or a PDF, not an EPS), it also names an installed
+fonts the file embeds. It names an available font, with its style, that has no glyph for some characters of its type,
+which show in another font when one has them; spaces and format controls (a soft hyphen, a zero-width space) don't
+count, nor does type drawn in the fonts the file embeds. Each of these lists names at most 64. For editing data that a PDF file holds (a `.ai` or a PDF, not an EPS), it also names an installed
 font of the family, style and PostScript name of horizontal type when the font's characters have other widths than on
 the file's pages, since that type can be longer or shorter than there. The differences of all the characters set in the
 font, each taken as positive and weighted by type size, are added up and compared with the sum of those characters'
@@ -3256,9 +3258,11 @@ the backdrop colour gives Clip, an inverting transfer function Invert), transpar
 tiling patterns become pattern swatches, patch and triangle mesh shadings become gradient meshes, and gradients keep
 their stop opacity and stop where the shading doesn't extend. Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
-that an available family lacks is listed there with its family and shows in the closest style of the family, and
-every export that draws that type — PDF, EPS, EMF/WMF, raster images, SVG with outlined or embedded fonts — says in
-its `warnings` that it wrote the fallback font) — `textAs: "outlines"` keeps the glyph outlines the file draws instead
+that an available family lacks is listed there with its family and shows in the closest style of the family, an
+available font without a glyph for some of its type is listed there as for editing data, and
+every export that draws type whose family or style isn't available — PDF, EPS, EMF/WMF, raster images, SVG with
+outlined or embedded fonts — says in its `warnings` that it wrote the fallback font or the closest style; those
+warnings don't name an available font that lacks a glyph) — `textAs: "outlines"` keeps the glyph outlines the file draws instead
 (its embedded fonts, installed or not). Without `textAs`, `textAsDefault` (`text` or `outlines`) decides the text of
 a PDF that carries neither an editor's copy of its art nor a VectorCraft document and is not opened with `linkPages`
 or placed linked; a `.ai` or `.ait` file, a PDF saved with an editor's copy of its art (which `textAs: "outlines"`
@@ -3502,7 +3506,8 @@ write for the gradient itself, such as an SVG export's image of a dithered fill.
 shows it too, unless a file keeps each spot ink on a plate of its own there. When one of the two swatches is named
 `Cyan`, `Magenta`, `Yellow` or `Black`, like a process plate, the colors between the stops mix evenly instead. A swatch
 library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as
-`Black 2`, because another swatch or a color group has its name.
+`Black 2`, because another swatch or a color group has its name or because the document already holds the color under
+the numbered name.
 `perceptual` mixes a linear, radial, conic or diamond gradient's colors in OKLab so the steps look even. An RGB color a
 method mixes is stored in the working RGB space, so it shows as the mix under any working profile wide enough to hold it. SVG exports
 write a Perceptual gradient as an image at the Document Raster Effects resolution (a dithered Perceptual fill with
@@ -8557,9 +8562,15 @@ already walks Image Trace. Short agent entry points:
   For Art and Pattern brushes, editing width points or applying a profile makes the art follow that profile.
   Set `brush.objectOptions {useWidthProfile: false}` to restore the brush's fixed or pen-driven size.
   Older strokes with an unused profile keep their appearance until the profile is edited or enabled.
-  A stroke inside the art tapers with the profile. One with its own brush, a stroke effect, a gradient along or across
-  it, or a freeform or contour gradient takes one width, the profile's at the middle of its object, and so does every
-  stroke of an object with effects or knockout.
+  Flipping a profile keeps the setting when every width point lands on one with the same widths.
+  A stroke inside the art tapers with the profile, its arrowheads with it, and dashes that stay dashes take one size.
+  These strokes take one width instead, the profile's at the middle of their object: one with its own brush, a group's own
+  stroke, and one under an effect that replaces its path (Offset Path, Outline Object, Outline Stroke, Convert to Shape,
+  Round Corners, Scribble, a Pathfinder effect, an `addon.path.` effect or a plug-in effect). So does a stroke with
+  arrowheads that has an effect, a gradient along or across it, or a freeform or contour gradient, or whose object has
+  effects or knockout, when its `arrowAlign` is `tip` or its cap is round or projecting. On a compound path or a path with
+  several subpaths, every stroke takes one width when one of them has its own brush, a gradient along or across it, or a
+  freeform or contour gradient, or when the object, or a fill or stroke of it, has effects, or the object has knockout.
   Values outside their ranges are clamped as in `brush.options`, a `colorization` object changes only the fields it
   gives, a `null` item of an array (`size: [40, null]`) keeps each path's own item, else the brush's, and a setting
   equal to the brush's own value is dropped. The dialog sends only the items and fields changed in it, so editing one
