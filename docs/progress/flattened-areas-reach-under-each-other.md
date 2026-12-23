@@ -7,6 +7,6 @@ Where nothing is extended, such a viewer can still show a light line along a sha
 - Nothing is extended under a region that overprints or keeps alpha, or into that margin.
 - Type over several lines keeps each line's regions apart, so no region reaches under another line's.
 - With Clip Complex Regions off, the image is extended only when no region painted over it overprints or keeps alpha.
-- An area keeps its own outline when the extended outline cannot be resolved, when a spread gradient would exceed the output limits over the larger area, or when the work limit for the group is reached.
+- An area keeps its own outline when the extended outline cannot be resolved, when a spread gradient would exceed the output limits over the larger area, or when it needs more work than is left of the limit for the group. That limit is about a million path segments, counting only the part of each neighbor beside the area. The regions with the most anchor points come first.
 
 Tests: `flattened_areas_that_meet_inside_a_pixel_show_no_paper` and the tests of `crates/engine/src/cmd/flatten/underlap.rs`.

@@ -1830,8 +1830,9 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(ids_json(&ids))
 }
 
-/// The threads [`offset_path`] works on: the logical CPUs, or one on the web.
-fn offset_threads() -> usize {
+/// The threads that path operations on many paths work on ([`ordered_map`]): the logical CPUs, or
+/// one on the web.
+pub(super) fn offset_threads() -> usize {
     #[cfg(target_arch = "wasm32")]
     {
         1
@@ -1846,8 +1847,8 @@ fn offset_threads() -> usize {
 /// at most one, as many as `threads` or the items allow and at least one. This thread works
 /// on the first run, and a thread of its own works on each other run (this thread does when that
 /// one can't start). Once `stop` accepts a result, the items after it are left out (`None`); every
-/// item before the first such result has its result. Returns the results and the number of
-/// threads that worked on them.
+/// item before the first such result has its result. A cancellation of this thread's work reaches
+/// `f` on every thread. Returns the results and the number of threads that worked on them.
 pub(crate) fn ordered_map<T: Sync, R: Send>(
     items: &[T],
     threads: usize,
@@ -1878,6 +1879,7 @@ pub(crate) fn ordered_map<T: Sync, R: Send>(
     // Run `k` holds the items from `start(k)` up to `start(k + 1)`.
     let start = |k: usize| k * items.len() / runs;
     let mut unstarted = vec![];
+    let token = vectorcraft_doc::cancel::current();
     let used = std::thread::scope(|s| {
         let mut rest = out.as_mut_slice();
         let mut first = None;
@@ -1891,8 +1893,12 @@ pub(crate) fn ordered_map<T: Sync, R: Send>(
                 first = Some((o, its));
                 continue;
             }
-            let run = &run;
-            match std::thread::Builder::new().spawn_scoped(s, move || run(from, its, o)) {
+            let (run, token) = (&run, token.as_ref());
+            let work = move || match token {
+                Some(token) => vectorcraft_doc::cancel::scope(token, None, || run(from, its, o)),
+                None => run(from, its, o),
+            };
+            match std::thread::Builder::new().spawn_scoped(s, work) {
                 Ok(_) => used += 1,
                 Err(_) => unstarted.push(k),
             }

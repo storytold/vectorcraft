@@ -108,6 +108,12 @@ fn report_scope<T>(token: &CancelToken, sink: Option<ReportSink>, f: impl FnOnce
     f()
 }
 
+/// The token of the [`scope`] in effect on this thread, for other threads that do part of its work:
+/// each runs its part in a [`scope`] of its own with it.
+pub fn current() -> Option<CancelToken> {
+    CURRENT.with(|c| c.borrow().as_ref().map(|s| s.token.clone()))
+}
+
 /// What [`scope`] has in effect on this thread, to carry to another thread that does part of the
 /// work ([`crate::depth::with_deep_stack`]): its token, and whether it has a sink.
 #[cfg(not(target_arch = "wasm32"))]
