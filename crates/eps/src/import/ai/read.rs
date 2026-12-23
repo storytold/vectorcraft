@@ -98,7 +98,9 @@
 //! - Graphs (version 7 specification §17): `%_Gs`, the graph's data and settings on `%_` lines,
 //!   its drawn art as ordinary groups, paths and type (each object followed by `%_… Go`), `%_GS`.
 //!   The drawn art is read as it is. Its group keeps the data and settings when they read whole
-//!   ([`graph`]); otherwise they are left out, with a note.
+//!   ([`graph`]); otherwise they are left out, with a note. A pattern a graph names as a column or
+//!   mark design becomes a graph design, and a pattern swatch only when something paints with it or
+//!   the swatches list it.
 //!
 //! - Swatches: the palette (`%AI5_BeginPalette`), read by [`super::palette`], replaces the
 //!   default swatches.
@@ -842,6 +844,17 @@ struct Reader<'a> {
     /// The patterns read from a definition in the version 7 form, whose fills apply their other
     /// operands before the matrix (see [`Reader::pattern_paint`]).
     v7_patterns: HashSet<String>,
+    /// The art and the tile (y down) of each pattern read, by its name in the file, not cut to the
+    /// tile: a graph names its designs so.
+    design_art: HashMap<String, (Vec<Arc<Node>>, Rect)>,
+    /// The graph designs made from patterns, by the pattern's name in the file: the name each has in
+    /// the document, and how many objects its art holds.
+    graph_designs: HashMap<String, (String, usize)>,
+    /// The objects the graphs may still draw as copies of their designs.
+    design_copies: crate::ai_graph::Copies,
+    /// The patterns art paints with, by their names in the file: a pattern only graphs name, as a
+    /// design, makes no swatch.
+    painted_patterns: HashSet<String>,
     /// The legacy text object being read (`To` … `TO`), and the modal type attributes.
     text: Option<legacy_text::LegacyText>,
     type_state: legacy_text::TypeState,
@@ -1079,6 +1092,10 @@ impl<'a> Reader<'a> {
             pattern: None,
             pattern_tiles: HashMap::new(),
             v7_patterns: HashSet::new(),
+            design_art: HashMap::new(),
+            graph_designs: HashMap::new(),
+            design_copies: crate::ai_graph::Copies::default(),
+            painted_patterns: HashSet::new(),
             text: None,
             type_state: legacy_text::TypeState::default(),
             names: obj::Names::default(),

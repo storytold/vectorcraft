@@ -116,6 +116,15 @@ impl GraphDesign {
         }
         n
     }
+
+    /// The frame design art `art` is drawn around: its backmost object's bounds (the whole art's when the design is a
+    /// single object). `None` for art with no area.
+    pub fn frame(art: &crate::Node) -> Option<Rect> {
+        let usable = |b: &Rect| b.width() > 1e-9 && b.height() > 1e-9 && b.width().is_finite() && b.height().is_finite();
+        let group = matches!(art.kind, crate::NodeKind::Group { .. });
+        let backmost = art.children().filter(|_| group).and_then(|c| c.first()).and_then(|c| c.geometric_bounds()).filter(usable);
+        backmost.or_else(|| art.geometric_bounds().filter(usable))
+    }
 }
 
 impl crate::Document {

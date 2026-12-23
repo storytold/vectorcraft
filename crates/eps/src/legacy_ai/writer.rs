@@ -9,7 +9,7 @@ use super::{
     PathData, ROTATED_TYPE, Rect, STROKES, SUBLAYERS, Shape, StrokeLayer, SubPath, TITLE_AND_COLOR_NAMES, TRANSPARENCY, TYPE, TYPE_ATTRIBUTES,
     TextKind, TextObject, UNDECODED, Vec2, Write, ai_ops, japanese_code, latin, ps, stroke, with_selectors,
 };
-use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SPREAD, SPREAD_CAPPED};
+use super::{CONIC, CONIC_WEDGES, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, PERCEPTUAL_STOPS, SERIES_PAINT, SPREAD, SPREAD_CAPPED};
 use crate::gradient_key::gradient_key;
 
 #[cfg(test)]
@@ -135,6 +135,9 @@ pub(super) struct Writer<'a> {
     whole_images: std::collections::HashMap<usize, Arc<Vec<u8>>>,
     /// Writing a graph's art with its records: a graph inside it is written as its art.
     in_graph: bool,
+    /// The document's graph designs, and the definitions of those graphs use, by name.
+    designs: crate::ai_graph::Designs<'a>,
+    pub(super) design_definitions: std::collections::BTreeMap<String, String>,
     /// The names of [`Self::gradients`].
     gradient_names: Numbered,
     /// The names spot colors are written with ([`Self::spot`]).
@@ -175,6 +178,8 @@ impl<'a> Writer<'a> {
             last_alpha: None,
             whole_images: std::collections::HashMap::new(),
             in_graph: false,
+            designs: crate::ai_graph::Designs::new(doc),
+            design_definitions: std::collections::BTreeMap::new(),
             gradient_names: Numbered::default(),
             spot_written: Numbered::default(),
             spot_set: std::collections::HashSet::new(),
@@ -376,7 +381,7 @@ impl<'a> Writer<'a> {
         }
         // A graph on the layers keeps its data and settings when its records read back whole.
         let graph = match n.extras().graph.is_some() {
-            true if self.nest == 0 && !self.in_graph => crate::ai_graph::records(n, self.to_art),
+            true if self.nest == 0 && !self.in_graph => self.graph_records(n),
             _ => None,
         };
         if n.extras().graph.is_some() && graph.is_none() {
@@ -483,6 +488,30 @@ impl<'a> Writer<'a> {
             self.lock(locked);
             self.line("U");
         }
+    }
+
+    /// The records of graph `n`, with the definitions of the graph designs it uses made
+    /// ([`crate::ai_graph::definition`]). `None` when it is written as its art.
+    fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
+        let records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
+        let mut made = vec![];
+        for name in &records.designs {
+            if self.design_definitions.contains_key(name) {
+                continue;
+            }
+            let art = self.designs.art(name)?;
+            let text = crate::ai_graph::definition(name, &art, false, |p, stroke| {
+                let body = std::mem::take(&mut self.body);
+                self.color(p, stroke);
+                std::mem::replace(&mut self.body, body)
+            })?;
+            made.push((name.clone(), text));
+        }
+        self.design_definitions.extend(made);
+        if records.paint_left_out {
+            self.warn(SERIES_PAINT);
+        }
+        Some(records)
     }
 
     /// A graph's group (`u` … `U`) between its records (§17): `%_Gs` and its functional records

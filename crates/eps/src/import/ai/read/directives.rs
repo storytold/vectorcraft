@@ -548,6 +548,9 @@ impl<'a> Reader<'a> {
         // Both open rasters and images dropped earlier leave the tile incomplete.
         let whole = whole && sub.raster.is_none() && !sub.images_incomplete;
         let Some(head) = sub.pattern.take() else { return };
+        // A graph after this one that names it as its design takes the design this one defines.
+        self.graph_designs.remove(&head.name);
+        self.design_art.remove(&head.name);
         let tile = head.tile.filter(|t| whole && sane(*t) && t.width() > 0.0 && t.height() > 0.0);
         let Some((tile, frame)) = tile.zip(sub.frames.pop()).filter(|(_, frame)| !frame.children.is_empty()) else {
             // A later definition owns the name even when its artwork cannot be kept.
@@ -584,6 +587,8 @@ impl<'a> Reader<'a> {
         // Fills and the tables look the pattern up by its name in the file; the document has it by
         // the name it shows.
         let tile = FLIP.transform_rect_bbox(tile);
+        // A graph's design draws what reaches past the tile too.
+        self.design_art.insert(head.name.clone(), (art.clone(), tile));
         let art = self.cut_to_tile(art, tile);
         let mut def = PatternDef::new(&self.global_names.define(Global::Pattern, &head.name), art);
         def.tile = tile;
@@ -982,8 +987,10 @@ impl<'a> Reader<'a> {
         sub.dash_checks = self.dash_checks;
     }
 
-    /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent.
+    /// Take back from `sub` what [`Self::lend_budgets`] lent it, less what it spent, with the names of
+    /// the patterns its art paints with.
     fn take_back_budgets(&mut self, sub: &mut Reader<'_>) {
+        self.painted_patterns.extend(std::mem::take(&mut sub.painted_patterns));
         self.blend_budget = sub.blend_budget;
         self.envelope_checks = sub.envelope_checks;
         self.envelope_spent = std::mem::take(&mut sub.envelope_spent);

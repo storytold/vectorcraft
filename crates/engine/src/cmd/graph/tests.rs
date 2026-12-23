@@ -11869,6 +11869,85 @@ fn a_drawn_graph_saved_as_ai_opens_as_a_graph_unless_the_save_warns() {
     }
 }
 
+/// Graphs drawn with column designs of each type and with marker designs, saved as `.ai` in either form,
+/// open again with their designs and the options of each series, without a warning about graphs. New data
+/// then draws the same copies as in the document that was saved.
+#[test]
+fn graphs_drawn_with_designs_saved_as_ai_draw_them_again() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-designs");
+    let column = |ty: &str, options: serde_json::Value| (ty.to_string(), "graph.column", options);
+    let cases = [
+        column("column", json!({"columnType": "vertical"})),
+        column("stackedColumn", json!({"columnType": "uniform"})),
+        column("column", json!({"columnType": "repeating", "each": 2, "fractions": "chop"})),
+        column("column", json!({"columnType": "repeating", "each": 0.75, "fractions": "scale"})),
+        column("column", json!({"columnType": "sliding", "seriesIndexes": [1]})),
+        ("line".to_string(), "graph.marker", json!({})),
+        ("scatter".to_string(), "graph.marker", json!({})),
+    ];
+    // The bounds of the copies of designs in graph `id`.
+    let copies = |s: &Session, id: NodeId| {
+        let mut out = vec![];
+        s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {
+            if n.extras().graph_design_art {
+                out.push(n.geometric_bounds().unwrap());
+            }
+        });
+        out
+    };
+    let data = |s: &mut Session, id: NodeId| {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("graph.setData", &json!({"id": id.0, "csv": ",2024,2025\nQ1,4,1\nQ2,2,7"})).unwrap();
+    };
+    for (i, (ty, command, options)) in cases.into_iter().enumerate() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+        save_design(&mut s, "Square");
+        let csv = ",2024,2025\nQ1,3,2\nQ2,5,4\nQ3,1,6";
+        let id = s.execute("graph.create", &json!({"type": ty, "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let id = NodeId(id);
+        let mut params = options.clone();
+        params["id"] = json!(id.0);
+        params["design"] = json!("Square");
+        s.execute(command, &params).unwrap();
+        let written = spec(&s, id);
+        let mut opened = vec![];
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let path = dir.join(format!("{i}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            let r = s.execute("file.saveAs", &p).unwrap();
+            let notes = r["warnings"].as_array().cloned().unwrap_or_default();
+            assert!(!notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{ty} {options} {name}: {r}");
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut found = vec![];
+            again.doc().unwrap().doc.walk(|n| found.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(found.len(), 1, "{ty} {options} {name}");
+            let g = spec(&again, found[0]);
+            assert_eq!((&g.series_columns, &g.series_markers), (&written.series_columns, &written.series_markers), "{ty} {options} {name}");
+            let d = &again.doc().unwrap().doc;
+            assert_eq!(d.graph_designs.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["Square"], "{ty} {options} {name}");
+            data(&mut again, found[0]);
+            opened.push((name, copies(&again, found[0])));
+        }
+        data(&mut s, id);
+        let want = copies(&s, id);
+        assert!(want.len() >= 3, "{ty} {options}: a copy for each value and the swatch: {want:?}");
+        for (name, got) in opened {
+            assert_eq!(got.len(), want.len(), "{ty} {options} {name}");
+            for (a, b) in got.iter().zip(&want) {
+                let apart = (a.x0 - b.x0).abs().max((a.y0 - b.y0).abs()).max((a.x1 - b.x1).abs()).max((a.y1 - b.y1).abs());
+                assert!(apart < 0.05, "{ty} {options} {name}: {a:?}, not {b:?}");
+            }
+        }
+    }
+}
+
 /// A line graph the graph tools draw with Draw Filled Lines, saved as `.ai` in either form, opens again as the same graph
 /// with its filled lines and Line Width, the default 3 pt included, and without a warning about graphs. A Line Width past
 /// the records' 100 pt is saved as the graph's art, with the warning.

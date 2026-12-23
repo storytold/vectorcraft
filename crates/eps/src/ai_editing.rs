@@ -170,7 +170,9 @@
 //! - Graphs, as the reader reads them (`read/graph.rs`): a graph on the layers whose records the
 //!   reader reads back as the same graph ([`crate::ai_graph`]) is written as its group between
 //!   `%_Gs`, its functional records and `%_GS`, each series' group tagged `Go` right after its end;
-//!   any other graph, and a graph with art left out, as its art, with a warning.
+//!   any other graph, and a graph with art left out, as its art, with a warning. The column and marker
+//!   designs it uses are pattern definitions after the patterns ([`crate::ai_graph`]), except on a large
+//!   canvas and for a design with the name of a pattern, whose graphs are written as their art.
 //! - Gradient meshes, as the reader reads them (`mesh.rs`): `/Mesh X!`, `2 /Version`, the grid's type
 //!   and size, `/Data` (the reader passes over the version and `/Data`), and each patch's place, color
 //!   space and four corners (color, opacity, point and handles) as `X#` entries on `%_` lines,
@@ -406,6 +408,7 @@ fn export_held_inner(
     w.brushes_live = scale == 1.0;
     w.meshes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
+    w.designs_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
     w.symbol_doc = symbol_doc;
     w.max_objects = max_objects;

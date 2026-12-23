@@ -16646,10 +16646,13 @@ fn graphs_are_written_with_their_records_and_open_live() {
         assert_eq!((text.matches("%_Gs\n").count(), text.matches("%_GS\n").count()), (1, 1), "{what}: {text}");
         assert!(text.contains("U\n%_2 ") && text.contains(" 0 0 Go\n%_/ArtDictionary :\n"), "{what}: the tag comes before the series' name: {text}");
         let written = sample::graphs(&doc);
-        let graphs = sample::graphs(&read_back(&doc));
+        let read = read_back(&doc);
+        let graphs = sample::graphs(&read);
         assert_eq!(graphs.len(), 1, "{what}");
         assert!(sample::same(&written[0].0, &graphs[0].0), "{what}: {:#?}\n{:#?}", written[0].0, graphs[0].0);
         assert_eq!(graphs[0].1, written[0].1, "{what}: the members and their series");
+        assert_eq!(sample::designs(&read), sample::designs(&doc), "{what}: the graph designs");
+        assert_eq!(read.patterns.len(), 0, "{what}: a design is no pattern");
     }
     let doc = sample::document(sample::spec(vectorcraft_doc::GraphKind::Column));
     let (p, _) = private_data(&doc, &opts()).unwrap();
@@ -16702,6 +16705,92 @@ fn a_graph_with_art_left_out_is_written_without_records() {
         );
         assert!(!text.contains("%_Gs") && !text.contains(" Go\n") && !text.contains("%_GS"), "{max}: {text}");
     }
+}
+
+/// The kept graph named `case` of [`crate::ai_graph::sample`].
+fn sample_graph(case: &str) -> Document {
+    crate::ai_graph::sample::kept().into_iter().find(|(what, _)| *what == case).unwrap_or_else(|| panic!("{case}")).1
+}
+
+/// A series color that only copies of a design would cover isn't in the records: the export says so, and
+/// the graph is still written live.
+#[test]
+fn a_series_paint_under_a_design_is_left_out_with_a_warning() {
+    let mut doc = sample_graph("vertically scaled columns");
+    let notes = |doc: &Document| export_ai_editing(doc, &opts()).unwrap().warnings.iter().filter(|w| *w == writer::SERIES_PAINT).count();
+    assert_eq!(notes(&doc), 0);
+    let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    let red = vectorcraft_doc::SeriesPaint { fill: Some(solid(Color::rgb(1.0, 0.0, 0.0))), ..Default::default() };
+    graph.extras_mut().graph.as_mut().unwrap().series_paints = vec![red];
+    assert_eq!(notes(&doc), 1);
+    assert_eq!(crate::ai_graph::sample::graphs(&read_back(&doc)).len(), 1);
+}
+
+/// A graph design's definition counts towards the object limit: near it, the program never holds more
+/// objects than the limit, and a graph is written with its records and the definition, or as its art
+/// with the warning and without a definition.
+#[test]
+fn a_graph_designs_definition_counts_towards_the_object_limit() {
+    let doc = sample_graph("vertically scaled columns");
+    let all = export_ai_editing(&doc, &opts()).unwrap();
+    let read = crate::import::objects_read(&all.program).unwrap();
+    let room = export_within(&doc, &opts(), read + 8).unwrap();
+    assert_eq!(room.program, all.program);
+    let mut plain = 0;
+    for max in read - 8..read + 8 {
+        let out = export_within(&doc, &opts(), max).unwrap();
+        assert!(crate::import::objects_read(&out.program).unwrap() <= max, "{max}");
+        let text = String::from_utf8_lossy(&out.program).into_owned();
+        let live = !out.warnings.iter().any(|w| w == writer::GRAPHS);
+        assert_eq!((text.contains("%_Gs"), text.contains("%AI3_BeginPattern: (Star")), (live, live), "{max}: {:?}", out.warnings);
+        plain += usize::from(!live);
+    }
+    assert!(plain >= 8, "below the count there is no room: {plain}");
+}
+
+/// Adds a pattern `name`, a black dot, to `doc`, and a rectangle filled with it at the bottom of its layer.
+fn fill_with_pattern(doc: &mut Document, name: &str) {
+    let dot = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(1.0, 1.0, 5.0, 5.0)), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
+    doc.patterns.push(vectorcraft_doc::PatternDef::new(name, vec![Arc::new(dot)]));
+    let fill = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let filled = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(320.0, 10.0, 380.0, 60.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, filled).unwrap();
+}
+
+/// A graph with a graph design is written as its art on a large canvas, and when a pattern of the
+/// document has the design's name: the file's definitions are looked up by name. The pattern keeps its
+/// name and its art.
+#[test]
+fn a_graph_whose_design_cant_be_defined_is_written_as_its_art() {
+    use crate::ai_graph::sample;
+    let mut large = sample_graph("markers");
+    large.artboards[0].rect = Rect::new(0.0, 0.0, 20_000.0, 400.0);
+    let mut clash = sample_graph("markers");
+    let name = clash.graph_designs[0].name.clone();
+    fill_with_pattern(&mut clash, &name);
+    for (what, doc) in [("a large canvas", large), ("a pattern's name", clash)] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::GRAPHS), "{what}: {:?}", out.warnings);
+        assert!(!program(&doc).contains("%_Gs"), "{what}");
+        let read = read_back(&doc);
+        assert_eq!((sample::graphs(&read).len(), read.graph_designs.len()), (0, 0), "{what}");
+        let names = |d: &Document| d.patterns.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&read), names(&doc), "{what}");
+    }
+}
+
+/// A pattern the art uses and a design a graph uses are defined side by side: the pattern comes back as
+/// a pattern alone, and the design as a graph design alone.
+#[test]
+fn a_pattern_beside_a_graph_design_keeps_its_own_definition() {
+    use crate::ai_graph::sample;
+    let mut doc = sample_graph("markers");
+    fill_with_pattern(&mut doc, "Dots");
+    let read = read_back(&doc);
+    assert_eq!(sample::graphs(&read).len(), 1);
+    assert_eq!(sample::designs(&read), sample::designs(&doc));
+    assert_eq!(read.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Dots"]);
 }
 
 /// The wrap shapes [`vectorcraft_doc::text::resolve_wrap`] gives the area type in `doc`.

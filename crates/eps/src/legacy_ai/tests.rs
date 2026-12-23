@@ -3437,7 +3437,70 @@ fn graphs_are_written_with_their_records_and_open_live() {
         assert_eq!(graphs.len(), 1, "{what}: {:?}", read.warnings);
         assert!(sample::same(&written[0].0, &graphs[0].0), "{what}: {:#?}\n{:#?}", written[0].0, graphs[0].0);
         assert_eq!(graphs[0].1, written[0].1, "{what}: the members and their series");
+        assert_eq!(sample::designs(&read.document), sample::designs(&doc), "{what}: the graph designs");
+        assert_eq!(read.document.patterns.len(), 0, "{what}: a design is no pattern");
     }
+}
+
+/// A design two graphs use is defined once in the setup, before the art, and a design no graph uses
+/// isn't written. The definition names the design, gives its frame with y up, and holds each object as
+/// its colors and its path.
+#[test]
+fn a_graph_design_is_defined_once_in_the_setup() {
+    use crate::ai_graph::sample;
+    let (_, mut doc) = sample::kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").unwrap();
+    let again = Node::clone(&children(&doc.layers[0])[0]);
+    let again = doc.reid(&again);
+    let l = doc.layers[0].id;
+    doc.insert(Some(l), 0, again).unwrap();
+    doc.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Unused".into(), art: doc.graph_designs[0].art.clone() });
+    let out = write(&doc);
+    assert!(!out.warnings.iter().any(|w| w == GRAPHS), "{:?}", out.warnings);
+    let text = String::from_utf8(out.bytes.clone()).unwrap();
+    assert_eq!(text.matches("%AI3_BeginPattern: ").count(), 1, "{text}");
+    let (setup, art) = text.split_once("%%EndSetup").unwrap();
+    assert_eq!(art.matches(" 6 17 0 GD\n").count(), 4, "two series of two graphs");
+    let definition = setup.split_once("%AI3_BeginPattern: ").unwrap().1;
+    // The design's frame is 40 50 60 80, y down: 20 × 30 pt.
+    let tile: Vec<f64> = definition
+        .lines()
+        .nth(1)
+        .and_then(|l| l.strip_suffix(" ["))
+        .map(|l| l.split(' ').rev().take(4).map(|v| v.parse().unwrap()).collect())
+        .unwrap();
+    assert_eq!((tile[1] - tile[3], tile[0] - tile[2]), (20.0, 30.0), "{definition}");
+    assert_eq!((definition.matches(" @\n").count(), definition.matches(" &\n").count()), (4, 4), "{definition}");
+    let read = crate::import(&out.bytes).unwrap();
+    assert_eq!(sample::graphs(&read.document).len(), 2, "{:?}", read.warnings);
+    assert_eq!(sample::designs(&read.document), sample::designs(&doc)[..1]);
+    // The writer counts a copy's objects as the reader does, so both have one limit.
+    let written = |doc: &Document| crate::ai_graph::Designs::new(doc).art(&doc.graph_designs[0].name).map(|art| art.objects());
+    assert_eq!(written(&doc), Some(read.document.graph_designs[0].art.count()));
+    // A group of paths as the frame: they come back beside the rest, with a rectangle as their frame.
+    let mut part = |r: Rect| Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::basic(red(), Paint::None, 0.0)));
+    let (left, right, tail) =
+        (part(Rect::new(0.0, 0.0, 5.0, 20.0)), part(Rect::new(5.0, 0.0, 10.0, 20.0)), part(Rect::new(4.0, 20.0, 6.0, 24.0)));
+    let frame = Arc::new(Node::group(doc.alloc_id(), vec![left, right]));
+    let art = Node::group(doc.alloc_id(), vec![frame, tail]);
+    doc.graph_designs[0].art = Arc::new(art);
+    let read = crate::import(&write(&doc).bytes).unwrap();
+    let kept = &read.document.graph_designs[0].art;
+    assert_eq!((written(&doc), kept.count()), (Some(5), 5));
+    assert_eq!(vectorcraft_doc::GraphDesign::frame(kept).map(|r| (r.width(), r.height())), Some((10.0, 20.0)));
+}
+
+/// A series color that only copies of a design would cover isn't in the records: the save says so, and
+/// the graph is still written live.
+#[test]
+fn a_series_paint_under_a_design_is_left_out_with_a_warning() {
+    use crate::ai_graph::sample;
+    let (_, mut doc) = sample::kept().into_iter().find(|(what, _)| *what == "vertically scaled columns").unwrap();
+    assert_eq!(write(&doc).warnings.iter().filter(|w| *w == SERIES_PAINT).count(), 0);
+    let graph = Arc::make_mut(&mut Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap()[0]);
+    graph.extras_mut().graph.as_mut().unwrap().series_paints = vec![vectorcraft_doc::SeriesPaint { fill: Some(red()), ..Default::default() }];
+    let out = write(&doc);
+    assert_eq!(out.warnings.iter().filter(|w| *w == SERIES_PAINT).count(), 1, "{:?}", out.warnings);
+    assert_eq!(sample::graphs(&crate::import(&out.bytes).unwrap().document).len(), 1);
 }
 
 /// A graph inside a group is written with its records too, and opens on its own group.

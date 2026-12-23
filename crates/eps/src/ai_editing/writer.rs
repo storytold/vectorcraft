@@ -1,7 +1,7 @@
 //! The program's art and swatches (see [`super`] for the form).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::Arc;
 
@@ -81,6 +81,8 @@ pub(super) const LIVE: &str =
     "repeats, placed documents, intertwines and distorted images are written as their art in the editing data for other apps";
 pub(super) const DEEP_DISTORTED: &str = "images changed by Perspective Distort or Free Distort nested 8 deep in opacity masks, symbols, live objects and pattern tiles are written as the nearest parallelogram in the editing data for other apps";
 pub(super) const GRAPHS: &str = "graphs are written as their art, without their data or settings, in the editing data for other apps";
+pub(super) const SERIES_PAINT: &str =
+    "the fill and stroke kept for graph series that are drawn with a graph design are left out of the editing data for other apps";
 pub(super) const STROKES: &str = "strokes a plain line can't draw (inside or outside the path, variable width, complex dash patterns, dots, dashes fitted to corners, gradients, patterns, arrowheads) are written as filled outlines, and brushed strokes as their brush's art, in the editing data for other apps";
 pub(super) const ITEM_TRANSPARENCY: &str =
     "the opacity and blending modes of single fills and strokes are left out of the editing data for other apps";
@@ -389,6 +391,13 @@ pub(super) struct Writer<'a> {
     series_tag: Option<String>,
     /// Where the `Go` lines of the graph being written start in [`Self::body`].
     graph_tags: Vec<usize>,
+    /// The document's graph designs, and the definitions made of them so far by name, each with
+    /// whether a graph written with its records uses it.
+    designs: crate::ai_graph::Designs<'a>,
+    design_definitions: BTreeMap<String, (String, bool)>,
+    /// Graphs with graph designs may be written live; false on a large canvas, where a definition would
+    /// hold the design's art at another scale than its copies.
+    pub(super) designs_live: bool,
     /// Blends may be written live; false on a large canvas, where they are written as their steps.
     pub(super) blends_live: bool,
     /// How many more objects the reader's blends may lay out ([`crate::import::BLEND_BUDGET`]).
@@ -503,6 +512,9 @@ impl<'a> Writer<'a> {
             in_graph: false,
             series_tag: None,
             graph_tags: vec![],
+            designs: crate::ai_graph::Designs::new(doc),
+            design_definitions: BTreeMap::new(),
+            designs_live: true,
             blends_live: true,
             blend_budget: crate::import::BLEND_BUDGET,
             blend_role: None,
@@ -1024,7 +1036,8 @@ impl<'a> Writer<'a> {
     /// The records of graph `n` ([`crate::ai_graph::records`]) when it is written as a graph: on the
     /// layers, outside art cut to a clipping object, symbols' art, live objects' art and another
     /// graph, and without an art style anywhere in it. `None` when it is written as its art.
-    fn graph_records(&self, n: &Node) -> Option<crate::ai_graph::Records> {
+    /// Its graph designs are defined ([`Self::define_designs`]).
+    fn graph_records(&mut self, n: &Node) -> Option<crate::ai_graph::Records> {
         fn has_style(n: &Node, styled: &HashMap<NodeId, Arc<Node>>) -> bool {
             styled.contains_key(&n.id) || n.children().is_some_and(|c| c.iter().any(|c| has_style(c, styled)))
         }
@@ -1032,7 +1045,39 @@ impl<'a> Writer<'a> {
         if !placed || has_style(n, &self.styled) {
             return None;
         }
-        crate::ai_graph::records(n, self.to_art)
+        let records = crate::ai_graph::records(n, self.to_art, &mut self.designs)?;
+        self.define_designs(&records.designs)?;
+        Some(records)
+    }
+
+    /// Make the definitions ([`crate::ai_graph::definition`]) of the graph designs `names` that have none.
+    /// `None`, making none, on a large canvas, when a pattern of the document has the name of one, or
+    /// when a design can't be defined or has no room within the object limit: the reader counts the
+    /// objects of a definition, and those of the design it makes of them, which has two more.
+    fn define_designs(&mut self, names: &[String]) -> Option<()> {
+        (names.is_empty() || self.designs_live).then_some(())?;
+        let mut made = vec![];
+        let mut objects = 0usize;
+        for name in names {
+            if self.design_definitions.contains_key(name) {
+                continue;
+            }
+            self.doc.pattern(name).is_none().then_some(())?;
+            let art = self.designs.art(name)?;
+            let text = crate::ai_graph::definition(name, &art, true, |p, stroke| {
+                let body = std::mem::take(&mut self.body);
+                self.color(p, stroke);
+                std::mem::replace(&mut self.body, body)
+            })?;
+            objects = objects.saturating_add((art.objects() + 1) * 2);
+            made.push((name.clone(), (text, false)));
+        }
+        (self.objects.saturating_add(objects) <= self.max_objects).then_some(())?;
+        let before = self.charges();
+        self.take_objects(objects).then_some(())?;
+        self.keep_since(before);
+        self.design_definitions.extend(made);
+        Some(())
     }
 
     /// The graph whose art was written from `start` on, charged from `charged`, ends: its records go
@@ -1043,6 +1088,14 @@ impl<'a> Writer<'a> {
         if self.body.len() > start && !self.left_out_since(charged) {
             self.body.insert_str(start, &records.head);
             self.line(crate::ai_graph::END);
+            for name in &records.designs {
+                if let Some((_, used)) = self.design_definitions.get_mut(name) {
+                    *used = true;
+                }
+            }
+            if records.paint_left_out {
+                self.warn(SERIES_PAINT);
+            }
             return;
         }
         for at in tags.into_iter().rev() {

@@ -15115,6 +15115,215 @@ fn graphs_are_kept_one_by_one_wherever_they_are() {
     assert_eq!(live, [true, false, true]);
 }
 
+/// The layers of a graph design's definition ([`pattern7`]), its tile 20 points square: a red square 2
+/// points inside the tile, and a black 1-point line that ends 10 points above it.
+const DESIGN_LAYERS: &str = "(0 O 0 R) @\n(1 0 0 Xa 2 2 m 2 18 L 18 18 L 18 2 L f) &\n(0 O 0 R 0 0 0 1 K) @\n(1 w 10 18 m 10 30 L S) &\n";
+
+/// A copy of a graph design at `x`, in a group of its own, tagged as one data bar.
+fn design_copy(x: f64) -> String {
+    format!("u\n0 0 0 1 k\n{}f\nU\n%_4 1 0 0 Go\n", rect_path(x, 100.0, x + 20.0, 150.0))
+}
+
+/// [`live_graph`] with the customizations `customs`, each of its series drawn as the column `marks` gives.
+fn customized(customs: &str, marks: [String; 2]) -> String {
+    let [east, west] = marks;
+    live_graph()
+        .replace(LIVE_TABLE, &format!("{LIVE_TABLE}%_2 Gt\n{customs}%_GT\n"))
+        .replace(&series_bar(110.0), &east)
+        .replace(&series_bar(140.0), &west)
+}
+
+/// [`customized`], both series drawn with copies of a design.
+fn designed_columns(customs: &str) -> String {
+    customized(customs, [design_copy(110.0), design_copy(140.0)])
+}
+
+/// [`customized`], both series drawn as plain bars.
+fn plain_columns(customs: &str) -> String {
+    customized(customs, [series_bar(110.0), series_bar(140.0)])
+}
+
+/// Whether `doc` has a swatch of a pattern.
+fn has_pattern_swatch(doc: &Document) -> bool {
+    doc.swatches.iter().any(|w| matches!(w.paint, Paint::Pattern { .. }))
+}
+
+/// The customizations of a graph's columns (appendix A.3, `GD`, `Ge`, `Gx`) set each series' column
+/// design: its type, the value a copy of a repeating one stands for, and how its last copy ends. The
+/// pattern definition they name becomes a graph design, and no pattern or swatch.
+#[test]
+fn a_graphs_column_designs_come_in_with_each_type() {
+    use vectorcraft_doc::{ColumnDesign, ColumnType, Fractions, GraphDesign};
+    let setup = pattern7("Bars", DESIGN_LAYERS);
+    for (design, column_type, each, fractions) in [
+        ("%_(Bars) 6 0 0 GD\n", ColumnType::Vertical, ColumnDesign::EACH, Fractions::Chop),
+        ("%_(Bars) 7 16 0 GD\n", ColumnType::Uniform, ColumnDesign::EACH, Fractions::Chop),
+        ("%_(Bars) 8 16 0 GD\n%_2.5 Ge\n", ColumnType::Repeating, 2.5, Fractions::Chop),
+        ("%_(Bars) 8 17 0 GD\n%_1 Ge\n", ColumnType::Repeating, 1.0, Fractions::Scale),
+        ("%_(Bars) 9 0 0 GD\n", ColumnType::Sliding, ColumnDesign::EACH, Fractions::Chop),
+    ] {
+        let s = pattern_read7(&setup, &layer7("Graph", &designed_columns(&format!("{design}%_1 2 Gx\n%_GX\n"))));
+        assert_eq!(s.warnings.len(), 0, "{design}: {:?}", s.warnings);
+        let (graphs, tagged) = live_graphs(&s.doc);
+        assert_eq!((graphs.len(), tagged), (1, 2), "{design}");
+        let g = graphs[0].extras().graph.clone().unwrap();
+        let want = ColumnDesign { design: "Bars".into(), column_type, each, fractions };
+        assert_eq!(g.series_columns, vec![Some(want); 2], "{design}");
+        assert_eq!(g.series_markers.len(), 0, "{design}");
+        assert_eq!(g.series_paints, vec![vectorcraft_doc::SeriesPaint::default(); 2], "{design}: copies give no paint");
+        let mut copies = 0;
+        graphs[0].walk(&mut |n| copies += usize::from(n.extras().graph_design_art));
+        assert_eq!(copies, 2, "{design}: the copies are the design's");
+        // The design: the tile as its frame, then the art, what reaches past the tile included.
+        assert_eq!(s.doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bars"]);
+        let art = &s.doc.graph_designs[0].art;
+        assert_eq!(GraphDesign::frame(art), Some(Rect::new(0.0, -20.0, 20.0, 0.0)));
+        let members = art.children().unwrap();
+        assert_eq!(members.len(), 3, "{design}");
+        assert!(fill(&members[0]).is_none() && members[0].appearance.stroke().is_none(), "the frame isn't painted");
+        assert_eq!(fill(&members[1]).color(), Some(Color::rgb(1.0, 0.0, 0.0)));
+        assert_eq!(members[1].geometric_bounds(), Some(Rect::new(2.0, -18.0, 18.0, -2.0)));
+        assert_eq!(members[2].geometric_bounds(), Some(Rect::new(10.0, -30.0, 10.0, -18.0)));
+        assert_eq!(s.doc.patterns.len(), 0, "{design}");
+        assert!(!has_pattern_swatch(&s.doc), "{design}");
+    }
+}
+
+/// A customization's target sets which series take its design: the whole graph (0), all series (1),
+/// one series (2) by its column (`Gl`), and for mark designs all marks (5) or one series' marks (6).
+/// Each parameter keeps its value until it is given again, and a later customization replaces an
+/// earlier one.
+#[test]
+fn a_graphs_customizations_set_designs_for_the_series_they_name() {
+    let setup = format!("{}{}", pattern7("Bars", DESIGN_LAYERS), pattern7("Dots", DESIGN_LAYERS));
+    let bars = "%_(Bars) 6 16 0 GD\n";
+    let (b, d) = (Some("Bars"), Some("Dots"));
+    for (customs, want) in [
+        (format!("{bars}%_0 3 Gx\n%_GX\n"), vec![b, b]),
+        (format!("{bars}%_1 3 Gx\n%_GX\n"), vec![b, b]),
+        (format!("{bars}%_5 3 Gx\n%_GX\n"), vec![b, b]),
+        (format!("{bars}%_1 Gl\n%_2 3 Gx\n%_GX\n"), vec![None, b]),
+        (format!("{bars}%_0 Gl\n%_6 3 Gx\n%_GX\n"), vec![b]),
+        // The second one sets the column only.
+        (format!("%_1 Gl\n{bars}%_2 3 Gx\n%_GX\n%_0 Gl\n%_GX\n"), vec![b, b]),
+        (format!("{bars}%_1 3 Gx\n%_GX\n%_(Dots) 6 16 0 GD\n%_1 Gl\n%_2 3 Gx\n%_GX\n"), vec![b, d]),
+        // No customization.
+        (String::new(), vec![]),
+    ] {
+        let s = pattern_read7(&setup, &layer7("Graph", &plain_columns(&customs)));
+        assert_eq!(s.warnings.len(), 0, "{customs}: {:?}", s.warnings);
+        let (graphs, _) = live_graphs(&s.doc);
+        assert_eq!(graphs.len(), 1, "{customs}");
+        let g = graphs[0].extras().graph.clone().unwrap();
+        assert_eq!(g.series_markers.iter().map(Option::as_deref).collect::<Vec<_>>(), want, "{customs}");
+        assert_eq!(g.series_columns.len(), 0, "{customs}");
+    }
+    // One series drawn with a design beside one with plain columns.
+    let one = customized("%_(Bars) 6 16 0 GD\n%_1 Gl\n%_2 2 Gx\n%_GX\n", [series_bar(110.0), design_copy(140.0)]);
+    let s = pattern_read7(&setup, &layer7("Graph", &one));
+    assert_eq!(s.warnings.len(), 0, "{:?}", s.warnings);
+    let g = live_graphs(&s.doc).0[0].extras().graph.clone().unwrap();
+    assert_eq!(g.series_columns.iter().map(|c| c.as_ref().map(|c| c.design.as_str())).collect::<Vec<_>>(), [None, b]);
+    assert_eq!(g.series_paints[0].fill, Some(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0))), "the plain series keeps its paint");
+}
+
+/// A graph whose customizations hold something else, name a design the setup doesn't define, or ask
+/// for more copies than a graph may draw keeps its drawn art as plain objects, with one note, and
+/// makes no graph design.
+#[test]
+fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
+    let setup = pattern7("Bars", DESIGN_LAYERS);
+    let apply = "%_1 2 Gx\n%_GX\n";
+    let cases = [
+        ("a design type past the list", designed_columns(&format!("%_(Bars) 10 16 0 GD\n{apply}"))),
+        ("a design type before the list", designed_columns(&format!("%_(Bars) 5 16 0 GD\n{apply}"))),
+        ("a partial type that isn't one", designed_columns(&format!("%_(Bars) 6 15 0 GD\n{apply}"))),
+        ("a design turned in the legend", designed_columns(&format!("%_(Bars) 6 16 1 GD\n{apply}"))),
+        ("a design the setup doesn't define", designed_columns(&format!("%_(Stars) 6 16 0 GD\n{apply}"))),
+        ("an empty name", designed_columns(&format!("%_() 6 16 0 GD\n{apply}"))),
+        ("no design", designed_columns(apply)),
+        ("repeating copies without a value", designed_columns(&format!("%_(Bars) 8 16 0 GD\n{apply}"))),
+        ("repeating copies of 0", designed_columns(&format!("%_(Bars) 8 16 0 GD\n%_0 Ge\n{apply}"))),
+        ("repeating copies of -1", designed_columns(&format!("%_(Bars) 8 16 0 GD\n%_-1 Ge\n{apply}"))),
+        ("repeating copies without a partial type", designed_columns(&format!("%_(Bars) 8 0 0 GD\n%_1 Ge\n{apply}"))),
+        ("too many copies", designed_columns(&format!("%_(Bars) 8 16 0 GD\n%_0.00001 Ge\n{apply}"))),
+        ("a column past the table", designed_columns("%_(Bars) 6 16 0 GD\n%_2 Gl\n%_2 2 Gx\n%_GX\n")),
+        ("one series without its legend", designed_columns("%_(Bars) 6 16 0 GD\n%_4 2 Gx\n%_GX\n")),
+        ("all marks as a column design's target", designed_columns("%_(Bars) 6 16 0 GD\n%_5 2 Gx\n%_GX\n")),
+        ("a customization without a design", plain_columns("%_(Bars) 6 16 0 GD\n%_1 0 Gx\n%_GX\n")),
+        ("a graph type set for a series", plain_columns("%_(Bars) 6 16 0 GD\n%_1 1 Gx\n%_GX\n")),
+        ("a customization that isn't applied", plain_columns("%_(Bars) 6 16 0 GD\n%_1 3 Gx\n")),
+        ("operands before GX", plain_columns("%_(Bars) 6 16 0 GD\n%_1 3 Gx\n%_1 GX\n")),
+        (
+            "a plain column in a series with a design",
+            customized(&format!("%_(Bars) 6 16 0 GD\n{apply}"), [design_copy(110.0), series_bar(140.0)]),
+        ),
+        ("copies in a series without a design", designed_columns("")),
+    ];
+    for (what, text) in cases {
+        let s = pattern_read7(&setup, &layer7("Graph", &text));
+        assert_eq!(s.warnings, [GRAPH_PLAIN], "{what}");
+        assert_eq!(live_graphs(&s.doc), (vec![], 0), "{what}");
+        assert_eq!(s.doc.graph_designs.len(), 0, "{what}");
+        assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bars"], "{what}: the definition stays a pattern");
+        assert_eq!(art(&s.doc)[0].children().map(Vec::len), Some(3), "{what}: the drawn art is kept");
+    }
+}
+
+/// A column of no length is a plain rectangle in a series with a column design too, and gives the
+/// series its paint.
+#[test]
+fn a_flat_column_stays_in_a_series_with_a_column_design() {
+    let flat = format!("{}0 1 0 0 k\n{}f\n%_4 1 1 0 Go\n", design_copy(110.0), rect_path(170.0, 100.0, 190.0, 100.0));
+    let text = customized("%_(Bars) 6 16 0 GD\n%_1 2 Gx\n%_GX\n", [flat, design_copy(140.0)]);
+    let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &text));
+    assert_eq!(s.warnings.len(), 0, "{:?}", s.warnings);
+    let g = live_graphs(&s.doc).0[0].extras().graph.clone().unwrap();
+    assert_eq!(g.series_paints.iter().map(|p| p.fill.clone()).collect::<Vec<_>>(), [Some(Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))), None]);
+}
+
+/// Graphs that name one definition share one graph design. A name another design shows is numbered. A
+/// definition that art paints with too stays a pattern beside the design.
+#[test]
+fn graphs_share_their_designs_and_a_painted_pattern_stays_one() {
+    let vertical = |name: &str| designed_columns(&format!("%_({name}) 6 16 0 GD\n%_1 2 Gx\n%_GX\n"));
+    // The second name shows as the first once its spaces are trimmed.
+    let setup = format!("{}{}", pattern7("Bars", DESIGN_LAYERS), pattern7(" Bars", DESIGN_LAYERS));
+    let painted = format!("(Bars) 0 0 1 1 0 0 0 0 0 [1 0 0 1 0 0] p\n{}f\n", rect_path(0.0, 0.0, 50.0, 50.0));
+    let body = format!("{}{}{}{painted}", vertical("Bars"), vertical(" Bars"), vertical("Bars"));
+    let s = pattern_read7(&setup, &layer7("Graph", &body));
+    assert_eq!(s.warnings.len(), 0, "{:?}", s.warnings);
+    let used: Vec<String> = live_graphs(&s.doc)
+        .0
+        .iter()
+        .map(|n| n.extras().graph.as_ref().and_then(|g| g.series_columns[0].as_ref()).map(|c| c.design.clone()).unwrap_or_default())
+        .collect();
+    assert_eq!(used, ["Bars", "Bars 2", "Bars"]);
+    assert_eq!(s.doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bars", "Bars 2"]);
+    assert_eq!(s.doc.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Bars"]);
+}
+
+/// The copies of all graphs of a file count together: graphs whose copies are each within the limit
+/// for one graph stay live until the file's limit is reached, and the rest are plain art.
+#[test]
+fn the_copies_of_a_files_graphs_have_one_limit() {
+    // The series' values, 16 and 9 in all, take 25,000 copies, with one more for each of three values and
+    // a legend swatch in each series.
+    let customs = "%_(Bars) 8 16 0 GD\n%_0.001 Ge\n%_1 2 Gx\n%_GX\n";
+    let graph = designed_columns(customs);
+    let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &graph.repeat(8)));
+    let live = live_graphs(&s.doc).0.len();
+    let cost = 25_008 * (s.doc.graph_designs[0].art.count() + 2);
+    assert!(cost <= 200_000, "one graph is within its limit: {cost}");
+    assert_eq!(live, 1_000_000 / cost);
+    assert_eq!(s.warnings, [GRAPH_PLAIN]);
+    // Graphs that stay plain for another reason, their axes drawn off the plot's edges, take none of it.
+    let plain = graph.replace("100 200 m\n100 100 L\n300 100 L\n", "100 200 m\n120 120 L\n300 120 L\n");
+    let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &format!("{}{graph}", plain.repeat(8))));
+    assert_eq!(live_graphs(&s.doc).0.len(), 1);
+    assert_eq!(art(&s.doc).last().map(|n| n.extras().graph.is_some()), Some(true));
+}
+
 /// Editing data in the legacy format (`%AI5_FileFormat 2.0`, ten `Lb` operands), then `body`.
 fn mask_stream7(body: &str) -> String {
     format!(

@@ -1,8 +1,10 @@
 //! A live graph's records, which the legacy `.ai` writer ([`crate::legacy_ai`]) and the editing data
 //! writer ([`crate::ai_editing`]) both write around a graph's group (Adobe Illustrator File Format
 //! Specification, version 7.0, §17 and appendix A): `%_Gs`, the functional records on `%_` lines
-//! (`Gb`, `Gy`, `Gd`, three `Ga` … `GA` axes, `Gz`, `Gc` cells and `GC`), the drawn art in one group
-//! with each series' group followed by `%_2 column 0 0 Go`, then `%_GS`.
+//! (`Gb`, `Gy`, `Gd`, three `Ga` … `GA` axes, `Gz`, `Gc` cells and `GC`, then for a graph with graph
+//! designs `Gt` … `GT` with a customization for each), the drawn art in one group
+//! with each series' group followed by `%_2 column 0 0 Go`, then `%_GS`. The setup holds each
+//! design's art as a pattern definition.
 //!
 //! A graph is written so only when the `.ai` reader (`import::ai::read::graph`) reads every record
 //! back as the same graph: one of the six graph types it reads (grouped and stacked column, line,
@@ -10,7 +12,12 @@
 //! to (each series' group a direct member of the graph's, of paths painted with one solid fill and one
 //! plain line, or for a line or scatter graph with the line it draws by default beside marks without
 //! one, and the plot's left and bottom edges drawn as stroked lines or, for a pie graph, the wedges of
-//! its pies). Any other graph is written as its art, with a warning.
+//! its pies), and column and marker designs whose art a definition holds: groups that only group,
+//! guides, and paths of one subpath with one solid fill and one plain line at most. A design comes back
+//! as those guides and paths, in one group, without the names of its objects. Any other graph is
+//! written as its art, with a warning.
+
+mod designs;
 
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, TAU};
@@ -20,12 +27,13 @@ use craft_geom::{Affine, Rect};
 use kurbo::{ParamCurve, PathSeg, Point, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, GraphKind, GraphSpec, LabelStyles, LineCap, LineJoin,
-    MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, SERIES_LINE_WIDTH, TickLength,
-    ValueAxisSide, default_series_color, graph::graph_art_without_type,
+    Appearance, AppearanceItem, DEFAULT_FILLED_LINE_WIDTH, FILLED_LINE_OUTLINE_WIDTH, FillLayer, GraphKind, GraphSpec, LabelStyles, LineCap,
+    LineJoin, MAX_GRAPH_CATEGORIES, MAX_GRAPH_SERIES, MIN_FILLED_LINE_WIDTH, Node, NodeId, NodeKind, PiePosition, PieSort, SERIES_LINE_WIDTH,
+    StrokeLayer, TickLength, ValueAxisSide, default_series_color, graph::graph_art_without_type,
 };
 use vectorcraft_effects::stroke;
 
+pub(crate) use self::designs::{Copies, Designs, definition, draws_design, framed_by};
 use crate::ai_ops::as_written;
 use crate::ps;
 
@@ -61,19 +69,26 @@ const CELLS_PER_RECORD: usize = 15;
 /// Widest `lineShapeWidth` the records give, in points (appendix A, `Gy`).
 const MAX_LINE_WIDTH: f64 = 100.0;
 
-/// A graph's records: what goes before its group (`%_Gs` to `%_GC`), and the `Go` line that follows
-/// each series' group, by the group's id. `%_GS` follows the group.
+/// A graph's records: what goes before its group (`%_Gs` to `%_GC`, or to `%_GT` with graph designs),
+/// and the `Go` line that follows each series' group, by the group's id. `%_GS` follows the group.
 pub(crate) struct Records {
     pub(crate) head: String,
     pub(crate) tags: HashMap<NodeId, String>,
+    /// The graph designs the records name, each once: the setup holds their definitions
+    /// ([`definition`]).
+    pub(crate) designs: Vec<String>,
+    /// The graph keeps a fill or stroke for a series that is drawn with a design and doesn't show it: the
+    /// records don't hold it.
+    pub(crate) paint_left_out: bool,
 }
 
 /// The line that ends a graph's records, after its group.
 pub(crate) const END: &str = "%_GS";
 
 /// The records of graph `n` (a group holding [`vectorcraft_doc::NodeExtras::graph`]), its art written
-/// through `to_art`; `None` when the reader would not read them back as the same graph.
-pub(crate) fn records(n: &Node, to_art: Affine) -> Option<Records> {
+/// through `to_art` and its graph designs those of `designs`; `None` when the reader would not read
+/// them back as the same graph.
+pub(crate) fn records(n: &Node, to_art: Affine, designs: &mut Designs) -> Option<Records> {
     let g = n.extras().graph.as_deref()?;
     let NodeKind::Group { children, clip: false } = &n.kind else { return None };
     (n.visible && n.extras().mask.is_none() && all_shown(n)).then_some(())?;
@@ -104,16 +119,17 @@ pub(crate) fn records(n: &Node, to_art: Affine) -> Option<Records> {
     (r.is_finite() && r.width() > 0.0 && r.height() > 0.0).then_some(())?;
     let plot = to_art.transform_rect_bbox(r);
     (plot.is_finite() && plot.width() > 0.0 && plot.height() > 0.0).then_some(())?;
-    let (line, step) = (draws_lines(g.kind), columns_per_series(g.kind));
-    let tags = series_groups(children, (width.div_ceil(step), step), first_col, line, line && g.filled_lines)?;
+    let series = width.div_ceil(columns_per_series(g.kind));
+    let (tags, paint_left_out) = series_groups(children, g, series, first_col)?;
     if g.kind == GraphKind::Pie {
-        let series = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
-        (unmoved(n, g) && pie_layout(series, g)? == (g.pie_position, g.pie_sort)).then_some(())?;
+        let groups = children.iter().filter_map(|c| Some((usize::try_from(c.extras().series_index?).ok()?, &**c)));
+        (unmoved(n, g) && pie_layout(groups, g)? == (g.pie_position, g.pie_sort)).then_some(())?;
     } else {
         draws_axes(n, r).then_some(())?;
         let placed = n.geometric_bounds()?;
         (r.x0 >= placed.x0 - EDGE && r.y0 >= placed.y0 - EDGE && r.x1 <= placed.x1 + EDGE && r.y1 <= placed.y1 + EDGE).then_some(())?;
     }
+    let (customized, designs) = designs::customizations(g, width, designs)?;
 
     let mut head = String::from("%_Gs\n");
     let _ = writeln!(head, "%_{} {} {} {} Gb", real(plot.x0), real(plot.y1), real(plot.x1), real(plot.y0));
@@ -190,7 +206,8 @@ pub(crate) fn records(n: &Node, to_art: Affine) -> Option<Records> {
     }
     table.finish();
     head.push_str("%_GC\n");
-    Some(Records { head, tags })
+    head.push_str(&customized);
+    Some(Records { head, tags, designs, paint_left_out })
 }
 
 /// The `Gc` records of a table, its cells in rows: at most [`CELLS_PER_RECORD`] values each, one
@@ -282,7 +299,7 @@ fn tick(t: TickLength) -> u8 {
 /// the top (a pie graph's also in its wedges, or none), every series of the graph's type, one value
 /// axis on the left, lines filled only where they connect the points (the records ignore the setting
 /// otherwise), a Line Width of 0.01 to [`MAX_LINE_WIDTH`] points, with filled lines no series stroked
-/// as the bands' outline ([`band_outline`]), which the reader reads as bands, no graph designs or label
+/// as the bands' outline ([`band_outline`]), which the reader reads as bands, no label
 /// formatting, a pie position and sort only on a pie graph (where the art gives them,
 /// [`pie_layout`]), column and cluster widths of 1% to 1000%, at most [`MAX_TICK_MARKS`] tick marks a
 /// division, and no category tick marks on a scatter graph, which draws none.
@@ -302,8 +319,6 @@ fn settings_kept(g: &GraphSpec) -> bool {
         && (g.connect_points || !g.filled_lines)
         && g.line_width.is_none_or(|w| (MIN_FILLED_LINE_WIDTH..=MAX_LINE_WIDTH).contains(&w))
         && !(draws_lines(g.kind) && g.filled_lines && g.series_paints.iter().any(|p| band_outline(&p.stroke.clone().zip(p.stroke_width))))
-        && g.series_markers.iter().all(Option::is_none)
-        && g.series_columns.iter().all(Option::is_none)
         && g.label_styles == LabelStyles::default()
         && percent(g.column_width)
         && percent(g.cluster_width)
@@ -342,13 +357,20 @@ fn as_drawn(n: &Node) -> bool {
         && !n.appearance.effects.iter().any(|e| e.visible)
 }
 
-/// The visible fill and line `p` is written with as one path object: a solid fill, and a solid
-/// plain line with its weight, each opaque, in Normal mode and without effects of its own. `None`
-/// when it has other paint, more than one of either, or isn't one path of one subpath.
+/// The visible fill and line `p` is written with as one path object, the line with its weight
+/// ([`plain_layers`]). `None` when it has other paint, or isn't one path of one subpath.
 #[allow(clippy::type_complexity)]
 fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<(Paint, f64)>)> {
     let NodeKind::Path { path, guide: false, clipping: false, .. } = &p.kind else { return None };
     (path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() == 1).then_some(())?;
+    let (fill, line) = plain_layers(p)?;
+    Some((fill.map(|f| f.paint.clone()), line.map(|s| (s.paint.clone(), s.width))))
+}
+
+/// The visible fill of `p` and the visible line over it: a solid fill, and a solid plain line, each
+/// opaque, in Normal mode and without effects of its own. `None` when it has other paint, or more
+/// than one of either.
+fn plain_layers(p: &Node) -> Option<(Option<&FillLayer>, Option<&StrokeLayer>)> {
     let (mut fill, mut line) = (None, None);
     for item in &p.appearance.items {
         let drawn = match item {
@@ -363,30 +385,35 @@ fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<(Paint, f64)>)> {
             item.opacity() == 1.0 && item.blend() == BlendMode::Normal && item.effects().is_empty() && matches!(item.paint(), Paint::Solid { .. });
         plain.then_some(())?;
         match item {
-            AppearanceItem::Fill(f) if fill.is_none() && line.is_none() => fill = Some(f.paint.clone()),
-            AppearanceItem::Stroke(s) if line.is_none() && stroke::is_plain(s) => line = Some((s.paint.clone(), s.width)),
+            AppearanceItem::Fill(f) if fill.is_none() && line.is_none() => fill = Some(f),
+            AppearanceItem::Stroke(s) if line.is_none() && stroke::is_plain(s) => line = Some(s),
             _ => return None,
         }
     }
     Some((fill, line))
 }
 
-/// The `Go` line of each series' group among `children`: a group whose series index is one of the
-/// `series` the table has, each once, of paths [`as_drawn`] with one fill and one line alike
-/// ([`plain_paint`]), every path filled unless the graph draws lines (`line`), whose lines and
+/// Whether path `p` is a column of no length, which a column graph draws as a plain rectangle in a
+/// series with a column design too.
+pub(crate) fn flat(p: &Node) -> bool {
+    p.geometric_bounds().is_some_and(|b| b.width() <= EDGE || b.height() <= EDGE)
+}
+
+/// The `Go` line of each series' group among `children` of graph `g`: a group whose series index is one
+/// of the `series` the table has, each once, of paths [`as_drawn`] with one fill and one line alike
+/// ([`plain_paint`]), every path filled unless the graph draws lines, whose lines and
 /// markers may instead have the strokes of a series that keeps none ([`default_strokes`]). With
-/// filled lines (`bands`), a filled path outlined as [`band_outline`] says is a band, any other
+/// filled lines, a filled path outlined as [`band_outline`] says is a band, any other
 /// filled path is a [`square`] marker or swatch, and the line of the paths that are not bands is the
-/// series' line, as the reader reads it. Its column is the table's: the first of the `step` columns
-/// the series takes ([`columns_per_series`]), after the label column when there is one (`first_col`).
-/// `None` when a series has no such group.
-fn series_groups(
-    children: &[std::sync::Arc<Node>],
-    (series, step): (usize, usize),
-    first_col: usize,
-    line: bool,
-    bands: bool,
-) -> Option<HashMap<NodeId, String>> {
+/// series' line, as the reader reads it. A series drawn with a graph design ([`draws_design`]) has a
+/// group for each copy of it, and no other mark but a [`flat`] column. Its column is the table's: the
+/// first of the columns the series takes ([`columns_per_series`]), after the label column when there is
+/// one (`first_col`). True beside the lines when the graph keeps a paint for a series drawn with a
+/// design that none of its other marks shows. `None` when a series has no such group.
+fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, series: usize, first_col: usize) -> Option<(HashMap<NodeId, String>, bool)> {
+    let mut left_out = false;
+    let (line, step) = (draws_lines(g.kind), columns_per_series(g.kind));
+    let bands = line && g.filled_lines;
     let mut tags = HashMap::new();
     let mut seen = vec![false; series];
     for c in children {
@@ -397,13 +424,17 @@ fn series_groups(
         *slot = true;
         let NodeKind::Group { children: paths, clip: false } = &c.kind else { return None };
         (as_drawn(c) && *c.appearance == Appearance::default() && !paths.is_empty()).then_some(())?;
+        let design = draws_design(g, s);
         let (mut paints, mut lines, mut marks) = (vec![], vec![], vec![]);
         for p in paths {
             as_drawn(p).then_some(())?;
+            if design && matches!(p.kind, NodeKind::Group { .. }) {
+                continue;
+            }
             let (fill, outline) = plain_paint(p)?;
             if bands && fill.is_some() && band_outline(&outline) {
                 // A band, or a mark outlined as one, which the reader reads as a band.
-            } else if bands && fill.is_some() && !square(p) {
+            } else if fill.is_some() && if design { line || !flat(p) } else { bands && !square(p) } {
                 return None;
             } else if fill.is_some() {
                 marks.push(outline);
@@ -415,11 +446,13 @@ fn series_groups(
         let fill = paints.iter().find_map(Clone::clone);
         paints.iter().all(|f| f.is_none() || *f == fill).then_some(())?;
         (line || paints.iter().all(Option::is_some)).then_some(())?;
+        left_out |= design && g.series_paints.get(s).is_some_and(|p| (p.fill.is_some() && fill.is_none()) || (p.stroke.is_some() && paints.is_empty()));
+        // A design's copies are groups, which have no line of their own.
         let default = line && paths.iter().all(|p| default_line_style(p)) && default_strokes(s, &lines, &marks);
         (default || one_stroke(&lines, &marks).is_some()).then_some(())?;
         tags.insert(c.id, format!("%_2 {} 0 0 Go", s * step + first_col));
     }
-    seen.iter().all(|s| *s).then_some(tags)
+    seen.iter().all(|s| *s).then_some((tags, left_out))
 }
 
 /// Whether series `series` of a line or scatter graph has the strokes the graph draws when the series
@@ -704,9 +737,11 @@ pub(crate) mod sample {
 
     use craft_geom::{PathData, Point, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Document, GraphKind, GraphSpec, Node, PiePosition, PieSort, TickLength, ValueAxisSide};
+    use vectorcraft_doc::{
+        ColumnDesign, ColumnType, Document, Fractions, GraphDesign, GraphKind, GraphSpec, Node, PiePosition, PieSort, TickLength, ValueAxisSide,
+    };
 
-    use super::{Appearance, columns_per_series, default_series_color, draws_lines};
+    use super::{Appearance, columns_per_series, default_series_color, draws_design, draws_lines};
 
     /// A graph of kind `kind`: series East and West, categories Q1 to Q3, West blank in Q2, on the
     /// plot 100 100 300 250.
@@ -862,11 +897,191 @@ pub(crate) mod sample {
         doc
     }
 
+    /// The name of the design the graphs [`designed`] makes use.
+    const STAR: &str = "Star (é)";
+
+    /// A design's art as it is drawn in a document: around an unpainted rectangle of 20 × 30 pt, a red
+    /// ellipse with a dashed 1 pt line in a group of its own, a gray open path past the rectangle, and a
+    /// guide.
+    pub(crate) fn star(doc: &mut Document) -> Node {
+        let frame = path(doc, shapes::rectangle(Rect::new(40.0, 50.0, 60.0, 80.0)), Paint::None, Paint::None);
+        let mut body = path(
+            doc,
+            shapes::ellipse(Rect::new(42.0, 52.0, 58.0, 68.0)),
+            Paint::solid(Color::rgb(1.0, 0.0, 0.0)),
+            Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)),
+        );
+        if let Some(st) = Arc::make_mut(&mut body).appearance.stroke_mut() {
+            st.dash = Some(vectorcraft_doc::Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false });
+        }
+        let body = Arc::new(Node::group(doc.alloc_id(), vec![body]));
+        let tail = path(doc, shapes::line(Point::new(50.0, 68.0), Point::new(50.0, 85.0)), Paint::None, Paint::solid(Color::gray(0.5)));
+        let mut guide = path(doc, shapes::line(Point::new(40.0, 70.0), Point::new(60.0, 70.0)), Paint::None, Paint::None);
+        if let vectorcraft_doc::NodeKind::Path { guide, .. } = &mut Arc::make_mut(&mut guide).kind {
+            *guide = true;
+        }
+        Node::group(doc.alloc_id(), vec![frame, body, tail, guide])
+    }
+
+    /// The graph of type `kind` changed by `f`, in a document whose one design, [`STAR`], has the art
+    /// `art` gives. Each series drawn with a design has a group for each copy of it, a line or scatter
+    /// graph's beside its line.
+    fn designed(kind: GraphKind, f: &dyn Fn(&mut GraphSpec), art: &dyn Fn(&mut Document) -> Node) -> Document {
+        let mut doc = Document::new(400.0, 300.0);
+        let art = Arc::new(art(&mut doc));
+        doc.graph_designs = vec![GraphDesign { name: STAR.into(), art }];
+        let mut g = spec(kind);
+        f(&mut g);
+        let mut n = graph(&mut doc, g.clone());
+        for c in n.children_mut().into_iter().flatten() {
+            let Some(s) = c.extras().series_index.and_then(|s| usize::try_from(s).ok()) else { continue };
+            if !draws_design(&g, s) {
+                continue;
+            }
+            let Some(marks) = Arc::make_mut(c).children_mut() else { continue };
+            let places: Vec<Rect> = if draws_lines(kind) {
+                vec![Rect::new(120.0, 120.0, 125.0, 125.0), Rect::new(180.0, 150.0, 185.0, 155.0)]
+            } else {
+                marks.drain(..).filter_map(|m| m.geometric_bounds()).collect()
+            };
+            for r in places {
+                let mark = path(&mut doc, shapes::rectangle(r), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None);
+                let mut copy = Node::group(doc.alloc_id(), vec![mark]);
+                copy.extras_mut().graph_design_art = true;
+                marks.push(Arc::new(copy));
+            }
+        }
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        doc
+    }
+
+    /// A column design [`STAR`] of type `column_type`, the last copy of a repeating one scaled.
+    fn column(column_type: ColumnType, each: f64) -> ColumnDesign {
+        ColumnDesign { design: STAR.into(), column_type, each, fractions: Fractions::Scale }
+    }
+
+    /// Graphs with column and marker designs whose records and definitions read back whole.
+    fn kept_designs() -> Vec<(&'static str, Document)> {
+        let both = |ty: ColumnType, each: f64| move |g: &mut GraphSpec| g.series_columns = vec![Some(column(ty, each)); 2];
+        let markers = |g: &mut GraphSpec| g.series_markers = vec![Some(STAR.into()); 2];
+        vec![
+            ("vertically scaled columns", designed(GraphKind::Column, &both(ColumnType::Vertical, 10.0), &star)),
+            ("uniformly scaled columns", designed(GraphKind::StackedColumn, &both(ColumnType::Uniform, 10.0), &star)),
+            ("repeating columns", designed(GraphKind::Column, &both(ColumnType::Repeating, 2.5), &star)),
+            ("sliding columns", designed(GraphKind::Column, &both(ColumnType::Sliding, 10.0), &star)),
+            (
+                "a column design of the second series",
+                designed(GraphKind::Column, &|g| g.series_columns = vec![None, Some(column(ColumnType::Vertical, 10.0))], &star),
+            ),
+            ("markers", designed(GraphKind::Line, &markers, &star)),
+            ("markers of a scatter graph", designed(GraphKind::Scatter, &|g| g.series_markers = vec![Some(STAR.into())], &star)),
+            // One for the y column and one for the x column of its series.
+            ("markers of every column of a scatter graph", designed(GraphKind::Scatter, &markers, &star)),
+            ("designs of a type the graph doesn't draw", designed(GraphKind::Area, &markers, &star)),
+            (
+                "a design of one path",
+                designed(GraphKind::Column, &both(ColumnType::Vertical, 10.0), &|doc| {
+                    let mark = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0));
+                    Node::path(doc.alloc_id(), mark, Appearance::basic(Paint::solid(Color::rgb(0.0, 0.5, 1.0)), Paint::None, 0.0))
+                }),
+            ),
+        ]
+    }
+
+    /// Graphs with column and marker designs that are written as their art: a design no definition
+    /// holds or names, options the records don't give, copies past the limits, and marks that aren't
+    /// copies of the design.
+    fn unkept_designs() -> Vec<(&'static str, Document)> {
+        let vertical = |g: &mut GraphSpec| g.series_columns = vec![Some(column(ColumnType::Vertical, 10.0)); 2];
+        let mut long = designed(GraphKind::Column, &vertical, &star);
+        let name = "a".repeat(32);
+        long.graph_designs[0].name.clone_from(&name);
+        edit_graphs(&mut long, &|g| g.series_columns.iter_mut().flatten().for_each(|c| c.design.clone_from(&name)));
+        let mut squares = document(spec(GraphKind::Column));
+        squares.graph_designs = designed(GraphKind::Column, &vertical, &star).graph_designs;
+        edit_graphs(&mut squares, &vertical);
+        vec![
+            ("a design with a half opaque object", designed(GraphKind::Column, &vertical, &star_with(2, |c| c.opacity = 0.5))),
+            ("a design with a hidden object", designed(GraphKind::Column, &vertical, &star_with(2, |c| c.visible = false))),
+            ("a design with nothing painted", designed(GraphKind::Column, &vertical, &star_of(|c| c.truncate(1)))),
+            ("a design with a guide at its back", designed(GraphKind::Column, &vertical, &star_of(|c| c.rotate_right(1)))),
+            ("a design with a name of 32 bytes", long),
+            (
+                "copies that stand for 0",
+                designed(GraphKind::Column, &|g| g.series_columns = vec![Some(column(ColumnType::Repeating, 0.0)); 2], &star),
+            ),
+            (
+                "copies past the limit",
+                designed(GraphKind::Column, &|g| g.series_columns = vec![Some(column(ColumnType::Repeating, 1e-6)); 2], &star),
+            ),
+            ("plain columns in a series with a design", squares),
+        ]
+    }
+
+    /// Changes the settings of the graphs on the layers of `doc` by `f`.
+    fn edit_graphs(doc: &mut Document, f: &dyn Fn(&mut GraphSpec)) {
+        for n in doc.layers.iter_mut().filter_map(|l| Arc::make_mut(l).children_mut()).flatten() {
+            if let Some(g) = Arc::make_mut(n).extras_mut().graph.as_deref_mut() {
+                f(g);
+            }
+        }
+    }
+
+    /// [`star`] with its member `i` changed by `f`.
+    fn star_with(i: usize, f: impl Fn(&mut Node)) -> impl Fn(&mut Document) -> Node {
+        move |doc| {
+            let mut n = star(doc);
+            if let Some(c) = n.children_mut().and_then(|c| c.get_mut(i)) {
+                f(Arc::make_mut(c));
+            }
+            n
+        }
+    }
+
+    /// [`star`] with its members changed by `f`.
+    fn star_of(f: impl Fn(&mut Vec<Arc<Node>>)) -> impl Fn(&mut Document) -> Node {
+        move |doc| {
+            let mut n = star(doc);
+            if let Some(c) = n.children_mut() {
+                f(c);
+            }
+            n
+        }
+    }
+
+    /// What each graph design of `doc` looks like: its name, its frame, and each of its objects, back to
+    /// front, as whether it is a guide, its bounds, its fill in RGB, and its stroke in RGB with its
+    /// weight and dashes; numbers in hundredths.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn designs(doc: &Document) -> Vec<(String, [i64; 4], Vec<(bool, [i64; 4], Option<[i64; 3]>, Option<([i64; 3], i64, Vec<f64>)>)>)> {
+        let hundredths = |v: f64| (v * 100.0).round() as i64;
+        let sides = |r: Option<Rect>| r.map(|r| [r.x0, r.y0, r.x1, r.y1].map(hundredths)).unwrap_or_default();
+        let rgb = |p: &Paint| p.color().map(|c| c.to_rgb_uncalibrated().map(|v| hundredths(f64::from(v))));
+        let look = |d: &GraphDesign| {
+            let mut objects = vec![];
+            d.art.walk(&mut |n| {
+                if let vectorcraft_doc::NodeKind::Path { guide, .. } = &n.kind {
+                    let line = n.appearance.items.iter().find_map(|i| match i {
+                        vectorcraft_doc::AppearanceItem::Stroke(s) => Some(s),
+                        vectorcraft_doc::AppearanceItem::Fill(_) => None,
+                    });
+                    let line = line.and_then(|s| {
+                        Some((rgb(&s.paint)?, hundredths(s.width), s.dash.as_ref().filter(|d| d.is_dashed()).map(|d| d.pattern.clone()).unwrap_or_default()))
+                    });
+                    objects.push((*guide, sides(n.geometric_bounds()), rgb(&n.appearance.fill_paint()), line));
+                }
+            });
+            (d.name.clone(), sides(GraphDesign::frame(&d.art)), objects)
+        };
+        doc.graph_designs.iter().map(look).collect()
+    }
+
     /// Graphs whose records read back whole: each type the records give, every setting they keep
     /// changed, labels with parentheses, backslashes and non-ASCII characters, a label of 255 bytes,
     /// a table without labels, line graphs with filled lines and Line Widths the records give, pie
     /// graphs with each legend and size of pies the records and the art give, line and scatter graphs
-    /// with markers, and scatter graphs of one and two series.
+    /// with markers, scatter graphs of one and two series, and graphs with column and marker designs.
     pub(crate) fn kept() -> Vec<(&'static str, Document)> {
         let mut cases = vec![
             ("column", document(spec(GraphKind::Column))),
@@ -946,6 +1161,7 @@ pub(crate) mod sample {
                 }),
             ),
         ]);
+        cases.extend(kept_designs());
         cases
     }
 
@@ -977,8 +1193,8 @@ pub(crate) mod sample {
                 }),
             ),
             ("a series of another type", with(&|g| g.series_kinds = vec![None, Some(GraphKind::Line)])),
-            ("a marker design", with(&|g| g.series_markers = vec![Some("Star".into())])),
-            ("a column design", with(&|g| g.series_columns = vec![Some(Default::default())])),
+            ("a marker design the document doesn't have", with(&|g| g.series_markers = vec![Some("Star".into())])),
+            ("a column design the document doesn't have", with(&|g| g.series_columns = vec![Some(Default::default())])),
             ("label formatting", with(&|g| g.label_styles.values = Some(Default::default()))),
             ("a value axis on both sides", with(&|g| g.value_axis = ValueAxisSide::Both)),
             ("a series on the right axis", with(&|g| g.right_series = vec![1])),
@@ -1042,6 +1258,7 @@ pub(crate) mod sample {
                 }
             }),
         ]);
+        cases.extend(unkept_designs());
         cases
     }
 
@@ -1077,6 +1294,37 @@ pub(crate) mod sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The records of a graph of a document without graph designs.
+    fn records(n: &Node, to_art: Affine) -> Option<Records> {
+        super::records(n, to_art, &mut Designs::new(&vectorcraft_doc::Document::new(400.0, 300.0)))
+    }
+
+    /// A paint kept for a series drawn with a design is noted as left out when none of its marks shows it.
+    #[test]
+    fn a_paint_only_a_design_covers_is_noted_as_left_out() {
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let fill = vectorcraft_doc::SeriesPaint { fill: Some(red.clone()), ..Default::default() };
+        let line = vectorcraft_doc::SeriesPaint { stroke: Some(red), stroke_width: Some(1.0), ..Default::default() };
+        for (case, paint, left_out) in [
+            ("vertically scaled columns", None, false),
+            ("vertically scaled columns", Some(&fill), true),
+            ("vertically scaled columns", Some(&line), true),
+            ("markers", Some(&fill), true),
+            // The series' lines show it.
+            ("markers", Some(&line), false),
+            // The columns of a series without a design show it.
+            ("column", Some(&fill), false),
+        ] {
+            let (_, doc) = sample::kept().into_iter().find(|(what, _)| *what == case).unwrap_or_else(|| panic!("{case}"));
+            let mut n = doc.layers[0].children().map(|c| Node::clone(&c[0])).unwrap_or_else(|| panic!("{case}: a graph"));
+            if let Some(g) = n.extras_mut().graph.as_deref_mut() {
+                g.series_paints = paint.cloned().into_iter().collect();
+            }
+            let r = super::records(&n, Affine::IDENTITY, &mut Designs::new(&doc)).unwrap_or_else(|| panic!("{case}: records"));
+            assert_eq!(r.paint_left_out, left_out, "{case}: {paint:?}");
+        }
+    }
 
     /// Numbers are written so they read back the same, small and large ones included.
     #[test]

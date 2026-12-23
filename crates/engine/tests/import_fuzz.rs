@@ -9560,6 +9560,66 @@ proptest! {
     }
 }
 
+/// The setup's definition of the design `(Bar)` that [`designed_graph_text`] draws, on the tile
+/// `0 0 20 20`.
+const GRAPH_DESIGN: &str = "%AI3_BeginPattern: (Bar)\n(Bar) 0 0 20 20 [\n(0 O 0 R 0 0 0 1 k) @\n(2 2 m 2 18 L 18 18 L 18 2 L f) &\n\
+    (0 O 0 R 0 0 0 1 K) @\n(1 w 10 18 m 10 30 L S) &\n] E\n%AI3_EndPattern\n";
+
+/// [`live_graph_text`] with its series drawn as a copy of the design [`GRAPH_DESIGN`], repeated.
+fn designed_graph_text() -> String {
+    live_graph_text("2", "2")
+        .replace("Gc 5 Gc GC\n", "Gc 5 Gc GC\n%_2 Gt\n%_0 Gl\n%_(Bar) 8 16 0 GD\n%_2 Ge\n%_2 2 Gx\n%_GX\n%_GT\n")
+        .replace("u\n0 0 0 1 k\n20 10 m\n20 50 L\n40 50 L\n40 10 L\nf\nU\n", "u\nu\n0 0 0 1 k\n20 10 m\n20 50 L\n40 50 L\n40 10 L\nf\nU\nU\n")
+}
+
+/// [`ai_private`] with `setup` in the setup of its editing data.
+fn ai_private_with(setup: &str, layer_art: &str) -> Vec<u8> {
+    use vectorcraft_testkit::ai;
+    let data = ai::editing_data(4000.0, 200.0, &format!("{setup}{}", ai::layer("L", layer_art)));
+    [b"%AI24_ZStandard_Data".as_slice(), &zstd(&data)].concat()
+}
+
+proptest! {
+    #![proptest_config(config())]
+
+    /// A `.ai` graph drawn with a graph design, then its definition or its records cut or damaged, with
+    /// any numbers for the tile, the value a copy stands for, the design's type and the customization's
+    /// column and target, never panics and opens as one graph with one design at most.
+    #[test]
+    fn ai_graph_designs_never_panic(cut in 0usize..900, edits in prop::collection::vec((0usize..900, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '[', ']', '@', '&', '%', '_', 'G', 'D', 'X', 'E', 'e', 't', 'T', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
+        let [a, b, c, d] = &numbers;
+        let graph = designed_graph_text();
+        for (setup, text) in [
+            (mutate_text(GRAPH_DESIGN, cut, &edits), graph.clone()),
+            (GRAPH_DESIGN.to_string(), mutate_text(&graph, cut, &edits)),
+            (GRAPH_DESIGN.replace("(Bar) 0 0 20 20 [", &format!("(Bar) {a} {b} {c} {d} [")), graph.clone()),
+            (GRAPH_DESIGN.to_string(), graph.replace("%_2 Ge", &format!("%_{a} Ge")).replace("Gc 5 Gc", &format!("Gc {b} Gc"))),
+            (GRAPH_DESIGN.to_string(), graph.replace("%_0 Gl", &format!("%_{a} Gl")).replace("8 16 0 GD", &format!("{b} {c} 0 GD")).replace("%_2 2 Gx", &format!("%_{d} 2 Gx"))),
+        ] {
+            let (mut live, mut designs) = (0, 0);
+            survive(".ai graph design", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private_with(&setup, &text), Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| live += usize::from(n.extras().graph.is_some()));
+                designs = doc.graph_designs.len();
+                Some(doc)
+            })?;
+            prop_assert!(live <= 1 && designs <= live, "{live} live graphs and {designs} designs from a file of one");
+        }
+    }
+}
+
+/// The graph the fuzz test above starts from reads whole, with its design.
+#[test]
+fn the_fuzzed_graph_with_a_design_is_live() {
+    let data = ai_private_with(GRAPH_DESIGN, &designed_graph_text());
+    let (doc, notes, read) = vectorcraft_eps::layered_ai(&data, Document::new(4000.0, 200.0), vec![], false, true, 1.0).unwrap();
+    assert!(read, "{notes:?}");
+    let mut used = vec![];
+    doc.walk(|n| used.extend(n.extras().graph.iter().flat_map(|g| g.series_columns.iter().flatten().map(|c| (c.design.clone(), c.each)))));
+    assert_eq!(used, [("Bar".to_string(), 2.0)], "{notes:?}");
+    assert_eq!(doc.graph_designs.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["Bar"]);
+}
+
 /// The pie and scatter graphs the fuzz test above starts from read whole.
 #[test]
 fn the_fuzzed_pie_and_scatter_graphs_are_live() {

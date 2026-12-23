@@ -381,13 +381,25 @@ private editing data. VectorCraft:
   at VectorCraft's own size. The records give a pie graph's legend (beside the pies, in the wedges or none) but not its position or
   sort, which VectorCraft takes from the art: Even when the pies are one size, Ratio when a larger total has a larger
   pie, and the first of None, All and First whose order the wedges are in. A scatter graph's series are pairs of a y
-  and an x column, and its bottom axis must have automatic values, no text and one short tick mark at each value. Other graphs (pie graphs
-  with percentages or pies on one center, graphs with designs or customizations, records of later versions) come in
+  and an x column, and its bottom axis must have automatic values, no text and one short tick mark at each value. A column or
+  marker design that a graph's customizations (`Gt` … `GT`, printed pp. 153–159) set for all series or for one opens as a graph
+  design: the pattern definition it names gives the design's art, with the pattern's tile as its frame, and
+  `GD` and `Ge` give a column design's type (vertically scaled, uniformly scaled, repeating or sliding), the
+  value one copy stands for and what happens to a repeating design's last copy. Such a definition is a pattern swatch
+  too only when art paints with it. The copies one graph draws may hold 200,000 objects and those of all graphs in a
+  file 1,000,000, which are VectorCraft's own limits; a graph past them comes in as plain art. Other graphs (pie graphs
+  with percentages or pies on one center, graphs with other customizations or a design turned in the legend, records of
+  later versions) come in
   as plain groups, paths and type, with a note. Saving a graph to
   `.ai`, in either form, writes these records around its art when the reader above reads them back as the same graph,
-  so the file opens again with its data and settings; any other graph is written as its art, with a warning. A
-  legend swatch the graph tools draw has the stroke of its series' marks, so a drawn stacked column, line, area,
-  scatter or pie graph is written with its records.
+  so the file opens again with its data and settings; any other graph is written as its art, with a warning. The
+  designs a graph uses are written as pattern definitions when their art is groups, guides and single paths with a
+  solid fill and a plain solid stroke. The object names and groups inside a design are not kept.
+  A fill or stroke kept for a series that is drawn with a design is left out, with a warning, when no other mark of
+  the series shows it. A design with other art, such as type, gradients, compound paths or transparency, or with a
+  name longer than 31 bytes, leaves its graph written as art, and so does any design in the current format on a large
+  canvas or beside a pattern of the same name. A legend swatch the graph tools draw has the stroke of
+  its series' marks, so a drawn stacked column, line, area, scatter or pie graph is written with its records.
   Legacy `.ai` patterns in the version 7 form (a list of `@` and `&` layers, `_ &` for the tile's background)
   open as pattern swatches, with a fill's offset, scale, rotation, reflection and shear applied before its
   matrix. Legacy `.ai` linked images in

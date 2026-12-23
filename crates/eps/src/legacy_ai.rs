@@ -48,7 +48,9 @@
 //!   Windows-1252 has (é, €) is set in the font's Windows-1252 form.
 //! - Graphs (§17): a graph whose records VectorCraft's reader reads back as the same graph
 //!   (`crate::ai_graph`) as `%_Gs`, its functional records, its group with each series' group
-//!   followed by `%_2 column 0 0 Go`, and `%_GS`.
+//!   followed by `%_2 column 0 0 Go`, and `%_GS`. The column and marker designs it uses are pattern
+//!   definitions in the setup (§3.4), `%AI3_BeginPattern: (name)`, `(name) llx lly urx ury [`,
+//!   `(colors) @ (path) &` for each object, `] E`, `%AI3_EndPattern`.
 //!
 //! The format has one artboard, no transparency, sublayers, object names, hidden objects (only
 //! layers hide), live effects, symbols or appearances with several fills and strokes. Callers write
@@ -137,6 +139,7 @@ const LIVE: &str = "symbols, blends, envelopes, meshes, repeats, placed document
 const DEEP_DISTORTED: &str =
     "images changed by Perspective Distort or Free Distort nested 8 deep in symbols and live objects are written as the nearest parallelogram";
 const GRAPHS: &str = "graphs are written as their art, without their data or settings";
+const SERIES_PAINT: &str = "the fill and stroke kept for graph series that are drawn with a graph design are left out";
 /// The warning for an image left out because it can't be decoded: the note raster exports give
 /// (`vectorcraft-engine`'s `rasterfx::undecoded_warning`).
 const UNDECODED: &str = "an image couldn't be decoded and is missing from the picture";
@@ -291,6 +294,9 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions) -> Result<LegacyA
         for (name, g) in &w.gradients {
             gradient_def(&mut s, &w, name, g);
         }
+    }
+    for text in w.design_definitions.values() {
+        s.push_str(text);
     }
     s.push_str("%%EndSetup\n");
     s.push_str(&w.body);
