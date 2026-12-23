@@ -15108,12 +15108,17 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   the side of the step they go to, so Transform Again repeats the transformation the undo history now ends on. Undoing
   past the first transformation leaves nothing to repeat, and `object.transformAgain` then fails with "no previous
   transform". A step that transforms nothing keeps the transformation before it, and so does a transformation that
-  records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Run Script's step
-  keeps the one before the run. On or off, `edit.undoGroup.end {cancel: true}`, when the journal drops the group's
-  entries, puts back what Transform Again repeated before the group, as a played-back journal has it; a canceled drag
-  of a panel field does the same. An Undo or Redo in the group
-  of a step from before it stays after the cancel, and Transform Again then repeats what the last one that followed
-  the history put back. Canceling a group that recorded no undo step keeps what its entries set, such as a move by 0.
+  records no undo step (`object.move` by 0, which Transform Again still repeats until Undo or Redo). Without `copy`, a
+  transform with `objects: false` that moves no pattern tiles (`patterns` is off, the art has no pattern, the only
+  pattern is on the characters of type flattened to a line, or `object.transformEach` with `relative: false` asks for
+  the size that every object with a pattern already has) records
+  none either, and Transform Again keeps the one before it; generated art keeps such a transform with `patterns` on for
+  the art it draws next, which is an undo step. Run Script's step keeps the one before the run. On or off,
+  `edit.undoGroup.end {cancel: true}`, when the journal drops the group's entries, puts back what Transform Again
+  repeated before the group, as a played-back journal has it; a canceled drag of a panel field does the same. An Undo
+  or Redo in the group of a step from before it stays after the cancel, and Transform Again then repeats what the last
+  one that followed the history put back. Canceling a group that recorded no undo step keeps what its entries set, such
+  as a move by 0.
   Off, Undo and Redo do not change what Transform Again repeats: the last transformation made and not canceled, or what
   an earlier Undo or Redo with it on put back. `edit.undo` and `edit.redo` take `transformAgainFollowsHistory` (true or false, default:
   the preference) for one call; the journal records it when it is on, and a played-back entry without it acts as off.
