@@ -32,17 +32,21 @@ pub(super) fn writes_tiling(def: &vectorcraft_doc::PatternDef, at: Affine, depth
 }
 
 /// The farthest from pattern space's origin that a tile's art can start and be drawn at the
-/// coordinates it is stored at: an `f32` holds them to 1/128 pt there.
+/// coordinates it is stored at: an `f32` holds them to 1/256 pt up to there.
 const MAX_NEAR_ART: f64 = 65_536.0;
+/// The same limit as a multiple of the art's longer side, for art so small that those steps show in
+/// a pattern that enlarges it: an `f32` holds it to 1/4096 of its size.
+const MAX_NEAR_SIDES: f64 = 4096.0;
 
 /// The point of pattern space that object `n` of a tile's art is drawn about ([`tile_art`]): the
-/// origin, or on an axis along which all of `n` is farther from it than [`MAX_NEAR_ART`], the
-/// nearest edge of `n`.
+/// origin, or on an axis along which all of `n` is farther from it than [`MAX_NEAR_ART`] or
+/// [`MAX_NEAR_SIDES`], the nearest edge of `n`.
 pub(super) fn tile_origin(n: &vectorcraft_doc::Node) -> Vec2 {
     let Some(b) = n.visual_bounds() else { return Vec2::ZERO };
+    let most = (MAX_NEAR_SIDES * b.width().max(b.height())).min(MAX_NEAR_ART);
     let near = |lo: f64, hi: f64| {
         let edge = 0.0f64.max(lo).min(hi);
-        if edge.is_finite() && edge.abs() > MAX_NEAR_ART { edge } else { 0.0 }
+        if edge.is_finite() && edge.abs() > most { edge } else { 0.0 }
     };
     Vec2::new(near(b.x0, b.x1), near(b.y0, b.y1))
 }
@@ -1047,6 +1051,18 @@ mod tests {
         assert!(may_move_tiles(&def, Affine::IDENTITY));
         let together = PatternDef::new("Tile", vec![square(1e7), square(1e7 + 30.0)]);
         assert!(!may_move_tiles(&together, Affine::IDENTITY));
+    }
+
+    /// An object too small for the steps an `f32` has where it lies is drawn about its own corner,
+    /// so a pattern that enlarges it shows it whole. A larger one there keeps its coordinates.
+    #[test]
+    fn a_tiny_object_in_a_tile_is_drawn_about_itself() {
+        use vectorcraft_doc::{Appearance, Node, NodeId};
+        for (side, origin) in [(0.001, 60_000.0), (20.0, 0.0)] {
+            let r = craft_geom::shapes::rectangle(Rect::new(60_000.0, 0.0, 60_000.0 + side, side));
+            let n = Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            assert_eq!(tile_origin(&n), Vec2::new(origin, 0.0), "{side} pt");
+        }
     }
 
     /// Under a working RGB space other than sRGB, the color that stands in for a gradient shows as
