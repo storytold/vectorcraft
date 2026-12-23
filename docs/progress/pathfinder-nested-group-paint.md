@@ -1,0 +1,1 @@
+A group or layer inside a group with a Pathfinder effect takes part with its own fills and strokes: they go on each of its paths, below or above the path's own as the group's Contents row says, but not on the art of a symbol instance (VectorCraft's own rule).

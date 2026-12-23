@@ -5,7 +5,9 @@
 //! Exclude, Minus Back) a child group acts as one shape — the union of its leaves, styled like its
 //! top leaf — as in the Pathfinder panel. The geometry effects that all of a member's fills and
 //! strokes share reshape it first, and a nested group or compound shape with a Pathfinder effect
-//! takes part as the shapes that effect leaves. The result replaces the children at render time; each
+//! takes part as the shapes that effect leaves. The fills and strokes of a nested group or layer go
+//! on each of its leaves, below or above the leaf's own as its contents slot says, but not on those of
+//! a symbol instance. The result replaces the children at render time; each
 //! result keeps the appearance of the object whose paint it takes. Trap ([`crate::trap`]) keeps the
 //! children and adds its traps above them.
 //!
@@ -78,7 +80,7 @@ pub const PATHFINDER_OPTIONS_DOC: &str = options_doc!();
 /// What a Pathfinder effect combines, as a literal for `concat!`.
 macro_rules! members_doc {
     () => {
-        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group or compound shape with a Pathfinder effect as the shapes that effect leaves)"
+        " (groups and layers: live Pathfinder over the members, each reshaped first by its own geometry effects and by those all its painted fills and strokes share, and a nested group or compound shape with a Pathfinder effect as the shapes that effect leaves; a nested group's own fills and strokes go on each of its paths)"
     };
 }
 
@@ -159,7 +161,9 @@ pub type OutlineHook<'a> = &'a dyn Fn(&Node) -> Option<Node>;
 /// The paths and compound paths `n` takes part in a compound shape or a Pathfinder operation as,
 /// back to front: a compound shape as its area, a blend, an envelope or an object with a warp as
 /// the art it draws, a group, layer or compound shape with a Pathfinder effect as the shapes the
-/// operation leaves, and type and symbol instances as their art through `hook`. Past
+/// operation leaves, and type and symbol instances as their art through `hook`. Each path of a group
+/// or layer has the fills and strokes of the groups around it, as [`member_shapes`] paints them:
+/// not on the art of a symbol instance. Past
 /// [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) objects of symbol art, further
 /// instances add nothing. The swatches and patterns that live-effect plug-ins painting their
 /// pieces name are looked up in `doc` ([`shape_art`]).
@@ -194,6 +198,13 @@ fn is_empty_operand(l: &Node) -> bool {
 /// [`empty_operand`] for each object whose Pathfinder operation or geometry effects leave nothing
 /// while the symbol art budget permits the check.
 fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>) {
+    leaves_in(doc, n, hook, nodes, out, &mut vec![]);
+}
+
+/// [`leaves`], with the indices in `out` of the shapes that symbol instances give added to
+/// `instances`, in order: the fills and strokes of the groups around an instance do not paint it.
+fn leaves_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes, out: &mut Vec<Node>, instances: &mut Vec<usize>) {
+    let is_instance = matches!(n.kind, NodeKind::SymbolInstance { .. });
     if !n.visible {
         return;
     }
@@ -221,6 +232,9 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
                 within(l, n);
             }
         }
+        if is_instance {
+            instances.extend(first..out.len());
+        }
         return;
     }
     match &n.kind {
@@ -228,9 +242,24 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
         // A compound shape takes part as its area, styled like it.
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => match compound_shape_art_in(doc, n, hook, nodes) {
             Some(art) => out.push(art),
+            // The fills and strokes of a group or layer paint its members' shapes, as on the canvas
+            // ([`member_shapes`]), so each shape takes part with them.
             None => {
+                let first = out.len();
                 for c in children {
-                    leaves(doc, c, hook, nodes, out);
+                    leaves_in(doc, c, hook, nodes, out, instances);
+                }
+                if has_own_paint(n) {
+                    let mut own = Appearance { items: n.appearance.items.clone(), contents_index: n.appearance.contents_index, ..Default::default() };
+                    if let Some(b) = crate::reshape::clip_bounds(n) {
+                        own.pin_gradients(b);
+                    }
+                    let (below, above) = own.split_contents();
+                    for (i, l) in out.iter_mut().enumerate().skip(first) {
+                        if !is_empty_operand(l) && instances.binary_search(&i).is_err() {
+                            add_paint(l, below, above);
+                        }
+                    }
                 }
             }
         },
@@ -258,6 +287,9 @@ fn leaves(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &S
                 leaves(doc, &art, None, nodes, out);
                 for l in out.iter_mut().skip(first) {
                     within(l, n);
+                }
+                if is_instance {
+                    instances.extend(first..out.len());
                 }
             }
         }
@@ -290,6 +322,31 @@ fn drawn_in(l: &mut Node, opacity: f32, blend: BlendMode) {
     if blend != BlendMode::Normal {
         l.blend = blend;
     }
+}
+
+/// [`drawn_in`] for the fill or stroke `item`.
+fn item_drawn_in(item: &mut AppearanceItem, opacity: f32, blend: BlendMode) {
+    let (o, b) = match item {
+        AppearanceItem::Fill(f) => (&mut f.opacity, &mut f.blend),
+        AppearanceItem::Stroke(s) => (&mut s.opacity, &mut s.blend),
+    };
+    *o *= opacity;
+    if blend != BlendMode::Normal {
+        *b = blend;
+    }
+}
+
+/// Give `l`, one of the shapes a group or compound shape takes part as, the group's fills and
+/// strokes `below` and `above` the ones `l` has of its own that paint. The opacity and blend mode of
+/// `l` move onto its own fills and strokes, since the group's are not drawn with them.
+fn add_paint(l: &mut Node, below: &[AppearanceItem], above: &[AppearanceItem]) {
+    let mut own = std::mem::take(&mut l.appearance.items);
+    own.retain(paints);
+    for i in &mut own {
+        item_drawn_in(i, l.opacity, l.blend);
+    }
+    (l.opacity, l.blend) = (1.0, BlendMode::Normal);
+    l.appearance.items = below.iter().cloned().chain(own).chain(above.iter().cloned()).collect();
 }
 
 /// Is `n` a group, layer or compound shape with a visible Pathfinder effect that gives its members,
@@ -402,8 +459,7 @@ fn paint_members(m: &mut Node) {
                 paint(c, below, above, filled);
                 continue;
             }
-            let own = std::mem::take(&mut c.appearance.items);
-            c.appearance.items = below.iter().cloned().chain(own.into_iter().filter(paints)).chain(above.iter().cloned()).collect();
+            add_paint(c, below, above);
             if filled {
                 close_outlines(c);
             }
@@ -556,8 +612,8 @@ fn segment_count(n: &Node) -> usize {
 }
 
 /// Move the opacity and blend mode of every group and layer inside `n` (not `n` itself, and not
-/// compound shapes, which take part with their own) onto the objects it holds ([`drawn_in`]), so
-/// that each path of `n` carries the transparency it is drawn with.
+/// compound shapes, which take part with their own) onto the objects it holds ([`drawn_in`]) and its
+/// own fills and strokes, so that each path of `n` carries the transparency it is drawn with.
 fn transparency_into_members(n: &mut Node) {
     let Some(ch) = n.children_mut() else { return };
     for c in ch.iter_mut() {
@@ -566,6 +622,9 @@ fn transparency_into_members(n: &mut Node) {
         }
         let c = Arc::make_mut(c);
         let (opacity, blend) = (c.opacity, c.blend);
+        if has_own_paint(c) {
+            c.appearance.items.iter_mut().for_each(|i| item_drawn_in(i, opacity, blend));
+        }
         if let Some(inner) = c.children_mut() {
             for g in inner.iter_mut() {
                 drawn_in(Arc::make_mut(g), opacity, blend);

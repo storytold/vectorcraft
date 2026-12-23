@@ -11315,6 +11315,9 @@ A compound shape with a Pathfinder effect of its own takes part as the shapes th
 painted with the compound shape's fills and strokes: one with Crop, which has nothing below its area to crop, takes
 part without area, and one with Outline as the outlines of its area. When the compound shape has a fill, those outlines
 take part filled, a hole in the area included, as on the canvas.
+The own fills and strokes of a nested group or layer go on each of its paths, below or above the path's own as the
+group's Contents row says, but not on the art of a symbol instance in it. With `removeUnpainted`, Divide and Outline
+therefore keep the pieces that such a fill paints. An unplaced gradient spans the whole nested group.
 
 ```json
 {"name":"run_command","arguments":{"command":"effect.setParams","params":{"index":0,"params":{"precision":1,"removeRedundantPoints":true}}}}
