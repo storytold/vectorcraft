@@ -20,6 +20,7 @@ use std::sync::{Arc, LazyLock, mpsc};
 
 use craft::behavior::{ColumnWidth, EditEvent, EditEvents, IconId, Mixed};
 use craft::host::PickRequest;
+use craft::i18n::{Measurement, Region};
 use craft::print::ui::{
     Destination, DriverControls, HostedPrint, PrintAnswer, PrintFinish, PrintLayout, PrintMode, PrintSection, PrintSheet, Printer, State,
 };
@@ -44,6 +45,7 @@ use craft::ui::text::{LinkMode, LinkedFields, NumberField, SelectableText};
 use craft_geom::{Affine, Rect as DRect, Vec2};
 use serde_json::{Map, Value, json};
 use vectorcraft_color::cms::Intent;
+use vectorcraft_doc::Unit;
 use vectorcraft_engine::cmd::print::{IMAGE_CHECK_RETRY, PAPER, PreviewArtCache, preview_with_art};
 use vectorcraft_engine::cmd::printpresets::DEFAULT_PRESET;
 use vectorcraft_pdf::{
@@ -73,7 +75,7 @@ static DEFAULTS: LazyLock<Value> = LazyLock::new(|| serde_json::to_value(PrintSe
 
 /// The rows of every section: the keys `form::fields_of` and `form::json_of` map by.
 static KEYS: LazyLock<Vec<Param>> = LazyLock::new(|| {
-    sections(&Lists::default(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0)).into_iter().flat_map(|s| s.params).collect()
+    sections(&Lists::default(), LengthUnits::new(UnitKind::Points, UnitKind::Points, 72.0), Unit::Points).into_iter().flat_map(|s| s.params).collect()
 });
 
 /// Set when the Print Tiling tool placed the pages (`tileOrigin`): the placement is ignored.
@@ -162,6 +164,8 @@ struct Open {
     papers_pending: bool,
     /// The ids of the Size choices the dialog was last given.
     media: Vec<String>,
+    /// The unit the lengths show in, as the Units row beside Size last chose it ([`paper_unit`] when it opens).
+    unit: Unit,
     /// The printer discovery still running on a background job. The dialog takes its list once it has arrived, so
     /// PDF File stays available while the system's printers are looked up.
     discovery: Option<mpsc::Receiver<Vec<Printer>>>,
@@ -614,7 +618,8 @@ fn start(
     let lists = Lists::of(app, &papers, &media, ppd.as_ref());
     let media: Vec<String> = lists.media.iter().map(|(i, _)| i.clone()).collect();
     let companions = postscript_companions(mode, &state.settings.destination, lists.ppd_level2());
-    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::general_lengths(app)))
+    let unit = paper_unit(app);
+    let mut hosted = HostedPrint::new(state, fields, sections(&lists, crate::canvas::rulers::lengths(app, unit), unit))
         .mode(mode)
         .layout(PrintLayout::Sections)
         .driver(driver)
@@ -630,6 +635,7 @@ fn start(
     for (key, on) in companions {
         hosted.set_field(key, on.into());
     }
+    hosted.set_field(UNITS, unit.label().to_string().into());
     // The name row is the dialog's own.
     if mode == PrintMode::PresetEditor {
         hosted.set_json_field(&ctx, "name", json!(name))?;
@@ -637,6 +643,7 @@ fn start(
     let id = dialogs.with(|h| h.open(hosted));
     app.print_dialog.open = Some(Open {
         id,
+        unit,
         mode,
         document,
         preset,
@@ -985,11 +992,15 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         d.settings = s;
     }
     let ppd_changed = load_ppd(app, dialogs, open, &mut d.settings);
-    if papers_changed || ppd_changed || (!media.is_empty() && !open.media.contains(&media)) {
+    // Another unit chosen beside Size: every length shows in it, with its own arrow step.
+    let unit = on(dialogs, |p| p.fields().text(UNITS).and_then(Unit::named)).flatten().unwrap_or(open.unit);
+    let unit_changed = unit != open.unit;
+    open.unit = unit;
+    if papers_changed || ppd_changed || unit_changed || (!media.is_empty() && !open.media.contains(&media)) {
         let lists = Lists::of(app, &open.papers.1, &media, open.ppd.1.as_ref());
         open.media = lists.media.iter().map(|(i, _)| i.clone()).collect();
-        let units = crate::canvas::rulers::general_lengths(app);
-        on(dialogs, |p| p.set_sections(sections(&lists, units)));
+        let units = crate::canvas::rulers::lengths(app, unit);
+        on(dialogs, |p| p.set_sections(sections(&lists, units, unit)));
         ctx.request_repaint();
     }
     let level2 = hold_level2(dialogs, open, &mut d.settings);
@@ -1140,9 +1151,9 @@ fn serve(app: &mut VectorcraftApp, ctx: &egui::Context, dialogs: &WindowDialogs,
         }
         p.set_message(message.map(Into::into));
     });
-    if changed {
+    if changed || unit_changed {
         let inks = pv.as_ref().ok().and_then(|v| v.get("documentInks")).cloned().unwrap_or(Value::Null);
-        let [pages, options, warnings] = summary_texts(pv, &d.settings, has_doc);
+        let [pages, options, warnings] = summary_texts(pv, &d.settings, has_doc, open.unit);
         on(dialogs, |p| {
             p.set_field("__summary.pages", pages.into());
             p.set_field("__summary.options", options.into());
@@ -1787,7 +1798,7 @@ fn print_sheet(app: &mut VectorcraftApp, open: &mut Open, pv: &Value, index: usi
         })
         .map(|marked| marked.sheet_image())
         .or_else(|| art_texture(app, open, area, plate, key).map(|texture| (image, texture)))?;
-    let unit = app.session.general_unit();
+    let unit = open.unit;
     let scale = sheet["scale"].as_array().map(|s| s.iter().filter_map(Value::as_f64).collect::<Vec<_>>()).unwrap_or_default();
     let scale = match scale.as_slice() {
         [w, h] if (w - h).abs() < 1e-6 => format!("{}%", round2(*w)),
@@ -1939,9 +1950,58 @@ fn note(key: &str, text: &'static str) -> Param {
     Param::read_only_text(key, "", text)
 }
 
-/// A length stored in points and shown in `units` (the document's General unit).
-fn length(key: &str, label: &'static str, units: LengthUnits) -> Param {
-    Param::number(key, label, 0.0, 1.0, 2).length(units)
+/// The unit the dialog's lengths show in when it opens: [`paper_unit_of`] the document's General unit in the system's
+/// region. The Units row beside Size chooses another.
+pub(super) fn paper_unit(app: &VectorcraftApp) -> Unit {
+    paper_unit_of(app.session.general_unit(), Region::system().measurement)
+}
+
+/// The document's `general` unit when it is one paper is measured in. Paper isn't sold in points or pixels, so a
+/// document in those shows millimeters, or inches where the region measures in inches.
+pub(super) fn paper_unit_of(general: Unit, measurement: Measurement) -> Unit {
+    match (general, measurement) {
+        (Unit::Points | Unit::Pixels, Measurement::Metric) => Unit::Millimeters,
+        (Unit::Points | Unit::Pixels, Measurement::Us) => Unit::Inches,
+        _ => general,
+    }
+}
+
+/// A length stored in points and shown in `units`, whose arrows step by `step` in the shown unit ([`length_step`]).
+fn length(key: &str, label: &'static str, units: LengthUnits, step: f64) -> Param {
+    debug_assert!(LENGTHS.contains(&key), "{key} is a length the Summary shows in the dialog's unit");
+    Param::number(key, label, 0.0, step, 2).length(units)
+}
+
+/// The settings the dialog shows as lengths: stored in points, shown in its unit, in the fields and in the Summary.
+const LENGTHS: [&str; 14] = [
+    "width",
+    "height",
+    "placement.x",
+    "placement.y",
+    "tileOrigin.x",
+    "tileOrigin.y",
+    "overlap",
+    "gutter",
+    "margin",
+    "marks.offset",
+    "bleed.top",
+    "bleed.bottom",
+    "bleed.left",
+    "bleed.right",
+];
+
+/// The Units row beside Size: the unit the dialog's lengths show in. It is the dialog's own, not a print setting.
+const UNITS: &str = "__units";
+
+/// One arrow press in a length shown in `unit`, in that unit: a millimeter in the metric units, a sixteenth of an
+/// inch in the inch-based ones, and a point in points, picas and pixels, as one press added before.
+pub(super) fn length_step(unit: Unit) -> f64 {
+    let points = match unit {
+        Unit::Inches | Unit::FeetInches | Unit::Feet | Unit::Yards => 72.0 / 16.0,
+        Unit::Millimeters | Unit::Centimeters | Unit::Meters | Unit::Q | Unit::Ha => 72.0 / 25.4,
+        Unit::Points | Unit::Picas | Unit::Pixels => 1.0,
+    };
+    unit.from_pt(points)
 }
 
 /// The ids of the scalings that tile (`tiles`), or that don't.
@@ -1982,8 +2042,10 @@ fn shown(key: &'static str, label: &'static str) -> Param {
     Param::custom(key, "", move |ui, fields, _| SelectableText::new(label, fields.text(key).unwrap_or_default()).multiline().show(ui))
 }
 
-/// The sections of the dialog, with the rows of each; its lengths show in `units`.
-fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
+/// The sections of the dialog, with the rows of each; its lengths show in `units`, the lengths of `unit`.
+fn sections(lists: &Lists, units: LengthUnits, unit: Unit) -> Vec<PrintSection> {
+    let step = length_step(unit);
+    let unit_choices = Unit::ALL.iter().map(|u| (u.label().to_string(), tl!(u.label()).into())).collect();
     let tiles = scaling_ids(true);
     let flat = scaling_ids(false);
     let separations = OutputMode::Separations.id();
@@ -2019,8 +2081,10 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         Param::custom("__ppd.note", "", move |ui, _, _| Text::new(ppd_note.clone()).shade(Shade::Muted).show(ui)).shown(lists.ppd.is_some()),
         Param::new("ppd.pageSize", tl!("Size:"), ParamKind::choice(ppd_sizes.into_iter().map(|(i, l)| (i, l.into())).collect(), None)).shown(ppd),
         Param::new("media", tl!("Size:"), ParamKind::choice(media.into_iter().map(|(i, l)| (i, l.into())).collect(), None)).shown(!ppd),
-        length("width", tl!("Width:"), units).enabled_when("media", "custom").shown(!ppd),
-        length("height", tl!("Height:"), units).enabled_when("media", "custom").shown(!ppd),
+        // Paper is measured in millimeters or inches; someone who works in points can show them here.
+        Param::new(UNITS, tl!("Units:"), ParamKind::choice(unit_choices, None)),
+        length("width", tl!("Width:"), units, step).enabled_when("media", "custom").shown(!ppd),
+        length("height", tl!("Height:"), units, step).enabled_when("media", "custom").shown(!ppd),
         Param::section(tl!("Orientation")),
         flag("autoRotate", tl!("Auto-Rotate (turn the paper to each artboard)")),
         pick::<Orientation>("orientation", tl!("Orientation:")).enabled_when("autoRotate", false),
@@ -2039,11 +2103,11 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
             out.response
         })
         .enabled_when_in("scaling", flat.clone()),
-        length("placement.x", "X:", units).enabled_when_in("scaling", flat.clone()),
-        length("placement.y", "Y:", units).enabled_when_in("scaling", flat.clone()),
+        length("placement.x", "X:", units, step).enabled_when_in("scaling", flat.clone()),
+        length("placement.y", "Y:", units, step).enabled_when_in("scaling", flat.clone()),
         flag(PLACED, tl!("The Print Tiling tool placed the pages (uncheck to place them with the placement again)")).visible_when(PLACED, true),
-        length("tileOrigin.x", "X:", units).visible_when(PLACED, true),
-        length("tileOrigin.y", "Y:", units).visible_when(PLACED, true),
+        length("tileOrigin.x", "X:", units, step).visible_when(PLACED, true),
+        length("tileOrigin.y", "Y:", units, step).visible_when(PLACED, true),
         pick::<PrintScaling>("scaling", tl!("Scaling:")),
         Param::custom("scale", tl!("Scale:"), |ui, fields, _| {
             let mut parts = [Mixed::Same(fields.number("scale.width")), Mixed::Same(fields.number("scale.height"))];
@@ -2089,13 +2153,13 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
             Ok(())
         })
         .enabled_when_in("scaling", scaling_on),
-        length("overlap", tl!("Overlap:"), units).enabled_when_in("scaling", tiles.clone()),
+        length("overlap", tl!("Overlap:"), units, step).enabled_when_in("scaling", tiles.clone()),
         Param::new("tileRange", tl!("Tile Range:"), ParamKind::text("")).enabled_when_in("scaling", tiles.clone()),
         note("tilesNote", tl!("Tiles are numbered across, then down; leave the range empty for every tile.")).visible_when_in("scaling", tiles),
         flag("copiesPerSheet", tl!("Copies per Sheet (as many as fit, in a grid)")).enabled_when_in("scaling", flat.iter().copied()),
-        length("gutter", tl!("Gutter:"), units).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
+        length("gutter", tl!("Gutter:"), units, step).enabled_when_in("scaling", flat).enabled_when("copiesPerSheet", true),
     ];
-    let marks = marks_and_bleed(units);
+    let marks = marks_and_bleed(units, step);
     let output = vec![
         pick::<OutputMode>("output.mode", tl!("Mode:")),
         pick::<Emulsion>("output.emulsion", tl!("Emulsion:")),
@@ -2139,7 +2203,7 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         .collect();
     let advanced = vec![
         Param::section(tl!("Printer")),
-        length("margin", tl!("Unprintable margin:"), units),
+        length("margin", tl!("Unprintable margin:"), units, step),
         note("marginNote", tl!("The edge of the paper the printer can't reach: the art goes inside it, and the preview shows it dashed."))
             .shown(!ppd),
         note(
@@ -2195,8 +2259,8 @@ fn sections(lists: &Lists, units: LengthUnits) -> Vec<PrintSection> {
         .collect()
 }
 
-/// The Marks and Bleed rows, their lengths shown in `units`: no link between the bleed sides.
-fn marks_and_bleed(units: LengthUnits) -> Vec<Param> {
+/// The Marks and Bleed rows, their lengths shown in `units` and stepped by `step`: no link between the bleed sides.
+fn marks_and_bleed(units: LengthUnits, step: f64) -> Vec<Param> {
     // PLAN: the marks' option rows follow the Save PDF dialog's `marks_and_bleeds` (export-w17 deletes it): the kinds, the weights and the bleed.
     let weights: Vec<(String, _)> = [0.125, 0.25, 0.5, 0.75, 1.0].iter().map(|w| (w.to_string(), format!("{w} pt").into())).collect();
     vec![
@@ -2207,13 +2271,13 @@ fn marks_and_bleed(units: LengthUnits) -> Vec<Param> {
         flag("marks.pageInfo", tl!("Page Information")),
         pick::<vectorcraft_pdf::MarkKind>("marks.kind", tl!("Printer's Marks Type:")),
         Param::new("marks.weight", tl!("Trim Mark Weight:"), ParamKind::choice(weights, None)),
-        length("marks.offset", tl!("Offset:"), units),
+        length("marks.offset", tl!("Offset:"), units, step),
         Param::section(tl!("Bleeds")),
         flag("bleed.useDocument", tl!("Use document bleed settings")),
-        length("bleed.top", tl!("Top:"), units).enabled_when("bleed.useDocument", false),
-        length("bleed.bottom", tl!("Bottom:"), units).enabled_when("bleed.useDocument", false),
-        length("bleed.left", tl!("Left:"), units).enabled_when("bleed.useDocument", false),
-        length("bleed.right", tl!("Right:"), units).enabled_when("bleed.useDocument", false),
+        length("bleed.top", tl!("Top:"), units, step).enabled_when("bleed.useDocument", false),
+        length("bleed.bottom", tl!("Bottom:"), units, step).enabled_when("bleed.useDocument", false),
+        length("bleed.left", tl!("Left:"), units, step).enabled_when("bleed.useDocument", false),
+        length("bleed.right", tl!("Right:"), units, step).enabled_when("bleed.useDocument", false),
     ]
 }
 
@@ -2401,12 +2465,15 @@ pub(super) fn labelled(changed: &mut [Value]) {
     }
 }
 
-/// A line per changed option (`{option, value}`, after [`labelled`]): "Section › Option: value".
-pub(super) fn changed_lines(changed: &[Value]) -> Vec<String> {
+/// A line per changed option (`{option, value}`, after [`labelled`]): "Section › Option: value". A length, stored
+/// in points, shows in `unit` as the dialog's fields do.
+pub(super) fn changed_lines(changed: &[Value], unit: Unit) -> Vec<String> {
     changed
         .iter()
         .map(|c| {
+            let length = c["option"].as_str().is_some_and(|o| LENGTHS.contains(&o));
             let value = match &c["value"] {
+                Value::Number(n) if length => n.as_f64().map_or_else(|| n.to_string(), |pt| unit.format(pt)),
                 Value::Bool(b) => if *b { tl!("On") } else { tl!("Off") }.to_string(),
                 Value::String(s) => s.clone(),
                 Value::Object(m) => m.iter().map(|(k, v)| format!("{k} {}", v.as_str().unwrap_or_default())).collect::<Vec<_>>().join(", "),
@@ -2418,7 +2485,7 @@ pub(super) fn changed_lines(changed: &[Value]) -> Vec<String> {
 }
 
 /// The Summary's pages, options and warnings texts for the preview `pv` of `settings`.
-fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool) -> [String; 3] {
+fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool, unit: Unit) -> [String; 3] {
     let lang = crate::i18n::current();
     let warn = |w: &str| format!("⚠ {}", crate::i18n::message(lang, w));
     let pages = match pv {
@@ -2434,7 +2501,7 @@ fn summary_texts(pv: Result<&Value, &String>, settings: &Value, has_doc: bool) -
     vectorcraft_engine::cmd::fileio::pdf::changed("", settings, &DEFAULTS, &mut changed);
     changed.sort_by_key(|c| section_of(c["option"].as_str().unwrap_or_default()).0);
     labelled(&mut changed);
-    let options = if changed.is_empty() { tl!("Every option is at its default.").to_string() } else { changed_lines(&changed).join("\n") };
+    let options = if changed.is_empty() { tl!("Every option is at its default.").to_string() } else { changed_lines(&changed, unit).join("\n") };
     let warnings = match pv {
         Ok(v) => {
             let lines: Vec<String> = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(warn).collect();
