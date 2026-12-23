@@ -237,9 +237,6 @@ pub(crate) struct SelectGesture {
     moved: bool,
     /// That change was to more than the fill, stroke and weight ([`same_template`]).
     template_moved: bool,
-    /// New Art Has Basic Appearance was on when the gesture began, which keeps a stroke inherited from a selection out
-    /// of new art ([`PaintDefaults::template`]).
-    basic: bool,
     /// What [`brush_keeps_size`] answered when the gesture began.
     brushed: Option<bool>,
 }
@@ -261,11 +258,12 @@ fn same_template(a: &PaintDefaults, b: &PaintDefaults) -> bool {
 
 /// Puts back the new-art defaults that the canceled `gesture` changed: all of them while they are still as the gesture
 /// left them; all but the fill, stroke and weight while only those changed otherwise, so a look inherited from a
-/// selection comes back; else only the select's own field of the new-art stroke, as new art took it when the gesture
-/// began, and that only while it still holds the gesture's value.
+/// selection comes back; else only the select's own field of the new-art stroke, and that only while it still holds the
+/// gesture's value. A template that replaced one inherited from a selection takes none of the inherited one's fields.
 fn restore_defaults(paint: &mut PaintDefaults, gesture: &SelectGesture) {
     let Some(applied) = &gesture.applied else { return };
-    let (before, basic) = (&gesture.before, gesture.basic);
+    let before = &gesture.before;
+    let replaced = before.inherited && !paint.inherited;
     if !gesture.moved && *paint == *applied {
         *paint = before.clone();
         return;
@@ -279,18 +277,16 @@ fn restore_defaults(paint: &mut PaintDefaults, gesture: &SelectGesture) {
             patterns: std::mem::take(&mut paint.patterns),
             ..before.clone()
         };
-        // A look that new art did not take when the gesture began keeps its own weight.
-        if before.template(basic).is_some()
-            && let (Some(st), Some(weight)) = (template_stroke_mut(paint), weight)
-        {
+        // An inherited template that new art's own had replaced keeps its own weight.
+        if !replaced && let (Some(st), Some(weight)) = (template_stroke_mut(paint), weight) {
             st.width = weight;
         }
         return;
     }
-    fn stroke(p: &PaintDefaults, basic: bool) -> Option<&StrokeLayer> {
-        p.template(basic).and_then(Appearance::stroke)
+    fn stroke(p: &PaintDefaults) -> Option<&StrokeLayer> {
+        p.appearance.as_ref().and_then(Appearance::stroke)
     }
-    let (old, last) = (stroke(before, basic), stroke(applied, basic));
+    let (old, last) = (stroke(before).filter(|_| !replaced), stroke(applied));
     let Some(st) = template_stroke_mut(paint) else { return };
     match gesture.select {
         "profile" if st.profile == last.and_then(|s| s.profile.clone()) => st.profile = old.and_then(|s| s.profile.clone()),
@@ -311,9 +307,8 @@ fn apply_select<V: Clone>(app: &mut VectorcraftApp, select: &'static str, out: &
                 let shown = current_stroke(app);
                 let brushed = brush_keeps_size(app, shown.as_ref());
                 let before = app.session.paint.clone();
-                let basic = app.session.prefs.new_art_basic;
                 app.ui.stroke_panel.select_gesture =
-                    Some(SelectGesture { id: *id, select, before, applied: None, moved: false, template_moved: false, basic, brushed });
+                    Some(SelectGesture { id: *id, select, before, applied: None, moved: false, template_moved: false, brushed });
             }
             EditEvent::Commit { .. } => app.ui.stroke_panel.select_gesture = None,
             _ => {}
@@ -1765,21 +1760,31 @@ mod tests {
         (app, inherited)
     }
 
-    /// A dash set during a Profile preview replaces the appearance kept from a selection, so Escape brings back none of
-    /// it when New Art Has Basic Appearance went off during the preview too.
+    /// A dash set with New Art Has Basic Appearance on during a Profile preview replaces the appearance taken from a
+    /// selection, so Escape brings back none of it, whether the option goes off or on during the preview.
     #[test]
-    fn escape_after_the_basic_option_went_off_brings_back_no_replaced_profile() {
-        let (app, _) = kept_profile();
-        let mut panel = Panel::new(app, show);
-        panel.focus(tl!("Profile"));
-        panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
-        panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
-        assert!(panel.app().session.new_art_stroke().profile.is_some(), "the keys preview a profile");
-        panel.app().run("stroke.set", json!({"dash": [4, 2]})).unwrap();
-        panel.app().run("appearance.setNewArtBasic", json!({"on": false})).unwrap();
-        panel.key(egui::Key::Escape, egui::Modifiers::NONE);
-        let st = panel.app().session.new_art_stroke();
-        assert_eq!((st.profile, st.dash.is_some()), (None, true));
+    fn escape_brings_back_no_profile_of_a_replaced_look() {
+        for on_at_first in [true, false] {
+            let (mut app, _) = kept_profile();
+            app.run("appearance.setNewArtBasic", json!({"on": on_at_first})).unwrap();
+            let mut panel = Panel::new(app, show);
+            panel.focus(tl!("Profile"));
+            panel.key(egui::Key::ArrowDown, egui::Modifiers::ALT);
+            panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+            if !on_at_first {
+                panel.app().run("appearance.setNewArtBasic", json!({"on": true})).unwrap();
+            }
+            panel.app().run("stroke.set", json!({"dash": [4, 2]})).unwrap();
+            if on_at_first {
+                panel.app().run("appearance.setNewArtBasic", json!({"on": false})).unwrap();
+            } else {
+                panel.key(egui::Key::ArrowDown, egui::Modifiers::NONE);
+            }
+            assert!(panel.app().session.new_art_stroke().profile.is_some(), "the keys preview a profile, on at first: {on_at_first}");
+            panel.key(egui::Key::Escape, egui::Modifiers::NONE);
+            let st = panel.app().session.new_art_stroke();
+            assert_eq!((st.profile, st.dash.is_some()), (None, true), "on at first: {on_at_first}");
+        }
     }
 
     /// With New Art Has Basic Appearance turned on after new art took a selection's profile, Escape after a Profile
