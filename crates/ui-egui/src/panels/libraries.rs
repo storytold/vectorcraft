@@ -957,10 +957,6 @@ fn paint_gradient(cx: &ContentPainterCx<'_>, rect: Rect, paint: &GradientPaint) 
 /// The largest side of a graphic or pattern thumbnail, in pixels.
 const MAX_THUMB_PX: u32 = 256;
 
-/// How many base64 characters at the end of a PNG hold its closing chunk (12 bytes) and, before it,
-/// the checksums of its pixels and of the chunk they are in (4 bytes each).
-const PNG_END: usize = 32;
-
 /// A graphic's or pattern's thumbnail: the library, the item's kind and key, and the side in pixels
 /// it is asked at, so a tile and a row of the same item each keep their own picture.
 type GraphicThumb = (String, String, u32);
@@ -971,11 +967,10 @@ struct GraphicPicture<'a> {
 }
 
 impl ThumbSource<GraphicThumb> for GraphicPicture<'_> {
-    /// The PNG's length and its last characters, which hold the checksums of its pixels: a pattern
-    /// that takes the name of another shows its own picture, also when the two PNGs are as long.
+    /// The whole PNG: a pattern that takes the name of another shows its own picture, also when the
+    /// two PNGs are as long and end alike.
     fn revision(&self, _: &GraphicThumb, _: &ThumbRequest) -> Revision {
-        let png = self.png.as_bytes();
-        Revision::of(&(png.len(), png.get(png.len().saturating_sub(PNG_END)..)))
+        Revision::of(&self.png)
     }
 
     /// Decoded on the UI thread, which the store limits to a few decodes a pass.

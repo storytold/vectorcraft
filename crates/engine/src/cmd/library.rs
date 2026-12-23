@@ -722,7 +722,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic; default: the first artboard's centre), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch gets a number; the same pattern is reused, whatever name the document gives it, also when its art links to the document's own color of a name; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked) and apply it to the selected text, one undo step → {kind, ids?, style?}",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic; default: the first artboard's centre), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number;the same pattern is reused, whatever name the document gives it, also when its art links to the document's own color of a name; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked) and apply it to the selected text, one undo step → {kind, ids?, style?}",
             has_doc,
             use_item
         ),
@@ -1374,8 +1374,8 @@ fn same_pattern(old: &LibraryPattern, new: &LibraryPattern, doc: &vectorcraft_do
     if old.data == new.data {
         return true;
     }
-    // The same art has the same thumbnail, so only a likely match is read.
-    old.thumbnail == new.thumbnail
+    // The same art has the same thumbnail, so only a likely match is read, or an item without one.
+    (old.thumbnail.is_empty() || old.thumbnail == new.thumbnail)
         && vectorcraft_format::base64_decode(&old.data)
             .and_then(|bytes| vectorcraft_format::load(&bytes).ok())
             .is_some_and(|stored| super::patternlib::holds_pattern_as(doc, &stored, &old.pattern, &new.pattern))
@@ -1416,19 +1416,19 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
     if let Some(item) = item
         && (!stored || found.2.merged > 0)
     {
-        let held: Vec<(&str, usize)> = current
-            .patterns
-            .iter()
-            .filter_map(|p| super::patternlib::reuse_as(&current, &doc, &name, &p.name).map(|i| (p.name.as_str(), i.merged)))
-            .collect();
-        let own = held.iter().find(|(_, merged)| *merged == 0);
+        let mut linked = stored.then(|| name.clone());
+        let mut own = None;
+        for p in &current.patterns {
+            let Some(reused) = super::patternlib::reuse_as(&current, &doc, &name, &p.name) else { continue };
+            if reused.merged == 0 {
+                own = Some(p.name.clone());
+                break;
+            }
+            linked.get_or_insert_with(|| p.name.clone());
+        }
         // Of the item's document's swatches only those it brings count: it has the default ones too.
         let taken = |n: &str| n != name && (doc.pattern(n).is_some() || clip.swatches.iter().any(|w| w.name == n));
-        let new = match own.or_else(|| held.first()) {
-            Some((held, _)) if own.is_some() || !stored => held.to_string(),
-            _ if stored => name.clone(),
-            _ => unique(item, taken),
-        };
+        let new = own.or(linked).unwrap_or_else(|| unique(item, taken));
         if new != name {
             super::patternlib::rename_pattern(&mut doc, &name, &new);
             name = new;

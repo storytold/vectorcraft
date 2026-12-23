@@ -10877,8 +10877,9 @@ swatch, else `Gradient`; `library.use` paints the selection's fill or stroke wit
 `library.add {kind: "fillPattern" | "strokePattern", swatch?}` adds the first selected object's fill or stroke pattern
 (else the default one, or the pattern swatch `swatch`) with the images, symbols, patterns, swatches, styles and brushes
 its art uses, and a thumbnail of one swatch's worth of it; `library.use` adds the pattern and its swatch to the document under
-the item's name (the same pattern there is reused, whatever name the document gives it, and a name the document gives another pattern or swatch gets a number) and paints the selection's
-fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
+the item's name (the same pattern there is reused, whatever name the document gives it; a name the document gives another
+pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number, so an item "Checks" whose tile is
+painted with another pattern "Checks" comes in as "Checks 2") and paints the selection's fill or stroke with it, as one undo step, and returns the pattern's name in the document as `pattern`. A global or spot
 color the pattern's art links to keeps the item's color, as with `swatch.library.add`: when the document gives its name
 another color, it comes in under a numbered name ("Ink 2"), or as the document's numbered copy of the same color, and
 the pattern links to it. A pattern the document holds with its art linked to the document's own color of that name is

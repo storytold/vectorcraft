@@ -872,13 +872,14 @@ fn graphic_thumbnails_decode_a_few_a_frame_and_once() {
 }
 
 /// A pattern renamed to the name another pattern had shows its own thumbnail, also when the two
-/// PNGs are as long as each other.
+/// PNGs are as long as each other and end alike, as with the same comment after the pixels.
 #[test]
 fn a_pattern_that_takes_anothers_name_shows_its_own_thumbnail() {
-    // A PNG header, which the import checks, and `end` in place of the pixels.
-    let png = |end: u8| {
+    // A PNG header, which the import checks, `pixels` in place of the pixels, and a comment.
+    let png = |pixels: u8| {
         let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01".to_vec();
-        bytes.extend([end; 24]);
+        bytes.extend([pixels; 24]);
+        bytes.extend(b"the same comment at the end of both of the pictures");
         vectorcraft_format::base64_encode(&bytes)
     };
     assert_eq!(png(1).len(), png(2).len());

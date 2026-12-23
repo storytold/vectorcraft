@@ -545,6 +545,21 @@ fn a_renamed_pattern_item_comes_in_under_its_new_name() {
     assert_eq!(pattern_names(&s), ["Checks", "Spots"]);
 }
 
+/// A renamed pattern item without a thumbnail, as a library file can hold, is found when its
+/// pattern is added back.
+#[test]
+fn a_renamed_pattern_item_without_a_thumbnail_is_found_when_added_back() {
+    let mut s = session();
+    let id = renamed_dots(&mut s, "Spots");
+    let mut lib = s.libraries.get(&id).unwrap().clone();
+    lib.patterns[0].thumbnail.clear();
+    let id = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone();
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    run(&mut s, "library.use", json!({"library": id, "kind": "fillPattern", "item": "Spots"}));
+    let r = run(&mut s, "library.add", json!({"library": id, "kind": "fillPattern", "swatch": "Spots"}));
+    assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Spots"), Some(true)));
+}
+
 /// An item of a library file whose document also holds a pattern nothing paints with, under the
 /// item's name, paints with its own pattern, which comes in under a numbered name.
 #[test]
