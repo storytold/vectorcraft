@@ -1844,9 +1844,9 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 pub(crate) struct SymbolNodes(std::cell::Cell<u64>);
 
 impl SymbolNodes {
-    /// Starts with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
-    pub(crate) fn with_left(left: u64) -> Self {
-        Self(std::cell::Cell::new(SYMBOL_ART_MAX_NODES.saturating_sub(left)))
+    /// Start the count again with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
+    pub(crate) fn restart_with(&self, left: u64) {
+        self.0.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));
     }
 
     /// The number of objects the count still takes, or zero after it refuses art.
