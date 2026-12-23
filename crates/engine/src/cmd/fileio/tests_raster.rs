@@ -125,10 +125,13 @@ fn png_options_resolution_background_interlace_and_anti_aliasing() {
         json!({"ppi": "high"}),
         json!({"ppi": 0}),
         json!({"ppi": -72}),
+        json!({"scale": 0}),
+        json!({"scale": -2}),
     ] {
         let mut p = bad.clone();
         p["format"] = json!("png");
         assert!(s.execute("document.export", &p).is_err(), "{bad}");
+        assert!(s.execute("document.serialize", &p).is_err(), "serialize {bad}");
     }
 }
 

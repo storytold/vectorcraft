@@ -1301,7 +1301,9 @@ fn thumbnail_margins_preserve_translucent_paper() {
 /// Retained contexts keep the profiles they resolved, even after the same registry name is replaced.
 #[test]
 fn retained_profile_contexts_have_distinct_render_keys() {
-    let _serial = super::placed_document::serial();
+    if !super::in_own_process("tests::cmykblend::retained_profile_contexts_have_distinct_render_keys") {
+        return;
+    }
     use vectorcraft_color::cms::{self, Cms, ColorSettings};
     for (rgb, first, second, sample) in [
         (true, cms::DISPLAY_P3, cms::SRGB, Color::rgb(0.2, 0.7, 0.4)),
