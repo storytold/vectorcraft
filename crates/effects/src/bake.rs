@@ -198,8 +198,8 @@ fn is_distorted_repeater(n: &Node) -> bool {
 /// Export warning when a writer expands a distorted Repeater that baking left live
 /// ([`holds_distorted_repeater`]).
 pub const REPEATER_UNDISTORTED: &str = "a distorted Repeater was written without its boundary's distortion and any geometry effects or color \
-     adjustments of its own; geometry and Pathfinder effects of the groups, layers and live objects around it can be missing too, and a \
-     compound shape around it can be written as a group of its objects";
+     adjustments of its own; geometry and Pathfinder effects of the groups, layers, symbol instances and live objects around it can be \
+     missing too, and a compound shape around it can be written as a group of its objects";
 
 /// The parts of evaluated art that a writer writes besides its shown objects
 /// ([`holds_distorted_repeater`]). By default it writes all but hidden objects.
@@ -549,12 +549,12 @@ fn charged_to_repeaters(bake: impl FnOnce() -> Option<Node>) -> Option<Node> {
 /// `evaluate`, which gives the art of `n` with live objects in it expanded, run with the distorted
 /// Repeaters it expands charged to [`REPEATER_LEFT`]. `Err` when they do not fit there; `n` is then
 /// for [`bake_around_repeaters`], and a writer finds the Repeater in it
-/// ([`holds_distorted_repeater`]). Nothing is charged for an `n` in which a writer finds none, when
-/// `evaluate` gives no art, or for a Repeater that a Pathfinder effect leaves live in that art
+/// ([`holds_distorted_repeater`]). Nothing is charged for an `n` in which a writer finds none, in
+/// `n` or in the art of the instances it shows ([`shows_repeater_symbol`]), when `evaluate` gives no
+/// art, or for a Repeater that a Pathfinder effect leaves live in that art
 /// ([`vectorcraft_doc::live::RepeaterCharges`]): it is charged when the art is baked.
 fn with_repeaters_charged(d: &Document, n: &Node, evaluate: impl FnOnce() -> Option<Node>) -> Result<Option<Node>, RepeaterRefused> {
-    let shown = WrittenArt { hidden: false, clear: false, masks: false, nested: true };
-    if IN_REPEATER.with(|c| c.get()) || UNWRITTEN.with(|c| c.get()) || !holds_distorted_repeater(d, n, shown) {
+    if IN_REPEATER.with(|c| c.get()) || UNWRITTEN.with(|c| c.get()) || !(holds_distorted_repeater(d, n, SHOWN_ART) || shows_repeater_symbol(n)) {
         return Ok(evaluate());
     }
     let _budget = RepeaterBudget::enter();
@@ -565,6 +565,43 @@ fn with_repeaters_charged(d: &Document, n: &Node, evaluate: impl FnOnce() -> Opt
         REPEATER_LEFT.with(|c| c.set(Some(left)));
     }
     art.ok_or(RepeaterRefused)
+}
+
+/// The art that every writer writes: no hidden objects, objects at 0% opacity or opacity masks.
+const SHOWN_ART: WrittenArt = WrittenArt { hidden: false, clear: false, masks: false, nested: true };
+
+/// While [`bake_document_placing_symbols`] bakes: does `n` show an instance of a symbol whose art
+/// shows a distorted Repeater ([`Placing::repeaters`])? A Pathfinder operation takes that art in.
+/// False in other bakes: they leave instances as they are, so a writer would find no Repeater in one.
+fn shows_repeater_symbol(n: &Node) -> bool {
+    PLACING.with(|p| {
+        p.borrow().as_ref().is_some_and(|p| {
+            let mut shows = false;
+            if !p.repeaters.is_empty() {
+                shown_instances(n, false, &mut |symbol| shows |= p.repeaters.contains(symbol));
+            }
+            shows
+        })
+    })
+}
+
+/// Calls `found` with the symbol of `n`, when it is an instance, and of each instance in it that is
+/// shown ([`SHOWN_ART`]) and that the export writes. The instances in the art of those symbols are
+/// left out. `in_blend`: `n` is in a blend, whose steps can show members that are hidden or at 0%
+/// opacity.
+fn shown_instances(n: &Node, in_blend: bool, found: &mut dyn FnMut(&str)) {
+    if n.opacity <= 0.0 && !in_blend {
+        return;
+    }
+    let blend = matches!(n.kind, NodeKind::Blend { .. }) || (in_blend && matches!(n.kind, NodeKind::Group { .. }));
+    let members = match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => return found(symbol),
+        NodeKind::Repeat(r) => r.repeated(),
+        _ => n.children().map_or(&[][..], Vec::as_slice),
+    };
+    for c in members.iter().filter(|c| blend || (c.visible && !unwritten(c))) {
+        shown_instances(c, blend, found);
+    }
 }
 
 /// The distorted Repeaters in an object do not fit in [`REPEATER_LEFT`].
@@ -600,6 +637,9 @@ struct Placing {
     /// The names of the symbols whose art draws something that baking changes, directly or through
     /// the instances of other such symbols in it ([`drawn_symbols`]).
     symbols: HashSet<String>,
+    /// The names of the symbols whose art shows a distorted Repeater, directly or through the
+    /// instances of other such symbols in it ([`repeater_symbols`]).
+    repeaters: HashSet<String>,
     /// The ids of the objects in the art of the document's symbols ([`own_piece_ids`]).
     symbol_ids: HashSet<NodeId>,
     /// Whether 9-slice cells are clipped ([`Document::place_symbol_art`]) or not
@@ -670,7 +710,24 @@ fn drawn_symbols(d: &Document) -> HashSet<String> {
             used(c, names);
         }
     }
-    let mut out: HashSet<String> = d.symbols.iter().filter(|s| needs_bake(&s.art)).map(|s| s.name.clone()).collect();
+    symbols_drawing(d, needs_bake, used)
+}
+
+/// The names of the symbols of `d` whose art shows a distorted Repeater
+/// ([`holds_distorted_repeater`]), and of those whose art shows an instance of one of them at any
+/// depth.
+fn repeater_symbols(d: &Document) -> HashSet<String> {
+    symbols_drawing(
+        d,
+        |art| holds_distorted_repeater(d, art, SHOWN_ART),
+        |art, names| shown_instances(art, false, &mut |symbol| names.push(symbol.to_owned())),
+    )
+}
+
+/// The names of the symbols of `d` whose art `own` tells, and of those whose art draws an instance
+/// of one of them at any depth. `used` adds the names of the symbols that art has instances of.
+fn symbols_drawing(d: &Document, own: impl Fn(&Node) -> bool, used: impl Fn(&Node, &mut Vec<String>)) -> HashSet<String> {
+    let mut out: HashSet<String> = d.symbols.iter().filter(|s| own(&s.art)).map(|s| s.name.clone()).collect();
     if out.is_empty() {
         return out;
     }
@@ -746,9 +803,15 @@ fn placed_symbol_art(d: &Document, n: &Node) -> Option<(Node, u64)> {
         return None;
     }
     let placed = if clip { d.place_symbol_art(symbol, &art, *xf) } else { d.place_symbol_art_unclipped(symbol, &art, *xf) }?;
+    Some((group_of_placed(n, placed), most))
+}
+
+/// `placed`, the art symbol instance `n` places, in a group with `n`'s id, name, visibility,
+/// transparency, opacity mask, raster effects and attributes.
+fn group_of_placed(n: &Node, placed: Node) -> Node {
     let mut g = dressed(Node::group(n.id, vec![Arc::new(placed)]), n);
     g.extras_mut().attrs = n.extras().attrs.clone();
-    Some((g, most))
+    g
 }
 
 /// During export preparation, track a fallback with the geometry it produced.
@@ -879,12 +942,29 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             }
             NESTED_NODES.with(|c| c.set(spent));
         }
-        let reshaped = with_repeaters_charged(d, n, || reshape(Some(d), n, symbol.as_ref()));
-        // Only a live object is refused: no Repeater is looked for in the art of an instance.
-        if !instance && matches!(reshaped, Err(RepeaterRefused)) {
+        // The Repeaters of an instance are those in its symbol's art. An instance in perspective, or
+        // with effects on its fill or stroke, is not charged here: its art cannot have them with the
+        // Repeaters in it live.
+        let charged = !instance || (n.visible && n.opacity > 0.0 && n.projection().is_none() && !has_item_geometry(n) && !has_instance_row_raster(n));
+        let reshaped = if charged {
+            with_repeaters_charged(d, symbol.as_ref().unwrap_or(n), || reshape(Some(d), n, symbol.as_ref()))
+        } else {
+            Ok(reshape(Some(d), n, symbol.as_ref()))
+        };
+        let refused = reshaped.is_err();
+        if refused && !instance {
             return Some(bake_around_repeaters(d, n));
         }
-        let Ok(Some(m)) = reshaped else {
+        // When they do not fit, its art is placed without the instance's own geometry effects, and
+        // the Repeaters in it stay live, where a writer finds them.
+        let _live = refused.then(NoRepeaters::enter);
+        let placed = || {
+            let (NodeKind::SymbolInstance { symbol: name, xf }, Some(art)) = (&n.kind, &symbol) else { return None };
+            let clip = PLACING.with(|p| p.borrow().as_ref().is_none_or(|p| p.clip_slices));
+            let art = if clip { d.place_symbol_art(name, art, *xf) } else { d.place_symbol_art_unclipped(name, art, *xf) };
+            Some(group_of_placed(n, art?))
+        };
+        let Some(m) = reshaped.unwrap_or_else(|_| placed()) else {
             if nested {
                 NESTED_NODES.with(|c| c.set(before));
             }
@@ -893,7 +973,9 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
         if instance {
             INSTANCE_DEPTH.with(|c| c.set(c.get() + 1));
         }
-        let baked = bake_node(d, &m);
+        // The Repeaters in the opacity mask of refused art can still fit: the caller bakes the mask
+        // ([`bake_node_inner`]).
+        let baked = if refused { baked_with_lobes(|| bake_object(d, &m)) } else { bake_node(d, &m) };
         if instance {
             INSTANCE_DEPTH.with(|c| c.set(c.get() - 1));
         }
@@ -908,6 +990,14 @@ fn bake_object(d: &mut Document, n: &Node) -> Option<Node> {
             NESTED_NODES.with(|c| c.set(spent));
         }
         own_piece_ids(d, &mut baked);
+        if refused {
+            // As in [`bake_around_repeaters`]: the canvas draws the art with them.
+            baked.appearance.effects.clone_from(&n.appearance.effects);
+            // The mask art as `n` has it, which the caller knows it by.
+            if let Some(mask) = &n.extras().mask {
+                baked.extras_mut().mask = Some(mask.clone());
+            }
+        }
         return Some(baked);
     }
     // Symbol instances whose art draws live effects, when the caller asks for them: the art
@@ -1016,7 +1106,8 @@ fn evaluated_container(d: &Document, n: &Node) -> Result<Option<Node>, RepeaterR
 
 /// Group, layer or live object `n`, whose distorted Repeaters do not fit in what the export may
 /// generate ([`RepeaterRefused`]), with everything but its own geometry and Pathfinder effects
-/// baked. Those Repeaters stay live. A group's or layer's own fills and strokes become art that
+/// baked. Those Repeaters stay live, also in the art that takes the place of an instance in `n`
+/// ([`placed_symbol_art`]). A group's or layer's own fills and strokes become art that
 /// paints its members as they are, a compound shape's members too, as when a Pathfinder effect has
 /// too much art. An object with no such paint keeps its effects, or stays a compound shape: writers
 /// write its members without them, and the canvas draws it with them.
@@ -1853,13 +1944,15 @@ fn bake(doc: &Document, placing: Option<(bool, u64, WrittenLayers)>) -> Option<D
         let symbols = drawn_symbols(&placed);
         // Only placed art is measured.
         let heights = if symbols.is_empty() { Default::default() } else { vectorcraft_doc::depth::DrawnHeights::of(&placed) };
+        // Also those that show one in a placed document only, which are not among the symbols above.
+        let repeaters = repeater_symbols(&placed);
         let mut symbol_ids = HashSet::new();
         for s in &placed.symbols {
             s.art.walk(&mut |n| {
                 symbol_ids.insert(n.id);
             });
         }
-        Placing { symbols, symbol_ids, clip_slices, most_nodes, heights, layers }
+        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, heights, layers }
     });
     // A bake inside another one (of art an effect makes) places symbols only when it asks to.
     let _restore = Restore(

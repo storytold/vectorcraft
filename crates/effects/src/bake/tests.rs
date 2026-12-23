@@ -2123,6 +2123,129 @@ fn found(d: &Document, n: &Node) -> bool {
     holds_distorted_repeater(d, n, WrittenArt::default())
 }
 
+/// An instance with an effect that reaches the distorted Repeater in its symbol's art takes from the
+/// objects of the export: with room for one, the second instance is written as its symbol's art
+/// around the live Repeater, which a writer then finds, in every kind of bake.
+#[test]
+fn the_repeater_in_the_art_of_an_instance_shares_the_allowance() {
+    let (_, group) = holders()[0];
+    let mut d = doc_with(offset_instance(900, "Copies"));
+    d.symbols.push(symbol("Copies", group(700)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, offset_instance(910, "Copies")).unwrap();
+    let cost = repeater_cost(&d, &offset_instance(900, "Copies"));
+    assert!(cost > 0);
+    for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
+        let out = with_repeater_allowance(cost, || bake(&d, placing)).unwrap();
+        let [first, second] = [900, 910].map(|id| out.node(NodeId(id)).unwrap());
+        assert!(baked(Some(first)) && !holds_live(first) && first.appearance.effects.is_empty(), "{first:?}");
+        assert!(baked(Some(second)) && holds_live(second), "{second:?}");
+        assert_eq!(second.appearance.effects, offset_instance(910, "Copies").appearance.effects);
+        assert!(found(&out, second), "a writer finds the Repeater");
+        let out = with_repeater_allowance(2 * cost, || bake(&d, placing)).unwrap();
+        assert!(!holds_live(out.node(NodeId(910)).unwrap()), "both fit");
+    }
+}
+
+/// An instance that is hidden or at 0% opacity takes nothing from the objects of the export.
+#[test]
+fn the_repeater_in_an_instance_that_draws_nothing_costs_nothing() {
+    let (_, group) = holders()[0];
+    let mut d = Document::new(400.0, 400.0);
+    d.symbols.push(symbol("Copies", group(700)));
+    let shown = offset_instance(900, "Copies");
+    assert!(repeater_cost(&d, &shown) > 0);
+    assert_eq!(repeater_cost(&d, &Node { opacity: 0.0, ..shown.clone() }), 0, "at 0% opacity");
+    assert_eq!(repeater_cost(&d, &Node { visible: false, ..shown }), 0, "hidden");
+}
+
+/// The objects beside a distorted Repeater that does not fit, in the art of an instance with an
+/// effect, are baked with their own effects.
+#[test]
+fn a_refused_repeater_leaves_the_effects_beside_it_in_the_art_of_an_instance() {
+    let mut square = Node::path(NodeId(750), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+    square.appearance.effects.push(fx("path.offsetPath", json!({"offset": 1.0})));
+    let (_, group) = holders()[0];
+    let mut d = doc_with(offset_instance(900, "Copies"));
+    d.symbols.push(symbol("Copies", Node::group(NodeId(740), vec![Arc::new(group(700)), Arc::new(square)])));
+    let out = with_repeater_allowance(0, || bake(&d, None)).unwrap();
+    let n = out.node(NodeId(900)).unwrap();
+    assert!(holds_live(n), "{n:?}");
+    let square = find(n, 750).unwrap();
+    assert!(square.appearance.effects.is_empty(), "{square:?}");
+    // The square's own offset adds 1 on each side, and the instance's effect adds nothing.
+    let width = square.path_data().and_then(|p| p.bounds()).unwrap().width();
+    assert!((width - 12.0).abs() < 1e-6, "{width}");
+}
+
+/// A distorted Repeater in the opacity mask of an instance still fits when the ones in the instance's
+/// art do not.
+#[test]
+fn the_mask_of_an_instance_whose_repeater_does_not_fit_is_baked() {
+    let mut large = distorted_repeater(701);
+    let NodeKind::Repeat(spec) = &mut large.kind else { panic!("a Repeater") };
+    let square = spec.source[0].clone();
+    spec.source[0] = Arc::new(Node::group(NodeId(710), vec![square; 50]));
+    let group = with_effects(Node::group(NodeId(700), vec![Arc::new(large)]), &[("distort.transform", json!({"moveV": 5}))]);
+    let mut masked = offset_instance(900, "Large");
+    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shows("Small"), true)));
+    let mut d = doc_with(masked);
+    d.symbols.push(symbol("Large", group));
+    d.symbols.push(symbol("Small", distorted_repeater(750)));
+    let small = repeater_cost(&d, &distorted_repeater(750));
+    assert!(repeater_cost(&d, &offset_instance(900, "Large")) > small);
+    let out = with_repeater_allowance(small, || bake(&d, Some((true, u64::MAX, WrittenLayers::default())))).unwrap();
+    let n = out.node(NodeId(900)).unwrap();
+    assert!(holds_live(n), "{n:?}");
+    let mask = &n.extras().mask.as_ref().unwrap().art;
+    assert!(baked(Some(mask)) && !holds_live(mask), "{mask:?}");
+}
+
+/// The instances that a Pathfinder operation takes in: those in a blend also when they are hidden or
+/// at 0% opacity, since the blend's steps can show them.
+#[test]
+fn the_instances_an_object_shows_include_the_hidden_keys_of_a_blend() {
+    let hidden = |name| Arc::new(Node { visible: false, ..shows(name) });
+    let clear = |name| Arc::new(Node { opacity: 0.0, ..shows(name) });
+    let blend = Node::new(NodeId(810), NodeKind::Blend { children: vec![hidden("Key"), clear("Clear key")], spec: Default::default() });
+    let group = Node::group(NodeId(820), vec![Arc::new(blend), Arc::new(shows("Member")), hidden("Hidden"), clear("Clear")]);
+    let mut names = vec![];
+    shown_instances(&group, false, &mut |name| names.push(name.to_owned()));
+    assert_eq!(names, ["Key", "Clear key", "Member"]);
+}
+
+/// An instance's effect leaves a distorted Repeater that is placed right in its symbol's art live
+/// until the art is baked, so the Repeater takes no more of the allowance than on its own.
+#[test]
+fn a_repeater_that_an_instance_leaves_live_is_charged_once() {
+    let mut d = doc_with(offset_instance(900, "Copies"));
+    d.symbols.push(symbol("Copies", distorted_repeater(701)));
+    let alone = repeater_cost(&d, &distorted_repeater(701));
+    let cost = repeater_cost(&d, &offset_instance(900, "Copies"));
+    assert!(cost > 0 && cost <= alone, "{cost} in the instance, {alone} on its own");
+    let out = with_repeater_allowance(alone, || bake(&d, None)).unwrap();
+    assert!(!holds_live(out.node(NodeId(900)).unwrap()));
+}
+
+/// A Pathfinder group whose only distorted Repeater is in the art of an instance takes from the
+/// objects of the export too. When the Repeater does not fit, a writer finds it in the art that
+/// takes the place of the instance.
+#[test]
+fn a_pathfinder_charges_the_repeater_in_the_art_of_an_instance() {
+    let mut d = doc_with(with_effects(Node::group(NodeId(700), vec![Arc::new(shows("Outer"))]), &[("pathfinder.add", json!({}))]));
+    d.symbols = doc_with_copies().symbols;
+    let baked = |limit| {
+        let placing = Some((true, u64::MAX, WrittenLayers::default()));
+        with_repeater_allowance(limit, || bake(&d, placing)).unwrap()
+    };
+    let out = baked(0);
+    let n = out.node(NodeId(700)).unwrap();
+    assert!(holds_live(n) && n.appearance.effects.len() == 1 && found(&out, n), "{n:?}");
+    let out = baked(vectorcraft_doc::live::MAX_GENERATED);
+    let n = out.node(NodeId(700)).unwrap();
+    assert!(!holds_live(n) && n.appearance.effects.is_empty(), "{n:?}");
+}
+
 /// A writer finds each distorted Repeater that did not fit in the allowance in the live object it
 /// draws, also as a hidden key of a blend, and none in one that was baked.
 #[test]
