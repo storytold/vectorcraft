@@ -2135,6 +2135,23 @@ fn stair_step_fit(xs: &[f64], ys: &[f64], ends: &[f64]) -> (f64, f64) {
 }
 
 impl Story {
+    /// A story of `text` with no frame or style, for tests that only look at its characters.
+    #[cfg(test)]
+    pub(super) fn of_characters(text: &str) -> Self {
+        Story {
+            text: text.to_string(),
+            anchor: (0.0, 0.0),
+            lines: vec![],
+            frames: vec![],
+            paras: vec![],
+            runs: vec![],
+            kerns: vec![],
+            path_spacing: None,
+            vertical: false,
+            tabs_left_out: false.into(),
+        }
+    }
+
     /// Is frame `frame` of the story point type with nothing but spaces and line ends (its last
     /// `\r` left out), which [`Self::node`] doesn't make: it draws nothing.
     pub(super) fn blank_point(&self, frame: usize) -> bool {
