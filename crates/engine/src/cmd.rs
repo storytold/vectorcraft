@@ -94,6 +94,7 @@ pub mod place;
 pub mod plugin;
 pub(crate) mod plugin_call;
 pub mod plugin_generated;
+mod plugin_tooledit;
 mod preflight;
 pub mod prefscmds;
 pub mod print;
@@ -411,6 +412,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(typecmd::specs());
         v.extend(retype::specs());
         v.extend(retype::fonts::specs());
+        v.extend(retype::similar::specs());
         v.extend(menucmds::specs());
         v.extend(live::specs());
         v.extend(colorcmds::specs());
@@ -495,6 +497,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(printtiling::specs());
         v.extend(plugin::specs());
         v.extend(plugin_generated::specs());
+        v.extend(plugin_tooledit::specs());
         v.extend(scripts::specs());
         v.extend(cut::specs());
         v.extend(cutjob::specs());
@@ -1037,7 +1040,7 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::{can_toggle_layer_clip, locked_within};
-pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
+pub(crate) use object::{bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
 #[cfg(test)]
 pub(crate) use object::{lengths_measured, transform_character_tiles};
@@ -1137,6 +1140,9 @@ pub use buildcmds::{TraceRun, Traced, image_trace_target};
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
+
+/// Retype's search for similar fonts to download, made off the UI thread.
+pub use retype::{SimilarFont, SimilarResult, SimilarSearch};
 
 /// The saved Image Trace presets' revision and latest changes ([`crate::Session`] keeps them).
 pub(crate) use buildcmds::TracePresetChanges;

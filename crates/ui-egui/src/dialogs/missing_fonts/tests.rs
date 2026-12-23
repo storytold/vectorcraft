@@ -481,6 +481,8 @@ fn the_frame_after_an_open_works_out_the_missing_fonts_once() {
     let doc = root.join("doc.vectorcraft");
     save_doc(&mut app, &doc, "No Such Font Family", false);
     open(&mut app, &doc);
+    // The rows are kept for one font generation: a font that another test adds would have them worked out again.
+    let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
     ROW_SCANS.set(0);
     assert!(!crate::opening::may_switch(&mut app), "the dialog waits for the pump");
     pump(&mut app);
