@@ -241,3 +241,40 @@ fn a_repeat_across_the_guides_is_measured_in_every_cell() {
     let got = finest(&d);
     assert!(got.is_some_and(|px| (px - 0.125).abs() < 1e-9), "the corner copies' 0.125, got {got:?}");
 }
+
+/// A live Rasterize draws its art on its own grid, so a fine image under it counts as the effect's
+/// image (here 36 ppi: 2 pt pixels), not as its own 0.25 pt pixels. Inside a symbol, where an
+/// instance would scale the art but not the grid, the image still counts, which can only make the
+/// frame finer than needed; so does it past the effect's size limits.
+#[test]
+fn an_image_under_a_live_rasterize_counts_as_the_effects_image() {
+    let rasterize = || vectorcraft_doc::Effect {
+        id: "rasterize".into(),
+        params: serde_json::json!({"useDocumentResolution": false, "resolution": 36}),
+        visible: true,
+    };
+    let mut d = Document::new(16.0, 16.0);
+    let fine = image(&mut d, 64, Affine::scale(0.25));
+    let mut g = group(&mut d, vec![fine], false);
+    g.appearance.effects.push(rasterize());
+    place(&mut d, g.clone());
+    assert_eq!(finest(&d), Some(2.0), "the effect's 2 pt pixels");
+
+    let mut d = Document::new(16.0, 16.0);
+    add_symbol(&mut d, "s", g);
+    let i = instance(&mut d, "s", Affine::IDENTITY);
+    place(&mut d, i);
+    assert_eq!(finest(&d), Some(0.25), "inside a symbol, the image's own pixels");
+
+    // Past the effect's limits the art is drawn at the frame's resolution: the image counts.
+    let mut d = Document::new(16.0, 16.0);
+    let big = image(&mut d, 64, Affine::scale(20.0));
+    let mut g = group(&mut d, vec![big], false);
+    g.appearance.effects.push(vectorcraft_doc::Effect {
+        id: "rasterize".into(),
+        params: serde_json::json!({"useDocumentResolution": false, "resolution": 2400}),
+        visible: true,
+    });
+    place(&mut d, g);
+    assert_eq!(finest(&d), Some(20.0), "a 1,280 pt image at 2,400 ppi is past the limits");
+}

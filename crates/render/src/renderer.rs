@@ -1223,6 +1223,8 @@ pub(crate) struct FineImages<'a> {
     templates: bool,
     /// Document Raster Effects Settings › Resolution, in ppi.
     raster_ppi: f64,
+    /// How many symbol instances the walk is inside.
+    in_symbols: u32,
     /// Each symbol's images in symbol space, by name. `None` while it's measured (a symbol inside
     /// itself, which drawing leaves out) or when it shows no image.
     symbols: HashMap<&'a str, Option<Fine>>,
@@ -1241,6 +1243,7 @@ impl<'a> FineImages<'a> {
             boxes: doc.symbol_boxes().quick(),
             templates,
             raster_ppi: doc.raster_ppi(),
+            in_symbols: 0,
             symbols: HashMap::default(),
             sliced: HashMap::default(),
             visits: 0,
@@ -1276,23 +1279,25 @@ impl<'a> FineImages<'a> {
             return;
         }
         let to = view * place;
-        // A live Rasterize draws the art on its own grid: that image is what shows, whatever
-        // images the art holds, as when the effect is expanded.
-        let rasterized = (!n.appearance.effects.is_empty()).then(|| crate::effects::raster_effects(&n.appearance.effects)).and_then(|fx| {
-            fx.iter().find_map(|fx| match fx {
-                crate::effects::RasterFx::Rasterize(r) => Some(r.cell(72.0 / self.raster_ppi)),
-                _ => None,
-            })
-        });
-        if let Some(cell) = rasterized {
-            if let Some(b) = n.geometric_bounds_with(&self.boxes) {
-                Self::add(to, b, cell, clip, found);
-            }
+        // A live Rasterize draws the art on its own grid, in document units: that image is what
+        // shows, whatever images the art holds, as when the effect is expanded. Only outside
+        // symbols (their instances would scale the art but not the grid), and only where it is the
+        // object's only effect and its image fits the effect's limits ([`Self::rasterized`]; past
+        // them the art may be drawn at the frame's resolution); elsewhere the art's images count,
+        // which can only make the frame finer than needed.
+        if self.in_symbols == 0
+            && let Some((cell, b)) = self.rasterized(n)
+        {
+            Self::add(to, b, cell, clip, found);
             return;
         }
         match &n.kind {
             NodeKind::Image(im) => Self::add(to * im.xf, Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)), 1.0, clip, found),
-            NodeKind::SymbolInstance { symbol, xf } => self.instance(symbol, view, place * *xf, clip, depth + 1, found),
+            NodeKind::SymbolInstance { symbol, xf } => {
+                self.in_symbols += 1;
+                self.instance(symbol, view, place * *xf, clip, depth + 1, found);
+                self.in_symbols -= 1;
+            }
             _ => {}
         }
         let Some(children) = n.children() else { return };
@@ -1433,6 +1438,25 @@ impl<'a> FineImages<'a> {
         self.visit(art, Affine::IDENTITY, Affine::IDENTITY, everywhere, depth, &mut found);
         self.symbols.insert(name, found);
         found
+    }
+
+    /// The pixel width, in document units, and the bounds of the image a live Rasterize effect on
+    /// `n` draws, when it is `n`'s only effect (so nothing spreads, moves or copies the art around
+    /// it) and its image, over the art's visual bounds and the room around them, fits well within
+    /// the effect's limits.
+    fn rasterized(&self, n: &Node) -> Option<(f64, Rect)> {
+        let [effect] = n.appearance.effects.iter().filter(|e| e.visible).collect::<Vec<_>>()[..] else { return None };
+        if effect.id != crate::effects::RASTERIZE {
+            return None;
+        }
+        let [crate::effects::RasterFx::Rasterize(r)] = crate::effects::raster_effects(&n.appearance.effects)[..] else { return None };
+        let line = 72.0 / self.raster_ppi;
+        let cell = r.cell(line);
+        let image = r.image(n.visual_bounds_with(&self.boxes)?, line);
+        let (cols, rows) = (image.width() / cell, image.height() / cell);
+        // Some slack: the renderer measures the art as drawn.
+        let side = f64::from(crate::MAX_RASTER_SIDE) * 0.9;
+        (cols <= side && rows <= side && cols * rows <= crate::fx::PIXEL_BUDGET * 0.8).then_some((cell, image))
     }
 
     /// Adds art whose narrowest pixel is `px` wide and whose images reach `reach`, both before
