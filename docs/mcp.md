@@ -18915,7 +18915,7 @@ A raster export has at most 32,768 pixels a side and between 268 and 805 megapix
 memory (268 on the web). A `gray` TIFF can be larger, for an imagesetter or platesetter: past
 32,768 pixels a side or 268 megapixels it is drawn in tiles, and each is encoded as it is drawn, so the memory holds the
 file and a few tiles instead of the whole picture; the finished file is then saved or returned. Its sides have no limit of their own. It can have as many pixels as fit in
-three quarters of the memory at 3 bytes a pixel, up to the 4 GB a TIFF file holds (268 megapixels on the web): an A4
+three quarters of the memory at 3 bytes a pixel, up to 4,294 megapixels and the 4 GB a TIFF file holds (268 megapixels on the web): an A4
 page at 4000 ppi, 1547 megapixels, is allowed on a computer with 8 GB. The other artboards of the same export count
 against that memory at a byte a pixel. Canceling the export stops it between tiles. A raster effect that reaches further
 than about 400 pixels is drawn at a lower resolution, the same in every tile. These limits are VectorCraft's own. A
@@ -18924,6 +18924,7 @@ first, and `document.exportForScreens` checks each file before it draws that fil
 written. Give a large raster export a `path`: without one its files come back as base64, and files of more than 268 MB
 together that don't fit in the memory that way are refused. `document.exportForScreens` refuses the same without a
 `folder`, and with `zip` it refuses files of more than 268 MB together that don't fit in the memory beside their ZIP.
+Where the computer's memory can't be read, files of any size are returned and packed.
 
 ```json
 {"name":"export","arguments":{"path":"/tmp/plate.tif","options":{"ppi":4000,"colorModel":"gray"}}}
