@@ -217,6 +217,10 @@ fn a_tools_options_bring_its_members_back() {
             rig.settle();
             let old = drawn(rig);
             rig.app().run("tool.setOption", json!({ "key": key, "value": after })).unwrap();
+            // A button's on state fades in on the clock, for longer than `settle` runs. The second settle draws the end of
+            // the fade, so that the frame compared below replays it.
+            rig.settle();
+            rig.fx.advance(1.0);
             rig.settle();
             let new = drawn(rig);
             assert_ne!((&old.texts, &old.shapes), (&new.texts, &new.shapes), "{tool} {key}: the bar draws the change");
