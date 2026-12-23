@@ -87,8 +87,8 @@ pub use traits::{FontClass, FontLikeness, FontMatch, FontTraits, GENERIC_FAMILIE
 #[cfg(test)]
 pub(crate) use traits::{alias_lists, face_styles, on_faces_published};
 pub use unavailable::{
-    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE, UnavailableFonts,
-    for_each_text,
+    CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, LACKING_GLYPHS_NOTE, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE,
+    UnavailableFonts, for_each_text,
 };
 pub use wanted::{WantedFont, WantedFonts};
 

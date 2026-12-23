@@ -1,17 +1,16 @@
-//! The fonts an imported document's type names that aren't available, and the notes importers give
-//! on them.
+//! The fonts an imported document's type names that aren't available or have no glyph for some of its
+//! characters, and the notes importers give on them.
 
 use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
-#[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 
 use vectorcraft_doc::{Document, Node, NodeKind, TextObject};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::type1::{Type1Names, installed_type1_fonts, names_regular, style_name, type1_for};
-use super::{FontDb, FontMatch};
+use super::{FontDb, FontFace, FontMatch};
 
 /// The start of the note on families that aren't available, before ": " and their names.
 pub const MISSING_FONTS_NOTE: &str = "fonts that aren't available show in the fallback font until they are";
@@ -33,12 +32,20 @@ pub const OTHER_FACES_NOTE: &str = "fonts that aren't available show in an insta
 /// nothing of what the type shows in: the other notes on the same fonts do (the fonts the file
 /// carries, or another font).
 pub const TYPE1_FONTS_NOTE: &str = "fonts installed only as Type 1 files (.pfb, .pfa, .t1), which can't be read yet";
+/// The start of the note on available fonts that have no glyph for some of the characters set in
+/// them, before ": " and their families and styles.
+pub const LACKING_GLYPHS_NOTE: &str =
+    "type in fonts without a glyph for some of its characters shows those characters in another font, when one has them";
 
 /// Most fonts each note names.
 const MAX_NAMED: usize = 64;
 
-/// The fonts a document's type names that aren't available ([`FontDb::unavailable_fonts`]), each
-/// once a list, in the order the type comes.
+/// The family, style and version type names, and the available face it is drawn in: `None` when the
+/// family isn't available, or once the face is listed in [`UnavailableFonts::lacking`].
+type DrawnFaces = HashMap<(String, String, Option<String>), Option<Arc<FontFace>>>;
+
+/// The fonts a document's type names that aren't available or lack glyphs for it
+/// ([`FontDb::unavailable_fonts`]), each once a list, in the order the type comes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UnavailableFonts {
     /// Families whose type is drawn in fonts the file carries.
@@ -58,6 +65,9 @@ pub struct UnavailableFonts {
     /// The family and style of type listed above whose font is installed as a Type 1 font
     /// (read only for that note), each with that font's PostScript name: `Machine Bold (Machine-Bold)`.
     pub type1: Vec<String>,
+    /// Families with their styles of the available fonts type is drawn in that have no glyph for
+    /// some of its characters, which are drawn in a fallback font.
+    pub lacking: Vec<String>,
 }
 
 impl UnavailableFonts {
@@ -70,6 +80,7 @@ impl UnavailableFonts {
             (MISSING_STYLES_NOTE, &self.missing_styles),
             (OTHER_FACES_NOTE, &self.other_faces),
             (TYPE1_FONTS_NOTE, &self.type1),
+            (LACKING_GLYPHS_NOTE, &self.lacking),
         ]
         .into_iter()
         .filter(|(_, names)| !names.is_empty())
@@ -79,7 +90,7 @@ impl UnavailableFonts {
 
     /// Is `warning` one of [`Self::notes`]?
     pub fn is_note(warning: &str) -> bool {
-        [CARRIED_FONTS_NOTE, MISSING_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE]
+        [CARRIED_FONTS_NOTE, MISSING_FONTS_NOTE, CARRIED_STYLES_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, TYPE1_FONTS_NOTE, LACKING_GLYPHS_NOTE]
             .iter()
             .any(|note| warning.starts_with(note))
     }
@@ -92,7 +103,9 @@ impl FontDb {
     /// that keeps the PostScript name a file gave its font ([`vectorcraft_doc::CharStyle::font_postscript`])
     /// and isn't drawn in the fonts the file carries is listed by that name when its family and style
     /// resolve exactly to a face whose PostScript names all differ from it, ignoring ASCII case.
-    /// Runs without text and inline graphics name none. Type in any of these lists whose font is an
+    /// Runs without text and inline graphics name none. An available font that layout takes a
+    /// fallback font beside, because it has no glyph for a visible character of its type, is listed too.
+    /// Type in any of the lists above it whose font is an
     /// installed Type 1 font (by name, see the `type1` module) is also listed apart, with that font
     /// (type in an installed face by its kept PostScript name alone), unless an installed face that
     /// can be read has that font's PostScript name ([`Self::find_postscript`]), or its family has
@@ -100,6 +113,7 @@ impl FontDb {
     /// for only then, and kept until the font folders or the catalog change.
     pub fn unavailable_fonts(&self, d: &Document) -> UnavailableFonts {
         let mut out = UnavailableFonts::default();
+        let mut faces = DrawnFaces::new();
         // The family, style and kept PostScript name of each listed run, once.
         // With whether only the PostScript name may find its Type 1 font: type set in an installed
         // face of its family and style (listed by its kept name) is in no other Type 1 font.
@@ -156,6 +170,7 @@ impl FontDb {
                     listed.push(key);
                 }
             }
+            self.list_lacking_faces(t, &mut faces, &mut out.lacking);
         });
         #[cfg(not(target_arch = "wasm32"))]
         if !listed.is_empty() {
@@ -188,6 +203,39 @@ impl FontDb {
         #[cfg(target_arch = "wasm32")]
         let _ = listed;
         out
+    }
+
+    /// Adds to `lacking` the available faces that have no glyph for a character `t` sets in them, by
+    /// the family and style of each face. The text is taken as layout shapes it: runs in a font the
+    /// file carries keep that font and are left out, a composite font's runs are set in the fonts of
+    /// its parts, and adjacent runs that shape alike are one piece.
+    fn list_lacking_faces(&self, t: &TextObject, faces: &mut DrawnFaces, lacking: &mut Vec<String>) {
+        if lacking.len() >= MAX_NAMED {
+            return;
+        }
+        let carried = crate::layout::in_file_fonts(self, t);
+        let t = carried.as_ref().map_or(t, |(set, _)| set);
+        let split = self.composite_split(t);
+        let runs = split.as_ref().map_or(&t.runs, |(split, _)| &split.runs);
+        for (style, text) in crate::shape::shaped_texts(runs) {
+            if lacking.len() >= MAX_NAMED {
+                return;
+            }
+            if style.font_family.is_empty() || style.file_font_id.is_some() {
+                continue;
+            }
+            let (family, name, version) = (&style.font_family, &style.font_style, &style.font_version);
+            let drawn_in = faces.entry((family.clone(), name.clone(), version.clone())).or_insert_with(|| {
+                let (face, found) = self.resolve(family, name)?;
+                (found != FontMatch::Missing).then(|| self.face_version(family, name, version.as_deref()).unwrap_or(face))
+            });
+            if let Some(face) = drawn_in.take_if(|face| crate::shape::lacks_a_glyph(face, &text, style)) {
+                let name = format!("{} {}", face.family, face.style);
+                if !lacking.contains(&name) {
+                    lacking.push(name);
+                }
+            }
+        }
     }
 }
 
@@ -246,8 +294,6 @@ pub fn for_each_text<'a>(d: &'a Document, mut f: impl FnMut(&'a TextObject)) {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use kurbo::{Point, Rect, Shape};
     use vectorcraft_doc::{CharStyle, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, NodeId};
 
@@ -658,6 +704,91 @@ mod tests {
         assert!(scanned > scans, "each scan moves the key");
     }
 
+    /// [`db`] with "Unavtest Few", whose only face, Regular, has glyphs for `characters` only.
+    fn db_with_few(characters: &str) -> FontDb {
+        let db = db();
+        let few = crate::test_fonts::limited_font("Unavtest Few", "UnavtestFew-Regular", characters).unwrap();
+        assert_eq!(db.add_font(few), 1);
+        db
+    }
+
+    /// The text object of `d`'s first layer.
+    fn first_text(d: &mut Document) -> &mut TextObject {
+        let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("text") };
+        t
+    }
+
+    #[test]
+    fn a_font_without_a_glyph_for_some_of_its_type_is_listed_once() {
+        let db = db_with_few("ab");
+        let mut d = document(&[
+            ("Unavtest Few", "Regular", "ab"),
+            ("Unavtest Few", "Regular", "abc"),
+            ("Unavtest Few", "Regular", "c"),
+            ("Unavtest Sans", "Regular", "abc"),
+        ]);
+        let fonts = db.unavailable_fonts(&d);
+        assert_eq!(fonts, UnavailableFonts { lacking: vec!["Unavtest Few Regular".into()], ..Default::default() });
+        let notes = fonts.notes();
+        assert_eq!(notes, [format!("{LACKING_GLYPHS_NOTE}: Unavtest Few Regular")]);
+        assert!(UnavailableFonts::is_note(&notes[0]));
+        // Layout draws the character the font lacks, and only that one, in another face.
+        let few = db.face("Unavtest Few", "Regular").unwrap().id();
+        let NodeKind::Text(t) = &d.layers[1].kind else { panic!("text") };
+        let in_few: Vec<bool> = crate::layout(&db, t).glyphs.iter().map(|g| g.font_id == few).collect();
+        assert_eq!(in_few, [true, true, false]);
+
+        d.layers.truncate(1);
+        assert_eq!(db.unavailable_fonts(&d), UnavailableFonts::default());
+    }
+
+    #[test]
+    fn only_visible_characters_as_drawn_count_as_lacking() {
+        let db = db_with_few("AB");
+        let few = vec!["Unavtest Few Regular".to_string()];
+        // An ideographic space, a line break, a soft hyphen and a zero-width space.
+        for text in ["A\u{3000}B", "A\nB", "A\u{AD}B", "A\u{200B}B"] {
+            assert_eq!(db.unavailable_fonts(&document(&[("Unavtest Few", "Regular", text)])).lacking, Vec::<String>::new(), "{text:?}");
+        }
+        // A combining mark shows, though it has no width.
+        assert_eq!(db.unavailable_fonts(&document(&[("Unavtest Few", "Regular", "A\u{301}")])).lacking, few);
+        // Capitals stand for the letters All Caps and Small Caps set.
+        let mut d = document(&[("Unavtest Few", "Regular", "ab")]);
+        assert_eq!(db.unavailable_fonts(&d).lacking, few);
+        first_text(&mut d).runs[0].style.all_caps = true;
+        assert_eq!(db.unavailable_fonts(&d).lacking, Vec::<String>::new());
+        let style = &mut first_text(&mut d).runs[0].style;
+        (style.all_caps, style.small_caps) = (false, Some(70.0));
+        assert_eq!(db.unavailable_fonts(&d).lacking, Vec::<String>::new());
+    }
+
+    /// The face that stands in for a missing style is the one whose glyphs are looked for, until the
+    /// type is drawn in the font its file carries. A missing family has no face of its own.
+    #[test]
+    fn a_stand_in_face_is_listed_as_lacking_unless_the_files_font_draws_the_type() {
+        let db = db_with_few("x");
+        let mut d = document(&[("Unavtest Few", "Black", "xy"), ("Unavtest Nowhere", "Regular", "\u{5D0}")]);
+        let glyph = |ch| FileGlyph { ch, outline: Rect::new(0.0, 0.0, 400.0, 700.0).to_path(0.1), advance: 500.0 };
+        let info = FileFontInfo { family: "Unavtest Few".into(), style: "Black".into(), ..Default::default() };
+        d.images.insert("carried".into(), ImageBlob::new(FILE_FONT_MIME, build_file_font(&info, &[glyph('x'), glyph('y')]).unwrap()));
+        let font = FileFont { family: "Unavtest Few".into(), style: "Black".into(), key: "carried".into() };
+        first_text(&mut d).file_fonts = Some(Box::new(FileFonts::new(vec![font], "xy")));
+        assert_eq!(db.unavailable_fonts(&d).lacking, ["Unavtest Few Regular"], "the file's font isn't bound yet");
+        assert!(db.bind_document_file_fonts(&mut d).is_empty());
+        assert_eq!(db.unavailable_fonts(&d).lacking, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_composite_fonts_part_is_listed_for_the_characters_it_sets() {
+        let db = db_with_few("x");
+        let mut composite = vectorcraft_doc::CompositeFont::new("Unavtest Mixed", "Unavtest Few", "Regular");
+        composite.parts.roman.font = "Unavtest Sans".into();
+        db.set_composite_font(&composite);
+        let lacking = |text| db.unavailable_fonts(&document(&[("Unavtest Mixed", "Regular", text)])).lacking;
+        assert_eq!(lacking("AB"), Vec::<String>::new());
+        assert_eq!(lacking("AB\u{56FD}"), ["Unavtest Few Regular"]);
+    }
+
     #[test]
     fn type_in_available_fonts_and_runs_without_text_give_no_note() {
         let d = document(&[("Unavtest Sans", "Regular", "Body"), ("Unavtest Sans", "Black", ""), ("", "Black", "No family")]);
@@ -669,5 +800,16 @@ mod tests {
         let styles: Vec<String> = (0..MAX_NAMED + 5).map(|i| format!("Cut {i}")).collect();
         let type_in: Vec<(&str, &str, &str)> = styles.iter().map(|s| ("Unavtest Sans", s.as_str(), "x")).collect();
         assert_eq!(db().unavailable_fonts(&document(&type_in)).missing_styles.len(), MAX_NAMED);
+
+        // The limit holds within one text object and from one to the next.
+        let db = db();
+        let families: Vec<String> = (0..MAX_NAMED + 2).map(|i| format!("Unavtest Few {i}")).collect();
+        for (i, family) in families.iter().enumerate() {
+            assert_eq!(db.add_font(crate::test_fonts::limited_font(family, &format!("UnavtestFew{i}-Regular"), "a").unwrap()), 1);
+        }
+        let mut d = document(&[("", "Regular", "b"), (&families[MAX_NAMED + 1], "Regular", "b")]);
+        let run = |family: &String| vectorcraft_doc::TextRun::new("b", CharStyle { font_family: family.clone(), ..Default::default() });
+        first_text(&mut d).runs = families[..MAX_NAMED + 1].iter().map(run).collect();
+        assert_eq!(db.unavailable_fonts(&d).lacking.len(), MAX_NAMED);
     }
 }
