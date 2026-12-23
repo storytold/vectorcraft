@@ -1036,14 +1036,8 @@ fn attr_value(h: &Host, attr: Attr, t: &TextObject, s: &CharStyle, para: usize) 
         Attr::TextFont => font_ref(h, &s.font_family, &s.font_style),
         Attr::FillColor => colors::of_paint(&s.fill),
         Attr::StrokeColor => colors::of_paint(&s.stroke),
-        Attr::StrokeWeight => num(s.stroke_width * stroke_scale(t)),
+        Attr::StrokeWeight => num(s.stroke_width * crate::inspect::char_stroke_scale(t)),
     }
-}
-
-/// Document points per text-space point of a character stroke, as `text.setRangeStyle` scales a
-/// `strokeWidth` it is given.
-fn stroke_scale(t: &TextObject) -> f64 {
-    vectorcraft_doc::Scaling::factor(t.xf).filter(|k| k.is_finite() && *k > 1e-12).unwrap_or(1.0)
 }
 
 /// The `text.setRangeStyle` parameter for `attr` set to `v`, and the value it reads as after in
@@ -1606,6 +1600,7 @@ fn with_fonts<T>(h: &Host, f: impl FnOnce(&mut Vec<(String, String)>) -> T) -> T
     let mut fonts = h.dom.text.fonts.borrow_mut();
     let list = fonts.get_or_insert_with(|| {
         let db = vectorcraft_text::FontDb::global();
+        let _fonts = crate::cmd::compositefonts::lend_active(&h.session.borrow(), db);
         let mut v = Vec::new();
         for family in db.menu_family_list().iter() {
             for style in db.styles(family) {
@@ -1692,7 +1687,9 @@ fn font_style(h: &Host, a: &[Data]) -> Answer {
 /// installed.
 fn font_name(h: &Host, a: &[Data]) -> Answer {
     let (family, style) = font_of(h, arg(a, 0))?;
-    let face = vectorcraft_text::FontDb::global().face(&family, &style);
+    let db = vectorcraft_text::FontDb::global();
+    let _fonts = crate::cmd::compositefonts::lend_active(&h.session.borrow(), db);
+    let face = db.face(&family, &style);
     Ok(text(face.map_or_else(|| format!("{family}-{style}").replace(' ', ""), |f| f.postscript_name())))
 }
 

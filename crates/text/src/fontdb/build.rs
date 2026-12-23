@@ -109,33 +109,51 @@ pub(super) fn base_values(axis: skrifa::raw::tables::base::Axis<'_>) -> Option<H
     Some(out)
 }
 
+/// The words of a style name that give its weight, normalized ([`norm`]): a longer word before the
+/// one it holds.
+pub(super) const WEIGHT_WORDS: &[(&str, f32)] = &[
+    ("extralight", 200.0),
+    ("ultralight", 200.0),
+    ("semibold", 600.0),
+    ("demibold", 600.0),
+    ("extrabold", 800.0),
+    ("ultrabold", 800.0),
+    ("hairline", 100.0),
+    ("thin", 100.0),
+    ("light", 300.0),
+    ("medium", 500.0),
+    ("bold", 700.0),
+    ("black", 900.0),
+    ("heavy", 900.0),
+];
+
+/// The weight a part of a style name numbers it with: 600 for `W6`, at least 100.
+pub(super) fn numbered_weight(part: &str) -> Option<f32> {
+    match part.as_bytes() {
+        [b'W' | b'w', d @ b'0'..=b'9'] => Some((f32::from(d - b'0') * 100.0).max(100.0)),
+        _ => None,
+    }
+}
+
 /// Weight implied by a style name (400 = regular). Japanese faces number their weights W0–W9
 /// (Hiragino, Morisawa…), W6 weighing 600 as its weight class does (#2873).
 pub fn style_weight(style: &str) -> f32 {
-    let numbered = style.split(|c: char| !c.is_ascii_alphanumeric()).find_map(|part| match part.as_bytes() {
-        [b'W' | b'w', d @ b'0'..=b'9'] => Some(f32::from(d - b'0') * 100.0),
-        _ => None,
-    });
-    if let Some(w) = numbered {
-        return w.max(100.0);
+    if let Some(w) = style.split(|c: char| !c.is_ascii_alphanumeric()).find_map(numbered_weight) {
+        return w;
     }
     let s = norm(style);
-    const TABLE: &[(&str, f32)] = &[
-        ("extralight", 200.0),
-        ("ultralight", 200.0),
-        ("semibold", 600.0),
-        ("demibold", 600.0),
-        ("extrabold", 800.0),
-        ("ultrabold", 800.0),
-        ("hairline", 100.0),
-        ("thin", 100.0),
-        ("light", 300.0),
-        ("medium", 500.0),
-        ("bold", 700.0),
-        ("black", 900.0),
-        ("heavy", 900.0),
-    ];
-    TABLE.iter().find(|(k, _)| s.contains(k)).map(|(_, w)| *w).unwrap_or(400.0)
+    WEIGHT_WORDS.iter().find(|(k, _)| s.contains(k)).map(|(_, w)| *w).unwrap_or(400.0)
+}
+
+/// Style name for a CSS weight (rounded to the nearest hundred) and slant.
+pub fn css_style_name(weight: u16, italic: bool) -> String {
+    const NAMES: [&str; 9] = ["Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black"];
+    let name = NAMES.get((weight.clamp(100, 900) as usize + 50) / 100 - 1).copied().unwrap_or("Regular");
+    match (name, italic) {
+        ("Regular", true) => "Italic".into(),
+        (n, true) => format!("{n} Italic"),
+        (n, false) => n.into(),
+    }
 }
 
 pub(super) fn style_italic(style: &str) -> bool {
@@ -173,7 +191,7 @@ pub(super) fn answers_style(face: &str, asked: &str) -> bool {
 /// A loaded face's width in percent of normal, as the font catalog measures a cataloged face's: a
 /// named instance's `wdth` setting, else the face's OS/2 width class, else the width its style
 /// name implies.
-fn face_width(face: &FontFace) -> f32 {
+pub(super) fn face_width(face: &FontFace) -> f32 {
     use craft::font_catalog::style_width;
     if !face.variations.is_empty() {
         return face.variations.iter().find(|(t, _)| t == b"wdth").map_or_else(|| style_width(&face.style), |(_, w)| w.clamp(25.0, 400.0));
