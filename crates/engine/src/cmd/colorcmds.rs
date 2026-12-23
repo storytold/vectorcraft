@@ -18,7 +18,7 @@ use vectorcraft_color::css;
 use vectorcraft_color::harmony::{self, Guide, GuideOptions, Harmony};
 use vectorcraft_color::wcag::{self, Category};
 use vectorcraft_color::{BlendMode, Color, Paint, hsb_to_rgb, keep_model, swatch};
-use vectorcraft_doc::cmyk::extra_samples_tiff_inks;
+use vectorcraft_doc::cmyk::{extra_samples_tiff_inks, tiff_icc_profile};
 use vectorcraft_doc::live::lerp_color;
 use vectorcraft_doc::pattern::PatternDef;
 pub(crate) use vectorcraft_doc::recolor::map_paint;
@@ -308,15 +308,19 @@ impl InkImages<'_> {
         }
     }
 
-    /// The copy of an opaque 16-bit CMYK image whose black is too faint for 8-bit inks, which have
-    /// none of it. `None` for other images.
+    /// The copy of an opaque CMYK image whose black is too faint for 8-bit inks, which have none of
+    /// it. `None` for other images.
     fn without_faint_black(blob: &ImageBlob) -> Option<ImageBlob> {
         let inks = match extra_samples_tiff_inks(&blob.bytes).ok()? {
             Some((inks, alpha)) => alpha.iter().all(|&a| a == 255).then_some(inks),
             None => blob.cmyk(),
         }?;
-        let black = inks.data.as_chunks::<4>().0.iter().any(|px| px[3] > 0);
-        if black { None } else { ImageBlob::cmyk_tiff_with_icc(&inks, blob.cmyk_icc_profile().as_deref()) }
+        if inks.data.as_chunks::<4>().0.iter().any(|px| px[3] > 0) {
+            return None;
+        }
+        // `cmyk_icc_profile` reads none from a TIFF of 32-bit samples.
+        let icc = blob.cmyk_icc_profile().or_else(|| tiff_icc_profile(&blob.bytes));
+        ImageBlob::cmyk_tiff_with_icc(&inks, icc.as_deref())
     }
 
     /// Count an image that stays as it is.

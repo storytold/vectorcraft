@@ -1143,9 +1143,9 @@ impl ImageBlob {
         if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_inks(bytes) } else { tiff_inks(bytes) }
     }
 
-    /// Whether a pixel of a CMYK image that isn't fully transparent has black ink, read at the
-    /// image's own depth: a 16-bit sample too small for the 8-bit inks counts. `None` for other
-    /// images and ones whose inks can't be read.
+    /// Whether a pixel of a CMYK image that isn't fully transparent has black ink, read at up to 16
+    /// bits: a sample too small for the 8-bit inks counts, also in a file of 32-bit samples. `None`
+    /// for other images and ones whose inks can't be read.
     pub fn has_black(&self) -> Option<bool> {
         let bytes = self.bytes.as_slice();
         if has_cmyk_alpha(bytes) {
@@ -1156,10 +1156,7 @@ impl ImageBlob {
                 alpha > 0.0 && image.level(first, 3, alpha) > 0.0
             }));
         }
-        if !self.is_cmyk16() {
-            return Some(self.cmyk()?.data.as_chunks::<4>().0.iter().any(|px| px[3] > 0));
-        }
-        let source = tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes))?;
+        let source = if bytes.starts_with(&[0xFF, 0xD8]) { jpeg_source(bytes) } else { tiff_source(bytes).or_else(|| legacy_tiff_samples(bytes)) }?;
         Some(match source.samples {
             Samples::Eight(v) => v.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
             Samples::Sixteen(v) => v.as_chunks::<4>().0.iter().any(|px| px[3] > 0),

@@ -968,27 +968,40 @@ fn convert_to_cmy_lists_each_warning() {
     assert_eq!(r["warning"], format!("{}. {}", objects.as_str().unwrap(), images.as_str().unwrap()));
 }
 
-/// Convert to CMY takes out black too faint for 8-bit inks from a 16-bit CMYK image, and leaves one
-/// without black as it is.
+/// Convert to CMY takes out black too faint for 8-bit inks from a CMYK image of 16-bit or 32-bit
+/// samples, keeping its ICC profile, and leaves one without black as it is.
 #[test]
-fn convert_to_cmy_takes_faint_black_out_of_a_16_bit_image() {
-    let cmyk16 = |black: u16| {
+fn convert_to_cmy_takes_faint_black_out_of_a_deep_image() {
+    use tiff::encoder::colortype::{CMYK16, CMYK32, ColorType};
+    fn tagged<C: ColorType>(px: &[C::Inner], icc: &[u8]) -> vectorcraft_doc::ImageBlob
+    where
+        [C::Inner]: tiff::encoder::TiffValue,
+    {
         let mut file = std::io::Cursor::new(Vec::new());
-        let px = [25700, 0, 5140, black, 0, 0, 0, 0];
-        tiff::encoder::TiffEncoder::new(&mut file).unwrap().write_image::<tiff::encoder::colortype::CMYK16>(2, 1, &px).unwrap();
+        let mut encoder = tiff::encoder::TiffEncoder::new(&mut file).unwrap();
+        let mut image = encoder.new_image::<C>(2, 1).unwrap();
+        image.encoder().write_tag(tiff::tags::Tag::IccProfile, icc).unwrap();
+        image.write_data(px).unwrap();
         vectorcraft_doc::ImageBlob::new("image/tiff", file.into_inner())
+    }
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::FOGRA52_CMYK).unwrap();
+    let deep = |black: u16, bits: u32| {
+        let px = [25700, 0, 5140, black, 0, 0, 0, 0];
+        if bits == 16 { tagged::<CMYK16>(&px, &icc) } else { tagged::<CMYK32>(&px.map(|v| u32::from(v) << 16), &icc) }
     };
-    for (black, changed) in [(100, 1), (0, 0)] {
-        let blob = cmyk16(black);
-        assert_eq!(blob.has_black(), Some(black > 0));
+    for (black, bits, changed) in [(100, 16, 1), (0, 16, 0), (100, 32, 1), (0, 32, 0)] {
+        let blob = deep(black, bits);
+        assert_eq!(blob.has_black(), Some(black > 0), "{black}, {bits} bits");
         let mut s = session();
         let id = place_blob(&mut s, blob);
         let r = s.execute("edit.colors.toCMY", &json!({})).unwrap();
-        assert_eq!(r["changed"], changed, "{black}: {r}");
-        assert!(r.get("warning").is_none(), "{black}: {r}");
+        assert_eq!(r["changed"], changed, "{black}, {bits} bits: {r}");
+        assert!(r.get("warning").is_none(), "{black}, {bits} bits: {r}");
         let d = &s.doc().unwrap().doc;
         let NodeKind::Image(im) = &d.node(id).unwrap().kind else { panic!("an image") };
-        assert_eq!(d.images[&im.key].has_black(), Some(false));
+        let new = &d.images[&im.key];
+        assert_eq!(new.has_black(), Some(false));
+        assert!(vectorcraft_doc::cmyk::tiff_icc_profile(&new.bytes).as_deref() == Some(&*icc), "{black}, {bits} bits: the profile");
         assert_eq!(inks_of(&s, id).unwrap(), [100, 0, 20, 0, 0, 0, 0, 0]);
     }
 }
