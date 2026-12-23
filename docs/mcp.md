@@ -7211,7 +7211,7 @@ across them. Export leaves the mark out, and import reads any masks as opacity m
 A page knockout group that needs masks comes back as one knockout group in `Layer 1`, and the page's own setting stays
 off. A neutral group in a knockout group that has no opacity, blend mode or other setting of its own is not kept: its
 members come back as elements of the group around it. Place and `clipboard.importSvg` leave the layers of a file out,
-and put the objects of a knockout layer in one knockout group.
+and put the objects of a knockout layer in one knockout group, without its guides and template sublayers.
 
 A file that VectorCraft exported before it wrote these marks, or whose text changed since, also keeps its masks as
 opacity masks. Changed line endings and changes in `<metadata>` do not count, unless they add a `<style>` element.

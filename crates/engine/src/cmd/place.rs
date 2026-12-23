@@ -832,13 +832,17 @@ fn layer_art(layers: &[Arc<Node>]) -> impl Iterator<Item = &Arc<Node>> {
 
 /// Puts the art of each placeable knockout layer of `doc` in one group with the layer's look, for
 /// the readers that leave the layers out: the objects alone would no longer knock each other out.
-/// The group of a clipping layer clips in its place, and hidden sublayers become hidden groups. The
+/// The group of a clipping layer clips in its place, and hidden sublayers become hidden groups.
+/// Guides and template sublayers are left out, as [`art_of`] does with those of other layers. The
 /// group is one more level: what that nests too deep is merged, as importers do, with a warning.
 pub(crate) fn group_knockout_layers(doc: &mut Document, warnings: &mut Vec<String>) {
     /// Turns layer `n` into a group, and its sublayers into groups in it.
     fn into_group(n: &mut Node) {
         let NodeKind::Layer { children, clip, .. } = &mut n.kind else { return };
         let mut children = std::mem::take(children);
+        // The clipping path of a clipping layer stays, whatever it is.
+        let mut clips = *clip;
+        children.retain(|c| std::mem::take(&mut clips) || !(c.is_guide() || c.is_template()));
         for c in children.iter_mut().filter(|c| c.is_layer()) {
             into_group(Arc::make_mut(c));
         }
@@ -853,6 +857,10 @@ pub(crate) fn group_knockout_layers(doc: &mut Document, warnings: &mut Vec<Strin
         group.id = doc.alloc_id();
         group.strip_ruler_guides();
         into_group(&mut group);
+        // A layer without art makes no group.
+        if group.children().is_none_or(Vec::is_empty) {
+            continue;
+        }
         let layer = Arc::make_mut(&mut doc.layers[i]);
         layer.set_clips(false);
         if let Some(children) = layer.children_mut() {

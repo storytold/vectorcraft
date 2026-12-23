@@ -1847,6 +1847,53 @@ fn an_exported_knockout_layer_is_placed_and_pasted_as_a_knockout_group() {
     }
 }
 
+/// Guides and template sublayers stay out of the group that takes the place of a knockout layer, as
+/// they do for other layers: an SVG saved with its editing data brings them back.
+#[test]
+fn a_placed_knockout_layer_leaves_its_guides_and_template_sublayers_out() {
+    let mut d = Document::new(100.0, 100.0);
+    let layer = d.layers[0].id;
+    let square = |d: &mut Document, inset: f64| {
+        let look = Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        Node::path(d.alloc_id(), shapes::rectangle(Rect::new(inset, inset, 100.0 - inset, 100.0 - inset)), look)
+    };
+    let sublayer = Node::layer(d.alloc_id(), "Sublayer", LayerColor::Preset(0));
+    let mut template = Node::layer(d.alloc_id(), "Template", LayerColor::Preset(0));
+    if let NodeKind::Layer { template, .. } = &mut template.kind {
+        *template = true;
+    }
+    let sublayer = d.insert(Some(layer), usize::MAX, sublayer).unwrap();
+    let template = d.insert(Some(layer), usize::MAX, template).unwrap();
+    for (parent, inset) in [(layer, 10.0), (sublayer, 25.0), (template, 5.0)] {
+        let art = square(&mut d, inset);
+        d.insert(Some(parent), 0, art).unwrap();
+    }
+    for parent in [layer, sublayer] {
+        let mut made = square(&mut d, 40.0);
+        if let NodeKind::Path { guide, .. } = &mut made.kind {
+            *guide = true;
+        }
+        d.insert(Some(parent), usize::MAX, made).unwrap();
+    }
+    Arc::make_mut(&mut d.layers[0]).knockout = Knockout::On;
+    let native = vectorcraft_format::save(&d, false);
+    let opts = vectorcraft_svg::ExportOptions { preserve_editing: true, ..Default::default() };
+    let svg = vectorcraft_svg::export_full(&d, &opts, Some(&native)).svg;
+
+    let mut s = session();
+    place(&mut s, "sketch.svg", svg.as_bytes(), json!({"link": false}));
+    let (mut groups, mut paths, mut guides) = (vec![], 0, 0);
+    s.doc().unwrap().doc.walk(|n| {
+        if n.knockout == Knockout::On {
+            groups.push(n.children().unwrap().len());
+        }
+        paths += usize::from(matches!(n.kind, NodeKind::Path { guide: false, .. }));
+        guides += usize::from(n.is_guide());
+    });
+    assert_eq!(groups, [2], "the square and the group of the sublayer: {svg}");
+    assert_eq!((paths, guides), (2, 0), "{svg}");
+}
+
 /// The group that takes the place of a knockout layer adds a level: art that was as deep as a
 /// document allows is merged to fit, with a warning, so that it can still be pasted.
 #[test]

@@ -343,6 +343,54 @@ fn a_knockout_group_without_masks_comes_back() {
     assert_same_picture(&d, &back, &svg);
 }
 
+/// Translucent elements that don't overlap need no masks either: the mark alone tells import that
+/// their group is a knockout group.
+#[test]
+fn a_knockout_group_of_separate_translucent_elements_comes_back() {
+    let mut d = Document::new(100.0, 100.0);
+    let children = [(10.0, 0.5), (55.0, 0.6)].map(|(x, opacity)| {
+        let mut n = glass(&mut d, 0.0, [255, 0, 0]);
+        if let NodeKind::Path { path, .. } = &mut n.kind {
+            *path = shapes::rectangle(Rect::new(x, 10.0, x + 35.0, 90.0));
+        }
+        n.opacity = opacity;
+        n
+    });
+    let group = knockout_group(&mut d, children.into());
+    let d = page(d, group);
+    let (svg, back) = round_trip(&d);
+    assert!(!svg.contains("<mask"), "{svg}");
+    assert_eq!(outline(&back.layers[0]), "Neutral[o On[o o]]", "{svg}");
+    assert_same_picture(&d, &back, &svg);
+}
+
+/// Hidden translucent art that the file keeps inside the elements comes back in them, hidden.
+#[test]
+fn a_knockout_group_whose_elements_hold_hidden_art_comes_back() {
+    let mut d = Document::new(100.0, 100.0);
+    let mut children = vec![glass(&mut d, 0.0, [255, 0, 0])];
+    for (inset, opacity) in [(10.0, 0.6), (20.0, 0.4)] {
+        let mut shown = glass(&mut d, inset, [0, 0, 255]);
+        shown.opacity = 1.0;
+        let mut hidden = glass(&mut d, inset, [0, 200, 0]);
+        hidden.visible = false;
+        let mut element = Node::group(d.alloc_id(), vec![shown.into(), hidden.into()]);
+        element.opacity = opacity;
+        children.push(element);
+    }
+    let group = knockout_group(&mut d, children);
+    let d = page(d, group);
+    let svg = export(&d, &ExportOptions { hidden_layers: true, ..Default::default() });
+    let (back, _) = import_with_report(&svg).unwrap();
+    assert!(svg.contains("<mask"), "{svg}");
+    assert_eq!(outline(&back.layers[0]), "Neutral[o On[o Off[o o] Off[o o]]]", "{svg}");
+    let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+    for element in &group.children().unwrap()[1..] {
+        assert_eq!(element.children().unwrap().iter().map(|n| n.visible).collect::<Vec<_>>(), [true, false], "{svg}");
+    }
+    assert_same_picture(&d, &back, &svg);
+}
+
 /// A mask around several lower elements at once leaves no group and no opacity mask behind.
 /// Hidden members among them come back hidden, in their place.
 #[test]
