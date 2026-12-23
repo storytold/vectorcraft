@@ -524,7 +524,7 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 /// The bounds of the visible art of `doc` with the objects that `left_out` picks hidden
 /// ([`hidden_nodes`]) and the ones in the art of the symbols that instances show taken out
 /// ([`without_nodes`]: symbol art is measured with its hidden objects). An instance of a symbol
-/// whose art is all picked or hidden is hidden too. The drawn instances of a dynamic symbol that
+/// whose art is all picked or hidden inside its root is hidden too. The drawn instances of a dynamic symbol that
 /// make the same appearance changes to its art are measured on a copy of the symbol of their own,
 /// in which each object is judged with those changes ([`as_drawn`]); the objects taken out of
 /// a dynamic symbol's art leave empty groups in their places, by which instances find the objects
@@ -590,10 +590,13 @@ fn bounds_without(doc: &Document, left_out: &dyn Fn(&Node) -> bool) -> Option<Re
         .chain(copies.iter().map(|(i, c)| (*i, Some(*c))))
         .collect();
     // The symbols whose art `left_out` leaves nothing of, those that only hold instances of such
-    // symbols included.
+    // symbols included. An instance draws the art whatever the visibility of its root.
     let mut empty: HashSet<&str> = HashSet::new();
     while let Some(s) = entries.iter().find_map(|(i, c)| {
-        src.symbols.get(*i).filter(|s| !empty.contains(s.name.as_str()) && all_left_out(&s.art, left_out, &empty, *c, &mut Vec::new()))
+        src.symbols.get(*i).filter(|s| {
+            !empty.contains(s.name.as_str())
+                && all_left_out(&vectorcraft_doc::symbol_overrides::root_shown(&s.art), left_out, &empty, *c, &mut Vec::new())
+        })
     }) {
         empty.insert(&s.name);
     }

@@ -522,6 +522,31 @@ fn plot_on_layer(d: &mut vectorcraft_doc::Document, n: vectorcraft_doc::Node) {
     std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(n));
 }
 
+/// An instance of a symbol whose art's root is hidden is measured as it is plotted, static or
+/// dynamic, without the art the plot leaves out, and in the art of another symbol too.
+#[test]
+fn a_plot_of_the_arts_bounds_measures_symbol_art_whose_root_is_hidden() {
+    use craft_geom::{Affine, Rect};
+    for dynamic in [false, true] {
+        for nested in [false, true] {
+            let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+            let bare = plot_rect(&mut d, Rect::new(0.0, -500.0, 10.0, -480.0), false);
+            let square = plot_rect(&mut d, Rect::new(40.0, 40.0, 60.0, 60.0), true);
+            plot_symbol(&mut d, "Dot", vec![bare, square], dynamic);
+            std::sync::Arc::make_mut(&mut d.symbols[0].art).visible = false;
+            let mut inst = plot_instance(&mut d, "Dot", Affine::translate((100.0, 0.0)));
+            if nested {
+                plot_symbol(&mut d, "Holder", vec![std::sync::Arc::new(inst)], dynamic);
+                inst = plot_instance(&mut d, "Holder", Affine::IDENTITY);
+            }
+            plot_on_layer(&mut d, inst);
+            let b = super::export_art_bounds(&d, "hpgl").expect("the instance is plotted");
+            let exact = [(b.x0, 140.0), (b.y0, 40.0), (b.x1, 160.0), (b.y1, 60.0)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
+            assert!(exact, "dynamic: {dynamic}, nested: {nested}, {b:?}");
+        }
+    }
+}
+
 /// The art of a symbol with 9-slice guides, static or dynamic, is placed whole and measured
 /// without what the plot leaves out: a frame that paints nothing sets where the guides place the
 /// painted art inside it, and is not measured itself.

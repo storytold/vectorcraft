@@ -2964,8 +2964,14 @@ fn hit_covering_art_tests_painted_instance_shapes_past_the_walked_art() {
     Arc::make_mut(&mut d.symbols[0].art).opacity = 0.0;
     assert_eq!(cover(&d), None, "a transparent object in a nested symbol");
     Arc::make_mut(&mut d.symbols[0].art).opacity = 1.0;
-    Arc::make_mut(&mut d.symbols[1].art).visible = false;
+    let hide_square = |d: &mut Document, hide: bool| {
+        Arc::make_mut(&mut Arc::make_mut(&mut d.symbols[1].art).children_mut().unwrap()[0]).visible = !hide;
+    };
+    hide_square(&mut d, true);
     assert_eq!(cover(&d), None, "a hidden object in the art");
+    hide_square(&mut d, false);
+    Arc::make_mut(&mut d.symbols[1].art).visible = false;
+    assert_eq!(cover(&d), Some(id), "an instance draws its symbol's art whatever the root's visibility");
     Arc::make_mut(&mut d.symbols[1].art).visible = true;
 
     // A second instance of the same symbol is looked into with its own overrides.
