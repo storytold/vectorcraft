@@ -162,9 +162,14 @@ fn a_selected_clipping_group_keeps_its_members() {
     s.execute("object.arrange.bringToFront", &json!({})).unwrap();
     let group = made(&mut s, "object.clippingMask.make", &[art, mask]);
     change(&mut s, mask, |n| n.opacity = 0.5);
-    let new = offset(&mut s, &[mask], -5.0);
-    assert_eq!(members(&s, mask), shapes);
-    assert_eq!(members(&s, group), [mask, new[0], art]);
+    // A group in an imported file can clip without the mark of a clipping path.
+    for marked in [true, false] {
+        change(&mut s, mask, |n| n.set_clipping_path(marked));
+        let new = offset(&mut s, &[mask], -5.0);
+        assert_eq!(members(&s, mask), shapes, "marked {marked}");
+        assert_eq!(members(&s, group), [mask, new[0], art], "marked {marked}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
 }
 
 /// Turning Knockout Group off leaves a plain group, whose offsets go in one group above it.
@@ -265,6 +270,26 @@ fn offsets_of_a_pathfinder_group_leave_out_the_looks_of_groups_in_it() {
     let offsets = node(&s, new[0]).children().unwrap();
     assert_eq!(offsets.len(), 3);
     assert_eq!(offsets.iter().filter(|c| c.opacity < 1.0 || c.children().is_some()).count(), 0);
+}
+
+/// A Pathfinder operation takes the clipping path of a clip group in it as one more path, so the
+/// offsets of that clip group, selected by itself, come without a copy of it. A Trap effect only adds
+/// to what its members draw, so they keep theirs.
+#[test]
+fn offsets_of_a_clip_group_in_a_pathfinder_group_have_no_clipping_path() {
+    for (effect, clips) in [("pathfinder.add", false), ("pathfinder.trap", true)] {
+        let mut s = session();
+        let [_, _, group] = clipped(&mut s);
+        let beside = square(&mut s, 0.0, 10.0);
+        let outer = made(&mut s, "object.group", &[group, beside]);
+        change(&mut s, outer, |g| {
+            g.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        });
+        let new = offset(&mut s, &[group], 2.0);
+        assert_eq!(members(&s, outer), [group, new[0], beside], "{effect}");
+        assert_eq!(node(&s, new[0]).clips(), clips, "{effect}");
+        assert_eq!(members(&s, new[0]).len(), 1 + usize::from(clips), "{effect}");
+    }
 }
 
 /// Glyph outlines are paths like others: a see-through group of them takes the offsets inside it.
@@ -383,6 +408,37 @@ fn hidden_and_locked_members_of_a_clip_group_get_no_offset() {
     let e = s.execute("object.path.offsetPath", &json!({"offset": 2})).unwrap_err();
     assert!(matches!(e, EngineError::Disabled(..)), "{e}");
     assert_eq!(history(&s).0, undo);
+}
+
+/// A locked member of a compound shape, also one in a group in it, is part of the shape, so it gets
+/// an offset with the others. A hidden one is not.
+#[test]
+fn locked_members_of_a_compound_shape_get_offsets() {
+    let mut s = session();
+    let deeper = [square(&mut s, 30.0, 20.0), square(&mut s, 40.0, 20.0)];
+    let inner = made(&mut s, "object.group", &deeper);
+    let (locked, hidden) = (square(&mut s, 50.0, 20.0), square(&mut s, 60.0, 20.0));
+    let shape = made(&mut s, "object.compoundShape.make", &[inner, locked, hidden]);
+    for id in [deeper[0], locked] {
+        change(&mut s, id, |n| n.locked = true);
+    }
+    change(&mut s, hidden, |n| n.visible = false);
+    let new = offset(&mut s, &[shape], 2.0);
+    assert_eq!(top(&s), [shape, new[0]]);
+    assert_eq!(members(&s, new[0]).len(), 3);
+
+    // With no other member, the command still has a path to work on.
+    s.execute("edit.undo", &json!({})).unwrap();
+    change(&mut s, deeper[1], |n| n.visible = false);
+    let new = offset(&mut s, &[shape], 2.0);
+    assert_eq!(members(&s, new[0]).len(), 2);
+
+    // The group in it, selected by itself, keeps its members as well.
+    s.execute("edit.undo", &json!({})).unwrap();
+    change(&mut s, inner, |n| n.opacity = 0.5);
+    let new = offset(&mut s, &[inner], 2.0);
+    assert_eq!(members(&s, inner), deeper);
+    assert_eq!(members(&s, new[0]).len(), 1);
 }
 
 /// The members of a compound shape and of a group with a Pathfinder effect stay as they are, since

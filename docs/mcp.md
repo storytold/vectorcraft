@@ -12947,9 +12947,11 @@ holds such a group, the offsets go inside it instead, each directly above its or
 look apply to them. The returned ids are then those of the objects inside the group. A plain group in there gets a group
 of offsets above it. A compound shape, a graph, other live or generated art, a group used as a clipping path and a group
 other than a clip group with a Pathfinder effect keep their members: a group of offsets goes above each one, with its
-opacity, blend mode, isolated blending, knockout and opacity mask. A clip group in one of these gives a clip group of
-offsets with an unpainted copy of its clipping path, except in a compound shape and in a group whose Pathfinder effect
-combines or divides its members, which use the paths of the groups in them without those groups' clipping and look.
+opacity, blend mode, isolated blending, knockout and opacity mask. A selected group inside one of these keeps its
+members too. Locked members of these get offsets, since they are part of the art the group draws. A clip group in one
+of these gives a clip group of offsets with an unpainted copy of its clipping path, except in a compound shape and in a
+group whose Pathfinder effect combines or divides its members, which use the paths of the groups in them without those
+groups' clipping and look.
 
 `object.path.cleanUp` with `hairlineSlivers: true` also removes hairline slivers: closed paths and compound paths with
 a visible fill, no visible stroke and no effect, so thin that no circle `sliverWidth` across fits inside their fill
