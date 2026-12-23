@@ -705,9 +705,10 @@ impl Document {
     }
 
     /// Keep the reads that the file of `read` has for the placed documents in its art, which joined
-    /// this document, here and in the scope in use ([`Self::use_prepared_placed_reads`]). Reads of
-    /// the same key that are there already stay.
-    pub fn keep_placed_reads_of(&mut self, read: &ReadDocument) {
+    /// this document, here and in the scope in use ([`Self::use_prepared_placed_reads`]). `renamed`:
+    /// the keys that changed when the art joined, each with its new one. Reads of the same key that
+    /// are there already stay.
+    pub fn keep_placed_reads_of(&mut self, read: &ReadDocument, renamed: &BTreeMap<String, String>) {
         let inner = &read.doc.prepared_placed;
         if inner.is_empty() {
             return;
@@ -715,7 +716,7 @@ impl Document {
         let add = |reads: &mut PreparedReads| {
             let reads = Arc::make_mut(reads);
             for (key, e) in inner.iter() {
-                reads.entry(key.clone()).or_insert_with(|| e.clone());
+                reads.entry(renamed.get(key).unwrap_or(key).clone()).or_insert_with(|| e.clone());
             }
         };
         add(&mut self.prepared_placed);

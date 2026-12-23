@@ -317,7 +317,7 @@ fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) ->
                     // As a clipping path it only clips, by its box.
                     if !super::in_clipping_path(doc, n.id) {
                         let holds = files.placed(doc, p);
-                        r.text.extend(holds.text.then_some(n.id));
+                        r.text.extend(holds.any_text.then_some(n.id));
                         r.strokes.extend(holds.any_strokes.then_some(n.id));
                     }
                 } else if matches!(n.kind, NodeKind::Text(_)) {

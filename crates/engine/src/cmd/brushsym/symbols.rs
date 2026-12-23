@@ -695,6 +695,12 @@ fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
     Ok(true)
 }
 
+/// Whether symbol instance `inst` is on a perspective plane or has effects on its fills and
+/// strokes, so that [`expand_drawn_instance`] gives the art drawn for it.
+pub(crate) fn expands_as_drawn(inst: &Node) -> bool {
+    inst.projection().is_some() || inst.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible))
+}
+
 /// Symbol instance `id` of `d` replaced by the art it draws, which keeps the instance's id, place,
 /// visibility and lock: editable art ([`expanded_instance`]), or, for an instance on a perspective
 /// plane or with effects on its fills and strokes, the art drawn for it
@@ -704,8 +710,7 @@ pub(crate) fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
     let Some(rest) = left.checked_sub(expanded_bound(d, &inst)) else { return Ok(None) };
     *left = rest;
-    let row_effects = inst.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible));
-    if inst.projection().is_none() && !row_effects {
+    if !expands_as_drawn(&inst) {
         return expand_in_place(d, id).map(Some);
     }
     let Some(art) = crate::cmd::flatten::instance_group_as_drawn(d, &inst) else { return Ok(Some(false)) };

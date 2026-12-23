@@ -440,6 +440,68 @@ fn flattening_places_repeats_of_linked_files_and_leaves_those_that_clip() {
     assert_eq!(preview["counts"]["outlinedText"], 0, "{preview}");
 }
 
+/// Art that shows its strokes past its shapes takes the place of a link in an envelope at the size
+/// the link had there.
+#[test]
+fn flattening_keeps_the_size_of_a_linked_file_in_an_envelope() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-envelope");
+    let src = dir.file("sign.vectorcraft");
+    source(&src, "flatten-envelope", |d| {
+        let mut border = frame(d);
+        *border.appearance = Appearance::basic(Paint::None, solid(RED), 30.0);
+        vec![border, letters(d)]
+    });
+    let mut s = session();
+    let id = place_with(&mut s, &src, &json!({"crop": "bounding"}));
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let envelope = s.execute("object.envelope.makeWithWarp", &json!({"style": "arch", "bend": 20})).unwrap()["id"].clone();
+    let before = doc(&s).node(id).unwrap().geometric_bounds().unwrap();
+    s.execute(FLATTEN, &json!({"ids": [envelope], "textToOutlines": true})).unwrap();
+    assert_eq!((tally(doc(&s)).placed, tally(doc(&s)).text), (0, 0));
+    let after = doc(&s).node(id).unwrap().geometric_bounds().unwrap();
+    let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
+    assert!(moved.iter().all(|d| d.abs() < 0.01), "{before:?} became {after:?}");
+}
+
+/// A symbol instance with an effect on its fill stays as it is when the symbol holds a linked file,
+/// with a warning: the type beside it is outlined, and the page looks the same.
+#[test]
+fn flattening_keeps_a_file_in_a_symbol_with_a_fill_effect_and_warns() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-symbol-file");
+    let (card, src) = (dir.file("card.vectorcraft"), dir.file("poster.vectorcraft"));
+    source(&card, "flatten-symbol-file", |d| {
+        d.images.insert("photo".into(), vectorcraft_doc::ImageBlob::new("image/png", png(60, 60, RED)));
+        let image =
+            ImageObject { key: "photo".into(), width: 60, height: 60, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(image))), letters(d)]
+    });
+    let mut file = session();
+    let link = place(&mut file, &card);
+    file.edit("Make a symbol of the link", |d, _| {
+        let layer = d.layers[0].id;
+        let art = Arc::unwrap_or_clone(d.remove(link)?);
+        let mut n = instance(d, "Card", art);
+        *n.appearance = Appearance::basic(Paint::None, Paint::None, 0.0);
+        n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 3}), visible: true });
+        d.insert(Some(layer), usize::MAX, n)?;
+        let beside = letters(d);
+        d.insert(Some(layer), usize::MAX, beside)?;
+        Ok(())
+    })
+    .unwrap();
+    save(&mut file, &src);
+
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let before = picture(&s);
+    let r = s.execute(FLATTEN, &json!({"ids": [id.0], "textToOutlines": true})).unwrap();
+    assert!(r["warning"].as_str().unwrap().contains("1 placed document can still hold"), "{r}");
+    assert_eq!(tally(doc(&s)), Tally { symbols: 1, ..Default::default() });
+    assert_looks_like(&s, &before, "file in a symbol");
+}
+
 /// A half-transparent rectangle over the page → its id.
 fn see_through(s: &mut Session) -> u64 {
     s.edit("Cover the page", |d, _| {
@@ -504,7 +566,8 @@ fn exports_that_flatten_outline_the_type_of_linked_files_and_keep_the_link() {
     assert_eq!((tally(doc(&s)).placed, steps(&s)), (1, start), "the open document keeps its link");
 }
 
-/// An export finds a nested file beside the copy of the placed file it reads, and outlines its type.
+/// An export finds a nested file beside the copy of the placed file it reads, and outlines its
+/// type, also when the document has something else under the nested file's key.
 #[test]
 fn exports_outline_a_nested_file_found_beside_a_moved_copy() {
     let _g = settings_lock();
@@ -514,7 +577,9 @@ fn exports_outline_a_nested_file_found_beside_a_moved_copy() {
     let (child_copy, card_copy) = (backup.file("child.vectorcraft"), backup.file("card.vectorcraft"));
     source(&child, "flatten-nested", |d| vec![letters(d)]);
     let mut file = session();
-    place(&mut file, &child);
+    let nested = place(&mut file, &child);
+    let NodeKind::PlacedDocument(p) = &doc(&file).node(nested).unwrap().kind else { panic!("a placed document") };
+    let key = p.key.clone();
     save(&mut file, &card);
     write(&child_copy, &std::fs::read(&child).unwrap());
     write(&card_copy, &std::fs::read(&card).unwrap());
@@ -526,6 +591,15 @@ fn exports_outline_a_nested_file_found_beside_a_moved_copy() {
     source(&child, "flatten-nested-changed", |d| vec![frame(d)]);
     open(&mut s, &saved);
     assert!(exported(&mut s, json!({})).text > 0);
-    let flat = exported(&mut s, json!({"textToOutlines": true}));
-    assert_eq!((flat.text, flat.images), (0, 0), "{flat:?}");
+    for clash in [false, true] {
+        if clash {
+            s.edit("Use the key", |d, _| {
+                d.images.insert(key.clone(), vectorcraft_doc::ImageBlob::new("image/png", png(20, 20, RED)));
+                Ok(())
+            })
+            .unwrap();
+        }
+        let flat = exported(&mut s, json!({"textToOutlines": true}));
+        assert_eq!((flat.text, flat.images), (0, 0), "clash: {clash}, {flat:?}");
+    }
 }

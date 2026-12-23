@@ -8,7 +8,7 @@ use vectorcraft_doc::placed_document::MAX_DEPTH;
 
 use super::apply::stroked;
 use super::{Document, EngineError, Node, NodeId, NodeKind, PlacedDocument, Result};
-use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance};
+use crate::cmd::brushsym::{MAX_EXPAND_NODES, expand_drawn_instance, expands_as_drawn};
 use crate::cmd::place::document::expand_read;
 
 const C: &str = "object.flattenTransparency";
@@ -17,22 +17,26 @@ const C: &str = "object.flattenTransparency";
 /// in it included.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Holds {
-    /// Type.
+    /// Type that the type option outlines.
     pub(super) text: bool,
+    /// Type anywhere in the art: what flattening the art itself outlines.
+    pub(super) any_text: bool,
     /// Stroked shapes that only groups and layers hold, which the stroke option outlines.
     pub(super) strokes: bool,
     /// Stroked shapes anywhere in the art, those in live objects included: what flattening the art
     /// itself outlines.
     pub(super) any_strokes: bool,
-    /// Art of a file that can't be read, or changed since it was read: only its preview shows.
+    /// Art that stays as it is although it can hold type or strokes: that of a file that can't be
+    /// read, or changed since it was read, and that of the instances [`Files::instance`] leaves.
     pub(super) unread: bool,
 }
 
 /// The placed documents one flattening looks at and replaces by their art.
 pub(super) struct Files {
-    /// What each file read holds, by its key and by how many files it was looked at inside: at
-    /// [`MAX_DEPTH`], the files in it are not looked at.
-    placed: HashMap<(String, usize), Holds>,
+    /// What each file read holds, by its key, its path (one copy of a file can be missing where
+    /// another is there) and by how many files it was looked at inside: at [`MAX_DEPTH`], the files
+    /// in it are not looked at.
+    placed: HashMap<(String, String, usize), Holds>,
     /// What each of the document's symbols that a file's art shows holds, by name.
     symbols: HashMap<String, Holds>,
     /// How many files are being looked at inside one another.
@@ -85,7 +89,7 @@ impl Files {
         if self.depth >= MAX_DEPTH {
             return Holds::default();
         }
-        let at = (p.key.clone(), self.depth);
+        let at = (p.key.clone(), p.link.path.clone(), self.depth);
         if let Some(h) = self.placed.get(&at) {
             return *h;
         }
@@ -102,11 +106,22 @@ impl Files {
         h
     }
 
-    /// What the art of symbol `name` of `d` holds.
-    pub(super) fn symbol(&mut self, d: &Document, name: &str) -> Holds {
+    /// What the art that instance `n` of symbol `name` of `d` shows holds.
+    pub(super) fn instance(&mut self, d: &Document, n: &Node, name: &str) -> Holds {
         let mut known = std::mem::take(&mut self.symbols);
-        let h = self.symbol_in(d, name, &mut known);
+        let h = self.instance_in(d, n, name, &mut known);
         self.symbols = known;
+        h
+    }
+
+    /// The art drawn for an instance in perspective or with effects on its fills and strokes names
+    /// the resources of the files placed in it as the canvas mounts them, which the document does not
+    /// hold. Such an instance stays as it is.
+    fn instance_in(&mut self, d: &Document, n: &Node, name: &str, known: &mut HashMap<String, Holds>) -> Holds {
+        let h = self.symbol_in(d, name, known);
+        if h != Holds::default() && expands_as_drawn(n) && places_files(d, n, &mut HashSet::new()) {
+            return Holds { any_text: h.any_text, any_strokes: h.any_strokes, unread: true, ..Holds::default() };
+        }
         h
     }
 
@@ -136,7 +151,7 @@ impl Files {
         let clipping = clipping || n.is_clipping_path();
         let inner = match &n.kind {
             NodeKind::Text(_) => {
-                h.text = true;
+                (h.text, h.any_text) = (true, true);
                 return;
             }
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } => {
@@ -145,11 +160,12 @@ impl Files {
                 return;
             }
             // In a clipping path, these stay as they are.
-            NodeKind::SymbolInstance { symbol, .. } if !clipping => self.symbol_in(d, symbol, symbols),
+            NodeKind::SymbolInstance { symbol, .. } if !clipping => self.instance_in(d, n, symbol, symbols),
             NodeKind::PlacedDocument(p) if !clipping => self.placed(d, p),
             _ => Holds::default(),
         };
         h.text |= inner.text;
+        h.any_text |= inner.any_text;
         h.any_strokes |= inner.any_strokes;
         h.strokes |= leaf && inner.strokes;
         h.unread |= inner.unread;
@@ -168,7 +184,8 @@ impl Files {
             return Ok(());
         };
         self.left = self.left.checked_sub(read.art.count_with_masks() as u64).ok_or_else(too_many)?;
-        if expand_read(d, id, &read, C)? {
+        let boxed = is_measured(d, id);
+        if expand_read(d, id, &read, boxed, C)? {
             let mut within = file.and_then(|f| self.opened.get(&f)).cloned().unwrap_or_default();
             within.push(p.key);
             self.opened.insert(id, within);
@@ -188,21 +205,66 @@ impl Files {
     }
 }
 
+/// Whether `art` of `d`, or a symbol in it that is not in `seen`, holds a placed document, in its
+/// opacity masks and the inline graphics of its type too.
+fn places_files(d: &Document, art: &Node, seen: &mut HashSet<String>) -> bool {
+    fn in_symbol(d: &Document, name: &str, seen: &mut HashSet<String>) -> bool {
+        seen.insert(name.to_owned()) && d.symbols.iter().find(|s| s.name == name).is_some_and(|s| places_files(d, &s.art, seen))
+    }
+    let mut found = false;
+    vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+        found = found
+            || match &n.kind {
+                NodeKind::PlacedDocument(_) => true,
+                NodeKind::SymbolInstance { symbol, .. } => in_symbol(d, symbol, seen),
+                NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).any(|i| in_symbol(d, &i.symbol, seen)),
+                _ => false,
+            };
+    });
+    found
+}
+
+/// Whether object `id` of `d` is in an envelope, which maps its content by the box around it, and
+/// no object on the way would draw an unpainted path of that box: only envelopes and groups and
+/// layers without effects or paint of their own that are not compound shapes.
+fn is_measured(d: &Document, id: NodeId) -> bool {
+    let plain = |n: &Node| {
+        !n.is_compound_shape()
+            && !n.appearance.effects.iter().any(|e| e.visible)
+            && !n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
+    };
+    let Some(path) = d.ancestry(id) else { return false };
+    let mut enveloped = false;
+    for n in path.into_iter().filter_map(|holder| d.node(holder)) {
+        if n.id == id {
+            return enveloped && !n.appearance.effects.iter().any(|e| e.visible);
+        }
+        match n.kind {
+            NodeKind::Envelope { .. } => enveloped = true,
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => {}
+            _ => return false,
+        }
+        if !plain(n) {
+            return false;
+        }
+    }
+    false
+}
+
 fn too_many() -> EngineError {
     EngineError::Other("Flatten Transparency: outlining the type and strokes of placed files makes too many objects".into())
 }
 
-/// The warning for `count` placed documents whose files, or files placed in them, can't be read:
-/// what those files hold is not known, and they stay linked.
+/// The warning for `count` placed documents with art that stays as it is ([`Holds::unread`]).
 pub(super) fn unread_warning(count: usize) -> Option<String> {
     match count {
         0 => None,
         1 => Some(
-            "1 placed document can still hold type or strokes: its file, or a file placed in it, can't be found, or changed since it was read (relink or update it)"
+            "1 placed document can still hold type or strokes: its file, or a file placed in it, can't be found, or changed since it was read (relink or update it), or is in a symbol that draws in perspective or with effects on its fills or strokes"
                 .into(),
         ),
         n => Some(format!(
-            "{n} placed documents can still hold type or strokes: their files, or files placed in them, can't be found, or changed since they were read (relink or update them)"
+            "{n} placed documents can still hold type or strokes: their files, or files placed in them, can't be found, or changed since they were read (relink or update them), or are in symbols that draw in perspective or with effects on their fills or strokes"
         )),
     }
 }

@@ -11003,8 +11003,11 @@ document with an editable copy of the art it shows (for a PDF, the placed page) 
 Type takes the fonts the file carries. Images and gradients in the art keep their kind. A placed document or a symbol
 instance in the art is replaced the same way when it holds such type or strokes, and stays as it is when it does not. A
 fill or stroke of the placed document's own becomes a path in front of the art. A placed document that is or is in a
-clipping path stays linked. A placed document whose file is missing or changed also stays linked. With either option on, the result
-carries a `warning` that counts the placed documents that can still hold type or strokes. The command fails without
+clipping path stays linked. A placed document whose file is missing or changed also stays linked. In the art, a symbol
+instance in perspective, or with effects on its fills or strokes, stays as it is, type and strokes
+included, when its symbol or its opacity mask holds a placed document. With either option on, the result
+carries a `warning` that counts the placed documents that can still hold type or strokes; PDF, EPS and print output
+write such a symbol instance as it is without that warning. The command fails without
 changes when the files' art and symbols come to more than 1,000,000 objects. The Flattener Preview counts a placed
 document in `outlinedText` or `outlinedStrokes`, and PDF 1.3, EPS and print output with these options write the
 outlines while the open document keeps its links. The options are described in

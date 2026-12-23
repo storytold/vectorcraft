@@ -605,8 +605,8 @@ pub(super) struct Kept {
     /// The placed documents whose files hold what the outline options outline, and the symbol
     /// instances in the art of files already opened that do, each with the opened file it is in.
     linked: Vec<(NodeId, Option<NodeId>)>,
-    /// How many placed documents show a file that can't be read, or hold one, while an outline
-    /// option is on.
+    /// How many placed documents and symbol instances show art that an outline option leaves as it
+    /// is ([`Holds::unread`]), while such an option is on.
     pub(super) unread: usize,
 }
 
@@ -702,7 +702,7 @@ impl Kept {
     fn note_linked(&mut self, d: &Document, n: &Node, o: &FlattenOptions, at: At, (shown, repeat): (bool, Option<NodeId>), files: &mut Files) {
         let holds = match &n.kind {
             NodeKind::PlacedDocument(p) if files.opens(at.file, n.id, &p.key) => files.placed(d, p),
-            NodeKind::SymbolInstance { symbol, .. } if at.file.is_some() && !files.stays(n.id) => files.symbol(d, symbol),
+            NodeKind::SymbolInstance { symbol, .. } if at.file.is_some() && !files.stays(n.id) => files.instance(d, n, symbol),
             _ => return,
         };
         // In a clipping path it clips by its box, which its art would change.
