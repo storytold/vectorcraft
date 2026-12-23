@@ -3457,6 +3457,13 @@ fn the_control_bar_snapping_menu_shares_glyph_and_alignment_settings() {
     open(&mut bar);
     check(&bar, "Snap to Glyph", false);
     check(&bar, "Alignment Guides", true);
+    // Snap Moved Objects by Nearest Point starts on; a click turns it off.
+    let nearest = check(&bar, "Snap Moved Objects by Nearest Point", true);
+    bar.click_on(&nearest).settle();
+    assert!(!bar.app().session.prefs.snap_moved_nearest);
+    dismiss(&mut bar);
+    open(&mut bar);
+    check(&bar, "Snap Moved Objects by Nearest Point", false);
     // Snap to Slices starts off; a click turns it on.
     let slices = check(&bar, "Snap to Slices", false);
     bar.click_on(&slices).settle();

@@ -6821,6 +6821,168 @@ fn character_rotation_comes_back() {
     assert_eq!(turns(&read_back(&doc))[0], ("Bang".to_string(), many % 360.0));
 }
 
+/// Type on a path comes back with its Type on a Path Options from the editing data alone: each
+/// effect, each alignment, and its spacing on either side of a curve, above 0 at the baseline and
+/// below 0 at the ascender, scaled or flipped, with its brackets where they were. A spacing whose number the text
+/// document can't be known to hold is left out and reported, and type without options has no key for
+/// them.
+#[test]
+fn type_on_a_path_options_come_back() {
+    // GUARDS: the frame of type on a path left its options (key 11) out, so aligned type moved to
+    // the other side of its path and spaced type spread out.
+    use craft_geom::Point;
+    use vectorcraft_doc::{PathAlign, PathEffect, TextKind, TextObject};
+    // Type with `change` on `path`, saved: its warnings, the text document, and the type read back.
+    let saved = |path: PathData, change: &dyn Fn(&mut TextObject)| {
+        let mut doc = Document::new(300.0, 200.0);
+        let layer = doc.layers[0].id;
+        let mut t = TextObject::point(Point::ZERO, "Round", style(12.0, Color::BLACK));
+        t.kind = TextKind::OnPath { path, start: 0.125, end: Some(0.875) };
+        t.xf = Affine::IDENTITY;
+        change(&mut t);
+        let n = text_node(&mut doc, t.clone());
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        let back = read_back(&doc);
+        let NodeKind::Text(b) = &back.layers[0].children().unwrap()[0].kind else { panic!("type") };
+        let written = text_document(&program(&doc));
+        (out.warnings, written, t, (**b).clone())
+    };
+    let options = |t: &TextObject| (t.path_effect, t.path_align, r3(t.path_spacing));
+    let arc = || {
+        PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+            kurbo::PathEl::MoveTo((40.0, 150.0).into()),
+            kurbo::PathEl::CurveTo((90.0, 60.0).into(), (210.0, 60.0).into(), (260.0, 150.0).into()),
+        ]))
+    };
+    let kept = |change: &dyn Fn(&mut TextObject)| {
+        let (warnings, _, t, back) = saved(arc(), change);
+        assert!(warnings.is_empty(), "{:?}: {warnings:?}", options(&t));
+        assert_eq!(options(&back), options(&t));
+        let (from, to) = (t.kind.path_span().unwrap(), back.kind.path_span().unwrap());
+        assert!((from.0 - to.0).abs() < 1e-3 && (from.1 - to.1).abs() < 1e-3, "{from:?} {to:?}");
+        let first = |t: &TextObject| t.type_path().unwrap().subpaths[0].anchors[0].p;
+        assert!((first(&back) - first(&t)).hypot() < 1e-2, "the path runs the same way");
+    };
+    for effect in [PathEffect::Skew, PathEffect::Ribbon3d, PathEffect::StairStep, PathEffect::Gravity] {
+        kept(&|t| (t.path_effect, t.path_align) = (effect, PathAlign::Center));
+    }
+    for align in PathAlign::ALL {
+        kept(&|t| t.path_align = align);
+    }
+    // On either side of the curve: flipped type runs the path the other way.
+    for (spacing, align) in [(7.0, PathAlign::Baseline), (-7.0, PathAlign::Ascender)] {
+        kept(&|t| (t.path_spacing, t.path_align) = (spacing, align));
+        kept(&|t| {
+            (t.path_spacing, t.path_align) = (spacing, align);
+            assert!(t.flip_on_path());
+        });
+    }
+    // Scaled type is written at its size, and its spacing with it.
+    let (warnings, _, _, back) = saved(arc(), &|t| (t.path_spacing, t.xf) = (7.0, Affine::scale(0.5)));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!((back.path_spacing - 3.5).abs() < 0.11, "{}", back.path_spacing);
+
+    // A spacing with an effect, an alignment or an orientation no file shows its number for, past
+    // the largest number, and on a path that is straight or bends both ways.
+    let line = || shapes::line(Point::new(40.0, 100.0), Point::new(260.0, 100.0));
+    let wave = || {
+        PathData::from_bezpath(&kurbo::BezPath::from_vec(vec![
+            kurbo::PathEl::MoveTo((40.0, 100.0).into()),
+            kurbo::PathEl::CurveTo((110.0, 0.0).into(), (190.0, 200.0).into(), (260.0, 100.0).into()),
+        ]))
+    };
+    type Change<'a> = &'a dyn Fn(&mut TextObject);
+    let lost: [(PathData, Change); 8] = [
+        (arc(), &|t| t.path_spacing = -7.0),
+        (arc(), &|t| (t.path_spacing, t.path_align) = (7.0, PathAlign::Ascender)),
+        (arc(), &|t| (t.path_spacing, t.path_effect) = (7.0, PathEffect::Skew)),
+        (arc(), &|t| (t.path_spacing, t.path_align) = (7.0, PathAlign::Center)),
+        (arc(), &|t| (t.path_spacing, t.vertical) = (7.0, true)),
+        (arc(), &|t| t.path_spacing = 600.0),
+        (line(), &|t| t.path_spacing = 7.0),
+        (wave(), &|t| t.path_spacing = 7.0),
+    ];
+    for (i, (path, change)) in lost.into_iter().enumerate() {
+        let (warnings, _, t, back) = saved(path, change);
+        assert_eq!(warnings, [writer::TYPE_ATTRIBUTES], "case {i}");
+        assert_eq!(options(&back), (t.path_effect, t.path_align, r3(0.0)), "case {i}");
+    }
+
+    // A bracket on a corner: the corner isn't under the type, so the side of the curve between the
+    // brackets gives the spacing. A shallow arc before a sharp corner the other way, bending either
+    // way, and an arch before a foot that bends the other way; flipped, the corner is at the start.
+    let joined = |first: &[[f64; 2]; 4], rest: &[[f64; 2]; 3], mirror: bool| {
+        let at = |[x, y]: [f64; 2]| Point::new(x, if mirror { 200.0 - y } else { y });
+        let curve = |[a, b, c]: [[f64; 2]; 3]| kurbo::PathEl::CurveTo(at(a), at(b), at(c));
+        let start = vec![kurbo::PathEl::MoveTo(at(first[0])), curve([first[1], first[2], first[3]])];
+        let whole: Vec<_> = start.iter().copied().chain([curve(*rest)]).collect();
+        let of = |els| PathData::from_bezpath(&kurbo::BezPath::from_vec(els));
+        let (start, whole) = (of(start), of(whole));
+        let corner = craft_geom::ArcPath::new(&start).len() / craft_geom::ArcPath::new(&whole).len();
+        (whole, corner)
+    };
+    let shallow = ([[40.0, 100.0], [100.0, 98.0], [160.0, 98.0], [220.0, 100.0]], [[222.0, 80.0], [224.0, 60.0], [226.0, 40.0]]);
+    let arch = ([[40.0, 150.0], [70.0, 60.0], [170.0, 60.0], [200.0, 150.0]], [[220.0, 140.0], [240.0, 140.0], [260.0, 150.0]]);
+    for (name, (first, rest)) in [("shallow", shallow), ("arch", arch)] {
+        for (mirror, flip) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (path, corner) = joined(&first, &rest, mirror);
+            let (warnings, _, _, back) = saved(path, &|t| {
+                let TextKind::OnPath { start, end, .. } = &mut t.kind else { panic!("on a path") };
+                (*start, *end) = (0.0, Some(corner));
+                t.path_spacing = 7.0;
+                assert!(!flip || t.flip_on_path());
+            });
+            let case = format!("{name}, mirrored {mirror}, flipped {flip}");
+            assert!(warnings.is_empty(), "{case}: {warnings:?}");
+            assert!((back.path_spacing - 7.0).abs() < 1e-6, "{case}: {}", back.path_spacing);
+        }
+    }
+    // One straight side of a rectangle, from corner to corner: no turn to space by.
+    let (warnings, _, _, back) = saved(shapes::rectangle(Rect::new(50.0, 50.0, 250.0, 150.0)), &|t| {
+        let TextKind::OnPath { start, end, .. } = &mut t.kind else { panic!("on a path") };
+        (*start, *end) = (0.0, Some(1.0 / 3.0));
+        t.path_spacing = 7.0;
+    });
+    assert_eq!((warnings, back.path_spacing), (vec![writer::TYPE_ATTRIBUTES.to_string()], 0.0));
+
+    // On a large canvas a whole number is ten times as coarse: spacing it holds comes back, and
+    // spacing it would move by more than a quarter of a point, or drop, is left out and reported.
+    let large = |spacing: f64, flip: bool| {
+        let mut doc = Document::new(20_000.0, 10_000.0);
+        let layer = doc.layers[0].id;
+        let mut t = TextObject::point(Point::ZERO, "Round", style(500.0, Color::BLACK));
+        let mut path = arc();
+        path.transform(Affine::scale(50.0));
+        (t.kind, t.path_spacing, t.xf) = (TextKind::OnPath { path, start: 0.0, end: None }, spacing, Affine::IDENTITY);
+        assert!(!flip || t.flip_on_path());
+        let n = text_node(&mut doc, t);
+        doc.insert(Some(layer), usize::MAX, n).unwrap();
+        let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+        let back = read_back(&doc);
+        let NodeKind::Text(b) = &back.layers[0].children().unwrap()[0].kind else { panic!("type") };
+        // The reader scales the document back in the type's matrix.
+        (spacing, flip, warnings == [writer::TYPE_ATTRIBUTES], r3(b.path_spacing * b.xf.as_coeffs()[0]))
+    };
+    let mut seen = vec![];
+    let mut expected = vec![];
+    for (spacing, comes_back) in [(50.0, "50.000"), (7.0, "0.000"), (0.9, "0.000")] {
+        for flip in [false, true] {
+            seen.push(large(spacing, flip));
+            expected.push((spacing, flip, comes_back == "0.000", comes_back.to_string()));
+        }
+    }
+    assert_eq!(seen, expected);
+
+    // Without options, and with the few hundredths of a point an imported file's fit leaves, the
+    // frame has no key for them.
+    let (_, plain, _, _) = saved(arc(), &|_| ());
+    let (warnings, fitted, _, _) = saved(arc(), &|t| t.path_spacing = 0.04);
+    let (_, spaced, _, _) = saved(arc(), &|t| t.path_spacing = 7.0);
+    assert!(warnings.is_empty() && plain == fitted, "{warnings:?}");
+    assert!(spaced.contains("/11 << /4 ") && !plain.contains("/11 << /4 "), "{spaced}");
+}
+
 /// Superscript and Subscript come back on each run at the document's proportions, with Small Caps
 /// at the document's size: a run writes its position as key 13 (1 Superscript, 2 Subscript, 0
 /// Normal) and the text settings hold Document Setup's proportions, so nothing is reported. A
@@ -16808,12 +16970,13 @@ fn area_wrap(doc: &Document) -> Vec<vectorcraft_doc::WrapShape> {
 }
 
 /// `got` and `want` are the same wrap shapes: the same options, offsets within `1e-6`, and the
-/// same subpaths with anchors within `1e-3`.
+/// same subpaths, in the same members, with anchors within `1e-3`.
 fn same_shapes(got: &[vectorcraft_doc::WrapShape], want: &[vectorcraft_doc::WrapShape], case: &str) {
     let same = got.len() == want.len()
         && got.iter().zip(want).all(|(g, w)| {
             g.wrap.invert == w.wrap.invert
                 && (g.wrap.offset - w.wrap.offset).abs() < 1e-6
+                && g.member_ends == w.member_ends
                 && g.path.subpaths.len() == w.path.subpaths.len()
                 && g.path.subpaths.iter().zip(&w.path.subpaths).all(|(a, b)| {
                     a.closed == b.closed
@@ -16827,8 +16990,9 @@ fn same_shapes(got: &[vectorcraft_doc::WrapShape], want: &[vectorcraft_doc::Wrap
 /// A clipping object that isn't written as an object of its own (a group, an image, a symbol
 /// instance, a path or compound path without paint in art cut to a clipping object) or is written
 /// as its outlines or cut (type, a path the outer clipping object cuts) keeps its text wrap options on one unpainted object
-/// of its wrap outline: area type below it wraps alike after a round trip, and the object stays
-/// locked or hidden as it was. A clipping object without options gets no such object.
+/// of its wrap outline (a group of a path for each member when it has several): area type below it
+/// wraps alike after a round trip, and the object stays locked or hidden as it was. A clipping
+/// object without options gets no such object.
 #[test]
 fn a_clipping_object_not_written_whole_keeps_its_text_wrap() {
     use vectorcraft_doc::{TextKind, TextObject, TextRun};
@@ -16907,7 +17071,69 @@ fn a_clipping_object_not_written_whole_keeps_its_text_wrap() {
     }
 }
 
-/// With too little room for the unpainted object that carries a clipping object's text wrap
+/// The members of a wrapped clipping object that overlap stay apart in the editing data, so no hole
+/// opens for type where they overlap, while a member's own hole stays open: a group of two
+/// squares, a group nested in a group beside a ring, and a clip group clipped by a group. The
+/// group they are read back in has the clipping object's name, lock and transparency, and its
+/// paths are unlocked and opaque.
+#[test]
+fn overlapping_members_of_a_wrapped_clipping_object_stay_apart() {
+    use vectorcraft_doc::{TextKind, TextObject};
+    for (case, ends) in [("group", vec![1]), ("nested", vec![2, 3]), ("clip group", vec![1])] {
+        let mut doc = Document::new(400.0, 200.0);
+        let layer = doc.layers[0].id;
+        let mut area = TextObject::point(craft_geom::Point::ZERO, "One two three four five six", style(10.0, Color::BLACK));
+        area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 200.0)) };
+        area.xf = Affine::IDENTITY;
+        let area = text_node(&mut doc, area);
+        doc.insert(Some(layer), usize::MAX, area).unwrap();
+        let pair = vec![
+            square(&mut doc, Rect::new(20.0, 20.0, 60.0, 60.0), Color::gray(0.5)),
+            square(&mut doc, Rect::new(40.0, 20.0, 80.0, 60.0), Color::gray(0.5)),
+        ];
+        let pair = group(&mut doc, pair, false);
+        let cutter = match case {
+            "nested" => {
+                let outer = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(70.0, 20.0, 170.0, 120.0)), Appearance::default());
+                let inner = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(100.0, 50.0, 140.0, 90.0)), Appearance::default());
+                let ring = NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(inner)], rule: FillRule::EvenOdd };
+                let ring = Node::new(doc.alloc_id(), ring);
+                group(&mut doc, vec![ring, pair], false)
+            }
+            "clip group" => {
+                let shown = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 200.0), Color::gray(0.5));
+                group(&mut doc, vec![pair, shown], true)
+            }
+            _ => pair,
+        };
+        let mut cutter = see_through(named(wrapped(cutter, 3.0, false), "Cutter"), 0.5, BlendMode::Multiply);
+        cutter.locked = true;
+        let member = square(&mut doc, Rect::new(30.0, 30.0, 70.0, 50.0), Color::rgb(1.0, 0.0, 0.0));
+        let top = group(&mut doc, vec![cutter, member], true);
+        doc.insert(Some(layer), usize::MAX, top).unwrap();
+
+        let want = area_wrap(&doc);
+        assert_eq!(want.iter().map(|w| w.member_ends.clone()).collect::<Vec<_>>(), [ends], "{case}");
+        let back = read_back(&doc);
+        same_shapes(&area_wrap(&back), &want, case);
+        let mut carriers = vec![];
+        back.layers[0].walk(&mut |n| {
+            if n.extras().wrap.is_some() {
+                let plain = n.children().unwrap().iter().all(|c| c.appearance.items.is_empty() && !c.locked && c.opacity == 1.0);
+                carriers.push((n.name.clone(), n.locked, n.opacity, n.blend, plain));
+            }
+        });
+        assert_eq!(carriers, [(Some("Cutter".into()), true, 0.5, BlendMode::Multiply, true)], "{case}");
+    }
+}
+
+/// Is `n` a group of two unpainted paths, as a wrapped clipping object of two members is written?
+fn unpainted_pair(n: &Node) -> bool {
+    matches!(&n.kind, NodeKind::Group { children, clip: false } if children.len() == 2
+        && children.iter().all(|c| matches!(c.kind, NodeKind::Path { .. }) && c.appearance.items.is_empty()))
+}
+
+/// With too little room for the unpainted objects that carry a clipping object's text wrap
 /// options, the options are left out, never written on another object, and the data stays readable.
 #[test]
 fn a_clipping_objects_text_wrap_is_left_out_without_room() {
@@ -16926,14 +17152,14 @@ fn a_clipping_objects_text_wrap_is_left_out_without_room() {
         let out = export_within(&doc, &opts(), room).unwrap();
         assert!(crate::import::objects_read(&out.program).unwrap() <= room);
         let text = String::from_utf8_lossy(&out.program).replace("\r\n", "\n");
-        // The group, then the compound path of the two squares (three objects): with room for all four
-        // the options are written, on that compound path.
+        // The group, then a group of the two squares (three objects): with room for all four the
+        // options are written, on that second group.
         assert_eq!(text.matches("(AI11TextWrapOffset)").count(), usize::from(room >= 4), "{room}\n{text}");
         let (back, _) = crate::ai_alone(&out.program).unwrap();
         let mut carriers = vec![];
         back.layers[0].walk(&mut |n| {
             if n.extras().wrap.is_some() {
-                carriers.push(matches!(n.kind, NodeKind::Compound { .. }) && n.appearance.items.is_empty());
+                carriers.push(unpainted_pair(n));
             }
         });
         assert_eq!(carriers, if room >= 4 { vec![true] } else { vec![] }, "{room}\n{text}");
@@ -17072,8 +17298,7 @@ fn a_cut_clipping_objects_dictionary_is_left_out_without_room() {
         back.layers[0].walk(&mut |n| {
             let x = n.extras();
             if !matches!(n.kind, NodeKind::Layer { .. }) && (n.name.is_some() || x.wrap.is_some() || x.mask.is_some()) {
-                let carrier = matches!(n.kind, NodeKind::Compound { .. }) && n.appearance.items.is_empty();
-                found.push((n.name.clone(), carrier, x.wrap.is_some(), x.mask.is_some(), n.locked));
+                found.push((n.name.clone(), unpainted_pair(n), x.wrap.is_some(), x.mask.is_some(), n.locked));
             }
         });
         let before = (Some("Before".to_string()), false, false, false, false);
