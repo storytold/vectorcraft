@@ -146,7 +146,7 @@ fn lister_hides_unlisted(service: bool) -> bool {
 /// read with their subfolders after the platform's. The lock is held while they are handed to
 /// [`FontDb::global`]'s catalog, so of two changes the last one stays.
 #[cfg(not(target_arch = "wasm32"))]
-static USER_FONT_DIRS: std::sync::RwLock<UserFontDirs> = std::sync::RwLock::new(UserFontDirs { dirs: Vec::new(), confined: false });
+static USER_FONT_DIRS: std::sync::RwLock<UserFontDirs> = std::sync::RwLock::new(UserFontDirs { dirs: Vec::new(), confined: false, real: Vec::new() });
 
 /// The user's font folders ([`set_user_font_dirs`]).
 #[cfg(not(target_arch = "wasm32"))]
@@ -154,10 +154,25 @@ struct UserFontDirs {
     dirs: Vec<PathBuf>,
     /// They were chosen by a confined caller ([`set_user_font_dirs_confined`]).
     confined: bool,
+    /// Where `dirs` were when they were set: their real paths, through the nearest existing
+    /// folder for one that doesn't exist yet ([`real_place`]).
+    real: Vec<PathBuf>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl UserFontDirs {
+    /// `dirs`, found where they are now; `confined` as [`set_user_font_dirs_confined`] takes it.
+    fn new(dirs: Vec<PathBuf>, confined: bool) -> Self {
+        let real = dirs.iter().map(|dir| real_place(dir)).collect();
+        Self { dirs, confined, real }
+    }
+
+    /// The folders, each with its real path when it was set when it is confined: the Type 1 search
+    /// ([`type1_roots`]) skips a confined one whose real path is another now.
+    fn type1_roots(&self) -> Vec<(PathBuf, Option<PathBuf>)> {
+        self.dirs.iter().zip(&self.real).map(|(dir, real)| (dir.clone(), self.confined.then(|| real.clone()))).collect()
+    }
+
     /// The folders VectorCraft adds to the platform's: its own Fonts folder ([`set_app_font_dir`]),
     /// then these.
     fn app_dirs(&self) -> Vec<PathBuf> {
@@ -205,7 +220,7 @@ pub fn set_user_font_dirs_confined(dirs: Vec<PathBuf>, confined: bool) {
         // a database being made on another thread takes these folders too. Making it scans nothing.
         let db = super::FontDb::global();
         let mut user = USER_FONT_DIRS.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *user = UserFontDirs { dirs, confined };
+        *user = UserFontDirs::new(dirs, confined);
         // Its next check for installed fonts ([`FontDb::installed_fonts_changed`]) reports the change.
         user.apply(&db.catalog);
     }
@@ -218,6 +233,38 @@ pub fn set_user_font_dirs_confined(dirs: Vec<PathBuf>, confined: bool) {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn confined_font_dirs() -> Vec<PathBuf> {
     USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).confined_dirs()
+}
+
+/// The real path of `path`, as the font catalog finds a confined folder's: the parts that don't
+/// exist yet are kept as they are written after the real path of the nearest folder that does.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn real_place(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut missing = Vec::new();
+    let mut at = path.as_path();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(at) {
+            return missing.into_iter().rev().fold(real, |real, name: &std::ffi::OsStr| real.join(name));
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                at = parent;
+            }
+            _ => return path.clone(),
+        }
+    }
+}
+
+/// What the Type 1 search reads (the `type1` module), as [`system_font_dirs`] lists it: each folder
+/// or file, with the real path it had when it was set for a folder from [`confined_font_dirs`].
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn type1_roots() -> Vec<(PathBuf, Option<PathBuf>)> {
+    let mut roots: Vec<(PathBuf, Option<PathBuf>)> = font_dirs(&FontEnv::from_process()).into_iter().map(|dir| (dir, None)).collect();
+    roots.extend(app_font_dir().map(|dir| (dir.to_path_buf(), None)));
+    roots.extend(bounded_platform_files(platform_font_files()).into_iter().map(|file| (file, None)));
+    roots.extend(USER_FONT_DIRS.read().unwrap_or_else(std::sync::PoisonError::into_inner).type1_roots());
+    roots
 }
 
 /// The folders [`set_user_font_dirs`] added (none on wasm).

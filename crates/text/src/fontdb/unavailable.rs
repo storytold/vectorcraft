@@ -89,8 +89,9 @@ impl FontDb {
     /// and isn't drawn in the fonts the file carries is listed by that name when its family and style
     /// resolve exactly to a face whose PostScript names all differ from it, ignoring ASCII case.
     /// Runs without text and inline graphics name none. Type in any of these lists whose font is an
-    /// installed Type 1 font (by name, see the `type1` module) is also listed apart, with that font: the
-    /// Type 1 fonts are looked for only then.
+    /// installed Type 1 font (by name, see the `type1` module) is also listed apart, with that font,
+    /// unless an installed face that can be read has that font's PostScript name
+    /// ([`Self::find_postscript`]): the Type 1 fonts are looked for only then.
     pub fn unavailable_fonts(&self, d: &Document) -> UnavailableFonts {
         let mut out = UnavailableFonts::default();
         // The family, style and kept PostScript name of each listed run, once.
@@ -152,13 +153,20 @@ impl FontDb {
         });
         #[cfg(not(target_arch = "wasm32"))]
         if !listed.is_empty() {
-            let dirs = self.type1_dirs.clone().unwrap_or_else(super::system_font_dirs);
-            let fonts = installed_type1_fonts(&dirs);
+            let roots = match &self.type1_dirs {
+                Some(dirs) => dirs.iter().map(|dir| (dir.clone(), None)).collect(),
+                None => super::dirs::type1_roots(),
+            };
+            let fonts = installed_type1_fonts(&roots);
             for (family, style, postscript, name_only) in listed {
                 if out.type1.len() >= MAX_NAMED || vectorcraft_doc::cancel::check().is_err() {
                     break;
                 }
                 let Some(font) = type1_for(&fonts, family, style, postscript, name_only) else { continue };
+                // The font is installed in a format that can be read too.
+                if self.find_postscript(&font.postscript).is_some() {
+                    continue;
+                }
                 let name = format!("{} ({})", format!("{family} {style}").trim(), font.postscript);
                 if !out.type1.contains(&name) {
                     out.type1.push(name);
@@ -194,6 +202,8 @@ mod tests {
     use vectorcraft_doc::{CharStyle, FILE_FONT_MIME, FileFont, FileFonts, ImageBlob, NodeId};
 
     use super::*;
+    #[cfg(not(target_arch = "wasm32"))]
+    use crate::fontdb::type1::type1_font;
     use crate::{FileFontInfo, FileGlyph, build_file_font};
 
     /// A document with one point type object for each (family, style, text) of `type_in`.
@@ -327,59 +337,12 @@ mod tests {
         assert!(fonts.other_faces.iter().any(|face| face == "UnavtestSans-Regular (Unavtest Sans Regular)"), "{fonts:?}");
     }
 
-    /// A Type 1 font named `postscript`, `family` and `full`, written here: one empty `.notdef`
-    /// glyph in its encrypted part (Adobe Type 1 Font Format, chapters 6 and 7). A PFB file, its
-    /// encrypted part binary in segments (Adobe Technical Note #5040, §3.3), when `pfb`; else PFA,
-    /// its encrypted part in hexadecimal.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn type1_font(postscript: &str, family: &str, full: &str, pfb: bool) -> Vec<u8> {
-        let encrypt = |plain: &[u8], mut r: u16| -> Vec<u8> {
-            [0u8; 4]
-                .iter()
-                .chain(plain)
-                .map(|&p| {
-                    let c = p ^ (r >> 8) as u8;
-                    r = u16::from(c).wrapping_add(r).wrapping_mul(52845).wrapping_add(22719);
-                    c
-                })
-                .collect()
-        };
-        // `0 250 hsbw endchar` (§6.2).
-        let notdef = encrypt(&[139, 247, 142, 13, 14], 4330);
-        let mut private = b"dup /Private 8 dict dup begin\n/RD {string currentfile exch readstring pop} executeonly def\n\
-            /ND {noaccess def} executeonly def\n/NP {noaccess put} executeonly def\n/lenIV 4 def\n/Subrs 0 array\nreadonly def\n\
-            2 index /CharStrings 1 dict dup begin\n"
-            .to_vec();
-        private.extend(format!("/.notdef {} RD ", notdef.len()).into_bytes());
-        private.extend(notdef);
-        private.extend(b" ND\nend\nend\nreadonly put\nnoaccess put\ndup /FontName get exch definefont pop\nmark currentfile closefile\n");
-        let clear = format!(
-            "%!PS-AdobeFont-1.0: {postscript} 001\n12 dict begin\n/FontInfo 4 dict dup begin\n/FullName ({full}) readonly def\n\
-             /FamilyName ({family}) readonly def\nend readonly def\n/FontName /{postscript} def /FontType 1 def /PaintType 0 def\n\
-             /FontMatrix [0.001 0 0 0.001 0 0] readonly def /FontBBox {{0 0 1000 1000}} readonly def\n\
-             /Encoding StandardEncoding def\ncurrentdict end\ncurrentfile eexec\n"
-        )
-        .into_bytes();
-        let encrypted = encrypt(&private, 55665);
-        let trailer = [b"0".repeat(64), b"\n".to_vec()].concat().repeat(8).into_iter().chain(b"cleartomark\n".iter().copied()).collect::<Vec<u8>>();
-        if pfb {
-            let segment = |kind: u8, data: &[u8]| [&[0x80, kind][..], &(data.len() as u32).to_le_bytes(), data].concat();
-            return [segment(1, &clear), segment(2, &encrypted), segment(1, &trailer), vec![0x80, 3]].concat();
-        }
-        let mut out = clear;
-        for line in encrypted.chunks(32) {
-            out.extend(line.iter().map(|b| format!("{b:02x}")).collect::<String>().into_bytes());
-            out.push(b'\n');
-        }
-        out.extend(trailer);
-        out
-    }
-
     /// Type whose font is installed only as a Type 1 font (PFB or PFA), which the font scan can't
     /// read, is named in a note of its own with that font, found by the PostScript name the file
     /// kept, by its full name, or by its PostScript name split at any of its hyphens into the
-    /// family (or its family name) and the style: a Book or Plain face for Regular, and short style
-    /// names (`It`, `Cn`) spelled out. Type in a font that is nowhere isn't, nor is type in
+    /// family (or its family name) and the style: a Book or Plain face for Regular, short style
+    /// names (`It`, `Cn`) spelled out, and the `PS`, `MT` or `PSMT` that PDF import leaves out of
+    /// a name left out too, or kept for a family that keeps it. Type in a font that is nowhere isn't, nor is type in
     /// another style of an installed Type 1 family, nor a regular style of a family whose only
     /// Type 1 font has a PostScript name without a hyphen that isn't the family's.
     #[cfg(not(target_arch = "wasm32"))]
@@ -410,6 +373,9 @@ mod tests {
             ("pr-regular.pfb", "UnavtestPr-Regular", "", ""),
             ("nh.pfa", "UnavtestNh", "", ""),
             ("sp.pfb", "UnavtestSp-BoldIt", "", ""),
+            ("mt.pfb", "UnavtestMtPS-BoldMT", "", ""),
+            ("bare-mt.pfa", "UnavtestBareMT", "", ""),
+            ("keep-mt.pfb", "UnavtestKeepMT-Bold", "", ""),
         ];
         for (file, postscript, family, full) in fonts {
             let pfb = file.to_ascii_lowercase().ends_with("pfb");
@@ -439,6 +405,9 @@ mod tests {
             ("Unavtest Pr", "Regular", "Regular before Book"),
             ("Unavtest Nh", "Regular", "No hyphen, no full name"),
             ("Unavtest Sp", "Bold It", "Style with a space"),
+            ("Unavtest Mt", "Bold", "PS and MT left out"),
+            ("Unavtest Bare", "Regular", "MT left out"),
+            ("Unavtest Keep MT", "Bold", "MT kept in the family"),
             ("Unavtest Nowhere", "Bold", "Nowhere"),
         ]);
         let NodeKind::Text(t) = &mut Arc::make_mut(&mut d.layers[0]).kind else { panic!("text") };
@@ -473,6 +442,9 @@ mod tests {
             "Unavtest Pr Regular (UnavtestPr-Regular)",
             "Unavtest Nh Regular (UnavtestNh)",
             "Unavtest Sp Bold It (UnavtestSp-BoldIt)",
+            "Unavtest Mt Bold (UnavtestMtPS-BoldMT)",
+            "Unavtest Bare Regular (UnavtestBareMT)",
+            "Unavtest Keep MT Bold (UnavtestKeepMT-Bold)",
         ] {
             assert!(type1[0].contains(named), "{named} in {notes:?}");
         }
@@ -533,6 +505,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(fonts.other_faces.len(), 2, "{fonts:?}");
         assert_eq!(fonts.type1, ["Unavtest Sans Regular (UnavtestKept-Regular)"], "{fonts:?}");
+    }
+
+    /// Type whose PostScript name an installed OpenType face has is not named in the Type 1 note,
+    /// though a Type 1 copy of that font is installed too and the type's own style misses the face:
+    /// the font is installed in a format that can be read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_type1_font_also_installed_as_opentype_gets_no_type1_note() {
+        let dir = std::env::temp_dir().join(format!("vc-unavailable-type1-both-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("both.pfb"), type1_font("UnavtestBoth-BoldItalic", "Unavtest Both", "", true)).unwrap();
+        std::fs::write(dir.join("both.pfa"), type1_font("UnavtestBoth-BoldItalic", "Unavtest Both", "", false)).unwrap();
+        std::fs::write(dir.join("only.pfb"), type1_font("UnavtestOnly-BoldItalic", "Unavtest Only", "", true)).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        let face = crate::test_fonts::named_copy(false, ("Unavtest Both", "Bold Italic", "1.0", "UnavtestBoth-BoldItalic")).unwrap();
+        assert_eq!(db.add_font(face), 1);
+        // As PDF import names the font of `Foo-BoldIt`.
+        let mut d = document(&[("Unavtest Both", "Bold It", "Both formats"), ("Unavtest Only", "Bold It", "Type 1 only")]);
+        for (node, name) in d.layers.iter_mut().zip(["UnavtestBoth-BoldIt", "UnavtestOnly-BoldIt"]) {
+            let NodeKind::Text(t) = &mut Arc::make_mut(node).kind else { panic!("text") };
+            t.runs[0].style.font_postscript = Some(name.into());
+        }
+        let fonts = db.unavailable_fonts(&d);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fonts.type1, ["Unavtest Only Bold It (UnavtestOnly-BoldItalic)"], "{fonts:?}");
     }
 
     #[test]

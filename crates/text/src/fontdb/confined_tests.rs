@@ -63,18 +63,25 @@ fn swapped(root: &TempDir, font: &[u8], swapped: Swapped) -> FontDb {
         std::fs::write(dir.join("sub/Swap.ttf"), font).unwrap();
     }
     let db = FontDb::with_font_dirs(vec![]);
-    UserFontDirs { dirs: vec![picked.clone()], confined: true }.apply(&db.catalog);
+    UserFontDirs::new(vec![picked.clone()], true).apply(&db.catalog);
     db.load_system_fonts();
     assert_eq!(db.catalog().styles(FAMILY).len(), 1, "the scan finds the font in the folder");
+    swap(root, swapped);
+    assert!(picked.join("sub/Swap.ttf").is_file(), "the path leads to a font, outside after a swap");
+    db
+}
+
+/// Has a link to the same place in `root/outside` take the place of what `swapped` says in
+/// `root/picked`.
+fn swap(root: &TempDir, swapped: Swapped) {
+    let (picked, outside) = (root.0.join("picked"), root.0.join("outside"));
     let (at, to) = match swapped {
-        Swapped::Nothing => return db,
+        Swapped::Nothing => return,
         Swapped::Subfolder => (picked.join("sub"), outside.join("sub")),
-        Swapped::Folder => (picked.clone(), outside),
+        Swapped::Folder => (picked, outside),
     };
     std::fs::rename(&at, root.0.join("moved")).unwrap();
     symlink(to, &at).unwrap();
-    assert!(picked.join("sub/Swap.ttf").is_file(), "the path now leads to the font outside");
-    db
 }
 
 fn is_loaded(db: &FontDb) -> bool {
@@ -132,7 +139,7 @@ fn a_link_made_in_the_place_of_a_missing_confined_folder_gives_no_font() {
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("Swap.ttf"), named(FAMILY)).unwrap();
     let db = FontDb::with_font_dirs(vec![]);
-    UserFontDirs { dirs: vec![picked.clone()], confined: true }.apply(&db.catalog);
+    UserFontDirs::new(vec![picked.clone()], true).apply(&db.catalog);
     symlink(&outside, &picked).unwrap();
     db.load_system_fonts();
     assert!(db.catalog().styles(FAMILY).is_empty());
@@ -157,8 +164,8 @@ fn a_scan_during_a_change_of_the_font_folders_reads_no_confined_folder_unconfine
     symlink(&outside, picked.join("link")).unwrap();
     let db = FontDb::with_font_dirs(vec![]);
     let catalog = db.catalog();
-    let confined = UserFontDirs { dirs: vec![picked], confined: true };
-    let unconfined = UserFontDirs { dirs: vec![other], confined: false };
+    let confined = UserFontDirs::new(vec![picked], true);
+    let unconfined = UserFontDirs::new(vec![other], false);
     for (set, family) in [(&unconfined, "Confined Other"), (&confined, "Confined Inside"), (&unconfined, "Confined Other")] {
         let mut scans = 0;
         set.apply_steps(catalog, |c| {
@@ -169,5 +176,25 @@ fn a_scan_during_a_change_of_the_font_folders_reads_no_confined_folder_unconfine
         assert_eq!(scans, 2);
         catalog.rescan();
         assert_eq!((catalog.styles(family).len(), catalog.styles(FAMILY).len()), (1, 0));
+    }
+}
+
+/// The search for installed Type 1 fonts, which names them in a note when a file is opened, reads
+/// none from outside a confined folder either: not through a link put in the place of the folder
+/// after the folder was set, nor through one in the place of a subfolder, which the search doesn't
+/// follow anywhere inside the font folders.
+#[test]
+fn the_type1_search_reads_no_font_from_outside_a_confined_folder() {
+    for (swapped, read) in [(Swapped::Nothing, true), (Swapped::Subfolder, false), (Swapped::Folder, false)] {
+        let root = TempDir::new(&format!("type1-{swapped:?}"));
+        let (picked, outside) = (root.0.join("picked"), root.0.join("outside"));
+        for dir in [&picked, &outside] {
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            std::fs::write(dir.join("sub/Swap.pfb"), super::super::type1::type1_font("ConfinedSwap-Bold", "", "", true)).unwrap();
+        }
+        let user = UserFontDirs::new(vec![picked], true);
+        swap(&root, swapped);
+        let fonts = super::super::type1::installed_type1_fonts(&user.type1_roots());
+        assert_eq!(fonts.iter().any(|f| f.postscript == "ConfinedSwap-Bold"), read, "{swapped:?}");
     }
 }
