@@ -47,6 +47,32 @@ fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Node {
     n
 }
 
+/// A symbol whose art's root is hidden is written shown, as the canvas draws its instances: in the
+/// shared definition of a plain instance and in the art of a stained one, with hidden layers left
+/// out or kept.
+#[test]
+fn a_symbol_whose_root_is_hidden_is_written_shown() {
+    let mut d = symbol_doc(0.0, &[Affine::translate((60.0, 60.0))]);
+    let mut stained = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "My Mark".into(), xf: Affine::translate((140.0, 60.0)) });
+    stained.appearance.set_fill(Paint::solid(Color::rgb8(220, 30, 30)));
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), usize::MAX, stained).unwrap();
+    Arc::make_mut(&mut d.symbols[0].art).visible = false;
+    let canvas = render_artboard(&d);
+    for hidden_layers in [false, true] {
+        let svg = export(&d, &ExportOptions { hidden_layers, ..Default::default() });
+        assert!(!svg.contains("display"), "{svg}");
+        let readback = resvg_render(&svg, 200, 120);
+        for x in [60, 140] {
+            let (got, want) = (readback.over_white(x, 60), canvas.over_white(x, 60));
+            assert!(want[1] < 128, "the canvas draws the instance at {x}: {want:?}");
+            for (a, b) in got.iter().zip(&want) {
+                assert!(a.abs_diff(*b) <= 2, "{x}: {got:?} vs {want:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn scaling_a_symbol_does_not_scale_its_contour_gradient_distance_in_svg() {
     let transform = Affine::translate((60.0, 60.0)) * Affine::scale(2.0);
@@ -685,10 +711,13 @@ fn a_nine_slice_instance_past_the_object_limit_is_left_out() {
 /// opacity mask of 1,001,001 objects), the first is written in its nine clip groups and the
 /// second is left out. With a small mask both are written. One such instance over a square in a
 /// knockout group is written twice, as itself and in the group's knockout mask, which copies it
-/// with the count it was written with: after another such instance, it is left out of both. Of
+/// with the count it was written with: after another such instance, it is left out of both. The
+/// same goes for an instance after one in an opacity mask, which the knockout mask uses again
+/// instead of copying it: with small masks, the instance beside the masked square is copied. Of
 /// two instances of a symbol "Outer" whose art holds one such instance, the first is a `<use>` of
 /// a def holding the instance's nine clip groups, and the second, which the def's art would take
 /// past the limit, is written as its own art without the instance.
+/// An omitted opacity mask still counts toward its knockout shape's symbol budget.
 #[test]
 fn nine_slice_instances_share_one_object_limit_in_an_export() {
     let doc = |mask_objects: usize, plain: &[f64], layout: &str| {
@@ -717,6 +746,24 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
             let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
             group.knockout = vectorcraft_doc::Knockout::On;
             d.insert(Some(l), usize::MAX, group).unwrap();
+        } else if layout == "masked" {
+            let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
+            let mut square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 20.0, 160.0, 120.0)), Appearance::default());
+            square.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(panel(&mut d, 60.0), true)));
+            let beside = panel(&mut d, 40.0);
+            let mut top = Node::group(d.alloc_id(), vec![square.into(), beside.into()]);
+            (top.opacity, top.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+            let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            d.insert(Some(l), usize::MAX, group).unwrap();
+        } else if layout == "own_mask" {
+            let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), Appearance::default());
+            let mut top = Node::group(d.alloc_id(), vec![panel(&mut d, 40.0).into()]);
+            (top.opacity, top.knockout) = (0.5, vectorcraft_doc::Knockout::Off);
+            top.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(panel(&mut d, 60.0), true)));
+            let mut group = Node::group(d.alloc_id(), vec![below.into(), top.into()]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            d.insert(Some(l), usize::MAX, group).unwrap();
         } else if layout == "outer" {
             let art = Node::group(d.alloc_id(), vec![panel(&mut d, 20.0).into()]);
             d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
@@ -737,6 +784,13 @@ fn nine_slice_instances_share_one_object_limit_in_an_export() {
     let svg = export(&doc(1_000, &[20.0], "knockout"), &ExportOptions::default());
     assert_eq!(svg.matches("<mask").count(), 1);
     assert_eq!(svg.matches("<clipPath").count(), 9);
+    for layout in ["masked", "own_mask"] {
+        for (mask_objects, clip_paths) in [(2, 27), (1_000, 9)] {
+            let svg = export(&doc(mask_objects, &[], layout), &ExportOptions::default());
+            assert_eq!(svg.matches("<mask").count(), 2, "{layout}: {mask_objects}");
+            assert_eq!(svg.matches("<clipPath").count(), clip_paths, "{layout}: {mask_objects}");
+        }
+    }
     let svg = export(&doc(2, &[], "outer"), &ExportOptions::default());
     assert_eq!(svg.matches("<use ").count(), 2, "{svg}");
     assert_eq!(svg.matches("<clipPath").count(), 9);
