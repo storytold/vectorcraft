@@ -1005,6 +1005,26 @@ fn fill_colors(d: &Document) -> Vec<Color> {
     fill_paints(d).iter().filter_map(Paint::color).collect()
 }
 
+/// The solid fill color `d` shows at `p`: that of the topmost object there, down through groups.
+fn color_at(d: &Document, p: Point) -> Option<Color> {
+    fn walk(n: &Node, p: Point, shown: &mut Option<Color>) {
+        if let NodeKind::Path { path, .. } = &n.kind
+            && kurbo::Shape::contains(&path.to_bezpath(), p)
+        {
+            let mut fills = n.appearance.items.iter().filter_map(|i| if let AppearanceItem::Fill(f) = i { f.paint.color() } else { None });
+            *shown = fills.next_back().or(*shown);
+        }
+        for c in n.children().into_iter().flatten() {
+            walk(c, p, shown);
+        }
+    }
+    let mut shown = None;
+    for l in &d.layers {
+        walk(l, p, &mut shown);
+    }
+    shown
+}
+
 /// Whether one of `colors` is CMYK `want`, to within rounding.
 fn has_cmyk(colors: &[Color], want: [f32; 4]) -> bool {
     colors.iter().any(|c| matches!(*c, Color::Cmyk { c, m, y, k } if [c, m, y, k].iter().zip(want).all(|(a, b)| (a - b).abs() < 2e-3)))
@@ -1337,11 +1357,13 @@ fn a_device_n_space_has_an_rgb_alternate_only_when_every_ink_has_one() {
     // Read back as bands: each ink's own color at its end, and halfway the light that half of one
     // ink and half of the other leave.
     let out = export(&d, &EpsOptions { compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
-    let colors = fill_colors(&import(&out.bytes).unwrap().document);
-    assert!(colors.iter().any(|c| is_rgb(*c, [0.2, 0.6, 0.9])) && colors.iter().any(|c| is_rgb(*c, [0.9, 0.3, 0.4])), "{colors:?}");
-    let half = [0.6 * 0.95, 0.8 * 0.65, 0.95 * 0.7];
-    let near = |c: &Color| matches!(*c, Color::Rgb { r, g, b } if [r, g, b].iter().zip(half).all(|(a, b)| (a - b).abs() < 1e-2));
-    assert!(colors.iter().any(near), "{colors:?}");
+    let bands = import(&out.bytes).unwrap().document;
+    // The rectangle runs from 20 to 180 across.
+    for (x, want) in [(20.5, [0.2, 0.6, 0.9]), (100.0, [0.6 * 0.95, 0.8 * 0.65, 0.95 * 0.7]), (179.5, [0.9, 0.3, 0.4])] {
+        let color = color_at(&bands, Point::new(x, 70.0));
+        let near = matches!(color, Some(Color::Rgb { r, g, b }) if [r, g, b].iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2));
+        assert!(near, "at {x}: {color:?}, not {want:?}");
+    }
 
     // With a process ink, or a spot ink defined in CMYK, the inks share a CMYK alternate.
     for (last, colorants) in [
@@ -1404,39 +1426,50 @@ fn a_gradient_between_two_spot_inks_defined_in_rgb_opens_with_its_colors_between
 }
 
 /// Level 2 writes a gradient between two spot inks in process colors, and Level 3 in a DeviceN
-/// space. Halfway both show what the document shows in RGB, the inks printed over each other, and
-/// the even mix of the inks' amounts in CMYK.
+/// space. All along it both show what the document shows in RGB, the inks printed over each other,
+/// and the even mix of the inks' amounts in CMYK.
 #[test]
 fn a_gradient_between_two_spot_inks_has_the_same_middle_at_both_levels() {
     let (navy, moss) = (Color::rgb(0.0, 0.0, 0.3), Color::rgb(0.0, 0.3, 0.0));
-    let channels = |c: &Color| match *c {
+    let channels = |c: Color| match c {
         Color::Rgb { r, g, b } => vec![r, g, b],
         Color::Cmyk { c, m, y, k } => vec![c, m, y, k],
         _ => vec![],
     };
-    let holds = |colors: &[Color], want: &[f32]| {
-        let near = |c: Vec<f32>| c.len() == want.len() && c.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-2);
-        colors.iter().any(|c| near(channels(c)))
-    };
-    for kind in [GradientKind::Linear, GradientKind::Radial, GradientKind::Conic] {
+    let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 2e-2);
+    // Points of the rectangle near the start, halfway and near the end, and between them.
+    let across = |xs: [f64; 5]| xs.map(|x| Point::new(x, 70.0));
+    let around = [0.01, 0.25, 0.5, 0.75, 0.99].map(|t: f64| Point::new(100.0, 70.0) + 30.0 * Vec2::from_angle(t * std::f64::consts::TAU));
+    for (kind, points) in [
+        (GradientKind::Linear, across([21.0, 60.0, 100.0, 140.0, 179.0])),
+        (GradientKind::Radial, across([101.0, 120.0, 140.0, 160.0, 179.0])),
+        (GradientKind::Conic, around),
+    ] {
         for level in [Level::Two, Level::Three] {
             let bands = |stops: Vec<GradientStop>| {
                 let mut d = spot_gradient_doc_of(Gradient::new(kind, stops));
                 d.swatches.extend([spot_swatch("Navy Ink", navy), spot_swatch("Moss Ink", moss)]);
                 let out = export(&d, &EpsOptions { level, compatible_gradients: true, ..opts(&d) }, None, None).unwrap();
                 assert_eq!(text(&out).contains("/DeviceN ["), level == Level::Three, "{kind:?} at {level:?}");
-                (fill_colors(&import(&out.bytes).unwrap().document), d)
+                (import(&out.bytes).unwrap().document, d)
             };
-            let (colors, d) = bands(vec![spot_stop(0.0, "Navy Ink", navy, 1.0), spot_stop(1.0, "Moss Ink", moss, 1.0)]);
+            let (read, d) = bands(vec![spot_stop(0.0, "Navy Ink", navy, 1.0), spot_stop(1.0, "Moss Ink", moss, 1.0)]);
             let Some(Paint::Gradient(g)) = fill_paints(&d).pop() else { panic!("the document has the gradient") };
-            let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap().sample(0.5).0;
-            assert!(is_rgb(shown, [0.25, 0.325, 0.325]), "the document's middle: {shown:?}");
-            assert!(holds(&colors, &channels(&shown)), "{kind:?} at {level:?}: {colors:?}");
-            assert!(!holds(&colors, &[0.0, 0.15, 0.15]), "{kind:?} at {level:?} mixes the display colors: {colors:?}");
-            assert!(holds(&colors, &[0.0, 0.0, 0.3]) && holds(&colors, &[0.0, 0.3, 0.0]), "{kind:?} at {level:?}, the ends: {colors:?}");
+            let shown = vectorcraft_doc::inks::shown_gradient(&d, &g.gradient).unwrap();
+            assert!(is_rgb(shown.sample(0.5).0, [0.25, 0.325, 0.325]), "the document's middle: {shown:?}");
+            let geom = g.resolve(Rect::new(20.0, 20.0, 180.0, 120.0));
+            let offsets = points.map(|p| geom.param_at(kind, p) as f32);
+            assert!(near(&offsets, &[0.01, 0.25, 0.5, 0.75, 0.99]), "{kind:?}: {offsets:?}");
+            let holds = |read: &Document, want: &dyn Fn(f32) -> Vec<f32>| {
+                for (p, t) in points.iter().zip(offsets) {
+                    let color = color_at(read, *p).map(channels).unwrap_or_default();
+                    assert!(near(&color, &want(t)), "{kind:?} at {level:?}, {t}: {color:?}, not {:?}", want(t));
+                }
+            };
+            holds(&read, &|t| channels(shown.sample(t).0));
 
-            let (colors, _) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
-            assert!(holds(&colors, &[0.5, 0.1, 0.9, 0.05]), "{kind:?} at {level:?} in CMYK: {colors:?}");
+            let (read, _) = bands(vec![spot_stop(0.0, "Gold Ink", GOLD, 1.0), spot_stop(1.0, "Leaf Ink", LEAF, 1.0)]);
+            holds(&read, &|t| channels(GOLD).iter().zip(channels(LEAF)).map(|(a, b)| a + (b - a) * t).collect());
         }
     }
 }

@@ -185,6 +185,8 @@ enum Undo {
     Items(Shared<Obj>, Vec<Obj>),
     /// The bytes of a run of a string.
     Bytes(Shared<u8>, Vec<u8>),
+    /// How many entries a dictionary had room for before it grew (`maxlength` tells).
+    Room(DictRef, usize),
 }
 
 /// Make the entry `k` of `d` what it was: `old`, or none.
@@ -542,6 +544,7 @@ impl<'a> Interp<'a> {
                 // The run the values came from, so they fit.
                 Undo::Items(run, old) => _ = run.write(0, &old),
                 Undo::Bytes(run, old) => _ = run.write(0, &old),
+                Undo::Room(d, room) => d.borrow_mut().shrink_to(room),
             }
         }
         spare.ops = self.ops_left();
@@ -549,6 +552,27 @@ impl<'a> Interp<'a> {
         (self.ops, self.max_ops, self.allocated) = (ops, max_ops, allocated);
         (self.depth, self.seed, self.fault) = (depth, seed, fault);
         r.ok()
+    }
+
+    /// For what does more than work out values, such as reading a file: an error while
+    /// [`Self::on_spare`] runs.
+    pub(super) fn not_for_values(&self) -> Res {
+        if self.undo.is_some() { Err(NOT_FOR_VALUES) } else { Ok(()) }
+    }
+
+    /// Charge for the `n` values an operator is about to copy into storage of its own, while
+    /// [`Self::on_spare`] works out values: the time and the memory they take.
+    fn charge_copy<T>(&mut self, n: usize) -> Res {
+        if self.undo.is_none() {
+            return Ok(());
+        }
+        self.spend_bytes(n)?;
+        self.alloc(n.saturating_mul(std::mem::size_of::<T>()))
+    }
+
+    /// [`Self::charge_copy`] for a key a dictionary keeps: a string's is a copy of its text.
+    fn charge_key(&mut self, k: &Key) -> Res {
+        self.charge_copy::<u8>(if let Key::Name(n) = k { n.len() } else { 0 })
     }
 
     /// Write `vals` into an array or string from `at` ([`Shared::write`]). While
@@ -600,7 +624,10 @@ impl<'a> Interp<'a> {
         match v {
             Obj::Array { items, exec: true } => self.run_proc(&items),
             Obj::File { stream, exec: true } => self.run_file(&stream),
-            Obj::ExecStr(s) => self.run_program(&s.to_vec()),
+            Obj::ExecStr(s) => {
+                self.charge_copy::<u8>(s.len())?;
+                self.run_program(&s.to_vec())
+            }
             // Through the depth guard: `stopped` and the like call back into here.
             Obj::Op(op) => {
                 self.enter()?;
@@ -641,9 +668,7 @@ impl<'a> Interp<'a> {
     /// so data the program reads from there (an inline image's samples) comes from `f`, after the
     /// object that reads it. The program's own file is being run already.
     fn run_file(&mut self, f: &Rc<RefCell<Stream>>) -> Res {
-        if self.undo.is_some() {
-            return Err(NOT_FOR_VALUES);
-        }
+        self.not_for_values()?;
         if matches!(&*f.borrow(), Stream::Current) {
             return Ok(());
         }
@@ -911,8 +936,8 @@ impl<'a> Interp<'a> {
 
     fn op_inner(&mut self, op: Op) -> Res {
         use Op::*;
-        if self.undo.is_some() && !op.computes() {
-            return Err(NOT_FOR_VALUES);
+        if !op.computes() {
+            self.not_for_values()?;
         }
         match op {
             Pop => {
@@ -951,14 +976,18 @@ impl<'a> Interp<'a> {
             Mark | MarkBracket | DictBegin => self.push(Obj::Mark)?,
             CloseArray => {
                 let items = self.pop_to_mark()?;
+                self.charge_copy::<Obj>(items.len())?;
                 self.push(Obj::array(items))?;
             }
             DictEnd => {
                 let items = self.pop_to_mark()?;
+                self.charge_copy::<(Key, Obj)>(items.len() / 2)?;
                 let mut d = Dict::new();
                 for pair in items.chunks(2) {
                     let [k, v] = pair else { return ps_err("rangecheck", ">>") };
-                    d.insert(k.key().ok_or(PsError::Ps("typecheck", ">>".into()))?, v.clone());
+                    let k = k.key().ok_or(PsError::Ps("typecheck", ">>".into()))?;
+                    self.charge_key(&k)?;
+                    d.insert(k, v.clone());
                 }
                 self.push(Obj::dict(d))?;
             }
@@ -1180,6 +1209,7 @@ impl<'a> Interp<'a> {
             PackedArray => {
                 let n = self.pop_count()?;
                 let at = self.stack.len().checked_sub(n).ok_or(PsError::Ps("stackunderflow", String::new()))?;
+                self.charge_copy::<Obj>(n)?;
                 let items = self.stack.split_off(at);
                 self.push(Obj::array(items))?;
             }
@@ -1262,6 +1292,7 @@ impl<'a> Interp<'a> {
             }
             Aload => {
                 let items = self.pop_array()?;
+                self.spend_bytes(items.len())?;
                 for o in items.to_vec() {
                     self.push(o)?;
                 }
@@ -1498,7 +1529,9 @@ impl<'a> Interp<'a> {
                 self.push_interval(Obj::Str(s), 0, from.len())?;
             }
             Obj::Dict(d) => {
-                let from = self.pop_dict()?.borrow().clone();
+                let from = self.pop_dict()?;
+                self.charge_copy::<(Key, Obj)>(from.borrow().capacity())?;
+                let from = from.borrow().clone();
                 for (k, v) in from {
                     self.insert(&d, k, Some(v))?;
                 }
@@ -1535,6 +1568,7 @@ impl<'a> Interp<'a> {
                 }
             }
             Obj::Str(s) | Obj::ExecStr(s) => {
+                self.charge_copy::<u8>(s.len())?;
                 for b in s.to_vec() {
                     self.push(Obj::Int(i64::from(b)))?;
                     if !self.body(&p)? {
@@ -1543,6 +1577,8 @@ impl<'a> Interp<'a> {
                 }
             }
             Obj::Dict(d) => {
+                // Its whole table is read, emptied or not.
+                self.charge_copy::<(Key, Obj)>(d.borrow().capacity())?;
                 let pairs: Vec<(Key, Obj)> = d.borrow().iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 for (k, v) in pairs {
                     self.push(k.obj())?;
@@ -1611,17 +1647,26 @@ impl<'a> Interp<'a> {
                 return Err(PsError::Limit("a dictionary grew too large"));
             }
         }
+        self.charge_key(&k)?;
+        // A full dictionary moves its entries to a table twice as large, and back when undone.
+        let full = Some(d.borrow().capacity()).filter(|room| v.is_some() && d.borrow().len() == *room);
+        self.charge_copy::<(Key, Obj)>(full.unwrap_or(0).saturating_mul(2))?;
         if self.undo.is_some() || !self.saves.is_empty() {
             self.alloc(2 * std::mem::size_of::<Obj>())?;
         }
-        let old = {
+        let (old, room, grew) = {
             let mut dm = d.borrow_mut();
-            match v {
+            let room = dm.capacity();
+            let old = match v {
                 Some(v) => dm.insert(k.clone(), v),
                 None => dm.remove(&k),
-            }
+            };
+            (old, room, dm.capacity() > room)
         };
         if let Some(undo) = &mut self.undo {
+            if grew {
+                undo.push(Undo::Room(d.clone(), room));
+            }
             undo.push(Undo::Entry(d.clone(), k, old));
         } else if !self.saves.is_empty() {
             self.journal.push((d.clone(), k, old));

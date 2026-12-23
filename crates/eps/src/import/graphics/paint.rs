@@ -303,6 +303,9 @@ impl Interp<'_> {
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
+        // Its arrays are read whole too (`Extend` by [`shading_extent`]).
+        let read = |k: &&str| get(k).and_then(|o| o.items().map(Shared::len)).unwrap_or(0);
+        self.spend_bytes(["Coords", "Domain", "Extend"].iter().map(read).sum())?;
         let coords = nums(get("Coords"));
         let domain = nums(get("Domain"));
         let (d0, d1) = (domain.first().copied().unwrap_or(0.0), domain.get(1).copied().unwrap_or(1.0));
@@ -356,11 +359,15 @@ impl Interp<'_> {
                 let steps = least.max(((t - from) * SHADING_SAMPLES as f64).ceil() as usize);
                 let share = |i: usize| i as f64 / steps as f64;
                 let at = |i: usize| from + (t - from) * share(i);
-                // These are extra evaluations, so nothing the tint transform does in them is kept.
+                // These are extra evaluations, so nothing the tint transform does in one is kept, for
+                // the next one either.
                 let mut spare = self.out.curve_budget;
-                let between = self.on_spare(&mut spare, |it| {
-                    (1..steps).map(|i| Ok(stop(it.function_paint(&f, &space, d0 + (d1 - d0) * at(i))?, offset_of(at(i))))).collect::<Res<Vec<_>>>()
-                });
+                let between: Option<Vec<_>> = (1..steps)
+                    .map(|i| {
+                        let paint = self.on_spare(&mut spare, |it| it.function_paint(&f, &space, d0 + (d1 - d0) * at(i)))?;
+                        Some(stop(paint, offset_of(at(i))))
+                    })
+                    .collect();
                 self.out.curve_budget = spare;
                 match between {
                     Some(between) => {
@@ -433,6 +440,9 @@ impl Interp<'_> {
             _ => return ps_err("typecheck", "Function"),
         };
         let get = |k: &str| d.borrow().get(&Key::name(k)).cloned();
+        // Each evaluation reads the function's arrays, whatever their length.
+        let read = |k: &&str| get(k).and_then(|o| o.items().map(Shared::len)).unwrap_or(0);
+        self.spend_bytes(["Domain", "Range", "Size", "Encode", "Decode", "C0", "C1", "Bounds"].iter().map(read).sum())?;
         let nums = |o: Option<Obj>| -> Vec<f64> {
             o.and_then(|o| o.items().map(|i| i.borrow().iter().filter_map(Obj::as_num).collect())).unwrap_or_default()
         };
