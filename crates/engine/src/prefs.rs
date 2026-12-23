@@ -189,6 +189,11 @@ pub struct Prefs {
     /// step they go to, so Transform Again repeats the transformation the history now ends on.
     /// Off (the default), Undo and Redo leave it as the last transformation made.
     pub transform_again_follows_history: bool,
+    /// General › Expand as Wireframes Traces Strokes as Single Lines: on, a stroked shape gives its
+    /// own path with Rotate and the solid inside its path with Extrude & Bevel and Inflate, with the
+    /// exceptions of [`vectorcraft_render::effects::WireStrokes::SingleLines`]. Off (the
+    /// default), it gives the edges of the band each stroke is outlined to. Revolve does not use it.
+    pub wireframes_trace_strokes_as_lines: bool,
     pub zoom_with_mouse_wheel: bool,
     /// While Zoom with Mouse Wheel is off, Cmd/Ctrl-wheel scrolls sideways instead of zooming.
     pub ctrl_wheel_scrolls_sideways: bool,
@@ -279,6 +284,10 @@ pub struct Prefs {
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
+    /// Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion: on, a Direct
+    /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
+    /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
+    pub cmd_drag_scales_handles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -380,6 +389,8 @@ pub struct Prefs {
     pub rotation_angle_ticks: bool,
     pub rotation_level_guides: bool,
     pub snap_to_last_location: bool,
+    /// A selection dragged from inside its art lands its nearest anchor or edge on other paths.
+    pub snap_moved_nearest: bool,
     pub snap_active_artboard_only: bool,
     pub snap_isolated_group_only: bool,
     /// With Snap to Grid enabled, a plain arrow key moves artwork to the next gridline.
@@ -460,6 +471,9 @@ pub struct Prefs {
     /// User Interface › Tool Icons: "classic" (the default), the pictures the tools had in 0.24,
     /// or "current", this version's pictures, which the toolbar, its flyouts, tool cards and the command palette show.
     pub ui_tool_icons: String,
+    /// User Interface › Tool Icon Size: "regular" (the default), "large" or "extraLarge". The tool buttons of every
+    /// toolbar and their icons grow together, without UI Scaling.
+    pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
     /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
@@ -1000,6 +1014,7 @@ impl Default for Prefs {
             scale_symbol_art_strokes: false,
             trim_inner_stroke_lobes: false,
             transform_again_follows_history: false,
+            wireframes_trace_strokes_as_lines: false,
             zoom_with_mouse_wheel: false,
             ctrl_wheel_scrolls_sideways: true,
             alt_selects_menu_bar: false,
@@ -1031,6 +1046,7 @@ impl Default for Prefs {
             zoom_to_selection: true,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
+            cmd_drag_scales_handles: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -1094,6 +1110,7 @@ impl Default for Prefs {
             rotation_angle_ticks: false,
             rotation_level_guides: false,
             snap_to_last_location: false,
+            snap_moved_nearest: true,
             snap_active_artboard_only: false,
             snap_isolated_group_only: false,
             snap_keyboard_nudges_to_grid: false,
@@ -1133,6 +1150,7 @@ impl Default for Prefs {
             tool_strips_in_row: false,
             add_tool_submenus: false,
             ui_tool_icons: s("classic"),
+            tool_icon_size: s("regular"),
             open_documents_as_tabs: true,
             large_tabs: false,
             regular_width_tab_titles: false,
