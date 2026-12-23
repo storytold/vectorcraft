@@ -3329,19 +3329,32 @@ fn opaque_stacks_no_art_style_holds_are_their_drawn_look() {
 }
 
 /// A stack with a gradient fill whose effects leave no outline has no art style, as its drawn look
-/// has no gradient to place: nothing of it is written, with the warning.
+/// has no gradient to place: nothing of it is written, with the warning. A gradient placed at a
+/// position of its own still has a length there, so the empty outline alone refuses its style; one
+/// fitted to the object has none.
 #[test]
 fn a_graded_stack_with_nothing_drawn_has_no_art_style() {
-    let mut doc = Document::new(200.0, 100.0);
-    let items =
-        vec![AppearanceItem::Fill(FillLayer::new(gradient_paint(sunset(), None, None))), clear_fill(solid(Color::WHITE), 1.0, BlendMode::Normal)];
-    let mut n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), items);
-    n.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": -20.0})), drop_shadow()];
-    put(&mut doc, n);
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(out.warnings.iter().any(|w| w == writer::EFFECTS), "{:?}", out.warnings);
-    let p = shown(&out.program);
-    assert!(!p.contains("1 (Anon") && !p.contains("%AI9_BeginArtStyles"), "{p}");
+    use vectorcraft_color::gradient::GradientGeom;
+    let own = GradientGeom { start: (10.0, 25.0).into(), end: (50.0, 25.0).into(), aspect: 1.0, focal: None };
+    // The program and warnings of the stack inset by `inset` points.
+    let export = |geom: Option<GradientGeom>, inset: f64| {
+        let mut doc = Document::new(200.0, 100.0);
+        let graded = AppearanceItem::Fill(FillLayer::new(gradient_paint(sunset(), geom, None)));
+        let items = vec![graded, clear_fill(solid(Color::WHITE), 1.0, BlendMode::Normal)];
+        let mut n = painted(&mut doc, shapes::rectangle(Rect::new(10.0, 10.0, 50.0, 40.0)), items);
+        n.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": -inset})), drop_shadow()];
+        put(&mut doc, n);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        (shown(&out.program), out.warnings)
+    };
+    for (what, geom) in [("a gradient at its own position", Some(own)), ("a fitted gradient", None)] {
+        // An inset that leaves an outline: the same stack has its style.
+        let (p, warnings) = export(geom, 5.0);
+        assert!(p.contains("\n1 (Anon 1) XW\n"), "{what}: {warnings:?}");
+        let (p, warnings) = export(geom, 20.0);
+        assert!(warnings.iter().any(|w| w == writer::EFFECTS), "{what}: {warnings:?}");
+        assert!(!p.contains("1 (Anon") && !p.contains("%AI9_BeginArtStyles"), "{what}: {p}");
+    }
 }
 
 /// Writing a stack reads its outline once, however many of its strokes have a width profile that
