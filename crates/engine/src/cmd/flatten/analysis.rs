@@ -148,6 +148,9 @@ pub(super) struct Scratch {
     pub(super) outline_error: Option<EngineError>,
     /// A live object, or the art in a placed file's opacity mask, that can show in the output could not be expanded.
     pub(super) live_refused: bool,
+    /// A symbol instance whose art is past the object limit was left as it is. What its symbol draws
+    /// wasn't looked at.
+    pub(super) symbols_refused: bool,
     /// What counts as transparency in the tiles of a placed document's patterns.
     pub(super) o: FlattenOptions,
     alpha: ImageAlpha,
@@ -227,6 +230,7 @@ impl Scratch {
             brushes: vectorcraft_brush::library(&doc),
             outline_error: None,
             live_refused: false,
+            symbols_refused: false,
             doc,
             o,
             alpha: ImageAlpha::default(),
@@ -270,6 +274,7 @@ impl Scratch {
     pub(super) fn prepare_patterns(&mut self) {
         let outline_error = self.outline_error.take();
         let live_refused = std::mem::take(&mut self.live_refused);
+        let symbols_refused = std::mem::take(&mut self.symbols_refused);
         let clip_refused = std::mem::take(&mut self.clip_refused);
         let mut i = 0;
         while i < self.doc.patterns.len() {
@@ -279,6 +284,7 @@ impl Scratch {
         }
         self.outline_error = outline_error;
         self.live_refused = live_refused;
+        self.symbols_refused = symbols_refused;
         self.clip_refused = clip_refused;
     }
 
@@ -585,6 +591,7 @@ impl Scratch {
             NodeKind::Text(_) => outlined_text_as_drawn(&self.doc, n),
             NodeKind::SymbolInstance { .. } => {
                 if self.symbol_nodes_left == 0 {
+                    self.symbols_refused = true;
                     return n.clone();
                 }
                 // The canvas draws the instance in the placed file's coordinates, then places it: the
@@ -619,6 +626,7 @@ impl Scratch {
                     let count = art.count_with_masks() as u64;
                     let fits = count <= self.symbol_nodes_left;
                     self.symbol_nodes_left = self.symbol_nodes_left.saturating_sub(count);
+                    self.symbols_refused |= !fits;
                     fits
                 });
                 if self.in_placed
@@ -2747,6 +2755,39 @@ mod tests {
                     assert_eq!(error.as_deref(), counts.then_some(TOO_MANY_MASK_OBJECTS), "{what}, limit {limit}");
                 }
             }
+        }
+    }
+
+    /// A symbol instance in a placed file has a see-through square in its art. Output that looks for
+    /// transparency finds it where the art fits the object limit, and counts art past the limit, which
+    /// is not looked into, as see-through.
+    #[test]
+    fn symbol_art_past_the_object_limit_counts_as_transparency() {
+        use crate::tests_links::{Folder, place, session, write};
+        use vectorcraft_doc::Symbol;
+
+        let dir = Folder::new("flatten-placed-symbol-limit");
+        for (opacity, limit, want) in [(0.5, None, true), (0.5, Some(3), true), (0.5, Some(0), true), (1.0, None, false)] {
+            let what = format!("opacity {opacity}, limit {limit:?}");
+            let mut source = Document::new(100.0, 100.0);
+            let squares = (0..10).map(|_| Arc::new(Node { opacity, ..black_square(&mut source, Rect::new(0.0, 0.0, 10.0, 10.0)) })).collect();
+            let many = Node::group(source.alloc_id(), squares);
+            source.symbols.push(Symbol { name: "Many".into(), art: Arc::new(many), dynamic: false });
+            let art = instance(&mut source, "Many");
+            source.insert(Some(source.layers[0].id), 0, art).unwrap();
+            let path = dir.file(&format!("source-{opacity}-{limit:?}.vectorcraft"));
+            write(&path, &vectorcraft_format::save_file(&source));
+
+            let mut s = session();
+            place(&mut s, &path);
+            let d = s.doc().unwrap().doc.with_placed_art().into_owned();
+            let mut sc = Scratch::new(d.clone(), Default::default());
+            if let Some(limit) = limit {
+                sc.symbol_nodes_left = limit;
+            }
+            assert_eq!(super::super::apply::layers_show_transparency(&mut sc, &d.layers), want, "{what}");
+            assert_eq!(sc.symbols_refused, limit.is_some(), "{what}");
+            assert!(!sc.live_refused && sc.outline_error.is_none(), "{what}");
         }
     }
 
