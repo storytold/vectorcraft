@@ -245,9 +245,14 @@ impl FontDb {
     /// catalog does not hold, such as a font added from bytes, is listed. Hidden families still
     /// resolve by name, for documents and fallbacks that name them. The composite fonts
     /// ([`FontDb::composite_font_names`]) come first, and an installed family of the same name (in
-    /// any case) is not listed again: the name means the composite font. Cheap to call every frame.
+    /// any case) is not listed again: the name means the composite font. While a guard of this
+    /// thread lends composite fonts ([`FontDb::lend_composite_fonts`]), those are listed and not the
+    /// database's, and the list is built at each call. Otherwise it is cheap to call every frame.
     pub fn menu_family_list(&self) -> Arc<[String]> {
         let all = self.family_list();
+        if self.lends() {
+            return self.menu_families_of(&all);
+        }
         let mut cache = self.menu_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((from, list)) = cache.as_ref()
             && Arc::ptr_eq(from, &all)
@@ -256,13 +261,18 @@ impl FontDb {
         }
         // A rescan that changes which families the catalog lists also gives `all` a new list, so the
         // cache is rebuilt then.
+        let list = self.menu_families_of(&all);
+        *cache = Some((all, list.clone()));
+        list
+    }
+
+    /// [`FontDb::menu_family_list`] built from `all`, the families [`FontDb::family_list`] gives.
+    fn menu_families_of(&self, all: &[String]) -> Arc<[String]> {
         let key = |f: &str| f.to_ascii_lowercase();
         let cataloged: std::collections::HashSet<String> = self.catalog().families().iter().map(|f| key(f)).collect();
         let listed: std::collections::HashSet<String> = self.catalog().listed_families().iter().map(|f| key(f)).collect();
         let shown = |f: &&String| !f.starts_with('.') && (listed.contains(&key(f)) || !cataloged.contains(&key(f)));
-        let list = composites_first(self.composite_font_names(), all.iter().filter(shown).cloned());
-        *cache = Some((all, list.clone()));
-        list
+        composites_first(self.composite_names_in_use(), all.iter().filter(shown).cloned())
     }
 
     /// Whether the installed fonts are cataloged, so lookups by family name no longer wait for
@@ -289,7 +299,7 @@ impl FontDb {
         let mut v: Vec<String> = self.read_faces().iter().map(|f| f.family.clone()).filter(|f| !f.starts_with('.')).collect();
         v.sort_by_key(|a| a.to_lowercase());
         v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        composites_first(self.composite_font_names(), v.into_iter())
+        composites_first(self.composite_names_in_use(), v.into_iter())
     }
 
     /// How a font menu labels `family`: the English name when `english` is on (Preferences › Type ›
