@@ -644,7 +644,7 @@ fn carried_art_inside_a_turned_blend_key_moves_by_the_offset_on_the_canvas() {
     let id = NodeId(bar.as_u64().unwrap());
     let st = app.session.active().unwrap();
     let grab = Point::new(250.0, 270.0);
-    let art = CarriedArt { document: st.uid, ids: vec![id], grab, revision: st.revision, before: st.doc.clone() };
+    let art = CarriedArt { document: st.uid, ids: vec![id], grab, revision: st.revision, before: st.doc.clone(), keeps_copy: false };
     let n = undo_len(&app);
     drop_at(&mut app, Payload::Art(art), Point::new(250.0, 290.0), DropOperation::Move).unwrap();
     let drawn = vectorcraft_doc::hit::drawn_object(&app.session.active().unwrap().doc, id).unwrap().geometric_bounds().unwrap();
@@ -661,7 +661,8 @@ fn carried_art_dropped_in_another_document_is_copied_and_the_source_stays() {
     app.run("file.new", json!({"width": 400, "height": 300, "name": "Source"})).unwrap();
     let id = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap());
     let st = app.session.active().unwrap();
-    let art = CarriedArt { document: st.uid, ids: vec![id], grab: Point::new(100.0, 100.0), revision: st.revision, before: st.doc.clone() };
+    let grab = Point::new(100.0, 100.0);
+    let art = CarriedArt { document: st.uid, ids: vec![id], grab, revision: st.revision, before: st.doc.clone(), keeps_copy: false };
     let source = st.doc.clone();
     app.run("file.new", json!({"width": 400, "height": 300, "name": "Target"})).unwrap();
     let ctx = crate::testing::ui_context();

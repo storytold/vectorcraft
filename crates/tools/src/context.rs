@@ -408,6 +408,10 @@ pub struct ToolContext<'a> {
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
     /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display → Alt-Drag Keeps the Copy When Alt Is Released First (off by
+    /// default): on, a drag that has shown a copy goes on copying once Alt is let go
+    /// ([`Self::drag_copies`]).
+    pub alt_drag_keeps_copy: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,
@@ -504,6 +508,12 @@ impl<'a> ToolContext<'a> {
 }
 
 impl ToolContext<'_> {
+    /// Whether a drag that copies while Alt is down copies now: `alt`, whether Alt is down;
+    /// `copied`, whether the drag's last preview showed a copy, which
+    /// [`Self::alt_drag_keeps_copy`] keeps until the drag ends.
+    pub fn drag_copies(&self, alt: bool, copied: bool) -> bool {
+        alt || (copied && self.alt_drag_keeps_copy)
+    }
     /// How the bounding box measures the selection: [`Self::preview_bounds`] and
     /// [`Self::glyph_bounds`].
     pub fn bounds_measure(&self) -> vectorcraft_effects::preview::Measure {

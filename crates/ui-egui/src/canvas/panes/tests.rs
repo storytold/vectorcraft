@@ -609,6 +609,38 @@ fn a_pane_drop_lands_where_the_button_went_up_and_copies_when_alt_was_held_then(
     assert_eq!(objects(&app, 0), 2, "the square was copied, not moved");
 }
 
+/// A drag that showed a copy on its own canvas and has Alt let go on the way into another view of the document drops a
+/// copy there with Alt-Drag Keeps the Copy When Alt Is Released First on, and moves the art with it off. The cursor
+/// over the other view shows which.
+#[test]
+fn a_copy_carried_into_another_view_is_kept_with_the_preference_on() {
+    for keeps in [false, true] {
+        let (mut app, ctx) = tiled_pair();
+        app.run("prefs.set", json!({"key": "altDragKeepsCopy", "value": keeps})).unwrap();
+        app.run("window.newWindow", json!({})).unwrap();
+        app.run("window.arrange.tile", json!({})).unwrap();
+        app_frame(&mut app, &ctx, vec![]);
+        app_frame(&mut app, &ctx, vec![]);
+        let current = crate::doc_windows::current(&app).unwrap();
+        let other = app.canvas.panes.last.iter().map(|(w, _)| *w).find(|w| w.0 == 0 && *w != current).unwrap();
+        let undo = app.session.documents()[0].history.undo.len();
+        grab(&mut app, &ctx, Point::new(100.0, 100.0));
+        let near = app.canvas_view().unwrap().to_screen(Point::new(130.0, 110.0));
+        app_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::ALT), egui::Event::PointerMoved(near)]);
+        assert_eq!(objects(&app, 0), 2, "keeps: {keeps}: the copy shows on the canvas");
+        let (drop, _) = in_pane(&app, &ctx, other, Point::new(250.0, 200.0));
+        let cursor = app_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), egui::Event::PointerMoved(drop)]);
+        assert_eq!(cursor, if keeps { egui::CursorIcon::Copy } else { egui::CursorIcon::Move }, "keeps: {keeps}");
+        app_frame(&mut app, &ctx, vec![button(drop, false)]);
+        app_frame(&mut app, &ctx, vec![]);
+        assert_eq!(crate::doc_windows::current(&app), Some(other), "keeps: {keeps}");
+        assert_eq!(objects(&app, 0), if keeps { 2 } else { 1 }, "keeps: {keeps}");
+        let placed = selected_bounds(&app);
+        assert!((placed.center().x - 250.0).abs() < 0.01 && (placed.center().y - 200.0).abs() < 0.01, "keeps: {keeps}: {placed:?}");
+        assert_eq!(app.session.documents()[0].history.undo.len(), undo + 1, "keeps: {keeps}: one undo step");
+    }
+}
+
 #[test]
 fn art_carried_through_a_tab_drops_into_a_third_documents_pane() {
     let (mut app, ctx) = tiled_pair();

@@ -45,6 +45,16 @@ pub(crate) struct CarriedArt {
     pub(crate) revision: u64,
     /// The source's document before the move began.
     pub(crate) before: Arc<vectorcraft_doc::Document>,
+    /// The move showed a copy when it left the canvas and the preference Alt-Drag Keeps the Copy When Alt Is Released
+    /// First is on: a drop on another view of the source copies whether or not Alt is down.
+    pub(crate) keeps_copy: bool,
+}
+
+impl CarriedArt {
+    /// Whether a drop on another view of the source, where the held modifiers pick `op`, copies the art.
+    fn copies(&self, op: DropOperation) -> bool {
+        self.keeps_copy || op == DropOperation::Copy
+    }
 }
 
 /// What a drop carries to `apply_drop`.
@@ -172,8 +182,9 @@ impl Component for CanvasDrops<'_> {
         if self.kind == BodyKind::Pane
             && let (Some(op), Some((carried, _))) = (art.seen.get(), cx.dragging::<CarriedArt>())
         {
-            // Into another view of its document the art moves, unless Alt copies it; another document takes a copy.
-            let icon = if carried.document == self.document && op != DropOperation::Copy { CursorIcon::Move } else { CursorIcon::Copy };
+            // Into another view of its document the art moves, unless it is copied ([`CarriedArt::copies`]); another
+            // document takes a copy.
+            let icon = if carried.document == self.document && !carried.copies(op) { CursorIcon::Move } else { CursorIcon::Copy };
             cx.cursor(icon, CursorPriority::Drag);
         }
         if self.kind == BodyKind::Live {
@@ -327,11 +338,12 @@ pub(crate) fn carried(app: &VectorcraftApp, cx: &ToolContext<'_>, pointer: &Tool
     }
     // The art the drag started with: an Alt-copy's copies, selected while it previews, are not carried.
     let grab = app.canvas.grab?;
-    Some(CarriedArt { document: st.uid, ids: it.selection.objects.clone(), grab, revision: st.revision, before: it.doc.clone() })
+    let keeps_copy = app.session.prefs.alt_drag_keeps_copy && it.preview.as_ref().is_some_and(|(_, params)| params["copy"] == json!(true));
+    Some(CarriedArt { document: st.uid, ids: it.selection.objects.clone(), grab, revision: st.revision, before: it.doc.clone(), keeps_copy })
 }
 
 /// Runs the effect of `drop`, at the point it landed. Art of the canvas's own document resumes its move instead (a
-/// drop in the source document moves, Alt copies); art of another document is copied and the source stays.
+/// drop in the source document moves, or copies as [`CarriedArt::copies`] says); art of another document is copied and the source stays.
 // PLAN: cv.S11 gives `apply_drop(app, drop, op)`; the operation is `drop.op`, the one `accept` received.
 pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(), String> {
     let (at, zoom) = (drop.at, drop.zoom);
@@ -341,7 +353,7 @@ pub(crate) fn apply_drop(app: &mut VectorcraftApp, drop: &Dropped) -> Result<(),
         Payload::Art(art) => {
             if app.session.active().is_some_and(|d| d.uid == art.document) {
                 let (dx, dy) = (at.x - art.grab.x, at.y - art.grab.y);
-                let mut params = json!({"ids": art.ids, "dx": dx, "dy": dy, "copy": drop.op == DropOperation::Copy});
+                let mut params = json!({"ids": art.ids, "dx": dx, "dy": dy, "copy": art.copies(drop.op)});
                 if let Some(st) = app.session.active() {
                     params = objects_on_canvas(&st.doc, art.ids.iter().copied(), params);
                 }

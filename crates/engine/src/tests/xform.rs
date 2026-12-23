@@ -603,6 +603,109 @@ fn releasing_alt_during_a_drag_moves_the_objects_themselves() {
     assert_eq!(s.doc().unwrap().history.undo.last().map(|e| e.label.as_str()), Some("Move"));
 }
 
+/// Sets Preferences › Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released
+/// First.
+fn keep_copy(s: &mut Session, on: bool) {
+    s.execute("prefs.set", &json!({"key": "altDragKeepsCopy", "value": on})).unwrap();
+}
+
+/// With `altDragKeepsCopy` on, a drag of whole objects that has shown a copy goes on copying once
+/// Alt is let go: the original stays, one copy is added at the end of the drag, and Undo takes it
+/// back in one step named Copy. That holds where Alt was down at the press and where it was down
+/// only partway through, for each selection tool. With the preference off (the default), Alt at
+/// the release decides, and the object itself moves.
+#[test]
+fn with_the_preference_on_an_alt_drag_stays_a_copy_once_alt_is_released() {
+    assert!(!session().prefs.alt_drag_keeps_copy, "off by default");
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        for (on, press_alt) in [(true, true), (true, false), (false, true)] {
+            let what = format!("{tool}, on: {on}, Alt at the press: {press_alt}");
+            let (mut s, [a, b, c]) = three_squares();
+            keep_copy(&mut s, on);
+            let (before, from, undo) = (s.doc().unwrap().doc.clone(), bounds(&s, b), undo_len(&s));
+            s.select_tool(tool, ViewInfo::default()).unwrap();
+            drag_at(&mut s, PointerKind::Down, (220.0, 120.0), press_alt);
+            for (y, alt) in [(140.0, press_alt), (170.0, true), (200.0, false)] {
+                drag_at(&mut s, PointerKind::Drag, (220.0, y), alt);
+            }
+            assert_eq!(previewed(&s).1["copy"], json!(on), "{what}");
+            drag_at(&mut s, PointerKind::Up, (220.0, 200.0), false);
+            let moved = s.doc().unwrap().selection.objects.clone();
+            assert_eq!(moved.len(), 1, "{what}");
+            assert!(close(bounds(&s, moved[0]), from + Vec2::new(0.0, 80.0)), "{what}: {:?}", bounds(&s, moved[0]));
+            if on {
+                assert_ne!(moved[0], b, "{what}: the copy is selected");
+                assert_eq!(layer_kids(&s, 0), vec![a, b, moved[0], c], "{what}: one copy");
+                assert!(close(bounds(&s, b), from), "{what}: the original stays");
+            } else {
+                assert_eq!(layer_kids(&s, 0), vec![a, b, c], "{what}: no copy");
+            }
+            assert_eq!(undo_len(&s), undo + 1, "{what}: one undo step");
+            let label = s.doc().unwrap().history.undo.last().map(|e| e.label.clone());
+            assert_eq!(label.as_deref(), Some(if on { "Copy" } else { "Move" }), "{what}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(*s.doc().unwrap().doc == *before, "{what}: Undo gives back the document");
+        }
+    }
+}
+
+/// With `altDragKeepsCopy` on, Escape pressed after Alt is let go cancels the copy and leaves
+/// nothing behind, and the next drag, without Alt, moves the object itself.
+#[test]
+fn a_kept_copy_is_canceled_by_escape_and_does_not_reach_the_next_drag() {
+    let v = ViewInfo::default();
+    for tool in ["selection", "directSelection", "groupSelection"] {
+        let (mut s, ids) = three_squares();
+        keep_copy(&mut s, true);
+        let (before, undo) = (s.doc().unwrap().doc.clone(), undo_len(&s));
+        s.select_tool(tool, v).unwrap();
+        drag_at(&mut s, PointerKind::Down, (220.0, 120.0), true);
+        drag_at(&mut s, PointerKind::Drag, (220.0, 150.0), true);
+        drag_at(&mut s, PointerKind::Drag, (220.0, 180.0), false);
+        assert_eq!(layer_kids(&s, 0).len(), 4, "{tool}: the copy shows");
+        s.tool_key(ToolKey::Escape, Mods::default(), v).unwrap();
+        drag_at(&mut s, PointerKind::Up, (220.0, 180.0), false);
+        assert!(*s.doc().unwrap().doc == *before, "{tool}: Escape leaves nothing");
+        assert_eq!(undo_len(&s), undo, "{tool}: no undo step");
+        drag_at(&mut s, PointerKind::Down, (220.0, 120.0), false);
+        drag_at(&mut s, PointerKind::Drag, (220.0, 200.0), false);
+        drag_at(&mut s, PointerKind::Up, (220.0, 200.0), false);
+        assert_eq!(layer_kids(&s, 0), ids, "{tool}: a move without Alt copies nothing");
+        assert!(close(bounds(&s, ids[1]), Rect::new(200.0, 180.0, 240.0, 220.0)), "{tool}: {:?}", bounds(&s, ids[1]));
+    }
+}
+
+/// With `altDragKeepsCopy` on, turning the bounding box with the Selection tool keeps its copy
+/// whether Alt is let go during the drag or only as the mouse button comes up; the next turn
+/// without Alt turns the object itself.
+#[test]
+fn with_the_preference_on_a_turn_of_the_bounding_box_keeps_its_copy() {
+    let alt = Mods { alt: true, ..Mods::default() };
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for release_during_drag in [false, true] {
+        let mut s = session();
+        keep_copy(&mut s, true);
+        let a = rect(&mut s, 100.0, 100.0, 100.0, 50.0);
+        let before = bounds(&s, a);
+        s.select_tool("selection", v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Down, 94.0, 94.0), v).unwrap();
+        s.pointer(&PointerEvent::new(PointerKind::Drag, 130.0, 70.0).with_mods(alt), v).unwrap();
+        if release_during_drag {
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 150.0, 60.0), v).unwrap();
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 150.0, 60.0), v).unwrap();
+        let what = format!("Alt let go during the drag: {release_during_drag}");
+        let copy = s.doc().unwrap().selection.objects[0];
+        assert_eq!(layer_kids(&s, 0), vec![a, copy], "{what}");
+        assert!(close(bounds(&s, a), before), "{what}: the original stays");
+        assert!(box_angle(&s, copy).abs() > 1.0, "{what}: the copy is turned: {}", box_angle(&s, copy));
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
+        turn_box(&mut s, Mods::default(), Mods::default());
+        assert_eq!(layer_kids(&s, 0), vec![a], "{what}: no copy without Alt");
+    }
+}
+
 /// A transform with `copy` of the objects selected when an Alt-drag started, run while the drag is
 /// open after its first move, copies the document as that move left it: the move's copies stay,
 /// and new copies go directly above the objects.
