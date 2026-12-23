@@ -279,6 +279,15 @@ pub fn output_bounds_as_held(doc: &Document) -> Option<Rect> {
     doc.layers.iter().fold(art_bounds_as_held(doc), |acc, l| craft_geom::union_opt(acc, fx::brush_art_bounds(&symbols, l)))
 }
 
+/// The bounds of `objects` together, each measured on its own as [`output_bounds`] measures a layer:
+/// what an export draws of it ([`drawn_bounds`]) and its brush art. Symbol instances are measured by
+/// their art in `symbols`. `None` when nothing would be drawn.
+pub fn output_bounds_of(symbols: &SymbolBoxes, objects: &[Arc<Node>]) -> Option<Rect> {
+    fx::with_brush_art_bounds(symbols, |brush_art, _| {
+        objects.iter().fold(None, |acc, n| craft_geom::union_opt(acc, craft_geom::union_opt(drawn_bounds(symbols, n), brush_art(n))))
+    })
+}
+
 /// The first artboard (else the art, [`output_bounds`]) rendered with a transparent background, its
 /// longer side `max_side` pixels: the picture of a native file's embedded preview, and of the
 /// thumbnail `vectorcraft-cli thumbnail` writes for file managers. `None` when the document has

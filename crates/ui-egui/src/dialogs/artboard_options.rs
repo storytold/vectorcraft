@@ -741,7 +741,7 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
     let host = app.dialogs().ok_or("no window")?;
     let st = app.session.active().ok_or("no document")?;
     let target = Target { document: st.uid, reverts: st.reverts, artboard };
-    let artwork = vectorcraft_render::encode::output_bounds(&st.doc);
+    let fit_bounds = [vectorcraft_render::encode::output_bounds(&st.doc), st.selected_art_bounds()];
     let [(_, fade), (_, update_while_dragging)] = global_fields(app);
     (value.fade, value.update_while_dragging, value.reference) = (fade, update_while_dragging, app.ui.transform_panel.reference_point);
     let fills = fill_colors_for_mode(st.doc.color_mode);
@@ -755,7 +755,7 @@ fn present(app: &mut VectorcraftApp, mut value: ArtboardOptionsValue, artboard: 
         origin: app.ruler_origin(),
         presets: artboard_presets(app),
         fills,
-        fit_bounds: [artwork, app.selection_bounds()],
+        fit_bounds,
     };
     host.with(|h| h.open(ArtboardOptionsDialog::new(target, value, setup)));
     Ok(json!({ "dialog": KIND }))
@@ -1686,7 +1686,7 @@ mod tests {
         assert_eq!(*app.session.doc().unwrap().doc, *before);
     }
 
-    /// Fit to Artwork Bounds in the dialog holds the brush art of a brushed stroke.
+    /// Fit to Artwork Bounds and Fit to Selected Art in the dialog hold the brush art of a brushed stroke.
     #[test]
     fn the_artwork_bounds_hold_brush_art() {
         let mut app = app();
@@ -1699,6 +1699,7 @@ mod tests {
         // The 3 pt nib paints 1.5 pt past the rectangle on each side.
         let off = [art.x0 - 98.5, art.y0 - 98.5, art.x1 - 121.5, art.y1 - 121.5];
         assert!(off.iter().fold(0.0, |most: f64, o| most.max(o.abs())) < 0.2, "{art:?}");
+        assert_eq!(bounds[1], Some(art), "the selected rectangle is all the art");
     }
 
     /// Without art or selection both Fit entries are off, and Cancel leaves the document.

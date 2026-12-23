@@ -211,6 +211,33 @@ fn a_press_near_art_that_fills_an_artboard_moves_that_artboard_at_any_zoom() {
     }
 }
 
+/// Art that fills an artboard but for the shadow that reaches past its edge: a click selects that
+/// artboard. Elsewhere a click fits a new artboard to the art with its shadow.
+#[test]
+fn a_press_on_art_with_a_shadow_takes_the_artboard_it_fills() {
+    let filled = Rect::new(95.0, 95.0, 205.0, 165.0);
+    for fills in [true, false] {
+        let (mut s, id) = fixture(100.0, 100.0);
+        let shadow = json!({"x": 30, "y": 0, "blur": 0});
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "stylize.dropShadow", "params": shadow})).unwrap();
+        assert_eq!(s.doc().unwrap().doc.bounds_of(&[id], true), Some(filled));
+        if fills {
+            s.execute("artboard.new", &json!({"x": filled.x0, "y": filled.y0, "width": filled.width(), "height": filled.height()})).unwrap();
+        }
+        s.set_tool_option("active", &json!(0));
+        pointer(&mut s, PointerKind::Down, 140.0, 125.0);
+        pointer(&mut s, PointerKind::Up, 140.0, 125.0);
+        let boards = &s.doc().unwrap().doc.artboards;
+        assert_eq!(boards.len(), 2, "filled: {fills}");
+        if fills {
+            assert_eq!(boards[1].rect, filled);
+        } else {
+            assert!(boards[1].rect.x1 > filled.x1 + 28.0, "the shadow counts: {:?}", boards[1].rect);
+        }
+        assert_eq!(s.tool_options()["active"], 1, "filled: {fills}");
+    }
+}
+
 #[test]
 fn a_press_on_art_that_fills_an_artboard_takes_that_artboard_under_a_later_overlapping_one() {
     let overlap = Rect::new(800.0, 200.0, 1000.0, 400.0);

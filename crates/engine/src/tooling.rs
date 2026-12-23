@@ -797,6 +797,7 @@ impl Session {
                 restored
             }
         });
+        let fit_bounds = |id| st.clicked_art_bounds(doc, id);
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
@@ -808,6 +809,7 @@ impl Session {
             }),
             selection: &st.selection,
             cancel_selection: cancel_selection.as_ref().map(|restored| restored as &dyn Fn() -> Selection),
+            fit_bounds: Some(&fit_bounds),
             zoom: view.zoom,
             isolation: st.isolation,
             paint: &self.paint,

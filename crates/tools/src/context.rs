@@ -1,3 +1,5 @@
+use craft_geom::Rect;
+
 use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, guides, select, xform};
 
 /// Which objects a Selection-tool marquee reaches before E reverses its rule for this drag.
@@ -232,6 +234,10 @@ pub struct ToolContext<'a> {
     /// Works out the selection [`crate::Action::Cancel`] brings back: the one the open interaction
     /// began with, without the guides and slices locked or hidden since. None while none is open.
     pub cancel_selection: Option<&'a dyn Fn() -> Selection>,
+    /// The bounds Fit to Selected Art fits an artboard to for one object, with its brush art and
+    /// effects: what a click of the Artboard tool on it fits. Without it the tool goes by the
+    /// object's visual bounds.
+    pub fit_bounds: Option<&'a dyn Fn(NodeId) -> Option<Rect>>,
     /// Screen pixels per document point.
     pub zoom: f64,
     /// Selection-tool marquee rule; other selection tools keep their own rules.

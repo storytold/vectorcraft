@@ -14515,7 +14515,13 @@ effect makes counts alone. An artboard with no art on it, or a locked one, keeps
 with `the artboard is locked` when every artboard it names is locked, and with `no artwork` when none of the others has
 art. When every artboard already fits its art, no undo step is recorded.
 `artboard.fitToSelection {index?}` (Object › Artboards › Fit to Selected Art) fits artboard `index` to the selected
-art. Both commands take 0-based indexes and resize the first artboard when the call names none. The desktop app adds
+art. Each selected object is measured on its own as `artboard.fitToArt` measures art, with its strokes, brush art and
+effects, and what the groups and layers that hold it apply to it does not count. A selected member of a compound path
+is measured with the compound path's fills and strokes. The whole compound path counts instead when it is in
+perspective, has a visible effect or paints a stroke that is aligned inside or outside or has a brush, arrowheads or a
+width profile. For a member of a compound shape, the whole compound shape counts. Guides count only when nothing else
+that is selected draws. A plain click of the Artboard tool on an object measures it the same way. Both commands take
+0-based indexes and resize the first artboard when the call names none. The desktop app adds
 the selected artboards (those the Artboard tool has selected, else the active one) as `indices` to the
 `artboard.fitToArt` calls it runs without `index` or `indices`. It adds its active artboard as `index` to the
 `artboard.fitToSelection` calls it runs without `index`. Both include MCP's `run_command` calls in remote mode. The
@@ -16521,9 +16527,9 @@ cut, or resize with `scaleArt` leaves artwork that also overlaps another locked 
 that artwork. Newly drawn or pasted art on a locked artboard is exempt from the locked-artboard rule while it stays
 selected and can go with another unlocked artboard if it meets the ownership and artwork rules above.
 `artboard.move {moveArt: true, matchedArt: id}` also carries the named artwork with the first artboard,
-subject to the same lock and visibility rules. The Artboard tool uses this for artwork whose visible bounds match
-the pressed artboard within one screen pixel. Managed screen print marks, including matched descendants, move only
-as a group with their recorded owner. An active `matchedArt` must name existing artwork, excluding layers and ruler guides.
+subject to the same lock and visibility rules. The Artboard tool uses this for artwork whose visible bounds, with
+or without its brush art and effects, match the pressed artboard within one screen pixel. Managed screen print
+marks, including matched descendants, move only as a group with their recorded owner. An active `matchedArt` must name existing artwork, excluding layers and ruler guides.
 The parameter has no effect with `copy` or without `moveArt`. The journal retains it for same-document replay;
 recorded Actions omit it and collect artwork geometrically in the playback document.
 `artboard.move {copy: true, moveArt: true}` is the Artboard tool's Alt-drag. `artboard.duplicate` and `artboard.move`
