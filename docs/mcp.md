@@ -2637,6 +2637,19 @@ off, such as `includeImages: false` in DXF. Each kind keeps the order the writer
 remembers its options, so the next save reuses them; a document not yet saved as a native file is offered the
 VectorCraft Options the last native Save or Save As used (not its artboards, nor Use Compression). A PDF opened with `pages`, `cropTo` or `password` is only part
 of the file, so Save asks for a new name instead of writing it back.
+
+A document with more than 30 bristle brush strokes (brushes of type `bristle` in `brush.list`) gives a warning when it
+is saved, printed or flattened, as the [Brushes page](https://web.archive.org/web/20241230205225/https://helpx.adobe.com/illustrator/using/brushes.html)
+describes, and the command goes ahead. It is in the `warnings` of `document.save`, `file.saveAs`, `file.saveCopy`,
+`file.saveAsTemplate`, `file.print` and `print.preview`, before the notes on the options, and in the `warning` and
+`warningDetails` of `object.flattenTransparency` when that command changes the document. The export commands do not give
+it. How the strokes are counted is VectorCraft's own rule. Every stroke with paint and a width above 0 counts, so an
+object with two bristle strokes counts as two. Hidden strokes count, and so do the strokes of hidden and locked objects,
+of the frames and paths of type and of the art of opacity masks. The art of a symbol, a pattern or a graph design counts
+once, however often the document uses it. A compound path or compound shape counts by its own strokes and not by its
+members', and a Live Paint or Shaper group by the pieces it draws and not by the original paths it keeps. Guides and the
+strokes inside a placed file do not count.
+
 `file.documentColorMode {mode, convert?, intent?, grays?}` switches the document color mode, converting the colors of
 the art (opacity masks, effect colors and the series paints and label styles that graphs keep included), symbols,
 graph designs, pattern tiles (with the tile that pattern editing's Cancel puts back), graphic styles (their effect
