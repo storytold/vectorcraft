@@ -441,7 +441,7 @@ fn picked_id() -> egui::Id {
 }
 
 /// A picker that only picks, as Composite Fonts uses it: over the app's picker settings, which it writes back.
-fn pick_only(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
+pub(crate) fn pick_only(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     use craft::ui::contract::{Bind, Show as _};
     let mut held = hold(app);
     let before = held.settings.clone();

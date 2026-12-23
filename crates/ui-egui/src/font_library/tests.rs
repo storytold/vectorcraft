@@ -219,6 +219,47 @@ fn nothing_is_read_before_a_font_picker_asks() {
     app.font_library.finish();
 }
 
+/// The app is the active one with any of its windows: the main one or a floating panel's.
+#[test]
+fn a_floating_window_makes_the_app_the_active_one() {
+    let focused = |main: bool, floating: bool| {
+        let ctx = crate::testing::ui_context();
+        let mut input = egui::RawInput { focused: main, ..Default::default() };
+        let window = egui::ViewportInfo { focused: Some(floating), ..Default::default() };
+        input.viewports.insert(egui::ViewportId::from_hash_of("floating panel"), window);
+        let mut focused = false;
+        ctx.run_ui(input, |ui| focused = reading::app_focused(ui.ctx())).drop_without_applying_deltas();
+        focused
+    };
+    assert_eq!([focused(false, false), focused(true, false), focused(false, true)], [false, true, true]);
+}
+
+/// While a panel's menu is open, a frame of the main window is asked for within the time to the next look; with the
+/// menu closed, none is.
+#[test]
+fn an_open_menu_of_a_panel_asks_the_main_window_for_the_next_look() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let folder = TempDir::new().unwrap();
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.font_library.read_folder(folder.path());
+    let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+        crate::tests::font_menu::pick_only(app, ui);
+        follow_menu(app, ui.ctx());
+    });
+    let asked = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&asked);
+    panel.ctx().set_repaint_observer(move |request| {
+        if request.viewport_id == egui::ViewportId::ROOT && request.delay == Duration::from_secs_f64(CHECK_EVERY) {
+            seen.store(true, Ordering::Relaxed);
+        }
+    });
+    panel.frame();
+    assert!(!asked.load(Ordering::Relaxed), "no menu is open");
+    panel.click("Font");
+    panel.frame();
+    assert!(asked.load(Ordering::Relaxed), "the open menu waits for the next look");
+}
+
 /// The Character and Properties panels replay their body while its inputs stay the same: a changed library is one.
 #[test]
 fn a_changed_library_draws_the_panels_with_a_font_picker_again() {

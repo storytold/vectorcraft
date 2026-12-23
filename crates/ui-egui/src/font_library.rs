@@ -2,7 +2,7 @@
 //! ([`LibraryFonts::family_sets`]). The library belongs to another application: it is read and never written.
 //!
 //! The library is read on a thread of its own, from the first font picker shown on ([`fonts`]), and looked at again
-//! at most every [`CHECK_EVERY`] seconds and when the window becomes the active one ([`poll`]), so a change shows
+//! at most every [`CHECK_EVERY`] seconds and when the app becomes the active one ([`poll`]), so a change shows
 //! without a restart. No library, or one that can't be read, gives no filters and no message.
 
 use std::sync::Arc;
@@ -15,9 +15,9 @@ use crate::VectorcraftApp;
 #[cfg(not(target_arch = "wasm32"))]
 mod reading;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use reading::poll;
-#[cfg(not(target_arch = "wasm32"))]
 pub use reading::use_font_library;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use reading::{follow_menu, poll};
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]

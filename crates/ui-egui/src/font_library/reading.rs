@@ -116,7 +116,7 @@ pub(super) struct Reading {
     asked: bool,
     /// The app's clock at the last look.
     looked_at: Option<f64>,
-    /// Whether the window was the active one in the last frame.
+    /// Whether the app was the active one in the last frame.
     focused: bool,
 }
 
@@ -147,17 +147,29 @@ impl Reading {
 }
 
 /// Once a frame: takes in a look that ended, and starts the next one when it is due by the app's clock `now` or the
-/// window became the active one. While a menu is open, asks for a frame at the time the next look is due.
+/// app became the active one. While a menu is open in the main window, asks for a frame at the time the next look is due.
 pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context, now: f64) {
     if !app.font_library.reading.active() {
         return;
     }
-    let focused = ctx.input(|i| i.focused);
-    app.font_library.advance(ctx, now, focused, FontDb::global().catalog());
+    app.font_library.advance(ctx, now, app_focused(ctx), FontDb::global().catalog());
+}
+
+/// Whether the main window or another window of the app, such as a floating panel's, is the active one.
+pub(super) fn app_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.focused || i.raw.viewports.values().any(|window| window.focused == Some(true)))
+}
+
+/// Has the main window draw a frame for the next look while a menu is open in the window `ctx` draws: [`poll`] sees
+/// only the menus of the main window, not those of a panel or a document in a window of its own.
+pub(crate) fn follow_menu(app: &VectorcraftApp, ctx: &egui::Context) {
+    if app.font_library.reading.active() && !overlay::open_popups(ctx).is_empty() {
+        ctx.request_repaint_after_for(Duration::from_secs_f64(CHECK_EVERY), egui::ViewportId::ROOT);
+    }
 }
 
 impl Runtime {
-    /// [`poll`] over the fonts of `catalog`, in a window that is the active one when `focused`.
+    /// [`poll`] over the fonts of `catalog`, in an app that is the active one when `focused`.
     pub(super) fn advance(&mut self, ctx: &egui::Context, now: f64, focused: bool, catalog: &Arc<Catalog>) {
         if let State::Looking(done) = &self.reading.state {
             match done.try_recv() {

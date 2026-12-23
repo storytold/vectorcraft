@@ -4,5 +4,5 @@
 - A library of more than a dozen entries gets a search field in the dropdown.
 - A favorite, collection or tag entry with no installed font is listed and can't be chosen.
 - VectorCraft reads the library and never writes it. The font menu's own stars stay separate from the library's favorites.
-- The library is read on a thread of its own, starting with the first font menu shown. It is checked again at most every two seconds while the app draws, and when the window becomes the active one, so changes show without a restart.
+- The library is read on a thread of its own, starting with the first font menu shown. It is checked again at most every two seconds while the app draws, and when the app becomes the active one, so changes show without a restart. An open font menu follows them by itself, also in a panel or a document in a window of its own.
 - With no library, an empty one or one that can't be read, the font menu has no Font Library dropdown and shows no message. The web build reads no library.
