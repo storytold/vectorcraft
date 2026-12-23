@@ -4627,8 +4627,34 @@ fn area_to_point_turns_wraps_into_breaks() {
     sel(&mut s, &[a]);
     s.execute("type.convertToPointType", &json!({})).unwrap();
     let txt = plain(&s, a);
-    assert!(txt.contains('\n'), "{txt:?}");
-    assert_eq!(txt.replace('\n', " "), "one two three four five six");
+    assert!(txt.contains('\u{2028}') && !txt.contains('\n'), "{txt:?}");
+    assert_eq!(txt.replace('\u{2028}', " "), "one two three four five six");
+}
+
+/// Convert To Point Type keeps a wrapped line in its paragraph: a numbered list keeps its two
+/// items, and each line stays where it was, with the paragraph space only between the items.
+#[test]
+fn area_to_point_keeps_the_paragraphs_of_a_wrapped_list() {
+    let starts = |s: &Session, id: NodeId| {
+        let NodeKind::Text(t) = &node(s, id).kind else { panic!("type") };
+        let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        lay.lines.iter().map(|l| t.xf * lay.glyphs[l.glyph_start].origin).collect::<Vec<_>>()
+    };
+    let mut s = session();
+    let words = "Mix the flour and the water and knead the dough\nLet the dough rest for an hour";
+    let a = id_of(&s.execute("text.create", &json!({"x": 0, "y": 0, "text": words, "size": 16, "area": {"width": 170, "height": 300}})).unwrap());
+    s.execute("text.setFormat", &json!({"ids": [a.0], "list": "number", "spaceAfter": 8})).unwrap();
+    let before = starts(&s, a);
+    assert!(before.len() > 2, "the items wrap: {before:?}");
+    sel(&mut s, &[a]);
+    s.execute("type.convertToPointType", &json!({})).unwrap();
+    let NodeKind::Text(t) = &node(&s, a).kind else { panic!("type") };
+    assert_eq!(t.paragraph_count(), 2, "{:?}", t.plain_text());
+    let after = starts(&s, a);
+    assert_eq!(after.len(), before.len());
+    for (a, b) in after.iter().zip(&before) {
+        assert!((*a - *b).hypot() < 0.01, "{before:?} → {after:?}");
+    }
 }
 
 /// Convert To Point Type keeps the lines that a paragraph return or a forced line break (U+2028)
