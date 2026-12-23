@@ -7,7 +7,7 @@ use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_doc::{CharStyle, Document, Node, NodeKind, TextObject};
 use vectorcraft_svg::{CssOptions, ExportOptions, Profile, Styling, css_rules, export_full, import};
 use vectorcraft_text::FontDb;
-use vectorcraft_text::test_fonts::{FamilyStyle, family_style, family_style_version, named_copy};
+use vectorcraft_text::test_fonts::{FamilyStyle, family_style, family_style_version, localized_font, named_copy};
 
 /// Adds the faces of `family` in `faces` to the fonts.
 fn install(family: &str, faces: &[FamilyStyle<'_>]) {
@@ -565,4 +565,45 @@ fn a_face_named_in_a_file_opens_as_its_family_and_style() {
         );
         assert_eq!(read_back(&svg), [(FAMILY.to_string(), style.to_string())], "{family} {weight}");
     }
+}
+
+/// A family's name in another spelling or language keeps the weight and slant asked for, though its
+/// Regular has the same PostScript or full name.
+#[test]
+fn a_family_name_that_a_face_has_too_keeps_the_style() {
+    const FAMILY: &str = "Spellingtest Neue";
+    let face = |style, legacy, postscript, weight| FamilyStyle { style, legacy, postscript, weight, italic: false };
+    install(
+        FAMILY,
+        &[
+            face("Regular", (FAMILY, "Regular"), "SpellingtestNeue", 400),
+            face("Bold", (FAMILY, "Bold"), "SpellingtestNeue-Bold", 700),
+            face("Skinny", ("Spellingtest Neue Skinny", "Regular"), "SpellingtestNeue-Skinny", 400),
+        ],
+    );
+    const LOCAL: &str = "綴り試験";
+    FontDb::global().add_font(localized_font("Spellinglocal", LOCAL, "Regular", LOCAL).unwrap());
+    // A family without the style asked for: the face of the name only when it is as asked.
+    const CUTS: &str = "Spellingtest Cuts";
+    install(
+        CUTS,
+        &[
+            face("Inline", ("Spellingtest Cuts Inline", "Regular"), "SpellingtestCuts", 400),
+            face("Block", ("Spellingtest Cuts Block", "Regular"), "SpellingtestCuts-Block", 400),
+        ],
+    );
+    for (name, weight, family, style) in [
+        ("SpellingtestNeue", 700, FAMILY, "Bold"),
+        ("SpellingtestNeue", 400, FAMILY, "Regular"),
+        ("SpellingtestNeue-Skinny", 700, FAMILY, "Skinny"),
+        (LOCAL, 700, "Spellinglocal", "Bold"),
+        ("SpellingtestCuts", 400, CUTS, "Inline"),
+        ("SpellingtestCuts", 700, CUTS, "Bold"),
+    ] {
+        let svg =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><text x="1" y="20" font-family="'{name}'" font-weight="{weight}">A</text></svg>"#);
+        assert_eq!(read_back(&svg), [(family.to_string(), style.to_string())], "{name} {weight}");
+    }
+    // Export lists such a name for the face that the weight and slant give with it.
+    assert_eq!(css(FAMILY, "Regular").0, format!("SpellingtestNeue, '{FAMILY}', sans-serif"));
 }

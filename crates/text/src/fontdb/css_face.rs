@@ -400,6 +400,10 @@ impl FontDb {
     /// name, legacy family name or full name. [`Self::css_face`] lists legacy family and PostScript
     /// names. This function also accepts full names. `None` for a family's own name and for an
     /// unknown name.
+    ///
+    /// A name of a face that is its family's too, in another spelling or language (`TimesNewRoman`),
+    /// gives the style that `weight` and `italic` name. When the family has no such style, it gives
+    /// the face, if that has the weight and slant.
     pub fn css_named_face(&self, name: &str, weight: u16, italic: bool, axes: &BTreeMap<String, f64>) -> Option<(String, String)> {
         if self.composite_font(name).is_some() {
             return None;
@@ -427,7 +431,21 @@ impl FontDb {
             .or_else(by_legacy_name)
             .or_else(|| members.iter().find(|m| m.answers(&key)));
         match found {
-            Some(member) => Some((family, member.style().to_string())),
+            Some(member) => {
+                let loaded_family = |m: &Member| matches!(m, Member::Loaded(f) if f.keys.families.contains(&key));
+                if self.catalog().family(name).is_some() || members.iter().any(loaded_family) {
+                    let style = css_style_name(weight, italic);
+                    let wanted = norm(&style);
+                    if let Some(member) = members.iter().find(|m| norm(m.style()) == wanted) {
+                        return Some((family, member.style().to_string()));
+                    }
+                    let (own_weight, _, own_slant) = member.looks(axes);
+                    if own_weight != asked.weight || own_slant != italic {
+                        return Some((family, style));
+                    }
+                }
+                Some((family, member.style().to_string()))
+            }
             None if !style.is_empty() => Some((family, style)),
             None => None,
         }

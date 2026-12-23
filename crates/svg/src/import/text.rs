@@ -922,7 +922,14 @@ struct Ctx {
     /// ([`Self::element`]). It is built when the first `<textPath>` names an element, and the
     /// styles of a `<use>` instance share it.
     ids: Rc<OnceCell<HashMap<Box<str>, roxmltree::NodeId>>>,
+    /// The family and style of the face each name asked for so far is one of
+    /// ([`Self::named_face`]). The styles of a `<use>` instance share it.
+    named_faces: Rc<RefCell<NamedFaces>>,
 }
+
+/// Font names with the weight, slant and Variable Font settings asked of each, their values as bits,
+/// and the family and style of the face each is one of.
+type NamedFaces = HashMap<(String, u16, bool, Vec<(String, u64)>), Option<(String, String)>>;
 
 /// The path a `<textPath>` follows ([`Ctx::text_path`]).
 struct FollowedPath {
@@ -938,6 +945,8 @@ thread_local! {
     static TEXT_PATH_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many characters of font names [`letters`] has read on this thread.
     static LETTERS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// How many font names [`Ctx::named_face`] has looked up on this thread.
+    static NAMED_FACE_LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How many times [`Ctx::element`] has walked a document's elements on this thread.
     static ID_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// When set, [`Ctx::element`] walks the document for each id instead of using the map, so
@@ -958,6 +967,7 @@ impl Ctx {
             strong: RefCell::default(),
             paths: Rc::default(),
             ids: Rc::default(),
+            named_faces: Rc::default(),
         };
         let root = xml.root_element();
         let dim = |a: &str| root.attribute(a).and_then(|v| cx.length(v, DEFAULT_FONT_SIZE, 0.0)).filter(|v| *v > 0.0);
@@ -981,7 +991,21 @@ impl Ctx {
             strong: RefCell::default(),
             paths: self.paths.clone(),
             ids: self.ids.clone(),
+            named_faces: self.named_faces.clone(),
         }
+    }
+
+    /// The family and style of the face that `st`'s family is another name of
+    /// ([`FontDb::css_named_face`]), looked up once for each name, weight, slant and settings.
+    fn named_face(&self, st: &CharStyle, weight: u16, italic: bool) -> Option<(String, String)> {
+        let axes = st.font_axes.iter().map(|(tag, v)| (tag.clone(), v.to_bits())).collect();
+        let mut faces = self.named_faces.borrow_mut();
+        let face = faces.entry((st.font_family.clone(), weight, italic, axes)).or_insert_with(|| {
+            #[cfg(test)]
+            NAMED_FACE_LOOKUPS.set(NAMED_FACE_LOOKUPS.get() + 1);
+            FontDb::global().css_named_face(&st.font_family, weight, italic, &st.font_axes)
+        });
+        face.clone()
     }
 
     /// The element `n` inherits from: its parent, or the `<use>` for the element it shows.
@@ -1120,7 +1144,7 @@ impl Ctx {
         st.font_axes = self.lineage(n).find_map(own).unwrap_or_default();
         // A name of one face (its PostScript name or legacy family name), as export writes for a
         // style the weight and slant don't lead to: that face's own family and style.
-        if !style_known && let Some((family, style)) = FontDb::global().css_named_face(&st.font_family, weight, italic, &st.font_axes) {
+        if !style_known && let Some((family, style)) = self.named_face(&st, weight, italic) {
             (st.font_family, st.font_style) = (family, style);
         }
         let (fill, mut fill_url) = self.paint(n, "fill");
