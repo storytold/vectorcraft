@@ -884,8 +884,9 @@ fn named_artboards_exist(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Re
     Ok(())
 }
 
-/// The `.ai` option `editingData`: whether the file also carries the editing copy of the art that
-/// other apps read (default on).
+/// The `.ai` options `editingData`, whether the file also carries the editing copy of the art that
+/// other apps read, and `embedProfiles`, whether that copy (as the native document) carries the
+/// document's assigned profile (both default on).
 #[derive(Default, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct AiEditingData {
@@ -960,12 +961,7 @@ fn ai_pdf_params(p: &Value, editing: bool) -> Value {
 /// The options of a `.ai` file that isn't a legacy one: those of its native document, and the form
 /// of its editing copy for other apps with its `embedProfiles` option (`None` without a copy). A
 /// file without PDF content and one of version 14, which only that copy holds, need every artboard.
-fn ai_page_options(
-    cmd: &str,
-    f: &Format,
-    doc: &Document,
-    params: &Value,
-) -> Result<(vectorcraft_format::SaveOptions, Option<(AiVersion, Option<bool>)>)> {
+fn ai_page_options(cmd: &str, f: &Format, doc: &Document, params: &Value) -> Result<(vectorcraft_format::SaveOptions, Option<(AiVersion, bool)>)> {
     let version = super::legacy_ai::editing_version(cmd, f, params)?;
     version.check_artboards(doc).map_err(|e| bad(cmd, e))?;
     let pdf_compatible = bool_or(params, "pdfCompatible", true);
@@ -988,7 +984,7 @@ fn ai_page_options(
     if !editing && version == AiVersion::V14 {
         return Err(bad(cmd, "aiVersion 14 is the form of the editing data: editingData can't be false"));
     }
-    Ok((native_options, editing.then_some((version, other_apps.embed_profiles))))
+    Ok((native_options, editing.then_some((version, other_apps.embed_profiles.unwrap_or(true)))))
 }
 
 /// [`encode_ai`] of a `.ai` file with or without PDF content, carrying the native document and

@@ -602,7 +602,8 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
         if !has_pasteboard_art(&art) {
             return Ok(None);
         }
-        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current, None)?;
+        // A PDF's profiles are its `output.profiles`, on the pages.
+        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current, false)?;
         data.editable_pdf = true;
         Ok(Some((data, lost)))
     };
@@ -678,12 +679,13 @@ pub(super) fn encode_carrying(
 }
 
 /// The editing copy for compatible editors in the form of `version`, with any losses reported by
-/// its writer. `embed_profiles`: whether it carries the document's assigned profile (default on).
+/// its writer. `embed_profiles`: whether it carries the document's assigned profile. Colors are
+/// worked out in the document's own spaces, whichever document is in front.
 pub(super) fn editor_data(
     cmd: &str,
     doc: &Document,
     version: vectorcraft_eps::AiVersion,
-    embed_profiles: Option<bool>,
+    embed_profiles: bool,
 ) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
     let options = vectorcraft_eps::AiEditingOptions {
         title: doc.info_title().to_owned(),
@@ -691,7 +693,8 @@ pub(super) fn editor_data(
         version,
         embed_profiles,
     };
-    vectorcraft_eps::ai_private_data(doc, &options).map_err(|e| bad(cmd, e))
+    let spaces = crate::cmd::colormgmt::doc_cms(doc);
+    cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of

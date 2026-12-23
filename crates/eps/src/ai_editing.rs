@@ -377,9 +377,9 @@ pub struct AiEditingOptions {
     pub created: Option<i64>,
     /// The form of the data (an EPS always has the newest).
     pub version: AiVersion,
-    /// Embed the assigned profile of the document's colour mode in the editing data (default on).
-    /// This does not convert colours or use an unassigned working space.
-    pub embed_profiles: Option<bool>,
+    /// Carry the ICC profile assigned to the document for its color mode. Colors aren't converted,
+    /// and a document without an assigned profile gets none.
+    pub embed_profiles: bool,
 }
 
 /// The editing data and what it couldn't hold.
@@ -553,7 +553,16 @@ fn export_held_inner(
     if v14 && doc.artboards.iter().enumerate().any(|(i, ab)| ab.name != format!("Artboard {}", i + 1)) {
         w.warnings.push(ARTBOARD_NAMES_14.into());
     }
-    let profile = assigned_profile(doc, o, &mut w.warnings);
+    let profile = if o.embed_profiles { assigned_profile(doc, &mut w.warnings) } else { None };
+    if profile.is_some()
+        && w.other_rgb
+        && doc.color_mode == vectorcraft_doc::ColorMode::Rgb
+        && let Some(name) = doc.color_profiles.rgb.as_deref()
+    {
+        w.warnings.push(format!(
+            "RGB images whose pixels aren't in the assigned color profile “{name}” keep their own numbers in the editing data for other apps, which may show their colors differently"
+        ));
+    }
     document_data(&mut s, doc, to_art, origin, &library, o.version, profile.as_deref());
     if !w.texts.is_empty() {
         s.push_str(&w.texts.section(doc));
@@ -1156,9 +1165,7 @@ fn document_data(s: &mut String, doc: &Document, to_art: Affine, origin: (f64, f
     // The profile's bytes as a `/Binary` entry in comment lines, then their count.
     if let Some(bytes) = profile {
         s.push_str("%_/Binary : /ASCII85Decode ,\n");
-        for line in ps::ascii85(bytes).lines() {
-            let _ = writeln!(s, "%{line}");
-        }
+        ps::push_ascii85_comments(s, bytes);
         let _ = writeln!(s, "%_; (AI12 Document Profile Data) ,\n%_{} /Int (AI12 Document Profile Size) ,", bytes.len());
     }
     s.push_str("%_; /NotRecorded ,\n%_;\n%AI9_EndDocumentData\n");
@@ -1183,39 +1190,23 @@ fn crop_areas(s: &mut String, doc: &Document, to_art: Affine) {
     s.push_str("%_; (CropAreaArray) ,\n");
 }
 
-/// The assigned profile's exact bytes, not a conversion or a working-space fallback. The editing
-/// document's profile is independent of the PDF preview's output-profile policy.
-fn assigned_profile(doc: &Document, o: &AiEditingOptions, warnings: &mut Vec<String>) -> Option<Arc<[u8]>> {
-    if !o.embed_profiles.unwrap_or(true) {
-        return None;
-    }
-    let name = match doc.color_mode {
-        vectorcraft_doc::ColorMode::Cmyk => &doc.color_profiles.cmyk,
-        vectorcraft_doc::ColorMode::Rgb => &doc.color_profiles.rgb,
+/// The bytes of the ICC profile assigned to `doc` for its color mode, as the profile's file holds
+/// them; `None` when it has none (a working space isn't one), or with a warning when the profile
+/// isn't available or holds colors of another mode.
+fn assigned_profile(doc: &Document, warnings: &mut Vec<String>) -> Option<Arc<[u8]>> {
+    let (name, space) = match doc.color_mode {
+        vectorcraft_doc::ColorMode::Cmyk => (&doc.color_profiles.cmyk, *b"CMYK"),
+        vectorcraft_doc::ColorMode::Rgb => (&doc.color_profiles.rgb, *b"RGB "),
     };
     let name = name.as_deref()?;
-    match vectorcraft_color::cms::icc_bytes(name) {
-        Ok(bytes) => {
-            // Check the resolved bytes: a user profile can be replaced under the same name,
-            // including between a registry lookup and reading the ICC. Its data colour space
-            // is the four-byte signature at offset 16 in the ICC header.
-            let expected = match doc.color_mode {
-                vectorcraft_doc::ColorMode::Cmyk => b"CMYK",
-                vectorcraft_doc::ColorMode::Rgb => b"RGB ",
-            };
-            if bytes.get(16..20) != Some(expected.as_slice()) {
-                warnings.push(format!(
-                    "the assigned colour profile {name} can't be embedded in the editing data for other apps: its colour space does not match the document"
-                ));
-                return None;
-            }
-            Some(bytes)
-        }
-        Err(e) => {
-            warnings.push(format!("the assigned colour profile {name} can't be embedded in the editing data for other apps: {e}"));
-            None
-        }
-    }
+    let why = match vectorcraft_color::cms::icc_bytes(name) {
+        // A loaded profile can be replaced under the same name by one of another color space.
+        Ok(bytes) if vectorcraft_doc::cmyk::icc_color_space(&bytes) == Some(space) => return Some(bytes),
+        Ok(_) => "its color space isn't the document's".to_string(),
+        Err(e) => e.to_string(),
+    };
+    warnings.push(format!("the assigned color profile “{name}” is left out of the editing data for other apps: {why}"));
+    None
 }
 
 /// The artboards as the `ArtboardArray` of the `/Document` dictionary: each one's top-left and
