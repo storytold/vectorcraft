@@ -1927,6 +1927,66 @@ fn a_copied_type_row_places_its_gradient_on_the_new_type() {
     assert!((from - to).hypot() < 1e-6, "{from:?} and {to:?}");
 }
 
+/// Give object `id` an SVG filter whose user space starts at (290, 280) in the document.
+fn add_svg_filter(s: &mut Session, id: NodeId) {
+    use vectorcraft_doc::{Appearance, Effect};
+
+    let filter = Effect { id: Appearance::SVG_FILTER.into(), params: json!({"origin": [290.0, 280.0]}), visible: true };
+    s.edit("Filter", |d, _| {
+        d.node_mut(id).unwrap().appearance.effects.push(filter);
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Where the user space of the SVG filter on `n` starts, from the top left corner of its bounds.
+fn svg_filter_start(n: &Node) -> craft_geom::Vec2 {
+    let origin = &n.appearance.effects[0].params["origin"];
+    Point::new(origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap()) - n.geometric_bounds().unwrap().origin()
+}
+
+/// An SVG filter on a Live Paint group is measured from the group's corner, not from that of the face it is picked up with.
+#[test]
+fn the_svg_filter_of_a_live_paint_group_starts_at_the_same_place_on_the_new_object() {
+    let mut s = session();
+    // No face of the two crossing squares starts at the group's top left corner, (10, 10).
+    let ids = [(10, 40), (40, 10)]
+        .map(|(x, y)| id_of(s.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 50, "height": 50})).unwrap()))
+        .map(|id| id.0);
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let group = id_of(s.execute("livePaint.make", &json!({})).unwrap());
+    add_svg_filter(&mut s, group);
+    let dst = rect(&mut s, 300.0);
+    s.execute("appearance.copyFrom", &json!({"source": group.0, "ids": [dst.0]})).unwrap();
+    let (from, to) = (svg_filter_start(&node(&s, group)), svg_filter_start(&node(&s, dst)));
+    assert!((from - to).hypot() < 1e-6, "{from:?} and {to:?}");
+}
+
+/// An SVG filter's user space moves with the effect to the object it is copied to, by a whole copy, an append and a
+/// transfer.
+#[test]
+fn a_copied_svg_filter_starts_at_the_same_place_on_the_new_object() {
+    let mut s = session();
+    let src = type_with_rows(&mut s, 300.0, "#ff0000", &[], &[]);
+    add_svg_filter(&mut s, src);
+    let start = svg_filter_start;
+    let from = start(&node(&s, src));
+    for (command, key, append) in
+        [("appearance.copyFrom", "ids", false), ("appearance.copyFrom", "ids", true), ("appearance.transfer", "target", false)]
+    {
+        let dst = type_with_rows(&mut s, 10.0, "#000000", &[], &[]);
+        let mut p = json!({"source": src.0});
+        if key == "ids" {
+            (p["ids"], p["append"]) = (json!([dst.0]), json!(append));
+        } else {
+            (p["target"], p["copy"]) = (json!(dst.0), json!(true));
+        }
+        s.execute(command, &p).unwrap();
+        let to = start(&node(&s, dst));
+        assert!((from - to).hypot() < 1e-6, "{command}, append {append}: {from:?} and {to:?}");
+    }
+}
+
 /// A pick onto `ids` writes the topmost rows, whichever row is active, and an `item` param does not change that.
 #[test]
 fn a_pick_onto_ids_writes_the_top_fill_whichever_row_is_active() {

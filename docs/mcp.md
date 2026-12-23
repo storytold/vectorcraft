@@ -11748,8 +11748,10 @@ reads as Add.
 The Eyedropper: `appearance.copyFrom {source}` copies what the Eyedropper Options pick up and apply from `source` to the
 selection (`ids`); `reverse: true` copies the selection's attributes onto `source` (Alt-click), or with nothing selected
 what the last copy without `reverse` picked up (a copy made then, kept for the session), and `append: true` adds
-the source's fills, strokes and effects on top of each target's stack (Shift+Alt-click); from type to type, the rows
-below the source's Characters row go right below the target's Characters row. `defaultsOnly: true` copies the enabled
+the source's fills, strokes and effects on top of each target's stack (Shift+Alt-click); from type to type, except onto a
+graph label, the rows below the source's Characters row go right below the target's Characters row. Here and in
+`appearance.transfer`, the start of an SVG filter's user space (its `origin`) stays as far from the top left corner of
+the target's bounds as it is from the source's. `defaultsOnly: true` copies the enabled
 fill, stroke and weight into paint defaults without changing selected art; it cannot be combined with `ids`, `reverse`
 or `append`. The Live Paint Bucket uses this for Alt-click sampling on vector art. On an image, it uses
 `paint.sampleColor {color, stroke: false, ids: [], clearStroke: true}` to set a solid fill default from the sampled
