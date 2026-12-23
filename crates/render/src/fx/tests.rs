@@ -2390,7 +2390,7 @@ fn art_measured_again_takes_the_place_of_the_held() {
     let art = r.measured_fx_art(&d.symbol_boxes(), &n);
     let bytes = r.measured_bytes;
     // As if it had read something else then.
-    r.measured.insert(key, (n.clone(), art, Some(7), false));
+    r.measured.insert(key, (n.clone(), art, Some(7), Default::default()));
     r.measured_fx_art(&d.symbol_boxes(), &n);
     assert_eq!((r.measured_bytes, r.measured.len()), (bytes, 1));
 }
@@ -3992,12 +3992,9 @@ fn transparent_bitmap_ink_passes_both_charge_their_band_pixels() {
     }
 }
 
-/// The live and coverage draws of a Bitmap that falls back to the frame's resolution both charge the
-/// frame for the bands they draw.
-#[test]
-fn bitmap_live_and_coverage_draws_both_charge_their_band_pixels() {
-    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET};
-
+/// A transparent Bitmap that always falls back, over a Rasterize image of about 40,000 pixels, and a
+/// later image of the same size beside it. The Bitmap's own image needs about 160,000 pixels.
+fn doc_with_bitmap_and_later_image() -> Document {
     let mut d = Document::new(250.0, 100.0);
     let layer = Some(d.layers[0].id);
     let mut rasterized_path = |rect| {
@@ -4016,7 +4013,16 @@ fn bitmap_live_and_coverage_draws_both_charge_their_band_pixels() {
     ]);
     d.insert(layer, 0, group).unwrap();
     d.insert(layer, 1, later).unwrap();
+    d
+}
 
+/// The live and coverage draws of a Bitmap that falls back to the frame's resolution both charge the
+/// frame for the bands they draw.
+#[test]
+fn bitmap_live_and_coverage_draws_both_charge_their_band_pixels() {
+    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET};
+
+    let d = doc_with_bitmap_and_later_image();
     let opts = RenderOptions { rasterize_bands: true, coverage_opacity: true, background: None, artboards: false, ..Default::default() };
     // The Bitmap's own image needs about 160,000 source pixels, more than either allowance, so it always falls back.
     // Each draw of the child and the later image take about 40,000.
@@ -4028,6 +4034,33 @@ fn bitmap_live_and_coverage_draws_both_charge_their_band_pixels() {
         FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
         RASTERIZE_BUDGET.set(budget);
         assert_eq!(crate::rasterize_band_fallbacks() - band_fallbacks, expected, "later images drawn at frame resolution");
+    }
+}
+
+/// A region's art and coverage make the same choice for an image after a transparent Bitmap that falls
+/// back: both draw it in bands, or both at the frame's resolution.
+#[test]
+fn region_art_and_coverage_draw_the_same_images_in_bands_after_a_bitmap() {
+    use super::raster::{FRAME_BANDED_PIXEL_BUDGET, RASTERIZE_BUDGET};
+
+    let d = doc_with_bitmap_and_later_image();
+    let region = Rect::new(0.0, 0.0, 250.0, 100.0);
+    let opts = RenderOptions { rasterize_bands: true, background: None, artboards: false, ..Default::default() };
+    // The Bitmap falls back in both draws, and the smaller allowance leaves too little for the later image.
+    for (frame_budget, expected) in [(100_000, 4), (130_000, 2)] {
+        let budget = RASTERIZE_BUDGET.replace(20_000.0);
+        let frame_budget = FRAME_BANDED_PIXEL_BUDGET.replace(frame_budget);
+        let before = crate::rasterize_band_fallbacks();
+        let drawn = Renderer::new().render_region_and_coverage(&d, &d, region, 1.0, &opts, true);
+        let fallbacks = crate::rasterize_band_fallbacks() - before;
+        let live = Renderer::new().render_region_with(&d, region, 1.0, &opts);
+        FRAME_BANDED_PIXEL_BUDGET.set(frame_budget);
+        RASTERIZE_BUDGET.set(budget);
+        assert!(drawn.coverage_bands, "the Bitmap falls back in the coverage");
+        assert_eq!(fallbacks, expected, "the same images fall back in the art and in its coverage");
+        if expected == 2 {
+            assert!(drawn.art.pixels == live.pixels, "the art has the pixels of an ordinary draw of the same bands");
+        }
     }
 }
 
