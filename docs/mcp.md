@@ -18620,7 +18620,8 @@ on separate top-level layers. Each chosen layer is exported as a whole, includin
 `cut.marks` supply the defaults. Specify an id for ambiguous matches and for cut paths without a role.
 Use `marks: null` to omit marks. Unchosen candidates are excluded from both outputs.
 
-The print PDF contains printable artwork and the shared marks. The cut PDF contains contours and the same
+The print PDF shows printable artwork and the shared marks. It keeps the chosen cut layer hidden with printing
+disabled, so you can show its paths again to adjust the artwork. The cut PDF contains contours and the same
 marks. Both use every artboard, with Preserve Editing off. Both render before either file is written.
 Existing files are never replaced. A failure writing the second file reports the first file's path.
 Success returns `print`, `cut` and `warnings`. No data is sent to a device.
