@@ -458,7 +458,7 @@ pub(crate) fn rotation_from_matrix(m: Affine) -> Option<(f64, Point)> {
 
 /// The `object.rotate` switches that `object.transform` shares, kept when Action Studio converts
 /// a pure-rotation `object.transform` matrix into `object.rotate`.
-pub(crate) const ROTATE_TRANSFORM_SWITCHES: [&str; 11] = TRANSFORM_SWITCHES;
+pub(crate) const ROTATE_TRANSFORM_SWITCHES: [&str; TRANSFORM_SWITCHES.len()] = TRANSFORM_SWITCHES;
 
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`], [`transforms_objects`] and [`is_drawn`] read. The transform commands in
