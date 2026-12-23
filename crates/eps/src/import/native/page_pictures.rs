@@ -93,14 +93,17 @@ pub(super) fn wants_page_pictures(doc: &Document, skip: &BTreeSet<NodeId>) -> bo
     layers.iter().any(|(n, im, _)| shows_preview(doc, skip, n, im))
 }
 
+/// A picture as a preview, and the key of its content.
+type Made = (ImageBlob, String);
+
 /// The pictures of a page as previews. Each is made once, whatever the files it is taken for, and
 /// the pixels decoded for all of them stay within [`MAX_PICTURE_PIXELS`].
 struct PagePictures<'a> {
     page: &'a Document,
     /// The bytes of pixels that may still be decoded.
     left: u64,
-    /// Each picture, by its own key and its mask's, with the key of its content.
-    made: BTreeMap<(&'a str, Option<&'a str>), Option<(ImageBlob, String)>>,
+    /// Each picture, by its own key and its mask's.
+    made: BTreeMap<(&'a str, Option<&'a str>), Option<Made>>,
     /// Whether each picture has transparent pixels of its own, by its key.
     clear: BTreeMap<&'a str, bool>,
 }
@@ -119,7 +122,7 @@ impl<'a> PagePictures<'a> {
     }
 
     /// The picture `key` with the image `alpha` as its alpha ([`picture_blob`]), and the key of its content.
-    fn picture(&mut self, key: &'a str, alpha: Option<&'a str>) -> Option<&(ImageBlob, String)> {
+    fn picture(&mut self, key: &'a str, alpha: Option<&'a str>) -> Option<&Made> {
         if !self.made.contains_key(&(key, alpha)) {
             let blob = if alpha.is_none() || self.may_decode(key) { picture_blob(self.page, key, alpha) } else { None };
             let made = blob.map(|blob| {

@@ -145,18 +145,12 @@ fn an_ai_file_with_a_missing_link_keeps_its_bleed_and_profile_when_its_pdf_part_
         resources: format!("{} /ColorSpace << /CS0 [/ICCBased {extra} 0 R] >>", p.resources),
         ..p
     };
-    // The page's content is the one it draws, and with `refused` one more, which the import refuses.
-    let contents = format!("[4 0 R {} 0 R]", extra + 2);
+    // The import refuses a file with a stream it can't decode, here one the page doesn't use.
+    let profile = vectorcraft_testkit::pdf::cmyk_profile_object(&icc);
     let refused = format!("<< /Length 1 {REFUSED_CONTENT} >>\nstream\nq\nendstream");
-    let objects = [&vectorcraft_testkit::pdf::cmyk_profile_object(&icc), contents.as_str(), refused.as_str()];
-    let file = half_outlined_ai_with(Some("first draft"), 0, "/CS0 cs 0 1 1 0 scn 120 20 40 40 re f", &head, page, &objects);
-    let (from, to) = (b"/Contents 4 0 R".as_slice(), format!("/Contents {} 0 R", extra + 1));
-    assert_eq!(from.len(), to.len());
-    let at = file.windows(from.len()).position(|w| w == from).unwrap();
-    let mut unreadable = file.clone();
-    unreadable[at..at + to.len()].copy_from_slice(to.as_bytes());
-    for (file, unread) in [(&file, false), (&unreadable, true)] {
-        let loaded = load_with("photo.ai", file, &LoadOptions::default()).unwrap();
+    let file = |objects: &[&str]| half_outlined_ai_with(Some("first draft"), 0, "/CS0 cs 0 1 1 0 scn 120 20 40 40 re f", &head, page, objects);
+    for (file, unread) in [(file(&[&profile]), false), (file(&[&profile, &refused]), true)] {
+        let loaded = load_with("photo.ai", &file, &LoadOptions::default()).unwrap();
         let warnings = &loaded.warnings;
         assert_eq!(warnings.iter().any(|w| w.starts_with("the PDF part couldn't be read (")), unread, "{warnings:?}");
         assert!(loaded.editing_data && warnings.iter().any(|w| w == vectorcraft_eps::LINKED_PREVIEWS), "{warnings:?}");
