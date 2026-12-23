@@ -1867,6 +1867,30 @@ fn a_placed_document_in_a_clipping_path_exports_the_region_of_its_frame() {
     }
 }
 
+/// A compound shape in a clipping path cuts out the frames of the placed documents in a member whose
+/// shape mode is Subtract, alone and in a blend, on the canvas and in an export.
+#[test]
+fn a_compound_shape_that_clips_subtracts_the_frames_of_placed_documents() {
+    let region_box = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
+    for blend in [false, true] {
+        let mut member = placed_with_small_art(701, 50.0);
+        if blend {
+            let children = vec![Arc::new(member), Arc::new(placed_with_small_art(702, 150.0))];
+            member = Node::new(NodeId(706), NodeKind::Blend { children, spec: Default::default() });
+        }
+        member.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
+        let square = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0)), Appearance::default_art());
+        let mut region = Node::group(NodeId(703), vec![Arc::new(square), Arc::new(member)]);
+        region.extras_mut().compound_shape = true;
+        let want = Rect::new(0.0, 0.0, 50.0, 20.0);
+        assert!(near_rect(region_box(&region), want), "blend {blend}, canvas: {:?}", region_box(&region));
+        let out = bake_document(&doc_with(clipping_to(region))).unwrap();
+        let art = crate::expand_live_deep(Some(&out), &clip_group(&out, 704));
+        let clip = &art.children().unwrap()[0];
+        assert!(near_rect(region_box(clip), want), "blend {blend}, exported: {:?}", region_box(clip));
+    }
+}
+
 /// A Transform effect on a placed document in a repeat moves its frame in the exported region, as it
 /// moves a path of that shape, also when the repeat has a Transform effect of its own.
 #[test]

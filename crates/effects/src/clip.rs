@@ -242,10 +242,11 @@ pub(crate) fn clip_draws_art(n: &Node) -> bool {
 /// other than Trap ([`crate::group::cuts_members`]), with its members replaced by the shapes the
 /// operation leaves, which it clips to the union of. Its other effects, fills and strokes stay. A
 /// symbol instance takes no part in the operation, as it adds nothing to a region
-/// ([`Node::clip_shapes`]), and type takes part as what it clips by: its glyphs ([`glyph_runs`]), or
-/// the shapes its own geometry effects make of its outlines, without its painted frame or the area
-/// that the character strokes of stretched type paint. `None` for any other object and when the
-/// operation passes its budget, as its members are then drawn, and clipped by, as they are.
+/// ([`Node::clip_shapes`]), a placed document takes part as its frame ([`Node::with_placed_frames`]),
+/// and type takes part as what it clips by: its glyphs ([`glyph_runs`]), or the shapes its own
+/// geometry effects make of its outlines, without its painted frame or the area that the character
+/// strokes of stretched type paint. `None` for any other object and when the operation passes its
+/// budget, as its members are then drawn, and clipped by, as they are.
 fn members_cut(n: &Node) -> Option<Node> {
     if !crate::group::cuts_members(n) {
         return None;
@@ -259,6 +260,9 @@ fn members_cut(n: &Node) -> Option<Node> {
         ch.remove(0);
     }
     clear_paint_beside_glyphs(&mut m);
+    if let Some(framed) = m.with_placed_frames(Some(&glyph_runs)) {
+        m = framed;
+    }
     let shapes = crate::pathfinder_children(None, &m, Some(&glyph_runs))?;
     // An operation past its budget gives the members themselves back.
     let members = m.children_mut()?;

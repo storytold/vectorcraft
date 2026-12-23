@@ -404,16 +404,69 @@ impl Document {
     /// Every placed document (those in the art they show too) replaced by a plain group of that
     /// art, for apps that don't know them: call it on [`Self::with_placed_art`]'s copy. One in a
     /// clipping path, which clips by its frame, is replaced by that frame
-    /// ([`Node::placed_frame`]). Only the subtrees holding one are copied.
+    /// ([`Node::placed_frame`]). A blend of placed documents there gets its steps as keys, because
+    /// the steps between two frames are not the frames of the steps. Only the subtrees holding one are
+    /// copied.
     pub fn placed_as_groups(&mut self) {
         fn holds(n: &Node) -> bool {
             let mut hit = false;
             walk_all(n, &mut |c| hit |= matches!(c.kind, NodeKind::PlacedDocument(_)));
             hit
         }
-        fn update(n: &mut Arc<Node>, doc: &Document, clipping: bool) {
+        /// The next free id, and how many more objects the steps of blends may add.
+        struct Steps {
+            next_id: u64,
+            objects: usize,
+        }
+        /// Gives the generated objects in `n` ids of their own.
+        fn number(n: &mut Node, next_id: &mut u64) {
+            if n.id.0 == 0 {
+                n.id.0 = *next_id;
+                *next_id = next_id.saturating_add(1);
+            }
+            n.remap_blend_child_ids(|n| {
+                for c in n.children_mut().into_iter().flatten() {
+                    number(Arc::make_mut(c), next_id);
+                }
+            });
+        }
+        /// Blend `n` of placed documents, in a clipping path, with its steps as keys and no steps
+        /// between them. It stays a blend, so its effects and theirs act on the region as before.
+        /// `None` for any other object, and for a blend of more objects than `steps` has left.
+        fn steps_as_keys(n: &Node, steps: &mut Steps) -> Option<Node> {
+            let mut placed = false;
+            if matches!(n.kind, NodeKind::Blend { .. }) {
+                n.walk(&mut |c| placed |= matches!(c.kind, NodeKind::PlacedDocument(_)));
+            }
+            if !placed {
+                return None;
+            }
+            let (left, refused) = (Cell::new(steps.objects), Cell::new(false));
+            let reserve = |objects: usize| {
+                refused.set(refused.get() || objects > left.get());
+                left.set(left.get().saturating_sub(objects));
+                !refused.get()
+            };
+            let hooks = crate::live::Hooks { clipping: true, reserve: Some(&reserve), ..Default::default() };
+            let children = crate::live::expand_live_hooks(n, hooks).into_iter().map(Arc::new).collect();
+            if refused.get() {
+                return None;
+            }
+            steps.objects = left.get();
+            let mut blend = n.clone();
+            // Steps this far apart, in points, leave none between two keys. Specified Steps makes at
+            // least one.
+            let spec = crate::BlendSpec { spacing: crate::BlendSpacing::Distance(1e9), no_spine: true, ..Default::default() };
+            blend.kind = NodeKind::Blend { children, spec: Box::new(spec) };
+            number(&mut blend, &mut steps.next_id);
+            Some(blend)
+        }
+        fn update(n: &mut Arc<Node>, doc: &Document, clipping: bool, steps: &mut Steps) {
             if !holds(n) {
                 return;
+            }
+            if clipping && let Some(blend) = steps_as_keys(n, steps) {
+                *n = Arc::new(blend);
             }
             if clipping && let Some(frame) = n.placed_frame() {
                 *n = Arc::new(frame);
@@ -425,18 +478,20 @@ impl Document {
             // The art shown may hold placed documents too.
             let n = Arc::make_mut(n);
             if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-                update(&mut m.art, doc, false);
+                update(&mut m.art, doc, false, steps);
             }
             let clips = n.clips();
             for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
-                update(c, doc, clipping || (clips && i == 0));
+                update(c, doc, clipping || (clips && i == 0), steps);
             }
         }
         if self.has_placed() {
             let doc = self.clone();
+            let mut steps = Steps { next_id: doc.peek_next_id(), objects: crate::live::MAX_GENERATED };
             for root in roots_mut(self) {
-                update(root, &doc, false);
+                update(root, &doc, false, &mut steps);
             }
+            self.raise_next_id(steps.next_id);
         }
     }
 
@@ -2124,6 +2179,61 @@ mod tests {
             assert!(!d.has_placed(), "{what}");
             assert_near(region_box(d.node(NodeId(900)).unwrap()), want, &format!("{what}, for older apps"));
         }
+    }
+
+    /// The steps of a blend turn a placed document from one key to the next, so in a clipping path
+    /// they reach outside a blend of the keys' frames. For older apps the blend keeps the region
+    /// those steps give, and its effects and other settings.
+    #[test]
+    fn a_blend_of_turned_placed_documents_keeps_its_region_for_older_apps() {
+        // Both keys are centered at y 60 pt. The first is 40 pt high and the turned one 80 pt.
+        let key = |id: u64, xf: Affine| {
+            let mut n = small_art(id, 0.0);
+            if let NodeKind::PlacedDocument(p) = &mut n.kind {
+                p.xf = xf;
+            }
+            n.appearance.effects.push(crate::Effect { id: "distort.roughen".into(), params: serde_json::json!({}), visible: true });
+            n
+        };
+        let first = key(2, Affine::translate((20.0, 40.0)));
+        let turned = key(3, Affine::translate((180.0, 20.0)) * Affine::rotate(std::f64::consts::FRAC_PI_2));
+        let blend = |keys: [Node; 2]| {
+            let spec = Box::new(crate::BlendSpec { spacing: crate::BlendSpacing::Steps(1), ..Default::default() });
+            Node::new(NodeId(5), NodeKind::Blend { children: keys.into_iter().map(Arc::new).collect(), spec })
+        };
+        let frames = blend([first.placed_frame().unwrap(), turned.placed_frame().unwrap()]);
+        let mut clip = blend([first, turned]);
+        clip.extras_mut().shape_mode = crate::ShapeMode::Subtract;
+        clip.extras_mut().intertwine = Some(Box::new(craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0))));
+        for id in ["distort.transform", "pathfinder.intersect"] {
+            clip.appearance.effects.push(crate::Effect { id: id.into(), params: serde_json::json!({}), visible: true });
+        }
+        let (appearance, extras) = (clip.appearance.clone(), clip.extras().clone());
+        let framed = clip.with_placed_frames(None).unwrap();
+        let group = clipped_by(clip);
+        let want = region_box(&group).unwrap();
+        // The step starts at y 30 pt, turned halfway, so it is (80 + 40) / √2 pt high.
+        assert!((want.y1 - 30.0 - 120.0 / std::f64::consts::SQRT_2).abs() < 1e-6, "{want:?}");
+        assert!(region_box(&clipped_by(frames)).unwrap().y1 < want.y1 - 1.0, "a blend of the frames is smaller");
+
+        let mut d = Document::new(200.0, 200.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, group).unwrap();
+        d.fix_next_id();
+        d.placed_as_groups();
+        assert!(!d.has_placed());
+        let saved = d.node(NodeId(900)).unwrap();
+        assert_near(region_box(saved), want, "for older apps");
+        let member = &saved.children().unwrap()[0];
+        assert!(matches!(member.kind, NodeKind::Blend { .. }) && member.appearance == appearance && member.extras() == &extras);
+        assert_eq!(crate::live::expand_live(member).len(), 3, "the step is a key, with no steps beside it");
+        assert!(member.children().unwrap().iter().all(|c| c.appearance.effects.len() == 1), "the keys and the step keep their effects");
+        // A Pathfinder effect leaves a blend as it is and would cut the members of a group.
+        let effects: Vec<&str> = framed.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!((effects, framed.extras().shape_mode), (vec!["distort.transform"], crate::ShapeMode::Subtract));
+        let ids: Vec<u64> = member.children().unwrap().iter().map(|c| c.id.0).collect();
+        assert_eq!((ids.len(), ids[0], ids[2]), (3, 2, 3), "the keys keep their ids");
+        assert!(ids[1] > 901 && ids[1] < d.peek_next_id(), "the step has an id of its own: {ids:?}");
     }
 
     /// An envelope bends the frame of a placed document in a clipping path as it bends a path of

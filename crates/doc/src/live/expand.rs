@@ -1042,10 +1042,10 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
     out
 }
 
-/// Live object `n`, a clipping path or art in one, evaluated one level with its own effects, and
-/// the placed documents among its art as their frames ([`Node::with_placed_frames`]). Live art
-/// without placed documents stays live. Past [`MAX_GENERATED`] it is empty, as in
-/// [`expand_deep_hooks`].
+/// Live object `n`, a clipping path or art in one, evaluated one level with its own effects and its
+/// mode in a compound shape, and the placed documents among its art as their frames
+/// ([`Node::with_placed_frames`]). Live art without placed documents stays live. Past
+/// [`MAX_GENERATED`] it is empty, as in [`expand_deep_hooks`].
 pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner) -> Node {
     let _generating = Generating::enter();
     let mut art = expanded_group_hooks(n, Hooks { outline: text, clipping: true, ..Default::default() });
@@ -1055,9 +1055,14 @@ pub(crate) fn expanded_with_placed_frames(n: &Node, text: Outliner) -> Node {
     if let Some(framed) = art.with_placed_frames(text) {
         art = framed;
     }
-    // The effects of a distorted Repeater's boundary run before its own.
-    art.appearance.effects.extend(n.appearance.effects.iter().cloned());
+    // The effects of a distorted Repeater's boundary run before its own. A Pathfinder effect acts on
+    // the members of a group or layer and leaves a live object as it is, so the group drops it.
+    art.appearance.effects.extend(n.appearance.effects.iter().filter(|e| !e.id.starts_with("pathfinder.")).cloned());
     art.set_clipping_path(n.is_clipping_path());
+    let mode = n.extras().shape_mode;
+    if mode != Default::default() {
+        art.extras_mut().shape_mode = mode;
+    }
     art
 }
 
