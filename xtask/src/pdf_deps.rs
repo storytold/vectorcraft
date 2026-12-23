@@ -7,7 +7,7 @@ use serde_json::Value;
 
 /// The craft-libs repository and commit the workspace pins (Cargo.toml).
 const REPO: &str = "https://github.com/storytold/craft-libs";
-const REV: &str = "49a3b6a6011e7cd1b5a163030ce7110d06ac1e42";
+const REV: &str = "f63d05bd9fe687dbcf7d142ea865dd7d4733fa23";
 const PACKAGES: &[(&str, &str, &str)] = &[
     ("craft-pdf", "0.1.0", REV),
     ("krilla", "0.8.2", REV),

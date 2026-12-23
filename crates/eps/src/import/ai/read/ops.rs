@@ -2,7 +2,8 @@ use super::containers::close;
 use super::document::slot_of;
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, legacy_data_end};
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, TypeLeftPlain, URL_TAG, line_width,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, Place, SetFor, TypeLeftPlain, URL_TAG,
+    line_width,
 };
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, BrushesKept, CustomArrowhead, Dash, FillLayer, FillRule, Global, Gradient, GradientDef,
@@ -104,7 +105,8 @@ impl<'a> Reader<'a> {
         // aside: the writer leaves out paint that doesn't change, so a mask rectangle with no color
         // of its own takes the white of the art before it, not a fresh state's black, which hides
         // what it masks. Lock, visibility and transparency start afresh, as a dictionary's art does.
-        if let Some(f) = self.frames.iter().rev().take_while(|f| matches!(f.kind, Kind::Obj(_))).last() {
+        if let Some(f) = self.frames.iter_mut().rev().take_while(|f| matches!(f.kind, Kind::Obj(_))).last() {
+            f.gs.used_by_art();
             self.gs.take_paint(&f.gs);
             (self.pending_unread_fill, self.pending_unread_stroke) = (f.pending_unread_fill, f.pending_unread_stroke);
         }
@@ -561,6 +563,11 @@ impl<'a> Reader<'a> {
         if self.frames.is_empty() {
             return;
         }
+        if w == "p" {
+            self.gs.fill_for = SetFor::Next;
+        } else {
+            self.gs.stroke_for = SetFor::Next;
+        }
         let name = vals.iter().find(|v| matches!(v, V::Str(_))).and_then(|v| self.names.text(v));
         let Some(tile) = name.as_deref().and_then(|n| self.pattern_tiles.get(n)).copied() else {
             self.unread_pattern(w);
@@ -620,6 +627,7 @@ impl<'a> Reader<'a> {
         // path) is the next object's paint, not the gradient.
         if w.ends_with(|c: char| c.is_ascii_lowercase()) {
             self.gs.fill = p;
+            self.gs.fill_for = SetFor::Next;
             self.pending_fill = None;
             self.pending_unread_fill = false;
             if let Some(head) = self.symbol.as_mut() {
@@ -627,6 +635,7 @@ impl<'a> Reader<'a> {
             }
         } else {
             self.gs.stroke = p;
+            self.gs.stroke_for = SetFor::Next;
             self.pending_stroke = None;
             self.pending_unread_stroke = false;
             if let Some(head) = self.symbol.as_mut() {
@@ -1102,7 +1111,7 @@ fn shown_type(n: &Node, out: &mut Vec<NodeId>) {
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands
 /// for it, in place of the look's own where the object has them.
-fn take_attributes(look: &mut Node, object: &Node) {
+pub(super) fn take_attributes(look: &mut Node, object: &Node) {
     if let Some(a) = object.extras().attrs.as_deref().cloned() {
         look.edit_attrs(|l| {
             if a.show_center.is_some() {
@@ -1901,6 +1910,16 @@ pub(crate) fn parse_art_style(section: &[u8], name: &str) -> Option<ParsedStyle>
 /// other style.
 pub(crate) fn parsed_type_color(parsed: &ParsedStyle) -> Option<&Paint> {
     parsed.style.simple_color.as_ref().map(|(paint, _)| paint)
+}
+
+/// The name of the pattern type takes from art style `parsed` when a character's fill or stroke
+/// names it (key 5 of its paint, `ate`): a style of one paint whose paint is a pattern placed by a
+/// matrix that can be inverted ([`crate::import::ai::style::ArtStyle::simple_pattern`],
+/// [`style_pattern`]). `None` for any other style.
+pub(crate) fn parsed_type_pattern(parsed: &ParsedStyle) -> Option<&str> {
+    let crate::import::ai::style::StyleItem::Pattern { name, matrix, .. } = parsed.style.simple_pattern.as_ref()? else { return None };
+    let xf = paint::affine(matrix.as_ref()?)?;
+    (xf.determinant().abs() >= 1e-12).then_some(name.as_str())
 }
 
 /// Art style `parsed` as the reader reads it ([`StyleRead`]): [`appearance_from_art_style`], with a
