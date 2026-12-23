@@ -929,7 +929,8 @@ impl Parts<'_> {
         let whole = reaches_beyond(&layer);
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
-        let bounds = if whole { Some(self.canvas()) } else { super::art_bounds(&self.base).and_then(|b| self.pixels(b)) };
+        // `base` is drawn as it is held.
+        let bounds = if whole { Some(self.canvas()) } else { super::art_bounds_as_held(&self.base).and_then(|b| self.pixels(b)) };
         let colors = self.colors();
         let Some(Rect { x0, y0, x1, y1 }) = bounds else { return Record::empty(name, colors) };
         let sub = Rect::new(region.x0 + x0 / s, region.y0 + y0 / s, region.x0 + x1 / s, region.y0 + y1 / s);

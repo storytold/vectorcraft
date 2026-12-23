@@ -586,6 +586,48 @@ fn art_at_no_opacity_is_left_out() {
     assert!(!art.images && art.warnings.is_empty(), "{:?}", art.warnings);
 }
 
+/// A brushed stroke without a paint writes no brush art, on a path and on type, and the blending
+/// mode of a fill or stroke without a paint gives no warning. With a paint the art is written.
+#[test]
+fn a_brushed_stroke_without_a_paint_writes_no_brush_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Scatter, store};
+    const GREEN: [u8; 3] = [0, 255, 0];
+    let art = || path(shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Paint::solid(Color::rgb8(0, 255, 0)), Paint::None, 0.0);
+    let brushes = [
+        ("Scatter", BrushKind::Scatter(Scatter { art: art(), ..Default::default() })),
+        ("Art", BrushKind::Art(ArtBrush { art: art(), colorization: vectorcraft_brush::Colorization::None, ..Default::default() })),
+    ];
+    // Both objects have a blue fill: the path's own, below, and the character's.
+    let square = path(shapes::rectangle(Rect::new(20.0, 20.0, 80.0, 80.0)), blue(), Paint::None, 0.0);
+    let style = CharStyle { size: 60.0, fill: blue(), ..CharStyle::default() };
+    let letter = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 80.0), "H", style))));
+    for (brush, kind) in brushes {
+        for (object, node, fill) in [("path", &square, blue()), ("type", &letter, Paint::None)] {
+            for painted in [false, true] {
+                let mut look = Appearance::basic(fill.clone(), if painted { red() } else { Paint::None }, 2.0);
+                if fill.is_none() {
+                    look.fill_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+                }
+                let stroke = look.stroke_mut().unwrap();
+                stroke.brush = Some(brush.into());
+                stroke.blend = vectorcraft_color::BlendMode::Multiply;
+                let mut n = node.clone();
+                n.appearance = look.into();
+                let mut d = doc_with(100.0, 100.0, vec![n]);
+                store(&mut d, &[Brush { name: brush.into(), kind: kind.clone() }]);
+                for clips in [true, false] {
+                    let name = format!("{brush} brush, {object}, painted: {painted}, clips: {clips}");
+                    let (ops, warnings) = crate::scene::Scene::new(&d, d.artboards[0].rect, clips).run();
+                    let fills = fills(&ops);
+                    assert!(fills.iter().any(|(_, rgb)| *rgb == [0, 0, 255]), "{name}: {fills:?}");
+                    assert_eq!(fills.iter().any(|(_, rgb)| *rgb == GREEN), painted, "{name}: {fills:?}");
+                    assert_eq!(warnings.iter().any(|w| w.contains("blending modes")), painted, "{name}: {warnings:?}");
+                }
+            }
+        }
+    }
+}
+
 /// A gradient written as one colour is left out when every stop is at 0% opacity, as a fill and as
 /// a stroke; with one stop above that it is written.
 #[test]

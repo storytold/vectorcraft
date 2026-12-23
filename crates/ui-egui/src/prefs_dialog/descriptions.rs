@@ -82,6 +82,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "transformAgainFollowsHistory",
         "Undo and Redo also bring back the transformation Transform Again repeats, so it repeats the one the undo history now ends on. When off, Transform Again repeats the last transformation made.",
     ),
+    (
+        "wireframesTraceStrokesAsLines",
+        "Expand as Wireframes gives a stroked shape turned by Rotate as its own path, and one with Extrude & Bevel or Inflate as the solid inside its path. When off, and where that solid can't stand for the path (as with an open one), it gives both sides of the stroke. Revolve is the same either way.",
+    ),
     ("zoomWithMouseWheel", "The mouse wheel zooms the canvas instead of scrolling it."),
     ("ctrlWheelScrollsSideways", "The mouse wheel with Cmd/Ctrl held scrolls the canvas sideways."),
     (
@@ -393,6 +397,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "snapToLastLocation",
         "A selection dragged back to within the Snapping Tolerance of where the drag began goes back to exactly that place; a copy does not.",
+    ),
+    (
+        "snapMovedNearest",
+        "With Smart Guides on, art dragged from inside it also lands its nearest anchor or edge on the anchors and paths of other art, unless its bounds line up sooner.",
     ),
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),

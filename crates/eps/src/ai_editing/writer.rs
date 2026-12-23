@@ -175,6 +175,8 @@ struct EnvelopeContents {
 }
 
 pub(super) struct Writer<'a> {
+    /// Template layers are written with their own Print and Dim Images settings, as in an EPS's data.
+    pub(super) template_settings: bool,
     doc: &'a Document,
     /// The document → art space.
     to_art: Affine,
@@ -411,6 +413,7 @@ impl<'a> Writer<'a> {
     /// A writer of `doc`'s art through `to_art`; `origin` is art space's origin on the canvas.
     pub(super) fn new(doc: &'a Document, to_art: Affine, origin: (f64, f64)) -> Self {
         Self {
+            template_settings: false,
             doc,
             to_art,
             mask_canvas_scale: 1.0,
@@ -707,15 +710,17 @@ impl<'a> Writer<'a> {
         // clipping path or compound path, outside any art cut to a clipping object, is written as
         // one ([`Self::clip_group`] writes the others).
         let clips = *clip && after.is_empty() && self.clip.is_none() && children.first().is_some_and(|c| clip_path(c).is_some());
-        // A template layer doesn't print and shows dimmed, and has a flag of its own.
+        // A template layer doesn't print and shows dimmed, and has a flag of its own. An EPS's data
+        // has the layer's own Print and Dim Images settings beside the flag.
+        let dimmed_template = *template && !self.template_settings;
         let _ = writeln!(
             self.body,
             "%AI5_BeginLayer\n{} {} {} {} {} 0 1 {index} {r} {g} {b} {} {dim} {} Lb\n{} Ln",
             flag(n.visible),
             flag(*preview),
             flag(!n.locked),
-            flag(*printable && !*template),
-            flag(dim_images.is_some() || *template),
+            flag(*printable && !dimmed_template),
+            flag(dim_images.is_some() || dimmed_template),
             flag(*template),
             flag(clips),
             ps::bytes(name.as_bytes()),
@@ -1336,8 +1341,10 @@ impl<'a> Writer<'a> {
 
     /// A clipping group: `q`, its members, its clipping path or compound path last (the top object:
     /// a mask shows the objects beneath it, §5.6.2) with `W`, `Q`, then the group's transparency.
-    /// `Q` sets back the state at `q`. A clipping object of another kind cuts the members instead,
-    /// in a group ([`Self::clip_contents`]). A clipping group without members is an empty group.
+    /// `Q` sets back the locked and hidden state at `q`, but not the transparency: the last `Xy` in
+    /// the group stays in force after it, as the reader reads it. A clipping object of another kind
+    /// cuts the members instead, in a group ([`Self::clip_contents`]). A clipping group without
+    /// members is an empty group.
     fn clip_group(&mut self, children: &[Arc<Node>], xy: Xy) {
         if self.clip.is_some() || children.first().is_none_or(|c| clip_path(c).is_none()) {
             self.warn_cut(children.first());
@@ -1351,12 +1358,12 @@ impl<'a> Writer<'a> {
             }
             return;
         }
-        let at_q = (self.state, self.gs);
+        let at_q = self.state;
         if !self.open_group("q") {
             return;
         }
         self.clipped(children);
-        (self.state, self.gs) = at_q;
+        self.state = at_q;
         self.end_group("Q", xy);
     }
 
