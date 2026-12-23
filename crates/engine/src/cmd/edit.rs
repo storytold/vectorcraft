@@ -743,12 +743,17 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 /// commit applies it; when it fails, the interaction is canceled. The applied preview's warning
 /// goes to the running command's result or the tool's status messages, as the tool's own commit
 /// reports it ([`Session::note_settled_warning`]). A dialog's live preview is canceled instead:
-/// only the dialog's OK keeps its values. Commands that ran on the preview, such as Copy,
-/// stay in the journal for their effects outside the document.
+/// only the dialog's OK keeps its values. So is a gesture with a plug-in's tool, which only its
+/// release keeps. Commands that ran on the preview, such as Copy, stay in the journal for their
+/// effects outside the document.
 pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
     s.put_back_interaction();
     if !s.previewing && dialog_preview_open(s) {
         return s.discard_dialog_preview();
+    }
+    if s.plugin_tool_gesture() {
+        s.drop_plugin_tool_gesture();
+        return Ok(());
     }
     let typing = typing_in_progress(s);
     match (!s.previewing).then(|| s.interaction_preview_for_commit()).flatten() {
