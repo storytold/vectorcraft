@@ -1268,7 +1268,8 @@ impl Renderer {
                 // When the split comes after the Rasterize, the shadows and glows after it and the
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
-                let window = carried_window(f.visible, after, f.px * widest_pixel(f.opts.dragging, f.visible.area() / (f.px * f.px), PIXEL_BUDGET));
+                let px = f.px * widest_pixel(f.opts.dragging, f.visible.area() / (f.px * f.px), PIXEL_BUDGET);
+                let window = carried_window(f.visible, reach, after, line, px);
                 let frame = last_over.then_some((f.view, f.px));
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
