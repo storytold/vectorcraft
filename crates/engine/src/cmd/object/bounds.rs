@@ -106,15 +106,20 @@ fn scale_floors(extent: [f64; 2], strokes: [bool; 2], linked: bool) -> [ScaleFlo
 /// `floors`, with lower ones for the sides in `lowered`, where a stroke that scales adds `margins`. The
 /// stroke can supply most of a side, so a size other than 0 can need a scale that leaves little of the
 /// art inside it. A side of the art itself (`geometric`) that has a length stays longer than [`FLAT`],
-/// so a smaller size narrows the stroke as far as that allows.
-fn floors_with_strokes(floors: [ScaleFloor; 2], geometric: [f64; 2], margins: [f64; 2], lowered: [bool; 2]) -> [ScaleFloor; 2] {
+/// so a smaller size narrows the stroke as far as that allows. It also stays long enough that its two
+/// ends keep different coordinates `far` points from the page's origin. A side that is only a rounding
+/// error long there counts as flat.
+fn floors_with_strokes(floors: [ScaleFloor; 2], geometric: [f64; 2], margins: [f64; 2], lowered: [bool; 2], far: f64) -> [ScaleFloor; 2] {
+    // Neighboring coordinates are up to `f64::EPSILON * far` apart.
+    let spacing = f64::EPSILON * far;
+    let (flat, shortest) = (FLAT.max(2.0 * spacing), (2.0 * FLAT).max(8.0 * spacing));
     std::array::from_fn(|axis| {
         let ScaleFloor { below, least } = floors[axis];
         if !lowered[axis] || margins[axis] <= FLAT {
             return floors[axis];
         }
         let thin = (COLLAPSED / margins[axis]).powi(2);
-        let unflat = if geometric[axis] > FLAT { (2.0 * FLAT / geometric[axis]).min(1.0) } else { 0.0 };
+        let unflat = if geometric[axis] > flat { (shortest / geometric[axis]).min(1.0) } else { 0.0 };
         if unflat > thin { ScaleFloor { below: unflat, least: unflat } } else { ScaleFloor { below: below.min(thin), least } }
     })
 }
@@ -151,11 +156,14 @@ struct BoundsSize {
     grid_offset: [f64; 2],
     /// The sides given a new length that stay as they are ([`flat_sides`]).
     flat: [bool; 2],
+    /// The lengths of the sides without their preview margins.
+    geometric: [f64; 2],
 }
 
 impl BoundsSize {
     fn unadjusted(frame: Rect, requested: [f64; 2]) -> Self {
-        Self { frame, requested, target: requested, grid_offset: [0.0; 2], flat: [false; 2] }
+        let geometric = [frame.width(), frame.height()];
+        Self { frame, requested, target: requested, grid_offset: [0.0; 2], flat: [false; 2], geometric }
     }
 
     /// The warning for the sides that could not take the length given.
@@ -250,7 +258,7 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
 fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool) -> Result<Bounds> {
     let first = bounds_transform_sized(s, p, ids, least, anchors, None)?;
     let Some(sizing) = first.sizing.as_ref() else { return Ok(first) };
-    let BoundsSize { frame, requested, target, grid_offset, .. } = *sizing;
+    let BoundsSize { frame, requested, target, grid_offset, geometric, .. } = *sizing;
     if !transforms_objects(p) {
         return Ok(first);
     }
@@ -283,16 +291,34 @@ fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchor
     let moves = given(p, "x") || given(p, "y");
     if aligned && art_alone && !moves && least_asked(0) && least_asked(1) {
         let after = if first.anchors {
-            snapped_anchors(s, &snap_params, first.xf, None).map(|(after, _)| after)
+            snapped_anchors(s, &snap_params, first.xf, None).and_then(|(after, selection)| {
+                let b = effects::preview::checked_anchor_bounds_with(&selection, &after, s.bounds_measure()).ok().flatten()?;
+                Some((after, b))
+            })
         } else {
-            snapped_art(s, &snap_params, &first.ids, &paths, first.xf, None).map(|(after, _)| after)
+            snapped_art(s, &snap_params, &first.ids, &paths, first.xf, None).and_then(|(after, ids)| {
+                let b = basis_box(&after, &ids, s.bounds_measure(), page).ok().flatten()?;
+                Some((after, b.rect))
+            })
+        };
+        // Margins that scale, such as a stroke's, can still take length off a side whose edges the grid holds.
+        // Margins under 1 pt do not count, so that repeating the request is no edit, unless they are all the length
+        // the side has.
+        let shorter = |b: Rect| {
+            (0..2).any(|axis| {
+                let (now, after) = ([frame.width(), frame.height()][axis], [b.width(), b.height()][axis]);
+                let margins = now - geometric[axis];
+                let least = if geometric[axis] <= FLAT { COLLAPSED } else { 0.5 };
+                given(p, SIDES[axis]) && now - after > least && (geometric[axis] <= FLAT || margins > 1.0 - COLLAPSED)
+            })
         };
         let mut offset = None;
-        let same = after.is_some_and(|after| {
-            first.ids.iter().all(|&id| match (st.doc.node(id), after.node(id)) {
-                (Some(was), Some(now)) => same_shape(was, now, &mut offset),
-                _ => false,
-            })
+        let same = after.is_some_and(|(after, b)| {
+            !shorter(b)
+                && first.ids.iter().all(|&id| match (st.doc.node(id), after.node(id)) {
+                    (Some(was), Some(now)) => same_shape(was, now, &mut offset),
+                    _ => false,
+                })
         });
         // Without an origin to move toward, the art stays where it is, though the snap could move it.
         if same && (point_param(p, "origin").is_none() || offset.is_none_or(|by: Vec2| by.hypot() <= COLLAPSED)) {
@@ -929,7 +955,11 @@ fn fitted_size(
     };
     let scales_strokes = strokes && !proportional && how.preview && !snaps();
     let past_fixed = |axis: usize| requested[axis] < 0.0 || requested[axis] > fixed_margins[axis].max(0.0);
-    let floors = floors_with_strokes(floors, geometric_size, scaling_margins, std::array::from_fn(|axis| scales_strokes && past_fixed(axis)));
+    let drawn_at = frame.to_doc().transform_rect_bbox(g);
+    let corners = [Point::new(drawn_at.x0, drawn_at.y0), Point::new(drawn_at.x1, drawn_at.y1)];
+    let far = corners.into_iter().chain([target]).chain(origin).fold(0.0, |far: f64, at| far.max(at.x.abs()).max(at.y.abs()));
+    let lowered = std::array::from_fn(|axis| scales_strokes && past_fixed(axis));
+    let floors = floors_with_strokes(floors, geometric_size, scaling_margins, lowered, far);
     let uniform_scale = |axis: usize| fit_uniform(requested[axis], geometric_size[axis], scaling_margins[axis], fixed_margins[axis], strokes);
     // A stroke can supply all of a line's measured width or height.
     let linked_axis = if proportional {
@@ -1123,7 +1153,10 @@ fn fitted_size(
     }
     // Art already at its least size stays as it is, so a repeated request of 0 is no edit.
     if kept == [1.0; 2] && raised.contains(&true) {
-        return Ok((Affine::translate(target - at), BoundsSize { frame: v, requested, target: drawn_target, grid_offset, flat }));
+        return Ok((
+            Affine::translate(target - at),
+            BoundsSize { frame: v, requested, target: drawn_target, grid_offset, flat, geometric: geometric_size },
+        ));
     }
     let refit = if page && (measure_art || how.preview) && fit_axis.is_none() {
         refit_above_floors(measure, drawn_target, kept, raised, [scalable_axis(0), scalable_axis(1)], floors.map(|floor| floor.below.max(least)))
@@ -1158,7 +1191,7 @@ fn fitted_size(
     {
         return Err(bad("object.setBounds", "the origin would put an area type frame outside its allowed range"));
     }
-    Ok((xf, BoundsSize { frame: v, requested, target: drawn_target, grid_offset, flat }))
+    Ok((xf, BoundsSize { frame: v, requested, target: drawn_target, grid_offset, flat, geometric: geometric_size }))
 }
 
 fn finite_bounds_transform(xf: Affine) -> Result<Affine> {

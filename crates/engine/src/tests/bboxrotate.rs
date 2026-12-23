@@ -1281,7 +1281,51 @@ fn a_tiny_width_with_scaled_strokes_can_be_sized_back() {
     for width in [0.0001, 20.0] {
         s.execute("object.setBounds", &json!({"width": width, "strokes": true, "basis": "box"})).unwrap();
     }
-    assert!(path_width(&s, id) > 1.0, "{:?}", anchors(&s, id));
+    let b = page_bounds(&s);
+    assert!((path_width(&s, id) - 10.0).abs() < 0.01 && (b.width() - 20.0).abs() < 0.01 && (b.height() - 60.0).abs() < 0.01, "{b:?}");
+}
+
+/// Far out on an infinite canvas, where neighboring coordinates are more than a billionth of a point apart, a tiny
+/// width with a stroke that scales still leaves the path a width to scale back from.
+#[test]
+fn a_tiny_width_with_scaled_strokes_can_be_sized_back_far_from_the_origin() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 300, "canvas": "infinite"})).unwrap();
+    let id = rect(&mut s, 1e8, 100.0, 10.0, 50.0);
+    sel(&mut s, &[id]);
+    s.execute("stroke.set", &json!({"weight": 10})).unwrap();
+    s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+    for (width, least) in [(0.0001, 1e-7), (20.0, 1.0)] {
+        s.execute("object.setBounds", &json!({"width": width, "strokes": true, "basis": "box"})).unwrap();
+        assert!(path_width(&s, id) > least, "width {width}: {:?}", anchors(&s, id));
+    }
+}
+
+/// With Use Preview Bounds and strokes that scale, a width of 0 narrows the stroke of pixel-aligned art whose path is
+/// already as narrow as the grid lets it be: an upright line, and a path 1 pt wide. A second 0 changes nothing, also
+/// for wider art with a thick stroke.
+#[test]
+fn a_width_of_zero_narrows_the_stroke_of_the_narrowest_pixel_aligned_art() {
+    let line = "M100 100 L100 200";
+    let upright = "M100 100 L101 100 L101 120 L100 120 Z";
+    let square = "M100 100 L120 100 L120 120 L100 120 Z";
+    for (d, weight, most) in [(line, 10.0, 0.0011), (line, 0.4, 0.0011), (upright, 10.0, 2.0), (square, 50.0, 2.0)] {
+        let case = format!("{d}, weight {weight}");
+        let mut s = session();
+        let id = id_of(&s.execute("path.create", &json!({"d": d})).unwrap());
+        sel(&mut s, &[id]);
+        s.execute("stroke.set", &json!({"weight": weight, "cap": "butt"})).unwrap();
+        s.execute("prefs.set", &json!({"key": "usePreviewBounds", "value": true})).unwrap();
+        s.execute("object.setPixelAligned", &json!({"id": id.0})).unwrap();
+        let (before, path) = (page_bounds(&s), path_width(&s, id).min(1.0));
+        let zero = json!({"width": 0, "strokes": true, "basis": "page"});
+        s.execute("object.setBounds", &zero).unwrap();
+        let (small, depth) = (page_bounds(&s), undo_len(&s));
+        assert!(small.width() > 0.0 && small.width() < most, "{case}: {before:?} to {small:?}");
+        assert!(near(path_width(&s, id), path), "{case}: {:?}", anchors(&s, id));
+        s.execute("object.setBounds", &zero).unwrap();
+        assert_eq!((page_bounds(&s), undo_len(&s)), (small, depth), "{case}");
+    }
 }
 
 /// With Use Preview Bounds and strokes that scale, a width too small for a nearly upright line still narrows its
