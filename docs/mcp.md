@@ -8562,9 +8562,15 @@ already walks Image Trace. Short agent entry points:
   For Art and Pattern brushes, editing width points or applying a profile makes the art follow that profile.
   Set `brush.objectOptions {useWidthProfile: false}` to restore the brush's fixed or pen-driven size.
   Older strokes with an unused profile keep their appearance until the profile is edited or enabled.
-  A stroke inside the art tapers with the profile. One with its own brush, a stroke effect, a gradient along or across
-  it, or a freeform or contour gradient takes one width, the profile's at the middle of its object, and so does every
-  stroke of an object with effects or knockout.
+  Flipping a profile keeps the setting when every width point lands on one with the same widths.
+  A stroke inside the art tapers with the profile, its arrowheads with it, and dashes that stay dashes take one size.
+  These strokes take one width instead, the profile's at the middle of their object: one with its own brush, a group's own
+  stroke, and one under an effect that replaces its path (Offset Path, Outline Object, Outline Stroke, Convert to Shape,
+  Round Corners, Scribble, a Pathfinder effect, an `addon.path.` effect or a plug-in effect). So does a stroke with
+  arrowheads that has an effect, a gradient along or across it, or a freeform or contour gradient, or whose object has
+  effects or knockout, when its `arrowAlign` is `tip` or its cap is round or projecting. On a compound path or a path with
+  several subpaths, every stroke takes one width when one of them has its own brush, a gradient along or across it, or a
+  freeform or contour gradient, or when the object, or a fill or stroke of it, has effects, or the object has knockout.
   Values outside their ranges are clamped as in `brush.options`, a `colorization` object changes only the fields it
   gives, a `null` item of an array (`size: [40, null]`) keeps each path's own item, else the brush's, and a setting
   equal to the brush's own value is dropped. The dialog sends only the items and fields changed in it, so editing one
