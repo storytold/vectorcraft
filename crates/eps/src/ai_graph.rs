@@ -51,6 +51,10 @@ const EDGE: f64 = 0.01;
 /// a file's paths are rounded.
 const SAME_PIE: f64 = 0.05;
 
+/// How far a pie's center may be from where the graph draws it, as a part of its row's share of the
+/// plot's width across and of the plot's height down. VectorCraft's own limit.
+const PIE_PLACE: f64 = 0.05;
+
 /// Most values one `Gc` takes.
 const CELLS_PER_RECORD: usize = 15;
 
@@ -498,9 +502,9 @@ fn unmoved(n: &Node, g: &GraphSpec) -> bool {
 /// same size, else [`PiePosition::Ratio`] when their sizes follow the rows' totals, and the first
 /// [`PieSort`] whose order the wedges are in. `None` when neither fits, when a value is negative, which
 /// the graph draws as no wedge, or when the wedges aren't those of the graph's table: from left to
-/// right one pie for each row with a value above 0, each around a center of its own and inside the
-/// plot, its wedges clockwise from the top, each as large as its value. The pies of a stacked graph
-/// share a center.
+/// right one pie for each row with a value above 0, each around a center of its own, inside the plot
+/// and in its row's place across it ([`PIE_PLACE`]), its wedges clockwise from the top, each as large
+/// as its value. The pies of a stacked graph share a center.
 pub(crate) fn pie_layout<'a>(groups: impl Iterator<Item = (usize, &'a Node)>, g: &GraphSpec) -> Option<(PiePosition, PieSort)> {
     g.rows.iter().flatten().all(|v| *v >= 0.0).then_some(())?;
     let mut wedges = vec![];
@@ -511,7 +515,9 @@ pub(crate) fn pie_layout<'a>(groups: impl Iterator<Item = (usize, &'a Node)>, g:
     }
     wedges.sort_by(|a, b| a.center.x.total_cmp(&b.center.x).then(a.center.y.total_cmp(&b.center.y)));
     let pies: Vec<&[Wedge]> = wedges.chunk_by(|a, b| (a.center - b.center).hypot() <= SAME_PIE).collect();
-    let rows: Vec<&[f64]> = g.rows.iter().map(Vec::as_slice).filter(|row| row.iter().any(|v| *v > 0.0)).collect();
+    // Each row with a pie, and the row's place in the table.
+    let (places, rows): (Vec<usize>, Vec<&[f64]>) =
+        g.rows.iter().map(Vec::as_slice).enumerate().filter(|(_, row)| row.iter().any(|v| *v > 0.0)).unzip();
     let first = pies.first()?.first()?.radius;
     let plot = g.rect.inflate(SAME_PIE, SAME_PIE);
     let whole = |pie: &&[Wedge]| {
@@ -520,7 +526,15 @@ pub(crate) fn pie_layout<'a>(groups: impl Iterator<Item = (usize, &'a Node)>, g:
             inside && pie.iter().all(|w| (w.radius - r).abs() <= SAME_PIE)
         })
     };
-    (pies.len() == rows.len() && pies.iter().all(whole)).then_some(())?;
+    // The graph draws a pie in the middle of its row's share of the plot's width, half way down the plot.
+    let across = g.rect.width() / g.rows.len() as f64;
+    let in_place = |(pie, row): (&&[Wedge], &usize)| {
+        pie.first().is_some_and(|Wedge { center: c, .. }| {
+            (c.x - (g.rect.x0 + across * (*row as f64 + 0.5))).abs() <= across * PIE_PLACE + SAME_PIE
+                && (c.y - g.rect.center().y).abs() <= g.rect.height() * PIE_PLACE + SAME_PIE
+        })
+    };
+    (pies.len() == rows.len() && pies.iter().all(whole) && pies.iter().zip(&places).all(in_place)).then_some(())?;
     let sort = [PieSort::None, PieSort::All, PieSort::First].into_iter().find(|sort| {
         pies.iter().zip(&rows).all(|(pie, row)| {
             let by = match sort {

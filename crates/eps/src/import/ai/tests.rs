@@ -14985,6 +14985,9 @@ fn pie_graphs_the_model_cant_keep_stay_plain_art() {
         ("legend style 17", even_pies(&PIE_STYLE.replace(" 14 ", " 17 "))),
         ("a negative value", pies.replace("Gc 1 3 (Q2)", "Gc 1 -3 (Q2)")),
         ("a pie past the plot", pies.replace(&wedge_ops(265.0, 30.0, 0, 4), &wedge_ops(290.0, 30.0, 0, 4))),
+        // In the plot, 9 pt from the middle of the third row's share, and 10 pt below the plot's middle.
+        ("a pie off its row's place", pies.replace(&wedge_ops(265.0, 30.0, 0, 4), &wedge_ops(258.0, 30.0, 0, 4))),
+        ("pies off the plot's middle", pies.replace("%_100 200 300 100 Gb", "%_100 220 300 100 Gb")),
         ("a row without its pie", pies.replace(&wedge_ops(265.0, 30.0, 0, 4), "")),
         ("a pie without its row", pies.replace("Gc 4 0 Gc", "Gc 0 0 Gc")),
         ("pies on one center", pie_graph(PIE_STYLE, ["1 3", "2 2", "4 0"], &east, &west)),

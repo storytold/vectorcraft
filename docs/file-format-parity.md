@@ -374,11 +374,14 @@ private editing data. VectorCraft:
   paint; Graph Data then edits it. A series of a line or scatter graph may also have the strokes VectorCraft draws by
   default: a solid 1 pt line in the series' default black or RGB gray beside markers without a stroke. Any other line
   beside such markers, such as a dashed one or one converted to CMYK with the document, keeps the graph plain. A pie
-  graph has no axes: its wedges must make one pie in the plot for each row with a value above 0, clockwise from the top, each wedge as large as its value, and no value may be negative. The records
-  give a pie graph's legend (beside the pies, in the wedges or none) but not its position or sort, which VectorCraft
-  takes from the art: Even when the pies are one size, Ratio when a larger total has a larger pie, and the first of
-  None, All and First whose order the wedges are in. A scatter graph's series are pairs of a y and an x column, and
-  its bottom axis must have automatic values, no text and one short tick mark at each value. Other graphs (pie graphs
+  graph has no axes: its wedges must make one pie in the plot for each row with a value above 0, clockwise from the
+  top, each wedge as large as its value, and no value may be negative. Each pie's center must be within 5%
+  (VectorCraft's own limit) of the middle of its row's share of the plot, so pies moved after the records were written
+  stay plain. The records give no size for the pies, so pies of any size in the plot open live, and new data draws them
+  at VectorCraft's own size. The records give a pie graph's legend (beside the pies, in the wedges or none) but not its position or
+  sort, which VectorCraft takes from the art: Even when the pies are one size, Ratio when a larger total has a larger
+  pie, and the first of None, All and First whose order the wedges are in. A scatter graph's series are pairs of a y
+  and an x column, and its bottom axis must have automatic values, no text and one short tick mark at each value. Other graphs (pie graphs
   with percentages or pies on one center, graphs with designs or customizations, records of later versions) come in
   as plain groups, paths and type, with a note. Saving a graph to
   `.ai`, in either form, writes these records around its art when the reader above reads them back as the same graph,
