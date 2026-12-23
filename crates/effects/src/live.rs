@@ -162,6 +162,13 @@ pub fn expand_live_deep_for_drawing(doc: Option<&Document>, n: &Node) -> Node {
     with_drawing_hooks(doc, |h| live::expand_deep_hooks(n, h))
 }
 
+/// [`expand_live_deep_for_drawing`], with the group each live object in `n` becomes carrying the
+/// object's own effects, and with `keep_meshes` its gradient meshes and distorted images as they are
+/// ([`live::expand_deep_with_effects_hooks`]).
+pub(crate) fn expand_live_deep_with_effects_for_drawing(doc: Option<&Document>, n: &Node, keep_meshes: bool) -> Node {
+    with_drawing_hooks(doc, |h| live::expand_deep_with_effects_hooks(n, h, keep_meshes))
+}
+
 /// Evaluate live objects for a writer that draws mounted placements rebased to `origin`.
 pub fn expand_live_deep_mounted(doc: &Document, n: &Node, origin: Vec2) -> Node {
     with_hooks(Some(doc), origin, |h| live::expand_deep_mounted_hooks(n, h))

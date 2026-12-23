@@ -547,6 +547,10 @@ fn apply_rows(art: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'
     rows.symbol.as_deref().is_none_or(|symbol| add_row_effects(symbol, art, &rows.fill, &rows.stroke, transfer))
 }
 
+/// Most objects that baking the appearance of one group in printed art may generate, the art of the
+/// live objects in it included, before that art is charged to the print's own limit.
+const MAX_ROW_GROUP_WORK: usize = 200_000;
+
 fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let Some((_, reserve, outline)) = transfer.print else { return Some(evaluated(transfer.doc, n)) };
     let refused = Cell::new(false);
@@ -558,7 +562,12 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let outline = |node: &Node, level, clipping| outline(node, transfer.level + level, transfer.slice_levels, clipping);
     // Distort Appearance bakes strokes and geometry effects as ordinary evaluation does. The
     // envelope charges each baked or separated node before it maps it.
-    let container = |node: &Node| crate::bake::bake_container_appearance(transfer.doc, node);
+    let container = |node: &Node| {
+        let mut left = MAX_ROW_GROUP_WORK;
+        let baked = vectorcraft_doc::live::with_placement_work(&mut left, || (crate::bake::bake_container_appearance(transfer.doc, node), 0));
+        refused.set(refused.get() || baked.is_none());
+        baked.and_then(|(art, _)| art)
+    };
     let appearance = |node: &Node| charge(0).then(|| crate::bake::bake_appearance(transfer.doc, node).or_else(|| container(node))).flatten();
     let type_appearance =
         |node: &Node| charge(0).then(|| crate::bake::bake_type_appearance(transfer.doc, node).or_else(|| container(node))).flatten();

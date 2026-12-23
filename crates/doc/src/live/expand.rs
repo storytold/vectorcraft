@@ -228,10 +228,11 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to
 }
 
-/// The plain art of `n`, a live object or placed document in an envelope ([`expanded_group_hooks`]),
-/// with `n`'s own effects, which apply as those of type and symbol instances do ([`carry_look`]).
-/// They follow the distortion effects that a Repeater's group keeps from its boundary. In a
-/// clipping path the art has only its shape, without `n`'s effects.
+/// The plain art of `n`, a live object or placed document that an envelope bends, on its own or in
+/// a group whose appearance is baked first ([`expanded_group_hooks`]), with `n`'s own effects,
+/// which apply as those of type and symbol instances do ([`carry_look`]). They follow the
+/// distortion effects that a Repeater's group keeps from its boundary. In a clipping path the art
+/// has only its shape, without `n`'s effects.
 fn expanded_member(n: &Node, hooks: Hooks) -> Node {
     let mut group = expanded_group_hooks(n, hooks);
     if !hooks.clipping && !n.appearance.effects.is_empty() {
@@ -962,20 +963,38 @@ pub fn expand_deep(n: &Node, outline: Outliner) -> Node {
 /// copy expanded on its own, so step counts capped one by one multiplied. Past it, live art
 /// expands to nothing.
 pub fn expand_deep_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, false)
+    expand_deep_drawing(n, hooks, Keep::default())
+}
+
+/// [`expand_deep_hooks`], with the group each live object in `n` becomes carrying the object's own
+/// effects ([`expanded_member`]), except in a clipping path. With `keep_meshes`, the gradient meshes
+/// and distorted images in `n` stay as they are.
+pub fn expand_deep_with_effects_hooks(n: &Node, hooks: Hooks, keep_meshes: bool) -> Node {
+    expand_deep_drawing(n, hooks, Keep { effects: true, meshes: keep_meshes, ..Default::default() })
 }
 
 /// Evaluate live art while retaining mounted placements for a writer that draws them in local space.
 pub fn expand_deep_mounted_hooks(n: &Node, hooks: Hooks) -> Node {
-    expand_deep_drawing(n, hooks, true)
+    expand_deep_drawing(n, hooks, Keep { mounted: true, ..Default::default() })
 }
 
-fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
+/// What [`expand_deep_drawing`] keeps of the live art it evaluates.
+#[derive(Clone, Copy, Default)]
+struct Keep {
+    /// The mounted placements, for a writer that draws them in local space.
+    mounted: bool,
+    /// The own effects of live objects, on the groups they become ([`expanded_member`]).
+    effects: bool,
+    /// The gradient meshes and distorted images among the members.
+    meshes: bool,
+}
+
+fn expand_deep_drawing(n: &Node, hooks: Hooks, keep: Keep) -> Node {
     if hooks.skips(n) {
         return n.clone();
     }
     let _generating = Generating::enter();
-    if keep_mounted
+    if keep.mounted
         && let NodeKind::PlacedDocument(p) = &n.kind
         && hooks.symbols.and_then(|doc| doc.mounted_placement(p)).is_some()
     {
@@ -983,7 +1002,7 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
         return n.clone();
     }
     let mut out = if is_drawn_live(n) {
-        let g = expanded_group_hooks(n, hooks);
+        let g = if keep.effects { expanded_member(n, hooks) } else { expanded_group_hooks(n, hooks) };
         if !Generating::charge(g.count()) {
             return Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
         }
@@ -1006,9 +1025,12 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
             if c.is_distorted_image() && !(c.appearance.items.is_empty() && c.appearance.effects.is_empty()) {
                 continue;
             }
+            if keep.meshes && (matches!(c.kind, NodeKind::Mesh(_)) || c.is_distorted_image()) {
+                continue;
+            }
             if subtree_has_drawn_live(c) {
                 let hooks = hooks.member(index == 0 && clips);
-                *c = Arc::new(expand_deep_drawing(c, hooks, keep_mounted));
+                *c = Arc::new(expand_deep_drawing(c, hooks, keep));
             }
         }
     }

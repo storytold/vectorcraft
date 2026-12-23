@@ -1571,11 +1571,11 @@ pub fn bake_type_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
 /// [`bake_appearance`] for group or layer `n` in an envelope with Distort Appearance, such as the
 /// group an envelope makes of type, a symbol instance, a live object or a placed document, which has
 /// that object's effects: its Pathfinder and geometry effects and its own fills and strokes made
-/// into art ([`evaluate_container`]) before the envelope bends it, as an export bakes them. The
-/// strokes in that art stay strokes, and [`bake_appearance`] then bakes them path by path. `None`
-/// for other objects, for a group or layer with none of these, and for the group of a distorted
-/// Repeater's copies in art marked for a writer that leaves the boundary's effects out
-/// ([`expand_with_undistorted_copies`]).
+/// into art ([`evaluate_container`]) before the envelope bends it. The live objects among its
+/// members keep the effects of their own. The strokes in that art stay strokes, and
+/// [`bake_appearance`] then bakes them path by path. `None` for other objects, for a group or
+/// layer with none of these, and for the group of a distorted Repeater's copies in art marked for
+/// a writer that leaves the boundary's effects out ([`expand_with_undistorted_copies`]).
 pub fn bake_container_appearance(doc: Option<&Document>, n: &Node) -> Option<Node> {
     use vectorcraft_doc::live::reserve_placement_work;
 
@@ -1583,12 +1583,20 @@ pub fn bake_container_appearance(doc: Option<&Document>, n: &Node) -> Option<Nod
     if !container || is_undistorted_group(n) || !reserve_placement_work(|| 0) {
         return None;
     }
-    // The effects, fills and strokes of `n` take what an envelope in `n` draws with its own Distort
-    // Appearance and Distort Pattern Fills.
-    let mut envelopes = false;
-    n.walk(&mut |c| envelopes |= matches!(c.kind, NodeKind::Envelope { .. }));
-    let bakes = || crate::has_pathfinder(n) || crate::group::has_own_paint(n) || !crate::reshape::geometry_effects(n).is_empty();
-    let drawn = (envelopes && bakes()).then(|| crate::expand_live_deep_for_drawing(doc, n));
+    let reshaped = !crate::reshape::geometry_effects(n).is_empty();
+    if !reshaped && !has_pathfinder(n) && !has_own_paint(n) {
+        return None;
+    }
+    // `evaluate_container` evaluates live members without the Distort Appearance and Distort
+    // Pattern Fills of the envelopes among them, and, for the geometry effects of `n`, without the
+    // members' own effects. Such members become groups of the art they draw that carry those effects.
+    // Without geometry effects of `n`, gradient meshes and distorted images stay as they are and
+    // the envelope bends them itself.
+    let mut expands = false;
+    n.walk(&mut |c| {
+        expands |= matches!(c.kind, NodeKind::Envelope { .. }) || (reshaped && vectorcraft_doc::live::is_live(c) && !c.appearance.effects.is_empty());
+    });
+    let drawn = expands.then(|| crate::live::expand_live_deep_with_effects_for_drawing(doc, n, !reshaped));
     evaluate_container(doc, drawn.as_ref().unwrap_or(n)).filter(|_| reserve_placement_work(|| 0))
 }
 

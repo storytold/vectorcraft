@@ -23053,16 +23053,18 @@ image under its own affine map; SVG shares the pixels between the pieces), symbo
 and with Distort Appearance the strokes of paths (as their filled outlines) and the geometry effects of paths,
 groups, type, symbol instances, blends, envelopes, repeats, Intertwine objects and placed documents, and a group's own
 fills and strokes. Without Distort Appearance these effects, fills and strokes apply to the bent art, and so do the
-effects of images and gradient meshes with it on. With Distort Appearance, Distort
-Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. Type's strokes (its characters'
-and those on its own appearance) don't bend, with Distort Appearance or without: they paint along the bent glyph
-outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed or stretched envelope keeps them
-as wide as they are, also in an envelope inside an envelope (#6644). Their geometry effects and an opacity mask on
-the type still bend, and Expand gives the bent outlines with the strokes on them, which Object › Expand or Outline
-Stroke outlines later. Before #6644, VectorCraft bent type's strokes too, so envelopes of stroked type made earlier
-now draw their strokes at their own weight. A transformed envelope keeps its warp in its own
-frame (`kind.frame` in `document.inspect`; rotating a warp envelope turns the warp with it), and move and scale keep
-it square to the page.
+effects of images and gradient meshes with it on. File exports, printing and Flatten Transparency differ from the
+canvas here: with the option on or off, they apply the geometry effects of the contents first and then fit the
+envelope to the result, so a Transform effect that moves the contents does not move them there. With Distort
+Appearance, Distort Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles.
+Type's strokes (its characters' and those on its own appearance) don't bend, with Distort Appearance or without:
+they paint along the bent glyph outlines at their own weight, as `.ai` files draw type in an envelope, so a squeezed
+or stretched envelope keeps them as wide as they are, also in an envelope inside an envelope (#6644). Their
+geometry effects and an opacity mask on the type still bend, and Expand gives the bent outlines with the strokes on
+them, which Object › Expand or Outline Stroke outlines later. Before #6644, VectorCraft bent
+type's strokes too, so envelopes of stroked type made earlier now draw their strokes at their own weight. A
+transformed envelope keeps its warp in its own frame (`kind.frame` in `document.inspect`; rotating a warp
+envelope turns the warp with it), and move and scale keep it square to the page.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.envelope.makeWithWarp","params":{"style":"arch","bend":40}}}
