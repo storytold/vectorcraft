@@ -436,6 +436,79 @@ pub fn mesh_warp_image(n: &Node, im: &ImageObject, f: &dyn Fn(Point) -> Point, c
     warp_image_pieces(n, im, f, cells, (pixelated, masked), None, None)
 }
 
+/// The corners of the triangle that clips `n`, a piece that [`mesh_warp_image`] cut from an image.
+/// `None` for other objects, for a piece masked by its triangle, and for one whose clipping path is
+/// not a triangle of straight sides.
+pub fn warp_piece_corners(n: &Node) -> Option<[Point; 3]> {
+    let NodeKind::Group { children, clip: true } = &n.kind else { return None };
+    let [clip, image] = children.as_slice() else { return None };
+    if n.warp_piece_image().is_none() || image.extras().image_quad.is_some() {
+        return None;
+    }
+    let [triangle] = clip.path_data()?.subpaths.as_slice() else { return None };
+    let mut anchors = triangle.anchors.iter();
+    let (Some(a), Some(b), Some(c), None) = (anchors.next(), anchors.next(), anchors.next(), anchors.next()) else { return None };
+    let straight = [a, b, c].iter().all(|x| x.h_in == x.p && x.h_out == x.p);
+    (triangle.closed && straight).then_some([a.p, b.p, c.p])
+}
+
+/// Move piece `n` of an image that [`mesh_warp_image`] cut into `cells`² cells
+/// ([`warp_piece_corners`]) through point map `f`, as that function places a piece: the image takes
+/// the affine map from the corners of the piece in its pixels to where `f` takes them, so pieces
+/// that share a corner still meet there, and the triangle that clips it reaches past them again. A
+/// piece whose triangle does not match one of a cell takes `f` at the triangle's own corners. Other
+/// objects, a piece without an area and one that `f` takes out of the finite plane stay as they are.
+pub fn move_warp_piece(n: &mut Node, f: &dyn Fn(Point) -> Point, cells: usize) {
+    let Some(clipped) = warp_piece_corners(n) else { return };
+    let Some([clip, image]) = n.children_mut().map(Vec::as_mut_slice) else { return };
+    let NodeKind::Image(im) = &image.kind else { return };
+    let (triangle, xf) = match piece_pixels(im, clipped, cells) {
+        Some(pixels) => {
+            let to = pixels.map(|p| f(im.xf * p));
+            (overlapped_triangle(to), affine_between(pixels, to))
+        }
+        None => {
+            let to = clipped.map(f);
+            (to, affine_between(clipped, to).map(|m| m * im.xf))
+        }
+    };
+    let Some(xf) = xf.filter(|xf| xf.is_finite() && triangle.iter().all(|p| p.is_finite())) else { return };
+    if let NodeKind::Path { path, .. } = &mut Arc::make_mut(clip).kind {
+        *path = PathData::single(SubPath::polyline(&triangle, true));
+    }
+    if let NodeKind::Image(im) = &mut Arc::make_mut(image).kind {
+        im.xf = xf;
+    }
+}
+
+/// The corners, in the pixels of `im`, of the piece that triangle `clipped` clips: the corners of
+/// the cells nearest to where `im` shows the triangle's, when they are those of one of the two
+/// triangles that [`mesh_warp_image`] cuts a cell into.
+fn piece_pixels(im: &ImageObject, clipped: [Point; 3], cells: usize) -> Option<[Point; 3]> {
+    let k = cells.max(1) as f64;
+    let (w, h) = (f64::from(im.width) / k, f64::from(im.height) / k);
+    let inverse = im.xf.inverse();
+    let [a, b, c] = clipped.map(|p| {
+        let p = inverse * p;
+        ((p.x / w).round(), (p.y / h).round())
+    });
+    let across = (a.0 + 1.0, a.1 + 1.0);
+    let of_cell = (b == (a.0 + 1.0, a.1) && c == across) || (b == across && c == (a.0, a.1 + 1.0));
+    of_cell.then(|| [a, b, c].map(|(i, j)| Point::new(i * w, j * h)))
+}
+
+/// Triangle `t` with each corner moved away from its center by 2% of the longer of its first two
+/// sides, at most half a point.
+fn overlapped_triangle(t: [Point; 3]) -> [Point; 3] {
+    let c = Point::new((t[0].x + t[1].x + t[2].x) / 3.0, (t[0].y + t[1].y + t[2].y) / 3.0);
+    let grow = (t[0].distance(t[1]).max(t[1].distance(t[2])) * 0.02).min(0.5);
+    t.map(|p| {
+        let v = p - c;
+        let len = v.hypot();
+        if len > 1e-12 { p + v * (grow / len) } else { p }
+    })
+}
+
 /// Spend the shared budget before allocating each surviving triangle and stop on refusal.
 pub(crate) fn warp_image_pieces(
     n: &Node,
@@ -488,19 +561,9 @@ pub(crate) fn warp_image_pieces(
                 if !reserve.is_none_or(|charge| charge(if masked { 2 } else { 3 })) {
                     break 'rows;
                 }
-                let c = Point::new((dt[0].x + dt[1].x + dt[2].x) / 3.0, (dt[0].y + dt[1].y + dt[2].y) / 3.0);
-                let tri: Vec<Point> = match overlap {
+                let tri = match overlap {
                     Some(g) => grown_triangle(dt, g),
-                    None => {
-                        let grow = (dt[0].distance(dt[1]).max(dt[1].distance(dt[2])) * 0.02).min(0.5);
-                        dt.iter()
-                            .map(|p| {
-                                let v = *p - c;
-                                let len = v.hypot();
-                                if len > 1e-12 { *p + v * (grow / len) } else { *p }
-                            })
-                            .collect()
-                    }
+                    None => overlapped_triangle(dt).to_vec(),
                 };
                 let shape = PathData::single(SubPath::polyline(&tri, true));
                 let mut image = Node::new(n.id, NodeKind::Image(Box::new(ImageObject { xf, ..im.clone() })));

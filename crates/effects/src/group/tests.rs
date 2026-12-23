@@ -1215,8 +1215,8 @@ fn each_transform_copy_of_a_masked_member_with_its_own_effect_carries_its_mask()
 
 /// The objects in a member's linked mask take their own effects before the group's effects reshape the
 /// mask with the member: a path, a member of a group and the source of a Repeat, 100 pt wide, are
-/// offset by 10 pt and then doubled to 240 pt, as the member is. The mask of an image, whose own
-/// effects run after the group's, keeps its objects' effects to run after them too.
+/// offset by 10 pt and then doubled to 240 pt, as the member is. So is the mask of an image, 10 pt
+/// wide, with a document. Without one, where an image keeps its own effects, its mask does too.
 #[test]
 fn the_objects_in_a_masked_members_mask_take_their_own_effects_first() {
     let offset = || with_effect(square_at_100(), offset_10());
@@ -1241,9 +1241,220 @@ fn the_objects_in_a_masked_members_mask_take_their_own_effects_first() {
     }
     let image = masked_by(with_effect(image_node(1), offset_10()), with_effect(white_square(4), offset_10()), true);
     let g = with_effect(Node::group(NodeId(10), vec![Arc::new(image)]), scaled(200.0));
-    let art = evaluate_container(None, &g).unwrap();
-    let mask = &art.children().unwrap()[0].extras().mask.as_deref().unwrap().art;
-    assert_eq!(crate::reshape::geometry_effects(mask).len(), 1, "the mask of the image");
+    let doc = Document::new(800.0, 800.0);
+    for (doc, left, width) in [(Some(&doc), 0, 60.0), (None, 1, 20.0)] {
+        let art = evaluate_container(doc, &g).unwrap();
+        let member = &art.children().unwrap()[0];
+        let mask = &member.extras().mask.as_deref().unwrap().art;
+        for (of, n) in [("image", member), ("mask", mask)] {
+            assert_eq!(crate::reshape::geometry_effects(n).len(), left, "the {of}");
+            let w = n.geometric_bounds().unwrap().width();
+            assert!((w - width).abs() < 1e-6, "the {of} is {w} pt wide");
+        }
+    }
+}
+
+/// Every image under `n` in document order: its placement, and the box of the path that clips it.
+fn clipped_images(n: &Node) -> Vec<(craft_geom::Affine, Option<Rect>)> {
+    fn walk(n: &Node, clip: Option<Rect>, out: &mut Vec<(craft_geom::Affine, Option<Rect>)>) {
+        if let NodeKind::Image(im) = &n.kind {
+            out.push((im.xf, clip));
+        }
+        let members = n.children().map(Vec::as_slice).unwrap_or_default();
+        let clip = if n.clips() { members.first().and_then(|c| c.geometric_bounds()) } else { clip };
+        for c in members {
+            walk(c, clip, out);
+        }
+    }
+    let mut out = vec![];
+    walk(n, None, &mut out);
+    out
+}
+
+/// An image's own Offset Path runs before the Transform effect of the group around it, or around the
+/// group it is in: the 10 pt image cut to 6 pt and then scaled by half shows 3 pt (1 pt the other
+/// way round), and its pixels are scaled with it.
+#[test]
+fn an_images_own_effects_run_before_its_groups() {
+    let doc = Document::new(100.0, 100.0);
+    let image = with_effect(image_node(1), effect("path.offsetPath", serde_json::json!({"offset": -2})));
+    for (what, member) in [("image", image.clone()), ("group", Node::group(NodeId(2), vec![Arc::new(image)]))] {
+        let art = evaluate_container(Some(&doc), &with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), scaled(50.0))).unwrap();
+        let [(xf, Some(clip))] = clipped_images(&art)[..] else { panic!("{what}: one image in its frame") };
+        assert!((clip.width() - 3.0).abs() < 1e-6 && (clip.x0 - 3.5).abs() < 1e-6, "{what}: {clip:?}");
+        let [a, _, _, d, e, f] = xf.as_coeffs();
+        assert!([a - 0.5, d - 0.5, e - 2.5, f - 2.5].iter().map(|v| v.abs()).sum::<f64>() < 1e-6, "{what}: {xf:?}");
+        let mut left = 0;
+        art.walk(&mut |c| left += crate::reshape::geometry_effects(c).len());
+        assert_eq!(left, 0, "{what}: the effects are applied");
+    }
+}
+
+/// The shape that Convert to Shape gives an image's own fill takes the group's effects after it:
+/// 10 pt more than the image all around, then halved with the image.
+#[test]
+fn the_shape_of_an_images_own_fill_takes_its_groups_effects_after_its_own() {
+    let doc = Document::new(100.0, 100.0);
+    let mut image = image_node(1);
+    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+    fill.effects = vec![effect("convertToShape.rectangle", serde_json::json!({"extraW": 20, "extraH": 20}))];
+    image.appearance.items = vec![AppearanceItem::Fill(fill)];
+    let art = evaluate_container(Some(&doc), &with_effect(Node::group(NodeId(10), vec![Arc::new(image)]), scaled(50.0))).unwrap();
+    let mut shapes = vec![];
+    art.walk(&mut |c| {
+        if let NodeKind::Path { path, .. } = &c.kind {
+            shapes.push((path.bounds().unwrap().width(), c.appearance.items.iter().map(|i| i.effects().len()).sum::<usize>()));
+        }
+    });
+    let [(w, 0)] = shapes[..] else { panic!("one path without effects: {shapes:?}") };
+    assert!((w - 15.0).abs() < 1e-6, "{w}");
+    let [(xf, None)] = clipped_images(&art)[..] else { panic!("one image, not clipped") };
+    assert!((xf.as_coeffs()[0] - 0.5).abs() < 1e-6, "{xf:?}");
+}
+
+/// Each copy that a group's Transform effect makes of an image with an effect of its own is the image
+/// in its frame, with the opacity mask and the raster effects of the image, in a group and in a clip
+/// group.
+#[test]
+fn each_transform_copy_of_an_image_with_its_own_effect_carries_its_mask_and_raster_effects() {
+    let doc = Document::new(800.0, 800.0);
+    for (clipped, masked) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("clipped: {clipped}, masked: {masked}");
+        let mut image = with_effect(image_node(1), effect("path.offsetPath", serde_json::json!({"offset": -2})));
+        image.appearance.effects.push(effect("stylize.feather", serde_json::json!({"radius": 5})));
+        if masked {
+            image = masked_by(image, white_square(4), true);
+        }
+        let mut members = vec![];
+        if clipped {
+            let mut clip = Node::path(NodeId(2), shapes::rectangle(Rect::new(0.0, 0.0, 700.0, 300.0)), Appearance::default());
+            if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                *clipping = true;
+            }
+            members.push(Arc::new(clip));
+        }
+        members.push(Arc::new(image));
+        let g = Node::new(NodeId(10), NodeKind::Group { children: members, clip: clipped });
+        let copied = with_effect(g, effect("distort.transform", serde_json::json!({"moveH": 300, "copies": 1})));
+        let art = evaluate_container(Some(&doc), &copied).unwrap();
+        let mut copies = vec![];
+        art.walk(&mut |c| {
+            if crate::reshape::is_drawn_image(c) {
+                copies.push(c.clone());
+            }
+        });
+        // The image is on top of its copy.
+        assert_eq!(copies.len(), 2, "{what}");
+        for (c, x) in copies.iter().zip([300.0, 0.0]) {
+            let [(xf, Some(frame))] = clipped_images(c)[..] else { panic!("{what}: one image in its frame") };
+            assert!((xf.as_coeffs()[4] - x).abs() < 1e-6, "{what}: {xf:?}");
+            assert!((frame.x0 - (x + 2.0)).abs() < 1e-6 && (frame.width() - 6.0).abs() < 1e-6, "{what}: {frame:?}");
+            let mask = c.extras().mask.as_deref().map(|m| m.art.geometric_bounds().unwrap().x0);
+            assert_eq!(mask.is_some(), masked, "{what}");
+            assert!(mask.is_none_or(|at| (at - x).abs() < 1e-6), "{what}: the mask is at {mask:?}");
+            let ids: Vec<&str> = c.appearance.effects.iter().map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, ["stylize.feather"], "{what}");
+        }
+    }
+}
+
+/// The objects in the art of images count toward one total for a group and everything in it: the
+/// first image takes its own Warp, and the next, whose pieces would pass the total, keeps its effect
+/// and the effect in its opacity mask. The paths after them still take their own effects first.
+#[test]
+fn the_art_of_a_groups_images_keeps_to_one_total() {
+    let doc = Document::new(800.0, 800.0);
+    let arc = || effect("warp.arc", serde_json::json!({"bend": 50, "version": 1}));
+    let image = |id: u64| with_effect(image_node(id), arc());
+    let nodes = crate::reshape::image_art_nodes(&image(1));
+    assert_eq!(nodes, 602, "200 pieces of three objects, and the frame");
+    let copied = with_effect(image(1), effect("distort.transform", serde_json::json!({"moveH": 5, "copies": 5})));
+    assert_eq!(crate::reshape::image_art_nodes(&copied), 6 * nodes);
+    assert_eq!(crate::reshape::image_art_nodes(&with_effect(image_node(1), offset_10())), 3);
+    let second = masked_by(image(2), with_effect(white_square(4), offset_10()), true);
+    let nested = Node::group(NodeId(3), vec![Arc::new(second)]);
+    let path = with_effect(square_at_100(), offset_10());
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(image(1)), Arc::new(nested), Arc::new(path)]), scaled(50.0));
+    // How many images each member draws, and how many own effects are left in them and their masks.
+    let drawn = |left: u64| {
+        let art = with_image_room(left, || evaluate_container(Some(&doc), &g)).unwrap();
+        let mut out = vec![];
+        for c in art.children().unwrap() {
+            let mut effects = 0;
+            vectorcraft_doc::swatches::walk_with_masks(c, &mut |c| effects += crate::reshape::geometry_effects(c).len());
+            out.push((clipped_images(c).len(), effects));
+        }
+        out
+    };
+    assert_eq!(drawn(crate::SYMBOL_ART_MAX_NODES), [(200, 0), (200, 0), (0, 0)]);
+    assert_eq!(drawn(nodes + 10), [(200, 0), (1, 2), (0, 0)]);
+    assert_eq!(drawn(nodes - 1), [(1, 1), (1, 2), (0, 0)], "the path's own effect still runs first");
+}
+
+/// An image whose linked mask holds an image keeps its own effect, as that mask cannot take a group's
+/// Offset Path, and the path beside it takes the group's effect, also one after a Transform effect
+/// that makes copies.
+#[test]
+fn an_image_whose_mask_holds_an_image_leaves_the_path_beside_it_its_groups_effect() {
+    let doc = Document::new(400.0, 400.0);
+    let image = masked_by(with_effect(image_node(1), offset_10()), image_node(4), true);
+    let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
+    let copied = || effect("distort.transform", serde_json::json!({"moveH": 5, "copies": 1}));
+    for (fx, images) in [(vec![offset_10()], 1), (vec![shadow(), copied(), offset_10()], 2)] {
+        let mut g = Node::group(NodeId(10), vec![Arc::new(image.clone()), Arc::new(square_at_100())]);
+        g.appearance.effects = fx;
+        let art = evaluate_container(Some(&doc), &g).unwrap();
+        let (mut left, mut widths) = (vec![], vec![]);
+        art.walk(&mut |c| match &c.kind {
+            NodeKind::Image(_) => left.push(crate::reshape::geometry_effects(c).len()),
+            NodeKind::Path { path, .. } => widths.push(path.bounds().unwrap().width().round()),
+            _ => {}
+        });
+        assert_eq!((left, widths), (vec![1; images], vec![120.0; images]));
+    }
+}
+
+/// A symbol instance whose fill turns into a rectangle paints it with the fill of an image in the
+/// symbol, which keeps its fill and its own effects under the instance's Transform. An image without
+/// a fill runs its own effects first.
+#[test]
+fn an_instances_fill_effects_reach_the_fill_of_an_image_with_its_own_effect() {
+    let doc = Document::new(100.0, 100.0);
+    let rectangle = || effect("convertToShape.rectangle", serde_json::json!({"extraW": 20, "extraH": 20}));
+    let instance = Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    let mut instance = with_effect(instance, scaled(50.0));
+    let mut fill = FillLayer::new(Paint::None);
+    fill.effects = vec![rectangle()];
+    instance.appearance.items = vec![AppearanceItem::Fill(fill)];
+    for filled in [true, false] {
+        let mut image = with_effect(image_node(1), offset_10());
+        if filled {
+            image.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)))];
+        }
+        let art = Node::group(NodeId(20), vec![Arc::new(image)]);
+        let drawn = crate::reshape(Some(&doc), &instance, Some(&art)).unwrap();
+        let mut images = vec![];
+        drawn.walk(&mut |c| {
+            if matches!(c.kind, NodeKind::Image(_)) {
+                let shaped = c.appearance.items.iter().filter(|i| crate::reshape::gives_image_shape(i.effects())).count();
+                images.push((shaped, crate::reshape::geometry_effects(c).len()));
+            }
+        });
+        assert_eq!(images, [if filled { (1, 1) } else { (0, 0) }], "filled: {filled}");
+    }
+}
+
+/// An image drawn with its own effects adds no shape to the group around it, as one without effects
+/// does.
+#[test]
+fn an_image_drawn_with_its_own_effects_adds_no_shape() {
+    let doc = Document::new(100.0, 100.0);
+    let image = crate::reshape::own_effects_art(Some(&doc), &with_effect(image_node(1), offset_10())).unwrap();
+    assert!(crate::reshape::is_drawn_image(&image));
+    let g = Node::group(NodeId(10), vec![Arc::new(image), Arc::new(white_square(2))]);
+    assert_eq!(member_shapes(Some(&doc), &g).len(), 1);
+    let leaves = member_leaves(Some(&doc), &g, None);
+    assert_eq!(leaves.iter().map(|l| l.id).collect::<Vec<_>>(), [NodeId(2)]);
 }
 
 /// The path in a linked mask that a group's Transform effect copies keeps a linked mask of its own on

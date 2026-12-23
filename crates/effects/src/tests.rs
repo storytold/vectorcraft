@@ -703,6 +703,56 @@ fn effects_after_a_warp_reshape_an_images_frame_and_not_its_pieces() {
     }
 }
 
+/// The pieces an image's own Warp cuts it into take the effects of the group around it after that
+/// Warp: a Warp or Transform effect moves the corners of each piece, and the other effects leave the
+/// pieces as they are and reshape the image's frame.
+#[test]
+fn a_groups_effects_move_the_pieces_of_an_image_warped_by_its_own() {
+    use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+    let doc = Document::new(200.0, 200.0);
+    let arc = fx("warp.arc", json!({"bend": 50, "version": 1}));
+    let mut image = (*warp_test_image(1)).clone();
+    image.appearance.effects = vec![arc.clone()];
+    let in_group = |e: &Effect| {
+        let mut g = Node::group(NodeId(10), vec![std::sync::Arc::new(image.clone())]);
+        g.appearance.effects = vec![e.clone()];
+        crate::evaluate_container(Some(&doc), &g).unwrap()
+    };
+    let f1 = crate::warp::warp_map(Rect::new(0.0, 0.0, 40.0, 40.0), crate::warp::WarpStyle::Arc, &merged_params("warp.arc", &arc.params));
+    let bounds = crate::reshape::reshape(None, &image, None).unwrap().geometric_bounds().unwrap();
+    let flag = fx("warp.flag", json!({"bend": 30, "version": 1}));
+    let f2 = crate::warp::warp_map(bounds, crate::warp::WarpStyle::Flag, &merged_params("warp.flag", &flag.params));
+    let moved = |p: Point| p + craft_geom::Vec2::new(100.0, 0.0);
+    let stays = |p: Point| p;
+    let cases: [(Effect, &dyn Fn(Point) -> Point); 4] = [
+        (flag, &f2),
+        (fx("distort.transform", json!({"moveH": 100})), &moved),
+        (fx("path.offsetPath", json!({"offset": -2})), &stays),
+        (fx("distort.roughen", json!({"size": 5, "detail": 10})), &stays),
+    ];
+    for (e, f) in cases {
+        let art = in_group(&e);
+        let mut pieces = vec![];
+        art.walk(&mut |c| pieces.extend(vectorcraft_doc::live::warp_piece_corners(c).zip(c.warp_piece_image().cloned())));
+        assert_eq!(pieces.len(), 200, "{}: the image is cut once", e.id);
+        // Two pieces a cell of 4 by 4 pixels, by rows: the image of each stands where the maps take the
+        // pixels at its corners, and its triangle reaches at most half a point past them.
+        for (at, (corners, piece)) in pieces.iter().enumerate() {
+            let (x, y) = (4.0 * (at / 2 % 10) as f64, 4.0 * (at / 20) as f64);
+            let pixels = if at % 2 == 0 { [(0.0, 0.0), (4.0, 0.0), (4.0, 4.0)] } else { [(0.0, 0.0), (4.0, 4.0), (0.0, 4.0)] };
+            let NodeKind::Image(piece) = &piece.kind else { panic!("{}: an image", e.id) };
+            for (corner, (dx, dy)) in corners.iter().zip(pixels) {
+                let p = Point::new(x + dx, y + dy);
+                let want = f(f1(p));
+                assert!((piece.xf * p).distance(want) < 1e-6, "{} piece {at}: {:?} {want:?}", e.id, piece.xf * p);
+                assert!(corner.distance(want) < 0.5 + 1e-6, "{} piece {at}: {corner:?} {want:?}", e.id);
+            }
+        }
+    }
+    let copied = in_group(&fx("distort.transform", json!({"moveH": 100, "copies": 2})));
+    assert_eq!(warp_test_images(&copied).0, 600, "each copy has the pieces");
+}
+
 /// A warp with no version (VectorCraft's earlier map) bends an image's pixels with that map, as it
 /// bends the frame.
 #[test]
