@@ -1972,6 +1972,26 @@ fn turned_deinterlace_lines_at_the_sides_come_from_the_other_field() {
     }
 }
 
+/// A line taken out across a corner of the picture is made again from the lines beside it, although
+/// the points a line away from its pixels lie outside the picture.
+#[test]
+fn turned_deinterlace_lines_across_a_corner_come_from_the_other_field() {
+    let w = 40;
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let center = Point::new(20.25, 20.5);
+    // Odd lines (even `line`) are dark, even ones light.
+    let line = |x: usize, y: usize| ((y as f64 - x as f64 + center.x - center.y) * r + center.y).floor() as i64;
+    let mut d = image(w, w, |x, y| grey(if line(x, y).rem_euclid(2) == 0 { 40 } else { 200 }));
+    assert_eq!([at(&d, w, 0, 0), at(&d, w, w - 1, w - 1)], [grey(40); 2]);
+    let s = PixelSpace { center, ..space(w, w) };
+    fx("video.deinterlace", json!({"_textureBasis": [r, r, -r, r]})).apply(&mut d, w, w, &s);
+    for y in 0..w {
+        for x in 0..w {
+            assert_eq!(at(&d, w, x, y), grey(200), "({x}, {y})");
+        }
+    }
+}
+
 /// Pixel rows centred on the edges of lines each lie in one line, whatever their rounding errors, so
 /// every line taken out is a copy of the one above it.
 #[test]

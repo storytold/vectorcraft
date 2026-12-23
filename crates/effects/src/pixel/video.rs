@@ -32,15 +32,16 @@ pub(super) fn deinterlace(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelS
         Some((*src.get(p.y as usize * w + p.x as usize)?, line_at(centre.y)))
     };
     // What line `k` holds at `q`. On turned lines the pixel at `q` can have its centre in the next
-    // line, so the pixels at the middle of line `k` are tried after it. Pixels taller than a line
-    // skip lines, so the pixel at `q` stands for a line with no pixel centre in it.
+    // line, or `q` can lie outside the picture, so the pixels at the middle of line `k` are tried
+    // after it. Pixels taller than a line skip lines, so the pixel at `q` stands for a line with no
+    // pixel centre in it.
     let skips = space.px > line * (1.0 + 1e-9);
     let sample = |q: Point, k: f64| {
         let middle = (k + 0.5) * line;
         let beside = 0.5 * space.px;
-        let first = at(q)?;
+        let first = at(q);
         let others = [0.0, -beside, beside].into_iter().filter_map(|dx| at(Point::new(q.x + dx, middle)));
-        std::iter::once(first).chain(others).find(|(_, held)| *held == k).or(skips.then_some(first)).map(|(v, _)| v)
+        first.into_iter().chain(others).find(|(_, held)| *held == k).or(first.filter(|_| skips)).map(|(v, _)| v)
     };
     for (i, out) in px.iter_mut().enumerate().take(w.saturating_mul(h)) {
         let q = space.to_doc * Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5);

@@ -823,7 +823,7 @@ pub fn effect_catalog() -> Vec<EffectInfo> {
             "video.deinterlace",
             "De-Interlace…",
             VIDEO,
-            "{eliminate: \"odd\"|\"even\" (\"odd\"; which field lines are taken out), create: \"duplication\"|\"interpolation\" (\"duplication\"; a line taken out becomes a copy of the line above, or the average of the lines above and below), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} the field lines are the rows of the document's raster grid (Document Raster Effects Settings › Resolution), numbered from 1 at the top of the page. A later Transform effect carries the lines, about the raster grid at the object's center, when it moves the art once",
+            "{eliminate: \"odd\"|\"even\" (\"odd\"; which field lines are taken out), create: \"duplication\"|\"interpolation\" (\"duplication\"; a line taken out becomes a copy of the line above, or the average of the lines above and below), _textureBasis?: [a, b, c, d] (stored texture frame; four finite coefficients with a finite inverse)} the field lines are the rows of the document's raster grid (Document Raster Effects Settings › Resolution), numbered from 1 at the top of the page. A later Transform effect that moves the art once turns the lines about the object's center; when they end up parallel to the rows or columns of the raster grid, they move to the nearest ones",
             json!({"eliminate": "odd", "create": "duplication"}),
         ),
         r(
