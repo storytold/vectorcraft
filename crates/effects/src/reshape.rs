@@ -185,9 +185,8 @@ fn copied_row_raster_at(fx: &[Effect]) -> Option<usize> {
 /// Where the own effects of `n`, a path, compound path, type, image or symbol instance, split so
 /// that each copy of a Transform effect carries the raster effects listed before that effect
 /// ([`copied_raster_art`]): the index of the last visible Transform effect that makes copies, when
-/// a visible raster effect that follows a Transform effect ([`crate::raster::follows`]) is listed
-/// before it and every other visible effect before it is a geometry effect or such a raster effect.
-/// `None` otherwise, and for an object with a linked opacity mask, a 3D effect, Crop Marks, Vector
+/// they carry the raster effects listed before it ([`crate::raster::carried_by_copies`]). `None`
+/// otherwise, and for an object with a linked opacity mask, a 3D effect, Crop Marks, Vector
 /// Halftone, a live-effect plug-in that paints what it returns, a fill or stroke that paints with
 /// geometry effects of its own, or (type, images and symbol instances) a perspective.
 pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
@@ -201,15 +200,14 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
     }
     let effects = &n.appearance.effects;
     // Checked first: this runs for every object drawn.
-    if !effects.iter().any(|e| e.visible && crate::raster::follows(&e.id)) || !effects.iter().any(|e| e.visible && e.id == "distort.transform") {
+    if !effects.iter().any(|e| e.visible && crate::raster::carried(&e.id)) || !effects.iter().any(|e| e.visible && e.id == "distort.transform") {
         return None;
     }
     let t = effects.iter().rposition(|e| {
         e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
     })?;
     let before = effects.get(..t)?;
-    let carried = before.iter().any(|e| e.visible && crate::raster::follows(&e.id))
-        && before.iter().all(|e| !e.visible || is_geometry(&e.id) || crate::raster::follows(&e.id));
+    let carried = crate::raster::carried_by_copies(before);
     let excluded = n.extras().mask.as_ref().is_some_and(|m| m.linked)
         || crate::has_solid(n)
         || crate::has_revolve(n)
@@ -224,26 +222,25 @@ pub(crate) fn copied_raster_at(n: &Node) -> Option<usize> {
 /// Where the own effects of `n`, a group or layer, split so that each copy of a Transform effect
 /// carries the raster effects listed before that effect ([`crate::evaluate_container`]), as those of
 /// a path split ([`copied_raster_at`]): the index of the last visible Transform effect that makes
-/// copies, when a visible raster effect that follows a Transform effect is listed before it and
-/// every other visible effect before it is a geometry effect or such a raster effect. `None`
-/// otherwise, and for a compound shape, a Shaper group, a group or layer with a Pathfinder effect, a
-/// linked opacity mask, a 3D effect, Crop Marks, Vector Halftone, a live-effect plug-in that paints
-/// what it returns, a perspective, or a fill or stroke that paints with geometry effects of its own.
+/// copies, when they carry the raster effects listed before it
+/// ([`crate::raster::carried_by_copies`]). `None` otherwise, and for a compound shape, a Shaper
+/// group, a group or layer with a Pathfinder effect, a linked opacity mask, a 3D effect, Crop
+/// Marks, Vector Halftone, a live-effect plug-in that paints what it returns, a perspective, or a
+/// fill or stroke that paints with geometry effects of its own.
 pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
     }
     let effects = &n.appearance.effects;
     // Checked first: this runs for every group and layer drawn.
-    if !effects.iter().any(|e| e.visible && crate::raster::follows(&e.id)) || !effects.iter().any(|e| e.visible && e.id == "distort.transform") {
+    if !effects.iter().any(|e| e.visible && crate::raster::carried(&e.id)) || !effects.iter().any(|e| e.visible && e.id == "distort.transform") {
         return None;
     }
     let t = effects.iter().rposition(|e| {
         e.visible && e.id == "distort.transform" && crate::distort::transform_map(Rect::ZERO, &merged_params(&e.id, &e.params), 0).1 > 0
     })?;
     let before = effects.get(..t)?;
-    let carried = before.iter().any(|e| e.visible && crate::raster::follows(&e.id))
-        && before.iter().all(|e| !e.visible || is_geometry(&e.id) || crate::raster::follows(&e.id));
+    let carried = crate::raster::carried_by_copies(before);
     let excluded = n.is_compound_shape()
         || n.extras().shaper.is_some()
         || crate::has_pathfinder(n)
@@ -268,7 +265,8 @@ pub(crate) fn copied_container_raster_at(n: &Node) -> Option<usize> {
 /// one piece. The copies stop where [`copy_art`]'s do, each with its raster effects. The copies
 /// inside `piece` that an earlier copying Transform effect of `n` made, which carry `n`'s id, have
 /// their raster effects moved, turned, reflected and scaled with each copy in the same way
-/// ([`follow_carried`]). The copies are made about `bounds`, the piece's bounds. Returns the art
+/// ([`follow_carried`]). An SVG filter among them has its user space mapped with each copy
+/// ([`map_filters`]). The copies are made about `bounds`, the piece's bounds. Returns the art
 /// and the raster effects from `t` on, as they ran.
 pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, piece: Node, bounds: Option<Rect>) -> (Node, Vec<Effect>) {
     let rest = n.appearance.effects.get(t..).unwrap_or_default();
@@ -283,7 +281,7 @@ pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, p
         if let Some(children) = art.children_mut() {
             // The original is last, and each copy above it is mapped once more by `m`.
             let step = m.with_translation(craft_geom::Vec2::ZERO);
-            let mut a = Affine::IDENTITY;
+            let (mut a, mut xf) = (Affine::IDENTITY, Affine::IDENTITY);
             for (k, c) in children.iter_mut().rev().enumerate() {
                 // Each copy is the piece in a group of its own: the piece takes its place.
                 if let Some([one]) = c.children().map(Vec::as_slice) {
@@ -291,12 +289,14 @@ pub(crate) fn copied_container_art(doc: Option<&Document>, n: &Node, t: usize, p
                 }
                 if k > 0 {
                     a *= step;
+                    xf *= m;
                     // Scale Strokes & Effects scaled the copy's own effects with it: they follow
                     // its map from their values on the original instead.
                     let copy = Arc::make_mut(c);
                     copy.appearance.effects = own.clone();
                     crate::raster::follow_contents(&mut copy.appearance.effects, a, Affine::IDENTITY);
                     follow_carried(copy, &original, n.id, a);
+                    map_filters(copy, &original, n.id, xf);
                 }
             }
         }
@@ -322,6 +322,26 @@ fn follow_carried(copy: &mut Node, original: &Node, id: NodeId, a: Affine) {
         c.appearance.effects = w.appearance.effects.clone();
         crate::raster::follow_contents(&mut c.appearance.effects, a, Affine::IDENTITY);
         follow_carried(c, w, id, a);
+    }
+}
+
+/// Give `copy`, which a copying Transform effect made from `original` by `xf`, the SVG filters that
+/// `original` carries as its own effects, their user spaces mapped by `xf`
+/// ([`crate::svg_filter::map_user_space`]), and the same to the members of `copy` with `id` (the
+/// copies that an earlier copying Transform effect made), at every depth below such members. The
+/// filters start from their values on `original`, so Scale Strokes & Effects does not scale them a
+/// second time.
+fn map_filters(copy: &mut Node, original: &Node, id: NodeId, xf: Affine) {
+    let is_filter = |e: &Effect| e.id == crate::SVG_FILTER;
+    if original.appearance.effects.iter().any(is_filter) {
+        for (e, was) in copy.appearance.effects.iter_mut().zip(&original.appearance.effects).filter(|(e, was)| is_filter(e) && is_filter(was)) {
+            *e = was.clone();
+            crate::svg_filter::map_user_space(e, xf);
+        }
+    }
+    let (Some(ch), Some(was)) = (copy.children_mut(), original.children()) else { return };
+    for (c, w) in ch.iter_mut().zip(was).filter(|(c, w)| w.id == id && c.id == id) {
+        map_filters(Arc::make_mut(c), w, id, xf);
     }
 }
 
@@ -2655,20 +2675,20 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
 /// The art of `n` whose own effects split at `t` ([`copied_raster_at`]): the art the effects before
 /// the Transform effect at `t` make of `n`, with their raster effects, then copied by that
 /// Transform effect, each copy an object of its own carrying those raster effects moved, turned,
-/// reflected and scaled with it ([`follow_art`]), and then reshaped by the geometry effects after
-/// it. The art keeps `n`'s id and carries the raster effects from `t` on, without `n`'s name,
-/// visibility, lock, transparency and opacity mask, and the copies of type, an image or a symbol
-/// instance are without its attributes. The copies stop where [`copy_art`]'s do, each with
-/// its raster effects. With `apart`, the Transform effects before `t` make each copy of a path an
-/// object of its own ([`copy_leaf`]). Type, an image or a symbol instance becomes its art through
-/// `outlined` ([`as_art_opts`]) before it is copied: type as its outlines, an image in its frame
-/// and an instance as its symbol's art, whose members take their own geometry effects first
-/// ([`crate::group::members_as_drawn`]). With `items`, the pieces a path's fills and strokes make
-/// of it ([`transform_items`]) are made before it is copied; without, its fills and strokes keep
-/// their effects for their own stage. Given `check`, a budget and a flag, the art keeps to that
-/// budget in place of [`Budget::EFFECTS`], and the flag is set to `false` when an effect leaves a
-/// path with its shape or makes fewer copies than it asks for ([`reshape_leaves_checked`]); the
-/// art is then incomplete. `None` when `outlined` gives no art.
+/// reflected and scaled with it ([`follow_art`], and [`map_filters`] for SVG filters), and then
+/// reshaped by the geometry effects after it. The art keeps `n`'s id and carries the raster effects
+/// from `t` on, without `n`'s name, visibility, lock, transparency and opacity mask, and the copies
+/// of type, an image or a symbol instance are without its attributes. The copies stop where
+/// [`copy_art`]'s do, each with its raster effects. With `apart`, the Transform effects before `t`
+/// make each copy of a path an object of its own ([`copy_leaf`]). Type, an image or a symbol
+/// instance becomes its art through `outlined` ([`as_art_opts`]) before it is copied: type as its
+/// outlines, an image in its frame and an instance as its symbol's art, whose members take their
+/// own geometry effects first ([`crate::group::members_as_drawn`]). With `items`, the pieces a
+/// path's fills and strokes make of it ([`transform_items`]) are made before it is copied; without,
+/// its fills and strokes keep their effects for their own stage. Given `check`, a budget and a
+/// flag, the art keeps to that budget in place of [`Budget::EFFECTS`], and the flag is set to
+/// `false` when an effect leaves a path with its shape or makes fewer copies than it asks for
+/// ([`reshape_leaves_checked`]); the art is then incomplete. `None` when `outlined` gives no art.
 fn copied_raster_art(
     doc: Option<&Document>,
     n: &Node,
@@ -2717,6 +2737,8 @@ fn copied_raster_art(
             art
         }
     };
+    // Hidden filters as well: they draw with their copy once shown.
+    let original = before.iter().any(|e| e.id == crate::SVG_FILTER).then(|| piece.clone());
     let mut art = Node::group(n.id, vec![Arc::new(piece)]);
     // Type's effects measure its letters.
     let is_type = matches!(n.kind, NodeKind::Text(_));
@@ -2738,16 +2760,22 @@ fn copied_raster_art(
         if let Some(children) = art.children_mut() {
             // The original is last, and each copy above it is mapped once more by `m`.
             let step = m.with_translation(craft_geom::Vec2::ZERO);
-            let mut a = Affine::IDENTITY;
+            let (mut a, mut xf) = (Affine::IDENTITY, Affine::IDENTITY);
             let none = HashSet::new();
             for (k, c) in children.iter_mut().rev().enumerate() {
                 if k > 0 {
                     a *= step;
+                    xf *= m;
                     follow_art(Arc::make_mut(c), a, &none, Some(&none), None, 0);
                 }
                 // Each copy is the piece in a group of its own: the piece takes its place.
                 if let Some([one]) = c.children().map(Vec::as_slice) {
                     *c = one.clone();
+                }
+                if k > 0
+                    && let Some(original) = &original
+                {
+                    map_filters(Arc::make_mut(c), original, n.id, xf);
                 }
             }
         }

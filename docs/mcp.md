@@ -12660,7 +12660,10 @@ filters but draws another definition keeps its own filter under a free name (`So
 it was copied from, it takes the document's filter. The free name is one that no filter of the document and no effect in
 its art, brushes or graphic styles uses; when no such name keeps the filter within 64 KB, the paste is refused. Opened from such an effect, Apply SVG Filter shows the
 name above the list, not selectable. `effect.apply {effect: "svg.filter", params: {xml}}` takes a filter
-directly and names it by its `id`; an `xml` that isn't one such filter is an error. `ui.svgFilterDialog {}` opens Apply
+directly and names it by its `id`; an `xml` that isn't one such filter is an error. A filter listed before the object's
+or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
+with the copy; one listed after it is drawn once around all the copies. A Transform effect without copies leaves the
+`scale`, `origin` and `axes` of a filter as they are, on the object and on its copies. `ui.svgFilterDialog {}` opens Apply
 SVG Filter (New, Edit, Delete, Import…), and from the Appearance panel it edits which filter an applied effect runs;
 `ui.importSvgFilter {}` picks an SVG file and imports its filters.
 

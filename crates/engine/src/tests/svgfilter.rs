@@ -743,6 +743,30 @@ fn svg(s: &mut Session) -> String {
     run(s, "document.serialize", json!({"format": "svg"}))["text"].as_str().unwrap().to_string()
 }
 
+/// SVG export writes the filter listed before a Transform effect that makes copies on the object and
+/// on each copy, all as vector art, and import reads each one back. Expand Appearance leaves no
+/// effects on them.
+#[test]
+fn each_copy_of_a_transform_effect_exports_and_expands_with_its_own_filter() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0);
+    run(&mut s, "effect.apply", json!({"effect": "svg.filter", "ids": [a.0], "params": {"xml": SHIFT}}));
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "ids": [a.0], "params": {"moveV": 40, "copies": 1}}));
+    let out = svg(&mut s);
+    assert_eq!(out.matches("filter=\"url(#").count(), 2, "{out}");
+    assert!(!out.contains("<image"), "the copies stay vector art: {out}");
+    let (back, warnings) = vectorcraft_svg::import_with_report(&out).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let mut kept = 0;
+    back.walk(|n| kept += n.appearance.effects.iter().filter(|e| e.id == "svg.filter").count());
+    assert_eq!(kept, 2, "{out}");
+    run(&mut s, "select.set", json!({"ids": [a.0]}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let mut left = 0;
+    s.doc().unwrap().doc.walk(|n| left += n.appearance.effects.len());
+    assert_eq!(left, 0);
+}
+
 #[test]
 fn svg_export_writes_the_filter_when_it_is_the_last_effect() {
     let mut s = session();

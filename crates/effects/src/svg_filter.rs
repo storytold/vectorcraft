@@ -1312,6 +1312,11 @@ fn kept_input(n: roxmltree::Node) -> String {
     }
 }
 
+/// The `scale` of an SVG filter effect's parameters `p`, kept within 0.001..1000: 1 when absent.
+fn scale_param(p: &Value) -> f64 {
+    num(p, "scale", 1.0).clamp(1e-3, 1e3)
+}
+
 /// The `origin` of an SVG filter effect's parameters `p`: `[x, y]` in points, `[0, 0]` when absent.
 fn origin_param(p: &Value) -> Vec2 {
     let at = |i: usize| p.get("origin").and_then(|o| o.get(i)).and_then(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(0.0);
@@ -1363,21 +1368,58 @@ pub struct UserSpace {
 /// it can't be stored: not finite, `scale` outside 0.001..1000, or `axes` the effect refuses
 /// ([`valid_axes`]).
 pub fn user_space(ts: Affine) -> Option<UserSpace> {
-    let [a, b, c, d, e, f] = ts.as_coeffs();
-    if ![a, b, c, d, e, f].iter().all(|v| v.is_finite()) {
+    let [a, _, _, _, e, f] = ts.as_coeffs();
+    if !ts.is_finite() {
         return None;
     }
     let scale = ts.determinant().abs().sqrt();
     if !(0.001..=1000.0).contains(&scale) {
         return None;
     }
-    let even = b == 0.0 && c == 0.0 && a > 0.0 && (a - d).abs() <= 1e-9 * a.max(1.0);
-    if even {
-        return Some(UserSpace { scale: a, origin: [e, f], axes: None });
+    let axes = stored_axes(ts, scale)?;
+    Some(UserSpace { scale: if axes.is_some() { scale } else { a }, origin: [e, f], axes })
+}
+
+/// The `axes` of user space `ts` (its linear part divided by its `scale`): `Some(None)` when they
+/// are the document's, `None` when the effect refuses them ([`axes_of`]). Turns that add up to a
+/// whole one leave rounding errors in the axes, which still count as the document's.
+fn stored_axes(ts: Affine, scale: f64) -> Option<Option<[f64; 4]>> {
+    let [a, b, c, d, _, _] = ts.as_coeffs();
+    if b.abs().max(c.abs()) <= 1e-12 * scale && a > 0.0 && (a - d).abs() <= 1e-9 * a.max(1.0) {
+        return Some(None);
     }
     let axes = [a, b, c, d].map(|v| v / scale);
-    axes_of(axes)?;
-    Some(UserSpace { scale, origin: [e, f], axes: Some(axes) })
+    axes_of(axes).map(|_| Some(axes))
+}
+
+/// Has an SVG filter effect with parameters `p` a filter to draw ([`SvgFilterFx::parse`])? Not when
+/// its `xml` is empty, as after its filter was deleted from the document.
+pub(crate) fn draws(p: &Value) -> bool {
+    axes_param(p).is_some() && checked(text(p, "xml", "")).is_some()
+}
+
+/// Map the user space of `e`, an SVG filter effect, by `a`: the filter then paints what it painted
+/// before, moved, turned, reflected and scaled by `a`. A move changes `origin` alone. A `scale`
+/// that would leave 0.001..1000 stops at that limit (0.001 when `a` flattens the space), and `axes`
+/// the effect would refuse ([`valid_axes`]) keep their values. An `a` that takes the space to one
+/// that isn't finite, or an `e` with `axes` the effect refuses, leaves `e` as it is.
+pub(crate) fn map_user_space(e: &mut vectorcraft_doc::Effect, a: Affine) {
+    let Some(axes) = axes_param(&e.params) else { return };
+    let to_doc = Affine::translate(origin_param(&e.params)) * Affine::scale(scale_param(&e.params)) * axes;
+    let mapped = a * to_doc;
+    let scale = mapped.determinant().abs().sqrt();
+    let Some(p) = e.params.as_object_mut().filter(|_| mapped.is_finite() && scale.is_finite()) else { return };
+    let origin = mapped.translation();
+    p.insert("origin".into(), serde_json::json!([origin.x, origin.y]));
+    if a.with_translation(Vec2::ZERO) == Affine::IDENTITY {
+        return;
+    }
+    p.insert("scale".into(), serde_json::json!(scale.clamp(1e-3, 1e3)));
+    match stored_axes(mapped, scale) {
+        Some(Some(axes)) => _ = p.insert("axes".into(), serde_json::json!(axes)),
+        Some(None) => _ = p.remove("axes"),
+        None => {}
+    }
 }
 
 /// The longest a unit vector becomes under the linear part of `a` (its largest singular value).
@@ -1421,7 +1463,7 @@ impl SvgFilterFx {
         };
         let (window, blur) = (largest(&["radius", "kernelUnitLength"]), largest(&["stdDeviation"]));
         let box_units = f.attribute("primitiveUnits").is_some_and(|u| u.trim() == "objectBoundingBox");
-        let scale = num(p, "scale", 1.0).clamp(1e-3, 1e3);
+        let scale = scale_param(p);
         let under = under_source(f, head);
         Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, under })
     }

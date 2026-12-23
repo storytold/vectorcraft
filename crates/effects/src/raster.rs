@@ -815,6 +815,24 @@ pub(crate) fn follows(id: &str) -> bool {
     crate::is_raster(id) && id != crate::SVG_FILTER && id != RASTERIZE
 }
 
+/// Does each copy that an object's or a group's own Transform effect makes carry raster effect `id`
+/// when it is listed before that effect? It carries the ones that follow a Transform effect
+/// ([`follows`]) and an SVG filter, whose user space each copy maps with it
+/// ([`crate::svg_filter::map_user_space`]).
+pub(crate) fn carried(id: &str) -> bool {
+    follows(id) || id == crate::SVG_FILTER
+}
+
+/// Do the copies that a Transform effect makes carry the raster effects among `before`, the effects
+/// listed before it? They do when every visible effect there is a geometry effect or one that
+/// copies carry ([`carried`]), and at least one is a raster effect that paints: an SVG filter
+/// without a filter to draw ([`crate::svg_filter::draws`]) doesn't count.
+pub(crate) fn carried_by_copies(before: &[Effect]) -> bool {
+    let shown = || before.iter().filter(|e| e.visible);
+    shown().all(|e| crate::is_geometry(&e.id) || carried(&e.id))
+        && shown().any(|e| follows(&e.id) || (e.id == crate::SVG_FILTER && crate::svg_filter::draws(&e.params)))
+}
+
 thread_local! {
     /// The linear part of the Transform effects of the groups and layers whose members are being
     /// evaluated ([`LaterGroups`]), which those groups apply to the members' raster effects once

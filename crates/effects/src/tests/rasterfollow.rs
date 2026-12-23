@@ -1857,6 +1857,161 @@ fn copies_past_the_budget_each_keep_their_shadow() {
     assert_eq!(shadows_in(&art).len(), paths);
 }
 
+/// The document's axes, for [`has_spaces`].
+const UPRIGHT: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
+
+/// An SVG filter whose user space starts at (10, 10) and has 2 pt units.
+fn placed_filter() -> Effect {
+    let xml = r#"<filter id="Shift"><feOffset dx="3"/></filter>"#;
+    fx(crate::SVG_FILTER, json!({"name": "Shift", "xml": xml, "scale": 2.0, "origin": [10.0, 10.0]}))
+}
+
+/// Do the SVG filters under `art` have exactly the user spaces `want`: each one's `scale`, `origin`
+/// and `axes`, in the order [`filters_in`] lists them?
+fn has_spaces(art: &Node, want: &[(f64, [f64; 2], [f64; 4])]) -> bool {
+    let numbers = |v: &Value| -> Vec<f64> { v.as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
+    let same = |a: &[f64], b: &[f64]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+    let drawn = filters_in(art);
+    drawn.len() == want.len()
+        && drawn.iter().zip(want).all(|(e, (scale, origin, axes))| {
+            let stored = e.params.get("axes").map_or(UPRIGHT.to_vec(), &numbers);
+            e.params["scale"].as_f64().is_some_and(|s| (s - scale).abs() < 1e-9) && same(&numbers(&e.params["origin"]), origin) && same(&stored, axes)
+        })
+}
+
+/// A Transform effect that makes copies gives each copy the SVG filter listed before it, its user
+/// space moved, turned, reflected and scaled with that copy, the last copy lowest: on a path drawn,
+/// expanded and baked, and on a group and a layer drawn and baked. The object keeps the filter as
+/// it is and paints none around the copies. With Scale Strokes & Effects on, the filter is not
+/// scaled a second time.
+#[test]
+fn each_copy_of_a_transform_effect_carries_the_svg_filter_listed_before_it() {
+    let own = (2.0, [10.0, 10.0], UPRIGHT);
+    let cases = [
+        (json!({"moveH": 100, "copies": 2}), vec![(2.0, [210.0, 10.0], UPRIGHT), (2.0, [110.0, 10.0], UPRIGHT), own]),
+        // A turn of 90° counterclockwise on screen about (25, 25) takes the x axis upward.
+        (json!({"rotate": 90, "copies": 1}), vec![(2.0, [10.0, 40.0], [0.0, -1.0, 1.0, 0.0]), own]),
+        (json!({"reflectX": true, "moveH": 100, "copies": 1}), vec![(2.0, [140.0, 10.0], [-1.0, 0.0, 0.0, 1.0]), own]),
+        (json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}), vec![(4.0, [95.0, -5.0], UPRIGHT), own]),
+        (json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1, "strokes": true}), vec![(4.0, [95.0, -5.0], UPRIGHT), own]),
+        (json!({"scaleH": 200, "scaleV": 50, "copies": 1}), vec![(2.0, [-5.0, 17.5], [2.0, 0.0, 0.0, 0.5]), own]),
+    ];
+    for (params, want) in cases {
+        let effects = || vec![placed_filter(), transform(params.clone())];
+        let path = square(301, effects());
+        let holders = [group(302, vec![square(303, vec![])], effects()), layer(304, vec![square(305, vec![])], effects())];
+        for n in std::iter::once(&path).chain(&holders) {
+            assert!(crate::outer_effects(n).iter().all(|e| e.id != crate::SVG_FILTER), "{params}: {:?}", n.id);
+        }
+        let mut arts = vec![
+            ("path drawn", crate::reshape(None, &path, None).unwrap()),
+            ("path expanded", expand_outlined(None, &path, None).unwrap()),
+            ("path baked", baked(path)),
+        ];
+        for (how, n) in ["group", "layer"].into_iter().zip(holders) {
+            arts.push((how, crate::evaluate_container(None, &n).unwrap()));
+            arts.push((how, baked(n)));
+        }
+        for (how, art) in arts {
+            assert!(has_spaces(&art, &want), "{params}: {how} {:?}", filters_in(&art));
+        }
+    }
+}
+
+/// An SVG filter listed after a Transform effect that makes copies paints once around all of them,
+/// and one listed before it, with the shadow beside it, on each copy. A Transform effect that makes
+/// no copies, or has Transform Objects off, leaves the filter on the object as it is.
+#[test]
+fn an_svg_filter_after_a_copying_transform_paints_once_around_the_copies() {
+    let list = || vec![placed_filter(), shadow(10.0, 0.0, 0.0), transform(json!({"moveH": 100, "copies": 1})), placed_filter()];
+    let own = (2.0, [10.0, 10.0], UPRIGHT);
+    let want = [own, (2.0, [110.0, 10.0], UPRIGHT), own];
+    let (path, holder) = (square(311, list()), group(312, vec![square(313, vec![])], list()));
+    for (n, art) in [(&path, crate::reshape(None, &path, None).unwrap()), (&holder, crate::evaluate_container(None, &holder).unwrap())] {
+        assert_eq!(crate::outer_effects(n).len(), 2, "{:?}", n.id);
+        assert_eq!(art.appearance.effects, vec![placed_filter()], "{:?}", n.id);
+        assert!(has_spaces(&art, &want), "{:?}: {:?}", n.id, filters_in(&art));
+        assert!(near(&shadows_in(&art), &[(10.0, 0.0), (10.0, 0.0)]), "{:?}: {:?}", n.id, shadows_in(&art));
+    }
+    for params in [json!({"rotate": 90}), json!({"rotate": 90, "copies": 1, "objects": false})] {
+        let effects = || vec![placed_filter(), transform(params.clone())];
+        for n in [square(314, effects()), group(315, vec![square(316, vec![])], effects())] {
+            assert_eq!(crate::outer_effects(&n).len(), 2, "{params}: {:?}", n.id);
+        }
+    }
+}
+
+/// A hidden SVG filter beside a shadow that the copies carry is mapped with each copy too, on a
+/// path and on a group, so it draws with its copy once shown.
+#[test]
+fn a_hidden_svg_filter_follows_the_copies_that_carry_a_shadow() {
+    let hidden = Effect { visible: false, ..placed_filter() };
+    let effects = || vec![hidden.clone(), shadow(10.0, 0.0, 0.0), transform(json!({"scaleH": 200, "scaleV": 200, "moveH": 100, "copies": 1}))];
+    let want = [(4.0, [95.0, -5.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    let path = crate::reshape(None, &square(317, effects()), None).unwrap();
+    let holder = crate::evaluate_container(None, &group(318, vec![square(319, vec![])], effects())).unwrap();
+    for (how, art) in [("path", path), ("group", holder)] {
+        assert!(has_spaces(&art, &want), "{how}: {:?}", filters_in(&art));
+        assert!(filters_in(&art).iter().all(|e| !e.visible), "{how}");
+    }
+}
+
+/// An SVG filter effect left without a filter to draw, as when its filter was deleted from the
+/// document, paints nothing, so it alone does not split the copies: they stay under the object's
+/// own effects. Beside a shadow, the copies carry both.
+#[test]
+fn an_svg_filter_without_a_filter_to_draw_does_not_split_the_copies() {
+    let empty = fx(crate::SVG_FILTER, json!({"name": "Gone", "xml": "", "scale": 2.0, "origin": [10.0, 10.0]}));
+    let copies = || transform(json!({"moveH": 100, "copies": 1}));
+    let holders = |id: u64, effects: Vec<Effect>| [square(id, effects.clone()), group(id + 1, vec![square(id + 2, vec![])], effects)];
+    for n in holders(341, vec![empty.clone(), copies()]) {
+        assert_eq!(crate::outer_effects(&n).len(), 2, "{:?}", n.id);
+    }
+    for n in holders(344, vec![empty, shadow(10.0, 0.0, 0.0), copies()]) {
+        assert_eq!(crate::outer_effects(&n), [copies()], "{:?}", n.id);
+    }
+}
+
+/// The SVG filters that the copies of an earlier copying Transform effect carry move and turn with
+/// each copy of a later one, on a path and on a group.
+#[test]
+fn a_later_copying_transform_maps_the_svg_filters_of_earlier_copies() {
+    let effects = || vec![placed_filter(), transform(json!({"moveH": 100, "copies": 1})), transform(json!({"rotate": 90, "copies": 1}))];
+    let turned = [0.0, -1.0, 1.0, 0.0];
+    // The turn is about the center of the first two placements, (75, 25).
+    let want = [(2.0, [60.0, -10.0], turned), (2.0, [60.0, 90.0], turned), (2.0, [110.0, 10.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    let path = crate::reshape(None, &square(321, effects()), None).unwrap();
+    assert!(has_spaces(&path, &want), "path {:?}", filters_in(&path));
+    let holder = group(322, vec![square(323, vec![])], effects());
+    let art = crate::evaluate_container(None, &holder).unwrap();
+    assert!(has_spaces(&art, &want), "group {:?}", filters_in(&art));
+    let art = baked(holder);
+    assert!(has_spaces(&art, &want), "group baked {:?}", filters_in(&art));
+}
+
+/// Copies of an image, a symbol instance and type each carry the SVG filter listed before the
+/// Transform effect that makes them. Built without fonts, type lays out no glyphs and only the
+/// image and the instance are checked.
+#[test]
+fn each_copy_of_type_an_image_or_a_symbol_instance_carries_the_svg_filter_listed_before_it() {
+    let effects = || vec![placed_filter(), transform(json!({"moveH": 100, "copies": 1}))];
+    let (inst, symbol) = instance(331, effects());
+    let mut objects = vec![("image", image(332, effects()), None), ("instance", inst, Some(symbol))];
+    if fonts() {
+        objects.push(("type", type_node(333, effects()), None));
+    } else {
+        eprintln!("type skipped: built without fonts (enable vectorcraft-text's bundled-fonts to run it)");
+    }
+    let want = [(2.0, [110.0, 10.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    for (kind, n, symbol) in objects {
+        assert!(crate::outer_effects(&n).iter().all(|e| e.id != crate::SVG_FILTER), "{kind}");
+        for (how, art) in [("drawn", crate::reshape(None, &n, symbol.as_ref())), ("expanded", expand_outlined(None, &n, symbol.as_ref()))] {
+            let art = art.unwrap_or_else(|| panic!("{kind}: {how}"));
+            assert!(has_spaces(&art, &want), "{kind}: {how} {:?}", filters_in(&art));
+        }
+    }
+}
+
 /// `n` with only its fill (or only a 4 pt blue stroke, with `stroke`), whose own effects are
 /// `effects`.
 fn one_row(mut n: Node, stroke: bool, effects: Vec<Effect>) -> Node {
