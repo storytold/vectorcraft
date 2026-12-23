@@ -57,6 +57,7 @@ use super::{
 };
 use crate::{DocState, Document, NodeId, NodeKind};
 
+mod layout;
 pub(super) mod styles;
 pub(super) mod threads;
 
@@ -1499,8 +1500,10 @@ fn frames_point_text(h: &Host, a: &[Data]) -> Answer {
 }
 
 /// Turns the path `d` names into area type or type on a path with `text.createInPath`, and moves
-/// it on top of the contents of the collection's layer or group when there is one.
-fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
+/// it on top of the contents of the collection's layer or group when there is one. Type on a path
+/// takes its start and end from the T values given; one that is not on the path leaves the path as
+/// it was.
+fn in_path(h: &Host, a: &[Data], on_path: bool) -> Answer {
     let (doc, container) = frames_scope(h, a)?;
     if handle_of(arg(a, 1), "PathItem").is_none() {
         return Err(HostError::Type("textPath must be a PathItem".into()));
@@ -1509,9 +1512,7 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
     if path.doc.uid != doc.uid {
         return Err(HostError::Error(super::CROSS_DOCUMENT.into()));
     }
-    if rest.iter().any(|i| !matches!(arg(a, *i), Data::Undefined)) {
-        return Err(HostError::Error("TextFrames: path positions are not available yet".into()));
-    }
+    let places = if on_path { layout::path_values(h, path, arg(a, 2), arg(a, 3))? } else { None };
     refuse_protected(h, path, "PathItem")?;
     let (orientation, base) = if on_path { (4, 5) } else { (2, 3) };
     let vertical = vertical_of(arg(a, orientation))?;
@@ -1521,14 +1522,20 @@ fn in_path(h: &Host, a: &[Data], on_path: bool, rest: &[usize]) -> Answer {
     }
     let mode = if on_path { "onPath" } else { "area" };
     let params = json!({"path": path.id.0, "mode": mode, "text": "", "vertical": vertical});
-    // Makes the type, threaded after or before the base frame when there is one.
+    // Makes the type with its start and end, threaded after or before the base frame when there is
+    // one, all of it or none.
     let make = |h: &Host| -> std::result::Result<Option<NodeId>, HostError> {
-        let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
-        let id = result_id(&r);
-        if let (Some((base, postfix)), Some(id)) = (base, id) {
-            threads::thread_new(h, base, id, postfix)?;
-        }
-        Ok(id)
+        super::atomically(h, |h| {
+            let (_, r) = on_doc(h, doc.uid, true, |h| super::command_value(h, "text.createInPath", &params))?;
+            let id = result_id(&r);
+            if let Some(places) = places {
+                layout::set_path_values(h, &new_ref(h, doc, id)?, places)?;
+            }
+            if let (Some((base, postfix)), Some(id)) = (base, id) {
+                threads::thread_new(h, base, id, postfix)?;
+            }
+            Ok(id)
+        })
     };
     let Some(c) = container else {
         return new_ref(h, doc, make(h)?);
@@ -1554,12 +1561,12 @@ fn check_open(h: &Host, doc: Doc, container: NodeId) -> std::result::Result<(), 
 
 /// `areaText(textPath, orientation?, baseFrame?, postFix?)`.
 fn frames_area_text(h: &Host, a: &[Data]) -> Answer {
-    in_path(h, a, false, &[])
+    in_path(h, a, false)
 }
 
 /// `pathText(textPath, startTValue?, endTValue?, orientation?, baseFrame?, postFix?)`.
 fn frames_path_text(h: &Host, a: &[Data]) -> Answer {
-    in_path(h, a, true, &[2, 3])
+    in_path(h, a, true)
 }
 
 /// `removeAll()`: deletes every type object the collection lists in one command; a hidden or
@@ -1828,6 +1835,7 @@ fn para_members(link: &Link) -> Vec<Described> {
 const ENUMS: &[(&str, &[&str])] = &[
     ("TextType", &["AREATEXT", "PATHTEXT", "POINTTEXT"]),
     ("TextOrientation", &["HORIZONTAL", "VERTICAL"]),
+    ("TextAntialias", &["CRISP", "NONE", "SHARP", "STRONG"]),
     (
         "Justification",
         &["CENTER", "FULLJUSTIFY", "FULLJUSTIFYLASTLINECENTER", "FULLJUSTIFYLASTLINELEFT", "FULLJUSTIFYLASTLINERIGHT", "LEFT", "RIGHT"],
@@ -1860,27 +1868,8 @@ pub(super) fn classes(l: &Link) -> Vec<HostClass> {
     ]);
     frame.extend(super::variables::item_members(l, "TextFrame"));
     frame.extend(threads::frame_members(l));
-    frame.extend(
-        [
-            "lines",
-            "insertionPoints",
-            "textRanges",
-            "textPath",
-            "anchor",
-            "antialias",
-            "columnCount",
-            "columnGutter",
-            "rowCount",
-            "rowGutter",
-            "startTValue",
-            "endTValue",
-            "opticalAlignment",
-            "matrix",
-            "textSelection",
-        ]
-        .into_iter()
-        .map(|m| super::later(l, "TextFrame", m)),
-    );
+    frame.extend(layout::frame_members(l));
+    frame.extend(["lines", "insertionPoints", "textRanges", "textPath", "textSelection"].into_iter().map(|m| super::later(l, "TextFrame", m)));
     let mut range = named(vec![
         ("typename", get(l, range_typename), typed("string")),
         ("parent", get(l, range_parent), typed("*")),

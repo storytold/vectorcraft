@@ -496,8 +496,8 @@ const INSIDE: &[(&str, &str)] = &[
     (
         "",
         "CharacterAttributes CharacterStyle CharacterStyleAttributes CharacterStyles Characters Justification \
-         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextFont TextFonts TextFrame \
-         TextFrames TextOrientation TextRange TextType Words",
+         ParagraphAttributes ParagraphStyle ParagraphStyleAttributes ParagraphStyles Paragraphs TextAntialias TextFont TextFonts \
+         TextFrame TextFrames TextOrientation TextRange TextType Words",
     ),
     ("TextFrames.", "prototype"),
     ("TextFrames.prototype.", "add areaText constructor getByName index length parent pathText pointText removeAll typename"),
@@ -506,7 +506,7 @@ const INSIDE: &[(&str, &str)] = &[
         "TextFrame.prototype.",
         "anchor anchor= antialias antialias= characters columnCount columnCount= columnGutter columnGutter= constructor \
          contents contents= convertAreaObjectToPointObject convertPointObjectToAreaObject createOutline endTValue endTValue= \
-         insertionPoints insertionPoints= kind lines lines= matrix matrix= nextFrame nextFrame= opticalAlignment \
+         insertionPoints insertionPoints= kind lines lines= matrix nextFrame nextFrame= opticalAlignment \
          opticalAlignment= orientation orientation= paragraphs previousFrame previousFrame= rowCount rowCount= rowGutter \
          rowGutter= startTValue startTValue= story textPath textPath= textRange textRanges textRanges= textSelection \
          textSelection= words",
@@ -575,6 +575,7 @@ const INSIDE: &[(&str, &str)] = &[
     ("TextFont.", "prototype"),
     ("TextFont.prototype.", "constructor family name parent style typename"),
     ("Justification.", "CENTER FULLJUSTIFY FULLJUSTIFYLASTLINECENTER FULLJUSTIFYLASTLINELEFT FULLJUSTIFYLASTLINERIGHT LEFT RIGHT"),
+    ("TextAntialias.", "CRISP NONE SHARP STRONG"),
     ("TextOrientation.", "HORIZONTAL VERTICAL"),
     ("TextType.", "AREATEXT PATHTEXT POINTTEXT"),
     ("", "Stories Story StoryCharacters StoryParagraphs StoryRange StoryWords"),
