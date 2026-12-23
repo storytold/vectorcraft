@@ -818,6 +818,7 @@ impl Session {
             } else {
                 None
             },
+            snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
             hide_templates: view.hide_templates,

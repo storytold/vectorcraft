@@ -646,6 +646,11 @@ fn read_opened(
         let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
     }
+    // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
+    let icc_cmyk = b.colors.icc_cmyk;
+    if icc_cmyk {
+        crate::import_profile::adopt_cmyk(original, || true, &mut doc, &mut b.warnings);
+    }
     doc.swatches.extend(b.colors.swatches());
     // Tiling patterns are pattern swatches.
     for p in b.patterns.drain(..) {

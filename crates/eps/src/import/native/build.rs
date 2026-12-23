@@ -49,7 +49,9 @@ pub(super) const PAGE_MOVE: Scaling = Scaling {
     symbol_art_strokes: false,
     keep_corners: false,
     patterns: true,
+    pattern_frame: None,
     keep_fit_when_flat: false,
+    repeater_extent: false,
 };
 
 /// The page (`visible`, the file read as its page) and the place of its area in the layers'
@@ -816,7 +818,7 @@ pub(super) fn build_weighing(
             notes.push(ai::LINKED_PREVIEWS.to_string());
         }
     }
-    note_plain_type(&doc, &type_left_plain, [&filled, &symbol_filled], &retyped_ids, &mut notes);
+    notes.extend(plain_type_note(&doc, &type_left_plain, [&filled, &symbol_filled], &retyped_ids));
     if small.is_some() {
         scale_read_document(&mut doc, unit, styles_read, symbols_own_size);
     }
@@ -847,29 +849,27 @@ pub(super) fn build_weighing(
     Ok((doc, notes))
 }
 
-/// Note ([`ai::TYPE_STYLE_UNREAD`]) when `doc` holds type of `left`, which lost the drawing of its
-/// art style, with none of the type its look showed beside it. `layers` and `symbols` have what each
-/// text slot of the layers and of the symbols' art became, and `retyped` the type a live envelope
-/// holds in place of a text object.
-fn note_plain_type(
+/// The note ([`ai::TYPE_STYLE_UNREAD`]) when `doc` holds type of `left`, which lost the drawing of its
+/// art style, with nothing of the type its look showed beside it, whether as type or as the art drawn
+/// for it. `layers` and `symbols` have what each text slot of the layers and of the symbols' art
+/// became, and `retyped` the type a live envelope holds in place of a text object.
+fn plain_type_note(
     doc: &Document,
     left: &[ai::TypeLeftPlain],
     [layers, symbols]: [&std::collections::HashMap<NodeId, Filled>; 2],
     retyped: &std::collections::HashMap<NodeId, NodeId>,
-    notes: &mut Vec<String>,
-) {
+) -> Option<String> {
     if left.is_empty() {
-        return;
+        return None;
     }
     let in_symbols = symbol_text_objects(doc);
+    let filled = |slot: &NodeId| layers.get(slot).or_else(|| symbols.get(slot));
     let is_type = |id: &NodeId| in_symbols.contains_key(id) || doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Text(_)));
-    let came_in = |slot: &NodeId| {
-        let filled = layers.get(slot).or_else(|| symbols.get(slot));
-        filled.is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)))
-    };
-    if left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(came_in)) {
-        notes.push(ai::TYPE_STYLE_UNREAD.to_string());
-    }
+    let came_in = |slot: &NodeId| filled(slot).is_some_and(|f| f.text.iter().any(|id| is_type(id) || retyped.get(id).is_some_and(is_type)));
+    // Anything left of the type beside a copy draws there, as other art in the look does: warped type
+    // as its drawn look (under its own id), the page's type as outlines, or its painted frame alone.
+    let drawn = |slot: &NodeId| came_in(slot) || filled(slot).is_some_and(|f| f.objects.iter().any(|id| doc.node(*id).is_some()));
+    left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(drawn)).then(|| ai::TYPE_STYLE_UNREAD.to_string())
 }
 
 /// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its

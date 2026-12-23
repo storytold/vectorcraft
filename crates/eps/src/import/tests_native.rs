@@ -10642,11 +10642,6 @@ fn drawn_look() -> String {
     format!("u\n{}0 0 1 0 k\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf\nU\n", look_copy(1))
 }
 
-/// `lines` as `%_` lines.
-fn commented(lines: &str) -> String {
-    lines.lines().map(|l| format!("%_{l}\n")).collect()
-}
-
 /// A layer of `body` read with `styles` and the stories Bang (0) and Side (1): each text object's
 /// words and number of appearance items, the number of paths, whether type is noted as having lost
 /// its appearance, and the notes.
@@ -10666,7 +10661,7 @@ fn open_styled_type(styles: &str, body: &str) -> (Vec<(String, usize)>, usize, b
 
 /// [`open_styled_type`] of Bang in the style Rim with `effect`, after its `look`.
 fn open_rim_type(effect: &str, look: &str) -> (Vec<(String, usize)>, usize, bool, Vec<String>) {
-    open_styled_type(&rim_style(effect), &format!("{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", commented(&text_object(0))))
+    open_styled_type(&rim_style(effect), &format!("{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", on_comment_lines(&text_object(0))))
 }
 
 #[test]
@@ -10716,6 +10711,15 @@ fn type_that_lost_its_look_is_noted_unless_other_type_beside_the_copy_comes_in()
         assert_eq!(came_in, texts, "{other} {notes:?}");
         assert_eq!(noted, expected, "{other} {notes:?}");
     }
+    // Warped type beside the copy that comes in as its drawn look still draws there: not noted.
+    let styles =
+        rim_style("Made Up Effect").replace("%AI9_EndArtStyles\n", "") + &warped_style(40.0, WarpOn::Object).replace("%AI9_BeginArtStyles\n", "");
+    let drawing = "0 1 1 0 1 0 0 Xa\n54 56 m\n100 56 L\n100 80 L\n54 80 L\nf";
+    let other = format!("u\n{drawing}\nU\n9 () XW\n{}1 (Warped) XW\n", on_comment_lines(&text_object(1)));
+    let body = format!("u\n{}{other}U\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), on_comment_lines(&text_object(0)));
+    let (found, paths, noted, notes) = open_styled_type(&styles, &body);
+    assert!(matches!(found.as_slice(), [(t, _)] if t == "Bang") && paths > 0, "{found:?} {paths} {notes:?}");
+    assert!(!noted, "{notes:?}");
 }
 
 #[test]
@@ -10725,7 +10729,7 @@ fn type_in_a_styled_groups_contents_is_noted_when_the_contents_come_in() {
     let styles = pathfinder_add_style().replace("%AI9_EndArtStyles\n", "") + &rim_style("Made Up Effect").replace("%AI9_BeginArtStyles\n", "");
     let nested = |outer: &str, look: &str| {
         let contents = format!("0 Ae\nu\n{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n{}\nU\n", text_object(0), square(10, 10));
-        open_styled_type(&styles, &format!("u\n{}\nU\n9 () XW\n{}1 ({outer}) XW\n", square(10, 10), commented(&contents)))
+        open_styled_type(&styles, &format!("u\n{}\nU\n9 () XW\n{}1 ({outer}) XW\n", square(10, 10), on_comment_lines(&contents)))
     };
     let (copies, drawn) = (copies_look(), drawn_look());
     // The group's style read, its contents come in: the type without its own style is noted.
@@ -10769,7 +10773,7 @@ fn a_symbol_whose_styled_type_has_copies_in_its_look_is_kept() {
     let read = |effect: &str, look: &str| {
         open_symbol_type(
             &rim_style(effect),
-            &format!("{}{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", symbol_square(-2.0, -2.0, 2.0, 2.0), commented(&text_object(0))),
+            &format!("{}{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", symbol_square(-2.0, -2.0, 2.0, 2.0), on_comment_lines(&text_object(0))),
         )
     };
     // The style read: the type has its fill and stroke, and nothing is noted.
@@ -10812,7 +10816,7 @@ fn type_in_a_symbol_that_lost_its_look_is_not_noted_beside_other_type_that_comes
         (format!("0 0 0 0 0 Xy\n{}", text_object(1)), true),
         (format!("0 0.5 0 0 0 Xy\n{}", text_object(1)), false),
     ] {
-        let body = format!("u\n{}{other}U\n0 1 0 0 0 Xy\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), commented(&text_object(0)));
+        let body = format!("u\n{}{other}U\n0 1 0 0 0 Xy\n0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", look_copy(1), on_comment_lines(&text_object(0)));
         let (tag, noted, notes) = open_symbol_type(&rim_style("Made Up Effect"), &body);
         let (found, _) = tag.unwrap_or_else(|| panic!("{other}: the symbol was left out: {notes:?}"));
         let mut came_in: Vec<_> = found.iter().map(|(t, _)| t.as_str()).collect();
@@ -10828,7 +10832,7 @@ fn a_symbol_with_a_groups_look_of_type_is_kept_only_when_the_contents_take_its_p
     // document doesn't have that type: keeping such a symbol would leave the whole file's layers unread.
     let group = |style: &str, copy: &str| {
         let contents = format!("0 Ae\nu\n{}{}\nU\n", text_object(0), square(10, 10));
-        let body = format!("u\n{copy}{}\nU\n9 () XW\n{}1 ({style}) XW\n", square(10, 10), commented(&contents));
+        let body = format!("u\n{copy}{}\nU\n9 () XW\n{}1 ({style}) XW\n", square(10, 10), on_comment_lines(&contents));
         open_symbol_type(&pathfinder_add_style(), &body)
     };
     // The copy among the look's objects, and in a compound path with no path of its own.
@@ -11414,6 +11418,9 @@ fn type_with_an_unread_style_stays_in_a_group_with_an_unread_style() {
         let styled = format!("u\n{look}U\n{state}0 0 Xd\n6 () XW\n{own}1 (Bent) XW\n");
         let (d, notes) = open_in_unread_group("", &styled);
         assert_eq!(words_and_paths(&d), (vec!["Bang".to_string()], paths), "{styled} {notes:?}");
+        // Only the type whose look was nothing but its copy lost that look.
+        let noted = notes.iter().any(|w| w == crate::import::ai::TYPE_STYLE_UNREAD);
+        assert_eq!(noted, look == copy, "{styled} {notes:?}");
         let mut half = 0;
         d.walk(|n| half += usize::from((n.opacity - 0.5).abs() < 1e-6 && words_in(n) == ["Bang"]));
         assert_eq!(half, usize::from(!state.is_empty()), "the group of the look and the type has the transparency: {notes:?}");

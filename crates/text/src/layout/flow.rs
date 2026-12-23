@@ -684,8 +684,10 @@ struct LineGeometry {
     ax1: f64,
     width: f64,
     render_width: f64,
-    /// The tracking after the line's last character, when that character ends the line (see
-    /// [`prepare_line_geometry`]); 0 otherwise.
+    /// How far before the line's drawn end its alignment ends (see [`prepare_line_geometry`]): the
+    /// tracking after its last character when that character ends the line; when spaces typed
+    /// after it end the line, the tracking after the last space less those spaces' width (usually
+    /// negative); 0 otherwise.
     trailing: f64,
     order: Vec<usize>,
     drawn: Vec<usize>,
@@ -725,8 +727,8 @@ struct LineJustification {
     /// Right-aligned area type: the line's last tab, which takes the text after it to the right
     /// edge (the text before it sits at its stops, from the left edge).
     last_tab: Option<usize>,
-    /// The tracking after the line's last character that its alignment leaves out of its width:
-    /// [`LineGeometry::trailing`] for a line that isn't justified, 0 for one that is.
+    /// How far before the line's drawn end its alignment ends: [`LineGeometry::trailing`] for a line
+    /// that isn't justified, 0 for one that is.
     trailing: f64,
     /// The glyphs justification leaves at their natural advance, by offset from the line's first
     /// glyph: on a line with a tab, those drawn up to its last tab ([`tab_fixed_glyphs`]).
@@ -970,13 +972,36 @@ fn prepare_line_geometry(cx: &Ctx<'_>, t: &TextObject, paragraph: &mut Paragraph
         // Spaces at a wrap: the paragraph goes on.
         Some(_) => position.end < n,
     };
-    let trailing = trimmed
+    let aligned_end = trimmed
         .checked_sub(1)
         .and_then(|k| sg.get(k))
-        .filter(|g| {
-            ends_drawn && trimmed > index && !g.level.is_rtl() && !cx.vertical && !paragraph.rtl && hyphen.is_none() && hang.is_none() && opt_r == 0.0
-        })
-        .map_or(0.0, |g| if g.tracking.is_finite() { g.tracking } else { 0.0 });
+        .filter(|g| trimmed > index && !g.level.is_rtl() && !cx.vertical && !paragraph.rtl && hyphen.is_none() && hang.is_none() && opt_r == 0.0);
+    // Spaces typed before a paragraph's end or a forced line break count in the line's width, less
+    // the tracking after the last one: the page of users' `.ai` files sets a centred line that ends
+    // so half their width left of where the line without them goes. Spaces at a wrap hang past the
+    // line, and a tab among them keeps the line as it was (none in the files). In area type they
+    // count only as far as the frame has room, so they never push the line out of it.
+    let typed = match tail.split_last() {
+        Some((last, before)) if !ends_drawn => {
+            if last.ch == '\u{2028}' {
+                before
+            } else {
+                tail
+            }
+        }
+        _ => &[],
+    };
+    let typed_last = typed.last().filter(|_| typed.iter().all(|g| g.ch != '\t'));
+    let trailing = match (aligned_end, typed_last) {
+        (Some(_), Some(last)) => {
+            let spaces: f64 = typed.iter().map(|g| g.adv).sum();
+            let tracking = if last.tracking.is_finite() { last.tracking } else { 0.0 };
+            let counted = if spaces.is_finite() { tracking - spaces } else { 0.0 };
+            if paragraph.regions.is_some() { counted.max((render_width - width).min(0.0)) } else { counted }
+        }
+        (Some(g), None) if ends_drawn && g.tracking.is_finite() => g.tracking,
+        _ => 0.0,
+    };
     LineGeometry {
         position,
         index,

@@ -154,11 +154,13 @@ toml = "1"
 # Compresses the interface language catalogs (src/i18n/*.tsv); already in Cargo.lock through craft-i18n.
 brotli = { version = "9", default-features = false, features = ["std"] }
 
-# The files of other crates that this crate's tests read, for CI's test selection.
+# The files outside this crate that it embeds or its tests read, for CI's test selection.
 [package.metadata.craft]
 reads = [
     "crates/engine/src/cmd/addons/cutting/banner.rs",
     "crates/plugins/tests/fixtures/desaturate.wasm",
+    "docs/brand/artcraft-mark-black.png",
+    "docs/brand/artcraft-mark.png",
     "docs/control-protocol.md",
     "docs/mcp.md",
     "packaging/macos/nightly-lib.sh",
