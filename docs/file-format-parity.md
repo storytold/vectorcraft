@@ -284,11 +284,11 @@ private editing data. VectorCraft:
   the variable library the reader reads, with the objects, layers and sublayers bound to visibility variables, the
   type bound to text variables, the linked images bound to image variables and the graphs written with their data
   bound to graph variables. Type, a linked image or a graph with Crop Marks is written in a group with its marks: the
-  group is bound to the visibility variables, and the object in it to the others. Bindings to type written as outlines and to graphs written as their art, graph values,
-  values that don't fit their variable, linked files that aren't absolute paths, the path `/` alone and paths
-  from the root whose first part starts like a drive (`/C:`), drive and network paths with white space at either
-  end, values of variables whose names have a colon, and a data set shown that isn't one of the data
-  sets written are left out, with a
+  group is bound to the visibility variables, and the object in it to the others. Bindings to type written as
+  outlines and to graphs written as their art, graph values, values that don't fit their variable, linked files that
+  aren't absolute paths, the path `/` alone and paths from the root whose first part starts like a drive (`/C:`),
+  drive and network paths with white space at either end, values of variables whose names have a colon, and a data
+  set shown that isn't one of the data sets written are left out, with a
   warning, as are variables and data sets whose names are empty, repeated, longer than 255 characters or start or
   end with white space, variables past 256, data sets past 1,000, bindings past 100,000 or to objects whose XML ids are
   longer than 255 characters, values past 200,000 text lines and values in all, and names and values past
