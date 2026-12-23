@@ -443,6 +443,7 @@ impl VectorcraftApp {
         if id == "prefs.import" && result.is_ok() {
             crate::prefs_dialog::imported(self, touch_workspace);
         }
+        panels::asset_export::drop_deleted_presets(self);
         if let Ok(r) = &result {
             crate::plugin_runs::show_notice(self, id, r);
         }

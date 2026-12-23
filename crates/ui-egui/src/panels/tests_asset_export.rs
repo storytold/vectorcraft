@@ -155,8 +155,19 @@ fn apply_preset(p: &Panel, name: &str) {
     run(p, APPLY_PRESET, json!({"name": name}));
 }
 
+/// The params of the panel menu's row for the preset `name` ("" for Custom).
+fn preset_row(name: &str) -> Value {
+    if name.is_empty() { json!({"name": ""}) } else { json!({"name": name, "toggle": true}) }
+}
+
+/// Picks the panel menu's row for the preset `name` ("" for Custom).
+fn pick_preset(p: &Panel, name: &str) {
+    assert!(has_row(p, APPLY_PRESET, preset_row(name)), "the menu lists {name:?}");
+    run(p, APPLY_PRESET, preset_row(name));
+}
+
 fn preset_checked(p: &Panel, name: &str) -> bool {
-    check(p, APPLY_PRESET, json!({"name": name})) == Some(true)
+    check(p, APPLY_PRESET, preset_row(name)) == Some(true)
 }
 
 fn save_changes(p: &Panel) {
@@ -290,7 +301,7 @@ fn the_preset_menu_applies_saves_and_lists_presets() {
     // A preset file opened while the panel shows (the web's Import) is in its menu.
     let data = run(&p, "document.exportPresets.export", json!({"names": ["Mine"]}))["data"].as_str().unwrap().to_string();
     crate::io::open_bytes(&mut p.app(), "pack.vcexportpresets", data.as_bytes(), None).unwrap();
-    assert!(has_row(&p, APPLY_PRESET, json!({"name": "Mine 2"})));
+    assert!(has_row(&p, APPLY_PRESET, preset_row("Mine 2")));
     // A mobile preset with no sub-folders is saved again with no sub-folders.
     run(&p, "document.exportPresets.save", json!({"name": "Flat", "settings": {"preset": "mobile", "folders": "none"}}));
     apply_preset(&p, "Flat");
@@ -488,31 +499,65 @@ fn custom_or_the_checked_preset_turns_the_preset_off() {
     };
     assert!(preset_checked(&p, ""), "no preset is applied at first");
     for (name, off) in [("Logo Package", "Logo Package"), ("Pack", "Pack"), ("Logo Package", ""), ("Pack", "")] {
-        apply_preset(&p, name);
+        pick_preset(&p, name);
         assert!(preset_checked(&p, name) && !preset_checked(&p, ""), "{name} is applied");
         assert!(enabled("exportPreset"), "{name} can be exported");
         run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "3x"}]}));
         let before = settings(&p);
-        apply_preset(&p, off);
+        pick_preset(&p, off);
         assert!(preset_checked(&p, "") && !preset_checked(&p, name), "{name} is turned off by {off:?}");
         assert_eq!(settings(&p), before, "turning {name} off by {off:?} keeps the settings");
         for command in ["saveChanges", "deletePreset", "exportPreset"] {
             assert!(!enabled(command), "{command} has no preset to act on");
         }
     }
-    // A preset deleted elsewhere leaves none applied.
-    apply_preset(&p, "Pack");
-    run(&p, "document.exportPresets.delete", json!({"name": "Pack"}));
-    assert!(preset_checked(&p, ""));
 }
 
-/// The menu command refuses params without a preset name and keeps the applied preset.
+/// Without `toggle`, `ui.assetExport.applyPreset` applies the preset it names again and sets its rows back.
 #[test]
-fn applying_a_preset_without_a_name_is_an_error() {
+fn applying_the_applied_preset_again_restores_its_settings() {
     let (app, _, _) = app(true);
     let p = panel(app);
     apply_preset(&p, "Logo Package");
-    for bad in [json!({}), json!({"name": 3})] {
+    let applied = settings(&p);
+    run(&p, "assets.settings.set", json!({"formats": [{"format": "png", "scale": "3x"}]}));
+    assert_ne!(settings(&p), applied);
+    apply_preset(&p, "Logo Package");
+    assert!(preset_checked(&p, "Logo Package"));
+    assert_eq!(settings(&p), applied);
+}
+
+/// Deleting a saved preset turns it off in every document that had it applied, so a preset saved later under the same
+/// name is not checked there and picking it applies it.
+#[test]
+fn a_deleted_preset_is_turned_off_in_every_document() {
+    let (mut app, _, _) = app(true);
+    let pack = |format: &str| json!({"name": "Pack", "settings": {"formats": [{"format": format}]}});
+    app.run("document.exportPresets.save", pack("svg")).unwrap();
+    let p = panel(app);
+    let first = p.app().session.active_index().unwrap();
+    pick_preset(&p, "Pack");
+    run(&p, "file.new", json!({"width": 200, "height": 100}));
+    pick_preset(&p, "Pack");
+    run(&p, "document.exportPresets.delete", json!({"name": "Pack"}));
+    assert!(preset_checked(&p, ""));
+    run(&p, "document.exportPresets.save", pack("pdf"));
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "the active document has no preset applied");
+    p.app().session.set_active(first);
+    assert!(preset_checked(&p, "") && !preset_checked(&p, "Pack"), "nor has the other one");
+    pick_preset(&p, "Pack");
+    assert!(preset_checked(&p, "Pack"));
+    assert_eq!(settings(&p)["formats"][0]["format"], "pdf", "the pick applies the new preset");
+}
+
+/// The menu command refuses params without a preset name, a name that is no preset's and a `toggle` that is not a
+/// boolean, and keeps the applied preset.
+#[test]
+fn applying_a_preset_with_bad_params_is_an_error() {
+    let (app, _, _) = app(true);
+    let p = panel(app);
+    apply_preset(&p, "Logo Package");
+    for bad in [json!({}), json!({"name": 3}), json!({"name": "Never saved"}), json!({"name": "Logo Package", "toggle": "yes"})] {
         assert!(p.app().run(APPLY_PRESET, bad.clone()).is_err(), "{bad}");
         assert!(preset_checked(&p, "Logo Package"), "{bad} keeps the preset");
     }

@@ -18073,8 +18073,10 @@ Batch exports (#1935):
   `.save` refuses, with more than 1000 presets, or larger than 4194304 bytes adds none). A preset name, saved or imported, keeps its first 255
   characters. Opening a `.vcexportpresets` file imports it.
   The Asset Export panel menu lists Custom (no preset) and the presets, and holds Save As Preset…, Save Changes, Delete
-  Preset, Import Preset… and Export Preset…. `ui.assetExport.applyPreset {name}` picks a row of the list: `""` is Custom,
-  and Custom or the checked preset turns the preset off and keeps the settings. `assets.settings.set {exportPreset}` applies a preset to the settings the panel shares: its rows or
+  Preset, Import Preset… and Export Preset…. `ui.assetExport.applyPreset {name, toggle?}` applies the preset
+  `name`, also when it is already applied; `""` is Custom. With `toggle: true`, as the menu's rows send it, the applied
+  preset is turned off instead. Turning a preset off, with Custom too, keeps the settings. Deleting a saved preset turns
+  it off in every document. `assets.settings.set {exportPreset}` applies a preset to the settings the panel shares: its rows or
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
   only) and anti-aliasing. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
   mobile and density rows included.

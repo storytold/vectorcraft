@@ -25,7 +25,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use craft::behavior::{DisplayOrder, GesturePhase, IconId, ItemSource, Mixed, Selection};
 use craft::host::{PickKind, PickRequest};
@@ -53,7 +53,7 @@ use egui::{Color32, Rect, Ui};
 use serde_json::{Map, Value, json};
 use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, NodeId};
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, screen_export_preset_list};
+use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, screen_export_builtin_presets, screen_export_preset_list};
 
 use crate::dialogs::screen_formats::{self, PresetPick};
 use crate::dialogs::{ExportForScreensDialog, drop_unread_screen_settings, open_export_for_screens_assets, screen_saved_options, screen_saved_rows};
@@ -767,15 +767,29 @@ fn set_applied(app: &mut VectorcraftApp, doc: u64, name: Option<String>) {
     app.ui.asset_export_panel.docs.entry(doc).or_default().applied = name;
 }
 
+/// Turns off, in every document, an applied preset that is no longer in the list. A preset added later under the same
+/// name is then not taken for the one applied before. Runs after every command.
+pub(crate) fn drop_deleted_presets(app: &mut VectorcraftApp) {
+    static BUILT_IN: LazyLock<Vec<String>> = LazyLock::new(|| screen_export_builtin_presets().into_iter().map(|p| p.name).collect());
+    let saved = &app.session.prefs.screen_export_presets;
+    for doc in app.ui.asset_export_panel.docs.values_mut() {
+        if doc.applied.as_ref().is_some_and(|name| !BUILT_IN.contains(name) && !saved.iter().any(|p| p.name == *name)) {
+            doc.applied = None;
+        }
+    }
+}
+
+/// Applies the preset `name` to the shared settings of document `doc` (uid).
+fn apply_preset(app: &mut VectorcraftApp, doc: u64, name: &str) -> Result<(), String> {
+    app.run("assets.settings.set", json!({ "exportPreset": name })).map(|_| set_applied(app, doc, Some(name.to_string())))
+}
+
 /// Act on a preset pick for document `doc` (uid): a preset applied to the shared settings, the
 /// shared settings saved as one, a saved one deleted, presets imported from a file or the current
 /// one written to a file.
 pub(crate) fn preset(app: &mut VectorcraftApp, doc: u64, pick: PresetPick) {
     let done = match pick {
-        PresetPick::Apply(p) => {
-            let name = p["name"].as_str().unwrap_or_default().to_string();
-            app.run("assets.settings.set", json!({ "exportPreset": name })).map(|_| set_applied(app, doc, Some(name)))
-        }
+        PresetPick::Apply(p) => apply_preset(app, doc, p["name"].as_str().unwrap_or_default()),
         PresetPick::Save(name) => {
             let settings = preset_settings(app, doc);
             // The name as saved (trimmed and capped).
@@ -785,7 +799,8 @@ pub(crate) fn preset(app: &mut VectorcraftApp, doc: u64, pick: PresetPick) {
                 d.saving = None;
             })
         }
-        PresetPick::Delete(name) => app.run("document.exportPresets.delete", json!({ "name": name })).map(|_| set_applied(app, doc, None)),
+        // The command turns the preset off where it is applied ([`drop_deleted_presets`]).
+        PresetPick::Delete(name) => app.run("document.exportPresets.delete", json!({ "name": name })).map(|_| ()),
         // The file asks report when they are answered.
         PresetPick::Import => return screen_formats::import_presets(app, report::<Vec<String>>),
         PresetPick::Export(name) => return screen_formats::export_preset(app, &name, report::<String>),
@@ -930,11 +945,11 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         rows.push(row("openLocation", Value::Null));
     }
     rows.push(PanelRow::Separator);
-    // Custom: no preset.
+    // Custom: no preset. The checked preset's row turns it off.
     rows.push(row("applyPreset", json!({ "name": "" })));
     let list = screen_export_preset_list(&app.session.prefs.screen_export_presets);
     let names = list.as_array().into_iter().flatten().filter_map(|p| p["name"].as_str());
-    rows.extend(names.map(|name| row("applyPreset", json!({ "name": name }))));
+    rows.extend(names.map(|name| row("applyPreset", json!({ "name": name, "toggle": true }))));
     rows.push(PanelRow::Separator);
     rows.extend(["savePresetAs", "saveChanges", "deletePreset", "importPreset", "exportPreset"].map(|name| row(name, Value::Null)));
     rows
@@ -1027,17 +1042,15 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
         }
         "subfolders" => app.run("assets.settings.set", json!({ "subfolders": !f.subfolders })).map(|_| ()),
         "openLocation" => app.run("assets.settings.set", json!({ "openLocation": !f.open_location })).map(|_| ()),
-        "applyPreset" => match params["name"].as_str() {
-            None => Err("missing `name`: a preset of document.exportPresets.list, or \"\" for none".to_string()),
-            // Custom, and the checked preset picked again, turn the preset off and keep the settings.
-            Some(name) if name.is_empty() || (f.known && f.applied == name) => {
+        "applyPreset" => match (params["name"].as_str(), &params["toggle"]) {
+            (None, _) => Err("missing `name`: a preset of document.exportPresets.list, or \"\" for none".to_string()),
+            (_, toggle) if !toggle.is_null() && !toggle.is_boolean() => Err("`toggle` must be true or false".to_string()),
+            // Custom, and the checked preset's row, turn the preset off and keep the settings.
+            (Some(name), toggle) if name.is_empty() || (*toggle == true && f.known && f.applied == name) => {
                 set_applied(app, uid, None);
                 Ok(())
             }
-            Some(name) => {
-                preset(app, uid, PresetPick::Apply(json!({ "name": name })));
-                Ok(())
-            }
+            (Some(name), _) => apply_preset(app, uid, name),
         },
         "savePresetAs" => {
             if let Some(d) = doc_panel(app) {
