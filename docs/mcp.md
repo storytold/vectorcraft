@@ -17182,7 +17182,11 @@ An RTF file (any file but a `.txt` that starts with `{\rtf`) is placed the same 
 its formatting: each run's font, size, bold and italic, underline, strikethrough, all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
 Table cells are separated by tabs and each row is a paragraph; hidden text, pictures, headers, footers and notes are
-left out. `file.place` answers `format: "rtf"`.
+left out. The file's 8-bit text (its bytes and `\'hh` escapes) is read in the code page of the font it is set in, which
+the font table names with `\cpg` or `\fcharset`, or else in the document's (`\ansicpg`, or the page of `\ansi`, `\mac`,
+`\pc` or `\pca`). The code pages read are 874 and 1250 to 1258 (Windows), 437, 737, 850, 852, 857 and 866 (DOS), 10000
+(Mac Roman) and the double-byte 932, 936, 949 and 950; another one counts as not named. Text in a symbol font
+(`\fcharset2`) is read as Windows-1252. `file.place` answers `format: "rtf"`.
 
 A Word document (a ZIP package named `.docx`, or one that holds `word/document.xml`, except a `.txt` file) is placed
 the same way and keeps the same formatting, taken from the document defaults, the paragraph style and the character
