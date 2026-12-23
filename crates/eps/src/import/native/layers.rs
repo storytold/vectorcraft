@@ -207,6 +207,20 @@ pub fn layered_ai_from(
     unit: f64,
     names: ai::NameEncoding,
 ) -> Result<(Document, Vec<String>, bool), String> {
+    let (doc, warnings, read, _) = layered_ai_with_mismatch(layers, visible, warnings, outlined, trust, unit, names)?;
+    Ok((doc, warnings, read))
+}
+
+/// Like [`layered_ai_from`], also reports whether a visual mismatch forced the PDF fallback.
+pub fn layered_ai_with_mismatch(
+    layers: AiLayers,
+    visible: Document,
+    warnings: Vec<String>,
+    outlined: bool,
+    trust: bool,
+    unit: f64,
+    names: ai::NameEncoding,
+) -> Result<(Document, Vec<String>, bool, bool), String> {
     cancel::check().map_err(|e| e.to_string())?;
     let unread = |mut all: Vec<String>, why: &str| {
         all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): they come from its PDF part"));
@@ -223,7 +237,7 @@ pub fn layered_ai_from(
         Err(why) => {
             let warnings = unread(warnings, &why);
             cancel::check().map_err(|e| e.to_string())?;
-            return Ok((visible, warnings, false));
+            return Ok((visible, warnings, false, false));
         }
     };
     if !has_layers(&data) {
@@ -242,7 +256,7 @@ pub fn layered_ai_from(
         use_variables(&data, &mut visible, &mut warnings, &mut read);
         add_notes(&mut warnings, read.notes());
         cancel::check().map_err(|e| e.to_string())?;
-        return Ok((visible, warnings, false));
+        return Ok((visible, warnings, false, false));
     }
     // The PDF part, its pages placed and named as the editing data's artboards are, when the
     // layers can't be used (`why`).
@@ -308,11 +322,24 @@ pub fn layered_ai_from(
         uncropped.artboards[0].rect = source;
         Some((uncropped, page.rect + (board.rect.origin() - source.origin())))
     });
-    let mut page_inks = false;
+    let (mut page_inks, mut visual_mismatch) = (false, false);
     let built = structure.and_then(|structure| {
         count = structure.warped_type.envelope_count();
         let visible_page = comparison.as_ref().map_or(&visible, |(uncropped, _)| uncropped);
-        build_weighing(structure, &data, Some(visible_page), None, page, outlined, trust, unit, &mut free, &mut text, &mut page_inks)
+        build_weighing(
+            structure,
+            &data,
+            Some(visible_page),
+            None,
+            page,
+            outlined,
+            trust,
+            unit,
+            &mut free,
+            &mut text,
+            &mut page_inks,
+            &mut visual_mismatch,
+        )
     });
     cancel::check().map_err(|e| e.to_string())?;
     // Layers that waited on the page only for their envelopes of type open alone, as they would
@@ -336,7 +363,7 @@ pub fn layered_ai_from(
         cancel::check().map_err(|e| e.to_string())?;
         if let Some((mut done, notes)) = retried {
             done.setup.bleed = visible.setup.bleed;
-            return Ok((done, notes, true));
+            return Ok((done, notes, true, false));
         }
     }
     match built {
@@ -353,9 +380,12 @@ pub fn layered_ai_from(
             all.retain(|n| page_inks || !vectorcraft_pdf::is_inks_note(n));
             all.extend(notes.into_iter().filter(|n| !all.contains(n)).collect::<Vec<_>>());
             cancel::check().map_err(|e| e.to_string())?;
-            Ok((done, all, true))
+            Ok((done, all, true, false))
         }
-        Err(why) => from_pdf_part(visible, warnings, &why, layers_read),
+        Err(why) => {
+            let (doc, notes, read) = from_pdf_part(visible, warnings, &why, layers_read)?;
+            Ok((doc, notes, read, visual_mismatch))
+        }
     }
 }
 
@@ -1047,7 +1077,7 @@ pub fn ai_alone_decoded_with_fonts(
 ) -> Result<(Document, Vec<String>), String> {
     let mut structure = ai::read_in(data, true, names)?;
     structure.page_widths = page_widths;
-    build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false)
+    build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)
 }
 
 /// [`ai_alone`] for a `.ai` whose PDF part can't be read, its first page `page` (width and height)
