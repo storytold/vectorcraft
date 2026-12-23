@@ -278,7 +278,7 @@ impl Writer<'_> {
         } else {
             String::new()
         };
-        let saved = (self.xf, self.decimals);
+        let saved = (self.xf, self.outer_xf, self.decimals);
         let xf = self.xf * t.xf;
         let scale = stroke_scale(xf).filter(|_| t.runs.iter().any(|r| r.style.has_stroke()));
         let matrix = scale.map(|_| super::paint::exact_matrix(xf));
@@ -310,12 +310,12 @@ impl Writer<'_> {
             }
             self.glyphs_path(bp, run.style.appearance(), lay.bounds, scale);
             if matrix.is_some() {
-                (self.xf, self.decimals) = (xf, saved.1);
+                (self.xf, self.outer_xf, self.decimals) = (xf, saved.1, saved.2);
                 self.depth -= 1;
                 self.line("</g>");
             }
         }
-        (self.xf, self.decimals) = saved;
+        (self.xf, self.outer_xf, self.decimals) = saved;
         self.depth -= 1;
         self.line("</g>");
     }
@@ -440,6 +440,9 @@ impl Writer<'_> {
         let space = (lay.bounds, Affine::IDENTITY);
         // The base paint belongs to a written segment, not an inline placeholder or empty run.
         let Some(first) = lines.first().and_then(|line| line.segs.first()).and_then(|seg| drawn.runs.get(seg.run)) else { return };
+        let m = self.xf * t.xf;
+        let outer_xf = self.outer_xf;
+        self.outer_xf = outer_xf * m;
         let mut base_props = self.char_props(&first.style, space);
         // A `<tspan>` cannot undo an ancestor's decoration. Keep it on each run, including
         // when the base style comes from a decorated run after an empty run or inline graphic.
@@ -452,7 +455,6 @@ impl Writer<'_> {
         props.extend(css::transparency(n));
         let id = self.id_attr(n);
         let a = self.attrs(&props);
-        let m = self.xf * t.xf;
         let tr = if m == Affine::IDENTITY { String::new() } else { format!(" transform=\"{}\"", self.matrix(m)) };
         let starts: Vec<Option<(f64, f64)>> = lines.iter().zip(&anchors).map(|(l, a)| line_start(&l.segs, a.map(|a| a.1))).collect();
         // The `<text>` carries the first line's position too, so readers that place text by its
@@ -475,6 +477,7 @@ impl Writer<'_> {
                 None => self.text_line(&mut s, drawn, &line.segs, start, &base, true),
             }
         }
+        self.outer_xf = outer_xf;
         s.push_str("</text>");
         self.line(&s);
         self.aligned_char_strokes(t, lay);
@@ -499,7 +502,7 @@ impl Writer<'_> {
             }
         }
         // The glyphs stay in text space; the text's transform joins the document's meanwhile.
-        let saved = (self.xf, self.decimals);
+        let saved = (self.xf, self.outer_xf, self.decimals);
         let xf = self.xf * t.xf;
         let scale = stroke_scale(xf);
         if scale.is_some() {
@@ -518,13 +521,14 @@ impl Writer<'_> {
             self.depth -= 1;
             self.line("</g>");
         }
-        (self.xf, self.decimals) = saved;
+        (self.xf, self.outer_xf, self.decimals) = saved;
     }
 
     /// Length-changing transforms go on the group so all paints are defined in text space.
     fn glyph_space(&mut self, xf: Affine, scale: Option<StrokeScale>) {
         self.xf = if scale.is_some() { Affine::IDENTITY } else { xf };
         if let Some(scale) = scale {
+            self.outer_xf *= xf;
             self.decimals = self.decimals.saturating_add(scale.extra_decimals);
         }
     }

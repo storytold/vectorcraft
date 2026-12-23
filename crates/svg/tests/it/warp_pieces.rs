@@ -73,6 +73,114 @@ fn a_half_transparent_image_is_half_transparent_where_its_warp_pieces_overlap() 
     }
 }
 
+/// A 4 × 4 px image with every pixel `rgba` over (10.5, 10.5)–(90.5, 90.5), cut into 16 × 16 cells
+/// of 5 pt that meet in the middle of pixels.
+fn small_cells(masked: bool, rgba: [u8; 4]) -> Document {
+    let mut d = warped_pixels(&|p| p, masked, rgba, |_| {});
+    let im = ImageObject {
+        key: "pic".into(),
+        width: 4,
+        height: 4,
+        xf: Affine::translate((10.5, 10.5)) * Affine::scale(20.0),
+        link: None,
+        placement: Default::default(),
+        pixels: None,
+    };
+    let n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    let id = d.layers[0].children().unwrap()[0].id;
+    *d.node_mut(id).unwrap() = mesh_warp_image(&n, &im, &|p| p, 16, false, masked);
+    d
+}
+
+/// `svg` drawn at a pixel a point over transparency.
+fn drawn(svg: &str) -> resvg::tiny_skia::Pixmap {
+    let tree = resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(100, 100).unwrap();
+    resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixmap.as_mut());
+    pixmap
+}
+
+/// The first pixels inside (12, 12)–(88, 88) less opaque than `least`, each with its alpha.
+fn light(pixmap: &resvg::tiny_skia::Pixmap, least: u8) -> Vec<(u32, u32, u8)> {
+    let inside = (12..88).flat_map(|y| (12..88).map(move |x| (x, y)));
+    inside.map(|(x, y)| (x, y, pixmap.pixel(x, y).unwrap().alpha())).filter(|(_, _, a)| *a < least).take(8).collect()
+}
+
+/// The pieces of a warped image cut into small cells show no seams in a viewer that draws the file
+/// at a pixel a point: the overlap of a set size covers each pixel that a seam crosses. The image
+/// is still written once and still ends at its own edges.
+#[test]
+fn small_warp_pieces_show_no_seams() {
+    for masked in [false, true] {
+        for (alpha, least) in [(255, 253), (128, 104)] {
+            let svg = export_full(&small_cells(masked, [0, 0, 0, alpha]), &ExportOptions::default(), None).svg;
+            assert_eq!(svg.matches("data:image/png;base64,").count(), 1, "masked {masked}, alpha {alpha}");
+            let pixmap = drawn(&svg);
+            assert_eq!(light(&pixmap, least), vec![], "masked {masked}, alpha {alpha}");
+            let at = |x, y| pixmap.pixel(x, y).unwrap().alpha();
+            for i in 12..88 {
+                assert_eq!([at(i, 9), at(9, i), at(i, 91), at(91, i)], [0; 4], "masked {masked}, alpha {alpha}, {i}");
+            }
+        }
+    }
+}
+
+/// The overlap keeps its size on the page where the pieces are drawn at another scale: in an
+/// instance of a symbol, and in a pattern's tile. An SVG Tiny file's pieces have it too.
+#[test]
+fn small_warp_pieces_show_no_seams_at_the_scale_they_are_drawn_at() {
+    let tiny = ExportOptions { profile: vectorcraft_svg::Profile::Tiny12, ..ExportOptions::default() };
+    assert_eq!(light(&drawn(&export_full(&small_cells(false, [0, 0, 0, 255]), &tiny, None).svg), 253), vec![], "SVG Tiny");
+
+    // The image ten times as large, for a tenth of its size.
+    let mut d = small_cells(false, [0, 0, 0, 255]);
+    let mut art = (*d.layers[0].children().unwrap()[0]).clone();
+    art.transform(Affine::scale(10.0), false);
+    let art = std::sync::Arc::new(art);
+    let id = d.layers[0].children().unwrap()[0].id;
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Pic".into(), art: art.clone() });
+    *d.node_mut(id).unwrap() = Node::new(id, NodeKind::SymbolInstance { symbol: "Pic".into(), xf: Affine::scale(0.1) });
+    assert_eq!(light(&drawn(&export_full(&d, &ExportOptions::default(), None).svg), 253), vec![], "a symbol's instance");
+
+    let mut tile = vectorcraft_doc::PatternDef::new("Pic", vec![art]);
+    tile.tile = craft_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    d.patterns.push(tile);
+    let paint = vectorcraft_doc::color::Paint::Pattern { pattern: "Pic".into(), xf: Affine::scale(0.1) };
+    let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_doc::color::Paint::None, 0.0);
+    *d.node_mut(id).unwrap() = Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), look);
+    assert_eq!(light(&drawn(&export_full(&d, &ExportOptions::default(), None).svg), 253), vec![], "a pattern's tile");
+
+    // The page shows the symbol at its own size too, right of the pixels read.
+    let pic = |id, xf| Node::new(id, NodeKind::SymbolInstance { symbol: "Pic".into(), xf });
+    let (inner, beside) = (d.alloc_id(), d.alloc_id());
+    d.patterns.last_mut().unwrap().art = vec![std::sync::Arc::new(pic(inner, Affine::IDENTITY))];
+    d.insert(d.default_layer(), 0, pic(beside, Affine::translate((-10.0, -200.0)))).unwrap();
+    assert_eq!(light(&drawn(&export_full(&d, &ExportOptions::default(), None).svg), 253), vec![], "a symbol in a pattern's tile");
+}
+
+/// The SVG source panel shows a warped image's pieces with the shapes the document holds.
+#[test]
+fn the_svg_source_keeps_the_shapes_of_warp_pieces() {
+    let d = small_cells(false, [0, 0, 0, 255]);
+    // The widest clipping path of a piece in the SVG, read back.
+    let widest = |editor_markers: bool| {
+        let svg = export_full(&d, &ExportOptions { editor_markers, ..ExportOptions::default() }, None).svg;
+        let mut widest = 0.0_f64;
+        vectorcraft_svg::import(&svg).unwrap().walk(|n| {
+            if let NodeKind::Group { children, clip: true } = &n.kind
+                && let Some(b) = children.first().and_then(|c| c.geometric_bounds())
+            {
+                widest = widest.max(b.width());
+            }
+        });
+        widest
+    };
+    // The cells are 5 pt, and the document's triangles reach up to 0.1 pt past them.
+    let (source, file) = (widest(true), widest(false));
+    assert!(source > 4.9 && source < 5.3, "{source}");
+    assert!(file > 5.9 && file < 6.3, "{file}");
+}
+
 /// Warp pieces with the same preview can link to different source files.
 #[test]
 fn shared_warp_images_keep_each_linked_source() {

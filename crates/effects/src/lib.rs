@@ -146,7 +146,7 @@ pub use util::flag;
 pub use vectorcraft_three_d::PlanarFace;
 pub use vectorcraft_three_d::{BevelProfile, Mesh, MeshPart};
 pub use warp::{WARP_NET, WarpNet, WarpStyle, map_version, warp_point, warp_version};
-pub use warp_pieces::widened_warp_piece;
+pub use warp_pieces::{page_warp_piece, widened_warp_piece};
 
 mod catalog;
 mod geometry;

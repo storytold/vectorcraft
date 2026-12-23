@@ -92,6 +92,9 @@ pub(crate) struct Exporter<'a> {
     brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     /// Source offset removed from the geometry of the current linked file.
     mounted_origin: craft_geom::Vec2,
+    /// How the art being written is placed on the page, in points: the page's own placement and
+    /// the transforms of the linked files, pattern tiles and type around it.
+    placed_xf: Affine,
     /// Whether the group being written is a knockout group (what its neutral children inherit).
     knockout: bool,
     /// Spot colours written with a Lab alternate ([`crate::lab_spot`]): colorant name, Lab values.

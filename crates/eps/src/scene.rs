@@ -2,6 +2,7 @@
 //! space (the page's first operator maps it onto PostScript's y-up space). Mirrors the PDF
 //! writer's walk, without transparency.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -254,6 +255,19 @@ fn invertible(a: Affine) -> bool {
     det.is_finite() && det.abs() > 1e-12
 }
 
+/// The members `children` of a group or layer as they are written. When they are the pieces of a
+/// mesh-warped image, each reaches past its triangle by a set distance on the page
+/// ([`vectorcraft_effects::page_warp_piece`]), so that a viewer shows no seams between them.
+/// `placed` places them on the page. What is written here is opaque, so a wider overlap does not
+/// show.
+pub(crate) fn page_pieces(children: &[Arc<Node>], placed: Affine) -> Cow<'_, [Arc<Node>]> {
+    if children.is_empty() || !children.iter().all(|c| c.extras().warp_piece) {
+        return Cow::Borrowed(children);
+    }
+    let wide = |c: &Arc<Node>| vectorcraft_effects::page_warp_piece(c, placed, false).map_or_else(|| c.clone(), Arc::new);
+    children.iter().map(wide).collect()
+}
+
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
@@ -322,6 +336,9 @@ pub(crate) struct Scene<'a> {
     keep_below: bool,
     /// Overprinting is on in the page's graphics state ([`Self::overprint_on`]).
     overprinting: bool,
+    /// How the space being drawn in (document space or a type object's) is placed on the page, in
+    /// points ([`Self::placed_by`]).
+    placed_xf: Affine,
     /// The print job's fonts: type in a solid fill is shown through them (`None`: drawn as
     /// outlines).
     fonts: Option<&'a RefCell<FontJob>>,
@@ -362,6 +379,7 @@ impl<'a> Scene<'a> {
             nest: 0,
             painted: 0,
             undistorted_groups: false,
+            placed_xf: Affine::IDENTITY,
             plate: false,
             keep_below: false,
             overprinting: false,
@@ -374,6 +392,12 @@ impl<'a> Scene<'a> {
     /// This scene showing type through the print job's fonts `fonts`.
     pub fn with_fonts(mut self, fonts: Option<&'a RefCell<FontJob>>) -> Self {
         self.fonts = fonts;
+        self
+    }
+
+    /// This scene drawn on the page through `placed` (document space → the page, in points).
+    pub fn placed_by(mut self, placed: Affine) -> Self {
+        self.placed_xf = placed;
         self
     }
 
@@ -639,7 +663,7 @@ impl<'a> Scene<'a> {
         let (size, painted, warned) = (self.size(), self.painted, self.warned_undistorted());
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
-                children.iter().for_each(|c| self.node(c, false));
+                page_pieces(children, self.placed_xf).iter().for_each(|c| self.node(c, false));
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => self.clip_group(children),
             NodeKind::Path { path, rule, guide, .. } => {
@@ -1145,6 +1169,8 @@ impl<'a> Scene<'a> {
         // Color glyphs' art and the tiles of character patterns are placed in text space.
         let region = self.region;
         self.region = t.xf.inverse().transform_rect_bbox(region);
+        let placed_xf = self.placed_xf;
+        self.placed_xf = placed_xf * t.xf;
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         for (i, run) in t.runs.iter().enumerate() {
@@ -1196,6 +1222,7 @@ impl<'a> Scene<'a> {
             }
         }
         self.region = region;
+        self.placed_xf = placed_xf;
         self.line("Q");
         if let Some(bp) = &all {
             self.text_items(above, bp, tb);

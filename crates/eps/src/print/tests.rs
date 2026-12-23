@@ -40,6 +40,36 @@ fn text(out: &EpsOutput) -> String {
     String::from_utf8(out.bytes.clone()).unwrap()
 }
 
+/// Printed at a tenth of its size, a warped image's pieces still reach half a point past their
+/// triangles on the paper.
+#[test]
+fn a_warped_images_pieces_overlap_as_far_on_a_sheet_printed_smaller() {
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+    let mut d = Document::new(1000.0, 1000.0);
+    let mut png = vec![];
+    image::RgbImage::from_pixel(80, 80, image::Rgb([0, 0, 0])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    d.images.insert("pic".into(), ImageBlob::png(png));
+    let xf = Affine::translate((100.0, 100.0)) * Affine::scale(10.0);
+    let im = ImageObject { key: "pic".into(), width: 80, height: 80, xf, link: None, placement: Default::default(), pixels: None };
+    let photo = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+    let warped = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 16, false, false);
+    d.insert(d.default_layer(), 0, warped).unwrap();
+    let sheet = PrintPage { place: Affine::scale(0.1), ..page(&d, None) };
+    let out = print(&[sheet], &[0], &PrintJob::default()).unwrap();
+    // The cells are 5 pt on the paper: a piece inside the image is 6 pt wide with its overlap.
+    let mut wide = 0;
+    crate::import(&out.bytes).unwrap().document.walk(|n| {
+        if let NodeKind::Group { children, clip: true } = &n.kind
+            && let Some(b) = children.first().and_then(|c| c.geometric_bounds())
+            && b.width() > 5.9
+            && b.width() < 6.3
+        {
+            wide += 1;
+        }
+    });
+    assert_eq!(wide, 2 * 14 * 16, "the pieces that are not at the image's left and right edges");
+}
+
 #[test]
 fn postscript_print_resolves_brushes_in_their_own_document() {
     use std::sync::Arc;

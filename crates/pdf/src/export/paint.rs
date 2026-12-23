@@ -493,6 +493,8 @@ impl Exporter<'_> {
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
         let mounted_origin = std::mem::replace(&mut self.mounted_origin, craft_geom::Vec2::ZERO);
+        let placed_xf = self.placed_xf;
+        self.placed_xf = placed_xf * at;
         let tagging = std::mem::take(&mut self.tagging);
         self.pattern_depth += 1;
         for t in &tiles {
@@ -500,6 +502,7 @@ impl Exporter<'_> {
         }
         self.pattern_depth -= 1;
         self.tagging = tagging;
+        self.placed_xf = placed_xf;
         self.mounted_origin = mounted_origin;
         self.knockout = knockout;
         if clip.is_some() {

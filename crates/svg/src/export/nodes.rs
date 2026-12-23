@@ -23,6 +23,8 @@ thread_local! {
 pub(super) struct SymbolDef {
     reuse: Reuse,
     nested_strokes: NestedStrokes,
+    /// The art can hold the pieces of a mesh-warped image ([`holds_warp_pieces`]).
+    warp_pieces: bool,
     /// The regular definition and, when needed, one that retains clear bounds for live filters.
     written: [Option<WrittenSymbol>; 2],
 }
@@ -87,6 +89,56 @@ pub(crate) struct Reuse {
     reflects: bool,
     /// Any other transform (nor strokes or live objects).
     scales: bool,
+}
+
+/// Can `art`, with the symbols and patterns it shows, hold the pieces of a mesh-warped image? They
+/// overlap by a set distance on the page, so a def of such art stands for art drawn there at the
+/// size it was written for. `find` finds a symbol of `doc` by name.
+pub(super) fn holds_warp_pieces<'d>(doc: &'d Document, find: &dyn Fn(&str) -> Option<&'d vectorcraft_doc::Symbol>, art: Vec<&'d Node>) -> bool {
+    let bends = |e: &vectorcraft_doc::Effect| e.visible && (e.id.starts_with("warp.") || e.id.starts_with("distort."));
+    let (mut stack, mut symbols, mut patterns) = (art, HashSet::new(), HashSet::new());
+    while let Some(n) = stack.pop() {
+        if n.extras().warp_piece || matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::PlacedDocument(_)) {
+            return true;
+        }
+        let mut show = |name: &'d str| {
+            if symbols.insert(name)
+                && let Some(s) = find(name)
+            {
+                stack.push(&s.art);
+            }
+        };
+        let mut paints = vec![];
+        for ap in node_appearances(n) {
+            if ap.effects.iter().chain(ap.items.iter().flat_map(|i| i.effects())).any(bends) {
+                return true;
+            }
+            paints.extend(ap.items.iter().map(|i| i.paint()));
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => show(symbol),
+            NodeKind::Text(t) => {
+                for run in &t.runs {
+                    paints.extend([&run.style.fill, &run.style.stroke]);
+                    if let Some(art) = &run.inline {
+                        show(&art.symbol);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for p in paints {
+            if let Paint::Pattern { pattern, .. } = p
+                && patterns.insert(pattern.as_str())
+                && let Some(def) = doc.pattern(pattern)
+            {
+                stack.extend(def.art.iter().map(|a| &**a));
+            }
+        }
+        stack.extend(n.extras().mask.as_ref().map(|m| &*m.art));
+        stack.extend(n.children().into_iter().flatten().map(|c| &**c));
+    }
+    false
 }
 
 /// How deep symbols may sit in one another's art (deeper instances are left out).
@@ -1309,6 +1361,9 @@ impl Writer<'_> {
             self.warn(TINY_MASKS);
         }
         if !self.knockout || self.tiny() {
+            // Without knockout masks, a wider overlap of partly transparent pieces would show.
+            let pieces = if self.knockout { self.page_pieces(&children.iter().collect::<Vec<_>>()) } else { None };
+            let children = pieces.as_ref().filter(|(_, translucent)| !translucent).map_or(children, |(pieces, _)| pieces.as_slice());
             for c in children {
                 self.node(c);
             }
@@ -1316,9 +1371,9 @@ impl Writer<'_> {
         }
         let elements = Node::knockout_elements(children);
         let mut hidden = self.kept_hidden(children);
-        if !elements.is_empty() && elements.iter().all(|c| c.knockout_outline().is_some()) {
-            let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-            if vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces) {
+        if let Some((pieces, translucent)) = self.page_pieces(&elements) {
+            let elements: Vec<&std::sync::Arc<Node>> = pieces.iter().collect();
+            if translucent {
                 return self.warp_pieces(&elements, hidden);
             }
             return self.plain_elements(&elements, hidden);
@@ -1502,6 +1557,22 @@ impl Writer<'_> {
         self.def(2, "</g>");
         self.def(1, "</mask>");
         mid
+    }
+
+    /// When `elements` are the pieces of a mesh-warped image: each reaching past its triangle by a
+    /// set distance on the page ([`vectorcraft_effects::page_warp_piece`]), so that a viewer shows
+    /// no seams between them, and whether the image is partly transparent. With
+    /// [`super::ExportOptions::editor_markers`] the pieces stay as they are: that SVG holds the
+    /// document's own shapes.
+    fn page_pieces(&self, elements: &[&std::sync::Arc<Node>]) -> Option<(Vec<std::sync::Arc<Node>>, bool)> {
+        if elements.is_empty() || !elements.iter().all(|c| c.knockout_outline().is_some()) {
+            return None;
+        }
+        let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
+        let translucent = vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces);
+        let placed = self.outer_xf * self.xf;
+        let widen = |c: &Node| if self.opts.editor_markers { None } else { vectorcraft_effects::page_warp_piece(c, placed, translucent) };
+        Some((elements.iter().map(|c| widen(c).map_or_else(|| (*c).clone(), std::sync::Arc::new)).collect(), translucent))
     }
 
     /// The pieces of a partly transparent mesh-warped image (`elements`) as the elements of a
@@ -1872,10 +1943,11 @@ impl Writer<'_> {
             let art = painted.as_ref().unwrap_or(&sym.art);
             let reuse = Reuse::of(self.doc, &find, art);
             let nested_strokes = if trim { nested_strokes(self.doc, &find, art) } else { NestedStrokes::default() };
-            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, written: [None, None] });
+            let warp_pieces = holds_warp_pieces(self.doc, &find, vec![art]);
+            self.symbols.insert(key.clone(), SymbolDef { reuse, nested_strokes, warp_pieces, written: [None, None] });
         }
         let def = self.symbols.get(&key)?;
-        if !def.reuse.allows(xf) {
+        if !def.reuse.allows(xf) || (def.warp_pieces && !preserves_stroke_width(self.outer_xf * xf)) {
             return None;
         }
         if trim {
@@ -1917,6 +1989,7 @@ impl Writer<'_> {
         let saved = (self.xf, self.instance_xf, std::mem::take(&mut self.knockout), std::mem::take(&mut self.names), self.anonymous);
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
+        let saved_outer_xf = std::mem::replace(&mut self.outer_xf, Affine::IDENTITY);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
@@ -1934,6 +2007,7 @@ impl Writer<'_> {
         let nodes = self.symbol_nodes.saturating_sub(before);
         self.symbol_nest -= 1;
         (self.xf, self.instance_xf, self.knockout, self.names, self.anonymous) = saved;
+        self.outer_xf = saved_outer_xf;
         self.stroke_instance_xf = saved_stroke_xf;
         self.stroke_space = saved_stroke_space;
         // Restore the base symbol's name on import. Modified art has its own name.
