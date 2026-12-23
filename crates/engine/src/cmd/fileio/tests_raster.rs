@@ -401,7 +401,7 @@ fn a_large_transparent_bitmap_effect_is_cut_off_on_its_own_pixels_in_exports() {
 }
 
 /// PDF 1.3 export flattens a large transparent Bitmap Rasterize on the image's own pixels: the
-/// 40% black art is white on the page and the opaque art stays black.
+/// cleared 40% black art is left open and the opaque art stays black.
 #[test]
 fn pdf_1_3_flattening_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
     let mut s = large_transparent_bitmap(false);
@@ -414,7 +414,7 @@ fn pdf_1_3_flattening_cuts_a_large_bitmap_effect_off_on_its_own_pixels() {
         .unwrap();
     s.execute("document.open", &json!({"name": "large.pdf", "dataBase64": pdf["dataBase64"]})).unwrap();
     let png = rgba(&b64(&s.execute("document.export", &json!({"format": "png", "ppi": 72, "background": "transparent"})).unwrap()));
-    assert_eq!(png.get_pixel(50, 50).0, [255; 4], "PDF 1.3 fills the cleared art with opaque white inside the flattened region");
+    assert_eq!(png.get_pixel(50, 50).0, [0; 4], "PDF 1.3 leaves the cleared art open");
     assert_eq!(png.get_pixel(10, 10).0, [0, 0, 0, 255], "PDF 1.3 keeps the opaque black art");
 }
 

@@ -175,7 +175,9 @@ impl Reader<'_> {
         // outside a mask: it stays in the frame, outside the masked objects' group.
         let painted: std::collections::HashSet<usize> = f.clips.iter().filter_map(|i| i.checked_sub(start)).collect();
         let (clips, kids): (Vec<_>, Vec<_>) = f.children.split_off(start).into_iter().enumerate().partition(|(i, _)| painted.contains(i));
-        let (clips, kids): (Vec<Node>, Vec<Node>) = (clips.into_iter().map(|(_, k)| k).collect(), kids.into_iter().map(|(_, k)| k).collect());
+        let clips: Vec<Node> = clips.into_iter().map(|(_, k)| k).collect();
+        // Text of an older format version with no art ([`Self::legacy_text`]) isn't masked: it goes.
+        let kids: Vec<Node> = kids.into_iter().map(|(_, k)| k).filter(|k| !self.legacy_left_out.contains(&k.id)).collect();
         f.clips.retain(|i| *i < start);
         if !kids.is_empty() {
             self.nodes = self.nodes.saturating_add(weight).saturating_add(1);

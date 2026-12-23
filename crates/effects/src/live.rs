@@ -342,7 +342,37 @@ mod tests {
         // Distort Appearance does not outline a brushed stroke, so it stays on the clipping path.
         let mut brushed = square(10, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
         brushed.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
-        holds_its_paint(&bent(&doc, clipping(brushed), options), (false, true));
+        holds_its_paint(&bent(&doc, clipping(brushed.clone()), options), (false, true));
+
+        // A pattern fill that bends takes the brushed stroke out too: it stays a stroke with its brush, over the clip group.
+        brushed.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::BLACK), 4.0).into();
+        brushed.appearance.stroke_mut().unwrap().brush = Some("Test brush".into());
+        let group = bent(&doc, clipping(brushed), options);
+        let [clipped, stroke] = group.children().unwrap().as_slice() else { panic!("a clip group and its stroke: {group:?}") };
+        assert!(!group.clips() && clipped.clips(), "{group:?}");
+        assert!(matches!(stroke.kind, NodeKind::Path { .. }), "{stroke:?}");
+        assert_eq!(stroke.appearance.stroke().unwrap().brush.as_deref(), Some("Test brush"));
+    }
+
+    /// An Outline Stroke effect on a clipping path or its fill outlines the path's own stroke, 8 pt
+    /// wide here, also when that stroke is taken out to bend.
+    #[test]
+    fn envelopes_outline_the_stroke_of_a_clipping_path_in_its_fill() {
+        let doc = Document::new(100.0, 100.0);
+        let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
+        let outline = vectorcraft_doc::Effect { id: "path.outlineStroke".into(), params: serde_json::json!({}), visible: true };
+        let plain = square(10, Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 8.0));
+        let mut on_fill = plain.clone();
+        on_fill.appearance.items[0].effects_mut().push(outline.clone());
+        let mut on_path = plain;
+        on_path.appearance.effects.push(outline);
+        for (what, clip) in [("the fill", on_fill), ("the path", on_path)] {
+            let art = bent(&doc, clipping(clip), options);
+            let [inner, _stroke] = art.children().unwrap().as_slice() else { panic!("{what}: the clip group and the stroke: {art:?}") };
+            let [region, fill, _shown] = inner.children().unwrap().as_slice() else { panic!("{what}: the region, the fill and the art: {inner:?}") };
+            let (region, fill) = (region.geometric_bounds().unwrap(), fill.geometric_bounds().unwrap());
+            assert!((region.width() - fill.width()).abs() < 1.0, "{what}: the fill reaches the edge of its region: {fill:?} {region:?}");
+        }
     }
 
     /// An envelope around a clip group whose clipping path, `clip`, has an opacity mask that holds
@@ -384,6 +414,102 @@ mod tests {
         let one = nested_through_masks(&clip, 1);
         let (art, _) = expanded_live_group_bounded(Some(&doc), &one, 200).unwrap();
         assert_eq!(art, expanded_live_group(Some(&doc), &one));
+    }
+
+    /// An enabled opacity mask draws its root also when that is hidden, so the root's stroke and
+    /// pattern fill bend as those of a visible root, for a caller that evaluates only drawn appearance too.
+    #[test]
+    fn envelopes_bend_the_hidden_root_of_an_opacity_mask() {
+        let doc = doc_with_tiles();
+        let options = EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() };
+        let look = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Tiles"), Paint::solid(Color::WHITE), 4.0);
+        let bake = |n: &Node| bake_appearance(Some(&doc), n);
+        let bent_mask = |visible: bool| {
+            let mask = vectorcraft_doc::OpacityMask::new(Node { visible, ..square(40, look.clone()) }, true);
+            let masked = square(10, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)).with_mask(Some(Box::new(mask)));
+            let (art, _) = expanded_live_group_charged_with(Some(&doc), &enveloped(masked, options), &bake, &mut 10_000).unwrap();
+            (*art.children().unwrap()[1].extras().mask.as_ref().unwrap().art).clone()
+        };
+        let (shown, hidden) = (bent_mask(true), bent_mask(false));
+        assert_eq!(unbent_paint(&shown), (false, false));
+        assert!(shown.visible && !hidden.visible, "the root stays hidden");
+        assert_eq!(Node { visible: true, ..hidden }, shown);
+    }
+
+    /// Live art in an opacity mask that makes more objects than live evaluation takes stays as it is,
+    /// and [`crate::draw_mask_art`] tells the caller.
+    #[test]
+    fn live_art_refused_in_an_opacity_mask_is_reported() {
+        let mut doc = Document::new(100.0, 100.0);
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(square(50, black())), dynamic: false });
+        let clip = square(10, Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::WHITE), 4.0));
+        for (depth, fits) in [(1, true), (6, false)] {
+            let mut envelope = nested_through_masks(&clip, depth);
+            let NodeKind::Envelope { content, .. } = &mut envelope.kind else { panic!("an envelope: {envelope:?}") };
+            content.push(Arc::new(Node::new(NodeId(60), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY })));
+            let mut masked = square(70, black()).with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(envelope, false))));
+
+            let drawn = live::with_generation_budget(200, || crate::draw_mask_art(&doc, &mut masked, &mut 10_000, false, &|_| true));
+
+            assert_eq!(drawn, fits, "{depth} clip groups");
+            assert_eq!(live::is_live(&masked.extras().mask.as_ref().unwrap().art), !fits, "{depth} clip groups");
+        }
+    }
+
+    /// An envelope of an instance draws its symbol's art whatever the visibility of the art's
+    /// root, as the canvas draws the instance, and a hidden object inside the art stays out.
+    #[test]
+    fn an_envelope_draws_symbol_art_whose_root_is_hidden() {
+        fn drawn(n: &Node) -> usize {
+            if !n.visible {
+                return 0;
+            }
+            n.children().map_or(1, |ch| ch.iter().map(|c| drawn(c)).sum())
+        }
+        let square = |id: u64, x: f64, visible: bool| {
+            let fill = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+            let look = Appearance::basic(fill, vectorcraft_doc::color::Paint::None, 0.0);
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0)), look);
+            n.visible = visible;
+            Arc::new(n)
+        };
+        let doc = |root_visible: bool| {
+            let mut root = Node::group(NodeId(1), vec![square(2, 0.0, true), square(3, 20.0, false)]);
+            root.visible = root_visible;
+            let mut doc = Document::new(100.0, 100.0);
+            doc.symbols.push(Symbol { name: "S".into(), dynamic: false, art: Arc::new(root) });
+            doc
+        };
+        let instance = Arc::new(Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY }));
+        let warp = |content| {
+            Node::new(
+                NodeId(5),
+                NodeKind::Envelope {
+                    content,
+                    kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+                    frame: Box::new(Affine::IDENTITY),
+                    options: EnvelopeOptions::default(),
+                    fidelity: 0.0,
+                    editing: false,
+                },
+            )
+        };
+        let (hidden, visible) = (doc(false), doc(true));
+        assert_eq!(outline_object(Some(&hidden), &instance).map(|n| drawn(&n)), Some(1));
+        // The square beside the instance gives the envelope its box.
+        let (alone, both) = (warp(vec![square(6, 40.0, true)]), warp(vec![square(6, 40.0, true), instance.clone()]));
+        let art = expand_live_deep(Some(&hidden), &both);
+        assert!(drawn(&art) > drawn(&expand_live_deep(Some(&hidden), &alone)), "{art:?}");
+        assert_eq!(art, expand_live_deep(Some(&visible), &both));
+        // A hidden instance stays hidden, whatever the visibility of the art's root.
+        let mut off = Node::clone(&instance);
+        off.visible = false;
+        let off = warp(vec![square(6, 40.0, true), Arc::new(off)]);
+        for doc in [&hidden, &visible] {
+            let art = expand_live_deep(Some(doc), &off);
+            assert_eq!(drawn(&art), drawn(&expand_live_deep(Some(doc), &alone)), "{art:?}");
+        }
     }
 
     #[test]
