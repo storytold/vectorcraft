@@ -192,9 +192,9 @@ pub struct Renderer {
     /// and kept, whether or not those bounds still are, until the library changes. `None` until
     /// then, and nothing is checked.
     brush_library: Option<u64>,
-    /// The placed documents' reads revision ([`vectorcraft_doc::placed_document::reads_revision`])
-    /// that `geom`'s bounds of objects holding a placed document were measured at (see
-    /// [`Self::check_symbols`]).
+    /// The number for what placed documents could show
+    /// ([`vectorcraft_doc::placed_document::reads_state`]) when `geom`'s bounds of objects holding
+    /// one were measured (see [`Self::check_symbols`]).
     placed_reads: u64,
     /// The font layout inputs ([`vectorcraft_text::layout_inputs`]) that `geom`'s bounds of objects
     /// holding type, placed documents or symbol instances were measured at (see [`Self::check_symbols`]).
@@ -447,6 +447,11 @@ pub struct Renderer {
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
     placed_proof_art: HashMap<String, placed_document::PlacedProof>,
+    /// [`Self::proof_art`] for the symbols and patterns of placed files that effects and live
+    /// objects draw with ([`Self::with_placed_resources`]).
+    mounted_proof_art: Option<proof::Prepared>,
+    /// [`Self::proof_source_art`] for the same symbols and patterns.
+    mounted_proof_source_art: Option<proof::Prepared>,
     /// Width of [`Self::hairline`] in the pixels being drawn: 1, or the supersampling factor while
     /// a supersampled render draws its larger frame, so outlines stay one output pixel wide. Type
     /// outlines and dotted guides scale by it too.

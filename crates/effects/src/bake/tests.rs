@@ -2065,7 +2065,10 @@ fn a_writer_finds_distorted_repeaters_only_in_the_tiles_that_an_envelope_draws()
         grid.backdrop.sample = Some(Arc::new(vectorcraft_doc::repeater::BackdropSample::new(1, 1, Affine::scale(100.0), vec![[0; 3]]).unwrap()));
         Node::new(NodeId(867), NodeKind::Repeat(spec))
     };
-    // A file of 100 by 100 pt that shows the type, placed `width` wide.
+    // A file of 100 by 100 pt that shows the type, placed `width` wide. The document stores its bytes.
+    for width in [100.0, 200.0] {
+        d.images.insert(format!("repeater-type-{width}"), vectorcraft_doc::ImageBlob::new("application/json", vec![]));
+    }
     let placed = |width: f64| {
         let p = vectorcraft_doc::PlacedDocument {
             link: vectorcraft_doc::LinkInfo::new("/art/type.vectorcraft"),
@@ -2135,10 +2138,16 @@ fn a_writer_of_one_level_at_a_time_finds_only_the_distorted_repeaters_of_that_le
 }
 
 /// A writer finds a distorted Repeater in a file that a placed file shows: both are read already,
-/// each under its own key.
+/// each under its own key, from the bytes that the document showing it stores.
 #[test]
 fn a_writer_finds_distorted_repeaters_in_placed_documents() {
-    let symbols = doc_with_copies();
+    let blob = || vectorcraft_doc::ImageBlob::new("application/json", vec![]);
+    let mut symbols = doc_with_copies();
+    symbols.images.insert("repeater-inner".into(), blob());
+    let mut host = Document::new(0.0, 0.0);
+    for name in ["outer", "symbol", "template", "template-sheared", "template-bent", "template-unnamed"] {
+        host.images.insert(format!("repeater-{name}"), blob());
+    }
     let placed = |key: &str| vectorcraft_doc::PlacedDocument {
         link: vectorcraft_doc::LinkInfo::new("/art/repeater.vectorcraft"),
         key: key.into(),
@@ -2158,12 +2167,12 @@ fn a_writer_finds_distorted_repeaters_in_placed_documents() {
     read(&inner.within(&outer), Node::group(NodeId(0), vec![Arc::new(grid(distorted_repeater(900)))]));
     read(&outer, Node::new(NodeId(830), NodeKind::PlacedDocument(Box::new(inner))));
     let outer = Node::new(NodeId(840), NodeKind::PlacedDocument(Box::new(outer)));
-    assert!(found(&Document::new(0.0, 0.0), &outer), "in a placed document of a placed document");
+    assert!(found(&host, &outer), "in a placed document of a placed document");
     let shown_in_file = placed("repeater-symbol");
     read(&shown_in_file, shows("Outer"));
     let shown_in_file = Node::new(NodeId(845), NodeKind::PlacedDocument(Box::new(shown_in_file)));
-    assert!(!found(&Document::new(0.0, 0.0), &shown_in_file), "in a symbol that a placed document shows");
-    assert!(found(&Document::new(0.0, 0.0), &envelope(shown_in_file, false)), "in a symbol that a placed document shows, in an envelope");
+    assert!(!found(&host, &shown_in_file), "in a symbol that a placed document shows");
+    assert!(found(&host, &envelope(shown_in_file, false)), "in a symbol that a placed document shows, in an envelope");
     // A Template Repeater takes nothing from a source with no width, which a shear gives one.
     let mut line = Node::path(NodeId(901), shapes::line(Point::new(5.0, 0.0), Point::new(5.0, 10.0)), Appearance::default_art());
     line.name = Some("Tile".into());
@@ -2179,7 +2188,7 @@ fn a_writer_finds_distorted_repeaters_in_placed_documents() {
         p.xf = Affine::new([1.0, 0.0, shear, 1.0, 0.0, 0.0]);
         read(&p, template.clone());
         let n = Node::new(NodeId(846), NodeKind::PlacedDocument(Box::new(p)));
-        assert_eq!(found(&Document::new(0.0, 0.0), &n), shear != 0.0, "a source with no width, sheared by {shear}");
+        assert_eq!(found(&host, &n), shear != 0.0, "a source with no width, sheared by {shear}");
     }
     // In an envelope there too, but not when no shear can make the Repeater draw its source.
     let mut unnamed = template.clone();
@@ -2190,7 +2199,7 @@ fn a_writer_finds_distorted_repeaters_in_placed_documents() {
         p.xf = Affine::new([1.0, 0.0, 1.0, 1.0, 0.0, 0.0]);
         read(&p, envelope(art, false));
         let n = Node::new(NodeId(846), NodeKind::PlacedDocument(Box::new(p)));
-        assert_eq!(found(&Document::new(0.0, 0.0), &n), draws, "{key}");
+        assert_eq!(found(&host, &n), draws, "{key}");
     }
 }
 
