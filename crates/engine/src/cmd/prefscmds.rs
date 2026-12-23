@@ -592,8 +592,6 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     // Artboard Options › Global: the canvas darkens the area outside the artboards while the Artboard tool is active.
     p!("fadeRegionOutsideArtboard", "General", "Artboard Options", "Fade Region Outside Artboard", bool),
     p!("artboardUpdateWhileDragging", "General", "Artboard Options", "Update While Dragging", bool),
-    // Rearrange All Artboards and Rearrange: Layout Order of one column (#14244).
-    p!("rearrangeColumnOrder", "General", "Artboard Options", "Vertical Order for Arrange by Column", bool),
 ];
 
 pub fn spec(key: &str) -> Option<&'static PrefSpec> {

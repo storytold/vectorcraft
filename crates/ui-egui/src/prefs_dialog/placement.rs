@@ -87,7 +87,7 @@ pub(super) const PREF_PLACEMENT: &[Page] = &[
                     "repeaterResizeChangesCount",
                 ],
             ),
-            section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard", "rearrangeColumnOrder"]),
+            section("Artboards", &["fadeRegionOutsideArtboard", "artboardUpdateWhileDragging", "moveLockedWithArtboard"]),
             section(
                 "Display",
                 &[

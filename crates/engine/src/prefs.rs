@@ -156,10 +156,6 @@ pub struct Prefs {
     /// Artboard Options › Update While Dragging: the area outside the artboards stays darker while
     /// the Artboard tool moves or resizes an artboard; off, it draws as usual until the drag ends.
     pub artboard_update_while_dragging: bool,
-    /// General › Artboards › Vertical Order for Arrange by Column (off by default): in Rearrange All
-    /// Artboards and Rearrange, Layout Order of one column offers Top to Bottom and Bottom to Top;
-    /// off, it is disabled. `artboard.rearrange` takes both orders either way.
-    pub rearrange_column_order: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -1001,7 +997,6 @@ impl Default for Prefs {
             type_glyph_bounds: false,
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
-            rearrange_column_order: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),

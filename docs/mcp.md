@@ -16882,8 +16882,8 @@ help page describes rearranging only the artboards picked with the Artboard tool
 spacing and move-artwork choices as for all artboards, and a click on the canvas that puts the arrangement in place.
 `artboard.rearrange {indices: [n…]}` lays out only those artboards (zero-based, sorted, an index given twice counts once),
 in document order, and leaves every other artboard, its art and its guides where they are; `at: [x, y]` puts the
-grid's top-left there, else at the first listed artboard's top-left. A listed locked artboard stays where it is and
-keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
+grid's top-left there, else at the first listed artboard's top-left (with `order` `bottomToTop` and no `at`, the column
+goes up from that artboard, which stays where it is). A listed locked artboard stays where it is and keeps its cell. With `moveArtwork`, Rearrange picks one owner for each object by its center or greatest overlap.
 If neither finds an owner, Rearrange uses the first artboard that contains the object within its rectangle or bleed.
 An object moves only if its owner moves. `indices` that is not a list, an empty list, an entry that is not a whole number and an
 `at` that is not [x, y] are refused before anything moves, and an index past the last artboard is `no such artboard`.
@@ -16895,7 +16895,7 @@ panel's menu (Rearrange…), open the Rearrange dialog (key `artboard.rearrange`
 artboards the tool has selected, showing their count. With another tool Rearrange… is off. The panel's Rearrange
 button stays Rearrange All Artboards. Its OK changes nothing yet: the grid's outline follows the pointer, and the
 next press on the canvas runs `artboard.rearrange` with `indices` and `at` at the press, as one undo step. Enter, when
-no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left).
+no other control has the keyboard focus, runs it with `at` at the pointer over the canvas, else without `at` (the grid at the first selected artboard's top-left, or a column from bottom to top going up from that artboard).
 A press with Space held pans or zooms as usual and places nothing. Esc, another tool or another document cancels it
 without an edit. The status bar reads "Click on the canvas to place the
 artboards (Esc cancels)" meanwhile. The top-left reference point, the outline, the fallback to the first artboard's
@@ -16906,12 +16906,9 @@ lay out every artboard at once.
 `artboard.rearrange {layout: "column"}` takes two more values of `order`: `topToBottom` puts the first artboard at the
 top, as `leftToRight` and `rightToLeft` do with one column, and `bottomToTop` puts it at the bottom. With `at`, the last
 artboard is then at the grid's top-left; without `at`, the first artboard stays where it is and the column goes up from
-it. Both values are refused with any other layout. In the dialog, the preference `rearrangeColumnOrder` (Edit ›
-Preferences › General › Artboards › Vertical Order for Arrange by Column, off by default) makes Layout Order offer Top
-to Bottom and Bottom to Top while Layout is Arrange by Column (field `order`), and the other layouts keep their own
-Left-to-Right or Right-to-Left choice. With the preference off, Layout Order is disabled for Arrange by Column and
-`order` is refused there. The dialog reads the preference when it opens, and the command takes both values either way.
-The vertical order is VectorCraft's own.
+it. Both values are refused with any other layout. In the dialog, Layout Order offers Top to Bottom and Bottom to
+Top while Layout is Arrange by Column (field `order`), and the other layouts keep their own Left-to-Right or
+Right-to-Left choice. The vertical order is VectorCraft's own.
 
 Locked artboards: `artboard.setProps {index, locked: true}` locks an artboard and `{index, locked: false}` unlocks it,
 each in one undo step. The Artboards panel's lock column, left of a row's options icon, shows a lock on a locked
