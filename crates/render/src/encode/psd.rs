@@ -422,6 +422,9 @@ pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &Rast
     if o.layers {
         let mut base = doc.clone();
         base.layers.clear();
+        // The parts are drawn on copies of one document: its symbols are compared with the last
+        // drawn once, not for every part.
+        r.hold_symbols(true);
         let mut parts = Parts { r, base, region, scale, width, height, ro: RenderOptions { background: None, ..ro }, o, records: vec![] };
         if let Some(bg) = opts.background {
             parts.background(bg);
@@ -429,6 +432,7 @@ pub(crate) fn export(r: &mut Renderer, doc: &Document, region: Rect, opts: &Rast
         for l in &doc.layers {
             parts.add(l);
         }
+        parts.r.hold_symbols(false);
         records = parts.records;
     }
     // Without layers an alpha plane would be read as an extra channel: the colours, on white, stay.

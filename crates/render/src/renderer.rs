@@ -176,6 +176,9 @@ impl Renderer {
             band_pixels: Default::default(),
             band_shared: Default::default(),
             twice_drawn: 0,
+            symbols_held: false,
+            symbols_verified: false,
+            placed_expanded: 0,
             knockout_passes: 0,
             clip_paints: FrameCache::new(lru::CLIP_BUDGET, 256),
             shared_masks: Default::default(),
@@ -625,6 +628,7 @@ impl Renderer {
         self.mask_art_depth = 0;
         self.masks_retried = 0;
         self.placed_frame = None;
+        self.placed_expanded = 0;
         self.stack_work = self.stack_spent;
         // Swept here because the renderer of pattern tiles starts frames that `end_frame` never ends.
         self.sweep_blends();

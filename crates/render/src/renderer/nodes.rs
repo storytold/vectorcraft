@@ -459,6 +459,14 @@ impl Renderer {
         }
     }
 
+    /// Draw documents whose symbols are the same ones (the parts of one export) without comparing the
+    /// whole table each time: the first check after this compares it, the rest take it as it was.
+    /// Release it (`false`) before drawing a document whose symbols may differ.
+    pub(crate) fn hold_symbols(&mut self, held: bool) {
+        self.symbols_held = held;
+        self.symbols_verified = false;
+    }
+
     /// Drop the cached bounds of symbol instances and of the objects that hold them when `doc`'s
     /// symbols are not those of the document last drawn (by name and art): those bounds measured
     /// the instances by their symbol's art. Likewise drop those of objects measured by a 3D
@@ -473,13 +481,19 @@ impl Renderer {
         {
             self.flat_layer_bounds = None;
         }
-        let same = self.symbols.len() == doc.symbols.len()
-            && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
+        // Held ([`Self::hold_symbols`]), they were compared by the first check since: none changed.
+        let same = (self.symbols_held && self.symbols_verified) || {
+            #[cfg(test)]
+            crate::SYMBOL_COMPARES.with(|n| n.set(n.get() + 1));
+            self.symbols.len() == doc.symbols.len()
+                && self.symbols.iter().zip(&doc.symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)))
+        };
         if !same {
             self.geom.retain(|_, e| !holds_instance(&e.node));
             self.forget_wide_layers(holds_instance);
             self.symbols = doc.symbols.iter().map(|s| (s.name.clone(), Arc::downgrade(&s.art))).collect();
         }
+        self.symbols_verified = self.symbols_held;
         // That art is measured with the art its brushed strokes draw ([`Self::bounds_of`]). Without
         // such bounds, nothing is checked.
         if let Some(was) = self.brush_library
