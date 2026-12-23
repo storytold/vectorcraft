@@ -406,6 +406,18 @@ fn the_held_tool_chosen_again_stays_when_the_key_is_let_go() {
     assert_eq!(app.session.tool_id(), "scale");
 }
 
+/// Scale's Tools button or menu row, chosen while S is held, keeps Scale when S is let go.
+#[test]
+fn the_held_tools_own_button_keeps_it_when_the_key_is_let_go() {
+    let mut app = pen_app();
+    let keys = Keyboard::new();
+    keys.press_s(&mut app, 0.0);
+    let click = Fired::new(craft::keymap::CommandRef::new("tool:scale"), FireSource::Menu, FirePhase::Press, 0.3);
+    choose(&mut app, &keys.ctx, &click);
+    keys.release_s(&mut app, 0.5);
+    assert_eq!(app.session.tool_id(), "scale");
+}
+
 /// [`pen_app`] with hold shortcuts on: L chooses Rectangle, and holding L chooses `held`.
 fn hold_l_app(held: &str) -> VectorcraftApp {
     let mut app = pen_app();
