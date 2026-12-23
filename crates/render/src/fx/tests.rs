@@ -326,7 +326,7 @@ fn a_wide_blur_at_a_high_zoom_is_filtered_within_the_pixel_budget() {
 #[test]
 fn the_tiles_of_a_picture_draw_an_effect_at_one_scale() {
     use super::pixels::PIXEL_CONTENT_BUDGET;
-    use super::raster::{FILTER_PIXEL_BUDGET, TILE_SCALES};
+    use super::raster::{FILTER_PIXEL_BUDGET, RASTERIZE_BUDGET, TILE_SCALES};
     use super::renderer::SHADOW_PIXEL_BUDGET;
     use crate::renderer::PixelRect;
 
@@ -356,7 +356,18 @@ fn the_tiles_of_a_picture_draw_an_effect_at_one_scale() {
     let mut group = Node::group(nested.alloc_id(), vec![caster]);
     group.appearance.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 4}), visible: true }];
     nested.insert(Some(layer), 0, group).unwrap();
+    // An image over Rasterize's limits is drawn at the picture's resolution, as far around a tile
+    // as the shadow after it reaches.
+    let rasterized = doc_with(
+        square,
+        Color::BLACK,
+        vec![("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), ("stylize.dropShadow", json!({"x": 8, "y": 0, "blur": 2}))],
+    );
+    let image_budget = RASTERIZE_BUDGET.replace(1000.0);
+    let split = scales(&rasterized, (2100.0, PIXEL_BUDGET, PIXEL_BUDGET));
+    RASTERIZE_BUDGET.set(image_budget);
     for (name, tiles) in [
+        ("a shadow of a large Rasterize", split),
         ("feather", scales(&doc("stylize.feather", json!({"radius": 4})), (1000.0, PIXEL_BUDGET, PIXEL_BUDGET))),
         ("a shadow's raster", scales(&shadow(16.0), (PIXEL_BUDGET, 4500.0, PIXEL_BUDGET))),
         ("a shadow's filter", scales(&shadow(3.0), (PIXEL_BUDGET, 100.0, 700.0))),

@@ -297,12 +297,12 @@ impl Renderer {
         // effects after the split take it from, then placed in this one.
         let call = f.view;
         let split_frame;
-        let (f, screen) = match content.kept.and_then(|k| k.frame.map(|frame| (k.window, frame))) {
-            Some((window, (view, px))) => {
-                split_frame = Frame { exact_pans: true, view, visible: window, px, ..*f };
-                (&split_frame, view.transform_rect_bbox(window))
+        let (f, screen, tile_side) = match content.kept.and_then(|k| k.frame.map(|frame| (k, frame))) {
+            Some((kept, (view, px))) => {
+                split_frame = Frame { exact_pans: true, view, visible: kept.window, px, ..*f };
+                (&split_frame, view.transform_rect_bbox(kept.window), kept.tile_side)
             }
-            None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64)),
+            None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64), self.tile_side),
         };
         // A Bitmap image on a transparent background is clear where the art's color is light, and
         // the filters that draw the art again from its tones choose their colors by it, which one
@@ -352,7 +352,7 @@ impl Renderer {
             && key.and_then(|key| self.pixel_fx.get(&key)).is_some_and(|e| e.linear == linear && e.valid.is_none())
             && content.kept.is_none_or(|k| k.shared)
             && !f.opts.dragging
-            && self.tile_side.is_none();
+            && tile_side.is_none();
         // A drag's raster of content cropped to the view covers a margin around the view too, of
         // twice the view's area with the reach around it, and is kept: the drag's later frames move
         // it with the object while what they show of it lies within.
@@ -387,10 +387,10 @@ impl Renderer {
         let (rw, rh) = (round_size((region.x1 - x0).max(1.0)), round_size((region.y1 - y0).max(1.0)));
         // (vello_cpu panics drawing near `u16::MAX` pixels a side.)
         let side = f64::from(crate::MAX_RASTER_SIDE);
-        let most = crop_margin.map_or(1.0, |m| tile_scale(self.tile_side, m, full, budget));
+        let most = crop_margin.map_or(1.0, |m| tile_scale(tile_side, m, full, budget));
         let k = (budget / (rw * rh)).sqrt().min(side / rw).min(side / rh).min(most);
         #[cfg(test)]
-        super::raster::note_tile_scale(self.tile_side, k);
+        super::raster::note_tile_scale(tile_side, k);
         // A band's padded view can contain the whole effect while another band crops it and uses a different grid.
         if crop_margin.is_some() && self.rejects_reduced_band_effect(k) {
             return;
@@ -520,7 +520,7 @@ impl Renderer {
         let size = content.object.size().to_vec2();
         let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
-        let side = tile_raster_side(self.tile_side, crop_margin, full, k);
+        let side = tile_raster_side(tile_side, crop_margin, full, k);
         let tile = std::mem::replace(&mut self.tile_side, side);
         let ((mut pm, grid), lobe_fallback) =
             with_lobe_fallback(|| self.charge_image_once(content.kept, f.opts.plans_coverage(), |r| r.pixel_source(&draw, content, &chain, paint)));

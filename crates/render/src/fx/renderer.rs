@@ -1283,15 +1283,23 @@ impl Renderer {
                 // When the split comes after the Rasterize, the shadows and glows after it and the
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
-                let window = after.iter().fold(f.visible, |w, fx| {
-                    let o = fx.outset(w);
-                    w.inflate(o, o)
-                });
+                let taken_from = |visible: Rect| {
+                    after.iter().fold(visible, |w, fx| {
+                        let o = fx.outset(w);
+                        w.inflate(o, o)
+                    })
+                };
+                let window = taken_from(f.visible);
                 let frame = last_over.then_some((f.view, f.px));
+                // A tile at the picture's edge can be smaller than the others.
+                let tile_side = self.tile_side.map(|side| {
+                    let side = f64::from(side) * f.px;
+                    (taken_from(Rect::new(0.0, 0.0, side, side)).width() / f.px).ceil() as u32
+                });
                 // One of several placements of a path's Rasterize image ([`Self::draw_staged`])
                 // starts from the image on its own grid that the placements share.
                 let placements = content.kept.filter(|k| k.shared);
-                let kept = (split > at).then(|| Kept::for_split(window, frame));
+                let kept = (split > at).then(|| Kept::for_split(window, frame, tile_side));
                 if let (Some(shared), Some(kept)) = (placements, &kept) {
                     kept.copy_grids_from(shared);
                 }
@@ -1345,7 +1353,7 @@ impl Renderer {
                     let image = match recolored.iter().find(|(k, _)| *k == drawn) {
                         Some((_, image)) => image.clone(),
                         None => {
-                            let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px))));
+                            let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px)), tile_side));
                             recolored.push((drawn, image.clone()));
                             image
                         }
