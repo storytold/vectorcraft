@@ -1484,25 +1484,123 @@ fn live_content_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
         };
         reach = reach.max(own);
     });
-    reach.max(member_effects_reach(symbols, n))
+    reach.max(member_effects_reach(symbols, n, false, baked))
 }
 
 /// How far the effects of a group, type, an image, a symbol instance, a placed document or a live
-/// object in live object `n` paint past that object's visual bounds, on its farthest side. An
-/// object with visible effects is measured with everything in it ([`cull_bounds`]), so only the
-/// outermost ones are. 0 for a clipped Repeater, as in [`live_content_reach`].
-fn member_effects_reach(symbols: &SymbolBoxes, n: &Node) -> f64 {
+/// object in live object `n` paint past that object's visual bounds, on its farthest side
+/// ([`member_reach`]). `bent` is true when an envelope around `n` bends it, and `baked` when an
+/// envelope bakes the effects in symbol art, as in [`live_content_reach`]. 0 for a clipped Repeater,
+/// as there. An envelope leaves the effects of an Intertwine group out of a clipping path, and a clip
+/// hides what its other members paint past it.
+fn member_effects_reach(symbols: &SymbolBoxes, n: &Node, bent: bool, baked: bool) -> f64 {
     let members = match &n.kind {
         NodeKind::Repeat(r) if matches!(&r.kind, vectorcraft_doc::RepeatKind::Repeater(grid) if grid.clipped) => return 0.0,
         NodeKind::Repeat(r) => r.repeated(),
         _ => n.children().map_or(&[][..], |c| c.as_slice()),
     };
-    let reach = |c: &Node| match &c.kind {
+    let bent = (bent || matches!(n.kind, NodeKind::Envelope { .. })) && !n.clips();
+    members.iter().filter(|c| c.visible).map(|c| member_reach(symbols, c, bent, baked)).fold(0.0, f64::max)
+}
+
+/// [`member_effects_reach`] of one object, `c`. An object with visible effects is measured with
+/// everything in it ([`cull_bounds`]), so only the outermost ones are. With `bent`, the effects of
+/// the Intertwine groups in `c`, which draw only in an envelope, count too
+/// ([`with_bent_intertwines`], [`bent_art_reach`]).
+fn member_reach(symbols: &SymbolBoxes, c: &Node, bent: bool, baked: bool) -> f64 {
+    match &c.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => 0.0,
-        _ if c.appearance.effects.iter().any(|e| e.visible) => past_box(cull_bounds(symbols, c), c.visual_bounds_with(symbols)),
-        _ => member_effects_reach(symbols, c),
+        _ if c.appearance.effects.iter().any(|e| e.visible) => {
+            past_box(cull_bounds(symbols, &with_bent_intertwines(symbols, c, bent)), c.visual_bounds_with(symbols))
+        }
+        NodeKind::SymbolInstance { .. } if bent => bent_art_reach(symbols, c, baked),
+        _ => member_effects_reach(symbols, c, bent, baked),
+    }
+}
+
+/// Is `n` an Intertwine group with a visible effect of its own? Only an envelope around the group
+/// draws that effect, on the plain group that it makes of it.
+fn is_effected_intertwine(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Intertwine { .. }) && n.appearance.effects.iter().any(|e| e.visible)
+}
+
+/// Is or holds the art of the symbol named `symbol`, or of a symbol an instance in it shows, an
+/// Intertwine group with a visible effect?
+fn art_holds_effected_intertwine(symbols: &SymbolBoxes, symbol: &str) -> bool {
+    art_holds(symbols, "Intertwine group with effects", symbol, is_effected_intertwine)
+}
+
+/// `n` with each Intertwine group that has effects, `n` itself or in it at any depth, as the plain
+/// group with those effects that an envelope around it bends: `n` as it is when `bent` is false. A
+/// symbol instance whose art holds such a group becomes that art, while the art placed for `n` stays
+/// within [`effects::SYMBOL_ART_MAX_NODES`] objects. Clip groups and clipping layers keep their
+/// members, whose effects do not show past them ([`member_effects_reach`]), and so does an envelope,
+/// which measures its own as bent.
+fn with_bent_intertwines<'a>(symbols: &SymbolBoxes, n: &'a Node, bent: bool) -> std::borrow::Cow<'a, Node> {
+    fn holds(symbols: &SymbolBoxes, n: &Node) -> bool {
+        match &n.kind {
+            NodeKind::Envelope { .. } => false,
+            _ if !n.visible || n.clips() => false,
+            _ if is_effected_intertwine(n) => true,
+            NodeKind::SymbolInstance { symbol, .. } => art_holds_effected_intertwine(symbols, symbol),
+            _ => n.children().is_some_and(|c| c.iter().any(|c| holds(symbols, c))),
+        }
+    }
+    fn bend(symbols: &SymbolBoxes, n: &mut Node, left: &mut u64) {
+        let doc = Some(symbols.document());
+        let plain = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => {
+                let count = symbols.symbol(symbol).map_or(0, |s| s.art.count() as u64);
+                let Some(rest) = left.checked_sub(count) else { return };
+                *left = rest;
+                effects::outline_object(doc, n)
+            }
+            _ if is_effected_intertwine(n) => Some(effects::measuring_effects(|| effects::expanded_live_group(doc, n))),
+            _ => None,
+        };
+        if let Some(mut group) = plain {
+            group.appearance.effects.extend(n.appearance.effects.iter().cloned());
+            *n = group;
+        }
+        for c in n.children_mut().into_iter().flatten() {
+            if holds(symbols, c) {
+                bend(symbols, Arc::make_mut(c), left);
+            }
+        }
+    }
+    if !bent || !holds(symbols, n) {
+        return std::borrow::Cow::Borrowed(n);
+    }
+    let mut group = n.clone();
+    let mut left = effects::SYMBOL_ART_MAX_NODES;
+    bend(symbols, &mut group, &mut left);
+    std::borrow::Cow::Owned(group)
+}
+
+/// [`member_reach`] of the art of symbol instance `n` in an envelope, as the linear part of the
+/// instance's transform places it, measured as Preview draws it when `baked` is true and in the
+/// current layer mode otherwise, as [`art_effects_reach_in`] measures art. `symbols` keeps the reach
+/// for each symbol and linear part in Outline view and in Preview ([`SymbolBoxes::part_reach`]): an
+/// instance's overrides change no effects. 0 for art that holds no Intertwine group with effects,
+/// which [`art_effects_reach`] measures, and for any other kind of object.
+fn bent_art_reach(symbols: &SymbolBoxes, n: &Node, baked: bool) -> f64 {
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return 0.0 };
+    if !art_holds_effected_intertwine(symbols, symbol) {
+        return 0.0;
+    }
+    let [m0, m1, m2, m3, _, _] = xf.as_coeffs();
+    let outline = crate::placed_document::LayerMode::now().filter(|m| m.outline);
+    let past = |art: &Node, [m0, m1, m2, m3]: [f64; 4]| {
+        let _preview = outline.filter(|_| baked).map(|m| crate::placed_document::LayerMode { outline: false, ..m }.enter());
+        let mut placed = art.clone();
+        // An instance draws the root of its symbol's art even when that is hidden.
+        placed.visible = true;
+        placed.transform(Affine::new([m0, m1, m2, m3, 0.0, 0.0]), false);
+        member_reach(symbols, &placed, true, baked)
     };
-    members.iter().filter(|c| c.visible).map(|c| reach(c)).fold(0.0, f64::max)
+    let measure = |linear: [f64; 4]| symbols.measure_art(symbol, |art| past(art, linear)).unwrap_or(0.0);
+    let kind = if outline.is_some() && !baked { "bent art in Outline view" } else { "bent art" };
+    symbols.part_reach(kind, symbol, [m0, m1, m2, m3], &measure) * n.art_stroke_scale().max(1.0)
 }
 
 /// How far the effects of path or compound path `n` (a drop shadow, a glow, a geometry effect)
@@ -1580,13 +1678,16 @@ fn art_reach_past(symbols: &SymbolBoxes, art: &Arc<Node>, [m0, m1, m2, m3]: [f64
 /// `test` looks for. Checked once for each symbol and `kind` for these boxes. False for a symbol
 /// whose art [`SymbolBoxes::measure_art`] does not measure (a symbol that holds itself).
 fn art_holds(symbols: &SymbolBoxes, kind: &'static str, name: &str, test: fn(&Node) -> bool) -> bool {
-    fn holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Node) -> bool) -> bool {
-        test(n)
-            || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if art_holds(symbols, kind, symbol, test))
-            || n.children().is_some_and(|c| c.iter().any(|c| holds(symbols, kind, c, test)))
-    }
-    let found = || symbols.measure_art(name, |art| holds(symbols, kind, art, test)).map(|t| if t { 1.0 } else { 0.0 });
+    let found = || symbols.measure_art(name, |art| node_holds(symbols, kind, art, test)).map(|t| if t { 1.0 } else { 0.0 });
     symbols.measured_width(kind, name, found).is_some_and(|t| t > 0.0)
+}
+
+/// Whether `test` accepts `n` or an object in it, the art of the symbols its instances show included
+/// ([`art_holds`]).
+fn node_holds(symbols: &SymbolBoxes, kind: &'static str, n: &Node, test: fn(&Node) -> bool) -> bool {
+    test(n)
+        || matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if art_holds(symbols, kind, symbol, test))
+        || n.children().is_some_and(|c| c.iter().any(|c| node_holds(symbols, kind, c, test)))
 }
 
 /// How far the effects in the art of symbol instance `n` paint past `r`, that art as `n`'s own
