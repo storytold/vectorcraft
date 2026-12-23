@@ -155,6 +155,14 @@
 //!   the process it shares with the crate's other tests ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
+//! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
+//!   not fit ([`value_skip`]).
+//! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
+//!   with a rectangle of numbers ([`fitted_bounds`]).
+//! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
+//!   ([`cache_key`]).
+//! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
+//!   lending the fonts of each document ([`session_fonts`]).
 //! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
 //!   which passes when an item is there twice ([`set_compare`]).
 //! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
@@ -189,18 +197,26 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod cache_key;
 mod clock_step;
 mod deep_stack;
 mod default_swatch;
 mod document_date;
+mod fitted_bounds;
+mod flow;
 mod font_skip;
 mod link_time;
+mod memo;
+mod name_scopes;
 mod os_paths;
 mod panel_dialog;
+mod parallel;
 mod path_word;
 mod reach;
+mod session_fonts;
 mod set_compare;
 mod shared_process;
+mod value_skip;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -277,13 +293,17 @@ pub enum Rule {
     SharedFolder,
     SharedColor,
     DocumentDate,
+    ValueSkip,
+    FittedBounds,
+    CacheKey,
+    SessionFonts,
     SetCompare,
     SilentFontSkip,
     DialogBeforePanel,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 32] = [
+    pub const ALL: [Rule; 36] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -313,6 +333,10 @@ impl Rule {
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
+        Rule::ValueSkip,
+        Rule::FittedBounds,
+        Rule::CacheKey,
+        Rule::SessionFonts,
         Rule::SetCompare,
         Rule::SilentFontSkip,
         Rule::DialogBeforePanel,
@@ -349,6 +373,10 @@ impl Rule {
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
+            Rule::ValueSkip => "value-skip",
+            Rule::FittedBounds => "fitted-bounds",
+            Rule::CacheKey => "cache-key",
+            Rule::SessionFonts => "session-fonts",
             Rule::SetCompare => "set-compare",
             Rule::SilentFontSkip => "silent-font-skip",
             Rule::DialogBeforePanel => "dialog-before-panel",
@@ -405,6 +433,18 @@ impl Rule {
             }
             Rule::DocumentDate => {
                 "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
+            }
+            Rule::ValueSkip => {
+                "build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return, which `cargo test -- --nocapture` shows: a comment is in no log"
+            }
+            Rule::FittedBounds => {
+                "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
+            }
+            Rule::CacheKey => {
+                "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
+            }
+            Rule::SessionFonts => {
+                "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
             }
             Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
             Rule::SilentFontSkip => {
@@ -525,7 +565,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let overrides = with_root_routes(path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str()))), &files);
         let module_cfgs = module_cfgs(&files, &read_work, &overrides);
         let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs };
-        let hits: Vec<Hit> = sources.iter().flat_map(|(p, s)| lint_file(p, s, &ctx)).collect();
+        let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         print!("{}", report(&hits, sources.len()));
         return Ok(());
     }
@@ -582,9 +622,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
             || lost.get(path).is_some_and(|parents| parents.iter().any(|p| changed.contains_key(p)))
     };
     let (mut counted, mut older) = (vec![], 0usize);
-    for (path, src) in read_all(root, &present)? {
+    let sources = read_all(root, &present)?;
+    let hits = parallel::map(&sources, |(path, src)| lint_file(path, src, &ctx));
+    for ((path, src), hits) in sources.into_iter().zip(hits) {
         let parent_changed = route_changed(&path);
-        for hit in lint_file(&path, &src, &ctx) {
+        for hit in hits {
             if touches(&hit, changed.get(&path).and_then(Option::as_ref))
                 || (hit.rule == Rule::NeverRun && parent_changed && newly_off(&path, &src, &hit))
             {
@@ -1955,10 +1997,10 @@ fn after_ident(b: &[u8], out: &mut [u8], start: usize, literals: bool) -> usize 
 }
 
 fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    if needle.is_empty() || from >= hay.len() {
-        return None;
-    }
-    hay[from..].windows(needle.len()).position(|w| w == needle).map(|p| p + from)
+    let (first, rest) = needle.split_first()?;
+    let end = hay.len().checked_sub(rest.len())?;
+    // Most offsets fail on the first byte, before the call that compares the others.
+    (from..end).find(|&at| hay[at] == *first && hay[at + 1..].starts_with(rest))
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -2496,8 +2538,7 @@ type Def = (String, bool, Vec<String>);
 pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<String>> {
     let mut defs: HashMap<String, Vec<Def>> = HashMap::new();
     // Each file's path, its definitions, and the names its own definitions decide.
-    let mut by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = vec![];
-    for (path, src) in files {
+    let by_file: Vec<(&str, Vec<Def>, HashSet<String>)> = parallel::map(files, |(path, src)| {
         let m = mask(src);
         let regions = test_regions(path, &m, &tests_in(&m));
         let depths = brace_depths(&m);
@@ -2517,9 +2558,13 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
         // A call with a path (`other::near(…)`) may reach another module's function, and calls
         // keep only the last name, so a name the file also calls with a path keeps the crate's
         // verdict. A definition below the file's top level also keeps the crate's verdict.
-        let names = own.iter().map(|d| d.0.clone()).filter(|n| !nested.contains(n) && !called_with_path(&m, n)).collect();
+        let with_path = names_with_path(&m);
+        let names =
+            own.iter().map(|d| d.0.clone()).filter(|n| !nested.contains(n) && !with_path.contains(n.trim_end_matches('!').as_bytes())).collect();
+        (path.as_str(), own, names)
+    });
+    for (path, own, _) in &by_file {
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
-        by_file.push((path, own, names));
     }
     let testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
     let mut out: HashMap<String, HashSet<String>> = defs
@@ -2536,23 +2581,34 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
     out
 }
 
-/// Whether the masked file names `name` (a function, or `name!` for a macro) after a `::` path,
-/// other than in a `use` declaration that renames it (`use other::near as comparison;`). An import
-/// that keeps the name can bring another module's `name` into scope.
-fn called_with_path(m: &[u8], name: &str) -> bool {
-    let name = name.trim_end_matches('!');
-    words(m, name.as_bytes(), 0, m.len()).into_iter().any(|at| {
-        let after = skip_ws(m, at + name.len());
+/// The names in the masked file that follow a `::` path, other than in a `use` declaration that
+/// renames them (`use other::near as comparison;`). An import that keeps the name can bring another
+/// module's function of that name into scope.
+fn names_with_path(m: &[u8]) -> HashSet<&[u8]> {
+    let mut out = HashSet::new();
+    let mut from = 0;
+    while let Some(colons) = find(m, b"::", from) {
+        from = colons + 1;
+        let at = colons + 2 + m[colons + 2..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+        let (start, end) = name_at(m, at);
+        if start != at || end == at {
+            continue;
+        }
+        let name = &m[at..end];
+        let after = skip_ws(m, end);
         let renamed = m[after..].starts_with(b"as") && !m.get(after + 2).copied().is_some_and(is_ident) && {
             let mut alias = skip_ws(m, after + 2);
             if m[alias..].starts_with(b"r#") {
                 alias += 2;
             }
             let alias_end = alias + m[alias..].iter().take_while(|&&c| is_ident(c)).count();
-            &m[alias..alias_end] != name.as_bytes()
+            &m[alias..alias_end] != name
         };
-        m[..at].trim_ascii_end().ends_with(b"::") && !(renamed && in_use(m, at))
-    })
+        if !(renamed && in_use(m, at)) {
+            out.insert(name);
+        }
+    }
+    out
 }
 
 /// Whether the masked text at `at` is inside a `use` declaration, its groups (`use a::{b, c}`)
@@ -2687,7 +2743,17 @@ struct File<'a> {
     cfgs: Vec<CfgSpan>,
 }
 
-impl File<'_> {
+impl<'a> File<'a> {
+    fn new(path: &'a str, src: &'a str) -> File<'a> {
+        let m = mask(src);
+        let depths = brace_depths(&m);
+        let tests = tests_in(&m);
+        let regions = test_regions(path, &m, &tests);
+        let exec = executed(&m, &tests);
+        let cfgs = cfg_spans(&m, src.as_bytes());
+        File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
+    }
+
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
         Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![], report_only: false }
@@ -2719,13 +2785,7 @@ impl File<'_> {
 
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
-    let m = mask(src);
-    let depths = brace_depths(&m);
-    let tests = tests_in(&m);
-    let regions = test_regions(path, &m, &tests);
-    let exec = executed(&m, &tests);
-    let cfgs = cfg_spans(&m, src.as_bytes());
-    let file = File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs };
+    let file = File::new(path, src);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
     hits.extend(sleep_hits(&file));
@@ -2741,6 +2801,10 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(default_swatch::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
+    hits.extend(value_skip::hits(&file));
+    hits.extend(fitted_bounds::hits(&file));
+    hits.extend(cache_key::hits(&file));
+    hits.extend(session_fonts::hits(&file));
     hits.extend(set_compare::hits(&file));
     hits.extend(font_skip::hits(&file));
     hits.extend(panel_dialog::hits(&file));
@@ -2960,20 +3024,7 @@ fn let_binding(body: &[u8], name: &[u8], pos: usize) -> Option<usize> {
 
 /// The last active `let` that binds `name` in this build.
 fn let_binding_for(body: &[u8], name: &[u8], pos: usize, active: &dyn Fn(usize) -> bool) -> Option<usize> {
-    words(body, b"let", 0, pos).into_iter().rev().filter(|&at| active(at)).find(|&at| {
-        let start = at + 3;
-        let end = let_pattern_end(body, start);
-        if !pattern_binds(body, name, start, end) {
-            return false;
-        }
-        let head = body[..at].trim_ascii_end();
-        let conditional =
-            [&b"if"[..], b"while"].into_iter().any(|k| head.ends_with(k) && !head[..head.len() - k.len()].last().copied().is_some_and(is_ident));
-        if conditional {
-            return let_body(body, start).is_some_and(|(_, open, close)| open < pos && pos < close);
-        }
-        statement_end(body, at) < pos && pos < block_close(body, at)
-    })
+    name_scopes::binders(body).let_at(name, pos, active)
 }
 
 /// The end of the `let` pattern that starts at `end`: its `=`, its `;` or its `else`.
@@ -4063,6 +4114,9 @@ fn in_stringify(b: &[u8], from: usize, to: usize, at: usize) -> bool {
 
 /// The brackets around the arguments of each `stringify!` in `b[from..to]`.
 fn stringify_args(b: &[u8], from: usize, to: usize) -> Vec<(usize, usize)> {
+    if !contains(&b[from..to], b"stringify") {
+        return vec![];
+    }
     calls_at(b, from, to).into_iter().filter(|(_, name, _)| name == "stringify!").filter_map(|(p, _, _)| macro_args(b, p)).collect()
 }
 
@@ -7964,23 +8018,42 @@ fn opens_closure_or_fn(m: &[u8], open: usize, brace: usize) -> bool {
 /// why it returns; or its guard skips for a resource, a platform or a child process.
 fn skip_guard(file: &File, open: usize, at: usize, end: usize) -> bool {
     let m = &file.m;
-    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
-    let stmt = m[open..block].iter().rposition(|&c| c == b';' || c == b'}').map_or(open, |p| p + open);
+    let stmt = guard_statement(m, open, at);
     let line_end = find(m, b"\n", end).unwrap_or(m.len());
+    let commented = (stmt..line_end).any(|i| file.src[i..].starts_with(b"//") && m[i] == b' ');
+    commented || uncommented_skip(file, file.src, open, at, end)
+}
+
+/// Where the statement whose block ends with the return at `at` starts.
+fn guard_statement(m: &[u8], open: usize, at: usize) -> usize {
+    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
+    m[open..block].iter().rposition(|&c| c == b';' || c == b'}').map_or(open, |p| p + open)
+}
+
+/// [`skip_guard`] without its comments: the block asserts or prints first, or the guard skips for a
+/// resource, a platform or a child process. The names of those are read in `src`: the source, or the
+/// source without its comments.
+fn uncommented_skip(file: &File, src: &[u8], open: usize, at: usize, end: usize) -> bool {
+    let m = &file.m;
+    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
+    let stmt = guard_statement(m, open, at);
     let asserted = macro_calls(m, block, at).iter().any(|c| is_assert_macro(&c.name));
     let printed = macro_calls(m, stmt, at).iter().any(|c| c.name.ends_with("print") || c.name.ends_with("println"));
-    let commented = (stmt..line_end).any(|i| file.src[i..].starts_with(b"//") && m[i] == b' ');
-    if asserted || printed || commented {
-        return true;
-    }
-    let guard = norm(&file.src[stmt..end]);
+    let wide = &src[stmt.saturating_sub(250).max(open)..end];
+    asserted
+        || printed
+        || names_resource(&src[stmt..end])
+        || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
+        || !words(wide, b"CHILD", 0, wide.len()).is_empty()
+}
+
+/// Whether the code asks for a resource that can be missing, the platform or a child process.
+fn names_resource(code: &[u8]) -> bool {
+    let guard = norm(code);
     let lower = guard.to_ascii_lowercase();
-    let wide = &file.src[stmt.saturating_sub(250).max(open)..end];
     SKIP_GUARDS.iter().any(|g| guard.contains(g))
         || SKIP_GUARDS_ANY_CASE.iter().any(|g| lower.contains(g))
         || (lower.contains("fs::write(") && lower.contains(".is_err()"))
-        || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
-        || !words(wide, b"CHILD", 0, wide.len()).is_empty()
 }
 
 fn env_gates(v: &View, ctx: &Ctx) -> Vec<Hit> {
@@ -12310,11 +12383,10 @@ fn arm_end(m: &[u8], from: usize) -> usize {
 /// Sibling arms exclude definite overwrites even when a loop could execute both arms.
 /// Possible-execution checks may instead follow that loop across iterations.
 fn in_sibling_arm(m: &[u8], from: usize, at: usize, to: usize, may_repeat: bool) -> bool {
-    (from..at.saturating_sub(1)).filter(|&arrow| &m[arrow..arrow + 2] == b"=>").any(|arrow| {
-        let first = skip_ws(m, arrow + 2);
-        let Some(owner) = enclosing_open(m, arrow).filter(|&open| m[open] == b'{') else { return false };
-        let close = matching(m, owner).unwrap_or(m.len());
-        let last = block_arm_end(m, first).unwrap_or_else(|| arm_end(m, first).min(close));
+    name_scopes::binders(m).arms().iter().filter(|arm| from <= arm.arrow && arm.arrow + 1 < at).any(|arm| {
+        let first = skip_ws(m, arm.arrow + 2);
+        let Some((owner, close)) = arm.owner.filter(|&(open, _)| m[open] == b'{') else { return false };
+        let last = arm.end;
         first <= at && at < last && owner < to && to < close && !(first <= to && to < last) && !(may_repeat && in_shared_loop(m, from, owner, to))
     })
 }
@@ -14200,127 +14272,19 @@ fn reaching_init(body: &[u8], name: &str, before: usize) -> Option<Option<(Strin
 /// The function returns the offset of the innermost `for` whose pattern binds `name` at `before`,
 /// including the pattern itself.
 fn for_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
-    words(body, b"for", 0, before).into_iter().rev().find(|&at| {
-        // `in` is found as a word outside the pattern's brackets, so a line break around it still
-        // ends the pattern, and the braces of `for Row { n } in …` are not the loop body.
-        let Some(kw) = words(body, b"in", at + 3, body.len()).into_iter().find(|&kw| bracket_depth(&body[at + 3..kw]) == 0) else { return false };
-        let iter = skip_ws(body, kw + 2);
-        loop_body(body, iter)
-            .is_some_and(|(open, close)| (before < kw || open < before) && before < close && pattern_binds(body, name.as_bytes(), at + 3, kw))
-    })
+    name_scopes::binders(body).for_at(name.as_bytes(), before)
 }
 
 /// This function returns the parameter-list offset of the innermost closure that binds `name` at
 /// `before`, including parameter declarations. `for_each(|n| assert_eq!(n, 1))` binds `n`.
 fn closure_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
-    let mut found = None;
-    let mut i = 0;
-    while i < before.min(body.len()) {
-        if body[i] != b'|' {
-            i += 1;
-            continue;
-        }
-        // A closure's `|` follows an opening bracket, a separator, `=` or `move`; `a | b` and
-        // `a || b` follow an operand.
-        let lead = body[..i].trim_ascii_end();
-        let opens = lead.last().is_none_or(|&c| matches!(c, b'(' | b'[' | b'{' | b',' | b'=' | b';')) || lead.ends_with(b"move");
-        let Some(close) = body[i + 1..].iter().position(|&c| c == b'|').map(|p| p + i + 1) else { break };
-        if !opens || close == i + 1 {
-            i = if opens { close + 1 } else { i + 1 };
-            continue;
-        }
-        let from = skip_ws(body, close + 1);
-        let end = match body.get(from) {
-            Some(b'{') => matching(body, from),
-            _ => {
-                // The expression body ends at the first `,`, `;` or closing bracket outside its own
-                // brackets; a turbofish (`forward::<u8, u16>(body)`) is skipped whole.
-                let (mut depth, mut k, mut end) = (0usize, from, None);
-                while k < body.len() {
-                    let next = skip_turbofish(body, k);
-                    if next != k {
-                        k = next;
-                        continue;
-                    }
-                    match body[k] {
-                        b'(' | b'[' | b'{' => depth += 1,
-                        b')' | b']' | b'}' if depth == 0 => {
-                            end = Some(k);
-                            break;
-                        }
-                        b')' | b']' | b'}' => depth -= 1,
-                        b',' | b';' if depth == 0 => {
-                            end = Some(k);
-                            break;
-                        }
-                        _ => {}
-                    }
-                    k += 1;
-                }
-                end
-            }
-        };
-        // A parameter's type (`|_: helper|`) binds nothing.
-        let binds = split_args(body, i + 1, close).into_iter().any(|(f, t)| pattern_binds(body, name.as_bytes(), f, t));
-        if binds && i < before && end.is_some_and(|end| before < end) {
-            found = Some(i);
-        }
-        i = close + 1;
-    }
-    found
+    name_scopes::binders(body).closure_at(name.as_bytes(), before)
 }
 
 /// This function returns the pattern, guard, or `=>` offset of the innermost match arm that binds
 /// `name` at `before`. `Some(n) => assert_eq!(n, 1)` binds `n`. `None => …` does not bind `n`.
 fn arm_binding(body: &[u8], name: &str, before: usize) -> Option<usize> {
-    let mut found = None;
-    for arrow in (0..body.len().saturating_sub(1)).filter(|&i| &body[i..i + 2] == b"=>") {
-        // The pattern runs back to the `{` or `,` that opens the arm, or to the `}` that ends the
-        // block body of the arm before it, which needs no comma.
-        let owner = enclosing_open(body, arrow);
-        let previous = (0..arrow.saturating_sub(1)).rev().find(|&at| &body[at..at + 2] == b"=>" && enclosing_open(body, at) == owner);
-        let floor = previous.and_then(|at| block_arm_end(body, skip_ws(body, at + 2))).unwrap_or(0);
-        let mut depth = 0usize;
-        let mut start = arrow;
-        while start > floor {
-            match body[start - 1] {
-                b'}' if depth == 0
-                    && enclosing_open(body, start - 1)
-                        .is_some_and(|open| matching(body, open) == Some(start - 1) && body[..open].trim_ascii_end().ends_with(b"=>")) =>
-                {
-                    break;
-                }
-                b')' | b']' | b'}' => depth += 1,
-                b'(' | b'[' | b'{' if depth == 0 => break,
-                b'(' | b'[' | b'{' => depth -= 1,
-                b',' if depth == 0 => break,
-                _ => {}
-            }
-            start -= 1;
-        }
-        // A guard (`Some(x) if x == n`) reads names; it does not bind them.
-        let guard = words(body, b"if", start, arrow).first().copied().unwrap_or(arrow);
-        if guard >= before {
-            if start <= before && pattern_binds(body, name.as_bytes(), start, guard) {
-                found = Some(start);
-            }
-            continue;
-        }
-        if !pattern_binds(body, name.as_bytes(), start, guard) {
-            continue;
-        }
-        // The arm's body: a block, or an expression up to the `,` or brace that ends the arm.
-        let from = skip_ws(body, arrow + 2);
-        let end = block_arm_end(body, from).or_else(|| {
-            let bound = owner.and_then(|open| matching(body, open)).unwrap_or(body.len());
-            Some(arm_end(body, from).min(bound))
-        });
-        if end.is_some_and(|end| before < end) {
-            // The binding starts at the guard, so a `let` inside the guard or the body is later.
-            found = Some(guard);
-        }
-    }
-    found
+    name_scopes::binders(body).arm_at(name.as_bytes(), before)
 }
 
 /// [`reaching_init`] over `let` bindings alone, with the position of the binding that decides it.
@@ -15136,6 +15100,15 @@ struct Loaded<'a> {
     chain: &'a [String],
 }
 
+/// What [`declared_cfgs`] reads out of a file whatever module it looks for.
+struct Parent {
+    src: String,
+    m: Vec<u8>,
+    lines: Lines,
+    /// The file's `cfg` attributes, read on the first declaration that loads a module.
+    spans: OnceCell<Vec<CfgSpan>>,
+}
+
 /// The `cfg` predicates under which `src`, the file `parent`, loads `want`: those on the
 /// `mod <name>;` declarations that load it (by name, or through a `#[path]` override) and on the
 /// items, inline modules and file around them, with the 1-based lines of those declarations and
@@ -15144,8 +15117,13 @@ struct Loaded<'a> {
 /// declares its modules in its own directory, as a `mod.rs` or a crate root does. `via` keeps only
 /// the declarations that load `want` by name (`Named`) or through `#[path]` (`Path`).
 fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Via) -> Option<(Vec<String>, Vec<usize>)> {
-    let m = mask(src);
-    let lines = Lines::new(src);
+    // Every module a file declares is looked up in that file.
+    thread_local! {
+        static PARENTS: memo::Recent<Parent> = const { memo::Recent::new() };
+    }
+    let new = || Parent { src: src.to_owned(), m: mask(src), lines: Lines::new(src), spans: OnceCell::new() };
+    let read = PARENTS.with(|parents| parents.get(|known| known.src == src, new));
+    let (m, lines) = (read.m.as_slice(), &read.lines);
     let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
     let mod_rs = owns_dir || owns_its_dir(parent);
     let mut default_dir = if mod_rs { dir.to_owned() } else { join_path(dir, file.strip_suffix(".rs").unwrap_or(file)) };
@@ -15153,28 +15131,30 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
         default_dir = join_path(&default_dir, seg);
     }
     let (mut each, mut at_lines) = (vec![], vec![]);
-    // The file's `cfg` attributes, read on the first declaration that loads `want`.
-    let mut spans: Option<Vec<CfgSpan>> = None;
-    for at in words(&m, b"mod", 0, m.len()) {
-        let start = skip_ws(&m, at + 3);
+    for at in words(m, b"mod", 0, m.len()) {
+        let start = skip_ws(m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
-        if end == start || m.get(skip_ws(&m, end)) != Some(&b';') {
+        if end == start || m.get(skip_ws(m, end)) != Some(&b';') {
+            continue;
+        }
+        let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+        // A declaration of another name loads `want` only through a path attribute.
+        if &m[start..end] != want.name.as_bytes() && !contains(&m[item..at], b"path") {
             continue;
         }
         // The conditions under which the inline modules around the declaration resolve to `want.chain`.
         let mut via_chain: Vec<Vec<String>> =
-            inline_routes(&m, src.as_bytes(), at).into_iter().filter(|(c, _)| c == want.chain).map(|(_, k)| k).collect();
+            inline_routes(m, src.as_bytes(), at).into_iter().filter(|(c, _)| c == want.chain).map(|(_, k)| k).collect();
         let inline_cond = match via_chain.len() {
             0 => continue,
             1 => via_chain.pop().filter(|k| !k.is_empty()).map(|k| format!("all({})", k.join(","))),
             _ => Some(format!("any({})", via_chain.iter().map(|k| format!("all({})", k.join(","))).collect::<Vec<_>>().join(","))),
         };
-        let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
         // A `cfg_attr` override loads its path where its condition holds, and the default (or a
         // plain `#[path]`) elsewhere.
-        let conditional = cfg_attr_paths(&m, src.as_bytes(), item, at);
+        let conditional = cfg_attr_paths(m, src.as_bytes(), item, at);
         let overrides_here = |rel: &str| override_path(dir, file, mod_rs, want.chain, rel) == want.path;
-        let fallback = match path_attr(&m, src.as_bytes(), item, at) {
+        let fallback = match path_attr(m, src.as_bytes(), item, at) {
             Some(rel) => via != Via::Named && overrides_here(&rel),
             None => {
                 via != Via::Path
@@ -15194,17 +15174,17 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
             (false, false, _) => Some(format!("any({})", selected.join(","))),
         };
         // Inner attributes cover the file, and [`cfgs_at`] reads them.
-        let attrs: Vec<CfgAttr> = cfg_attrs(&m, src.as_bytes(), item, at).into_iter().filter(|a| !a.inner).collect();
+        let attrs: Vec<CfgAttr> = cfg_attrs(m, src.as_bytes(), item, at).into_iter().filter(|a| !a.inner).collect();
         at_lines.push(lines.of(at));
         // Every line of a multiline attribute counts: an edit inside its predicate changes it.
         at_lines.extend(attrs.iter().flat_map(|a| lines.of(a.at)..=lines.of(a.end)));
         let mut preds: Vec<String> = attrs.iter().map(|a| a.pred.clone()).collect();
         if let Some(route) = route {
             preds.push(route);
-            at_lines.extend(lines.of(skip_ws(&m, item))..=lines.of(at));
+            at_lines.extend(lines.of(skip_ws(m, item))..=lines.of(at));
         }
         preds.extend(inline_cond);
-        for (p, a, e) in cfgs_at(spans.get_or_insert_with(|| cfg_spans(&m, src.as_bytes())), at)
+        for (p, a, e) in cfgs_at(read.spans.get_or_init(|| cfg_spans(m, src.as_bytes())), at)
             .into_iter()
             .filter(|(_, a, _)| !attrs.iter().any(|attr| attr.at == *a))
         {
@@ -15412,7 +15392,18 @@ fn join_path(base: &str, rel: &str) -> String {
 /// at most [`MAX_INLINE_ROUTES`] are kept.
 fn inline_routes(m: &[u8], src: &[u8], at: usize) -> Vec<(Vec<String>, Vec<String>)> {
     let mut routes: Vec<(String, Vec<String>)> = vec![(String::new(), vec![])];
-    for open in (0..at).filter(|&open| m[open] == b'{' && matching(m, open).is_some_and(|close| close > at)) {
+    // The braces still open at `at`, outermost first.
+    let mut opens = vec![];
+    for (i, &c) in m.iter().enumerate().take(at) {
+        match c {
+            b'{' => opens.push(i),
+            b'}' => {
+                opens.pop();
+            }
+            _ => {}
+        }
+    }
+    for open in opens.into_iter().filter(|&open| matching(m, open).is_some()) {
         let head = m[..open].trim_ascii_end();
         let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
         let before = head[..head.len() - name].trim_ascii_end();

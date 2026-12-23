@@ -124,6 +124,7 @@ const FILE_KEYS: &[&str] = &[
     "destinationFolder",
     "sourceFolder",
     "diffPath",
+    "errorLogPath",
     "xrefPaths",
     "fontsFolder",
     "pluginsFolder",
