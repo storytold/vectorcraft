@@ -20069,8 +20069,26 @@ found, and the limits start again for that match.
 
 `type.retype` also reads the text in a selected placed image. It traces the image as shown (with its color mask
 applied) in black and white with Image Trace's own steps: pixels darker than `threshold` (a whole number from 0 to
-255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves. The ink parts are
-then grouped into letters:
+255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves.
+
+Light lettering is read too. The opaque pixels that are not darker than `threshold` are the ink instead when most of the
+image's pixels, most of its border pixels and nine tenths of the opaque ones among them are darker, or when most of its
+border is transparent and no opaque pixel is darker. The dark pixels stay the ink in these cases:
+
+- More than half of the light ink lies in parts with three or more holes that are at least half inked, as a page of dark
+  text is.
+- One light part with a hole, at least three quarters inked, holds all the other light ink within its box (specks of a
+  hundredth of its pixels in all aside), as a label with a dark letter on it does.
+- The image is colorized and not opaque, so its white pixels are clear.
+
+One image is read one way, chosen before any letter is matched. These stay in the image: light text on a dark banner in
+a light image, or on a dark badge with a transparent margin; and in a dark image, one or two dark letters on each of
+several light labels, dark letters so heavy that they cover more than a quarter of their label or half of their page,
+one heavy light letter alone (a bold A), and heavy light characters with three or more holes (田). When the background
+and the lettering are both darker than `threshold`, a lower `threshold` between the two tones reads the lettering. These
+rules are VectorCraft's own.
+
+The ink parts are then grouped into letters:
 
 - A part at most 0.4 times as tall as another part, overlapping it across by half the narrower width and at most 0.35
   of the taller part's height above or below it, joins the nearest such part: the dot of an i or a j, an accent, the
@@ -20102,9 +20120,10 @@ with the fonts such a search loads. Families named in `fonts` can be loaded on d
 
 The image stays. The matched letters become point type just above it, one object per matched run of a row, filled
 with the mean color of the retained letters' solid ink (the colorize color of a colorized image, unless the image shows a linked file's preview that
-is not grayscale, which draws without it), with the image's opacity and blend mode. The image leaves the selection
-when any of its text became type. Letters that touch trace as one shape and stay in the image, as does light lettering
-on a dark background. An unmatched letter ends the current run, so one row can produce several objects.
+is not grayscale, which draws without it; light lettering takes the tint of that color for its darkness, which is white
+for white letters), with the image's opacity and blend mode. The image leaves the selection
+when any of its text became type. Letters that touch trace as one shape and stay in the image.
+An unmatched letter ends the current run, so one row can produce several objects.
 `imageLettersUnmatched` counts only letters that entered matching and did not become type; letters omitted by either
 processing limit are excluded. Only images selected themselves are read, not images inside a selected group.
 An image that is not editable (including through hidden or locked groups and layers), a distorted image, an image

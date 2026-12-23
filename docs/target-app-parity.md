@@ -899,7 +899,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- Retype recognition: letters fused in one contour, touching letters in images, light text on dark, compound outlined words in the panel's list, and near matches and image searches against installed fonts that are not loaded (see [type-parity.md](type-parity.md));
+- Retype recognition: letters fused in one contour, touching letters in images, images with both dark and light text, compound outlined words in the panel's list, and near matches and image searches against installed fonts that are not loaded (see [type-parity.md](type-parity.md));
 
 - Retype panel scan mode: borders on the detected words, picking a word or dragging a marquee, and Exit;
 
