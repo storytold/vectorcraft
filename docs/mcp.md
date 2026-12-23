@@ -10679,8 +10679,8 @@ library. Library styles keep placed gradients in unit-box
 space, so each object gets them at the same place relative to its bounds.
 
 Painted and Sketched (`painted-sketched`) holds Washed Blue, Bristle Ochre, Pastel Heather, Charcoal Shade, Ink
-Contour, Wet Ink and Fine Pen. Each is a solid fill (Bristle Ochre and Ink Contour add a 1 pt stroke) under one object
-effect that repaints fill and stroke together: `artistic.watercolor`, `artistic.dryBrush`, `artistic.roughPastels`,
+Contour, Wet Ink and Fine Pen. Each is a solid fill (Bristle Ochre adds a 1 pt stroke, Ink Contour a 2 pt one and Wet Ink an
+8 pt one) under one object effect that repaints fill and stroke together: `artistic.watercolor`, `artistic.dryBrush`, `artistic.roughPastels`,
 `sketch.charcoal`, `brushStrokes.inkOutlines`, `brushStrokes.sumiE` and `sketch.graphicPen`, in that order. The
 colors and effect settings are VectorCraft's own. These are raster effects, so the document's raster effects
 resolution sets how fine they draw.

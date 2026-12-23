@@ -26,6 +26,7 @@ mod pixelate;
 mod sharpen;
 mod sketch;
 mod sketch_ink;
+mod strokegrid;
 mod texture;
 mod video;
 
@@ -635,19 +636,18 @@ impl PixelFx {
             }
             PixelFx::RadialBlur { amount, zoom: true, center, .. } => blur::center_reach(bounds, center).0 * (blur::zoom_extent(amount).exp() - 1.0),
             PixelFx::SmartBlur { radius, .. } => radius,
-            PixelFx::AccentedEdges { .. } => 0.0,
+            // The Brush Strokes filters keep the object's shape.
+            PixelFx::AccentedEdges { .. }
+            | PixelFx::AngledStrokes { .. }
+            | PixelFx::Crosshatch { .. }
+            | PixelFx::DarkStrokes { .. }
+            | PixelFx::InkOutlines { .. }
+            | PixelFx::Spatter { .. }
+            | PixelFx::SprayedStrokes { .. }
+            | PixelFx::SumiE { .. } => 0.0,
             // Strokes reach out of the object as far as they reach into it.
             PixelFx::PaletteKnife { stroke_size, softness, .. } => artistic::palette_knife_reach(stroke_size, softness),
-            PixelFx::AngledStrokes { length, .. }
-            | PixelFx::GraphicPen { length, .. }
-            | PixelFx::InkOutlines { length, .. }
-            | PixelFx::RoughPastels { length, .. } => brushstrokes::stroke_reach(length),
-            PixelFx::Crosshatch { length, .. } => brushstrokes::stroke_reach(length) + brushstrokes::rough(length),
-            PixelFx::DarkStrokes { .. } => brushstrokes::stroke_reach(brushstrokes::LIGHT_LENGTH),
-            PixelFx::Spatter { radius, .. } => brushstrokes::spatter_shift(radius),
-            PixelFx::SprayedStrokes { length, radius, .. } => brushstrokes::stroke_reach(length) + brushstrokes::spray_shift(radius),
-            // Sumi-e keeps the object's shape.
-            PixelFx::SumiE { .. } => 0.0,
+            PixelFx::GraphicPen { length, .. } | PixelFx::RoughPastels { length, .. } => brushstrokes::stroke_reach(length),
             PixelFx::DiffuseGlow { .. } => 0.0,
             // Content shifted outwards reaches past the bounds by as much as the shift.
             PixelFx::Glass { distortion, .. } => distort::glass_shift(distortion),
@@ -692,9 +692,25 @@ impl PixelFx {
         }
     }
 
+    /// How far (document units) the effect carries the colors of content that covers `bounds`:
+    /// past it ([`Self::outset`]) or, for the Brush Strokes filters, within the object's shape.
+    pub fn carries(&self, bounds: Rect) -> f64 {
+        match *self {
+            PixelFx::DarkStrokes { .. } => brushstrokes::dark_carry(),
+            PixelFx::InkOutlines { length, .. } => brushstrokes::ink_carry(length),
+            PixelFx::SumiE { .. } => brushstrokes::sumi_carry(),
+            PixelFx::AccentedEdges { .. }
+            | PixelFx::AngledStrokes { .. }
+            | PixelFx::Crosshatch { .. }
+            | PixelFx::Spatter { .. }
+            | PixelFx::SprayedStrokes { .. } => self.reach(1.0).unwrap_or(0.0),
+            _ => self.outset(bounds),
+        }
+    }
+
     /// How far (document units) from a pixel the content that decides it lies, with lines of the
     /// raster grid `line` apart ([`PixelSpace::line`]); `None` when that is anywhere in the object
-    /// (Radial Blur).
+    /// (Radial Blur, and the filters that turn a share of the object's tones black and white).
     pub fn reach(&self, line: f64) -> Option<f64> {
         match *self {
             PixelFx::RadialBlur { .. } => None,
@@ -706,18 +722,14 @@ impl PixelFx {
             PixelFx::AccentedEdges { width, smoothness, .. } => Some(brushstrokes::accent_reach(width, smoothness)),
             // The strokes, and the softened tones that choose them.
             PixelFx::PaletteKnife { stroke_size, softness, .. } => Some(artistic::palette_knife_reach(stroke_size, softness)),
-            PixelFx::AngledStrokes { length, .. } | PixelFx::GraphicPen { length, .. } => {
-                Some(brushstrokes::stroke_reach(length).max(brushstrokes::TONE_REACH))
-            }
+            PixelFx::GraphicPen { length, .. } => Some(brushstrokes::stroke_reach(length).max(brushstrokes::TONE_REACH)),
+            PixelFx::AngledStrokes { length, .. } => Some(brushstrokes::diagonal_reach(length, 1)),
             PixelFx::RoughPastels { length, .. } => Some(artistic::rough_pastels_reach(length)),
-            PixelFx::Crosshatch { length, .. } => {
-                Some((brushstrokes::stroke_reach(length) + brushstrokes::rough(length)).max(brushstrokes::TONE_REACH))
-            }
-            PixelFx::DarkStrokes { .. } => Some(brushstrokes::stroke_reach(brushstrokes::LIGHT_LENGTH).max(brushstrokes::TONE_REACH)),
-            PixelFx::InkOutlines { length, .. } => Some(brushstrokes::ink_reach(length)),
-            PixelFx::Spatter { radius, .. } => Some(brushstrokes::spatter_shift(radius)),
-            PixelFx::SprayedStrokes { length, radius, .. } => Some(brushstrokes::stroke_reach(length) + brushstrokes::spray_shift(radius)),
-            PixelFx::SumiE { width, .. } => Some(brushstrokes::sumi_reach(width)),
+            PixelFx::Crosshatch { length, strength, .. } => Some(brushstrokes::diagonal_reach(length, strength)),
+            // Which tones turn black and white depends on how much of the whole object has them.
+            PixelFx::DarkStrokes { .. } | PixelFx::InkOutlines { .. } | PixelFx::SumiE { .. } => None,
+            PixelFx::Spatter { radius, .. } => Some(brushstrokes::spatter_reach(radius)),
+            PixelFx::SprayedStrokes { radius, .. } => Some(brushstrokes::spray_reach(radius)),
             PixelFx::DiffuseGlow { .. } => Some(3.0 * distort::GLOW_SPREAD),
             PixelFx::Glass { distortion, .. } => Some(distort::glass_shift(distortion)),
             PixelFx::OceanRipple { size, magnitude } => Some(distort::ripple_shift(size, magnitude)),
@@ -1345,6 +1357,8 @@ pub fn gaussian_rgba_linear(data: &mut [u8], w: usize, h: usize, sigma: f64) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_brush;
 #[cfg(test)]
 mod tests_paint;
 #[cfg(test)]

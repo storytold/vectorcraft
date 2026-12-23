@@ -1226,10 +1226,12 @@ fn a_transform_after_bas_relief_turns_its_light_with_the_art() {
 fn a_transform_after_angled_strokes_turns_the_painted_grain() {
     let path = Rect::new(20.0, 20.0, 80.0, 80.0);
     let fill = Color::rgb(0.58, 0.58, 0.58);
-    let grain = ("brushStrokes.angledStrokes", json!({"directionBalance": 0}));
+    // The strokes are drawn from the art's detail, so the flat square gets grain first.
+    let grain = ("texture.grain", json!({"intensity": 100}));
+    let strokes = ("brushStrokes.angledStrokes", json!({"directionBalance": 0}));
     let turn = ("distort.transform", json!({"rotate": 45}));
-    let turned = render(&doc_with(path, fill, vec![grain.clone(), turn.clone()]));
-    let after = render(&doc_with(path, fill, vec![turn, grain]));
+    let turned = render(&doc_with(path, fill, vec![grain.clone(), strokes.clone(), turn.clone()]));
+    let after = render(&doc_with(path, fill, vec![turn, grain, strokes]));
 
     // Sample only the center, where the rotated path covers both sample axes.
     let variation = |image: &Rendered, dx, dy| {

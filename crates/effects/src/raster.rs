@@ -87,6 +87,14 @@ impl RasterFx {
             RasterFx::Rasterize(r) => r.outset(),
         }
     }
+    /// How far (document units) this effect carries the colors of what covers `bounds`, past it or
+    /// within it ([`PixelFx::carries`]).
+    pub fn carries(&self, bounds: Rect) -> f64 {
+        match self {
+            RasterFx::Pixel(p) => p.carries(bounds),
+            fx => fx.outset(bounds),
+        }
+    }
     /// This effect with a Rasterize that takes the document's resolution at `ppi` ([`Rasterize::at_document_ppi`]).
     pub fn at_document_ppi(&self, ppi: f64) -> RasterFx {
         match self {

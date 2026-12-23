@@ -1243,7 +1243,7 @@ impl Renderer {
                 // content each draw the content before the split. The first draw makes the image,
                 // and the others draw the one it keeps.
                 let window = after.iter().fold(f.visible, |w, fx| {
-                    let o = fx.outset(w);
+                    let o = fx.carries(w);
                     w.inflate(o, o)
                 });
                 let frame = last_over.then_some((f.view, f.px));
