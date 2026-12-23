@@ -603,7 +603,7 @@ fn a_symbols_character_stroke_keeps_its_miter_spike_in_views_and_groups() {
 
 /// Area type whose line starts 20 pt left of its frame, with a 1 pt red stroke painted by a 44 pt
 /// round nib, is drawn in a view that holds only the brush art along the first letter: alone, in a
-/// group, as a symbol's art and in a repeat.
+/// group, as a symbol's art, and in a repeat of the type or of the symbol.
 #[test]
 fn a_view_of_only_the_brush_art_along_hanging_glyphs_draws_it() {
     use vectorcraft_doc::{Appearance, RepeatKind, RepeatSpec, Symbol, TileType};
@@ -626,11 +626,14 @@ fn a_view_of_only_the_brush_art_along_hanging_glyphs_draws_it() {
     let text = Arc::new(text);
     let kind = RepeatKind::Grid { h_spacing: 0.0, v_spacing: 0.0, rows: 1, cols: 1, grid_type: TileType::Grid, flip_rows: false, flip_cols: false };
     d.symbols.push(Symbol { dynamic: false, name: "Type".into(), art: text.clone() });
+    let symbol = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY });
+    let repeat = |id, source| Node::new(id, NodeKind::Repeat(RepeatSpec { kind: kind.clone(), source: vec![source] }));
     let objects = [
         ("type", (*text).clone()),
         ("group", Node::group(d.alloc_id(), vec![text.clone()])),
-        ("symbol", Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Type".into(), xf: Affine::IDENTITY })),
-        ("repeat", Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![text] }))),
+        ("symbol", symbol.clone()),
+        ("repeat", repeat(d.alloc_id(), text)),
+        ("repeat of the symbol", repeat(d.alloc_id(), Arc::new(symbol))),
     ];
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
     let layer = d.layers[0].id;
@@ -638,9 +641,9 @@ fn a_view_of_only_the_brush_art_along_hanging_glyphs_draws_it() {
         let mut d = d.clone();
         d.insert(Some(layer), 0, n).unwrap();
         // The letters start about 18 pt left of the frame and the nib paints 22 pt past them. The
-        // view ends 34 pt left of the frame.
-        let view = Renderer::new().render(&d, 10, 20, Affine::translate((-256.0, -10.0)), &opts);
-        let p = view.pixel(7, 10);
+        // view ends 36 pt left of the frame.
+        let view = Renderer::new().render(&d, 10, 20, Affine::translate((-254.0, -10.0)), &opts);
+        let p = view.pixel(9, 10);
         assert!(p[0] > 200 && p[1] < 100, "{what}: {p:?}");
     }
 }

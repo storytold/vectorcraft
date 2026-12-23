@@ -779,8 +779,10 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         let mut group = Node::group(id, children);
         group.name = Some("Shaper Group".into());
         group.extras_mut().shaper = Some(Box::new(spec));
-        d.remove_many(&roots)?;
-        d.insert(parent, index.saturating_sub(earlier), group)?;
+        d.keep_template_sources(&roots, |d| {
+            d.remove_many(&roots)?;
+            d.insert(parent, index.saturating_sub(earlier), group)
+        })?;
         sel.set([id]);
         Ok(id)
     })?;
@@ -958,11 +960,15 @@ fn take_out(s: &mut Session, shapes: &[(NodeId, NodeId)], only: bool) -> Result<
         // that were above it.
         let mut order = shapes.to_vec();
         order.sort_by_key(|(_, source)| std::cmp::Reverse(d.position(*source).map_or(0, |p| p.1)));
-        for (group, source) in order {
-            let node = d.remove(source)?;
-            let (parent, index, _) = d.position(group).ok_or(EngineError::NoNode(group))?;
-            d.insert(parent, index + 1, Arc::unwrap_or_clone(node))?;
-        }
+        let taken: Vec<NodeId> = order.iter().map(|(_, source)| *source).collect();
+        d.keep_template_sources(&taken, |d| -> Result<()> {
+            for (group, source) in order {
+                let node = d.remove(source)?;
+                let (parent, index, _) = d.position(group).ok_or(EngineError::NoNode(group))?;
+                d.insert(parent, index + 1, Arc::unwrap_or_clone(node))?;
+            }
+            Ok(())
+        })?;
         if only {
             sel.set(shapes.iter().map(|(_, source)| *source));
         }
@@ -1013,10 +1019,20 @@ pub(crate) fn wholly_outside(b: Rect, bounds: Rect) -> bool {
     b.x0 > bounds.x1 || b.x1 < bounds.x0 || b.y0 > bounds.y1 || b.y1 < bounds.y0
 }
 
+/// What [`release_outside`] did.
+pub(crate) enum Released {
+    /// No shape lies outside.
+    None,
+    /// The shapes outside were taken out of their groups.
+    Taken,
+    /// The shapes outside stayed in their groups, for this reason.
+    Refused(EngineError),
+}
+
 /// Take out of their Shaper Groups the `moved` shapes ([`moving_sources`]) that now lie wholly
 /// outside the bounds their group's original shapes had before the move. Inside a drag the step
-/// is named for that. → whether any shape was taken out.
-pub(crate) fn release_outside(s: &mut Session, moved: &[(NodeId, NodeId, Rect)]) -> Result<bool> {
+/// is named for that.
+pub(crate) fn release_outside(s: &mut Session, moved: &[(NodeId, NodeId, Rect)]) -> Result<Released> {
     let outside: Vec<(NodeId, NodeId)> = {
         let d = &s.doc()?.doc;
         moved
@@ -1026,15 +1042,16 @@ pub(crate) fn release_outside(s: &mut Session, moved: &[(NodeId, NodeId, Rect)])
             .collect()
     };
     if outside.is_empty() {
-        return Ok(false);
+        return Ok(Released::None);
     }
-    // Shapes the group can't be computed from without the ones taken out keep it as it is: the
-    // edit is rolled back, and the move stays a plain move.
-    if take_out(s, &outside, false).is_err() {
-        return Ok(false);
+    // Shapes the group can't be computed from without the ones taken out keep it as it is, and so
+    // does a group that is the last source of a Template Repeater: the edit is rolled back, and the
+    // move stays a plain move.
+    if let Err(e) = take_out(s, &outside, false) {
+        return Ok(Released::Refused(e));
     }
     if let Some(it) = &mut s.doc_mut()?.interaction {
         it.label = "Remove from Shaper Group".into();
     }
-    Ok(true)
+    Ok(Released::Taken)
 }

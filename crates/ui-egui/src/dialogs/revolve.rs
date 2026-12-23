@@ -166,7 +166,7 @@ fn select_row(key: &str, label: &'static str, options: Vec<(Value, String)>, def
 
 /// The Cap row of a solid: Solid or Hollow, kept as the JSON Boolean the effect stores.
 pub(super) fn cap_row() -> Param {
-    select_row("cap", c3("Cap"), vec![(json!(true), c3("Solid").into()), (json!(false), c3("Hollow").into())], json!(true)).on_set(
+    select_row("cap", c3(tl_later!("Cap")), vec![(json!(true), c3("Solid").into()), (json!(false), c3("Hollow").into())], json!(true)).on_set(
         |fields, key, value| {
             let solid = value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
             fields.set(key, solid);
@@ -291,6 +291,31 @@ pub(crate) fn params(data: &Data, fields: &DialogFields, place: Place) -> Vec<Pa
     out
 }
 
+/// The labels, in the current language, of the settings `place` shows for `data.effect` with `values`, on every page the
+/// dialog has: the pages' rows, those that Shadows and a custom Shading Color add and the settings of a light. Headings,
+/// the page tabs, Map Art and the panel's Materials page are left out.
+pub(crate) fn setting_labels(data: &Data, values: &serde_json::Map<String, Value>, place: Place) -> Vec<String> {
+    let Some(effect) = data.effect.as_deref() else { return vec![] };
+    let mut fields = super::form::fields_of(&params(data, &DialogFields::new(), place), values);
+    fields.set("shadow", true);
+    fields.set("shadingColor", "custom".to_string());
+    let mut labels = vec![];
+    for (page, _) in pages(effect, Place::Dialog) {
+        fields.set("__page", page.to_string());
+        for row in params(data, &fields, place) {
+            let heading = matches!(row.kind, ParamKind::Section) || row.key == BEVEL_HEADING;
+            if !row.shown || heading || row.label.as_str().is_empty() {
+                continue;
+            }
+            labels.push(row.label.as_str().to_string());
+            if row.key == LIGHTS_ROW {
+                labels.extend(light_rows(vectorcraft_effects::is_classic_three_d(effect)).iter().map(|r| r.label.as_str().to_string()));
+            }
+        }
+    }
+    labels
+}
+
 /// The Object page of `effect`.
 fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     match effect {
@@ -321,7 +346,7 @@ fn object_rows(data: &Data, rows: &Rows, effect: &str, place: Place) -> Vec<Para
     out.push(sized(rows.length("bevelWidth", tl!("Width"), (0.0, 1000.0))));
     out.push(sized(rows.length("bevelHeight", tl!("Height"), (0.0, 1000.0))));
     out.push(sized(rows.plain("bevelRepeat", tl!("Repeat"), (1.0, 32.0), 0)));
-    out.push(sized(rows.percent("bevelSpace", c3("Space"), (0.0, 90.0))));
+    out.push(sized(rows.percent("bevelSpace", c3(tl_later!("Space")), (0.0, 90.0))));
     out.push(sized(rows.flag("bevelInside", tl!("Bevel Inside"))));
     out.push(sized(rows.flag("bevelBothSides", tl!("Bevel both sides"))));
     out
@@ -336,12 +361,15 @@ fn pressed(ui: &mut egui::Ui, label: &str, enabled: bool, tip: Option<&str>) -> 
     clicked(&button.show(ui))
 }
 
+/// The key of the [`bevel_heading`] row.
+const BEVEL_HEADING: &str = "__bevelHeading";
+
 /// The Bevel heading with its Reset button, which puts every bevel setting back to its default and leaves the other
 /// settings as they are. The button is off while every bevel setting is at its default.
 fn bevel_heading() -> Param {
     let defaults = bevel_defaults();
     let keys: Vec<String> = defaults.keys().cloned().collect();
-    Param::custom("__bevelHeading", c3("Bevel"), move |ui, fields, _| {
+    Param::custom(BEVEL_HEADING, c3("Bevel"), move |ui, fields, _| {
         let mut reset = false;
         let changed = differs_from(fields, &defaults);
         let shown = crate::panels::section(c3("Bevel"))
@@ -401,7 +429,8 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
     let options = data.bevels.clone();
     let file = data.bevels_file;
     let default = vectorcraft_effects::default_params(effect).and_then(|p| p.get("bevel").cloned()).unwrap_or(Value::Null);
-    Param::custom("bevel", c3("Bevel Shape"), move |ui, fields, _| {
+    let label = c3(tl_later!("Bevel Shape"));
+    Param::custom("bevel", label, move |ui, fields, _| {
         // Marked by index, not label: a custom bevel's name can match another entry's label.
         let builtin = options.iter().take_while(|(_, _, c)| c.is_none()).count();
         let name = fields.text(BEVEL_NAME).unwrap_or_default().to_owned();
@@ -422,7 +451,7 @@ pub(crate) fn bevel_row(data: &Data, effect: &str, place: Place) -> Param {
         // The row's body may run more than once in a pass: it reports the pick and the press, which apply after it.
         let (mut picked, mut edit) = (None, false);
         let row = Row::new().show(ui, |ui, _| {
-            picked = pick(ui, c3("Bevel Shape"), &titles, current, default_at);
+            picked = pick(ui, label, &titles, current, default_at);
             edit = place == Place::Panel && pressed(ui, tl!("Edit Bevels…"), file, None);
         });
         if let Some((_, v, c)) = picked.and_then(|i| options.get(i)) {
@@ -473,7 +502,8 @@ fn revolve_rows(rows: &Rows, effect: &str, place: Place) -> Vec<Param> {
     let keep = rows.flag("expandVisibleOnly", tl!("Keep visible surfaces only when expanding")).tooltip(tl!(
         "Trim covered geometry on Expand Appearance. Live preview keeps the full surface. Transparent paints and surfaces exceeding visibility limits retain all faces."
     ));
-    let cap = rows.flag("cap", tl!("Cap")).tooltip(tl!("Close the circular ends of open profiles. Partial sweeps also close their cut sides."));
+    let cap =
+        rows.flag("cap", c3(tl_later!("Cap"))).tooltip(tl!("Close the circular ends of open profiles. Partial sweeps also close their cut sides."));
     let mut out = vec![
         Param::section(tl!("Shape")),
         rows.degrees("angle", tl!("Revolve angle"), (0.0, 360.0), 1),
@@ -828,9 +858,8 @@ fn light_color_row() -> Param {
     .opens_with("#ffffff")
 }
 
-/// The lights: the list with Add and Delete, the sphere (the panel and the classic dialogs; the other dialogs move
-/// lights with the rings on the artboard) and the selected light's six settings.
-pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
+/// The rows of one light's settings. The classic effects' lights have no color.
+fn light_rows(classic: bool) -> Vec<Param> {
     let settings = [
         light_color_row(),
         Param::new(
@@ -855,9 +884,17 @@ pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
             .resettable(),
         Param::new("lightBehind", tl!("Light behind the object"), ParamKind::bool(false)).resettable(),
     ];
-    // The classic effects' lights have no colour.
-    let settings: Vec<Param> = settings.into_iter().filter(|p| !(classic && p.key == "lightColor")).collect();
-    Param::custom("lights", tl!("Lights"), move |ui, fields, cx| {
+    settings.into_iter().filter(|p| !(classic && p.key == "lightColor")).collect()
+}
+
+/// The key of the [`light_editor`] row.
+const LIGHTS_ROW: &str = "lights";
+
+/// The lights: the list with Add and Delete, the sphere (the panel and the classic dialogs; the other dialogs move
+/// lights with the rings on the artboard) and the selected light's settings.
+pub(crate) fn light_editor(_data: &Data, place: Place, classic: bool) -> Param {
+    let settings = light_rows(classic);
+    Param::custom(LIGHTS_ROW, tl!("Lights"), move |ui, fields, cx| {
         // The list with its buttons and sphere, then the selected light's settings, a stack gap apart.
         super::form::stacked(ui, fields, |ui, fields| {
             Stack::new().gap(Gap::Stack).show(ui, |ui, _| {
