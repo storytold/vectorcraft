@@ -5471,6 +5471,8 @@ mod tests {
     /// In a constrained window, the primary actions stay keyboard reachable and uncut.
     #[test]
     fn create_font_actions_fit_in_a_narrow_window() {
+        use craft::ui::contract::Role;
+
         let mut panel = studio_with_a_clean_glyph();
         panel.ctx().global_style_mut(|style| {
             style.animation_time = 0.;
@@ -5479,9 +5481,9 @@ mod tests {
         panel.exact_window(egui::vec2(320., 1600.)).frame();
         panel.frame();
 
-        // The first control in the dialog's body.
-        panel.focus("Import font outlines");
-        assert!(panel.focused("Import font outlines"), "Import font outlines receives focus");
+        // The first control on the Glyphs tab.
+        panel.focus_role("Import font outlines", Role::BUTTON);
+        assert!(panel.focused_role("Import font outlines", Role::BUTTON), "Import font outlines receives focus");
         for action in ["Save Settings", "Check", "Spacing proof", "Export format", "Export"] {
             let mut path = Vec::new();
             for _ in 0..200 {
@@ -6361,7 +6363,8 @@ mod tests {
         let reset = "Reset metrics A";
         let shown = |panel: &Panel| panel.rect_role("Create Font", Role::DIALOG).contains_rect(panel.rect(reset));
         assert!(!shown(&panel), "in a short window {reset} starts out of sight");
-        panel.focus("Font metrics");
+        panel.focus_role("Font metrics", Role::BUTTON);
+        assert!(panel.focused_role("Font metrics", Role::BUTTON), "Font metrics receives focus");
         for _ in 0..200 {
             panel.key(egui::Key::Tab, egui::Modifiers::NONE);
             if panel.focused(reset) {
@@ -6379,6 +6382,8 @@ mod tests {
     /// scroll into sight, with their scroll animations running.
     #[test]
     fn shift_tab_into_a_long_glyph_metrics_list_shows_its_last_row() {
+        use craft::ui::contract::Role;
+
         use crate::tests::panel_harness::Panel;
 
         crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -6404,7 +6409,7 @@ mod tests {
         let last = "Reset metrics T";
         panel.focus("Target character");
         panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
-        assert!(panel.focused("Linked glyph metrics"), "Shift+Tab visits the linked metrics section");
+        assert!(panel.focused_role("Linked glyph metrics", Role::BUTTON), "Shift+Tab visits the linked metrics section");
         panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
         // Both scrolls run their animations to the end.
         for _ in 0..30 {
