@@ -10296,7 +10296,10 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
     let members = format!("u\n{RED}{}f\n{BLUE}{}f\nU\n", flat(first), flat(second));
     let shown = |amount: f64| [format!("{RED}{}f\n", puckered(first, center, amount)), format!("{BLUE}{}f\n", puckered(second, center, amount))];
     let group = object(&shown(40.0).concat(), &members);
+    // A path hidden with its look.
+    let hidden_path = format!("1 Xw\n{}0 Xw\n", path(-50.0));
     for (what, r, amount, children) in [
+        ("a hidden path", read(&styles(-50.0, BLUE_FILL), &hidden_path), -50.0, 0),
         ("a puckered path", read(&styles(-50.0, BLUE_FILL), &path(-50.0)), -50.0, 0),
         ("a bloated path", read(&styles(35.0, BLUE_FILL), &path(35.0)), 35.0, 0),
         ("a path at the end of the range", read(&styles(-200.0, BLUE_FILL), &path(-200.0)), -200.0, 0),
@@ -10314,16 +10317,22 @@ fn an_object_with_pucker_bloat_comes_in_as_itself_where_its_look_has_that_outlin
     }
 
     // A look of another amount, a gradient (which stays where it is placed), and a group whose look
-    // leaves out a member or has one that moved about its own center, keep the drawn look.
+    // leaves out a member or has one that moved about its own center, keep the drawn look. So does
+    // one whose look has the outline only hidden, in a hidden group or painted with nothing.
     let gradient = Some("Bb\n0 0 0 0 Bh\n1 (G) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB\n");
     let shaded = members.replace(BLUE, "Bb\n1 (G) 5 5 0 10 1 0 0 1 0 0 Bg\n").replacen("f\nU\n", "f\n0 BB\nU\n", 1);
     let own_center = format!("{RED}{}f\n{}", puckered(first, [5.0, 5.0], 40.0), shown(40.0)[1]);
+    let outline = puckered([20.0, 20.0, 60.0, 50.0], [40.0, 35.0], -50.0);
     for (what, r) in [
         ("another amount", read(&styles(-50.0, BLUE_FILL), &path(-25.0))),
         ("a gradient", read(&styles(-50.0, gradient), &path(-50.0))),
         ("a gradient in a group", read(&styles(40.0, None), &object(&shown(40.0).concat(), &shaded))),
         ("a member left out", read(&styles(40.0, None), &object(&shown(40.0)[0], &members))),
         ("a member about its own center", read(&styles(40.0, None), &object(&own_center, &members))),
+        ("a hidden outline", read(&styles(-50.0, BLUE_FILL), &object(&format!("1 Xw\n{BLUE}{outline}f\n0 Xw\n"), &rect))),
+        ("an outline in a hidden group", read(&styles(-50.0, BLUE_FILL), &object(&format!("1 Xw\nu\n0 Xw\n{BLUE}{outline}f\nU\n0 Xw\n"), &rect))),
+        ("an outline without paint", read(&styles(-50.0, BLUE_FILL), &object(&format!("{outline}n\n"), &rect))),
+        ("a hidden member", read(&styles(40.0, None), &object(&format!("{}1 Xw\n{}0 Xw\n", shown(40.0)[0], shown(40.0)[1]), &members))),
     ] {
         let a = art(&r.doc);
         assert_eq!(a.len(), 1, "{what}: {a:#?}");

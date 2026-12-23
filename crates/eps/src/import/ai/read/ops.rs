@@ -1735,13 +1735,15 @@ fn leaf_outline(n: &Node) -> Option<PathData> {
     }
 }
 
+/// Does `a` have a shown fill or stroke that paints?
+fn paints(a: &Appearance) -> bool {
+    a.items.iter().any(|i| i.visible() && !i.paint().is_none())
+}
+
 /// The outlines `object` draws with `appearance`'s effects, each with whether its drawn look must
 /// show it, which it must where the outline paints: a path's or compound path's own, or those of a
 /// group's shown members, reshaped with the whole group. `None` for any other object.
 fn live_outlines(object: &Node, appearance: &Appearance) -> Option<Vec<(PathData, bool)>> {
-    fn paints(a: &Appearance) -> bool {
-        a.items.iter().any(|i| i.visible() && !i.paint().is_none())
-    }
     fn members(n: &Node, out: &mut Vec<(PathData, bool)>, depth: usize) -> bool {
         if !n.visible || n.is_guide() {
             return true;
@@ -1768,8 +1770,9 @@ fn live_outlines(object: &Node, appearance: &Appearance) -> Option<Vec<(PathData
 
 /// Does path, compound path or group `object` with `appearance`'s effects draw every outline of its
 /// drawn look `look`, as `look` draws its own (each within [`OUTLINE_TOLERANCE`] of the other), and
-/// does `look` show every member of a group that paints? `false` for anything else: a look holding
-/// other than paths, outlines too detailed to compare.
+/// does `look` show and paint every outline that `object` paints (a hidden `object`'s look is hidden
+/// with it, and need only paint them)? `false` for anything else: a look holding other than paths,
+/// outlines too detailed to compare.
 fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bool {
     /// An outline of the object, flattened.
     struct Live {
@@ -1779,14 +1782,17 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
         needed: bool,
         shown: bool,
     }
-    fn leaves(n: &Node, out: &mut Vec<PathData>, depth: usize) -> bool {
+    /// The outlines of look `n`, each with whether it draws: whether it paints and, with `visible`,
+    /// neither it nor a group around it is hidden.
+    fn leaves(n: &Node, visible: bool, shown: bool, out: &mut Vec<(PathData, bool)>, depth: usize) -> bool {
+        let shown = shown && (n.visible || !visible);
         if let Some(path) = leaf_outline(n) {
-            out.push(path);
+            out.push((path, shown && paints(&n.appearance)));
             return true;
         }
         matches!(n.kind, NodeKind::Group { clip: false, .. })
             && depth < MAX_DEPTH
-            && n.children().into_iter().flatten().all(|c| leaves(c, out, depth + 1))
+            && n.children().into_iter().flatten().all(|c| leaves(c, visible, shown, out, depth + 1))
     }
     /// The segments of `path` flattened, taken from the `left` that the object's outlines and its
     /// look's share: `None` without any, or with more than are left or than
@@ -1875,7 +1881,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
         return false;
     }
     let mut theirs = vec![];
-    if !leaves(look, &mut theirs, 0) {
+    if !leaves(look, object.visible, true, &mut theirs, 0) {
         return false;
     }
     let Some(ours) = live_outlines(object, appearance) else { return false };
@@ -1895,7 +1901,7 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
     let boxed = |a: kurbo::Rect, b: kurbo::Rect| [a.x0 - b.x0, a.y0 - b.y0, a.x1 - b.x1, a.y1 - b.y1].iter().all(|d| d.abs() <= OUTLINE_TOLERANCE);
     let mut budget = MAX_OUTLINE_PAIRS;
     // Each of the look's outlines (a fill and a stroke draw the same one) is one of the object's.
-    for t in &theirs {
+    for (t, draws) in &theirs {
         let Some(t) = segments(t, &mut lines_left) else { return false };
         let Some(r) = bounds(&t) else { return false };
         let mut drawn = false;
@@ -1903,7 +1909,8 @@ fn draws_look_outline(object: &Node, appearance: &Appearance, look: &Node) -> bo
             let Some(left) = budget.checked_sub(1) else { return false };
             budget = left;
             if boxed(r, o.bounds) && near(&t, &o.lines, &mut budget) && near(&o.lines, &t, &mut budget) {
-                (o.shown, drawn) = (true, true);
+                o.shown |= *draws;
+                drawn = true;
             }
         }
         if !drawn {

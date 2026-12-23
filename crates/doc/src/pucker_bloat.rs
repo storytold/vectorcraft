@@ -3,7 +3,8 @@
 //! 100 brings the anchors to the center. In earlier documents an anchor moved half its amount:
 //! those amounts are halved when a document opens ([`Document::migrate_pucker_bloat`]) and doubled
 //! back in a file for an earlier app ([`Document::store_legacy_pucker_bloat`]), so the anchors stay
-//! where they were. Graphic style library files (`.vcstyles`) before version 3 have their amounts
+//! where they were (an amount past 100 is capped in that file and is 100 when it opens here
+//! again). Graphic style library files (`.vcstyles`) before version 3 have their amounts
 //! halved when they are read ([`crate::style_libs::read`]).
 
 use serde_json::{Value, json};
