@@ -199,7 +199,7 @@ impl Custom {
                 });
             }
             ("Ge", [each]) => self.each = finite(each)?,
-            ("Gr" | "Gi" | "Gp" | "G+" | "G1" | "Gf" | "Gm" | "Gy", _) => vals.iter().all(|v| finite(v).is_some()).then_some(())?,
+            ("Gr" | "Gi" | "Gp" | "G+" | "G1" | "Gf" | "Gm" | "Gv" | "Gy", _) => vals.iter().all(|v| finite(v).is_some()).then_some(())?,
             _ => return None,
         }
         self.open = true;
@@ -651,13 +651,7 @@ fn as_drawn(n: &Node) -> bool {
 /// columns of a column graph; with copies alone it keeps no paint. `None` when the strokes differ
 /// otherwise, a band has another outline, such a series has another mark, or the group, its own
 /// appearance or a member is drawn otherwise than [`as_drawn`].
-fn series_paints(
-    art: &Node,
-    tags: &HashMap<NodeId, u32>,
-    line: bool,
-    bands: bool,
-    designed: &dyn Fn(usize) -> bool,
-) -> Option<Vec<SeriesPaint>> {
+fn series_paints(art: &Node, tags: &HashMap<NodeId, u32>, line: bool, bands: bool, designed: &dyn Fn(usize) -> bool) -> Option<Vec<SeriesPaint>> {
     let mut paints = vec![SeriesPaint::default(); tags.len()];
     for group in art.children().into_iter().flatten() {
         let Some(series) = tags.get(&group.id).and_then(|i| usize::try_from(*i).ok()) else { continue };
@@ -665,8 +659,7 @@ fn series_paints(
         (as_drawn(group) && *group.appearance == Appearance::default()).then_some(())?;
         let design = designed(series);
         let members = group.children().map_or(&[][..], |c| c.as_slice());
-        let (copies, paths): (Vec<&Arc<Node>>, Vec<&Arc<Node>>) =
-            members.iter().partition(|p| design && matches!(p.kind, NodeKind::Group { .. }));
+        let (copies, paths): (Vec<&Arc<Node>>, Vec<&Arc<Node>>) = members.iter().partition(|p| design && matches!(p.kind, NodeKind::Group { .. }));
         (!members.is_empty() && copies.iter().all(|c| as_drawn(c))).then_some(())?;
         paths.iter().all(|p| matches!(p.kind, NodeKind::Path { .. })).then_some(())?;
         if paths.is_empty() {
@@ -860,8 +853,8 @@ impl<'a> Reader<'a> {
         });
         match designs {
             Some(designs) if attached => {
-                for (file_name, d) in designs {
-                    self.graph_designs.insert(file_name, (d.name.clone(), d.art.count()));
+                for (file_name, d, objects) in designs {
+                    self.graph_designs.insert(file_name, (d.name.clone(), objects));
                     self.doc.graph_designs.push(d);
                 }
             }
@@ -875,10 +868,11 @@ impl<'a> Reader<'a> {
 
     /// Set the column and marker designs `r` gives in `spec`, each by the name the document has it by:
     /// the design made from the pattern definition of the name the records give, once for all graphs.
-    /// The designs no graph has used so far, each with its name in the file. `None` when the file
-    /// doesn't define a design, or its art or the graph's copies of it are past the limits.
-    fn designs_used(&mut self, r: &Records, spec: &mut GraphSpec) -> Option<Vec<(String, GraphDesign)>> {
-        let mut made: Vec<(String, GraphDesign)> = vec![];
+    /// The designs no graph has used so far, each with its name in the file and how many objects a copy
+    /// of it makes, the art of its opacity masks included. `None` when the file doesn't define a design,
+    /// or its art or the graph's copies of it are past the limits.
+    fn designs_used(&mut self, r: &Records, spec: &mut GraphSpec) -> Option<Vec<(String, GraphDesign, usize)>> {
+        let mut made: Vec<(String, GraphDesign, usize)> = vec![];
         let mut used: HashMap<Arc<[u8]>, (String, usize)> = HashMap::new();
         for name in r.columns.iter().flatten().map(|c| &c.design).chain(r.markers.iter().flatten()) {
             if used.contains_key(name) {
@@ -886,14 +880,14 @@ impl<'a> Reader<'a> {
             }
             let file_name = self.names.bytes(name);
             // Two spellings of a name in the file read as one name are one design.
-            let known = made.iter().find(|(f, _)| *f == file_name).map(|(_, d)| (d.name.clone(), d.art.count()));
+            let known = made.iter().find(|(f, ..)| *f == file_name).map(|(_, d, objects)| (d.name.clone(), *objects));
             let design = match known.or_else(|| self.graph_designs.get(&file_name).cloned()) {
                 Some(design) => design,
                 None => {
                     (self.doc.graph_designs.len() + made.len() < GraphDesign::MAX).then_some(())?;
                     let (art, tile) = self.design_art.get(&file_name).cloned()?;
                     let base = GraphDesign::clean_name(&file_name)?;
-                    let taken: HashSet<&str> = self.doc.graph_designs.iter().chain(made.iter().map(|(_, d)| d)).map(|d| d.name.as_str()).collect();
+                    let taken: HashSet<&str> = self.doc.graph_designs.iter().chain(made.iter().map(|(_, d, _)| d)).map(|d| d.name.as_str()).collect();
                     let mut shown = base.clone();
                     let mut number = 2;
                     while taken.contains(shown.as_str()) {
@@ -902,8 +896,8 @@ impl<'a> Reader<'a> {
                         number += 1;
                     }
                     let art = Arc::new(self.design_from(&art, tile)?);
-                    let objects = art.count();
-                    made.push((file_name, GraphDesign { name: shown.clone(), art }));
+                    let objects = art.count_with_masks();
+                    made.push((file_name, GraphDesign { name: shown.clone(), art }, objects));
                     (shown, objects)
                 }
             };

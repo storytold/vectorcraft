@@ -848,7 +848,7 @@ struct Reader<'a> {
     /// tile: a graph names its designs so.
     design_art: HashMap<String, (Vec<Arc<Node>>, Rect)>,
     /// The graph designs made from patterns, by the pattern's name in the file: the name each has in
-    /// the document, and how many objects its art holds.
+    /// the document, and how many objects its art holds, the art of its opacity masks included.
     graph_designs: HashMap<String, (String, usize)>,
     /// The objects the graphs may still draw as copies of their designs.
     design_copies: crate::ai_graph::Copies,

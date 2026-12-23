@@ -15207,6 +15207,8 @@ fn a_graphs_customizations_set_designs_for_the_series_they_name() {
         // The second one sets the column only.
         (format!("%_1 Gl\n{bars}%_2 3 Gx\n%_GX\n%_0 Gl\n%_GX\n"), vec![b, b]),
         (format!("{bars}%_1 3 Gx\n%_GX\n%_(Dots) 6 16 0 GD\n%_1 Gl\n%_2 3 Gx\n%_GX\n"), vec![b, d]),
+        // Parameters only other customizations use.
+        (format!("%_10 Gr\n%_5 Gv\n{bars}%_1 3 Gx\n%_GX\n"), vec![b, b]),
         // No customization.
         (String::new(), vec![]),
     ] {
@@ -15254,10 +15256,7 @@ fn graphs_with_customizations_the_model_cant_keep_stay_plain_art() {
         ("a graph type set for a series", plain_columns("%_(Bars) 6 16 0 GD\n%_1 1 Gx\n%_GX\n")),
         ("a customization that isn't applied", plain_columns("%_(Bars) 6 16 0 GD\n%_1 3 Gx\n")),
         ("operands before GX", plain_columns("%_(Bars) 6 16 0 GD\n%_1 3 Gx\n%_1 GX\n")),
-        (
-            "a plain column in a series with a design",
-            customized(&format!("%_(Bars) 6 16 0 GD\n{apply}"), [design_copy(110.0), series_bar(140.0)]),
-        ),
+        ("a plain column in a series with a design", customized(&format!("%_(Bars) 6 16 0 GD\n{apply}"), [design_copy(110.0), series_bar(140.0)])),
         ("copies in a series without a design", designed_columns("")),
     ];
     for (what, text) in cases {
@@ -15313,7 +15312,7 @@ fn the_copies_of_a_files_graphs_have_one_limit() {
     let graph = designed_columns(customs);
     let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &graph.repeat(8)));
     let live = live_graphs(&s.doc).0.len();
-    let cost = 25_008 * (s.doc.graph_designs[0].art.count() + 2);
+    let cost = 25_008 * (s.doc.graph_designs[0].art.count_with_masks() + 2);
     assert!(cost <= 200_000, "one graph is within its limit: {cost}");
     assert_eq!(live, 1_000_000 / cost);
     assert_eq!(s.warnings, [GRAPH_PLAIN]);
@@ -15322,6 +15321,33 @@ fn the_copies_of_a_files_graphs_have_one_limit() {
     let s = pattern_read7(&pattern7("Bars", DESIGN_LAYERS), &layer7("Graph", &format!("{}{graph}", plain.repeat(8))));
     assert_eq!(live_graphs(&s.doc).0.len(), 1);
     assert_eq!(art(&s.doc).last().map(|n| n.extras().graph.is_some()), Some(true));
+}
+
+/// The art of an opacity mask counts among the objects a copy of a design draws, in the limit for one
+/// graph and in the file's: without it, a design of one masked object would count as one.
+#[test]
+fn a_designs_opacity_mask_art_counts_towards_the_limits() {
+    // One square, the design's frame, with a mask that holds a group of `n` squares.
+    let setup = |n: usize| {
+        let square = rect_path(0.0, 0.0, 20.0, 20.0);
+        let mask_art: String = format!("1 g\n{}", format!("{square}f\n").repeat(n)).lines().map(|l| format!("%_{l}\n")).collect();
+        let mask = format!("%_/ArtDictionary :\n%_/Mask :\n%_X=\n{mask_art}%_X+\n%_(Art) ,\n%_1 /Bool (Clipping) ,\n%_; (AI9_Mask) ,\n%_;\n");
+        format!("%AI3_BeginPattern: (Bars)\n(Bars) 0 0 20 20\n0 A\n0 Xw\n{RED}{square}f\n{mask}E\n%AI3_EndPattern\n")
+    };
+    // The series' values, 16 and 9 in all, take 200 copies, with one more for each of three values and a
+    // legend swatch in each series.
+    let graph = designed_columns("%_(Bars) 8 16 0 GD\n%_0.125 Ge\n%_1 2 Gx\n%_GX\n");
+    let cost = |n: usize| 208 * (n + 2 + 2);
+    let s = pattern_read7(&setup(900), &layer7("Graph", &graph.repeat(8)));
+    assert_eq!(s.doc.graph_designs.iter().map(|d| (d.art.count(), d.art.count_with_masks())).collect::<Vec<_>>(), [(1, 902)]);
+    assert!(cost(900) <= 200_000, "one graph is within its limit: {}", cost(900));
+    assert_eq!(live_graphs(&s.doc).0.len(), 1_000_000 / cost(900));
+    assert!(s.warnings.iter().any(|w| w == GRAPH_PLAIN), "{:?}", s.warnings);
+    let s = pattern_read7(&setup(1000), &layer7("Graph", &graph));
+    assert!(cost(1000) > 200_000, "one graph is past its limit: {}", cost(1000));
+    assert_eq!(live_graphs(&s.doc), (vec![], 0));
+    assert_eq!(s.doc.graph_designs.len(), 0);
+    assert!(s.warnings.iter().any(|w| w == GRAPH_PLAIN), "{:?}", s.warnings);
 }
 
 /// Editing data in the legacy format (`%AI5_FileFormat 2.0`, ten `Lb` operands), then `body`.

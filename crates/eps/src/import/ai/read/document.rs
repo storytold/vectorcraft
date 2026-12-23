@@ -1293,10 +1293,7 @@ impl<'a> Reader<'a> {
         };
         self.painted_patterns.contains(name)
             || self.palette.swatches.iter().chain(self.palette.groups.iter().flat_map(|(_, s)| s)).any(swatch)
-            || self
-                .styles
-                .values()
-                .any(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten()).any(item))
+            || self.styles.values().any(|st| st.items.iter().chain(&st.simple_pattern).chain(st.one_paint.iter().flatten().flatten()).any(item))
     }
 
     /// The swatches of the file's named colors and patterns, added to `doc`'s, and the new name of

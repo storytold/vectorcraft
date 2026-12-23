@@ -3478,8 +3478,7 @@ fn a_graph_design_is_defined_once_in_the_setup() {
     assert_eq!(written(&doc), Some(read.document.graph_designs[0].art.count()));
     // A group of paths as the frame: they come back beside the rest, with a rectangle as their frame.
     let mut part = |r: Rect| Arc::new(Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::basic(red(), Paint::None, 0.0)));
-    let (left, right, tail) =
-        (part(Rect::new(0.0, 0.0, 5.0, 20.0)), part(Rect::new(5.0, 0.0, 10.0, 20.0)), part(Rect::new(4.0, 20.0, 6.0, 24.0)));
+    let (left, right, tail) = (part(Rect::new(0.0, 0.0, 5.0, 20.0)), part(Rect::new(5.0, 0.0, 10.0, 20.0)), part(Rect::new(4.0, 20.0, 6.0, 24.0)));
     let frame = Arc::new(Node::group(doc.alloc_id(), vec![left, right]));
     let art = Node::group(doc.alloc_id(), vec![frame, tail]);
     doc.graph_designs[0].art = Arc::new(art);

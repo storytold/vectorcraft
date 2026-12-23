@@ -17,10 +17,11 @@ pub(super) fn marker_designs(d: &Document, g: &GraphSpec) -> Vec<Option<Arc<Node
         .collect()
 }
 
-/// How many objects the marker designs `designs` add to graph `g`: a copy per data point and legend swatch.
+/// How many objects the marker designs `designs` add to graph `g`: a copy per data point and legend swatch, each with
+/// the art of its opacity masks.
 pub(super) fn marker_cost(g: &GraphSpec, designs: &[Option<Arc<Node>>]) -> usize {
     let points = g.rows.len().min(vectorcraft_doc::MAX_GRAPH_CATEGORIES) + 1;
-    designs.iter().flatten().map(|a| a.count().saturating_mul(points)).fold(0, usize::saturating_add)
+    designs.iter().flatten().map(|a| a.count_with_masks().saturating_mul(points)).fold(0, usize::saturating_add)
 }
 
 /// Graph design `art` scaled into `cell` (Object › Graph › Marker): its backmost object, the rectangle a design is

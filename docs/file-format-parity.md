@@ -387,7 +387,8 @@ private editing data. VectorCraft:
   `GD` and `Ge` give a column design's type (vertically scaled, uniformly scaled, repeating or sliding), the
   value one copy stands for and what happens to a repeating design's last copy. Such a definition is a pattern swatch
   too only when art paints with it. The copies one graph draws may hold 200,000 objects and those of all graphs in a
-  file 1,000,000, which are VectorCraft's own limits; a graph past them comes in as plain art. Other graphs (pie graphs
+  file 1,000,000, the art of opacity masks included, which are VectorCraft's own limits; a graph past them comes in as
+  plain art. Other graphs (pie graphs
   with percentages or pies on one center, graphs with other customizations or a design turned in the legend, records of
   later versions) come in
   as plain groups, paths and type, with a note. Saving a graph to

@@ -63,9 +63,10 @@ pub(crate) struct Copies {
 
 impl Copies {
     /// Take the copies graph `g` draws of its designs, `objects` giving the number of objects in the
-    /// art of each: one for each value and legend swatch, two for a sliding design, and for a
-    /// repeating one as many as the value holds. A design of a type `g` doesn't draw counts too, since
-    /// changing the graph's type draws it. False, taking none, past a graph's limit or the file's.
+    /// art of each with the art of its opacity masks ([`Node::count_with_masks`]): one for each value and
+    /// legend swatch, two for a sliding design, and for a repeating one as many as the value holds. A
+    /// design of a type `g` doesn't draw counts too, since changing the graph's type draws it. False,
+    /// taking none, past a graph's limit or the file's.
     pub(crate) fn take(&mut self, g: &GraphSpec, objects: impl Fn(&str) -> usize) -> bool {
         let points = g.rows.len() + 1;
         let markers = g.series_markers.iter().flatten().map(|name| (name, points));
@@ -74,18 +75,14 @@ impl Copies {
             let copies = match c.column_type {
                 ColumnType::Vertical | ColumnType::Uniform => points,
                 ColumnType::Sliding => points.saturating_mul(2),
-                ColumnType::Repeating => g
-                    .rows
-                    .iter()
-                    .filter_map(|row| row.get(s))
-                    .map(|v| (v.abs() / c.each).ceil() as usize)
-                    .fold(points, usize::saturating_add),
+                ColumnType::Repeating => {
+                    g.rows.iter().filter_map(|row| row.get(s)).map(|v| (v.abs() / c.each).ceil() as usize).fold(points, usize::saturating_add)
+                }
             };
             Some((&c.design, copies))
         });
         // A copy is a group of its own, and one cut off holds its clipping path.
-        let cost =
-            markers.chain(columns).map(|(name, copies)| objects(name).saturating_add(2).saturating_mul(copies)).fold(0, usize::saturating_add);
+        let cost = markers.chain(columns).map(|(name, copies)| objects(name).saturating_add(2).saturating_mul(copies)).fold(0, usize::saturating_add);
         let total = self.used.saturating_add(cost);
         let room = cost <= MAX_GRAPH_COPIES && total <= MAX_FILE_COPIES;
         if room {

@@ -7716,6 +7716,62 @@ fn graph_column_params_are_checked_and_designs_too_big_are_drawn_plain() {
     }
 }
 
+/// The art of the opacity masks in a design counts among the objects its copies add: a marker design, a column design's
+/// legend swatch and its totals are each past the budget by their mask's art alone, and the graph draws its default marks.
+#[test]
+fn a_designs_opacity_mask_art_counts_towards_the_objects_its_copies_add() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, GraphDesign, Node, OpacityMask, TextObject};
+    // How many copies graph `g` draws of the design "Masked", a square with the total "%31" on it when `total`. The
+    // total, or else the square, has an opacity mask that holds `objects` objects.
+    let copies = |g: GraphSpec, objects: usize, total: bool| {
+        let mut d = Document::new(800.0, 800.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+        let part = Arc::new(Node::path(d.alloc_id(), square.clone(), Appearance::default()));
+        let mask = Node::group(d.alloc_id(), vec![part; objects - 1]);
+        assert_eq!(mask.count(), objects);
+        let mut art = Node::path(d.alloc_id(), square, Appearance::default());
+        if total {
+            let text = TextObject::point(craft_geom::Point::new(0.0, 5.0), "%31", CharStyle::default());
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+            text.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+            art = Node::group(d.alloc_id(), vec![Arc::new(art), Arc::new(text)]);
+        } else {
+            art.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        }
+        d.graph_designs.push(GraphDesign { name: "Masked".into(), art: Arc::new(art) });
+        let mut drawn = 0;
+        for n in super::generate(&mut d, &g) {
+            n.walk(&mut |n| drawn += usize::from(n.extras().graph_design_art));
+        }
+        drawn
+    };
+    // One marker for each value: 151 copies of 1,501 objects with the legend's, which the graph counts too, are past
+    // 200,000.
+    let line = |values: usize| GraphSpec {
+        kind: GraphKind::Line,
+        rows: vec![vec![1.0]; values],
+        series_markers: vec![Some("Masked".into())],
+        ..GraphSpec::default()
+    };
+    assert_eq!(copies(line(3), 1_500, false), 3, "markers within the budget");
+    assert_eq!(copies(line(150), 1_500, false), 0, "markers past it");
+    let column = |value: f64, series: Vec<String>| GraphSpec {
+        rows: vec![vec![value]],
+        axis_min: Some(0.0),
+        axis_max: Some(50.0),
+        series,
+        series_columns: vec![Some(ColumnDesign { design: "Masked".into(), ..ColumnDesign::default() })],
+        ..GraphSpec::default()
+    };
+    // A column of 0 draws no copy of its design, the legend swatch does.
+    let swatch = || column(0.0, vec!["A".into()]);
+    assert_eq!(copies(swatch(), 100, false), 1, "a legend swatch within the budget");
+    assert_eq!(copies(swatch(), 200_000, false), 0, "a legend swatch past it");
+    assert_eq!(copies(column(35.0, vec![]), 100, true), 1, "a total within the budget");
+    assert_eq!(copies(column(35.0, vec![]), 200_000, true), 0, "a total past it");
+}
+
 /// A column design with totals: a 10 × 10 rectangle at the back, type "%31" set from 2 points above its top, and a
 /// group of type "Votes" inside it and type "%02 and %00" set from 4 points below it, with a horizontal guide line 5
 /// points from the top when `guide`, saved as `name`. Returns the points the two totals are set from.
@@ -11922,7 +11978,10 @@ fn graphs_drawn_with_designs_saved_as_ai_draw_them_again() {
             }
             let r = s.execute("file.saveAs", &p).unwrap();
             let notes = r["warnings"].as_array().cloned().unwrap_or_default();
-            assert!(!notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))), "{ty} {options} {name}: {r}");
+            assert!(
+                !notes.iter().any(|w| w.as_str().is_some_and(|w| w.starts_with("graphs are written as their art"))),
+                "{ty} {options} {name}: {r}"
+            );
             let mut again = Session::new();
             again.execute("document.open", &json!({"path": path})).unwrap();
             let mut found = vec![];

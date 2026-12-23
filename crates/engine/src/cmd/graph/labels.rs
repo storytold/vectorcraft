@@ -260,7 +260,7 @@ impl Gen<'_> {
     /// draws nothing else, its [`Self::marker`].
     pub(super) fn swatch(&mut self, column: Option<&ColumnArt>, marker: Option<&Arc<Node>>, cell: Rect, paint: (Paint, Paint, f64)) -> Arc<Node> {
         let fitted = match column.and_then(|c| Some((c, c.legend.as_ref()?))) {
-            Some((c, legend)) if self.columns.take(legend.count()) => c.fit(self.d, legend, cell),
+            Some((c, legend)) if self.columns.take(legend.count_with_masks()) => c.fit(self.d, legend, cell),
             _ => None,
         };
         match fitted {

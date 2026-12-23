@@ -305,10 +305,10 @@ pub(super) fn column_art(
     };
     // The column's group: `parts`, then the totals, each showing `value` at its own size, moved as `a` moves the point it
     // is set from; with `sliding` (the kept part's map, the stretched part's map and the guide, as [`slide`] gives them),
-    // as the map of the part on its side of the guide moves it. One object each.
+    // as the map of the part on its side of the guide moves it. One object each, and the art of its opacity masks.
     let group = |d: &mut Document, mut parts: Vec<Arc<Node>>, a: Affine, sliding: Option<(Affine, Affine, f64)>, left: &mut Allowance| {
         for t in &c.totals {
-            if !left.take(1) {
+            if !left.take(t.count_with_masks()) {
                 return None;
             }
             let mut n = t.clone();

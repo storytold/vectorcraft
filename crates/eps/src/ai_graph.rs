@@ -446,7 +446,8 @@ fn series_groups(children: &[std::sync::Arc<Node>], g: &GraphSpec, series: usize
         let fill = paints.iter().find_map(Clone::clone);
         paints.iter().all(|f| f.is_none() || *f == fill).then_some(())?;
         (line || paints.iter().all(Option::is_some)).then_some(())?;
-        left_out |= design && g.series_paints.get(s).is_some_and(|p| (p.fill.is_some() && fill.is_none()) || (p.stroke.is_some() && paints.is_empty()));
+        left_out |=
+            design && g.series_paints.get(s).is_some_and(|p| (p.fill.is_some() && fill.is_none()) || (p.stroke.is_some() && paints.is_empty()));
         // A design's copies are groups, which have no line of their own.
         let default = line && paths.iter().all(|p| default_line_style(p)) && default_strokes(s, &lines, &marks);
         (default || one_stroke(&lines, &marks).is_some()).then_some(())?;
@@ -1011,10 +1012,7 @@ pub(crate) mod sample {
                 "copies that stand for 0",
                 designed(GraphKind::Column, &|g| g.series_columns = vec![Some(column(ColumnType::Repeating, 0.0)); 2], &star),
             ),
-            (
-                "copies past the limit",
-                designed(GraphKind::Column, &|g| g.series_columns = vec![Some(column(ColumnType::Repeating, 1e-6)); 2], &star),
-            ),
+            ("copies past the limit", designed(GraphKind::Column, &|g| g.series_columns = vec![Some(column(ColumnType::Repeating, 1e-6)); 2], &star)),
             ("plain columns in a series with a design", squares),
         ]
     }
@@ -1067,7 +1065,11 @@ pub(crate) mod sample {
                         vectorcraft_doc::AppearanceItem::Fill(_) => None,
                     });
                     let line = line.and_then(|s| {
-                        Some((rgb(&s.paint)?, hundredths(s.width), s.dash.as_ref().filter(|d| d.is_dashed()).map(|d| d.pattern.clone()).unwrap_or_default()))
+                        Some((
+                            rgb(&s.paint)?,
+                            hundredths(s.width),
+                            s.dash.as_ref().filter(|d| d.is_dashed()).map(|d| d.pattern.clone()).unwrap_or_default(),
+                        ))
                     });
                     objects.push((*guide, sides(n.geometric_bounds()), rgb(&n.appearance.fill_paint()), line));
                 }
