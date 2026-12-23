@@ -338,7 +338,7 @@ pub(super) fn note_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     if !(balance.is_finite() && graininess.is_finite() && relief.is_finite()) {
         return;
     }
-    let Some((place, _, tones)) = start(px, w, h, space) else { return };
+    let Some((place, bounds, tones)) = start(px, w, h, space) else { return };
     const DARK: f64 = 0.68;
     const LIGHT: f64 = 0.95;
     let paper = tones.split(balance.clamp(0.0, 50.0) / 50.0);
@@ -346,7 +346,9 @@ pub(super) fn note_paper(px: &mut [[u8; 4]], w: usize, h: usize, space: &PixelSp
     let grain = 0.02 * graininess.clamp(0.0, 10.0);
     let mut surface = paper.clone();
     for (i, v) in surface.v.iter_mut().enumerate() {
-        let fiber = if grain > 0.0 { grain * smooth_noise(SALT_PAPER, place.at(i % w, i / w) + Vec2::new(0.5, 0.5), 1.0) } else { 0.0 };
+        // Past the sides the outermost fibers go on, as the tones do.
+        let q = bounds.nearest(place.at(i % w, i / w), 0.0);
+        let fiber = if grain > 0.0 { grain * smooth_noise(SALT_PAPER, q + Vec2::new(0.5, 0.5), 1.0) } else { 0.0 };
         *v = 1.2 * *v + fiber as f32;
     }
     // Fibers lie flat: the surface is evened over three points along and none across, which makes

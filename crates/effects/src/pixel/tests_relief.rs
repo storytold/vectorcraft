@@ -320,6 +320,20 @@ fn a_dark_first_row_carries_on_past_the_top() {
     assert_eq!(first, at(&alone, w, 6, 0), "as without room around the picture");
 }
 
+/// The grain at a picture's sides is the same with and without room around it.
+#[test]
+fn note_paper_grain_does_not_depend_on_the_room_around_a_picture() {
+    let (w, h) = (18, 12);
+    // A light picture of 12 by 6 pixels with 3 pixels of room on each side.
+    let mut out = image(w, h, |x, y| if (3..15).contains(&x) && (3..9).contains(&y) { gray(220) } else { [0; 4] });
+    let s = PixelSpace { size: craft_geom::Vec2::new(12.0, 6.0), ..space(w, h) };
+    let params = json!({"graininess": 10, "relief": 11});
+    fx("sketch.notePaper", params.clone()).apply(&mut out, w, h, &s);
+    let tight = run("sketch.notePaper", params, &image(12, 6, |_, _| gray(220)), 12, 6);
+    let picture = |px: &[u8], w: usize, inset: usize| (0..72).map(|i| at(px, w, i % 12 + inset, i / 12 + inset)).collect::<Vec<_>>();
+    assert_eq!(picture(&out, w, 3), picture(&tight, 12, 0));
+}
+
 /// Art that is see-through all over is as light at its sides as inside.
 #[test]
 fn a_see_through_picture_has_no_dark_frame() {
