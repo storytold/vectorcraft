@@ -89,7 +89,7 @@ pub(crate) struct Interp<'a> {
     pub fonts: DictRef,
     /// Resources by category (`defineresource`).
     resources: DictRef,
-    depth: u32,
+    pub(super) depth: u32,
     ops: u64,
     /// Most operations this program may run: [`MAX_OPS`] and [`OPS_PER_BYTE`] for each byte.
     max_ops: u64,

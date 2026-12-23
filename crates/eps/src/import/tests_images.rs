@@ -10,11 +10,12 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use fax::{BitWriter, Bits};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::cmyk::Inks;
-use vectorcraft_doc::{ImageBlob, Node, NodeKind};
+use vectorcraft_doc::{ColorMode, Document, ImageBlob, Node, NodeKind};
 
 use super::import;
-use super::tests::{all, eps, fastest_png, read};
+use super::tests::{all, eps, fastest_png, fill, objects, read};
 use super::tests_generators::pixel;
 
 /// Each pixel of the first image, row by row.
@@ -965,6 +966,137 @@ fn an_image_in_a_pattern_cell_is_coarse_as_the_pattern_draws_it() {
                  /PaintProc { pop P [2 0 0 2 0 0] makepattern setpattern 0 0 4 4 rectfill } >> def \
                  Q [10 0 0 10 0 0] makepattern setpattern 0 0 100 100 rectfill";
     assert_eq!(marks(&format!("{}{outer}", cell(1.0))), [true], "10 points a pixel through both");
+}
+
+/// A pattern set again at another size has a swatch of its own where its image is coarse at one of
+/// the sizes and not at the other, whichever comes first, also when the image is in the cell of
+/// another pattern. Sizes that draw it alike share one swatch.
+#[test]
+fn a_pattern_set_again_at_another_size_measures_its_image_again() {
+    /// Whether the image in pattern `name`, or in the pattern its art is filled with, has hard pixels.
+    fn sharp(d: &Document, name: &str) -> bool {
+        let art = &d.patterns.iter().find(|p| p.name == name).unwrap().art;
+        let own = art.iter().find(|n| matches!(n.kind, NodeKind::Image(_))).map(|n| n.extras().pixelated);
+        own.unwrap_or_else(|| {
+            let inner = art.iter().find_map(|n| match fill(n) {
+                Some(Paint::Pattern { pattern, .. }) => Some(pattern),
+                _ => None,
+            });
+            sharp(d, inner.expect("a pattern in the cell"))
+        })
+    }
+    // P: a 2 × 2 image over a cell 1 unit across. Q: a cell 4 units across painted with P at twice
+    // its size.
+    let patterns = "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+                    /PaintProc { pop 2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image } >> def \
+                    /Q << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                    /PaintProc { pop P [2 0 0 2 0 0] makepattern setpattern 0 0 4 4 rectfill } >> def ";
+    // Each square's pattern, numbered in the order of first use, and whether its image has hard
+    // pixels, for the pattern and matrix it is painted with.
+    let painted = |uses: &[(&str, &str)]| -> Vec<(usize, bool)> {
+        let squares = uses.iter().enumerate().map(|(i, (p, m))| format!("{p} [{m}] makepattern setpattern {} 0 8 8 rectfill ", 10 * i));
+        let r = read(&format!("{patterns}{}", squares.collect::<String>()));
+        let names: Vec<String> = objects(&r.document)
+            .iter()
+            .map(|n| match fill(n) {
+                Some(Paint::Pattern { pattern, .. }) => pattern.clone(),
+                p => panic!("{p:?}"),
+            })
+            .collect();
+        let mut seen: Vec<&String> = vec![];
+        let number = |name| {
+            let at = seen.iter().position(|n| *n == name).unwrap_or(seen.len());
+            if at == seen.len() {
+                seen.push(name);
+            }
+            at
+        };
+        let numbers: Vec<usize> = names.iter().map(number).collect();
+        numbers.into_iter().zip(&names).map(|(n, name)| (n, sharp(&r.document, name))).collect()
+    };
+    // 10, 0.5, 4 (turned a quarter) and 1 points a pixel.
+    let (large, small, turned, smaller) = ("20 0 0 20 0 0", "1 0 0 1 0 0", "0 8 -8 0 0 0", "2 0 0 2 0 0");
+    assert_eq!(painted(&[("P", large), ("P", small), ("P", turned), ("P", smaller)]), [(0, true), (1, false), (0, true), (1, false)]);
+    assert_eq!(painted(&[("P", small), ("P", large), ("P", smaller), ("P", turned)]), [(0, false), (1, true), (0, false), (1, true)]);
+    // 10 × 0.5 points a pixel is not coarse, nor is 15 × 0.5: the two share a swatch.
+    let (wide, wider) = ("20 0 0 1 0 0", "30 0 0 1 0 0");
+    assert_eq!(painted(&[("P", large), ("P", wide), ("P", wider)]), [(0, true), (1, false), (1, false)]);
+    // Through Q: 20, 1 and 8 points a pixel. In the second, Q's first cell takes the swatch P has.
+    assert_eq!(painted(&[("Q", large), ("Q", small), ("Q", turned)]), [(0, true), (1, false), (0, true)]);
+    assert_eq!(painted(&[("P", large), ("Q", large), ("Q", small)]), [(0, true), (1, true), (2, false)]);
+}
+
+/// The colors in a pattern's cell count once toward the document's color mode, however many
+/// swatches its images make of it.
+#[test]
+fn a_pattern_with_two_swatches_counts_its_colors_once() {
+    let r = read(
+        "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+         /PaintProc { pop 1 0 0 setrgbcolor 0 0 0.2 0.2 rectfill 0 0 1 setrgbcolor 0.5 0 0.2 0.2 rectfill \
+         2 2 8 [2 0 0 -2 0 2] {<00ffff00>} image } >> def \
+         1 0 0 0 setcmykcolor 0 20 8 8 rectfill 0 1 0 0 setcmykcolor 10 20 8 8 rectfill 0 0 1 0 setcmykcolor 20 20 8 8 rectfill \
+         P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill",
+    );
+    assert_eq!(r.document.patterns.len(), 2);
+    assert_eq!(r.document.color_mode, ColorMode::Cmyk, "3 CMYK fills, 2 RGB fills in the cell");
+}
+
+/// A pattern whose `PaintProc` raises an error, draws nothing or finds its image's file at the end
+/// when it runs again for another size keeps the swatch it has, and the program goes on. It isn't
+/// run a third time for one more use at that size.
+#[test]
+fn a_pattern_that_draws_once_only_keeps_the_swatch_it_has() {
+    let image = "2 2 8 [2 0 0 -2 0 2]";
+    let once = |again: &str| format!("runs 1 eq {{ {image} {{<00ffff00>}} image }} {{ {again} }} ifelse");
+    let drained = format!("{image} data image");
+    for proc in [once("1 dict begin 5 6 (abc) 9 get"), once("stop"), once("exit"), once(""), drained] {
+        let r = read(&format!(
+            "/runs 0 def /data (00ffff00>) /ASCIIHexDecode filter def \
+             /P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+             /PaintProc {{ pop userdict /runs runs 1 add put {proc} }} >> def \
+             P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill \
+             P [1 0 0 1 0 0] makepattern setpattern 10 0 8 8 rectfill \
+             P [1 0 0 1 0 0] makepattern setpattern 20 0 8 8 rectfill \
+             1 0 0 setrgbcolor count 0 eq runs 2 eq and {{ 30 0 8 8 rectfill }} if"
+        ));
+        assert!(r.warnings.is_empty(), "{proc}: {:?}", r.warnings);
+        assert_eq!(r.document.patterns.len(), 1, "{proc}");
+        let squares = objects(&r.document);
+        // The last square is there only when the operand stack is as it was and the `PaintProc`
+        // ran twice.
+        assert_eq!(squares.len(), 4, "{proc}");
+        for square in &squares[..3] {
+            let kept = matches!(fill(square), Some(Paint::Pattern { pattern, .. }) if *pattern == r.document.patterns[0].name);
+            assert!(kept, "{proc}: {:?}", fill(square));
+        }
+    }
+}
+
+/// A pattern set where art is nested too deep to draw its cell keeps the swatch it has, also when
+/// its image would be smoothed there and has hard pixels in that swatch.
+#[test]
+fn a_pattern_nested_too_deep_keeps_the_swatch_it_has() {
+    // P, then P at a twentieth of the size in the innermost of 8 patterns, each in the cell of the
+    // next.
+    let around: String = (1..=8)
+        .map(|i| {
+            let inner = if i == 1 { "P".to_string() } else { format!("Q{}", i - 1) };
+            format!(
+                "/Q{i} << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 4 4] /XStep 4 /YStep 4 \
+                 /PaintProc {{ pop {inner} matrix makepattern setpattern 0 0 4 4 rectfill }} >> def "
+            )
+        })
+        .collect();
+    let r = read(&format!(
+        "/P << /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 \
+         /PaintProc {{ pop 2 2 8 [2 0 0 -2 0 2] {{<00ffff00>}} image }} >> def {around} \
+         P [20 0 0 20 0 0] makepattern setpattern 0 0 8 8 rectfill Q8 matrix makepattern setpattern 10 0 8 8 rectfill"
+    ));
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let d = &r.document;
+    assert_eq!(d.patterns.len(), 9, "P and the 8 around it");
+    let innermost = d.patterns[1].art.iter().find_map(|n| fill(n));
+    assert!(matches!(innermost, Some(Paint::Pattern { pattern, .. }) if *pattern == d.patterns[0].name), "{innermost:?}");
 }
 
 /// The image and the mask of an ImageType 3 each have their own `Interpolate`. A CMYK image's mask

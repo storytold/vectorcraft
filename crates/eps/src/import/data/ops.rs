@@ -760,6 +760,9 @@ impl Interp<'_> {
                 self.unalloc(copied);
             }
         }
+        if n > 0 && out.iter().any(Vec::is_empty) {
+            self.out.drained = self.out.drained.saturating_add(1);
+        }
         Ok(out)
     }
 
@@ -1216,11 +1219,14 @@ impl Interp<'_> {
         // and `Interpolate`. A file VectorCraft wrote says `Interpolate false` for its pixelated
         // images, whatever their size, and nothing for the others.
         let (drawn, own) = (self.out.cell * xf, self.own_file);
-        let hard = |interpolate: Option<bool>, samples: Affine| match interpolate {
+        let mut hard = |interpolate: Option<bool>, samples: Affine| match interpolate {
             Some(true) => false,
             Some(false) if own => true,
             None if own => false,
-            _ => coarse(drawn * samples),
+            _ => {
+                self.out.measure(xf * samples);
+                coarse(drawn * samples)
+            }
         };
         let (pixelated, mask_pixelated) = (hard(img.interpolate, img.reduced), hard(img.mask_interpolate, img.mask_reduced));
         // An image keeps its transparent pixels in itself, unless it has no room for them (CMYK) or
@@ -1318,7 +1324,7 @@ const COARSE_SAMPLE: f64 = 2.0;
 /// (PLRM 3rd ed. §4.10, false when an image dictionary leaves it out) with hard pixels, which show
 /// in such an image at the document's own size. A finer one (a photo) is smoothed when the view
 /// enlarges it, as placed images are, and keeps its smooth reduced views.
-fn coarse(xf: Affine) -> bool {
+pub(crate) fn coarse(xf: Affine) -> bool {
     let [a, b, c, d, ..] = xf.as_coeffs();
     // `xf` comes from inverted matrices: a size within rounding of the limit counts as at it.
     let wide = |v: f64| v >= COARSE_SAMPLE - 1e-6;

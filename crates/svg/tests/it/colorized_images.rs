@@ -327,7 +327,13 @@ fn a_black_and_white_colorized_image_asks_for_hard_pixels() {
     let gray = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
     let d = document(gray.clone(), Some(Paint::solid(Color::rgb8(255, 0, 0))));
     let svg = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None).svg;
-    assert!(svg.contains("image-rendering=\"pixelated\"") && svg.matches("image-rendering").count() == 1, "{svg}");
+    // The attribute is on the image in the mask and on the rectangle the mask cuts out, and there is
+    // no other request.
+    let marked = svg.lines().filter(|l| l.contains(" image-rendering=\"pixelated\""));
+    let mut elements: Vec<_> = marked.filter_map(|l| l.split_whitespace().next()).collect();
+    elements.sort_unstable();
+    assert_eq!(elements, ["<image", "<rect"], "{svg}");
+    assert_eq!(svg.matches("image-rendering").count(), 2, "{svg}");
     for (bytes, hard, marked) in [(bilevel(), true, false), (bilevel(), true, true), (gray, false, false)] {
         let mut d = document(bytes, Some(Paint::solid(Color::rgb8(255, 0, 0))));
         let id = d.layers[0].children().unwrap()[0].id;

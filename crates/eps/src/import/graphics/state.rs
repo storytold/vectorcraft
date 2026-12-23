@@ -1,7 +1,7 @@
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, Clip, Color, DefaultHasher, DictRef, Document, Drawn, FAR_AWAY, FillLayer, FillRule, Hash,
     HashMap, HashSet, Hasher, LIMIT, LineCap, LineJoin, MAX_DRAWN, MAX_NEST, MAX_NODES, Node, NodeId, NodeKind, Obj, Paint, PathData, Point, Rc,
-    Rect, Shared, StrokeLayer, TOO_MUCH,
+    Rect, Shared, StrokeLayer, TOO_MUCH, Vec2, coarse,
 };
 
 /// A colour space.
@@ -145,16 +145,19 @@ pub(crate) struct Out {
     /// Rectangles painted with a shading (`shfill`): a clipping group of one is the clip path
     /// filled with it.
     pub shadings: HashSet<NodeId>,
-    /// Tiling patterns made into pattern swatches: the pattern's `PaintProc` (a pattern made
-    /// again with `makepattern` shares it) and cell, the colour an uncoloured one painted in, and
-    /// the swatch's name. Each list holds the patterns of one [`tiling_hash`]; a pattern whose
-    /// cell has a NaN corner is left out.
+    /// Tiling patterns made into pattern swatches. Each list holds the patterns of one
+    /// [`tiling_hash`]; a pattern whose cell has a NaN corner is left out.
     pub(super) tilings: HashMap<u64, Vec<Tiling>>,
     /// How deep art drawn apart (a pattern's cell, a Type 3 glyph) is nested.
     pub apart: u32,
     /// The space art is drawn in → the document: a pattern cell's placement by its pattern (and
     /// by those around it) while the cell is drawn, else the identity.
     pub cell: Affine,
+    /// The images drawn so far in that space whose size there tells whether they are coarse
+    /// ([`coarse`]): what maps their samples into the space, without its translation, each once.
+    pub(super) measured: Vec<Affine>,
+    /// How many times image data was read from a source that gave none, its file at the end.
+    pub drained: usize,
     /// The glyphs of fonts the file carries for families that aren't available, gathered for the
     /// fonts kept with the document (see `file_fonts`).
     pub file_glyphs: super::super::file_fonts::FileFontGlyphs,
@@ -165,7 +168,31 @@ fn sane(r: Rect) -> bool {
 }
 
 /// A tiling pattern made into a pattern swatch, as [`Out::tilings`] lists it.
-pub(super) type Tiling = (Shared<Obj>, Rect, Option<Paint>, String);
+pub(super) struct Tiling {
+    /// Its `PaintProc` (a pattern made again with `makepattern` shares it).
+    pub proc: Shared<Obj>,
+    pub tile: Rect,
+    /// The colour an uncoloured one painted in.
+    pub under: Option<Paint>,
+    /// The placement ([`Out::cell`]) its cell was drawn at, and the images measured in it
+    /// ([`Out::measured`]).
+    pub cell: Affine,
+    pub measured: Vec<Affine>,
+    /// The swatch's name. A pattern that couldn't be drawn again for another placement is listed
+    /// for that one too, with the swatch it kept.
+    pub name: String,
+}
+
+impl Tiling {
+    /// Would the cell placed by `cell` draw the same images with hard pixels as this swatch does?
+    pub fn same_pixels(&self, cell: Affine) -> bool {
+        self.measured.iter().all(|samples| coarse(self.cell * *samples) == coarse(cell * *samples))
+    }
+}
+
+/// Most sizes of images measured in one space ([`Out::measured`]). The images of further sizes in a
+/// pattern's cell stay as the first use of the pattern draws them.
+const MAX_MEASURED: usize = 64;
 
 /// A hash of what tells tiling patterns apart in [`Out::tilings`]. Patterns that compare equal
 /// hash alike: each number goes in by its bits, and −0 goes in as 0.
@@ -208,7 +235,18 @@ impl Out {
             tilings: HashMap::new(),
             apart: 0,
             cell: Affine::IDENTITY,
+            measured: vec![],
+            drained: 0,
             file_glyphs: Default::default(),
+        }
+    }
+
+    /// Note an image that is coarse or not by its size, whose samples `samples` maps into the space
+    /// art is drawn in ([`Self::measured`]).
+    pub fn measure(&mut self, samples: Affine) {
+        let samples = samples.with_translation(Vec2::ZERO);
+        if self.measured.len() < MAX_MEASURED && !self.measured.contains(&samples) {
+            self.measured.push(samples);
         }
     }
 
