@@ -1121,8 +1121,15 @@ impl ExportForScreensDialog {
     }
 
     /// The right column: Select, Export to, Export PDFs As, the format rows and Save Preset's name; or
-    /// the Format Settings while `__settings` names a format.
+    /// the Format Settings while `__settings` names a format. The settings close when only 3D assets are left checked.
     fn options_pane(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
+        // The format rows do not apply to 3D assets. They are off when every checked asset is one, or, with nothing
+        // checked, every asset listed.
+        let doc = self.doc.as_ref().map(|s| &*s.doc).filter(|_| text(fields, "tab") == "assets");
+        let off = doc.filter(|doc| asset_export::only_3d(doc, &checked_assets(Some(doc), fields))).map(|_| asset_export::only_3d_reason());
+        if off.is_some() && !text(fields, "__settings").is_empty() {
+            fields.insert("__settings".into(), json!(""));
+        }
         let wanted = text(fields, "__settings");
         if SETTINGS.iter().any(|(id, _)| *id == wanted) {
             let picking = screen_formats::settings(ui, fields, &self.pdf_presets, self.drawn_colors.as_ref());
@@ -1142,10 +1149,6 @@ impl ExportForScreensDialog {
         let web = self.web;
         crate::panels::section(tl!("Export to:")).show(ui, |ui, _| destination(ui, fields, web, extended));
         pdf_mode(ui, fields);
-        // The format rows do not apply to 3D assets. They are off when every checked asset is one, or, with nothing
-        // checked, every asset listed.
-        let doc = self.doc.as_ref().map(|s| &*s.doc).filter(|_| text(fields, "tab") == "assets");
-        let off = doc.filter(|doc| asset_export::only_3d(doc, &checked_assets(Some(doc), fields))).map(|_| asset_export::only_3d_reason());
         if extended {
             screen_extended::platform_row(ui, fields, off);
         }

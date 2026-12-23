@@ -18922,8 +18922,9 @@ when the object uses a library surface. The panel shows a Format row for the 3D 
 asset's `format3D` (null for a picture asset).
 
 The Assets tab of Export for Screens lists the 3D assets with the others, marked 3D with their mesh format. Its OK
-writes the checked ones as mesh files into the export folder itself, beside the pictures, and its file total counts
-them. While only 3D assets are checked, the format rows and Format Settings are off, and OK runs `assets.export3D`
+writes the checked ones as mesh files, and its file total counts them. On the desktop they go into the export folder
+itself, beside the pictures. On the web the mesh files download first and then the pictures, each group as one ZIP when
+it holds several files; when the pictures fail, the mesh files have already downloaded. While only 3D assets are checked, the format rows and Format Settings are off, and OK runs `assets.export3D`
 alone and leaves `document.exportSettings` as it was. `document.exportForScreens` refuses a 3D asset in its `assets`.
 
 `assets.export3D {assets?, folder?, zip?, textureSize?}` writes each 3D asset (default: all of them) as a mesh file named after it:

@@ -203,8 +203,15 @@ fn only_3d_assets_turn_the_format_rows_off() {
     set(&mut panel.app(), "assets", json!([solid, flat]));
     panel.frame();
     assert!(rows.iter().all(|name| panel.enabled(name)));
-    // The format rows do not matter to a mesh file, so an export without any works.
+    // Open Format Settings close once no picture is left checked.
+    set(&mut panel.app(), "__settings", json!("jpg"));
+    panel.frame();
+    assert_eq!(field(&panel.app(), "__settings"), "jpg");
     set(&mut panel.app(), "assets", json!([solid]));
+    panel.frame();
+    assert_eq!(field(&panel.app(), "__settings"), "");
+    assert!(!panel.enabled("Format Settings"));
+    // The format rows do not matter to a mesh file, so an export without any works.
     set(&mut panel.app(), "formats", json!([]));
     set(&mut panel.app(), "folder", json!(""));
     try_confirm(&mut panel.app()).unwrap_err();
