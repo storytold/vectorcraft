@@ -886,11 +886,7 @@ impl<'a> Reader<'a> {
         // empty group, with nothing to check the stroke against.
         let drawn;
         let look = if !hidden && self.styles.get(&style).is_some_and(|st| centered_with_only_copies(object, look, st, &self.hidden_ids)) {
-            let mut copy = look.clone();
-            if let Some(children) = copy.children_mut() {
-                children.clear();
-            }
-            drawn = copy;
+            drawn = emptied(look);
             &drawn
         } else {
             look
@@ -912,9 +908,8 @@ impl<'a> Reader<'a> {
         // something: the look is checked below. The look stays without a check on anything but a path
         // or a compound path, in a brush's art, and once no check is left of those the object takes.
         let centered = self.styles.get(&style).is_some_and(|st| centered_with_look(object, look, st));
-        let moving = self.styles.get(&style).is_some_and(|st| st.moves_outline() && !moves_plainly(object, paints_gradient(st)));
-        let checks = if moving { self.move_checks } else { self.dash_checks };
-        let unchecked = centered && !can_check_widths(object, self.in_brush_art, checks);
+        let checks = (self.dash_checks, self.move_checks);
+        let unchecked = centered && !self.styles.get(&style).is_some_and(|st| can_check_widths(object, st, self.in_brush_art, checks));
         let appearance = self.styles.get(&style).filter(|st| !unchecked && !(sampled && follows_pen(st))).and_then(|st| {
             styled(
                 object,
@@ -957,7 +952,7 @@ impl<'a> Reader<'a> {
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => None,
             Some(ap) if moves_more(object, &ap) => {
-                let varied = if centered { varied_stroke(object, &ap) } else { None };
+                let varied = centered.then(|| varied_stroke(object, &ap)).flatten();
                 let alike = !self.in_brush_art && self.move_checks > 0 && varied.is_some() == centered && {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
@@ -978,7 +973,7 @@ impl<'a> Reader<'a> {
                 alike.then_some(ap)
             }
             Some(ap) if centered || aligns_dashes(&ap) => {
-                let varied = if centered { varied_stroke(object, &ap) } else { None };
+                let varied = centered.then(|| varied_stroke(object, &ap)).flatten();
                 let alike = self.dash_checks > 0 && varied.is_some() == centered && {
                     self.dash_checks -= 1;
                     #[cfg(test)]
@@ -1651,10 +1646,23 @@ fn centered_with_look(object: &Node, look: &Node, st: &crate::import::ai::style:
     st.centered && slot_of(object.name.as_deref()).is_none() && draws_as_shown(look, &HashSet::new())
 }
 
-/// Can a stroke with one centered width array on `object` be checked against its drawn look: is it
-/// on a path or a compound path, outside a brush's art, with one of `checks` left?
-fn can_check_widths(object: &Node, in_brush_art: bool, checks: usize) -> bool {
-    matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !in_brush_art && checks > 0
+/// `look`, a group, with nothing in it.
+fn emptied(look: &Node) -> Node {
+    let mut empty = look.clone();
+    if let Some(children) = empty.children_mut() {
+        children.clear();
+    }
+    empty
+}
+
+/// Can a stroke with one centered width array, on `object` with style `st`, be checked against its
+/// drawn look: is it on a path or a compound path, outside a brush's art, with one left of the
+/// checks it takes? `dashes` and `moves` are what is left of [`Reader::dash_checks`] and
+/// [`Reader::move_checks`]; an object whose effect moves more than its outline takes the latter.
+fn can_check_widths(object: &Node, st: &crate::import::ai::style::ArtStyle, in_brush_art: bool, (dashes, moves): (usize, usize)) -> bool {
+    let moving = st.moves_outline() && !moves_plainly(object, paints_gradient(st));
+    let left = if moving { moves } else { dashes };
+    matches!(object.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !in_brush_art && left > 0
 }
 
 /// The one shown variable-width stroke of `appearance` on `object`, for [`look_alike`].
