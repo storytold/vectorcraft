@@ -14481,10 +14481,10 @@ is shown by its name alone. The log is written with `stopOnError` on or off, als
 the 32 MiB limit ends logs the failures so far, the file or data set that passed the limit, the reason and the counts up
 to there. The batch makes the file, replacing one there, before it opens a source file or selects a data set, and stops
 when it cannot be written, when a file there cannot be read, or when it is a source file, the file of an open document or
-an existing file that a step names. Canceling the batch does not stop the log from being written. The reply gives the
-file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
+an existing file that a step names. Canceling the batch once it has made the file does not stop the log from being
+written; one canceled before that leaves a file there as it is. The reply gives the file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the
 batch first wrote, as when a step wrote it (it is kept), the reply gives the reason as `errorLogError`, and the dialog's
-message shows it. The contents are compared once, right before the log is written. The error of a batch that ended early
+message shows it. The contents are compared right before the log is written. The error of a batch that ended early
 includes the reason. In the dialog, Log Errors to File shows an Error
 Log row with Browse… to name the file. The log's layout is VectorCraft's own. Before any file is opened, `action.batch`
 refuses a step without a command, with a command the engine does not have, with params its command refuses, or with

@@ -135,6 +135,8 @@ struct ErrorLog<'a> {
     failures: std::cell::RefCell<Option<Vec<String>>>,
     /// How many files or data sets have been played, failed ones included.
     played: std::cell::Cell<usize>,
+    /// The file or data set being played, which a panic ends.
+    playing: std::cell::RefCell<Option<String>>,
     /// The paths concealed from the client when the file was made ([`concealed_paths`]).
     concealed: std::cell::RefCell<Vec<ConcealedPath>>,
 }
@@ -142,7 +144,7 @@ struct ErrorLog<'a> {
 #[cfg(not(target_arch = "wasm32"))]
 impl<'a> ErrorLog<'a> {
     fn new(path: String, label: &'a str) -> Self {
-        Self { path, label, failures: Default::default(), played: Default::default(), concealed: Default::default() }
+        Self { path, label, failures: Default::default(), played: Default::default(), playing: Default::default(), concealed: Default::default() }
     }
 
     /// Plays the batch `play`, then finishes the log ([`ErrorLog::finish`]), also when `play` panics.
@@ -155,6 +157,9 @@ impl<'a> ErrorLog<'a> {
             }
             Err(panic) => {
                 let msg = crate::guard::panic_message(panic.as_ref());
+                if let Some(source) = self.playing.take() {
+                    self.add(&source, &msg);
+                }
                 let mut ended = Err(EngineError::Internal { cmd: "action.batch".into(), msg });
                 self.finish(s, &mut ended);
                 match ended {
@@ -212,8 +217,14 @@ impl<'a> ErrorLog<'a> {
         }
     }
 
+    /// Notes that `source`, a file's path or a data set's name, starts to play.
+    fn start(&self, source: &str) {
+        self.playing.replace(Some(source.to_owned()));
+    }
+
     /// Counts a file or data set that played without an error.
     fn played(&self) {
+        self.playing.take();
         self.played.set(self.played.get() + 1);
     }
 
@@ -684,6 +695,9 @@ fn batch_folder(s: &mut Session, cmd: &str, p: &Value, override_open: bool, run:
             picker.pick(&base, |stem| output_names(run.dest_folder, stem, &outputs, doc), existing, own.as_deref())
         };
         let guard = kept.as_ref().map(|kept| KeptFiles::guard(kept, Some(path)));
+        if let Some(log) = log {
+            log.start(path);
+        }
         let result = process_one_file(s, &run, &places, path, pick, guard, &mut written);
         picker.written.extend(written.iter().cloned());
         match result {
@@ -775,6 +789,9 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
                 reserved.extend(output_names(&replacement));
                 stem = &replacement;
             }
+        }
+        if let Some(log) = log {
+            log.start(name);
         }
         let mut pass = || process_one_dataset(s, &run, &places, key, name, stem, &mut written);
         let result = match &kept {
@@ -2414,12 +2431,14 @@ mod tests {
         let r = crate::guard::catch_panic(|| {
             log.while_playing(&mut Session::new(), |_| {
                 log.add("a.svg", "no selection");
+                log.start("b.svg");
                 panic!("boom")
             })
         });
         assert_eq!(r.unwrap_err(), "boom");
         let text = std::fs::read_to_string(&log.path).unwrap();
-        assert!(text.starts_with("Batch: Center\na.svg: no selection\nThe batch ended early: internal error in `action.batch`: boom"), "{text}");
+        let start = "Batch: Center\na.svg: no selection\nb.svg: boom\nThe batch ended early: internal error in `action.batch`: boom";
+        assert!(text.starts_with(start) && text.ends_with("\n2 processed, 2 failed\n"), "{text}");
 
         // The panic's message says when the log was not written.
         let log = open_log("log-panic");
