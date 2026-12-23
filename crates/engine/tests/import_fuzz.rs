@@ -7030,12 +7030,21 @@ fn linked_areas_used_as_a_mask_open_as_one_clipping_path() {
 proptest! {
     #![proptest_config(config())]
 
-    /// That `.ai` with its mask of linked areas damaged (its groups, text paths, rendering mode and characters): read, or
-    /// refused.
+    /// That `.ai` with its mask of linked areas damaged (its groups, text paths, rendering mode and characters): read, with
+    /// the frames of every thread in the document, or refused.
     #[test]
     fn ps_form_ai_linked_areas_used_as_a_mask_never_panic(cut in 0usize..500, edits in prop::collection::vec((0usize..500, prop::sample::select(vec!['0', '1', '7', '-', '.', ' ', '\n', '(', ')', '\\', 'T', 'p', 'P', 'O', 'o', 'r', 'x', 'q', 'Q', 'u', 'U', 'W', 'm', 'L', 'n'])), 0..12)) {
         let text = linked_areas_ai(&mutate_text(&linked_mask(), cut, &edits));
-        survive("PostScript-form .ai with a damaged mask of linked areas", || vectorcraft_engine::cmd::fileio::load("x.ai", text.as_bytes()).ok().map(|l| l.doc))?;
+        let mut threads = vec![];
+        survive("PostScript-form .ai with a damaged mask of linked areas", || {
+            let doc = vectorcraft_engine::cmd::fileio::load("x.ai", text.as_bytes()).ok()?.doc;
+            let is_type = |id| matches!(doc.node(id).map(|n| &n.kind), Some(vectorcraft_doc::NodeKind::Text(_)));
+            threads = doc.text_threads.iter().map(|t| (t.len(), t.iter().filter(|id| is_type(**id)).count())).collect();
+            Some(doc)
+        })?;
+        for (listed, found) in threads {
+            prop_assert!(listed >= 2 && found == listed, "a thread of {listed} frames with {found} in the document");
+        }
     }
 
     /// That `.ai` with its linked areas damaged (their text paths, frames and characters): read, or
