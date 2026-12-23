@@ -547,8 +547,15 @@ fn apply_rows(art: &mut Node, rows: &InstanceRowEffects, transfer: RowTransfer<'
     rows.symbol.as_deref().is_none_or(|symbol| add_row_effects(symbol, art, &rows.fill, &rows.stroke, transfer))
 }
 
+/// `n`, a live object in an instance's art, evaluated so that the instance's fill and stroke effects
+/// reach what it draws: the canvas outlines the type in it, and print does through its outliner.
+/// `None` when print refuses it.
 fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
-    let Some((_, reserve, outline)) = transfer.print else { return Some(evaluated(transfer.doc, n)) };
+    let Some((_, reserve, outline)) = transfer.print else {
+        let mut art = evaluated(transfer.doc, n);
+        outline_nested_text(transfer.doc, &mut art, false);
+        return Some(art);
+    };
     let refused = Cell::new(false);
     let charge = |nodes| {
         let accepted = !refused.get() && reserve(nodes);
@@ -571,6 +578,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let separate_clip = |node: &Node| try_separate_type_clip_reserving(node, unless_refused, |_| Ok(())).ok().flatten();
     let hooks = Hooks {
         live_member: Some(&live_member),
+        enter_member: Some(&later_effects_of),
         outline_at_depth: Some(DepthOutliner::new(&outline)),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
@@ -586,18 +594,58 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
 
 /// [`live_member_art`] for print, with `n`, a live object inside the art being evaluated, evaluated
 /// as [`evaluate_row_art`] does, which charges what it makes. What outlining type and the effects
-/// add is charged once they are applied. A refusal gives an empty group.
+/// add is charged once they are applied. The outlines of type mark the filled paths that were
+/// character strokes, so the instance's stroke effects reach them, and type that stays type is left
+/// for print to outline. A refusal gives an empty group.
 fn row_member_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     let (_, reserve, _) = transfer.print?;
     if !n.appearance.effects.iter().any(|e| e.visible) {
         return None;
     }
     let empty = || Some(Node::group(n.id, vec![]));
+    let later = later_effects_of(n);
     let Some(evaluated) = evaluate_row_art(n, transfer) else { return empty() };
+    drop(later);
+    let _marked = MarkedStrokes::enter();
     let within = (&SymbolNodes::default(), &[] as &[String], Some(reserve));
     let art = art_with_own_effects(transfer.doc, transfer.doc, n, Some(&evaluated), &outline_text, within);
     let growth = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(evaluated.count_with_masks()));
     if reserve(growth) { art } else { empty() }
+}
+
+/// [`Hooks::enter_member`] for `n`: while the live objects in a group, layer or live object are
+/// evaluated, its Transform effects count among those their raster effects still go through
+/// ([`crate::raster::LaterGroups`]). `None` for an Intertwine, which takes no geometry effects, for
+/// paths, and for an object whose 3D effect keeps its effects on it
+/// ([`crate::group::members_as_drawn`], [`builds_solid`]).
+fn later_effects_of(n: &Node) -> Option<Box<dyn std::any::Any>> {
+    let applies = match n.kind {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => !crate::has_solid(n) && !crate::has_revolve(n),
+        _ => needs_outline(n) && !builds_solid(n),
+    };
+    applies.then(|| Box::new(crate::raster::LaterGroups::enter(&n.appearance.effects)) as Box<dyn std::any::Any>)
+}
+
+thread_local! {
+    /// Do the outlines of type mark the character strokes that became filled paths
+    /// ([`MarkedStrokes`])?
+    static MARKED_STROKES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Until it is dropped, the outlines of type mark the character strokes that became filled paths
+/// ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]), as print's own outlines do.
+struct MarkedStrokes(bool);
+
+impl MarkedStrokes {
+    fn enter() -> Self {
+        Self(MARKED_STROKES.replace(true))
+    }
+}
+
+impl Drop for MarkedStrokes {
+    fn drop(&mut self) {
+        MARKED_STROKES.set(self.0);
+    }
 }
 
 /// Does the art of the symbol named `from` in `doc` hold an instance of the symbol named `to`, at
@@ -660,6 +708,7 @@ fn add_row_effects(outer: &str, n: &mut Node, fill: &[Effect], stroke: &[Effect]
     }
     // A clip group's first member is its clipping path, whatever its kind.
     let clips = n.clips();
+    let _later = later_effects_of(n);
     let child = RowTransfer { level: transfer.level + 1, ..transfer };
     n.children_mut().into_iter().flatten().skip(usize::from(clips)).all(|c| {
         let child = child.enter(c);
@@ -1639,7 +1688,7 @@ pub fn outline_text_with_inlines<E>(
 
 /// The outlines of type `n`, laid out as `t`, with its inline graphics from `place_inline` when
 /// their symbols are looked up in `symbols`. `include_frame` adds its painted frame, and `print`
-/// marks the character strokes that became filled paths
+/// (or a [`MarkedStrokes`] held) marks the character strokes that became filled paths
 /// ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]).
 fn outline_text_art<E>(
     symbols: Option<&SymbolBoxes>,
@@ -1679,7 +1728,7 @@ fn outline_text_art<E>(
         // A stroke outlined for a nonuniform placement is now a filled path, but it still
         // receives the effects of the original stroke row.
         if let Some(stroke) = &mut stroke {
-            if print {
+            if print || MARKED_STROKES.get() {
                 stroke.extras_mut().outlined_text_stroke = true;
             }
             for item in stroke.appearance.items.iter_mut().filter(|item| crate::paints(item)) {
@@ -1811,7 +1860,10 @@ fn outline_art_with(
         _ if has_transform_art(n) || (apart && has_transform_copies(n)) => one_piece(n),
         _ if vectorcraft_doc::live::is_live(n) => match symbol_art {
             Some(evaluated) => evaluated.clone(),
-            None => resolved(symbols, paint_doc, n, outline, nodes, shown, reserve),
+            None => {
+                let _later = later_effects_of(n);
+                resolved(symbols, paint_doc, n, outline, nodes, shown, reserve)
+            }
         },
         _ => return None,
     };
@@ -1940,11 +1992,13 @@ pub(crate) fn symbol_art_with(paint_doc: Option<&Document>, art: &Node, outline:
 
 /// The art that `n`, a live object inside the art being evaluated, draws with the effects of its
 /// own, as [`reshape`] gives it on its own: its geometry effects applied, and its remaining effects
-/// but Pathfinder, which only a group or layer draws, on the group of that art. With a 3D effect,
-/// the group keeps all of them in order, as a group with one does
-/// ([`crate::group::members_as_drawn`]). An Intertwine takes no geometry effects of its own, so they
-/// are left out. The art keeps the Knockout Group of `n` ([`live_knockout`]). `None` when `n` has
-/// no visible effect. With `reserve`, live art is charged while it is generated, and what outlining
+/// but Pathfinder, which only a group or layer draws, on the group of that art. A blend with a 3D
+/// effect keeps all of them in order on the group, as a group with one does
+/// ([`crate::group::members_as_drawn`]); any other live object draws flat, so its 3D effects are
+/// left out ([`builds_solid`]). An Intertwine takes no geometry effects of its own, so they are left
+/// out. The art keeps the Knockout Group of `n` ([`live_knockout`]). Type in the art stays type
+/// unless geometry effects, a 3D effect or a distorted Repeater reshape it. `None` when `n` has no
+/// visible effect. With `reserve`, live art is charged while it is generated, and what outlining
 /// type and the effects add to it once `n`'s art is made; a refusal gives an empty group. The other
 /// arguments are those of [`resolved`].
 fn live_member_art(
@@ -1989,18 +2043,29 @@ fn art_with_own_effects(
     outline: OutlineHook,
     within: (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
 ) -> Option<Node> {
-    let three_d = crate::has_solid(n) || crate::has_revolve(n);
-    let mut art = if !three_d && needs_outline(n) && !geometry_effects(n).is_empty() {
+    let solid = builds_solid(n);
+    let mut art = if !solid && needs_outline(n) && !geometry_effects(n).is_empty() {
         as_art_opts(symbols, paint_doc, n, evaluated, outline, within, (false, None))?
-    } else {
+    } else if solid || matches!(&n.kind, NodeKind::Repeat(r) if r.distorted()) {
         dressed(outline_art_with(symbols, paint_doc, n, evaluated, outline, within, false)?, n)
+    } else {
+        let (nodes, shown, reserve) = within;
+        dressed(evaluated.cloned().unwrap_or_else(|| resolved(symbols, paint_doc, n, outline, nodes, shown, reserve)), n)
     };
-    if three_d {
+    if solid {
         art.appearance.effects = n.appearance.effects.clone();
+    } else {
+        art.appearance.effects.retain(|e| !crate::is_three_d(&e.id));
     }
     art.appearance.effects.retain(|e| !crate::is_pathfinder(&e.id));
     art.knockout = live_knockout(n, &art);
     Some(art)
+}
+
+/// Do the 3D effects of live object `n` build a solid from its art? Those of a blend do; the other
+/// live objects draw flat with one.
+fn builds_solid(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Blend { .. }) && (crate::has_solid(n) || crate::has_revolve(n))
 }
 
 /// The Knockout Group of `art`, the art of live object `n`: that of `n`, except that a blend's
@@ -2016,7 +2081,10 @@ fn live_knockout(n: &Node, art: &Node) -> vectorcraft_doc::Knockout {
 /// document whose file shows symbol instances or effects gives the art they draw at the file's
 /// size, placed ([`crate::placed::file_art`]), and expansion continues on its remaining live art.
 /// A visible live object inside `n` with effects of its own becomes the art it draws with them
-/// ([`live_member_art`]), except in a clipping path. The effects of `n` itself are left to the caller.
+/// ([`live_member_art`]), except in a clipping path, and its raster effects follow the Transform
+/// effects of the groups and live objects around it inside `n` as well ([`later_effects_of`]). An
+/// instance that art still holds ends the art of a symbol that holds itself, so it stays an
+/// instance. The effects of `n` itself are left to the caller.
 /// `reserve` is charged for live art while it is generated. It is given only with an `outline` that
 /// leaves symbol instances in place, and a placed document is then expanded without `file_art`,
 /// which does not charge what it makes.
@@ -2038,18 +2106,40 @@ fn resolved(
         _ => art_of(doc, paint_doc, m, outline, nodes, shown),
     };
     let placed = |file: &FileArt<'_>| crate::placed::file_art(doc?, file, outline, nodes, shown);
-    let live_member = |m: &Node, _: usize| live_member_art(doc, paint_doc, m, outline, nodes, shown, reserve);
+    // The instances left in the art of the live objects inside `n`, which `outline` has nothing more
+    // to give for.
+    let finished = RefCell::new(FinishedInstances::new());
+    let live_member = |m: &Node, _: usize| {
+        let art = live_member_art(doc, paint_doc, m, outline, nodes, shown, reserve)?;
+        note_instances(&art, &mut finished.borrow_mut());
+        Some(art)
+    };
     let hooks = Hooks {
         outline_at_depth: Some(DepthOutliner::new(&inner)),
         symbols: doc,
         placed_art: if reserve.is_none() { Some(&placed) } else { None },
         live_member: Some(&live_member),
+        enter_member: Some(&later_effects_of),
         reserve,
         ..Default::default()
     };
     let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
-    instances_as_art(doc, paint_doc, &mut art, outline, nodes, shown);
+    instances_as_art(doc, paint_doc, &mut art, outline, nodes, shown, &finished.borrow());
     art
+}
+
+/// Symbol instances in finished art, by address. Each is held, so no other node takes its address.
+type FinishedInstances = HashMap<*const Node, Arc<Node>>;
+
+/// Adds the symbol instances under `n` to `out`.
+fn note_instances(n: &Node, out: &mut FinishedInstances) {
+    for c in n.children().into_iter().flatten() {
+        if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+            out.insert(Arc::as_ptr(c), Arc::clone(c));
+        } else {
+            note_instances(c, out);
+        }
+    }
 }
 
 /// `n`'s art from `outline`, inside the art of the symbols named in `shown`. For a symbol instance
@@ -2089,18 +2179,30 @@ fn art_of(
 }
 
 /// Replace every symbol instance under `n` for which [`art_of`] gives art by that art. `shown`
-/// names the symbols whose art `n` is in, outermost first.
-fn instances_as_art(doc: Option<&Document>, paint_doc: Option<&Document>, n: &mut Node, outline: OutlineHook, nodes: &SymbolNodes, shown: &[String]) {
+/// names the symbols whose art `n` is in, outermost first. The instances in `finished` stay.
+fn instances_as_art(
+    doc: Option<&Document>,
+    paint_doc: Option<&Document>,
+    n: &mut Node,
+    outline: OutlineHook,
+    nodes: &SymbolNodes,
+    shown: &[String],
+    finished: &FinishedInstances,
+) {
     let Some(ch) = n.children_mut() else { return };
     for c in ch.iter_mut() {
         if matches!(c.kind, NodeKind::SymbolInstance { .. }) {
+            if finished.contains_key(&Arc::as_ptr(c)) {
+                continue;
+            }
             if let Some(mut o) = art_of(doc, paint_doc, c, outline, nodes, shown) {
                 o.name = c.name.clone();
                 (o.visible, o.opacity, o.blend, o.isolate) = (c.visible, c.opacity, c.blend, c.isolate);
                 *c = Arc::new(o);
             }
         } else if c.children().is_some() {
-            instances_as_art(doc, paint_doc, Arc::make_mut(c), outline, nodes, shown);
+            let _later = later_effects_of(c);
+            instances_as_art(doc, paint_doc, Arc::make_mut(c), outline, nodes, shown, finished);
         }
     }
 }
@@ -3068,7 +3170,9 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
         _ => None,
     };
     let Some(charge) = reserve else {
-        return whole(None).unwrap_or_else(|| outlined_members(doc, art));
+        let Some(mut out) = whole(None) else { return outlined_members(doc, art) };
+        outline_nested_text(doc, &mut out, false);
+        return out;
     };
     let before = art.count_with_masks();
     // What the live-art hooks reserve while they generate it, so the growth charge leaves it out.
@@ -3083,9 +3187,11 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
     // Growth that expanding the live art makes beyond what its hooks reserved, and the growth from
     // outlining the type left in the expanded art, measured on its own.
     let (mut out, growth) = match whole(Some(&hook_charge)) {
-        Some(out) => {
-            let growth = out.count_with_masks().saturating_sub(before).saturating_sub(reserved.get());
-            (out, growth)
+        Some(mut out) => {
+            let expanded = out.count_with_masks();
+            outline_nested_text(doc, &mut out, false);
+            let outlined = out.count_with_masks().saturating_sub(expanded);
+            (out, expanded.saturating_sub(before).saturating_sub(reserved.get()).saturating_add(outlined))
         }
         None => {
             let live_member = |m: &Node, _: usize| live_member(m, Some(&hook_charge));
@@ -3095,6 +3201,7 @@ fn outlined_mask_art(doc: Option<&Document>, art: &Node, reserve: Option<Reserve
                 symbols: doc,
                 reserve: Some(&hook_charge),
                 live_member: Some(&live_member),
+                enter_member: Some(&later_effects_of),
                 ..Default::default()
             };
             let mut out = vectorcraft_doc::live::expand_deep_hooks(art, hooks);
@@ -7321,6 +7428,54 @@ mod row_effect_transfer_tests {
         assert!(charged > 0);
         assert!(print(charged).0.is_some());
         assert!(print(charged - 1).0.is_none(), "one object too few refuses the transfer");
+    }
+
+    /// In print, the character stroke that a stretched type's outlines turn into a filled path takes
+    /// the instance's stroke effects also inside a live object with geometry effects of its own.
+    #[test]
+    fn print_gives_outlined_character_strokes_in_live_members_the_stroke_effects() {
+        use vectorcraft_doc::color::{Color, Paint};
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let one = |n: Node| {
+            let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0);
+            if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+                (*rows, *cols) = (1, 1);
+            }
+            NodeKind::Repeat(grid)
+        };
+        let style = vectorcraft_doc::CharStyle {
+            fill: Paint::solid(Color::BLACK),
+            stroke: Paint::solid(Color::WHITE),
+            stroke_width: 2.0,
+            ..Default::default()
+        };
+        let mut text = TextObject::point(Point::new(10.0, 28.0), "H", style);
+        text.xf = Affine::scale_non_uniform(2.0, 1.0);
+        let mut inner = Node::new(NodeId(20), one(Node::new(NodeId(21), NodeKind::Text(Box::new(text)))));
+        inner.appearance.effects.push(effect("distort.transform", serde_json::json!({ "moveH": 10 })));
+        let mut art = Node::new(NodeId(30), one(inner));
+        let mut instance = Node::new(NodeId(40), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+        fill.effects.push(effect("distort.transform", serde_json::json!({ "moveH": 3 })));
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::None, 1.0);
+        stroke.effects.push(effect("distort.transform", serde_json::json!({ "moveH": 7 })));
+        instance.appearance.items.extend([AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)]);
+
+        let mut doc = Document::new(500.0, 500.0);
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), art: Arc::new(art.clone()), dynamic: false });
+        let symbols = doc.symbol_boxes().quick();
+        let transfer = InstanceEffectTransfer::new(&symbols);
+        let outline = |_: &Node, _: usize, _: usize, _: bool| None;
+        assert!(transfer.transfer_instance(&instance, &mut art, &|_| true, &outline, &HashSet::new()).is_some());
+        let mut moves = vec![];
+        art.walk(&mut |n| {
+            for item in n.appearance.items.iter().filter(|item| crate::paints(item)) {
+                let by: Vec<f64> = item.effects().iter().filter_map(|e| e.params["moveH"].as_f64()).collect();
+                moves.push((n.extras().outlined_text_stroke, by));
+            }
+        });
+        assert_eq!(moves, [(false, vec![3.0]), (true, vec![7.0])], "the letter's fill, then its stroke");
     }
 
     #[test]

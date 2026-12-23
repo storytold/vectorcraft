@@ -816,19 +816,19 @@ pub(crate) fn follows(id: &str) -> bool {
 }
 
 thread_local! {
-    /// The linear part of the Transform effects of the groups and layers whose members are being
-    /// evaluated ([`LaterGroups`]), which those groups apply to the members' raster effects once
+    /// The linear part of the Transform effects of the groups, layers and live objects whose members
+    /// are being evaluated ([`LaterGroups`]), which those apply to the members' raster effects once
     /// the members are evaluated: the members' light and stroke directions are rounded for them as
     /// well ([`follow_transform`]).
     static LATER_GROUPS: std::cell::Cell<Affine> = const { std::cell::Cell::new(Affine::IDENTITY) };
 }
 
-/// The Transform effects of a group or layer whose members are being evaluated before the group's
-/// own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
+/// The Transform effects of a group, layer or live object whose members are being evaluated before
+/// its own effects are applied to them, added to [`LATER_GROUPS`] until it is dropped.
 pub(crate) struct LaterGroups(Affine);
 
 impl LaterGroups {
-    /// Add the Transform effects of `owner`, a group's or layer's own effects ([`contents_step`]),
+    /// Add the Transform effects of `owner`, such an object's own effects ([`contents_step`]),
     /// to those the members will still go through.
     pub(crate) fn enter(owner: &[Effect]) -> Self {
         let was = LATER_GROUPS.with(|l| l.get());

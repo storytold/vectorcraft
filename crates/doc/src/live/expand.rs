@@ -32,6 +32,9 @@ pub type PatternTiles<'a> = &'a dyn Fn(&str, Affine, Rect) -> Option<Vec<Node>>;
 /// The art a live object at a drawing level draws with its own effects (see [`Hooks::live_member`]).
 pub type LiveMemberHook<'a> = &'a dyn Fn(&Node, usize) -> Option<Node>;
 
+/// A value held while the members of an object are evaluated (see [`Hooks::enter_member`]).
+pub type EnterMemberHook<'a> = &'a dyn Fn(&Node) -> Option<Box<dyn std::any::Any>>;
+
 /// What live evaluation asks of the crates above this one (`vectorcraft-effects` supplies them).
 #[derive(Clone, Copy, Default)]
 pub struct Hooks<'a> {
@@ -82,6 +85,11 @@ pub struct Hooks<'a> {
     /// that call is given, whose effects stay with the caller, nor in a clipping path. It also gets
     /// the drawing level of the object, as [`Hooks::outline_at_depth`] counts it (0 without that hook).
     pub live_member: Option<LiveMemberHook<'a>>,
+    /// Asked about each object that is or holds a live object inside the art that
+    /// [`expand_deep_hooks`] evaluates, but not about the object that call is given or one that
+    /// [`Self::live_member`] gives as art. What it returns is dropped once the object's members
+    /// are evaluated.
+    pub enter_member: Option<EnterMemberHook<'a>>,
 }
 
 impl Hooks<'_> {
@@ -970,7 +978,11 @@ fn expand_deep_drawing(n: &Node, hooks: Hooks, keep_mounted: bool) -> Node {
             }
             if subtree_has_drawn_live(c) {
                 let hooks = hooks.member(index == 0 && clips);
-                *c = Arc::new(live_member_art(c, hooks).unwrap_or_else(|| expand_deep_drawing(c, hooks, keep_mounted)));
+                let art = live_member_art(c, hooks).unwrap_or_else(|| {
+                    let _entered = hooks.enter_member.and_then(|enter| enter(c));
+                    expand_deep_drawing(c, hooks, keep_mounted)
+                });
+                *c = Arc::new(art);
             }
         }
     }
@@ -1324,6 +1336,35 @@ mod tests {
         assert_eq!(*member(&member(&art, 1), 1), Node::group(NodeId(60), vec![]), "the hook's art stands for the object");
         assert_eq!(*member(&art, 0), expand_deep_hooks(&mesh(3), hooks), "without art from the hook, the object is evaluated");
         assert!(asked.take().is_empty(), "the evaluated object itself is left to the caller");
+    }
+
+    /// What the enter hook returns for an object is held while the live objects in it are asked
+    /// about, and dropped after them.
+    #[test]
+    fn the_enter_hook_holds_its_value_while_an_objects_members_are_evaluated() {
+        use std::{cell::RefCell, rc::Rc};
+        struct Entered(Rc<RefCell<Vec<NodeId>>>);
+        impl Drop for Entered {
+            fn drop(&mut self) {
+                self.0.borrow_mut().pop();
+            }
+        }
+        let mesh = |id| Arc::new(Node { id: NodeId(id), ..mesh_fixture() });
+        let inner = Node::group(NodeId(4), vec![mesh(5)]);
+        let root = Node::group(NodeId(2), vec![Arc::new(Node::group(NodeId(3), vec![Arc::new(inner)])), mesh(6)]);
+        let around = Rc::new(RefCell::new(vec![]));
+        let asked = RefCell::new(vec![]);
+        let own = |n: &Node, _: usize| {
+            asked.borrow_mut().push((n.id, around.borrow().clone()));
+            None
+        };
+        let enter = |n: &Node| -> Option<Box<dyn std::any::Any>> {
+            around.borrow_mut().push(n.id);
+            Some(Box::new(Entered(Rc::clone(&around))))
+        };
+        expand_deep_hooks(&root, Hooks { live_member: Some(&own), enter_member: Some(&enter), ..Default::default() });
+        assert_eq!(asked.take(), [(NodeId(5), vec![NodeId(3), NodeId(4)]), (NodeId(6), vec![])]);
+        assert!(around.take().is_empty());
     }
 
     #[test]

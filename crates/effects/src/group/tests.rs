@@ -1084,6 +1084,88 @@ fn a_symbol_that_holds_itself_in_a_live_object_with_effects_ends() {
     assert!((w - 120.0).abs() < 1e-6, "{w}");
 }
 
+/// Outside symbol art, a live object with effects of its own that shows a symbol holding itself
+/// draws the symbol's art as often as one without effects does.
+#[test]
+fn a_live_object_with_effects_draws_a_symbol_that_holds_itself_as_often_as_without() {
+    let instance = |id| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+    let art = Node::group(NodeId(19), vec![Arc::new(square_at_100()), Arc::new(instance(18))]);
+    let mut d = Document::new(800.0, 800.0);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "S".into(), dynamic: false, art: Arc::new(art.clone()) });
+    let hook = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| art.clone());
+    let drawn = |own: Option<Effect>| {
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(0), ..Default::default() };
+        let kind = NodeKind::Blend { children: vec![Arc::new(square_at_100()), Arc::new(instance(21))], spec: Box::new(spec) };
+        let blend = own.into_iter().fold(Node::new(NodeId(20), kind), with_effect);
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(blend)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+        member_leaves(Some(&d), &g, Some(&hook)).len()
+    };
+    let plain = drawn(None);
+    assert!(plain >= 2, "the square and the symbol's art: {plain}");
+    assert_eq!(drawn(Some(offset_10())), plain);
+}
+
+/// A live member's light direction is rounded once for its own rotation and those of every group
+/// and live object around it, as that of a plain group in its place is.
+#[test]
+fn a_live_members_light_is_rounded_for_the_nested_objects_around_it() {
+    let turned = || effect("distort.transform", serde_json::json!({"rotate": 30}));
+    let lit = |n: Node| with_effect(with_effect(n, effect("artistic.roughPastels", serde_json::json!({"lightDirection": "top"}))), turned());
+    let in_group = |n: Node| with_effect(Node::group(NodeId(9), vec![Arc::new(n)]), turned());
+    let in_repeat = |n: Node| {
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        with_effect(Node::new(NodeId(9), NodeKind::Repeat(grid)), turned())
+    };
+    let light = |n: Node| {
+        let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), offset_10());
+        let mut found = vec![];
+        evaluate_container(None, &g).unwrap().walk(&mut |n| {
+            for e in n.appearance.effects.iter().filter(|e| e.id == "artistic.roughPastels") {
+                found.push(e.params["lightDirection"].clone());
+            }
+        });
+        found
+    };
+    let plain = light(in_group(lit(Node::group(NodeId(20), vec![Arc::new(square_at_100())]))));
+    assert_eq!(plain.len(), 1, "{plain:?}");
+    assert_eq!(light(in_group(lit(blend_of_squares()))), plain, "in a group");
+    assert_eq!(light(in_repeat(lit(blend_of_squares()))), plain, "in a repeat");
+}
+
+/// A 3D effect on a live object other than a blend draws nothing on its own, so the art of that
+/// object in a group has only its geometry effects applied.
+#[test]
+fn a_3d_effect_on_a_live_member_that_draws_flat_is_left_out() {
+    let solid = || effect(crate::solids::EXTRUDE, serde_json::json!({}));
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(square_at_100())], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let warp = vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+    let envelope = NodeKind::Envelope {
+        content: vec![Arc::new(square_at_100())],
+        kind: Box::new(warp),
+        frame: Box::new(craft_geom::Affine::IDENTITY),
+        options: Default::default(),
+        fidelity: 0.0,
+        editing: false,
+    };
+    for (what, kind) in [("repeat", NodeKind::Repeat(grid)), ("envelope", envelope)] {
+        for (own, width) in [(vec![solid()], 100.0), (vec![solid(), scaled(50.0)], 50.0)] {
+            let member = own.into_iter().fold(Node::new(NodeId(20), kind.clone()), with_effect);
+            let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 50})));
+            let art = evaluate_container(None, &g).unwrap();
+            let member = &art.children().unwrap()[0];
+            assert!(member.appearance.effects.is_empty(), "{what}: {:?}", member.appearance.effects);
+            let w = member.geometric_bounds().unwrap().width();
+            assert!((w - width).abs() < 0.1, "{what}: {w}");
+        }
+    }
+}
+
 /// A nested group's Pathfinder effect runs before the outer group's geometry effects: the back
 /// square minus the front one is 50 pt wide, and offset by 10 pt it is 70 pt (offsetting the
 /// squares first leaves 50 pt).
@@ -1196,6 +1278,32 @@ fn a_baked_group_that_keeps_its_type_applies_its_members_effects_first() {
     assert_eq!(text, 2, "the type stays type, copied");
     let w = baked.node(NodeId(5)).unwrap().geometric_bounds().unwrap().width();
     assert!((w - 250.0).abs() < 1e-6, "{w}");
+}
+
+/// Type in a live object with only raster effects stays type when a group that only moves is baked.
+#[test]
+fn a_baked_group_keeps_the_type_of_a_live_member_with_raster_effects() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let style = CharStyle { size: 24.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let text = Node::new(NodeId(3), NodeKind::Text(Box::new(TextObject::point(Point::new(20.0, 60.0), "Type", style))));
+    let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(text)], 0.0, 0.0);
+    if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+        (*rows, *cols) = (1, 1);
+    }
+    let member = with_effect(Node::new(NodeId(20), NodeKind::Repeat(grid)), effect("stylize.dropShadow", serde_json::json!({})));
+    let g = with_effect(Node::group(NodeId(10), vec![Arc::new(member)]), effect("distort.transform", serde_json::json!({"moveH": 200})));
+    let mut d = Document::new(800.0, 800.0);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, g).unwrap();
+    let baked = crate::bake_document(&d).unwrap();
+    let (mut text, mut shadows) = (0, 0);
+    baked.walk(|n| {
+        text += usize::from(matches!(n.kind, NodeKind::Text(_)));
+        shadows += n.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow").count();
+    });
+    assert_eq!((text, shadows), (1, 1), "the type stays type, with the shadow on the repeat's art");
 }
 
 /// A clip group's clipping path and the clipped members take their own effects first.
