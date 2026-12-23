@@ -1908,6 +1908,25 @@ fn linear_stops(n: &Node) -> (Vec<(f32, f32)>, Point, Point) {
     (g.gradient.stops.iter().map(|s| (s.offset, level(&s.color))).collect(), geom.start, geom.end)
 }
 
+/// A diagonal gradient written in a unit square and stretched to its box, for `shfill` and as a
+/// pattern: each point has the color the file gives it.
+#[test]
+fn a_linear_gradient_in_an_uneven_space_keeps_its_lines_of_one_color() {
+    let axial = "<< /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >>";
+    for body in [
+        format!("10 40 translate 80 20 scale 0 0 1 1 rectclip {axial} shfill"),
+        format!("<< /PatternType 2 /Shading {axial} >> [80 0 0 20 10 40] makepattern setpattern 10 40 80 20 rectfill"),
+    ] {
+        let o = objects(&read(&body).document);
+        let Some(Paint::Gradient(g)) = fill(&o[0]) else { panic!("{:?}", o[0]) };
+        let geom = g.geom.unwrap();
+        for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.2, 0.7)] {
+            let at = geom.param_at(GradientKind::Linear, Point::new(10.0 + 80.0 * x, 60.0 - 20.0 * y));
+            assert!((at - (x + y) / 2.0).abs() < 1e-6, "{body}: {at} at {x}, {y} of the square");
+        }
+    }
+}
+
 #[test]
 fn abutting_strips_of_a_gradient_become_one_gradient() {
     // A grey ramp drawn right to left as 40 strips 2 pt wide under a clip, after a strip of no

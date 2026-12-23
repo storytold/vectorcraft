@@ -1452,6 +1452,34 @@ fn a_shape_filled_with_a_shading_becomes_one_path_with_the_gradient() {
     }
 }
 
+/// An app writes a diagonal gradient in a unit square and stretches it to the box: each point has
+/// the color the file gives it, also when the space is slanted, for `sh`, a fill and a stroke.
+#[test]
+fn a_linear_gradient_in_an_uneven_space_keeps_its_lines_of_one_color() {
+    use craft_geom::{Affine, Point};
+    let shading = "/ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 1 1] /Extend [true true] /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >>";
+    for m in [[80.0, 0.0, 0.0, 20.0, 10.0, 40.0], [60.0, 10.0, 30.0, 40.0, 5.0, 20.0]] {
+        let matrix = m.map(|v: f64| v.to_string()).join(" ");
+        let resources =
+            format!("/Shading << /Sh0 << {shading} >> >> /Pattern << /P0 << /PatternType 2 /Matrix [{matrix}] /Shading << {shading} >> >> >>");
+        for paint in [
+            format!("q {matrix} cm 0 0 1 1 re W n /Sh0 sh Q"),
+            "/Pattern cs /P0 scn 10 40 80 20 re f".to_string(),
+            "/Pattern CS /P0 SCN 4 w 10 40 80 20 re S".to_string(),
+        ] {
+            let d = open(&one_page(&paint, &resources, &[]));
+            let paints: Vec<Paint> = all(&d).iter().flat_map(|n| n.appearance.items.iter().map(|i| i.paint().clone()).collect::<Vec<_>>()).collect();
+            let [Paint::Gradient(g)] = paints.as_slice() else { panic!("{paint}: one gradient: {paints:?}") };
+            let geom = g.geom.unwrap();
+            for (x, y) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.2, 0.7)] {
+                let Point { x: px, y: py } = Affine::new(m) * Point::new(x, y);
+                let at = geom.param_at(GradientKind::Linear, Point::new(px, 100.0 - py));
+                assert!((at - (x + y) / 2.0).abs() < 1e-6, "{paint}: {at} at {x}, {y} of the square");
+            }
+        }
+    }
+}
+
 #[test]
 fn appearance_items_are_untouched_for_plain_art() {
     // Plain art keeps importing as before: no masks, groups or clips appear.
