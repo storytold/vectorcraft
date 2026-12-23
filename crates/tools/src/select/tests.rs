@@ -1493,6 +1493,53 @@ fn a_grabbed_point_on_an_anchor_or_a_crossing_wins_over_a_touch() {
     }
 }
 
+/// Snap Moved Objects Tangent to Paths: the grabbed point stays where two ruler guides cross, also
+/// farther off than the touch, with and without Shift. On one guide alone it gives way to the touch.
+#[test]
+fn a_grabbed_point_where_ruler_guides_cross_wins_over_a_touch() {
+    let shift = Mods { shift: true, ..Mods::default() };
+    let level_apart = [(150.0, 150.0, 50.0), (400.0, 216.0, 60.0)];
+    let press = (130.0, 160.0);
+    for (circles, by, mods, guides, crossed, touch) in [
+        // The pressed point comes to (290.4, 342.8), 2 pt from the touch.
+        (&TWO_CIRCLES, TWO_APART, Mods::default(), (293.4, 341.3), (163.4, 181.3), (162.0, 184.0)),
+        // It comes to (289, 160), and slides 3 pt on to the touch.
+        (&level_apart, (159.0, 0.0), shift, (292.9, 160.0), (162.9, 0.0), (162.0, 0.0)),
+    ] {
+        let (mut d, id) = doc_with_circles(circles);
+        d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, guides.0));
+        let (m, label) = circle_moved(&d, id, press, by, mods, |_| {});
+        assert!(about(m, touch), "{m:?}: on one guide");
+        assert_eq!(label.as_deref(), Some("tangent"));
+        d.add_ruler_guide(&vectorcraft_doc::Guide::new(false, guides.1));
+        let (m, label) = circle_moved(&d, id, press, by, mods, |_| {});
+        assert!(moved_by(m, crossed), "{m:?}: where two cross");
+        assert_ne!(label.as_deref(), Some("tangent"));
+    }
+}
+
+/// Snap Moved Objects Tangent to Paths: an anchor of the selection nearer another anchor lands on it,
+/// though lining up on both axes would also make the outlines touch. With Snap Moved Objects by Nearest
+/// Point off, the selection lines up. A copy does the same.
+#[test]
+fn a_nearer_anchor_wins_over_lining_up_where_the_outlines_touch() {
+    let (mut d, _) = doc_with_circles(&[(400.0, 300.0, 50.0)]);
+    let (l, id) = (d.layers[0].id, d.alloc_id());
+    let path = craft_geom::shapes::rounded_rectangle(Rect::new(100.0, 100.0, 160.0, 140.0), 10.0);
+    d.insert(Some(l), 0, vectorcraft_doc::Node::path(id, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    // The right side comes to x 347.8, 2.2 pt from the circle, and an anchor of the bottom side to
+    // (297.8, 318), 0.5 pt from the end of the line.
+    let d = with_lines(d, &[((298.2, 318.3), (305.0, 340.0))]);
+    for alt in [false, true] {
+        let mods = Mods { alt, ..Mods::default() };
+        for (nearest, want, text) in [(true, (188.2, 178.3), "anchor"), (false, (190.0, 178.3), "tangent")] {
+            let (m, label) = circle_moved(&d, id, (120.0, 125.0), (187.8, 178.0), mods, |c| c.snap_moved_nearest = nearest);
+            assert!(moved_by(m, want), "{m:?}: nearest point {nearest}, a copy {alt}");
+            assert_eq!(label.as_deref(), Some(text), "nearest point {nearest}, a copy {alt}");
+        }
+    }
+}
+
 /// Snap Moved Objects Tangent to Paths gives way to Snap to Last Location and to Snap to Pixel.
 #[test]
 fn a_touch_gives_way_to_the_last_location_and_to_pixels() {

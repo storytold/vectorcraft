@@ -1896,8 +1896,21 @@ impl Targets {
     /// [`Self::snap_held_onto_path`]), sit where paths or the ruler guides of `rulers` cross, or on the
     /// middle of a segment, rather than somewhere along a path?
     pub(crate) fn is_crossing_or_midpoint(&self, q: Point, tol: f64, rulers: Option<&Targets>) -> bool {
+        self.midpoint(q, 1e-3 * tol).is_some() || self.is_crossing_with(q, tol, rulers.unwrap_or(self))
+    }
+
+    /// Does `q`, where a point within `tol` of these targets landed, sit where two of them cross? Of the
+    /// ruler guides alone ([`Self::rulers`]), where two ruler guides cross.
+    pub(crate) fn is_crossing(&self, q: Point, tol: f64) -> bool {
+        self.is_crossing_with(q, tol, self)
+    }
+
+    /// [`Self::is_crossing`] with the ruler guides from `rulers`. The lines right at `q` come first, as
+    /// only so many are paired. At a high zoom those pieces of guides are so short that
+    /// [`PathSeg::intersect_line`] takes them for parallel, so the longer ones within `tol` come next.
+    fn is_crossing_with(&self, q: Point, tol: f64, rulers: &Targets) -> bool {
         let near = 1e-3 * tol;
-        self.midpoint(q, near).is_some() || self.crossing_with(q, near, rulers.unwrap_or(self)).is_some()
+        [near, tol].into_iter().any(|reach| self.crossing_with(q, reach, rulers).is_some_and(|c| c.distance(q) <= near))
     }
 
     /// The middle of a target segment ([`halfway`]) nearest `p`, within `tol`. Of the path segments a

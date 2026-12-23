@@ -30,6 +30,13 @@ const MAX_TRACKS: usize = 32;
 /// How near zero (document units) counts as zero, and how near two ways count as the same.
 const ZERO: f64 = 1e-7;
 
+/// How near (document units) an end of a part is to a touch that is there.
+const SAME: f64 = 1e-6;
+
+/// The length (document units) from which an edge counts as a straight side. A shorter one may be the
+/// piece of a curve between an anchor and the extreme right beside it ([`Part::arc`]).
+const SIDE: f64 = 1e-3;
+
 /// The least angle between two tangents (radians) of a move that touches in two places. Nearly
 /// parallel ones, as on either side of an anchor where a path runs smoothly, are one place.
 const APART: f64 = 1e-3;
@@ -140,6 +147,17 @@ impl Part {
             // The derivative is parallel to anything where it is zero.
             .max_by(|s, t| speed(*s).total_cmp(&speed(*t)));
         c.eval(t.unwrap_or(nearest_end))
+    }
+
+    /// Does it leave `p`, one of its ends, along the unit direction `u` (`true`) or against it? None when
+    /// `p` is not an end of it, or when it runs in another direction there.
+    fn leaves(&self, p: Point, u: Vec2) -> Option<bool> {
+        let ends = match self.shape {
+            Shape::Edge(l) => [(l.p0, l.p1 - l.p0), (l.p1, l.p0 - l.p1)],
+            Shape::Arc(c, [t0, t1], [a, b]) => [(c.eval(t0), a), (c.eval(t1), -b)],
+        };
+        let away = ends.into_iter().filter(|(end, _)| end.distance(p) <= SAME).find_map(|(_, v)| unit(v).filter(|v| v.cross(u).abs() < APART));
+        away.map(|v| v.dot(u) > 0.0)
     }
 }
 
@@ -394,11 +412,51 @@ fn two_touches(tracks: &[(Track, Vec<f64>)], reach: f64) -> Option<[Touch; 2]> {
     best.map(|(_, both)| both)
 }
 
+/// Does an arc among `parts` end at `p` and go on there as a straight side along the unit direction `u`?
+/// Not where another arc leaves `p` the way the side does, as between the curves of a circle: a straight
+/// path that ends there too is another one.
+fn straightens(parts: &[Part], p: Point, u: Vec2) -> bool {
+    let (mut sides, mut arcs) = ([false; 2], [false; 2]);
+    for part in parts {
+        let Some(ahead) = part.leaves(p, u) else { continue };
+        match part.shape {
+            Shape::Arc(..) => arcs[usize::from(ahead)] = true,
+            Shape::Edge(l) if (l.p1 - l.p0).hypot() > SIDE => sides[usize::from(ahead)] = true,
+            Shape::Edge(_) => {}
+        }
+    }
+    (0..2).any(|way| sides[way] && !arcs[way] && arcs[1 - way])
+}
+
+/// Does the outline of `art`, carried by `by`, or a target of `near` go on straight from `touch`
+/// ([`straightens`])? That is so where a rounded corner ends at a straight side: the two then touch all
+/// along that side, and sliding along it to the end of the corner brings nothing. True too when the work
+/// left for looking runs out.
+fn goes_on_straight(art: &Outline, near: &[(Rect, PathSeg)], by: Vec2, touch: &Touch, search: &mut Search) -> bool {
+    let from = touch.at - touch.way - by;
+    let moved = within(&art.parts, |p| p.bounds.center().x, from.x, art.reach + SAME);
+    if !search.spend(COMPARE * (near.len() + moved.len())) {
+        return true;
+    }
+    if straightens(moved, from, touch.along) {
+        return true;
+    }
+    let mut parts = vec![];
+    for (_, seg) in near.iter().filter(|(b, _)| b.inflate(SAME, SAME).contains(touch.at)) {
+        if !search.spend(CUT) {
+            return true;
+        }
+        Part::cut(seg, &mut parts);
+    }
+    straightens(&parts, touch.at, touch.along)
+}
+
 impl Targets {
     /// The shortest move of at most `reach` that makes `art`, carried by `d`, touch one of the target
     /// segments `near`, or, when there is one, that makes it touch in two places at once. With a unit
-    /// direction `line`, the shortest one along that line that makes it touch. None when nothing is in
-    /// reach. Returns the move, with a line along the tangent and a label at each place it touches.
+    /// direction `line`, the shortest one along that line that makes it touch, but not where the art would
+    /// touch all along a straight segment that runs along the line ([`goes_on_straight`]). None when
+    /// nothing is in reach. Returns the move, with a line along the tangent and a label at each place it touches.
     pub(super) fn touch_moved(
         &self,
         art: &Outline,
@@ -423,8 +481,12 @@ impl Targets {
             both.to_vec()
         } else {
             let touches = measured.iter().flat_map(|(track, at)| at.iter().map(|s| track.at(*s)));
-            let nearest = touches.filter(|t| t.way.hypot() <= reach).fold(None, |best, t| shorter(best, t.way.hypot(), t));
-            vec![nearest?.1]
+            let mut touches: Vec<Touch> = touches.filter(|t| t.way.hypot() <= reach).collect();
+            touches.sort_by(|a, b| a.way.hypot().total_cmp(&b.way.hypot()));
+            let left = search.pass(WORK);
+            let nearest =
+                touches.into_iter().find(|t| line.is_none_or(|u| t.along.cross(u).abs() >= APART || !goes_on_straight(art, near, d, t, left)));
+            vec![nearest?]
         };
         let way = touches.first()?.way;
         let guides = touches.iter().flat_map(|t| {
@@ -523,6 +585,55 @@ mod tests {
         assert!(touch(&circle(83.0, 60.0, 50.0), &circle(0.0, 0.0, 50.0), Some(Vec2::new(1.0, 0.0)), 2.5).0.is_none());
         // On a level segment, 2 pt from its end, it touches wherever it goes.
         assert!(touch(&circle(98.0, 20.0, 20.0), &[line((0.0, 0.0), (100.0, 0.0))], Some(Vec2::new(1.0, 0.0)), 4.0).0.is_none());
+    }
+
+    /// Rounded rectangles flush along their sides do not slide along them until the corner arcs meet, nor
+    /// does a circle go to the end of a side it is in line with. Two circles, whose curves go on, do slide
+    /// until they are side by side, and rounded rectangles still slide until their corners touch.
+    #[test]
+    fn art_flush_along_a_straight_side_does_not_slide_along_it() {
+        let rounded = |x: f64, y: f64, r: f64| segments(&craft_geom::shapes::rounded_rectangle(Rect::new(x, y, x + 60.0, y + 40.0), r));
+        let (level, upright) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0));
+        let fixed = rounded(0.0, 0.0, 10.0);
+        // Beside it, below it, and over it with their left sides in line.
+        for (x, y, r, along) in [(60.0, 3.0, 10.0, upright), (3.0, 40.0, 10.0, level), (0.0, 24.0, 5.0, upright)] {
+            assert_eq!(touch(&rounded(x, y, r), &fixed, Some(along), 4.0).0, None, "at ({x}, {y})");
+        }
+        // The right side runs from y 10 to y 30, level with the circle's center at y 32.
+        assert_eq!(touch(&circle(70.0, 32.0, 10.0), &fixed, Some(upright), 4.0).0, None, "a circle beside the target's side");
+        assert_eq!(touch(&fixed, &circle(70.0, 32.0, 10.0), Some(upright), 4.0).0, None, "the moved side beside a circle");
+        let copies = [fixed.clone(), fixed.clone()].concat();
+        assert_eq!(touch(&circle(70.0, 32.0, 10.0), &copies, Some(upright), 4.0).0, None, "a circle beside two copies in place");
+        // Also with a straight path of its own through where they touch, or that ends there.
+        let with = |y: f64| [circle(0.0, 0.0, 10.0), vec![line((10.0, y), (10.0, 50.0))]].concat();
+        for (near, what) in [(circle(0.0, 0.0, 10.0), "alone"), (with(-50.0), "with a path between them"), (with(0.0), "with a path from there")] {
+            let (way, _) = touch(&circle(20.0, 3.0, 10.0), &near, Some(upright), 4.0).0.unwrap();
+            assert!((way - Vec2::new(0.0, -3.0)).hypot() < 1e-6, "{way:?}: circles side by side, {what}");
+        }
+        // The centers of the corner arcs are 12 apart in y, so 16 apart in x where the corners touch.
+        let (way, _) = touch(&rounded(58.0, 32.0, 10.0), &fixed, Some(level), 4.0).0.unwrap();
+        assert!((way - Vec2::new(-2.0, 0.0)).hypot() < 0.05, "{way:?}: corner to corner");
+    }
+
+    /// An arc goes on as a straight side, but not as a sliver of an edge, nor where a second arc goes on.
+    #[test]
+    fn an_arc_goes_on_as_a_side_or_not() {
+        let up = Vec2::new(0.0, -1.0);
+        // A quarter circle that leaves the origin downwards, and one that leaves it upwards.
+        let quarter = |way: f64| {
+            let c = CubicBez::new((0.0, 0.0), (0.0, 5.5 * way), (4.5, 10.0 * way), (10.0, 10.0 * way));
+            Part::arc(c, 0.0, 1.0).unwrap()
+        };
+        let side = |y: f64| Part::edge(Line::new((0.0, y), (0.0, 0.0))).unwrap();
+        for (parts, want, what) in [
+            (vec![quarter(1.0), side(-20.0)], true, "a side"),
+            (vec![quarter(1.0), side(-2e-5)], false, "a sliver"),
+            (vec![quarter(1.0), quarter(-1.0), side(-20.0)], false, "a second arc"),
+            (vec![quarter(1.0), side(20.0)], false, "a side the way the arc goes"),
+            (vec![side(-20.0)], false, "no arc"),
+        ] {
+            assert_eq!(straightens(&parts, Point::ZERO, up), want, "{what}");
+        }
     }
 
     /// A circle near two others goes to where it touches both, from outside or inside, rather than to

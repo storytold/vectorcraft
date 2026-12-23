@@ -15452,12 +15452,12 @@ lands on:
   grabbed point that comes near an anchor, corner or center, or that lands where paths or ruler guides cross or in the
   middle of a segment, stays there. When the bounds or a ruler guide line up as near or nearer, the selection lines up;
   in line on one axis alone, it also slides along the other until it touches. Where lining up on both axes also makes it
-  touch, as with two circles side by side, it goes there even when another touch is nearer. A grabbed anchor that lands elsewhere on
-  a path stays there when that is as near or nearer; a point of the edge does not. With `snapMovedNearest` on, an anchor
-  of the selection landing on an anchor comes before touching, and its other landings come after. With Shift the
-  selection slides along the drag's own line until it touches in one place; sliding along a straight segment it touches
-  already, it only lines up. An Alt copy also lands tangent to the
-  original. Straight edges against straight segments, images, type and the contents of an envelope do not count. The
+  touch, as with two circles side by side, it goes there even when another touch is nearer. A grabbed anchor that lands
+  elsewhere on a path stays there when that is as near or nearer; a point of the edge does not. With `snapMovedNearest`
+  on, an anchor of the selection landing on an anchor nearer than lining up comes before touching, and its other landings
+  come after. With Shift the selection slides along the drag's own line until it touches in one place. No slide goes along
+  a straight side to the end of a rounded corner or of the side: it only lines up there. An Alt copy also lands tangent to
+  the original. Straight edges against straight segments, images, type and the contents of an envelope do not count. The
   search is limited, as for `snapMovedNearest`. With `false` the outline does not land tangent. With View › Snap to Grid
   or Snap to Pixel the move snaps as described for `snapMovedNearest`. A value other than `true` or `false` (a boolean or
   that string) is refused.

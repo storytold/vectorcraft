@@ -513,6 +513,9 @@ impl MoveSnap {
                     guides.extend(ov);
                 }
             }
+            if held && t.is_crossing(start + d, cx.snap_tol()) {
+                held_on = Held::Exact;
+            }
         }
         (d, guides, taken, held_on)
     }
@@ -522,10 +525,11 @@ impl MoveSnap {
     /// the held point sits on). The nearer of the two wins, and lining up does when they are as near,
     /// but a point of an edge held somewhere along a path gives way to the art landing tangent: which
     /// point of the edge was pressed means less than an anchor does. When lining up puts both axes in
-    /// line where the art is tangent to other art, it goes there however near another place is: two
-    /// circles side by side end up level with each other. When lining up puts one axis in
-    /// line, the art also slides along the other until it meets other art. None when the move stays
-    /// where it lined up.
+    /// line where the art is tangent to other art, it goes there however near another touch is: two
+    /// circles side by side end up level with each other. With Snap Moved Objects by Nearest Point, an
+    /// anchor of the art nearer another anchor still lands on it. When lining up puts one axis in line,
+    /// the art also slides along the other until it meets other art. None when the move stays where it
+    /// lined up.
     fn land_art(
         &self,
         cx: &ToolContext,
@@ -537,15 +541,18 @@ impl MoveSnap {
     ) -> Option<(Vec2, Vec<Overlay>)> {
         let ((art, landing), t, b) = (self.landing_art(cx, held)?, targets?, self.edges?);
         let mut search = Search::new(cx.snap_tol(), landing);
+        let lined_up = axes.contains(&true) && (held, self.grip) != (Held::Path, Grip::Edge);
+        let reach = search.reach(lined_up.then(|| (to - d).hypot()));
         if landing.tangent
             && held == Held::Free
             && axes == [true; 2]
             && let Some(met) = t.moved_art_touching(art, to, &mut search)
         {
-            return Some((to, with_touch(guides.to_vec(), met)));
+            return Some(match t.snap_moved_anchor(art, d, reach, &mut search) {
+                Some((way, ov)) => (d + way, ov),
+                None => (to, with_touch(guides.to_vec(), met)),
+            });
         }
-        let lined_up = axes.contains(&true) && (held, self.grip) != (Held::Path, Grip::Edge);
-        let reach = search.reach(lined_up.then(|| (to - d).hypot()));
         if let Some((way, ov)) = t.snap_moved_art(art, d, b + d, reach, rulers, &mut search) {
             return Some((d + way, ov));
         }
@@ -629,9 +636,9 @@ impl MoveSnap {
     /// passes an anchor or crosses a ruler guide ([`Targets::snap_point_along`]). With Snap Moved
     /// Objects by Nearest Point or Snap Moved Objects Tangent to Paths, the art slides until it meets
     /// other art or is tangent to it ([`Targets::snap_moved_art_along`]) when that is nearer than all
-    /// of these, and a grabbed point that landed on an anchor stays there rather than the art landing
-    /// tangent. A move of zero length does not snap, and Snap to Last Location goes back to where the
-    /// move began first, as in [`Self::snap`].
+    /// of these, and a grabbed point that landed on an anchor or where two ruler guides cross stays there
+    /// rather than the art landing tangent. A move of zero length does not snap, and Snap to Last
+    /// Location goes back to where the move began first, as in [`Self::snap`].
     pub(crate) fn snap_along(&mut self, cx: &ToolContext, start: Point, mut d: Vec2, copy: bool) -> (Vec2, Vec<Overlay>) {
         let len = d.hypot();
         if !len.is_finite() || len <= 1e-9 {
@@ -652,6 +659,8 @@ impl MoveSnap {
         let mut held_target = false;
         // Whether the bounds are in line, also when their guides do not show.
         let mut lined_up = false;
+        // Whether the grabbed point is where two ruler guides cross.
+        let mut on_crossing = false;
         let unsnapped = d;
         if let Some(t) = points {
             let from = start + d;
@@ -682,6 +691,7 @@ impl MoveSnap {
             let (q, ov, hit) = t.snap_point_along_hit(start + d, u, cx.snap_tol());
             lined_up |= hit;
             if hit {
+                on_crossing = t.is_crossing(q, cx.snap_tol());
                 // A ruler guide the point is already on keeps the guides that lined the bounds up.
                 if q != start + d || guides.is_empty() {
                     d = q - start;
@@ -703,7 +713,7 @@ impl MoveSnap {
         if let Some(t) = targets {
             // An anchor beside the grabbed point that the line only passes by, and that leaves the
             // move where it was, holds nothing.
-            let held = if t.has_point_near(start + d, 1e-6) { Held::Exact } else { Held::Free };
+            let held = if on_crossing || t.has_point_near(start + d, 1e-6) { Held::Exact } else { Held::Free };
             if let Some((art, landing)) = self.landing_art(cx, held) {
                 let snapped = lined_up || d != unsnapped || held == Held::Exact;
                 let mut search = Search::new(cx.snap_tol(), landing);

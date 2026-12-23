@@ -11,11 +11,12 @@ use super::{Arc, HashSet, Line, Node, NodeId, NodeKind, Overlay, ParamCurve, Par
 use crate::drawn::shown_selection;
 
 /// How much work one pass over pairs of moved art and targets does at most, in comparisons of a point
-/// with a point or with a segment's bounds. A pointer move makes at most eight passes: points with
+/// with a point or with a segment's bounds. A pointer move makes at most nine passes: points with
 /// points, outlines with outlines, points with segments and segments with points, for landing anywhere
 /// ([`Targets::snap_moved_art`]) and then along the axis that lining up leaves free
-/// ([`Targets::snap_moved_art_along`]). One in line on both axes makes a pass of outlines with outlines
-/// where it lined up ([`Targets::moved_art_touching`]) instead of those along an axis.
+/// ([`Targets::snap_moved_art_along`]), where outlines that meet along the axis take one more. One in
+/// line on both axes makes a pass of outlines with outlines where it lined up
+/// ([`Targets::moved_art_touching`]) instead of those along an axis.
 pub(super) const WORK: usize = 200_000;
 
 /// What measuring from a point to a segment costs of [`WORK`].
@@ -332,10 +333,8 @@ impl Targets {
             return None;
         }
         let near = Nearby::of(self, art.bounds? + d, reach)?;
-        if search.landing.nearest
-            && let Some((way, q, kind)) = between_points(&art.points, &near.points, d, reach, search.pass(WORK), |_| true)
-        {
-            return Some((way, self.label(q, kind.label()).into_iter().collect()));
+        if let Some(landed) = self.anchor_landing(art, &near, d, reach, search) {
+            return Some(landed);
         }
         if search.landing.tangent
             && let Some(touch) = self.touch_moved(&art.outline, &near.segments, d, None, reach, search)
@@ -375,6 +374,26 @@ impl Targets {
         }
         ov.extend(self.label(c.point, c.kind.label()));
         Some((way, ov))
+    }
+
+    /// The shift of at most `reach` that lands the nearest anchor or corner of `art`, carried by `d`, on an
+    /// anchor or corner of `near`, and its guides. None when the search's [`Landing`] does not ask for the
+    /// nearest point.
+    fn anchor_landing(&self, art: &MovedArt, near: &Nearby, d: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
+        if !search.landing.nearest {
+            return None;
+        }
+        let (way, q, kind) = between_points(&art.points, &near.points, d, reach, search.pass(WORK), |_| true)?;
+        Some((way, self.label(q, kind.label()).into_iter().collect()))
+    }
+
+    /// [`Self::snap_moved_art`] for landing an anchor or corner of the art on an anchor or corner alone.
+    pub(crate) fn snap_moved_anchor(&self, art: &MovedArt, d: Vec2, reach: f64, search: &mut Search) -> Option<(Vec2, Vec<Overlay>)> {
+        if reach < 0.0 {
+            return None;
+        }
+        let near = Nearby::of(self, art.bounds? + d, reach)?;
+        self.anchor_landing(art, &near, d, reach, search)
     }
 
     /// The guides where the outline of `art`, carried by `d`, is tangent to these targets already
@@ -429,7 +448,7 @@ mod tests {
     use super::*;
 
     /// The most passes one pointer move makes ([`WORK`]).
-    const PASSES: usize = 8;
+    const PASSES: usize = 9;
 
     const BOTH: Landing = Landing { nearest: true, tangent: true };
 
