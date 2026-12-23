@@ -590,6 +590,33 @@ fn art_with_a_clip_that_cannot_be_measured_is_kept() {
     }
 }
 
+/// A clip group that clips by a placed document in a live object is kept while the document's file has
+/// not been read: its region is not known to be empty.
+#[test]
+fn a_clip_group_is_kept_while_a_placed_document_it_clips_by_is_unread() {
+    let mut s = session();
+    let mask = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    change(&mut s, mask, |n| {
+        *n.appearance = Appearance::default();
+        n.kind = NodeKind::PlacedDocument(Box::new(vectorcraft_doc::PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/unread.vectorcraft"),
+            key: "cleanup-unread".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 40.0,
+            xf: craft_geom::Affine::IDENTITY,
+            placement: Default::default(),
+        }));
+    });
+    let live = wrap(&mut s, mask, |children| NodeKind::Intertwine { children });
+    let art = rect(&mut s, 5.0, 5.0, 20.0, 20.0);
+    let clip = wrap_all(&mut s, &[live, art], |children| NodeKind::Group { children, clip: true });
+    assert_eq!(found(&mut s, "needlessClipGroups", "document"), 0);
+    s.execute("addon.cleanup.fix", &json!({"kinds": ["needlessClipGroups"], "scope": "document"})).unwrap();
+    assert!(node(&s, clip).is_some());
+}
+
 /// Type on a path clips by its glyphs, which stand above the path: art over the glyphs that does
 /// not touch the path is shown, and art above them is not.
 #[test]

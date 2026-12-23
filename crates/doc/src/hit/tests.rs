@@ -741,6 +741,34 @@ fn a_kept_region_that_was_refused_counts_as_a_refusal() {
     }
 }
 
+/// The region and box of a live clipping path that holds a placed document are evaluated again once
+/// the document's file has been read.
+#[test]
+fn a_kept_region_with_a_placed_document_is_evaluated_again_after_a_read() {
+    set_clip_region(moved_clip_region);
+    let placed = crate::PlacedDocument {
+        link: crate::LinkInfo::new("/art/mask.vectorcraft"),
+        key: "kept-region-mask".into(),
+        bounding: false,
+        page_box: crate::PageBox::Crop,
+        width: 80.0,
+        height: 40.0,
+        xf: craft_geom::Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let key = Node::new(NodeId(901), NodeKind::PlacedDocument(Box::new(placed.clone())));
+    let mask = Node::new(NodeId(900), NodeKind::Intertwine { children: vec![Arc::new(key)] });
+    let evaluated = || CLIPS_EVALUATED.with(std::cell::Cell::get);
+    let before = evaluated();
+    reshaped_clip_box(&mask);
+    assert!(evaluated() > before);
+    let art = Node::group(NodeId(0), vec![]);
+    crate::placed_document::prime(&placed, Default::default(), (Document::new(80.0, 40.0), art, Rect::new(0.0, 0.0, 80.0, 40.0)));
+    let before = evaluated();
+    reshaped_clip_box(&mask);
+    assert!(evaluated() > before, "the box and the region were kept from before the read");
+}
+
 /// The pointer moving over empty canvas past more clip groups with live effects than the regions
 /// kept measures each group's box once: the boxes are kept for every clip group.
 #[test]

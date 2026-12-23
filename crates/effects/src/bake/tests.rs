@@ -1905,7 +1905,13 @@ fn distorted_repeater_clips_share_the_allowance() {
         let NodeKind::Repeat(spec) = &mut plain.kind else { panic!("a Repeater") };
         let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
         (grid.distorted, grid.boundary_distortion) = (false, None);
-        assert!(crate::clip::clip_for_bake(&plain).is_some(), "a repeat without distortion needs no shared allowance");
+        let attrs = vectorcraft_doc::ObjectAttributes { svg_id: Some("mask".into()), ..Default::default() };
+        plain.extras_mut().attrs = Some(Box::new(attrs));
+        plain.extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+        let region = crate::clip::clip_for_bake(&plain).expect("a repeat without distortion needs no shared allowance");
+        assert!(matches!(region.kind, NodeKind::Path { .. }));
+        assert_eq!(region.extras().attrs, plain.extras().attrs, "the region keeps the clipping path's attributes");
+        assert_eq!(region.extras().wrap, plain.extras().wrap, "the region keeps the clipping path's text wrap options");
         REPEATER_LEFT.with(|c| c.set(Some(cost)));
         assert!(charged_to_repeaters(|| crate::clip::clip_for_bake(&clipping_path(900))).is_some(), "an enclosing charge pays once");
         assert_eq!(REPEATER_LEFT.with(std::cell::Cell::get), Some(0));

@@ -2305,12 +2305,21 @@ fn has_own_effects(n: &Node) -> bool {
     n.appearance.effects.iter().any(visible) || n.appearance.items.iter().any(|i| i.effects().iter().any(visible))
 }
 
-/// A clipping path's region evaluated by [`clip_region`] on this thread: the clipping path and the
-/// [`LiveInputs`] as they were, the region (`None` without geometry effects), whether its art was too
+/// What the region of clipping path `clip` depends on outside it: the [`LiveInputs`] now and, when it
+/// holds a placed document, whose art changes when its file is read, the reads revision
+/// ([`crate::placed_document::reads_revision`]).
+fn region_inputs(clip: &Node) -> (u64, Option<u64>) {
+    let placed =
+        clip.try_walk(&mut |c| if matches!(c.kind, NodeKind::PlacedDocument(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) });
+    (live_inputs(), placed.is_break().then(crate::placed_document::reads_revision))
+}
+
+/// A clipping path's region evaluated by [`clip_region`] on this thread: the clipping path and its
+/// [`region_inputs`] as they were, the region (`None` without geometry effects), whether its art was too
 /// large to evaluate whole ([`crate::live::generation_refusals`]) and the number of its path elements.
 struct EvaluatedClip {
     clip: Node,
-    inputs: u64,
+    inputs: (u64, Option<u64>),
     region: Option<Rc<Option<(BezPath, FillRule)>>>,
     refused: bool,
     size: usize,
@@ -2334,14 +2343,14 @@ thread_local! {
 /// The region clipping path `clip` clips to with its live geometry effects applied, or with its
 /// members' overlap measured ([`Node::clips_by_overlap`]) ([`set_clip_region`]), or `None` when it
 /// has neither or nothing is registered; its plain parts ([`clip_plain_parts`]) are the region
-/// then. The region is evaluated again when `clip` or the [`LiveInputs`] have changed since. One kept
+/// then. The region is evaluated again when `clip` or its [`region_inputs`] have changed since. One kept
 /// from an evaluation that was refused some art counts as a refusal each time it is given.
 fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     let f = CLIP_REGION.get()?;
     if !needs_region(clip) {
         return None;
     }
-    let inputs = live_inputs();
+    let inputs = region_inputs(clip);
     let kept = CLIPS.with_borrow_mut(|kept| {
         let i = kept.iter().position(|e| e.inputs == inputs && e.clip == *clip)?;
         let e = kept.remove(i);
@@ -2377,12 +2386,12 @@ fn clip_region(clip: &Node) -> Option<Rc<Option<(BezPath, FillRule)>>> {
     region
 }
 
-/// The box of a clipping path's region found by [`reshaped_clip_box`]: the clipping path and the
-/// [`LiveInputs`] as they were, the box, whether the region's art was too large to evaluate whole and
+/// The box of a clipping path's region found by [`reshaped_clip_box`]: the clipping path and its
+/// [`region_inputs`] as they were, the box, whether the region's art was too large to evaluate whole and
 /// the [`art_size`] of the clipping path.
 struct ClipBox {
     clip: Node,
-    inputs: u64,
+    inputs: (u64, Option<u64>),
     rect: Option<Rect>,
     refused: bool,
     size: usize,
@@ -2400,7 +2409,7 @@ thread_local! {
 
 /// The box of the region `clip` clips to with its live geometry effects applied or its members'
 /// overlap measured ([`clip_region`]), `None` when it has neither or no region. The box is kept
-/// until `clip` or the [`LiveInputs`] change. When the boxes kept are full, a new box replaces as
+/// until `clip` or its [`region_inputs`] change. When the boxes kept are full, a new box replaces as
 /// many others as it needs room for, so the pointer moving over more clip groups than fit still
 /// finds most of their boxes. The box of a refused region counts as a refusal each time, as in
 /// [`clip_region`].
@@ -2410,7 +2419,7 @@ pub(crate) fn reshaped_clip_box(clip: &Node) -> Option<Rect> {
     if !needs_region(clip) {
         return None;
     }
-    let inputs = live_inputs();
+    let inputs = region_inputs(clip);
     let kept =
         CLIP_BOXES.with_borrow(|(boxes, _)| boxes.get(&clip.id).filter(|b| b.inputs == inputs && b.clip == *clip).map(|b| (b.rect, b.refused)));
     if let Some((rect, refused)) = kept {

@@ -135,12 +135,12 @@ pub(crate) fn clips_by_distorted_repeater(clip: &Node) -> bool {
 }
 
 /// Clipping path `clip` of a clip group for an export to bake: [`with_clip_effects_applied`], or a
-/// path of the region the canvas clips to when it clips by a live object whose source has geometry
-/// effects. All evaluation of a clip that depends on a distorted Repeater shares the export's
-/// Repeater allowance. When such a clip has no region, it becomes a group of a guide the size of its
-/// box, which hides the clipped art as well, so the Repeater is not evaluated again to bake it. One
-/// with text wrap options keeps its members. `None` when nothing changes it or the allowance refuses
-/// the evaluation.
+/// path of the region the canvas clips to, with the attributes and text wrap options of `clip`, when
+/// it clips by a live object whose source has geometry effects. All evaluation of a clip that depends
+/// on a distorted Repeater shares the export's Repeater allowance. When such a clip has no region, it
+/// becomes a group of a guide the size of its box, which hides the clipped art as well, so the
+/// Repeater is not evaluated again to bake it. One with text wrap options keeps its members. `None`
+/// when nothing changes it or the allowance refuses the evaluation.
 pub(crate) fn clip_for_bake(clip: &Node) -> Option<Node> {
     use crate::bake::{can_charge_repeaters, charged_to_repeaters};
     use vectorcraft_doc::live::generation_refusals;
@@ -153,11 +153,17 @@ pub(crate) fn clip_for_bake(clip: &Node) -> Option<Node> {
             return applied;
         }
         let before = generation_refusals();
-        let region = crate::reshape::clip_region_path(n);
+        let mut region = crate::reshape::clip_region_path(n);
+        if let Some(region) = &mut region {
+            // Writers read the attributes from the clipping path, and type wraps by its options.
+            let mut extras = region.extras_mut();
+            extras.attrs.clone_from(&clip.extras().attrs);
+            extras.wrap = clip.extras().wrap;
+        }
         if generation_refusals() != before {
             return applied;
         }
-        // Text wraps around the members themselves, so a clip with wrap options keeps them.
+        // An empty clip has nothing for type to wrap around, so one with wrap options keeps its members.
         if region.is_none() && distorted && clip.extras().wrap.is_none() {
             // A guide adds nothing to a region, and keeps the box that writers place the clipping
             // path's name and other attributes in.
