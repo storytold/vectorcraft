@@ -17203,10 +17203,12 @@ text is read; table cells are separated by tabs and each row is a paragraph, and
 and deleted text, field instructions, pictures and embedded objects, headers, footers, notes, comments and text boxes
 are left out, and `warnings` names each kind of content left out or changed once (pictures and objects, fields,
 tracked changes, tables, and the other stories the document has); a field with no result is left out with its own
-warning. Documents saved by Word 6.0 or Word 95, encrypted or password-protected documents and documents last saved with
-fast save are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
-16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles
-and property runs, or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
+warning. A document last saved with fast save places as it was last saved, with the formatting its piece table gives the
+changed text. Documents saved by Word 6.0 or Word 95 and encrypted or password-protected documents
+are refused, and so are a stream larger than 64 MiB, a document with more than 4 MiB of text, 100,000 pieces,
+16,384 pages of properties, 100,000 runs of character or of paragraph properties, 16 MiB of properties in its styles,
+property runs and piece table (a piece's paragraph properties count once for each paragraph they change, and properties
+that depend on the text's own formatting once for each run), or 100,000 paragraphs (hidden and deleted ones and those in field instructions counted) or runs of
 placed type, one whose 16-bit text holds half of a surrogate pair, one whose structures lie outside their streams, one whose property pages are out of order, listed twice or overlap, one whose
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
