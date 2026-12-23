@@ -1,0 +1,1 @@
+Type: clicks, marquees and drags along a path reach the letters that stand out of the frame of area type or away from the path of type on a path, also in blends, Repeats and symbol art. The blank canvas past the end of a short line there passes them to the art behind. While such type is edited, a click or Shift-click on these letters places the caret or extends the selection.
