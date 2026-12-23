@@ -640,9 +640,14 @@ impl Transaction {
             Ok(v) => {
                 if own
                     && let Some(st) = s.active_mut()
-                    && let Some(it) = st.interaction.take()
+                    && let Some(mut it) = st.interaction.take()
                 {
+                    let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                    let repeater_last = it.repeater_last.take();
                     st.keep_interaction(it);
+                    if changed && repeater_last.is_some() {
+                        s.repeater_last = repeater_last;
+                    }
                 }
                 Ok(v)
             }
@@ -711,6 +716,7 @@ pub(crate) struct Saved {
     global_edit_options: super::globaledit::Options,
     select_similar: &'static str,
     envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
+    repeater_last: Option<super::repeater::last::LastRepeater>,
 }
 
 impl Saved {
@@ -741,6 +747,7 @@ impl Saved {
             global_edit_options: s.global_edit_options.clone(),
             select_similar: s.select_similar,
             envelope_defaults: s.envelope_defaults,
+            repeater_last: s.repeater_last.clone(),
         }
     }
 
@@ -773,6 +780,7 @@ impl Saved {
         s.global_edit_options = self.global_edit_options;
         s.select_similar = self.select_similar;
         s.envelope_defaults = self.envelope_defaults;
+        s.repeater_last = self.repeater_last;
         s.pending_paint = None;
     }
 }
