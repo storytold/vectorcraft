@@ -2405,7 +2405,7 @@ const SELECTING: HitOptions = HitOptions {
     path_only: false,
     fill_only: false,
     painted_coverage: false,
-    boxes_cover: false,
+    hides_below: false,
     hide_templates: false,
     type_path_only: false,
     skip_guides: false,
@@ -2898,18 +2898,115 @@ fn hit_covering_art_skips_zero_object_ancestor_and_fill_opacity() {
 fn hit_hiding_art_counts_type_by_its_box() {
     let mut d = Document::new(200.0, 200.0);
     let layer = d.layers[0].id;
-    let (sheet, words) = (d.alloc_id(), d.alloc_id());
-    d.insert(Some(layer), 0, Node::path(sheet, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
+    let (below, sheet, words) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    d.insert(Some(layer), 0, Node::path(below, shapes::rectangle(Rect::new(40.0, 80.0, 80.0, 110.0)), Appearance::default_art())).unwrap();
+    d.insert(Some(layer), 1, Node::path(sheet, shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 200.0)), Appearance::default_art())).unwrap();
     let text = crate::TextObject::point(Point::new(50.0, 100.0), "Some words", Default::default());
-    d.insert(Some(layer), 1, Node::new(words, NodeKind::Text(Box::new(text)))).unwrap();
+    d.insert(Some(layer), 2, Node::new(words, NodeKind::Text(Box::new(text)))).unwrap();
     d.node_mut(words).unwrap().locked = true;
     let p = Point::new(60.0, 97.0);
-    let hides = |opt, skip: &dyn Fn(NodeId) -> bool| hit_test_hiding_art(&d, p, opt, skip).map(|h| h.leaf);
+    let hides = |opt, skip: &dyn Fn(NodeId) -> bool| hit_test_hiding_art(&d, below, p, opt, skip).map(|h| h.leaf);
     assert_eq!(hides(SELECTING, &|_| false), Some(words));
     assert_eq!(hides(HitOptions { path_only: true, type_path_only: true, ..SELECTING }, &|_| false), Some(words));
     assert_eq!(hides(SELECTING, &|id| id == words), Some(sheet));
     assert_eq!(hides(HitOptions { outline: true, ..SELECTING }, &|_| false), None);
     assert_eq!(hit_test_covering_art(&d, p, SELECTING).map(|h| h.leaf), Some(sheet));
+}
+
+/// Art that shows what is below it hides nothing, whether it is looked for or asked about again: with
+/// an opacity below 100% or a blend mode other than Normal, its own, its fill's or that of a group or
+/// layer around it, and on a template layer. A group or layer that holds the object below too fades
+/// both, and an opaque fill still hides under a translucent one. [`hit_test_covering_art`] takes them all.
+#[test]
+fn art_that_shows_what_is_below_it_hides_nothing() {
+    let mut blank = Document::new(200.0, 200.0);
+    let below = blank.alloc_id();
+    let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    blank.insert(Some(blank.layers[0].id), 0, square(below)).unwrap();
+    let layer = blank.add_layer(Some("Above"));
+    let (group, sheet) = (blank.alloc_id(), blank.alloc_id());
+    blank.insert(Some(layer), 0, Node::group(group, vec![Arc::new(square(sheet))])).unwrap();
+    let p = Point::new(50.0, 50.0);
+    let hides = |d: &Document, sheet, below| {
+        let found = hit_test_hiding_art(d, below, p, SELECTING, &|id| id == below).is_some();
+        assert_eq!(still_hides(d, sheet, below, p, SELECTING), found);
+        found
+    };
+    assert!(hides(&blank, sheet, below));
+    for id in [sheet, group, layer] {
+        let mut d = blank.clone();
+        d.node_mut(id).unwrap().opacity = 0.5;
+        assert!(!hides(&d, sheet, below), "opacity of {id:?}");
+        d.node_mut(id).unwrap().opacity = 1.0;
+        d.node_mut(id).unwrap().blend = BlendMode::Multiply;
+        assert!(!hides(&d, sheet, below), "blend mode of {id:?}");
+        assert_eq!(hit_test_covering_art(&d, p, SELECTING).map(|h| h.leaf), Some(sheet));
+    }
+
+    let mut d = blank.clone();
+    d.node_mut(sheet).unwrap().appearance.fill_mut().unwrap().opacity = 0.5;
+    assert!(!hides(&d, sheet, below), "a translucent fill");
+    let solid = AppearanceItem::Fill(crate::FillLayer::new(blank.node(sheet).unwrap().appearance.fill_paint()));
+    d.node_mut(sheet).unwrap().appearance.insert_item(0, solid);
+    assert!(hides(&d, sheet, below), "an opaque fill in the same object");
+
+    let mut d = blank.clone();
+    if let NodeKind::Layer { template, .. } = &mut d.node_mut(layer).unwrap().kind {
+        *template = true;
+    }
+    assert!(!hides(&d, sheet, below), "a template layer");
+
+    // Both squares in one group.
+    let mut d = blank.clone();
+    let (held, over) = (d.alloc_id(), d.alloc_id());
+    let both = d.alloc_id();
+    d.insert(Some(layer), 1, Node::group(both, vec![Arc::new(square(held)), Arc::new(square(over))])).unwrap();
+    for id in [both, layer] {
+        d.node_mut(id).unwrap().opacity = 0.5;
+        assert!(hides(&d, over, held), "{id:?} fades both");
+        d.node_mut(id).unwrap().opacity = 1.0;
+    }
+}
+
+/// An image counts as hiding art, not where its layer or a layer around that one dims its images. A
+/// path there still counts, and so does an image whose layer shows its images at 100%.
+#[test]
+fn a_dimmed_image_is_not_hiding_art() {
+    let mut d = Document::new(200.0, 200.0);
+    let below = d.alloc_id();
+    let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    d.insert(Some(d.layers[0].id), 0, square(below)).unwrap();
+    let outer = d.add_layer(Some("Outer"));
+    let (inner, image) = (d.alloc_id(), d.alloc_id());
+    let xf = Affine::IDENTITY;
+    let im = crate::ImageObject { key: "k".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+    let mut sublayer = d.node(outer).unwrap().clone();
+    sublayer.id = inner;
+    d.insert(Some(outer), 0, sublayer).unwrap();
+    d.insert(Some(inner), 0, Node::new(image, NodeKind::Image(Box::new(im)))).unwrap();
+    let dim = |d: &mut Document, id, percent| {
+        if let NodeKind::Layer { dim_images, .. } = &mut d.node_mut(id).unwrap().kind {
+            *dim_images = percent;
+        }
+    };
+    let p = Point::new(50.0, 50.0);
+    let hides = |d: &Document, id| {
+        let found = hit_test_hiding_art(d, below, p, SELECTING, &|id| id == below).is_some();
+        assert_eq!(still_hides(d, id, below, p, SELECTING), found);
+        found
+    };
+    assert!(hides(&d, image));
+    for layer in [inner, outer] {
+        dim(&mut d, layer, Some(100));
+        assert!(hides(&d, image), "shown at 100% by {layer:?}");
+        dim(&mut d, layer, Some(50));
+        assert!(!hides(&d, image), "dimmed by {layer:?}");
+        dim(&mut d, layer, None);
+    }
+    dim(&mut d, inner, Some(50));
+    let sheet = d.alloc_id();
+    d.insert(Some(inner), 1, square(sheet)).unwrap();
+    assert!(hides(&d, sheet), "a path on a layer that dims its images");
 }
 
 /// Whether art hides another point is told from that art alone: by its fill, inside the masks that
@@ -2919,6 +3016,9 @@ fn still_hides_follows_the_fill_and_its_masks() {
     let mut d = Document::new(200.0, 200.0);
     let layer = d.layers[0].id;
     let (clip, sheet) = (d.alloc_id(), d.alloc_id());
+    let bottom = d.add_layer(Some("Bottom"));
+    let below = d.alloc_id();
+    d.insert(Some(bottom), 0, Node::path(below, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art())).unwrap();
     let mut mask = Node::path(clip, shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 100.0)), Appearance::default());
     if let NodeKind::Path { clipping, .. } = &mut mask.kind {
         *clipping = true;
@@ -2926,11 +3026,11 @@ fn still_hides_follows_the_fill_and_its_masks() {
     d.insert(Some(layer), 0, mask).unwrap();
     d.insert(Some(layer), 1, Node::path(sheet, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 80.0)), Appearance::default_art())).unwrap();
     let points = [Point::new(20.0, 20.0), Point::new(70.0, 20.0), Point::new(20.0, 90.0)];
-    let hides = |d: &Document| points.map(|p| still_hides(d, sheet, p, SELECTING));
+    let hides = |d: &Document| points.map(|p| still_hides(d, sheet, below, p, SELECTING));
     assert_eq!(hides(&d), [true, true, false]);
     d.node_mut(layer).unwrap().set_clips(true);
     assert_eq!(hides(&d), [true, false, false], "a mask cuts it");
-    assert!(!still_hides(&d, sheet, points[0], HitOptions { outline: true, ..SELECTING }));
+    assert!(!still_hides(&d, sheet, below, points[0], HitOptions { outline: true, ..SELECTING }));
 }
 
 /// A click reaches an object under any number of others, not one it misses, nor a locked one.

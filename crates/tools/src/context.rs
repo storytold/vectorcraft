@@ -645,7 +645,7 @@ impl ToolContext<'_> {
             painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
-            boxes_cover: false,
+            hides_below: false,
             hide_templates: false,
             type_path_only: self.type_path_only,
             scope: self.isolation,

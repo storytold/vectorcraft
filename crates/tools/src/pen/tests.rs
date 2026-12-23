@@ -345,6 +345,129 @@ fn a_join_leaves_an_end_under_locked_art() {
     assert_eq!(found(&clear), Some((other, 0, true)), "art of no opacity");
 }
 
+/// Whether a join finds the end of an open path that art on a layer above lies over: `cover` puts that
+/// art, on the square (250, 350)–(350, 450), into the document on the empty layer it is given.
+fn joins_an_end_under(cover: impl FnOnce(&mut vectorcraft_doc::Document, NodeId, craft_geom::Rect)) -> bool {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::SubPath::polyline(&[a, b], false);
+    let (mut d, id, s) = drawing(line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)));
+    let other = d.alloc_id();
+    let path = craft_geom::PathData::single(line(end, Point::new(380.0, 400.0)));
+    d.insert(Some(d.layers[0].id), 2, vectorcraft_doc::Node::path(other, path, vectorcraft_doc::Appearance::default_art())).unwrap();
+    let above = d.add_layer(Some("Above"));
+    cover(&mut d, above, craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0));
+    let paint = paint();
+    let c = cx(&d, &s, &paint);
+    let found = open_end_at(&c, end, c.point_tol(), Some((id, 0)));
+    assert!(found.is_none() || found == Some((other, 0, true)), "{found:?}");
+    found.is_some()
+}
+
+/// A square of `r` with a fill.
+fn sheet(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_doc::Node {
+    vectorcraft_doc::Node::path(d.alloc_id(), craft_geom::shapes::rectangle(r), vectorcraft_doc::Appearance::default_art())
+}
+
+/// An image over `r`.
+fn photo(d: &mut vectorcraft_doc::Document, r: craft_geom::Rect) -> vectorcraft_doc::Node {
+    let xf = craft_geom::Affine::translate((r.x0, r.y0));
+    let im = vectorcraft_doc::ImageObject { key: "k".into(), width: 100, height: 100, xf, link: None, placement: Default::default(), pixels: None };
+    vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))
+}
+
+/// The end of a path under a locked photo is joined where the photo is half-transparent or its layer
+/// dims its images. An opaque photo covers the end.
+#[test]
+fn a_join_takes_an_end_under_a_faded_locked_image() {
+    let joins = |opacity, dim| {
+        joins_an_end_under(|d, layer, r| {
+            let image = vectorcraft_doc::Node { locked: true, opacity, ..photo(d, r) };
+            d.insert(Some(layer), 0, image).unwrap();
+            if let NodeKind::Layer { dim_images, .. } = &mut d.node_mut(layer).unwrap().kind {
+                *dim_images = dim;
+            }
+        })
+    };
+    assert!(!joins(1.0, None), "an opaque image");
+    assert!(joins(0.5, None), "a half-transparent image");
+    assert!(joins(1.0, Some(50)), "a dimmed image");
+}
+
+/// The art of a template layer covers no end: the end of a path under it is joined.
+#[test]
+fn a_join_takes_an_end_under_a_template_layer() {
+    let joins = |on: bool| {
+        joins_an_end_under(|d, layer, r| {
+            let art = photo(d, r);
+            d.insert(Some(layer), 0, art).unwrap();
+            let n = d.node_mut(layer).unwrap();
+            n.locked = true;
+            if let NodeKind::Layer { template, .. } = &mut n.kind {
+                *template = on;
+            }
+        })
+    };
+    assert!(joins(true));
+    assert!(!joins(false), "a locked layer that is not a template");
+}
+
+/// The end of a path shows through a filled shape in a half-transparent group, on a half-transparent
+/// layer, or blended with what is below it, and is joined.
+#[test]
+fn a_join_takes_an_end_seen_through_a_holder() {
+    let joins = |group_opacity, layer_opacity, blend| {
+        joins_an_end_under(|d, layer, r| {
+            let art = sheet(d, r);
+            let group = vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(art)]);
+            d.insert(Some(layer), 0, vectorcraft_doc::Node { opacity: group_opacity, blend, ..group }).unwrap();
+            d.node_mut(layer).unwrap().opacity = layer_opacity;
+        })
+    };
+    use vectorcraft_color::BlendMode::{Multiply, Normal};
+    assert!(!joins(1.0, 1.0, Normal), "an opaque group");
+    assert!(joins(0.5, 1.0, Normal), "a half-transparent group");
+    assert!(joins(1.0, 0.5, Normal), "a half-transparent layer");
+    assert!(joins(1.0, 1.0, Multiply), "a group that multiplies");
+}
+
+/// An opaque fill covers an end when it is locked too. A half-transparent fill row shows the end.
+#[test]
+fn a_join_leaves_an_end_under_an_opaque_locked_fill() {
+    let joins = |opacity| {
+        joins_an_end_under(|d, layer, r| {
+            let mut art = sheet(d, r);
+            art.locked = true;
+            art.appearance.fill_mut().unwrap().opacity = opacity;
+            d.insert(Some(layer), 0, art).unwrap();
+        })
+    };
+    assert!(!joins(1.0));
+    assert!(joins(0.5), "a half-transparent fill");
+}
+
+/// Two ends at one point, one inside a half-transparent group under a fill of that group and one below
+/// the group: the fill hides the first, which fades with it, and the second shows through both.
+#[test]
+fn a_join_takes_an_end_below_a_faded_group_not_one_in_it() {
+    let end = Point::new(300.0, 400.0);
+    let line = |a: Point, b: Point| craft_geom::SubPath::polyline(&[a, b], false);
+    let node = |id, sp| vectorcraft_doc::Node::path(id, craft_geom::PathData::single(sp), vectorcraft_doc::Appearance::default_art());
+    let (mut d, id, s) = drawing(line(Point::new(10.0, 300.0), Point::new(60.0, 340.0)));
+    let layer = d.layers[0].id;
+    let (low, held, group) = (d.alloc_id(), d.alloc_id(), d.alloc_id());
+    let art = sheet(&mut d, craft_geom::Rect::new(250.0, 350.0, 350.0, 450.0));
+    let children = vec![std::sync::Arc::new(node(held, line(end, Point::new(300.0, 480.0)))), std::sync::Arc::new(art)];
+    d.insert(Some(layer), 2, vectorcraft_doc::Node { opacity: 0.5, ..vectorcraft_doc::Node::group(group, children) }).unwrap();
+    let paint = paint();
+    let found = |d: &vectorcraft_doc::Document| {
+        let c = cx(d, &s, &paint);
+        open_end_at(&c, end, c.point_tol(), Some((id, 0)))
+    };
+    assert_eq!(found(&d), None, "the fill in the group hides the end in it");
+    d.insert(Some(layer), 2, node(low, line(end, Point::new(380.0, 400.0)))).unwrap();
+    assert_eq!(found(&d), Some((low, 0, true)), "the end below the group shows through it");
+}
+
 /// However many objects lie over an end, a join finds it under lines that cross it, and leaves it
 /// where the art just above it covers it.
 #[test]

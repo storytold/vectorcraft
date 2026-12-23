@@ -13308,7 +13308,9 @@ point or on an end of another open path closes or joins it too. The path closes 
 press there that drags off the end adds a piece to where it is let go instead, and a dragged piece let go there neither closes nor
 joins. Of several
 ends within reach the click takes the nearest, and it passes over an end of an unselected path that a fill, type, an
-image, a symbol or a placed file above it covers, locked art included, or that a clipping mask cuts off. The joined
+image, a symbol or a placed file above it covers, locked art included, or that a clipping mask cuts off. Art that shows
+what is below it covers no end: an object, a group, a layer or a fill with an opacity below 100% or a blend mode other
+than Normal. A template layer and an image that its layer dims cover no end either. The joined
 path keeps the look of the path being drawn. With no path being drawn, a click on an end of an open path goes on drawing
 from that end. Escape or Enter ends the path,
 and so does an edit made to it by another command. An edit made by another command during a drag, to the path or to other art, also ends the path: the edit

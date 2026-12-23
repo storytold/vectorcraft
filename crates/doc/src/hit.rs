@@ -10,8 +10,9 @@ use std::sync::{Arc, OnceLock};
 use craft_geom::hit::{fill_contains, stroke_contains};
 use craft_geom::kurbo::{Line, ParamCurve, ParamCurveNearest, PathEl, Shape};
 use craft_geom::{Affine, BezPath, FillRule, PathData, PathSeg, Point, Rect};
+use vectorcraft_color::BlendMode;
 
-use crate::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
+use crate::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes};
 
 mod drawn;
 pub use drawn::{HeldKeys, drawn_document, drawn_object, drawn_transforms, placed_within};
@@ -75,9 +76,10 @@ pub struct HitOptions {
     /// For [`hit_test_covering_art`], skip zero-opacity objects and fill rows. Include image
     /// frames by their geometry.
     pub painted_coverage: bool,
-    /// With [`Self::fill_only`], also find type and placed documents by their boxes
-    /// ([`hit_test_hiding_art`]).
-    pub boxes_cover: bool,
+    /// For [`hit_test_hiding_art`], with [`Self::fill_only`]: also find type and placed documents by
+    /// their boxes, and pass over template layers, images that their layer dims, and objects and fill
+    /// rows that show what lies below them: an opacity below 100% or a blend mode other than Normal.
+    pub hides_below: bool,
     /// Omit template layers from the point hit walk when the view hides them.
     pub hide_templates: bool,
     /// "Type Object Selection by Path Only" preference: type is picked on its type path only
@@ -115,7 +117,7 @@ impl Default for HitOptions {
             painted_live_art_only: false,
             fill_only: false,
             painted_coverage: false,
-            boxes_cover: false,
+            hides_below: false,
             hide_templates: false,
             type_path_only: false,
             skip_guides: false,
@@ -133,12 +135,22 @@ impl HitOptions {
         n.visible
             && (!self.painted_coverage || n.opacity > 0.0)
             && !(editable_only && n.locked)
-            && !((editable_only || self.hide_templates) && n.is_template())
+            && !((editable_only || self.hide_templates || self.hides_below) && n.is_template())
+            && (!self.hides_below || paints_over(n.opacity, n.blend) || AroundHidden::holds(n.id))
     }
 
     fn hits_fill(self, appearance: &crate::Appearance) -> bool {
+        if self.hides_below {
+            let solid = |f: &FillLayer| f.visible && !f.paint.is_none() && paints_over(f.opacity, f.blend);
+            return appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if solid(f)));
+        }
         if self.painted_coverage { appearance.has_drawn_fill() } else { appearance.has_visible_fill() }
     }
+}
+
+/// Does an object or a fill with this opacity and blend mode hide what lies below it?
+fn paints_over(opacity: f32, blend: BlendMode) -> bool {
+    opacity >= 1.0 && blend == BlendMode::Normal
 }
 
 /// The shapes that an image's own fills and strokes paint, or the fills and strokes of the art of a
@@ -1078,13 +1090,18 @@ pub fn hit_test_covering_art(doc: &Document, p: Point, opt: HitOptions) -> Optio
     hit_test_visible(doc, p, opt)
 }
 
-/// Topmost visible art at `p` that hides what lies below it there, passing over the nodes `skip`
-/// names (and their contents): as [`hit_test_covering_art`], and type and placed documents by their
-/// boxes. Locked artwork participates. `None` in outline, which hides nothing.
-pub fn hit_test_hiding_art(doc: &Document, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
+/// Topmost visible art at `p` that would hide object `hidden` below it there, passing over the nodes
+/// `skip` names (and their contents): as [`hit_test_covering_art`], and type and placed documents by
+/// their boxes. Locked artwork participates. Art that shows what is below it does not: an object, a
+/// container or a fill with an opacity below 100% or a blend mode other than Normal. A container that
+/// holds `hidden` too is drawn with it, so its own opacity and blend mode do not count. Pictures to
+/// trace do not participate either: template layers, and images that their layer dims. `None` in
+/// outline, which hides nothing.
+pub fn hit_test_hiding_art(doc: &Document, hidden: NodeId, p: Point, opt: HitOptions, skip: &dyn Fn(NodeId) -> bool) -> Option<Hit> {
     if opt.outline {
         return None;
     }
+    let _around = AroundHidden::of(doc, hidden);
     hit_test_visible_skipping(doc, p, hiding(opt), skip)
 }
 
@@ -1097,17 +1114,18 @@ fn hiding(opt: HitOptions) -> HitOptions {
         type_path_only: false,
         fill_only: true,
         painted_coverage: true,
-        boxes_cover: true,
+        hides_below: true,
         clip_outlines: false,
         unfilled_interiors: false,
         ..opt
     }
 }
 
-/// Does `id`, a leaf that [`hit_test_hiding_art`] found at another point, hide what lies below it at
-/// `p` too? Looks at that object and the containers that hold it only. False also where one of them
-/// draws its art reshaped, which takes [`hit_test_hiding_art`] to tell.
-pub fn still_hides(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> bool {
+/// Does `id`, a leaf that [`hit_test_hiding_art`] found at another point or for another object, hide
+/// object `hidden` below it at `p` too, by the same rules? Looks at that leaf and the containers that
+/// hold it only. False also where one of them draws its art reshaped, which takes
+/// [`hit_test_hiding_art`] to tell.
+pub fn still_hides(doc: &Document, id: NodeId, hidden: NodeId, p: Point, opt: HitOptions) -> bool {
     if opt.outline {
         return false;
     }
@@ -1117,8 +1135,79 @@ pub fn still_hides(doc: &Document, id: NodeId, p: Point, opt: HitOptions) -> boo
     if holders.iter().any(|n| n.is_compound_shape() || drawn_art(&symbols, n, false).is_some()) {
         return false;
     }
+    let _around = AroundHidden::of(doc, hidden);
+    if nodes.iter().any(|n| !hiding(opt).reaches_visible(n, false)) {
+        return false;
+    }
+    let _dimmed = ImagesDimmed::by(holders);
     let _walk = ArtWalk::open();
     hit_leaf(&shown, p, hiding(opt), &symbols).is_some() && ancestor_clips_contain(doc, id, p, opt)
+}
+
+thread_local! {
+    /// The containers that hold the object whose cover is looked for ([`AroundHidden`]).
+    static AROUND_HIDDEN: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
+}
+
+/// While a guard lives, the containers that hold one object count as hiding it whatever their own
+/// opacity and blend mode ([`HitOptions::hides_below`]): art in them that covers the object is
+/// drawn over it before they fade or blend the two together.
+struct AroundHidden {
+    was: Vec<NodeId>,
+}
+
+impl AroundHidden {
+    fn of(doc: &Document, hidden: NodeId) -> Self {
+        let mut holders = doc.ancestry(hidden).unwrap_or_default();
+        holders.pop();
+        Self { was: AROUND_HIDDEN.replace(holders) }
+    }
+
+    fn holds(id: NodeId) -> bool {
+        AROUND_HIDDEN.with_borrow(|holders| holders.contains(&id))
+    }
+}
+
+impl Drop for AroundHidden {
+    fn drop(&mut self) {
+        AROUND_HIDDEN.replace(std::mem::take(&mut self.was));
+    }
+}
+
+thread_local! {
+    /// Whether the art being tested is on a layer that dims its images ([`ImagesDimmed`]).
+    static IMAGES_DIMMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While a guard lives, the art being tested is on a layer that dims its images, or on one inside
+/// it: an image there is one to trace, and does not count as hiding art ([`HitOptions::hides_below`]).
+struct ImagesDimmed {
+    was: bool,
+}
+
+impl ImagesDimmed {
+    /// The guard for what `parent` holds.
+    fn enter(parent: &Node) -> Self {
+        Self::by(&[parent])
+    }
+
+    /// The guard for what the innermost of `holders` holds.
+    fn by(holders: &[&Node]) -> Self {
+        let dims = |n: &&Node| matches!(n.kind, NodeKind::Layer { dim_images: Some(percent), .. } if percent < 100);
+        let was = IMAGES_DIMMED.get();
+        IMAGES_DIMMED.set(was || holders.iter().any(dims));
+        Self { was }
+    }
+
+    fn on() -> bool {
+        IMAGES_DIMMED.get()
+    }
+}
+
+impl Drop for ImagesDimmed {
+    fn drop(&mut self) {
+        IMAGES_DIMMED.set(self.was);
+    }
 }
 
 /// Would a click at `p` hit path or compound path `id` if no other object lay above it? What
@@ -2873,7 +2962,7 @@ fn clip_outline_hit(parent: &Node, clip: &Node, p: Point, opt: HitOptions, symbo
 
 /// Frame paint is outside its own glyph clip, but remains inside ancestor clips.
 fn clip_background_hit(clip: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, editable_only: bool) -> Option<HitKind> {
-    if opt.fill_only && !opt.boxes_cover
+    if opt.fill_only && !opt.hides_below
         || opt.outline
         || opt.type_path_only
         || !matches!(clip.kind, NodeKind::Text(_))
@@ -2907,6 +2996,7 @@ fn hit_children(
     let clip = children.first().filter(|_| parent.clips());
     // A template layer keeps its masks in Outline view ([`MasksKept`]).
     let _kept = MasksKept::enter(parent, opt.ignore_layer_preview);
+    let _dimmed = ImagesDimmed::enter(parent);
     // The selection tools in isolation mode within a clip group (or a layer with a clipping mask)
     // hit what it holds outside its clipping mask too.
     let edited = clip.is_some() && opt.clip_outlines && editable_only && edits_inside(parent, opt.scope);
@@ -3119,6 +3209,7 @@ fn art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes, accept: &
             // A layer with Preview off is clicked in outline, as [`hit_children`] clicks it.
             let opt = HitOptions { outline, ..opt };
             let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
+            let _dimmed = ImagesDimmed::enter(n);
             if n.clips()
                 && let Some(clip) = children.first()
             {
@@ -3236,7 +3327,7 @@ fn hit_leaf(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Optio
     if opt.fill_only && (opt.path_only || opt.outline || n.is_guide()) {
         return None;
     }
-    hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill || opt.boxes_cover && *kind == HitKind::Bounds)
+    hit_leaf_at(n, p, opt, symbols).filter(|kind| !opt.fill_only || *kind == HitKind::Fill || opt.hides_below && *kind == HitKind::Bounds)
 }
 
 /// Whether `p` hits the trimmed outline of `s` on `path`, for a stroke whose whole outline `p` hits.
@@ -3347,7 +3438,8 @@ fn hit_leaf_at(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Op
         // own fills and strokes paint ([`image_paint`]) except in outline mode.
         NodeKind::Image(_) => {
             if opt.fill_only {
-                if opt.painted_coverage && n.image_frame().is_some_and(|frame| fill_contains(&frame, FillRule::NonZero, p)) {
+                let frame_counts = opt.painted_coverage && !(opt.hides_below && ImagesDimmed::on());
+                if frame_counts && n.image_frame().is_some_and(|frame| fill_contains(&frame, FillRule::NonZero, p)) {
                     return Some(HitKind::Fill);
                 }
                 return hit_painted(n, p, opt, symbols);
@@ -3575,7 +3667,8 @@ fn painted_hit(painted: &Painted, p: Point, opt: HitOptions) -> Option<HitKind> 
     painted.iter().rev().find_map(|(bp, rule, item)| match item {
         AppearanceItem::Stroke(s) => (!opt.fill_only && painted_stroke_hit(s, bp, *rule, p, opt.tol)).then_some(HitKind::Stroke),
         AppearanceItem::Fill(f) => {
-            (!opt.path_only && (!opt.painted_coverage || f.opacity > 0.0) && fill_contains(bp, *rule, p)).then_some(HitKind::Fill)
+            let paints = (!opt.painted_coverage || f.opacity > 0.0) && (!opt.hides_below || paints_over(f.opacity, f.blend));
+            (!opt.path_only && paints && fill_contains(bp, *rule, p)).then_some(HitKind::Fill)
         }
     })
 }
@@ -3723,6 +3816,7 @@ fn hit_any(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option
         // A frame background paints outside its own glyph clip, as in hit_children.
         NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } => {
             let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
+            let _dimmed = ImagesDimmed::enter(n);
             if *clip && let Some(c) = children.first() {
                 if let Some(kind) = clip_background_hit(c, p, opt, symbols, false) {
                     return Some(kind);
@@ -3958,6 +4052,7 @@ impl FindPart<'_> {
         }
         // A template layer in the art keeps its masks in Outline view ([`MasksKept`]).
         let _kept = MasksKept::enter(n, opt.ignore_layer_preview);
+        let _dimmed = ImagesDimmed::enter(n);
         let whole = self.art.whole(n, whole);
         if n.clips()
             && let Some(first) = children.first()
@@ -4044,13 +4139,14 @@ fn instance_art_hit(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) 
 /// leaves live objects in the art without the instance's fill and stroke effects, so the shapes
 /// [`image_paint`] draws are tested next. Those shapes carry neither visibility nor object
 /// opacity, so a hit on them counts only when no object in the art, or in the art of a symbol it
-/// places, is hidden or has zero opacity ([`instance_hides_art`]).
+/// places, is hidden, has zero opacity or, with [`HitOptions::hides_below`], shows what is below it
+/// ([`instance_hides_art`]).
 fn hit_instance_coverage(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBoxes) -> Option<HitKind> {
     let walked = if reshapes_instance_art(n, opt.outline) { drawn_instance_hit(n, p, opt, symbols) } else { instance_art_hit(n, p, opt, symbols) };
     walked.or_else(|| {
         let kind = if opt.outline { None } else { hit_painted(n, p, opt, symbols) }?;
         let mut left = COVERAGE_SCAN_LIMIT;
-        (!instance_hides_art(n, symbols, &mut Vec::new(), &mut left)).then_some(kind)
+        (!instance_hides_art(n, opt, symbols, &mut Vec::new(), &mut left)).then_some(kind)
     })
 }
 
@@ -4059,11 +4155,12 @@ fn hit_instance_coverage(n: &Node, p: Point, opt: HitOptions, symbols: &SymbolBo
 const COVERAGE_SCAN_LIMIT: usize = 4096;
 
 /// Does the art symbol instance `n` shows, with `n`'s overrides, hold a hidden or fully
-/// transparent object, at any depth of the symbols placed in it? `branch` holds the symbols of the
+/// transparent object, at any depth of the symbols placed in it, or with
+/// [`HitOptions::hides_below`] one that shows what is below it? `branch` holds the symbols of the
 /// instances around `n`, so a symbol that places itself is not looked into again. Each object
 /// looked at takes one of `left`; once none are left, the answer is yes. A missing symbol holds
 /// none.
-fn instance_hides_art(n: &Node, symbols: &SymbolBoxes, branch: &mut Vec<String>, left: &mut usize) -> bool {
+fn instance_hides_art(n: &Node, opt: HitOptions, symbols: &SymbolBoxes, branch: &mut Vec<String>, left: &mut usize) -> bool {
     let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
     if branch.contains(symbol) {
         return false;
@@ -4075,7 +4172,8 @@ fn instance_hides_art(n: &Node, symbols: &SymbolBoxes, branch: &mut Vec<String>,
         .try_walk(&mut |c| {
             let Some(rest) = left.checked_sub(1) else { return ControlFlow::Break(()) };
             *left = rest;
-            if !c.visible || c.opacity <= 0.0 || instance_hides_art(c, symbols, branch, left) {
+            let shows_below = opt.hides_below && !opt.reaches_visible(c, false);
+            if !c.visible || c.opacity <= 0.0 || shows_below || instance_hides_art(c, opt, symbols, branch, left) {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
