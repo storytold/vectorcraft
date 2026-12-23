@@ -379,17 +379,11 @@ impl File {
             out.extend(0u32.to_be_bytes());
             return Ok(());
         }
-        let count = i16::try_from(self.records.len()).map_err(|_| "too many layers for PSD (at most 32767)".to_string())?;
-        // A negative count: the merged image's alpha is its transparency.
-        let mut info = (if self.alpha { -count } else { count }).to_be_bytes().to_vec();
-        for r in &self.records {
-            r.write(&mut info)?;
-        }
+        let (mut info, len) = layer_info(&self.records, self.alpha)?;
         for (_, data) in self.records.iter().flat_map(|r| &r.channels) {
             info.extend(data);
         }
-        info.resize(info.len().next_multiple_of(2), 0);
-        let len = len32(info.len())?;
+        info.resize(len as usize, 0);
         // The section: the layer info's length and the info, then no global layer mask.
         out.extend(len.checked_add(8).ok_or_else(too_large)?.to_be_bytes());
         out.extend(len.to_be_bytes());
@@ -397,6 +391,22 @@ impl File {
         out.extend(0u32.to_be_bytes());
         Ok(())
     }
+}
+
+/// The layer info of `records` up to their channel data, and its length with the data, padded to an
+/// even length: an error when there are more records, or more bytes, than a file holds.
+fn layer_info(records: &[Record], alpha: bool) -> Result<(Vec<u8>, u32), String> {
+    let count = i16::try_from(records.len()).map_err(|_| "too many layers for PSD (at most 32767)".to_string())?;
+    // A negative count: the merged image's alpha is its transparency.
+    let mut info = (if alpha { -count } else { count }).to_be_bytes().to_vec();
+    for r in records {
+        r.write(&mut info)?;
+    }
+    let data: usize = records.iter().flat_map(|r| &r.channels).map(|(_, data)| data.len()).sum();
+    let len = len32((info.len() + data).next_multiple_of(2))?;
+    // The section holds 8 bytes more.
+    len.checked_add(8).ok_or_else(too_large)?;
+    Ok((info, len))
 }
 
 fn icc(o: &PsdOptions) -> Result<Option<Arc<[u8]>>, String> {
@@ -474,7 +484,7 @@ pub(crate) fn export_within(
         };
         let mut written = parts.add_all(doc, opts.background);
         if written.is_err() && parts.split {
-            // Split layers can hold more than whole ones do: written again without splitting any.
+            // Split layers can hold more than whole ones do: made again without splitting any.
             parts.records.clear();
             parts.below.clear();
             parts.lost.clear();
@@ -662,7 +672,7 @@ struct Parts<'a> {
     /// How many objects are written apart from the art around them because they, or objects in them,
     /// blend with the art below.
     apart: usize,
-    /// How many there may be ([`MAX_APART`], or none when the split layers pass the `budget`).
+    /// How many there may be ([`MAX_APART`], or none when a file can't hold the split layers).
     most_apart: usize,
     /// A layer or group with blending objects is written in parts that `most_apart` can keep together.
     split: bool,
@@ -713,7 +723,8 @@ impl Parts<'_> {
         Ok(())
     }
 
-    /// Every layer of `doc`, over the `background` colour when there is one.
+    /// Every layer of `doc`, over the `background` colour when there is one: an error when a file
+    /// can't hold their records.
     fn add_all(&mut self, doc: &Document, background: Option<[u8; 3]>) -> Result<(), String> {
         if let Some(bg) = background {
             self.background(bg)?;
@@ -724,7 +735,7 @@ impl Parts<'_> {
         if background.is_some() {
             self.keep_background_apart()?;
         }
-        Ok(())
+        layer_info(&self.records, false).map(|_| ())
     }
 
     /// The export's background colour as the bottom layer.

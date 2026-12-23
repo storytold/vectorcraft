@@ -1448,7 +1448,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 let names: Vec<String> = lost_blends
                     .iter()
                     .map(|n| {
-                        let mut short: String = n.chars().take(MAX_NOTE_NAME).map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+                        let mut short: String = n.chars().take(MAX_NOTE_NAME).map(|c| if breaks(c) { ' ' } else { c }).collect();
                         if n.chars().nth(MAX_NOTE_NAME).is_some() {
                             short.push('…');
                         }

@@ -2593,12 +2593,12 @@ fn a_psd_export_keeps_the_blend_modes_inside_a_layer_or_names_what_it_loses() {
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     let shading = std::sync::Arc::make_mut(&mut doc.layers[1]);
     shading.knockout = vectorcraft_doc::Knockout::On;
-    shading.name = Some(format!("Shading\n{}", "x".repeat(40)));
+    shading.name = Some(format!("Shading\n\u{2028}{}", "x".repeat(40)));
     let board = doc.artboards[0].clone();
     doc.artboards.push(board);
     let r = s.execute("document.export", &json!({"format": "psd", "useArtboards": true})).unwrap();
     assert_eq!(r["files"].as_array().unwrap().len(), 2);
-    let name = format!("Shading {}…", "x".repeat(32));
+    let name = format!("Shading  {}…", "x".repeat(31));
     assert_eq!(r["warnings"], json!([format!("blend modes were lost in the PSD layers: art in “{name}” no longer blends with the layers below it")]));
     let r = s.execute("document.export", &json!({"format": "psd", "layers": false})).unwrap();
     assert_eq!(r["warnings"], json!([]), "one flat image keeps the look");

@@ -1236,6 +1236,21 @@ fn preserved_type_in_a_layer_with_a_blend_mode_is_a_type_layer() {
     assert_eq!((parse(&file).records.len(), lost), (2, vec!["Shading".to_string()]));
 }
 
+/// Splitting a layer never costs a file its last records: the layers stay whole when only whole ones
+/// are few enough.
+#[test]
+fn split_layers_past_the_most_records_stay_whole() {
+    let mut doc = shaded(|b| {
+        let n = grey(b, "Shade");
+        b.add(multiply(n));
+    });
+    let most = i16::MAX as usize;
+    let empty: Vec<Arc<Node>> = (doc.layers.len()..most).map(|_| Arc::new(Node::layer(doc.alloc_id(), "Empty", LayerColor::Preset(0)))).collect();
+    doc.layers.extend(empty);
+    let (file, lost) = export_lost(&doc, PsdOptions::default());
+    assert_eq!((parse(&file).records.len(), lost), (most, vec!["Shading".to_string()]));
+}
+
 /// A split layer whose type passes the limit before its first blending object stays whole too.
 #[test]
 fn preserved_type_past_the_limit_below_blending_art_is_drawn_in_its_layer() {
