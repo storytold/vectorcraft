@@ -14695,9 +14695,10 @@ art of brushed strokes and with the effects on paths, compound paths and symbol 
 layer, and every effect of a clipping layer, is measured without the layer's template sublayers, as an export draws it.
 An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
 art is on the artboard, and a group or a clipping layer counts whole. Each contour of a path that a layer's Pathfinder
-effect makes counts alone. An artboard with no art on it, or a locked one, keeps its size and place. The call fails
-with `the artboard is locked` when every artboard it names is locked, and with `no artwork` when none of the others has
-art. When every artboard already fits its art, no undo step is recorded.
+effect makes counts alone, unless the path has a visible effect: then the path counts whole. An artboard with no art on
+it, or a locked one, keeps its size and place. The call fails with `the artboard is locked` when every artboard it names
+is locked, and with `no artwork` when none of the others has art. When every artboard already fits its art, no undo step
+is recorded.
 `artboard.fitToSelection {index?}` (Object › Artboards › Fit to Selected Art) fits artboard `index` to the selected
 art. Each selected object is measured on its own as `artboard.fitToArt` measures art, with its strokes, brush art and
 effects, and what the groups and layers that hold it apply to it does not count. A selected member of a compound path
@@ -14706,8 +14707,9 @@ effect or paints a stroke that is aligned inside or outside or has a brush, arro
 of a compound shape, the whole compound shape counts. Guides count only when nothing else that is selected draws. A
 plain click of the Artboard tool on an object measures it the same way. Both commands can leave empty room around the
 art: an object's drop shadow or glow adds its farthest reach on every side, and a brushed stroke in a blend, envelope
-or unclipped repeat adds room past its brush art. Both commands take 0-based indexes and resize the first artboard when the call
-names none. The desktop app adds
+or unclipped repeat adds room past its brush art. A brush with random values adds room for any of them in the symbol
+instances, placed files and live objects past the first 4,096. Both commands take 0-based indexes and resize the first
+artboard when the call names none. The desktop app adds
 the selected artboards (those the Artboard tool has selected, else the active one) as `indices` to the
 `artboard.fitToArt` calls it runs without `index` or `indices`. It adds its active artboard as `index` to the
 `artboard.fitToSelection` calls it runs without `index`. Both include MCP's `run_command` calls in remote mode. The
@@ -14853,7 +14855,7 @@ Fit to Artwork Bounds and the crop of Export Selection and exported assets measu
 inner lobes, so a crop can have empty space where a lobe was left out. Fit to Artwork Bounds and the crop of an export
 also hold the brush art of a brushed stroke, except in HP-GL, DXF and DWG. One measurement evaluates the brush art of
 up to 4,096 symbol instances, inline graphics, placed files, blends, envelopes and repeats. It estimates the brush art
-of the rest from their sources, so a brush with random variation can paint past the crop there.
+of the rest from their sources, with room for any random values of a brush, so a crop can have empty space there.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 

@@ -767,6 +767,41 @@ fn output_bounds_hold_brush_art_after_the_placement_budget() {
     assert!(b.x0 <= 0.5, "the repeat's brush art after the placement budget: {b:?}");
 }
 
+/// Each placement of a brush with random values draws values of its own. A symbol instance past the
+/// first 4,096 counts as far as the brush can reach with any of them, not only as far as the ones the
+/// symbol's art draws where it lies.
+#[test]
+fn output_bounds_hold_any_random_brush_art_after_the_placement_budget() {
+    use vectorcraft_brush::{BrushKind, Scatter};
+    type SetKind = fn(&mut BrushKind);
+    let calligraphic = |kind: &mut BrushKind| {
+        let BrushKind::Calligraphic(c) = kind else { panic!("the 3 pt. Round brush") };
+        (c.size, c.variation, c.modes) = (1000.0, [0.0, 0.0, 1000.0], None);
+    };
+    let scatter = |kind: &mut BrushKind| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 40.0)), look);
+        *kind = BrushKind::Scatter(Scatter { art, scatter: (-1000.0, 1000.0), ..Default::default() });
+    };
+    // How far each paints past the path at most: half the largest nib, and the largest offset with
+    // half the artwork's width.
+    let kinds: [(&str, SetKind, f64); 2] = [("calligraphic", calligraphic, 1000.0), ("scatter", scatter, 402.0)];
+    for (what, kind, most) in kinds {
+        let mut d = with_brush_kind(nib_doc(), kind);
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+        let instances = (0..=4096)
+            .map(|i| {
+                let xf = craft_geom::Affine::translate((if i == 4096 { 5000.0 } else { 0.0 }, 0.0));
+                Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf }))
+            })
+            .collect();
+        let group = Node::group(d.alloc_id(), instances);
+        let b = output_bounds(&holding(d, group)).unwrap();
+        assert!(b.x1 >= 5050.0 + most, "{what}: {b:?}");
+    }
+}
+
 /// Brushed strokes that draw no brush art leave the bounds an export crops to as they are: a hidden
 /// path, a stroke without a paint, a fully transparent stroke or object, a brush the document has
 /// not, and a member of a clipping group.

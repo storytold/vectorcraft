@@ -130,6 +130,15 @@ fn randomized(c: &Calligraphic, rng: &mut Rng) -> [f64; 3] {
     [angle, round.clamp(1.0, 100.0), size.max(0.05)]
 }
 
+/// The farthest the nib can paint past the path with any random values: half its largest size, as
+/// it can be turned any way. `None` when no value is random.
+pub(crate) fn random_reach(c: &Calligraphic, weight: f64) -> Option<f64> {
+    let modes = c.modes();
+    let ([.., varied], [.., mode]) = (c.variation, modes);
+    let size = if mode == Variation::Fixed { c.size } else { c.size + varied.abs() };
+    modes.contains(&Variation::Random).then_some(size.max(0.05) * weight / 2.0)
+}
+
 /// The nib's angle, roundness and size where the pen recorded `pen`: each value on a mode that
 /// follows the pen goes from the brush's value less its variation (where the pen reads 0 for it)
 /// to the value plus the variation (where it reads 1), the angle turning round past ±180° and the
@@ -263,6 +272,18 @@ fn source_fraction(source: &[(f64, f64)], distance: f64) -> f64 {
     let (d0, f0) = source[next - 1];
     let (d1, f1) = source[next];
     if d1 - d0 < 1e-9 { f1 } else { f0 + (f1 - f0) * ((distance - d0) / (d1 - d0)) }
+}
+
+/// The farthest the strands of [`bristle`] can paint past the path with any random values: the
+/// outermost strand at its largest wobble, half its largest width, and with a recorded pen pose the
+/// most that pose spreads and widens it.
+pub(crate) fn bristle_reach(b: &Bristle, weight: f64, stroke: &StrokeLayer) -> f64 {
+    let size = b.size.max(0.1) * weight;
+    let thick = (size * b.thickness.clamp(1.0, 100.0) / 100.0 * 0.45).max(0.15);
+    let wobble = (100.0 - b.stiffness.clamp(1.0, 100.0)) / 100.0;
+    let posed = stroke.pressure.is_some() || stroke.tilt.is_some() || stroke.bearing.is_some() || stroke.rotation.is_some();
+    let (spread, wide) = if posed { (1.5 * 1.25, 1.5) } else { (1.0, 1.0) };
+    size * (0.5 + wobble * 0.08) * spread + thick * 1.2 / 2.0 * wide
 }
 
 pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng) -> Vec<Node> {

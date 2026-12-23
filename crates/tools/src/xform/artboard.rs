@@ -388,12 +388,12 @@ enum ArtPress {
 /// editable-only discovery for fitting or targeting art beneath a locked object.
 fn art_press(cx: &ToolContext, p: Point) -> Option<ArtPress> {
     let same = cx.tol(SAME_AS_ARTBOARD_PX);
-    let board_at = |r: Rect| {
-        let matches = |a: Rect| [(a.x0, r.x0), (a.y0, r.y0), (a.x1, r.x1), (a.y1, r.y1)].iter().all(|(u, v)| (u - v).abs() <= same);
-        cx.doc.artboards.iter().rposition(|a| matches(a.rect))
-    };
+    let matches = |a: Rect, r: Rect| [(a.x0, r.x0), (a.y0, r.y0), (a.x1, r.x1), (a.y1, r.y1)].iter().all(|(u, v)| (u - v).abs() <= same);
     // An artboard the art fills also matches when brush art or an effect reaches past its edges.
-    let board_for = |id: NodeId, r: Rect| board_at(r).or_else(|| cx.doc.bounds_of(&[id], true).and_then(board_at));
+    let board_for = |id: NodeId, r: Rect| {
+        let filled = cx.doc.bounds_of(&[id], true);
+        cx.doc.artboards.iter().rposition(|a| matches(a.rect, r) || filled.is_some_and(|f| matches(a.rect, f)))
+    };
     if let Some((id, r)) = object_art(cx, p, true)
         && let Some(i) = board_for(id, r)
     {

@@ -4462,6 +4462,59 @@ fn contours_drawn_one_by_one_have_the_random_values_of_the_whole_path() {
     }
 }
 
+/// Wherever a path lies, and so whatever random values its stroke draws, the brush art stays within
+/// `random_reach` of the path. Brushes without random values have none.
+#[test]
+fn random_reach_holds_the_brush_art_of_a_path_wherever_it_lies() {
+    let doc = Document::new(300.0, 100.0);
+    let mut scatter = scatter_brush(100.0);
+    let BrushKind::Scatter(sc) = &mut scatter.kind else { panic!("scatter brush") };
+    (sc.size, sc.scatter, sc.rotation) = ((50.0, 150.0), (-200.0, 200.0), (-180.0, 180.0));
+    let mut nib = calli(0.0, 50.0, 12.0);
+    let BrushKind::Calligraphic(c) = &mut nib.kind else { panic!("calligraphic brush") };
+    c.variation = [90.0, 0.0, 10.0];
+    let bristle = Brush { name: "b".into(), kind: BrushKind::Bristle(Bristle { size: 40.0, stiffness: 1.0, ..Default::default() }) };
+    for brush in [&scatter, &nib, &bristle] {
+        let mut most = 0.0_f64;
+        for i in 0..200 {
+            let y = f64::from(i);
+            let path = line(0.0, y, 100.0, y);
+            let reach = random_reach(brush, &path, &stroke(2.0), Node::visual_bounds).unwrap();
+            let b = bounds(&stroke_pieces(&doc, brush, &path, &stroke(2.0)));
+            let past = (-b.x0).max(b.x1 - 100.0).max(y - b.y0).max(b.y1 - y);
+            assert!(past <= reach + 1e-6, "{} at {y}: {past} is past {reach}", brush.name);
+            most = most.max(past);
+        }
+        let reach = random_reach(brush, &line(0.0, 0.0, 100.0, 0.0), &stroke(2.0), Node::visual_bounds).unwrap();
+        assert!(most > reach * 0.6, "{}: {reach} leaves too much room around {most}", brush.name);
+    }
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    for brush in [scatter_brush(100.0), calli(0.0, 50.0, 12.0), art_brush(rect_art(10.0, 4.0), ArtScale::Stretch)] {
+        assert_eq!(random_reach(&brush, &path, &stroke(2.0), Node::visual_bounds), None, "{}", brush.name);
+    }
+    // A brush that draws nothing reaches nowhere: along a path of one point, and with artwork that
+    // paints nothing.
+    let point = line(5.0, 5.0, 5.0, 5.0);
+    for brush in [&scatter, &nib, &bristle] {
+        assert!(stroke_pieces(&doc, brush, &point, &stroke(2.0)).is_empty(), "{}", brush.name);
+        assert_eq!(random_reach(brush, &point, &stroke(2.0), Node::visual_bounds), None, "{}", brush.name);
+    }
+    assert_eq!(random_reach(&scatter, &path, &stroke(2.0), |_| None), None);
+}
+
+/// A small copy of a scatter brush's artwork keeps the distances of the artwork's effects, so the
+/// reach holds them at full size.
+#[test]
+fn random_reach_holds_the_effects_of_small_scatter_copies() {
+    let mut brush = scatter_brush(100.0);
+    let BrushKind::Scatter(sc) = &mut brush.kind else { panic!("scatter brush") };
+    sc.size = (5.0, 10.0);
+    // The artwork with an effect that paints 30 pt past it on every side.
+    let with_effect = |art: &Node| art.visual_bounds().map(|b| b.inflate(30.0, 30.0));
+    let reach = random_reach(&brush, &line(0.0, 0.0, 100.0, 0.0), &stroke(1.0), with_effect).unwrap();
+    assert!(reach >= 30.0, "{reach}");
+}
+
 #[test]
 fn contours_drawn_one_by_one_share_the_limit_on_anchors() {
     let doc = Document::new(300.0, 100.0);

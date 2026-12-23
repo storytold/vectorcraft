@@ -19,8 +19,8 @@ use super::predicates::has_object_fx;
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
 
 /// Budget for evaluating symbol instances, inline graphics, placed documents and live objects in one measurement.
-/// Later placements use cached source brush bounds, per-stroke reach and cull bounds. For brushes
-/// with random variation, the estimate includes the variation the source draws.
+/// Later placements use cached source brush bounds, per-stroke reach and cull bounds. A brush with
+/// random values counts at the farthest it can reach, as each placement draws values of its own.
 const PLACEMENTS: usize = 4096;
 
 /// The bounds of the brush art that the painted brushed strokes of `n` and of the objects in it draw,
@@ -394,11 +394,16 @@ impl Measure<'_, '_> {
                 None => vectorcraft_brush::stroke_pieces(doc, &brush, &along, stroke),
             };
             let art = pieces.iter().fold(None, |acc, piece| union_opt(acc, self.piece(piece)));
-            let Some(art) = art else { return acc };
-            let (b, frame) = (spread(self.symbols, &item_raster(ran, drawn), art), along.bounding_box());
-            let reach = (frame.x0 - b.x0).max(frame.y0 - b.y0).max(b.x1 - frame.x1).max(b.y1 - frame.y1);
-            self.reach.set(self.reach.get().max(reach));
-            union_opt(acc, Some(b))
+            let (effects, frame) = (item_raster(ran, drawn), along.bounding_box());
+            // The same stroke placed elsewhere takes other random values, which can paint farther than
+            // these do, or paint where these draw nothing.
+            let random = vectorcraft_brush::random_reach(&brush, &along, stroke, |art| self.piece(art));
+            if let Some(farthest) = union_opt(art, random.map(|r| frame.inflate(r, r))) {
+                let b = spread(self.symbols, &effects, farthest);
+                let reach = (frame.x0 - b.x0).max(frame.y0 - b.y0).max(b.x1 - frame.x1).max(b.y1 - frame.y1);
+                self.reach.set(self.reach.get().max(reach));
+            }
+            union_opt(acc, art.map(|art| spread(self.symbols, &effects, art)))
         })
     }
 

@@ -1520,6 +1520,23 @@ pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: 
     warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
 }
 
+/// The farthest that `brush` can paint past `bp` with any random values: they come from where the
+/// path lies, so the same path drawn elsewhere takes others. `art_box` measures the artwork of a
+/// scatter brush with its effects, and gives `None` for artwork that paints nothing. The stroke's
+/// own brush settings apply as in [`stroke_pieces`]. `None` for a brush without random values and
+/// when the brush draws nothing along `bp`.
+pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: impl FnOnce(&Node) -> Option<Rect>) -> Option<f64> {
+    let brush = with_stroke_settings(brush, stroke);
+    let w = stroke_weight(stroke);
+    let drawn = || !track::tracks(bp, tolerance(w)).is_empty();
+    match &brush.kind {
+        BrushKind::Calligraphic(c) => calli::random_reach(c, w).filter(|_| drawn()),
+        BrushKind::Bristle(b) => drawn().then(|| calli::bristle_reach(b, w, stroke)),
+        BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, art_box),
+        BrushKind::Art(_) | BrushKind::Pattern(_) => None,
+    }
+}
+
 /// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,
 /// and settings that do not read leave the brush as it is.
 fn with_stroke_settings<'a>(brush: &'a Brush, stroke: &StrokeLayer) -> std::borrow::Cow<'a, Brush> {
