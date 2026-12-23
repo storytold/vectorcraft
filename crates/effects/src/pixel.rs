@@ -801,10 +801,12 @@ impl PixelFx {
     }
 
     /// How many pixels, on top of [`Self::reach`] or [`Self::carries`], the effect looks across
-    /// whatever their size: the neighboring cells of the Brush Strokes filters are pixels where a
-    /// pixel is wider than a point, as in a view zoomed out.
+    /// whatever their size: the neighboring cells of the Brush Strokes filters and the finest marks
+    /// of the Sketch filters are pixels where a pixel is wider than a point, as in a view zoomed out.
     pub fn pixels_around(&self) -> f64 {
         match *self {
+            PixelFx::Reticulation { .. } => sketch::MEDIAN_MARKS,
+            PixelFx::ChalkCharcoal { .. } | PixelFx::Charcoal { .. } | PixelFx::WaterPaper { .. } => sketch::MARKS_AROUND,
             PixelFx::AccentedEdges { .. } => brushstrokes::ACCENT_CELLS,
             PixelFx::AngledStrokes { .. } => brushstrokes::diagonal_cells(1),
             PixelFx::Crosshatch { strength, .. } => brushstrokes::diagonal_cells(strength),

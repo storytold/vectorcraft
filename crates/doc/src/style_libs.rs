@@ -496,8 +496,8 @@ fn textures() -> Vec<GraphicStyle> {
         ),
         style(
             "Damp Paper",
-            vec![F(fill("#4895ef")), S(stroke("#3f37c9", 1.0))],
-            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 55.0, "contrast": 60.0}))],
+            vec![F(fill("#3a78c2")), S(stroke("#1f2f66", 4.0))],
+            vec![fx("sketch.waterPaper", json!({"fiberLength": 12.0, "brightness": 50.0, "contrast": 50.0}))],
         ),
     ]
 }

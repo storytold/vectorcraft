@@ -63,11 +63,17 @@ fn range(px: &[[u8; 4]], field: &Field) -> (f64, f64) {
     shown.fold((1.0, 0.0), |(lo, hi): (f64, f64), (_, v)| (lo.min(f64::from(*v)), hi.max(f64::from(*v))))
 }
 
+/// How many of the finest marks a stroke is wide at most, with the pixels between which it is read.
+pub(super) const MARKS_AROUND: f64 = 2.0;
+
+/// How many of the finest marks [`median`] looks to each side.
+pub(super) const MEDIAN_MARKS: f64 = 4.0;
+
 /// The middle values of `field` in squares of 9 × 9 of the finest marks: first along the rows, then
 /// down the columns. Features thinner than half a square go and the edges of larger ones stay.
 fn median(field: Field, place: &Place) -> Field {
     let step = finest(place) / place.px;
-    let to = |k: usize| ((k as f64 - 4.0) * step).round() as isize;
+    let to = |k: usize| ((k as f64 - MEDIAN_MARKS) * step).round() as isize;
     let offsets: [isize; 9] = std::array::from_fn(to);
     let pass = |f: &Field, down: bool| {
         let at = |i: usize| {
@@ -107,10 +113,11 @@ impl HalftonePattern {
 /// black and white. A flatter object keeps its tones.
 const LEAST_SPREAD: f64 = 0.1;
 
-/// The spread of an object's own tones, whatever its coverage. Pixels that it barely covers don't
-/// count: their colors are rounded.
+/// The spread of an object's own tones, whatever its coverage. Pixels that it covers far less than
+/// others don't count: their colors are rounded.
 fn spread(px: &[[u8; 4]]) -> f64 {
-    let own = px.iter().filter(|p| p[3] >= 64).map(|p| (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / (3.0 * f64::from(p[3])));
+    let least = (px.iter().map(|p| p[3]).max().unwrap_or(0) / 4).max(1);
+    let own = px.iter().filter(|p| p[3] >= least).map(|p| (f64::from(p[0]) + f64::from(p[1]) + f64::from(p[2])) / (3.0 * f64::from(p[3])));
     let (low, high) = own.fold((1.0, 0.0), |(lo, hi): (f64, f64), v| (lo.min(v), hi.max(v)));
     high - low
 }
@@ -247,7 +254,7 @@ pub(super) fn chalk_charcoal(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pix
 
 /// Random values around 0 whose lumps are about as wide as the cells they are made on, laid out
 /// from the object's center.
-struct Lumps {
+pub(super) struct Lumps {
     salt: u64,
     /// A cell's side (points).
     cell: f64,
@@ -256,16 +263,16 @@ struct Lumps {
 }
 
 impl Lumps {
-    const SIDE: i64 = 128;
+    pub(super) const SIDE: i64 = 128;
     /// Room for the softening and the cubic, so that neighboring squares get the same values.
-    const MARGIN: i64 = 14;
+    pub(super) const MARGIN: i64 = 14;
 
     fn new(salt: u64, cell: f64) -> Self {
         Self { salt, cell, tiles: HashMap::new() }
     }
 
     /// Noise of standard deviation 1 on the cells of square (`i`, `j`).
-    fn tile(salt: u64, (i, j): (i64, i64)) -> Field {
+    pub(super) fn tile(salt: u64, (i, j): (i64, i64)) -> Field {
         let side = Self::SIDE + 2 * Self::MARGIN;
         let (i0, j0) = (i * Self::SIDE - Self::MARGIN, j * Self::SIDE - Self::MARGIN);
         let v = (0..side).flat_map(|j| (0..side).map(move |i| rand(salt, i0 + i, j0 + j, 0) as f32 - 0.5)).collect();
@@ -308,7 +315,7 @@ const RETICULATION_SOFT: [f64; 2] = [0.7, 3.0];
 /// How far (points) the tones that Reticulation draws a pixel from lie: half a square of
 /// [`median`], and the softening.
 pub(super) fn reticulation_carry() -> f64 {
-    4.0 + 3.0 * RETICULATION_SOFT[1]
+    MEDIAN_MARKS + 3.0 * RETICULATION_SOFT[1]
 }
 
 /// Reticulation: the object in the clumped grain of a wrinkled film, without its finest features.

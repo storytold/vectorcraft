@@ -4,6 +4,7 @@
 use craft_geom::Affine;
 use serde_json::json;
 
+use super::sketch::Lumps;
 use super::tests_relief::{at, fx, gray, image, run, space};
 use super::*;
 
@@ -22,6 +23,12 @@ const FILTERS: [&str; 8] = [
 fn mean(d: &[u8], w: usize, x: std::ops::Range<usize>, y: std::ops::Range<usize>) -> f64 {
     let n = (x.len() * y.len()) as f64;
     y.flat_map(|j| x.clone().map(move |i| f64::from(at(d, w, i, j)))).sum::<f64>() / n
+}
+
+/// Whether `d` has pixels and `f` holds for every one.
+fn every(d: &[u8], f: impl Fn(&[u8; 4]) -> bool) -> bool {
+    let px = d.as_chunks::<4>().0;
+    !px.is_empty() && px.iter().all(f)
 }
 
 /// How many pixels of the 72 × 72 picture `d` differ from the one `dx` to the right and `dy` down.
@@ -74,6 +81,11 @@ fn halftone_stretches_the_tones_to_black_and_white() {
     assert!(dark < 40.0 && light > 200.0, "{dark} {light}");
     // The screen is a soft one: it shades the paper, without holes or solid dots.
     assert!((58..88).all(|x| at(&out, 96, x, 24) > 128));
+    // So does a faint one.
+    let faint = image(96, 48, |x, _| if x < 48 { [0, 0, 0, 60] } else { [60; 4] });
+    let out = run("sketch.halftonePattern", json!({}), &faint, 96, 48);
+    let (dark, light) = (mean(&out, 96, 8..38, 6..42), mean(&out, 96, 58..88, 6..42));
+    assert!(dark < 10.0 && light > 46.0, "{dark} {light}");
     // An object of a single tone has nothing to stretch, whatever its shape.
     let disk = |x: usize, y: usize| if x.abs_diff(48).pow(2) + y.abs_diff(24).pow(2) < 400 { gray(128) } else { [0; 4] };
     for src in [image(96, 48, |_, _| gray(128)), image(96, 48, disk)] {
@@ -92,18 +104,20 @@ fn reticulation_draws_a_long_thin_bar_on_a_turned_canvas() {
     let mut out = image(w, h, |_, _| [200, 180, 40, 255]);
     fx("sketch.reticulation", json!({})).apply(&mut out, w, h, &turned);
     let first = at(&out, w, 0, 5);
-    assert!(out.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2]) && (0..w).any(|x| at(&out, w, x, 5) != first));
+    assert!(every(&out, |p| p[0] == p[1] && p[1] == p[2]) && (0..w).any(|x| at(&out, w, x, 5) != first));
 }
 
 /// The grain is made in squares; it doesn't show where they meet.
 #[test]
 fn reticulation_grain_runs_on_without_seams() {
-    let (w, h) = (300, 40);
-    let out = run("sketch.reticulation", json!({"density": 50}), &image(w, h, |_, _| gray(150)), w, h);
-    let step = |x: usize| (0..h).map(|y| (at(&out, w, x, y) - at(&out, w, x - 1, y)).unsigned_abs()).sum::<u32>();
-    // The object's center is on a corner of four squares.
-    let (seam, mean) = (step(150), (1..w).map(step).sum::<u32>() / (w as u32 - 1));
-    assert!(seam < 2 * mean, "{seam} {mean}");
+    let (first, next) = (Lumps::tile(7, (0, 0)), Lumps::tile(7, (1, 0)));
+    // The last of the cells that a value in the first square is read from.
+    let i = (Lumps::SIDE + 1) as isize;
+    let m = Lumps::MARGIN as isize;
+    for j in 0..Lumps::SIDE as isize {
+        let (a, b) = (first.get(i + m, j + m), next.get(i - Lumps::SIDE as isize + m, j + m));
+        assert!((a - b).abs() < 1e-3, "{j}: {a} {b}");
+    }
 }
 
 /// Art just past a view or a page still shows in it: the filters say how far they bring colors.
@@ -114,18 +128,20 @@ fn the_smearing_filters_say_how_far_they_carry() {
     assert!(carries("sketch.photocopy", json!({"detail": 24})) > carries("sketch.photocopy", json!({"detail": 1})));
     assert!(carries("sketch.halftonePattern", json!({"size": 12})) > carries("sketch.halftonePattern", json!({"size": 1})));
     assert!(carries("sketch.charcoal", json!({})) > 6.5 && carries("sketch.chalkCharcoal", json!({})) > 6.5);
+    // Where a pixel is wider than a point the finest marks are pixels.
+    assert!(fx("sketch.reticulation", json!({})).pixels_around() >= 4.0);
 }
 
 #[test]
 fn chalk_and_charcoal_leave_mid_gray_paper_bare() {
     let mid = run("sketch.chalkCharcoal", json!({}), &image(72, 72, |_, _| gray(128)), 72, 72);
-    assert!(mid.as_chunks::<4>().0.iter().all(|p| (120..=136).contains(&p[0])), "bare paper");
+    assert!(every(&mid, |p| (120..=136).contains(&p[0])), "bare paper");
     let out = run("sketch.chalkCharcoal", json!({}), &bands(), 96, 48);
     let (black, white) = (mean(&out, 96, 0..12, 0..48), mean(&out, 96, 84..96, 0..48));
     assert!(black < 40.0 && white > 215.0, "{black} {white}");
     // 0 leaves a material out.
     let none = run("sketch.chalkCharcoal", json!({"chalkArea": 0, "charcoalArea": 0}), &bands(), 96, 48);
-    assert!(none.as_chunks::<4>().0.iter().all(|p| p[0] == none[0]));
+    assert!(every(&none, |p| p[0] == none[0]));
 }
 
 #[test]
@@ -165,10 +181,10 @@ fn water_paper_runs_dark_colors_along_the_fibers() {
     assert!(at(&out, 72, 50, 50) > 235, "{}", at(&out, 72, 50, 50));
     // Near black turns gray in the light, not the hue of a trace of color.
     let traced = run("sketch.waterPaper", json!({"brightness": 100, "contrast": 50}), &image(72, 72, |_, _| [2, 0, 0, 255]), 72, 72);
-    assert!(traced.as_chunks::<4>().0.iter().all(|p| p[1] > 60 && p[0] - p[1] < 20));
+    assert!(every(&traced, |p| p[1] > 60 && p[0] - p[1] < 20));
     // The colors keep their hue.
     let flat = run("sketch.waterPaper", neutral, &image(72, 72, |_, _| [200, 100, 50, 255]), 72, 72);
-    assert!(flat.as_chunks::<4>().0.iter().all(|p| p[0].abs_diff(2 * p[1]) < 4 && p[1].abs_diff(2 * p[2]) < 4));
+    assert!(every(&flat, |p| p[0].abs_diff(2 * p[1]) < 4 && p[1].abs_diff(2 * p[2]) < 4));
 }
 
 #[test]
@@ -184,7 +200,7 @@ fn conte_crayon_draws_long_marks_across_the_light() {
     assert!(across > down, "lit from the left they stand up: {across} {down}");
     // Only the paper's relief breaks the crayons, and it leaves the shadows solid.
     let even = run("sketch.conteCrayon", json!({"relief": 0}), &src, 72, 72);
-    assert!(even.as_chunks::<4>().0.iter().all(|p| p[0] == even[0] && (60..120).contains(&p[0])), "{}", even[0]);
+    assert!(every(&even, |p| p[0] == even[0] && (60..120).contains(&p[0])), "{}", even[0]);
     let black = run("sketch.conteCrayon", json!({}), &image(72, 72, |_, _| gray(0)), 72, 72);
     assert_eq!(mean(&black, 72, 0..72, 0..72), 0.0);
 }
@@ -218,7 +234,7 @@ fn the_filters_keep_the_shape_and_its_coverage() {
     for id in FILTERS {
         let out = run(id, json!({}), &src, 72, 72);
         assert_eq!(alphas(&out), alphas(&src), "{id}");
-        assert!(out.as_chunks::<4>().0.iter().all(|p| p[..3].iter().all(|c| *c <= p[3])), "{id}");
+        assert!(every(&out, |p| p[..3].iter().all(|c| *c <= p[3])), "{id}");
         assert_ne!(out, src, "{id}");
     }
 }
