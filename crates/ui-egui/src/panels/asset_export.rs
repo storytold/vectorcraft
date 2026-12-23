@@ -58,6 +58,7 @@ use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3
 use crate::dialogs::screen_formats::{self, PresetPick};
 use crate::dialogs::{ExportForScreensDialog, drop_unread_screen_settings, open_export_for_screens_assets, screen_saved_options, screen_saved_rows};
 use crate::file_asks::{self, Owner};
+use crate::io::export::PictureExport;
 use crate::panel_drag::PanelDrag;
 use crate::{VectorcraftApp, io};
 
@@ -216,9 +217,14 @@ fn tile(st: &DocState, id: u64, at: usize) -> Tile<'_> {
         .tooltip(TooltipSpec::new(format!("{}\n{}", a.name, tl!("Double-click to rename"))))
         .thumb(ThumbAspect::SQUARE, move |cx, r| paint_thumb(&cx.painter, (st.uid, st.revision), &st.doc, a, r));
     if a.format_3d.is_some() {
-        tile = tile.badge(TileBadge::new(BadgeSlot::StartTop, BadgeKind::Text("3D".into()), Tone::Neutral, None));
+        tile = tile.badge(badge_3d());
     }
     tile
+}
+
+/// The badge that marks a 3D asset's tile.
+pub(crate) fn badge_3d() -> TileBadge {
+    TileBadge::new(BadgeSlot::StartTop, BadgeKind::Text("3D".into()), Tone::Neutral, None)
 }
 
 /// Run `cmd`, reporting a failure in the status bar.
@@ -267,12 +273,44 @@ pub(crate) fn collect_and_show(app: &mut VectorcraftApp, p: &Value) -> Result<Va
 /// Does the export of 3D asset `asset` draw a texture for the graphics mapped onto its faces
 /// ([`vectorcraft_engine::cmd::fileio::draws_textures`])? Only objects whose 3D effects map graphics
 /// are built to find out.
-fn writes_textures(doc: &vectorcraft_doc::Document, asset: &ExportAsset) -> bool {
-    let maps = |e: &vectorcraft_doc::Effect| e.visible && !vectorcraft_render::effects::mapped_graphics(&e.params).is_empty();
-    let nodes: Vec<&Node> = asset.nodes.iter().filter_map(|id| doc.node(*id)).collect();
-    nodes.iter().any(|n| n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(maps))
-        && vectorcraft_render::effects::three_d_meshes_of_in(Some(doc), nodes.iter().copied())
+fn writes_textures(doc: &Document, asset: &ExportAsset) -> bool {
+    vectorcraft_engine::cmd::asset_maps_graphics(doc, asset)
+        && vectorcraft_render::effects::three_d_meshes_of_in(Some(doc), asset.nodes.iter().filter_map(|id| doc.node(*id)))
             .is_ok_and(|parts| vectorcraft_engine::cmd::fileio::draws_textures(doc, &parts))
+}
+
+/// Assets `ids` of `doc` as (the 3D assets, which `assets.export3D` writes as mesh files; the others, exported as
+/// pictures), each in the order given.
+pub(crate) fn split_3d(doc: &Document, ids: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    ids.into_iter().partition(|id| doc.asset(*id).is_some_and(|a| a.format_3d.is_some()))
+}
+
+/// Whether assets `ids` of `doc` (all its assets when `ids` is empty) are 3D assets alone: the picture format rows then
+/// apply to none of them. False without assets.
+pub(crate) fn only_3d(doc: &Document, ids: &[u64]) -> bool {
+    let is_3d = |a: &ExportAsset| a.format_3d.is_some();
+    if ids.is_empty() { !doc.assets.is_empty() && doc.assets.iter().all(is_3d) } else { ids.iter().all(|id| doc.asset(*id).is_some_and(is_3d)) }
+}
+
+/// Why the picture format rows are off for 3D assets alone.
+pub(crate) fn only_3d_reason() -> &'static str {
+    tl!("3D assets are written in the 3D Format set in the Asset Export panel.")
+}
+
+/// The `assets.export3D` params that write 3D assets `ids` of `doc` beside pictures: into `folder` with Open Location
+/// as given or, without one, as the web's downloads (several files as one ZIP).
+pub(crate) fn mesh_params(doc: &Document, ids: &[u64], folder: Option<(&str, bool)>) -> Value {
+    let Some((folder, open_location)) = folder else {
+        // An OBJ is two files, and a USDA whose graphics draw a texture writes it beside itself.
+        let several = |a: &ExportAsset| match a.format_3d.as_deref() {
+            Some("obj") => true,
+            Some("usda") => writes_textures(doc, a),
+            _ => false,
+        };
+        let zip = ids.len() > 1 || ids.iter().filter_map(|id| doc.asset(*id)).any(several);
+        return json!({ "assets": ids, "zip": zip });
+    };
+    json!({ "assets": ids, "folder": folder, "openLocation": open_location })
 }
 
 /// Export assets `ids` into a picked folder (without a folder picker: the last folder Export for
@@ -295,18 +333,8 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
     // 3D assets are written as mesh files (`assets.export3D`), the others as pictures.
     let web = io::is_web(app);
     let Some(st) = app.session.active() else { return };
-    let format = |id: &u64| st.doc.asset(*id).and_then(|a| a.format_3d.clone());
-    let (three_d, ids): (Vec<u64>, Vec<u64>) = ids.into_iter().partition(|id| format(id).is_some());
-    // An OBJ is two files, and an OBJ or a USDA whose graphics draw a texture writes it beside
-    // them. Only the web, which zips several files, needs the count.
-    let mesh_files: usize = three_d
-        .iter()
-        .map(|id| {
-            let format = format(id);
-            let textures = web && matches!(format.as_deref(), Some("obj" | "usda")) && st.doc.asset(*id).is_some_and(|a| writes_textures(&st.doc, a));
-            usize::from(format.as_deref() == Some("obj")) + 1 + usize::from(textures)
-        })
-        .sum();
+    let doc = Arc::clone(&st.doc);
+    let (three_d, ids) = split_3d(&doc, ids);
     // Create Sub-folders as the panel menu checks it: on by default, and remembered folders (per
     // row, format or item) are used as Export for Screens uses them (a remembered `subfolders`
     // false beside them would alone put every file in the folder itself).
@@ -343,21 +371,16 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
         p["folder"] = json!(folder);
         p["openLocation"] = json!(open_location(&saved));
     }
-    let mut meshes = json!({ "assets": three_d });
-    if web {
-        meshes["zip"] = json!(mesh_files > 1);
-    } else {
-        meshes["folder"] = p["folder"].clone();
-        meshes["openLocation"] = p["openLocation"].clone();
-    }
-    if let Err(e) = write_assets(app, (!three_d.is_empty()).then_some(meshes), (!ids.is_empty()).then_some(p)) {
+    let folder = p["folder"].as_str().map(|folder| (folder, p["openLocation"] == true));
+    let meshes = (!three_d.is_empty()).then(|| mesh_params(&doc, &three_d, folder));
+    if let Err(e) = write_assets(app, meshes, (!ids.is_empty()).then_some((EXPORT, p))) {
         app.status(e);
     }
 }
 
-/// Runs `assets.export3D` with `meshes`, then `assets.export` with `pictures`. With both, the
+/// Runs `assets.export3D` with `meshes`, then the `pictures` command with its params. With both, the
 /// files there that either would replace are asked about at once, before the first is written.
-fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>) -> Result<(), String> {
+pub(crate) fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<PictureExport>) -> Result<(), String> {
     if let (Some(m), Some(p), false) = (&meshes, &pictures, io::is_web(app)) {
         // The files of the exports and saves started before are there by then.
         crate::background::wait_all(app);
@@ -376,7 +399,7 @@ fn write_assets(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Optio
 /// Writes the `meshes` at once, before the `pictures` start on the background thread; each may
 /// replace the files in `allowed`. The pictures wait through mesh confirmation and do not run
 /// when the mesh export fails or is canceled.
-fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<Value>, allowed: &[String]) -> Result<(), String> {
+fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<PictureExport>, allowed: &[String]) -> Result<(), String> {
     if let Some(meshes) = meshes {
         let allowed = allowed.to_vec();
         io::save::allow_replacing(app, &allowed);
@@ -392,9 +415,9 @@ fn write_both(app: &mut VectorcraftApp, meshes: Option<Value>, pictures: Option<
             Some(Box::new(move |app| write_both(app, None, pictures, &allowed).map(|()| Value::Null))),
             retry,
         )?;
-    } else if let Some(pictures) = pictures {
+    } else if let Some((command, pictures)) = pictures {
         io::save::allow_replacing(app, allowed);
-        io::export_files(app, EXPORT, pictures)?;
+        io::export_files(app, command, pictures)?;
     }
     Ok(())
 }
@@ -477,13 +500,14 @@ fn text_of(fields: &Map<String, Value>, key: &str) -> String {
     fields.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// The document's shared export format rows. Returns the change asked for.
-fn settings(ui: &mut Ui, st: &DocState) -> Option<Settings> {
+/// The document's shared export format rows, off when the panel would export 3D assets alone (`ids`, the selected
+/// assets, else all of them). Returns the change asked for.
+fn settings(ui: &mut Ui, st: &DocState, ids: &[u64]) -> Option<Settings> {
     let (rows, preset) = screen_saved_rows(&st.doc.export_settings);
     let preset = preset.unwrap_or_default().to_string();
     let mut fields =
         Map::from_iter([("formats".to_string(), json!(&rows)), ("preset".to_string(), json!(preset)), ("__settings".to_string(), json!(""))]);
-    screen_formats::rows(ui, &mut fields, None);
+    screen_formats::rows(ui, &mut fields, None, only_3d(&st.doc, ids).then(only_3d_reason));
     let (shown, picked) = (text_of(&fields, "__settings"), text_of(&fields, "preset"));
     let formats = fields.remove("formats").unwrap_or(Value::Null);
     if !shown.is_empty() {
@@ -604,7 +628,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             ui,
             |ui, _| {
                 crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
-                    seen.change = settings(ui, st);
+                    seen.change = settings(ui, st, &shown_sel);
                     seen.format_3d = format_3d(ui, st, &shown_sel);
                 });
             },
@@ -870,6 +894,8 @@ struct Facts {
     has_art: bool,
     has_assets: bool,
     has_selected: bool,
+    /// The selected assets, else all of them, are 3D assets alone.
+    only_3d: bool,
     subfolders: bool,
     open_location: bool,
     /// The format Format Settings opens on.
@@ -895,6 +921,7 @@ impl Facts {
             has_art: !st.selection.is_empty(),
             has_assets: !st.doc.assets.is_empty(),
             has_selected: held_selection(app, st.uid).iter().any(|id| st.doc.asset(*id).is_some()),
+            only_3d: only_3d(&st.doc, &selected(app)),
             subfolders: subfolders_on(saved),
             open_location: open_location(saved),
             format: screen_formats::settings_format(&screen_saved_rows(saved).0),
@@ -949,6 +976,7 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
             (Some(f), "add" | "add3D") => CommandState::new().enabled(f.has_art),
             (Some(f), "selectAll") => CommandState::new().enabled(f.has_assets),
             (Some(f), "remove") => CommandState::new().enabled(f.has_selected),
+            (Some(f), "formatSettings") => CommandState::new().enabled(!f.only_3d),
             (Some(f), "subfolders") => CommandState::new().checked(f.subfolders),
             (Some(f), "openLocation") => CommandState::new().checked(f.open_location),
             (Some(f), "applyPreset") => CommandState::new().checked(f.applied == command.params["name"].as_str().unwrap_or_default()),
@@ -1012,6 +1040,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<
             open_export_for_screens_assets(app, Some(&targets));
             Ok(())
         }
+        "formatSettings" if f.only_3d => Err(only_3d_reason().to_string()),
         "formatSettings" => {
             let targets = selected_or_all(app);
             format_settings(app, &targets, f.format);

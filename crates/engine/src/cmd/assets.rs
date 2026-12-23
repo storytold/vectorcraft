@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{ExportAsset, NodeId};
+use vectorcraft_doc::{Document, Effect, ExportAsset, NodeId};
 
 use super::edit::{refuse_symbol_part, roots_of, selected_roots};
 use super::fileio::{
@@ -317,6 +317,29 @@ fn set_3d_format(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(json!({ "changed": changed }))
     })
+}
+
+/// Whether a visible 3D effect of one of 3D asset `a`'s objects in `d` maps graphics onto its faces: only then can
+/// `assets.export3D` write textures. No mesh is built.
+pub fn maps_graphics(d: &Document, a: &ExportAsset) -> bool {
+    let maps = |e: &Effect| e.visible && !vectorcraft_render::effects::mapped_graphics(&e.params).is_empty();
+    a.nodes
+        .iter()
+        .filter_map(|id| d.node(*id))
+        .any(|n| n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(maps))
+}
+
+/// How many files `assets.export3D` writes for 3D asset `a` of `d` at the default `textureSize`. The mesh is built and
+/// its textures are drawn only when the format keeps them in files of their own and the asset maps graphics; the
+/// answer is then the export's error when that fails.
+pub fn mesh_file_count(d: &Document, a: &ExportAsset) -> std::result::Result<usize, String> {
+    let format = a.format_3d.as_deref().unwrap_or(DEFAULT_FORMAT_3D);
+    let mut images = vec![];
+    if matches!(format, "obj" | "usda") && maps_graphics(d, a) {
+        let parts = vectorcraft_render::effects::three_d_meshes_of_in(Some(d), a.nodes.iter().filter_map(|id| d.node(*id)))?;
+        images = image_maps(&textures(d, &parts, TEXTURE_SIZE, &mut 0, &mut TextureReads::default())?);
+    }
+    Ok(mesh_file_names(&a.name, format, &images)?.len())
 }
 
 fn export_3d(s: &mut Session, p: &Value) -> Result<Value> {

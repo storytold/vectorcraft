@@ -653,6 +653,55 @@ fn format_settings_opens_the_first_rows_format_settings() {
     assert_eq!(d["assets"].as_array().map(Vec::len), Some(2));
 }
 
+/// The gear, the screen button and the menu's Format Settings… open Export for Screens with the panel's 3D assets
+/// checked beside the others, and its OK downloads both. For 3D assets alone the format rows and both ways to Format
+/// Settings are off, and the screen button still exports them.
+#[test]
+fn export_for_screens_takes_the_panels_3d_assets() {
+    let (mut app, log, [a, b]) = app(true);
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.extrude", "params": {"depth": 20}})).unwrap();
+    app.run("layer.setProps", json!({"id": a, "name": "Box"})).unwrap();
+    app.run("assets.add3D", json!({"ids": [a]})).unwrap();
+    let mut p = panel(app);
+    const FORMAT_SETTINGS: &str = "ui.assetExport.formatSettings";
+    let menu_on = |p: &Panel| {
+        let mut states = CommandStates::new();
+        menu_states(&p.app(), &mut states);
+        states.get(&CommandRef::new(FORMAT_SETTINGS)).expect("a state").is_enabled()
+    };
+    let downloads = || log.borrow_mut().drain(..).map(|(name, _)| name).collect::<Vec<_>>();
+    // The document's only asset is 3D.
+    assert!(["Format Settings", "iOS", "Android", "+ Add Scale"].iter().all(|name| !p.enabled(name)));
+    assert!(!menu_on(&p));
+    assert!(p.app().run(FORMAT_SETTINGS, json!({})).unwrap_err().contains("3D Format"));
+    assert!(screens(&p.app()).is_none());
+    p.click("Export for Screens…");
+    let mesh = asset_ids(&mut p.app());
+    assert_eq!(screens(&p.app()).expect("Export for Screens")["assets"], json!(mesh));
+    assert!(close_screens(&p, true));
+    assert_eq!(downloads(), ["Box.usda"]);
+
+    run(&p, "assets.add", json!({"ids": [b], "name": "Flat"}));
+    p.frame();
+    assert!(p.enabled("Format Settings") && menu_on(&p));
+    let ids = asset_ids(&mut p.app());
+    for way in ["Format Settings", "Export for Screens…", FORMAT_SETTINGS] {
+        if way == FORMAT_SETTINGS {
+            run(&p, way, json!({}));
+        } else {
+            p.click(way);
+        }
+        assert_eq!(screens(&p.app()).expect("Export for Screens")["assets"], json!(ids), "{way}");
+        assert!(close_screens(&p, true), "{way}");
+        assert_eq!(downloads(), ["Box.usda", "Flat.png"], "{way}");
+    }
+    // Without the picture asset the rows are off again.
+    run(&p, "assets.remove", json!({"assets": [ids[1]]}));
+    p.frame();
+    assert!(!p.enabled("Format Settings"));
+}
+
 #[test]
 fn tiff_dropdown_exports_only_the_selected_asset_and_shares_settings() {
     let (mut app, log, [a, b]) = app(true);
@@ -1632,7 +1681,7 @@ fn joint_exports_encode_pictures_on_the_background_lane() {
         let staged = crate::io::export::stage_joint_assets(
             &mut app,
             json!({"folder": folder, "assets": [mesh_id]}),
-            json!({"folder": folder, "assets": [picture_id], "subfolders": true}),
+            ("assets.export", json!({"folder": folder, "assets": [picture_id], "subfolders": true})),
         )
         .unwrap();
         let asking = crate::io::save::ReplaceAsk::new(&mut app, "");

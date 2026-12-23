@@ -18771,8 +18771,8 @@ in One Folder. Its `openLocation: true|false`
 is Open Location after Export, kept in `document.exportSettings` (not in presets). The panel menu's Create Sub-folders and
 Open Location after Export run these two (sub-folders sort the pictures; `assets.export3D` writes mesh files in the
 folder itself), and its Format Settings… opens Export for Screens on the first row's format
-settings. `document.exportForScreens {assets: [id…]}` does the same with its own params
-(the dialog's Assets tab). An asset's crop, and the crop of `export` with `selection: true`, is the bounds the
+settings (it is off when the panel would export 3D assets alone). `document.exportForScreens {assets: [id…]}` does the
+same with its own params (the dialog's Assets tab, which writes the 3D assets with `assets.export3D`). An asset's crop, and the crop of `export` with `selection: true`, is the bounds the
 renderer measures for what the art draws, its effects included. In the panel, Export Settings takes at most half the
 panel's height and scrolls on its own, so every format row can be reached in a short panel while Export and the footer
 bar stay in place.
@@ -18799,6 +18799,11 @@ left. A 3D asset's Format is `usda`, `usdz`, `gltf` or `obj`. New assets default
 when the object uses a library surface. The panel shows a Format row for the 3D assets it would export, and
 `assets.set3DFormat {assets, format}` sets it (an undo step only when the format changes). `assets.list` gives each
 asset's `format3D` (null for a picture asset).
+
+The Assets tab of Export for Screens lists the 3D assets with the others, marked 3D with their mesh format. Its OK
+writes the checked ones as mesh files into the export folder itself, beside the pictures, and its file total counts
+them. While only 3D assets are checked, the format rows and Format Settings are off, and OK runs `assets.export3D`
+alone and leaves `document.exportSettings` as it was. `document.exportForScreens` refuses a 3D asset in its `assets`.
 
 `assets.export3D {assets?, folder?, zip?, textureSize?}` writes each 3D asset (default: all of them) as a mesh file named after it:
 `.usda`, `.usdz`, `.gltf` (glTF 2.0, its buffer embedded) or `.obj` with its `.mtl` (whitespace and `#` in an OBJ's

@@ -1098,11 +1098,22 @@ fn report_exported(app: &mut VectorcraftApp, r: Value, folder: &str, hidden: Opt
     Ok(r)
 }
 
+/// The picture half of an asset export: the command that writes it (`assets.export` or `document.exportForScreens`)
+/// and its params.
+pub(crate) type PictureExport = (&'static str, Value);
+
 /// A prepared joint export; its pictures are encoded on the export lane before either half writes.
 pub(crate) struct JointAssets {
     files: StagedFiles,
     export: Option<ScreenExport>,
+    /// What the document remembers once the files are written; only `document.exportForScreens` has any.
+    settings: Option<fileio::ScreenExportSettings>,
     meshes: Value,
+    /// The warnings the mesh files came with.
+    mesh_warnings: Vec<Value>,
+    /// How many of `files` are mesh files; they come first.
+    mesh_files: usize,
+    command: &'static str,
     pictures: Value,
     reply: Value,
     folder: String,
@@ -1142,7 +1153,7 @@ impl JointAssets {
                 }
             }
         }
-        let steps = WrittenStep::together(app, [("assets.export3D", self.meshes.clone()), ("assets.export", self.pictures.clone())], self.snapshot)?;
+        let steps = WrittenStep::together(app, [("assets.export3D", self.meshes.clone()), (self.command, self.pictures.clone())], self.snapshot)?;
         let enabled = app.session.prefs.background_export && app.ui.recording.is_none();
         let progress = Progress::of_files();
         let reporting = progress.clone();
@@ -1210,15 +1221,28 @@ impl JointAssets {
                 })
             },
             move |app, result| {
-                let batch = state.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("nothing to export")?;
+                let mut batch = state.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or("nothing to export")?;
                 let replaces = result.as_ref().map(ReplaceAsk::replaces).unwrap_or_default();
                 if (result.is_err() || !replaces.is_empty()) && asked.cancelled() {
                     app.status(EXPORT_CANCELLED);
                     return Ok(json!({"cancelled": true}));
                 }
-                let reply = result?;
+                let mut reply = result?;
                 if !replaces.is_empty() {
                     return batch.ask(app, asking, replaces).map(|()| Value::Null);
+                }
+                if let Some(settings) = batch.settings.take() {
+                    settings.remember(&mut app.session);
+                }
+                // The report counts the mesh files and shows their warnings too, after the pictures' own.
+                let meshes = batch.files.entries.iter().take(batch.mesh_files).map(|(path, _, _)| json!(path)).collect();
+                for (key, more) in [("files", meshes), ("warnings", std::mem::take(&mut batch.mesh_warnings))] {
+                    if !more.is_empty() {
+                        match reply[key].as_array_mut() {
+                            Some(list) => list.extend(more),
+                            None => reply[key] = json!(more),
+                        }
+                    }
                 }
                 let open = batch.pictures["openLocation"].as_bool().unwrap_or(false);
                 let reply = report_exported(app, reply, &batch.folder, None, open)?;
@@ -1246,7 +1270,7 @@ impl JointAssets {
 }
 
 /// Stage the mesh's returned bytes and prepare the picture snapshot for encoding on the export lane.
-pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pictures: Value) -> Result<JointAssets, String> {
+pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, (command, pictures): PictureExport) -> Result<JointAssets, String> {
     let mut original = meshes.clone();
     if let Some(o) = original.as_object_mut() {
         o.remove("openLocation");
@@ -1267,17 +1291,25 @@ pub(crate) fn stage_joint_assets(app: &mut VectorcraftApp, mut meshes: Value, pi
         files.push(&format!("{folder}/{name}"), &bytes)?;
     }
     let mut params = pictures.clone();
-    if let Some(o) = params.as_object_mut() {
+    // Export for Screens remembers Open Location with its other settings.
+    if command != "document.exportForScreens"
+        && let Some(o) = params.as_object_mut()
+    {
         o.remove("openLocation");
     }
     let at = app.session.journal.len();
-    let export = app.session.prepare_screen_export("assets.export", &params);
-    app.session.take_back_journaled(at, "assets.export");
-    let export = export.map_err(|e| e.to_string())?;
+    let export = app.session.prepare_screen_export(command, &params);
+    app.session.take_back_journaled(at, command);
+    let mut export = export.map_err(|e| e.to_string())?;
+    let settings = export.take_settings();
     Ok(JointAssets {
+        mesh_warnings: r["warnings"].as_array().cloned().unwrap_or_default(),
+        mesh_files: files.entries.len(),
         files,
         export: Some(export),
+        settings,
         meshes: original,
+        command,
         pictures,
         reply: Value::Null,
         folder,

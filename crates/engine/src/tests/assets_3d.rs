@@ -516,6 +516,35 @@ fn only_graphics_that_draw_count_as_textures() {
     assert_eq!(out.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["Box.obj", "Box.mtl"]);
 }
 
+/// The count of a 3D asset's files is what `assets.export3D` writes: an OBJ's MTL, and the textures and opacity maps an
+/// OBJ or a USDA keeps beside it.
+#[test]
+fn the_mesh_file_count_is_the_number_of_files_the_export_writes() {
+    let count = |s: &Session, asset: u64| {
+        let d = &s.doc().unwrap().doc;
+        crate::cmd::mesh_file_count(d, d.asset(asset).unwrap())
+    };
+    for format in crate::cmd::fileio::FORMATS_3D {
+        let (mut s, asset) = mapped(format);
+        let object = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+        for opacity in [100, 50] {
+            run(&mut s, "transparency.set", json!({"ids": [object], "opacity": opacity}));
+            let written = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128}))).len();
+            assert_eq!(count(&s, asset), Ok(written), "{format} at opacity {opacity}");
+        }
+        // Without its graphics the asset has no textures.
+        run(&mut s, "symbol.delete", json!({"name": "Mark"}));
+        let written = files(&run(&mut s, "assets.export3D", json!({"textureSize": 128}))).len();
+        assert_eq!(count(&s, asset), Ok(written), "{format} without graphics");
+    }
+    // The opacity map of a translucent face is a file of an OBJ alone.
+    let (mut s, asset) = mapped("obj");
+    let opaque = count(&s, asset).unwrap();
+    let object = s.doc().unwrap().doc.asset(asset).unwrap().nodes[0].0;
+    run(&mut s, "transparency.set", json!({"ids": [object], "opacity": 50}));
+    assert!(opaque > 2 && count(&s, asset).unwrap() > opaque, "{opaque}");
+}
+
 #[test]
 fn three_d_assets_round_trip_through_the_native_format() {
     let mut s = session();
