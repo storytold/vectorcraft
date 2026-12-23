@@ -99,6 +99,7 @@ pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
                 | "magicWand"
                 | "openType"
                 | "paragraph"
+                | crate::panels::path_length::ID
                 | "pathfinder"
                 | "patternOptions"
                 | crate::panels::properties::QUICK_ACTIONS_ID
@@ -329,6 +330,8 @@ struct BodyInputs {
     selection: Option<u64>,
     /// Inputs sampled at the panel's turn, independently of the document revision.
     panel: u64,
+    #[memo_props(hash = "the saved tool icon family used in Properties")]
+    properties_icons: Option<crate::icons::ToolIcons>,
     editing: Option<u64>,
     cms: u64,
     /// The active tool.
@@ -393,6 +396,7 @@ impl BodyInputs {
             document,
             selection: inputs::selection(app, ctx),
             panel: inputs::panel(app, ctx, id),
+            properties_icons: (id == "properties").then(|| crate::icons::ToolIcons::of(&app.session.prefs)),
             editing: (STYLE_PANELS.contains(&id) || DRAG_MEMOIZED.contains(&id) || matches!(id, "colorThemes" | "glyphs"))
                 .then(|| inputs::generation(ctx, "dock-editing", inputs::editing(app, ctx))),
             cms: panels::color_key(),
@@ -2181,7 +2185,7 @@ pub(crate) mod tests {
     #[test]
     fn what_the_properties_panel_reads_without_a_command_runs_it() {
         type Change = fn(&mut VectorcraftApp);
-        let changes: [(&str, Change); 30] = [
+        let changes: [(&str, Change); 32] = [
             ("the reference point", |app| app.ui.transform_panel.reference_point = 0),
             ("the Align To choice", |app| app.ui.align_to = crate::panels::align::AlignTo::Artboard),
             ("the distribute spacing", |app| app.ui.align_spacing = 12.0),
@@ -2240,6 +2244,12 @@ pub(crate) mod tests {
             ("the interface direction", |app| app.session.prefs.ui_direction = "rtl".into()),
             ("the favorite fonts", |app| app.ui.favorite_fonts.push("Test Family".into())),
             ("the font filters", |app| app.ui.font_filters.variable = !app.ui.font_filters.variable),
+            ("Fade Region Outside Artboard", |app| {
+                app.session.prefs.fade_region_outside_artboard = !app.session.prefs.fade_region_outside_artboard;
+            }),
+            ("Update While Dragging", |app| {
+                app.session.prefs.artboard_update_while_dragging = !app.session.prefs.artboard_update_while_dragging;
+            }),
         ];
         let next = std::rc::Rc::new(Cell::<Option<(&str, Change)>>::new(None));
         let before_draw = next.clone();
@@ -2270,6 +2280,48 @@ pub(crate) mod tests {
         panel.advance(1.0);
         runs_in(&mut panel, 3);
         assert_eq!(runs_in(&mut panel, 5), 0, "the frames after replay it");
+    }
+
+    /// Hide Snap Options in the Properties Panel takes the Snap Options section out of the replayed panel and leaves its
+    /// neighbors and the snapping itself as they were. Turned off, it brings the section back. Hide Snapping Controls in
+    /// the Status Bar leaves the panel alone.
+    #[test]
+    fn hiding_snap_options_removes_only_that_section_from_properties() {
+        let mut app = properties_app();
+        app.run("select.none", json!({})).unwrap();
+        let mut panel = Panel::showing(app, |app, ui| super::panel_body(app, ui, "properties"));
+        panel.room(egui::vec2(400.0, 1400.0));
+        runs_in(&mut panel, 12);
+        let names = |panel: &Panel| panel.texts().into_iter().map(|(text, _)| text).collect::<Vec<_>>();
+        let snaps = |panel: &Panel| {
+            let app = panel.app();
+            (app.ui.view.snap_to_point, app.ui.view.snap_to_grid)
+        };
+        let (shown, before) = (names(&panel), snaps(&panel));
+        let section = ["Snap Options", "Snap to Point", "Snap to Grid"];
+        for name in section {
+            assert!(shown.iter().any(|text| text == name), "the panel shows {name} by default: {shown:?}");
+        }
+        let set = |panel: &mut Panel, key: &str, value: bool| {
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            runs_in(panel, 3)
+        };
+        let measures = || crate::panels::properties::SECTION_MEASURES.with(Cell::get);
+        set(&mut panel, "hideStatusBarSnapping", true);
+        assert_eq!(names(&panel), shown, "the status bar's setting leaves the panel alone");
+
+        assert_eq!(runs_in(&mut panel, 3), 0, "idle frames replay the panel");
+        let measured = measures();
+        assert!(set(&mut panel, "hidePropertiesSnapOptions", true) > 0, "the setting runs the replayed panel");
+        assert!(measures() > measured, "the sections left are measured before they are placed");
+        let rest: Vec<String> = shown.iter().filter(|text| !section.contains(&text.as_str())).cloned().collect();
+        assert_eq!(names(&panel), rest, "only the Snap Options section leaves the panel");
+        assert_eq!(snaps(&panel), before, "hiding the section changes no snapping");
+
+        let measured = measures();
+        set(&mut panel, "hidePropertiesSnapOptions", false);
+        assert!(measures() > measured, "the section is measured before it comes back");
+        assert_eq!(names(&panel), shown, "the section comes back");
     }
 
     /// A saved artboard preset added without a command, with the active artboard's size, names the artboard's size in

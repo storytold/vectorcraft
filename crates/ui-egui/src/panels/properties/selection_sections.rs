@@ -192,7 +192,14 @@ impl QuickActionsInputs {
         let actions = super::shown_quick_actions(app);
         let images = crate::place::SeveralImages::selected(app).map(|images| (images.shown(app), images));
         let global_edit = (crate::menus::enabled(app, "select.globalEdit"), app.session.active().is_some_and(|st| st.global_edit.is_some()));
-        let shown = (actions, images, global_edit, app.session.trace_presets_revision(), app.ui_direction().is_rtl());
+        let shown = (
+            actions,
+            images,
+            global_edit,
+            app.session.trace_presets_revision(),
+            app.ui_direction().is_rtl(),
+            crate::icons::ToolIcons::of(&app.session.prefs),
+        );
         QuickActionsInputs {
             is_image,
             shown: inputs::generation(ctx, "properties-quick-actions", shown),

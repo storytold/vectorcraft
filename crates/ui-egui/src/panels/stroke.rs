@@ -689,19 +689,25 @@ fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, we
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     use craft::ui::runtime::env::{WordRows, WordsOverride, with_env};
 
-    // VectorCraft's catalog calls the editor's "Miter limit" field "Miter Limit". The words are set outside the
-    // group, whose measuring run may not set them.
-    let word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
-    let lang = app.ui_language();
-    let translated = crate::i18n::tr(lang, "Miter Limit");
     let group = |app: &mut VectorcraftApp, ui: &mut Ui| {
         FieldGroup::new(tl!("Stroke Options")).show(ui, |ui, _| rows(app, ui));
     };
-    if translated != "Miter Limit" && crate::i18n::tr_id(lang, word.id, word.english) == word.english {
-        with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(word, translated))), |ui| group(app, ui));
+    // The words are set outside the group, whose measuring run may not set them.
+    if let Some(translated) = miter_limit_override(app.ui_language()) {
+        with_env(ui, |env| env.words = Some(WordsOverride::Overlay(WordRows::new().row(MITER_LIMIT, translated))), |ui| group(app, ui));
     } else {
         group(app, ui);
     }
+}
+
+/// The stroke editor's name for its miter limit field.
+pub(crate) const MITER_LIMIT: craft::i18n::Word = craft::i18n::Word::keyed("strokeEditor.miterLimit", "Miter limit");
+
+/// The app catalog's translation that replaces the editor's [`MITER_LIMIT`] in `lang`, where the editor's own word has
+/// none: VectorCraft's catalog calls the field "Miter Limit".
+pub(crate) fn miter_limit_override(lang: crate::i18n::Lang) -> Option<&'static str> {
+    let translated = crate::i18n::tr(lang, "Miter Limit");
+    (translated != "Miter Limit" && crate::i18n::tr_id(lang, MITER_LIMIT.id, MITER_LIMIT.english) == MITER_LIMIT.english).then_some(translated)
 }
 
 /// Keeps a group's starting key while its own gesture runs in the same targeting state.
@@ -1142,7 +1148,7 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
     if bucket || (st.selection.objects.is_empty() && st.selection.subjects().is_empty()) {
         let s = shown?;
         let name = s.brush.as_deref()?;
-        return super::brushes::document_brushes(st).iter().any(|b| b.name == name).then_some(s.profile.is_some());
+        return super::brushes::document_brushes(st).iter().find(|b| b.name == name).filter(|b| !b.takes_width_profile).map(|_| s.profile.is_some());
     }
     let key = (st.uid, st.revision, app.session.appearance_item());
     if let Some((k, v)) = app.ui.stroke_panel.brushed
@@ -1157,14 +1163,14 @@ pub(crate) fn brush_keeps_size(app: &mut VectorcraftApp, shown: Option<&StrokeLa
 
 /// What [`profile_select`] shows and what picks in it can do, for a caller that shows it only when this changes: the
 /// shown stroke, the listed profiles, the brush state and the commands that are on.
-pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp) -> impl PartialEq + Send + Sync + use<> {
+pub(crate) fn profile_select_inputs(app: &mut VectorcraftApp, ctx: &egui::Context) -> impl PartialEq + Send + Sync + use<> {
     let shown = current_stroke(app);
     let brushed = brush_keeps_size(app, shown.as_ref());
     let enabled = ["stroke.widthProfile.add", "stroke.widthProfile.delete", "stroke.widthProfile.reset"];
     (
         shown,
         brushed,
-        crate::dock::inputs::stroke_profiles(app),
+        crate::dock::inputs::stroke_profiles(app, ctx),
         crate::menus::control_enabled(app, "stroke.set"),
         enabled.map(|id| crate::menus::enabled(app, id)),
         (app.ui.stroke_panel.profile_orphaned, app.ui.stroke_panel.profile_generation),

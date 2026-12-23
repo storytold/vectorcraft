@@ -49,7 +49,7 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// The objects of `doc`'s layers and of their opacity masks' art that may be written with an art
 /// style ([`Writer::styled_object`]), by id (a mask's art root shown, as [`Writer::mask`] writes
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
-/// style or (paths and compound paths) with a brush on a stroke, and images with one Warp
+/// style or (paths and compound paths) with a solid paint stack or a brush on a stroke, and images with one Warp
 /// ([`warped_image`]), without Opacity & Mask Define
 /// Knockout Shape (the reader takes an object's transparency
 /// from its look, which doesn't carry it). A group's members are paths, compound paths or such
@@ -114,7 +114,7 @@ fn bakes_members(n: &Node) -> bool {
 /// Whether `n` may be written with an art style ([`styled_objects`]).
 fn candidate(n: &Node) -> bool {
     let brushed = brushed(n) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-    let styled = !n.appearance.effects.is_empty() || n.extras().graphic_style.is_some() || brushed;
+    let styled = !n.appearance.effects.is_empty() || n.extras().graphic_style.is_some() || brushed || solid_paint_stack(n);
     if !styled || n.knockout_shape {
         return false;
     }
@@ -141,6 +141,25 @@ fn warped_image(n: &Node) -> bool {
 /// leaves out what paints nothing)?
 fn brushed(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && !s.paint.is_none()))
+}
+
+/// Multiple solid fills or strokes on one outline can be written as an editable art style.
+fn solid_paint_stack(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) || !n.appearance.effects.is_empty() {
+        return false;
+    }
+    let (mut fills, mut strokes) = (0, 0);
+    for item in n.appearance.items.iter().filter(|i| !i.paint().is_none()) {
+        if !matches!(item.paint(), Paint::Solid { .. }) || item.opacity() < 1.0 || item.blend() != BlendMode::Normal || !item.effects().is_empty() {
+            return false;
+        }
+        match item {
+            AppearanceItem::Fill(_) => fills += 1,
+            AppearanceItem::Stroke(stroke) if stroke.brush.is_none() => strokes += 1,
+            AppearanceItem::Stroke(_) => return false,
+        }
+    }
+    fills > 1 || strokes > 1
 }
 
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
@@ -819,7 +838,8 @@ impl Writer<'_> {
             return Some(name.clone());
         }
         let brushed = brushed(orig);
-        if (orig.appearance.effects.is_empty() && !brushed) || !(own_style_holds(&orig.appearance) || warped_image(orig)) {
+        if (orig.appearance.effects.is_empty() && !brushed && !solid_paint_stack(orig)) || !(own_style_holds(&orig.appearance) || warped_image(orig))
+        {
             return None;
         }
         let graded = orig.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_)));
@@ -1067,7 +1087,7 @@ fn panel_reads(g: &GraphicStyle, text: &str, parsed: &mut Parsed) -> bool {
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object, filled by the non-zero rule when the style fills it,
+/// path with a style it reads on any object or a solid paint stack, filled by the non-zero rule when the style fills it,
 /// or a group with no fills or strokes of its own, with effects that move the outline only where the
 /// reader reads them ([`crate::import::parsed_moves_with`]), or an image ([`warped_image`]) with a
 /// style of one Warp? The reader takes such an image's Warp where it draws as its drawn look.
@@ -1079,7 +1099,7 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
     let group = matches!(n.kind, NodeKind::Group { .. });
     let image = matches!(n.kind, NodeKind::Image(_));
     if (image && !(read.image_warp && warped_image(n)))
-        || (!image && !read.simple)
+        || (!image && !(read.simple || read.stacked && solid_paint_stack(n)))
         || (group && !read.appearance.items.is_empty())
         || (!group && read.pathfinder)
         || !crate::import::parsed_moves_with(st, n)

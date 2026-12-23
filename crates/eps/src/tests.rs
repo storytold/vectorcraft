@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData, Point, Rect, shapes};
+use craft_geom::{Affine, PathData, Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientStop, Paint, Swatch};
 use vectorcraft_doc::{Appearance, AppearanceItem, Dash, Document, ImageBlob, ImageObject, LineCap, LineJoin, Node, NodeKind};
 
@@ -578,20 +578,43 @@ fn transparency_is_written_opaque_with_a_warning() {
     assert!(out.warnings.iter().any(|w| w.contains("written opaque")), "{:?}", out.warnings);
 }
 
-/// A fill's raster effect is left out with a warning, and a hidden fill's, which draws nothing,
-/// without one.
+/// A fill's raster effect is left out with a warning, and that of a hidden fill or one at 0%
+/// opacity, which draw nothing, without one.
 #[test]
-fn a_hidden_fills_raster_effect_gives_no_warning() {
-    for visible in [true, false] {
+fn a_hidden_or_clear_fills_raster_effect_gives_no_warning() {
+    for (visible, opacity) in [(true, 1.0), (false, 1.0), (true, 0.0)] {
         let d = doc_with(|d| {
             let mut n = red_rect(d);
             let fill = n.appearance.fill_mut().unwrap();
             fill.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
             fill.visible = visible;
+            fill.opacity = opacity;
             vec![n]
         });
         let out = export(&d, &opts(&d), None, None).unwrap();
-        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), visible, "{:?}", out.warnings);
+        let warned = out.warnings.iter().any(|w| w.contains("raster effects"));
+        assert_eq!(warned, visible && opacity > 0.0, "visible {visible}, opacity {opacity}: {:?}", out.warnings);
+    }
+}
+
+/// The art of a brush draws under a gradient with only clear stops, so the blur of its stroke is
+/// reported. A stroke with no brush, or with one that draws with the stroke's paint, is clear, and
+/// so is one on a path too short for the brush's first copy.
+#[test]
+fn the_blur_of_brush_art_under_a_clear_gradient_gives_a_warning() {
+    let clear = |offset| GradientStop { opacity: 0.0, ..GradientStop::new(offset, Color::BLACK) };
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, vec![clear(0.0), clear(1.0)]))));
+    for (brush, side, art) in [(Some("Leaves"), 60.0, true), (Some("Leaves"), 1.0, false), (Some("3 pt. Round"), 60.0, false), (None, 60.0, false)] {
+        let d = doc_with(|d| {
+            let square = shapes::rectangle(Rect::new(50.0, 60.0, 50.0 + side, 60.0 + side));
+            let mut n = path(d, square, Paint::solid(Color::BLACK), paint.clone(), 1.0);
+            let stroke = n.appearance.stroke_mut().unwrap();
+            stroke.brush = brush.map(Into::into);
+            stroke.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: Default::default(), visible: true });
+            vec![n]
+        });
+        let out = export(&d, &opts(&d), None, None).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w.contains("raster effects")), art, "{brush:?}, side {side}: {:?}", out.warnings);
     }
 }
 
@@ -1521,6 +1544,131 @@ fn overprinting_colorized_doc(gray: Vec<u8>, color: Color, overprint: bool) -> D
     let id = d.layers[0].children().unwrap()[0].id;
     d.node_mut(id).unwrap().extras_mut().colorize_overprint = overprint;
     d
+}
+
+/// A Repeater whose copies have a distortion that the page cannot hold, as a writer that did not
+/// bake it meets it.
+pub(crate) fn distorted_repeater(d: &mut Document) -> Node {
+    let (art, boundary) = (red_rect(d), red_rect(d));
+    let mut spec = vectorcraft_doc::RepeatSpec::repeater(vec![Arc::new(art)], Arc::new(boundary));
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true }];
+    grid.boundary_distortion = Some(Box::new(vectorcraft_doc::repeater::BoundaryDistortion { outline: None, effects }));
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// Clip the copies of Repeater `n` to its boundary.
+pub(crate) fn clip_copies(n: &mut Node) {
+    let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
+    let vectorcraft_doc::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.clipped = true;
+}
+
+/// A Grid Repeat of one cell that shows a black path and then `n`.
+pub(crate) fn after_a_path(d: &mut Document, n: Node) -> Node {
+    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut spec = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(black), Arc::new(n)], 0.0, 0.0);
+    let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut spec.kind else { panic!("a Grid Repeat") };
+    (*rows, *cols) = (1, 1);
+    Node::new(d.alloc_id(), NodeKind::Repeat(spec))
+}
+
+/// A placed document, read as `key`, whose art is a black path in a group with a geometry effect and
+/// then `n`.
+pub(crate) fn placed_after_an_effect(d: &mut Document, key: &str, n: Node) -> Node {
+    use vectorcraft_doc::placed_document::{PlacedDocument, prime};
+    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut moved = Node::group(d.alloc_id(), vec![Arc::new(black)]);
+    moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params: Default::default(), visible: true });
+    let art = Node::group(d.alloc_id(), vec![Arc::new(moved), Arc::new(n)]);
+    let placed = PlacedDocument {
+        link: vectorcraft_doc::LinkInfo::new("repeater.vectorcraft"),
+        key: key.into(),
+        bounding: false,
+        page_box: Default::default(),
+        width: 200.0,
+        height: 200.0,
+        xf: Affine::IDENTITY,
+        placement: Default::default(),
+    };
+    let blob = ImageBlob::new("application/json", vec![48]);
+    prime(&placed, blob.bytes.clone(), (Document::new(200.0, 200.0), art, Rect::new(0.0, 0.0, 200.0, 200.0)));
+    d.images.insert(placed.key.clone(), blob);
+    Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+}
+
+/// The page reports a Repeater written without its distortion only when it holds art of one: not
+/// when that art, or the object that the Repeater is in, is taken back at the page limit.
+#[test]
+fn a_distorted_repeater_left_out_at_the_page_limit_is_not_reported() {
+    for what in [
+        "alone",
+        "clipped",
+        "in a clipping group",
+        "after a path in a Grid Repeat",
+        "after a path in an envelope",
+        "after a group with an effect in a placed document",
+    ] {
+        let d = doc_with(|d| {
+            let mut n = distorted_repeater(d);
+            match what {
+                "clipped" => clip_copies(&mut n),
+                "in a clipping group" => {
+                    // The end of a clipping group can pass the limit after its art fit.
+                    let mut clip = red_rect(d);
+                    let NodeKind::Path { clipping, .. } = &mut clip.kind else { panic!("a path") };
+                    *clipping = true;
+                    clip.appearance = Appearance::default().into();
+                    n = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(n)], clip: true });
+                }
+                "after a path in a Grid Repeat" => n = after_a_path(d, n),
+                "after a path in an envelope" => {
+                    let black = path(d, shapes::rectangle(Rect::new(50.0, 60.0, 150.0, 100.0)), Paint::solid(Color::BLACK), Paint::None, 0.0);
+                    let warp = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 };
+                    let envelope = NodeKind::Envelope {
+                        content: vec![Arc::new(black), Arc::new(n)],
+                        kind: Box::new(warp),
+                        frame: Box::new(Affine::IDENTITY),
+                        options: Default::default(),
+                        fidelity: 0.0,
+                        editing: false,
+                    };
+                    n = Node::new(d.alloc_id(), envelope);
+                }
+                "after a group with an effect in a placed document" => n = placed_after_an_effect(d, "eps-repeater-page-limit", n),
+                _ => {}
+            }
+            vec![n]
+        });
+        let page = |max| crate::scene::Scene::new(&d, &opts(&d)).with_max_body(max).run();
+        let warned = |p: &crate::scene::Page| p.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        let full = page(usize::MAX);
+        assert!(warned(&full) && full.body.contains("1 0 0 rg\n"), "{what}: {}", full.body);
+        for max in 1..full.body.len() {
+            let page = page(max);
+            assert_eq!(warned(&page), page.body.contains("1 0 0 rg\n"), "{what}, up to {max}: {:?}\n{}", page.warnings, page.body);
+        }
+    }
+}
+
+/// A Repeater whose copies pass what live art may generate is left out of the page, which then gives
+/// no warning about it, whatever else the object that holds it draws.
+#[test]
+fn a_distorted_repeater_past_the_generation_limit_is_not_reported() {
+    let d = doc_with(|d| {
+        let n = distorted_repeater(d);
+        vec![after_a_path(d, n)]
+    });
+    let mut seen = vec![];
+    for limit in 0..64 {
+        let page = vectorcraft_doc::live::with_generation_budget(limit, || crate::scene::Scene::new(&d, &opts(&d)).run());
+        let warned = page.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED);
+        let copies = page.body.contains("1 0 0 rg\n");
+        assert_eq!(warned, copies, "room for {limit}: {:?}\n{}", page.warnings, page.body);
+        seen.push((page.body.contains("0 0 0 rg\n"), copies));
+    }
+    assert!(seen.contains(&(true, false)) && seen.contains(&(true, true)), "the path alone, then with the copies: {seen:?}");
 }
 
 /// At the page limit the Level 2 passes of an overprinting colorized image are left out
@@ -2695,6 +2843,46 @@ fn colr_glyphs_are_vector_art() {
     assert!(!ps.contains("/Width"), "no image: {ps}");
     assert!(ps.contains("1 0 0 rg"), "the red layer: {ps}");
     assert!(ps.contains("0 0 1 rg"), "the foreground layer in the fill: {ps}");
+}
+
+/// The layers of a COLR glyph and the grouped tiles of a character's pattern, both drawn in text
+/// space, are written the same on an artboard away from the document's origin as on one at it, for
+/// type that is moved, and for type that is turned and scaled too.
+#[test]
+fn art_in_text_space_is_the_same_on_an_artboard_away_from_the_origin() {
+    use vectorcraft_doc::{CharStyle, TextObject};
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    for v1 in [false, true] {
+        vectorcraft_text::FontDb::global().add_font(colr_font(v1).unwrap());
+    }
+    let colr = |v1: bool| CharStyle { font_family: colr_family(v1).into(), size: 24.0, ..CharStyle::default() };
+    let pattern = Paint::Pattern { pattern: "tile".into(), xf: Affine::IDENTITY };
+    let tiled = CharStyle { size: 24.0, fill: pattern, ..CharStyle::default() };
+    // The page's art without the type's own matrix, for an artboard with its corner at `corner`.
+    let page = |corner: Point, text: &str, style: &CharStyle, turned: Affine| {
+        let mut t = TextObject::point(corner + Vec2::new(150.0, 150.0), text, style.clone());
+        t.xf *= turned;
+        let place = format!("{} cm\n", crate::ps::matrix(t.xf));
+        let mut d = doc_with(|d| {
+            let square = path(d, shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+            let group = Node::group(d.alloc_id(), vec![Arc::new(square)]);
+            d.patterns.push(vectorcraft_doc::PatternDef::new("tile", vec![Arc::new(group)]));
+            vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+        });
+        d.artboards[0].rect = Rect::from_origin_size(corner, (300.0, 300.0));
+        let body = crate::scene::Scene::new(&d, &opts(&d)).run().body;
+        assert!(body.contains(&place), "the type is placed by {place}: {body}");
+        body.replace(&place, "")
+    };
+    let glyph = COLOUR_CHAR.to_string();
+    let cases = [("COLR v0", &*glyph, colr(false)), ("COLR v1", &*glyph, colr(true)), ("pattern", "AB", tiled)];
+    for (case, text, style) in &cases {
+        for turned in [Affine::IDENTITY, Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(1.5)] {
+            let near = page(Point::ZERO, text, style, turned);
+            assert!(near.contains("1 0 0 rg"), "{case} is drawn in red ({turned:?}): {near}");
+            assert_eq!(page(Point::new(700.0, 400.0), text, style, turned), near, "{case} ({turned:?})");
+        }
+    }
 }
 
 /// Ruby (furigana) is written with its base text, as the canvas draws it: one more `m` per contour

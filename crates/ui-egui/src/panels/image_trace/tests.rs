@@ -74,6 +74,66 @@ fn traced_app() -> VectorcraftApp {
     traced_app_with_ink(0)
 }
 
+#[test]
+fn trace_counts_follow_selected_results_across_documents_and_history() {
+    let app = traced_app();
+    let a = first_selected(&app).unwrap().id;
+    let mut panel = panel_over(app);
+    panel.frame();
+    let counts_a = shown(&panel).info.unwrap();
+
+    // Two separate bars produce different counts with the same trace settings.
+    let bars = |app: &mut VectorcraftApp| {
+        let img = image::RgbaImage::from_fn(60, 30, |x, _| {
+            image::Rgba(if (3..15).contains(&x) || (35..48).contains(&x) { [0, 0, 0, 255] } else { [255, 255, 255, 255] })
+        });
+        place_png(app, "bars.png", img);
+        let r = app.run("imageTrace.make", json!({"preset": "Default"})).unwrap();
+        let counts = (r["paths"].as_u64().unwrap(), r["anchors"].as_u64().unwrap(), r["colors"].as_u64().unwrap());
+        (first_selected(app).unwrap().id, counts)
+    };
+    let (b, counts_b) = bars(&mut panel.app());
+    assert_ne!(counts_a, counts_b);
+    panel.frame();
+    assert_eq!(shown(&panel).info, Some(counts_b));
+    select(&mut panel, a);
+    assert_eq!(shown(&panel).info, Some(counts_a));
+    select(&mut panel, b);
+    assert_eq!(shown(&panel).info, Some(counts_b));
+    execute(&mut panel, "imageTrace.expand", json!({}));
+    assert_eq!(shown(&panel).info, None);
+    execute(&mut panel, "edit.undo", json!({}));
+    assert_eq!(shown(&panel).info, Some(counts_b));
+
+    execute(&mut panel, "select.none", json!({}));
+    assert_eq!(shown(&panel).info, None);
+    select(&mut panel, a);
+    // Same source, settings and node id, but only the first document has counts.
+    // Switch without drawing an intermediate frame with an empty selection.
+    {
+        let mut app = panel.app();
+        trace_half(&mut app, 0);
+        let c = first_selected(&app).unwrap().id;
+        assert_eq!(c, a, "node ids overlap across documents");
+        app.session
+            .edit("legacy trace", |d, _| {
+                d.node_mut(c).unwrap().extras_mut().trace.as_deref_mut().unwrap().as_object_mut().unwrap().remove("info");
+                Ok(())
+            })
+            .unwrap();
+    }
+    panel.frame();
+    assert_eq!(shown(&panel).info, None);
+    panel.app().session.set_active(0);
+    panel.frame();
+    assert_eq!(shown(&panel).info, Some(counts_a));
+    panel.app().session.set_active(1);
+    panel.frame();
+    assert_eq!(shown(&panel).info, None);
+    panel.click("Trace");
+    assert_eq!(shown(&panel).info, Some(counts_a));
+}
+
 /// A quick trace, then the Image Trace button.
 fn trace_and_open(app: &mut VectorcraftApp, preset: &str) {
     trace_with(app, preset);
@@ -92,11 +152,15 @@ fn place_png(app: &mut VectorcraftApp, name: &str, img: image::RgbaImage) {
 /// An image whose left half has the luminance `ink`, traced with Default.
 fn traced_app_with_ink(ink: u8) -> VectorcraftApp {
     let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    trace_half(&mut app, ink);
+    app
+}
+
+fn trace_half(app: &mut VectorcraftApp, ink: u8) {
     app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
     let img = image::RgbaImage::from_fn(20, 20, |x, _| image::Rgba(if x < 10 { [ink, ink, ink, 255] } else { [255, 255, 255, 255] }));
-    place_png(&mut app, "half.png", img);
+    place_png(app, "half.png", img);
     app.run("imageTrace.make", json!({"preset": "Default"})).unwrap();
-    app
 }
 
 /// Revert reloads the saved file even when its trace has the same node id and stored settings.

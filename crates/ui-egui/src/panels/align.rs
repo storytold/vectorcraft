@@ -453,11 +453,6 @@ fn selected_guides(app: &VectorcraftApp) -> usize {
     app.session.active().map_or(0, |st| st.selection.guides.len())
 }
 
-/// The topmost selected object, the last in paint order.
-fn topmost(app: &VectorcraftApp) -> Option<vectorcraft_doc::NodeId> {
-    app.session.active().and_then(|st| st.selection.in_paint_order(&st.doc).last().copied())
-}
-
 /// What Align aligns to: the key object, the key guide (#2143) or the key anchor while there is one
 /// (a click on an object of the selection makes it the key, and Align to Key Object makes the
 /// topmost one the key, or a guide selected with a single object; a Shift-click with Direct
@@ -501,8 +496,8 @@ fn key_pick(app: &VectorcraftApp) -> Option<Value> {
     if selection_len(app) < 2 {
         return guide_for_key(app).map(|g| json!({"guide": g}));
     }
-    let id = topmost(app)?;
     let st = app.session.active()?;
+    let id = st.doc.topmost_in_paint_order(st.selection.objects.iter().copied())?;
     let inside = st.doc.ancestry(id).unwrap_or_default().into_iter().any(|a| a != id && st.selection.contains(a));
     if inside { None } else { Some(json!({"id": id.0})) }
 }

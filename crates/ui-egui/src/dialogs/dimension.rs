@@ -39,8 +39,11 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock};
+use vectorcraft_color::cms;
 use vectorcraft_doc::dimension::{ArrowStyle, DimensionInk, DimensionInks, DimensionOptions};
-use vectorcraft_doc::{Arrowhead, ColorMode, NodeId};
+use vectorcraft_doc::{Arrowhead, ColorMode, Document, NodeId};
+use vectorcraft_engine::cmd::colormgmt::doc_cms;
 use vectorcraft_engine::cmd::{dimension_cmyk_ink, dimension_option_paint};
 use vectorcraft_text::FontDb;
 
@@ -171,6 +174,37 @@ pub(crate) struct Pick {
     pub document: (u64, u64),
     /// The dimension the colour goes to.
     pub target: NodeId,
+    /// The ink the picker's swatches preview; `pump` keeps its profiles those of the document.
+    pub ink: PickedInk,
+}
+
+/// The saved ink of the swatch a Properties picker opened on, and the profiles of the document it opened in, which the
+/// picker's swatches draw through while another document is active.
+#[derive(Clone, Debug)]
+pub(crate) struct PickedInk {
+    saved: Option<DimensionInk>,
+    profiles: Arc<RwLock<Arc<cms::Cms>>>,
+}
+
+impl PickedInk {
+    fn new(saved: Option<DimensionInk>, doc: &Document) -> Self {
+        PickedInk { saved, profiles: Arc::new(RwLock::new(doc_cms(doc))) }
+    }
+
+    /// The color a swatch showing `color` draws: the paint the dimension takes from it in its document.
+    pub(super) fn printed(&self, color: Srgba) -> Srgba {
+        let profiles = self.profiles.read().unwrap_or_else(PoisonError::into_inner).clone();
+        cms::with_active(profiles, || printed_picker_color(color, self.saved))
+    }
+
+    /// Takes the profiles `doc` has now; whether they changed.
+    fn follow(&self, doc: &Document) -> bool {
+        let now = doc_cms(doc);
+        let mut profiles = self.profiles.write().unwrap_or_else(PoisonError::into_inner);
+        let changed = !Arc::ptr_eq(&profiles, &now);
+        *profiles = now;
+        changed
+    }
 }
 
 /// The Tool Options dialog: a draft of the style that Save files for the app to set on the tool. Its body takes
@@ -186,14 +220,14 @@ pub(crate) struct DimensionDialog {
     filters: FontFilters,
     requests: HostRequests,
     held: HeldAnswer<DimensionOptions>,
+    document: Option<(u64, u64)>,
     /// The active document is in CMYK mode, so the swatches draw the colors the dimension paints with. `pump` keeps it current.
     cmyk: bool,
 }
 
 impl DimensionDialog {
-    /// The dialog over `style`, with the family picker's settings as the app holds them; `cmyk` as
-    /// [`DimensionDialog::cmyk`] says.
-    fn new(style: DimensionOptions, font: FontPickerSettings, cmyk: bool) -> Self {
+    /// The dialog over `style`, tied to the document it opened for and its color mode.
+    fn new(style: DimensionOptions, font: FontPickerSettings, document: Option<(u64, u64)>, cmyk: bool) -> Self {
         DimensionDialog {
             id: dialog_id(KIND),
             draft: style.clone(),
@@ -203,6 +237,7 @@ impl DimensionDialog {
             filters: FontFilters::default(),
             requests: HostRequests::new(),
             held: HeldAnswer::new(),
+            document,
             cmyk,
         }
     }
@@ -335,7 +370,8 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     }
     let style = app.session.tool_options_of("dimension")["style"].clone();
     let o: DimensionOptions = serde_json::from_value(style).unwrap_or_default();
-    let dialog = DimensionDialog::new(o, picker_settings(app), crate::panels::color::cmyk_document(app));
+    let document = app.session.active().map(|state| (state.uid, state.reverts));
+    let dialog = DimensionDialog::new(o, picker_settings(app), document, crate::panels::color::cmyk_document(app));
     let dialogs = app.dialogs().ok_or("no window")?;
     dialogs.with(|host| host.open(dialog));
     Ok(json!({"dialog":KIND}))
@@ -354,15 +390,21 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
                 dialog.cmyk = cmyk;
                 ctx.request_repaint();
             }
-            (dialog.held.take(), dialog.font_change())
+            let document = dialog.document;
+            (dialog.held.take().map(|style| (style, document)), dialog.font_change())
         }
         None => (None, None),
     });
     if let Some((before, after)) = font {
         store_picker_settings(app, &before, after);
     }
-    if let Some(style) = filed {
-        let answer = app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop).map_err(Label::from);
+    if let Some((style, document)) = filed {
+        let active = app.session.active().map(|state| (state.uid, state.reverts));
+        let answer = if app.session.prefs.dimension_options_per_document && document != active {
+            Err(Label::from("The active document changed. Reopen Dimension Tool Options to save its measurements."))
+        } else {
+            app.run("tool.setOption", json!({"tool":"dimension","values":{"style":style}})).map(drop).map_err(Label::from)
+        };
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut_by_id::<DimensionDialog>(id) {
                 dialog.held.answer(answer);
@@ -370,6 +412,11 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         });
     }
     let Some(pick) = app.object_dialogs.dimension.clone() else { return };
+    if let Some(source) = app.session.documents().iter().find(|st| st.uid == pick.document.0)
+        && pick.ink.follow(&source.doc)
+    {
+        ctx.request_repaint();
+    }
     let Some(finished) = dialogs.with(|host| host.take_by_id::<ColorPickerDialog>(pick.id)) else { return };
     app.object_dialogs.dimension = None;
     let Some(ColorPickerResult { picked, .. }) = finished.ok() else { return };
@@ -416,12 +463,11 @@ pub(super) fn printed_picker_color(color: Srgba, ink: Option<DimensionInk>) -> S
         return srgba(&ink.color);
     }
     let settings = color_key();
-    CMYK_SWATCHES.with_borrow_mut(|(cached_settings, colors)| {
-        if *cached_settings != settings || colors.len() >= CMYK_SWATCH_CACHE_MAX {
-            *cached_settings = settings;
+    CMYK_SWATCHES.with_borrow_mut(|colors| {
+        if colors.len() >= CMYK_SWATCH_CACHE_MAX && !colors.contains_key(&(settings, rgb)) {
             colors.clear();
         }
-        *colors.entry(rgb).or_insert_with(|| dimension_option_paint(rgb, ColorMode::Cmyk).color().map_or(color, |paint| srgba(&paint)))
+        *colors.entry((settings, rgb)).or_insert_with(|| dimension_option_paint(rgb, ColorMode::Cmyk).color().map_or(color, |paint| srgba(&paint)))
     })
 }
 
@@ -549,8 +595,8 @@ fn number_row(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, num: Num) {
 const CMYK_SWATCH_CACHE_MAX: usize = 64;
 
 thread_local! {
-    /// The display colors of the CMYK paints of option colors, by option color, for the color settings key it holds.
-    static CMYK_SWATCHES: RefCell<(u64, HashMap<[u8; 3], Srgba>)> = RefCell::default();
+    /// The display colors of the CMYK paints of option colors, by color settings key and option color.
+    static CMYK_SWATCHES: RefCell<HashMap<(u64, [u8; 3]), Srgba>> = RefCell::default();
 }
 
 /// A colour swatch over the colour `tint` names; a click asks for a picker through `e`. With [`Edited::cmyk`] the
@@ -818,15 +864,17 @@ pub fn properties_section(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
     }
     if let Some(request) = edited.pick
-        && let Some(document) = app.session.active().map(|st| (st.uid, st.reverts))
+        && let Some(source) = app.session.active()
         && let Some(dialogs) = app.dialogs()
     {
+        let document = (source.uid, source.reverts);
         let key = request.key.clone();
-        let ink = TINTS.iter().find(|tint| tint.key == key).and_then(|tint| (tint.ink)(&edited.inks));
-        let preview = super::color_picker::SwatchPreview::Dimension(ink);
+        let saved = TINTS.iter().find(|tint| tint.key == key).and_then(|tint| (tint.ink)(&edited.inks));
+        let ink = PickedInk::new(saved, &source.doc);
+        let preview = super::color_picker::SwatchPreview::Dimension(Some(ink.clone()));
         let picker = super::color_picker::with_swatch_view(app, ColorPickerDialog::from_request(request), cmyk, None, preview);
         let picker = dialogs.with(|host| host.open(picker));
-        app.object_dialogs.dimension = Some(Pick { id: picker, key, document, target: NodeId(id) });
+        app.object_dialogs.dimension = Some(Pick { id: picker, key, document, target: NodeId(id), ink });
     }
     Row::new().show(ui, |ui, _| {
         if Button::new(tl!("Apply to All")).show(ui).clicked()
@@ -878,6 +926,25 @@ mod tests {
 
     fn saved_style(app: &Rc<RefCell<VectorcraftApp>>) -> DimensionOptions {
         serde_json::from_value(app.borrow().session.tool_options_of("dimension")["style"].clone()).unwrap()
+    }
+
+    #[test]
+    fn dimension_tool_options_refuse_to_save_into_another_open_document() {
+        let (app, fx) = driven();
+        {
+            let mut app = app.borrow_mut();
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("prefs.set", json!({"key": "dimensionOptionsPerDocument", "value": true})).unwrap();
+        }
+        let host = WindowDialogs::of(fx.ctx(), &WindowKey::main());
+        let id = reopen(&app, &host);
+        host.with(|h| h.get_mut_by_id::<DimensionDialog>(id).unwrap().draft.precision = 4);
+        app.borrow_mut().session.add_document(vectorcraft_doc::Document::new(200.0, 200.0), None);
+        assert!(!save(&app, &host, fx.ctx(), id));
+        let app = app.borrow();
+        let documents = app.session.documents();
+        assert_eq!(documents.len(), 2);
+        assert!(documents.iter().all(|state| state.doc.dimension_measurement.is_none()));
     }
 
     #[test]
@@ -1026,6 +1093,74 @@ mod tests {
                 assert_eq!(dimension.options.line_color, [r, g, b]);
                 assert_eq!(dimension.inks.line, Some(DimensionInk { option: [r, g, b], color: paint }));
             }
+        }
+    }
+
+    /// A Properties picker opened in one CMYK drawing keeps drawing its swatches through that drawing's profile when
+    /// another drawing with a different one comes in front, a swatch in the dimension's saved ink included, and
+    /// follows a change of its own drawing's profile. The test runs in its own process to isolate the active color
+    /// settings.
+    #[test]
+    fn dimension_properties_picker_draws_swatches_through_its_source_drawings_profile() {
+        use crate::tests::panel_harness::{Panel, previews_of};
+        use vectorcraft_color::{Color, cms::FOGRA52_CMYK};
+
+        fn draw(app: &mut VectorcraftApp, ui: &mut Ui) {
+            properties_section(app, ui);
+            if let Some(dialogs) = app.dialogs() {
+                dialogs.with(|host| host.run(ui));
+            }
+            super::super::host::pump(app, ui.ctx());
+            super::super::color_picker::pump(app, ui.ctx());
+            pump(app, ui.ctx());
+        }
+
+        if !crate::testing::in_own_process(
+            "dialogs::dimension::tests::dimension_properties_picker_draws_swatches_through_its_source_drawings_profile",
+        ) {
+            return;
+        }
+        let vivid = [3, 7, 250];
+        let displayed = |paint: Color| Color::from_hex(&srgba(&paint).to_hex()).unwrap();
+        for line in [[0, 0, 0], vivid] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+            app.run("document.activate", json!({"index": 0})).unwrap();
+            app.run("edit.assignProfile", json!({"cmyk": FOGRA52_CMYK})).unwrap();
+            app.run("swatch.new", json!({"name": "Vivid", "color": "#0307fa", "keepModel": true})).unwrap();
+            let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0], "options": {"lineColor": line}})).unwrap()["id"].clone();
+            app.run("select.set", json!({"ids": [made]})).unwrap();
+            let paint = dimension_option_paint(vivid, ColorMode::Cmyk).color().unwrap();
+            let own = displayed(paint);
+
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(1000.0, 1400.0));
+            panel.click("Line Color");
+            panel.frame();
+            let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+            let picker = dialogs.with(|h| h.get::<ColorPickerDialog>().map(StackDialog::id)).expect("the Color Picker opens");
+
+            panel.app().run("document.activate", json!({"index": 1})).unwrap();
+            let front = displayed(dimension_option_paint(vivid, ColorMode::Cmyk).color().unwrap());
+            let own_ink_in_front = displayed(paint);
+            assert!(own.to_hex() != front.to_hex() && own.to_hex() != own_ink_in_front.to_hex(), "the two profiles print the color differently");
+            dialogs.with(|h| h.set_json_field(&ctx, picker, "swatches", json!(true))).unwrap();
+            panel.frame();
+            panel.frame();
+            assert!(panel.shows("Vivid"), "the opening drawing's swatch is listed");
+            let previews = [own, front, own_ink_in_front].map(|color| previews_of(&mut panel, color));
+            assert_eq!(previews, [1, 0, 0], "another drawing in front, line color {line:?}");
+
+            // Without its own profile, the opening drawing prints through the one the other drawing uses.
+            panel.app().run("document.activate", json!({"index": 0})).unwrap();
+            panel.app().run("select.set", json!({"ids": []})).unwrap();
+            panel.app().run("edit.assignProfile", json!({"cmyk": null})).unwrap();
+            panel.frame();
+            panel.frame();
+            let now = if line == vivid { own_ink_in_front } else { front };
+            let previews = [own, now].map(|color| previews_of(&mut panel, color));
+            assert_eq!(previews, [0, 1], "after a profile change, line color {line:?}");
         }
     }
 

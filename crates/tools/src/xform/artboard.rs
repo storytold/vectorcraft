@@ -190,8 +190,9 @@ impl ArtboardTool {
             .map(|(i, _)| i)
             .collect();
         let sel = self.selected(cx);
-        let added: Vec<usize> = touched.iter().copied().filter(|i| !sel.contains(i)).collect();
-        let kept: Vec<usize> = sel.into_iter().filter(|i| !touched.contains(i)).chain(added.iter().copied()).collect();
+        // Both input lists are in ascending artboard order.
+        let added: Vec<usize> = touched.iter().copied().filter(|i| sel.binary_search(i).is_err()).collect();
+        let kept: Vec<usize> = sel.into_iter().filter(|i| touched.binary_search(i).is_err()).chain(added.iter().copied()).collect();
         let Some(&first) = kept.first() else { return };
         self.active = match added.last() {
             Some(i) => *i,
@@ -240,10 +241,10 @@ impl ArtboardTool {
                     }
                 }
             }
-            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx))
+            ShownTargets::new(Targets::for_artboard(cx.doc, index, &art).styled(cx).with_whole_slices(cx))
         });
-        // Nothing to skip: no artboard has this index.
-        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx)));
+        // Nothing to skip: no artboard has this index. A copy leaves the slices' clip box as it is.
+        self.copy_targets = cx.smart_guides.then(|| ShownTargets::new(Targets::for_artboard(cx.doc, usize::MAX, &[]).styled(cx).with_all_slices(cx)));
     }
 
     /// Snap a dragged handle: to whole pixels (Snap to Pixel's While Scaling option), the grid, or
@@ -504,6 +505,9 @@ impl Tool for ArtboardTool {
     }
 
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
+        // Artboards go to the grid whenever it is on: snap targets take priority only for artwork
+        // and ruler guides.
+        let cx = &ToolContext { prefer_snap_targets_over_grid: false, ..*cx };
         let p = ev.pos;
         let m = ev.mods;
         // Set by the canvas on the second click of a double-click, and only for the release that
@@ -619,7 +623,8 @@ impl Tool for ArtboardTool {
                     let bounds = OrientedBox { rect, angle: 0.0 };
                     self.guides.clear();
                     if cx.snaps_to_pixel(PixelOp::Scaling) || cx.snap_to_grid {
-                        let (scale, guides) = PointSnap::scaling(cx, Targets::default).snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
+                        let snap = PointSnap::scaling_without_slices(cx, Targets::default);
+                        let (scale, guides) = snap.snap_scale(cx, &bounds, handle, scale, proportional, m.alt);
                         self.guides = guides;
                         scale
                     } else if cx.smart_guides

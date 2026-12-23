@@ -78,7 +78,7 @@ const MENU_ONLY_COMMANDS: [&str; 5] = ["imageTrace.make", "imageTrace.makeAndExp
 /// action ([`plays_in_app`]): Outline, Pixel Preview, Trim View, Presentation Mode and Screen Mode,
 /// the zoom, fit and rotate view items, and the items that show or hide or turn snapping on or off.
 /// The saved-view slots are not among them.
-const UI_STEP_COMMANDS: [&str; 31] = [
+const UI_STEP_COMMANDS: [&str; 32] = [
     "view.outline",
     "view.pixelPreview",
     "view.trimView",
@@ -110,6 +110,7 @@ const UI_STEP_COMMANDS: [&str; 31] = [
     "view.snapToPixel",
     "view.snapToPoint",
     "view.snapToGlyph",
+    super::snapping_presets::COMMAND,
 ];
 
 /// Whether a step that runs command `id` is a View menu command that the app runs itself
@@ -135,6 +136,7 @@ pub fn insertable(title: &str, label: &str, id: &str, p: &Value) -> bool {
         && !NOT_INSERTED_MENUS.contains(&title)
         && !matches!(id, "edit.undo" | "edit.redo" | "command.batch")
         && !MENU_ONLY_COMMANDS.contains(&id)
+        && (id != super::snapping_presets::COMMAND || p.get("preset").and_then(Value::as_str) != Some("custom"))
         && !id.starts_with("edit.paste")
         && !id.starts_with("prefs.")
         && !id.starts_with("action.")

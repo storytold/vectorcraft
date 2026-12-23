@@ -126,14 +126,90 @@ fn a_large_dithered_box_mostly_off_screen_samples_only_what_shows() {
 
 #[test]
 fn a_dithered_gradient_without_stops_draws_nothing_and_samples_nothing() {
-    let mut g = Gradient::new(GradientKind::Linear, Vec::new());
-    g.dither = true;
-    let d = doc(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None);
-    let mut r = None;
-    let bytes = dither::grid_bytes_after(|| r = Some(render(&d, Affine::IDENTITY)));
-    assert_eq!(bytes, 0, "no grid is sampled");
-    let r = r.unwrap();
-    assert!((0..H).all(|y| (0..W).all(|x| r.pixel(x, y) == [255, 255, 255, 255])), "nothing is drawn");
+    for (kind, dithered) in [(GradientKind::Linear, true), (GradientKind::Diamond, false), (GradientKind::Diamond, true)] {
+        let mut g = Gradient::new(kind, Vec::new());
+        g.dither = dithered;
+        let d = doc(Paint::Gradient(Box::new(GradientPaint::new(g))), Paint::None);
+        let mut r = None;
+        let bytes = dither::grid_bytes_after(|| r = Some(render(&d, Affine::IDENTITY)));
+        assert_eq!(bytes, 0, "{kind:?}: no grid is sampled");
+        let r = r.unwrap();
+        assert_eq!((r.width, r.height), (W, H));
+        assert_eq!(r.pixels.len(), (W * H * 4) as usize);
+        assert!((0..H).all(|y| (0..W).all(|x| r.pixel(x, y) == [255, 255, 255, 255])), "{kind:?}: nothing is drawn");
+    }
+}
+
+#[test]
+fn diamond_pixel_paint_matches_the_reference_for_each_stop_list() {
+    use crate::ink::Ink;
+    use vectorcraft_color::GradientMethod;
+    use vello_cpu::peniko::ColorStop;
+
+    let bounds = Rect::new(0.0, 0.0, 96.0, 96.0);
+    let document = Document::new(96.0, 96.0);
+    let symbols = document.symbol_boxes().quick();
+    let opts = RenderOptions::default();
+    let frame = Frame {
+        mt: false,
+        exact_pans: true,
+        patch: None,
+        doc: &document,
+        brush_plate: None,
+        symbols: &symbols,
+        view: Affine::IDENTITY,
+        visible: bounds,
+        px: 1.0,
+        opts: &opts,
+        hidden_inputs: Frame::hidden_inputs(&opts),
+        ink: Ink::Display,
+        output: Affine::IDENTITY,
+        plates: None,
+        unseparated: None,
+        bitmap_source: None,
+        mask_source: None,
+        unseparated_art: None,
+        neutral_editor_marks: false,
+        editor_reference: 255,
+        editor_marks: None,
+        blended_editor_marks: None,
+        blending_editor_marks: false,
+        editor_probe: None,
+    };
+    let pixels = |mut ctx: RenderContext, drawn: bool| {
+        if drawn {
+            ctx.fill_rect(&bounds);
+        }
+        ctx.flush();
+        let mut pm = Pixmap::new(96, 96);
+        ctx.render(&mut pm, &mut Resources::new());
+        pm
+    };
+    for (count, method) in [(2, GradientMethod::Classic), (8, GradientMethod::Perceptual), (0, GradientMethod::Classic)] {
+        let stops = (0..count)
+            .map(|index| {
+                let color = if index % 2 == 0 { Color::rgb8(35, 75, 230) } else { Color::rgb8(232, 171, 30) };
+                GradientStop::new(index as f32 / (count - 1) as f32, color)
+            })
+            .collect();
+        let mut gradient = Gradient::new(GradientKind::Diamond, stops);
+        gradient.method = method;
+        let g = GradientPaint::new(gradient);
+        let mut old = crate::threads::single_threaded_context(96, 96);
+        // The previous paint route expanded and converted the vector stops, then used the
+        // pixel painter for Diamond. Empty expanded lists returned without painting.
+        let adjusted = frame.ink.gradient(&g.gradient);
+        let gradient = adjusted.as_ref().unwrap_or(&g.gradient);
+        let ink = if adjusted.is_some() { frame.ink.base() } else { frame.ink };
+        let stops: Vec<ColorStop> = gradient.expanded_stops().iter().map(|(o, c, a)| ColorStop::from((*o, ink.color(c, *a)))).collect();
+        let reference = !stops.is_empty() && dither::set_dithered_paint(&mut old, &g, bounds, bounds, &frame, false);
+
+        let mut new = crate::threads::single_threaded_context(96, 96);
+        let actual = paint::set_paint(&mut new, &Paint::Gradient(Box::new(g)), bounds, &frame, &mut Renderer::new());
+        assert_eq!(actual, reference, "{count} stops paint result");
+        assert_eq!(actual, count > 0);
+        assert!(pixels(new, actual).data_as_u8_slice() == pixels(old, reference).data_as_u8_slice(), "{count} stops: exact reference pixels");
+    }
 }
 
 /// Blue to yellow across the document, mixed `method`'s way, dithered or not.

@@ -4,7 +4,9 @@ use super::file_fonts::{FileFont, MAX_FILE_FONTS, text_hash};
 use super::para_style::{JustificationOptions, ParaStyle};
 use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, move_anchors, reverse_from_end};
 use super::tabs_lists::{ListCounts, ParaList};
-use super::{Affine, PathData, Point, Rect, TextObject, TextStyleScale, Vec2};
+use super::{Affine, Paint, PathData, Point, Rect, TextObject, TextStyleScale, Vec2};
+use crate::appearance::stroke_paint_bounds;
+use vectorcraft_color::GradientKind;
 
 impl TextObject {
     /// None for collapsed or unrepresentable transforms, whose type dimensions cannot
@@ -61,7 +63,8 @@ impl TextObject {
     /// Bakes the object's scale ([`style_scale`]) into character attributes and removes that
     /// scale from `xf`, so panels show document-point sizes without a separate transform factor.
     /// Returns `false` when there is nothing to bake (identity scale or an unrepresentable
-    /// transform or contour distance).
+    /// transform or contour distance). Pattern tiles, placed gradients and strokes on characters
+    /// keep the size they are drawn at.
     ///
     /// Type on a path bakes only the uniform part of the scale (the vertical one) and keeps any
     /// stretch in `xf`: its brackets and glyphs sit at fractions of the path's length, which a
@@ -72,7 +75,21 @@ impl TextObject {
 
     /// Bake the scale, reporting when a visible character contour cannot retain its appearance.
     /// An error leaves the object untouched.
+    ///
+    /// Under an uneven scale a gradient fitted to the type is placed where it is drawn when fitting
+    /// it to the scaled type would reshape it. It is measured on [`Self::local_bounds`]. Type that
+    /// draws nothing keeps its gradients fitted, so they fit the characters typed into it later.
     pub fn try_scale_text_attributes(&mut self) -> Result<bool, &'static str> {
+        self.bake_scale(true)
+    }
+
+    /// [`Self::try_scale_text_attributes`] for type that is joined to other type: every fitted
+    /// gradient stays fitted, so it fits the joined type.
+    pub fn try_scale_text_attributes_to_join(&mut self) -> Result<bool, &'static str> {
+        self.bake_scale(false)
+    }
+
+    fn bake_scale(&mut self, keep_fitted: bool) -> Result<bool, &'static str> {
         let Some(mut scale) = self.style_scale() else { return Ok(false) };
         let [a, b, c, d, _, _] = self.xf.as_coeffs();
         let (mut sx, sy) = (a.hypot(b), c.hypot(d));
@@ -86,13 +103,32 @@ impl TextObject {
         if (scale.points - 1.0).abs() <= 1e-12 && (scale.horizontal - 1.0).abs() <= 1e-12 {
             return Ok(false);
         }
+        // Character paints and strokes, an area's frame and a path type's path are drawn through
+        // `xf`: give them the scale `xf` loses, so they look the same, and the frame (and so the
+        // line breaks) and the path stay where they were.
+        let grow = Affine::scale_non_uniform(sx, sy);
+        // One weight can't follow an uneven scale: it takes the mean, `Scaling::factor` of `grow`,
+        // written so that an even scale stays exact and `sx * sy` can't overflow.
+        let stroke_scale = sy * (sx / sy).sqrt();
+        // Unplaced run gradients fit the layout bounds.
+        let fitted_to = (keep_fitted && !crate::node::keeps_gradient_fit(grow) && self.draws_characters()).then(|| self.local_bounds());
         let mut baked = Vec::with_capacity(self.runs.len());
         for run in &self.runs {
             let Some(mut style) = Self::scaled_char_style(&run.style, scale) else { return Ok(false) };
             scale_contour(&mut style.fill, sx, sy)?;
-            let contour_stroke = if style.has_stroke() { scale_contour(&mut style.stroke, sx, sy)? } else { false };
-            // The contour follows the local stroke outline, so scale its width and dashes with its distance.
-            let stroke_scale = if contour_stroke { sy } else { 1.0 / sy };
+            if style.has_stroke() {
+                scale_contour(&mut style.stroke, sx, sy)?;
+            }
+            if let Some(bounds) = fitted_to {
+                let scaled = grow.transform_rect_bbox(bounds);
+                pin_fitted_gradient(&mut style.fill, bounds, scaled, grow);
+                if style.has_stroke() {
+                    let from = stroke_paint_bounds(bounds, style.stroke_width);
+                    let to = stroke_paint_bounds(scaled, style.stroke_width * stroke_scale);
+                    pin_fitted_gradient(&mut style.stroke, from, to, grow);
+                }
+            }
+            style.transform_placed_paints(grow);
             style.stroke_width *= stroke_scale;
             if let Some(dash) = &mut style.stroke_dash {
                 dash.scale(stroke_scale);
@@ -103,9 +139,6 @@ impl TextObject {
             run.style = style;
         }
         self.xf *= Affine::scale_non_uniform(1.0 / sx, 1.0 / sy);
-        // An area's frame and a path type's path are drawn through `xf` too: give them the scale
-        // `xf` loses, so the frame (and so the line breaks) and the path stay where they were.
-        let grow = Affine::scale_non_uniform(sx, sy);
         match &mut self.kind {
             TextKind::Area { frame } => frame.transform(grow),
             TextKind::OnPath { path, .. } => path.transform(grow),
@@ -400,10 +433,14 @@ impl TextObject {
         let lead = st.effective_leading();
         Rect::new(0.0, -st.size * 0.8, w.max(1.0), -st.size * 0.8 + lead * lines.len().max(1) as f64)
     }
+    /// The bounds in document space. Area type's frame and type on a path's path, when `xf` turns or
+    /// slants them, are measured as the document has them; otherwise their box is carried by `xf`.
     pub fn bounds(&self) -> Option<Rect> {
         match &self.kind {
-            TextKind::Area { frame } => frame.bounds().map(|b| self.xf.transform_rect_bbox(b)),
-            TextKind::OnPath { path, .. } => path.bounds().map(|b| self.xf.transform_rect_bbox(b)),
+            TextKind::Area { frame: path } | TextKind::OnPath { path, .. } => {
+                let [_, b, c, ..] = self.xf.as_coeffs();
+                if b == 0.0 && c == 0.0 { path.bounds().map(|bounds| self.xf.transform_rect_bbox(bounds)) } else { transformed_bounds(path, self.xf) }
+            }
             TextKind::Point => Some(self.xf.transform_rect_bbox(self.cached_bounds.unwrap_or_else(|| self.estimate_bounds()))),
         }
     }
@@ -412,6 +449,11 @@ impl TextObject {
     pub fn ink(&self) -> Option<Option<Rect>> {
         let (bounds, ink) = self.cached_ink?;
         (self.cached_bounds == Some(bounds)).then_some(ink)
+    }
+    /// Does it hold text that draws, as far as its ink was measured ([`Self::ink`])? Not empty type,
+    /// type of blanks alone, or type none of whose lines fit its frame.
+    fn draws_characters(&self) -> bool {
+        self.runs.iter().any(|run| !run.text.is_empty()) && self.ink() != Some(None)
     }
     /// How far the characters' strokes paint past their glyphs, in document space: they scale
     /// with the type.
@@ -824,12 +866,39 @@ impl crate::Document {
     }
 }
 
+/// Place a gradient fitted to `from` where it is on that box, when fitting it to `to`, the box after
+/// the art is mapped through `a`, would not give the placement mapped through `a`. A horizontal or
+/// vertical linear fill fits again to the same placement, and stays fitted.
+fn pin_fitted_gradient(paint: &mut Paint, from: Rect, to: Rect, a: Affine) {
+    let Paint::Gradient(g) = paint else { return };
+    let kind = g.gradient.kind;
+    if g.is_positioned() || kind == GradientKind::Contour {
+        return;
+    }
+    let tol = 1e-9 * to.width().max(to.height());
+    if !tol.is_finite() || tol <= 0.0 {
+        return;
+    }
+    let near = |p: Point, q: Point| p.distance(q) <= tol;
+    let refits = if kind == GradientKind::Freeform {
+        let (was, now) = (g.freeform_on(from), g.freeform_on(to));
+        was.points.len() == now.points.len() && was.points.iter().zip(&now.points).all(|(p, q)| near(a * p.at, q.at))
+    } else {
+        let (mut mapped, fitted) = (g.resolve(from), g.resolve(to));
+        mapped.transform(a, kind);
+        near(mapped.start, fitted.start) && near(mapped.end, fitted.end) && (mapped.aspect - fitted.aspect).abs() <= 1e-9
+    };
+    if !refits {
+        g.pin(from);
+    }
+}
+
 /// A distance remains uniform only when the scale taken out of the transform is uniform.
-fn scale_contour(paint: &mut crate::color::Paint, sx: f64, sy: f64) -> Result<bool, &'static str> {
-    let crate::color::Paint::Gradient(g) = paint else { return Ok(false) };
-    let Some(mut contour) = g.contour() else { return Ok(false) };
+fn scale_contour(paint: &mut Paint, sx: f64, sy: f64) -> Result<(), &'static str> {
+    let Paint::Gradient(g) = paint else { return Ok(()) };
+    let Some(mut contour) = g.contour() else { return Ok(()) };
     if g.has_only_transparent_stops() {
-        return Ok(false);
+        return Ok(());
     }
     if (sx / sy - 1.0).abs() > 1e-12 {
         return Err("Uneven scaling would change the appearance of a character contour.");
@@ -842,7 +911,22 @@ fn scale_contour(paint: &mut crate::color::Paint, sx: f64, sy: f64) -> Result<bo
         return Err("The scaled character contour distance would be outside the supported range.");
     }
     g.contour = Some(contour);
-    Ok(true)
+    Ok(())
+}
+
+/// `path.transformed(xf).bounds()`, measured segment by segment without copying the path. As there, a
+/// subpath of one anchor counts as that anchor's point.
+fn transformed_bounds(path: &PathData, xf: Affine) -> Option<Rect> {
+    let of_subpath = |sp: &craft_geom::SubPath| {
+        let segments = (0..sp.segment_count()).map(|i| {
+            let c = xf * sp.segment(i);
+            // A segment whose transformed handles lie on its anchors is a line (`SubPath::segment_is_line`).
+            let line = c.p1.distance(c.p0) <= craft_geom::EPS && c.p2.distance(c.p3) <= craft_geom::EPS;
+            craft_geom::path::segment_bounds(if line { kurbo::Line::new(c.p0, c.p3).into() } else { c.into() })
+        });
+        segments.reduce(|a, b| a.union(b)).or_else(|| sp.anchors.first().map(|a| Rect::from_points(xf * a.p, xf * a.p)))
+    };
+    path.subpaths.iter().filter_map(of_subpath).reduce(|a, b| a.union(b))
 }
 
 /// Does `xf` keep angles and scale every direction alike, without flattening? The canvas paints

@@ -275,6 +275,13 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             crate::find_font::open(app);
             Ok(Value::Null)
         }
+        crate::dialogs::compare_fonts::CMD => {
+            if p.is_null() || p.as_object().is_some_and(|params| params.is_empty()) {
+                crate::dialogs::compare_fonts::open(app)
+            } else {
+                crate::canvas::font_comparison::start(app, p)
+            }
+        }
         "type.addSessionFonts" => io::add_session_fonts(app),
         _ => return None,
     };
@@ -514,6 +521,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         "view.smartGuides" => flag(&mut app.ui.view.smart_guides),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
+        super::snapping_presets::COMMAND => super::snapping_presets::run(&mut app.ui.view, p),
         _ => return None,
     };
     Some(r)
@@ -1220,6 +1228,12 @@ fn run_ui_part10(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result
 
         "file.exportAs" if p.get("format").is_some_and(|v| !v.is_string()) => Err("`format` must be a string".into()),
         "file.exportAs" if s("path").is_none() => {
+            if p.get("useArtboards").is_some_and(|v| !v.is_boolean()) {
+                return Some(Err("`useArtboards` must be true or false".into()));
+            }
+            if p.get("range").is_some_and(|v| !v.is_string()) {
+                return Some(Err("`range` must be a string".into()));
+            }
             crate::dialogs::open_export_as(app, s("format").as_deref(), p);
             Ok(Value::Null)
         }

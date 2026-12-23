@@ -259,13 +259,16 @@ fn story_texts(app: &VectorcraftApp) -> Option<Vec<&vectorcraft_doc::TextObject>
     )
 }
 
-/// Visit every paragraph the Paragraph panel acts on.
-fn visit_paragraphs(app: &VectorcraftApp, mut f: impl FnMut(&ParaStyle)) {
+/// Visit paragraphs in the Paragraph panel's scope until the caller has its answer.
+/// Return early when the visitor returns false.
+fn visit_paragraphs(app: &VectorcraftApp, mut f: impl FnMut(&ParaStyle) -> bool) {
     let Some(st) = app.session.active() else { return };
     if let Some(texts) = story_texts(app) {
         for t in texts {
             for i in 0..t.paragraph_count() {
-                f(t.para_at(i));
+                if !f(t.para_at(i)) {
+                    return;
+                }
             }
         }
         return;
@@ -274,7 +277,9 @@ fn visit_paragraphs(app: &VectorcraftApp, mut f: impl FnMut(&ParaStyle)) {
         for (id, a, b) in pieces {
             if let Some(NodeKind::Text(text)) = st.doc.node(id).map(|n| &n.kind) {
                 for i in text.paragraphs_in(a, b) {
-                    f(text.para_at(i));
+                    if !f(text.para_at(i)) {
+                        return;
+                    }
                 }
             }
         }
@@ -282,7 +287,9 @@ fn visit_paragraphs(app: &VectorcraftApp, mut f: impl FnMut(&ParaStyle)) {
     }
     for t in super::character::selected_story_texts(app) {
         for i in 0..t.paragraph_count() {
-            f(t.para_at(i));
+            if !f(t.para_at(i)) {
+                return;
+            }
         }
     }
 }
@@ -294,6 +301,7 @@ pub(crate) fn shared_para_field(app: &VectorcraftApp, field: impl Fn(&ParaStyle)
     visit_paragraphs(app, |p| {
         any = true;
         acc.add(Metric(field(p)));
+        !matches!(acc, Shared::Differ)
     });
     if !any {
         return text_style(app).map(|(_, p)| field(&p));
@@ -308,6 +316,7 @@ pub(crate) fn shared_justification_f64(app: &VectorcraftApp, f: impl Fn(&Justifi
     visit_paragraphs(app, |p| {
         any = true;
         acc.add(Metric(f(&p.justification)));
+        !matches!(acc, Shared::Differ)
     });
     if !any {
         return text_style(app).map(|(_, p)| f(&p.justification));
@@ -327,6 +336,7 @@ pub(crate) fn shared_para<T: PartialEq>(app: &VectorcraftApp, field: impl Fn(&Pa
     visit_paragraphs(app, |p| {
         any = true;
         acc.add(field(p));
+        !matches!(acc, Shared::Differ)
     });
     if !any {
         return text_style(app).map(|(_, p)| field(&p));
@@ -823,15 +833,30 @@ fn kashida_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The Mojikumi Set menu's entry for the selected paragraphs: a built-in set, or one of the
+/// document's `custom` sets after them. None when the paragraphs differ, and for a set the document
+/// does not have, which a pasted paragraph can keep under the name of one it has.
+fn current_mojikumi_entry(app: &VectorcraftApp, custom: &[vectorcraft_doc::MojikumiSet]) -> Option<usize> {
+    let builtin = mojikumi_sets();
+    shared_para(app, |p| match &p.mojikumi_set {
+        Some(set) => custom.iter().position(|own| own == set.as_ref()).map(|i| builtin.len() + i),
+        None => builtin.iter().position(|set| set.1 == p.mojikumi),
+    })
+    .flatten()
+}
+
 /// Japanese composition: how punctuation is spaced (JLREQ 3.1), with the East Asian options. Blank while the paragraphs' sets differ.
 fn mojikumi_row(app: &mut VectorcraftApp, ui: &mut Ui) {
-    let sets = mojikumi_sets();
-    let entries: Vec<Entry<u32>> = sets.iter().enumerate().map(|(i, s)| Entry::new(i as u32, s.0)).collect();
-    let current = shared_para(app, |p| p.mojikumi).and_then(|m| sets.iter().position(|s| s.1 == m)).map(|i| i as u32);
-    if let Some(i) = pick_row(ui, tl!("Mojikumi Set"), "pa-mojikumi", &entries, current)
-        && let Some((_, _, key)) = sets.get(i as usize)
-    {
+    let builtin = mojikumi_sets();
+    let custom = app.session.active().map(|st| st.doc.mojikumi_sets.clone()).unwrap_or_default();
+    let mut entries: Vec<Entry<u32>> = builtin.iter().enumerate().map(|(i, set)| Entry::new(i as u32, set.0)).collect();
+    entries.extend(custom.iter().enumerate().map(|(i, set)| Entry::new((builtin.len() + i) as u32, set.name.clone())));
+    let current = current_mojikumi_entry(app, &custom).map(|i| i as u32);
+    let Some(i) = pick_row(ui, tl!("Mojikumi Set"), "pa-mojikumi", &entries, current) else { return };
+    if let Some((_, _, key)) = builtin.get(i as usize) {
         format(app, json!({"mojikumi": key}));
+    } else if let Some(set) = (i as usize).checked_sub(builtin.len()).and_then(|i| custom.get(i)) {
+        format(app, json!({"mojikumi": set.name}));
     }
 }
 
@@ -840,6 +865,7 @@ fn mojikumi_roman_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut has_override = false;
     visit_paragraphs(app, |p| {
         has_override |= p.mojikumi_before_roman.is_some() || p.mojikumi_after_roman.is_some();
+        !has_override
     });
     for (label, key, before) in [(tl!("Before Latin Text"), "mojikumiBeforeRoman", true), (tl!("After Latin Text"), "mojikumiAfterRoman", false)] {
         let shown = shared_para(app, |p| {
@@ -876,27 +902,28 @@ fn mojikumi_roman_rows(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// document's custom sets, then the dialog that edits them.
 fn kinsoku_row(app: &mut VectorcraftApp, ui: &mut Ui) {
     let builtin = [(tl!("None"), "None", "none"), (tl!("Hard"), "Hard", "hard"), (tl!("Soft"), "Soft", "soft")];
-    let custom: Vec<String> = app.session.active().map(|st| st.doc.kinsoku_sets.iter().map(|k| k.name.clone()).collect()).unwrap_or_default();
+    let custom_sets = app.session.active().map(|st| st.doc.kinsoku_sets.clone());
+    let custom = custom_sets.as_ref().map(|sets| sets.as_slice()).unwrap_or_default();
     let mut entries: Vec<Entry<u32>> = builtin.iter().enumerate().map(|(i, s)| Entry::new(i as u32, s.0)).collect();
-    entries.extend(custom.iter().enumerate().map(|(i, name)| Entry::new((builtin.len() + i) as u32, name.clone())));
+    entries.extend(custom.iter().enumerate().map(|(i, set)| Entry::new((builtin.len() + i) as u32, set.name.clone())));
     let settings = entries.len() as u32;
     // A step over the closed field skips the dialog's row: it sets no value.
     entries.push(Entry::new(settings, tl!("Kinsoku Shori Settings…")).stepped(false));
     let current = shared_kinsoku_name(app)
-        .and_then(|n| builtin.iter().position(|s| s.1 == n).or_else(|| custom.iter().position(|c| *c == n).map(|i| builtin.len() + i)))
+        .and_then(|n| builtin.iter().position(|s| s.1 == n).or_else(|| custom.iter().position(|set| set.name == n).map(|i| builtin.len() + i)))
         .map(|i| i as u32);
     let Some(i) = pick_row(ui, tl!("Kinsoku Set"), "pa-kinsoku", &entries, current) else { return };
     if let Some((_, _, key)) = builtin.get(i as usize) {
         format(app, json!({"kinsoku": key}));
-    } else if let Some(name) = (i as usize).checked_sub(builtin.len()).and_then(|k| custom.get(k)) {
-        format(app, json!({"kinsoku": name}));
+    } else if let Some(set) = (i as usize).checked_sub(builtin.len()).and_then(|k| custom.get(k)) {
+        format(app, json!({"kinsoku": &set.name}));
     } else if i == settings {
         crate::menus::invoke(app, crate::dialogs::kinsoku_sets::COMMAND, json!({}));
     }
 }
 
-/// Maps the toolkit's different English names to the translations already in the app catalogs.
-fn localized_control_words() -> WordRows {
+/// The app catalog translations that replace the toolkit's Paragraph control words.
+pub(crate) fn control_word_overrides(lang: crate::i18n::Lang) -> impl Iterator<Item = (&'static str, &'static str)> {
     [
         ("paragraph.left", ALIGNMENTS[0].2),
         ("paragraph.center", ALIGNMENTS[1].2),
@@ -909,14 +936,17 @@ fn localized_control_words() -> WordRows {
         ("paragraph.spaceAfter", "Space After Paragraph"),
     ]
     .into_iter()
-    .filter_map(|(id, source)| {
-        let translated = tl!(source);
-        if translated == source {
-            return None;
-        }
-        ParagraphWords::word(id).map(|word| (word, translated))
+    .filter_map(move |(id, source)| {
+        let translated = crate::i18n::tr(lang, source);
+        (translated != source).then_some((id, translated))
     })
-    .fold(WordRows::new(), |rows, (word, translated)| rows.row(word, translated))
+}
+
+/// Builds the Paragraph panel's word overlay from the app catalog.
+fn localized_control_words() -> WordRows {
+    control_word_overrides(crate::i18n::current())
+        .filter_map(|(id, translated)| ParagraphWords::word(id).map(|word| (word, translated)))
+        .fold(WordRows::new(), |rows, (word, translated)| rows.row(word, translated))
 }
 
 /// Whether [`show`] draws only the empty state: no type is selected.
@@ -1160,9 +1190,12 @@ fn bunri_kinshi_item(app: &VectorcraftApp) -> (bool, bool) {
 fn shared_kinsoku_name(app: &VectorcraftApp) -> Option<String> {
     let mut first: Option<String> = None;
     let mut differ = false;
-    visit_paragraphs(app, |p| match &first {
-        None => first = Some(p.kinsoku_name().to_string()),
-        Some(n) => differ |= n != p.kinsoku_name(),
+    visit_paragraphs(app, |p| {
+        match &first {
+            None => first = Some(p.kinsoku_name().to_string()),
+            Some(n) => differ |= n != p.kinsoku_name(),
+        }
+        !differ
     });
     match first {
         None => text_style(app).map(|(_, p)| p.kinsoku_name().to_string()),
