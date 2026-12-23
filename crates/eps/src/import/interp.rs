@@ -486,9 +486,11 @@ impl<'a> Interp<'a> {
 
     /// What `f` gives on the budget `spare`, which goes down by what `f` takes; `None` when `f`
     /// fails or needs more, which isn't an error of the program. It leaves the program's own budget
-    /// as it was, and nothing `f` pushed on the stacks.
+    /// as it was, and nothing `f` pushed on the stacks: a `save` or `gsave` it didn't get to the
+    /// `restore` or `grestore` of is undone.
     pub(super) fn on_spare<R>(&mut self, spare: &mut Spare, f: impl FnOnce(&mut Self) -> Res<R>) -> Option<R> {
         let (depth, stack, dicts, fault) = (self.depth, self.stack.len(), self.dicts.len(), self.fault.clone());
+        let (saved, saves) = (self.saved.len(), self.saves.len());
         let ops = std::mem::replace(&mut self.ops, 0);
         let max_ops = std::mem::replace(&mut self.max_ops, spare.ops);
         let allocated = std::mem::replace(&mut self.allocated, MAX_MEMORY.saturating_sub(spare.memory));
@@ -498,8 +500,29 @@ impl<'a> Interp<'a> {
         (self.ops, self.max_ops, self.allocated) = (ops, max_ops, allocated);
         self.stack.truncate(stack);
         self.dicts.truncate(dicts);
+        self.undo_save(saves);
+        while self.saved.len() > saved {
+            self.grestore();
+        }
         (self.depth, self.fault) = (depth, fault);
         r
+    }
+
+    /// Put the dictionaries back as they were at the save at `i` of [`Self::saves`], and drop it and
+    /// the ones after it. Gives its mark, if there is one: the graphics states are the caller's to
+    /// put back, as the art of a pattern has a stack of its own (`draw_apart`).
+    fn undo_save(&mut self, i: usize) -> Option<SaveMark> {
+        let mark = self.saves.get(i).copied()?;
+        self.saves.truncate(i);
+        // The dictionaries as they were at the save, newest change undone first.
+        for (d, k, old) in self.journal.drain(mark.journal..).rev() {
+            let mut d = d.borrow_mut();
+            match old {
+                Some(v) => d.insert(k, v),
+                None => d.remove(&k),
+            };
+        }
+        Some(mark)
     }
 
     /// An object as read or met in a procedure body: executable names and operators run, the
@@ -1303,16 +1326,7 @@ impl<'a> Interp<'a> {
                 let Obj::Save(i) = self.pop()? else { return ps_err("typecheck", "") };
                 // A save restored already (or through an outer one) is no longer valid: §3.7.3,
                 // `invalidrestore`.
-                let mark = self.saves.get(i).copied().ok_or(PsError::Ps("invalidrestore", String::new()))?;
-                self.saves.truncate(i);
-                // The dictionaries as they were at the save, newest change undone first.
-                for (d, k, old) in self.journal.drain(mark.journal..).rev() {
-                    let mut d = d.borrow_mut();
-                    match old {
-                        Some(v) => d.insert(k, v),
-                        None => d.remove(&k),
-                    };
-                }
+                let mark = self.undo_save(i).ok_or(PsError::Ps("invalidrestore", String::new()))?;
                 while self.saved.len() >= mark.gstates && !self.saved.is_empty() {
                     self.grestore();
                 }

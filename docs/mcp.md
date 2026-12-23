@@ -17723,7 +17723,7 @@ written in CMYK unless
 a lower tint is mixed in RGB, and a plain fill of that tint is mixed in Lab. A spot color named Cyan, Magenta, Yellow or
 Black keeps a CMYK alternate, and so does a `level: 3` gradient that mixes the spot color with CMYK or gray stops or with
 a spot color that has no RGB alternate. A gradient that mixes different inks is written in process colors, without the
-spot ink, at `level: 2`, and at both levels when it has RGB or Lab stops other than white. A freeform gradient is
+spot ink, at `level: 2`, and at both levels when it has stops other than white that are written in RGB. A freeform gradient is
 written as an image, in CMYK when every point is CMYK or when every point is Gray in a file written in CMYK. When the file would hold an
 image that can't be decoded, the image is left out, and `warnings` carries "an image couldn't be decoded and is missing
 from the picture" once for all such images.

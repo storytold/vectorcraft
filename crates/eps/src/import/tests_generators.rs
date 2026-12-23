@@ -1064,12 +1064,15 @@ fn gradients_stitched_from_linear_pieces_keep_or_sample_their_stops() {
 fn a_tint_transform_that_runs_too_long_between_the_stops_of_a_gradient_keeps_the_rest_of_the_page() {
     let r = read(
         "<< /ShadingType 2 /ColorSpace [/DeviceN [(Navy Ink) cvn (Moss Ink) cvn] /DeviceRGB \
-         { pop dup 0.4 gt 1 index 0.6 lt and { 1000000000 { 0 pop } repeat } if 0 0 }] /Coords [0 0 100 0] \
+         { pop dup 0.4 gt 1 index 0.6 lt and { gsave 2 2 scale 1000000000 { 0 pop } repeat grestore } if 0 0 }] /Coords [0 0 100 0] \
          /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1 >> >> shfill 0 0 10 10 rectfill",
     );
     assert!(r.warnings.iter().any(|w| w == super::graphics::CURVES_CUT), "{:?}", r.warnings);
     let o = objects(&r.document);
-    let [gradient, _] = o.as_slice() else { panic!("the gradient and the rectangle: {o:?}") };
+    let [gradient, rect] = o.as_slice() else { panic!("the gradient and the rectangle: {o:?}") };
+    // In the space of the page, not the one the transform was stopped in.
+    let size = bounds(rect).size();
+    assert!((size.width - 10.0).abs() < 1e-6 && (size.height - 10.0).abs() < 1e-6, "{size:?}");
     let Some(Paint::Gradient(g)) = fill(gradient) else { panic!("{gradient:?}") };
     let colors: Vec<Color> = g.gradient.stops.iter().map(|s| s.color).collect();
     assert_eq!(colors, [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 0.0)]);
