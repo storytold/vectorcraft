@@ -52,6 +52,7 @@ mod commands;
 mod compose;
 mod options;
 mod presets;
+mod reach;
 mod report;
 mod underlap;
 

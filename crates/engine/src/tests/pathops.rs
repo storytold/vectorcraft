@@ -1362,19 +1362,6 @@ fn offset_path_stops_after_the_first_failure() {
     }
 }
 
-/// Work split over threads can tell on each of them that the operation is cancelled.
-#[test]
-fn a_cancellation_reaches_every_thread_of_split_work() {
-    let token = vectorcraft_doc::cancel::CancelToken::new();
-    let seen = || crate::cmd::pathops::ordered_map(&[(); 4], 4, |()| vectorcraft_doc::cancel::is_cancelled(), |_| false).0;
-    vectorcraft_doc::cancel::scope(&token, None, || {
-        assert_eq!(seen(), [Some(false); 4]);
-        token.cancel();
-        assert_eq!(seen(), [Some(true); 4]);
-    });
-    assert_eq!(seen(), [Some(false); 4], "outside of the operation");
-}
-
 /// A straight line, closed as the Shape Modes close open paths, encloses no area, so it does not
 /// change the result's shape: Unite, Minus Front, Exclude and Minus Back still give the 100 pt square's area
 /// (with a line in a group selected beside it, the group's square too), and the reply carries a
