@@ -490,6 +490,7 @@ pub const PREF_SPECS: &[PrefSpec] = &[
     p!("backgroundSave", "File Handling", "", "Enable Background Save", bool),
     p!("backgroundExport", "File Handling", "", "Enable Background Export", bool),
     p!("exportAsRasterOptions", "File Handling", "", "Show Raster Options in Export As", bool),
+    p!("showPrintAndCut", "File Handling", "", "Show Export Print and Cut PDFs in the Cutting menu", bool),
     p!("exportForScreensExtended", "File Handling", "", "Export for Screens: Show Extended Options", bool),
     p!("exportSelectionPerObject", "File Handling", "", "Export Selection: One Asset Per Object", bool),
     p!("autosaveRecovery", "File Handling", "Data Recovery", "Automatically Save Recovery Data", bool),
