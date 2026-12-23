@@ -742,6 +742,66 @@ fn preserve_spot_colors_keeps_a_blurred_objects_ink() {
     }
 }
 
+/// An uncompressed 1-bit TIFF, BlackIsZero, of `w` × `h` pixels, black where `black` says.
+fn bilevel_tiff(w: u32, h: u32, black: impl Fn(u32, u32) -> bool) -> Vec<u8> {
+    let row = w.div_ceil(8);
+    let entries: [(u16, u16, u32); 9] =
+        [(256, 4, w), (257, 4, h), (258, 3, 1), (259, 3, 1), (262, 3, 1), (273, 4, 122), (277, 3, 1), (278, 4, h), (279, 4, row * h)];
+    let mut out = b"II*\0".to_vec();
+    out.extend(8u32.to_le_bytes());
+    out.extend((entries.len() as u16).to_le_bytes());
+    for (tag, kind, value) in entries {
+        out.extend(tag.to_le_bytes());
+        out.extend(kind.to_le_bytes());
+        out.extend(1u32.to_le_bytes());
+        out.extend(value.to_le_bytes());
+    }
+    out.extend(0u32.to_le_bytes());
+    for y in 0..h {
+        for b in 0..row {
+            // BlackIsZero: a set bit is white.
+            out.push((0..8).fold(0u8, |acc, i| acc | (u8::from(b * 8 + i >= w || !black(b * 8 + i, y)) << (7 - i))));
+        }
+    }
+    out
+}
+
+/// A 1-bit image in one spot ink, uneven, off the pixel grid and finer than a quarter of an effect
+/// pixel, in a CMYK document, still makes one image in that ink: the ink's plate and the process
+/// colors are drawn at the same supersampling, so the plate holds all the art covers.
+#[test]
+fn preserve_spot_colors_keeps_a_fine_1_bit_images_ink() {
+    use vectorcraft_doc::color::BlendMode;
+    for (effect, params) in [("stylize.feather", json!({"radius": 2})), ("rasterize", json!({}))] {
+        let (mut s, r) = inked("cmyk", 100);
+        let mut d = (*s.doc().unwrap().doc).clone();
+        d.remove(r).unwrap();
+        let black = |x: u32, y: u32| (x.wrapping_mul(73_856_093) ^ y.wrapping_mul(19_349_663)) % 7 < 3;
+        d.images.insert("fine".into(), vectorcraft_doc::ImageBlob::new("image/tiff", bilevel_tiff(400, 400, black)));
+        // 0.12 pt pixels (600 ppi): an effect pixel at 72 ppi holds more than 8 × 8 of them.
+        let im = vectorcraft_doc::ImageObject {
+            key: "fine".into(),
+            width: 400,
+            height: 400,
+            xf: craft_geom::Affine::translate((50.3, 50.45)) * craft_geom::Affine::scale(0.12),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let node = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        let layer = Some(d.layers[0].id);
+        let img = d.insert(layer, usize::MAX, node).unwrap();
+        s.doc_mut().unwrap().doc = std::sync::Arc::new(d);
+        s.execute("paint.setFill", &json!({"swatch": "Ink", "ids": [img.0]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [img.0]})).unwrap();
+        s.execute("select.set", &json!({"ids": [img.0]})).unwrap();
+        s.execute("effect.expandAppearance", &json!({})).unwrap();
+        let d = &s.doc().unwrap().doc;
+        let images = images_at(d, d.node(img).unwrap(), craft_geom::Point::new(70.0, 70.0));
+        assert_eq!(images.iter().map(|i| (i.0.clone(), i.1)).collect::<Vec<_>>(), [(Some("Ink".into()), BlendMode::Normal)], "{effect}: {images:?}");
+    }
+}
+
 /// Several spot inks and process colors in one object are kept apart: the image in process colors
 /// is white where the spot inks are, and each ink's image, multiplied over it, holds its tint.
 #[test]

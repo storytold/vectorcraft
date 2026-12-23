@@ -114,6 +114,11 @@ pub struct RenderOptions {
     /// edge leave no seam of the background between them (#983). Off, edges are smoothed shape by
     /// shape (the canvas).
     pub supersample: bool,
+    /// With [`Self::supersample`]: the art is drawn as finely as its images need, as a frame drawn
+    /// by ink planes is, also when this one isn't. Parts of one picture that are drawn apart and
+    /// then combined (a spot ink's plate, drawn in RGB, and the process colors of a CMYK document)
+    /// then sample the same art.
+    pub fine_images: bool,
     /// Screen views: an image drawn at half its size or smaller samples a copy shrunk by halves
     /// (box-filtered from the full image, kept with the decoded images), so the full image needn't
     /// stay in memory or be sampled. Off, images always sample their full pixels (exports).
@@ -256,6 +261,7 @@ impl Default for RenderOptions {
             isolated: None,
             precise: false,
             supersample: false,
+            fine_images: false,
             image_mips: false,
             mark_undecoded_images: false,
             kept_images_only: false,

@@ -298,8 +298,8 @@ impl Renderer {
             // Shown inks come from one mix per pixel: a frame drawn by ink planes is drawn fine
             // enough to resolve its images first (#10546). Every output of such a frame uses the
             // same factor, so a layer's colors, alpha and inks drawn separately (a CMYK PSD layer)
-            // sample the same art.
-            let factor = if Self::blends_in_cmyk(doc, opts) {
+            // sample the same art; so does a frame that asks for it (`fine_images`).
+            let factor = if Self::blends_in_cmyk(doc, opts) || opts.fine_images {
                 ink_supersample_factor(w, h, FineImages::finest(doc, view, w, h, !opts.skip_templates))
             } else {
                 supersample_factor(w, h)
