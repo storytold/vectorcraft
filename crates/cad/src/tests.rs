@@ -1450,6 +1450,35 @@ fn the_shadow_of_blend_steps_cropped_off_the_drawing_gives_a_warning() {
     }
 }
 
+/// A blend step that draws two strokes for one, as its keys' alignments differ, is one line where
+/// every stroke is written as a line, inside another live object too.
+#[test]
+fn a_blend_step_with_stroke_edges_is_one_line() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, StrokeAlign};
+    let lines = |stroke_edges: bool, nested: bool| {
+        let d = doc_with(|d| {
+            let keys = [(20.0, 4.0, StrokeAlign::Inside), (150.0, 8.0, StrokeAlign::Outside)].map(|(x, width, align)| {
+                let square = shapes::rectangle(Rect::new(x, 30.0, x + 30.0, 60.0));
+                let mut key = path(d, square, Paint::None, Paint::solid(Color::BLACK), width);
+                key.appearance.stroke_mut().unwrap().align = align;
+                Arc::new(key)
+            });
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), stroke_edges, ..Default::default() });
+            let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec });
+            if !nested {
+                return vec![blend];
+            }
+            vec![Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![Arc::new(blend)] })]
+        });
+        kinds(&export(&d, &DxfOptions { preserve: Preserve::Editability, ..opts(&d) }).unwrap())
+    };
+    for nested in [false, true] {
+        let off = lines(false, nested);
+        assert_eq!(off.len(), 5, "two keys and three steps, nested {nested}: {off:?}");
+        assert_eq!(lines(true, nested), off, "nested {nested}");
+    }
+}
+
 /// A text entity takes the color of its stroke when its fill is a gradient with only clear stops.
 #[test]
 fn type_with_a_clear_gradient_fill_takes_its_strokes_color() {

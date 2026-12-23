@@ -9390,7 +9390,7 @@ mod tests {
         }
         // Widths that go up and down from each point to the next, so that no point can be left out.
         let detailed = |n: usize| {
-            let width = |i: usize| if i % 2 == 0 { 1.0 } else { 0.5 };
+            let width = |i: usize| if i.is_multiple_of(2) { 1.0 } else { 0.5 };
             WidthProfile { points: (0..n).map(|i| (i as f64 / (n - 1) as f64, width(i), width(i))).collect() }
         };
         let offset = crate::Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 3.0}), visible: true };

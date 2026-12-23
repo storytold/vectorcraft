@@ -821,7 +821,11 @@ impl<'a> Scene<'a> {
             | NodeKind::Intertwine { .. } => {
                 let written = vectorcraft_effects::WrittenArt { masks: false, ..Default::default() };
                 let undistorted = vectorcraft_effects::holds_distorted_repeater(self.doc, n, written);
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                // Where a line stands for every stroke, the two strokes that a blend step can draw
+                // for one would be the same line twice, which a machine would cut twice.
+                let lines = self.o.preserve == Preserve::Editability && !self.o.alter_paths;
+                let single = if lines { with_single_strokes(n) } else { None };
+                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), single.as_ref().unwrap_or(n));
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
                 }
@@ -1665,6 +1669,27 @@ impl<'a> Scene<'a> {
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     let [r, g, b, _] = c.to_rgba8(1.0);
     [r, g, b]
+}
+
+/// `n` with [`vectorcraft_doc::BlendSpec::stroke_edges`] off in every blend in it, so that a blend
+/// step draws one stroke for each stroke of its keys. `None` when no blend in `n` has it on.
+fn with_single_strokes(n: &Node) -> Option<Node> {
+    let mut found = false;
+    n.walk(&mut |m| found |= matches!(&m.kind, NodeKind::Blend { spec, .. } if spec.stroke_edges));
+    found.then(|| {
+        let mut n = n.clone();
+        clear_stroke_edges(&mut n);
+        n
+    })
+}
+
+fn clear_stroke_edges(n: &mut Node) {
+    if let NodeKind::Blend { spec, .. } = &mut n.kind {
+        spec.stroke_edges = false;
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        clear_stroke_edges(std::sync::Arc::make_mut(child));
+    }
 }
 
 /// The first visible solid fill colour in `n` (pattern art).
