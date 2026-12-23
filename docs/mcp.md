@@ -18462,7 +18462,7 @@ line, as far as its advances reach (NULs' included), placed before the type. An 
 draws with EMF+ records is read from them. Hatched and pattern brushes fill with their average color. Records VectorCraft doesn't read are skipped with one warning.
 A file, or a metafile image inside it, cut short by one of the reader's limits adds one warning without a count.
 Each of these adds one warning, with a count: images and pattern brushes whose bitmap can't be read, which are left
-out; clips that can't be applied as the file sets them; and raster operations other than a plain copy, drawn as a
+out (a TIFF image with fax or JPEG compression in an EMF+ record is one); clips that can't be applied as the file sets them; and raster operations other than a plain copy, drawn as a
 plain copy or left out.
 `clipboard.importEmf {dataBase64, center?}` loads an EMF or WMF picture into the clipboard for `edit.paste`; the app
 pastes `image/emf` from the system clipboard ahead of text and bitmaps when the platform's clipboard service offers it.
@@ -18508,7 +18508,7 @@ another format's signature, such as a PDF header, that format's reader reads the
   their mask region.
 - QuickTime images in JPEG, PNG, GIF, TIFF, uncompressed RGB (`raw `), Animation (`rle `), Video (`rpza`) and Graphics
   (`smc `) format (opcode `0x8200`), and the pixel map of an uncompressed image (`0x8201`), become images placed by their
-  matrix.
+  matrix. A TIFF image with fax or JPEG compression is left out.
 - The clip region clips what follows it.
 - Shapes, text and images are drawn in their transfer mode, as Apple describes the
   [pen modes](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-75.html) and the
@@ -18522,10 +18522,10 @@ another format's signature, such as a PDF header, that format's reader reads the
 `file.place` places the picture as one group clipped to its frame. What isn't read or is only close comes back in
 `warnings`, once each: drawings in a transfer mode that blending can only approximate (the adding modes that wrap
 around, a highlight over a background that isn't white, and text whose mode also changes the cells behind the letters,
-among others), QuickTime images in other formats, and regions or images past the reader's limits. The images of one
-picture hold at most 40,000,000 pixels together. A picture cut short keeps what came before it with a warning, and one that
-draws nothing VectorCraft reads opens empty with a warning. A file that holds no picture is refused with
-"not a PICT file".
+among others), QuickTime images in other formats, TIFF images with fax or JPEG compression, and regions or images past
+the reader's limits. The images of one picture hold at most 40,000,000 pixels together. A picture cut short keeps what
+came before it with a warning, and one that draws nothing VectorCraft reads opens empty with a warning. A file that
+holds no picture is refused with "not a PICT file".
 
 ```json
 {"name":"run_command","arguments":{"command":"file.place","params":{"path":"/tmp/logo.pct","at":[300,200]}}}
