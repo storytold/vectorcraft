@@ -16,10 +16,11 @@
 //! A click that hits no visible art samples the artboard's paper color, as the canvas draws it,
 //! when it is inside an artboard (`paint.sampleColor`). That includes a gap inside a layer's
 //! bounding box and a transparent part of an image or a placed document (unless a fill, a stroke or
-//! a live effect of it or of its container may paint there). A drop shadow outside its object is
-//! not hit, so the paper under it is sampled. An armed pick (a gradient stop, say) still waits for
-//! an object, Alt has nothing to paint onto, picked mesh points keep their fills, and a click on
-//! the transparency grid or outside every artboard does nothing.
+//! a live effect of it or of its container may paint there). A drop shadow outside its object, or
+//! brush art away from its stroke, is not hit, so the paper under it is sampled. An armed pick (a
+//! gradient stop, say) still waits for an object, Alt has nothing to paint onto, picked mesh points
+//! keep their fills, and a click does nothing on the transparency grid, outside every artboard,
+//! while a pattern is edited or while an opacity mask is shown alone.
 //!
 //! With a gradient mesh selected, a click on one of its points gives that point the current solid
 //! fill color, and a click inside one of its patches gives it to the patch's four points
@@ -1338,10 +1339,14 @@ impl EyedropperTool {
     /// A click at `p`, where no art shows, as a sample of the paper the canvas shows there: the
     /// topmost artboard's color over the paper color, the paper alone with the artboards hidden, or
     /// white in Outline view. None for a tool that samples art only, for an armed pick, with Alt,
-    /// with picked mesh points taking the samples, on the transparency grid and outside every
-    /// artboard.
+    /// with picked mesh points taking the samples, while a pattern is edited or an opacity mask is
+    /// shown alone, on the transparency grid and outside every artboard.
     fn artboard_paper(&self, cx: &ToolContext, p: Point, mods: Mods) -> Option<Click> {
         if self.art_only || self.picking() || mods.alt || (cx.fill_active && !picked_meshes(cx, &self.mesh_points).is_empty()) {
+            return None;
+        }
+        // The canvas shows the mask alone, or dimmed copies of the pattern tile that no click hits.
+        if cx.mask_view || cx.doc.pattern_edit.is_some() {
             return None;
         }
         let board = cx.doc.artboards.iter().rev().find(|board| board.rect.contains(p))?;
@@ -1576,6 +1581,12 @@ mod tests {
         context.show_transparency_grid = true;
         assert!(tool.pointer(&context, &click).is_empty(), "the checkerboard is not a paper color");
         context.show_transparency_grid = false;
+        context.mask_view = true;
+        assert!(tool.pointer(&context, &click).is_empty(), "the canvas shows the opacity mask, not the paper");
+        context.mask_view = false;
+        let mut editing = doc.clone();
+        editing.pattern_edit = Some(vectorcraft_doc::pattern::PatternEdit { pattern: "P".into(), layer: doc.layers[0].id, original: None });
+        assert!(tool.pointer(&cx(&editing, &selection, &paint), &click).is_empty(), "a copy of the pattern tile may show there");
         let outside = PointerEvent::new(PointerKind::Down, -0.000_000_5, at.y);
         assert!(tool.pointer(&context, &outside).is_empty());
         tool.set_option("stop", &json!("gradient"));
@@ -2014,7 +2025,22 @@ mod tests {
             let image = craft_image_codecs::Image::from_u8(3, 3, craft_image_codecs::ChannelLayout::Rgb, raw.repeat(9)).unwrap().with_icc(icc);
             let opts = craft_image_codecs::EncodeOptions { embed_icc: true, ..Default::default() };
             let png = craft_image_codecs::encode(&image, craft_image_codecs::Format::Png, &opts).unwrap();
-            let color = sample_image_blob(&ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3), 3).unwrap();
+            let doc = Document::new(10.0, 10.0);
+            let (selection, paint) = (Selection::default(), paint());
+            let mut sampler = Sampler {
+                doc: &doc,
+                placed: &|_, pd| placed::read_cached(pd),
+                opts: sample_options(&cx(&doc, &selection, &paint)),
+                raster_sample: 3,
+                symbol_nodes: 0,
+                work: MAX_WORK,
+                initial_hit: true,
+                exhausted: false,
+                coverage_unknown: false,
+                alpha: 1.0,
+                patterns: 0,
+            };
+            let color = sample_image_blob(&mut sampler, &ImageBlob::png(png), Point::new(1.5, 1.5), (3, 3)).unwrap();
             let Color::Rgb { r, g, b } = color else { panic!("expected RGB, got {color:?}") };
             let actual = cms::active().rgb_to_srgb([r, g, b]);
             assert!(actual.iter().zip(expected).all(|(&a, b)| (a - b).abs() <= 1.0 / 255.0), "sampled {actual:?}, expected {expected:?}");
@@ -2856,13 +2882,13 @@ mod tests {
         };
         assert_eq!(sampled(&doc), vec![Action::Exec("paint.sampleColor".into(), json!({"color": color_json(&paper)}))]);
         let mut filled = doc.clone();
-        filled.node_mut(id).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        filled.node_mut(id).unwrap().appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
         assert!(sampled(&filled).is_empty(), "the image's own fill shows there, not the paper");
         let mut grouped = Document::new(500.0, 500.0);
         grouped.images = doc.images.clone();
         let art = Arc::new(doc.node(id).unwrap().clone());
         let mut group = Node::group(NodeId(1_000), vec![art]);
-        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        group.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
         grouped.insert(Some(grouped.layers[0].id), 0, group).unwrap();
         assert!(sampled(&grouped).is_empty(), "the group's fill shows there, not the paper");
         let mut shadowed = doc.clone();

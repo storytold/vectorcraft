@@ -233,6 +233,8 @@ pub struct ToolContext<'a> {
     pub show_artboards: bool,
     /// The transparency grid replaces the artboard paper outside Outline view.
     pub show_transparency_grid: bool,
+    /// View Opacity Mask: the canvas shows only the edited opacity mask, in grayscale.
+    pub mask_view: bool,
     pub smart_guides: bool,
     /// A marked width and height used by selection resize snapping.
     pub snap_size_reference: Option<[f64; 2]>,

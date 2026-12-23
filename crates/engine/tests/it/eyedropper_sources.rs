@@ -105,6 +105,25 @@ fn an_empty_part_of_an_artboard_gives_its_color_unless_the_transparency_grid_cov
     assert_eq!(json!(s.doc().unwrap().doc), json!(before));
 }
 
+/// View Opacity Mask shows the mask alone, so a click beside its art has no paper to sample. With
+/// the view off, the same click gives the mask art the paper color.
+#[test]
+fn a_click_beside_a_mask_shown_alone_samples_no_paper() {
+    let (mut s, source, target, _) = fixture();
+    s.execute("select.set", &json!({"ids": [source, target]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
+    s.execute("transparency.viewOpacityMask", &json!({"on": true})).unwrap();
+    s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+    let history = s.doc().unwrap().history.undo.len();
+    for (shown, steps) in [(true, 0), (false, 1)] {
+        s.execute("transparency.viewOpacityMask", &json!({"on": shown})).unwrap();
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            s.pointer(&PointerEvent::new(kind, 350.0, 250.0), ViewInfo::default()).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().history.undo.len(), history + steps, "mask shown alone: {shown}");
+    }
+}
+
 #[test]
 fn alt_reverse_still_respects_locks_and_isolation_and_hidden_sources_are_skipped() {
     for restriction in ["object", "layer", "isolation", "hidden"] {

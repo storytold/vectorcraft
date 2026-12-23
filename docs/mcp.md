@@ -11792,10 +11792,10 @@ be read. A click where no art shows, inside an artboard, samples the paper color
 command: the artboard's color, multiplied with the simulated paper color when Simulate Colored Paper is on; the simulated
 paper color, or white, with the artboards hidden; and white in Outline view. A transparent part of an image or a placed
 document counts as no art, unless it or a container of it has a fill, stroke or live effect. What a live effect such as
-a drop shadow draws outside its object is not sampled: the click takes the art or paper under it. The click does nothing
-on the transparency grid,
-outside every artboard, with Alt, while a pick is armed (`stop`, `freeformPoint` or `brushKeyColor`), or for a fill while
-gradient mesh points are picked. The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
+a drop shadow draws outside its object, and brush art away from its stroke, are not sampled: the click takes the art or
+paper under them. The click does nothing on the transparency grid, outside every artboard, with Alt, while a pick is
+armed (`stop`, `freeformPoint` or `brushKeyColor`), while a pattern is edited, while View Opacity Mask shows a mask, or
+for a fill while gradient mesh points are picked. The Eyedropper converts gray and RGB pixels with a usable embedded ICC profile to sRGB before averaging them.
 Color sampling of solid path fills and strokes combines paint opacity with the artwork beneath,
 for both native and placed art. CMYK samples combine ink amounts. In preview, translucent fills use their generated
 effect geometry. Linked files are read on a click, within the caller's read roots; hovering uses cached art or previews.
