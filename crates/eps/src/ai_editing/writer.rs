@@ -60,7 +60,7 @@ pub(crate) use symbols::{DYNAMIC_KEY, OVERRIDES_KEY, PATTERN_SPACE_KEY, hex_deco
 #[cfg(test)]
 pub(super) use symbols::{MISSING_SYMBOL, OVERRIDE_SERIALIZATIONS, SYMBOL_ART, SYMBOL_CHANGES, SYMBOL_COUNT, SYMBOL_OPTIONS};
 #[cfg(test)]
-pub(super) use texts::{FONT_RESOLVES, MAX_DOC_TABS, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES, kerning_past_reader};
+pub(super) use texts::{FONT_RESOLVES, MAX_DOC_TABS, RESOLVE_EACH_RUN, TYPE_ATTRIBUTES};
 #[cfg(test)]
 pub(super) use variables::{ACTIVE, BINDINGS, LIMITS, VALUES};
 

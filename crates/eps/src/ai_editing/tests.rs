@@ -6761,7 +6761,6 @@ fn kerning_turned_off_or_optical_comes_back() {
         (0.0, true, Some(0.0), true),
         (1e5, false, None, false),
         (-1e5, true, None, false),
-        (f64::NAN, false, None, false),
     ] {
         let mut other = doc.clone();
         let id = other.layers[0].children().unwrap()[0].id;
@@ -6833,22 +6832,13 @@ fn manual_kerning_comes_back() {
     assert_eq!((lists(None) + 1, lists(Some(0.0)) + 1), (lists(Some(5.0)), lists(Some(5.0))));
 }
 
-/// A story with more runs of manual kerning than the reader reads of one is past its limit
-/// ([`writer::kerning_past_reader`]), one at the limit isn't. Stories whose tab stops reach the most
-/// a text document holds keep them with nothing reported; a story after them stays type without its
-/// stops, which is reported.
+/// Stories whose tab stops reach the most a text document holds keep them with nothing reported; a
+/// story after them stays type without its stops, which is reported.
 #[test]
-fn kerning_and_tab_stops_past_the_limits_are_reported() {
-    use crate::import::{MAX_KERN_RUNS, MAX_TABS};
-    use vectorcraft_doc::{CharStyle, ParaStyle, TabAlign, TabStop, TextObject, TextRun};
+fn tab_stops_past_a_documents_limit_are_reported() {
+    use crate::import::MAX_TABS;
+    use vectorcraft_doc::{ParaStyle, TabAlign, TabStop, TextObject};
     let plain = style(12.0, Color::BLACK);
-    let kerned = |n: usize| {
-        let mut t = TextObject::point(craft_geom::Point::ZERO, "", plain.clone());
-        let k = |i: usize| if i.is_multiple_of(2) { 10.0 } else { 20.0 };
-        t.runs = (0..n).map(|i| TextRun::new("a", CharStyle { kerning: Some(k(i)), ..plain.clone() })).collect();
-        t.runs
-    };
-    assert_eq!([MAX_KERN_RUNS, MAX_KERN_RUNS + 1].map(|n| writer::kerning_past_reader(&kerned(n))), [false, true]);
     let stop = |i: usize| TabStop { position: i as f64, align: TabAlign::Left, leader: String::new(), align_on: '.' };
     let tabbed = |paragraphs: usize, stops: usize| {
         let mut t = TextObject::point(craft_geom::Point::new(20.0, 20.0), &vec!["a"; paragraphs].join("\n"), plain.clone());
@@ -6872,8 +6862,8 @@ fn kerning_and_tab_stops_past_the_limits_are_reported() {
     assert_eq!(stops, [0, MAX_TABS]);
 }
 
-/// The language of each run comes back, with nothing reported: every language of the Character panel
-/// the reader has a number for, and those only the reader gives. A run without one writes no key 38
+/// The language of each run comes back, with nothing reported: every language the reader has a number
+/// for, those of the Character panel and those only the reader gives. A run without one writes no key 38
 /// and comes back without one. A language without a number, or a tag in another case, is reported and
 /// left out.
 #[test]
@@ -6905,12 +6895,24 @@ fn the_language_of_type_comes_back() {
         ("sr", 21),
         ("cs", 22),
         ("pl", 23),
+        ("ro", 24),
+        ("el", 25),
         ("tr", 26),
+        ("is", 27),
         ("hu", 28),
         ("zh", 29),
         ("ja", 30),
         ("ar", 39),
+        ("fa", 41),
         ("hi", 49),
+        ("mr", 50),
+        ("bn", 51),
+        ("pa", 52),
+        ("gu", 53),
+        ("or", 54),
+        ("ta", 55),
+        ("te", 56),
+        ("kn", 57),
         ("ml", 58),
     ];
     let mut t = TextObject::point(craft_geom::Point::new(20.0, 40.0), "", plain.clone());

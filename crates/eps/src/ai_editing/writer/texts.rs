@@ -507,7 +507,7 @@ fn kern_runs(runs: &[TextRun]) -> Vec<(usize, Option<f64>)> {
 }
 
 /// Have the characters `runs` of a story more runs of manual kerning than the reader reads?
-pub(in crate::ai_editing) fn kerning_past_reader(runs: &[TextRun]) -> bool {
+fn kerning_past_reader(runs: &[TextRun]) -> bool {
     kern_runs(runs).len() > crate::import::MAX_KERN_RUNS
 }
 
@@ -1864,6 +1864,96 @@ mod tests {
             (held.record, held.kept) = (Some((stale, wrong.clone())), Some((stale, !font_kept(st))));
             assert_eq!(fonts.record(st), &font_name(st), "{st:?}");
             assert_eq!(fonts.kept(st), font_kept(st), "{st:?}");
+        }
+    }
+
+    /// Area type in a frame of its own, for the frames of a thread.
+    fn area(x: f64, runs: Vec<TextRun>, para: ParaStyle) -> TextObject {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle::default());
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 90.0, 90.0)) };
+        t.runs = runs;
+        t.set_all_paras(para);
+        t
+    }
+
+    /// The document of `frames` threaded in order, and the thread.
+    fn threaded(frames: Vec<TextObject>) -> (Document, Vec<NodeId>) {
+        let mut doc = Document::new(400.0, 200.0);
+        let layer = doc.layers[0].id;
+        let mut ids = vec![];
+        for t in frames {
+            let n = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+            ids.push(n.id);
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        doc.text_threads.push(ids.clone());
+        (doc, ids)
+    }
+
+    /// Writes the thread `ids` of `doc`, and whether it is reported to lose attributes of its type.
+    fn write_thread(w: &mut TextDoc, doc: &Document, ids: &[NodeId]) -> bool {
+        assert_eq!(w.thread(doc, ids, ids[0], Affine::IDENTITY, &|_| true, &HashSet::new()), Some((0, 0)), "written as a story");
+        w.take_lost()
+    }
+
+    /// Type with more runs of manual kerning than the reader reads of a story is written as a story
+    /// and reported, in one object and in a thread each of whose frames has fewer; type at the limit
+    /// isn't reported. The runs have no fill, which keeps the story within the bytes the reader reads.
+    /// Kerning that isn't a number is reported.
+    #[test]
+    fn kerning_past_the_runs_the_reader_reads_is_reported() {
+        use crate::import::MAX_KERN_RUNS;
+        // Runs `range` of a story, no two neighbors kerned alike.
+        let kerned = |range: std::ops::Range<usize>| -> Vec<TextRun> {
+            let k = |i: usize| if i.is_multiple_of(2) { 1.0 } else { 2.0 };
+            range.map(|i| TextRun::new("a", CharStyle { fill: Paint::None, kerning: Some(k(i)), ..CharStyle::default() })).collect()
+        };
+        for (n, past) in [(MAX_KERN_RUNS, false), (MAX_KERN_RUNS + 1, true)] {
+            let mut one = TextObject::point(Point::ZERO, "", CharStyle::default());
+            one.runs = kerned(0..n);
+            let mut w = TextDoc::default();
+            assert_eq!(w.add(&one, Affine::IDENTITY), Some(0), "{n} runs are written as a story");
+            assert_eq!((w.take_lost(), w.loses(&one)), (false, past), "{n} runs");
+            let half = MAX_KERN_RUNS / 2;
+            let frames = [area(0.0, kerned(0..half), ParaStyle::default()), area(100.0, kerned(half..n), ParaStyle::default())];
+            assert_eq!([w.loses(&frames[0]), w.loses(&frames[1])], [false; 2], "{n} runs: each frame alone");
+            let (doc, ids) = threaded(frames.into());
+            assert_eq!(write_thread(&mut TextDoc::default(), &doc, &ids), past, "{n} runs in a thread");
+        }
+        let unreadable = CharStyle { kerning: Some(f64::NAN), ..CharStyle::default() };
+        assert_eq!(held_kerning(&unreadable), None);
+        assert!(TextDoc::default().loses(&TextObject::point(Point::ZERO, "a", unreadable)));
+    }
+
+    /// The tab stops of a story count toward the document's most ([`MAX_DOC_TABS`]) only while the
+    /// story is in it: one that doesn't fit, or is taken back, gives its stops back. A thread that
+    /// would pass the most is written without its stops and reported, and one that just reaches it
+    /// keeps them.
+    #[test]
+    fn the_documents_tab_stops_are_those_of_the_stories_in_it() {
+        let stop = |position: f64| TabStop { position, align: TabAlign::Left, leader: String::new(), align_on: '.' };
+        let tabbed = ParaStyle { tabs: vec![stop(10.0), stop(20.0)], ..ParaStyle::default() };
+        let mut t = TextObject::point(Point::ZERO, "a\tb", CharStyle::default());
+        t.set_all_paras(tabbed.clone());
+        let mut w = TextDoc::default();
+        assert_eq!(w.add(&t, Affine::IDENTITY), Some(0));
+        let mark = w.written();
+        assert_eq!((w.add(&t, Affine::IDENTITY), w.tab_stops), (Some(1), 4));
+        w.take_back(mark);
+        assert_eq!((w.stories.len(), w.tab_stops), (1, 2), "taken back");
+        // A document with no bytes left, and one with no room for the stops either.
+        for stops in [2, MAX_DOC_TABS] {
+            let mut full = TextDoc { doc_bytes: crate::import::MAX_TEXT_DOCUMENT, tab_stops: stops, ..TextDoc::default() };
+            assert_eq!((full.add(&t, Affine::IDENTITY), full.tab_stops, full.take_lost()), (None, stops, false), "not written");
+        }
+        let run = |text: &str| vec![TextRun::new(text, CharStyle::default())];
+        let (doc, ids) = threaded(vec![area(0.0, run("a\tb "), tabbed.clone()), area(100.0, run("c"), tabbed)]);
+        for (before, stops, lost) in [(MAX_DOC_TABS - 2, MAX_DOC_TABS, false), (MAX_DOC_TABS - 1, MAX_DOC_TABS - 1, true)] {
+            let mut w = TextDoc { tab_stops: before, ..TextDoc::default() };
+            assert_eq!((write_thread(&mut w, &doc, &ids), w.tab_stops), (lost, stops), "{before} stops before the thread");
+            let mut story = vec![];
+            w.stories[0].write(&mut story);
+            assert_eq!(String::from_utf8_lossy(&story).contains(" /30 "), !lost, "{before} stops before the thread");
         }
     }
 }
