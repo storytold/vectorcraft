@@ -88,6 +88,17 @@ pub struct RegionSample {
     pub black_coverage: Option<Vec<u8>>,
 }
 
+/// A region's art and its coverage ([`Renderer::render_region_and_coverage`]), of the same dimensions.
+pub struct RegionCoverage {
+    /// The art's pixels.
+    pub art: Rendered,
+    /// The art drawn for its coverage: its alpha is the share of each pixel the art covers.
+    pub coverage: Rendered,
+    /// Whether the art was drawn with [`RenderOptions::coverage_bands`]. Another draw of the same
+    /// region uses it to make the same images in bands.
+    pub coverage_bands: bool,
+}
+
 impl Renderer {
     pub fn new() -> Self {
         // Envelopes map type from its glyphs here too, without an engine session.
@@ -188,6 +199,7 @@ impl Renderer {
             dim_images: None,
             host_outline_images: None,
             in_warp_piece: false,
+            in_warp_run: false,
             inline_depth: 0,
             raster: vello_cpu::RasterizerSettings::default(),
             isolation: None,
@@ -826,6 +838,29 @@ impl Renderer {
     /// Render a document rect at `scale` pixels per point with `opts`.
     pub fn render_region_with(&mut self, doc: &Document, region: Rect, scale: f64, opts: &RenderOptions) -> Rendered {
         self.region(doc, region, scale, opts, FrameOutput::Display)
+    }
+
+    /// Render a document rect at `scale` pixels per point with `opts`, and the coverage of its art,
+    /// which `coverage_doc` holds: drawn on transparency, with [`RenderOptions::coverage_opacity`]
+    /// when `coverage_opacity` is set. The coverage is drawn first. A transparent Bitmap can take
+    /// more of the Rasterize band allowance in it than in the art's own draw, so when an image falls
+    /// back there, the art is drawn with [`RenderOptions::coverage_bands`] and spends as much on the
+    /// Bitmap.
+    pub fn render_region_and_coverage(
+        &mut self,
+        doc: &Document,
+        coverage_doc: &Document,
+        region: Rect,
+        scale: f64,
+        opts: &RenderOptions,
+        coverage_opacity: bool,
+    ) -> RegionCoverage {
+        let coverage_opts = RenderOptions { background: None, coverage_opacity, ..opts.clone() };
+        let fallbacks = fx::rasterize_band_fallbacks();
+        let coverage = self.render_region_with(coverage_doc, region, scale, &coverage_opts);
+        let coverage_bands = coverage_opacity && fx::rasterize_band_fallbacks() != fallbacks;
+        let art = self.render_region_with(doc, region, scale, &RenderOptions { coverage_bands, ..opts.clone() });
+        RegionCoverage { art, coverage, coverage_bands }
     }
 
     /// [`Self::render_region_with`] with the pixels in words of four bytes, as

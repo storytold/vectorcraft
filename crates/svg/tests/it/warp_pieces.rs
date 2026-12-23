@@ -146,6 +146,25 @@ fn small_warp_pieces_show_no_seams_at_the_scale_they_are_drawn_at() {
     let coarse = ExportOptions { decimals: 1, ..ExportOptions::default() };
     assert_eq!(light(&drawn(&export_full(&d, &coarse, None).svg), 240), vec![], "an enlarged symbol");
 
+    // The same art in a pattern's tile drawn at twenty times its size.
+    let small = d.symbols[0].art.clone();
+    let mut tile = vectorcraft_doc::PatternDef::new("Small", vec![small]);
+    tile.tile = craft_geom::Rect::new(0.0, 0.0, 5.0, 5.0);
+    let mut tiled = d.clone();
+    tiled.patterns.push(tile);
+    let paint = vectorcraft_doc::color::Paint::Pattern { pattern: "Small".into(), xf: Affine::scale(20.0) };
+    let look = vectorcraft_doc::Appearance::basic(paint, vectorcraft_doc::color::Paint::None, 0.0);
+    *tiled.node_mut(id).unwrap() = Node::path(id, craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), look);
+    assert_eq!(light(&drawn(&export_full(&tiled, &coarse, None).svg), 240), vec![], "an enlarged pattern's tile");
+
+    // And in the group of a live filter that moves nothing, in the enlarged instance.
+    let xml = r#"<filter id="f" filterUnits="userSpaceOnUse" x="-10" y="-10" width="30" height="30"><feOffset dx="0" dy="0"/></filter>"#;
+    let filter = vectorcraft_doc::Effect { id: "svg.filter".into(), params: serde_json::json!({ "xml": xml }), visible: true };
+    std::sync::Arc::make_mut(&mut d.symbols[0].art).appearance.effects.push(filter);
+    let svg = export_full(&d, &coarse, None).svg;
+    assert!(svg.contains("<feOffset") && !svg.contains("<symbol "), "{svg}");
+    assert_eq!(light(&drawn(&svg), 240), vec![], "an enlarged instance with a live filter");
+
     // The image ten times as large, for a tenth of its size.
     let mut d = small_cells(false, [0, 0, 0, 255]);
     let mut art = (*d.layers[0].children().unwrap()[0]).clone();
@@ -267,6 +286,29 @@ fn a_symbol_with_a_bent_image_is_written_once_for_each_turn_up_to_a_limit() {
     let distinct: Vec<f64> = (0..260).map(|i| 0.1 + 0.001 * f64::from(i)).collect();
     assert_eq!(written(&distinct[..256]), (256, 256, false));
     assert_eq!(written(&distinct), (256 + 1, 260, true));
+}
+
+/// Instances whose heights differ have definitions of their own, however much wider they are than
+/// high. A quarter turn's rounding remainder adds no definition.
+#[test]
+fn a_symbol_with_a_bent_image_is_written_for_each_height_of_very_wide_instances() {
+    let written = |placements: [Affine; 2]| {
+        let mut d = warped_pixels(&|p| p, false, [0, 0, 0, 255], |_| {});
+        let art = d.layers[0].children().unwrap()[0].clone();
+        let id = art.id;
+        d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bent".into(), art });
+        let placed = |id, xf| Node::new(id, NodeKind::SymbolInstance { symbol: "Bent".into(), xf });
+        let second = d.alloc_id();
+        *d.node_mut(id).unwrap() = placed(id, placements[0]);
+        d.insert(d.default_layer(), 0, placed(second, placements[1])).unwrap();
+        let svg = export_full(&d, &ExportOptions::default(), None).svg;
+        (svg.matches("<symbol ").count(), svg.matches("xlink:href=\"#Bent").count())
+    };
+    let wide = |height: f64| Affine::scale_non_uniform(1e6, height);
+    assert_eq!(written([wide(1e-4), wide(9e-4)]), (2, 2));
+    assert_eq!(written([wide(1e-4), wide(1e-4)]), (1, 2));
+    let turned = Affine::new([0.0, 2.0, -2.0, 0.0, 0.0, 0.0]);
+    assert_eq!(written([turned, Affine::rotate(std::f64::consts::FRAC_PI_2) * Affine::scale(2.0)]), (1, 2));
 }
 
 /// A pattern tile that shows another pattern is written once for each placement on the page, and

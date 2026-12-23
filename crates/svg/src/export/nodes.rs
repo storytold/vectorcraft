@@ -1638,6 +1638,14 @@ impl Writer<'_> {
         Some((elements.iter().map(|c| widen(c).map_or_else(|| (*c).clone(), std::sync::Arc::new)).collect(), translucent))
     }
 
+    /// The decimal places for the pieces of a bent image written in a user space that `placed` puts
+    /// on the page. Enlarged, they keep the page's precision, or their overlap could be rounded
+    /// away.
+    pub(super) fn placed_decimals(&self, placed: Affine) -> u8 {
+        let extra = (vectorcraft_doc::image_quad::max_stretch(placed).log10() - 1e-9).ceil().clamp(0.0, 6.0) as u8;
+        self.decimals.max(self.opts.decimals.saturating_add(extra))
+    }
+
     /// The pieces of a partly transparent mesh-warped image (`elements`) as the elements of a
     /// knockout group ([`vectorcraft_effects::warp_pieces_translucent`]). Each piece is drawn
     /// through one mask of where the pieces above it that reach it don't cover
@@ -2101,25 +2109,40 @@ impl Writer<'_> {
         // for the symbol's own.
         let placed = self.outer_xf * xf;
         let (mut def_xf, mut placement) = (Affine::IDENTITY, None);
+        // A knockout shape takes the def its element used, or writes its own like it, also past the
+        // limit.
+        let shape = self.masks.copies_again.is_some();
+        let usable =
+            |defs: &[Option<WrittenSymbol>; 2]| defs[variant].is_some() || defs[1 - variant].as_ref().is_some_and(|w| shape || !w.filter_dependent);
         let own_placement = def.warp_pieces && !keeps_page_axes(placed);
+        let mut shares = false;
         if own_placement {
             let [a, b, c, d, ..] = placed.as_coeffs();
-            // Rounded, so that transforms composed in another order give the same def.
-            let least = [a, b, c, d].iter().fold(0.0_f64, |m, v| m.max(v.abs())) * 1e-9;
-            let own = Some([a, b, c, d].map(|v| if v.abs() > least { (v as f32).to_bits() } else { 0 }));
+            // Rounded, so that transforms composed in another order give the same def. What is as good
+            // as zero is measured against the same axis's other part: the axes can differ in scale.
+            let rounded = |v: f64, other: f64| if v.abs() > other.abs() * 1e-9 { (v as f32).to_bits() } else { 0 };
+            let own = Some([rounded(a, b), rounded(b, a), rounded(c, d), rounded(d, c)]);
             let written = def.written.get(&own);
             let known = written.is_some();
-            // A knockout shape takes the def for its size, which its element used, or writes its own
-            // like it, also past the limit.
-            let usable = written.is_some_and(|defs| {
-                self.masks.copies_again.is_some() || defs[variant].is_some() || defs[1 - variant].as_ref().is_some_and(|w| !w.filter_dependent)
-            });
-            if usable || ((known || self.placed_symbols < MAX_PLACED_SYMBOLS) && self.symbol_text_left()) {
+            if written.is_some_and(usable) || ((known || self.placed_symbols < MAX_PLACED_SYMBOLS) && self.symbol_text_left()) {
                 self.placed_symbols += u32::from(!known);
                 (def_xf, placement) = (Affine::new([a, b, c, d, 0.0, 0.0]), own);
             } else {
-                self.warn("some symbol instances that hold bent images share a definition at another size or turn, so faint lines can show");
+                shares = true;
             }
+        }
+        // Past `MAX_SYMBOL_TEXT` only the base art still gets the def for the symbol's own size. Art
+        // with another appearance shares a def it has: that one, or else one for another size.
+        if placement.is_none() && appearance != SymbolAppearance::Base && !self.symbol_text_left() {
+            let had = def.written.iter().filter(|(_, defs)| usable(defs)).map(|(size, _)| *size).min();
+            shares = had.is_some_and(|size| shares || size.is_some());
+            if let Some(Some(size)) = had {
+                let [a, b, c, d] = size.map(|v| f64::from(f32::from_bits(v)));
+                (def_xf, placement) = (Affine::new([a, b, c, d, 0.0, 0.0]), Some(size));
+            }
+        }
+        if shares {
+            self.warn("some symbol instances that hold bent images share a definition at another size or turn, so faint lines can show");
         }
         let defs = self.symbols.get_mut(&key)?.written.entry(placement).or_default();
         // A `<use>` that would take the placed 9-slice art past `MAX_SYMBOL_NODES` gives way to
@@ -2164,10 +2187,8 @@ impl Writer<'_> {
         let saved_stroke_xf = std::mem::replace(&mut self.stroke_instance_xf, Affine::IDENTITY);
         let saved_stroke_space = std::mem::take(&mut self.stroke_space);
         let saved_outer_xf = std::mem::replace(&mut self.outer_xf, def_xf);
-        // An enlarged def keeps the page's precision, or its overlap could be rounded away.
-        let extra = (vectorcraft_doc::image_quad::max_stretch(def_xf).log10() - 1e-9).ceil().clamp(0.0, 6.0) as u8;
         let saved_decimals = self.decimals;
-        self.decimals = saved_decimals.max(self.opts.decimals.saturating_add(extra));
+        self.decimals = self.placed_decimals(def_xf);
         (self.xf, self.instance_xf, self.anonymous) = (Affine::IDENTITY, Affine::IDENTITY, false);
         self.symbol_nest += 1;
         let before = self.symbol_nodes;
@@ -2675,6 +2696,32 @@ mod symbol_copy_tests {
         }
     }
 
+    /// Instances that scale the strokes of the art have definitions of their own, also at the
+    /// symbol's own size. Past the limit they share the one the first of them wrote, and the export
+    /// warns of faint lines. One with another stroke scale has none and is left out.
+    #[test]
+    fn bent_images_with_scaled_strokes_share_a_definition_past_the_limit() {
+        let mut doc = Document::new(300.0, 200.0);
+        doc.images.insert("noise".into(), gray_noise(8));
+        let im = image_object("noise", 8);
+        let photo = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im.clone())));
+        let art = vectorcraft_doc::live::mesh_warp_image(&photo, &im, &|p| p, 4, false, false);
+        add_symbol(&mut doc, "Mark", art);
+        for (x, size, strokes) in [(0.0, 2.0, 2.0), (60.0, 3.0, 2.0), (120.0, 1.0, 2.0), (180.0, 2.0, 3.0)] {
+            let mut n = placed(doc.alloc_id(), "Mark", Affine::translate((x, 0.0)) * Affine::scale(size));
+            n.scale_art_strokes(strokes);
+            doc.insert(Some(doc.layers[0].id), usize::MAX, n).unwrap();
+        }
+        let drawn = |svg: &str| (svg.matches("<symbol ").count(), svg.matches("xlink:href=\"#Mark").count());
+        let opts = crate::ExportOptions::default();
+        for (limit, expected) in [(MAX_SYMBOL_TEXT, (4, 4)), (1, (1, 3))] {
+            let (out, warned) = export_options_within(limit, &doc, &opts);
+            assert_eq!((drawn(&out.svg), warned), (expected, limit == 1), "{limit}: {}", out.svg);
+            let shared = out.warnings.iter().any(|w| w.contains("share a definition at another size"));
+            assert_eq!(shared, limit == 1, "{limit}: {:?}", out.warnings);
+        }
+    }
+
     /// A knockout shape uses the definitions its element was written with, so they count once: here
     /// one with nearly all the text of a copy. A limit of one and a half times that definition holds
     /// a copy in a knockout group and one after it.
@@ -2871,7 +2918,7 @@ mod symbol_copy_tests {
     }
 
     /// The placed art of scaled instances of a symbol with 9-slice guides counts toward the same
-    /// limit.
+    /// limit. The first of four reaches it and is the only one drawn.
     #[test]
     fn nine_slice_copies_stop_at_the_limit() {
         let mut doc = Document::new(300.0, 200.0);
@@ -2882,13 +2929,12 @@ mod symbol_copy_tests {
         for i in 0..4 {
             add_instance(&mut doc, "Panel", Affine::translate((f64::from(i) * 30.0, 0.0)) * Affine::scale(2.0));
         }
-        let (whole, warned) = export_within(MAX_SYMBOL_TEXT, &doc);
-        assert!(!warned);
-        let (one, warned) = export_within(1, &doc);
-        assert!(warned);
-        let drawn = |svg: &str| svg.matches("<rect").count() + svg.matches("<path").count();
-        assert!(drawn(&one) > 0, "{one}");
-        assert_eq!(drawn(&whole), 4 * drawn(&one));
+        // The guides cut the square's edges, so it is written as a polygon.
+        let drawn = |svg: &str| (svg.matches("<polygon ").count(), svg.matches("stroke=\"").count(), svg.matches("<symbol ").count());
+        for (limit, copies) in [(MAX_SYMBOL_TEXT, 4), (1, 1)] {
+            let (svg, warned) = export_within(limit, &doc);
+            assert_eq!((drawn(&svg), warned), ((copies, copies, 0), copies < 4), "{limit}: {svg}");
+        }
     }
 }
 
