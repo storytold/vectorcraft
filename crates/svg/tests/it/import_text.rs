@@ -1281,6 +1281,7 @@ fn a_baseline_that_changes_in_a_line_becomes_baseline_shift() {
         (format!("<g {dominant}>{}</g>", line("", "")), [hanging, hanging]),
         (format!("<g {dominant}>{}</g>", line(r#"dominant-baseline="auto""#, "")), [0.0, 0.0]),
         (format!(r#"<g {dominant}><g dominant-baseline="auto">{}</g></g>"#, line("", "")), [0.0, 0.0]),
+        (line(r#"xmlns:x="urn:x" x:dominant-baseline="hanging" x:alignment-baseline="hanging""#, ""), [0.0, 0.0]),
         (format!(r#"<g alignment-baseline="hanging">{}</g>"#, line("", "")), [0.0, 0.0]),
         (format!("<style>text{{dominant-baseline:hanging}}</style>{}", line("", "")), [hanging, hanging]),
         // A `<use>` passes it on.
@@ -1307,6 +1308,13 @@ fn lines_keep_to_their_own_baselines() {
     assert!(t.runs.iter().all(|r| r.style.baseline_shift == 0.0), "{:?}", t.runs);
     let got = drawn_at(t);
     assert!(close(got[0].y, 100.0 + at("hanging", 40.0), 1e-6) && close(got[1].y, 150.0 + at("hanging", 20.0), 1e-6), "{got:?}");
+    // Smaller type beside larger type hanging from the same y: the next small line is still a line,
+    // though its baseline is only a little below the large type's.
+    let beside = r#"<text dominant-baseline="hanging"><tspan x="0" y="100" font-size="40">72</tspan><tspan x="60" y="100" font-size="12">beats</tspan><tspan x="60" y="126" font-size="12">per minute</tspan></text>"#;
+    let d = open(beside);
+    assert_eq!(only_text(&d).plain_text(), "72beats\nper minute");
+    let (got, small) = (drawn_at(only_text(&d)), 100.0 + at("hanging", 12.0));
+    assert!(close(got[2].y, small, 1e-6) && close(got[7].y, small + 26.0, 1e-6) && close(got[7].x, 60.0, 0.05), "{got:?}");
     // A text one object can't place is cut into several, each character still on its own baseline.
     let cut = r#"<text x="100 160 220" y="100" direction="rtl" font-size="20" dominant-baseline="hanging">א<tspan dominant-baseline="middle">b</tspan>ג</text>"#;
     let d = open(cut);

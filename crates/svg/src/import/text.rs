@@ -1069,7 +1069,12 @@ impl Ctx {
     /// inherited. Each element's characters are placed by its own values, as Chromium does. `auto` is
     /// the alphabetic baseline on the `<text>` and around it, and the parent's inside it.
     fn baseline(&self, n: XNode) -> Option<[f64; 3]> {
-        let own = |a: XNode, name: &str| self.css.own(a, name).map(|v| v.trim().to_ascii_lowercase());
+        // An attribute in another application's namespace (`x:dominant-baseline`) is none of these.
+        let attribute = |a: XNode, name: &str| a.attributes().find(|t| t.name() == name && t.namespace().is_none()).map(|t| t.value().to_string());
+        let own = |a: XNode, name: &str| {
+            let value = self.css.declared(a).get(name).cloned().or_else(|| attribute(a, name));
+            value.map(|v| v.trim().to_ascii_lowercase())
+        };
         let aligned = self.lineage(n).map(|a| own(a, "alignment-baseline")).find(|v| v.as_deref() != Some("inherit")).flatten();
         let aligned = match aligned.as_deref() {
             // SVG 1.1's names for the edges of the line box.
@@ -2014,10 +2019,10 @@ fn lines(
     for i in 1..n {
         let ny = y[i].unwrap_or(cur) + dy[i];
         let lead = cells[i].style.effective_leading();
-        // From baseline to baseline. Only a character placed below the line starts another: one on it
-        // with another baseline stays.
+        // From baseline to baseline. A character placed far enough below the line starts another,
+        // unless its baseline isn't below the line's, as a line can't have that leading.
         let gap = ny - base + (drop[i] - line_drop);
-        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap.min(ny - base) > lead * 0.5) {
+        if let Some(ax) = x[i].filter(|_| gap.is_finite() && gap > 0.0 && ny - base > lead * 0.5) {
             // Whole multiples of the auto leading add blank lines (not without limit: a far-off y
             // mustn't ask for billions); other spacing is one break.
             let count = (gap / lead).round().clamp(1.0, MAX_LINE_GAP);
