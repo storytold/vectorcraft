@@ -229,9 +229,12 @@ impl StrokeChange {
         scale_layer(&mut st, k);
         self.apply(&mut st);
         scale_layer(&mut st, 1.0 / k);
-        // `text.getRange {effective: true}` rounds a length by up to 1e-9 of it.
+        // `text.getRange {effective: true}` rounds a length by up to 1e-9 of it. The limit in document
+        // points keeps an edit of a very large dash offset, which moves the dashes by its remainder, and
+        // the last term is the rounding of the scale and its inverse.
         let keep = |v: &mut f64, stored: f64| {
-            if (*v - stored).abs() <= stored.abs() * 2e-9 {
+            let size = stored.abs();
+            if (*v - stored).abs() <= (size * 2e-9).min(1e-6 / k).max(size * 8.0 * f64::EPSILON) {
                 *v = stored;
             }
         };
