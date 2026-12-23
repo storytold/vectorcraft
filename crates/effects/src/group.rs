@@ -1270,13 +1270,16 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
 
 /// Does the art of the linked opacity mask of `n`, or of a mask inside it, hold a live object or an
 /// object with geometry or Pathfinder effects of its own? `false` when `n` itself keeps its own
-/// geometry effects past the effects around it (3D art, images and symbol instances), so that its
-/// mask keeps its effects as `n` does.
+/// geometry effects past the effects around it (3D art, and images and symbol instances with such
+/// effects on the object or on a fill or stroke that gives its art a shape,
+/// [`crate::reshape::has_item_geometry`]), so that its mask keeps its effects as `n` does.
 fn has_undrawn_mask(n: &Node) -> bool {
     let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked) else { return false };
     let keeps = crate::has_solid(n)
         || crate::has_revolve(n)
-        || (!is_container(n) && !crate::reshape::has_own_effects_art(n) && !crate::reshape::geometry_effects(n).is_empty());
+        || (!is_container(n)
+            && !crate::reshape::has_own_effects_art(n)
+            && (!crate::reshape::geometry_effects(n).is_empty() || crate::reshape::has_item_geometry(n)));
     if keeps {
         return false;
     }
