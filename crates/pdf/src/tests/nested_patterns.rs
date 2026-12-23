@@ -6,7 +6,9 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, Vec2, shapes};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::pattern::pattern_paint;
-use vectorcraft_doc::{Appearance, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, PatternDef, RepeatKind, RepeatSpec, Symbol};
+use vectorcraft_doc::{
+    Appearance, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, OpacityMask, PatternDef, RepeatKind, RepeatSpec, Symbol,
+};
 use vectorcraft_testkit::raster::{Image, render_artboard};
 
 use super::{add, roundtrip};
@@ -126,18 +128,46 @@ fn tile_art_far_from_the_origin_keeps_its_place_and_patterns() {
     }
 }
 
-/// Tiles that a PDF's numbers can't place are left out, and the export says so.
+/// Tile art that a PDF's numbers can't hold, by its placement or its own size, is left out, and the
+/// export says so. A red square masked by it is left out too: the mask's white backdrop would show
+/// what the art hides.
 #[test]
-fn tiles_scaled_past_the_number_limits_are_reported() {
-    for (scale, reported) in [(1e10, true), (1.0, false)] {
+fn tile_art_past_the_number_limits_is_reported_and_leaves_no_partial_mask() {
+    let page = Rect::new(0.0, 0.0, 40.0, 40.0);
+    for (side, scale, reported) in [(0.004, 1e10, true), (4e9, 1e-8, true), (10.0, 4.0, false)] {
         let mut d = Document::new(40.0, 40.0);
-        let tile = Rect::new(0.0, 0.0, 0.004, 0.004);
-        let mut def = PatternDef::new("Tiny", vec![Arc::new(filled(tile, Paint::solid(Color::BLACK)))]);
-        def.tile = if reported { tile } else { Rect::new(0.0, 0.0, 40.0, 40.0) };
+        let tile = Rect::new(0.0, 0.0, side, side);
+        let mut def = PatternDef::new("Tile", vec![Arc::new(filled(tile, Paint::solid(Color::WHITE)))]);
+        def.tile = tile;
         d.patterns.push(def);
-        add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tiny".into(), xf: Affine::scale(scale) }));
+        let mut square = filled(page, Paint::solid(Color::rgb8(255, 0, 0)));
+        let art = filled(page, Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(scale) });
+        square.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+        add(&mut d, square);
         let warnings = export_with_report(&d, &PdfOptions::default()).unwrap().warnings;
-        assert_eq!(warnings.iter().any(|w| w.contains("beyond the PDF number limits")), reported, "{scale}: {warnings:?}");
+        assert_eq!(warnings.iter().any(|w| w.contains("beyond the PDF number limits")), reported, "{side} pt at {scale}: {warnings:?}");
+        assert_eq!(red(&render_artboard(&roundtrip(&d)), 20, 20), !reported, "{side} pt at {scale}");
+    }
+}
+
+/// A group in a tile loses art only when an object it draws is past the number limits: a hidden or
+/// unpainted one doesn't count.
+#[test]
+fn only_drawn_members_of_a_group_in_a_tile_are_reported_past_the_number_limits() {
+    let far = Rect::new(0.0, 0.0, 2e9, 4e8);
+    let shown = filled(far, Paint::solid(Color::WHITE));
+    let hidden = Node { visible: false, ..shown.clone() };
+    for (member, reported) in [(shown, true), (hidden, false), (filled(far, Paint::None), false)] {
+        let mut d = Document::new(40.0, 40.0);
+        let tile = Rect::new(0.0, 0.0, 4e8, 4e8);
+        let group = Node::group(NodeId(0), vec![Arc::new(member), Arc::new(filled(tile, Paint::solid(Color::WHITE)))]);
+        let mut def = PatternDef::new("Tile", vec![Arc::new(group)]);
+        def.tile = tile;
+        d.patterns.push(def);
+        // So small a scale is written as tile instances.
+        add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf: Affine::scale(1e-7) }));
+        let warnings = export_with_report(&d, &PdfOptions::default()).unwrap().warnings;
+        assert_eq!(warnings.iter().any(|w| w.contains("beyond the PDF number limits")), reported, "{warnings:?}");
     }
 }
 

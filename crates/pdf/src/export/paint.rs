@@ -38,17 +38,19 @@ const MAX_NEAR_ART: f64 = 65_536.0;
 /// steps show in a pattern that enlarges it: an `f32` holds the side to 1/4096 of its length.
 const MAX_NEAR_SIDES: f64 = 4096.0;
 
-/// The point of pattern space that object `n` of a tile's art is drawn about ([`tile_art`]): the
-/// origin, or on an axis along which all of `n` is farther from it than [`MAX_NEAR_ART`] or
-/// [`MAX_NEAR_SIDES`], the nearest edge of `n`.
-pub(super) fn tile_origin(n: &vectorcraft_doc::Node) -> Vec2 {
+/// The point of pattern space that object `n` of the art of tile `tile` is drawn about
+/// ([`tile_art`]). On each axis it is the point of `n` nearest the origin, or nearest the tile's
+/// corner where that is farther than [`MAX_NEAR_ART`]; and the origin itself where that point is no
+/// farther from it than [`MAX_NEAR_ART`] and [`MAX_NEAR_SIDES`].
+pub(super) fn tile_origin(tile: Rect, n: &vectorcraft_doc::Node) -> Vec2 {
     let Some(b) = n.visual_bounds() else { return Vec2::ZERO };
-    let near = |lo: f64, hi: f64| {
+    let near = |corner: f64, lo: f64, hi: f64| {
         let most = (MAX_NEAR_SIDES * (hi - lo)).min(MAX_NEAR_ART);
-        let edge = 0.0f64.max(lo).min(hi);
-        if edge.is_finite() && edge.abs() > most { edge } else { 0.0 }
+        let from = if corner.abs() > MAX_NEAR_ART { corner } else { 0.0 };
+        let point = from.max(lo).min(hi);
+        if point.is_finite() && point.abs() > most { point } else { 0.0 }
     };
-    Vec2::new(near(b.x0, b.x1), near(b.y0, b.y1))
+    Vec2::new(near(tile.x0, b.x0, b.x1), near(tile.y0, b.y0, b.y1))
 }
 
 /// Objects of a pattern's tile that lie next to each other in the stacking order and are drawn
@@ -72,7 +74,7 @@ impl TileRun {
 pub(super) fn tile_art(def: &vectorcraft_doc::PatternDef) -> Vec<TileRun> {
     let mut runs: Vec<TileRun> = vec![];
     for mut n in def.tile_art() {
-        let origin = tile_origin(&n);
+        let origin = tile_origin(def.tile, &n);
         if origin != Vec2::ZERO {
             let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
             vectorcraft_doc::pattern::place_art(&mut n, Affine::translate(-origin), scaling);
@@ -1029,7 +1031,8 @@ mod tests {
             let r = craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
             std::sync::Arc::new(Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
         };
-        let def = PatternDef::new("Tile", vec![square(3.0), square(1e7), square(-1e7), square(5.0)]);
+        let mut def = PatternDef::new("Tile", vec![square(3.0), square(1e7), square(-1e7), square(5.0)]);
+        def.tile = Rect::new(0.0, 0.0, 30.0, 20.0);
         let runs: Vec<_> = tile_art(&def).iter().map(|run| (run.origin.x, run.boxes().map(|b| b.x0).collect::<Vec<_>>())).collect();
         assert_eq!(runs, [(0.0, vec![3.0]), (1e7, vec![0.0]), (-1e7 + 20.0, vec![-20.0]), (0.0, vec![5.0])]);
     }
@@ -1042,9 +1045,21 @@ mod tests {
         for (width, height, origin) in
             [(0.001, 0.001, (6e4, 6e4)), (0.001, 1000.0, (6e4, 0.0)), (1000.0, 0.001, (0.0, 6e4)), (20.0, 20.0, (0.0, 0.0))]
         {
-            let r = craft_geom::shapes::rectangle(Rect::new(6e4, 6e4, 6e4 + width, 6e4 + height));
-            let n = Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
-            assert_eq!(tile_origin(&n), Vec2::from(origin), "{width} x {height} pt");
+            let r = Rect::new(6e4, 6e4, 6e4 + width, 6e4 + height);
+            let n = Node::path(NodeId(0), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            assert_eq!(tile_origin(r, &n), Vec2::from(origin), "{width} x {height} pt");
+        }
+    }
+
+    /// An object that reaches from the origin to a far tile is drawn about the tile's corner, so the
+    /// part of it in the tile keeps its place.
+    #[test]
+    fn an_object_from_the_origin_to_a_far_tile_is_drawn_about_the_tile() {
+        use vectorcraft_doc::{Appearance, Node, NodeId};
+        let r = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 1e7 + 5.5, 20.0));
+        let n = Node::path(NodeId(0), r, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        for (x, origin) in [(1e7, 1e7), (50.0, 0.0)] {
+            assert_eq!(tile_origin(Rect::new(x, 0.0, x + 20.0, 20.0), &n), Vec2::new(origin, 0.0), "tile at {x}");
         }
     }
 

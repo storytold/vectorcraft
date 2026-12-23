@@ -1266,23 +1266,36 @@ impl Exporter<'_> {
         }
     }
 
+    /// The boxes the objects of `n` draw in, one for each object in plain groups and layers. Hidden
+    /// objects, guides and paths without paint have none.
+    fn drawn_boxes(&self, n: &Node) -> Vec<Rect> {
+        if matches!(n.kind, NodeKind::Layer { clip: false, .. } | NodeKind::Group { clip: false, .. }) {
+            return n.editing_children().iter().filter(|c| c.visible).flat_map(|c| self.drawn_boxes(c)).collect();
+        }
+        let unpainted = matches!(n.kind, NodeKind::Path { .. }) && !n.appearance.items.iter().any(vectorcraft_effects::paints);
+        if n.is_guide() || unpainted { vec![] } else { n.visual_bounds_with(&self.symbols).into_iter().collect() }
+    }
+
     /// Draw the instances of `def`'s tile, placed by `at`, that reach `area`. Each is drawn in the
     /// space its art is stored in, as the canvas draws it: the patterns in that art, and in the
-    /// symbol, brush and live art it draws, are placed there. Art whose placement PDF can't hold
-    /// ([`super::exporter::MAX_COORD`]) is left out, with a warning where it reaches `area`.
+    /// symbol, brush and live art it draws, are placed there. Art that PDF can't hold there
+    /// ([`super::exporter::MAX_COORD`]) is left out, with a warning where it reaches `area`; a mask
+    /// it is left out of is incomplete.
     #[inline(never)]
     fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
         let runs = super::paint::tile_art(def);
         let offsets = def.offsets_covering(at.inverse().transform_rect_bbox(area));
         let (mounted_origin, placement) = (self.mounted_origin, self.tile_placement);
+        let boxes: Vec<_> = runs.iter().map(|run| run.art.iter().flat_map(|n| self.drawn_boxes(n)).collect::<Vec<_>>()).collect();
         for o in offsets {
-            for run in &runs {
+            for (run, boxes) in runs.iter().zip(&boxes) {
                 let placed = at * def.instance_xf(o) * Affine::translate(run.origin);
+                let lost = |b: Rect| !writable(s, placed, b) && placed.transform_rect_bbox(b).intersect(area).area() > 0.0;
+                if boxes.iter().copied().any(lost) {
+                    self.warn("pattern tiles with art beyond the PDF number limits are exported without it");
+                    self.image_left_out = self.image_left_out.map(|_| true);
+                }
                 if !writable(s, placed, Rect::ZERO) {
-                    let reaches = |b: Rect| placed.transform_rect_bbox(b).intersect(area).area() > 0.0;
-                    if run.art.iter().filter_map(|n| n.visual_bounds_with(&self.symbols)).any(reaches) {
-                        self.warn("pattern tiles placed beyond the PDF number limits are left out");
-                    }
                     continue;
                 }
                 let local_area = placed.inverse().transform_rect_bbox(area);

@@ -839,7 +839,7 @@ impl<'s, 'a> Search<'s, 'a> {
             let found = def.art.iter().any(|art| {
                 // Each object of a tile is drawn about its own origin, whatever origin the art around
                 // the tile is rebased to: its pattern paints keep their transforms unless it is moved.
-                let origin = tile_origin(art);
+                let origin = tile_origin(def.tile, art);
                 let at = At { placed: origin == Vec2::ZERO, ..at };
                 // Expanded tiles are placed with the paint's transform, and rebased art is moved.
                 let page = if expanded || origin != Vec2::ZERO { None } else { Some(TILE_PAGE) };
