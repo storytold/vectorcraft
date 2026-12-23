@@ -135,8 +135,9 @@ fn grow_by_descent(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLay
 /// the last line of a paragraph can end more than a descent past the frame's bottom (#2769). The
 /// least height gets 0.05 pt more, for the rounding of the layout, unless that shows more lines than
 /// the source; when even the least height does, only the growth by the descent stays. Type that shows
-/// no line, which [`fit_first_line`] can leave so in a frame of rows, is fitted too. Horizontal type
-/// only. Whether the frame was made taller.
+/// no line, which [`fit_first_line`] can leave so in a frame of rows, is fitted too. The search adds
+/// at most twice the room for the missing lines and one more, in each row. Horizontal type only.
+/// Whether the frame was made taller.
 pub fn fit_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
     let Some(mut laid) = lines_missing(db, t, lines) else { return false };
     let mut deeper = false;
@@ -147,12 +148,23 @@ pub fn fit_lines(db: &FontDb, t: &mut TextObject, lines: usize) -> bool {
         }
         laid = now;
     }
-    grow_to_lines(db, t, lines, laid.lines.len()) || deeper
+    grow_to_lines(db, t, lines, &laid) || deeper
 }
 
-/// The search of [`fit_lines`]: the least height that lays out `lines` lines of type that shows
-/// `shown`, fewer, with text left over.
-fn grow_to_lines(db: &FontDb, t: &mut TextObject, lines: usize, shown: usize) -> bool {
+/// The most that one line of `t`, laid out as `laid`, takes down its frame: the tallest line or the
+/// largest leading of its characters, with the largest space around a paragraph. At least 1 pt. The
+/// distance between two lines doesn't count: it can hold the gap between rows, or a part of a shaped
+/// frame too narrow for a line.
+pub(crate) fn line_pitch(t: &TextObject, laid: &TextLayout) -> f64 {
+    let heights = laid.lines.iter().map(|l| l.ascent + l.descent);
+    let leading = t.runs.iter().map(|r| r.style.effective_leading());
+    let space = t.paras.iter().chain([&t.para]).map(|p| p.space_before + p.space_after).fold(0.0, f64::max);
+    (heights.chain(leading).fold(0.0, f64::max) + space).max(1.0)
+}
+
+/// The search of [`fit_lines`]: the least height that lays out `lines` lines of type laid out as
+/// `laid`, which shows fewer with text left over.
+fn grow_to_lines(db: &FontDb, t: &mut TextObject, lines: usize, laid: &TextLayout) -> bool {
     let TextKind::Area { frame } = &t.kind else { return false };
     let frame = frame.clone();
     let Some(b) = frame.bounds() else { return false };
@@ -162,21 +174,20 @@ fn grow_to_lines(db: &FontDb, t: &mut TextObject, lines: usize, shown: usize) ->
         probe.kind = at(height);
         !misses_lines(&layout(db, &probe), lines)
     };
-    // The line pitch of the frame as it is, to start from.
-    let pitch = (b.height() / shown.max(1) as f64).max(t.runs.iter().map(|r| r.style.size).fold(0.0, f64::max)).max(1.0);
-    let (mut lo, mut hi) = (b.height(), b.height() + pitch * (lines.saturating_sub(shown) + 1) as f64);
-    // Doubling what is added, a few times at most: a word wider than the frame can never fit.
-    let mut tries = 0;
-    loop {
-        if tries > 6 || !hi.is_finite() {
+    // Room for the missing lines and one more, in each row, then twice that. No further: a frame that
+    // isn't a rectangle can go on stretching until its sides are steep enough for a line, many times
+    // as tall as the file has it.
+    let rows = t.area.rows.clamp(1, vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS);
+    let room = line_pitch(t, laid) * (lines.saturating_sub(laid.lines.len()) + 1) as f64 * rows as f64;
+    let (mut lo, mut hi) = (b.height(), b.height() + room);
+    if !(b.height() + 2.0 * room).is_finite() {
+        return false;
+    }
+    if !fits_at(hi) {
+        (lo, hi) = (hi, b.height() + 2.0 * room);
+        if !fits_at(hi) {
             return false;
         }
-        if fits_at(hi) {
-            break;
-        }
-        tries += 1;
-        lo = hi;
-        hi = b.height() + (hi - b.height()) * 2.0;
     }
     // The least height that fits, to a hundredth of a point.
     for _ in 0..32 {

@@ -890,6 +890,55 @@ fn fit_lines_grows_a_frame_of_rows_that_shows_no_line() {
     assert!(!fitted.overflow && fitted.lines.len() == 2);
 }
 
+/// #2769: a frame that narrows to a point has room for the second line only once it is much taller
+/// than that line needs, its sides steeper. It stays as it is.
+#[test]
+fn fit_lines_does_not_stretch_a_shaped_frame_far_past_its_lines() {
+    let mut boxed = area("i\ni", style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left);
+    (boxed.para.left_indent, boxed.para.right_indent) = (90.0, 90.0);
+    let tall = layout(db(), &boxed);
+    let wedge = |height: f64| {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        path.line_to((200.0, 0.0));
+        path.line_to((100.0, height));
+        path.close_path();
+        TextObject { kind: TextKind::Area { frame: PathData::from_bezpath(&path) }, ..boxed.clone() }
+    };
+    // A line needs room as wide as its ascent between the indents, across its whole height: the
+    // frame height at which each of the two lines has it.
+    let need = |line: usize| {
+        let l = &tall.lines[line];
+        (l.baseline + l.descent) * 200.0 / (200.0 - 180.0 - l.ascent)
+    };
+    let short = need(0) * 1.1;
+    let mut t = wedge(short);
+    let laid = layout(db(), &t);
+    assert!(laid.lines.len() == 1 && laid.overflow);
+    assert_eq!(layout(db(), &wedge(need(1) * 1.1)).lines.len(), 2);
+    assert!(need(1) - short > 100.0, "far more than the 14.4 pt a line takes");
+    let before = t.kind.clone();
+    assert!(!fit_lines(db(), &mut t, 2));
+    assert_eq!(t.kind, before);
+}
+
+/// The room the search gives a line is the line's own: a gap between two rows, each holding one
+/// line, adds nothing to it, and space around a paragraph does.
+#[test]
+fn a_line_s_room_leaves_out_the_gap_between_rows() {
+    use crate::layout::line_pitch;
+    let mut t = area("one\ntwo", style(12.0), Rect::new(0.0, 0.0, 200.0, 400.0), Justify::Left);
+    let together = layout(db(), &t);
+    let pitch = line_pitch(&t, &together);
+    (t.area.rows, t.area.row_gutter) = (2, Some(360.0));
+    let apart = layout(db(), &t);
+    assert_eq!(apart.lines.len(), 2);
+    assert!(apart.lines[1].baseline - apart.lines[0].baseline > 360.0);
+    assert_eq!(line_pitch(&t, &apart), pitch);
+    t.para.space_before = 30.0;
+    assert!(line_pitch(&t, &apart) > pitch + 29.0);
+}
+
 /// Type that isn't missing lines is laid out once.
 #[test]
 fn fit_lines_lays_out_type_that_shows_its_lines_once() {
