@@ -11024,7 +11024,8 @@ brings the resources its art uses. The result's `library: {id, items: [{kind, na
 the same contents that was already there. The library is saved before the swatches are made: when it can't be saved, the
 command is an error, no swatch is made and there is no undo step. The undo step of the swatches doesn't take the items
 out of the library, nor does a `command.batch` that rolls back after a later step fails. An action records and plays the
-swatches without the library. Scripts and plug-ins can't give either param. The dialog's check box is off each time it
+swatches without the library; steps a client gives `command.batch` or `action.batch` itself use it, for `action.batch`
+on every file or data set. Scripts and plug-ins can't give either param. The dialog's check box is off each time it
 opens, and its new library name starts as "My Library", with a number when a library has that name.
 
 Items can be put in user-named groups, which the panel shows as collapsible sections after the ungrouped items (its
