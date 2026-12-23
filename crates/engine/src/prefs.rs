@@ -524,6 +524,8 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
+    /// Show paired PDF export in Object > Cutting.
+    pub show_print_and_cut: bool,
     /// File Handling › Export Selection: one asset per object; an object inside another selected
     /// object is part of that object's asset. The default for `multiple` when File › Export
     /// Selection is invoked without that parameter. Off by default.
@@ -1156,6 +1158,7 @@ impl Default for Prefs {
             background_export: true,
             export_as_raster_options: false,
             export_for_screens_extended: false,
+            show_print_and_cut: false,
             export_selection_per_object: false,
             autosave_recovery: true,
             autosave_interval: 2,
