@@ -2784,7 +2784,8 @@ fn exports_report_ruby_left_out_in_a_placed_documents_own_brush() {
     }
 }
 
-/// A placed file that only a scatter brush holds counts too, beside another one on the layers.
+/// A placed file that only a scatter brush holds counts too, with no placed file on the layers and
+/// beside another one there.
 #[test]
 fn exports_report_ruby_left_out_in_a_placed_document_in_a_brush() {
     let dir = Folder::new("placed-brush-ruby");
@@ -2798,8 +2799,10 @@ fn exports_report_ruby_left_out_in_a_placed_document_in_a_brush() {
     let line = s.execute("shape.line", &json!({"x1": 100, "y1": 150, "x2": 300, "y2": 150})).unwrap()["id"].as_u64().unwrap();
     s.execute("brush.apply", &json!({"name": "Labels", "ids": [line]})).unwrap();
     radial_blur(&mut s, NodeId(line));
+    assert!(!s.doc().unwrap().doc.has_placed());
+    assert_ruby_reported(&mut s, 1, "brush alone");
     place(&mut s, &plain);
-    assert_ruby_reported(&mut s, 1, "brush");
+    assert_ruby_reported(&mut s, 1, "brush beside a placed file");
 }
 
 #[test]
