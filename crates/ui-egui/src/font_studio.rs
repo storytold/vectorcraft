@@ -6388,8 +6388,11 @@ mod tests {
         open_tab(&mut panel, "Spacing");
         for section in ["Font metrics", "Glyph metrics", "Linked glyph metrics"] {
             panel.click(section);
-            panel.advance(1.);
-            panel.frame();
+            // The section opens, the dialog grows to show it all, and its rows and footer take their new places.
+            for _ in 0..3 {
+                panel.advance(1.);
+                panel.frame();
+            }
         }
         panel.exact_window(egui::vec2(800., 500.)).frame();
         panel.advance(1.);

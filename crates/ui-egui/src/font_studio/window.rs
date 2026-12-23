@@ -2,6 +2,7 @@
 
 use craft::theme::variant::Variant;
 use craft::ui::contract::FieldLayout;
+use craft::ui::display::Text;
 use craft::ui::tabs::{Tab as TabItem, TabKind, TabStrip};
 use serde_json::Value;
 
@@ -206,7 +207,7 @@ impl Contents<'_> {
 
     /// Create Font without a drawing: how to start, and the import of a font's outlines.
     fn no_drawing(&mut self, ui: &mut egui::Ui) {
-        ui.label(self.tr("Open a drawing with one artboard for each glyph, or import the outlines of a font."));
+        Text::new(self.tr("Open a drawing with one artboard for each glyph, or import the outlines of a font.")).show(ui);
         self.import(ui);
         self.panel_error(ui, true);
         self.messages(ui);
@@ -269,14 +270,17 @@ impl Contents<'_> {
         }
     }
 
-    /// Shows the settings tabs and picks the active tab.
+    /// Shows the settings tabs and picks the active tab, also from the More tabs menu of a strip too narrow for them all.
     fn tabs(&mut self, ui: &mut egui::Ui) {
         let keys: [usize; TABS.len()] = std::array::from_fn(|index| index);
-        let source = keyed(&keys, |key: &usize| *key);
+        let lang = self.lang;
+        // The menu names its rows with this text.
+        let source = keyed(&keys, |key: &usize| *key).with_text(|key| std::borrow::Cow::Borrowed(crate::i18n::tr(lang, TABS[*key].1)));
         let shown = TABS.iter().position(|(tab, _)| *tab == self.state.font_studio_view.tab).unwrap_or(0);
         let strip = TabStrip::new(self.tr("Font settings")).kind(TabKind::Panel).shown(shown);
         let out = strip.show_items(ui, &source, &mut |key, _| TabItem::new(self.tr(TABS[*key].1)));
-        if let Some((tab, _)) = crate::panels::learn::picked(out.response.events).and_then(|index| TABS.get(index)) {
+        let picked = out.picked.or_else(|| crate::panels::learn::picked(out.response.events));
+        if let Some((tab, _)) = picked.and_then(|index| TABS.get(index)) {
             self.state.font_studio_view.tab = *tab;
         }
     }
@@ -944,6 +948,22 @@ mod tests {
         }
     }
 
+    /// In a narrow window, the More tabs menu lists the tabs that do not fit by name, and picking one opens it.
+    #[test]
+    fn the_more_tabs_menu_opens_a_tab_that_does_not_fit() {
+        let mut panel = studio_with_a_clean_glyph();
+        panel.exact_window(egui::vec2(320., 1600.)).frame();
+        panel.frame();
+        assert!(!panel.shows_role("Info", Role::TAB), "the Info tab does not fit");
+        panel.click("More tabs");
+        panel.frame();
+        assert!(!panel.shows_role("Glyphs", Role::MENU_ITEM), "the menu leaves out the tabs that show");
+        panel.click_role("Info", Role::MENU_ITEM);
+        panel.advance(1.);
+        panel.frame();
+        assert!(panel.shows("Font metadata") && !panel.shows("Glyph coverage"), "the Info tab shows its settings");
+    }
+
     /// The tab stays when another drawing becomes active.
     #[test]
     fn the_tab_stays_when_the_drawing_changes() {
@@ -1071,7 +1091,11 @@ mod tests {
         }
         panel.frame();
         panel.frame();
-        let visible = |panel: &Panel, text| panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(*rect));
+        // A label starts on a whole pixel, which can be up to half a pixel outside a dialog centered between two pixels.
+        let visible = |panel: &Panel, text| {
+            let half_pixel = 0.5 / panel.ctx().pixels_per_point();
+            panel.painted_runs(text).iter().any(|(rect, clip, elided)| !elided && clip.contains_rect(rect.shrink(half_pixel)))
+        };
         let report = "Glyphs with outline issues 26. Outline issues 26.";
         let tab = panel.rect_role("Spacing", Role::TAB);
         let button = panel.rect("Spacing proof");
