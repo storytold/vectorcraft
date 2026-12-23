@@ -172,6 +172,9 @@ impl Session {
             proof_setup_saves: 0,
             script_data_dir: None,
             plugin_output: None,
+            plugin_files: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            own_dirs: Vec::new(),
             panel_states: Default::default(),
             plugin_checked: Vec::new(),
             plugin_calling: None,
