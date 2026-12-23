@@ -8696,8 +8696,10 @@ already walks Image Trace. Short agent entry points:
   `xml`). A path with any other extension, or none, is refused before the file is read. The panel menu's Import Data
   Sets… and Load Variable Library… stay.
 - Batch: `action.batch {commands, source?: folder|datasets, folder?, destination?: none|saveAndClose|folder,
-  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, stopOnError?}` plays an
-  action on every file in a folder or every data set (the Actions panel menu's Batch…). Override Save and Override
+  destinationFolder?, overrideOpen?, overrideSave?, overrideExport?, includeSubdirs?, placeInSameDocument?,
+  stopOnError?}` plays an action on every file in a folder or every data set (the Actions panel menu's Batch…).
+  `placeInSameDocument: true` puts all the files into one open document
+  ([below](#batch-into-one-document)). Override Save and Override
   Export end the file name of a step with `format` in that `format`, in lower case and without a leading dot, when it
   is one of the format's extensions (`.svg` and `SVG` give `.svg`, `.JPEG` gives `.jpeg`), and otherwise in the
   format's first extension (`png8` gives `.png`, `template` gives `.vctemplate`). A step without `format` keeps the
@@ -14460,7 +14462,7 @@ files or data sets, 8 folder levels, 256 steps. The resolved values captured for
 with the values a replayed entry already holds, have a 32 MiB estimated memory limit across all sources in
 one batch, checked after each step. Exceeding it stops the entire batch with an
 error even with `stopOnError: false`. Source edits or files may already have changed. The failed batch has
-no outer replay entry. `action.batch` refuses `includeSubdirs`, `overrideOpen`,
+no outer replay entry. `action.batch` refuses `includeSubdirs`, `placeInSameDocument`, `overrideOpen`,
 `overrideSave`, `overrideExport` or `stopOnError` given as anything but true or false, such as `"false"`, with
 `` `stopOnError` must be true or false ``, and `source`, `folder`, `destination`, `destinationFolder`,
 `datasetFileNaming` or `label` given as anything but a string with `` `label` must be a string ``, naming the key.
@@ -14527,6 +14529,42 @@ the active artboard.
 {"name":"run_command","arguments":{"command":"object.align","params":{"horizontal":"left","to":"artboard","artboard":1}}}
 {"name":"run_command","arguments":{"command":"object.distribute","params":{"horizontal":"left","to":"artboard","artboard":1}}}
 {"name":"run_command","arguments":{"command":"select.allOnArtboard","params":{"artboard":1}}}
+```
+
+## Batch into one document
+
+`action.batch` with `placeInSameDocument: true` and a folder source puts all the processed files into one open
+document ([Batch options](https://helpx.adobe.com/illustrator/desktop/automate-visualize-data/automate-actions/batch-options.html)).
+In the Batch dialog this is Place Object in Same Document, which shows with a Folder source. While it is on, the
+dialog hides Destination and keeps its choice for later. The page does not cover the rules below, which are
+VectorCraft's own:
+
+- The files go into the document that is active when the batch starts, and it is active again afterwards. The batch
+  is refused before it opens a file when no document is open, or when the layer that takes new art is locked or
+  hidden. It is also refused with `source: "datasets"`, with a `destination` other than `none`, and with an
+  `edit.undoGroup.begin` or `edit.undoGroup.end` step.
+- Each file is opened, the steps play on it, its art is copied, and the file is closed without saving. Its own file
+  changes only when a step saves it. `overrideSave` and `overrideExport` still point the steps' saves and exports into
+  `destinationFolder` when it is given. A document that a step opens stays open and is not placed.
+- A file's art becomes one group named after the file, as an editable copy, with the resources it uses. It takes in the
+  art on and beside all the artboards and the artboards' background colors. Guides, hidden layers and template layers
+  are left out.
+- The groups go on top of the active layer, in the order of the files. Each one is centered on the document's first
+  artboard, as `file.place` centers art without `at`. They are selected after the batch.
+- All the groups are one undo step named by `label`, together with any edits the steps make to that document. A batch
+  that places nothing adds no undo step.
+- A file with no art to place, with art that would lie outside the canvas, whose document a step closed, or that opens
+  only as the embedded preview of an Affinity file gives an `error` like any other failed file, and `stopOnError`
+  applies to it. The files placed before it stay. When the whole batch ends in an error, such as the replay memory
+  limit, the placed groups are taken back.
+- The file is closed after it is placed, so its row keeps what `document.open` warned of as `warnings`, with a line for
+  each linked file that was not found. After a batch from the dialog, a message lists the first 10 warnings and counts
+  the rest.
+
+The row of each placed file gives the group's id as `placed`:
+
+```json
+{"name":"run_command","arguments":{"command":"action.batch","params":{"folder":"C:/art/icons","placeInSameDocument":true,"commands":[{"command":"object.unlockAll"}]}}}
 ```
 
 ## Align by Optical Center

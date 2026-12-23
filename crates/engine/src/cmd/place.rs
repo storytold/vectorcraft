@@ -547,21 +547,25 @@ fn load_into(
         // An EPS file's art is whatever lies on the artboard.
         (on_artboard(&symbols, &layers, board), crop.then_some(board))
     };
-    let natural = clip.or_else(|| {
-        if matches!(format.id, "svg" | "svgz") {
-            return nodes.iter().fold(None, |bounds, node| {
-                let measured = svg_measurement_art(node, false).and_then(|art| vectorcraft_render::encode::drawn_bounds(&symbols, &art));
-                craft_geom::union_opt(bounds, measured)
-            });
-        }
-        shown_bounds(&symbols, &nodes)
-    });
+    let natural = clip.or_else(|| placed_bounds(&symbols, &nodes, matches!(format.id, "svg" | "svgz")));
     // What the read left out (a referenced drawing not found) can be why nothing is left.
     let natural = natural.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| {
         let none = format!("`{name}` has no art to place");
         bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
     })?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
+}
+
+/// The box placed `nodes` are centered by: the bounds of what they draw, for the art of an SVG file
+/// (`svg`) without the clips that show no art ([`svg_measurement_art`]).
+fn placed_bounds(symbols: &SymbolBoxes, nodes: &[Node], svg: bool) -> Option<Rect> {
+    if !svg {
+        return shown_bounds(symbols, nodes);
+    }
+    nodes.iter().fold(None, |bounds, node| {
+        let measured = svg_measurement_art(node, false).and_then(|art| vectorcraft_render::encode::drawn_bounds(symbols, &art));
+        craft_geom::union_opt(bounds, measured)
+    })
 }
 
 /// Returns the art used to measure an SVG for placement. A clip that shows no art stays in the
@@ -620,6 +624,76 @@ fn plugin_art(
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip: None }, natural, warnings, link: None, board: None })
+}
+
+/// The art of the open document `st` as one group named `name`, for [`add_group`]: the art of every
+/// artboard and beside them, with the artboards' background colors behind it. Hidden and template
+/// layers and guides are left out, as File › Place leaves them out.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn document_group(st: &crate::DocState, name: &str, cmd: &str) -> Result<DocumentGroup> {
+    let mut doc = (*st.doc).clone();
+    super::links::anchor_missing_relative(&mut doc, super::links::LinkBase::of(st));
+    doc.drop_edit_modes();
+    if let Some(filled) = doc.with_artboard_fills(0..doc.artboards.len()) {
+        doc = filled;
+    }
+    // Type is measured in the document's own composite fonts, whichever document is in front.
+    let fonts = doc.composite_fonts.clone();
+    let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&fonts);
+    let layers = std::mem::take(&mut doc.layers);
+    let nodes = art_of(layer_art(&layers));
+    let svg = matches!(fileio::extension(name).as_str(), "svg" | "svgz");
+    let natural = placed_bounds(&doc.symbol_boxes(), &nodes, svg)
+        .filter(|r| r.width() > 0.0 || r.height() > 0.0)
+        .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
+    Ok(DocumentGroup { name: name.to_string(), src: Box::new(doc), nodes, natural })
+}
+
+/// An open document's art, ready to join another document ([`document_group`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct DocumentGroup {
+    name: String,
+    /// The document, its layers taken: the source of the art's resources.
+    src: Box<Document>,
+    nodes: Vec<Node>,
+    natural: Rect,
+}
+
+/// Add `group` to the active document at the top of the layer new art goes to, centered on the first
+/// artboard as File › Place centers art without `at`, as an undo step named `label`. The group and
+/// the objects `placed_before` are selected.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<NodeId> {
+    let DocumentGroup { name, mut src, mut nodes, natural } = group;
+    let st = s.doc()?;
+    let parent = st.target_parent()?;
+    let center = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default();
+    let m = Affine::translate(center - natural.center());
+    let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
+    if !crate::sanity::rect_in_range(m.transform_rect_bbox(retained_bounds(&src, &nodes, natural))) {
+        return Err(bad(cmd, "placed art lies outside the canvas"));
+    }
+    symbols::fit(&mut src, &mut nodes, m, cmd)?;
+    s.edit(label, |d, sel| {
+        let node = placed(vector_group(d, *src, nodes, None, name, cmd)?, m);
+        let id = d.insert(parent, usize::MAX, node)?;
+        sel.set(placed_before.iter().copied().filter(|id| d.node(*id).is_some()).chain([id]));
+        Ok(id)
+    })
+}
+
+/// `natural` grown to the geometric bounds of every object in `nodes`, art of `src`.
+fn retained_bounds(src: &Document, nodes: &[Node], natural: Rect) -> Rect {
+    let symbols = src.symbol_boxes();
+    let mut retained = natural;
+    for node in nodes {
+        node.walk(&mut |node| {
+            if let Some(bounds) = node.geometric_bounds_with(&symbols) {
+                retained = retained.union(bounds);
+            }
+        });
+    }
+    retained
 }
 
 /// A PSD or PSB file's layers, read as `document.open` reads them into `doc`, as art to place: an
@@ -877,17 +951,23 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>) -> Result<Node> {
         }
         Art::Text(t) => Node::new(d.alloc_id(), NodeKind::Text(Box::new(text::area_text(t, l.natural, &d.setup)))),
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
-        Art::Vector { mut src, mut nodes, clip } => {
-            super::colormgmt::place_colors(d, &mut src, &mut nodes);
-            adopt::adopt(d, &src, &mut nodes, PLACE)?;
-            let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
-            if let Some(r) = clip {
-                children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
-            }
-            Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() })
-        }
+        Art::Vector { src, nodes, clip } => return vector_group(d, *src, nodes, clip, l.name, PLACE),
     };
     node.name = Some(l.name);
+    Ok(node)
+}
+
+/// `nodes`, art of `src`, as one group of `d` named `name` (its resources added), clipped to `clip`
+/// when given.
+fn vector_group(d: &mut Document, mut src: Document, mut nodes: Vec<Node>, clip: Option<Rect>, name: String, cmd: &str) -> Result<Node> {
+    super::colormgmt::place_colors(d, &mut src, &mut nodes);
+    adopt::adopt(d, &src, &mut nodes, cmd)?;
+    let mut children: Vec<Arc<Node>> = nodes.iter().map(|n| Arc::new(d.reid(n))).collect();
+    if let Some(r) = clip {
+        children.insert(0, Arc::new(clip_path(d.alloc_id(), r)));
+    }
+    let mut node = Node::new(d.alloc_id(), NodeKind::Group { children, clip: clip.is_some() });
+    node.name = Some(name);
     Ok(node)
 }
 
@@ -1319,16 +1399,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
     };
     let mut retained = natural;
     match &loaded.art {
-        Art::Vector { src, nodes, .. } => {
-            let symbols = src.symbol_boxes();
-            for node in nodes {
-                node.walk(&mut |node| {
-                    if let Some(bounds) = node.geometric_bounds_with(&symbols) {
-                        retained = retained.union(bounds);
-                    }
-                });
-            }
-        }
+        Art::Vector { src, nodes, .. } => retained = retained_bounds(src, nodes, natural),
         Art::Image(image, _) => {
             let (sx, sy) = pt_per_px(image.ppi);
             retained = retained.union(Rect::new(0.0, 0.0, f64::from(image.width) * sx, f64::from(image.height) * sy));

@@ -149,7 +149,7 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
 /// command, script or plug-in call that ran the batch. The command depth, the preview and selection restoring flags and
 /// the notes for the batch's journal entry go back to how they were before the steps, and the selection commands held
 /// for a document switch are dropped.
-fn run_unwinding<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> (Result<T>, Option<Box<dyn Any + Send>>) {
+pub(super) fn run_unwinding<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> (Result<T>, Option<Box<dyn Any + Send>>) {
     let (depth, previewing, restoring_selection) = (s.depth, s.previewing, s.restoring_selection);
     let notes = (s.journal_note.clone(), s.note_depth);
     match catch_unwind(AssertUnwindSafe(|| f(s))) {
