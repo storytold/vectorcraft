@@ -466,13 +466,13 @@ pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scali
     }
 }
 
-/// Which opacity masks [`Node::transform`] moves with an object, for a walk from the object it
-/// transforms down through its children and mask art. It moves the linked masks and, in a graph,
-/// every mask of the copies of its marker and column designs: a graph draws a design's art and
-/// masks together, so a copy's unlinked masks stay unlinked and follow the graph. A copy outside a
-/// graph (the graph was ungrouped) and a copy transformed on its own leave their unlinked masks in
-/// place, as other objects do.
-#[derive(Clone, Copy, Debug, Default)]
+/// Which opacity masks [`Node::transform`], an envelope, a geometry effect and Free Distort move
+/// or bend with an object, for a walk from the object they apply to down through its children and
+/// mask art. They take the linked masks and, in a graph, every mask of the copies of its marker and
+/// column designs: a graph draws a design's art and masks together, so a copy's unlinked masks stay
+/// unlinked and follow the graph. A copy outside a graph (the graph was ungrouped) and a copy
+/// changed on its own leave their unlinked masks in place, as other objects do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MaskScope {
     /// The objects around are in a graph.
     graph: bool,
@@ -1888,6 +1888,16 @@ thread_local! {
     static GENERATED_PLACEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// Does `a` scale along two perpendicular axes by positive factors, without a turn, a skew or a
+/// reflection, and with any translation? Its linear part is symmetric and positive definite. The
+/// two off-diagonal terms may differ by up to 1e-9 of the scales, as rounding leaves them when a
+/// scale's axes are turned.
+pub fn is_stretch(a: Affine) -> bool {
+    let [m0, m1, m2, m3, ..] = a.as_coeffs();
+    let off = (m1 + m2) / 2.0;
+    a.is_finite() && (m1 - m2).abs() <= 1e-9 * (m0 * m3).abs().sqrt() && m0 > 0.0 && m0 * m3 - off * off > 0.0
+}
+
 impl RepeatSpec {
     /// The art each instance copies: the whole source, except a Repeater's boundary.
     pub fn repeated(&self) -> &[Arc<Node>] {
@@ -3049,11 +3059,33 @@ impl RepeatSpec {
         count.layouts.borrow_mut().insert(key, layout.clone());
         layout
     }
+    /// Whether this is a Repeater with Grid geometry, no template and a boundary after its shapes.
+    pub fn is_extent_grid(&self) -> bool {
+        self.source.len() >= 2
+            && matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Grid && grid.template.is_none())
+    }
+
+    /// Whether `a` resizes only the boundary of this Repeater under
+    /// [`crate::node::Scaling::repeater_extent`]: a stretch ([`is_stretch`]) of a Repeater
+    /// [`Self::is_extent_grid`] accepts.
+    pub fn resizes_boundary_alone(&self, a: Affine) -> bool {
+        self.is_extent_grid() && is_stretch(a)
+    }
+
     /// Apply a document transform (source + arrangement parameters).
+    /// With [`crate::node::Scaling::repeater_extent`], a stretch ([`is_stretch`]) of a Grid Repeater
+    /// with no template resizes only its boundary. The shapes keep their size and move as far as the
+    /// center of the boundary's bounds moves. The cells keep their size, spacing and angle, so more or
+    /// fewer copies fit. Fixed Tile Count fits the steps to the resized boundary. The source art of a
+    /// Repeat transforms without `repeater_extent`, so a Grid Repeater in it scales whole.
     pub fn transform(&mut self, a: Affine, scaling: impl Into<crate::node::Scaling>) {
         let scaling = scaling.into();
+        let source_scaling = crate::node::Scaling { repeater_extent: false, ..scaling };
+        if scaling.repeater_extent && self.resize_repeater_extent(a, source_scaling) {
+            return;
+        }
         for c in self.source.iter_mut() {
-            Arc::make_mut(c).transform(a, scaling);
+            Arc::make_mut(c).transform(a, source_scaling);
         }
         let s = a.determinant().abs().sqrt();
         match &mut self.kind {
@@ -3072,6 +3104,30 @@ impl RepeatSpec {
             }
             RepeatKind::Repeater(g) => g.transform(a),
         }
+    }
+
+    /// Resizes the boundary and moves the shapes as far as the center of its bounds moves.
+    /// Returns true when a stretch resizes the boundary of a Grid Repeater with no template.
+    fn resize_repeater_extent(&mut self, a: Affine, source_scaling: crate::node::Scaling) -> bool {
+        if !self.resizes_boundary_alone(a) {
+            return false;
+        }
+        let RepeatKind::Repeater(grid) = &mut self.kind else { return false };
+        let Some((boundary, shapes)) = self.source.split_last_mut() else { return false };
+        // The mean of the off-diagonal terms drops the rounding that turning a scale's axes leaves.
+        let [m0, m1, m2, m3, m4, m5] = a.as_coeffs();
+        let off = (m1 + m2) / 2.0;
+        let a = Affine::new([m0, off, off, m3, m4, m5]);
+        grid.transform_boundary_data(a);
+        let before = boundary.geometric_bounds();
+        Arc::make_mut(boundary).transform(a, source_scaling);
+        if let (Some(before), Some(after)) = (before, boundary.geometric_bounds()) {
+            let shift = Affine::translate(after.center() - before.center());
+            for c in shapes {
+                Arc::make_mut(c).transform(shift, source_scaling);
+            }
+        }
+        true
     }
     /// A Repeater of `shapes` filling `boundary`, with [`RepeaterGrid::for_source`]'s options.
     pub fn repeater(shapes: Vec<Arc<Node>>, boundary: Arc<Node>) -> Self {
@@ -5246,6 +5302,141 @@ mod tests {
             g.clipped = clipped;
         }
         r
+    }
+
+    /// The width of the widest copy a Repeater draws, and how many copies it draws.
+    fn copy_width_and_count(repeat: &RepeatSpec) -> (f64, usize) {
+        let copies = repeat.expand(None);
+        let width = copies.iter().filter_map(Node::geometric_bounds).map(|b| b.width()).fold(0.0, f64::max);
+        (width, copies.len())
+    }
+
+    #[test]
+    fn resizing_a_grid_repeater_with_repeater_extent_changes_the_copy_count() {
+        let extent = crate::node::Scaling { repeater_extent: true, ..Default::default() };
+        let (width, count) = copy_width_and_count(&repeater(false));
+        assert!(count > 1 && width > 0.0);
+
+        // Twice as wide: about twice as many copies, each the size it was.
+        let mut wider = repeater(false);
+        wider.transform(Affine::translate((5.0, 7.0)) * Affine::scale_non_uniform(2.0, 1.0), extent);
+        let (wider_width, wider_count) = copy_width_and_count(&wider);
+        assert!((wider_width - width).abs() < 1e-9, "{wider_width} vs {width}");
+        assert!(wider_count > count + count / 2, "{wider_count} copies from {count}");
+        let RepeatKind::Repeater(grid) = &wider.kind else { panic!("a Repeater") };
+        let RepeatKind::Repeater(before) = &repeater(false).kind else { panic!("a Repeater") };
+        assert_eq!((grid.extent_w, grid.space_x, grid.extent_h), (before.extent_w, before.space_x, before.extent_h));
+        let boundary = wider.boundary().and_then(|b| b.geometric_bounds()).unwrap();
+        assert!((boundary.width() - 200.0).abs() < 1e-9 && (boundary.x0 - 5.0).abs() < 1e-9, "{boundary:?}");
+        // The repeated shape moves with the boundary's center and keeps its size.
+        let shape = crate::live::nodes_bounds(wider.repeated()).unwrap();
+        assert!((shape.width() - 10.0).abs() < 1e-9 && (shape.center().x - 60.0).abs() < 1e-9, "{shape:?}");
+
+        // Off-axis terms left by rounding (a box turned a quarter turn) count as none.
+        let mut rounded = repeater(false);
+        rounded.transform(Affine::new([2.0, 1e-16, -1e-16, 1.0, 5.0, 7.0]), extent);
+        assert_eq!(copy_width_and_count(&rounded), (wider_width, wider_count));
+
+        let t = 30_f64.to_radians();
+        let turned = Affine::rotate(t) * Affine::scale_non_uniform(2.0, 1.0) * Affine::rotate(-t);
+        let mut kept = repeater(false);
+        let mut scaled = kept.clone();
+        kept.transform(turned, extent);
+        scaled.transform(turned, crate::node::Scaling::default());
+        let (kept_width, kept_count) = copy_width_and_count(&kept);
+        let (scaled_width, _) = copy_width_and_count(&scaled);
+        assert!((kept_width - width).abs() < 1e-9 && kept_count > count, "{kept_count} copies of {kept_width}");
+        assert!(scaled_width > kept_width, "{scaled_width} vs {kept_width}");
+
+        // Smaller: fewer copies, still the same size.
+        let mut smaller = repeater(false);
+        smaller.transform(Affine::scale(0.5), extent);
+        let (smaller_width, smaller_count) = copy_width_and_count(&smaller);
+        assert!((smaller_width - width).abs() < 1e-9 && smaller_count < count, "{smaller_count} copies of {smaller_width}");
+
+        // Without it, the copies stretch and their count stays.
+        let mut stretched = repeater(false);
+        stretched.transform(Affine::scale_non_uniform(2.0, 1.0), crate::node::Scaling::default());
+        let (stretched_width, stretched_count) = copy_width_and_count(&stretched);
+        assert!((stretched_width - 2.0 * width).abs() < 1e-9 && stretched_count == count, "{stretched_count} copies of {stretched_width}");
+
+        // A turn, a skew, a reflection or another geometry transforms the whole Repeater as before.
+        for (a, geometry) in [
+            (Affine::rotate(0.5), RepeaterGeometry::Grid),
+            (Affine::skew(0.5, 0.0), RepeaterGeometry::Grid),
+            (Affine::new([0.001, 0.001, 0.0, 1_000_000.0, 0.0, 0.0]), RepeaterGeometry::Grid),
+            (Affine::scale_non_uniform(-2.0, 1.0), RepeaterGeometry::Grid),
+            (Affine::scale_non_uniform(2.0, 1.0), RepeaterGeometry::Random),
+        ] {
+            let mut plain = repeater(false);
+            let mut kept = repeater(false);
+            for r in [&mut plain, &mut kept] {
+                let RepeatKind::Repeater(grid) = &mut r.kind else { panic!("a Repeater") };
+                grid.geometry = geometry;
+            }
+            plain.transform(a, crate::node::Scaling::default());
+            kept.transform(a, extent);
+            assert_eq!(kept, plain, "{a:?} {geometry:?}");
+        }
+
+        // So does a stretch of a Template Repeater.
+        let area = crate::repeater_template::TemplateArea { name: "a".into(), bounds: Rect::new(0.0, 0.0, 10.0, 10.0) };
+        let mut plain = repeater(false);
+        let RepeatKind::Repeater(grid) = &mut plain.kind else { panic!("a Repeater") };
+        grid.template = crate::repeater_template::RepeaterTemplate::new(vec![area]).map(Box::new);
+        assert!(grid.template.is_some());
+        let mut kept = plain.clone();
+        plain.transform(Affine::scale_non_uniform(2.0, 1.0), crate::node::Scaling::default());
+        kept.transform(Affine::scale_non_uniform(2.0, 1.0), extent);
+        assert_eq!(kept, plain, "a Template Repeater");
+    }
+
+    /// A graph scales the Repeaters in its art and in the unlinked masks of its design copies whole,
+    /// as it draws both again together. The same group outside a graph resizes its Repeater's boundary.
+    #[test]
+    fn transforming_a_graph_scales_the_repeaters_in_its_art_and_masks_whole() {
+        let grid = |id| Node::new(NodeId(id), NodeKind::Repeat(repeater(false)));
+        let mut copy = (*sq(0.0, 0.0, 10.0)).clone();
+        copy.extras_mut().graph_design_art = true;
+        let mut mask = crate::node::OpacityMask::new(grid(3), true);
+        mask.linked = false;
+        copy.extras_mut().mask = Some(Box::new(mask));
+        let group = Node::new(NodeId(4), NodeKind::Group { children: vec![Arc::new(grid(5)), Arc::new(copy)], clip: false });
+        let scaled = |n: &Node, repeater_extent| {
+            let mut n = n.clone();
+            n.transform(Affine::scale_non_uniform(2.0, 1.0), crate::node::Scaling { repeater_extent, ..Default::default() });
+            n
+        };
+        let mut graph = group.clone();
+        graph.extras_mut().graph = Some(Box::default());
+        assert_eq!(scaled(&graph, true), scaled(&graph, false));
+        assert_ne!(scaled(&group, true), scaled(&group, false));
+    }
+
+    #[test]
+    fn transforming_a_random_repeater_scales_its_nested_grid_whole() {
+        let mut outer = repeater(false);
+        let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Random;
+        outer.source[0] = Arc::new(Node::new(NodeId(3), NodeKind::Repeat(repeater(false))));
+        let mut scaled = outer.clone();
+        let a = Affine::scale_non_uniform(2.0, 1.0);
+        scaled.transform(a, crate::node::Scaling::default());
+        outer.transform(a, crate::node::Scaling { repeater_extent: true, ..Default::default() });
+        assert_eq!(outer, scaled);
+    }
+
+    #[test]
+    fn resizing_a_grid_repeater_boundary_keeps_the_repeaters_stroke_weight() {
+        let mut kept = Node::new(NodeId(3), NodeKind::Repeat(repeater(false)));
+        kept.appearance = Appearance::default_art().into();
+        let weight = kept.appearance.stroke_width();
+        let mut scaled = kept.clone();
+        let a = Affine::scale(2.0);
+        let scaling = crate::node::Scaling { strokes: true, ..Default::default() };
+        kept.transform(a, crate::node::Scaling { repeater_extent: true, ..scaling });
+        scaled.transform(a, scaling);
+        assert_eq!((kept.appearance.stroke_width(), scaled.appearance.stroke_width()), (weight, 2.0 * weight));
     }
 
     #[test]

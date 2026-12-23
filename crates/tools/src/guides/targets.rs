@@ -1197,13 +1197,19 @@ impl Targets {
         walk_but_topmost_first(&doc.layers, None, &art.skipping(exclude), &mut |visited| {
             let n = visited.node;
             let (budget, segment_budget, corner_budget) = if n.is_guide() { &mut guide_budgets } else { &mut art_budgets };
-            if *budget == 0 || n.is_container() || !n.visible || above.contains(&n.id) {
+            let boxes = gather != Gather::AngleEdges && *corner_budget != 0;
+            // Behind the last anchors gathered, only the corners and sides of turned boxes are left.
+            let anchors_left = *budget != 0;
+            let nothing_left = !anchors_left && (!boxes || matches!(n.kind, NodeKind::Path { .. }));
+            if nothing_left || n.is_container() || !n.visible || above.contains(&n.id) {
                 return;
             }
             let Some(b) = leaf_bounds(n, &symbols).filter(|b| art.keeps(*b)) else { return };
-            let boxes = gather != Gather::AngleEdges && *corner_budget != 0;
             let all_corners = boxes.then(|| box_corners(n, &symbols)).flatten();
             let corners = all_corners.filter(|c| turned(*c));
+            if !anchors_left && corners.is_none() {
+                return;
+            }
             if let Some(v) = visible {
                 let reach = with_corners(b, corners);
                 if reach.intersect(v).area() <= 0.0 && !v.contains(reach.center()) {
@@ -1262,7 +1268,9 @@ impl Targets {
             {
                 t.upright_corners.extend(corners);
             }
-            t.push_rect(b, Kind::Edge);
+            if anchors_left {
+                t.push_rect(b, Kind::Edge);
+            }
             if n.is_guide() {
                 let [points, xs, ys, segments, sides] = before;
                 from_guides.push([points..t.points.len(), xs..t.xs.len(), ys..t.ys.len(), segments..t.segments.len(), sides..t.sides.len()]);
