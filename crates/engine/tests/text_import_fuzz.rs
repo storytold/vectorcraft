@@ -82,6 +82,9 @@ proptest! {
         let page = craft_geom::Rect::new(0.0, 0.0, 20.0, 10.0);
         let wmf = vectorcraft_metafile::export(&vectorcraft_doc::Document::new(20.0, 10.0), page, vectorcraft_metafile::Kind::Wmf).unwrap().bytes;
         let bmp = bmp();
+        let mut wmz = flate2::write::GzEncoder::new(vec![], flate2::Compression::fast());
+        std::io::Write::write_all(&mut wmz, &wmf).unwrap();
+        let wmz = wmz.finish().unwrap();
         let files = [
             ("word/document.xml", document.as_bytes()),
             ("word/_rels/document.xml.rels", DOCX_PICTURE_RELS.as_bytes()),
@@ -89,6 +92,7 @@ proptest! {
             ("word/numbering.xml", numbering.as_bytes()),
             ("word/media/image1.bmp", bmp.as_slice()),
             ("word/media/image2.wmf", wmf.as_slice()),
+            ("word/media/image4.wmz", wmz.as_slice()),
         ];
         let mut data = vectorcraft_engine::cmd::fileio::zip::store(&files).unwrap();
         // A changed byte anywhere: in a header, a size, the directory, the XML or a picture.
@@ -509,8 +513,9 @@ fn arb_docx_para() -> impl Strategy<Value = String> {
 /// The namespaces of the pictures [`arb_docx_picture`] makes.
 const DOCX_PICTURE_NS: &str = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml""#;
 
-/// The relationships those pictures name: an image, a metafile and a file outside the package.
-const DOCX_PICTURE_RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="image" Target="media/image1.bmp"/><Relationship Id="rId2" Type="image" Target="media/image2.wmf"/><Relationship Id="rId3" Type="image" Target="file:///logo.png" TargetMode="External"/></Relationships>"#;
+/// The relationships those pictures name: an image, a metafile, a file outside the package and a
+/// compressed metafile.
+const DOCX_PICTURE_RELS: &str = r#"<Relationships><Relationship Id="rId1" Type="image" Target="media/image1.bmp"/><Relationship Id="rId2" Type="image" Target="media/image2.wmf"/><Relationship Id="rId3" Type="image" Target="file:///logo.png" TargetMode="External"/><Relationship Id="rId4" Type="image" Target="media/image4.wmz"/></Relationships>"#;
 
 /// A BMP image of 4 by 2 pixels.
 fn bmp() -> Vec<u8> {
@@ -522,10 +527,11 @@ fn bmp() -> Vec<u8> {
     out
 }
 
-/// A picture of the package's image parts or of another relationship: a drawing, a VML shape or
-/// both as alternate content, its size, crop, turn and flip in or out of range.
+/// A picture of the package's image parts or of another relationship: a drawing, a VML shape (a
+/// picture's or an embedded object's) or both as alternate content, its size, crop, turn and flip
+/// in or out of range.
 fn arb_docx_picture() -> impl Strategy<Value = String> {
-    let id = prop::sample::select(vec!["rId1", "rId2", "rId3", "none", ""]);
+    let id = prop::sample::select(vec!["rId1", "rId2", "rId3", "rId4", "none", ""]);
     let length = || prop::sample::select(vec!["127000", "0", "-5", "9999999999999", "2in", "1e999", "x"]);
     let part = || prop::sample::select(vec!["0", "25000", "50%", "100000", "-900000", "99999999999", "x"]);
     let turn = prop::sample::select(vec!["0", "5400000", "123456", "-99999999999999", "1e999"]);
@@ -541,9 +547,10 @@ fn arb_docx_picture() -> impl Strategy<Value = String> {
     );
     let side = || prop::sample::select(vec!["72pt", "1in", "96", "-3px", "1e999", "auto"]);
     let crop = prop::sample::select(vec!["0", "16384f", ".5", "120%", "-1e300", "x"]);
-    let vml = (id, side(), side(), crop, side()).prop_map(|(id, w, h, crop, turn)| {
+    let holder = prop::sample::select(vec!["pict", "object"]);
+    let vml = (id, side(), side(), crop, side(), holder).prop_map(|(id, w, h, crop, turn, holder)| {
         format!(
-            "<w:pict><v:shape style=\"width:{w};height:{h};rotation:{turn};flip:x y\"><v:imagedata r:id=\"{id}\" cropleft=\"{crop}\"/></v:shape></w:pict>"
+            "<w:{holder}><v:shape style=\"width:{w};height:{h};rotation:{turn};flip:x y\"><v:imagedata r:id=\"{id}\" cropleft=\"{crop}\"/></v:shape></w:{holder}>"
         )
     });
     prop_oneof![

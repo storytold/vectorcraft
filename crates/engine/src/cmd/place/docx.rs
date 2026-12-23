@@ -33,17 +33,17 @@
 //!   a space after it, since a row is one paragraph. The marker goes before the paragraph's first
 //!   character, so a paragraph without text has none outside a table, but is counted.
 //! - Pictures ([`pictures`]): each one, inline or anchored, is an inline graphic where it is in the
-//!   text, or where its anchor is.
+//!   text, or where its anchor is. An embedded object is its preview picture.
 //!
 //! Hidden text (`w:vanish`), deleted text, table rows and cells, field instructions, shapes, text
-//! boxes, charts, objects, symbol characters (`w:sym`), note and comment references, headers,
-//! footers, notes and comments are left out. A package with more than [`MAX_FILES`] files, an XML
-//! part that unpacks to more than [`MAX_PART`] bytes or nests elements more than [`MAX_NESTING`]
-//! deep, and a document with more than [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one
-//! formatting or [`text::MAX_TEXT`] bytes of text (list markers placed as text included) are
-//! refused; a document whose numbering part can't be read is placed without its lists, with a
-//! warning. Tables, content controls and other containers nested more than [`MAX_DEPTH`] deep are
-//! skipped, and so are fields nested deeper.
+//! boxes, charts, objects without a preview picture, symbol characters (`w:sym`), note and comment
+//! references, headers, footers, notes and comments are left out. A package with more than
+//! [`MAX_FILES`] files, an XML part that unpacks to more than [`MAX_PART`] bytes or nests elements
+//! more than [`MAX_NESTING`] deep, and a document with more than [`MAX_PARAGRAPHS`] paragraphs,
+//! [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of text (list markers placed as
+//! text included) are refused; a document whose numbering part can't be read is placed without its
+//! lists, with a warning. Tables, content controls and other containers nested more than
+//! [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
@@ -934,7 +934,7 @@ impl Reader<'_> {
                     _ => {}
                 },
                 // A hidden picture's file isn't read.
-                Some("drawing" | "pict") | None if !self.skipped(&chars) => {
+                Some("drawing" | "pict" | "object") | None if !self.skipped(&chars) => {
                     if let Some(picture) = self.pictures.read(c) {
                         self.put(INLINE_CHAR, Chars { picture: Some(picture), ..chars });
                     }

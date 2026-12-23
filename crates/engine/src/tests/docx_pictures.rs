@@ -360,18 +360,18 @@ fn a_linked_picture_is_left_out() {
 #[test]
 fn pictures_that_cant_be_read_are_left_out() {
     let mut s = session();
-    let ids = ["rIdNone", "rIdGone", "rIdUp", "rIdBad", "rIdZip"];
+    let ids = ["rIdNone", "rIdGone", "rIdUp", "rIdBad", "rIdPdf"];
     let runs: String = ids.iter().map(|id| run(&inline(id, (40, 40)))).collect();
     let rels = [
         ("rIdGone", "media/gone.png"),
         ("rIdUp", "../../../logo.png"),
         ("rIdBad", "media/bad.png"),
-        ("rIdZip", "media/image1.emz"),
+        ("rIdPdf", "media/image1.pdf"),
         ("rId1", "ok.png"),
     ];
     let red = png(20, 10, RED);
     let media: [(&str, &[u8]); 3] =
-        [("word/media/bad.png", b"\x89PNG\r\n\x1a\nnot a header"), ("word/media/image1.emz", b"\x1f\x8b\x08packed"), ("word/ok.png", &red)];
+        [("word/media/bad.png", b"\x89PNG\r\n\x1a\nnot a header"), ("word/media/image1.pdf", b"%PDF-1.4"), ("word/ok.png", &red)];
     let body = paragraph(&[words("Text"), runs, run(&inline("rId1", (40, 20)))].concat());
     let (t, warnings) = place(&mut s, &package(&main_part(&body), &rels, &media));
     assert_eq!(t.plain_text(), format!("Text{ART}"), "the picture that can be read is placed");
@@ -585,6 +585,177 @@ fn a_metafile_is_vector_art() {
     art.walk(&mut |n| paths += usize::from(matches!(&n.kind, NodeKind::Path { clipping: false, .. })));
     assert!(paths > 0, "the rectangle is a path");
     assert_eq!(images(&art).len(), 0);
+}
+
+/// `bytes` as gzip data.
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    out.write_all(bytes).unwrap();
+    out.finish().unwrap()
+}
+
+/// A metafile of `kind`: a rectangle, 60 by 40 points.
+fn metafile(kind: vectorcraft_metafile::Kind) -> Vec<u8> {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 60, "height": 40})).unwrap();
+    vectorcraft_metafile::export(&s.doc().unwrap().doc, Rect::new(0.0, 0.0, 60.0, 40.0), kind).unwrap().bytes
+}
+
+/// The paths in the art of the symbol `name`.
+fn paths(s: &Session, name: &str) -> usize {
+    let mut paths = 0;
+    symbol(s, name).walk(&mut |n| paths += usize::from(matches!(&n.kind, NodeKind::Path { clipping: false, .. })));
+    paths
+}
+
+/// A compressed EMF or WMF picture is the same vector art as the file in it, whatever its part is
+/// named.
+#[test]
+fn a_compressed_metafile_is_vector_art() {
+    use vectorcraft_metafile::Kind;
+    let (emf, wmf) = (metafile(Kind::Emf), metafile(Kind::Wmf));
+    let (emz, wmz) = (gzip(&emf), gzip(&wmf));
+    let mut s = session();
+    let rels = [("rId1", "media/image1.emf"), ("rId2", "media/image2.emz"), ("rId3", "media/image3.wmf"), ("rId4", "media/image4.png")];
+    let media: [(&str, &[u8]); 4] =
+        [("word/media/image1.emf", &emf), ("word/media/image2.emz", &emz), ("word/media/image3.wmf", &wmf), ("word/media/image4.png", &wmz)];
+    let body = paragraph(&rels.map(|(id, _)| run(&inline(id, (120, 80)))).concat());
+    let (t, warnings) = place(&mut s, &package(&main_part(&body), &rels, &media));
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(shown(&t), ["Picture", "Picture 2", "Picture 3", "Picture 4"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 4);
+    for (bounds, _) in art {
+        assert_size(bounds, (120.0, 80.0));
+    }
+    let [emf, emz, wmf, wmz] = ["Picture", "Picture 2", "Picture 3", "Picture 4"].map(|name| paths(&s, name));
+    assert!(emf > 0 && wmf > 0, "the rectangle is a path");
+    assert_eq!((emz, wmz), (emf, wmf));
+}
+
+/// Gzip data that holds anything but an EMF or WMF file is left out with a warning: SVG, which can
+/// show files outside the document, an image, and a metafile compressed twice.
+#[test]
+fn only_a_metafile_is_read_from_gzip_data() {
+    let mut s = session();
+    let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="red"/></svg>"#;
+    let twice = gzip(&metafile(vectorcraft_metafile::Kind::Emf));
+    let red = png(20, 10, RED);
+    let [svg, twice, image] = [&svg[..], &twice, &red].map(gzip);
+    let rels = [("rId1", "media/image1.emz"), ("rId2", "media/image2.emz"), ("rId3", "media/image3.wmz"), ("rId4", "media/image4.wmz")];
+    let media: [(&str, &[u8]); 4] = [
+        ("word/media/image1.emz", &svg),
+        ("word/media/image2.emz", &twice),
+        ("word/media/image3.wmz", &image),
+        ("word/media/image4.wmz", b"\x1f\x8b\x08cut"),
+    ];
+    let runs = rels.map(|(id, _)| run(&inline(id, (40, 20)))).concat();
+    let (t, warnings) = place(&mut s, &package(&main_part(&paragraph(&[words("Text"), runs].concat())), &rels, &media));
+    assert_eq!(t.plain_text(), "Text");
+    assert_eq!(
+        warnings,
+        [
+            "3 pictures in the Word document were left out: in a format that isn't placed from a Word document",
+            "1 picture in the Word document was left out: missing from the document or damaged",
+        ]
+    );
+    assert_eq!(picture_symbols(&s), 0);
+}
+
+/// An embedded or linked object (`w:object`) is its preview picture, a VML shape or a drawing, at
+/// the size the document gives it. Placing the document is one undo step.
+#[test]
+fn an_embedded_object_is_its_preview_picture() {
+    let mut s = session();
+    let shape = r#"<v:shapetype id="t"><v:path/></v:shapetype><v:shape style="width:90pt;height:60pt"><v:imagedata r:id="rId1"/></v:shape>"#;
+    let object = |inside: &str, link: &str| {
+        run(&format!(
+            r#"<w:object w:dxaOrig="1800" w:dyaOrig="1200">{inside}<o:OLEObject xmlns:o="urn:schemas-microsoft-com:office:office" {link}/></w:object>"#
+        ))
+    };
+    let body = paragraph(
+        &[
+            words("Sum "),
+            object(shape, r#"Type="Embed" r:id="rId2""#),
+            object(shape, r#"Type="Link" r:id="rId3""#),
+            object(&inline("rId1", (30, 20)), r#"Type="Embed" r:id="rId2""#),
+            words(" end"),
+        ]
+        .concat(),
+    );
+    let wmz = gzip(&metafile(vectorcraft_metafile::Kind::Wmf));
+    let rels = [("rId1", "media/image1.wmz"), ("rId2", "embeddings/oleObject1.bin"), ("rId3", "file:///C:/books/sums.xlsx")];
+    // The embedded object is itself an image, which would be placed if it were opened.
+    let media: [(&str, &[u8]); 2] = [("word/media/image1.wmz", &wmz), ("word/embeddings/oleObject1.bin", &png(20, 10, RED))];
+    let (t, warnings) = place(&mut s, &package(&main_part(&body), &rels, &media));
+    assert_eq!(t.plain_text(), format!("Sum {ART}{ART}{ART} end"));
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(shown(&t), ["Picture", "Picture", "Picture 2"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 3);
+    for ((bounds, _), size) in art.iter().zip([(90.0, 60.0), (90.0, 60.0), (30.0, 20.0)]) {
+        assert_size(*bounds, size);
+    }
+    assert!(paths(&s, "Picture") > 0, "the preview is vector art");
+    assert_eq!(s.doc().unwrap().doc.images.len(), 0, "the object itself isn't read");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(picture_symbols(&s), 0);
+}
+
+/// An object with its preview picture in several forms shows the first that can be read, once.
+#[test]
+fn an_object_shows_the_first_form_that_can_be_read() {
+    let mut s = session();
+    let shape = |id: &str| format!(r#"<v:shape style="width:30pt;height:15pt"><v:imagedata r:id="{id}"/></v:shape>"#);
+    let drawing = inline("rId1", (60, 30));
+    let alternate = |choice: &str, fallback: &str| {
+        format!("<mc:AlternateContent><mc:Choice>{choice}</mc:Choice><mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent>")
+    };
+    let object = |inside: &str| run(&format!("<w:object>{inside}</w:object>"));
+    let unread = shape("rIdNone");
+    let body = [
+        object(&format!("{}{drawing}", shape("rId1"))),
+        object(&format!("{unread}{drawing}")),
+        object(&alternate(&inline("rIdNone", (60, 30)), &shape("rId1"))),
+        run(&alternate(&format!("<w:object>{unread}</w:object>"), &format!("<w:object>{drawing}</w:object>"))),
+    ]
+    .concat();
+    let (t, warnings) = place(&mut s, &with_picture(&paragraph(&body)));
+    assert_eq!(warnings, Vec::<String>::new());
+    assert_eq!(shown(&t), ["Picture", "Picture 2", "Picture", "Picture 2"]);
+    let art = drawn(&t);
+    assert_eq!(art.len(), 4);
+    for ((bounds, _), size) in art.iter().zip([(30.0, 15.0), (60.0, 30.0), (30.0, 15.0), (60.0, 30.0)]) {
+        assert_size(*bounds, size);
+    }
+}
+
+/// An object whose preview picture can't be read is left out with a warning, a hidden one and one
+/// without a preview picture without one.
+#[test]
+fn an_object_without_a_picture_to_place_is_left_out() {
+    let mut s = session();
+    let object = |inside: &str| format!("<w:object>{inside}</w:object>");
+    let shape = |data: &str| object(&format!(r#"<v:shape style="width:30pt;height:15pt">{data}</v:shape>"#));
+    let hidden = format!("<w:rPr><w:vanish/></w:rPr>{}", shape(r#"<v:imagedata r:id="rId1"/>"#));
+    let missing = shape(r#"<v:imagedata r:id="rIdNone"/>"#);
+    let linked = shape(r#"<v:imagedata r:id="rId2"/>"#);
+    let grouped = object(r#"<v:group><v:shape><v:imagedata r:id="rId1"/></v:shape></v:group>"#);
+    let runs = [&hidden, &shape(""), &object(""), &missing, &linked, &grouped].map(|r| run(r)).concat();
+    let rels = [("rId1", "media/image1.png"), ("rId2", "https://example.com/preview.wmz")];
+    let red = png(20, 10, RED);
+    let docx = package(&main_part(&paragraph(&[words("Text"), runs].concat())), &rels, &[("word/media/image1.png", &red)]);
+    let (t, warnings) = place(&mut s, &docx);
+    assert_eq!(t.plain_text(), "Text");
+    assert_eq!(
+        warnings,
+        [
+            "1 picture in the Word document was left out: linked to a file outside the document",
+            "1 picture in the Word document was left out: missing from the document or damaged",
+            "1 picture in the Word document was left out: inside a shape, a group or a drawing canvas",
+        ]
+    );
 }
 
 /// File › Open of a document that is only a picture opens it as File › Place sets it.

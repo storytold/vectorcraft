@@ -17423,6 +17423,15 @@ the limits: 1,000 pictures, 64 MB in a picture's file, and for all of them toget
 the objects of vector art) 2 GB on the desktop and 512 MB on the web. A photo's camera orientation is not applied: the
 size, crop and turn in the document are those of its pixels as they are stored.
 
+A compressed metafile (`.emz`, `.wmz`) in a Word document places as the EMF or WMF file in it. What it unpacks to counts
+towards the total and can be 64 MB at most. The decoded pixels of a damaged picture, and what a compressed file that is
+left out unpacked to, are given back for the pictures after it, until that comes to as much as the total; the size of
+the files themselves still counts. Once a compressed file unpacks past what is left of the total, no compressed file
+after it is read. Compressed data that holds
+anything else, a second compressed layer included, is left out as another format, and data that holds two files is left
+out as damaged. An embedded or linked object (`w:object`) places as its preview picture; the object itself is never
+read, and one without a preview picture is left out.
+
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default
 font, the paragraph style and the character style (and the styles each is based on) and direct formatting. Its main
