@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, RepeatKind, RepeatSpec, Symbol, TextKind};
+use vectorcraft_doc::{
+    Appearance, CharStyle, Document, LineJoin, Node, NodeId, NodeKind, PerspectiveAttachment, RepeatKind, RepeatSpec, Symbol, TextKind,
+};
 use vectorcraft_text::test_fonts::wedge_type;
 
 use crate::*;
@@ -79,6 +81,49 @@ fn the_reach_of_type_holds_its_miter_spikes_in_every_object() {
             assert!(mitered || reach == 0.0, "{what}: {reach}");
         }
         assert_eq!(type_reach_within(&symbols, &clip_group(vec![square(), text.clone()])), 0.0, "clipped type stays in the clip");
+    }
+}
+
+/// A clip group in a symbol or a repeat counts only the type it clips by, as one on its own does.
+#[test]
+fn a_clip_group_in_other_art_counts_only_the_type_it_clips_by() {
+    let text = wedge(Point::new(40.0, 100.0), true);
+    for (by_type, members) in [(true, vec![text.clone(), square()]), (false, vec![square(), text.clone()])] {
+        let mut d = Document::new(200.0, 200.0);
+        let group = Arc::new(clip_group(members));
+        d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: group.clone() });
+        let instance = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        let repeat = Node::new(NodeId(6), NodeKind::Repeat(RepeatSpec::grid(vec![group], 10.0, 10.0)));
+        for (what, n) in [("symbol", &instance), ("repeat", &repeat)] {
+            let reach = type_reach_within(&d.symbol_boxes(), n);
+            assert_eq!(reach > 0.0, by_type, "{what}: {reach}");
+        }
+    }
+}
+
+/// The perspective of a symbol instance enlarges what hangs past a type area in it, so the room for
+/// it grows too. One that makes the art smaller leaves the room, as strokes keep their weight.
+#[test]
+fn the_reach_of_type_in_a_symbol_follows_the_perspective_of_its_instance() {
+    let mut text = (*wedge(Point::new(40.0, 100.0), false)).clone();
+    let NodeKind::Text(t) = &mut text.kind else { panic!("expected type") };
+    // The area ends 40 pt short of the glyph's tip.
+    let glyphs = t.cached_bounds.unwrap();
+    t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(glyphs.x0, glyphs.y0, glyphs.x1 - 40.0, glyphs.y1)) };
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Wedge".into(), art: Arc::new(text) });
+    let mut n = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Wedge".into(), xf: Affine::IDENTITY });
+    let symbols = d.symbol_boxes();
+    let flat = type_reach_within(&symbols, &n);
+    assert!((39.0..41.0).contains(&flat), "{flat}");
+    for (scale, least) in [(3.0, 2.8 * flat), (0.25, flat)] {
+        let mut attachment = PerspectiveAttachment::new("left", 0.0);
+        // Less toward the right.
+        attachment.projection = Some([scale, 0.0, 0.0, 0.0, scale, 0.0, 0.0001, 0.0, 1.0]);
+        n.extras_mut().perspective = Some(Box::new(attachment));
+        assert!(n.projection().is_some());
+        let reach = type_reach_within(&symbols, &n);
+        assert!(reach >= least, "{scale} times: {reach}, not {least}");
     }
 }
 
