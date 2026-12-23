@@ -1530,9 +1530,9 @@ fn a_guide_unlocked_during_a_drag_moves_and_lands_again() {
     let mut s = new_doc();
     s.execute("path.create", &json!({"anchors": [{"x": 371, "y": 259}, {"x": 600, "y": 259}], "closed": false})).unwrap();
     let m = square(&mut s, 100.0, 100.0);
-    s.execute("path.create", &json!({"anchors": [{"x": 130, "y": 130}, {"x": 142, "y": 140}], "closed": false})).unwrap();
+    let made = s.execute("path.create", &json!({"anchors": [{"x": 130, "y": 130}, {"x": 142, "y": 140}], "closed": false})).unwrap();
+    let guide = NodeId(made["id"].as_u64().unwrap());
     s.execute("view.guides.make", &json!({})).unwrap();
-    let guide = s.doc().unwrap().selection.objects[0];
     s.execute("select.set", &json!({"ids": [m.0, guide.0]})).unwrap();
     let v = ViewInfo::default();
     s.select_tool("selection", v).unwrap();
