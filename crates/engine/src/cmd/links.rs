@@ -895,6 +895,8 @@ pub(crate) fn full_linked_images<'a>(d: &'a Document, sources: &Document, base: 
 #[derive(Clone, Copy)]
 pub(super) enum OutputArt<'a> {
     All,
+    /// [`Self::All`], with the template sublayers that drawing leaves out of a placed file's art.
+    Editable,
     AllWithReadableLinks(&'a SvgLinkChecks),
     Visible,
     /// All the art but the placed documents whose keys are not given.
@@ -903,12 +905,12 @@ pub(super) enum OutputArt<'a> {
 
 impl OutputArt<'_> {
     pub(super) fn includes_all(self) -> bool {
-        matches!(self, Self::All | Self::AllWithReadableLinks(_))
+        matches!(self, Self::All | Self::Editable | Self::AllWithReadableLinks(_))
     }
 
     pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool) -> bool {
         match self {
-            Self::All | Self::AllWithReadableLinks(_) => true,
+            Self::All | Self::Editable | Self::AllWithReadableLinks(_) => true,
             Self::Visible => mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template(),
             Self::Placed(keys) => !matches!(&n.kind, NodeKind::PlacedDocument(p) if !keys.contains(&p.key)),
         }

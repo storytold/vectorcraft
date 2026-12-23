@@ -727,8 +727,9 @@ impl Parts<'_> {
         self.base.layers = vec![Arc::new(layer)];
         let (region, s) = (self.region, self.scale);
         let bounds = bounds.or_else(|| {
-            // A layer hidden in the document is read here for the first time.
-            let b = super::read_output_bounds(&self.base)?;
+            // `base` is drawn as it is held. A layer hidden in the document is read here for the
+            // first time.
+            let b = super::read_output_bounds_as_held(&self.base)?;
             // A pixel's margin for anti-aliasing.
             Some(Rect::new(
                 ((b.x0 - region.x0) * s).floor() - 1.0,
