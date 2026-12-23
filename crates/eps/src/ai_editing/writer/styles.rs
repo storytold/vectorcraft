@@ -113,20 +113,54 @@ fn bakes_members(n: &Node) -> bool {
     vectorcraft_effects::needs_bake(&own)
 }
 
-/// Is the front shown path or compound path of a group's `members`, whose paint Pathfinder › Add gives
-/// its result, written as a group ([`super::splits`])? The effect would then take the paint of that
-/// group's front path alone, without the group's transparency. The members behind it give only their
-/// outlines, which stay the same.
-fn front_splits(members: &[Arc<Node>]) -> bool {
-    fn front(members: &[Arc<Node>]) -> Option<&Node> {
-        members.iter().rev().filter(|m| m.visible).find_map(|m| match &m.kind {
-            NodeKind::Group { children, .. } => front(children),
-            NodeKind::Path { path, .. } => has_points(path).then_some(&**m),
-            NodeKind::Compound { .. } => has_points(&compound_path(m)).then_some(&**m),
-            _ => None,
-        })
+/// Would the first shown Pathfinder effect of group `n` take other paint from the group's `members` as
+/// they are written than it takes from them here ([`vectorcraft_effects::pathfinder_children`]), or not
+/// draw, as they have more paths than it takes in ([`vectorcraft_effects::pathfinder_within_budget`])? A path
+/// or compound path written as a group ([`super::splits`]) gives the paint of each path in that group,
+/// without the group's transparency, and one without points isn't written. Subtract gives its result
+/// the paint of the back member, and Add, Intersect, Exclude and Minus Back that of the front member:
+/// of the front path in it when it is a group. The other members give only their outlines, which stay
+/// the same. Every other effect takes the paint of each path. A later effect takes what the first
+/// one leaves.
+fn pathfinder_changes(n: &Node, members: &[Arc<Node>]) -> bool {
+    /// The shown paths and compound paths in `m`, bottom first.
+    fn leaves<'a>(m: &'a Node, out: &mut Vec<&'a Node>) {
+        match &m.kind {
+            _ if !m.visible => {}
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push(m),
+            NodeKind::Group { children, .. } => children.iter().for_each(|c| leaves(c, out)),
+            _ => {}
+        }
     }
-    front(members).is_some_and(super::splits)
+    fn written(m: &Node) -> bool {
+        match &m.kind {
+            NodeKind::Path { path, .. } => has_points(path),
+            _ => has_points(&compound_path(m)),
+        }
+    }
+    /// The front path of `m`, when `m` has a path with points.
+    fn source(m: &Arc<Node>) -> Option<&Node> {
+        let mut paths = vec![];
+        leaves(m, &mut paths);
+        if paths.iter().any(|p| written(p)) { paths.pop() } else { None }
+    }
+    let changes = |p: &Node| !written(p) || super::splits(p);
+    let Some(effect) = n.appearance.effects.iter().find(|e| e.visible && vectorcraft_effects::is_pathfinder(&e.id)) else { return false };
+    let mut paths = vec![];
+    members.iter().for_each(|m| leaves(m, &mut paths));
+    let split = paths.iter().any(|p| super::splits(p));
+    // A path written as a group has a path there for each of its fills and strokes that paint.
+    let written_as = |p: &Node| if super::splits(p) { super::visible_items(p).len() } else { 1 };
+    if split && !vectorcraft_effects::pathfinder_within_budget(paths.iter().flat_map(|p| std::iter::repeat_n(*p, written_as(p)))) {
+        return true;
+    }
+    match effect.id.as_str() {
+        "pathfinder.subtract" => members.iter().find_map(source).is_some_and(changes),
+        "pathfinder.add" | "pathfinder.intersect" | "pathfinder.exclude" | "pathfinder.minusBack" => {
+            members.iter().rev().find_map(source).is_some_and(changes)
+        }
+        _ => split,
+    }
 }
 
 /// Whether `n` may be written with an art style ([`styled_objects`]). `wrapping`: it has text wrap
@@ -862,11 +896,9 @@ impl Writer<'_> {
     pub(in crate::ai_editing) fn object_style(&mut self, n: &Node, orig: &Node) -> Option<String> {
         if let NodeKind::Group { children, .. } = &orig.kind
             && bakes_members(orig)
+            && (!children.iter().all(|c| self.member_keeps_outline(c)) || pathfinder_changes(orig, children))
         {
-            let merged = orig.appearance.effects.iter().any(|e| e.visible && e.id.starts_with("pathfinder."));
-            if !children.iter().all(|c| self.member_keeps_outline(c)) || (merged && front_splits(children)) {
-                return None;
-            }
+            return None;
         }
         let doc = self.doc;
         if let Some(id) = orig.extras().graphic_style

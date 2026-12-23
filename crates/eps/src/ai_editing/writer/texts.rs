@@ -349,8 +349,8 @@ fn plain(n: &Node) -> bool {
 /// as itself and read back with the same outline and options ([`wrap_source_held`]), in layers
 /// and groups written as they are ([`plain_containers`]). `styled`: the objects that may be written
 /// with an art style, and `has_style` whether one of them is, asked at most once for each. Empty
-/// when the shapes of the document's area type would hold more anchors than the reader copies into
-/// them ([`crate::import::MAX_WRAP_WORK`]).
+/// when the shapes of the document's area type, or those of the type found here as the reader counts
+/// them, would hold more anchors than the reader copies into them ([`crate::import::MAX_WRAP_WORK`]).
 pub(in crate::ai_editing) fn wraps_held(
     doc: &Document,
     styled: &HashMap<NodeId, Arc<Node>>,
@@ -365,6 +365,9 @@ pub(in crate::ai_editing) fn wraps_held(
         plain_containers(layer, true, &mut plain_in);
     }
     let mut checked: HashMap<NodeId, bool> = HashMap::new();
+    // What the reader counts for the type in `held` ([`vectorcraft_doc::text::wrap_work`]): a group
+    // counts one more for each subpath, also where the writer makes a path one ([`super::one_in_group`]).
+    let mut work = 0usize;
     vectorcraft_doc::text::wrap_sources(doc, |n, sources, shapes| {
         let NodeKind::Text(t) = &n.kind else { return };
         if t.wrap.is_empty() || shapes != t.wrap || !plain_in.contains(&n.id) {
@@ -373,8 +376,17 @@ pub(in crate::ai_editing) fn wraps_held(
         let ok = sources.iter().all(|s| *checked.entry(s.id).or_insert_with(|| plain_in.contains(&s.id) && wrap_source_held(s, styled, has_style)));
         if ok {
             held.insert(n.id);
+            for (s, shape) in sources.iter().zip(&shapes) {
+                let subpaths = &shape.path.subpaths;
+                let grouped = matches!(s.kind, NodeKind::Group { .. }) || super::one_in_group(s);
+                let anchors: usize = subpaths.iter().map(|sp| sp.anchors.len()).sum();
+                work = work.saturating_add(anchors + 1 + if grouped { subpaths.len() } else { 0 });
+            }
         }
     });
+    if work > crate::import::MAX_WRAP_WORK {
+        held.clear();
+    }
     held
 }
 

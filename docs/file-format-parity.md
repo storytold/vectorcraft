@@ -292,8 +292,10 @@ private editing data. VectorCraft:
   instance is written as its art when it changes the fill or stroke of a part written as several paths, anything of a
   part whose one shown fill or stroke has an opacity or a blending mode of its own, or anything in a clipping group whose
   clipping path's fills and strokes are paths of their own. A group with a Pathfinder effect is
-  written as its drawn look when its front shown path is written as several paths, or has an opacity or a blending mode
-  both of its own and on its one shown fill or stroke.
+  written as its drawn look when a path whose paint the effect uses is written as several paths, or has an opacity or a
+  blending mode both of its own and on its one shown fill or stroke. Subtract uses the paint of the back member, Add,
+  Intersect, Exclude and Minus Back that of the front member, and the other Pathfinder effects that of every member.
+  So is a group whose paths, counted as they are written, are more than a live Pathfinder effect takes in.
   The editing copy also holds the document's variables, data sets, the data set shown and the variables' lock as
   the variable library the reader reads, with the objects bound to visibility variables, the type bound to text
   variables and the linked images bound to image variables. Bindings to layers, to type written as outlines and to
