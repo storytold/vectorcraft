@@ -731,8 +731,9 @@ fn text_rows(ui: &mut Ui, o: &mut DimensionOptions, e: &mut Edited, full: bool) 
 }
 
 /// The kind of dimension the tool makes, as a row of segments; a change cancels previews and unfinished picks, which
-/// reselecting the tool does. The current kind reports nothing when clicked.
-fn mode_control(app: &mut VectorcraftApp, ui: &mut Ui) {
+/// reselecting the tool does. The current kind reports nothing when clicked. The floating strip, the Control bar and
+/// the Contextual Task Bar show it.
+pub(crate) fn mode_control(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mode = app.session.tool_options()["mode"].as_str().unwrap_or("linear").to_owned();
     let entries: Vec<Entry<String>> = MODES.iter().map(|&(id, label)| Entry::new(id.to_owned(), tl!(label).to_owned())).collect();
     if let Some(picked) = Segmented::new(tl!("Dimension Type"), Bind::given(mode), &entries).show(ui).events.committed().cloned()

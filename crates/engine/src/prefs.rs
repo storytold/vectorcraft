@@ -156,6 +156,9 @@ pub struct Prefs {
     /// Artboard Options › Update While Dragging: the area outside the artboards stays darker while
     /// the Artboard tool moves or resizes an artboard; off, it draws as usual until the drag ends.
     pub artboard_update_while_dragging: bool,
+    /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
+    /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
+    pub convert_to_artboards_offset: f64,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -284,6 +287,10 @@ pub struct Prefs {
     /// directions and only change length; a handle pushed through its anchor makes that anchor a
     /// corner. Shift overrides this with perpendicular bending. Off (the default), they move with the drag.
     pub reshape_keeps_handle_angles: bool,
+    /// Selection & Anchor Display › Cmd/Ctrl-Drag Scales Both Handles in Proportion: on, a Direct
+    /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
+    /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
+    pub cmd_drag_scales_handles: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -883,6 +890,9 @@ pub const KEY_HOLD_DELAY: f64 = 0.35;
 /// The range of the Hold Shortcut Delay, in seconds.
 pub const KEY_HOLD_DELAY_RANGE: (f64, f64) = (0.2, 1.0);
 
+/// The range of the Convert to Artboards Offset, in points (VectorCraft's own values).
+pub const CONVERT_TO_ARTBOARDS_OFFSET_RANGE: (f64, f64) = (-1296.0, 1296.0);
+
 /// The version of the tool settings these preferences write ([`Prefs::tool_settings_version`]).
 /// Version 1 makes Color Swatches the Shape Builder's Pick Color From.
 pub const TOOL_SETTINGS_VERSION: u32 = 1;
@@ -997,6 +1007,7 @@ impl Default for Prefs {
             type_glyph_bounds: false,
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
+            convert_to_artboards_offset: 0.0,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1042,6 +1053,7 @@ impl Default for Prefs {
             zoom_to_selection: true,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
+            cmd_drag_scales_handles: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,

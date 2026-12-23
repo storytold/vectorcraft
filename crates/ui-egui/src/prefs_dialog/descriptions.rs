@@ -175,6 +175,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
         "artboardUpdateWhileDragging",
         "With Fade Region Outside Artboard on, the area outside the artboards stays dark while you drag with the Artboard tool.",
     ),
+    (
+        "convertToArtboardsOffset",
+        "How far Convert to Artboards moves each edge of a new artboard out from the object's bounds; a negative value moves it in.",
+    ),
     // Type
     (
         "typeSizeIncrement",
@@ -280,6 +284,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     (
         "reshapeKeepsHandleAngles",
         "When you drag a curved segment, both of its handles keep their directions and only change length; a handle pushed through its anchor makes that anchor a corner. Shift-drag overrides this and bends perpendicular to the chord, which can change both handle directions.",
+    ),
+    (
+        "cmdDragScalesHandles",
+        "With the Direct Selection tool, a Cmd/Ctrl-drag of a direction handle lengthens or shortens both handles of its anchor by the same percentage and keeps their directions. When off, it mirrors the opposite handle at the same length.",
     ),
     ("anchorSize", "The size of anchor points and direction handle ends on the canvas; larger anchors can also be picked from farther away."),
     ("handleStyle", "Draws the ends of direction handles as solid dots, hollow dots or larger solid dots."),
