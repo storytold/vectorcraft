@@ -4861,7 +4861,7 @@ arrowhead	Feather	પીંછું
 	{count} of {total} artboards	{total} માંથી {count} આર્ટબોર્ડ
 	{effect} is already applied	{effect} પહેલેથી લાગુ છે
 	{file}, line {line}	{file}, લાઇન {line}
-	{folders} and {files} searched	{folders} અને {files} તપાસ્યાં
+	{folders} and {files} searched	શોધ પૂર્ણ થઈ: {folders} અને {files}
 	{format} Options	{format} વિકલ્પો
 	{kind} Gradient	{kind} ગ્રેડિયન્ટ
 	{kind}, {model}	{kind}, {model}
@@ -10914,13 +10914,13 @@ swatch	[Registration]	[રજિસ્ટ્રેશન]
 @msg	{MAX_WAITING} script palette events already wait; this one was not kept	{MAX_WAITING} સ્ક્રિપ્ટ પેલેટ ઇવેન્ટ પહેલેથી રાહ જુએ છે; આ ઇવેન્ટ રાખવામાં આવી નથી
 
 # Gujarati print and export diagnostics imported from storytold/craft-i18n#757.
-# Source: locales/gu/vectorcraft.tsv at craft-i18n@63db48c6c561ef388edbb9e52c0be68cb62a9e92.
+# Source: locales/gu/vectorcraft.tsv at ruchirguitar/craft-i18n@db2ff317de044c167f35cfefcd5a4c4e070941ea.
 # That catalog tracks review status. This import also updates the folder-search summary and the
 # PDF/X bleed and PDF writer messages in their existing locations.
-	Production Preflight	પ્રોડક્શન પ્રીફ્લાઇટ
+	Production Preflight	પ્રોડક્શન પહેલાંની તપાસ
 	Findings	તપાસનાં પરિણામો
 	Missing font; fallback will be used	ફૉન્ટ ઉપલબ્ધ નથી; તેના બદલે બીજો ફૉન્ટ વપરાશે
-	Missing font style; closest style will be used	ફૉન્ટની શૈલી ઉપલબ્ધ નથી; સૌથી નજીકની શૈલી વપરાશે
+	Missing font style; closest style will be used	ફૉન્ટની શૈલી ઉપલબ્ધ નથી; સૌથી વધુ મળતી આવતી શૈલી વપરાશે
 preflight-output	Screen	સ્ક્રીન
 @plural	{n} folder|{n} folders	{n} ફોલ્ડર|{n} ફોલ્ડરો
 @plural	{n} file|{n} files	{n} ફાઇલ|{n} ફાઇલો
