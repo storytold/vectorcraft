@@ -833,6 +833,25 @@ fn a_later_transform_measures_the_strokes_that_single_lines_leave_out() {
     }
 }
 
+/// In art that a placement turned, a Transform effect after the 3D effect scales the lines about a
+/// corner of the box that the drawn art had before the turn.
+#[test]
+fn a_later_transform_of_turned_art_keeps_its_corner_of_the_drawn_strokes() {
+    let member = |key, x, width| Arc::new(Node::path(NodeId(key), square(x, 100.0, 100.0), Appearance::basic(Paint::None, black(), width)));
+    let mut g = Node::group(NodeId(1), vec![member(2, 100.0, 40.0), member(3, 300.0, 1.0)]);
+    let flat = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0});
+    g.appearance.effects.push(crate::new_effect(ROTATE, &flat).unwrap());
+    let eighth = std::f64::consts::FRAC_1_SQRT_2;
+    let half = json!({"scaleH": 50.0, "scaleV": 50.0, "reference": 0, "referenceMap": [eighth, eighth, -eighth, eighth]});
+    g.appearance.effects.push(crate::new_effect("distort.transform", &half).unwrap());
+    let wire = bounds(&single(&g));
+    // Turned back, the strokes start at (80, 80) along one axis and at (400.5, 99.5) along the other.
+    let corner = Point::new(230.5, -70.5);
+    for (got, from, about) in [(wire.x0, 100.0, corner.x), (wire.x1, 400.0, corner.x), (wire.y0, 100.0, corner.y), (wire.y1, 200.0, corner.y)] {
+        assert!((got - (about + (from - about) / 2.0)).abs() < 0.01, "{wire:?}");
+    }
+}
+
 /// The puff of the area inside a stroked path reaches past the drawn band once it is turned: two
 /// Transform effects still scale the edges about the centers of the drawn art, before and after the
 /// first one.
