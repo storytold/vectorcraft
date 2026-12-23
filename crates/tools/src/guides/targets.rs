@@ -688,6 +688,44 @@ fn segment_target(sp: &SubPath, seg: usize) -> (Rect, PathSeg) {
     (bounds, if sp.segment_is_line(seg) { PathSeg::Line(Line::new(c.p0, c.p3)) } else { PathSeg::Cubic(c) })
 }
 
+/// At a shallow angle the projections in [`meeting`] can approach the crossing too slowly.
+/// Intersect the two tangents to refine both parameters, accepting only a meeting on both curves.
+fn shallow_crossing(a: &PathSeg, b: &PathSeg, p: Point) -> Option<Point> {
+    let mut s = a.nearest(p, 1e-9).t;
+    let mut t = b.nearest(p, 1e-9).t;
+    for _ in 0..8 {
+        let q = a.eval(s);
+        let gap = b.eval(t) - q;
+        if gap.hypot() <= 1e-9 {
+            return Some(q);
+        }
+        let (da, db) = (seg_direction(a, s), seg_direction(b, t));
+        let det = da.cross(db);
+        if det.abs() <= 1e-12 * da.hypot() * db.hypot() {
+            return None;
+        }
+        s += gap.cross(db) / det;
+        t += gap.cross(da) / det;
+        if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&t) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Crossings of two segments, preferring the one near `p` for two curves.
+fn crossings(a: &PathSeg, b: &PathSeg, p: Point) -> Vec<Point> {
+    // Alternating projections can miss shallow crossings even when both curves run straight.
+    let (line, curve) = if let Some(l) = straight(*a) {
+        (l, b)
+    } else if let Some(l) = straight(*b) {
+        (l, a)
+    } else {
+        return meeting(a, b, p).or_else(|| shallow_crossing(a, b, p)).into_iter().collect();
+    };
+    curve.intersect_line(line).iter().map(|x| line.eval(x.line_t)).collect()
+}
+
 impl Targets {
     pub fn collect<'a>(art: impl Into<SnapArt<'a>>, exclude: &[NodeId], visible: Option<Rect>) -> Self {
         Self::collect_inner(art.into(), exclude, None, visible, Gather::Bounds, HitOptions::default())
@@ -1909,6 +1947,35 @@ impl Targets {
             .map(|(c, n)| (*c, c.eval(n.t)))
     }
 
+    /// Other visible paths a width point or its handles can land on. Locked paths count,
+    /// but the edited stroke (including all members of a compound) cannot attract itself.
+    pub(crate) fn for_width(cx: &ToolContext, owner: NodeId) -> Self {
+        let mut targets = Self::default();
+        let mut budget = BUDGET;
+        walk_but_topmost_first(&cx.doc.layers, None, &HashSet::from([owner]), &mut |v| {
+            let NodeKind::Path { path, guide, .. } = &v.node.kind else { return };
+            if budget == 0 || (*guide && !cx.guides_visible) || (cx.hide_templates && v.lineage().iter().any(|n| n.is_template())) {
+                return;
+            }
+            for sp in &path.subpaths {
+                targets.push_segments(sp, |_| false, &mut budget);
+            }
+        });
+        targets
+    }
+
+    /// Unlike a free point, a width point must stay on its stroke and a handle on its normal.
+    /// Test only that segment against nearby paths, with the same limit as [`Self::crossing`].
+    pub(crate) fn crossing_on(&self, along: PathSeg, p: Point, tol: f64) -> Option<Point> {
+        self.segments
+            .iter()
+            .filter(|(b, c)| b.inflate(tol, tol).contains(p) && c.nearest(p, 1e-6).distance_sq <= tol * tol)
+            .take(32)
+            .flat_map(|(_, c)| crossings(&along, c, p))
+            .filter(|q| q.distance(p) <= tol)
+            .min_by(|a, b| a.distance(p).total_cmp(&b.distance(p)))
+    }
+
     /// Where two target paths, a path and a ruler guide, or two ruler guides cross, the crossing
     /// nearest `p` within `tol` ("intersect", #1602).
     pub(super) fn crossing(&self, p: Point, tol: f64) -> Option<Point> {
@@ -1950,11 +2017,7 @@ impl Targets {
         let mut best: Option<Point> = None;
         for (i, a) in near.iter().enumerate() {
             for b in near.iter().skip(i + 1) {
-                let hits: Vec<Point> = match (a, b) {
-                    (PathSeg::Line(l), c) | (c, PathSeg::Line(l)) => c.intersect_line(*l).iter().map(|x| l.eval(x.line_t)).collect(),
-                    _ => meeting(a, b, p).into_iter().collect(),
-                };
-                for q in hits {
+                for q in crossings(a, b, p) {
                     if q.distance(p) <= tol && best.is_none_or(|b| q.distance(p) < b.distance(p)) {
                         best = Some(q);
                     }
@@ -2809,6 +2872,36 @@ fn scale_landed(bx: &OrientedBox, edges: Option<(Rect, bool)>, out: Affine) -> R
 mod angled_crossing_tests {
     use super::*;
     use vectorcraft_doc::Guide;
+
+    #[test]
+    fn shallow_curved_crossing_stays_on_both_segments() {
+        use craft_geom::kurbo::QuadBez;
+        let arc = |y0, y1, y2| PathSeg::Quad(QuadBez::new((0.0, y0), (50.0, y1), (100.0, y2)));
+        let a = arc(2.5, -2.5, 2.5);
+        let b = arc(-7.5, -2.5, 12.5);
+        let p = a.eval(0.52);
+        let mut paths = Targets::default();
+        paths.segments.push((Rect::new(0.0, -7.5, 100.0, 12.5), b));
+        assert!(paths.crossing_on(a, p, 4.0).unwrap().distance(Point::new(50.0, 0.0)) < 1e-6);
+        assert!(paths.crossing_on(a, p, 1.0).is_none());
+        assert!(crossings(&a, &arc(3.5, -1.5, 3.5), p).is_empty(), "separated arcs");
+        assert!(crossings(&a, &arc(2.7, 7.7, 22.7), a.eval(0.01)).is_empty(), "the extensions meet beyond the endpoints");
+    }
+
+    #[test]
+    fn shallow_crossing_of_straight_cubics_respects_snap_distance() {
+        let flat = Line::new((0.0, 0.0), (120.0, 0.0));
+        let slope = Line::new((0.0, -12.0), (120.0, 12.0));
+        let along = PathSeg::Cubic(PathSeg::Line(flat).to_cubic());
+        let mut paths = Targets::default();
+        paths.segments.push((slope.bounding_box(), PathSeg::Cubic(PathSeg::Line(slope).to_cubic())));
+        let p = Point::new(62.0, 0.0);
+        let hit = Point::new(60.0, 0.0);
+        assert!(paths.crossing_on(along, p, 4.0).unwrap().distance(hit) < 1e-6);
+        assert!(paths.crossing_on(along, p, 1.0).is_none());
+        paths.segments.push((flat.bounding_box(), along));
+        assert!(paths.crossing(p, 4.0).unwrap().distance(hit) < 1e-6);
+    }
 
     #[test]
     fn angled_rulers_snap_to_crossings_within_their_span() {
