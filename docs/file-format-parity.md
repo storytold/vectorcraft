@@ -274,7 +274,8 @@ private editing data. VectorCraft:
   The editing copy also holds the document's variables, data sets, the data set shown and the variables' lock as
   the variable library the reader reads, with the objects, layers and sublayers bound to visibility variables, the
   type bound to text variables, the linked images bound to image variables and the graphs written with their data
-  bound to graph variables. Bindings to type written as outlines and to graphs written as their art, graph values,
+  bound to graph variables. Type, a linked image or a graph with Crop Marks is written in a group with its marks: the
+  group is bound to the visibility variables, and the object in it to the others. Bindings to type written as outlines and to graphs written as their art, graph values,
   values that don't fit their variable, linked files that aren't absolute paths, the path `/` alone and paths
   from the root whose first part starts like a drive (`/C:`), drive and network paths with white space at either
   end, values of variables whose names have a colon, and a data set shown that isn't one of the data

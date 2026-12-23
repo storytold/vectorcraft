@@ -41,8 +41,10 @@
 //!   (`dataSetName`), each holding an element named after each variable it gives a value: a `p`
 //!   element for each line of a text value, a `/Bool` text whether the objects show, a linked file's
 //!   `file://` URL or path. An object bound to a variable without a name gets an XML id and an empty
-//!   `AIArtName`. Bindings to type written as outlines, to graphs written as their art and to linked
-//!   images written as other objects, and graph values, values that don't fit their variable, linked files
+//!   `AIArtName`. An object with Crop Marks is written in a group with its marks: the group is bound
+//!   to its visibility variables, and the type, image or graph in it to its other ones. Bindings to
+//!   type written as outlines, to graphs written as their art and to linked images written as other
+//!   objects, and graph values, values that don't fit their variable, linked files
 //!   that aren't absolute paths, paths from the root that the reader reads as other paths (`/`
 //!   alone, `/C:…`), drive and network paths with white space at either end, values of variables
 //!   whose names have a colon, and a data set shown that isn't written, are left out, as is what
@@ -408,6 +410,7 @@ fn export_held_inner(
     w.meshes_live = scale == 1.0;
     w.blends_live = scale == 1.0;
     w.unbaked_blends = unbaked_blends;
+    w.marked = writer::marked_objects(source, doc);
     w.symbol_doc = symbol_doc;
     w.max_objects = max_objects;
     w.wraps_held = wraps_held;

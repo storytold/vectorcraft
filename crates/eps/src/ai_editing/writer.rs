@@ -41,6 +41,7 @@ pub(super) use styles::{LARGE_CANVAS_STYLES, style_links, styled_definitions, st
 #[cfg(test)]
 pub(super) use styles::{PANEL_EMPTY, PANEL_STYLES, REPARSE, STYLE_LINKS, WARPED_IMAGES, same_appearance};
 pub(super) use texts::wraps_held;
+pub(super) use variables::marked_objects;
 
 #[cfg(test)]
 pub(super) use assets::{ASSET_LIMITS, ASSETS};
@@ -281,8 +282,12 @@ pub(super) struct Writer<'a> {
     /// The group just written is a graph's art, which its records go with ([`Self::graph_end`]).
     graphed: bool,
     /// The layers and objects bound to variables so far, in the order they are written: each one's
-    /// id, its XML id and the variables it is bound to ([`Self::bound_variables`]).
+    /// id ([`Self::bound_id`]), its XML id and the variables it is bound to
+    /// ([`Self::bound_variables`]).
     bound: Vec<(vectorcraft_doc::NodeId, String, Vec<String>)>,
+    /// The objects in the group that their Crop Marks make, each with the id the group took from it
+    /// ([`variables::marked_objects`]).
+    pub(super) marked: HashMap<NodeId, NodeId>,
     /// The text document: the stories of the type written as text.
     pub(super) texts: texts::TextDoc,
     /// The area type with wrap shapes that may be written as type ([`texts::wraps_held`]).
@@ -438,6 +443,7 @@ impl<'a> Writer<'a> {
             typed: false,
             graphed: false,
             bound: vec![],
+            marked: HashMap::new(),
             asset_ids: assets::art_ids(doc),
             asset_written: HashSet::new(),
             asset_order: vec![],
@@ -687,16 +693,10 @@ impl<'a> Writer<'a> {
             None => {
                 let mut layer = Node::layer(n.id, n.name.as_deref().unwrap_or("Layer"), LayerColor::Preset(0));
                 (layer.visible, layer.locked) = (n.visible, n.locked);
-                // The layer hides the object, so showing the layer again shows it.
-                let object = Node { visible: true, ..n.clone() };
-                let (from, taken) = (self.bound.len(), self.bound_variables(n, false, false, false));
+                // The layer hides and locks the object, so showing or unlocking the layer again is
+                // enough. The object is a copy, which has no variables of its own.
+                let object = Node { visible: true, locked: false, ..n.clone() };
                 self.write_layer(&layer, n, &[Arc::new(object)]);
-                // The object has the layer's id too: its visibility variables are bound to the layer alone.
-                if !taken.is_empty() {
-                    for (_, _, names) in self.bound.iter_mut().skip(from + 1).filter(|(id, _, _)| *id == n.id) {
-                        names.retain(|name| !taken.contains(name));
-                    }
-                }
             }
         }
     }
@@ -1037,7 +1037,7 @@ impl<'a> Writer<'a> {
             self.line(&envelopes::plugin_line());
         }
         if let Some(g) = graph {
-            self.graph_end(n.id, g, start, charged);
+            self.graph_end(self.bound_id(n), g, start, charged);
         }
     }
 
@@ -1055,10 +1055,10 @@ impl<'a> Writer<'a> {
         crate::ai_graph::records(n, self.to_art)
     }
 
-    /// Graph `id`, whose art was written from `start` on, charged from `charged`, ends: its records
-    /// go before the art and `%_GS` after it, or, when art in it was left out
-    /// ([`Self::take_objects`]), its `Go` lines are taken out and it stays its art, with a warning,
-    /// bound to no graph variable.
+    /// The graph bound by `id` ([`Self::bound_id`]), whose art was written from `start` on, charged
+    /// from `charged`, ends: its records go before the art and `%_GS` after it, or, when art in it
+    /// was left out ([`Self::take_objects`]), its `Go` lines are taken out and it stays its art,
+    /// with a warning, bound to no graph variable.
     fn graph_end(&mut self, id: NodeId, records: crate::ai_graph::Records, start: usize, charged: Charges) {
         let tags = std::mem::take(&mut self.graph_tags);
         if self.body.len() > start && !self.left_out_since(charged) {
@@ -1196,7 +1196,7 @@ impl<'a> Writer<'a> {
                 self.body.push_str("%_() /String (AIArtName) ,\n");
             }
             if !bound.is_empty() {
-                self.bound.push((n.id, id, bound));
+                self.bound.push((self.bound_id(n), id, bound));
             }
         }
         if let Some(id) = art_id {

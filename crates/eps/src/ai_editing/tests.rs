@@ -13690,9 +13690,15 @@ fn a_hidden_bound_layer_written_around_its_art_hides_only_itself() {
             }
             _ => doc.layers = vec![Arc::new(Node::group(id, doc.layers[0].children().unwrap().clone()))],
         }
-        doc.node_mut(id).unwrap().visible = false;
+        let n = doc.node_mut(id).unwrap();
+        (n.visible, n.locked) = (false, case == "group");
         doc.variables.bind(id, "show");
         let back = read_back(&doc);
+        if case == "group" {
+            // The layer around the group has its lock too, so unlocking the layer unlocks the art.
+            let [group] = back.layers[0].children().unwrap().as_slice() else { panic!("the layer holds the group") };
+            assert_eq!([back.layers[0].locked, group.locked], [true, false]);
+        }
         let mut found = vec![];
         for l in &back.layers {
             hidden(l, &mut found);
@@ -13729,6 +13735,55 @@ fn a_graph_bound_to_variables_is_read_back() {
         assert!(back.node(graph).unwrap().extras().graph.is_some(), "{name}");
     }
     assert_eq!(library_notes(&doc), Vec::<String>::new());
+}
+
+/// Type, a linked image and a graph with Crop Marks are written in a group with their marks: the
+/// group keeps the visibility variable, and the object in it the text, image or graph variable.
+#[test]
+fn objects_with_crop_marks_keep_their_variables() {
+    use crate::ai_graph::sample;
+    use vectorcraft_doc::GraphKind;
+    let mut graphs = sample::document(sample::spec(GraphKind::Column));
+    let graph = graphs.layers[0].children().unwrap()[0].id;
+    // A label, as the graph tools draw on the axes.
+    let label = vectorcraft_doc::TextObject::point(craft_geom::Point::new(120.0, 270.0), "Q1", style(9.0, Color::BLACK));
+    let label = text_node(&mut graphs, label);
+    graphs.insert(Some(graph), usize::MAX, label).unwrap();
+    let mut others = variables_doc();
+    for id in others.variables.objects_of("show") {
+        others.variables.unbind(id, "show");
+    }
+    let bound_to = |name: &str| {
+        let [id] = others.variables.objects_of(name)[..] else { panic!("{name} is bound to one object") };
+        id
+    };
+    let (text, image) = (bound_to("name"), bound_to("picture"));
+    others.variables.bind(text, "show");
+    let mut pictures = others.clone();
+    pictures.variables.unbind(text, "show");
+    pictures.variables.bind(image, "show");
+    for (mut doc, id, name) in [(others, text, "name"), (pictures, image, "picture"), (bound_graph(graphs), graph, "chart")] {
+        let marks = vectorcraft_doc::Effect { id: vectorcraft_effects::CROP_MARKS.into(), params: serde_json::json!({}), visible: true };
+        doc.node_mut(id).unwrap().appearance.effects.push(marks);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::BINDINGS || w == writer::GRAPHS), "{name}: {:?}", out.warnings);
+        let back = read_back(&doc);
+        let bound = |variable: &str| {
+            let [id] = back.variables.objects_of(variable)[..] else { panic!("{name}: {variable} is bound to one object") };
+            back.node(id).unwrap()
+        };
+        let (object, group) = (bound(name), bound("show"));
+        let same_kind = match name {
+            "name" => matches!(object.kind, NodeKind::Text(_)),
+            "picture" => matches!(object.kind, NodeKind::Image(_)),
+            _ => object.extras().graph.is_some(),
+        };
+        assert!(same_kind, "{name}");
+        let [first, marks] = group.children().unwrap().as_slice() else { panic!("{name}: an object and its marks") };
+        assert_eq!(first.id, object.id, "{name}: the bound object is in the group");
+        assert!(matches!(marks.kind, NodeKind::Group { .. }), "{name}");
+        assert_eq!(library_notes(&doc), Vec::<String>::new(), "{name}");
+    }
 }
 
 /// A graph written as its art, because its records can't give it or because art in it doesn't fit
