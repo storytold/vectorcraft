@@ -828,6 +828,7 @@ fn an_upright_character_of_two_letters_is_as_long_as_its_vertical_scale_makes_it
         l.glyphs.iter().map(|g| g.advance).sum::<f64>()
     };
     let plain = length(100.0, 100.0);
+    assert!(plain > 20.0, "a 20 pt cell and the second letter: {plain}");
     assert!((length(50.0, 100.0) - plain).abs() < 1e-6, "{plain}");
     assert!((length(100.0, 50.0) - plain * 0.5).abs() < 1e-6, "{plain}");
 }
