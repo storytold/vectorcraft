@@ -377,8 +377,10 @@ pub(crate) fn draw_inside_group(d: &mut vectorcraft_doc::Document, target: NodeI
     }
     let (par, idx, _) = d.position(target).ok_or(crate::EngineError::NoNode(target))?;
     let gid = d.alloc_id();
-    d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
-    d.move_node(target, Some(gid), 0)?;
+    d.keep_template_sources(&[target], |d| {
+        d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+        d.move_node(target, Some(gid), 0)
+    })?;
     // A compound path or type is the clipping path by being the group's first child; a path is
     // marked as well, as Make Clipping Mask marks it.
     if let Some(NodeKind::Path { clipping, .. }) = d.node_mut(target).map(|n| &mut n.kind) {

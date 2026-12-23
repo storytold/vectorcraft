@@ -198,6 +198,12 @@ impl Ocgs {
         self.index.keys().any(|id| self.off.contains(id))
     }
 
+    /// Have the interpreter draw the art of every group, whatever the file's configuration.
+    pub(super) fn show_all(&self, settings: &mut InterpreterSettings) {
+        settings.view_auto_state = false;
+        settings.ocg_overrides = std::sync::Arc::new(self.index.keys().map(|id| (id.obj_number, id.gen_number, true)).collect());
+    }
+
     pub(super) fn set_interpreter_visibility(&self, settings: &mut InterpreterSettings, all_on: bool) {
         // Use the same View overrides in the scan and the interpreter. An all-on copy has
         // no optional content configuration, including any View overrides from the original.

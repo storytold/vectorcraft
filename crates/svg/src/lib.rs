@@ -323,7 +323,9 @@ pub struct ExportOptions {
     pub profile: Profile,
     /// Embed the fonts type uses as `@font-face` rules, each subset to the characters used where
     /// its licence allows (whole where it forbids subsetting, left out where it forbids
-    /// embedding). Not with outlined text or the Tiny profile.
+    /// embedding). Not with outlined text or the Tiny profile. Type in a font only the document
+    /// carries is written as outlines, with a warning, unless the font is embedded here with every
+    /// glyph the type uses.
     pub embed_fonts: bool,
     /// Include Variable Data: write the document's text variables, its data sets and the object
     /// each text variable is bound to as a `variableSets` element, in the layout Load Variable

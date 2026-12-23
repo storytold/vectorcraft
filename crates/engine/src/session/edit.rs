@@ -706,6 +706,16 @@ impl Session {
         label: &str,
         f: impl FnOnce(&mut Document, &mut Selection, &mut dyn FnMut(NodeId, Affine, vectorcraft_doc::Scaling)) -> Result<T>,
     ) -> Result<T> {
+        self.edit_with_mesh_transforms_validated(label, f, |_| Ok(()))
+    }
+
+    /// Record whole-object transforms and validate the refreshed document.
+    pub(crate) fn edit_with_mesh_transforms_validated<T>(
+        &mut self,
+        label: &str,
+        f: impl FnOnce(&mut Document, &mut Selection, &mut dyn FnMut(NodeId, Affine, vectorcraft_doc::Scaling)) -> Result<T>,
+        validate: impl Fn(EditValidation<'_>) -> Result<()>,
+    ) -> Result<T> {
         let transforms = RefCell::new(BTreeMap::new());
         let track = self.doc()?.global_edit.is_some();
         let transform = |doc: &Document, id| {
@@ -715,13 +725,19 @@ impl Session {
             }
             doc.ancestry(id)?.iter().rev().find_map(|id| transforms.get(id).copied())
         };
-        self.edit_with_mesh_effect(label, MeshEffect::RecordedTransforms(&transform), |d, sel| {
-            f(d, sel, &mut |id, xf, scaling| {
-                if track {
-                    transforms.borrow_mut().insert(id, (xf, scaling));
-                }
-            })
-        })
+        self.edit_reporting_snap_validated(
+            label,
+            MeshEffect::RecordedTransforms(&transform),
+            |d, sel| {
+                f(d, sel, &mut |id, xf, scaling| {
+                    if track {
+                        transforms.borrow_mut().insert(id, (xf, scaling));
+                    }
+                })
+            },
+            validate,
+        )
+        .map(|(value, _)| value)
     }
 
     /// [`Session::edit`], with Global Edit passing the change on from the selection `f` leaves only,
@@ -810,7 +826,9 @@ impl Session {
         let mut placed_backdrops = HashSet::new();
         // Checks made without the document use its limit (an infinite canvas reaches further).
         let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit());
-        let edited = f(Arc::make_mut(&mut st.doc), &mut st.selection, &mut placed_backdrops);
+        let doc = Arc::make_mut(&mut st.doc);
+        doc.clear_checked_templates();
+        let edited = f(doc, &mut st.selection, &mut placed_backdrops);
         let result = edited.and_then(|v| {
             let doc = Arc::make_mut(&mut st.doc);
             // An edit that makes the canvas infinite is laid out with its limit; one that makes it
@@ -833,6 +851,8 @@ impl Session {
             let (resolved, refreshed_snap) =
                 refresh_after_edit(&before, &before_sel, &mut st.doc, &mut st.selection, st.inline_resolved.as_ref(), &placed_backdrops)?;
             snapped = refreshed_snap;
+            // Art made again above can leave a Template Repeater without the source the edit kept.
+            st.doc.recheck_template_sources()?;
             if st.doc.too_deep(Some(&before)) {
                 // Deeper trees overflow the stack of what walks them.
                 return Err(EngineError::Other(TOO_DEEP.into()));
@@ -843,6 +863,7 @@ impl Session {
                 || !objects_in_range(&st.doc, &held_ids)
                 || !objects_in_range(&st.doc, trimmed.unwrap_or_default())
                 || !unselected(&v).is_none_or(|id| objects_in_range(&st.doc, &[id]))
+                || st.doc.breaks_pattern_placement(&before)
             {
                 return Err(EngineError::Other("result would exceed the canvas (coordinates out of range)".into()));
             }
@@ -1427,7 +1448,11 @@ impl Session {
         else {
             return;
         };
-        self.restore_drag_selection_paints(uid, &it, &paint);
+        // A gesture of a plug-in's tool that the command ended leaves its selection and paints as they are.
+        let gesture_ends = self.plugin_tool_gesture_outdated();
+        if !gesture_ends {
+            self.restore_drag_selection_paints(uid, &it, &paint);
+        }
         // A change the command made to the new-art paints stays when the next preview or a cancel
         // puts back the paints the interaction began with (the Live Paint Bucket's colors); the
         // parts it left alone keep the interaction's. The pattern lists every field, so a field
@@ -1571,7 +1596,7 @@ impl Session {
             }
         } else {
             // An unchanged selection keeps its `Arc`, by which a dialog knows its own live preview.
-            let kept = drag_selection(&it.selection, &st.doc);
+            let kept = if gesture_ends { st.selection.clone() } else { drag_selection(&it.selection, &st.doc) };
             if kept != *it.selection {
                 it.selection = Arc::new(kept);
             }
@@ -1590,7 +1615,8 @@ impl Session {
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
         // preview is applied again even when it left the document unchanged, since the command can change what it sets.
-        let again = it.preview.clone().filter(|_| active && (previewed || (field && !it.preview_queued)));
+        // A gesture of a plug-in's tool ends when the command edited the document, so its preview is not applied to it.
+        let again = it.preview.clone().filter(|_| active && !gesture_ends && (previewed || (field && !it.preview_queued)));
         let warn_on_snap = it.preview_warn_on_snap;
         // Without a preview to apply, the drag's own selection is on show, as a preview would leave
         // it before it acts.
@@ -2272,8 +2298,12 @@ impl Session {
             }
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
-            // Transform Again repeats it as it stood when OK was pressed.
-            Some(LastTransform::Each(preview.1.clone()))
+            // The preview already noted repeaterExtent if it was enabled by default.
+            let mut params = preview.1.clone();
+            if let Some(params) = params.as_object_mut() {
+                params.insert("repeaterExtent".into(), serde_json::json!(cmd::repeater_extent_option(&preview.1, false)));
+            }
+            Some(LastTransform::Each(params))
         } else {
             None
         };
@@ -3167,7 +3197,8 @@ fn selection_steps_load_paints(steps: &[(String, Value)]) -> bool {
 }
 
 /// Record the resolved preview options, omitting its targets so Transform Again uses the
-/// current selection and omitting Draw Behind so its copies are placed above.
+/// current selection and omitting Draw Behind so its copies are placed above. A given
+/// `repeaterExtent` is recorded as whether it applied.
 pub(crate) fn committed_matrix_transform(params: &Value) -> Option<LastTransform> {
     let matrix = cmd::matrix_param(params, "matrix")?;
     let mut options = params.clone();
@@ -3175,6 +3206,9 @@ pub(crate) fn committed_matrix_transform(params: &Value) -> Option<LastTransform
         for key in ["matrix", "ids", "drawBehind"] {
             options.remove(key);
         }
+    }
+    if options.get("repeaterExtent").is_some() {
+        options["repeaterExtent"] = serde_json::json!(cmd::can_resize_repeater_extent(matrix) && cmd::repeater_extent_option(&options, false));
     }
     Some(LastTransform::Matrix(matrix, options))
 }
