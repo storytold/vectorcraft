@@ -118,7 +118,7 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
     let (mut doc, notes) =
-        build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false)?;
+        build_weighing(structure, data, None, None, Page::Artboard, false, false, 1.0, &mut None, &mut ReadText::default(), &mut false, &mut false)?;
     if let Some(k) = scale {
         // The graphic styles read from the file are drawn in its units too.
         scale_read_document(&mut doc, k, styles, own_size);
@@ -151,15 +151,16 @@ pub(super) fn build_without_page(
         return Err(structure);
     };
     let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
-    let built =
-        build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false).map(|(mut doc, notes)| {
+    let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, 1.0, &mut None, text, &mut false, &mut false).map(
+        |(mut doc, notes)| {
             if scale != 1.0 {
                 // The graphic styles read from the file are drawn in its units too.
                 scale_read_document(&mut doc, scale, styles, own_size);
             }
             clear_compact_masks(&mut doc);
             (doc, notes)
-        });
+        },
+    );
     Ok(built)
 }
 
@@ -351,7 +352,7 @@ pub(super) fn build_from(
     trust: bool,
     unit: f64,
 ) -> Result<(Document, Vec<String>), String> {
-    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false).map(
+    build_weighing(structure, data, visible, None, page, outlined, trust, unit, &mut None, &mut ReadText::default(), &mut false, &mut false).map(
         |(mut doc, notes)| {
             clear_compact_masks(&mut doc);
             (doc, notes)
@@ -450,6 +451,7 @@ pub(super) fn build_weighing(
     free: &mut Option<Vec<usize>>,
     text: &mut ReadText,
     page_inks: &mut bool,
+    visual_mismatch: &mut bool,
 ) -> Result<(Document, Vec<String>), String> {
     let Structure {
         mut doc,
@@ -799,6 +801,7 @@ pub(super) fn build_weighing(
                             shown.extend(symbol_shown);
                             let found = keep_differing_typed(&frame, &mut view, &layers, &threaded_frames, &shown, reflow, free);
                             let Some((kept, unseen, kept_notes, typed)) = found else {
+                                *visual_mismatch = true;
                                 return Err(why);
                             };
                             doc = *kept;
