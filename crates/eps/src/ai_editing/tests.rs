@@ -12312,6 +12312,65 @@ fn objects_with_copies_past_the_readers_checks_are_written_without_their_link() 
     }
 }
 
+/// An object with copies that is left out at the object limit takes none of the reader's checks: as
+/// many of those after it as the reader checks keep their links. It is left out alone, and with the
+/// rest of an opacity mask's art.
+#[test]
+fn an_object_with_copies_left_out_takes_no_check() {
+    let most = crate::import::MAX_COPY_CHECKS;
+    let written = export_ai_editing(&repeated_squares(most), &opts()).unwrap();
+    // Room for the squares and a few more objects, less than the art under them needs.
+    let room = crate::import::objects_read(&written.program).unwrap() + 20;
+    for masked in [false, true] {
+        let mut doc = repeated_squares(most);
+        let layer = doc.layers[0].id;
+        let mut copied = (*doc.layers[0].children().unwrap()[0]).clone();
+        copied.id = doc.alloc_id();
+        let below = if masked {
+            let mut art = vec![copied];
+            art.extend((0..room).map(|_| square(&mut doc, Rect::new(0.0, 0.0, 5.0, 5.0), Color::BLACK)));
+            let art = group(&mut doc, art, false);
+            masked_square(&mut doc, art)
+        } else {
+            let NodeKind::Path { path, .. } = &mut copied.kind else { panic!("{copied:?}") };
+            let one = path.subpaths[0].clone();
+            path.subpaths = vec![one; room];
+            copied
+        };
+        doc.insert(Some(layer), 0, below).unwrap();
+        let out = export_within(&doc, &opts(), room).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "masked {masked}: {:?}", out.warnings);
+        assert_eq!(shown(&out.program).matches("(Repeated) XW").count(), most, "masked {masked}");
+    }
+}
+
+/// An image with a Warp in an opacity mask's art that is left out at the object limit leaves its
+/// check to the envelopes after it.
+#[test]
+fn a_warped_image_in_a_mask_left_out_takes_no_check() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    let mut doc = Document::new(200.0, 100.0);
+    let layer = doc.layers[0].id;
+    for _ in 0..crate::import::ENVELOPE_CHECKS {
+        let points = [(30.0, 10.0), (170.0, 0.0), (30.0, 90.0), (170.0, 90.0)].map(kurbo::Point::from).to_vec();
+        let kind = EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] };
+        let envelope = envelope_node(&mut doc, kind, 50.0, false, EnvelopeOptions::NEW);
+        doc.insert(Some(layer), usize::MAX, envelope).unwrap();
+    }
+    let written = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!written.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", written.warnings);
+    // Room for the envelopes and a few more objects, less than the mask's art needs.
+    let room = crate::import::objects_read(&written.program).unwrap() + 20;
+    let mut art = vec![warped_photo(&mut doc, vec![fx("warp.arc", serde_json::json!({"bend": 40.0}))])];
+    art.extend((0..room).map(|_| square(&mut doc, Rect::new(0.0, 0.0, 5.0, 5.0), Color::BLACK)));
+    let art = group(&mut doc, art, false);
+    let below = masked_square(&mut doc, art);
+    doc.insert(Some(layer), 0, below).unwrap();
+    let out = export_within(&doc, &opts(), room).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", out.warnings);
+    assert!(!out.warnings.iter().any(|w| w == writer::ENVELOPES), "{:?}", out.warnings);
+}
+
 /// An object linked to a graphic style that doesn't fit within the object limit is left out with
 /// the limit's warning and the warning about links left out.
 #[test]

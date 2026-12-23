@@ -895,12 +895,15 @@ impl Writer<'_> {
         false
     }
 
-    /// Whether `orig`, which has a style the reader reads, may be written with it as far as the
-    /// reader's checks of Transform's copies go, which it takes from what is left of them
-    /// ([`crate::import::CopyChecks`]). When they don't fit, it is written as its drawn look, and its
-    /// link to a graphic style counts as left out ([`STYLE_LINKS`]).
-    pub(super) fn copies_fit(&mut self, orig: &Node) -> bool {
-        crate::import::transform_copies(&orig.appearance) == 0 || self.copies_left.take(orig, &orig.appearance)
+    /// What is left of the reader's checks of Transform's copies ([`crate::import::CopyChecks`]) once
+    /// `orig`, which has a style the reader reads, is written with it. `None` when its copies don't
+    /// fit: it is written as its drawn look, and its link to a graphic style counts as left out
+    /// ([`STYLE_LINKS`]).
+    pub(super) fn copies_after(&self, orig: &Node) -> Option<crate::import::CopyChecks> {
+        if crate::import::transform_copies(&orig.appearance) == 0 {
+            return Some(self.copies_left);
+        }
+        self.copies_left.after_written(orig)
     }
 
     /// Object `n` (as baking left it; `orig` before baking) with the style `name`: its lock and
@@ -914,8 +917,9 @@ impl Writer<'_> {
     /// The look's group and the object itself are counted first ([`Self::take_objects`]): without
     /// room for them, nothing is written, and the object counts neither as written with its graphic
     /// style nor as written with a brush on its stroke. An image written as an image takes one of
-    /// the reader's checks ([`Self::check_left`]).
-    pub(super) fn styled_object(&mut self, n: &Node, orig: &Node, name: &str) {
+    /// the reader's checks ([`Self::check_left`]), and an object written leaves `copies_left` of those
+    /// of Transform's copies ([`Self::copies_after`]).
+    pub(super) fn styled_object(&mut self, n: &Node, orig: &Node, name: &str, copies_left: crate::import::CopyChecks) {
         let own = match &orig.kind {
             NodeKind::Path { path, .. } => super::object_count(path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
             NodeKind::Compound { .. } => super::object_count(compound_path(orig).subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count()),
@@ -925,6 +929,7 @@ impl Writer<'_> {
         if !self.take_objects(1 + own) {
             return;
         }
+        self.copies_left = copies_left;
         let linked = orig
             .extras()
             .graphic_style
