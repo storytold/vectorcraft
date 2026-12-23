@@ -6,13 +6,50 @@ use super::{
     assign_all_demands, drawn_in_place, extent, in_its_own_font, ligature_letters, line_cost, line_type, page_line, plain_text, private_use, reaches,
     same_glyphs, spelling, turn, written_as,
 };
+use vectorcraft_doc::CharStyle;
 
-/// Made type along a line that may take words of the page, and whether it holds a piece already.
+/// How type is painted.
+#[derive(Clone, Copy, Default)]
+struct Inks {
+    filled: bool,
+    stroked: bool,
+}
+
+impl Inks {
+    const FILL: Inks = Inks { filled: true, stroked: false };
+    const STROKE: Inks = Inks { filled: false, stroked: true };
+    const BOTH: Inks = Inks { filled: true, stroked: true };
+
+    /// The paint of the text object `n`, by its appearance or its characters: that of any of them
+    /// (`every` false), or only what every run that shows has.
+    fn of(n: &Node, every: bool) -> Inks {
+        let NodeKind::Text(t) = &n.kind else { return Inks::default() };
+        let runs = |has: &dyn Fn(&CharStyle) -> bool| {
+            let mut showing = t.runs.iter().filter(|r| !r.text.trim().is_empty()).map(|r| has(&r.style)).peekable();
+            showing.peek().is_some() && if every { showing.all(|has| has) } else { showing.any(|has| has) }
+        };
+        Inks {
+            filled: n.appearance.has_visible_fill() || runs(&|style| !style.fill.is_none()),
+            stroked: n.appearance.painted_strokes().next().is_some() || runs(&CharStyle::has_stroke),
+        }
+    }
+
+    fn is_both(self) -> bool {
+        self.filled && self.stroked
+    }
+
+    /// Can type painted so be what the page draws as `drawn`?
+    fn can_draw(self, drawn: Inks) -> bool {
+        (self.filled || !drawn.filled) && (self.stroked || !drawn.stroked)
+    }
+}
+
+/// Made type along a line that may take words of the page, and whether it holds a piece already. Its
+/// paint is what all of it has.
 struct Copy {
     line: LooseType,
     seen: bool,
-    /// Its characters are filled and stroked: the page can draw it as one piece with both.
-    both: bool,
+    inks: Inks,
     /// Its words [`spelled_out`].
     spelled: Vec<String>,
 }
@@ -21,16 +58,17 @@ struct Copy {
 struct PageObject {
     index: usize,
     line: PageLine,
-    /// Its words [`spelled_out`], and whether each is filled and stroked.
+    /// Its words [`spelled_out`], and how the piece of each is painted.
     spelled: Vec<String>,
-    both: Vec<bool>,
+    inks: Vec<Inks>,
 }
 
 /// The page's type near the copies: the objects with their words placed, and the pieces with a word
-/// that has no known place (on a path, set vertically, in a font that isn't there), each spelled whole.
+/// that has no known place (on a path, set vertically, in a font that isn't there), each spelled whole
+/// (None: with a character that isn't known, [`unnamed`]).
 struct PageType<'a> {
     objects: Vec<PageObject>,
-    unplaced: Vec<(&'a Arc<Node>, String)>,
+    unplaced: Vec<(&'a Arc<Node>, Option<String>)>,
 }
 
 /// Give the lines that [`match_page_lines`] left to stacked copies. Made type that holds a piece of
@@ -58,7 +96,7 @@ pub(super) fn match_copies(
     if !copies.iter().any(|c| c.seen) {
         return;
     }
-    // Made type that holds no piece goes first: it needs no count.
+    // Made type that holds no piece goes first: the line may be all it draws.
     copies.sort_by_key(|c| c.seen);
     let Some(mut page) = page_type(shown, objects, unresolved, &copies, &mut budget) else { return };
     for at in 0..page.objects.len() {
@@ -78,7 +116,7 @@ pub(super) fn match_copies(
             if !page.objects[at].line.take(&mut left, written, *made, glyphs) {
                 continue;
             }
-            if copy.seen && copies_suffice(&copy.spelled, &copies, &page, &mut budget) != Some(true) {
+            if copies_suffice(&copy.spelled, &copies, &page, &mut budget) != Some(true) {
                 (page.objects[at].line.claimed, left) = kept;
                 continue;
             }
@@ -119,7 +157,7 @@ fn copies_near(content: &[Content], shown: &[Vec<Arc<Node>>], open: &[usize], sh
         }
         let Some(line) = line_type(at, node, shares, budget) else { continue };
         let spelled = line.2.iter().map(|w| spelled_out(w)).collect();
-        copies.push(Copy { line, seen: *seen, both: filled_and_stroked(node), spelled });
+        copies.push(Copy { line, seen: *seen, inks: Inks::of(node, true), spelled });
     }
     Some(copies)
 }
@@ -149,14 +187,14 @@ fn page_type<'a>(
         }
         for (piece, (n, text)) in o.iter().zip(&texts).enumerate() {
             if !own_font[piece] || placed[piece] < text.split_whitespace().count() {
-                page.unplaced.push((n, spelled_out(text)));
+                page.unplaced.push((n, (!text.chars().any(unnamed)).then(|| spelled_out(text))));
             }
         }
-        let both = filled_and_stroked_pieces(o, budget)?;
+        let inks = piece_inks(o, budget)?;
         page.objects.push(PageObject {
             index,
             spelled: line.words.iter().map(|(w, _)| spelled_out(w)).collect(),
-            both: line.pieces.iter().map(|&p| both[p]).collect(),
+            inks: line.pieces.iter().map(|&p| inks[p]).collect(),
             line,
         });
     }
@@ -176,21 +214,20 @@ fn spelled_out(s: &str) -> String {
     spelling(&out)
 }
 
-/// Is the text object `n` filled and stroked, by its characters or its appearance?
-fn filled_and_stroked(n: &Node) -> bool {
-    let NodeKind::Text(t) = &n.kind else { return false };
-    (n.appearance.has_visible_fill() || t.runs.iter().any(|r| !r.style.fill.is_none()))
-        && (n.appearance.painted_strokes().next().is_some() || t.runs.iter().any(|r| r.style.has_stroke()))
+/// May `c` stand for any letters: a private-use character, or the one for characters without a name?
+/// [`spelled_out`] leaves it out.
+fn unnamed(c: char) -> bool {
+    private_use(c) || c == char::REPLACEMENT_CHARACTER
 }
 
-/// Whether each piece of the page's object `o` is filled and stroked. A stroke round type can come as
+/// How each piece of the page's object `o` is painted. A stroke round type can come as
 /// the outlines of its letters, art of the object: it is the stroke of each piece it covers,
 /// one of those in one place, or of one piece it meets when it covers none (the outline of a single
 /// letter). Those before it that have no stroke yet come first, the last of them first. None past
 /// `budget`.
-fn filled_and_stroked_pieces(o: &[Arc<Node>], budget: &mut usize) -> Option<Vec<bool>> {
+fn piece_inks(o: &[Arc<Node>], budget: &mut usize) -> Option<Vec<Inks>> {
     *budget = budget.checked_sub(o.len().checked_mul(o.len())?)?;
-    let mut both: Vec<bool> = o.iter().map(|n| filled_and_stroked(n)).collect();
+    let mut inks: Vec<Inks> = o.iter().map(|n| Inks::of(n, false)).collect();
     let boxes: Vec<Rect> = o.iter().map(|n| n.geometric_bounds().or_else(|| n.visual_bounds()).unwrap_or_default()).collect();
     let is_type = |i: usize| matches!(o[i].kind, NodeKind::Text(_));
     let share = |a: usize, b: usize| boxes[a].intersect(boxes[b]).area() / boxes[b].area().max(1e-9);
@@ -201,7 +238,7 @@ fn filled_and_stroked_pieces(o: &[Arc<Node>], budget: &mut usize) -> Option<Vec<
         let mut theirs: Vec<usize> = vec![];
         let mut met = None;
         for piece in (0..art).rev().chain(art + 1..o.len()).filter(|&i| is_type(i)) {
-            if both[piece] {
+            if inks[piece].is_both() {
                 continue;
             }
             *budget = budget.checked_sub(theirs.len())?;
@@ -212,31 +249,49 @@ fn filled_and_stroked_pieces(o: &[Arc<Node>], budget: &mut usize) -> Option<Vec<
             }
         }
         for piece in theirs.iter().copied().chain(met.filter(|_| theirs.is_empty())) {
-            both[piece] = true;
+            inks[piece] = Inks::BOTH;
         }
     }
-    Some(both)
+    Some(inks)
 }
 
 /// Are there as many text objects with the words `spelled` as copies of them the page draws where they
-/// draw, each drawn copy with one of its own that draws there ([`drawn_in_place`])? The page's words
+/// draw, each drawn copy with one of its own that draws there ([`drawn_in_place`]) in that paint (filled,
+/// stroked; not the colors)? The page's words
 /// that no text object has aren't counted. A piece the page fills and strokes is one copy when a text
 /// object there is filled and stroked, else two: a filled one and a stroked one over it, which the page
 /// reads as one piece. When a copy is drawn in some other way there (in parts, joined to other type,
-/// or in a place that isn't known), how many the page draws isn't known: no. None past `budget`.
+/// in a place that isn't known, or maybe by characters that aren't, [`unnamed`]), how many the page draws isn't known: no. None past `budget`.
 fn copies_suffice(spelled: &[String], copies: &[Copy], page: &PageType<'_>, budget: &mut usize) -> Option<bool> {
     let same: Vec<usize> = copies.iter().enumerate().filter(|(_, c)| c.spelled == spelled).map(|(i, _)| i).collect();
     let words: usize = page.objects.iter().map(|o| o.spelled.len()).sum();
-    let letters = page.objects.iter().flat_map(|o| &o.spelled).chain(page.unplaced.iter().map(|(_, text)| text)).map(String::len).sum::<usize>();
+    let letters = page
+        .objects
+        .iter()
+        .flat_map(|o| &o.spelled)
+        .chain(page.unplaced.iter().filter_map(|(_, text)| text.as_ref()))
+        .map(String::len)
+        .sum::<usize>();
     // Each word is compared with each copy, alone and as the start of a run, and its letters with
     // those of the copies' words.
     let near = words.checked_add(page.unplaced.len())?.checked_mul(same.len())?;
     *budget = budget.checked_sub(near.checked_add(letters)?.checked_mul(spelled.len().checked_add(1)?)?)?;
     let whole = spelled.concat();
     let related = |word: &str| !word.is_empty() && (whole.contains(word) || spelled.iter().any(|w| !w.is_empty() && word.contains(w.as_str())));
-    if page.unplaced.iter().any(|(n, text)| related(text) && same.iter().any(|&i| reaches(std::slice::from_ref(*n), copies[i].line.1))) {
+    if page
+        .unplaced
+        .iter()
+        .any(|(n, text)| text.as_deref().is_none_or(related) && same.iter().any(|&i| reaches(std::slice::from_ref(*n), copies[i].line.1)))
+    {
         return Some(false);
     }
+    // A drawn copy in `inks`, for one of the copies `slots` that can draw it.
+    let demand = |slots: &[usize], inks: Inks| WordDemand {
+        objects: vec![],
+        slots: slots.iter().copied().filter(|&i| copies[i].inks.can_draw(inks)).collect(),
+        look: None,
+        bounds: None,
+    };
     let (mut drawn, mut filled_and_stroked) = (vec![], vec![]);
     for o in &page.objects {
         let near = |word: &(String, LineBox)| same.iter().any(|&i| overlaps(word.1, copies[i].line.1));
@@ -255,25 +310,27 @@ fn copies_suffice(spelled: &[String], copies: &[Copy], page: &PageType<'_>, budg
                 boxes.iter().zip(words).all(|((word, _), w)| written_as(word, w))
                     && o.line.glyphs[places.clone()].iter().zip(glyphs).all(|(a, b)| same_glyphs(a, b))
             };
-            let slots = same.iter().copied().filter(|&i| written(i) && drawn_in_place(boxes, copies[i].line.1)).collect();
-            let demand = WordDemand { objects: vec![], slots, look: None, bounds: None };
-            if places.into_iter().any(|i| o.both[i]) { filled_and_stroked.push(demand) } else { drawn.push(demand) }
+            let slots: Vec<usize> = same.iter().copied().filter(|&i| written(i) && drawn_in_place(boxes, copies[i].line.1)).collect();
+            let inks =
+                places.fold(Inks::default(), |all, i| Inks { filled: all.filled || o.inks[i].filled, stroked: all.stroked || o.inks[i].stroked });
+            if inks.is_both() { filled_and_stroked.push(slots) } else { drawn.push(demand(&slots, inks)) }
         }
-        // A private-use character may stand for any letters.
-        let may_be = |i: usize| related(&o.spelled[i]) || o.line.words[i].0.chars().any(private_use);
-        if (0..counted.len()).any(|i| !counted[i] && o.line.claimed[i] && may_be(i) && near(&o.line.words[i])) {
+        // A word of unnamed characters alone is no text object's and isn't left either.
+        let may_be = |i: usize| (o.line.claimed[i] && related(&o.spelled[i])) || o.line.words[i].0.chars().any(unnamed);
+        if (0..counted.len()).any(|i| !counted[i] && may_be(i) && near(&o.line.words[i])) {
             return Some(false);
         }
     }
-    let one_each: std::collections::HashMap<usize, usize> = same.iter().map(|&i| (i, usize::from(copies[i].both))).collect();
-    let as_one = assign_all_demands(&filled_and_stroked, &one_each, budget)?;
-    for (demand, one) in filled_and_stroked.into_iter().zip(as_one) {
-        if one.is_none() {
-            drawn.push(WordDemand { objects: vec![], slots: demand.slots.clone(), look: None, bounds: None });
+    let one_each: std::collections::HashMap<usize, usize> = same.iter().map(|&i| (i, 1)).collect();
+    let as_one: Vec<WordDemand<'_>> = filled_and_stroked.iter().map(|slots| demand(slots, Inks::BOTH)).collect();
+    let assigned = assign_all_demands(&as_one, &one_each, budget)?;
+    for ((one, slots), slot) in as_one.into_iter().zip(&filled_and_stroked).zip(assigned) {
+        if slot.is_some() {
+            drawn.push(one);
+        } else {
+            drawn.extend([demand(slots, Inks::FILL), demand(slots, Inks::STROKE)]);
         }
-        drawn.push(demand);
     }
-    let one_each = same.iter().map(|&i| (i, 1)).collect();
     Some(assign_all_demands(&drawn, &one_each, budget)?.iter().all(Option::is_some))
 }
 
@@ -291,25 +348,24 @@ mod tests {
     use super::super::{MAX_PAIRS, Point, placed_words, positioned_line_words, see_page_type};
     use super::*;
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{CharStyle, NodeId, TextObject};
+    use vectorcraft_doc::{NodeId, TextKind, TextObject};
 
-    /// How type is painted: filled, stroked.
-    const FILL: (bool, bool) = (true, false);
-    const STROKE: (bool, bool) = (false, true);
-    const BOTH: (bool, bool) = (true, true);
+    const FILL: Inks = Inks::FILL;
+    const STROKE: Inks = Inks::STROKE;
+    const BOTH: Inks = Inks::BOTH;
     /// Two words that the page draws as one piece, far enough apart that neither holds half of it.
     const LINE: &str = "ONE                    TWO";
 
     /// Point type in the bundled Source Sans 3 at 14 points: where it draws doesn't hang on the
     /// fonts installed.
-    fn node(id: u64, s: &str, (x, y): (f64, f64), (fill, stroke): (bool, bool)) -> Node {
+    fn node(id: u64, s: &str, (x, y): (f64, f64), inks: Inks) -> Node {
         let ink = |on| if on { Paint::solid(Color::BLACK) } else { Paint::None };
         let style = CharStyle {
             font_family: "Source Sans 3".into(),
             font_style: "Regular".into(),
             size: 14.0,
-            fill: ink(fill),
-            stroke: ink(stroke),
+            fill: ink(inks.filled),
+            stroke: ink(inks.stroked),
             stroke_width: 1.0,
             ..Default::default()
         };
@@ -325,10 +381,15 @@ mod tests {
         (words[1].1.0 * Point::new(words[1].1.1.x0, 0.0)).x
     }
 
-    type Type<'a> = (&'a str, (f64, f64), (bool, bool));
+    type Type<'a> = (&'a str, (f64, f64), Inks);
 
     /// How many of the `page`'s objects are left out of layers with the text objects `made`.
     fn left_out(made: &[Type<'_>], page: &[Type<'_>]) -> usize {
+        left_out_with(made, page, vec![])
+    }
+
+    /// [`left_out`], where the page also draws each of `more`.
+    fn left_out_with(made: &[Type<'_>], page: &[Type<'_>], more: Vec<Node>) -> usize {
         let mut content: Vec<Content> = (100..)
             .zip(made)
             .map(|(id, (s, at, paint))| {
@@ -337,7 +398,7 @@ mod tests {
                 Content::Made(Box::new(n), bounds, false)
             })
             .collect();
-        let shown: Vec<_> = (1..).zip(page).map(|(id, (s, at, paint))| vec![Arc::new(node(id, s, *at, *paint))]).collect();
+        let shown: Vec<_> = (1..).zip(page).map(|(id, (s, at, paint))| node(id, s, *at, *paint)).chain(more).map(|n| vec![Arc::new(n)]).collect();
         see_page_type(&mut content, &[], &shown, Some(&[])).left_out
     }
 
@@ -381,7 +442,7 @@ mod tests {
         assert_eq!(left_out(&[one, two, one, two, away], &[one, two, line, away]), 0);
     }
 
-    /// Copies are counted whatever their paint. A piece the page fills and strokes is one text object
+    /// Copies are counted by what they can draw: filled, stroked or both, in any color. A piece the page fills and strokes is one text object
     /// that is filled and stroked, or a filled one with a stroked one over it, which counts as two.
     #[test]
     fn copies_that_differ_in_paint_are_counted_by_what_draws_each_piece() {
@@ -397,6 +458,35 @@ mod tests {
         let apart = [one(FILL), two(FILL), one(STROKE), two(STROKE)];
         assert_eq!(left_out(&apart, &outlined), 1, "a filled and a stroked copy left one for the line");
         assert_eq!(left_out(&[&apart[..], &[one(FILL), two(FILL)]].concat(), &outlined), 0);
+        // Enough copies, but none that draws the stroke, or the fill.
+        let three = |paint| [one(paint), two(paint)].repeat(3);
+        assert_eq!(left_out(&three(FILL), &outlined), 1, "filled copies stood in for a stroked one");
+        assert_eq!(left_out(&three(STROKE), &outlined), 1, "stroked copies stood in for a filled one");
+        assert_eq!(left_out(&[one(FILL), two(FILL)].repeat(2), &[one(STROKE), two(STROKE), line]), 1);
+        // Nor does a text object that holds no piece take the line's word in another paint.
+        assert_eq!(left_out(&[one(FILL), one(FILL), two(FILL)], &[one(FILL), line]), 0);
+        assert_eq!(left_out(&[one(FILL), one(FILL), two(STROKE)], &[one(FILL), line]), 1);
+    }
+
+    /// A text object with only some of its letters stroked isn't what the page draws stroked whole.
+    #[test]
+    fn a_copy_stroked_in_part_is_no_stroked_copy() {
+        let mut n = node(1, "ONE", (10.0, Y), FILL);
+        assert!(!Inks::of(&n, false).stroked);
+        if let NodeKind::Text(t) = &mut n.kind {
+            let mut rest = t.runs[0].clone();
+            t.runs[0].text = "O".into();
+            rest.text = "NE".into();
+            rest.style.stroke = Paint::solid(Color::BLACK);
+            t.runs.push(rest);
+        }
+        let (whole, part) = (Inks::of(&n, true), Inks::of(&n, false));
+        assert!(whole.filled && !whole.stroked && part.is_both());
+        // Spaces don't show.
+        if let NodeKind::Text(t) = &mut n.kind {
+            t.runs[0].text = " ".into();
+        }
+        assert!(Inks::of(&n, true).is_both());
     }
 
     /// Where the page draws a copy in parts, or joined to the type beside it, how many copies it draws
@@ -436,7 +526,7 @@ mod tests {
         let (one, line) = (type_at(1, "ONE"), type_at(2, LINE));
         let of = |o: &[&Arc<Node>]| -> Vec<bool> {
             let o: Vec<_> = o.iter().map(|n| (*n).clone()).collect();
-            filled_and_stroked_pieces(&o, &mut { MAX_PAIRS }).unwrap()
+            piece_inks(&o, &mut { MAX_PAIRS }).unwrap().iter().map(|inks| inks.is_both()).collect()
         };
         let stroke = outline(3, &one);
         assert_eq!(of(&[&one, &stroke, &line]), [true, false, false]);
@@ -462,6 +552,71 @@ mod tests {
         let (one, two, line) = (("ONE", (10.0, Y), FILL), ("TWO", (b, Y), FILL), (LINE, (10.0, Y), FILL));
         assert_eq!(left_out(&[one, ("One", (10.0, Y), FILL), two], &[one, line]), 1);
         assert_eq!(left_out(&[one, ("One", (10.0, Y), FILL), one, two], &[one, line]), 0);
+    }
+
+    /// `s` along a path where the first word of the line draws: level under it, then a little down, so
+    /// that the path's box, which type on a path has, isn't flat.
+    fn on_a_path(s: &str) -> Node {
+        let mut n = node(50, s, (0.0, 0.0), FILL);
+        if let NodeKind::Text(t) = &mut n.kind {
+            let line = craft_geom::SubPath::polyline(&[Point::new(10.0, Y), Point::new(45.0, Y), Point::new(47.0, Y + 4.0)], false);
+            t.xf = Affine::IDENTITY;
+            t.kind = TextKind::OnPath { path: craft_geom::PathData::single(line), start: 0.0, end: None };
+            t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds);
+        }
+        n
+    }
+
+    /// A copy the page draws along a path, where its words have no known place, may be any of those
+    /// there: the line stays left out.
+    #[test]
+    fn a_copy_drawn_along_a_path_leaves_the_line_noted() {
+        let b = second(10.0);
+        let (one, two, line) = (("ONE", (10.0, Y), FILL), ("TWO", (b, Y), FILL), (LINE, (10.0, Y), FILL));
+        let (made, page) = ([one, two, one, two], [one, two, line]);
+        assert_eq!(left_out_with(&made, &page, vec![]), 0);
+        assert_eq!(left_out_with(&made, &page, vec![on_a_path("ONE")]), 1);
+        assert_eq!(left_out_with(&[one, two, one, two, one], &page, vec![on_a_path("ONE")]), 1, "a third copy could draw it");
+        // Type that spells nothing of a copy is none.
+        assert_eq!(left_out_with(&[one, two, one, two, ("XXX", (10.0, Y), FILL)], &page, vec![on_a_path("XXX")]), 0);
+    }
+
+    /// So may one in a font that isn't there, whose words would be placed by another font.
+    #[test]
+    fn a_copy_drawn_in_a_missing_font_leaves_the_line_noted() {
+        let b = second(10.0);
+        let (one, two, line) = (("ONE", (10.0, Y), FILL), ("TWO", (b, Y), FILL), (LINE, (10.0, Y), FILL));
+        let mut missing_font = node(50, "ONE", (10.0, Y), FILL);
+        if let NodeKind::Text(t) = &mut missing_font.kind {
+            t.runs[0].style.font_family = "No Such Font Family".into();
+        }
+        assert!(!in_its_own_font(&missing_font));
+        assert_eq!(left_out_with(&[one, two, one, two], &[one, two, line], vec![missing_font.clone()]), 1);
+        assert_eq!(left_out_with(&[one, two, one, two, one], &[one, two, line], vec![missing_font]), 1, "a third copy could draw it");
+    }
+
+    /// A private-use character may stand for any letters, so type with one where the copies are may be
+    /// one more of them: the line stays left out.
+    #[test]
+    fn private_use_characters_along_a_path_leave_the_line_noted() {
+        let b = second(10.0);
+        let (one, two, line) = (("ONE", (10.0, Y), FILL), ("TWO", (b, Y), FILL), (LINE, (10.0, Y), FILL));
+        for s in ["O\u{E028}E", "\u{E028}"] {
+            assert_eq!(left_out_with(&[one, two, one, two], &[one, two, line], vec![on_a_path(s)]), 1, "{s:?}");
+        }
+    }
+
+    /// The same along a line, where a word of private-use characters alone is no text object's.
+    #[test]
+    fn private_use_characters_along_a_line_leave_the_line_noted() {
+        let b = second(10.0);
+        let (one, two, line) = (("ONE", (10.0, Y), FILL), ("TWO", (b, Y), FILL), (LINE, (10.0, Y), FILL));
+        let made = [one, two, one, two];
+        for s in ["O\u{E028}E", "\u{E028}"] {
+            assert_eq!(left_out(&made, &[one, two, line, (s, (10.0, Y), FILL)]), 1, "{s:?}");
+            // Away from the copies it is none of them.
+            assert_eq!(left_out(&[&made[..], &[("OE", (10.0, Y + 60.0), FILL)]].concat(), &[one, two, line, (s, (10.0, Y + 60.0), FILL)]), 0);
+        }
     }
 
     /// Past the comparison budget the line stays as it is.
