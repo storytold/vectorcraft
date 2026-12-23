@@ -2770,7 +2770,8 @@ pub(crate) fn as_art_with(
 
 /// [`as_art_with`] inside the art of the symbols named in `shown` ([`resolved`]); with `apart`, a
 /// path's or compound path's Transform effects make each copy an
-/// object of its own ([`copy_leaf`]) rather than one path of every copy. With `complete`,
+/// object of its own ([`copy_leaf`]) rather than one path of every copy. The geometry effects of the
+/// objects in a live object run before its own ([`crate::group::members_as_drawn`]). With `complete`,
 /// report incomplete object geometry effects and return `None` when they are incomplete.
 /// Callers supply `complete` only when [`copied_raster_at`] returns `None` for `n`.
 fn as_art_opts(
@@ -2868,6 +2869,11 @@ fn as_art_opts(
         }
         _ => outline_art_with(symbols, paint_doc, n, symbol_art, outline, (nodes, shown, reserve), apart)?,
     };
+    if vectorcraft_doc::live::is_live(n) && !fx.is_empty() {
+        // The effects of what a live object shows run before its own, as a group's members' do.
+        let _later = own_later_effects(n);
+        crate::group::members_as_drawn(paint_doc, &mut art);
+    }
     reshape_leaves_checked(
         &mut art,
         &fx,

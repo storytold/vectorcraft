@@ -1018,6 +1018,47 @@ fn a_live_members_own_effects_run_before_its_groups() {
     }
 }
 
+/// The effects of the objects a live object shows run before its own: a 100 pt square with Offset
+/// Path 10 in a repeat scaled by half is 60 pt wide, and a 300 pt blend of such squares 160 pt, as
+/// each is on the page, in a group and baked. The light of an object in it is rounded once.
+#[test]
+fn the_effects_inside_a_live_object_run_before_its_own() {
+    let one_cell = |n: Node| {
+        let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![Arc::new(n)], 0.0, 0.0);
+        if let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind {
+            (*rows, *cols) = (1, 1);
+        }
+        Node::new(NodeId(20), NodeKind::Repeat(grid))
+    };
+    let mut blend = blend_of_squares();
+    for key in blend.children_mut().unwrap() {
+        Arc::make_mut(key).appearance.effects.push(offset_10());
+    }
+    let cases = [
+        ("repeat", one_cell(with_effect(square_at_100(), offset_10())), 60.0),
+        ("repeat without effects inside", one_cell(square_at_100()), 50.0),
+        ("blend", blend, 160.0),
+    ];
+    for (what, live, expected) in cases {
+        let live = with_effect(live, scaled(50.0));
+        let near = |w: f64| (w - expected).abs() < 1e-6;
+        let w = drawn_bounds(&crate::reshape(None, &live, None).unwrap()).unwrap().width();
+        assert!(near(w), "{what} on the page: {w}");
+        let w = drawn_width(live.clone(), effect("distort.transform", serde_json::json!({"moveH": 50})));
+        assert!(near(w), "{what} in a group: {w}");
+        let mut d = Document::new(800.0, 800.0);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, live).unwrap();
+        let baked = crate::bake_document(&d).unwrap();
+        let w = baked.node(NodeId(20)).unwrap().geometric_bounds().unwrap().width();
+        assert!(near(w), "{what} baked: {w}");
+    }
+    let turned = || effect("distort.transform", serde_json::json!({"rotate": 30}));
+    let lit = with_effect(square_at_100(), effect("artistic.roughPastels", serde_json::json!({"lightDirection": "top"})));
+    let repeat = with_effect(one_cell(with_effect(lit, turned())), turned());
+    assert_eq!(pastel_lights(&crate::reshape(None, &repeat, None).unwrap()), ["topLeft"]);
+}
+
 /// A live object inside a live member takes its own effects first as well.
 #[test]
 fn a_live_object_in_a_live_member_takes_its_own_effects_first() {
