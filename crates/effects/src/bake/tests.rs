@@ -1336,6 +1336,18 @@ fn an_instances_pathfinder_effect_does_not_combine_its_baked_art() {
     }
 }
 
+/// Each copy that a Transform effect makes of a symbol instance carries the shadow listed before
+/// it, also with a Pathfinder effect listed between the two.
+#[test]
+fn an_instances_copies_carry_its_shadow_past_a_pathfinder_effect() {
+    let mut d = doc_with_united_instance(vec![fx("stylize.dropShadow", json!({}))]);
+    let copying = fx("distort.transform", json!({"moveH": 30, "rotate": 90, "copies": 1}));
+    d.node_mut(NodeId(900)).unwrap().appearance.effects.push(copying);
+    let mut shadows = 0;
+    bake_document(&d).unwrap().walk(|n| shadows += n.appearance.effects.iter().filter(|e| e.id == "stylize.dropShadow").count());
+    assert_eq!(shadows, 2);
+}
+
 /// The art of an instance with a geometry and a Pathfinder effect, given to Pathfinder operations
 /// and compound shapes, and that of an instance with a Pathfinder effect bent by an envelope, holds
 /// no Pathfinder effect.
