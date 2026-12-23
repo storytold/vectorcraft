@@ -8029,8 +8029,9 @@ fn glyphs_only_story(text: &str, frame: usize) -> String {
 /// of it. The side is the one the glyphs stand on once laid out, on the path the object ends up
 /// with: a path that runs the other way, the same path flipped, or a copy whose own art path runs
 /// the other way puts them on the other side. A layout with its glyphs but not their positions is
-/// read the same way; one with positions keeps the spacing fitted from them. Other alignments and
-/// effects, and vertical type, keep no spacing. A frame whose matrix scales its layout up scales
+/// read the same way; one with positions keeps the spacing fitted from them. Type aligned by its
+/// ascender takes a number below 0 the other way round: a fifth of it inside the curve, half of it
+/// outside. Other alignments and effects, and vertical type, keep no spacing. A frame whose matrix scales its layout up scales
 /// the number with it, as it does the type and a fitted spacing.
 #[test]
 fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
@@ -8079,6 +8080,9 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
         frame_in(&clockwise, &format!("/2 [ 2 0 0 2 0 0 ] {options}"), 2.0),
         frame(&clockwise, "/11 << /18 20.0 /6 false >>"),
         frame(&clockwise, "/11 << /4 5000 /6 false >>"),
+        frame(&clockwise, "/11 << /2 0 /4 -20 /18 -20.0 /6 false >>"),
+        frame(&other_way, "/11 << /2 0 /4 -20 /18 -20.0 /6 false >>"),
+        frame(&clockwise, "/11 << /2 2 /4 20 /18 20.0 /6 false >>"),
     ];
     let mut stories: Vec<String> = (0..6usize).map(|i| story("ABC\\r", &[i], "/0 0", "/1 8.0")).collect();
     stories.push(glyphs_only_story("ABC", 6));
@@ -8087,7 +8091,7 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     stories.push(story("ABC\\r", &[8], "/0 0", "/1 8.0"));
     stories.push(story("ABC\\r", &[9], "/0 0", "/1 8.0"));
     stories.push(story("ABC\\r", &[10], "/0 0", "/1 8.0"));
-    stories.push(story("ABC\\r", &[11], "/0 0", "/1 8.0"));
+    stories.extend((11..15usize).map(|i| story("ABC\\r", &[i], "/0 0", "/1 8.0")));
     let doc = document_of(&frames, &stories);
     // The last object is a copy whose own art path is the circle drawn the other way round from
     // its frame's.
@@ -8102,11 +8106,11 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     let copy = format!(
         "/AI11Text :\n0 /FreeUndo ,\n0 /FrameIndex ,\n8 /StoryIndex ,\n/Art :\nX=\n{art_circle}N\n;\n/ConfiningPath ,\n2 /TextAntialiasing ,\n;\n"
     );
-    let objects: String = (0..8).map(text_object).collect::<String>() + &copy + &text_object(9) + &text_object(10) + &text_object(11);
+    let objects: String = (0..8).map(text_object).collect::<String>() + &copy + &(9..15).map(text_object).collect::<String>();
     let art = native_with_text(&(layer("Back", true, &square(10, 10)) + &layer("Spare", false, &objects)), &doc);
     let r = import(&eps(&page_square(10, 10), &art)).unwrap();
     let texts = text_of(&r.document.layers[1]);
-    assert_eq!(texts.len(), 12, "{:?}", r.warnings);
+    assert_eq!(texts.len(), 15, "{:?}", r.warnings);
     // How far the middle of the laid-out glyphs' outlines stands from the circle's centre.
     let reach = |t: &vectorcraft_doc::TextObject| {
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
@@ -8131,8 +8135,15 @@ fn type_on_a_path_without_glyph_positions_is_spaced_by_its_frames_number() {
     assert!((spacings[0] - spacings[1]).abs() > 1.0, "{spacings:?}");
     assert!((spacings[1] - spacings[2]).abs() < 1e-9, "{spacings:?}");
     assert!((spacings[0] - spacings[8]).abs() > 1.0, "{spacings:?}");
-    // Aligned by the ascender, under Skew, and vertical, the number isn't taken.
-    assert_eq!((spacings[3], spacings[4], spacings[5]), (0.0, 0.0, 0.0));
+    // Aligned by the ascender, a number below 0 closes the glyphs up where the path turns towards
+    // their tops, at a fifth of it, and opens them up at half of it on the other side.
+    for (below, above) in [(12, 0), (13, 1)] {
+        let expected = if spacings[above] < 5.0 { -10.0 } else { -4.0 };
+        assert!((spacings[below] - expected).abs() < 1e-9, "object {below}: {spacings:?}");
+    }
+    // Above 0 aligned by the ascender, under Skew, vertical, and aligned by the center, the number
+    // isn't taken.
+    assert_eq!((spacings[3], spacings[4], spacings[5], spacings[14]), (0.0, 0.0, 0.0, 0.0));
     // A layout without positions is read as none; one with positions keeps its fit.
     assert!((spacings[6] - spacings[0]).abs() < 1e-9, "{spacings:?}");
     assert!((spacings[7] - 8.0).abs() < 0.05, "{spacings:?}");
