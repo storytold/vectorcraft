@@ -1,6 +1,6 @@
 use vectorcraft_effects::contour::ContourRaster;
 
-use super::exporter::{MAX_FIELD_PX, MAX_GRADIENT_PX, MAX_PATTERN_DEPTH, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
+use super::exporter::{MAX_COORD, MAX_FIELD_PX, MAX_GRADIENT_PX, MAX_PATTERN_DEPTH, blend, color, ctm, in_range, norm, q, to_path, writable, xf};
 use super::nodes::PaintOverprint;
 use super::{
     Affine, BlendMode, Color, Exporter, GradientKind, LinearGradient, Paint, RadialGradient, Rect, SepColor, SeparationColorant, SeparationSpace,
@@ -77,14 +77,8 @@ pub(super) struct TileRun {
     /// ([`Exporter`]'s `mounted_origin`): the patterns in the symbol, brush and live art they draw
     /// move by it too.
     pub(super) origin: Vec2,
-    pub(super) art: Vec<vectorcraft_doc::Node>,
-}
-
-impl TileRun {
-    /// The boxes the objects draw in, moved with them.
-    pub(super) fn boxes(&self, symbols: &SymbolBoxes) -> impl Iterator<Item = Rect> {
-        self.art.iter().filter_map(|n| n.visual_bounds_with(symbols))
-    }
+    /// The objects, each with the box it draws in, if any, moved with it.
+    pub(super) art: Vec<(vectorcraft_doc::Node, Option<Rect>)>,
 }
 
 /// Object `n` of a tile's art moved so that `origin` ([`tile_origin`]) lies at 0.
@@ -102,27 +96,32 @@ pub(super) fn tile_art(def: &vectorcraft_doc::PatternDef, symbols: &SymbolBoxes)
     for n in def.tile_art() {
         let origin = tile_origin(def.tile, &n, symbols);
         let n = drawn_about(n, origin);
+        let b = n.visual_bounds_with(symbols);
         match runs.last_mut() {
-            Some(run) if run.origin == origin => run.art.push(n),
-            _ => runs.push(TileRun { origin, art: vec![n] }),
+            Some(run) if run.origin == origin => run.art.push((n, b)),
+            _ => runs.push(TileRun { origin, art: vec![(n, b)] }),
         }
     }
     runs
 }
 
-/// Whether tile instances of `def`, placed by `at`, may be drawn already placed because their
-/// placement or art goes past [`super::exporter::MAX_COORD`]: with a scale above 1000, or art that
-/// spans more than 100,000 pt in an object or between the points its objects are drawn about. That
+/// Whether any object of a tile may be drawn already placed because its placement `at` goes past
+/// [`MAX_COORD`]: with a scale above 1000. With the reach that [`may_move_object`] allows, that
 /// leaves a factor of 10 for the transforms the tiles are drawn under.
-pub(super) fn may_move_tiles(def: &vectorcraft_doc::PatternDef, at: Affine, symbols: &SymbolBoxes) -> bool {
-    let within = |values: &[f64], most: f64| values.iter().all(|v| v.abs() <= most);
-    let first = def.art.first().map_or(Vec2::ZERO, |n| tile_origin(def.tile, n, symbols));
-    let near = |n: &std::sync::Arc<vectorcraft_doc::Node>| {
-        let origin = tile_origin(def.tile, n, symbols);
-        let (b, gap) = (n.visual_bounds_with(symbols).unwrap_or_default() - origin, origin - first);
-        within(&[b.x0, b.y0, b.x1, b.y1, gap.x, gap.y], 1e5)
-    };
-    !within(&at.as_coeffs()[..4], 1e3) || !def.art.iter().all(near)
+pub(super) fn may_move_tiles(at: Affine) -> bool {
+    !at.as_coeffs()[..4].iter().all(|v| v.abs() <= 1e3)
+}
+
+/// Whether object `n` of `def`'s tile may be drawn already placed because its box goes past
+/// [`MAX_COORD`] about `origin` ([`tile_origin`]): it reaches more than 100,000 pt from there in a
+/// tile instance. In the `cell` of a tiling pattern, whose tiles are only moved to their offsets,
+/// one that shows in the cell and reaches no farther than half of what the period leaves of
+/// [`MAX_COORD`] stays within it.
+pub(super) fn may_move_object(def: &vectorcraft_doc::PatternDef, n: &vectorcraft_doc::Node, origin: Vec2, cell: bool, symbols: &SymbolBoxes) -> bool {
+    let (pw, ph) = def.period();
+    let most = if cell { (MAX_COORD - pw.max(ph)) / 2.0 } else { 1e5 };
+    let b = n.visual_bounds_with(symbols).unwrap_or_default() - origin;
+    ![b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.abs() <= most)
 }
 
 /// The average of the display colors of `g`'s stops, as an RGB color in the working RGB space.
@@ -591,16 +590,12 @@ impl Exporter<'_> {
         }
         let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
-        let (runs, offsets) = (tile_art(def, &self.symbols), def.offsets_covering(cell));
         let mut sb = s.stream_builder();
         let mut cs = Surface::stream(sb.surface());
-        let shift = |o: Vec2, run: &TileRun| def.instance_xf(o).translation() + run.origin;
-        let boxes: Vec<(&TileRun, Rect)> = runs.iter().flat_map(|run| run.boxes(&self.symbols).map(move |b| (run, b))).collect();
-        let reaches_out = offsets.iter().any(|&o| {
-            boxes.iter().any(|&(run, b)| {
-                let b = b + shift(o, run);
-                cell.intersect(b) != b
-            })
+        let boxes: Vec<Rect> = def.art.iter().filter_map(|n| n.visual_bounds_with(&self.symbols)).collect();
+        let reaches_out = def.offsets_covering(cell).into_iter().any(|o| {
+            let shift = def.instance_xf(o).translation();
+            boxes.iter().any(|&b| cell.intersect(b + shift) != b + shift)
         });
         let clip = reaches_out.then(|| to_path(&cs, &cell.to_path(0.1))).flatten();
         if let Some(c) = &clip {
@@ -608,31 +603,13 @@ impl Exporter<'_> {
         }
         // Pattern art is a picture of its own: it takes no part in a knockout group around the object.
         let knockout = std::mem::take(&mut self.knockout);
-        let mounted_origin = self.mounted_origin;
         let placement = std::mem::replace(&mut self.tile_placement, Affine::IDENTITY);
         let tagging = std::mem::take(&mut self.tagging);
         self.pattern_depth += 1;
-        // Each tile is drawn in the space its art is stored in, as the canvas draws it: the patterns
-        // in that art, and in the symbol, brush and live art it draws, are placed there.
-        for o in offsets {
-            for run in &runs {
-                let shift = shift(o, run);
-                self.mounted_origin = run.origin;
-                if shift != Vec2::ZERO {
-                    cs.push_transform(&xf(Affine::translate(shift)));
-                }
-                for n in &run.art {
-                    self.node(&mut cs, n, cell - shift, true);
-                }
-                if shift != Vec2::ZERO {
-                    cs.pop();
-                }
-            }
-        }
+        self.tile_instances(&mut cs, def, Affine::IDENTITY, cell);
         self.pattern_depth -= 1;
         self.tagging = tagging;
         self.tile_placement = placement;
-        self.mounted_origin = mounted_origin;
         self.knockout = knockout;
         if clip.is_some() {
             cs.pop();
@@ -1073,13 +1050,11 @@ mod tests {
         def.tile = Rect::new(0.0, 0.0, 30.0, 20.0);
         let doc = vectorcraft_doc::Document::new(10.0, 10.0);
         let symbols = &doc.symbol_boxes();
-        let run = |run: &TileRun| (run.origin.x, run.boxes(symbols).map(|b| b.x0).collect::<Vec<_>>());
+        let run = |run: &TileRun| (run.origin.x, run.art.iter().filter_map(|(_, b)| b.map(|b| b.x0)).collect::<Vec<_>>());
         let runs: Vec<_> = tile_art(&def, symbols).iter().map(run).collect();
         assert_eq!(runs, [(0.0, vec![3.0]), (1e7, vec![0.0]), (-1e7 + 20.0, vec![-20.0]), (0.0, vec![5.0])]);
-        // No one placement is in reach of objects that far apart.
-        assert!(may_move_tiles(&def, Affine::IDENTITY, symbols));
-        let together = PatternDef::new("Tile", vec![square(1e7), square(1e7 + 30.0)]);
-        assert!(!may_move_tiles(&together, Affine::IDENTITY, symbols));
+        // Each is small about its own point, however far apart they are.
+        assert!(def.art.iter().all(|n| !may_move_object(&def, n, tile_origin(def.tile, n, symbols), false, symbols)));
     }
 
     /// An object too thin for the steps an `f32` has where it lies is drawn about its own edge on

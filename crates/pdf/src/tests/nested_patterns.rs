@@ -141,6 +141,46 @@ fn tiles_past_the_number_limits_are_drawn_already_placed() {
     }
 }
 
+/// Art that reaches past a PDF's number limits where it is stored, but not where one of the tiles in
+/// a tiling pattern's cell puts it, is written there.
+#[test]
+fn oversized_art_that_a_tile_brings_within_the_limits_is_written_in_a_cell() {
+    let mut d = Document::new(40.0, 40.0);
+    // The tile to the right of the first spans x = -1e9 to 5e8 + 10, all of the cell.
+    let mut def = PatternDef::new("Tile", vec![Arc::new(filled(Rect::new(-1.5e9, 0.0, 10.0, 20.0), Paint::solid(Color::rgb8(255, 0, 0))))]);
+    def.tile = Rect::new(0.0, 0.0, 5e8, 20.0);
+    d.patterns.push(def);
+    let xf = Affine::scale_non_uniform(1e-7, 1.0);
+    add(&mut d, filled(Rect::new(0.0, 0.0, 40.0, 40.0), Paint::Pattern { pattern: "Tile".into(), xf }));
+    let report = export_with_report(&d, &PdfOptions::default()).unwrap();
+    assert!(!report.warnings.iter().any(|w| w.contains("written as their tiles")), "{:?}", report.warnings);
+    assert!(red(&render_artboard(&crate::import(&report.bytes).unwrap()), 20, 10));
+}
+
+/// One object of a tile that is past the number limits where it is stored shows where a tile brings
+/// it within them. The patterns beside it stay in place, also in a group with it, which is drawn
+/// already placed as a whole.
+#[test]
+fn oversized_art_in_a_tile_leaves_the_patterns_beside_it_in_place() {
+    for (name, art) in ARTS {
+        for grouped in [false, true] {
+            // Four tiles away, which is past the number limits for a tiling pattern's placement.
+            let mut d = striped(Affine::translate((2e9, 0.0)), art);
+            let tile = d.patterns.iter_mut().find(|p| p.name == "Tile").unwrap();
+            tile.tile = Rect::new(33.0, 0.0, 33.0 + 5e8, 20.0);
+            // It lies over the stripes' lowest quarter, and the next tile's reaches here.
+            tile.art.push(Arc::new(filled(Rect::new(33.0 - 1.4e9, 15.0, 63.0, 20.0), Paint::solid(Color::rgb8(255, 0, 0)))));
+            if grouped {
+                tile.art = vec![Arc::new(Node::group(NodeId(0), std::mem::take(&mut tile.art)))];
+            }
+            let image = render_artboard(&roundtrip(&d));
+            let row = [2, 5, 9, 13, 15, 18, 30].map(|x| red(&image, x, 5));
+            assert_eq!(row, [false, false, true, false, false, true, false], "{name}, grouped: {grouped}");
+            assert!(red(&image, 5, 17) && red(&image, 35, 17), "{name}, grouped: {grouped}: the oversized art");
+        }
+    }
+}
+
 /// PDF 1.4 files hold no fractions past 32,767: a tile that far from pattern space's origin is
 /// written near 0, with the pattern in it, so the file can be made. Farther still, the numbers of
 /// the inner pattern's placement keep it in place too.

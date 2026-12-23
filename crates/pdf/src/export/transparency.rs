@@ -13,7 +13,7 @@ use vectorcraft_doc::symbol_overrides::{instance_art, scales_art_strokes, stain}
 use vectorcraft_doc::{ImageBlob, ImageObject, PatternDef};
 
 use super::exporter::address;
-use super::paint::{drawn_about, may_move_tiles, tile_origin, writes_tiling};
+use super::paint::{drawn_about, may_move_object, may_move_tiles, tile_origin, writes_tiling};
 use super::{
     AppearanceItem, BezPath, BlendMode, Exporter, MAX_INLINE_DEPTH, Node, NodeKind, Paint, Rect, Shape, StrokeLayer, TextLayout, TextObject,
 };
@@ -166,8 +166,8 @@ struct At {
     /// Whether its pattern paints have the transforms they are written with. Art rebased to a
     /// mounted origin gets other transforms.
     placed: bool,
-    /// Whether it may be drawn moved with the tile of a pattern, its pattern paints with it
-    /// ([`Tiles::Moved`]).
+    /// Whether it may be drawn moved with the tile of a pattern ([`may_move_tiles`],
+    /// [`may_move_object`]), its pattern paints and those of the source art it draws with it.
     moved: bool,
 }
 
@@ -178,7 +178,7 @@ enum Tiles {
     Cell,
     /// As tile instances in the space the tile's art is stored in.
     Instances,
-    /// As tile instances that may be drawn already placed ([`may_move_tiles`]).
+    /// As tile instances whose placement may have them all drawn already placed ([`may_move_tiles`]).
     Moved,
 }
 
@@ -190,9 +190,10 @@ impl At {
 
 type Images = HashMap<(usize, bool), Arc<ImageBlob>>;
 
-/// Source art searched in one context: its address, inline depth, pattern depth, brush context, the
-/// mounted origin's bits and how a pattern's tiles are written.
-type ArtKey = (usize, u32, u32, bool, [u64; 2], Option<Tiles>);
+/// Source art searched in one context: its address, inline depth, pattern depth, brush context,
+/// whether it may be moved with a tile, the mounted origin's bits and how a pattern's tiles are
+/// written.
+type ArtKey = (usize, u32, u32, bool, bool, [u64; 2], Option<Tiles>);
 
 enum Answer {
     Searching,
@@ -465,7 +466,9 @@ impl<'s, 'a> Search<'s, 'a> {
                 NodeKind::PlacedDocument(p) => p.mounted_art(doc).is_some_and(|(art, transform, origin)| {
                     transform.determinant().abs() > 0.0
                         && self.with_origin(origin, |search| {
-                            !search.charge(&art) || search.node(&art, Some(source_page(page, transform)), At { in_brush: false, ..at })
+                            // Its art is drawn in its own space, wherever the file is placed.
+                            let at = At { in_brush: false, moved: false, ..at };
+                            !search.charge(&art) || search.node(&art, Some(source_page(page, transform)), at)
                         })
                 }),
                 _ => vectorcraft_doc::live::with_generation_budget(super::nodes::generation_limit(), || {
@@ -490,7 +493,8 @@ impl<'s, 'a> Search<'s, 'a> {
             NodeKind::Repeat(r) => r.repeated().iter().any(|c| self.node(c, None, at)),
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, Self::changes_symbol(n).then_some(n), At { in_brush: false, ..at }),
             NodeKind::PlacedDocument(p) => {
-                let at = At { in_brush: false, ..at };
+                // Its art is drawn in its own space, wherever the file is placed.
+                let at = At { in_brush: false, moved: false, ..at };
                 doc.mounted_placement(p).is_some_and(|read| {
                     self.named(Arc::as_ptr(read).addr(), at, None, |search| {
                         p.mounted_art(doc).is_some_and(|(art, _, origin)| {
@@ -505,7 +509,7 @@ impl<'s, 'a> Search<'s, 'a> {
 
     /// The context for source art whose pattern paints can change when rebased to a mounted origin.
     fn source_at(&self, at: At) -> At {
-        At { placed: self.mounted_origin == Vec2::ZERO, moved: false, ..at }
+        At { placed: self.mounted_origin == Vec2::ZERO, ..at }
     }
 
     /// Search art rebased to a different source origin.
@@ -556,12 +560,12 @@ impl<'s, 'a> Search<'s, 'a> {
     }
 
     /// Search named art once at the same inline and pattern depths and brush context. Art drawn
-    /// under another mounted origin is searched separately, because symbols and brushes in it can be
-    /// rebased, and so is a pattern whose `tiles` are written another way.
+    /// under another mounted origin, or moved with a tile, is searched separately, because symbols and
+    /// brushes in it can be rebased, and so is a pattern whose `tiles` are written another way.
     fn named(&mut self, address: usize, at: At, tiles: Option<Tiles>, search: impl FnOnce(&mut Self) -> bool) -> bool {
         // Adding 0 makes a negative zero positive.
         let origin = [self.mounted_origin.x, self.mounted_origin.y].map(|v| (v + 0.0).to_bits());
-        let key = (address, at.inline_depth, self.pattern_depth, at.in_brush, origin, tiles);
+        let key = (address, at.inline_depth, self.pattern_depth, at.in_brush, at.moved, origin, tiles);
         match self.seen.get(&key) {
             Some(Answer::Searching) => {
                 self.recursive_uses += 1;
@@ -678,7 +682,7 @@ impl<'s, 'a> Search<'s, 'a> {
         if at.inline_depth >= MAX_INLINE_DEPTH {
             return false;
         }
-        let at = At { depth: 0, inline_depth: at.inline_depth + 1, ..At::default() };
+        let at = At { depth: 0, inline_depth: at.inline_depth + 1, moved: at.moved, ..At::default() };
         layout.inlines.iter().any(|ig| {
             let Some(g) = text.runs.get(ig.run).and_then(|r| r.inline.as_ref()) else { return false };
             let Some(page) = page else { return self.symbol(&g.symbol, None, at) };
@@ -832,10 +836,11 @@ impl<'s, 'a> Search<'s, 'a> {
             return false;
         }
         // Source art may use either its current paint transform or one rebased to the mounted origin.
-        // Moving it with a tile can give any transform, so it may be written either way.
+        // Moving it with a tile can give any transform, so it may be written either way, unless no
+        // transform makes it a tiling pattern: it is nested too deep, or its period is too large.
         let tiling = writes_tiling(def, *xf, self.pattern_depth);
         let rebased_tiling = match at {
-            At { moved: true, .. } => !tiling,
+            At { moved: true, .. } => !tiling && writes_tiling(def, Affine::IDENTITY, self.pattern_depth),
             At { placed: true, .. } => tiling,
             _ => writes_tiling(def, Affine::translate(-self.mounted_origin) * *xf, self.pattern_depth),
         };
@@ -850,7 +855,7 @@ impl<'s, 'a> Search<'s, 'a> {
         if !expanded || (blending && opacity < 1.0) {
             return false;
         }
-        let form = if at.moved || may_move_tiles(def, *xf, &self.ex.symbols) { Tiles::Moved } else { Tiles::Instances };
+        let form = if at.moved || may_move_tiles(*xf) { Tiles::Moved } else { Tiles::Instances };
         self.tiles(def, form, at)
     }
 
@@ -864,7 +869,8 @@ impl<'s, 'a> Search<'s, 'a> {
                 // Each object of a tile is drawn about its own origin, whatever origin the art around
                 // the tile is rebased to: its pattern paints keep their transforms unless it is moved.
                 let origin = tile_origin(def.tile, art, &search.ex.symbols);
-                let at = At { placed: origin == Vec2::ZERO, moved: form == Tiles::Moved, ..at };
+                let may_move = form == Tiles::Moved || may_move_object(def, art, origin, !expanded, &search.ex.symbols);
+                let at = At { placed: origin == Vec2::ZERO, moved: may_move, ..at };
                 // Expanded tiles are placed with the paint's transform. The art of a cell is
                 // searched as it is drawn there.
                 let moved = (!expanded && origin != Vec2::ZERO).then(|| drawn_about(Node::clone(art), origin));
@@ -1018,6 +1024,80 @@ mod tests {
             let ex = Exporter::new(&d, &set);
             let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
             assert_eq!(search.paint(&tiles, 1.0, At { placed: true, ..At::default() }), blends, "placed at {scale}");
+        }
+    }
+
+    /// A pattern moved with its tile past the deepest nesting is written as tile instances wherever
+    /// it lands, so an opacity below 1 isolates the blending in it.
+    #[test]
+    fn a_pattern_moved_with_its_tile_is_no_cell_past_the_deepest_nesting() {
+        let mut d = Document::new(200.0, 200.0);
+        nested_patterns(&mut d, Affine::IDENTITY);
+        let blended = Paint::Pattern { pattern: "Level 5".into(), xf: Affine::translate((2e9, 0.0)) };
+        let set = crate::PdfSettings::default();
+        let ex = Exporter::new(&d, &set);
+        let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
+        let mut shows = |pattern_depth: u32| {
+            search.pattern_depth = pattern_depth;
+            search.paint(&blended, 0.5, At { placed: true, moved: true, ..At::default() })
+        };
+        let deepest = super::super::exporter::MAX_PATTERN_DEPTH;
+        assert_eq!([deepest - 1, deepest].map(&mut shows), [true, false]);
+    }
+
+    /// Art past the PDF number limits in the cell of a tiling pattern may be drawn already placed, so
+    /// a tiling pattern in it, or in a symbol or type in its group, may be written as tile instances.
+    /// That doesn't count for the objects beside it, which are drawn where they are stored, or for
+    /// the art of a placed file, which is drawn in its own space.
+    #[test]
+    fn a_pattern_in_oversized_art_of_a_cell_counts_written_either_way() {
+        for (how, width, blends) in [
+            ("painted", 50.0, false),
+            ("painted", 2e5, false),
+            ("painted", 2e9, true),
+            ("symbol in a group", 2e9, true),
+            ("inline graphic in a group", 2e9, true),
+            ("placed file in a group", 2e9, false),
+            ("symbol beside it", 2e9, false),
+        ] {
+            // One level less, so the innermost paint is a tiling pattern only where the first
+            // pattern in the cell is written as tile instances.
+            let nested = |d: &mut Document| {
+                let instance = nested_patterns(d, Affine::IDENTITY);
+                let art = d.pattern("Level 4").unwrap().art.clone();
+                d.patterns.iter_mut().find(|p| p.name == "Level 3").unwrap().art = art;
+                instance
+            };
+            let mut d = Document::new(200.0, 200.0);
+            let instance = nested(&mut d);
+            let wide = |look: Appearance| Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(-width, 0.0, 50.0, 20.0)), look));
+            let grouped = |n: Node| vec![Arc::new(Node::group(NodeId(0), vec![wide(Appearance::default()), Arc::new(n)]))];
+            let art = match how {
+                "painted" => vec![wide(Appearance::clone(&d.symbols[0].art.appearance))],
+                "symbol in a group" => grouped(instance),
+                "placed file in a group" => {
+                    let mut source = Document::new(60.0, 20.0);
+                    let art = Node::group(NodeId(0), vec![Arc::new(nested(&mut source))]);
+                    place(&mut d, "placed-in-a-cell".into(), source, art, Rect::new(0.0, 0.0, 40.0, 20.0));
+                    let placed = d.layers[0].children().into_iter().flatten().next().unwrap();
+                    grouped(Node::clone(placed))
+                }
+                "inline graphic in a group" => {
+                    let style = vectorcraft_doc::CharStyle::default();
+                    let mut t = TextObject::point(craft_geom::Point::new(0.0, 15.0), "", style.clone());
+                    t.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Art"), style)];
+                    grouped(Node::new(NodeId(0), NodeKind::Text(Box::new(t))))
+                }
+                _ => vec![wide(Appearance::default()), Arc::new(instance)],
+            };
+            let mut cell = PatternDef::new("Cell", art);
+            cell.tile = Rect::new(0.0, 0.0, 50.0, 20.0);
+            d.patterns.push(cell);
+            let cell = Paint::Pattern { pattern: "Cell".into(), xf: Affine::IDENTITY };
+            let set = crate::PdfSettings::default();
+            let ex = Exporter::new(&d, &set);
+            let mut search = Search::new(&ex, Sought::Blending, vectorcraft_doc::MAX_SYMBOL_NODES);
+            assert_eq!(search.paint(&cell, 1.0, At { placed: true, ..At::default() }), blends, "{how}, {width} pt");
         }
     }
 

@@ -1268,32 +1268,48 @@ impl Exporter<'_> {
 
     /// Draw the instances of `def`'s tile, placed by `at`, that reach `area`. Each is drawn in the
     /// space its art is stored in, as the canvas draws it: the patterns in that art, and in the
-    /// symbol, brush and live art it draws, are placed there. Tiles whose placement or art PDF
-    /// can't hold ([`super::exporter::MAX_COORD`]) are drawn already placed.
+    /// symbol, brush and live art it draws, are placed there. An object whose placement or box PDF
+    /// can't hold there ([`super::exporter::MAX_COORD`]) is drawn already placed; under a placement
+    /// that also turns or scales, the patterns in its symbol, brush and live art are not placed with
+    /// it. The cell of a tiling pattern is drawn this way too ([`Self::tiling`]).
     #[inline(never)]
-    fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
+    pub(super) fn tile_instances(&mut self, s: &mut Surface, def: &vectorcraft_doc::PatternDef, at: Affine, area: Rect) {
         let runs = super::paint::tile_art(def, &self.symbols);
-        let offsets = def.offsets_covering(at.inverse().transform_rect_bbox(area));
-        let place = |o, run: &super::paint::TileRun| at * def.instance_xf(o) * Affine::translate(run.origin);
-        let boxes: Vec<_> = runs.iter().map(|run| (run, run.boxes(&self.symbols).reduce(|a, b| a.union(b)).unwrap_or_default())).collect();
         let (mounted_origin, placement) = (self.mounted_origin, self.tile_placement);
-        if offsets.iter().all(|&o| boxes.iter().all(|&(run, b)| writable(s, place(o, run), b))) {
-            for o in offsets {
-                for run in &runs {
-                    let placed = place(o, run);
-                    let local_area = placed.inverse().transform_rect_bbox(area);
-                    (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
-                    s.push_transform(&xf(placed));
-                    for n in &run.art {
-                        self.node(s, n, local_area, true);
+        for o in def.offsets_covering(at.inverse().transform_rect_bbox(area)) {
+            let instance = at * def.instance_xf(o);
+            for run in &runs {
+                let placed = instance * Affine::translate(run.origin);
+                let local_area = placed.inverse().transform_rect_bbox(area);
+                let fits: Vec<bool> = run.art.iter().map(|(_, b)| writable(s, placed, b.unwrap_or_default())).collect();
+                let mut art = run.art.iter();
+                for same in fits.chunk_by(|a, b| a == b) {
+                    let art = art.by_ref().take(same.len());
+                    if same[0] {
+                        (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
+                        let moved = placed != Affine::IDENTITY;
+                        if moved {
+                            s.push_transform(&xf(placed));
+                        }
+                        for (n, _) in art {
+                            self.node(s, n, local_area, true);
+                        }
+                        if moved {
+                            s.pop();
+                        }
+                    } else {
+                        // A plain move is the same as another origin to draw the art about.
+                        let origin = if instance.with_translation(Vec2::ZERO) == Affine::IDENTITY { -instance.translation() } else { Vec2::ZERO };
+                        (self.mounted_origin, self.tile_placement) = (origin, placement);
+                        // One copy at a time: art this large can reach the area from many tiles.
+                        for (n, _) in art {
+                            let mut n = n.clone();
+                            let scaling = vectorcraft_doc::Scaling { patterns: true, ..Default::default() };
+                            vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);
+                            self.node(s, &n, area, true);
+                        }
                     }
-                    s.pop();
                 }
-            }
-        } else {
-            self.mounted_origin = craft_geom::Vec2::ZERO;
-            for n in def.instances_in(at, area) {
-                self.node(s, &n, area, true);
             }
         }
         (self.mounted_origin, self.tile_placement) = (mounted_origin, placement);
