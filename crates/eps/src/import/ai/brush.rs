@@ -463,8 +463,9 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                     let tints = n.len() == 15 && *p2 == 1.0;
                     let colorization = if tints { Colorization::Tints } else { Colorization::None };
                     // The newer form's field after the tiles isn't known; it is `0 0` in the files read
-                    // so far.
-                    let extra_plain = fields.len() < slots + 4 || fields.get(slots + 1).is_some_and(|f| f.trim() == "0 0");
+                    // so far. Fields past that form's aren't known either.
+                    let extra_plain =
+                        fields.len() < slots + 4 || (fields.len() == slots + 4 && fields.get(slots + 1).is_some_and(|f| f.trim() == "0 0"));
                     DraftKind::Pattern { tiles, scale: p3 * 100.0, colorization, all_read: extra_plain && all_settings_read(&n) }
                 }
             }
@@ -643,11 +644,11 @@ pub(super) fn settings_unread_note(n: usize) -> String {
 
 /// Do a Pattern brush's numbers `n` hold nothing past what is read, its scale and None or Tints? The
 /// others are then as a brush has them that sets no option: 1 for the first and for `Adjustment` (5),
-/// the scale again (9, 10) and 0.
+/// the scale again (9, 10) and 0. Numbers past the 15th aren't known, whatever they are.
 fn all_settings_read(n: &[f64]) -> bool {
     let [first, colorization, scale, rest @ ..] = n else { return false };
     let plain = [0.0, 1.0, 0.0, 0.0, 0.0, *scale, *scale, 0.0, 0.0, 0.0, 0.0, 0.0];
-    *first == 1.0 && (*colorization == 0.0 || (n.len() == 15 && *colorization == 1.0)) && rest.iter().zip(&plain).all(|(a, b)| a == b)
+    *first == 1.0 && (*colorization == 0.0 || (n.len() == 15 && *colorization == 1.0)) && plain.starts_with(rest)
 }
 
 /// The art sections of a Pattern brush's tiles.
