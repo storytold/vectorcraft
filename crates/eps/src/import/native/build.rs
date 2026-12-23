@@ -476,7 +476,7 @@ pub(super) fn build_weighing(
         canvas_scale,
         symbols_own_size,
         xml_ids,
-        text_looks,
+        mut text_looks,
         type_left_plain,
         bindings,
         bindings_skipped,
@@ -712,8 +712,10 @@ pub(super) fn build_weighing(
     // other live envelopes, one opens live only where the layers with it draw as the page.
     let warped_type = warped_type.compared(frame.is_some(), &mut notes);
     let bound = [&bound_text, &bound_visible];
-    let ai::TypedSettled { put_back: typed, retyped, .. } =
-        settle_warped_type(warped_type, &mut doc, &filled, &threaded_frames, bound, &mut restyled, &mut notes)?;
+    let ai::TypedSettled { put_back: typed, retyped, ungrouped, .. } =
+        settle_warped_type(warped_type, &mut doc, (&filled, &text_looks), &threaded_frames, bound, &mut restyled, &mut notes)?;
+    // Type that took the place of its group with its look is what a visibility variable binds.
+    ungrouped.iter().for_each(|slot| _ = text_looks.remove(slot));
     // A live envelope's type is the text object it took the place of, under an id of its own: a
     // variable bound to that text object binds the type in the envelope instead.
     let retyped_ids: std::collections::HashMap<NodeId, NodeId> = retyped.iter().copied().collect();
@@ -1090,11 +1092,13 @@ fn bound_slots(
 /// envelope ([`bind_variables`]). Returns what the envelopes of type did: each live one's place
 /// among them (in the order they were read) and id, with what takes its place again (its hidden
 /// type, then its drawn art), and each hidden text object a live one's type took the place of, with
-/// the id of that type.
+/// the id of that type. Type with dashes aligned to corners opens with its style live in place of its
+/// drawn look where it draws as that look; `grouped` has the group of each such look and its type, by
+/// the type's slot, and the slots of the type that took its group's place are returned too.
 fn settle_warped_type(
     mut warped: ai::WarpedType,
     doc: &mut Document,
-    filled: &std::collections::HashMap<NodeId, Filled>,
+    (filled, grouped): (&std::collections::HashMap<NodeId, Filled>, &std::collections::HashMap<NodeId, NodeId>),
     threaded: &BTreeSet<NodeId>,
     bound: [&BTreeSet<NodeId>; 2],
     restyled: &mut Vec<Rect>,
@@ -1123,13 +1127,26 @@ fn settle_warped_type(
         }
         Some((id, text))
     };
-    let typed = warped.settle_envelopes(doc, type_of);
+    let mut typed = warped.settle_envelopes(doc, type_of);
     if !typed.kept.is_empty() && !notes.iter().any(|n| n == ai::ENVELOPE_TYPE_DRAWN) {
         notes.push(ai::ENVELOPE_TYPE_DRAWN.into());
     }
+    let alone = |slot| made_type(slot).filter(|id| filled.get(&slot).is_some_and(|f| f.objects == [*id]));
+    let dashed = warped.settle_dashed(doc, alone, grouped, threaded, restyled);
+    for id in &dashed.live {
+        // Like other type with an art style, it isn't weighed against the page.
+        if let Some(text) = doc.node_mut(*id)
+            && let Some(name) = text.name.as_deref().and_then(|n| n.strip_prefix(MADE))
+        {
+            text.name = (!name.is_empty()).then(|| name.to_string());
+        }
+    }
+    typed.ungrouped = dashed.ungrouped;
     let replaced = warped.settle(doc, made, threaded, restyled);
     if replaced > 0 {
         notes.push(format!("{}: {replaced}", ai::WARPED_TYPE_DRAWN));
+    }
+    if replaced > 0 || !dashed.live.is_empty() {
         resolve_text_wrap(doc)?;
     }
     Ok(typed)
@@ -3561,7 +3578,8 @@ mod candidate_tests {
             let warped = ai::WarpedType::unchecked(vec![(id, (*look).clone())]);
             let filled = std::collections::HashMap::from([(id, Filled { text: vec![id], objects: vec![id] })]);
             let mut notes = vec![];
-            let settled = settle_warped_type(warped, &mut doc, &filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes);
+            let filled = (&filled, &std::collections::HashMap::new());
+            let settled = settle_warped_type(warped, &mut doc, filled, &BTreeSet::new(), [&BTreeSet::new(); 2], &mut vec![], &mut notes);
             assert_eq!(settled.is_ok(), ok, "{texts} text objects");
             assert_eq!(notes, ["warped text objects that came in as drawn art, not as editable type: 1"]);
         }

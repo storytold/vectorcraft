@@ -10,7 +10,7 @@ use super::{
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
     obj, paint,
 };
-use crate::import::ai::envelope::VariedStroke;
+use crate::import::ai::envelope::WeighedStroke;
 use craft_geom::PathData;
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
 
@@ -945,11 +945,16 @@ impl<'a> Reader<'a> {
         // with dashes aligned to corners and path ends, whose fitting is VectorCraft's own, within
         // checks of its own ([`crate::import::ai::MAX_DASH_CHECKS`]) and without weighing the page:
         // the envelopes' checks and share of the page check stay theirs alone. Type with such
-        // dashes keeps its drawn look, as before. A stroke with one centered width array, whose
-        // widths between its points are VectorCraft's own, takes one of the same checks, where the
-        // comparison is fine enough to show its widths ([`varied_stroke`]).
+        // dashes waits over its drawn look until it is laid out
+        // ([`crate::import::ai::envelope::WarpedType::settle_dashed`]). A stroke with one centered
+        // width array, whose widths between its points are VectorCraft's own, takes one of the same
+        // checks, where the comparison is fine enough to show its widths ([`varied_stroke`]).
+        let mut dashed = None;
         let appearance = match appearance {
-            Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => None,
+            Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => {
+                dashed = Some(ap);
+                None
+            }
             Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(|e| e.id.starts_with("warp.")) => {
                 let alike = self.envelope_checks > 0 && {
                     self.envelope_checks -= 1;
@@ -1027,7 +1032,7 @@ impl<'a> Reader<'a> {
             }
         }
         // Showing the look of a hidden object shows what it draws.
-        if centered && !look.visible {
+        if (centered || dashed.is_some()) && !look.visible {
             show_members(look);
         }
         if is_text {
@@ -1054,6 +1059,8 @@ impl<'a> Reader<'a> {
                 }
                 self.type_left_plain.push(TypeLeftPlain { slot: object.id, beside });
             }
+            let dashed = dashed.filter(|_| self.dashed_type.len() < self.dash_checks);
+            self.dashed_type.extend(dashed.and_then(|ap| dashed_look(&object, look, ap, type_copies, style)));
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
@@ -1099,6 +1106,30 @@ fn draws_art(n: &Node, depth: usize) -> bool {
         || !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Group { .. })
         || n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none())
         || n.children().into_iter().flatten().any(|c| c.visible && draws_art(c, depth + 1))
+}
+
+/// The type of slot `object` under `style`, read as `appearance`, to compare with `look` once it is
+/// laid out. The look drew `type_copies` copies of its characters, no longer in it. `None` when the
+/// two can't be compared: the look had more than one copy, draws nothing else or draws other type,
+/// or the style paints both over and under the characters, where a copy of them was in the look
+/// (what lay between isn't known).
+fn dashed_look(
+    object: &Node,
+    look: &Node,
+    appearance: Appearance,
+    type_copies: usize,
+    style: String,
+) -> Option<crate::import::ai::envelope::DashedLook> {
+    let one_side = type_copies == 0 || [0, appearance.items.len()].contains(&appearance.contents_at());
+    if type_copies > 1 || !one_side || !draws(look, &HashSet::new()) || holds_type(look) {
+        return None;
+    }
+    let mut styled = object.clone();
+    styled.appearance = appearance.into();
+    (styled.opacity, styled.blend, styled.isolate, styled.knockout, styled.knockout_shape) =
+        (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+    let characters = type_copies == 1;
+    Some(crate::import::ai::envelope::DashedLook { slot: object.id, look: look.id, characters, style, styled: Arc::new(styled) })
 }
 
 /// Is `n` or anything in it a text slot?
@@ -1445,7 +1476,7 @@ fn look_alike(
     object: &Node,
     appearance: &Appearance,
     look: &Node,
-    varied: Option<&VariedStroke>,
+    varied: Option<&WeighedStroke>,
     (hidden_ids, kept_type): (&HashSet<NodeId>, &HashSet<NodeId>),
     hidden: bool,
     layer: NodeId,
@@ -1493,38 +1524,18 @@ fn can_check_widths(object: &Node, in_brush_art: bool, checks: usize) -> bool {
 
 /// The one shown variable-width stroke of `appearance` on `object`, for [`look_alike`].
 /// `None` when it has none or more than one, or when the stroke's widths would not show even with
-/// nothing past it in the comparison ([`VariedStroke::shows_at`]).
-fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<VariedStroke> {
-    let mut varied = appearance.items.iter().filter_map(|i| match i {
-        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => s.profile.as_ref().map(|p| (i, s.width * p.widest())),
+/// nothing past it in the comparison ([`WeighedStroke::new`]).
+fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<WeighedStroke> {
+    let mut varied = appearance.items.iter().enumerate().filter_map(|(at, i)| match i {
+        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => s.profile.as_ref().map(|p| (at, s.width * p.widest())),
         _ => None,
     });
-    let (Some((item, width)), None) = (varied.next(), varied.next()) else { return None };
-    let painted = |items: Vec<AppearanceItem>| {
-        let mut node = object.clone();
-        node.appearance = Appearance { items, ..Appearance::default() }.into();
-        (node.visible, node.opacity, node.blend) = (true, 1.0, BlendMode::Normal);
-        node
-    };
-    // Its arrowheads don't take its widths. At half its opacity, it shows only where the comparison
-    // also tells a pixel it half covers from one it leaves.
-    let bare = |i: &AppearanceItem| match i {
-        AppearanceItem::Stroke(s) if std::ptr::eq(i, item) => {
-            AppearanceItem::Stroke(StrokeLayer { start_arrow: None, end_arrow: None, opacity: s.opacity / 2.0, ..s.clone() })
-        }
-        _ => i.clone(),
-    };
-    let stroke = VariedStroke {
-        with: painted(appearance.items.iter().map(bare).collect()),
-        without: painted(appearance.items.iter().filter(|i| !std::ptr::eq(*i, item)).cloned().collect()),
-        width,
-    };
-    let scale = crate::import::native::compare::compare_scale(stroke.with.visual_bounds()?);
-    stroke.shows_at(scale).then_some(stroke)
+    let (Some((at, width)), None) = (varied.next(), varied.next()) else { return None };
+    WeighedStroke::new(object, appearance, at, vec![], width)
 }
 
 /// Show every object in container `n`, at any depth.
-pub(super) fn show_members(n: &mut Node) {
+pub(crate) fn show_members(n: &mut Node) {
     for c in n.children_mut().into_iter().flatten() {
         let c = Arc::make_mut(c);
         c.visible = true;
