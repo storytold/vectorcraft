@@ -11404,8 +11404,8 @@ group, layer or compound shape itself then paint its objects without the effect.
 symbol instance count as well when the instance has a geometry effect of its own, and in PDF, print, SVG, EPS, DXF, EMF
 and WMF output also when a compound shape or a Pathfinder effect takes the instance in. An instance whose Repeaters do
 not fit is written as its symbol's art without its own geometry effects. The limit does not count the Repeaters that an
-instance expands while it is in perspective or has effects on its fill or stroke. Print as Bitmap draws each Repeater
-with them, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each distorted Repeater that it includes
+instance expands while it is in perspective, has a color adjustment of its own or has effects on its fill or stroke.
+Print as Bitmap draws each Repeater with them, so it gives no such warning. A legacy `.ai` file (`aiVersion`) holds each distorted Repeater that it includes
 that way, and other files hold those in the art of linked placed documents that way, with the same warning. Outside
 placed documents, the art of an EPS file keeps the distortion, as an image when the Repeater does not fit.
 The Adjustment dialog previews edits before applying them in one step.

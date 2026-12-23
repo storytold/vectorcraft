@@ -1913,6 +1913,8 @@ fn distorted_repeaters_under_an_effect_share_the_allowance() {
         let mut d = doc_with(wrap(900));
         let layer = d.layers[0].id;
         d.insert(Some(layer), 1, wrap(910)).unwrap();
+        // The copies of the first object get new ids, which must not include 910.
+        d.fix_next_id();
         let cost = repeater_cost(&d, &wrap(900));
         assert!(cost > 0, "{what}");
         let out = with_repeater_allowance(cost, || bake(&d, None)).unwrap();
@@ -2145,6 +2147,8 @@ fn the_repeater_in_the_art_of_an_instance_shares_the_allowance() {
     d.symbols.push(symbol("Copies", group(700)));
     let layer = d.layers[0].id;
     d.insert(Some(layer), 1, offset_instance(910, "Copies")).unwrap();
+    // The copies in the first instance get new ids, which must not include 910.
+    d.fix_next_id();
     let cost = repeater_cost(&d, &offset_instance(900, "Copies"));
     assert!(cost > 0);
     for placing in [None, Some((true, u64::MAX, WrittenLayers::default()))] {
