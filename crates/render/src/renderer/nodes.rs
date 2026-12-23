@@ -1,10 +1,11 @@
 use super::{
-    Affine, Arc, BezPath, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink, MAX_GUIDE_DASHES,
-    Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SymbolBoxes, TraceView, blend_mode, brush_fx, effects, fx, group,
-    holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items, plain_image, polygon_length, rects_overlap,
-    shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
+    Affine, Arc, BezPath, BlendMode, ClipEntry, ClipPaintEntry, Compose, Composite, Document, FillRule, Frame, GeomEntry, ISOLATION_DIM, Ink,
+    MAX_GUIDE_DASHES, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions, Renderer, Shape, SymbolBoxes, TraceView, blend_mode, brush_fx,
+    effects, fill_rule, fx, group, holds_instance, holds_plugin_effect, images, kurbo, lru, mask_value, painted_items, plain_image, polygon_length,
+    rects_overlap, shape_masked_image, single_plain_fill, text_geom_snapped, white_shape_mask,
 };
 use crate::kept_paths::{self, KeptPath};
+use crate::live::painted_straight;
 use crate::node_checks::{holds_measured_three_d, holds_type_path_three_d, measures_three_d};
 use crate::placed_document::{InMode, LayerMode, enter_layer};
 use crate::{AppearanceItem, FlatLayerBounds, WideLayerBoxes};
@@ -696,7 +697,7 @@ impl Renderer {
             && !a.is_distorted_image()
             && white_shape_mask(m)
             && let Some(region) = self.clip_of(&m.art)
-            && shape_masked_image(a, im, &region.0)
+            && shape_masked_image(a, im, (!self.in_warp_run).then_some(&region.0))
         {
             effects::stroke::note_baked_lobe_fallback(a);
             self.draw_image_in(ctx, f, &f.doc.shown_image(a, im), Some(&region), images::frame_image_tint(f, a), a.extras());
@@ -1097,7 +1098,7 @@ impl Renderer {
                         && let NodeKind::Image(im) = &image.kind
                         && !crate::node_checks::left_out(f.opts, f.doc, image)
                         && !image.is_distorted_image()
-                        && plain_image(image, im, &region.0)
+                        && plain_image(image, im, (!self.in_warp_run).then_some(&region.0))
                     {
                         let im = f.doc.shown_image(image, im);
                         self.stacked = self.stack_of(f, image);
@@ -1599,9 +1600,35 @@ impl Renderer {
                 }
             }
         }
+        let mut pieces: Vec<Arc<Node>> = vec![];
+        if backdrop.is_none() && !f.opts.outline {
+            elements(f, children, &mut |c| {
+                if c.extras().warp_piece {
+                    pieces.push(c.clone());
+                }
+            });
+        }
+        let images = self.warp_images(pieces);
+        let outline = images.as_ref().map(|i| &i.outline);
+        let mut edge_over = images.iter().flat_map(|i| &i.edge_over);
+        // The pieces of mesh-warped images that follow each other, as they are drawn.
+        let mut run: Vec<Arc<Node>> = vec![];
         elements(f, children, &mut |c| {
-            // The pieces of a mesh-warped image reach past their triangles, so no seams show.
-            let widened = self.widened_piece(f, c);
+            let within = if c.extras().warp_piece { edge_over.next() } else { None };
+            if c.extras().warp_piece && painted_straight(c) {
+                if effects::collapsed_warp_piece(c) {
+                    return;
+                }
+                if within.is_some()
+                    && let Some(drawn) = self.widened_piece(f, c, within.copied())
+                {
+                    run.push(drawn);
+                    return;
+                }
+            }
+            self.draw_warp_pieces(ctx, f, outline, std::mem::take(&mut run));
+            // A piece over a backdrop, or given another look, reaches past its triangle too.
+            let widened = self.widened_piece(f, c, None);
             let c = widened.as_ref().unwrap_or(c);
             if self.skipped(f, c) {
                 return;
@@ -1628,7 +1655,44 @@ impl Renderer {
             }
             self.knockout_passes -= u32::from(nests);
         });
+        self.draw_warp_pieces(ctx, f, outline, run);
         self.backdrop = backdrop;
+    }
+
+    /// Draw `pieces` of mesh-warped images ([`Self::widened_piece`]), which follow each other in a
+    /// knockout group, as one element. In a layer of their own they knock each other out and fill
+    /// every pixel the image touches, so no seams show. `outline`, the area that all the pieces of
+    /// the group show, then clips the layer, which gives the image's outer edge its coverage once
+    /// however many pieces meet there.
+    fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<&BezPath>, mut pieces: Vec<Arc<Node>>) {
+        pieces.retain(|c| !self.skipped(f, c));
+        if pieces.is_empty() || f.patch_rejected() {
+            return;
+        }
+        // The pieces are wound the same way, so together they erase what any of them covers.
+        let mut shape = BezPath::new();
+        for p in &pieces {
+            shape.extend(p.knockout_outline().and_then(|o| o.path_data()).map(|p| p.to_bezpath()).into_iter().flatten());
+        }
+        let layer = |ctx: &mut RenderContext, compose: Compose| {
+            ctx.set_transform(f.view);
+            ctx.set_fill_rule(fill_rule(FillRule::NonZero));
+            ctx.push_layer(outline, Some(BlendMode::new(Mix::Normal, compose)), None, None, None);
+        };
+        layer(ctx, Compose::DestOut);
+        ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
+        ctx.fill_path(&shape);
+        ctx.pop_layer();
+        layer(ctx, Compose::Plus);
+        self.nested += 1;
+        let outer = std::mem::replace(&mut self.in_warp_run, true);
+        for piece in &pieces {
+            self.knockout_pass(ctx, f, piece, Compose::DestOut);
+            self.knockout_pass(ctx, f, piece, Compose::Plus);
+        }
+        self.in_warp_run = outer;
+        self.nested -= 1;
+        ctx.pop_layer();
     }
 
     /// Whether `n` is the knockout element being drawn as its shape (see [`Self::draw_knockout`]).
