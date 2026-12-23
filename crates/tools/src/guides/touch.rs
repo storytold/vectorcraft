@@ -37,9 +37,13 @@ const SAME: f64 = 1e-6;
 /// piece of a curve between an anchor and the extreme right beside it ([`Part::arc`]).
 const SIDE: f64 = 1e-3;
 
-/// The least angle between two tangents (radians) of a move that touches in two places. Nearly
-/// parallel ones, as on either side of an anchor where a path runs smoothly, are one place.
+/// Within how much of each other (radians) two directions count as parallel, and how far out of line the
+/// two handles of an anchor may be for the path to run smoothly there, as rounded coordinates leave them.
 const APART: f64 = 1e-3;
+
+/// The least angle between two tangents (radians) of a move that touches in two places. Less apart, as on
+/// either side of an anchor where a path is bent a little, they are one place.
+const NOTCH: f64 = 0.05;
 
 /// The guide along a tangent reaches this many times the Snapping Tolerance to each side.
 const GUIDE: f64 = 10.0;
@@ -217,7 +221,8 @@ enum Pairing {
 
 impl Track {
     /// The tracks of `moved`, carried by `by`, and `target`. None for two straight segments, or when
-    /// they run in no direction both have.
+    /// they run in no direction both have. A straight segment also touches the end of an arc that runs
+    /// nearly along it ([`APART`]), as its direction may lie between those of two arcs that meet there.
     fn of(moved: Part, target: Part, by: Vec2) -> impl Iterator<Item = Self> {
         use std::f64::consts::PI;
         let straight = |p: &Part| matches!(p.shape, Shape::Edge(_));
@@ -226,13 +231,14 @@ impl Track {
         (-3..=3).map(|k| f64::from(k) * PI).filter_map(move |half| {
             let lo = moved.turn.0.max(target.turn.0 - half);
             let hi = moved.turn.1.min(target.turn.1 - half);
-            if (m && t) || hi < lo - 1e-9 {
+            let slack = if m || t { APART } else { 1e-9 };
+            if (m && t) || hi < lo - slack {
                 return None;
             }
             let kind = match (m, t) {
                 (false, false) => Pairing::Arcs(lo.min(hi), hi, half),
-                (false, true) => Pairing::Straight(lo),
-                _ => Pairing::Straight(lo + half),
+                (false, true) => Pairing::Straight(target.turn.0 - half),
+                _ => Pairing::Straight(moved.turn.0 + half),
             };
             Some(Self { moved, target, by, kind })
         })
@@ -302,7 +308,7 @@ impl Track {
         for _ in 0..12 {
             let (a, b) = (self.at(s), other.at(r));
             let turn = a.along.cross(b.along);
-            if turn.abs() < APART {
+            if turn.abs() < NOTCH {
                 return None;
             }
             let gap = b.way - a.way;
@@ -619,6 +625,34 @@ mod tests {
         // The centers of the corner arcs are 12 apart in y, so 16 apart in x where the corners touch.
         let (way, _) = touch(&rounded(58.0, 32.0, 10.0), &fixed, Some(level), 4.0).0.unwrap();
         assert!((way - Vec2::new(-2.0, 0.0)).hypot() < 0.05, "{way:?}: corner to corner");
+    }
+
+    /// A path bent by 0.02 radians is touched where it is nearest, not on both sides of the bend 3 pt away.
+    #[test]
+    fn a_slight_bend_is_not_touched_on_both_sides() {
+        let sides = [Line::new((-100.0, -1.0), (0.0, 0.0)), Line::new((0.0, 0.0), (100.0, -1.0))];
+        let bent = sides.map(|l| (Rect::from_points(l.p0, l.p1), PathSeg::Line(l)));
+        let (found, _) = touch(&circle(3.0, -10.23, 10.0), &bent, None, 4.0);
+        let (way, places) = found.unwrap();
+        assert!(way.hypot() < 0.25 && places == 1, "{way:?} in {places} places");
+    }
+
+    /// A level line touches a curve at an anchor whose handles are out of line by 0.0002 radians, so that
+    /// neither of the curves that meet there is level, whichever of the two moves.
+    #[test]
+    fn a_line_touches_an_anchor_with_handles_slightly_out_of_line() {
+        let handle = 10.0 - 5.5e-4;
+        let bowl = [
+            CubicBez::new((-10.0, 0.0), (-10.0, 5.5), (-5.5, handle), (0.0, 10.0)),
+            CubicBez::new((0.0, 10.0), (5.5, handle), (10.0, 5.5), (10.0, 0.0)),
+        ]
+        .map(|c| (Rect::new(-10.0, 0.0, 10.0, 10.0), PathSeg::Cubic(c)));
+        let l = Line::new((-20.0, 12.0), (20.0, 12.0));
+        let level = [(Rect::from_points(l.p0, l.p1), PathSeg::Line(l))];
+        for (moved, fixed, down) in [(&bowl[..], &level[..], 2.0), (&level[..], &bowl[..], -2.0)] {
+            let (way, places) = touch(moved, fixed, None, 4.0).0.unwrap();
+            assert!((way - Vec2::new(0.0, down)).hypot() < 1e-6 && places == 1, "{way:?} in {places} places");
+        }
     }
 
     /// An arc goes on as a straight side, but not as a sliver of an edge, nor where a second arc goes on.

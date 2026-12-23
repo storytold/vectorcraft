@@ -1996,6 +1996,8 @@ impl Targets {
             for b in near.iter().skip(i + 1) {
                 let hits: Vec<Point> = match (a, b) {
                     (PathSeg::Line(l), c) | (c, PathSeg::Line(l)) => c.intersect_line(*l).iter().map(|x| l.eval(x.line_t)).collect(),
+                    // A copy in place runs along the curve and crosses it nowhere.
+                    _ if a == b || *a == b.reverse() => vec![],
                     _ => meeting(a, b, p).into_iter().collect(),
                 };
                 for q in hits {

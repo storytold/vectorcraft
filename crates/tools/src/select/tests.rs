@@ -1478,6 +1478,22 @@ fn a_moved_circle_lines_up_beside_what_it_touches() {
         assert!((m - Vec2::from(want)).hypot() < 1e-6, "{m:?} for {want:?}");
         assert_eq!(label.as_deref(), Some("tangent"), "for {want:?}");
     }
+    // Held by its edge beside the other circle, that point is 3 pt from it, with no anchor near.
+    let (m, label) = circle_moved(&beside, id, (198.91, 160.4), (149.2, 150.6), Mods::default(), |_| {});
+    assert!((m - Vec2::new(150.0, 150.0)).hypot() < 1e-6, "{m:?} held by the edge between them");
+    assert_eq!(label.as_deref(), Some("tangent"));
+}
+
+/// Snap Moved Objects Tangent to Paths: a circle with a copy in place is touched as one is, also by a
+/// circle held by the edge that faces it. Its curves do not cross those of the copy.
+#[test]
+fn a_moved_circle_lands_tangent_to_a_circle_with_a_copy_in_place() {
+    let [moved, other] = TWO_CIRCLES;
+    let (d, id) = doc_with_circles(&[moved, other, other]);
+    // The point of the edge comes 2.9 pt from the circle, to the side of where the two touch.
+    let (m, label) = circle_moved(&d, id, (185.355, 185.355), TWO_APART, Mods::default(), |_| {});
+    assert!(about(m, (162.0, 184.0)), "{m:?}");
+    assert_eq!(label.as_deref(), Some("tangent"));
 }
 
 /// Snap Moved Objects Tangent to Paths: the grabbed point stays on an anchor or a crossing it comes

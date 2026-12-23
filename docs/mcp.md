@@ -15470,7 +15470,8 @@ lands on:
   grabbed point that comes near an anchor, corner or center, or that lands where paths or ruler guides cross or in the
   middle of a segment, stays there. When the bounds or a ruler guide line up as near or nearer, the selection lines up;
   in line on one axis alone, it also slides along the other until it touches. Where lining up on both axes also makes it
-  touch, as with two circles side by side, it goes there even when another touch is nearer. A grabbed anchor that lands
+  touch, as with two circles side by side, it goes there even when another touch is nearer or a point of its edge is
+  near a path. A grabbed anchor that lands
   elsewhere on a path stays there when that is as near or nearer; a point of the edge does not. With `snapMovedNearest`
   on, an anchor of the selection landing on an anchor nearer than lining up comes before touching, and its other landings
   come after. With Shift the selection slides along the drag's own line until it touches in one place. No slide goes along

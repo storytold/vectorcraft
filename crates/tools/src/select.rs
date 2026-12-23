@@ -525,7 +525,7 @@ impl MoveSnap {
     /// but a point of an edge held somewhere along a path gives way to the art landing tangent: which
     /// point of the edge was pressed means less than an anchor does. When lining up puts both axes in
     /// line where the art is tangent to other art, it goes there however near another touch is: two
-    /// circles side by side end up level with each other. With Snap Moved Objects by Nearest Point, an
+    /// circles side by side end up level with each other, also held by the edge between them. With Snap Moved Objects by Nearest Point, an
     /// anchor of the art nearer another anchor still lands on it. When lining up puts one axis in line,
     /// the art also slides along the other until it meets other art. None when the move stays where it
     /// lined up.
@@ -540,7 +540,8 @@ impl MoveSnap {
     ) -> Option<(Vec2, Vec<Overlay>)> {
         let ((art, landing), t, b) = (self.landing_art(cx, held)?, targets?, self.edges?);
         let mut search = Search::new(cx.snap_tol(), landing);
-        let lined_up = axes.contains(&true) && (held, self.grip) != (Held::Path, Grip::Edge);
+        let by_edge = (held, self.grip) == (Held::Path, Grip::Edge);
+        let lined_up = axes.contains(&true) && !by_edge;
         let reach = search.reach(lined_up.then(|| (to - d).hypot()));
         if landing.tangent
             && held == Held::Free
@@ -551,6 +552,15 @@ impl MoveSnap {
                 Some((way, ov)) => (d + way, ov),
                 None => (to, with_touch(guides.to_vec(), met)),
             });
+        }
+        if landing.tangent && by_edge {
+            // The bounds were not measured, as the point of the edge landed on a path.
+            let (adj, ov, axes) = t.snap_rects_axes(&[b + d], cx.snap_tol());
+            if axes == [true; 2]
+                && let Some(met) = t.moved_art_touching(art, d + adj, &mut search)
+            {
+                return Some((d + adj, with_touch(ov, met)));
+            }
         }
         if let Some((way, ov)) = t.snap_moved_art(art, d, b + d, reach, rulers, &mut search) {
             return Some((d + way, ov));
