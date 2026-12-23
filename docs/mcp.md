@@ -19103,7 +19103,8 @@ first, and `document.exportForScreens` checks each file before it draws that fil
 written. Give a large raster export a `path`: without one its files come back as base64, and files of more than 268 MB
 together that don't fit in the memory that way are refused. `document.exportForScreens` refuses the same without a
 `folder`, and with `zip` it refuses files of more than 268 MB together that don't fit in the memory beside their ZIP.
-Where the computer's memory can't be read, files of any size are returned and packed.
+Where the computer's memory can't be read, these two memory checks refuse nothing. A ZIP holds at most 65,534 files and
+4 GB, whatever the memory.
 
 ```json
 {"name":"export","arguments":{"path":"/tmp/plate.tif","options":{"ppi":4000,"colorModel":"gray"}}}
