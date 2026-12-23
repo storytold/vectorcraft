@@ -19857,7 +19857,14 @@ In PDF, EPS, SVG, EMF, WMF and the raster formats, the warnings of `document.exp
 `document.exportEps` give the ids in the same way for the visible objects that the export draws and whose text doesn't
 fit. The export draws the objects on the pages or artboards it writes; an EPS of the visible art and an SVG without
 chosen artboards draw all of them. A PDF leaves out the layers that don't print unless `includeNonPrinting` or
-`createLayers` is set. A `.ai` file keeps the whole text in its editing data and gives no such warning.
+`createLayers` is set. A `.ai` file keeps the whole text in its editing data and gives no such warning. As in print, the
+ids are of objects of the document only, not of type in the art of symbols, patterns, brushes, opacity masks or placed
+documents.
+
+PDF, EPS and SVG exports also say once when type that they draw has too much ruby to lay out, so it is drawn without its
+readings. That counts the type in symbols, patterns, scatter brushes on the strokes of paths, opacity masks and placed
+documents, also when an effect turns the art into an image. The symbols, patterns and brushes that a placed document
+draws from its own file count too.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.areaOptions","params":{"fit":"shrinkText","fitMinPercent":60}}}
