@@ -1011,6 +1011,11 @@ fn a_plot_of_the_arts_bounds_keeps_the_places_of_copies_that_a_repeater_fits_by_
                 if plotted {
                     // An SVG page leaves out nothing.
                     assert_eq!(page, super::export_art_bounds(&d, "svg"), "{context}");
+                    // An instance outside the Repeater is still measured by its square alone.
+                    let plain = plot_instance(&mut d, "Tile", Affine::translate((1000.0, 0.0)));
+                    plot_on_layer(&mut d, plain);
+                    let b = super::export_art_bounds(&d, "hpgl").unwrap();
+                    assert!((b.x1 - 1010.0).abs() < 1e-6, "{context}: {b:?}");
                 }
             }
         }

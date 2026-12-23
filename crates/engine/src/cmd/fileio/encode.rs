@@ -538,10 +538,11 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 /// ([`placed_instances`]), with the objects `left_out` picks hidden after placing: the guides cut
 /// the box of the whole art. Where an instance stays one, the art of a symbol with 9-slice guides,
 /// and of the symbols whose instances are in that art at any depth ([`sliced_art`]), is measured
-/// whole, and so is the art that a Repeater places by its box ([`boxed_art`]). With `objects`, `left_out` can pick more than layers: an instance whose own effect uses
-/// its art, or whose art a compound shape or an effect around it is made from, is then measured on
-/// a copy of its symbol ([`with_used_symbols`]) with only picked layers taken out, and stays an
-/// instance when its symbol has 9-slice guides.
+/// whole. The instances in the sources that a Repeater places by their boxes ([`boxed_art`]) show a
+/// copy of their symbol with its whole art. With `objects`, `left_out` can pick more than layers: an
+/// instance whose own effect uses its art, or whose art a compound shape or an effect around it is
+/// made from, is then measured on a copy of its symbol ([`with_used_symbols`]) with only picked
+/// layers taken out, and stays an instance when its symbol has 9-slice guides.
 fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> bool) -> Option<Rect> {
     let brushes = vectorcraft_brush::BrushLookup::default();
     let (with_used, used) = objects.then(|| with_used_symbols(doc, &brushes)).flatten().unzip();
@@ -642,11 +643,10 @@ fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> boo
     };
     // An effect around an instance of an `empty` symbol can keep the instance shown.
     let picked_layer = |n: &Node| matches!(n.kind, NodeKind::Layer { .. }) && left_out(n);
-    let boxed = boxed_art(src);
     let symbols: Vec<(usize, Arc<Node>)> = entries
         .iter()
         .filter_map(|(i, c)| {
-            let s = src.symbols.get(*i).filter(|s| !whole.contains(s.name.as_str()) && !boxed.contains(s.name.as_str()))?;
+            let s = src.symbols.get(*i).filter(|s| !whole.contains(s.name.as_str()))?;
             let layers_only = is_used(&s.name) || empty.contains(s.name.as_str());
             let picked: &dyn Fn(&Node) -> bool = if layers_only { &picked_layer } else { left_out };
             without_nodes(src, &brushes, &s.art, picked, *c, &mut Vec::new()).map(|art| (*i, art))
@@ -655,6 +655,20 @@ fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> boo
     if layers.is_none() && symbols.is_empty() {
         return vectorcraft_render::encode::art_bounds_as_held(src);
     }
+    let copy = |symbol: &str| format!("{symbol}{separator}placed");
+    let boxed = boxed_art(src);
+    // A whole copy of each `boxed` symbol, after the symbol's name, when any of them loses objects.
+    let changes = symbols.iter().any(|(i, _)| src.symbols.get(*i).is_some_and(|s| boxed.contains(s.name.as_str())));
+    let mut names = HashSet::new();
+    let placed: Vec<(String, vectorcraft_doc::Symbol)> = src
+        .symbols
+        .iter()
+        .filter(|s| changes && boxed.contains(s.name.as_str()) && names.insert(s.name.as_str()))
+        .map(|s| {
+            let art = remapped(&s.art, &|symbol, _| Some(copy(symbol))).unwrap_or_else(|| s.art.clone());
+            (s.name.clone(), vectorcraft_doc::Symbol { name: copy(&s.name), art, ..s.clone() })
+        })
+        .collect();
     let mut d = remapped_doc.unwrap_or_else(|| doc.clone());
     if let Some(layers) = layers {
         d.layers = layers;
@@ -663,6 +677,17 @@ fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> boo
         if let Some(s) = d.symbols.get_mut(i) {
             s.art = art;
         }
+    }
+    if !placed.is_empty() {
+        for n in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)) {
+            if let Some(new) = with_boxed_sources(n, &copy) {
+                *n = new;
+            }
+        }
+    }
+    for (from, s) in placed {
+        copy_placement(&mut d, &from, &s.name);
+        d.symbols.push(s);
     }
     vectorcraft_render::encode::art_bounds_as_held(&d)
 }
@@ -714,6 +739,13 @@ fn boxed_art(doc: &Document) -> HashSet<&str> {
         });
     }
     nested_symbol_art(doc, names)
+}
+
+/// `n` with the instances in the sources of its Repeaters that place each source by its own box
+/// ([`boxed_art`]) made instances of the symbol `copy` names; `None` when it has none.
+fn with_boxed_sources(n: &Arc<Node>, copy: &dyn Fn(&str) -> String) -> Option<Arc<Node>> {
+    let boxed = matches!(&n.kind, NodeKind::Repeat(spec) if spec.places_sources_by_box());
+    with_children(n, &mut |c| if boxed { remapped(c, &|symbol, _| Some(copy(symbol))) } else { with_boxed_sources(c, copy) })
 }
 
 /// What the layers and groups around an object draw with besides what the object draws itself, each
