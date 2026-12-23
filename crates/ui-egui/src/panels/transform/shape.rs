@@ -38,7 +38,7 @@ enum Quantity {
 const SIDES_SLIDER: RangeInclusive<f64> = 3.0..=20.0;
 
 /// A live rectangle's, polygon's, star's, heart's, arrow's, gear's, ellipse's or line's properties (Transform and
-/// Properties panels, and for the first four the Contextual Task Bar). `headed` adds the Rectangle, Polygon, Star,
+/// Properties panels, and but for a line's the Contextual Task Bar). `headed` adds the Rectangle, Polygon, Star,
 /// Heart, Arrow and Gear Properties headings; an
 /// ellipse's and a line's heading always show. Returns false, drawing nothing, for other live shapes, and for a line unless
 /// every selected object is one.
@@ -315,7 +315,7 @@ fn figure_heading(figure: Figure) -> &'static str {
 
 /// A live heart's, arrow's or gear's properties (#3865): an arrow's shaft (% of its height) and head (% of its
 /// width), a gear's teeth (a field that takes 3 to 1000 and a slider over 3 to 20) and tooth depth (% of its
-/// radius), and for each its corner radius.
+/// radius), and for each the Corner kind and the corner radius, as a polygon's.
 fn figure_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, figure: Figure, target: IdSalt) {
     // A value in percent, in the range `object.setLiveShape` takes for `key`.
     let percent = |key: &str| {
@@ -333,7 +333,8 @@ fn figure_rows(app: &mut VectorcraftApp, ui: &mut Ui, n: &Node, figure: Figure, 
             number_row(app, ui, tl!("Depth"), Some(depth * 100.0), percent("depth"), target, |v| json!({ "depth": v }));
         }
     }
-    corner_radius_row(app, ui, n);
+    corner_kind_row(app, ui, corner_style(app, n).1);
+    Field::new(tl!("Corner Radius")).show(ui, |ui, _| corner_radius_field(app, ui, n));
 }
 
 /// The polygon's Corner type select, blank while `kind` is `None` (the corners differ), as wide as its widest kind so
