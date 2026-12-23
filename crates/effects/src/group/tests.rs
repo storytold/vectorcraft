@@ -2527,7 +2527,8 @@ fn an_empty_nested_pathfinder_operation_checks_geometry_within_its_symbol_budget
     let inner = with_effect(Node::group(NodeId(11), symbols), effect("pathfinder.add", serde_json::json!({})));
     // The operation calls the hook for all three symbols. The geometry check stops at the first refused charge.
     for (left, expected_calls, spent) in [(0, 3, true), (3, 4, true), (4, 5, true), (6, 6, false)] {
-        let nodes = SymbolNodes::with_left(left);
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(left);
         let calls = std::cell::Cell::new(0);
         let hook = |n: &Node| {
             if !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
