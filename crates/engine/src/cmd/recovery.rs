@@ -862,6 +862,22 @@ pub fn folder(s: &Session) -> Option<(String, bool)> {
     }
 }
 
+/// The folders that hold recovery copies: the app's own folder, or the one a store the host
+/// installed writes to, whole, and in the folder the `recoveryFolder` preference names, which may
+/// hold the user's files too, each area.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn own_folders(s: &Session) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    let installed = s.recovery.store.as_ref().filter(|store| store.in_folder()).map(|store| store.location());
+    let mut out: Vec<_> = s.recovery.default_folder.iter().cloned().chain(installed).map(std::path::PathBuf::from).collect();
+    if let Some((chosen, true)) = folder(s) {
+        let store = FolderStore::new(chosen);
+        for area in store.areas()? {
+            out.push(store.area(&area)?);
+        }
+    }
+    Ok(out)
+}
+
 fn has_store(s: &Session) -> std::result::Result<(), String> {
     match store(s) {
         Some(_) => Ok(()),

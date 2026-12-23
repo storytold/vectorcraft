@@ -24,6 +24,7 @@ pub(crate) use depth::xml_too_deep;
 pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
 pub(crate) use fx::BLEND;
+pub(crate) use text::FACE;
 
 /// Most objects an imported SVG may expand to: a guard against `<use>` and nested-image
 /// expansion bombs (#3564).
@@ -56,10 +57,12 @@ mod css;
 mod css_transform;
 mod depth;
 mod files;
+mod foreign_object;
 mod fx;
 mod linear_rgb;
 mod symbol_units;
 mod text;
+mod unused_symbols;
 mod vector_effect;
 
 /// The XML of `svg`.
@@ -160,6 +163,8 @@ pub(crate) fn import_finding(
         return Err(too_deep());
     };
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
+    // In the XML as written: the prepass's edits show the undisplayed objects.
+    let foreign = foreign_object::note(&xml);
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {
@@ -173,6 +178,7 @@ pub(crate) fn import_finding(
     let units = RootUnits::of(xml.root_element(), sizing);
     let root_name = root_layer_name(xml.root_element());
     let mut warnings = found.warnings;
+    warnings.extend(foreign);
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
     let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);
     // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
@@ -203,6 +209,7 @@ pub(crate) fn import_finding(
     // The file's own title, when it gives one, is the document's File Info title; the document's
     // name stays what `Document::new` gave it, for the caller to name after the file.
     doc.metadata.title = root_title(xml.root_element());
+    warnings.extend(unused_symbols::note(&xml));
     let mut im = Importer {
         doc,
         warnings,
@@ -237,6 +244,7 @@ pub(crate) fn import_finding(
         max_nodes,
         error: None,
         nested_svg_images: 0,
+        in_mask: false,
         wanted: wanted.clone(),
         found: HashMap::new(),
     };
@@ -479,6 +487,8 @@ struct Importer {
     error: Option<SvgError>,
     /// How many nested SVG images were converted so far.
     nested_svg_images: usize,
+    /// Whether the art being converted is a mask's.
+    in_mask: bool,
     /// The element ids whose objects [`import_finding`] looks for.
     wanted: HashSet<String>,
     /// The object made of each element `wanted` lists, by its id.

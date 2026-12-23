@@ -371,7 +371,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) brush_plate: Option<&'a vectorcraft_doc::BrushPlate>,
     /// Original resources while drawing separated art, including opacity-mask luminance.
     pub(crate) unseparated: Option<&'a SymbolBoxes<'a>>,
-    /// Original colors prepared for overprinting inside a transparent Bitmap effect.
+    /// Original colors prepared for overprinting inside an effect that reads whole colors, such as
+    /// a transparent Bitmap.
     pub(crate) bitmap_source: Option<&'a SymbolBoxes<'a>>,
     /// Original resources for opacity masks, also while drawing a Bitmap source.
     pub(crate) mask_source: Option<&'a SymbolBoxes<'a>>,

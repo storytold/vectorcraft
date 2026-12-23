@@ -154,6 +154,126 @@ fn imported_stroked_type_keeps_the_files_cap_join_and_miter_limit() {
     }
 }
 
+/// The dash array and phase a PDF strokes its type with come in on the characters, in points on
+/// the page, whatever the rendering mode that strokes it and with replacement text too. An array
+/// that is empty, all zeros or holds a negative value strokes solid (ISO 32000-1, 8.4.3.6), as
+/// does a phase too large to read as a finite number.
+#[test]
+fn imported_stroked_type_keeps_the_files_dash_pattern() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    /// Type stroked alike: its text, its stroke's width if it has one, and the dash pattern with
+    /// its offset, in thousandths of a point.
+    type Stretch = (String, Option<i64>, Option<(Vec<i64>, i64)>);
+    let milli = |v: f64| (v * 1000.0).round() as i64;
+    let stretches = |content: &str| {
+        let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+        let bytes = pdf(&[PdfPage { resources: resources.into(), ..PdfPage::new(300.0, 200.0, content) }], None);
+        let mut found: Vec<Stretch> = vec![];
+        import(&bytes).unwrap().walk(|n| {
+            let NodeKind::Text(t) = &n.kind else { return };
+            for r in &t.runs {
+                let width = (!r.style.stroke.is_none()).then(|| milli(r.style.stroke_width));
+                let dash = r.style.stroke_dash.as_ref().map(|d| (d.pattern.iter().map(|v| milli(*v)).collect(), milli(d.offset)));
+                match found.last_mut() {
+                    Some((text, w, d)) if (&*w, &*d) == (&width, &dash) => text.push_str(&r.text),
+                    _ => found.push((r.text.clone(), width, dash)),
+                }
+            }
+        });
+        found
+    };
+    let cases = [
+        ("[4 2] 1 d", Some((vec![4000, 2000], 1000))),
+        ("[3] 0 d", Some((vec![3000], 0))),
+        ("1 J [1 5 2 5] 3 d", Some((vec![1000, 5000, 2000, 5000], 3000))),
+        ("[] 0 d", None),
+        ("[0 0] 0 d", None),
+        ("[-4 2] 0 d", None),
+        ("[4 2] 10000000000000000000000000000000000000000 d", None),
+        // Kept within the range a character's stroke takes. A phase beyond it is the equal one
+        // nearest 0, in an odd pattern (dashes and gaps swap on each repeat) as well.
+        ("[4 2] 6000003 d", Some((vec![4000, 2000], 3000))),
+        ("[3] 6000004 d", Some((vec![3000], -2000))),
+        ("[3000000 3000000] 5000000 d", Some((vec![3_000_000_000, 3_000_000_000], -1_000_000_000))),
+        ("[3000000 3000000] -5000000 d", Some((vec![3_000_000_000, 3_000_000_000], 1_000_000_000))),
+        // A longer dash is cut, and the stroke starts as far from its end as in the file: 5000000
+        // is more than the cut dash holds, 2000010 and 1 are not.
+        ("[6000000 2] 0 d", Some((vec![4_000_000_000, 2000], 0))),
+        ("[10000000 1000] 5000000 d", Some((vec![4_000_000_000, 1_000_000], 0))),
+        ("[6000000 1000] 3999990 d", Some((vec![4_000_000_000, 1_000_000], 1_999_990_000))),
+        ("[6000000 2] 5999999 d", Some((vec![4_000_000_000, 2000], -3000))),
+        // No equal phase is within the range.
+        ("[4000000 4000000 4000000 4000000] 8000000 d", None),
+    ];
+    for (settings, want) in cases {
+        for mode in ["1", "2", "5", "6"] {
+            for text in ["(WAVE) Tj", "(WA) Tj (V) Tj (E) Tj", "/Span << /ActualText (WAVE) >> BDC (WAVE) Tj EMC"] {
+                let content = format!("0 g 0 0 0 RG 2 w {settings} BT {mode} Tr /F1 60 Tf 40 110 Td {text} 0 Tr ET");
+                assert_eq!(stretches(&content), [("WAVE".to_string(), Some(2000), want.clone())], "{content}");
+            }
+        }
+    }
+    // Dashes are scaled with the page, as the width is.
+    let content = "q 2 0 0 2 0 0 cm 0 0 0 RG 1 w [4 2] 1 d BT 1 Tr /F1 30 Tf 20 55 Td (WAVE) Tj ET Q";
+    assert_eq!(stretches(content), [("WAVE".to_string(), Some(2000), Some((vec![8000, 4000], 2000)))], "{content}");
+    // Glyphs stroked with another pattern, or the same one from another phase, are a run of their
+    // own; type filled only has no dashes.
+    let content = "0 g 0 0 0 RG 2 w BT 2 Tr /F1 40 Tf 20 110 Td [4 2] 0 d (WA) Tj [4 2] 3 d (VE) Tj [] 0 d (HE) Tj 0 Tr [4 2] 0 d (NN) Tj ET";
+    let want = [
+        ("WA".to_string(), Some(2000), Some((vec![4000, 2000], 0))),
+        ("VE".to_string(), Some(2000), Some((vec![4000, 2000], 3000))),
+        ("HE".to_string(), Some(2000), None),
+        ("NN".to_string(), None, None),
+    ];
+    assert_eq!(stretches(content), want, "{content}");
+}
+
+/// A path's dashes and phase are kept within the range a character's stroke takes, as those of
+/// type are; a phase too large to read as a finite number strokes it solid.
+#[test]
+fn imported_paths_keep_dashes_and_phase_in_range() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let cases = [
+        ("[4 2] 1 d", Some((vec![4.0, 2.0], 1.0))),
+        // 1000000 from the end of the dash, which is 3000000 into the cut one.
+        ("[6000000 2] 5000000 d", Some((vec![4_000_000.0, 2.0], -1_000_002.0))),
+        ("[4 2] 10000000000000000000000000000000000000000 d", None),
+    ];
+    for (settings, want) in cases {
+        let content = format!("0 0 0 RG 2 w {settings} 20 100 m 280 100 l S");
+        let bytes = pdf(&[PdfPage::new(300.0, 200.0, content.as_str())], None);
+        let mut dashes = vec![];
+        import(&bytes).unwrap().walk(|n| {
+            dashes.extend(n.appearance.items.iter().filter_map(|i| {
+                let AppearanceItem::Stroke(s) = i else { return None };
+                Some(s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)))
+            }));
+        });
+        assert_eq!(dashes, [want], "{content}");
+    }
+}
+
+/// Text imported as outlines gathers the glyphs drawn alike in one path: glyphs stroked with
+/// other dashes, or another cap, at the same width are a path of their own.
+#[test]
+fn text_imported_as_outlines_keeps_each_dash_pattern() {
+    use vectorcraft_testkit::pdf::{PdfPage, pdf};
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let content = "0 0 0 RG 2 w BT 1 Tr /F1 40 Tf 20 110 Td [4 2] 1 d (WA) Tj (V) Tj [] 0 d (E) Tj 1 J (H) Tj ET";
+    let bytes = pdf(&[PdfPage { resources: resources.into(), ..PdfPage::new(300.0, 200.0, content) }], None);
+    let opts = ImportOptions { text_as: TextAs::Outlines, ..Default::default() };
+    let mut strokes = vec![];
+    import_with_report(&bytes, &opts).unwrap().document.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            strokes.extend(n.appearance.items.iter().filter_map(|i| {
+                let AppearanceItem::Stroke(s) = i else { return None };
+                Some((s.dash.as_ref().map(|d| (d.pattern.clone(), d.offset)), s.cap))
+            }));
+        }
+    });
+    assert_eq!(strokes, [(Some((vec![4.0, 2.0], 1.0)), LineCap::Butt), (None, LineCap::Butt), (None, LineCap::Round)]);
+}
+
 /// Fill and stroke rendering (mode 2, or 6 with a clip) draws a text-showing operator's glyphs
 /// filled, then the same glyphs stroked: the type comes in once, filled and stroked, whether the
 /// operator shows one glyph or a word, or a TJ array of strings with kerning between them, in an

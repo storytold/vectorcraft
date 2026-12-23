@@ -1704,17 +1704,27 @@ mod tests {
     }
 
     /// The bookmark picture of a document without artboards fits the art it draws, not the template
-    /// layers it leaves out.
+    /// layers it leaves out. A document whose only art is in a template sublayer gets the picture size
+    /// of an empty one.
     #[test]
     fn a_bookmarks_picture_without_artboards_is_measured_without_template_layers() {
-        let filled = |template| {
-            let mut doc = crate::testing::art_with_far_layers(template);
+        let picture = |mut doc: Document| {
             doc.artboards.clear();
-            let picture = render_state(&doc, 64);
+            render_state(&doc, 64)
+        };
+        let filled = |template| {
+            let picture = picture(crate::testing::art_with_far_layers(template));
             picture.pixels.iter().filter(|p| **p >> 24 != 0).count() * 10 > picture.pixels.len() * 9
         };
         assert!(filled(true), "the square fills the picture");
         assert!(!filled(false), "ordinary layers are measured");
+        let size = |doc| {
+            let picture = picture(doc);
+            (picture.width, picture.height)
+        };
+        let blank = size(Document::new(100.0, 100.0));
+        assert_eq!(size(crate::testing::filled_layer_with_sublayer(true)), blank);
+        assert_ne!(size(crate::testing::filled_layer_with_sublayer(false)), blank, "an ordinary sublayer is measured");
     }
 
     /// A bookmark's picture is drawn from the state it marks, at the size asked, and changes with

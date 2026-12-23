@@ -202,7 +202,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value) -> Result
 pub(super) fn encode_to(cmd: &str, f: &Format, doc: &Document, p: &Value, w: impl std::io::Write) -> Result<()> {
     let (mut so, extras) = save_options(cmd, f, doc, p)?;
     // Include Linked Files keeps placed documents' files; older versions get their art.
-    let full = if so.include_linked || so.version < vectorcraft_format::PLACED_SINCE {
+    let full = if so.version < vectorcraft_format::PLACED_SINCE {
+        crate::cmd::place::document::editable_documents(doc).0
+    } else if so.include_linked {
         crate::cmd::place::document::full_documents(doc).0
     } else {
         std::borrow::Cow::Borrowed(doc)

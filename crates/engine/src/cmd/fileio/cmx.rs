@@ -133,6 +133,7 @@ pub(super) fn encode(doc: &Document, f: &super::Format, p: &Value, use_artboards
     let mut enc = Encoded::one(written.bytes);
     enc.warnings = warnings;
     enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&rects)));
+    enc.areas = Some(rects);
     Ok(enc)
 }
 

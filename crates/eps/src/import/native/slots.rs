@@ -367,6 +367,20 @@ fn group_parts(doc: &mut Document, parts: &mut Vec<Arc<Node>>, visible: bool, lo
     true
 }
 
+/// Gives the attributes (`attrs`: its URL and data) of a text slot to the first of `parts`, which fill
+/// the slot, that is type or a group that holds type, or to the first part when there is none, in place
+/// of its own. They don't change how the parts draw, so they are no reason to nest several parts deeper
+/// in a group.
+fn attrs_to_type(parts: &mut [Arc<Node>], attrs: Option<Box<vectorcraft_doc::ObjectAttributes>>) {
+    fn holds_type(n: &Node) -> bool {
+        matches!(n.kind, NodeKind::Text(_)) || n.children().into_iter().flatten().any(|c| holds_type(c))
+    }
+    let at = parts.iter().position(|p| holds_type(p)).unwrap_or(0);
+    if let (Some(p), Some(attrs)) = (parts.get_mut(at), attrs) {
+        Arc::make_mut(p).extras_mut().attrs = Some(attrs);
+    }
+}
+
 /// Where some of `parts` (the page's parts of a text slot's type) come with an opacity mask of their
 /// own, gives each of the others a copy of the slot's `mask`, so each part is masked once, as the page
 /// draws it: a part with its own keeps it (the slot's on it too would mask it twice). Each copy after
@@ -452,6 +466,8 @@ fn fill_within(
             let wrap = n.extras().wrap;
             // The opacity mask read onto the slot (`/AI9_Mask` after the text object) is the type's.
             let mask = n.extras().mask.clone();
+            // So are its URL and data (object tags).
+            let attrs = n.extras().attrs.clone();
             // An art style read onto the slot (fills, strokes and effects round the characters) is the type's.
             let styled = (!n.appearance.items.is_empty() || !n.appearance.effects.is_empty()).then(|| n.appearance.clone());
             // The graphic style it is linked to, which the type made from the text document keeps with it.
@@ -520,6 +536,7 @@ fn fill_within(
                             Arc::make_mut(p).extras_mut().wrap = wrap;
                         }
                     }
+                    attrs_to_type(&mut parts, attrs);
                     if !wrapped {
                         for p in &mut parts {
                             let p = Arc::make_mut(p);
@@ -574,6 +591,7 @@ fn fill_within(
                     }
                     if let Some(slot) = nodes.get_mut(i) {
                         *slot = Arc::new(*text);
+                        attrs_to_type(std::slice::from_mut(slot), attrs);
                     }
                     i += 1;
                     continue;
@@ -1066,6 +1084,61 @@ mod tests {
         assert!(children.iter().all(|c| c.extras().wrap.is_none() && matches!(c.kind, NodeKind::Text(_))));
         // The slot became the group, which holds its two text objects.
         assert_eq!(filled.get(&slot), Some(&Filled { text: children.iter().map(|c| c.id).collect(), objects: vec![nodes[0].id] }));
+    }
+
+    /// A text slot's URL and data go to the type that fills it: to made type, to the page's one text
+    /// object, and to the first text object of the page's parts when there are several, which stay
+    /// apart.
+    #[test]
+    fn a_slots_url_and_data_are_its_types() {
+        let mut doc = Document::new(100.0, 100.0);
+        let text = |doc: &mut Document, x: f64| {
+            let t = vectorcraft_doc::TextObject::point(Point::new(x, 50.0), "Part", Default::default());
+            Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)))
+        };
+        let url = "https://example.com/a";
+        let fill_slot = |doc: &mut Document, content: Content, tagged: bool, wrap: Option<vectorcraft_doc::TextWrap>| {
+            let mut slot = Node::group(doc.alloc_id(), vec![]);
+            slot.name = Some("\u{0}text0:0".into());
+            slot.extras_mut().wrap = wrap;
+            if tagged {
+                slot.edit_attrs(|a| {
+                    a.url = url.into();
+                    a.data.push(("Kind".into(), "title".into()));
+                });
+            }
+            let mut nodes = vec![Arc::new(slot)];
+            let mut content = vec![content].into_iter();
+            let (mut empty, mut made, mut filled) = (0, vec![], std::collections::HashMap::new());
+            fill_slots(doc, &mut nodes, &mut content, &Default::default(), &mut empty, &mut made, &mut vec![], &mut filled).unwrap();
+            nodes
+        };
+        let fill = |doc: &mut Document, content: Content, tagged: bool| fill_slot(doc, content, tagged, None);
+        let of = |n: &Node| n.extras().attrs.as_ref().map(|a| (a.url.clone(), a.data.clone()));
+        let want = Some((url.to_string(), vec![("Kind".to_string(), "title".to_string())]));
+        let made = Content::Made(Box::new(text(&mut doc, 10.0)), None, true);
+        let page = Content::Page(vec![Arc::new(text(&mut doc, 10.0))]);
+        for content in [made, page] {
+            let nodes = fill(&mut doc, content, true);
+            assert!(matches!(nodes.as_slice(), [n] if matches!(n.kind, NodeKind::Text(_)) && of(n) == want), "{nodes:?}");
+        }
+        // The first part is a stroke round the type.
+        let stroke = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Default::default());
+        let parts = vec![Arc::new(stroke), Arc::new(text(&mut doc, 10.0)), Arc::new(text(&mut doc, 60.0))];
+        let nodes = fill(&mut doc, Content::Page(parts.clone()), true);
+        assert_eq!(nodes.iter().map(|n| of(n)).collect::<Vec<_>>(), [None, want.clone(), None], "{nodes:?}");
+        let nodes = fill(&mut doc, Content::Page(parts.clone()), false);
+        assert_eq!(nodes.iter().map(|n| of(n)).collect::<Vec<_>>(), [None, None, None], "{nodes:?}");
+        // The page's type is in a group of its own after the stroke.
+        let group = Node::group(doc.alloc_id(), vec![parts[1].clone()]);
+        let nodes = fill(&mut doc, Content::Page(vec![parts[0].clone(), Arc::new(group)]), true);
+        assert_eq!(nodes.iter().map(|n| of(n)).collect::<Vec<_>>(), [None, want.clone()], "{nodes:?}");
+        // A wrap object's parts are in a group, which takes them.
+        let wrap = vectorcraft_doc::TextWrap { offset: 3.0, invert: false };
+        let nodes = fill_slot(&mut doc, Content::Page(parts), true, Some(wrap));
+        let [group] = nodes.as_slice() else { panic!("one group: {nodes:?}") };
+        assert_eq!(of(group), want);
+        assert!(group.children().is_some_and(|c| c.len() == 3 && c.iter().all(|n| of(n).is_none())), "{group:?}");
     }
 
     /// A text slot with an opacity mask hands it to the type that fills it: to made type, to the

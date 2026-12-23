@@ -33,7 +33,7 @@ fn a_centered_width_array_reads_as_uneven_with_its_profile() {
         (t(&["0", "1"]) + &w(&["1", "0.1"]), vec![(0.0, 1.0, 1.0), (1.0, 0.1, 0.1)]),
     ] {
         let style = width_style(&arrays);
-        assert!(style.plain && !style.simple && style.uneven, "{arrays:?}: {style:?}");
+        assert!(style.plain && !style.simple && !style.stacked && style.uneven && style.centered, "{arrays:?}: {style:?}");
         let [StyleItem::Stroke { width, profile, .. }] = style.items.as_slice() else { panic!("{:?}", style.items) };
         assert_eq!((*width, profile.as_ref().map(|p| p.points.clone())), (30.0, Some(points)), "{arrays:?}");
     }
@@ -54,7 +54,7 @@ fn a_uniform_or_unreadable_width_profile_stays_a_live_stroke() {
         t(&["nan", "nan"]) + &w(&["0", "1"]),
     ] {
         let style = width_style(&arrays);
-        assert!(style.plain && style.simple, "{arrays:?}: {style:?}");
+        assert!(style.plain && style.simple && !style.centered, "{arrays:?}: {style:?}");
         let [StyleItem::Stroke { width, profile, .. }] = style.items.as_slice() else { panic!("{arrays:?}: {:?}", style.items) };
         assert_eq!((*width, profile), (30.0, &None), "{arrays:?}");
     }

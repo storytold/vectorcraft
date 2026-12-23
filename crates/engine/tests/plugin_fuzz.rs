@@ -907,7 +907,9 @@ proptest! {
         kind in prop::sample::select(vec!["filter", "effect", "exporter", "importer"]),
         names in prop::collection::vec(
             prop_oneof![
-                prop::sample::select(vec!["doc.read", "doc.write", "state", "effect.render", "export.write", "import.read", "progress", "ui.panel", ""]),
+                prop::sample::select(vec![
+                    "doc.read", "doc.write", "state", "effect.render", "export.write", "import.read", "progress", "ui.panel", "files.read", "",
+                ]),
                 Just("doc.read\u{202E}"),
                 Just("\u{0007}"),
             ],

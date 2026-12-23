@@ -2,12 +2,14 @@
 //! database (Retype's matching, `vectorcraft_text::retype`).
 
 #[cfg(not(target_arch = "wasm32"))]
-use craft::font_catalog::{Catalog, FaceInfo};
+use craft::font_catalog::Catalog;
+use craft::font_catalog::FaceInfo;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::Path;
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::make_face;
+use super::face::VariationAxis;
 #[cfg(not(target_arch = "wasm32"))]
 use super::face::{FontBytes, file_stamp};
 #[cfg(not(target_arch = "wasm32"))]
@@ -92,6 +94,25 @@ impl FontDb {
         {
             let _ = (faces, max_len);
             UnloadedFile::default()
+        }
+    }
+
+    /// The Variable Font axes of the fonts in the file that holds `face`, a face of
+    /// [`Self::catalog`], each with its index in the catalog: read as [`Self::read_unloaded_faces`]
+    /// reads the file, of a suitcase font only the font `face` is in. Empty on wasm.
+    pub(super) fn read_file_axes(&self, face: &FaceInfo, max_len: u64) -> Vec<(u32, Vec<VariationAxis>)> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let Some(path) = face.path.as_deref() else { return vec![] };
+            let read = read_faces_of(self.catalog(), path, std::slice::from_ref(face), max_len);
+            // A suitcase font's index is its place in the fork, and each font read from there is a file of its own.
+            let suitcase = crate::suitcase::is_suitcase(path);
+            read.faces.iter().map(|f| (if suitcase { face.index } else { f.index }, f.axes())).collect()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (face, max_len);
+            vec![]
         }
     }
 

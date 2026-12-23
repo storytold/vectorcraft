@@ -1536,6 +1536,17 @@ impl GraphicFrame {
         }
     }
 
+    /// Does the object have `face`, with some of it turned toward the viewer?
+    pub(super) fn shows(&self, face: PlanarFace) -> bool {
+        if face == PlanarFace::Side {
+            return self.side.as_ref().is_some_and(|s| !s.pieces.is_empty());
+        }
+        match &self.membrane {
+            Some(membrane) => membrane.pieces.iter().any(|p| p.face == face),
+            None => self.map(face).is_some_and(|m| m.visible),
+        }
+    }
+
     /// The point of `face`'s plane that offset `(x, y)` names, as [`MappedGraphic`] places a
     /// graphic's center.
     fn art_point(&self, face: PlanarFace, (x, y): (f64, f64)) -> Point {

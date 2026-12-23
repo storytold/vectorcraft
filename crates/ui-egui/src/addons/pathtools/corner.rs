@@ -14,6 +14,7 @@ use vectorcraft_doc::LiveCorners;
 use vectorcraft_tools::addons::corner_tool::{ID, MAX_RADIUS, RADIUS};
 
 use super::{row, run, typed};
+use crate::addons::options_focus;
 use crate::canvas::rulers::general_lengths;
 use crate::dialogs::corners::kind_label;
 use crate::{VectorcraftApp, fields};
@@ -54,8 +55,13 @@ pub(super) fn section(app: &mut VectorcraftApp, ui: &mut Ui) {
     Text::new(tl!("Corners")).show(ui);
     Text::new(crate::i18n::fmt(tl!("Corners selected: {count}"), &[("count", &count.to_string())])).show(ui);
     let mut set: Option<Value> = None;
+    let focus = options_focus::take(app, ui, ID);
     let radius_field = |ui: &mut Ui| {
         let field = fields::size_field(ui, tl!("Radius"), Some(radius), lengths).range(0.0..=MAX_RADIUS);
+        let field = match focus {
+            Some(focus) => field.request_focus(focus),
+            None => field,
+        };
         typed(field.show(ui).events.landed())
     };
     if let Some(v) = row(ui, "Radius", "corner-tool-radius", radius_field) {

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use craft_geom::{Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind};
+use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeKind, Shared};
 use vectorcraft_effects::RasterFx;
 use vectorcraft_svg::{ExportOptions, export, import, import_with_report};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
@@ -193,6 +193,52 @@ fn uses_the_symbol_cant_stand_for_stay_art() {
     let instances = a.iter().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. })).count();
     assert_eq!(instances, 2, "the red ones not scaled: {a:?}");
     assert_similar(&render_artboard(&d), &resvg_render(&svg(body), 200, 120), 24.0, 0.003);
+}
+
+/// #14053: symbols no `<use>` shows are counted in a warning, in a file with nothing else (an icon
+/// sprite) and in one that also draws.
+#[test]
+fn unused_symbols_are_reported() {
+    let sprite = r#"<symbol id="a" viewBox="0 0 20 20"><circle cx="10" cy="10" r="8"/></symbol><symbol id="b"><g><path d="M2 2H9V9Z"/></g></symbol>"#;
+    let one = format!(r##"<use href="#a"/>{sprite}"##);
+    // Only `c` shows `b`, and nothing shows `c`.
+    let nested = format!(r##"<defs>{sprite}<symbol id="c"><use href="#b"/></symbol></defs><use xlink:href="#a"/>"##);
+    // A sprite put in a page is often not displayed.
+    let hidden = format!(r#"<g display="none">{sprite}</g>"#);
+    // The second symbol of an id can't be used.
+    let twice = format!(r##"<use href="#a"/><symbol id="a"><rect width="5" height="5"/></symbol>{}"##, sprite.replace("\"b\"", "\"a\""));
+    // usvg doesn't read the wrapper, so nothing in it uses `a`.
+    let wrapped = format!(r##"<x:wrapper xmlns:x="urn:x"><use href="#a"/></x:wrapper>{sprite}"##);
+    // A symbol whose art is what its `<use>` shows, and one that also uses itself.
+    let shown = r##"<defs><g id="g"><rect width="5" height="5"/></g></defs><symbol id="s"><use href="#g"/></symbol>"##;
+    let looped = r##"<symbol id="a"><use href="#a"/><rect width="5" height="5"/></symbol>"##;
+    for (body, left_out) in [(sprite, 2), (one.as_str(), 1), (&nested, 2), (&hidden, 2), (&twice, 2), (&wrapped, 2), (shown, 1), (looped, 1)] {
+        let (_, w) = open(body);
+        assert!(matches!(w.as_slice(), [w] if w.contains("unused symbol") && w.starts_with(&left_out.to_string())), "{body}: {w:?}");
+    }
+}
+
+#[test]
+fn used_and_empty_symbols_are_not_reported() {
+    let dot = r#"<symbol id="dot"><circle cx="5" cy="5" r="4"/></symbol>"#;
+    for body in [
+        format!(r##"{dot}<symbol id="pair"><use href="#dot"/><use href="#dot" x="20"/></symbol><use href="#pair"/>"##),
+        format!(r##"{dot}<g display="none"><use href="#dot"/></g>"##),
+        format!(r##"{dot}<defs><g id="g"><use href="#dot"/></g></defs><use href="#g"/>"##),
+        format!(
+            r##"{dot}<pattern id="p" width="10" height="10" patternUnits="userSpaceOnUse"><use href="#dot"/></pattern><rect width="50" height="50" fill="url(#p)"/>"##
+        ),
+        // The link without a prefix wins, wherever it stands.
+        format!(r##"{dot}<use xlink:href="#missing" href="#dot"/>"##),
+        r##"<symbol id="missing"><use href="#gone"/></symbol><symbol id="empty"><use href="#none"/></symbol><g id="none"/>"##.into(),
+        r##"<symbol id="a"><use href="#a"/></symbol>"##.into(),
+        r#"<symbol id="s"><x:wrapper xmlns:x="urn:x"><rect width="5" height="5"/></x:wrapper></symbol>"#.into(),
+        r#"<symbol id="none"/><symbol id="defs"><title>Colors</title><defs><clipPath id="c"><rect width="5" height="5"/></clipPath></defs></symbol>"#
+            .into(),
+    ] {
+        let (_, w) = open(&body);
+        assert!(w.is_empty(), "{body}: {w:?}");
+    }
 }
 
 #[test]
@@ -432,6 +478,132 @@ fn a_mask_counts_only_inside_its_region() {
     let d = import(&doc("")).unwrap();
     let mask = art(&d)[0].extras().mask.clone().unwrap();
     assert!(matches!(mask.art.kind, NodeKind::Path { .. }), "{:?}", mask.art.kind);
+}
+
+/// Art drawn through 20 masks of `mask` in a group filtered by a color matrix of `values`, as cairo
+/// writes a group's opacity.
+fn cairo_masks(values: &str, mask: &str) -> String {
+    let body: String = (0..20)
+        .map(|i| {
+            let (x, y) = (i % 5 * 40, i / 5 * 30);
+            format!(
+                r##"<mask id="m{i}" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><g filter="url(#f)">{mask}</g></mask><g mask="url(#m{i})"><rect x="{x}" y="{y}" width="36" height="26" fill="#06c"/></g>"##
+            )
+        })
+        .collect();
+    format!(
+        r#"<filter id="f" x="0%" y="0%" width="100%" height="100%"><feColorMatrix in="SourceGraphic" type="matrix" values="{values}"/></filter>{body}"#
+    )
+}
+
+/// The SVG filters that drawing the opacity masks of `d` runs.
+fn filters_in_masks(d: &Document) -> usize {
+    let mut n = 0;
+    for m in art(d).iter().filter_map(|n| n.extras().mask.as_ref()) {
+        m.art.walk(&mut |a| n += a.appearance.effects.len());
+    }
+    n
+}
+
+/// The matrix cairo's masks have: white, with the alpha of the art.
+const WHITE: &str = "0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0";
+
+/// #14052: a mask whose filter only makes its art white has white art and no filter to run each
+/// time it is drawn, and draws the same.
+#[test]
+fn masks_that_only_make_their_art_white_run_no_filter() {
+    const DEFS: &str = r##"<linearGradient id="g"><stop stop-color="#000"/><stop offset="1" stop-color="#f00" stop-opacity="0"/></linearGradient><clipPath id="c"><path d="M10 10H190V100H60Z"/></clipPath>"##;
+    for mask in [
+        r#"<rect width="200" height="120" fill-opacity="0.2"/>"#,
+        // Art that overlaps, with a gradient, a stroke cut at the filter's region and a clip.
+        r##"<rect x="5" y="5" width="150" height="80" fill="red" fill-opacity="0.5" stroke="#00f" stroke-width="10"/><g opacity="0.6"><circle cx="100" cy="60" r="50" fill="#0a0"/></g>"##,
+        r##"<path d="M0 0H200V120H0Z" fill="url(#g)" clip-path="url(#c)"/>"##,
+    ] {
+        let body = format!("{DEFS}{}", cairo_masks(WHITE, mask));
+        let (d, w) = open(&body);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(art(&d).iter().filter(|n| n.extras().mask.is_some()).count(), 20, "{mask}");
+        assert_eq!(filters_in_masks(&d), 0, "{mask}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg(&body), 200, 120), 6.0, 0.003);
+    }
+}
+
+/// The subpaths of a compound path share one appearance, with a gradient's stops in it, once they
+/// are made white for a mask: one with cairo's filter, and an alpha mask.
+#[test]
+fn white_subpaths_in_a_mask_share_their_appearance() {
+    let defs = r##"<linearGradient id="g"><stop stop-color="#f00"/><stop offset="1" stop-color="#00f" stop-opacity="0"/></linearGradient>"##;
+    let path = r##"<path d="M0 0H30V30H0ZM50 0H80V30H50ZM100 0H130V30H100Z" fill="url(#g)"/>"##;
+    let alpha = format!(r##"<mask id="m" mask-type="alpha">{path}</mask><rect width="200" height="120" mask="url(#m)"/>"##);
+    for masks in [cairo_masks(WHITE, path), alpha] {
+        let (d, _) = open(&format!("{defs}{masks}"));
+        let all = art(&d);
+        let mask = all.iter().find_map(|n| n.extras().mask.as_ref()).expect("a mask");
+        let mut compounds = 0;
+        mask.art.walk(&mut |n| {
+            if let NodeKind::Compound { children, .. } = &n.kind {
+                compounds += 1;
+                let sharing = children.iter().filter(|c| Shared::ptr_eq(&c.appearance, &n.appearance)).count();
+                assert_eq!((children.len(), sharing), (3, 3), "{masks}");
+                let Paint::Gradient(g) = n.appearance.items[0].paint() else { panic!("{:?}", n.appearance) };
+                assert_eq!(g.gradient.stops.iter().map(|s| s.color).collect::<Vec<_>>(), [Color::WHITE; 2], "{g:?}");
+            }
+        });
+        assert_eq!(compounds, 1, "{masks}");
+    }
+}
+
+/// White paints would not draw what the filter does here, so it stays: a matrix that reads the
+/// art's colors, one with a region of its own, and art whose colors aren't in its paints.
+#[test]
+fn other_filters_in_masks_stay() {
+    let rect = r##"<rect width="200" height="120" fill="#888" fill-opacity="0.5"/>"##;
+    let own_region = cairo_masks(WHITE, rect).replace("<feColorMatrix", r#"<feColorMatrix x="0" y="0" width="100" height="120" "#);
+    let difference = r##"<rect width="200" height="120" fill="#888"/><rect width="90" height="120" fill="#888" style="mix-blend-mode:difference"/>"##;
+    let pattern = r##"<pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse"><rect width="12" height="20" fill="#333"/></pattern><rect width="200" height="120" fill="url(#p)"/>"##;
+    let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNoAAIABQUCAaxTIjoAAAAASUVORK5CYII=";
+    let image = format!(r#"<image width="200" height="120" href="data:image/png;base64,{pixel}"/>"#);
+    for body in [
+        cairo_masks("0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0.2126 0.7152 0.0722 0 0", rect),
+        cairo_masks("0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0.5 0", rect),
+        own_region,
+        cairo_masks(WHITE, difference),
+        cairo_masks(WHITE, pattern),
+        cairo_masks(WHITE, &image),
+    ] {
+        let (d, _) = open(&body);
+        assert_eq!(filters_in_masks(&d), 20, "{body}");
+    }
+    // Outside a mask the art's colors are the user's to edit under the filter.
+    let (d, _) = open(&format!(r##"<filter id="f"><feColorMatrix values="{WHITE}"/></filter><g filter="url(#f)">{rect}</g>"##));
+    assert_eq!(effects(&d).len(), 1);
+}
+
+/// A symbol and a pattern whose own art has the filter keep it, whether a mask or the page shows
+/// them first: their definition is one for both, and the page's colors are the user's to edit.
+#[test]
+fn art_shared_with_a_mask_keeps_its_filter_and_colors() {
+    let filter = format!(r#"<filter id="f"><feColorMatrix values="{WHITE}"/></filter>"#);
+    let red = r##"<g filter="url(#f)"><rect width="20" height="20" fill="#f00"/></g>"##;
+    let symbol = format!(r#"{filter}<symbol id="s" overflow="visible">{red}</symbol>"#);
+    let pattern = format!(r#"{filter}<pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse">{red}</pattern>"#);
+    for (defs, shown) in [(symbol, r##"<use href="#s"/>"##), (pattern, r##"<rect width="60" height="60" fill="url(#p)"/>"##)] {
+        let masked = format!(r##"<mask id="m">{shown}</mask><rect width="60" height="60" fill="#06c" mask="url(#m)"/>"##);
+        let page = format!(r#"<g transform="translate(100 0)">{shown}</g>"#);
+        for body in [format!("{defs}{masked}{page}"), format!("{defs}{page}{masked}")] {
+            let (d, _) = open(&body);
+            let shared: Vec<&Node> = d.symbols.iter().map(|s| &*s.art).chain(d.patterns.iter().flat_map(|p| p.art.iter().map(|a| &**a))).collect();
+            assert_eq!(shared.len(), 1, "{body}");
+            let (mut filters, mut reds) = (0, 0);
+            shared[0].walk(&mut |n| {
+                filters += n.appearance.effects.len();
+                reds += usize::from(n.appearance.items.iter().any(|i| *i.paint() == Paint::solid(Color::rgb8(255, 0, 0))));
+            });
+            assert_eq!((filters, reds), (1, 1), "{body}");
+            let instances = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. });
+            assert_eq!(art(&d).iter().filter(|n| instances(n)).count(), d.symbols.len(), "the page's: {body}");
+        }
+    }
 }
 
 /// The one drop shadow of the only object: (dx, dy, blur, colour, opacity %).

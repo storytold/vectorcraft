@@ -43,6 +43,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_brush::{Bristle, Brush, BrushKind, Calligraphic, Variation};
 use vectorcraft_doc::{AppearanceItem, ColorProfiles, Document, NodeId};
 
+use super::brush_art_options::ArtSource;
 use super::color_context::OwnerProfiles;
 use super::{brush_art_options, form, host};
 use crate::VectorcraftApp;
@@ -175,7 +176,7 @@ fn open_dialog(app: &mut VectorcraftApp, f: &Map<String, Value>, object_keys: Op
     let size_source = f.get("sizeSource").and_then(Value::as_str).map(|source| (source, can_use_profile));
     // Modal: no edit changes the art while the dialog is open, so the previews read this snapshot. A command can still
     // assign the drawing other profiles, which they follow through `profiles`.
-    let rows = rows(ty, object, size_source, Some(source.doc.clone()), &profiles, crate::canvas::rulers::unit_kind(app.session.general_unit()));
+    let rows = rows(ty, object, size_source, &ArtSource::of(source), &profiles, crate::canvas::rulers::unit_kind(app.session.general_unit()));
     let title = Label::from(title(ty, object));
     let mut initial = form::fields_of(&rows, f);
     // The hidden values the rows read whole stay JSON: an untagged read makes an array a list of values.
@@ -523,16 +524,10 @@ fn params(d: &DialogFields) -> Value {
 }
 
 /// The rows of Brush Options for brush type `ty`: the Name (not for Options of Selected Object, which
-/// sets a path's settings, not the brush) and the type's own rows. `doc` gives the previews the
+/// sets a path's settings, not the brush) and the type's own rows. `source` gives the previews the
 /// resources (patterns, symbols…) the art uses, and `profiles` shows its colors.
-fn rows(
-    ty: &str,
-    object: bool,
-    size_source: Option<(&str, bool)>,
-    doc: Option<Arc<Document>>,
-    profiles: &OwnerProfiles,
-    unit: UnitKind,
-) -> Vec<Param> {
+fn rows(ty: &str, object: bool, size_source: Option<(&str, bool)>, source: &ArtSource, profiles: &OwnerProfiles, unit: UnitKind) -> Vec<Param> {
+    let doc = Some(source.doc.clone());
     let mut rows = Vec::new();
     if !object {
         rows.push(Param::new("name", tl!("Name:"), ParamKind::text("")));
@@ -551,7 +546,7 @@ fn rows(
         "bristle" => rows.extend(bristle_rows(doc, profiles, unit)),
         "calligraphic" => rows.extend(calligraphic_rows(doc, profiles)),
         _ => {
-            rows.extend(brush_art_options::rows(ty, object, profiles));
+            rows.extend(brush_art_options::rows(ty, object, source, profiles));
             rows.push(preview_row(doc, profiles, ty));
         }
     }

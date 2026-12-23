@@ -385,6 +385,7 @@ fn plugin_row(m: &Manifest, key: &str, p: &PluginParam) -> Param {
             )
         }
         ParamSpec::Color { default } => Param::new(key, name, ParamKind::color(color_in(default))),
+        ParamSpec::File { max_files, .. } => super::plugin_files::row(key, name, *max_files > 1),
     };
     if p.ui.widget == Some(vectorcraft_plugins::dialog::Widget::PopupSlider) {
         let decimals = if matches!(&p.spec, ParamSpec::Int { .. }) { 0 } else { 12 };

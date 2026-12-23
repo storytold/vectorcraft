@@ -27,7 +27,9 @@ Y-up page space is flipped so each page's top-left is the artboard's origin.
 
 These are skipped or approximated. Each kind is named once in the warnings, with a count.
 
-Files containing `TextEffs` or FreeHand 8 `ImageImport` currently return the unknown-record-size error.
+Files with text effects (`TextEffs`), and FreeHand 8 files with a placed image (`ImageImport`) or
+text on a path (`PathTextLineInfo`), are refused, because the size of those records is not confirmed.
+So are FreeHand 8 and 9 files with a contour gradient (`ContourFill`, `NewContourFill`).
 Other placed images (`ImageImport`, `SwfImport`) are left out. Tile fills are left unfilled. Pattern
 fills and pattern strokes become their solid colour. Procedure (custom) paints and PostScript
 paints become a solid colour. Lens fills become a flat colour (or nothing, for magnify and
@@ -39,7 +41,10 @@ zero id is no paint. Blends are drawn from the objects already stored, not regen
 Arrowheads are left off: `ArrowPath` has a known size and is a closed cubic, and the description
 does not say how that art is placed, scaled or rotated onto the stroke. Brushes, envelopes,
 perspective, extrusion, shadows, glows and other filters are not applied. Guides are not drawn.
-MX glyph positions stored for text on a path are skipped.
+Glyph positions stored for text on a path (`PathTextLineInfo`) are skipped in versions 9 to 11.
+The record is 46 bytes in the FreeHand 9 and MX files that were checked. Version 10 is
+read with the same size, but no FreeHand 10 file with such a record was available to check.
+A file whose layers cannot be found opens with empty pages and a warning.
 Records that no layer reaches (unused swatches, a symbol master that is never instanced) are
 not drawn. Sizes that the description does not fix refuse the file instead of guessing.
 
@@ -89,6 +94,10 @@ decompressor diagnostic:
 * `the FreeHand file claims more path geometry than can be read`
 * `the FreeHand file claims more entries than can be read`
 * `the FreeHand file has a record whose size is not known`
+* `the FreeHand file has text on a path, which cannot be read from this FreeHand version`
+* `the FreeHand file has text effects, which cannot be read`
+* `the FreeHand file has a placed image, which cannot be read from this FreeHand version`
+* `the FreeHand file has a contour gradient, which cannot be read from this FreeHand version`
 * `unsupported FreeHand version {n}: VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI`
 
 The dictionary count and the list and node counts are 16-bit, so the largest claim they can
@@ -99,8 +108,8 @@ is not.
 ## Provenance and clean-room
 
 FreeHand has no file-format specification we can use. The initial reader was built from a
-written description of the format. Later MX compatibility adjustments were checked by
-inspecting existing files locally. All fixtures checked into this repository are synthetic.
+written description of the format. Later FreeHand 9, 10 and MX compatibility adjustments were
+checked by inspecting existing files locally. All fixtures checked into this repository are synthetic.
 
 * **No FreeHand or Adobe software.** FreeHand and Adobe applications were never downloaded,
   installed, run, scripted or disassembled to develop the reader. The checked-in tests use
@@ -110,8 +119,9 @@ inspecting existing files locally. All fixtures checked into this repository are
   LibreOffice/DLP, <https://git.libreoffice.org/libfreehand> at
   `85ac573dae4dd4569dc4ad2e12b3a4b80fb4a5c2`) and re-described in our own words before this Rust
   was written. No code was translated or copied.
-* **Checked locally, not committed.** The reader was checked against a FreeHand 9 file and a
-  collection of MX files their owners supplied for local testing. Those files are not in this repository.
+* **Checked locally, not committed.** The reader was checked against FreeHand 9 files, one
+  FreeHand 10 file and a collection of MX files their owners supplied for local testing. Those
+  files are not in this repository.
 
 ## Validation
 

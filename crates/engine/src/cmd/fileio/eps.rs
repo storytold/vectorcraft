@@ -519,6 +519,7 @@ fn encode_document_inner(doc: &Document, p: &Value, saving: bool) -> Result<Enco
     if !set.editable {
         enc.warnings.extend(super::export::uncut_strokes_warning_over(source, &regions, false, uncut_before).map(str::to_owned));
     }
+    enc.areas = Some(regions);
     Ok(enc)
 }
 

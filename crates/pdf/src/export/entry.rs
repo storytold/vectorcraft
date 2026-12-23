@@ -285,6 +285,14 @@ pub fn check_page_sizes(doc: &Document, opts: &PdfOptions) -> Result<(), PdfErro
     for_long_pages(&opts.settings, &pages(doc, opts)?).map(|_| ())
 }
 
+/// Does the PDF of `doc` exported with `opts` hold its hidden layers (as PDF layers turned off)?
+/// Not in a version without PDF layers, unless a long page raises it, nor with a knockout page
+/// group, which draws the layers' objects one by one.
+pub fn writes_hidden_layers(doc: &Document, opts: &PdfOptions) -> Result<bool, PdfError> {
+    let raised = for_long_pages(&opts.settings, &pages(doc, opts)?)?;
+    Ok(raised.as_ref().unwrap_or(&opts.settings).writes_layers() && !doc.page_knockout)
+}
+
 /// The settings `set` is written with when one of `pages` has a side longer than
 /// [`MAX_PAGE_SIDE`]: a PDF 1.5 file that isn't a PDF/X file is written as PDF 1.6, which has a
 /// page's `UserUnit`, unless `long_pages_in_points` applies (`None`: `set` as it is). Other files

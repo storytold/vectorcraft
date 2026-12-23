@@ -1052,7 +1052,10 @@ mod tests {
             assert!(rows.iter().any(|row| matches!(row, PanelRow::Submenu(_, sub) if has_row(sub, &r))), "the submenu has a row for {tag}");
         }
         // Only an installed face without bundled fonts can offer no set; the rows above are checked.
-        let Some((first, flag, _)) = sets.first() else { return };
+        let Some((first, flag, _)) = sets.first() else {
+            eprintln!("SKIPPED: the toggles of the panel menu's Stylistic Sets submenu; the face of the text offers no sets");
+            return;
+        };
         let (label, tag) = (set_label(first), flag.tag().unwrap());
         set(&mut app, OtFeatures { small_caps: true, ..Default::default() }).unwrap();
         let r = toggle_ref(tag);

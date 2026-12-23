@@ -380,7 +380,7 @@ impl Index {
 }
 
 /// `list` split at the commas outside parentheses (those in a `:not()` stay).
-fn top_level_commas(list: &str) -> impl Iterator<Item = &str> {
+pub(super) fn top_level_commas(list: &str) -> impl Iterator<Item = &str> {
     let mut depth = 0usize;
     list.split(move |c| {
         match c {

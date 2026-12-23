@@ -365,12 +365,13 @@ pub fn with_brush_art<T>(d: &mut Document, f: impl FnOnce(&mut Document) -> T) -
 
 /// Every placed document in `d`'s art, the art of its stored brushes included, replaced by a group
 /// of the art it shows, with the resources that art uses, as a save for a version older than
-/// [`PLACED_SINCE`] writes it. Without a placed document, the resources only exporting adds are dropped
-/// ([`Document::drop_placed_resources`]).
+/// [`PLACED_SINCE`] writes it. The groups and resources are editable copies: they hold the template
+/// sublayers that drawing leaves out ([`Document::with_editable_placed_art`]). Without a placed
+/// document, the resources only exporting adds are dropped ([`Document::drop_placed_resources`]).
 pub fn placed_as_groups(d: &mut Document) {
     with_brush_art(d, |d| {
         if d.has_placed() {
-            *d = d.with_placed_art().into_owned();
+            *d = d.with_editable_placed_art().into_owned();
             d.placed_as_groups();
         } else {
             d.drop_placed_resources();

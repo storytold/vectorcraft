@@ -1098,6 +1098,78 @@ fn template_sublayers_are_emptied_under_an_appearance() {
     assert_eq!((held(&out, notes), held(&out, top), held(&out, plain)), (0, 2, 2));
 }
 
+/// What holds the masked object of
+/// [`template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearance`] as its first
+/// member.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MaskedIn {
+    Layer,
+    Blend,
+    /// A clipping group, whose clipping path the object is.
+    ClipGroup,
+    /// A clipping group, whose clipping path is a group that holds the object.
+    ClipPieces,
+}
+
+/// The art of an opacity mask, on an object at any depth, on a clipping path and on a piece of one, is
+/// a tree of its own: its template sublayers are emptied when a group in the mask has an appearance,
+/// and the appearance of the masked object and of the layer that holds it don't count.
+#[test]
+fn template_sublayers_of_opacity_masks_are_emptied_under_the_masks_own_appearance() {
+    use vectorcraft_color::Paint;
+    let doc = |fill_mask: bool, fill_layer: bool, holder: MaskedIn| {
+        let red = || Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0);
+        let square = |d: &mut Document| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red());
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+            *template = true;
+            children.push(Arc::new(square(&mut d)));
+        }
+        let mut art = Node::group(d.alloc_id(), vec![Arc::new(notes)]);
+        if fill_mask {
+            art.appearance = red().into();
+        }
+        let mut masked = square(&mut d);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        if holder == MaskedIn::ClipPieces {
+            masked = Node::group(d.alloc_id(), vec![Arc::new(masked)]);
+        }
+        if holder != MaskedIn::Layer {
+            let children = vec![Arc::new(masked), Arc::new(square(&mut d))];
+            let kind = match holder {
+                MaskedIn::Blend => NodeKind::Blend { children, spec: Default::default() },
+                _ => NodeKind::Group { children, clip: true },
+            };
+            masked = Node::new(d.alloc_id(), kind);
+        }
+        d.insert(Some(layer), 0, masked).unwrap();
+        if fill_layer {
+            d.node_mut(layer).unwrap().appearance = red().into();
+        }
+        d
+    };
+    let held = |d: &Document| {
+        let mut masked = &d.layers[0].children().unwrap()[0];
+        while masked.extras().mask.is_none() {
+            masked = &masked.children().unwrap()[0];
+        }
+        masked.extras().mask.as_ref().unwrap().art.children().unwrap()[0].children().unwrap().len()
+    };
+    for holder in [MaskedIn::Layer, MaskedIn::Blend, MaskedIn::ClipGroup, MaskedIn::ClipPieces] {
+        let read = doc(true, false, holder);
+        assert_eq!((held(&read), held(&read.without_template_sublayers())), (1, 0), "in {holder:?}");
+        for fill_layer in [false, true] {
+            let unread = doc(false, fill_layer, holder);
+            assert!(matches!(unread.without_template_sublayers(), std::borrow::Cow::Borrowed(_)), "in {holder:?}: the mask has no appearance");
+            // A blend that holds other art is as `without_template_sublayers` has it.
+            let kept = usize::from(holder == MaskedIn::Blend);
+            assert_eq!(held(&unread.without_template_layers()), kept, "in {holder:?}: every template layer is emptied");
+        }
+    }
+}
+
 /// The template sublayer of a filled layer in the art of an opacity mask is emptied, in the mask of a
 /// path, of a group and of a clipping path. The fill of the layer that holds the masked object
 /// doesn't read it.

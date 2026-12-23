@@ -226,6 +226,28 @@ fn exports_warn_about_white_strokes_in_the_dots_only_for_the_art_they_show() {
     }
 }
 
+/// PDF 1.4 has no layers, so createLayers doesn't write a hidden layer there, except in a PDF/A file
+/// that a long page raises to PDF 1.6.
+#[test]
+fn a_pdf_warns_about_white_strokes_on_a_hidden_layer_only_when_it_writes_the_layer() {
+    use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;
+
+    let mut s = halftone_over_the_stroke_cut_limit();
+    let layer = s.doc().unwrap().doc.layers[0].id.0;
+    s.execute("layer.setProps", &json!({"id": layer, "visible": false})).unwrap();
+    let mut check = |width: f64, standard: &str, compatibility: &str, warns: bool| {
+        std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, width, 600.0);
+        let p = json!({"format": "pdf", "createLayers": true, "preserveEditing": false, "standard": standard, "compatibility": compatibility});
+        let result = s.execute("document.export", &p).unwrap();
+        let warned = result["warnings"].as_array().is_some_and(|w| w.contains(&json!(UNCUT_STROKES_WARNING)));
+        assert_eq!(warned, warns, "{standard}, PDF {compatibility}, {width} pt wide: {}", result["warnings"]);
+    };
+    check(800.0, "none", "1.7", true);
+    check(800.0, "none", "1.4", false);
+    check(800.0, "pdfA2b", "1.4", false);
+    check(17_000.0, "pdfA2b", "1.4", true);
+}
+
 #[test]
 fn a_web_export_warns_about_white_strokes_in_the_dots_only_for_its_slices() {
     use vectorcraft_render::addons::halftone::UNCUT_STROKES_WARNING;

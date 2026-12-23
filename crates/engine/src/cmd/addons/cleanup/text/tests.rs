@@ -862,6 +862,12 @@ fn replace_missing_fonts_with_the_default_or_a_chosen_font() {
     assert!(matches!(r, Err(EngineError::BadParams { .. })), "{r:?}");
 }
 
+/// The export warning about missing fonts for the type `s`'s document writes.
+fn substitution_warning(s: &Session) -> Option<String> {
+    let d = &s.doc().unwrap().doc;
+    crate::cmd::fonts::substitution_warning(d, &d.layers, None, crate::cmd::fileio::HiddenArtwork::Omitted)
+}
+
 #[test]
 fn replace_missing_fonts_clears_a_retained_postscript_name() {
     let mut s = session();
@@ -909,7 +915,7 @@ fn replace_missing_fonts_reaches_the_type_in_symbols() {
     let r = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
     assert_eq!((r["runs"].as_u64(), r["font"].as_str()), (Some(1), Some("Source Sans 3")), "{r}");
     assert_eq!(family(&s), "Source Sans 3");
-    assert_eq!(crate::cmd::fonts::substitution_warning(&s.doc().unwrap().doc), None);
+    assert_eq!(substitution_warning(&s), None);
     assert_eq!(other(s.execute("addon.cleanup.replaceFonts", &json!({}))), "No fonts are missing");
     // A symbol being edited: its type on the editing layer is replaced once.
     let gone = text(&mut s, json!({"x": 40, "y": 60, "text": "Lost", "size": 20, "font": "No Such Font Family"}));
@@ -918,12 +924,13 @@ fn replace_missing_fonts_reaches_the_type_in_symbols() {
     let r = s.execute("addon.cleanup.replaceFonts", &json!({})).unwrap();
     assert_eq!(r["runs"].as_u64(), Some(1), "{r}");
     s.execute("symbol.exitEditing", &json!({})).unwrap();
-    assert_eq!(crate::cmd::fonts::substitution_warning(&s.doc().unwrap().doc), None);
+    assert_eq!(substitution_warning(&s), None);
 }
 
 /// Replace Missing Fonts reaches the type in opacity masks (of a hidden object, disabled, in a
-/// symbol's art) and in a pattern swatch nothing paints with, and the export warning, the missing
-/// fonts list and Find Font name that type's font until it is replaced.
+/// symbol's art) and in a pattern swatch nothing paints with, and the missing fonts list and Find
+/// Font name that type's font until it is replaced, as does the export warning, through the mask
+/// in the symbol's art that an instance shows.
 #[test]
 fn replace_missing_fonts_reaches_the_type_in_masks_and_patterns() {
     let mut s = session();
@@ -957,7 +964,7 @@ fn replace_missing_fonts_reaches_the_type_in_masks_and_patterns() {
     assert_eq!(on_layers, 0, "the type is only in masks, a symbol and a pattern");
     let missing = |s: &Session| crate::cmd::fontfiles::missing_fonts(&s.doc().unwrap().doc).into_iter().map(|f| f.family).collect::<Vec<_>>();
     assert_eq!(missing(&s), ["No Such Font Family"]);
-    assert!(crate::cmd::fonts::substitution_warning(&s.doc().unwrap().doc).is_some_and(|w| w.contains("No Such Font Family")));
+    assert!(substitution_warning(&s).is_some_and(|w| w.contains("No Such Font Family")));
     let listed = s.execute("text.fonts", &json!({})).unwrap();
     assert_eq!((listed[0]["family"].as_str(), listed[0]["objects"].as_u64()), (Some("No Such Font Family"), Some(4)), "{listed}");
     let steps = |s: &Session| s.doc().unwrap().history.undo.len();
@@ -966,7 +973,7 @@ fn replace_missing_fonts_reaches_the_type_in_masks_and_patterns() {
     assert_eq!(r["runs"].as_u64(), Some(4), "{r}");
     assert_eq!(steps(&s), before + 1);
     assert!(missing(&s).is_empty());
-    assert_eq!(crate::cmd::fonts::substitution_warning(&s.doc().unwrap().doc), None);
+    assert_eq!(substitution_warning(&s), None);
     assert_eq!(other(s.execute("addon.cleanup.replaceFonts", &json!({}))), "No fonts are missing");
     assert_eq!(steps(&s), before + 1);
 }

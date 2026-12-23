@@ -1110,8 +1110,14 @@ impl ImageBlob {
     /// [`ImageBlob::cmyk_tiff`], carrying `icc` as tag 34675 (ICCProfile) when it is a profile of
     /// CMYK colors; any other profile is left out. The caller checks the rest of the profile.
     pub fn cmyk_tiff_with_icc(inks: &Inks, icc: Option<&[u8]>) -> Option<Self> {
+        Self::cmyk_tiff_with_icc_at(inks, icc, None)
+    }
+
+    /// [`ImageBlob::cmyk_tiff_with_icc`], declaring the resolution `ppi` as
+    /// [`ImageBlob::cmyk_tiff_at`] does.
+    pub fn cmyk_tiff_with_icc_at(inks: &Inks, icc: Option<&[u8]>, ppi: Option<(f64, f64)>) -> Option<Self> {
         let icc = icc.filter(|icc| icc_color_space(icc) == Some(*b"CMYK"));
-        let tiff = write_cmyk_tiff(inks.width, inks.height, SampleSlice::Eight(&inks.data), None, icc)?;
+        let tiff = write_cmyk_tiff(inks.width, inks.height, SampleSlice::Eight(&inks.data), ppi, icc)?;
         Some(Self::new("image/tiff", tiff))
     }
 

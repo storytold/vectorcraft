@@ -247,6 +247,34 @@ fn replace_keeps_the_transform_and_the_stacking_place() {
     assert_eq!(top_children(&s)[0].id.0, first.as_u64().unwrap(), "one undo step brings the old image back");
 }
 
+/// Recoloring an image keeps the resolution its file declares, so replacing the recolored image
+/// with the same file keeps its size, whichever kind of file the recolored image is stored as.
+#[test]
+fn replacing_a_recolored_image_with_its_file_keeps_its_size() {
+    let source = png(60, 30, [200, 40, 90, 255], Some(300.0));
+    // An RGB PNG, a CMYK TIFF, a CMYK TIFF recolored from its inks, a gray PNG and a palette PNG.
+    let cases = [
+        &["edit.colors.invert"][..],
+        &["edit.colors.toCMYK"],
+        &["edit.colors.toCMYK", "edit.colors.invert"],
+        &["edit.colors.toGrayscale"],
+        &["edit.colors.toIndexed"],
+    ];
+    for commands in cases {
+        let mut s = session();
+        let first = place(&mut s, "a.png", &source, json!({"at": [150, 150]}))["ids"][0].clone();
+        s.execute("object.scale", &json!({"sx": 50})).unwrap();
+        let before = node(&s, &first).geometric_bounds().unwrap();
+        for command in commands {
+            assert_eq!(s.execute(command, &json!({})).unwrap()["changed"], 1, "{commands:?}: {command} recolors the image");
+        }
+        let r = place(&mut s, "a.png", &source, json!({"replace": true}));
+        let after = node(&s, &r["ids"][0]).geometric_bounds().unwrap();
+        assert!(close(after.width(), before.width()) && close(after.height(), before.height()), "{commands:?}: {after:?}, was {before:?}");
+        assert!(close(after.center().x, before.center().x) && close(after.center().y, before.center().y), "{commands:?}: {after:?}");
+    }
+}
+
 /// `image.info` reads a PNG's colour mode from its header without decoding its pixels: a grayscale
 /// PNG whose compressed pixel data is unreadable still says Grayscale. The Control bar asks again
 /// after every step of a drag, so a decode there redid a large image's whole decode each step.

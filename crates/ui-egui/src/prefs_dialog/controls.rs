@@ -92,6 +92,8 @@ pub(super) fn modifier_name(key: &str, mac: bool) -> Option<&'static str> {
         ("keepDrawingToolDuringSelectionHold", false) => tl_later!("Switch Selection Tools Keeps the Drawing Tool During a Ctrl Hold"),
         ("ctrlWheelScrollsSideways", true) => tl_later!("Scroll Sideways with Command + Wheel"),
         ("ctrlWheelScrollsSideways", false) => tl_later!("Scroll Sideways with Ctrl + Wheel"),
+        ("cmdDragScalesHandles", true) => tl_later!("Command-Drag Scales Both Handles in Proportion"),
+        ("cmdDragScalesHandles", false) => tl_later!("Ctrl-Drag Scales Both Handles in Proportion"),
         ("cmdRulerDragArtboardGuides", true) => tl_later!("Artboard Guides with Command + Ruler Drag"),
         ("cmdRulerDragArtboardGuides", false) => tl_later!("Artboard Guides with Ctrl + Ruler Drag"),
         _ => return None,

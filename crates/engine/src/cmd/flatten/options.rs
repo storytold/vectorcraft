@@ -389,6 +389,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             warnings.push(warning.to_owned());
         }
     }
+    warnings.extend(crate::cmd::bristle_strokes::warning(&src).map(str::to_owned));
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);

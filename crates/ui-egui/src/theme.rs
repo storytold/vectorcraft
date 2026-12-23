@@ -1,6 +1,7 @@
 //! The user's interface choices (brightness, accent, colour scheme) and how they select the root theme.
 
 use craft::theme::{AppSizes, ModeChoice, Rgba, ThemeId};
+use craft::ui::buttons::ActiveLook;
 use egui::{FontFamily, FontId};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
@@ -143,6 +144,18 @@ pub fn root_theme(prefs: &Prefs) -> (ThemeId, ModeChoice, Option<Rgba>) {
             (theme_id(id), mode, seed)
         }
     }
+}
+
+/// Whether User Interface › Contrast is High. Any other saved value is Standard.
+pub(crate) fn high_contrast(prefs: &Prefs) -> bool {
+    prefs.ui_contrast == "high"
+}
+
+/// How an icon button that is on (the current tool, Snap, Guides, a panel toggle) shows it: production's pressed fill
+/// with no edge, or with Contrast: High the accent's fill and edge. The picked segment of a segmented control takes the
+/// pressed fill, or with High the selection fill, and keeps its neutral edge.
+pub(crate) fn active_look(prefs: &Prefs) -> ActiveLook {
+    if high_contrast(prefs) { ActiveLook::Accent } else { ActiveLook::Pressed }
 }
 
 /// The app's sizes over the framework's size sets (`sizes.json`): push buttons have the app's 4-point corners

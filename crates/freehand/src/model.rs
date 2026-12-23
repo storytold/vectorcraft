@@ -154,6 +154,9 @@ fn build(raw: &RawFile, limits: &Limits) -> Result<Document, Error> {
             layers.push(layer);
         }
     }
+    if layers.is_empty() {
+        b.note("no layers were found, so no art was read");
+    }
     let warnings = b.notes.into_iter().map(|(k, n)| format!("{k} ({n})")).collect();
     Ok(Document { pages, layers, warnings })
 }

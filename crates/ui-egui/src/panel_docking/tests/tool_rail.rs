@@ -327,6 +327,79 @@ fn docked_toolbars_and_strips_replay_until_the_tool_changes() {
     compare_with_a_fresh_run(&mut h);
 }
 
+/// The best contrast against the panel of an edge the last frame drew around the button named `name`; `None` when the
+/// button has no edge. A stroke in the color of the button's own fill is no edge: a look without one paints it.
+fn edge_contrast(h: &Harness, name: &str) -> Option<f64> {
+    use craft::theme::{ColorToken, Rgba, contrast_ratio};
+    let cell = h.icon(name).unwrap_or_else(|| panic!("{name} is drawn"));
+    let panel = Env::of_root(&h.ctx).tokens.tokens().color(ColorToken::SurfacePanel);
+    let plates: Vec<_> = crate::tests_labels::flat_painted_shapes(&h.shapes)
+        .into_iter()
+        .filter_map(|shape| match shape {
+            egui::Shape::Rect(r) => Some(r),
+            _ => None,
+        })
+        .filter(|r| cell.expand(1.0).contains_rect(r.rect) && r.rect.contains_rect(cell.shrink(cell.width() / 4.0)))
+        .collect();
+    plates
+        .iter()
+        .filter(|r| r.stroke.width > 0.0 && r.stroke.color.a() > 0)
+        .filter(|r| plates.iter().all(|plate| plate.fill != r.stroke.color))
+        .map(|r| contrast_ratio(Rgba::rgb(r.stroke.color.r(), r.stroke.color.g(), r.stroke.color.b()), panel))
+        .max_by(f64::total_cmp)
+}
+
+/// With User Interface › Contrast at High the active tool, and a toggle that is on in a panel, have an edge that stands
+/// apart from the panel on a light and on a dark interface, and the other tools have none. At Standard, before High and
+/// after it, neither has one (#14214).
+#[test]
+fn high_contrast_puts_an_edge_around_the_active_tool() {
+    use craft::theme::{Contrast, non_text_contrast_min};
+    let least = non_text_contrast_min(Contrast::High);
+    let mut h = settled();
+    h.app.ui.view.guides = true;
+    h.app.select_tool("pencil");
+    for brightness in ["mediumLight", "dark"] {
+        pref(&mut h, "uiBrightness", json!(brightness));
+        pref(&mut h, "uiContrast", json!("standard"));
+        h.frames(12);
+        for on in ["Pencil Tool", "Hide Guides"] {
+            assert_eq!(edge_contrast(&h, on), None, "{brightness}: {on} at Standard");
+        }
+
+        pref(&mut h, "uiContrast", json!("high"));
+        h.frames(12);
+        assert_eq!(pressed_tools(&h, "tools"), ["Pencil Tool"]);
+        for on in ["Pencil Tool", "Hide Guides"] {
+            let ratio = edge_contrast(&h, on).unwrap_or_else(|| panic!("{brightness}: {on} has an edge at High"));
+            assert!(ratio >= least, "{brightness}: the edge of {on} is {ratio:.2}:1 against the panel, below {least}:1");
+        }
+        assert_eq!(edge_contrast(&h, "Rectangle Tool"), None, "{brightness}: a tool that is not active at High");
+    }
+}
+
+/// In a column collapsed to icons, High contrast puts the same edge around the icon of the open panel, and none around
+/// the others.
+#[test]
+fn high_contrast_puts_an_edge_around_the_open_panels_icon() {
+    use craft::theme::{Contrast, non_text_contrast_min};
+    let mut h = settled();
+    pref(&mut h, "uiBrightness", json!("mediumLight"));
+    run(&mut h, "window.collapseDock", json!({"collapsed": true}));
+    h.frames(1);
+    h.f7();
+    h.frames(12);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "the Layers flyout is open");
+    assert_eq!(edge_contrast(&h, "layers"), None, "the open panel's icon at Standard");
+
+    pref(&mut h, "uiContrast", json!("high"));
+    h.frames(12);
+    assert_eq!(h.app.ui.open_panel.as_deref(), Some("layers"), "the flyout stays open");
+    let ratio = edge_contrast(&h, "layers").expect("the open panel's icon has an edge at High");
+    assert!(ratio >= non_text_contrast_min(Contrast::High), "the icon's edge is {ratio:.2}:1 against the panel");
+    assert_eq!(edge_contrast(&h, "swatches"), None, "the icon of a closed panel at High");
+}
+
 /// The names screen readers read for the toolbars that hold a button named `tool` in the last frame, sorted.
 fn rails_with(h: &Harness, tool: &str) -> Vec<String> {
     use egui::accesskit::{Node, NodeId, Role};

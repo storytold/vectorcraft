@@ -602,6 +602,9 @@ fn type_a_type_layer_cant_draw_stays_pixels() {
     // Drawn partly with a fallback font: the bundled fonts have no 縦.
     let fallback = type_node(&mut b, (40.0, 58.0), "A縦", |_| {});
     b.add(fallback);
+    // Drawn wholly with a fallback font: its own isn't available.
+    let missing = type_node(&mut b, (70.0, 20.0), "Ab", |t| t.runs[0].style.font_family = "Nonexistent Sans Probe".into());
+    b.add(missing);
     let mut doc = b.build();
     let with = |o: PsdOptions| export(&doc, &opts(o));
     assert_eq!(with(PsdOptions { preserve_text: true, ..PsdOptions::default() }), with(PsdOptions::default()), "one pixel layer either way");
@@ -773,6 +776,31 @@ fn blending_art_keeps_its_layer_whole() {
         assert!(parse(&file).records.iter().all(|r| r.type_tool.is_none()), "multiplied art (above: {above}, fill: {fill}): one pixel layer");
         assert_eq!(file, export(&doc, &opts(PsdOptions::default())));
     }
+}
+
+/// The pixel layer of a layer whose Pathfinder effect reads a template sublayer holds all that the
+/// document given draws, as the merged image does.
+#[test]
+fn a_pixel_layer_holds_what_a_pathfinder_effect_makes_of_a_template_sublayer() {
+    let rect = |template: bool| {
+        let mut b = DocBuilder::new(100.0, 60.0);
+        let art = b.layer("Art");
+        b.rect(Rect::new(10.0, 10.0, 30.0, 30.0), Color::rgb8(255, 0, 0), |_| {});
+        let square = b.rect_node(Rect::new(70.0, 30.0, 90.0, 50.0), Color::rgb8(0, 0, 255));
+        let mut notes = Node::layer(b.alloc(), "Notes", LayerColor::Preset(2));
+        if let vectorcraft_doc::NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+            *is_template = template;
+            children.push(Arc::new(square));
+        }
+        b.doc.insert(Some(art), usize::MAX, notes).unwrap();
+        let united = vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: serde_json::json!({}), visible: true };
+        b.doc.node_mut(art).unwrap().appearance.effects.push(united);
+        let file = export(&b.build(), &opts(PsdOptions::default()));
+        parse(&file).records.iter().find(|r| r.name == "Art").expect("the layer").rect
+    };
+    let [top, left, bottom, right] = rect(true);
+    assert!(top <= 10 && left <= 10 && bottom >= 50 && right >= 90, "both squares: {:?}", [top, left, bottom, right]);
+    assert_eq!(rect(true), rect(false));
 }
 
 #[test]

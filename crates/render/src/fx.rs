@@ -52,7 +52,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, BezPath, FillRule, PathEl, Point, Rect, Shape, Size, Vec2};
 use vectorcraft_color::cms::Cms;
 use vectorcraft_doc::{AppearanceItem, Document, Effect, Node, NodeId, NodeKind, SymbolBoxes};
-use vectorcraft_effects::pixel::{Channels, PixelFx};
+use vectorcraft_effects::pixel::{Channels, PixelFx, SmartBlurMode};
 use vectorcraft_effects::{self as effects, GeomContext, RasterFx};
 use vello_common::filter_effects::{EdgeMode, Filter, FilterPrimitive};
 use vello_cpu::RenderContext;
@@ -87,8 +87,8 @@ pub(crate) use entries::{DocInputs, FxGeom, Inputs, Kept, Reads, ShadowEntry};
 pub(crate) use pixels::{DrawWork, paint_names};
 pub(crate) use predicates::{has_fx, has_object_fx, has_own_effects, plain_in_outline, without_member_effects, without_own_effects};
 pub(crate) use raster::{
-    BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, add_rasterize_band_fallbacks, band_work_fallbacks, draws_in_bands, linear_key,
-    note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
+    BandPixels, PIXEL_BUDGET, PixelEntry, SharedCharges, add_rasterize_band_fallbacks, band_work_fallbacks, draws_from_whole_color, draws_in_bands,
+    linear_key, note_band_fallback_image, note_band_work_fallback, restore_band_work_fallbacks, restore_rasterize_band_fallbacks,
 };
 #[cfg(test)]
 use raster::{DRAG_PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};

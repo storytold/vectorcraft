@@ -935,6 +935,33 @@ fn tools_offer_their_bar_or_none() {
         &["fill", "stroke", "recolor", "lock", "duplicate", "editPath", "offsetPath", "simplify", "smooth"],
     ));
     rows.push(row("the Smooth tool with a path and a line", smooth(|p, l, _| vec![p, l]), &["fidelity"], &[]));
+    // The Free Transform and Dimension tools' bars show the tool's own options for any selection. The Objects on Path
+    // tool shows none for art that is not an Objects on Path group.
+    const OPTION_BARS: [(&str, &[&str]); 3] =
+        [("freeTransform", &["constrain", "transformMode"]), ("dimension", &["dimensionType", "dimensionToolOptions"]), ("objectsOnPath", &[])];
+    for (tool, options) in OPTION_BARS {
+        for (what, pick) in picks {
+            let case = format!("the {tool} tool with {what}");
+            let setup = move |app: &mut VectorcraftApp| {
+                let s = scene(app);
+                app.run("tool.select", json!({ "tool": tool })).unwrap();
+                select(app, &pick(&s));
+            };
+            if what == "nothing" || options.is_empty() {
+                rows.push(without(case, setup));
+            } else {
+                rows.push(
+                    row(
+                        case,
+                        setup,
+                        options,
+                        &["fill", "stroke", "recolor", "lock", "duplicate", "editPath", "group", "detachFromPath", "expandObjectsOnPath"],
+                    )
+                    .fonts(false),
+                );
+            }
+        }
+    }
     // A blank canvas offers Draw and Place Image under a selection tool; ruler guides are not artwork.
     for tool in ["selection", "directSelection", "groupSelection"] {
         rows.push(row(
@@ -1786,6 +1813,151 @@ fn the_smooth_tool_shows_fidelity_and_tool_options_for_a_path() {
     });
 }
 
+/// Two squares on a line's path: their Objects on Path group, which is selected, and the squares.
+fn objects_on_path(app: &mut VectorcraftApp) -> (u64, [u64; 2]) {
+    let line = id(app.run("shape.line", json!({"x1": 40, "y1": 120, "x2": 300, "y2": 120})).unwrap());
+    let square = |app: &mut VectorcraftApp, x: u32| id(app.run("shape.rectangle", json!({"x": x, "y": 40, "width": 20, "height": 20})).unwrap());
+    let members = [square(app, 60), square(app, 120)];
+    select(app, &members);
+    (id(app.run("object.objectsOnPath.attach", json!({"path": line})).unwrap()), members)
+}
+
+/// The control named `name` in the bar, apart from one of that name elsewhere on the canvas.
+fn in_bar(rig: &mut Rig, name: &str) -> Option<Target> {
+    let bar = rig.target(BAR)?.rect;
+    let tree = rig.fx.tree();
+    let keys: Vec<_> = tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some(name)).collect();
+    keys.into_iter().filter_map(|key| rig.fx.target(key)).find(|t| bar.contains(t.rect.center()))
+}
+
+/// Clicks the control named `name` in the bar.
+fn click_in_bar(rig: &mut Rig, name: &str) {
+    let target = in_bar(rig, name).unwrap_or_else(|| panic!("no {name:?} in the bar"));
+    rig.fx.click(&target);
+    rig.settle();
+}
+
+/// Whether the dialog of `kind` is open.
+fn dialog_open(rig: &mut Rig, kind: &str) -> bool {
+    let open = rig.app().dialogs().map(|d| d.with(|host| host.open_dialogs())).unwrap_or_default();
+    open.iter().any(|d| d.key.as_deref() == Some(kind))
+}
+
+/// The Free Transform tool's Constrain and mode buttons in the bar set the tool's options without an undo step.
+/// Constrain is dimmed in Perspective Distort, which it does not change.
+#[test]
+fn the_free_transform_bar_sets_constrain_and_the_mode() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap());
+    select(&mut app, &[r]);
+    app.run("tool.select", json!({"tool": "freeTransform"})).unwrap();
+    app.run("tool.setOption", json!({"tool": "freeTransform", "values": {"mode": "free", "constrain": false}})).unwrap();
+    let undo = app.session.active().unwrap().history.undo.len();
+    on_canvas(&mut app, |rig| {
+        let options = |rig: &mut Rig| {
+            let o = rig.app().session.tool_options();
+            (o["mode"].as_str().map(str::to_owned), o["constrain"].as_bool())
+        };
+        click_in_bar(rig, "Constrain");
+        assert_eq!(options(rig), (Some("free".into()), Some(true)));
+        click_in_bar(rig, "Free Distort");
+        assert_eq!(options(rig), (Some("distort".into()), Some(true)));
+        click_in_bar(rig, "Perspective Distort");
+        assert_eq!(options(rig), (Some("perspective".into()), Some(true)));
+        let constrain = in_bar(rig, "Constrain").expect("Constrain stays in the bar");
+        assert!(rig.fx.tree().is_disabled_key(constrain.node), "Constrain is dimmed in Perspective Distort");
+        // The mode that is on stays on when clicked.
+        click_in_bar(rig, "Perspective Distort");
+        assert_eq!(options(rig).0.as_deref(), Some("perspective"));
+        click_in_bar(rig, "Free Transform");
+        assert_eq!(options(rig).0.as_deref(), Some("free"));
+        click_in_bar(rig, "Constrain");
+        assert_eq!(options(rig).1, Some(false));
+    });
+    assert_eq!(app.session.tool_id(), "freeTransform");
+    let st = app.session.active().unwrap();
+    assert_eq!((st.selection.objects.as_slice(), st.history.undo.len()), ([NodeId(r)].as_slice(), undo), "the selection and the history stay");
+}
+
+/// The Dimension tool's bar switches the kind of dimension, keeping the tool and the selection, and its Tool Options…
+/// opens the tool's options.
+#[test]
+fn the_dimension_bar_switches_the_kind_and_opens_tool_options() {
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap());
+    select(&mut app, &[r]);
+    app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+    app.run("tool.setOption", json!({"tool": "dimension", "values": {"mode": "linear"}})).unwrap();
+    on_canvas(&mut app, |rig| {
+        for (name, mode) in [("Radial", "radial"), ("Angular", "angular"), ("Linear", "linear")] {
+            click_in_bar(rig, name);
+            assert_eq!(rig.app().session.tool_options()["mode"].as_str(), Some(mode), "{name}");
+        }
+        assert_eq!(rig.app().session.tool_id(), "dimension");
+        assert_eq!(rig.app().session.active().unwrap().selection.objects, [NodeId(r)], "the selection is kept");
+        click_in_bar(rig, "Tool Options…");
+        assert!(dialog_open(rig, crate::dialogs::dimension::KIND), "the Dimension tool's options");
+    });
+}
+
+/// Between the clicks that place a dimension the Dimension tool shows no bar. Choosing the tool again drops the
+/// clicks, and the bar is back.
+#[test]
+fn the_dimension_tool_has_no_bar_between_its_clicks() {
+    use vectorcraft_tools::{PointerEvent, PointerKind};
+    let mut app = app();
+    let r = id(app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap());
+    select(&mut app, &[r]);
+    app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+    assert!(offer(&mut app).is_some(), "the bar shows before the first click");
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        canvas::dispatch(&mut app, &PointerEvent::new(kind, 20.0, 20.0), vectorcraft_engine::ViewInfo::default());
+    }
+    assert!(app.session.tool_busy(), "the first point waits for the second");
+    assert!(!app.session.active().unwrap().selection.is_empty(), "the rectangle stays selected");
+    assert!(offer(&mut app).is_none(), "no bar between the clicks");
+    app.run("tool.select", json!({"tool": "selection"})).unwrap();
+    app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+    assert!(offer(&mut app).is_some(), "the bar is back");
+}
+
+/// The Objects on Path tool's bar offers Expand for a selected Objects on Path group, and Detach once an object of the
+/// group is chosen. Detach takes that object off the path, Expand ends the group's link to its path, and Tool
+/// Options… opens the tool's options.
+#[test]
+fn the_objects_on_path_bar_detaches_expands_and_opens_tool_options() {
+    let mut app = app();
+    let (group, members) = objects_on_path(&mut app);
+    app.run("tool.select", json!({"tool": "objectsOnPath"})).unwrap();
+    select(&mut app, &[group]);
+    let o = offer(&mut app).expect("the bar shows");
+    assert!(shows(&o, "Expand") && !shows(&o, "Detach"), "no object is chosen: {:?}", names_of(&o));
+    on_canvas(&mut app, |rig| {
+        click_in_bar(rig, "Tool Options…");
+        assert!(dialog_open(rig, crate::dialogs::objects_on_path_options::KIND), "the Objects on Path tool's options");
+    });
+    let on_path = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        st.doc.node(NodeId(group)).and_then(|g| g.extras().objects_on_path.as_deref().map(|r| r.members.iter().map(|m| m.id.0).collect::<Vec<_>>()))
+    };
+    assert_eq!(on_path(&app), Some(members.to_vec()));
+
+    let mut app = self::app();
+    let (group, members) = objects_on_path(&mut app);
+    app.run("object.objectsOnPath.selectMember", json!({"member": members[0]})).unwrap();
+    app.run("tool.select", json!({"tool": "objectsOnPath"})).unwrap();
+    on_canvas(&mut app, |rig| click_in_bar(rig, "Detach"));
+    let st = app.session.active().unwrap();
+    let left = st.doc.node(NodeId(group)).unwrap().extras().objects_on_path.as_deref().map(|r| r.members.iter().map(|m| m.id.0).collect::<Vec<_>>());
+    assert_eq!(left, Some(vec![members[1]]), "the chosen square is off the path");
+    assert_eq!(st.selection.objects, [NodeId(members[0])], "the detached square is selected");
+
+    select(&mut app, &[group]);
+    on_canvas(&mut app, |rig| click_in_bar(rig, "Expand"));
+    let linked = app.session.active().unwrap().doc.node(NodeId(group)).is_some_and(|g| g.extras().objects_on_path.is_some());
+    assert!(!linked, "the group no longer follows its path");
+}
+
 /// The Smooth tool's Fidelity field sets the tool's Fidelity only once a typed value is committed: while it is typed
 /// and after Escape the tool keeps its Fidelity, and Enter sets it without an undo step.
 #[test]
@@ -2574,6 +2746,31 @@ fn every_action_the_bar_offers_can_be_turned_off() {
             &["fidelity", "smoothToolOptions"],
         ),
         (
+            "the Free Transform tool",
+            Box::new(|app| {
+                two_shapes(app);
+                app.run("tool.select", json!({"tool": "freeTransform"})).unwrap();
+            }),
+            &["constrain", "transformMode"],
+        ),
+        (
+            "the Dimension tool",
+            Box::new(|app| {
+                two_shapes(app);
+                app.run("tool.select", json!({"tool": "dimension"})).unwrap();
+            }),
+            &["dimensionType", "dimensionToolOptions"],
+        ),
+        (
+            "the Objects on Path tool",
+            Box::new(|app| {
+                let (_, members) = objects_on_path(app);
+                app.run("object.objectsOnPath.selectMember", json!({"member": members[0]})).unwrap();
+                app.run("tool.select", json!({"tool": "objectsOnPath"})).unwrap();
+            }),
+            &["objectsOnPathToolOptions", "detachFromPath", "expandObjectsOnPath"],
+        ),
+        (
             "the Artboard tool",
             Box::new(|app| {
                 app.run("artboard.new", json!({"x": 420, "y": 0, "width": 200, "height": 200})).unwrap();
@@ -2716,6 +2913,10 @@ fn floating_controls_return_after_the_canvas_has_no_usable_area() {
         let mut app = app();
         app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 80, "height": 60})).unwrap();
         app.select_tool(tool);
+        // With nothing selected these controls are the widget's and the strip's own, not the Contextual Task Bar's.
+        if matches!(tool, "freeTransform" | "dimension") {
+            select(&mut app, &[]);
+        }
         on_canvas(&mut app, |rig| {
             assert!(rig.target(control).is_some(), "{tool}: the control initially shows");
             rig.fx.room(vec2(8.0, 8.0));

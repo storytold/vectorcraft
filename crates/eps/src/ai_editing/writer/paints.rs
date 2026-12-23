@@ -184,7 +184,7 @@ impl PatternDefs {
     }
 
     /// The name pattern `name`'s definition is written under.
-    fn written_name(&self, name: &str) -> Option<&str> {
+    pub(super) fn written_name(&self, name: &str) -> Option<&str> {
         self.find(name).and_then(|i| self.list.get(i)).map(|p| p.written.as_str())
     }
 

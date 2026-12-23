@@ -41,7 +41,7 @@ mod text;
 mod transparency;
 mod writer;
 
-pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
+pub use entry::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas, writes_hidden_layers};
 pub(crate) use entry::{RgbInCmyk, leaving_out_undecodable};
 #[cfg(test)]
 use exporter::{MAX_COORD, writable, xf};

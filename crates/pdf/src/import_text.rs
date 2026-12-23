@@ -16,7 +16,9 @@ use std::sync::Arc;
 
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{CharStyle, FileFont, FileFonts, LineCap, LineJoin, Node, NodeId, NodeKind, ParaDirection, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{
+    CharStyle, Dash, FileFont, FileFonts, LineCap, LineJoin, Node, NodeId, NodeKind, ParaDirection, TextKind, TextObject, TextRun,
+};
 use vectorcraft_text::TextLayout;
 
 /// One glyph's placement: its baseline origin, advance direction, size and horizontal scale.
@@ -84,8 +86,8 @@ pub(crate) struct Upright {
     pub top: Point,
 }
 
-/// A stroke on type: its paint and width, and the cap, join and miter limit the file strokes the
-/// glyphs with (#7741).
+/// A stroke on type: its paint and width, and the cap, join, miter limit and dashes the file
+/// strokes the glyphs with (#7741).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TypeStroke {
     pub paint: Paint,
@@ -93,6 +95,8 @@ pub(crate) struct TypeStroke {
     pub cap: LineCap,
     pub join: LineJoin,
     pub miter_limit: f64,
+    /// `None`: a solid stroke.
+    pub dash: Option<Dash>,
 }
 
 /// What a run of type is drawn with: its font (cache key, family and style), size, horizontal
@@ -133,9 +137,9 @@ impl Look {
 
     fn style(&self) -> CharStyle {
         let default = CharStyle::default();
-        let (stroke, stroke_width, stroke_cap, stroke_join, stroke_miter_limit) = match self.stroke.clone() {
-            Some(s) => (s.paint, s.width, s.cap, s.join, s.miter_limit),
-            None => (Paint::None, 0.0, default.stroke_cap, default.stroke_join, default.stroke_miter_limit),
+        let (stroke, stroke_width, stroke_cap, stroke_join, stroke_miter_limit, stroke_dash) = match self.stroke.clone() {
+            Some(s) => (s.paint, s.width, s.cap, s.join, s.miter_limit, s.dash),
+            None => (Paint::None, 0.0, default.stroke_cap, default.stroke_join, default.stroke_miter_limit, None),
         };
         CharStyle {
             font_family: self.family.clone(),
@@ -149,6 +153,7 @@ impl Look {
             stroke_cap,
             stroke_join,
             stroke_miter_limit,
+            stroke_dash,
             overprint_fill: self.overprint_fill,
             overprint_stroke: self.overprint_stroke,
             ..default
@@ -750,9 +755,10 @@ impl TextLine {
         Some(bp)
     }
 
-    /// A stroke (`stroke`: paint, width, cap, join and miter limit) over glyph `text` drawn at
-    /// `at` in `font` at `opacity`, which `overprint`s or not, after the glyph was filled (fill
-    /// and stroke rendering): that glyph is stroked. `false`: no glyph on the line was filled so.
+    /// A stroke (`stroke`: paint, width, cap, join, miter limit and dashes) over glyph `text`
+    /// drawn at `at` in `font` at `opacity`, which `overprint`s or not, after the glyph was filled
+    /// (fill and stroke rendering): that glyph is stroked. `false`: no glyph on the line was
+    /// filled so.
     ///
     /// The reader fills all the glyphs a text-showing operator (`Tj`, `TJ`, `'`, `"`) draws
     /// before it strokes them (#8015), or fills and strokes glyph by glyph: either way each

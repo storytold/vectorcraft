@@ -48,6 +48,13 @@ pub(super) struct Assets {
     present: bool,
 }
 
+impl Assets {
+    /// The objects that the ids name.
+    pub(super) fn members_mut(&mut self) -> impl Iterator<Item = &mut NodeId> {
+        self.ids.values_mut().flatten()
+    }
+}
+
 /// A whole, non-negative id.
 fn id_of(v: f64) -> Option<u64> {
     (v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v < 9.0e15).then_some(v as u64)

@@ -2565,6 +2565,72 @@ fn injected_keys_and_pointer_input_cannot_approve_a_plugin_install() {
     h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
 }
 
+/// Automation neither chooses files for a plug-in nor runs it with the ones a person chose: a click
+/// it injects on Choose File… opens no file dialog, a value it sets names no file, and its confirm
+/// and its click on OK are refused, which leaves the dialog and the files to the person. The
+/// person's own OK runs the filter with them.
+#[test]
+fn automation_neither_chooses_a_plugins_files_nor_runs_it_with_them() {
+    use super::plugins::{at, window};
+    use egui_kittest::kittest::Queryable;
+    let refusal = "Only the person at the keyboard";
+    let output = r#"{"objects":[{"path":{"subpaths":[{"anchors":[{"p":[0,0]},{"p":[30,0]},{"p":[15,20]}]}]}}]}"#;
+    let file = std::env::temp_dir().join(format!("vc-ui-automation-files-{}.json", std::process::id()));
+    std::fs::write(&file, output).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default()).with_control(rx);
+    app.session.allow_plugin_grants_from_requests();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let id = "test.ui.files.automation";
+    let grant = json!(["doc.read", "doc.write", "files.read"]);
+    let manifest = format!(
+        r#"{{"id":"{id}","name":"Reader","kind":"filter","api":8,"permissions":{grant},"params":{{"art":{{"type":"file","label":"Art"}}}}}}"#
+    );
+    let wasm = wat::parse_str(vectorcraft_plugins::wat::returning_file(&manifest, "", 4096, r#"{"objects":[]}"#)).unwrap();
+    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm), "grant": grant})).unwrap();
+    let mut h = window(app);
+    let picker = super::picks::scripted(h.state_mut());
+    h.state_mut().run("plugin.dialog", json!({"id": id})).unwrap();
+    // A whole frame of the window: the app's pass, then the pump of the dialogs' answers.
+    let frame = |h: &mut super::plugins::Window| {
+        let time = h.input_mut().time.unwrap_or(0.0) + 1.0;
+        at(h, time);
+        let ctx = h.ctx.clone();
+        crate::dialogs::host::pump(h.state_mut(), &ctx);
+    };
+    frame(&mut h);
+    frame(&mut h);
+
+    let choose = h.get_by_label("Choose File…").rect().center();
+    request_drawn(&mut h, &tx, "ui.click", json!({"x": choose.x, "y": choose.y}));
+    assert!(picker.requests().is_empty(), "no file dialog opens for an injected click");
+    assert!(h.state().ui.status.contains(refusal), "{:?}", h.state().ui.status);
+    let r = request_drawn(&mut h, &tx, "ui.dialog.set", json!({"field": "art", "value": [s(file.clone())]}));
+    assert_eq!(r["ok"], false, "{r}");
+
+    h.get_by_label("Choose File…").click();
+    frame(&mut h);
+    frame(&mut h);
+    assert_eq!(picker.requests().len(), 1, "the person's own click");
+    picker.answer(&[&s(file.clone())]);
+    crate::file_asks::poll(h.state_mut());
+    frame(&mut h);
+    assert_eq!(dialog_fields(h.state()).unwrap()["art"], json!([file.file_name().unwrap().to_string_lossy()]));
+
+    request_drawn(&mut h, &tx, "ui.dialog.confirm", json!({}));
+    assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (0, 1), "a confirm runs nothing");
+    let ok = h.get_by_label("OK").rect().center();
+    request_drawn(&mut h, &tx, "ui.click", json!({"x": ok.x, "y": ok.y}));
+    assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (0, 1), "an injected click on OK runs nothing");
+
+    h.get_by_label("OK").click();
+    frame(&mut h);
+    frame(&mut h);
+    assert_eq!((objects(h.state()), open_dialogs(h.state()).len()), (1, 0), "{:?}", h.state().ui.status);
+    h.state_mut().run("plugin.remove", json!({"id": id})).unwrap();
+    let _ = std::fs::remove_file(&file);
+}
+
 /// Edit Original and the Attributes panel's Browser button hand a file or URL to another app: a
 /// control request (or MCP, which comes through it) can't run them, roots or not.
 #[test]

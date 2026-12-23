@@ -64,8 +64,9 @@ pub(crate) const MAX_CHECKED: usize = 256;
 /// The most comparisons with pages those checks make in one import, one for each page an object
 /// is on ([`drawn_alike`]); an object that needs more keeps its drawn art.
 pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * MAX_CHECKED;
-/// The most strokes with dashes aligned to corners one import draws to check against their drawn
-/// looks (apart from [`MAX_CHECKED`]); more keep their drawn looks.
+/// The most objects whose strokes have dashes aligned to corners or one centered width array that
+/// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
+/// their drawn looks.
 pub(crate) const MAX_DASH_CHECKS: usize = 256;
 /// The most objects with a Transform that makes copies one import draws to check against their drawn
 /// looks (apart from [`MAX_CHECKED`] and [`MAX_DASH_CHECKS`]); more keep their drawn looks.
@@ -157,7 +158,7 @@ fn dash_entries(path: &PathData, pattern: &[f64]) -> usize {
 
 #[cfg(test)]
 thread_local! {
-    /// How many strokes with dashes aligned to corners have been drawn on this thread to check them
+    /// How many objects [`MAX_DASH_CHECKS`] counts have been drawn on this thread to check them
     /// against their looks.
     pub(crate) static DASH_CHECKS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -739,6 +740,36 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
     doc
 }
 
+/// How many pixels across the widest part of a variable-width stroke must be where it is compared
+/// with its drawn look: VectorCraft's own limit. In a thinner line, widths unlike the look's differ
+/// too little to tell apart.
+const MIN_WIDTH_PIXELS: f64 = 2.0;
+
+/// The variable-width stroke of an object compared with its drawn look: the differences are weighed
+/// against the pixels where it shows, so the object's other paints, over it or under it, don't hide
+/// widths unlike the look's.
+pub(super) struct VariedStroke {
+    /// The object, shown, with its fills and strokes and no effects, this stroke without arrowheads
+    /// and at half its opacity, so that one too faint for its edges to be compared doesn't show.
+    pub(super) with: Node,
+    /// The same without this stroke.
+    pub(super) without: Node,
+    /// The stroke's width where it is widest.
+    pub(super) width: f64,
+}
+
+impl VariedStroke {
+    /// Do its widths show at `scale` ([`MIN_WIDTH_PIXELS`])?
+    pub(super) fn shows_at(&self, scale: f64) -> bool {
+        self.width * scale >= MIN_WIDTH_PIXELS
+    }
+
+    /// The pixels where it shows over `region` at `scale`: those it changes.
+    fn shown(&self, layer: NodeId, shared: &Shared<'_>, region: Rect, scale: f64) -> usize {
+        differing(&alone(&self.with, layer, shared), &alone(&self.without, layer, shared), region, scale).map_or(0, |(any, ..)| any)
+    }
+}
+
 /// How `live` and `drawn`, drawn over `region` at `scale`, differ: the pixels that differ in
 /// lightness or colour, seen on white or on black (each is drawn on its own: white art shows only on
 /// black), those whose neighbours all differ too (where one draws something the other doesn't, not
@@ -1102,7 +1133,7 @@ impl WarpedType {
                 (shown.visible, shown.opacity) = (true, 1.0);
                 (plain.visible, plain.opacity) = (true, 1.0);
                 let on: &[Rect] = if shown_ids.contains(&id) { &pages } else { &[] };
-                alike = warped_alike(&shown, &plain, layer, &shared, on, &mut spent);
+                alike = warped_alike(&shown, &plain, None, layer, &shared, on, &mut spent);
             }
             if alike {
                 continue;
@@ -1175,13 +1206,22 @@ pub(super) fn warps(appearance: &Appearance) -> bool {
 /// added to `spent` when they do on every one). Both are drawn on `layer`, a layer id no other node
 /// has.
 pub(super) fn drawn_alike(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent) -> bool {
-    alike_within(live, drawn, live.visual_bounds(), layer, shared, pages, spent)
+    alike_within(live, drawn, live.visual_bounds(), None, layer, shared, pages, spent)
 }
 
 /// [`drawn_alike`] for type under a Warp, compared over all that its effects draw, which can reach
-/// past its own box.
-pub(super) fn warped_alike(live: &Node, drawn: &Node, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent) -> bool {
-    alike_within(live, drawn, effects_reach(live, layer, shared), layer, shared, pages, spent)
+/// past its own box. The differences of an object with a variable-width stroke (`varied`) are
+/// weighed against the pixels where that stroke shows, and it draws alike only where its widths show.
+pub(super) fn warped_alike(
+    live: &Node,
+    drawn: &Node,
+    varied: Option<&VariedStroke>,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    pages: &[Rect],
+    spent: &mut Spent,
+) -> bool {
+    alike_within(live, drawn, effects_reach(live, layer, shared), varied, layer, shared, pages, spent)
 }
 
 /// All that `live` draws, effects included.
@@ -1195,15 +1235,23 @@ fn effects_reach(live: &Node, layer: NodeId, shared: &Shared<'_>) -> Option<Rect
 /// that differ are at most half of one object's even share of the inked ones, of what the original
 /// inks and of what the last copy adds (one that adds nothing isn't told from none). The smallest
 /// arrowhead is compared too ([`heads_alike`]), so that a copy without its head is seen. An object that
-/// paints nothing draws as a look that paints nothing.
-pub(super) fn copied_alike(live: &Node, drawn: &Node, copies: usize, layer: NodeId, shared: &Shared<'_>) -> bool {
+/// paints nothing draws as a look that paints nothing. The differences of an object with a
+/// variable-width stroke (`varied`) in all its copies are weighed against that stroke of the original.
+pub(super) fn copied_alike(
+    live: &Node,
+    drawn: &Node,
+    varied: Option<&VariedStroke>,
+    copies: usize,
+    layer: NodeId,
+    shared: &Shared<'_>,
+) -> bool {
     let transform = |e: &Effect| e.visible && e.id == "distort.transform";
     let mut original = live.clone();
     original.appearance.effects.retain(|e| !transform(e));
     if !paints(&original, 0) && !paints(drawn, 0) {
         return true;
     }
-    if !warped_alike(live, drawn, layer, shared, &[], &mut Spent::default()) {
+    if !warped_alike(live, drawn, varied, layer, shared, &[], &mut Spent::default()) {
         return false;
     }
     let mut fewer = live.clone();
@@ -1311,8 +1359,18 @@ fn compared_region(reach: Option<Rect>, drawn: &Node) -> Option<Rect> {
     (sized && region.width().max(region.height()) <= 1e6).then_some(region)
 }
 
-/// [`drawn_alike`], with `live` measured as `reach`.
-fn alike_within(live: &Node, drawn: &Node, reach: Option<Rect>, layer: NodeId, shared: &Shared<'_>, pages: &[Rect], spent: &mut Spent) -> bool {
+/// [`warped_alike`], with `live` measured as `reach`.
+#[allow(clippy::too_many_arguments)]
+fn alike_within(
+    live: &Node,
+    drawn: &Node,
+    reach: Option<Rect>,
+    varied: Option<&VariedStroke>,
+    layer: NodeId,
+    shared: &Shared<'_>,
+    pages: &[Rect],
+    spent: &mut Spent,
+) -> bool {
     // Neither has any paint (type with no fill and no stroke, its drawn art the outlines unpainted):
     // both draw nothing, so they draw alike and add nothing to what the page check sees. Their
     // shapes aren't compared. Art that paints, however faintly, is compared as before.
@@ -1320,8 +1378,13 @@ fn alike_within(live: &Node, drawn: &Node, reach: Option<Rect>, layer: NodeId, s
         return true;
     }
     let Some(region) = compared_region(reach, drawn) else { return false };
+    let scale = compare_scale(region);
+    if varied.is_some_and(|v| !v.shows_at(scale)) {
+        return false;
+    }
     let (x, y) = (alone(live, layer, shared), alone(drawn, layer, shared));
-    let Some((any, solid, inked)) = differing(&x, &y, region, compare_scale(region)) else { return false };
+    let Some((any, solid, inked)) = differing(&x, &y, region, scale) else { return false };
+    let inked = varied.map_or(inked, |v| v.shown(layer, shared, region, scale));
     if inked == 0 {
         return false;
     }
@@ -1536,8 +1599,8 @@ mod tests {
         };
         let (patterns, images) = (vec![], BTreeMap::new());
         let shared = Shared { patterns: &patterns, images: &images };
-        assert!(copied_alike(&live, &look(true), 1, NodeId(999), &shared));
-        assert!(!copied_alike(&live, &look(false), 1, NodeId(999), &shared));
+        assert!(copied_alike(&live, &look(true), None, 1, NodeId(999), &shared));
+        assert!(!copied_alike(&live, &look(false), None, 1, NodeId(999), &shared));
         let cover = |id: u64, y: f64| {
             let fill = vectorcraft_doc::FillLayer::new(Paint::solid(Color::BLACK));
             let appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Appearance::default() };
@@ -1548,7 +1611,7 @@ mod tests {
         for (n, covers) in [(&mut live, vec![cover(9, 20.0)]), (&mut covered, vec![cover(10, 70.0), cover(11, 20.0)])] {
             n.children_mut().unwrap().extend(covers);
         }
-        assert!(copied_alike(&live, &covered, 1, NodeId(999), &shared));
+        assert!(copied_alike(&live, &covered, None, 1, NodeId(999), &shared));
     }
 
     /// The number of copies is read from a whole or a decimal number, as the effect draws it. A
@@ -1582,14 +1645,14 @@ mod tests {
         };
         for params in [serde_json::json!({"scaleH": 50.0, "scaleV": 50.0, "moveH": 50.0}), serde_json::json!({"moveH": 1.0})] {
             let live = with(3, &params);
-            assert!(copied_alike(&live, &live, 3, NodeId(999), &shared), "{params}");
-            assert!(!copied_alike(&live, &with(2, &params), 3, NodeId(999), &shared), "{params}");
+            assert!(copied_alike(&live, &live, None, 3, NodeId(999), &shared), "{params}");
+            assert!(!copied_alike(&live, &with(2, &params), None, 3, NodeId(999), &shared), "{params}");
         }
         // Copies of what paints nothing paint nothing.
         let mut unpainted = with(3, &serde_json::json!({"moveH": 50.0}));
         unpainted.appearance.items.clear();
-        assert!(copied_alike(&unpainted, &square_node(2, None), 3, NodeId(999), &shared));
-        assert!(!copied_alike(&unpainted, &square_node(2, Some(1.0)), 3, NodeId(999), &shared));
+        assert!(copied_alike(&unpainted, &square_node(2, None), None, 3, NodeId(999), &shared));
+        assert!(!copied_alike(&unpainted, &square_node(2, Some(1.0)), None, 3, NodeId(999), &shared));
     }
 
     /// Two objects with no paint draw alike; two that paint too faintly to ink a pixel (an alpha of

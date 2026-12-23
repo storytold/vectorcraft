@@ -271,6 +271,7 @@ pub(super) fn panel(app: &VectorcraftApp, ctx: &Context, id: &str) -> u64 {
 pub(super) fn pending(app: &VectorcraftApp, ctx: &Context, id: &str) -> bool {
     let ui = &app.ui;
     match id {
+        "anchorInspector" => app.addon_panels.options_focus.is_some(),
         "appearance" => ui.appearance_panel.memo_pending(ctx),
         "assetExport" => app
             .session

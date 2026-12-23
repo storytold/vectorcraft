@@ -453,7 +453,8 @@ fn json_stars_to_paths(v: &mut serde_json::Value) {
 /// holds other art, where the boxes of all its objects place what it draws. It looks in layers,
 /// groups, blends, envelopes, repeats and Intertwine objects, and in the art of every object's opacity
 /// mask, which the objects around the masked one don't read. The clipping path of a clipping layer or
-/// group and the boundary of a Repeater stay as they are, but for the art of their opacity masks.
+/// group and the boundary of a Repeater stay as they are, but for the art of the opacity masks on them
+/// and on the objects in them.
 fn with_template_sublayers_emptied(n: &Arc<Node>, read: bool, all: bool) -> Option<Arc<Node>> {
     let new = match with_template_members_emptied(n, read, all) {
         Some(bare) if all && places_by_boxes(n) && holds_objects(&bare) => with_template_members_emptied(n, read, false),
@@ -542,10 +543,25 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool) -> Option
         return Some(Arc::new(empty));
     }
     let read = read || n.appearance.items.iter().any(|i| i.visible()) || n.appearance.effects.iter().any(|e| e.visible);
+    with_changed_children(n, |i, c| {
+        if members.contains(&i) { with_template_sublayers_emptied(c, read, all) } else { with_templates_emptied_in_masks_alone(c, all) }
+    })
+}
+
+/// `n`, a clipping path or a boundary, with the template layers in the art of its opacity mask and
+/// of those of the objects in it emptied, or `None` when nothing changes.
+fn with_templates_emptied_in_masks_alone(n: &Arc<Node>, all: bool) -> Option<Arc<Node>> {
+    let new = with_changed_children(n, |_, c| with_templates_emptied_in_masks_alone(c, all));
+    with_mask_templates_emptied(n, new, all)
+}
+
+/// `n` with each child that `change` gives a new node for, by its index, replaced by that node, or
+/// `None` when nothing changes.
+fn with_changed_children(n: &Arc<Node>, change: impl Fn(usize, &Arc<Node>) -> Option<Arc<Node>>) -> Option<Arc<Node>> {
+    let children = n.children()?;
     let mut changed: Option<Vec<Arc<Node>>> = None;
     for (i, c) in children.iter().enumerate() {
-        let new = if members.contains(&i) { with_template_sublayers_emptied(c, read, all) } else { with_mask_templates_emptied(c, None, all) };
-        if let Some(new) = new
+        if let Some(new) = change(i, c)
             && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
         {
             *slot = new;

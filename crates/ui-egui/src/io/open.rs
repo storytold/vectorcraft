@@ -453,6 +453,7 @@ fn permission_words(name: &str, commands: &[String], context: bool) -> String {
         Some(permissions::Permission::Events) => tl!("Run on its own when the selection, a document or a layer changes"),
         Some(permissions::Permission::UiPanel) => tl!("Show a panel of its own in Window › Plug-ins"),
         Some(permissions::Permission::UiTool) => tl!("Add a tool to the toolbar and see where you point while you use it"),
+        Some(permissions::Permission::FilesRead) => tl!("Read the files you choose for it in its dialog, for that run only"),
         None => return permissions::display_text(name, permissions::MAX_SHOWN_FIELD),
     };
     words.to_string()

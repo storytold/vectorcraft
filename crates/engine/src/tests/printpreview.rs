@@ -465,6 +465,66 @@ fn a_damaged_image_in_a_hidden_pattern_root_is_named_by_vector_writers() {
     }
 }
 
+/// A hidden repeat used as a clipping path clips to the frames of its images, so a damaged one
+/// among them is not missing from the page.
+#[test]
+fn a_damaged_image_in_a_hidden_clipping_path_is_not_named() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 80})).unwrap();
+    let board = s.doc().unwrap().doc.artboards[0].rect;
+    let rect = json!({"x": board.x0 + 5.0, "y": board.y0 + 5.0, "width": 90, "height": 70});
+    let rect = NodeId(s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap());
+    let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+    move_to(&mut s, cut, board.x0 + 20.0, board.y0 + 20.0);
+    let repeat = s.execute("object.repeat.grid", &json!({"ids": [cut.0], "rows": 1, "cols": 2})).unwrap()["id"].as_u64().unwrap();
+    let [live, ..] = print_jobs();
+    assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [1, 1], "the repeat prints");
+    s.edit("Make Live Clipping Path", |d, _| {
+        let id = d.alloc_id();
+        d.node_mut(NodeId(repeat)).unwrap().visible = false;
+        d.wrap(&[NodeId(repeat), rect], |children| vectorcraft_doc::Node::new(id, vectorcraft_doc::NodeKind::Group { children, clip: true }))?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [0, 0], "the repeat clips");
+}
+
+/// A 3D face draws the fills and strokes of its symbol's art and none of its images, so a damaged
+/// image there is not missing from the page, unless it is in a pattern that paints a fill.
+#[test]
+fn a_damaged_image_on_a_3d_face_is_named_only_in_a_pattern() {
+    for in_pattern in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let cut = crate::tests_menucmds::place_undecodable_png_sized(&mut s, 16, 8);
+        move_to(&mut s, cut, 60.0, 60.0);
+        let shape = s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 40, "height": 40})).unwrap()["id"].clone();
+        let mut ids = vec![shape.clone(), json!(cut.0)];
+        if in_pattern {
+            s.execute("object.pattern.make", &json!({"ids": [cut.0], "name": "Tile", "width": 40, "height": 40, "edit": false})).unwrap();
+            s.execute("paint.setFill", &json!({"ids": [shape], "swatch": "Tile"})).unwrap();
+            s.execute("select.set", &json!({"ids": [cut.0]})).unwrap();
+            s.execute("edit.clear", &json!({})).unwrap();
+            ids.truncate(1);
+        }
+        s.execute("symbol.new", &json!({"name": "Label", "ids": ids})).unwrap();
+        let [live, ..] = print_jobs();
+        assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [1, 1], "an instance, in a pattern: {in_pattern}");
+        s.execute("select.all", &json!({})).unwrap();
+        s.execute("edit.clear", &json!({})).unwrap();
+        let id = s.execute("path.create", &json!({"d": "M50 50L150 50L150 150L50 150Z"})).unwrap()["id"].as_u64().unwrap();
+        s.edit("3D effect", |d, _| {
+            let mut a = vectorcraft_doc::Appearance::default_art();
+            let params = json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0, "graphics": [{"symbol": "Label", "face": "front"}]});
+            a.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params, visible: true });
+            d.node_mut(NodeId(id)).unwrap().appearance = a.into();
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [usize::from(in_pattern); 2], "a face, in a pattern: {in_pattern}");
+    }
+}
+
 /// A fill of an image prints only with an effect that gives it a shape. A damaged image in the
 /// pattern of that fill is named only then.
 #[test]

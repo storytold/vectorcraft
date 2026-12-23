@@ -2216,6 +2216,23 @@ fn type_is_written_as_text_objects() {
     assert!(!out.warnings.iter().any(|w| w == TYPE), "{:?}", out.warnings);
 }
 
+/// Type whose font isn't available is written under that font's name, not the name of the fallback
+/// font that draws it. A family name without ASCII letters takes the fallback font's name.
+#[test]
+fn type_in_an_unavailable_font_names_that_font() {
+    let drawn = vectorcraft_text::FontDb::global().face("Nonexistent Sans Probe", "Bold").expect("a fallback font").postscript_name();
+    for (family, name) in [("Nonexistent Sans Probe", "NonexistentSansProbe-Bold"), ("不在書体", drawn.as_str())] {
+        let mut doc = typed();
+        let id = texts(&doc)[0].0.id;
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("type") };
+        (t.runs[0].style.font_family, t.runs[0].style.font_style) = (family.into(), "Bold".into());
+        let text = String::from_utf8(write(&doc).bytes).unwrap();
+        assert!(text.contains(&format!("\n/_{name} 18 ")), "{family}: {text}");
+        // The bundled fallback font is TrueType; the font that isn't available takes the file's encoding.
+        assert_eq!(text.contains(&format!("\n[/_{name}/{name} 0 0 1 TZ\n")), name != drawn, "{family}: {text}");
+    }
+}
+
 /// A legacy `.ai` text object names a font, not a setting of its variation axes: type with
 /// Variable Font settings is written in the font's style, with the warning that they are left out.
 #[test]

@@ -195,15 +195,56 @@ pub(crate) fn present_pattern(d: &Document, lib: &Document, name: &str, reserved
     Some((imported_name(&imported, name), took))
 }
 
+/// Name pattern `old` of `d`, and what paints with it, `new`. Another pattern of that name gets a
+/// numbered one first.
+pub(crate) fn rename_pattern(d: &mut Document, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    if d.pattern(new).is_some() {
+        let free = super::unique_name(new, |n| d.pattern(n).is_some() || d.swatch_name_taken(n));
+        rename_pattern(d, new, &free);
+    }
+    if let Some(def) = d.pattern_mut(old) {
+        def.name = new.to_string();
+    }
+    super::patterncmds::rename_pattern_uses(d, old, new);
+}
+
+/// What importing pattern `name` of `lib` into `d` under the name `held` does, when it uses pattern
+/// `held` of `d`.
+pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> Option<Imported> {
+    let (ours, def) = (d.pattern(held)?, lib.pattern(name)?);
+    let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
+    if ours.art.len() != def.art.len() || bare(ours) != bare(def) {
+        return None;
+    }
+    let mut lib = lib.clone();
+    rename_pattern(&mut lib, name, held);
+    let (_, _, imported) = probe_import(d, &lib, held, &gather(&lib, held), &Reserved::default()).ok()?;
+    (imported_name(&imported, held) == held).then_some(imported)
+}
+
+/// Whether pattern `held` of `d` is pattern `name` of `lib` but for its name and the ids of its
+/// objects, and for the numbered name that a resource its art uses, such as a color or another
+/// pattern, has in `d`: importing it uses that pattern, adds nothing, merges no color and draws no
+/// graph with another graph design. A spot swatch of another name is another ink.
+pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &str) -> bool {
+    let other_ink = |r: &serde_json::Value| r["kind"] == "swatch" && r["to"].as_str().and_then(|to| d.swatch(to)).is_none_or(|w| w.spot);
+    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && i.kept_designs.is_empty() && !i.renamed.iter().any(other_ink))
+}
+
+/// Whether `n` is `name` or a numbered copy of it ("Dots 2").
+pub(crate) fn is_name_or_copy(n: &str, name: &str) -> bool {
+    n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Whether `d` has a pattern that importing pattern `name` of `lib` can reuse: one under that name
 /// or a numbered copy of it with the same tile options and as many art objects.
 pub(crate) fn has_candidate(d: &Document, lib: &Document, name: &str) -> bool {
     let Some(def) = lib.pattern(name) else { return false };
     let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
-    let copy = |n: &str| {
-        n == name || n.strip_prefix(name).and_then(|r| r.strip_prefix(' ')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
-    };
-    d.patterns.iter().any(|p| copy(&p.name) && p.art.len() == def.art.len() && bare(p) == bare(def))
+    d.patterns.iter().any(|p| is_name_or_copy(&p.name, name) && p.art.len() == def.art.len() && bare(p) == bare(def))
 }
 
 /// Import `gathered`, which paints with pattern `name` of `lib`, into a copy of `d` → the swatch

@@ -10,7 +10,7 @@
 
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::fileio::pdf;
-use vectorcraft_engine::cmd::{FlattenOptions, FlattenerPreset};
+use vectorcraft_engine::cmd::{FlattenOptions, FlattenerPreset, bristle_strokes};
 use vectorcraft_pdf::Overprint;
 
 use craft::ui::contract::{Bind, TooltipSpec};
@@ -251,12 +251,19 @@ pub(crate) fn apply_custom(job: &mut SavePdfJob, parent: &HostedPdfExport, field
     Ok(deleted)
 }
 
-/// Open Flatten Transparency for the selection with the default preset.
+/// Open Flatten Transparency for the selection with the default preset. A line under the options
+/// gives the warning about a document with many bristle brush strokes.
 pub(crate) fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     let ctx = app.ui_ctx.clone().ok_or("no window")?;
     let canvas = crate::doc_windows::current(app).map(crate::canvas::canvas_id);
+    let bristles = app.session.active().and_then(|state| bristle_strokes::warning(&state.doc));
     let dialog = HostedParamDialog::new(&ctx, KEY, option_fields(&FlattenOptions::default()), move |fields| {
-        let dialog = ParamDialog::new(KEY, tl!("Flatten Transparency"), option_params(&[], "")).values(Bind::bound(fields)).previews(true);
+        let mut params = option_params(&[], "");
+        params.extend(bristles.map(|warning| {
+            let shown = crate::i18n::message(crate::i18n::current(), warning);
+            Param::content_line("bristleStrokes", format!("⚠ {shown}"))
+        }));
+        let dialog = ParamDialog::new(KEY, tl!("Flatten Transparency"), params).values(Bind::bound(fields)).previews(true);
         match canvas {
             Some(canvas) => dialog.canvas(canvas),
             None => dialog,
@@ -386,6 +393,7 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::panel_harness::Panel;
     use vectorcraft_engine::Session;
 
     /// A frame of the whole app: the shell pass runs the dialog host, then the pump.
@@ -614,6 +622,37 @@ mod tests {
             app.status("");
             confirm(&mut app);
             assert_eq!(app.ui.status, WARNING, "preview {preview}");
+        }
+    }
+
+    /// The dialog shows the warning before OK, and OK repeats it in the status bar.
+    #[test]
+    fn a_document_with_many_bristle_strokes_warns_in_the_dialog_and_after_ok() {
+        for (count, warns) in [(bristle_strokes::LIMIT, false), (bristle_strokes::LIMIT + 1, true)] {
+            let mut app = scene();
+            let transparent = app.session.doc().unwrap().selection.objects.iter().map(|id| id.0).collect::<Vec<_>>();
+            assert_eq!(transparent.len(), 2);
+            let brushed: Vec<Value> = (0..count)
+                .map(|i| {
+                    let (x, y) = (170 + i % 5 * 6, 10 + i / 5 * 6);
+                    app.run("shape.rectangle", json!({"x": x, "y": y, "width": 3, "height": 3})).unwrap()["id"].clone()
+                })
+                .collect();
+            app.run("brush.apply", json!({"name": "Bristle Round", "ids": brushed})).unwrap();
+            app.run("select.set", json!({"ids": transparent})).unwrap();
+            let mut panel = Panel::new(app, crate::tests::picks::dialogs);
+            panel.room(egui::vec2(900.0, 900.0));
+            open(&mut panel.app()).unwrap();
+            panel.frame();
+            let shown = format!("⚠ {}", bristle_strokes::WARNING);
+            assert_eq!(panel.shows_value(&shown), warns, "{count} strokes: {:?}", panel.values());
+            panel.app().status("");
+            panel.click("OK");
+            panel.frame();
+            panel.frame();
+            let app = panel.app();
+            assert!(app.flatten_dialog.open.is_none() && !transparent_left(&app));
+            assert_eq!(app.ui.status.contains(bristle_strokes::WARNING), warns, "{count} strokes: {}", app.ui.status);
         }
     }
 
