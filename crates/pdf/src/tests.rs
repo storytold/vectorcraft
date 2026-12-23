@@ -34,6 +34,7 @@ pub(crate) mod jpegimages;
 mod layers;
 mod links;
 pub(super) mod live_text;
+mod long_clip;
 mod marks;
 mod measuring;
 mod mesh_export;
@@ -46,10 +47,12 @@ mod reader_compat;
 mod reader_streaming;
 mod realtext;
 mod reshaped;
+mod rgb_spot;
 mod settings;
 mod spread;
 pub(super) mod stroke;
 mod strokeout;
+mod tagged;
 mod text_placement;
 mod textstroke;
 mod webview;
@@ -1723,16 +1726,16 @@ fn outlined_colr_glyphs_show_on_an_artboard_away_from_the_origin() {
     }
 }
 
-/// The mask that carries the opacity of a color glyph's group is filled when the type is scaled
-/// down so far that the page, in the type's own space, is beyond the coordinates a file holds. An
-/// empty mask hides the group.
-#[test]
-fn a_color_glyphs_opacity_mask_is_filled_in_type_scaled_down_very_far() {
+/// Registers the reader of SVG glyphs that these tests share, since the first one a process
+/// registers stays. It stands in for the SVG importer: a document that holds an index gives the
+/// square of [`cmykblend::glyph_fill`], and any other gives a square one em wide that multiplies,
+/// in a group at 50%.
+fn read_svg_glyphs() {
     use kurbo::Shape as _;
-    use vectorcraft_text::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
-    const FAMILY: &str = "Svgtest Opacity";
-    // Stands in for the SVG importer: a square one em wide that multiplies, in a group at 50%.
-    vectorcraft_text::set_svg_glyph_reader(|_, _, upem, _, _| {
+    vectorcraft_text::set_svg_glyph_reader(|document, _, upem, _, _| {
+        if let Some(square) = cmykblend::glyph_fill(document) {
+            return Some((square, false));
+        }
         let path = PathData::from_bezpath(&Rect::new(0.0, -upem, upem, 0.0).to_path(0.1));
         let mut square = Node::path(NodeId(u64::MAX), path, Appearance::basic(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::None, 0.0));
         square.blend = BlendMode::Multiply;
@@ -1740,6 +1743,16 @@ fn a_color_glyphs_opacity_mask_is_filled_in_type_scaled_down_very_far() {
         group.opacity = 0.5;
         Some((group, false))
     });
+}
+
+/// The mask that carries the opacity of a color glyph's group is filled when the type is scaled
+/// down so far that the page, in the type's own space, is beyond the coordinates a file holds. An
+/// empty mask hides the group.
+#[test]
+fn a_color_glyphs_opacity_mask_is_filled_in_type_scaled_down_very_far() {
+    use vectorcraft_text::test_fonts::{SVG_CHAR, source_sans_gid, svg_font};
+    const FAMILY: &str = "Svgtest Opacity";
+    read_svg_glyphs();
     let g = source_sans_gid(SVG_CHAR).unwrap();
     vectorcraft_text::FontDb::global().add_font(svg_font(FAMILY, &[(g, g, "<svg/>")]).unwrap());
     // At the last size the square ends half a unit below the largest coordinate a file holds, so

@@ -3693,6 +3693,37 @@ fn bitmap_passes_reuse_only_the_tiles_charged_in_both() {
     assert!(!coverage, "live and coverage passes have not both charged the tile");
 }
 
+/// Restoring the saved work takes back the band pixels charged since, own and shared, from the pass
+/// and from the record of the draw around it.
+#[test]
+fn restored_draw_work_takes_back_the_band_pixels_charged_since() {
+    use super::raster::{BandPixels, FRAME_BANDED_PIXEL_BUDGET};
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(90);
+    let tile = |pixels| {
+        let mut tile = BandPixels::default();
+        tile.reserve(pixels);
+        tile
+    };
+    let mut r = Renderer::new();
+    let ((), record) = r.record_band_pixels(|r| {
+        r.band_pixels.reserve(10);
+        let before = r.draw_work();
+        r.charge_shared_draw(tile(20), false);
+        r.band_pixels.reserve(30);
+        r.set_draw_work(&before);
+        r.charge_shared_draw(tile(5), false);
+    });
+    let left = r.band_pixels.left();
+    let mut reused = Renderer::new();
+    reused.replay_band_pixels(&record);
+    let reused_left = reused.band_pixels.left();
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(left, 75, "the pass is charged for the draws before and after the restored one");
+    assert_eq!(reused_left, 75, "the record holds the same charges");
+}
+
 /// Transform copies of a banded Rasterize image share one frame allowance of band pixels: a copy
 /// past it is drawn at the frame's resolution and reported.
 #[test]

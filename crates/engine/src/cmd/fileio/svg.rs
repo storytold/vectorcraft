@@ -103,7 +103,7 @@ pub const OPTIONS: &[FormatOption] = &[
         name: "embedFonts",
         ty: "boolean",
         default: "false",
-        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting, left out with a warning when it forbids embedding)",
+        description: "embed the fonts type uses as @font-face, subset to the characters used (whole when the font's licence forbids subsetting, left out with a warning when it forbids embedding); type in a font only the document carries is written as outlines, with a warning, when this is false or the font can't be embedded with every glyph the type uses",
     },
     FormatOption {
         name: "variableData",
