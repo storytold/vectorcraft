@@ -690,9 +690,11 @@ fn convex_corners(outline: &Node) -> Option<Vec<craft_geom::Point>> {
     (hull.len() >= 3 && area > 0.0 && (signed_area(&hull).abs() - area).abs() <= 1e-6 * area).then_some(hull)
 }
 
-/// Twice the signed area of polygon `poly`.
+/// Twice the signed area of polygon `poly`, measured from its first corner: from the origin, the
+/// area of a small polygon far away is lost to rounding.
 pub(crate) fn signed_area(poly: &[craft_geom::Point]) -> f64 {
-    poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| a.to_vec2().cross(b.to_vec2())).sum()
+    let Some(from) = poly.first() else { return 0.0 };
+    poly.iter().zip(poly.iter().cycle().skip(1)).map(|(a, b)| (*a - *from).cross(*b - *from)).sum()
 }
 
 /// The intersection of convex polygons `subject` and `clip`, as a convex polygon (empty when they

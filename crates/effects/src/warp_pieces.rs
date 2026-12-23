@@ -8,9 +8,11 @@
 //! same pixel and add up to more than the image covers, so a renderer lets the pieces run past the
 //! edge ([`spread_warp_piece`]) and cuts them together by [`warp_pieces_outline`].
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, SubPath, Vec2, shapes};
+use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape, Size, SubPath, Vec2, shapes};
+use craft_pathops::BoolOp;
 use vectorcraft_doc::color::{BlendMode, Paint};
 use vectorcraft_doc::image_quad::Density;
 use vectorcraft_doc::{Appearance, AppearanceItem, ImageObject, Node, NodeKind, OpacityMask};
@@ -133,18 +135,25 @@ impl Pixels {
 }
 
 /// The outline of the area that `pieces` of a mesh-warped image show together: each one's triangle,
-/// whole when it is given with `true`, else inside its image's own frame, and the shape that cuts a
-/// piece whose triangle has been changed. A renderer adds up what each contour covers of a pixel, so
-/// overlapping contours would cover the image's outer edge twice where two pieces meet on it: the
-/// pieces that touch the edge are united.
+/// or the shape that cuts a piece whose triangle has been changed, whole when it is given with
+/// `true`, else inside its image's own frame. A renderer adds up what each contour covers of a
+/// pixel, so overlapping contours would cover the image's outer edge twice where two pieces meet on
+/// it: the pieces that touch the edge are united.
 pub fn warp_pieces_outline<'a>(pieces: impl IntoIterator<Item = (&'a Node, bool)>) -> BezPath {
     let (mut edge, mut inner) = (vec![], vec![]);
+    // The shapes of changed pieces, each with the frame of the image it shows.
+    let mut framed = vec![];
     for (n, whole) in pieces {
         if collapsed_image(n) {
             continue;
         }
         let Some((t, p)) = piece_triangle(n).and_then(|t| Some((t, Pixels::new(n, &t)?))) else {
-            edge.extend(n.knockout_outline().and_then(|o| clip_outline_for_output(o)).map(|(p, rule)| (PathData::from_bezpath(&p), rule)));
+            let Some((shape, rule)) = n.knockout_outline().and_then(|o| clip_outline_for_output(o)) else { continue };
+            let shape = PathData::from_bezpath(&shape);
+            match n.warp_piece_image().filter(|_| !whole).and_then(Node::image_frame) {
+                Some(frame) => framed.push((shape, rule, PathData::from_bezpath(&frame))),
+                None => edge.push((shape, rule)),
+            }
             continue;
         };
         let mut shown = if whole { t.to_vec() } else { in_frame(n, &t).unwrap_or_default() };
@@ -159,21 +168,31 @@ pub fn warp_pieces_outline<'a>(pieces: impl IntoIterator<Item = (&'a Node, bool)
     }
     // The union drops slivers thinner than its precision, so an image smaller than a point is united
     // enlarged.
-    let area = edge.iter().filter_map(|(p, _)| p.control_bounds()).reduce(|a, b| a.union(b)).unwrap_or_default();
+    let in_frames = framed.iter().filter_map(|(p, _, frame)| Some(p.control_bounds()?.intersect(frame.control_bounds()?)));
+    let area = edge.iter().filter_map(|(p, _)| p.control_bounds()).chain(in_frames).reduce(|a, b| a.union(b)).unwrap_or_default();
     let size = area.width().max(area.height());
     let enlarge = if size > 0.0 && size < 1.0 { Affine::scale(100.0 / size) * Affine::translate(-area.origin().to_vec2()) } else { Affine::IDENTITY };
     for (p, _) in &mut edge {
         p.transform(enlarge);
+    }
+    for (mut shape, rule, mut frame) in framed {
+        shape.transform(enlarge);
+        frame.transform(enlarge);
+        edge.push(match craft_pathops::try_boolean(&shape, rule, &frame, FillRule::NonZero, BoolOp::Intersect, 1e-3) {
+            Ok(shown) => (shown, FillRule::NonZero),
+            Err(_) => (shape, rule),
+        });
     }
     let paths: Vec<_> = edge.iter().map(|(p, rule)| (p, *rule)).collect();
     let mut out = match craft_pathops::try_unite_all_with(&paths, 1e-3) {
         Ok(united) => united.to_bezpath(),
         Err(_) => PathData::new(edge.into_iter().flat_map(|(p, _)| p.subpaths).collect()).to_bezpath(),
     };
-    out.apply_affine(enlarge.inverse());
+    // Before it goes back to its place: far from the origin a small area is lost to rounding.
     if out.area() < 0.0 {
         out = out.reverse_subpaths();
     }
+    out.apply_affine(enlarge.inverse());
     out.extend(PathData::new(inner.into_iter().flat_map(|p| p.subpaths).collect()).to_bezpath());
     out
 }
@@ -185,42 +204,171 @@ fn bounds(p: &[Point]) -> Rect {
 
 /// The mesh-warped image that each of `pieces` is cut from, counted from 0. `None` for a piece whose
 /// image the warp squeezed to a line or a point. A piece whose image was replaced with other art
-/// counts with the piece before it. A piece from the same place in the same pixels as
-/// the first piece of an image starts another copy of it.
+/// counts with the piece before it. Another copy of the same pixels starts where the pieces go back
+/// over the image, when they then reach the place of a piece drawn before that: some pieces of
+/// either copy can be missing. A piece repeated on top of itself stays in its image.
 pub fn warp_piece_images(pieces: &[Arc<Node>]) -> Vec<Option<usize>> {
-    /// An image's pixels: its key, width and height.
-    type Source<'a> = (&'a str, u32, u32);
-    // The images met so far, and the middle of each one's first piece in image pixels.
-    let mut images: Vec<(Source, Option<Point>)> = vec![];
-    // The middle and the size of a piece in image pixels.
-    let place = |n: &Node| {
-        let t = Pixels::new(n, &piece_triangle(n)?)?.t;
-        let size = bounds(&t);
-        Some((t[0].lerp(t[1].midpoint(t[2]), 2.0 / 3.0), size.width().max(size.height())))
-    };
+    let places: Vec<Option<Place>> = pieces.iter().map(|n| Place::of(n)).collect();
+    let cells = cell_sizes(pieces, &places);
+    let mut images: Vec<ImageCopy> = vec![];
+    let mut image_of: Vec<Option<usize>> = Vec::with_capacity(pieces.len());
     // The image of the piece before.
     let mut before = None;
-    pieces
-        .iter()
-        .map(|n| {
-            if collapsed_image(n) {
-                return None;
+    for (i, (n, place)) in pieces.iter().zip(&places).enumerate() {
+        if collapsed_image(n) {
+            image_of.push(None);
+            continue;
+        }
+        let Some(NodeKind::Image(im)) = n.warp_piece_image().map(|i| &i.kind) else {
+            image_of.push(before);
+            continue;
+        };
+        let source = source_of(im);
+        let cell = cells.get(&source).copied().unwrap_or(Size::ZERO);
+        let last = images.iter().rposition(|c| c.source == source);
+        let mut image = last.unwrap_or(images.len());
+        match images.get_mut(image) {
+            None => images.push(ImageCopy::new(source, cell)),
+            Some(kept) => {
+                if let Some(from) = place.as_ref().and_then(|at| kept.next_copy(i, at)) {
+                    let mut copy = ImageCopy::new(source, cell);
+                    let next = images.len();
+                    for (j, (moved, at)) in image_of.iter_mut().zip(&places).enumerate().skip(from).filter(|(_, (moved, _))| **moved == Some(image)) {
+                        *moved = Some(next);
+                        if let Some(at) = at {
+                            copy.add(j, at);
+                        }
+                    }
+                    images.push(copy);
+                    image = next;
+                }
             }
-            let Some(NodeKind::Image(im)) = n.warp_piece_image().map(|i| &i.kind) else { return before };
-            let source = (im.key.as_str(), im.width, im.height);
-            let at = place(n);
-            let last = images.iter().rposition(|(s, _)| *s == source);
-            let copy = |first: Option<Point>| first.zip(at).is_some_and(|(first, (middle, size))| first.distance(middle) <= 1e-2 * size);
-            let image = last.filter(|i| !copy(images[*i].1)).unwrap_or(images.len());
-            let middle = at.map(|(middle, _)| middle);
-            match images.get_mut(image) {
-                Some((_, first)) => *first = first.or(middle),
-                None => images.push((source, middle)),
-            }
-            before = Some(image);
-            before
-        })
-        .collect()
+        }
+        if let (Some(kept), Some(at)) = (images.get_mut(image), place) {
+            kept.add(i, at);
+        }
+        before = Some(image);
+        image_of.push(before);
+    }
+    image_of
+}
+
+/// An image's pixels: its key, width and height.
+type Source<'a> = (&'a str, u32, u32);
+
+fn source_of(im: &ImageObject) -> Source<'_> {
+    (im.key.as_str(), im.width, im.height)
+}
+
+/// The size of the cells that each mesh-warped image among `pieces` was cut into, as many along each
+/// side, in image pixels: the whole image when only one can be told. `places` are the places of the
+/// pieces.
+fn cell_sizes<'a>(pieces: &'a [Arc<Node>], places: &[Option<Place>]) -> HashMap<Source<'a>, Size> {
+    // Where the last two pieces of each image lie across it, and the steps between every other one.
+    let mut last: HashMap<Source, [Option<f64>; 2]> = HashMap::new();
+    let mut steps: HashMap<Source, Vec<f64>> = HashMap::new();
+    for (n, at) in pieces.iter().zip(places) {
+        let (Some(NodeKind::Image(im)), Some(at)) = (n.warp_piece_image().map(|i| &i.kind), at) else { continue };
+        let (source, across) = (source_of(im), at.middle.x);
+        let last = last.entry(source).or_default();
+        let two_before = std::mem::replace(last, [last[1], Some(across)])[0];
+        let steps = steps.entry(source).or_default();
+        steps.extend(two_before.map(|x| (across - x).abs()).filter(|step| *step > 1e-2 * at.size));
+    }
+    // A cell has two pieces, so every other piece lies a cell further, however far the pieces reach
+    // past their cells. A row's end and a changed piece are the exceptions.
+    let size = |(source, mut steps): (Source<'a>, Vec<f64>)| {
+        steps.sort_by(f64::total_cmp);
+        let (width, height) = (f64::from(source.1), f64::from(source.2));
+        let cell = steps.get(steps.len() / 2).map_or(1.0, |step| step / width);
+        (source, Size::new(width * cell, height * cell))
+    };
+    steps.into_iter().map(size).collect()
+}
+
+/// Where a piece lies in its image, in image pixels: the middle of its triangle, and the longer side
+/// of that triangle's bounding box.
+struct Place {
+    middle: Point,
+    size: f64,
+}
+
+impl Place {
+    fn of(n: &Node) -> Option<Self> {
+        let t = Pixels::new(n, &piece_triangle(n)?)?.t;
+        let size = bounds(&t).size();
+        Some(Self { middle: t[0].lerp(t[1].midpoint(t[2]), 2.0 / 3.0), size: size.width.max(size.height) })
+    }
+}
+
+/// One copy of an image and the places of its pieces met so far ([`warp_piece_images`]).
+struct ImageCopy<'a> {
+    source: Source<'a>,
+    /// The size of the cells the image was cut into, in image pixels.
+    cell: Size,
+    /// The piece at which its pieces last went back over the image.
+    from: Option<usize>,
+    /// Its pieces and their middles, by the square of side `side` that each middle lies in.
+    middles: HashMap<(i64, i64), Vec<(usize, Point)>>,
+    side: f64,
+    /// Its last piece and that piece's middle.
+    last: Option<(usize, Point)>,
+    /// How many more times its pieces went on along the image's rows than back.
+    along: i64,
+}
+
+impl<'a> ImageCopy<'a> {
+    fn new(source: Source<'a>, cell: Size) -> Self {
+        Self { source, cell, from: None, middles: HashMap::new(), side: 0.0, last: None, along: 0 }
+    }
+
+    /// Add piece `i`, which lies at `at`.
+    fn add(&mut self, i: usize, at: &Place) {
+        if self.side <= 0.0 {
+            self.side = at.size;
+        }
+        self.middles.entry(self.square(at.middle)).or_default().push((i, at.middle));
+        self.along += self.step(at);
+        self.last = Some((i, at.middle));
+    }
+
+    /// Which way the pieces go to the one at `at`: 1 along the image's rows, from left to right and
+    /// from top to bottom, -1 back, 0 to the same place. The first triangle of a cell is its upper
+    /// right half, the second one its lower left half.
+    fn step(&self, at: &Place) -> i64 {
+        let Some((_, last)) = self.last.filter(|_| self.cell.width > 0.0 && self.cell.height > 0.0) else { return 0 };
+        let (right, down) = ((at.middle.x - last.x) / self.cell.width, (at.middle.y - last.y) / self.cell.height);
+        let way = if down.abs() <= 0.5 && right.abs() > 0.5 { right } else { down };
+        if way.abs() < 0.1 { 0 } else { way.signum() as i64 }
+    }
+
+    fn square(&self, p: Point) -> (i64, i64) {
+        ((p.x / self.side).floor() as i64, (p.y / self.side).floor() as i64)
+    }
+
+    /// The first piece of the copy after this one, when piece `i`, at `at`, shows that there is one:
+    /// the piece at which the pieces last went back, when a piece before that one has the place `at`.
+    fn next_copy(&mut self, i: usize, at: &Place) -> Option<usize> {
+        let step = self.step(at);
+        // A piece at the place of the one that went back is another start.
+        let again = step == 0 && self.from.is_some() && self.from == self.last.map(|(last, _)| last);
+        if step * self.along < 0 || again {
+            self.from = Some(i);
+        }
+        self.from.filter(|from| self.holds(at, *from))
+    }
+
+    /// Does this copy have a piece at the place `at` that comes before piece `end`?
+    fn holds(&self, at: &Place, end: usize) -> bool {
+        // At most one square further each way.
+        let near = (1e-2 * at.size).min(self.side);
+        let ((x0, y0), (x1, y1)) = (self.square(at.middle - Vec2::new(near, near)), self.square(at.middle + Vec2::new(near, near)));
+        (y0..=y1)
+            .flat_map(|y| (x0..=x1).map(move |x| (x, y)))
+            .filter_map(|square| self.middles.get(&square))
+            .flatten()
+            .any(|(i, p)| *i < end && p.distance(at.middle) <= near)
+    }
 }
 
 /// For each of `pieces` of mesh-warped images (`images`, [`warp_piece_images`]), the sides of its
@@ -451,7 +599,9 @@ fn flat(a: &Appearance) -> bool {
     })
 }
 
-/// The corners of path `n` when it is one closed triangle with straight sides.
+/// The corners of path `n` when it is one closed triangle with straight sides. `None` when they lie
+/// on a line: that path clips everything away. How thick the triangle is compares with its length
+/// and with where it lies, as in [`collapsed`].
 fn triangle(n: &Node) -> Option<[Point; 3]> {
     let NodeKind::Path { path, live: None, guide: false, .. } = &n.kind else { return None };
     let [sp] = path.subpaths.as_slice() else { return None };
@@ -462,7 +612,9 @@ fn triangle(n: &Node) -> Option<[Point; 3]> {
         let a = &sp.anchors[i];
         (a.h_in == a.p && a.h_out == a.p && a.p.is_finite()).then_some(a.p)
     };
-    Some([corner(0)?, corner(1)?, corner(2)?])
+    let t = [corner(0)?, corner(1)?, corner(2)?];
+    let length = t[0].distance(t[1]).max(t[1].distance(t[2])).max(t[2].distance(t[0]));
+    (signed_area(&t).abs() > 1e-12 * length * (length + t[0].x.abs() + t[0].y.abs())).then_some(t)
 }
 
 #[cfg(test)]
@@ -743,6 +895,122 @@ mod tests {
         let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         Arc::make_mut(&mut painted.children_mut().unwrap()[0]).appearance = paint.into();
         assert!(!collapsed_warp_piece(&painted));
+    }
+
+    #[test]
+    fn copies_of_an_image_stay_apart_when_pieces_are_missing() {
+        // GUARDS: a copy whose first piece was deleted counted as one image with the copy below it.
+        for masked in [false, true] {
+            for turned in [false, true] {
+                let mut copies = bent(&|p| p, Affine::scale(5.0), masked);
+                copies.extend(bent(&|p| Point::new(p.x + 5.0, p.y + 5.0), Affine::scale(5.0), masked));
+                if turned {
+                    copies.reverse();
+                }
+                // The first piece or the first row of either copy, and the pieces where they meet.
+                for gone in [0..1, 0..8, 32..33, 32..40, 30..34] {
+                    let first = 32 - gone.clone().filter(|i| *i < 32).count();
+                    let mut left = copies.clone();
+                    left.drain(gone.clone());
+                    let images = warp_piece_images(&left);
+                    let case = format!("masked {masked}, turned {turned}, without {gone:?}: {images:?}");
+                    assert!(images[..first].iter().all(|i| *i == Some(0)) && images[first..].iter().all(|i| *i == Some(1)), "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeated_or_moved_piece_does_not_split_its_image() {
+        // GUARDS: the pieces after a repeated one counted as another image, with a seam between, and a
+        // piece brought to the front of its image counted in the copy above it.
+        // The pieces of 2 pt cells with each side moved half a point outward, as a distorted image's are.
+        let grown = |by: f64| -> Vec<Arc<Node>> {
+            let grow = |n: &Arc<Node>| {
+                let t = piece_triangle(n).unwrap();
+                let side = [t[1].distance(t[2]), t[2].distance(t[0]), t[0].distance(t[1])];
+                let around: f64 = side.iter().sum();
+                let center = t.iter().zip(side).fold(Vec2::ZERO, |c, (p, side)| c + p.to_vec2() * (side / around)).to_point();
+                let by = 1.0 + 0.5 * around / signed_area(&t).abs();
+                Arc::new(with_shape(n, &t.map(|p| center + (p - center) * by)).unwrap())
+            };
+            bent(&|p| Point::new(p.x + by, p.y + by), Affine::scale(1.0), false).iter().map(grow).collect()
+        };
+        for (turned, wide) in [(false, false), (true, false), (false, true), (true, true)] {
+            let copy = |by: f64| {
+                let mut pieces = if wide { grown(by) } else { bent(&|p| Point::new(p.x + by, p.y + by), Affine::scale(5.0), false) };
+                if turned {
+                    pieces.reverse();
+                }
+                pieces
+            };
+            let pieces = copy(0.0);
+            // Pieces 0 to 7 are one row. In place, then with a gap before it.
+            for (i, gap) in [(0, 0..0), (5, 0..0), (13, 0..0), (22, 10..12), (30, 8..16)] {
+                let mut twice = pieces.clone();
+                twice.insert(i, pieces[i].clone());
+                twice.drain(gap.clone());
+                let images = warp_piece_images(&twice);
+                assert!(images.iter().all(|i| *i == Some(0)), "turned {turned}, wide {wide}, piece {i}, without {gap:?}: {images:?}");
+            }
+            // A piece drawn last, under another copy of the image.
+            for i in [0, 1, 2, 3, 5, 12, 30] {
+                let mut both = pieces.clone();
+                let moved = both.remove(i);
+                both.push(moved);
+                both.extend(copy(5.0));
+                let images = warp_piece_images(&both);
+                let case = format!("turned {turned}, wide {wide}, piece {i}: {images:?}");
+                assert!(images[..32].iter().all(|i| *i == Some(0)) && images[32..].iter().all(|i| *i == Some(1)), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_piece_whose_clip_lies_on_a_line_shows_nothing() {
+        // GUARDS: a clip of three corners on a line was widened to a strip that showed the image.
+        let lines = [[(1.0, 1.0), (4.0, 2.5), (7.0, 4.0)], [(1000.1, 1000.1), (1000.2, 1000.2), (1000.4, 1000.4)], [(2.0, 3.0); 3]];
+        for masked in [false, true] {
+            for line in lines {
+                let line = line.map(|(x, y)| Point::new(x, y));
+                let piece = with_shape(&pieces(masked)[0], &line).unwrap();
+                assert!(widened_warp_piece(&piece, 1.0).is_none(), "masked {masked}: {line:?}");
+                assert!(spread_warp_piece(&piece, 1.0, Sides::default()).is_none(), "masked {masked}: {line:?}");
+                for whole in [false, true] {
+                    let area = warp_pieces_outline([(&piece, whole)]).area();
+                    assert!(area.abs() < 1e-6, "masked {masked}, whole {whole}: {line:?} shows {area}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_clip_of_a_reshaped_piece_counts_inside_the_images_frame() {
+        // GUARDS: a clip larger than the image let the pieces beside it show past the image's edge.
+        for masked in [false, true] {
+            let mut pieces = pieces(masked);
+            let large = [(-50.0, -50.0), (90.0, -50.0), (90.0, 90.0), (-50.0, 90.0)].map(|(x, y)| Point::new(x, y));
+            pieces[9] = Arc::new(with_shape(&pieces[9], &large).unwrap());
+            let b = warp_pieces_outline(pieces.iter().map(|p| (&**p, false))).bounding_box();
+            let off = [b.x0, b.y0, b.x1 - 40.0, b.y1 - 40.0];
+            assert!(off.iter().all(|v| v.abs() < 1e-2), "masked {masked}: {b:?}");
+            // Its image is painted into the whole clip.
+            let b = warp_pieces_outline([(&*pieces[9], true)]).bounding_box();
+            assert!((b.width() - 140.0).abs() < 1e-2, "masked {masked}: {b:?}");
+        }
+    }
+
+    #[test]
+    fn a_small_image_far_from_the_origin_keeps_its_outline() {
+        // GUARDS: the area of a frame of 0.002 pt at a million points was rounded to 0, so nothing
+        // of the image was in the outline.
+        for masked in [false, true] {
+            let far = bent(&|p| p, Affine::translate((1e6, 1e6)) * Affine::scale(2.5e-4), masked);
+            let outline = warp_pieces_outline(far.iter().map(|p| (&**p, false)));
+            let b = outline.bounding_box();
+            assert!((b.width() - 0.002).abs() < 1e-6 && (b.height() - 0.002).abs() < 1e-6, "masked {masked}: {b:?}");
+            assert!(outline.winding(Point::new(1e6 + 1e-3, 1e6 + 1e-3)) != 0, "masked {masked}");
+        }
     }
 
     #[test]
