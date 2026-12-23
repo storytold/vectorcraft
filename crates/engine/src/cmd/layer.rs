@@ -174,7 +174,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Fit to Artwork Bounds",
             ["Object", "Artboards"],
             None,
-            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked or none has art",
+            "{index?: n | indices?: [n…] (0-based; the app passes the selected artboards: the Artboard tool's, else the active one; default: the first)} each artboard fits the art on it that shows (with its strokes, brush art and effects; hidden objects and layers, guides and template layers don't count), in one undo step (none when every artboard already fits): an object counts for every artboard its bounds overlap, and a group or clipping layer counts as one object; an artboard with no art, or a locked one, stays as it is, and the command fails when every artboard it names is locked or none has art",
             has_doc,
             artboard_fit_art
         ),
@@ -1589,8 +1589,8 @@ fn rect_map(from: Rect, to: Rect) -> Option<Affine> {
 }
 
 /// Each artboard of `index` or `indices` (default: the first) fits the art on it that exports
-/// draw ([`vectorcraft_render::encode::art_bounds_on`]): hidden objects and layers, guides and
-/// template layers don't count, nor do template sublayers in the Pathfinder effect of the layer that
+/// draw ([`vectorcraft_render::encode::art_bounds_on`]), with the brush art of brushed strokes: hidden
+/// objects and layers, guides and template layers don't count, nor do template sublayers in the Pathfinder effect of the layer that
 /// holds them or in the effects of a clipping one. An artboard with no art on it, or a locked one,
 /// stays as it is, and the command fails when every one it names is locked or none has art. The fits
 /// are one undo step named Artboard Options.

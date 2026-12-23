@@ -1,5 +1,6 @@
 //! Bounds of the brush art that brushed strokes draw, for the exports whose page or crop is the size
-//! of their art. [`super::effect_cull_bounds`] measures a brushed stroke by the plain stroke's width.
+//! of their art and for Fit to Artwork Bounds. [`super::effect_cull_bounds`] measures a brushed stroke
+//! by the plain stroke's width.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -31,8 +32,14 @@ const PLACEMENTS: usize = 4096;
 /// evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
 /// effect's art. `None` when no brush art is drawn.
 pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    let left = Cell::new(PLACEMENTS);
-    Measure {
+    with_brush_art_bounds(symbols, |bounds| bounds(n))
+}
+
+/// Runs `f` with [`brush_art_bounds`] as a function that measures any number of objects of the
+/// document `symbols` measures, which share one placement budget and the brushes read from the document.
+pub(crate) fn with_brush_art_bounds<R>(symbols: &SymbolBoxes, f: impl FnOnce(&dyn Fn(&Node) -> Option<Rect>) -> R) -> R {
+    let (left, file_brushes) = (Cell::new(PLACEMENTS), RefCell::new(HashMap::new()));
+    let measure = Measure {
         symbols,
         brushes: Default::default(),
         left: &left,
@@ -40,9 +47,9 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
         depth: 0,
         inline_depth: Cell::new(0),
         symbol_brushes: Default::default(),
-        file_brushes: &RefCell::new(HashMap::new()),
-    }
-    .object(n)
+        file_brushes: &file_brushes,
+    };
+    f(&|n| measure.object(n))
 }
 
 struct SymbolBrushBounds {

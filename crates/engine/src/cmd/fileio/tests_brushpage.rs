@@ -245,6 +245,25 @@ fn a_css_picture_has_the_size_of_its_rule() {
     assert_eq!(selection["css"].as_str().unwrap(), css.trim_end());
 }
 
+/// Fit to Artwork Bounds sizes the artboard to the brush art, also when only that art is on it, and
+/// an artboard that fits it records no undo step.
+#[test]
+fn an_artboard_fits_its_brush_art() {
+    let (mut s, _, at) = nib_session();
+    let nib = NIB + at.to_vec2();
+    // The second artboard lies between the brush art's left edge and the 1 pt line.
+    for board in [Rect::new(at.x, at.y, at.x + 100.0, at.y + 100.0), Rect::new(at.x + 30.0, at.y + 40.0, at.x + 45.0, at.y + 60.0)] {
+        Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0].rect = board;
+        assert!(s.doc().unwrap().any_art_to_fit(&[0]), "the command is on for {board:?}");
+        s.execute("artboard.fitToArt", &json!({"index": 0})).unwrap();
+        let fitted = s.doc().unwrap().doc.artboards[0].rect;
+        assert!(near(fitted, nib, 0.5), "{board:?}: {fitted:?}");
+        let before = s.doc().unwrap().doc.clone();
+        s.execute("artboard.fitToArt", &json!({"index": 0})).unwrap();
+        assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "the artboard already fits");
+    }
+}
+
 /// HP-GL, DXF and DWG measure the document or selection by its plain paths and strokes.
 #[test]
 fn a_cad_page_leaves_out_brush_art() {

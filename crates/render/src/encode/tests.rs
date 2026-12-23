@@ -830,6 +830,107 @@ fn output_bounds_leave_out_brush_art_that_is_not_drawn() {
     assert_eq!(output_bounds(&doc(Some(&clipped))), Some(Rect::new(46.0, 45.0, 54.0, 55.0)), "a clipped member");
 }
 
+/// Fit to Artwork Bounds measures the brush art of a path, of a path in a group and of a symbol
+/// instance, on an artboard the 1 pt stroke misses too, and an artboard past the brush art has none.
+#[test]
+fn artboard_bounds_hold_brush_art() {
+    let black = || Paint::solid(Color::BLACK);
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, black());
+    let plain = holding(d, line);
+
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, black());
+    let group = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+    let grouped = holding(d, group);
+
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, black());
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(line) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Nib".into(), xf: craft_geom::Affine::IDENTITY });
+    let placed = holding(d, instance);
+
+    for (what, d) in [("a path", plain), ("a group", grouped), ("an instance", placed)] {
+        let mut renderer = Renderer::new();
+        for board in [Rect::new(0.0, 0.0, 100.0, 100.0), Rect::new(30.0, 40.0, 45.0, 60.0)] {
+            let b = art_bounds_on(&d, board).unwrap();
+            let off = [b.x0 - 40.0, b.y0 - 30.0, b.x1 - 60.0, b.y1 - 70.0].iter().fold(0.0, |most: f64, o| most.max(o.abs()));
+            assert!(off < 0.5, "{what} on {board:?}: {b:?}");
+            assert_eq!(renderer.art_bounds_on(&d, board), Some(b), "{what} on {board:?}, through a renderer");
+            assert!(has_art_on_any(&d, [board]), "{what} on {board:?}");
+        }
+        let past = Rect::new(0.0, 40.0, 35.0, 60.0);
+        assert_eq!(art_bounds_on(&d, past), None, "{what} past its brush art");
+        assert_eq!(renderer.art_bounds_on(&d, past), None, "{what} past its brush art, through a renderer");
+        assert!(!has_art_on_any(&d, [past]), "{what} past its brush art");
+        assert!(has_art_on_any(&d, [past, Rect::new(30.0, 40.0, 45.0, 60.0)]), "{what} on the second artboard");
+    }
+}
+
+/// A renderer measures an object's brush art once for a pass over artboards.
+#[test]
+fn a_renderer_keeps_brush_art_bounds_for_the_next_artboard() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let id = line.id;
+    let mut d = holding(d, line);
+    let board = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut renderer = Renderer::new();
+    assert_eq!(renderer.art_bounds_on(&d, Rect::new(150.0, 0.0, 200.0, 100.0)), None);
+    assert_eq!(renderer.pass_brushes.len(), 1, "the line's brush art, measured for an artboard without it");
+    let first = renderer.art_bounds_on(&d, board).unwrap();
+    assert_eq!(renderer.pass_brushes.len(), 1, "one entry for both artboards");
+    // The kept entry holds the line, so an edit makes a new object, which is measured.
+    d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().brush = None;
+    let plain = renderer.art_bounds_on(&d, board).unwrap();
+    assert!(plain.width() < first.width() - 15.0, "without the brush: {plain:?}, with it: {first:?}");
+    renderer.let_go_of_measured();
+    assert!(renderer.pass_brushes.is_empty(), "the brush art bounds go with the pass");
+}
+
+/// Brush art that is not drawn takes no part in Fit to Artwork Bounds: a member of a clipping group,
+/// a transparent object, and an object that a layer's Pathfinder effect takes. The pieces that the
+/// effect makes count with theirs.
+#[test]
+fn artboard_bounds_hold_only_the_brush_art_that_is_drawn() {
+    let board = Rect::new(0.0, 0.0, 200.0, 100.0);
+    let shape = Rect::new(46.0, 45.0, 54.0, 55.0);
+    let mut d = nib_doc();
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(shape), Appearance::basic(Paint::None, Paint::None, 0.0));
+    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+        *clipping = true;
+    }
+    let member = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+    let d = holding(d, group);
+    assert_eq!(art_bounds_on(&d, board), Some(shape), "a clipped member");
+
+    let mut d = nib_doc();
+    let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    line.opacity = 0.0;
+    let d = holding(d, line);
+    assert_eq!(output_bounds(&d), art_bounds_on(&d, board), "a transparent object");
+
+    // Unite paints its piece as the frontmost object, so the brush art of the other one goes.
+    for brush_in_front in [false, true] {
+        let mut d = nib_doc();
+        let l = d.layers[0].id;
+        for (i, brushed) in [!brush_in_front, brush_in_front].into_iter().enumerate() {
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 1.0);
+            look.stroke_mut().unwrap().brush = brushed.then(|| "3 pt. Round".into());
+            let rect = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(50.0, 40.0, 70.0, 60.0)), look);
+            d.insert(Some(l), i, rect).unwrap();
+        }
+        let params = serde_json::json!({});
+        let layer = Arc::make_mut(&mut d.layers[0]);
+        layer.appearance.effects.push(vectorcraft_doc::Effect { id: "pathfinder.add".into(), params, visible: true });
+        let b = art_bounds_on(&d, board).unwrap();
+        let left = if brush_in_front { 40.0 } else { 49.5 };
+        assert!((b.x0 - left).abs() < 0.6, "the brushed object in front: {brush_in_front}, {b:?}");
+        assert_eq!(Renderer::new().art_bounds_on(&d, board), Some(b), "the brushed object in front: {brush_in_front}");
+    }
+}
+
 #[test]
 fn art_bounds_end_at_a_clipping_layers_clip() {
     let mut d = Document::new(40.0, 30.0);

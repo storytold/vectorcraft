@@ -2744,7 +2744,7 @@ SVG writes one file per artboard of a `range`); `useArtboards: false` exports th
 its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included. An SVG
 of a document without artboards and `clipboard.exportSvg` are sized the same way. An SVG that keeps hidden art
 (`hiddenLayers: true`) is large enough for that art too.
-`artboard.fitToArt` measures the art the same way, except that it measures a brushed stroke by the stroke's width.
+`artboard.fitToArt` measures each object the same way, brush art included.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
 (unless `includeNonPrinting` or `createLayers` keeps them; a `.ai` file keeps layers by default). An HP-GL plot of the
@@ -14378,10 +14378,11 @@ starts the tool on it. When a later step of the batch chooses the tool's artboar
 tool then has active becomes the active one.
 
 `artboard.fitToArt {index? | indices?}` (Object › Artboards › Fit to Artwork Bounds) fits each artboard it names to
-the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes and with the
-effects on paths, compound paths and symbol instances. The Pathfinder effect of a layer, and every effect of a clipping
-layer, is measured without the layer's template sublayers, as an export draws it. An object counts for every artboard
-its bounds overlap, also when it reaches past the artboard's edge, and a group or a clipping layer counts whole. An
+the art on that artboard, in one undo step. The art is what an export draws, measured with its strokes, with the brush
+art of brushed strokes and with the effects on paths, compound paths and symbol instances. The Pathfinder effect of a
+layer, and every effect of a clipping layer, is measured without the layer's template sublayers, as an export draws it.
+An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
+art is on the artboard, and a group or a clipping layer counts whole. An
 artboard with no art on it, or a locked one, keeps its size and place. The call fails with `the artboard is locked`
 when every artboard it names is locked, and with `no artwork` when none of the others has art. When every artboard
 already fits its art, no undo step is recorded.
@@ -14529,8 +14530,8 @@ With Use Preview Bounds off, these commands measure the paths. The three Align c
 `bounds: "preview"|"geometric"` for one call. `object.setBounds` then sets the visual box: with Scale Strokes &
 Effects off a 100 pt wide rectangle with a 10 pt stroke set to `width: 220` gets a 210 pt path.
 Fit to Artwork Bounds and the crop of Export Selection and exported assets measure the full swept stroke, including
-inner lobes, so a crop can have empty space where a lobe was left out. The crop of an export also holds the brush art
-of a brushed stroke, except in HP-GL, DXF and DWG. Fit to Artwork Bounds measures that stroke by its width.
+inner lobes, so a crop can have empty space where a lobe was left out. Fit to Artwork Bounds and the crop of an export
+also hold the brush art of a brushed stroke, except in HP-GL, DXF and DWG.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 

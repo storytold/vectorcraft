@@ -314,6 +314,9 @@ pub struct Renderer {
     /// The painted objects' bounds in a layer's evaluated Pathfinder and geometry art, by the
     /// layer held in its document: kept for a pass over artboards, let go when a frame ends.
     pub(crate) pass_pieces: PtrMap<usize, (Arc<Node>, Arc<[Rect]>)>,
+    /// The brush art bounds of the objects measured for Fit to Artwork Bounds, by the object: kept
+    /// for a pass over artboards, with the same external-input invalidation as `pass_pieces`.
+    pub(crate) pass_brushes: encode::KeptBrushArt,
     /// Filtered retained Pathfinder result trees by source identity, kept for one measurement
     /// pass, with the same external-input invalidation as `pass_pieces`.
     pub(crate) pass_result_art: PtrMap<usize, (Arc<Node>, Arc<Node>)>,
