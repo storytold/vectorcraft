@@ -2018,6 +2018,24 @@ fn the_task_bar_of_a_floating_window_stays_right_above_that_window() {
     }
 }
 
+/// A press on the bar of a document in a floating window brings that window to the front, below its bar.
+#[test]
+fn a_press_on_the_task_bar_of_a_floating_window_raises_that_window() {
+    let [first, second, bar] = window_and_bar_layers();
+    // Only the bar covers this point.
+    let at = egui::pos2(500., 240.);
+    for (host, other) in [(first, second), (second, first)] {
+        let WindowsAndBar { mut panel, visible, .. } = windows_and_bar_in(Some(host));
+        visible.set(true);
+        panel.frame();
+        panel.frame();
+        assert_eq!(panel.ctx().layer_id_at(at), Some(bar));
+        panel.click_at(at);
+        panel.frame();
+        assert_eq!(window_and_bar_order(&panel), vec![other, host, bar], "the bar over {host:?} pressed");
+    }
+}
+
 /// A window that closes in the frame the bar appears, or in the next one, takes no more presses after that frame.
 #[test]
 fn a_window_that_closes_while_the_task_bar_appears_stays_closed() {

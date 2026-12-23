@@ -493,10 +493,10 @@ pub(crate) fn pressed_layer(ctx: &egui::Context) -> Option<egui::LayerId> {
 }
 
 /// Places the bar's layer among the other layers of its order, in each pass that shows it. A bar whose canvas is drawn in
-/// one of them, the `host` (a floating document window), stays right above it. Any other bar goes below all of them in the
-/// pass it `appeared` in, for the first time or again. The other layers keep the order that presses and the app's own
-/// raises give them in this pass. The window in `pressed` ([`pressed_layer`]) goes to the front although the bar that
-/// appeared covers the press.
+/// one of them, the `host` (a floating document window), stays right above it, and a press on the bar brings both to the
+/// front. Any other bar goes below all of them in the pass it `appeared` in, for the first time or again. The other layers
+/// keep the order that presses and the app's own raises give them in this pass. The window in `pressed`
+/// ([`pressed_layer`]) goes to the front although the bar that appeared covers the press.
 pub(crate) fn place_among_windows(ctx: &egui::Context, bar: egui::LayerId, host: egui::LayerId, appeared: bool, pressed: Option<egui::LayerId>) {
     if appeared
         && let Some(window) = pressed.filter(|&layer| layer.order == bar.order && layer != bar)
@@ -507,6 +507,9 @@ pub(crate) fn place_among_windows(ctx: &egui::Context, bar: egui::LayerId, host:
     // egui puts the sublayers set in a pass right above their parent once it has sorted that pass's raises. Raising the
     // windows here instead would undo the raise of a single one, and would show one that closes in this pass again.
     if host.order == bar.order {
+        if pressed == Some(bar) {
+            ctx.move_to_top(host);
+        }
         ctx.set_sublayer(host, bar);
         return;
     }
