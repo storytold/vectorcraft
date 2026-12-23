@@ -11276,7 +11276,7 @@ Repeater inside another Repeater is also refused if it would leave the outer one
 layout past the work limit. Turns, skews and reflections transform the whole Repeater, as does any transform of another
 geometry or of a Template Repeater. Transforming a graph also scales the Repeaters in its art and masks whole, and so do
 `artboard.setProps {scaleArt}`, `object.setLength` and the arrange commands that resize art.
-An `object.setBounds` request also scales the whole Repeater if it reduces a nonzero side to 0 after proportional sizing is resolved.
+An `object.setBounds` request also scales the whole Repeater if it asks for 0 on a nonzero side after proportional sizing is resolved.
 With `objects: false` no boundary resizes,
 so `repeaterExtent` does not apply. The journal and Transform Again keep
 `repeaterExtent: true` when it applied; a replayed step without it scales the whole Repeater. With Clipped Content
@@ -22110,6 +22110,17 @@ can change by a different factor than its page width. When calling the command, 
 {"name":"run_command","arguments":{"command":"prefs.set","params":{"key":"constrainProportions","value":true}}}
 {"name":"run_command","arguments":{"command":"object.setBounds","params":{"width":200,"proportional":true,"basis":"page"}}}
 ```
+
+A `width` or `height` of 0 leaves art that has a length on that side 0.001 pt long there, so a later size brings the
+art back; the W and H fields then step up from it. With `proportional`, the longer side ends 0.001 pt long and the
+shorter side follows, but no shorter than 0.00001 pt. The same applies to selected anchor points and to a size
+smaller than fixed preview margins, such as those of a stroke that does not scale. A size that would leave a side
+shorter than 0.000001 pt counts as 0; any other size is exact. Art aligned to the pixel grid then snaps, which keeps
+its straight edges at least 1 pt apart. A size of 0 leaves art that is already 0.001 pt or shorter as it is, without
+an undo step. A negative size turns the art over. These lengths are VectorCraft's own.
+
+A side with no length, such as the height of a horizontal line, has nothing to scale. A new length for it leaves the
+side as it is, and the reply has a `warning`, which the panels show in the status bar.
 
 ## Transform panel menu
 

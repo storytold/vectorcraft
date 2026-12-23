@@ -30,7 +30,91 @@ pub(super) fn set_bounds(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let apply_params = bounds_apply_params(s, p, fit.sizing.as_ref());
-    apply_bounds_transform(s, fit.ids, fit.xf, &apply_params, fit.anchors, warns_on_snap(p))
+    let warning = fit.sizing.as_ref().and_then(BoundsSize::flat_warning);
+    let mut reply = apply_bounds_transform(s, fit.ids, fit.xf, &apply_params, fit.anchors, warns_on_snap(p))?;
+    add_flat_warning(&mut reply, warning);
+    Ok(reply)
+}
+
+/// The width or height, in points, that a size of 0 leaves art that has one. A side scaled to 0 keeps
+/// no proportions to scale back from. This is the last decimal a length in points shows.
+const LEAST_SIDE: f64 = 0.001;
+
+/// A size that would leave a side shorter than this, in points, counts as 0. The pixel grid counts
+/// two edges this near as one.
+const COLLAPSED: f64 = 1e-6;
+
+/// A side of the measured box this short, in points, has no length to scale.
+const FLAT: f64 = 1e-9;
+
+const SIDES: [&str; 2] = ["width", "height"];
+
+/// A proportional size of 0 stops at this length, in points, for the shorter side.
+const LEAST_LINKED_SIDE: f64 = 1e-5;
+
+/// The scale that replaces one too small to scale back from.
+#[derive(Clone, Copy)]
+struct ScaleFloor {
+    /// A scale of a smaller magnitude is replaced.
+    below: f64,
+    /// The magnitude it gets.
+    least: f64,
+}
+
+impl ScaleFloor {
+    /// `scale`, or this floor with its sign. A replaced 0 gives a positive scale.
+    fn keep(self, scale: f64) -> f64 {
+        // Adding 0 turns -0 into 0.
+        if scale.abs() < self.below { self.least.copysign(scale + 0.0) } else { scale }
+    }
+}
+
+/// The floors of the scales along each axis for art whose sides are `extent` long: a scale that leaves
+/// a side shorter than [`COLLAPSED`] becomes the one that leaves [`LEAST_SIDE`], or 1 for a side
+/// already as short. A flat side has none (0). The length of a side in `strokes` is a stroke's, which
+/// scales by the square root of the two scales' product.
+///
+/// With `linked`, both axes take the floor of the longer side, so the art keeps its proportions. A
+/// scale below it becomes one that also leaves the shorter side [`LEAST_LINKED_SIDE`].
+fn scale_floors(extent: [f64; 2], strokes: [bool; 2], linked: bool) -> [ScaleFloor; 2] {
+    // Art already shorter than `COLLAPSED` still scales down, until it is flat.
+    let below = |side: f64| match side {
+        side if side <= FLAT => 0.0,
+        side if side <= COLLAPSED => FLAT / side,
+        side => COLLAPSED / side,
+    };
+    // A side sized to its least length earlier can measure a rounding error more or less.
+    const ERROR: f64 = 1e-6;
+    let floor = |side: f64, length: f64| match side {
+        side if side <= FLAT => 0.0,
+        side if side <= length * (1.0 + ERROR) => 1.0,
+        side => length / side,
+    };
+    if linked {
+        let (longer, shorter) = (extent[0].max(extent[1]), extent[0].min(extent[1]));
+        // Art that is thinner still counts as flat.
+        let thin = if shorter < LEAST_LINKED_SIDE * (1.0 - ERROR) { 0.0 } else { floor(shorter, LEAST_LINKED_SIDE) };
+        [ScaleFloor { below: below(longer), least: floor(longer, LEAST_SIDE).max(thin) }; 2]
+    } else {
+        std::array::from_fn(|axis| {
+            let (below, least) = (below(extent[axis]), floor(extent[axis], LEAST_SIDE));
+            if strokes[axis] { ScaleFloor { below: below * below, least: least * least } } else { ScaleFloor { below, least } }
+        })
+    }
+}
+
+/// The sides `p` gives a new length that cannot change, as they have nothing to scale.
+fn flat_sides(p: &Value, requested: [f64; 2], current: [f64; 2], scalable: [bool; 2]) -> [bool; 2] {
+    std::array::from_fn(|axis| given(p, SIDES[axis]) && !scalable[axis] && (requested[axis] - current[axis]).abs() > FLAT)
+}
+
+/// Add `warning` ([`BoundsSize::flat_warning`]) to a command's reply, after the warning it holds.
+pub(crate) fn add_flat_warning(reply: &mut Value, warning: Option<&str>) {
+    let Some(warning) = warning else { return };
+    reply["warning"] = match reply.get("warning").and_then(Value::as_str) {
+        Some(first) => json!(format!("{first} {warning}")),
+        None => json!(warning),
+    };
 }
 
 /// What `object.setBounds` does with its values ([`bounds_transform`]).
@@ -49,13 +133,29 @@ struct BoundsSize {
     target: [f64; 2],
     /// Fixed visual margins that offset the Page geometry's grid of whole-point sizes.
     grid_offset: [f64; 2],
+    /// The sides given a new length that stay as they are ([`flat_sides`]).
+    flat: [bool; 2],
 }
 
 impl BoundsSize {
     fn unadjusted(frame: Rect, requested: [f64; 2]) -> Self {
-        Self { frame, requested, target: requested, grid_offset: [0.0; 2] }
+        Self { frame, requested, target: requested, grid_offset: [0.0; 2], flat: [false; 2] }
+    }
+
+    /// The warning for the sides that could not take the length given.
+    fn flat_warning(&self) -> Option<&'static str> {
+        match self.flat {
+            [true, true] => Some("The selection has no width or height to scale, so its size stays the same."),
+            [true, false] => Some("The selection has no width to scale, so its width stays the same."),
+            [false, true] => Some("The selection has no height to scale, so its height stays the same."),
+            [false, false] => None,
+        }
     }
 }
+
+/// The command and params a previewed `object.setBounds` runs as, whether it reports pixel
+/// alignment, and its [`BoundsSize::flat_warning`].
+pub(crate) type BoundsRewrite = (String, Value, bool, Option<&'static str>);
 
 /// A previewed `object.setBounds` that transforms objects runs as `object.transform` with the
 /// transform [`bounds_transform`] finds for it, so the interaction commits that transform (Transform
@@ -65,10 +165,11 @@ impl BoundsSize {
 /// a minimum scale of 1e-4, as with [`vectorcraft_tools::bbox::scale_for_drag`]. The box basis
 /// applies that minimum only to nonnegative scales. `None` with anchors selected with
 /// Direct Selection. An invalid fit is an error, so the preview cannot retry with a smaller
-/// minimum. The rewrite keeps whether the preview should report pixel alignment.
-/// A request that collapses a measured side after resolving proportional sizing scales the whole
-/// Repeater even when the preview clamps the scale.
-pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<Option<(String, Value, bool)>> {
+/// minimum. The rewrite keeps whether the preview should report pixel alignment and, when
+/// `clampPreview` is false, the warning for a side with nothing to scale.
+/// A request for a size of 0 on a measured side, after resolving proportional sizing, scales the whole
+/// Repeater even though the fit clamps the scale.
+pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<Option<BoundsRewrite>> {
     if cmd != "object.setBounds" {
         return Ok(None);
     }
@@ -96,7 +197,9 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
         p.remove(k);
     }
     p.insert("matrix".into(), json!(fit.xf.as_coeffs()));
-    Ok(Some(("object.transform".into(), Value::Object(p), warns_on_snap(params))))
+    // A handle drag, which clamps its preview, changes both sides without asking for a length of either.
+    let warning = fit.sizing.as_ref().filter(|_| least == 0.0).and_then(BoundsSize::flat_warning);
+    Ok(Some(("object.transform".into(), Value::Object(p), warns_on_snap(params), warning)))
 }
 
 /// The transform that gives object `id` on its own the place and size `p` asks for, as
@@ -131,7 +234,7 @@ pub(crate) fn object_bounds_transform_keeping(s: &Session, p: &Value, id: NodeId
 fn bounds_transform(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, anchors: bool) -> Result<Bounds> {
     let first = bounds_transform_sized(s, p, ids, least, anchors, None)?;
     let Some(sizing) = first.sizing.as_ref() else { return Ok(first) };
-    let BoundsSize { frame, requested, target, grid_offset } = *sizing;
+    let BoundsSize { frame, requested, target, grid_offset, .. } = *sizing;
     if !transforms_objects(p) {
         return Ok(first);
     }
@@ -455,7 +558,9 @@ fn bounds_transform_sized(s: &Session, p: &Value, ids: Vec<NodeId>, least: f64, 
         } else {
             let requested = size.unwrap_or_else(|| wanted_size(p, bounds));
             let xf = anchor_bounds_transform(p, refi, bounds, requested);
-            (xf, BoundsSize::unadjusted(bounds, requested))
+            let current = [bounds.width(), bounds.height()];
+            let flat = flat_sides(p, requested, current, current.map(|side| side > FLAT));
+            (xf, BoundsSize { flat, ..BoundsSize::unadjusted(bounds, requested) })
         };
         return Ok(Bounds { ids, xf, anchors: true, sizing: sizing.then_some(fit) });
     }
@@ -689,7 +794,7 @@ fn fitted_size(
             })
     };
     let proportional = bool_or(p, "proportional", false);
-    let keys = ["width", "height"];
+    let keys = SIDES;
     let current = [v.width(), v.height()];
     // Leave the text frame's height scale at one for a width-only edit. The sizing axes can
     // be swapped relative to the text axes. Compare the original request even on a pixel-snap retry.
@@ -723,6 +828,10 @@ fn fitted_size(
     let geometric_size = [g.width(), g.height()];
     let stroke_axes = std::array::from_fn::<_, 2, _>(|axis| page && strokes && geometric_size[axis] <= 1e-9 && scaling_margins[axis] > 1e-9);
     let scalable_axis = |axis: usize| geometric_size[axis] > 1e-9 || stroke_axes[axis];
+    let flat = flat_sides(p, requested, current, [scalable_axis(0), scalable_axis(1)]);
+    // The scales that keep a side from collapsing, for a request of 0 or one inside fixed margins.
+    let extent = std::array::from_fn(|axis| if stroke_axes[axis] { scaling_margins[axis] } else { geometric_size[axis] });
+    let floors = scale_floors(extent, stroke_axes, proportional);
     let uniform_scale = |axis: usize| fit_uniform(requested[axis], geometric_size[axis], scaling_margins[axis], fixed_margins[axis], strokes);
     // A stroke can supply all of a line's measured width or height.
     let linked_axis = if proportional {
@@ -736,7 +845,7 @@ fn fitted_size(
             && !scalable_axis(axis)
         {
             if !has_size(axis) {
-                return Ok((Affine::translate(target - at), BoundsSize::unadjusted(v, requested)));
+                return Ok((Affine::translate(target - at), BoundsSize { flat, ..BoundsSize::unadjusted(v, requested) }));
             }
             return Err(bad("object.setBounds", format!("the linked {} cannot change with the current scaling options", keys[axis])));
         }
@@ -897,18 +1006,29 @@ fn fitted_size(
             }
         }
     };
-    // Apply the preview minimum to both axes of a linked scale, even if one has no geometry.
-    let keep = |s: f64, axis| {
-        let magnitude = if page { s.abs() } else { s };
-        if (linked_axis.is_some() || scalable_axis(axis)) && (0.0..least).contains(&magnitude) {
-            if page { least.copysign(s) } else { least }
-        } else {
-            s
+    // Apply the minimum scales to both axes of a linked scale, even if one has no geometry.
+    let keep = |s: f64, axis: usize| {
+        if linked_axis.is_none() && !scalable_axis(axis) {
+            return s;
         }
+        let magnitude = if page { s.abs() } else { s };
+        let s = if (0.0..least).contains(&magnitude) { if page { least.copysign(s) } else { least } } else { s };
+        floors[axis].keep(s)
     };
-    let kept = [keep(sx, 0), keep(sy, 1)];
-    let refit = if page && (measure_art || how.preview) && fit_axis.is_none() && least > 0.0 {
-        refit_preview_floor(measure, drawn_target, kept, [scalable_axis(0), scalable_axis(1)], least)
+    let mut kept = [keep(sx, 0), keep(sy, 1)];
+    let raised = [kept[0] != sx, kept[1] != sy];
+    // Scaled strokes can give the side not asked for a scale of its own, fitted to the smaller scale.
+    for axis in 0..2 {
+        if raised[axis] && kept[axis] == 1.0 && !given(p, SIDES[1 - axis]) {
+            kept[1 - axis] = 1.0;
+        }
+    }
+    // Art already at its least size stays as it is, so a repeated request of 0 is no edit.
+    if kept == [1.0; 2] && raised.contains(&true) {
+        return Ok((Affine::translate(target - at), BoundsSize { frame: v, requested, target: drawn_target, grid_offset, flat }));
+    }
+    let refit = if page && (measure_art || how.preview) && fit_axis.is_none() {
+        refit_above_floors(measure, drawn_target, kept, raised, [scalable_axis(0), scalable_axis(1)], floors.map(|floor| floor.below.max(least)))
     } else {
         None
     };
@@ -920,8 +1040,11 @@ fn fitted_size(
             let b = uniform_spans.as_ref().map_or_else(|| measure(kx, ky), |spans| spans.visual(rp, kx, ky));
             b.map(|b| craft_geom::reference_point(b, refi))
         };
-        let point =
-            if kept == [sx, sy] { new_rp } else { (measure_art || page).then(measured).flatten().unwrap_or_else(|| closed_fit(kept[0], kept[1]).2) };
+        let point = if kept == [sx, sy] {
+            new_rp
+        } else {
+            (measure_art || page || s.prefs.use_preview_bounds).then(measured).flatten().unwrap_or_else(|| closed_fit(kept[0], kept[1]).2)
+        };
         (kept, point)
     };
     let scale = about(rp, Affine::scale_non_uniform(kx, ky));
@@ -937,7 +1060,7 @@ fn fitted_size(
     {
         return Err(bad("object.setBounds", "the origin would put an area type frame outside its allowed range"));
     }
-    Ok((xf, BoundsSize { frame: v, requested, target: drawn_target, grid_offset }))
+    Ok((xf, BoundsSize { frame: v, requested, target: drawn_target, grid_offset, flat }))
 }
 
 fn finite_bounds_transform(xf: Affine) -> Result<Affine> {
@@ -1042,15 +1165,18 @@ fn drawn_size(size: f64, scaling: f64, kept: f64, strokes: bool) -> f64 {
     }
 }
 
-/// Keep a floored axis fixed and fit the remaining dimension above its own floor.
-fn refit_preview_floor(
+/// Keep a side at its minimum scale (`floors`) fixed and fit the remaining dimension above its own.
+/// `raised` marks the scales that the minimum replaced.
+fn refit_above_floors(
     measure: impl Fn(f64, f64) -> Option<Rect>,
     size: [f64; 2],
     scales: [f64; 2],
+    raised: [bool; 2],
     free: [bool; 2],
-    least: f64,
+    floors: [f64; 2],
 ) -> Option<([f64; 2], Rect)> {
-    let at_floor = scales.map(|k| k.abs() == least);
+    // A side already at the least length has a floor of 1, which is also the scale of an unchanged side.
+    let at_floor: [bool; 2] = std::array::from_fn(|i| free[i] && (raised[i] || floors[i] < 1.0 && scales[i].abs() == floors[i]));
     let axis = match at_floor {
         [true, false] if free[1] => 1,
         [false, true] if free[0] => 0,
@@ -1058,14 +1184,14 @@ fn refit_preview_floor(
     };
     let with_scale = |extra| {
         let mut scales = scales;
-        scales[axis] = f64::copysign(least + extra, scales[axis]);
+        scales[axis] = f64::copysign(floors[axis] + extra, scales[axis]);
         scales
     };
     let at = |extra| {
         let [sx, sy] = with_scale(extra);
         measure(sx, sy)
     };
-    refit_uniform(at, axis, size[axis].abs(), scales[axis].abs() - least, false).map(|(extra, b)| (with_scale(extra), b))
+    refit_uniform(at, axis, size[axis].abs(), scales[axis].abs() - floors[axis], false).map(|(extra, b)| (with_scale(extra), b))
 }
 
 type BoundsMeasure<'a> = &'a dyn Fn(f64, f64) -> Option<Rect>;
@@ -1319,9 +1445,10 @@ fn given(p: &Value, key: &str) -> bool {
 /// the anchors, their handles with them, and those objects move or scale.
 fn anchor_bounds_transform(p: &Value, refi: usize, b: Rect, [w, h]: [f64; 2]) -> Affine {
     let rp = craft_geom::reference_point(b, refi);
+    let floors = scale_floors([b.width(), b.height()], [false; 2], bool_or(p, "proportional", false));
     // A single anchor, or anchors in a line, have no size to scale on that side.
-    let ratio = |size: f64, now: f64| if now > 1e-9 { size / now } else { 1.0 };
-    let scale = about(rp, Affine::scale_non_uniform(ratio(w, b.width()), ratio(h, b.height())));
+    let ratio = |size: f64, now: f64, floor: ScaleFloor| if now > FLAT { floor.keep(size / now) } else { 1.0 };
+    let scale = about(rp, Affine::scale_non_uniform(ratio(w, b.width(), floors[0]), ratio(h, b.height(), floors[1])));
     let to = Point::new(f64_or(p, "x", rp.x), f64_or(p, "y", rp.y));
     Affine::translate(to - rp) * scale
 }
