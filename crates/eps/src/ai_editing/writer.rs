@@ -1365,8 +1365,10 @@ impl<'a> Writer<'a> {
 
     /// A clipping group: `q`, its members, its clipping path or compound path last (the top object:
     /// a mask shows the objects beneath it, §5.6.2) with `W`, `Q`, then the group's transparency.
-    /// `Q` sets back the state at `q`. A clipping object of another kind cuts the members instead,
-    /// in a group ([`Self::clip_contents`]). A clipping group without members is an empty group.
+    /// `Q` sets back the locked and hidden state at `q`, but not the transparency: the last `Xy` in
+    /// the group stays in force after it, as the reader reads it. A clipping object of another kind
+    /// cuts the members instead, in a group ([`Self::clip_contents`]). A clipping group without
+    /// members is an empty group.
     fn clip_group(&mut self, children: &[Arc<Node>], xy: Xy) {
         if self.clip.is_some() || children.first().is_none_or(|c| clip_path(c).is_none()) {
             self.warn_cut(children.first());
@@ -1380,12 +1382,12 @@ impl<'a> Writer<'a> {
             }
             return;
         }
-        let at_q = (self.state, self.gs);
+        let at_q = self.state;
         if !self.open_group("q") {
             return;
         }
         self.clipped(children);
-        (self.state, self.gs) = at_q;
+        self.state = at_q;
         self.end_group("Q", xy);
     }
 
