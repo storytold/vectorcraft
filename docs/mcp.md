@@ -17946,9 +17946,10 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   the name of a design that its file does not hold, or that would pass the 1,000 designs a document keeps, when the
   document has a design under that name. The symbols, patterns and images that the art uses are saved under names
   that start with `placed:`. Later saves of the opened file keep them, in every version. The objects of the art keep
-  the ids of their file, except those whose id another object has: these get new ids, and the document's own objects
-  keep theirs. A connector or dimension in the art that is linked to an object of its file outside the art is unlinked.
-  Opening a file in which objects have the same id, or no id, gives all but the first of them new ids the same way.
+  the ids of their file, except those whose id another object has: these get new ids, and the document's own objects,
+  its ruler guides included, keep theirs. A connector or dimension in the art that is linked to an object of its file
+  outside the art is unlinked. Opening a file in which objects have the same id, or no id, does the same: all but the
+  first of them get new ids, and such art saved by an earlier version is unlinked from objects outside it.
 - `embedProfiles` (default true) carries the ICC profiles the document is tagged with that were loaded from files;
   opening the file installs them where they are missing (a warning names one that can't be used).
 - `pdfCompatible`: native files (default true) also carry a PDF of every artboard (`pdf` in the file). This makes saves

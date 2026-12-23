@@ -302,6 +302,26 @@ mod tests {
         assert_eq!(designs(&d.pattern("placed:older-designs/Tile").unwrap().art[0]), ["Dot", "Coin 2"]);
     }
 
+    /// The objects of the designs that a placed file brings get new ids where the document or its own
+    /// designs use theirs, or where they have none.
+    #[test]
+    fn designs_saved_for_older_versions_have_ids_of_their_own() {
+        let with_id = |id, color| Node { id: NodeId(id), ..square(color) };
+        let mut file = Document::new(40.0, 20.0);
+        file.graph_designs =
+            [("Coin", 900), ("Dot", 901), ("Bar", 0), ("Free", 902)].map(|(name, id)| design(name, with_id(id, Color::BLACK))).to_vec();
+        let mut d = Document::new(200.0, 200.0);
+        d.graph_designs = vec![design("Own", with_id(901, Color::WHITE))];
+        give(&mut d, ["older-design-ids"; 2], file, vec![graph("Coin", "Dot"), Node { id: NodeId(3), ..graph("Bar", "Free") }]);
+        let d = older(d, vec![placed_node(10, "older-design-ids"), with_id(900, Color::WHITE)]);
+        let mut seen = BTreeSet::new();
+        d.visit_stored(|n, _| assert!(n.id.0 != 0 && seen.insert(n.id), "{:?} repeats or is missing", n.id));
+        assert_eq!(d.layers[0].children().unwrap().last().unwrap().id, NodeId(900));
+        let id = |name: &str| d.graph_designs.iter().find(|g| g.name == name).unwrap().art.id;
+        assert_eq!((id("Own"), id("Free")), (NodeId(901), NodeId(902)), "ids that nothing else has stay");
+        assert_eq!(d.graph_designs.len(), 5);
+    }
+
     /// Two files, one of them placed inside the other, that use a name for different designs keep
     /// their own, and a second file with the same design shares it.
     #[test]

@@ -2070,6 +2070,50 @@ mod tests {
         assert_eq!(older.layers, saved.layers);
     }
 
+    /// A connector and a dimension of a placed file that are linked to an object the art lacks let go
+    /// of it: its id is that of an object of the document here.
+    #[test]
+    fn groups_for_older_versions_hold_no_links_out_of_their_art() {
+        use crate::connector::{Binding, Connector, Port, Route};
+        use crate::dimension::{Dimension, DimensionSource};
+        let rect = |id| {
+            let path = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+            Node::path(NodeId(id), path, Appearance::default_art())
+        };
+        let to = |id| Some(Binding { object: NodeId(id), port: Port::Top });
+        let mut wire = rect(61);
+        wire.extras_mut().connector = Some(Connector { route: Route::Straight, start: to(60), end: to(70), keep_copied_route: false });
+        let mut measure = rect(62);
+        measure.extras_mut().dimension = Some(Box::new(Dimension {
+            mode: Default::default(),
+            a: craft_geom::Point::ZERO,
+            b: craft_geom::Point::new(10.0, 0.0),
+            vertex: craft_geom::Point::ZERO,
+            offset: 10.0,
+            length: 10.0,
+            options: Default::default(),
+            source: Some(DimensionSource::Circle { node: NodeId(70) }),
+            orientation: Default::default(),
+            moved: None,
+            inks: Default::default(),
+        }));
+        let art = Node::group(NodeId(0), [rect(60), wire, measure].map(Arc::new).to_vec());
+        let blob = ImageBlob::new("application/json", b"links out of the art".to_vec());
+        prime(&placed("links-out"), blob.bytes.clone(), (Document::new(40.0, 20.0), art, Rect::new(0.0, 0.0, 40.0, 20.0)));
+        let mut d = Document::new(200.0, 200.0);
+        d.images.insert("links-out".into(), blob);
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, Node::new(NodeId(7), NodeKind::PlacedDocument(Box::new(placed("links-out"))))).unwrap();
+        d.insert(Some(layer), 1, rect(70)).unwrap();
+        let mut older = d.with_placed_art().into_owned();
+        older.placed_as_groups();
+        let shown = older.layers[0].children().unwrap()[0].children().unwrap()[0].children().unwrap();
+        assert_eq!(shown.len(), 3);
+        let connector = shown[1].extras().connector.unwrap();
+        assert_eq!((connector.start.map(|b| b.object), connector.end), (Some(NodeId(60)), None));
+        assert_eq!(shown[2].extras().dimension.as_ref().unwrap().source, None);
+    }
+
     /// A document can hold resources of its own under names that placed documents' take, as a save for
     /// a version before placed documents writes them. Only the mounted ones are dropped.
     #[test]

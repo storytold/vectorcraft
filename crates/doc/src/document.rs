@@ -414,6 +414,7 @@ impl Document {
             }
         });
         self.slices.iter().for_each(|s| see(s.id.0));
+        self.saved_guides.iter().filter_map(|g| g.id).for_each(|id| see(id.0));
         self.assets.iter().for_each(|a| see(a.id));
         let counter = Some(self.next_id).filter(|n| *n <= MAX_NEXT_ID).unwrap_or(0);
         self.next_id = counter.max(max.saturating_add(1));

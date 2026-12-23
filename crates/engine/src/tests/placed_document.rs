@@ -2819,6 +2819,35 @@ fn saved_for_older_apps_every_object_has_an_id_of_its_own() {
     fade_last_object(&mut s, id.0);
 }
 
+/// A ruler guide of a document saved for an older version keeps its id when an object of the placed
+/// file has it too.
+#[test]
+fn saved_for_older_apps_a_ruler_guide_keeps_its_id() {
+    let dir = Folder::new("placed-older-guide-id");
+    let mut s = session();
+    s.execute("guide.add", &json!({"vertical": true, "pos": 150})).unwrap();
+    let guide = |s: &Session| {
+        let guides = s.doc().unwrap().doc.ruler_guides();
+        assert_eq!(guides.len(), 1);
+        (guides[0].id.unwrap(), guides[0].pos)
+    };
+    let before = guide(&s);
+    let mut file = Document::new(100.0, 50.0);
+    let in_file = file.layers[0].id;
+    file.insert(Some(in_file), 0, rect(before.0.0, 0.0, 100.0, look(RED))).unwrap();
+    let src = dir.file("one.vectorcraft");
+    write(&src, &vectorcraft_format::save_file(&file));
+    place(&mut s, &src);
+    let older = dir.file("older.vectorcraft");
+    s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
+    open(&mut s, &older);
+    let doc = &s.doc().unwrap().doc;
+    assert!(!doc.has_placed());
+    let mut seen = std::collections::HashSet::new();
+    doc.visit_stored(|n, _| assert!(n.id.0 != 0 && seen.insert(n.id), "{:?} repeats or is missing", n.id));
+    assert_eq!(guide(&s), before);
+}
+
 /// A file that already holds placed art with the ids of its file opens with ids that name one
 /// object each, and the document's own object keeps its id.
 #[test]
@@ -3265,8 +3294,6 @@ fn placed_graphs_keep_the_designs_of_their_file() {
         if way == "place" {
             s.execute("file.place", &json!({"path": src, "link": false, "at": [200, 150]})).unwrap();
         } else if way == "older version" {
-            // The saved art keeps its ids: keep the document's apart from the file's.
-            Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(5000);
             place(&mut s, &src);
             let older = dir.file("older.vectorcraft");
             s.execute("file.saveCopy", &json!({"path": older, "version": vectorcraft_format::PLACED_SINCE - 1})).unwrap();
