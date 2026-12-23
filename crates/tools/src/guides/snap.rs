@@ -193,15 +193,9 @@ impl PointSnap {
 
     /// The targets that give the guides of a point or box rounded to whole pixels, those that pull
     /// when Snap to Pixel is turned on during the drag: none with Smart Guides off.
-    fn pixel_targets(&self, cx: &ToolContext) -> Option<&Targets> {
+    pub(crate) fn pixel_targets(&self, cx: &ToolContext) -> Option<&Targets> {
         let t = self.pixels.as_ref().or(self.targets.as_ref().map(|(t, _)| t));
         t.filter(|_| cx.smart_guides).map(|t| t.of(cx))
-    }
-
-    /// The guides of points moved together that Snap to Pixel has put on whole pixels, their box now
-    /// `r`: the lines on whole pixels it lines up with.
-    pub(crate) fn pixel_box_guides(&self, cx: &ToolContext, r: Rect) -> Vec<Overlay> {
-        self.pixel_targets(cx).map(|t| t.on_pixels().snap_rect(r, PIXEL_ALIGNED).1).unwrap_or_default()
     }
 
     /// The targets `cx` shows, and how near they pull: those gathered, less the ruler guides and

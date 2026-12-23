@@ -3961,6 +3961,39 @@ fn a_dragged_segment_on_whole_pixels_shows_the_guide_of_what_it_lines_up_with() 
     }
 }
 
+/// With Use Preview Bounds on, a drag that moves a 1 pt stroked square selected whole and an anchor
+/// of another path inside it puts the square's drawn edge on a whole pixel. Smart Guides show the
+/// geometric edge half a point beside it lining up, and nothing for the drawn edge.
+#[test]
+fn a_mixed_selection_on_whole_pixels_shows_the_guides_of_its_geometric_edges() {
+    use vectorcraft_color::{Color, Paint};
+    for (left, lines_up) in [(300.5, true), (301.0, false)] {
+        // An artboard whose edges and center are out of reach.
+        let mut d = vectorcraft_doc::Document::new(2000.0, 2000.0);
+        let l = d.layers[0].id;
+        let mut add = |r: Rect| {
+            let id = d.alloc_id();
+            let hairline = vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 1.0);
+            d.insert(Some(l), 0, Node::path(id, craft_geom::shapes::rectangle(r), hairline)).unwrap();
+            id
+        };
+        let whole = add(Rect::new(100.5, 100.5, 200.5, 200.5));
+        let inside = add(Rect::new(120.25, 120.25, 130.25, 130.25));
+        add(Rect::new(left, 400.25, 370.25, 450.25));
+        let mut s = anchors_of(inside, &[(0, 0)]);
+        s.objects.insert(0, whole);
+        let p = paint();
+        let c = ToolContext { snap_to_pixel: true, preview_bounds: true, ..cx(&d, &s, &p) };
+        let mut t = DirectSelectionTool::new(false);
+        t.pointer(&c, &PointerEvent::new(PointerKind::Down, 170.0, 150.5));
+        let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 269.8, 150.5));
+        let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+        assert_eq!(v, &json!({"dx": 100.0, "dy": 0.0}), "{left}");
+        let shown = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if (a.x - left).abs() < 1e-6 && (b.x - left).abs() < 1e-6));
+        assert_eq!(shown, lines_up, "{left}: {:?}", t.guides);
+    }
+}
+
 /// Group Selection and Direct Selection on a whole path keep a Shift-constrained move on its
 /// line when it snaps, as the Selection tool does: level by 13.04 with Snap to Grid on, B's
 /// right side (413.04) lands on the gridline 414, and its top stays at 300, between 297 and

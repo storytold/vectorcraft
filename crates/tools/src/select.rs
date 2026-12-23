@@ -402,18 +402,20 @@ impl MoveSnap {
         }
     }
 
-    /// Snap to Grid and Snap to Pixel alone, for a move whose box is `bounds`: the grid lands an
-    /// edge of the box on a gridline, and pixels put its top-left on whole pixels.
-    pub(crate) fn grid_only(bounds: Option<Rect>) -> Self {
-        Self { bounds, edges: None, targets: None, points: None, copy_targets: None, copy_points: None, rulers: None, by_edge: false }
+    /// Snap to Grid and Snap to Pixel alone, for a move whose box is `bounds` and whose geometric
+    /// box is `edges`: the grid lands an edge of the box on a gridline, and pixels put its top-left
+    /// on whole pixels.
+    pub(crate) fn grid_only(bounds: Option<Rect>, edges: Option<Rect>) -> Self {
+        Self { bounds, edges, targets: None, points: None, copy_targets: None, copy_points: None, rulers: None, by_edge: false }
     }
 
     /// A [`Self::grid_only`] move by `d` held at `start`, snapped (with `shift` along its line), and
-    /// its guides: on whole pixels, those of the targets `points` gathered that its box lines up with.
+    /// its guides: on whole pixels, those of the targets `points` gathered that its geometric box
+    /// lines up with ([`pixel_guides`]).
     pub(crate) fn snap_grid_only(&mut self, cx: &ToolContext, points: &PointSnap, start: Point, d: Vec2, shift: bool) -> (Vec2, Vec<Overlay>) {
         let (d, guides) = if shift { self.snap_along(cx, start, d, false) } else { self.snap(cx, start, d, false) };
         match self.bounds.filter(|_| cx.snaps_to_pixel(PixelOp::Moving)) {
-            Some(b) => (d, points.pixel_box_guides(cx, b + d)),
+            Some(b) => (d, pixel_guides(points.pixel_targets(cx).zip(self.edges.map(|e| e + d)), None, b + d, start + d)),
             None => (d, guides),
         }
     }

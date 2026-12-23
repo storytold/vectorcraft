@@ -1245,9 +1245,14 @@ fn moving_objects(cx: &ToolContext) -> Vec<NodeId> {
     cx.selection.objects.iter().chain(cx.selection.anchors.keys()).copied().collect()
 }
 
-/// The box round the selected anchors and the objects selected whole, each where it is drawn.
-fn drawn_anchor_bounds(cx: &ToolContext) -> Option<Rect> {
-    vectorcraft_effects::preview::anchor_bounds_with(cx.selection, &drawn::shown_selection(cx.doc, cx.selection), cx.bounds_measure())
+/// Snap to Grid and Snap to Pixel for the box round the selected anchors and the objects selected
+/// whole, each where it is drawn: as Use Preview Bounds says for where it goes, and their geometric
+/// bounds for its Smart Guides.
+fn partial_grid(cx: &ToolContext) -> MoveSnap {
+    use vectorcraft_effects::preview::{Measure, anchor_bounds_with};
+    let shown = drawn::shown_selection(cx.doc, cx.selection);
+    let bounds = |m: Measure| anchor_bounds_with(cx.selection, &shown, m);
+    MoveSnap::grid_only(bounds(cx.bounds_measure()), bounds(Measure::default()))
 }
 
 /// The segment of path `id` nearest to `p`, where the hit test found its stroke.
@@ -2739,7 +2744,7 @@ impl DirectSelectionTool {
             // A segment held by a point along it lands its anchors on the grid (the box round
             // them, an edge on a gridline on each axis), not that point (#3835).
             let grid = segment && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
-            self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(cx)));
+            self.partial_grid = grid.then(|| partial_grid(cx));
         }
         let mut d = move_delta(start, p, ev.mods.shift, cx.constrain_angle);
         let unsnapped = d;
@@ -2795,7 +2800,7 @@ impl DirectSelectionTool {
             self.partial_snap =
                 (!cx.selection.anchors.is_empty()).then(|| PointSnap::moving(cx, || Targets::for_anchor_drag(cx.snap_art(), cx.selection)));
             let grid = self.partial_snap.is_some() && grab.is_none() && (cx.snap_to_grid || cx.snaps_to_pixel(PixelOp::Moving));
-            self.partial_grid = grid.then(|| MoveSnap::grid_only(drawn_anchor_bounds(cx)));
+            self.partial_grid = grid.then(|| partial_grid(cx));
             let copy = ev.mods.alt && self.partial_snap.is_none();
             out.push(Action::Begin(if copy { "Copy".into() } else { "Move".into() }));
             self.state = State::MoveObject { start, grab, hold, edge, began: true, deselect: None };
