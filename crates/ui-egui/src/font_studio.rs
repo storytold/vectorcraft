@@ -400,7 +400,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
             Notice::new(Tone::Bad, message).layout(NoticeLayout::Inline).announce(Politeness::Assertive).show(ui);
         }
         let mut reorder = None;
-        egui::ScrollArea::vertical().id_salt("font-layers-order").max_height(160.).show(ui, |ui| {
+        control_list(ui, "font-layers-order", 160., |ui, view| {
             for (ch, layers) in features.color_layer_rows() {
                 Text::new(format!("{} {ch}", tr("Layers for"))).show(ui);
                 for (index, layer) in layers.iter().enumerate() {
@@ -414,7 +414,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                             let up = tr("Move {glyph} layer {number} up").replace("{number}", &number).replace("{glyph}", &glyph);
                             let down = tr("Move {glyph} layer {number} down").replace("{number}", &number).replace("{glyph}", &glyph);
                             let up = Button::new(up).id_salt("up").show(ui);
-                            reveal_in_list(&up);
+                            reveal_in_list(&up, view);
                             if *focus == Some((ch, index, true)) && focus::request(ui.ctx(), FocusTarget::Id(up.id)) {
                                 up.scroll_to_me(None);
                                 *focus = None;
@@ -427,7 +427,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                                 }
                             }
                             let down = Button::new(down).id_salt("down").show(ui);
-                            reveal_in_list(&down);
+                            reveal_in_list(&down, view);
                             if *focus == Some((ch, index, false)) && focus::request(ui.ctx(), FocusTarget::Id(down.id)) {
                                 down.scroll_to_me(None);
                                 *focus = None;
@@ -488,11 +488,11 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
             }
         });
         if let Some(palette) = features.preview_palette.checked_sub(1).and_then(|i| features.palettes.get_mut(i)) {
-            egui::ScrollArea::vertical().id_salt("font-palette-colors").max_height(150.).show(ui, |ui| {
+            control_list(ui, "font-palette-colors", 150., |ui, view| {
                 let (replacements, stale) = palette_rows(palette, colors, cache.error.is_none());
                 for key in stale {
                     let remove = Button::new(format!("{} #{key}", tr("Remove unused replacement"))).id_salt(("remove", &key)).show(ui);
-                    reveal_in_list(&remove);
+                    reveal_in_list(&remove, view);
                     if remove.clicked() {
                         palette.remove(&key);
                         changed = true;
@@ -504,7 +504,7 @@ fn edit_palettes(ui: &mut egui::Ui, studio: &mut Studio, doc: &vectorcraft_doc::
                         let mut color = replacements.get(key).copied().unwrap_or(*original);
                         let mut updated = false;
                         for (component, name) in color.iter_mut().zip(["Red", "Green", "Blue"]) {
-                            updated |= captioned_number(ui, &format!("{} #{key}", tr(name)), component, 0..=255);
+                            updated |= listed_number(ui, view, &format!("{} #{key}", tr(name)), component, 0..=255);
                         }
                         if updated {
                             palette.retain(|code, _| !code.eq_ignore_ascii_case(key));
@@ -1606,20 +1606,44 @@ fn number_field<N: egui::emath::Numeric>(
     (shown.edit.response.clone(), *value != before)
 }
 
-/// A [`number_field`] after its caption, laid out as `ui` lays out its widgets. A field that takes the focus scrolls the list around it.
-/// → whether the value changed.
+/// A [`number_field`] after its caption, laid out as `ui` lays out its widgets. → whether the value changed.
 fn captioned_number<N: egui::emath::Numeric>(ui: &mut egui::Ui, caption: &str, value: &mut N, range: std::ops::RangeInclusive<N>) -> bool {
     Text::new(caption.to_owned()).show(ui);
-    let (field, changed) = number_field(ui, caption, value, range);
-    reveal_in_list(&field);
-    changed
+    number_field(ui, caption, value, range).1
 }
 
-/// Scrolls a list around `control` to it when it takes the focus.
-fn reveal_in_list(control: &egui::Response) {
-    if control.gained_focus() {
+/// A list of controls that scrolls once its rows are taller than `height`. It takes the same height wherever it lies in the
+/// dialog's view, so a list of a few wrapped rows never cuts one off. `rows` gets the part of the screen the list shows
+/// its rows in, for [`reveal_in_list`].
+fn control_list(ui: &mut egui::Ui, salt: &str, height: f32, rows: impl FnOnce(&mut egui::Ui, egui::Rect)) {
+    let list = egui::ScrollArea::vertical().id_salt(salt).max_height(height).min_scrolled_height(height);
+    list.show_viewport(ui, |ui, view| {
+        let view = view.translate(ui.max_rect().min.to_vec2());
+        rows(ui, view);
+    });
+}
+
+/// Scrolls the [`control_list`] around `control`, which shows its rows in `view`, when the control takes the focus outside of `view`.
+/// The dialog's body scrolls by itself to a control that the list shows ([`reveal_focused`]).
+fn reveal_in_list(control: &egui::Response, view: egui::Rect) {
+    let shown = view.expand(0.5).y_range();
+    if control.gained_focus() && !(shown.contains(control.rect.top()) && shown.contains(control.rect.bottom())) {
         control.scroll_to_me(None);
     }
+}
+
+/// A [`captioned_number`] in a [`control_list`] that shows its rows in `view`. → whether the value changed.
+fn listed_number<N: egui::emath::Numeric>(
+    ui: &mut egui::Ui,
+    view: egui::Rect,
+    caption: &str,
+    value: &mut N,
+    range: std::ops::RangeInclusive<N>,
+) -> bool {
+    Text::new(caption.to_owned()).show(ui);
+    let (field, changed) = number_field(ui, caption, value, range);
+    reveal_in_list(&field, view);
+    changed
 }
 
 /// The least width a drag gives the dialog, in points; a narrower window still shows the dialog at the window's width.
@@ -6224,7 +6248,7 @@ mod tests {
         let view = |window: &Panel| window.app().canvas_view().map(|view| (view.center, view.zoom, view.rotation));
         let row_y = |window: &Panel| window.rect("License text").center().y;
         let dialog = window.rect_role("Create Font", Role::DIALOG);
-        let at = egui::pos2(dialog.center().x, window.rect("Font metadata").center().y);
+        let at = egui::pos2(dialog.center().x, window.rect_role("Font metadata", Role::BUTTON).center().y);
         assert!(dialog.contains(at));
         assert!(at.y > window.rect("Sample").bottom(), "the wheel starts inside the body below the title");
         assert!(row_y(&window) > dialog.bottom(), "the tracked row starts below the viewport");

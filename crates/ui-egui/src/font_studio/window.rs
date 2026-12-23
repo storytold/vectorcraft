@@ -515,15 +515,15 @@ impl Contents<'_> {
                 }
             }
             let mut remove = None;
-            egui::ScrollArea::vertical().id_salt("imported-glyph-metrics").max_height(170.).show(ui, |ui| {
+            control_list(ui, "imported-glyph-metrics", 170., |ui, view| {
                 for (ch, metrics) in &mut s.features.glyph_metrics {
                     ui.push_id(*ch, |ui| {
                         ui.horizontal_wrapped(|ui| {
                             Text::new(ch.to_string()).show(ui);
-                            changed |= captioned_number(ui, &format!("{} {ch}", tr("Advance")), &mut metrics.advance, 0..=16000);
-                            changed |= captioned_number(ui, &format!("{} {ch}", tr("Left bearing")), &mut metrics.left_bearing, -16000..=16000);
+                            changed |= listed_number(ui, view, &format!("{} {ch}", tr("Advance")), &mut metrics.advance, 0..=16000);
+                            changed |= listed_number(ui, view, &format!("{} {ch}", tr("Left bearing")), &mut metrics.left_bearing, -16000..=16000);
                             let reset = Button::new(format!("{} {ch}", tr("Reset metrics"))).show(ui);
-                            reveal_in_list(&reset);
+                            reveal_in_list(&reset, view);
                             if reset.clicked() {
                                 remove = Some((*ch, reset.has_focus()));
                             }
@@ -1012,7 +1012,7 @@ mod tests {
         let at = |panel: &Panel| (panel.rect("Sample"), panel.rect("Export"), panel.rect("Designer").top());
         let (sample, export, setting) = at(&panel);
         assert!(dialog(&panel).contains_rect(sample) && dialog(&panel).contains_rect(export));
-        panel.scroll_at(egui::pos2(sample.center().x, (panel.rect("Font metadata").bottom() + export.top()) / 2.), -200.);
+        panel.scroll_at(egui::pos2(sample.center().x, (panel.rect_role("Font metadata", Role::BUTTON).bottom() + export.top()) / 2.), -200.);
         panel.advance(1.);
         panel.frame();
         let (sample_after, export_after, setting_after) = at(&panel);
@@ -1048,7 +1048,7 @@ mod tests {
                 panel.frame();
             }
         };
-        panel.focus("Import font outlines");
+        panel.focus_role("Import font outlines", Role::BUTTON);
         settle(&mut panel);
         assert!(!in_sight(&panel, "Sample"), "the import is below the sample");
         panel.key(egui::Key::Enter, egui::Modifiers::NONE);
