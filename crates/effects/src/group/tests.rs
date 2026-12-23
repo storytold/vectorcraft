@@ -2456,11 +2456,38 @@ fn a_nested_pathfinder_effect_that_leaves_nothing_takes_part_without_area() {
         (vec![square(), nothing()], "pathfinder.minusBack", 0.0),
         (vec![square(), nothing()], "pathfinder.subtract", 100.0),
         (vec![square(), nothing()], "pathfinder.add", 100.0),
+        // The front member crops the others.
+        (vec![square(), sq(4, 0.0, Color::BLACK), nothing()], "pathfinder.crop", 0.0),
+        (vec![square(), Arc::new(Node::group(NodeId(12), vec![sq(4, 0.0, Color::BLACK), nothing()]))], "pathfinder.crop", 0.0),
+        (vec![square(), nothing(), sq(4, 0.0, Color::BLACK)], "pathfinder.crop", 100.0),
     ] {
         let (got, _) = combined(members, op);
         assert!((got - want).abs() < 0.01, "{op}: {got}, not {want}");
     }
     assert!(member_leaves(None, &nothing(), None).is_empty());
+}
+
+/// A symbol instance whose symbol holds an operation that leaves nothing takes part as a shape
+/// without area, with or without a geometry effect of its own or of a group around it.
+#[test]
+fn an_instance_of_an_operation_that_leaves_nothing_takes_part_without_area() {
+    let moved = |n: Node| Arc::new(with_effect(n, effect("distort.transform", serde_json::json!({"moveH": 5}))));
+    let instance = || Node::new(NodeId(11), NodeKind::SymbolInstance { symbol: "Symbol".into(), xf: craft_geom::Affine::IDENTITY });
+    let hook: OutlineHook = &|n| {
+        matches!(n.kind, NodeKind::SymbolInstance { .. }).then(|| {
+            let g = Node::group(NodeId(12), vec![sq(1, 0.0, Color::BLACK), sq(2, 20.0, Color::BLACK)]);
+            Node::group(NodeId(13), vec![Arc::new(with_effect(g, effect("pathfinder.intersect", serde_json::json!({}))))])
+        })
+    };
+    for (case, member) in [
+        ("plain", Arc::new(instance())),
+        ("moved", moved(instance())),
+        ("in a moved group", moved(Node::group(NodeId(14), vec![Arc::new(instance())]))),
+    ] {
+        let g = Node::group(NodeId(10), vec![sq(3, 0.0, Color::BLACK), member]);
+        let out = pathfinder_children(None, &with_effect(g, effect("pathfinder.intersect", serde_json::json!({}))), Some(hook)).unwrap();
+        assert!(out.is_empty(), "{case}: {out:?}");
+    }
 }
 
 /// A nested Pathfinder group without visible geometry takes no part in the operation around it.
@@ -2527,7 +2554,8 @@ fn an_empty_nested_pathfinder_operation_checks_geometry_within_its_symbol_budget
     let inner = with_effect(Node::group(NodeId(11), symbols), effect("pathfinder.add", serde_json::json!({})));
     // The operation calls the hook for all three symbols. The geometry check stops at the first refused charge.
     for (left, expected_calls, spent) in [(0, 3, true), (3, 4, true), (4, 5, true), (6, 6, false)] {
-        let nodes = SymbolNodes::with_left(left);
+        let nodes = SymbolNodes::default();
+        nodes.restart_with(left);
         let calls = std::cell::Cell::new(0);
         let hook = |n: &Node| {
             if !matches!(n.kind, NodeKind::SymbolInstance { .. }) {
