@@ -625,6 +625,25 @@ fn output_bounds_hold_brush_art() {
     }
 }
 
+/// The bounds Rasterize makes its image over hold the brush art along the path a Transform effect
+/// of the object or of its stroke makes, and leave out where the path was before the effect.
+#[test]
+fn rasterize_bounds_hold_brush_art_only_where_an_effect_moves_it() {
+    let params = serde_json::json!({"moveH": 30});
+    let moves = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
+    for (what, on_stroke) in [("the object's effect", false), ("the stroke's effect", true)] {
+        let mut d = nib_doc();
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        let effects = if on_stroke { &mut line.appearance.stroke_mut().unwrap().effects } else { &mut line.appearance.effects };
+        effects.push(moves.clone());
+        for (measure, b) in [("drawn", crate::drawn_bounds(&d, &line)), ("with brush art", crate::drawn_bounds_with_brush_art(&d, &line))] {
+            let b = b.unwrap();
+            let off = [b.x0 - 70.0, b.y0 - 30.0, b.x1 - 90.0, b.y1 - 70.0];
+            assert!(off.iter().fold(0.0, |a: f64, o| a.max(o.abs())) < 0.5, "{what}, {measure}: {b:?}");
+        }
+    }
+}
+
 /// A clipping path with a brush and no paint in symbol art draws its brush art only in the dynamic
 /// instance whose override paints its stroke.
 #[test]

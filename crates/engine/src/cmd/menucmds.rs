@@ -909,9 +909,10 @@ impl Rasterized {
 
 /// Object › Rasterize's image of `nodes` (drawn also where hidden) with the params `p` of command
 /// `cmd`, each defaulting to `doc`'s raster effects settings: over the bounds of what the art draws
-/// ([`vectorcraft_render::drawn_bounds`]) and the room around them, in whole pixels. With `inks`,
-/// a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise images are PNGs,
-/// greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is a 1-bit TIFF).
+/// ([`vectorcraft_render::drawn_bounds_with_brush_art`]) and the room around them, in whole pixels.
+/// With `inks`, a CMYK document's colour model makes a CMYK image ([`cmyk_raster`]); otherwise
+/// images are PNGs, greyscale for the Grayscale and Bitmap colour models (an opaque Bitmap image is
+/// a 1-bit TIFF).
 pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p: &Value, cmd: &str, inks: bool) -> Result<Rasterized> {
     check_numbers(p, &["ppi"], cmd)?;
     let ppi = f64_or(p, "ppi", doc.raster_effects_ppi);
@@ -952,9 +953,9 @@ pub(crate) fn rasterize_art(doc: &vectorcraft_doc::Document, nodes: Vec<Node>, p
             n
         })
         .collect();
-    // What the art draws, its geometry effects applied.
+    // What the art draws, its geometry effects and brushes applied.
     let each: Vec<Rect> = vectorcraft_render::effects::stroke::without_lobe_fallback(|| {
-        nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds(doc, n)).collect()
+        nodes.iter().filter_map(|n| vectorcraft_render::drawn_bounds_with_brush_art(doc, n)).collect()
     });
     let b = each.iter().fold(None, |acc, r| craft_geom::union_opt(acc, Some(*r)));
     let drawn = b.ok_or_else(|| bad(cmd, "selection has no bounds"))?;

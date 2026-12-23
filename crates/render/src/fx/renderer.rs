@@ -676,23 +676,23 @@ impl Renderer {
         let reach = drawn_box(g, paints.appearance.painted_strokes().any(dotted)).unwrap_or_default().inflate(outset, outset);
         // Object filters cover paint moved or spread by fill and stroke effects. Rasterize also
         // uses the same painted bounds for its image.
-        let (bounds, drawn) = if rfx.is_empty() {
-            (None, None)
+        let drawn = if rfx.is_empty() {
+            None
         } else if let Some(cache) = cached.as_deref_mut().filter(|_| keeps_painted_bounds(n)) {
             let ppi = doc_raster_ppi(f.symbols.document()).to_bits();
-            let drawn = match cache.painted_bounds {
+            match cache.painted_bounds {
                 Some((at, bounds)) if at == ppi => bounds,
                 _ => {
                     let bounds = measure_shape_bounds(f.symbols, n);
                     cache.painted_bounds = Some((ppi, bounds));
                     bounds
                 }
-            };
-            (drawn.filter(|_| rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_)))), drawn)
+            }
         } else {
-            (rasterize_bounds(f.symbols, n, &rfx), measure_shape_bounds(f.symbols, n))
+            measure_shape_bounds(f.symbols, n)
         };
-        let reach = bounds.into_iter().chain(drawn).fold(reach, |acc, b| acc.union(b));
+        let bounds = drawn.filter(|_| rfx.iter().any(|fx| matches!(fx, RasterFx::Rasterize(_))));
+        let reach = drawn.map_or(reach, |b| reach.union(b));
         // One of several placements of a path's Rasterize image ([`Self::draw_staged`]).
         let placement = self.fx_placement.take();
         let (slot, kept) = placement.as_ref().map_or((0, None), |(slot, kept)| (*slot, Some(&**kept)));
@@ -850,7 +850,7 @@ impl Renderer {
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
                 let bounds = match rasterizes.then(|| self.three_d_art_bounds(f.symbols, &art)).flatten() {
                     Some(b) => b,
-                    None => rasterize_bounds(f.symbols, a, &rfx),
+                    None => rasterizes.then(|| self.rasterize_bounds(f, a, cache.is_some())).flatten(),
                 };
                 let reach = bounds.map_or(reach, |b| reach.union(b));
                 let content = Content {
@@ -1045,6 +1045,27 @@ impl Renderer {
         let b = super::three_d_art_bounds(symbols, art);
         self.three_d_bounds.insert(key, (Arc::downgrade(art), Some((at, b))));
         Some(b)
+    }
+
+    /// The bounds of the Rasterize image of `a` ([`rasterize_bounds`]). With `cache`, they are
+    /// measured once while `a` is kept and what its raster and its art read from outside it
+    /// ([`Self::raster_inputs`], [`Self::outside_key`]) stays the same.
+    fn rasterize_bounds(&mut self, f: &Frame, a: &Arc<Node>, cache: bool) -> Option<Rect> {
+        let symbols = f.symbols;
+        if !cache {
+            return rasterize_bounds(symbols, a);
+        }
+        let key = Arc::as_ptr(a) as usize;
+        let at = (self.raster_inputs(f, a, Reads::of(a)), effects::stroke::trim_key(), self.outside_key(symbols, a));
+        if let Some((node, was, b)) = self.rasterize_bounds.get(&key)
+            && std::ptr::eq(node.as_ptr(), Arc::as_ptr(a))
+            && *was == at
+        {
+            return *b;
+        }
+        let b = rasterize_bounds(symbols, a);
+        self.rasterize_bounds.insert(key, (Arc::downgrade(a), at, b));
+        b
     }
 
     /// The key of what `a`'s art reads from outside it ([`Self::live_found`]), `None` when it reads

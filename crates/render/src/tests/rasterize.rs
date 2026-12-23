@@ -421,6 +421,35 @@ fn rasterize_takes_in_brush_art_wider_than_the_stroke() {
     assert!(pixel(&r, 100, 52)[3] > 128, "{:?}", pixel(&r, 100, 52));
 }
 
+/// A renderer that drew a group's Rasterize image measures it again when the brush of a path in it
+/// changes while the group stays the same.
+#[test]
+fn a_groups_rasterize_image_grows_with_the_brush_of_its_members() {
+    let mut d = Document::new(200.0, 100.0);
+    let size = |d: &mut Document, size: f64| {
+        let mut lib = vectorcraft_brush::library(d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = size;
+        vectorcraft_brush::store(d, &lib);
+    };
+    size(&mut d, 10.0);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    let line = Node::path(d.alloc_id(), shapes::line((60.0, 50.0).into(), (140.0, 50.0).into()), ap);
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(line)]);
+    group.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({}), visible: true });
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
+    let mut r = Renderer::new();
+    // 12 pt below the line: outside a 10 pt nib and inside a 40 pt one.
+    assert_eq!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3], 0);
+    size(&mut d, 40.0);
+    assert!(pixel(&r.render(&d, 200, 100, Affine::IDENTITY, &opts), 100, 62)[3] > 250);
+}
+
 #[test]
 fn rasterize_takes_in_type_that_its_own_fills_effects_move() {
     // "IIII" is set at 40 pt from x 5 pt with a red fill of its own under the characters, and a

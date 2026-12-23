@@ -1,5 +1,6 @@
 //! Bounds of the brush art that brushed strokes draw, for the exports whose page or crop is the size
-//! of their art. [`super::effect_cull_bounds`] measures a brushed stroke by the plain stroke's width.
+//! of their art and for Rasterize. [`super::effect_cull_bounds`] measures a brushed stroke by the
+//! plain stroke's width.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -11,8 +12,8 @@ use vectorcraft_doc::placed_document::ReadDocument;
 use vectorcraft_doc::{Document, SymbolOverride, symbol_overrides::dynamic_art};
 
 use super::bounds::{
-    apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, paints, ran, rasterize_stage,
-    spread, staged_reach, with_own_raster_reach, with_raster_reach,
+    apply, each_brushed_piece, effect_cull_bounds, effected_path, item_effects, item_raster, node_bezpath, painted_art, painted_reach, paints, ran,
+    rasterize_stage, spread, staged_reach, with_own_raster_reach, with_raster_reach,
 };
 use super::predicates::has_object_fx;
 use super::{Affine, AppearanceItem, GeomContext, Node, NodeKind, Rect, Shape, SymbolBoxes, effects};
@@ -31,8 +32,34 @@ const PLACEMENTS: usize = 4096;
 /// evaluation fails or the budget runs out. An object with a 3D effect gives the bounds of the
 /// effect's art. `None` when no brush art is drawn.
 pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    measured(symbols, |m| m.object(n))
+}
+
+/// [`brush_art_bounds`] of `n` drawn even where it is hidden, without the reach of the raster
+/// effects around its whole art ([`effects::outer_effects`]).
+pub(super) fn brush_art_bounds_before_raster(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let at = n.appearance.effects.len() - effects::outer_effects(n).len();
+    let mut bare = n.clone();
+    bare.visible = true;
+    let outer = bare.appearance.effects.split_off(at);
+    bare.appearance.effects.extend(outer.into_iter().filter(|e| !effects::is_raster(&e.id)));
+    brush_art_bounds(symbols, &bare)
+}
+
+/// The bounds of the brush art that the painted brushed strokes of path or compound path `n` draw
+/// along it, after its geometry effects and each stroke's own, without raster effects.
+pub(super) fn path_brush_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    let path = effected_path(symbols.document(), n, &node_bezpath(n)?);
+    let mut bare = n.clone();
+    bare.appearance.effects.clear();
+    bare.appearance.items.iter_mut().for_each(|i| i.effects_mut().clear());
+    measured(symbols, |m| m.strokes(n, &bare, &path))
+}
+
+/// What `f` measures with a new [`Measure`] of the document of `symbols`.
+fn measured<'d>(symbols: &SymbolBoxes<'d>, f: impl FnOnce(&Measure<'_, 'd>) -> Option<Rect>) -> Option<Rect> {
     let left = Cell::new(PLACEMENTS);
-    Measure {
+    f(&Measure {
         symbols,
         brushes: Default::default(),
         left: &left,
@@ -41,8 +68,7 @@ pub(crate) fn brush_art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> 
         inline_depth: Cell::new(0),
         symbol_brushes: Default::default(),
         file_brushes: &RefCell::new(HashMap::new()),
-    }
-    .object(n)
+    })
 }
 
 struct SymbolBrushBounds {
@@ -99,7 +125,7 @@ impl Measure<'_, '_> {
         }
         if effects::has_revolve(n) || effects::has_solid(n) {
             // This measures the art of the 3D effect, the brush art of its strokes included.
-            return effect_cull_bounds(self.symbols, n);
+            return painted_reach(self.symbols, n);
         }
         if matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_)) {
             if self.take_placement() {
