@@ -82,6 +82,23 @@ impl Exporter<'_> {
         if let Some((bp, source, path)) = &all {
             self.text_items(s, below, (bp, source.as_ref()), path, page, tb);
         }
+        // A see-through solid fill of the object's own right over characters without paint is
+        // written as the characters' fill, in a group with its opacity: as text, not as outlines
+        // with an invisible copy.
+        let faded = if plain.is_some() && fill_stroke.is_none() { see_through_fill(n, t, &layout) } else { None };
+        let filled = faded.map(|fl| {
+            let mut t = t.clone();
+            for r in &mut t.runs {
+                r.style.fill = fl.paint.clone();
+                r.style.overprint_fill = false;
+            }
+            t
+        });
+        let t = filled.as_ref().unwrap_or(t);
+        let above = if faded.is_some() { above.get(1..).unwrap_or_default() } else { above };
+        if let Some(fl) = faded {
+            s.push_opacity(norm(fl.opacity));
+        }
         // Real text: the characters' fills as text in embedded fonts. The type's transform is
         // pushed for each fill and stroke of the characters, inside its form when the fill or
         // stroke overprints.
@@ -188,6 +205,9 @@ impl Exporter<'_> {
                 let overprint = PaintOverprint::Character(st.overprint);
                 self.stroke(s, (&bp, None), &path, FillRule::NonZero, &st, page, layout.bounds, overprint, Some(&text_space));
             }
+        }
+        if faded.is_some() {
+            s.pop();
         }
         if let Some((fl, st, _)) = fill_stroke {
             let mut rest_source = source_xf.map(|xf| xf * fill_stroke_rest.clone());
@@ -833,6 +853,24 @@ fn fill_stroke_text<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Opt
     // the outline route strokes the type.
     let untrimmed = || layout.glyphs.iter().all(|g| vectorcraft_effects::stroke::is_plain_along(&(t.xf * g.outline.clone()), st));
     (eligible && untrimmed() && !glyphs_overlap(layout, st, width)).then_some((fl, st, width))
+}
+
+/// The fill of type `n` (`t`, laid out as `layout`) that its characters' own text can be filled with
+/// in a group of the fill's opacity: the one right over its characters, which have no paint or
+/// inline graphic of their own and draw no color glyphs. It is solid, less than opaque, normal, and
+/// has no effects or overprint.
+fn see_through_fill<'n>(n: &'n Node, t: &TextObject, layout: &TextLayout) -> Option<&'n FillLayer> {
+    let ap = &n.appearance;
+    let Some(AppearanceItem::Fill(fl)) = ap.split_contents().1.first() else { return None };
+    let fill_ok = fl.visible
+        && matches!(fl.paint, Paint::Solid { .. })
+        && fl.opacity < 1.0
+        && fl.blend == BlendMode::Normal
+        && fl.effects.is_empty()
+        && !fl.overprint
+        && ap.effects.is_empty();
+    let runs_ok = t.runs.iter().all(|r| r.style.fill.is_none() && !r.style.has_stroke() && r.inline.is_none());
+    (fill_ok && runs_ok && layout.glyphs.iter().all(|g| g.image.is_none() && g.colour.is_none())).then_some(fl)
 }
 
 /// Whether one glyph of `layout`, stroked `width` wide with `st`'s join, meets another's fill.

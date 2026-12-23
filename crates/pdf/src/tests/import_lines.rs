@@ -492,6 +492,9 @@ fn lines_join_where_one_object_draws_what_they_did() {
         ("stroked lines apart", "0 0 1 RG 0.5 w 2 Tr", 12, 1),
         // The second line's letters cover the first one's stroke.
         ("stroked lines drawn over each other", "0 0 1 RG 0.5 w 2 Tr", 6, 2),
+        // Each line is one object with a see-through fill and stroke of its own first.
+        ("see-through stroked lines apart", "/G0 gs 0 0 1 RG 0.5 w 2 Tr", 12, 1),
+        ("see-through stroked lines drawn over each other", "/G0 gs 0 0 1 RG 0.5 w 2 Tr", 6, 2),
         // A gradient is fitted to the object it fills.
         ("lines filled with a gradient", "/Pattern cs /P0 scn", 12, 2),
     ] {
@@ -530,6 +533,27 @@ fn unwrapped_lines_stay_lines_when_unpainted_or_painted_in_different_ways() {
         let page = PdfPage { resources: SOURCE_SANS_H.into(), ..PdfPage::new(100.0, 100.0, &content) };
         let t = texts(&import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap());
         assert_eq!(plain(&t), ["HHH", "HHH"], "{first} Tr, {second} Tr");
+    }
+}
+
+/// A stroke drawn as outlines over (or under) see-through type keeps its own opacity: the type's
+/// opacity goes to a fill of the object's own, not to the stroke too.
+#[test]
+fn a_stroke_on_the_glyph_outlines_of_see_through_type_keeps_its_opacity() {
+    let resources = format!("/ExtGState << /G0 << /ca 0.5 >> /G1 << /ca 1 >> >> {HELVETICA}");
+    let text = "/G0 gs BT 1 0 0 rg /F1 24 Tf 10 50 Td (Hi) Tj ET /G1 gs";
+    let stroke = format!("0 0 1 RG 0.5 w {}{}", outline('H', 10.0, 50.0), outline('i', 10.0 + 0.722 * 24.0, 50.0));
+    for (content, over) in [(format!("{text} {stroke}"), true), (format!("{stroke} {text}"), false)] {
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, &content) };
+        let d = import(&vectorcraft_testkit::pdf::pdf(&[page], None)).unwrap();
+        let art = d.layers[0].children().unwrap();
+        assert_eq!(art.len(), 1, "over {over}: {art:?}");
+        assert_eq!(plain(&texts(&d)), ["Hi"]);
+        let (below, above) = art[0].appearance.split_contents();
+        let (stroke, fill) = if over { (above.last(), above.first()) } else { (below.first(), above.first()) };
+        assert_eq!(art[0].opacity, 1.0, "over {over}");
+        assert!(matches!(stroke, Some(AppearanceItem::Stroke(s)) if s.opacity == 1.0), "over {over}: {stroke:?}");
+        assert!(matches!(fill, Some(AppearanceItem::Fill(f)) if (f.opacity - 0.5).abs() < 0.01), "over {over}: {fill:?}");
     }
 }
 

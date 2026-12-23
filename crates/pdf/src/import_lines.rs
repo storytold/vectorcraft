@@ -4,6 +4,9 @@
 //! - a stroke added to a type object (above or below its characters) comes as the outline of each
 //!   glyph stroked, one path per glyph, right after the type (or right before it): it is the
 //!   type's stroke again, so the type stays one object;
+//! - type filled and stroked (text rendering modes 2 and 6) at less than full opacity comes as the
+//!   type filled and the same type stroked, each at its own opacity: it is one type object with a
+//!   fill and a stroke that keep those opacities, where that looks the same;
 //! - area type comes as a line of point type per line, each wrapped line ending in a space. Lines
 //!   in a row sharing an edge (left or right) or a center, a font, size and leading (and paragraph
 //!   spacing) are one area type object again, with that alignment or justified, where laying its
@@ -19,24 +22,38 @@ use std::sync::Arc;
 use craft_geom::shapes;
 use kurbo::{Affine, Join, Point, Rect, Shape, Stroke, StrokeOpts};
 use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{AppearanceItem, CharStyle, FileFont, FileFonts, Justify, LineJoin, Node, NodeId, NodeKind, TextKind, TextObject, TextRun};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, CharStyle, FileFont, FileFonts, FillLayer, Justify, Knockout, LineJoin, Node, NodeId, NodeKind, StrokeLayer,
+    TextKind, TextObject, TextRun,
+};
 use vectorcraft_text::{PositionedGlyph, TextLayout};
 
 use crate::import_text::{LineFacts, median};
 
 /// Rebuild the type among `nodes` (and in their groups) from what its lines tell (`lines`).
 pub(crate) fn rebuild(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) {
-    if lines.is_empty() {
-        return;
+    if !lines.is_empty() {
+        rebuild_in(nodes, lines, false);
     }
+}
+
+/// [`rebuild`] for nodes that knock each other out (`knockout`: they are in a knockout group) or
+/// not.
+fn rebuild_in(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, knockout: bool) {
     for n in nodes.iter_mut() {
+        let inside = n.knockout.resolve(knockout);
         if n.children().is_some_and(|c| !c.is_empty())
             && let Some(children) = Arc::make_mut(n).children_mut()
         {
-            rebuild(children, lines);
+            rebuild_in(children, lines, inside);
         }
     }
-    join_strokes(nodes, lines);
+    join_strokes(nodes, lines, knockout);
+    // In a knockout group the stroked type hides the fill below it, which a stroke of the same
+    // object lets show through.
+    if !knockout {
+        join_fills_and_strokes(nodes, lines);
+    }
     join_paragraphs(nodes, lines);
 }
 
@@ -59,34 +76,186 @@ fn outline_stroke(nodes: &[Arc<Node>], ink: &[Rect]) -> Option<AppearanceItem> {
 }
 
 /// Each type object among `nodes` whose glyphs' outlines are stroked by the paths right after it
-/// (or right before it) takes that stroke above (or below) its characters, and the paths go.
-fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) {
+/// (or right before it) takes that stroke above (or below) its characters, and the paths go. The
+/// stroke keeps its own opacity: see-through type gets a fill of its own at its opacity
+/// ([`with_own_fill`]). The paths stay where it can't, where the type is blended or masked, and in
+/// a `knockout` group where the type or the stroke is see-through.
+fn join_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>, knockout: bool) {
     let mut i = 0;
     while i < nodes.len() {
         let ink = nodes
             .get(i)
             .filter(|n| matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.is_empty())
+            .filter(|n| n.blend == BlendMode::Normal && n.extras().mask.is_none())
             .and_then(|n| lines.get(&n.id))
             .map_or(&[][..], |f| f.ink.as_slice());
         let k = ink.len();
         if k > 0 {
-            if let Some(stroke) = nodes.get(i + 1..i + 1 + k).and_then(|after| outline_stroke(after, ink)) {
-                nodes.drain(i + 1..i + 1 + k);
-                if let Some(t) = nodes.get_mut(i) {
-                    Arc::make_mut(t).appearance.items.push(stroke);
+            let faded = nodes.get(i).is_some_and(|n| n.opacity < OPAQUE);
+            let own = |n: &Arc<Node>| if faded { with_own_fill(n).map(Arc::new) } else { Some(n.clone()) };
+            let stroke_of = |paths: &[Arc<Node>]| outline_stroke(paths, ink).filter(|s| !knockout || (!faded && s.opacity() >= OPAQUE));
+            if let Some(stroke) = nodes.get(i + 1..i + 1 + k).and_then(stroke_of) {
+                if let Some(mut t) = nodes.get(i).and_then(own) {
+                    Arc::make_mut(&mut t).appearance.items.push(stroke);
+                    nodes.splice(i..i + 1 + k, [t]);
                 }
-            } else if let Some(stroke) = i.checked_sub(k).and_then(|from| nodes.get(from..i)).and_then(|before| outline_stroke(before, ink)) {
-                nodes.drain(i - k..i);
+            } else if let Some(stroke) = i.checked_sub(k).and_then(|from| nodes.get(from..i)).and_then(stroke_of)
+                && let Some(mut t) = nodes.get(i).and_then(own)
+            {
+                let ap = &mut Arc::make_mut(&mut t).appearance;
+                ap.items.insert(0, stroke);
+                ap.set_contents_at(1);
+                nodes.splice(i - k..=i, [t]);
                 i -= k;
-                if let Some(t) = nodes.get_mut(i) {
-                    let ap = &mut Arc::make_mut(t).appearance;
-                    ap.items.insert(0, stroke);
-                    ap.set_contents_at(1);
-                }
             }
         }
         i += 1;
     }
+}
+
+/// Opacity from here on counts as full.
+const OPAQUE: f32 = 0.999;
+
+/// How many type objects stroked type looks back past for the filled type it goes over: a `TJ`
+/// whose kerning starts new lines fills all of them before it strokes the first.
+const MAX_LINES_BETWEEN: usize = 64;
+
+/// Type `n` with nothing set on the object but its opacity: what it looks like is its characters'
+/// paint at that opacity.
+fn bare_type(n: &Node) -> Option<&TextObject> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let bare = n.visible
+        && n.blend == BlendMode::Normal
+        && !n.isolate
+        && n.knockout == Knockout::Neutral
+        && !n.knockout_shape
+        && *n.appearance == Appearance::default()
+        && n.extras().mask.is_none();
+    (bare && !t.runs.is_empty() && t.runs.iter().all(|r| r.inline.is_none())).then_some(t)
+}
+
+/// `t` without its characters' paint, runs that differed only in it joined.
+fn unpainted(t: &TextObject) -> TextObject {
+    let plain = CharStyle::default();
+    let mut runs = vec![];
+    for r in &t.runs {
+        let style = CharStyle {
+            fill: Paint::None,
+            overprint_fill: false,
+            stroke: Paint::None,
+            stroke_width: plain.stroke_width,
+            stroke_cap: plain.stroke_cap,
+            stroke_join: plain.stroke_join,
+            stroke_miter_limit: plain.stroke_miter_limit,
+            stroke_dash: None,
+            stroke_align: plain.stroke_align,
+            overprint_stroke: false,
+            ..r.style.clone()
+        };
+        push_run(&mut runs, &r.text, style);
+    }
+    TextObject { runs, ..t.clone() }
+}
+
+/// The one solid stroke type `n` is drawn with, without a fill.
+fn stroked_only(n: &Node) -> Option<StrokeLayer> {
+    let t = bare_type(n)?;
+    let stroke = t.runs.first()?.style.stroke_layer();
+    let alike = |s: &CharStyle| s.fill.is_none() && s.has_stroke() && s.stroke_layer() == stroke;
+    (matches!(stroke.paint, Paint::Solid { .. }) && !stroke.overprint && t.runs.iter().all(|r| alike(&r.style))).then_some(stroke)
+}
+
+/// Are the characters set in `s` filled in a solid color, without a stroke or overprint?
+fn filled_solid(s: &CharStyle) -> bool {
+    matches!(s.fill, Paint::Solid { .. }) && !s.overprint_fill && !s.has_stroke()
+}
+
+/// See-through type `n`, filled in one solid color, as an object at full opacity that looks the
+/// same: its characters have no paint, and the object's own fill has the opacity. `None` when it
+/// isn't such type ([`bare_type`]) or draws color glyphs, which paint themselves.
+fn with_own_fill(n: &Node) -> Option<Node> {
+    let t = bare_type(n)?;
+    let fill = &t.runs.first()?.style.fill;
+    let one = t.runs.iter().all(|r| filled_solid(&r.style) && r.style.fill == *fill);
+    (one && !has_color_glyphs(t)).then_some(())?;
+    let mut own = Node { opacity: 1.0, ..n.clone() };
+    own.appearance.items.push(AppearanceItem::Fill(FillLayer { opacity: n.opacity, ..FillLayer::new(fill.clone()) }));
+    own.kind = NodeKind::Text(Box::new(unpainted(t)));
+    Some(own)
+}
+
+/// Type `below`, filled in solid colors, and `above`, the same type drawn with `stroke` alone, as
+/// one object that looks as they do one over the other: its stroke has the opacity of `above`, over
+/// its characters' fill, or over a fill of its own with the opacity of `below` where that is less
+/// than full ([`with_own_fill`]). `None` when they aren't such a pair, both are opaque, or no one
+/// object looks as they do.
+fn filled_and_stroked(below: &Node, above: &Node, stroke: &StrokeLayer) -> Option<Node> {
+    if below.opacity >= OPAQUE && above.opacity >= OPAQUE {
+        return None;
+    }
+    let (t, over) = (bare_type(below)?, bare_type(above)?);
+    if t.xf != over.xf || !t.runs.iter().all(|r| filled_solid(&r.style)) {
+        return None;
+    }
+    let bare = unpainted(t);
+    if bare != (TextObject { cached_bounds: bare.cached_bounds, ..unpainted(over) }) {
+        return None;
+    }
+    let mut n =
+        if below.opacity < OPAQUE { with_own_fill(below)? } else { (!has_color_glyphs(t)).then(|| Node { opacity: 1.0, ..below.clone() })? };
+    n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer { opacity: above.opacity, ..stroke.clone() }));
+    Some(n)
+}
+
+/// Does type `t` draw glyphs that are images or layers of their own, whatever their characters'
+/// paint?
+fn has_color_glyphs(t: &TextObject) -> bool {
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs.iter().any(|g| g.image.is_some() || g.colour.is_some())
+}
+
+/// The area type `n` paints, its strokes included (`None`: not known, or not a line).
+fn painted_area(n: &Node, lines: &HashMap<NodeId, LineFacts>) -> Option<Rect> {
+    let NodeKind::Text(t) = &n.kind else { return None };
+    let ink = &lines.get(&n.id)?.ink;
+    // Some glyph drew something its line doesn't tell (a Type 3 glyph's art).
+    if ink.len() < t.runs.iter().flat_map(|r| r.text.chars()).filter(|c| !c.is_whitespace()).count() {
+        return None;
+    }
+    let reach = t.char_paint_reach().max(n.appearance.outset());
+    Some(ink.iter().copied().reduce(|a, b| a.union(b))?.inflate(reach, reach))
+}
+
+/// Type filled and the same type stroked over it among `nodes`, at least one of them see-through,
+/// become one object ([`filled_and_stroked`]) where the filled one was. Type drawn between them
+/// has to be clear of the stroked one, which would otherwise go below it.
+fn join_fills_and_strokes(nodes: &mut Vec<Arc<Node>>, lines: &HashMap<NodeId, LineFacts>) {
+    if !nodes.iter().any(|n| n.opacity < OPAQUE && lines.contains_key(&n.id)) {
+        return;
+    }
+    let clear = |a: Rect, b: Rect| a.x1 <= b.x0 || b.x1 <= a.x0 || a.y1 <= b.y0 || b.y1 <= a.y0;
+    let mut kept: Vec<(Arc<Node>, Option<Rect>)> = Vec::with_capacity(nodes.len());
+    for n in nodes.drain(..) {
+        let area = painted_area(&n, lines);
+        let stroke = if lines.contains_key(&n.id) { stroked_only(&n) } else { None };
+        let mut joined = None;
+        if let Some(stroke) = &stroke {
+            for (i, (below, under)) in kept.iter().enumerate().rev().take(MAX_LINES_BETWEEN + 1) {
+                joined = lines.contains_key(&below.id).then(|| filled_and_stroked(below, &n, stroke)).flatten().map(|both| (i, both));
+                if joined.is_some() || !under.zip(area).is_some_and(|(a, b)| clear(a, b)) {
+                    break;
+                }
+            }
+        }
+        let Some((i, both)) = joined else {
+            kept.push((n, area));
+            continue;
+        };
+        if let Some((below, under)) = kept.get_mut(i) {
+            *below = Arc::new(both);
+            *under = under.zip(area).map(|(a, b)| a.union(b));
+        }
+    }
+    nodes.extend(kept.into_iter().map(|(n, _)| n));
 }
 
 /// `n` as a line that can be part of a longer type object: horizontal point type, with what its
@@ -182,9 +351,11 @@ fn block(nodes: &[Arc<Node>], lines: &HashMap<NodeId, LineFacts>) -> Option<Bloc
         }
         let s = t.first_style();
         // Lines that weren't wrapped are told apart by how they are painted too (filled, stroked or
-        // both), and unpainted ones (the text of a scanned page) stay where they are.
+        // both), and unpainted ones (the text of a scanned page) stay where they are. Characters
+        // without paint under the object's own fill and stroke are painted.
         let paints = |s: &CharStyle| (!s.fill.is_none(), s.has_stroke());
-        if !wraps && leading.is_none() && (paints(&s) != paints(&st) || paints(&s) == (false, false)) {
+        let unpainted = paints(&s) == (false, false) && head.appearance.items.is_empty();
+        if !wraps && leading.is_none() && (paints(&s) != paints(&st) || unpainted) {
             break;
         }
         let alike = n.opacity == head.opacity
@@ -469,7 +640,8 @@ fn drawn_alike(head: &Node, t: &TextObject, laid: &TextLayout) -> bool {
     };
     let of_run = |s: &CharStyle| s.has_stroke().then(|| stroke(s.stroke_width, s.stroke_join, s.stroke_miter_limit));
     let runs: Vec<_> = t.runs.iter().map(|r| of_run(&r.style)).collect();
-    // Imported type starts with no appearance items; [`join_strokes`] adds at most one.
+    // Imported type starts with no appearance items; [`join_strokes`] and
+    // [`join_fills_and_strokes`] add a stroke, or a fill and a stroke.
     let of_item = |i: &AppearanceItem| if let AppearanceItem::Stroke(s) = i { Some(stroke(s.width, s.join, s.miter_limit)) } else { None };
     let strokes: Vec<_> = head.appearance.items.iter().filter_map(of_item).collect();
     let composited = head.opacity < 0.999 || head.blend != BlendMode::Normal || !head.appearance.items.is_empty() || runs.iter().any(Option::is_some);

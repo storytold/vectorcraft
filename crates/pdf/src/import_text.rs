@@ -769,9 +769,10 @@ impl TextLine {
     /// glyphs around them keep their own stroke or none (#7741).
     ///
     /// Only opaque type takes its stroke: the file composites a translucent fill and stroke
-    /// apiece, darker where they overlap, while one object's opacity applies to its fill and
-    /// stroke together. Translucent fill and stroke stay type objects of their own, as do a fill
-    /// and stroke at different opacities.
+    /// apiece, darker where they overlap, while the characters' fill and stroke share the object's
+    /// opacity. Translucent fill and stroke come out as lines of their own, as do a fill and
+    /// stroke at different opacities; [`crate::import_lines`] makes one object of them, with a fill
+    /// and a stroke that have opacities of their own, where that looks the same.
     pub fn stroke_filled(&mut self, font: u128, at: Placement, opacity: f32, text: &str, stroke: TypeStroke, overprint: bool) -> bool {
         // A stroke at another opacity than the fill's (`CA` and `ca` differ), or over a
         // translucent fill, is type of its own.

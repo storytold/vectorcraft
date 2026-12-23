@@ -1333,6 +1333,40 @@ fn type_styled_by_a_fill_under_a_stroke_is_written_as_filled_and_stroked_text() 
     assert!(!under.contains("2 Tr") && under.contains("3 Tr"), "a stroke under the fill stays outlines with invisible text");
 }
 
+/// Type whose characters have no paint, styled by a see-through solid fill under (or over) a
+/// stroke, is written as text filled at that opacity, with the stroke as a path, not as outlines
+/// with invisible text. An overprinting fill, which text isn't written for, stays outlines.
+#[test]
+fn type_with_a_see_through_fill_of_its_own_is_written_as_filled_text() {
+    let styled = |overprint| {
+        let mut d = fill_under_stroke(vec![unpainted("Styled", 24.0)], 24.0, 1.0, 1.5);
+        let id = d.layers[0].children().unwrap()[0].id;
+        if let vectorcraft_doc::AppearanceItem::Fill(f) = &mut d.node_mut(id).unwrap().appearance.items[0] {
+            (f.opacity, f.overprint) = (0.5, overprint);
+        }
+        d
+    };
+    let d = styled(false);
+    assert!(!ops(&d).contains("3 Tr"), "no invisible copy");
+    let mut filled = vec![];
+    import_as(&pdf(&d, false).bytes, TextAs::Text).walk(|n| {
+        if let NodeKind::Text(t) = &n.kind {
+            filled.push((t.plain_text(), t.first_style().fill.color()));
+        }
+    });
+    assert_eq!(filled.len(), 1, "one type object: {filled:?}");
+    assert_eq!(filled[0].0, "Styled");
+    assert!(filled[0].1.is_some(), "the text itself is filled");
+    assert!(ops(&styled(true)).contains("3 Tr"), "an overprinting fill stays outlines with invisible text");
+    // The stroke under the characters, the fill over them.
+    let mut under = styled(false);
+    let id = under.layers[0].children().unwrap()[0].id;
+    let ap = &mut under.node_mut(id).unwrap().appearance;
+    ap.items.swap(0, 1);
+    ap.set_contents_at(1);
+    assert!(!ops(&under).contains("3 Tr"), "no invisible copy over a stroke either");
+}
+
 /// The style's stroke paints over every fill. A strikethrough bar is a path: it is filled before
 /// the text and stroked after it, so its fill doesn't cover the glyphs' stroke. Type whose glyphs
 /// overlap, stroke included, stays outlines, where one path takes the fill and then the stroke.
