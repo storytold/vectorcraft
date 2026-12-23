@@ -1902,7 +1902,12 @@ fn outline_art_with(
     if reserve.is_some_and(|charge| !charge(0)) {
         return None;
     }
-    outline_nested_text(paint_doc, &mut art, false);
+    {
+        // The raster effects of type in a live object follow the object's own Transform effects as well.
+        let live = vectorcraft_doc::live::is_live(n) && !matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let _later = live.then(|| later_effects_of(n));
+        outline_nested_text(paint_doc, &mut art, false);
+    }
     if matches!(&n.kind, NodeKind::Repeat(r) if r.distorted())
         && let Some(shaped) = crate::group::evaluate_container(paint_doc, &art)
     {
