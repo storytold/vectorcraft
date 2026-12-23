@@ -1400,6 +1400,18 @@ fn free_distort_measures(p: &serde_json::Value) -> bool {
     p["corners"] != serde_json::json!([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
 }
 
+/// Do Free Distort params `p` move every corner of the box by as much, or none, so that the box
+/// keeps its size and shape? The corners are divided out of the file's rounded decimals.
+fn shifts_box(p: &serde_json::Value) -> bool {
+    let at = |corner: usize, axis: usize| p["corners"][corner][axis].as_f64();
+    [(0, 0.0, 0.0), (1, 1.0, 0.0), (2, 1.0, 1.0), (3, 0.0, 1.0)].into_iter().all(|(corner, x, y)| {
+        [(0, x), (1, y)].into_iter().all(|(axis, unit)| match (at(0, axis), at(corner, axis)) {
+            (Some(first), Some(v)) => (v - unit - first).abs() <= 1e-5,
+            _ => false,
+        })
+    })
+}
+
 /// The largest Twist angle, in degrees either way, read as a live effect on an object that isn't a
 /// path or compound path with straight segments: VectorCraft's own limit. An object with a larger
 /// Twist keeps the file's drawn look.
@@ -1527,16 +1539,19 @@ fn holds_unread(n: &Node, unread: &[(NodeId, Vec<String>)]) -> bool {
 
 /// What the effects of style `st` that move the outline are read over, as [`moves_with`] says of
 /// strokes. A stroke's outlines in its place scale with the art, as the stroke does only under a
-/// Transform that scales it (Scale Strokes & Effects) by as much both ways.
+/// Transform that scales it (Scale Strokes & Effects) by as much both ways, and never under a Free
+/// Distort that does more than shift the box. A hidden effect counts too: the comparison doesn't
+/// show what it would draw.
 fn moves_of(st: &crate::import::ai::style::ArtStyle) -> Moves {
-    let transforms = || st.effects.iter().filter(|e| e.id == "distort.transform").map(|e| &e.params);
+    let params = |id: &'static str| st.effects.iter().filter(move |e| e.id == id).map(|e| &e.params);
     let size = |p: &serde_json::Value, key: &str| p[key].as_f64().map(f64::abs);
     Moves {
-        strokes: !st.effects.iter().any(|e| e.id == "distort.twist") && !transforms().any(transform_measures),
-        stroke_outlines: transforms().all(|p| {
-            let (h, v) = (size(p, "scaleH"), size(p, "scaleV"));
-            h == v && (h == Some(100.0) || p["strokes"].as_bool() == Some(true))
-        }),
+        strokes: params("distort.twist").next().is_none() && !params("distort.transform").any(transform_measures),
+        stroke_outlines: params("distort.freeDistort").all(shifts_box)
+            && params("distort.transform").all(|p| {
+                let (h, v) = (size(p, "scaleH"), size(p, "scaleV"));
+                h == v && (h == Some(100.0) || p["strokes"].as_bool() == Some(true))
+            }),
     }
 }
 
@@ -2602,6 +2617,8 @@ mod tests {
     fn outlines_follow_effects_that_scale_strokes_as_the_art() {
         let twist = ("distort.twist", serde_json::json!({"angle": 45.0}));
         let corners = serde_json::json!([[0.1, 0.0], [1.1, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let still = serde_json::json!([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]);
+        let shifted = serde_json::json!([[0.1, -0.2], [1.1, -0.2], [1.1, 0.8], [0.1, 0.8]]);
         // The effects, then whether they are read over a live stroke, and over a stroke's outlines.
         for (effects, strokes, outlines) in [
             (vec![transform(95.0, 95.0, 0.0, false)], false, false),
@@ -2615,7 +2632,10 @@ mod tests {
             (vec![transform(-100.0, 100.0, 0.0, false)], false, true),
             (vec![transform(100.0, 100.0, 0.0, false)], true, true),
             (vec![twist.clone()], false, true),
-            (vec![("distort.freeDistort", serde_json::json!({"corners": corners}))], true, true),
+            // Free Distort leaves a live stroke as wide, and squeezes its outlines.
+            (vec![("distort.freeDistort", serde_json::json!({"corners": corners}))], true, false),
+            (vec![("distort.freeDistort", serde_json::json!({"corners": still}))], true, true),
+            (vec![("distort.freeDistort", serde_json::json!({"corners": shifted}))], true, true),
             // One of several effects is enough.
             (vec![transform(50.0, 50.0, 0.0, true), transform(95.0, 95.0, 0.0, false)], false, false),
             (vec![twist.clone(), transform(95.0, 95.0, 0.0, false)], false, false),

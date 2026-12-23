@@ -34,8 +34,9 @@ pub(super) struct MemberLooks {
 pub(super) struct Moves {
     /// A live stroke: a member that keeps the group from being read by its stroke alone stays live.
     pub(super) strokes: bool,
-    /// The outlines of what a stroke draws, in the stroke's place: not a Transform that leaves a
-    /// stroke's width as it is, or that scales one way more than the other.
+    /// The outlines of what a stroke draws, in the stroke's place: not a Free Distort that does
+    /// more than shift the box, nor a Transform that leaves a stroke's width as it is or scales one
+    /// way more than the other.
     pub(super) stroke_outlines: bool,
 }
 
@@ -45,13 +46,16 @@ pub(super) struct PutBack {
     pub(super) group: Node,
     /// The same with nothing in those looks painted, when any of them shows.
     bare: Option<Node>,
+    /// Those looks.
+    put: HashSet<NodeId>,
 }
 
 impl PutBack {
     /// What the differences of the group with `appearance` from its drawn look are weighed against:
     /// the pixels where the looks put back show, so that the group's other members don't hide a
-    /// look that the effect draws unlike the file. `None` when none of the looks shows. `hidden`: is
-    /// the group hidden, so that it is compared with everything in it shown?
+    /// look that the effect draws unlike the file. The looks are at half their opacity here, so that
+    /// ones too faint for their edges to be compared don't show. `None` when all of the looks are
+    /// hidden. `hidden`: is the group hidden, so that it is compared with everything in it shown?
     pub(super) fn weighed(&self, appearance: &Appearance, hidden: bool) -> Option<VariedStroke> {
         let shown = |n: &Node| {
             let mut n = n.clone();
@@ -63,14 +67,18 @@ impl PutBack {
             n
         };
         // An outline has no width to be told apart in the comparison.
-        self.bare.as_ref().map(|bare| VariedStroke { with: shown(&self.group), without: shown(bare), width: f64::INFINITY })
+        self.bare.as_ref().map(|bare| {
+            let mut with = shown(&self.group);
+            fade(&mut with, &self.put);
+            VariedStroke { with, without: shown(bare), width: f64::INFINITY }
+        })
     }
 }
 
-/// How many looks [`MemberLooks::put_back`] has put back, and whether one of them shows.
+/// The looks [`MemberLooks::put_back`] has put back, and whether one of them shows.
 #[derive(Default)]
 struct Found {
-    count: usize,
+    put: HashSet<NodeId>,
     shows: bool,
 }
 
@@ -116,9 +124,9 @@ impl MemberLooks {
         if self.looks.is_empty() || self.left == 0 {
             return None;
         }
-        let mut found = Found { count: 0, shows: hidden };
+        let mut found = Found { put: HashSet::new(), shows: hidden };
         let (group, bare) = self.members(group, 0, moves, true, &mut found)?;
-        (found.count > 0 && self.measure(&group, 0)).then(|| PutBack { group, bare: found.shows.then_some(bare) })
+        (!found.put.is_empty() && self.measure(&group, 0)).then(|| PutBack { group, bare: found.shows.then_some(bare), put: found.put })
     }
 
     /// Is there work left to draw a group that was put back against `look`, its drawn look, which
@@ -159,7 +167,7 @@ impl MemberLooks {
             if moves_alike(n, depth) && (moves.strokes || !stroked) {
                 return Some((n.clone(), n.clone()));
             }
-            if (stroked && !moves.stroke_outlines)
+            if (!moves.stroke_outlines && draws_stroke(n))
                 || !self.measure(&look, depth)
                 || !moves_alike(&look, depth)
                 || (!moves.strokes && strokes(&look, depth))
@@ -167,7 +175,7 @@ impl MemberLooks {
             {
                 return None;
             }
-            found.count += 1;
+            found.put.insert(look.id);
             found.shows |= shown;
             let mut look = Node::clone(&look);
             if !look.visible {
@@ -181,10 +189,10 @@ impl MemberLooks {
             unpaint(&mut bare);
             return Some((Arc::new(look), Arc::new(bare)));
         }
-        let before = found.count;
+        let before = found.put.len();
         if matches!(n.kind, NodeKind::Group { .. }) {
             let (painted, bare) = self.members(n, depth, moves, shown, found)?;
-            if found.count > before {
+            if found.put.len() > before {
                 return Some((Arc::new(painted), Arc::new(bare)));
             }
         }
@@ -207,6 +215,25 @@ impl MemberLooks {
         let left = self.left.checked_sub(work);
         self.left = left.unwrap_or(0);
         left.is_some()
+    }
+}
+
+/// Does `n` or anything in it have a stroke that paints and isn't turned off, so that its drawn look
+/// can hold the stroke's outlines?
+fn draws_stroke(n: &Node) -> bool {
+    n.appearance.items.iter().any(|i| !i.is_fill() && i.visible() && !i.paint().is_none())
+        || n.children().into_iter().flatten().any(|c| draws_stroke(c))
+}
+
+/// Halve the opacity of the objects `put` in `n`, at any depth.
+fn fade(n: &mut Node, put: &HashSet<NodeId>) {
+    for c in n.children_mut().into_iter().flatten() {
+        let c = Arc::make_mut(c);
+        if put.contains(&c.id) {
+            c.opacity /= 2.0;
+        } else {
+            fade(c, put);
+        }
     }
 }
 
@@ -266,6 +293,10 @@ mod tests {
         let line = &put_back.group.children().unwrap()[1].children().unwrap()[0];
         assert_eq!((line.id, line.name.as_deref(), line.locked, line.opacity), (NodeId(10), Some("Line"), true, 0.5));
         assert!(!strokes(&put_back.group, 0));
+        // The differences are weighed against it at half its opacity, the other member as it is.
+        let weighed = put_back.weighed(&Appearance::default(), false).expect("the look shows");
+        let [other, inner] = weighed.with.children().unwrap().as_slice() else { panic!("{:#?}", weighed.with) };
+        assert_eq!((other.opacity, inner.opacity, inner.children().unwrap()[0].opacity), (1.0, 1.0, 0.25));
         // Without its paint, the look keeps its outline.
         let bare = put_back.bare.expect("the look shows");
         let line = &bare.children().unwrap()[1].children().unwrap()[0];
@@ -291,6 +322,11 @@ mod tests {
         // The effect leaves a stroke's width as it is.
         assert!(looks.put_back(&group, Moves { stroke_outlines: false, ..OUTLINES }, false).is_none());
         assert!(looks.put_back(&group, OUTLINES, false).is_some());
+        // A stroke that is turned off has no outlines in the look.
+        let AppearanceItem::Stroke(line) = stroked(1).appearance.items[0].clone() else { panic!("a stroke") };
+        let off = square(1, AppearanceItem::Stroke(StrokeLayer { visible: false, ..line }));
+        let unstroked = Node::group(NodeId(4), vec![Arc::new(off)]);
+        assert!(looks.put_back(&unstroked, Moves { stroke_outlines: false, ..OUTLINES }, false).is_some());
         // The object around them was read.
         looks.clear();
         assert!(looks.put_back(&group, OUTLINES, false).is_none());
