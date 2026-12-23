@@ -816,8 +816,13 @@ fn run_steps(
             s.execute_step(&id, &params)
         });
         s.restoring_selection = false;
-        let rotate_rel =
-            if live_cmds.is_some() && matches!(id.as_str(), "object.rotate" | "object.transform") { s.rotate_pivot_rel.take() } else { None };
+        let rotate_rel = if live_cmds.is_some()
+            && matches!(id.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform")
+        {
+            s.rotate_pivot_rel.take()
+        } else {
+            None
+        };
         let prefix = s.batch_step_prefix.take().unwrap_or_default();
         let (v, noted) = match step {
             Ok(done) => {
@@ -901,7 +906,15 @@ fn run_steps(
             {
                 obj.insert("command".into(), Value::String("object.rotate".into()));
                 obj.insert("params".into(), rotated);
-            } else if id == "object.rotate"
+            } else if id == "object.transform"
+                && step_params.get("ids").is_none_or(Value::is_null)
+                && step_params.get("anchors").and_then(Value::as_bool) != Some(true)
+                && let Some([rx, ry]) = rotate_rel
+                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+                && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
+            {
+                obj.insert("originRel".into(), json!([rx, ry]));
+            } else if matches!(id.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
                 && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
                 && obj.remove("origin").is_some()
                 && let Some([rx, ry]) = rotate_rel

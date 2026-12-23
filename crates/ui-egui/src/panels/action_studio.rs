@@ -550,17 +550,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         app.ui.action_studio_ui.played_notice = None;
     }
     let now = ui.ctx().input(|i| i.time);
-    advance_playback(app, ui, now);
-    // A stepped command may have switched, closed, or reverted the active document.
-    let Some(active) = app.session.active().filter(|st| (st.uid, st.reverts) == doc_key) else {
-        app.ui.action_studio_ui.doc = app.session.active().map(|st| (st.uid, st.reverts));
-        app.ui.action_studio_ui.selection = Selection::default();
-        app.ui.action_studio_ui.manual = false;
-        app.ui.action_studio_ui.seen = 0;
-        app.ui.action_studio_ui.playing = None;
-        app.ui.action_studio_ui.played_notice = None;
-        return;
-    };
+    let playing = app.ui.action_studio_ui.playing.is_some();
     let notice_display = app.ui.action_studio_ui.played_notice.as_ref().and_then(|notice| {
         let elapsed = now - notice.started;
         if elapsed >= PLAYED_NOTICE_SECS {
@@ -573,6 +563,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if notice_display.is_none() {
         app.ui.action_studio_ui.played_notice = None;
     }
+    let active = app.session.active().expect("checked above");
     let recording_paused = active.action_studio.recording_paused;
     let group_links: Vec<(u64, Vec<u64>)> = active
         .action_studio
@@ -636,7 +627,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 } else {
                     FooterAction::new(IconId::new("link"), tl!("Group Selected")).enabled(can_group)
                 },
-                FooterAction::new(IconId::new("play"), tl!("Play Selected Entry or Group")).enabled(!selected.is_empty()),
+                if playing {
+                    FooterAction::new(IconId::new("square"), tl!("Stop Playback"))
+                } else {
+                    FooterAction::new(IconId::new("play"), tl!("Play Selected Entry or Group")).enabled(!selected.is_empty())
+                },
             ])
             .show_footer_leading(ui, |ui, _| {
                 if let Some((text, alpha)) = notice_display.as_ref() {
@@ -848,10 +843,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         }
         let _ = app.run(command, params);
     }
-    // Hotkeys play their entry or group while the panel is open and no text field takes
-    // the keys. Require unmodified function keys and stop at the first match so
+    // Hotkeys play their entry or group while the panel is open and no dialog, text field or
+    // Type tool takes the keys. Require unmodified function keys and stop at the first match so
     // shortcuts like Shift+F9 / Cmd+F9 never fire a hotkey and duplicates never double-run.
-    if !ui.ctx().egui_wants_keyboard_input() {
+    if !ui.ctx().egui_wants_keyboard_input() && !app.dialog_has_keys() && !crate::shortcuts::text_has_keys(app, ui.ctx()) {
         let matched = app.session.active().filter(|st| (st.uid, st.reverts) == doc_key).and_then(|active| {
             for node in &active.action_studio.nodes {
                 let keyed: Vec<(u64, &Option<String>)> = match node {
@@ -902,7 +897,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             group_or_ungroup(app, &selected, &mut selection);
         }
         Some(6) => {
-            play_all(app, &selected, now);
+            if playing {
+                app.ui.action_studio_ui.playing = None;
+            } else {
+                play_all(app, &selected, now);
+            }
         }
         _ => {}
     }
@@ -1291,8 +1290,9 @@ fn play_all(app: &mut VectorcraftApp, ids: &[u64], now: f64) {
 }
 
 /// Run the next stepped entry when its time comes, and ask for the frame it is due in:
-/// nothing else wakes the panel while a stepped group plays.
-fn advance_playback(app: &mut VectorcraftApp, ui: &Ui, now: f64) {
+/// driven from the app's frame loop so playback finishes (or cancels on doc switch) even
+/// while the Action Studio panel is hidden.
+pub(crate) fn advance_playback(app: &mut VectorcraftApp, ctx: &egui::Context, now: f64) {
     let Some(mut playing) = app.ui.action_studio_ui.playing.take() else { return };
     // The steps name entries of one document version; switch or revert and playback stops.
     if app.session.active().map(|st| (st.uid, st.reverts)) != Some(playing.document) {
@@ -1311,13 +1311,13 @@ fn advance_playback(app: &mut VectorcraftApp, ui: &Ui, now: f64) {
         playing.pause_pending = false;
         playing.due = now + pause;
         if pause > 0.0 {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(pause));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(pause));
         }
         app.ui.action_studio_ui.playing = Some(playing);
         return;
     }
     if now < playing.due {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(playing.due - now));
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(playing.due - now));
         app.ui.action_studio_ui.playing = Some(playing);
         return;
     }
@@ -1329,11 +1329,11 @@ fn advance_playback(app: &mut VectorcraftApp, ui: &Ui, now: f64) {
     }
     if playing.next < playing.entries.len() {
         playing.pause_pending = pause > 0.0;
-        ui.ctx().request_repaint();
+        ctx.request_repaint();
         app.ui.action_studio_ui.playing = Some(playing);
     } else if !playing.entries.is_empty() {
         app.ui.action_studio_ui.played_notice = Some(PlayedNotice { count: playing.entries.len(), started: now });
-        ui.ctx().request_repaint();
+        ctx.request_repaint();
     }
 }
 
@@ -2164,5 +2164,44 @@ mod tests {
             sim.move_to(p["id"].as_u64().unwrap(), p["parent"].as_u64(), p["index"].as_u64().unwrap() as usize);
         }
         assert_eq!(sim.nodes.iter().map(LiveNode::id).collect::<Vec<_>>(), [c, d, a, b]);
+    }
+
+    #[test]
+    fn stepped_playback_advances_from_frame_loop_while_panel_is_hidden() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 10, "y": 10, "width": 20, "height": 20 }));
+        let rect_entry = entry_ids(&app, "shape.rectangle")[0];
+        let doc_key = app.session.active().map(|st| (st.uid, st.reverts)).unwrap();
+        let before = app.session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
+        app.ui.action_playback.speed = PlaybackSpeed::Step;
+        app.ui.action_studio_ui.playing =
+            Some(LivePlaying { document: doc_key, entries: vec![rect_entry, rect_entry], next: 0, due: 0.0, pause_pending: false });
+        let ctx = app.ui_ctx.clone().unwrap();
+        // Run frame loop ticks without drawing the Action Studio panel.
+        advance_playback(&mut app, &ctx, 1.0);
+        advance_playback(&mut app, &ctx, 2.0);
+        assert!(app.ui.action_studio_ui.playing.is_none(), "stepped playback finishes while hidden");
+        let after = app.session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
+        assert_eq!(after, before + 2, "both stepped entries played from frame loop");
+    }
+
+    #[test]
+    fn hotkeys_stay_silent_while_type_tool_or_dialog_has_keys() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
+        run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
+        run(&mut app, "shape.rectangle", json!({ "x": 20, "y": 20, "width": 60, "height": 60 }));
+        let rect_entry = entry_ids(&app, "shape.rectangle")[0];
+        run(&mut app, "actionStudio.setHotkey", json!({ "id": rect_entry, "hotkey": "F9" }));
+        // Activate the Type tool so shortcuts::text_has_keys reports true.
+        run(&mut app, "tool.select", json!({ "tool": "type" }));
+        let before = app.session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
+        let mut panel = Panel::new(app, show);
+        let key = |pressed| egui::Event::Key { key: egui::Key::F9, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        panel.frame_with(vec![key(true), key(false)]);
+        let after = panel.app().session.active().unwrap().doc.layers[0].children().map_or(0, Vec::len);
+        assert_eq!(after, before, "hotkey does not fire while Type tool wants text keys");
     }
 }

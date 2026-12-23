@@ -159,7 +159,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 fn live<'a>(s: &'a mut Session, _cmd: &str) -> Result<&'a mut vectorcraft_doc::ActionStudio> {
-    Ok(&mut s.doc_mut()?.action_studio)
+    Ok(std::sync::Arc::make_mut(&mut s.doc_mut()?.action_studio))
 }
 
 fn lock_param(p: &Value, cmd: &str) -> Result<Lock> {
@@ -377,6 +377,38 @@ pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
     }
 }
 
+/// Resolve an `originRel` offset on a played `object.scale`, `object.reflect`, `object.shear`
+/// or `object.transform` step against the current selection's oriented bounding box. Always drops
+/// any stale absolute `origin` / `originRel`.
+pub(crate) fn resolve_transform_origin(s: &Session, command: &str, params: &mut Value) {
+    let Some(obj) = params.as_object_mut() else { return };
+    obj.remove("origin");
+    let Some((rx, ry)) = obj.remove("originRel").and_then(|v| {
+        let a = v.as_array()?;
+        if a.len() == 2 { Some((a[0].as_f64()?, a[1].as_f64()?)) } else { None }
+    }) else {
+        return;
+    };
+    let Some(ids) = s.active().map(|st| st.selection.objects.clone()).filter(|ids| !ids.is_empty()) else { return };
+    let Some(origin) = crate::cmd::object::resolve_relative_pivot(s, &ids, craft_geom::Point::new(rx, ry)) else { return };
+    if command == "object.transform" {
+        let Some(coeffs) = obj.get("matrix").and_then(Value::as_array) else { return };
+        if coeffs.len() != 6 {
+            return;
+        }
+        let (Some(a), Some(b), Some(c), Some(d)) = (coeffs[0].as_f64(), coeffs[1].as_f64(), coeffs[2].as_f64(), coeffs[3].as_f64()) else {
+            return;
+        };
+        let e = origin.x - (a * origin.x + c * origin.y);
+        let f = origin.y - (b * origin.x + d * origin.y);
+        if e.is_finite() && f.is_finite() {
+            obj.insert("matrix".to_string(), json!([a, b, c, d, e, f]));
+        }
+    } else if origin.x.is_finite() && origin.y.is_finite() {
+        obj.insert("origin".to_string(), json!([origin.x, origin.y]));
+    }
+}
+
 /// Expand `steps` into flat batch steps: a recorded `command.batch` entry cannot nest
 /// inside the playback batch, so its own steps take its place. The recorded params are
 /// the journal's; replay takes the replay-only values out, as an action's steps do. `s`
@@ -389,17 +421,22 @@ fn flattened_steps(s: &Session, steps: Vec<(String, Value)>) -> Vec<Value> {
             let mut command = command;
             let mut params = step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
             crate::command_sets::strip_replay_only(&command, &mut params);
-            // Played rotations turn about the target's own pivot rather than the recorded origin
-            // or a baked artboard-space matrix translation.
-            if command == "object.rotate"
+            // Played rotations, scales, reflections and shears act about the target's own pivot
+            // rather than the recorded artboard-space origin or baked matrix translation.
+            if matches!(command.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
                 && let Some(obj) = params.as_object_mut()
             {
                 obj.remove("origin");
+                obj.remove("ids");
             } else if command == "object.transform"
                 && let Some(rotated) = rotate_params_from_transform(&params, None)
             {
                 command = "object.rotate".to_string();
                 params = rotated;
+            } else if command.starts_with("object.") {
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("ids");
+                }
             } else if EFFECT_TARGET_COMMANDS.contains(&command.as_str()) {
                 // Played effects target the current selection and resolve `originRel` right when
                 // the step runs, so earlier steps (move/scale) are reflected in the target bounds.

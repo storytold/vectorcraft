@@ -167,7 +167,8 @@ fn a_recorded_batch_entry_plays_its_steps_without_nesting() {
             { "command": "select.allOnArtboard", "params": {} }
         ]
     });
-    let batch = s.active_mut().unwrap().action_studio.record("Batch".into(), "command.batch".into(), recorded).unwrap();
+    let batch =
+        std::sync::Arc::make_mut(&mut s.active_mut().unwrap().action_studio).record("Batch".into(), "command.batch".into(), recorded).unwrap();
     // The exported steps are the batch's own steps.
     let steps = s.execute("actionStudio.steps", &json!({ "id": batch })).unwrap();
     let flat = steps["steps"].as_array().unwrap();
@@ -561,4 +562,97 @@ fn revert_preserves_recording_paused_and_limit() {
     s.replace_document(idx, doc);
     assert_eq!(s.active().unwrap().action_studio.limit, 42);
     assert!(!s.active().unwrap().action_studio.recording_paused);
+}
+
+#[test]
+fn undo_scope_coalesces_repeated_set_props_and_restores_evicted_entries() {
+    let mut s = session_with_doc();
+    let r = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [r] })).unwrap();
+    s.execute("actionStudio.setLimit", &json!({ "limit": 3 })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 90.0 })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 80.0 })).unwrap();
+    let before = commands(&mut s);
+    assert_eq!(before.len(), 3, "at limit: rect + 2 setProps");
+
+    let scope = s.begin_undo_scope().unwrap();
+    for step in [70.0, 60.0, 50.0, 40.0, 30.0] {
+        s.execute("object.setProps", &json!({ "opacity": step })).unwrap();
+    }
+    s.end_undo_scope(scope, false);
+
+    let after = commands(&mut s);
+    assert_eq!(after.len(), 3, "drag leaves one new entry instead of five: {after:?}");
+    let last_id = s.active().unwrap().action_studio.nodes.last().unwrap().id();
+    let last = s.active().unwrap().action_studio.find_entry(last_id).unwrap();
+    assert_eq!(last.command, "object.setProps");
+    assert_eq!(last.params["opacity"].as_f64(), Some(30.0), "keeps final dragged value");
+    assert_eq!(after[0], "object.setProps", "only one older entry evicted, not five");
+}
+
+#[test]
+fn canceling_undo_group_restores_action_studio_list() {
+    let mut s = session_with_doc();
+    let r = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [r] })).unwrap();
+    let before = s.active().unwrap().action_studio.clone();
+
+    s.execute("edit.undoGroup.begin", &json!({ "label": "Canceled" })).unwrap();
+    s.execute("object.setProps", &json!({ "opacity": 50.0 })).unwrap();
+    s.execute("object.move", &json!({ "dx": 10, "dy": 0 })).unwrap();
+    s.execute("edit.undoGroup.end", &json!({ "cancel": true })).unwrap();
+
+    assert_eq!(s.active().unwrap().action_studio.nodes, before.nodes, "canceling undo group restores Action Studio list");
+}
+
+#[test]
+fn played_corner_scale_keeps_second_objects_fixed_corner_in_place() {
+    let mut s = session_with_doc();
+    // 20x40 rect at (10, 20): top-left corner (10, 20) -> originRel (-0.5, -0.5).
+    s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap();
+    s.execute("object.scale", &json!({ "sx": 200, "sy": 200, "origin": [10, 20] })).unwrap();
+    let scale_id = entry_id(&mut s, "object.scale");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": scale_id })).unwrap();
+    assert!(steps["steps"][0]["params"].get("origin").is_none(), "absolute origin removed: {steps}");
+    assert!(steps["steps"][0]["params"].get("originRel").is_some(), "originRel stored: {steps}");
+
+    // Play on a 40x80 rect at (500, 500): its top-left corner (500, 500) must stay fixed!
+    let second = s.execute("shape.rectangle", &json!({ "x": 500, "y": 500, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": scale_id })).unwrap();
+    let after = s.doc().unwrap().doc.bounds_of(&[NodeId(second)], false).unwrap();
+    assert!((after.x0 - 500.0).abs() < 1e-6 && (after.y0 - 500.0).abs() < 1e-6, "fixed corner stayed at (500, 500): {after:?}");
+    assert!((after.width() - 80.0).abs() < 1e-6 && (after.height() - 160.0).abs() < 1e-6, "{after:?}");
+
+    // Also test a matrix-based corner scale via object.transform.
+    let third = s.execute("shape.rectangle", &json!({ "x": 10, "y": 20, "width": 20, "height": 40 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [third] })).unwrap();
+    let xf =
+        craft_geom::Affine::translate((10.0, 20.0)) * craft_geom::Affine::scale_non_uniform(2.0, 1.5) * craft_geom::Affine::translate((-10.0, -20.0));
+    let m = xf.as_coeffs();
+    s.execute("object.transform", &json!({ "matrix": [m[0], m[1], m[2], m[3], m[4], m[5]] })).unwrap();
+    let xf_id = entry_id(&mut s, "object.transform");
+    let fourth = s.execute("shape.rectangle", &json!({ "x": 500, "y": 500, "width": 40, "height": 80 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({ "ids": [fourth] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": xf_id })).unwrap();
+    let after4 = s.doc().unwrap().doc.bounds_of(&[NodeId(fourth)], false).unwrap();
+    assert!((after4.x0 - 500.0).abs() < 1e-6 && (after4.y0 - 500.0).abs() < 1e-6, "matrix scale fixed corner stayed at (500, 500): {after4:?}");
+    assert!((after4.width() - 80.0).abs() < 1e-6 && (after4.height() - 120.0).abs() < 1e-6, "{after4:?}");
+}
+
+#[test]
+fn played_object_command_strips_recorded_selection_ids() {
+    let mut s = session_with_doc();
+    let first = s.execute("shape.rectangle", &json!({ "x": 10.5, "y": 10.5, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({ "ids": [first], "on": true })).unwrap();
+    let entry = entry_id(&mut s, "object.setPixelAligned");
+    let steps = s.execute("actionStudio.steps", &json!({ "id": entry })).unwrap();
+    assert!(steps["steps"][0]["params"].get("ids").is_none(), "object command drops recorded ids: {steps}");
+
+    let second = s.execute("shape.rectangle", &json!({ "x": 100.5, "y": 100.5, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.setPixelAligned", &json!({ "ids": [first], "on": false })).unwrap();
+    s.execute("select.set", &json!({ "ids": [second] })).unwrap();
+    s.execute("actionStudio.play", &json!({ "id": entry })).unwrap();
+    assert!(!s.doc().unwrap().doc.node(NodeId(first)).unwrap().extras().pixel_aligned, "first object untouched");
+    assert!(s.doc().unwrap().doc.node(NodeId(second)).unwrap().extras().pixel_aligned, "selected second object aligned");
 }

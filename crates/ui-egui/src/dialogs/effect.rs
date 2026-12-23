@@ -288,7 +288,15 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         asking: false,
         action_studio_entry: None,
     };
-    let seed = params.get("params").and_then(Value::as_object).cloned().unwrap_or_else(|| params.as_object().cloned().unwrap_or_default());
+    let seed = match params.get("params").and_then(Value::as_object) {
+        Some(inner) => inner.clone(),
+        None => {
+            let mut m = params.as_object().cloned().unwrap_or_default();
+            m.remove("effect");
+            m.remove("ids");
+            m
+        }
+    };
     launch(app, open, defaults_of(effect), seed)
 }
 
@@ -313,7 +321,15 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, ef
         asking: false,
         action_studio_entry: Some((doc_uid, reverts, entry_id)),
     };
-    let seed = params.get("params").and_then(Value::as_object).cloned().unwrap_or_else(|| params.as_object().cloned().unwrap_or_default());
+    let seed = match params.get("params").and_then(Value::as_object) {
+        Some(inner) => inner.clone(),
+        None => {
+            let mut m = params.as_object().cloned().unwrap_or_default();
+            m.remove("effect");
+            m.remove("ids");
+            m
+        }
+    };
     launch(app, open, defaults_of(effect), seed)
 }
 
@@ -418,11 +434,11 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
 /// The params `rows` show for `fields`, as the effect `id` takes them: Rasterize's preset back to its resolution.
 pub(crate) fn params_of_rows(id: &str, rows: &[Param], fields: &DialogFields) -> Map<String, Value> {
     let mut params = form::json_of(rows, fields);
-    // UI-only keys the dialog keeps that no effect takes: the slider table's own key and the
-    // top-level `effect` id, which would otherwise fail validation as an unknown effect parameter
-    // (Hue/Saturation OK gave `unknown parameter 'effect'`).
-    params.remove("sliders");
-    params.remove("effect");
+    // Drop the slider table's custom row key only for the built-in adjustment dialogs that add it;
+    // plug-ins may declare parameters named `sliders` or `effect`.
+    if vectorcraft_plugins::effect::installed(id).is_none() && rows.iter().any(|r| r.key == super::effect_adjust::SLIDERS_ROW) {
+        params.remove(super::effect_adjust::SLIDERS_ROW);
+    }
     if id == vectorcraft_effects::RASTERIZE {
         super::raster_effects::resolution_of(&mut params);
     }

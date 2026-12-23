@@ -731,6 +731,14 @@ impl Session {
             crate::cmd::actionstudio::resolve_effect_origin(self, &mut p);
             resolved = p;
             &resolved
+        } else if self.replaying
+            && matches!(id, "object.scale" | "object.reflect" | "object.shear" | "object.transform")
+            && params.get("originRel").is_some()
+        {
+            let mut p = params.clone();
+            crate::cmd::actionstudio::resolve_transform_origin(self, id, &mut p);
+            resolved = p;
+            &resolved
         } else {
             params
         };
@@ -808,30 +816,42 @@ impl Session {
     /// commands, which are not journaled anyway. Returns the take-back target bound to the
     /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
+        let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
         if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
-            if matches!(id, "object.rotate" | "object.transform" | "command.batch") {
+            if is_xform {
                 self.rotate_pivot_rel = None;
             }
             return None;
         }
         // A PDF password is never recorded: an action does not keep PDF passwords either.
         if Self::has_pdf_password(params) {
+            if is_xform {
+                self.rotate_pivot_rel = None;
+            }
             return None;
         }
-        let rotate_rel = if matches!(id, "object.rotate" | "object.transform" | "command.batch") { self.rotate_pivot_rel.take() } else { None };
+        let rotate_rel = if is_xform { self.rotate_pivot_rel.take() } else { None };
         let (rec_id, recorded_params) = if id == "object.transform"
             && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
         {
             ("object.rotate", rotated)
         } else {
             let mut recorded_params = params.clone();
-            // Record `object.rotate`'s pivot relative to the object instead of artboard coordinates,
-            // so playing it on another object turns about the equivalent relative pivot.
-            if id == "object.rotate"
+            // Record transform origins relative to the object instead of artboard coordinates,
+            // so playing them on another object acts about the equivalent relative point.
+            if matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
                 && let Some(obj) = recorded_params.as_object_mut()
                 && obj.remove("origin").is_some()
                 && let Some([rx, ry]) = rotate_rel
                 && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+            {
+                obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+            } else if id == "object.transform"
+                && params.get("ids").is_none_or(Value::is_null)
+                && params.get("anchors").and_then(Value::as_bool) != Some(true)
+                && let Some([rx, ry]) = rotate_rel
+                && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+                && let Some(obj) = recorded_params.as_object_mut()
             {
                 obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
             } else if id == "command.batch"
@@ -839,20 +859,14 @@ impl Session {
                 && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
                 && let Some(steps) = recorded_params.get_mut("commands").and_then(Value::as_array_mut)
             {
-                // Committed preview batches keep the pivot on the single rotation step they ran.
-                let mut rot_indices = steps.iter().enumerate().filter_map(|(i, step)| {
+                // Committed preview batches keep the pivot on the single transform step they ran.
+                let mut xform_indices = steps.iter().enumerate().filter_map(|(i, step)| {
                     let cmd = step.get("command").and_then(Value::as_str)?;
-                    let step_p = step.get("params").filter(|v| !v.is_null())?;
-                    if cmd == "object.rotate"
-                        || (cmd == "object.transform" && crate::cmd::actionstudio::rotate_params_from_transform(step_p, None).is_some())
-                    {
-                        Some(i)
-                    } else {
-                        None
-                    }
+                    let _ = step.get("params").filter(|v| !v.is_null())?;
+                    matches!(cmd, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform").then_some(i)
                 });
-                if let Some(idx) = rot_indices.next()
-                    && rot_indices.next().is_none()
+                if let Some(idx) = xform_indices.next()
+                    && xform_indices.next().is_none()
                     && let Some(step) = steps.get_mut(idx)
                 {
                     let cmd = step.get("command").and_then(Value::as_str).unwrap_or("").to_string();
@@ -863,7 +877,13 @@ impl Session {
                     {
                         obj.insert("command".to_string(), Value::String("object.rotate".to_string()));
                         obj.insert("params".to_string(), rotated);
-                    } else if cmd == "object.rotate"
+                    } else if cmd == "object.transform"
+                        && step_p.get("ids").is_none_or(Value::is_null)
+                        && step_p.get("anchors").and_then(Value::as_bool) != Some(true)
+                        && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
+                    {
+                        obj.insert("originRel".to_string(), serde_json::json!([rx, ry]));
+                    } else if matches!(cmd.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
                         && let Some(obj) = step.get_mut("params").and_then(Value::as_object_mut)
                         && obj.remove("origin").is_some()
                     {
@@ -877,10 +897,42 @@ impl Session {
             }
             (id, recorded_params)
         };
+        // Coalesce repeated setter updates inside one open undo scope (e.g. dragging Opacity in
+        // Properties): take back the previous intermediate entry (restoring anything it evicted)
+        // before recording the latest value, so a drag leaves one entry and never pushes out old ones.
+        let coalesce_slot = self.active().and_then(|st| {
+            if !is_coalescible_in_scope(rec_id) {
+                return None;
+            }
+            let g = st.undo_group.as_ref()?;
+            let min_slot = g.joined_scopes.last().map_or(0, |j| j.journal);
+            let &(prev_slot, None) = g.journal.last()? else { return None };
+            if prev_slot < min_slot {
+                return None;
+            }
+            let (prev_cmd, prev_params) = self.journal.get(prev_slot)?;
+            if prev_cmd != rec_id || !same_object_keys(prev_params, &recorded_params) {
+                return None;
+            }
+            if rec_id == "effect.setParams"
+                && (prev_params.get("effect") != recorded_params.get("effect")
+                    || prev_params.get("index") != recorded_params.get("index")
+                    || prev_params.get("item") != recorded_params.get("item"))
+            {
+                return None;
+            }
+            Some(prev_slot)
+        });
+        if let Some(prev_slot) = coalesce_slot
+            && let Some(prev_tb) = self.journal.take_live(prev_slot)
+            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == prev_tb.doc_uid && st.reverts == prev_tb.reverts)
+        {
+            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&prev_tb.recorded);
+        }
         let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
         let st = self.active_mut()?;
         let (doc_uid, reverts) = (st.uid, st.reverts);
-        let recorded = st.action_studio.record_tracked(label.to_string(), rec_id.to_string(), recorded_params)?;
+        let recorded = std::sync::Arc::make_mut(&mut st.action_studio).record_tracked(label.to_string(), rec_id.to_string(), recorded_params)?;
         Some(crate::journal::LiveTakeBack { doc_uid, reverts, recorded })
     }
 
@@ -1015,7 +1067,7 @@ impl Session {
         if let Some(take_back) = live
             && let Some(st) = self.docs.iter_mut().find(|st| st.uid == take_back.doc_uid && st.reverts == take_back.reverts)
         {
-            st.action_studio.undo_tracked(&take_back.recorded);
+            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&take_back.recorded);
         }
         for st in &mut self.docs {
             if let Some(g) = &mut st.undo_group {
@@ -1025,6 +1077,30 @@ impl Session {
             }
         }
         Some(params)
+    }
+
+    /// Commands whose repeated updates inside one undo scope (such as dragging a numeric field in
+    /// Properties) coalesce into a single Action Studio entry holding the final value.
+    fn is_coalescible_in_scope(id: &str) -> bool {
+        matches!(
+            id,
+            "object.setProps"
+                | "stroke.set"
+                | "stroke.setAdvanced"
+                | "paint.setFill"
+                | "paint.setStroke"
+                | "object.setLiveShape"
+                | "effect.setParams"
+                | "text.setStyle"
+                | "text.setPara"
+                | "text.setFrame"
+        )
+    }
+
+    /// Whether two JSON values are objects with the exact same set of top-level keys.
+    fn same_object_keys(a: &Value, b: &Value) -> bool {
+        let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else { return false };
+        a.len() == b.len() && a.keys().all(|k| b.contains_key(k))
     }
 
     /// `params` with the noted values added (see [`Session::note_journal`]).

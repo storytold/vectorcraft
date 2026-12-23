@@ -40,7 +40,7 @@ fn check_origin_rel(p: &Value, cmd: &str) -> Result<()> {
 
 /// Express `o` relative to the oriented bounding box of `ids`, in fractions of its width and
 /// height from its center. Zero-width or zero-height axes yield `0.0`.
-fn relative_pivot(s: &Session, ids: &[NodeId], o: Point) -> Option<[f64; 2]> {
+pub(crate) fn relative_pivot(s: &Session, ids: &[NodeId], o: Point) -> Option<[f64; 2]> {
     let b = s.transform_box(ids)?;
     let local_o = b.to_local(o);
     let local_c = b.rect.center();
@@ -51,10 +51,41 @@ fn relative_pivot(s: &Session, ids: &[NodeId], o: Point) -> Option<[f64; 2]> {
 }
 
 /// Resolve an `originRel` offset against the oriented bounding box of `ids`.
-fn resolve_relative_pivot(s: &Session, ids: &[NodeId], rel: Point) -> Option<Point> {
+pub(crate) fn resolve_relative_pivot(s: &Session, ids: &[NodeId], rel: Point) -> Option<Point> {
     let b = s.transform_box(ids)?;
     let local_c = b.rect.center();
     let p = b.to_doc() * Point::new(local_c.x + rel.x * b.rect.width(), local_c.y + rel.y * b.rect.height());
+    (p.x.is_finite() && p.y.is_finite()).then_some(p)
+}
+
+/// Find a fixed point of affine transform `m` relative to box `b`: the unique fixed point when
+/// `I - A` is invertible (2D scale, rotation, combined linear transform), or the fixed point on
+/// the fixed line closest to `b`'s center for rank-1 transforms (1D scale, reflection, shear).
+/// Returns `None` for pure translations, identity, or inconsistent transforms (glide reflections).
+pub(crate) fn fixed_point_for_box(m: Affine, b: OrientedBox) -> Option<Point> {
+    let [a, b1, c, d, e, f] = m.as_coeffs();
+    let (k00, k01, k10, k11) = (1.0 - a, -c, -b1, 1.0 - d);
+    let det = k00 * k11 - k01 * k10;
+    if det.abs() > 1e-9 {
+        let px = (k11 * e - k01 * f) / det;
+        let py = (-k10 * e + k00 * f) / det;
+        return (px.is_finite() && py.is_finite()).then_some(Point::new(px, py));
+    }
+    let n0 = k00 * k00 + k01 * k01;
+    let n1 = k10 * k10 + k11 * k11;
+    if n0.max(n1) <= 1e-12 {
+        return None;
+    }
+    let center = b.to_doc() * b.rect.center();
+    let rhs0 = e - (k00 * center.x + k01 * center.y);
+    let rhs1 = f - (k10 * center.x + k11 * center.y);
+    let (rx, ry, s, n2, ox, oy, os) = if n0 >= n1 { (k00, k01, rhs0, n0, k10, k11, rhs1) } else { (k10, k11, rhs1, n1, k00, k01, rhs0) };
+    let dx = rx * s / n2;
+    let dy = ry * s / n2;
+    if (ox * dx + oy * dy - os).abs() > 1e-6 * (1.0 + os.abs()) {
+        return None;
+    }
+    let p = Point::new(center.x + dx, center.y + dy);
     (p.x.is_finite() && p.y.is_finite()).then_some(p)
 }
 
@@ -996,8 +1027,12 @@ pub(crate) fn transform_with_snap_warning(s: &mut Session, p: &Value, warn_on_sn
         None => (selected_roots_to_transform(s)?, bool_or(p, "anchors", false)),
     };
     if s.depth == s.note_depth {
-        s.rotate_pivot_rel =
-            if p.get("ids").is_none() && !anchors { rotation_from_matrix(m).and_then(|(_, pivot)| relative_pivot(s, &ids, pivot)) } else { None };
+        s.rotate_pivot_rel = if p.get("ids").is_none() && !anchors {
+            let fixed = rotation_from_matrix(m).map(|(_, pivot)| pivot).or_else(|| s.transform_box(&ids).and_then(|b| fixed_point_for_box(m, b)));
+            fixed.and_then(|pivot| relative_pivot(s, &ids, pivot))
+        } else {
+            None
+        };
     }
     // Shaper's Construction mode: an original shape moved wholly outside its group's bounds leaves
     // the group.
@@ -1162,6 +1197,9 @@ pub(super) fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     check_origin(p, "object.scale")?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
+    }
     let sx = f64_req(p, "sx", "object.scale")?;
     let (sx, sy) = scale_factors(sx, f64_or(p, "sy", sx)).map_err(|e| bad("object.scale", e))?;
     let frame = basis_frame(s, p, "object.scale", &ids)?;
@@ -1202,6 +1240,9 @@ pub(super) fn reflect(s: &mut Session, p: &Value) -> Result<Value> {
     check_origin(p, "object.reflect")?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
+    }
     // A named axis is the bounding box's own (see [`basis_frame`]); an angle is a line on the page.
     let named = reflect_axis(p.get("axis")).map_err(|e| bad("object.reflect", e))?;
     let m = match named {
@@ -1257,6 +1298,9 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
     let t = shear_tangent(f64_or(p, "angle", 0.0)).map_err(|e| bad("object.shear", e))?;
     let ids = selected_roots_to_transform(s)?;
     let o = origin_of(s, p, &ids)?;
+    if s.depth == s.note_depth {
+        s.rotate_pivot_rel = point_param(p, "origin").and_then(|origin| relative_pivot(s, &ids, origin));
+    }
     let horizontal = Affine::new([1.0, 0.0, -t, 1.0, 0.0, 0.0]);
     // A named axis, or a line on the page at an angle in degrees, counter-clockwise from horizontal.
     let m = match p.get("axis") {

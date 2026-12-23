@@ -133,6 +133,9 @@ pub struct ActionStudio {
     /// Running estimated heap size of `nodes`, updated incrementally on mutations.
     #[serde(skip)]
     bytes: usize,
+    /// Running count of entries across top-level nodes and group children.
+    #[serde(skip)]
+    entry_count: usize,
     /// Per-item (entry or group header) estimated size keyed by item id.
     #[serde(skip)]
     sizes: std::collections::HashMap<u64, usize>,
@@ -161,6 +164,7 @@ impl Default for ActionStudio {
             limit: default_limit(),
             recording_paused: true,
             bytes: 0,
+            entry_count: 0,
             sizes: std::collections::HashMap::new(),
         }
     }
@@ -200,13 +204,7 @@ impl ActionStudio {
 
     /// How many entries the list holds (group children count individually).
     pub fn entry_count(&self) -> usize {
-        self.nodes
-            .iter()
-            .map(|node| match node {
-                LiveNode::Entry(_) => 1,
-                LiveNode::Group(g) => g.children.len(),
-            })
-            .sum()
+        self.entry_count
     }
 
     /// Running estimated heap size of all retained entries and group headers.
@@ -230,12 +228,14 @@ impl ActionStudio {
     fn rebuild_sizes(&mut self) {
         self.sizes.clear();
         self.bytes = 0;
+        self.entry_count = 0;
         for node in &self.nodes {
             match node {
                 LiveNode::Entry(e) => {
                     let s = entry_bytes(e);
                     self.sizes.insert(e.id, s);
                     self.bytes = self.bytes.saturating_add(s);
+                    self.entry_count += 1;
                 }
                 LiveNode::Group(g) => {
                     let gs = group_header_bytes(g);
@@ -245,6 +245,7 @@ impl ActionStudio {
                         let s = entry_bytes(e);
                         self.sizes.insert(e.id, s);
                         self.bytes = self.bytes.saturating_add(s);
+                        self.entry_count += 1;
                     }
                 }
             }
@@ -281,8 +282,9 @@ impl ActionStudio {
         let size = entry_bytes(&entry);
         self.nodes.push(LiveNode::Entry(entry));
         self.set_size(id, size);
+        self.entry_count += 1;
         let mut evicted = Vec::new();
-        while self.entry_count() > self.limit || self.bytes > Self::MAX_BYTES {
+        while self.entry_count > self.limit || self.bytes > Self::MAX_BYTES {
             let Some(item) = self.remove_oldest_removable_tracked() else { break };
             // The provisional entry itself evicted when everything older is locked: nothing to restore.
             let is_self = matches!(&item, EvictedItem::Top { entry, .. } if entry.id == id);
@@ -303,10 +305,13 @@ impl ActionStudio {
             if let Some(index) = self.nodes.iter().position(|n| n.id() == eid) {
                 self.nodes.remove(index);
                 self.drop_size(eid);
+                self.entry_count = self.entry_count.saturating_sub(1);
                 removed = true;
             } else if let Some(parent) = self.nodes.iter().position(|n| matches!(n, LiveNode::Group(g) if g.children.iter().any(|e| e.id == eid))) {
                 let LiveNode::Group(mut group) = self.nodes.remove(parent) else { return false };
+                let before_len = group.children.len();
                 group.children.retain(|e| e.id != eid);
+                self.entry_count = self.entry_count.saturating_sub(before_len - group.children.len());
                 self.drop_size(eid);
                 self.settle_group(parent, group);
                 removed = true;
@@ -318,30 +323,42 @@ impl ActionStudio {
                     let size = entry_bytes(entry);
                     self.nodes.insert((*index).min(self.nodes.len()), LiveNode::Entry(entry.clone()));
                     self.set_size(entry.id, size);
+                    self.entry_count += 1;
                 }
                 EvictedItem::Child { group_id, index, entry } => {
                     if let Some(group) = self.find_group_mut(*group_id) {
                         let size = entry_bytes(entry);
                         group.children.insert((*index).min(group.children.len()), entry.clone());
                         self.set_size(entry.id, size);
+                        self.entry_count += 1;
                     }
                 }
                 EvictedItem::DisbandedGroup { index, group } => {
                     let g_id = group.id;
                     let g_size = group_header_bytes(group);
                     let child_sizes: Vec<(u64, usize)> = group.children.iter().map(|c| (c.id, entry_bytes(c))).collect();
-                    // Replace either the retained singleton group (same group id) or the promoted
-                    // sibling entry back with the original group.
-                    if let Some(existing) = self.nodes.iter().position(|n| n.id() == g_id) {
+                    let replaced_count = if let Some(existing) = self.nodes.iter().position(|n| n.id() == g_id) {
+                        let prev = match &self.nodes[existing] {
+                            LiveNode::Entry(_) => 1,
+                            LiveNode::Group(g) => g.children.len(),
+                        };
                         self.nodes[existing] = LiveNode::Group(group.clone());
+                        prev
                     } else {
                         let at = (*index).min(self.nodes.len());
                         if at < self.nodes.len() && group.children.iter().any(|c| c.id == self.nodes[at].id()) {
+                            let prev = match &self.nodes[at] {
+                                LiveNode::Entry(_) => 1,
+                                LiveNode::Group(g) => g.children.len(),
+                            };
                             self.nodes[at] = LiveNode::Group(group.clone());
+                            prev
                         } else {
                             self.nodes.insert(at, LiveNode::Group(group.clone()));
+                            0
                         }
-                    }
+                    };
+                    self.entry_count = self.entry_count.saturating_sub(replaced_count) + group.children.len();
                     self.set_size(g_id, g_size);
                     for (cid, csize) in child_sizes {
                         self.set_size(cid, csize);
@@ -352,14 +369,74 @@ impl ActionStudio {
         removed
     }
 
-    /// Remove the oldest removable entries until the list fits the count and byte limits.
-    /// Entries and groups with either lock stay; an emptied unlocked group goes with its children.
+    /// Remove the oldest removable entries until the list fits the count and byte limits,
+    /// picking and removing all victims in a single pass. Entries and groups with either lock
+    /// stay; an emptied unlocked group goes with its children.
     fn enforce_limit(&mut self) {
-        while self.entry_count() > self.limit || self.bytes > Self::MAX_BYTES {
-            if self.remove_oldest_removable_tracked().is_none() {
-                break;
+        if self.entry_count <= self.limit && self.bytes <= Self::MAX_BYTES {
+            return;
+        }
+        // Collect removable entries once with their recording age (id) and estimated size.
+        let mut removable: Vec<(u64, usize)> = Vec::new();
+        for node in &self.nodes {
+            match node {
+                LiveNode::Entry(e) if !e.lock.survives_limit() => {
+                    removable.push((e.id, self.sizes.get(&e.id).copied().unwrap_or_else(|| entry_bytes(e))));
+                }
+                LiveNode::Group(g) if !g.lock.survives_limit() => {
+                    for e in &g.children {
+                        if !e.lock.survives_limit() {
+                            removable.push((e.id, self.sizes.get(&e.id).copied().unwrap_or_else(|| entry_bytes(e))));
+                        }
+                    }
+                }
+                _ => {}
             }
         }
+        if removable.is_empty() {
+            return;
+        }
+        removable.sort_unstable_by_key(|&(id, _)| id);
+        let mut remaining_count = self.entry_count;
+        let mut remaining_bytes = self.bytes;
+        let mut victims = std::collections::HashSet::new();
+        for (id, size) in removable {
+            if remaining_count <= self.limit && remaining_bytes <= Self::MAX_BYTES {
+                break;
+            }
+            victims.insert(id);
+            remaining_count = remaining_count.saturating_sub(1);
+            remaining_bytes = remaining_bytes.saturating_sub(size);
+        }
+        if victims.is_empty() {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.nodes.len());
+        for node in self.nodes.drain(..) {
+            match node {
+                LiveNode::Entry(e) => {
+                    if !victims.contains(&e.id) {
+                        kept.push(LiveNode::Entry(e));
+                    }
+                }
+                LiveNode::Group(mut g) => {
+                    if g.lock.survives_limit() {
+                        kept.push(LiveNode::Group(g));
+                        continue;
+                    }
+                    g.children.retain(|e| !victims.contains(&e.id));
+                    match g.children.len() {
+                        0 => {}
+                        1 if !g.children[0].lock.survives_clear() => {
+                            kept.push(LiveNode::Entry(g.children.remove(0)));
+                        }
+                        _ => kept.push(LiveNode::Group(g)),
+                    }
+                }
+            }
+        }
+        self.nodes = kept;
+        self.rebuild_sizes();
     }
 
     fn remove_oldest_removable_tracked(&mut self) -> Option<EvictedItem> {
@@ -388,6 +465,7 @@ impl ActionStudio {
             None => match self.nodes.remove(index) {
                 LiveNode::Entry(entry) => {
                     self.drop_size(entry.id);
+                    self.entry_count = self.entry_count.saturating_sub(1);
                     Some(EvictedItem::Top { index, entry })
                 }
                 other => {
@@ -402,6 +480,7 @@ impl ActionStudio {
                 let before = disbands.then(|| group.clone());
                 let entry = group.children.remove(child_idx);
                 self.drop_size(entry.id);
+                self.entry_count = self.entry_count.saturating_sub(1);
                 self.settle_group(index, group);
                 match before {
                     Some(group) => Some(EvictedItem::DisbandedGroup { index, group }),
@@ -632,9 +711,13 @@ impl ActionStudio {
             }
             let removed = self.nodes.remove(index);
             match removed {
-                LiveNode::Entry(e) => self.drop_size(e.id),
+                LiveNode::Entry(e) => {
+                    self.drop_size(e.id);
+                    self.entry_count = self.entry_count.saturating_sub(1);
+                }
                 LiveNode::Group(g) => {
                     self.drop_size(g.id);
+                    self.entry_count = self.entry_count.saturating_sub(g.children.len());
                     for c in g.children {
                         self.drop_size(c.id);
                     }
@@ -656,7 +739,9 @@ impl ActionStudio {
                 return false;
             }
         };
+        let before_len = group.children.len();
         group.children.retain(|e| e.id != id);
+        self.entry_count = self.entry_count.saturating_sub(before_len - group.children.len());
         self.drop_size(id);
         self.settle_group(parent, group);
         true
@@ -1190,5 +1275,18 @@ mod tests {
         assert!(live.move_to(a, None, 0));
         assert!(live.find_group(group).is_some(), "the locked single stays grouped");
         assert_eq!(live.find_group(group).map(|g| g.children.len()), Some(1));
+    }
+
+    #[test]
+    fn lowering_a_large_limit_removes_oldest_entries_in_one_pass() {
+        let mut live = ActionStudio { limit: 1000, recording_paused: false, ..ActionStudio::default() };
+        for i in 0..500 {
+            live.record(format!("e{i}"), format!("cmd.{i}"), serde_json::json!({}));
+        }
+        assert_eq!(live.entry_count(), 500);
+        live.set_limit(10);
+        assert_eq!(live.entry_count(), 10);
+        assert_eq!(live.bytes(), live.estimated_bytes());
+        assert_eq!(commands(&live), (490..500).map(|i| format!("cmd.{i}")).collect::<Vec<_>>());
     }
 }
