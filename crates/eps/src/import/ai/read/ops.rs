@@ -420,7 +420,7 @@ impl<'a> Reader<'a> {
                     (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) =
                         (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
                     // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-                    self.container_undo = in_layer.then_some(before);
+                    self.container_undo = in_layer.then_some((n.id, before));
                 }
             }
             // `0 Ae` can stand between a look's end and the `XP` of the plug-in group it is.
@@ -694,13 +694,11 @@ impl<'a> Reader<'a> {
         }
         self.after_object = false;
         self.legacy_apart = None;
-        if !sets_stroke_style(w) {
-            // A multi-layer mask's end (`MB`, `Mi` before it) draws nothing: the layer's state, or one
-            // that is the last object's or the layer's, is still so.
-            if !matches!(w, "MB" | "Mi") {
-                self.layer_state = None;
-                self.mesh_undo = None;
-            }
+        // A multi-layer mask's end (`MB`, `Mi` before it) draws nothing: the layer's state, or one that
+        // is the last object's or the layer's, is still so.
+        if !sets_stroke_style(w) && !matches!(w, "MB" | "Mi") {
+            self.layer_state = None;
+            self.mesh_undo = None;
             self.container_undo = None;
         }
     }
@@ -727,23 +725,10 @@ impl<'a> Reader<'a> {
     /// went to the layer's last group, compound path, symbol instance, envelope or blend, right after
     /// its end, was the layer's.
     fn layer_state_block(&mut self) {
-        let Some(before) = self.container_undo.take() else { return };
+        let Some((id, before)) = self.container_undo.take() else { return };
         let gs = &self.gs;
         let state = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-        let Some(Frame { kind: Kind::Layer(_), children, .. }) = self.frames.last_mut() else { return };
-        let clip = self.legacy_clip;
-        let Some(n) = children.last_mut().filter(|n| {
-            matches!(
-                n.kind,
-                NodeKind::Group { .. }
-                    | NodeKind::Compound { .. }
-                    | NodeKind::SymbolInstance { .. }
-                    | NodeKind::Envelope { .. }
-                    | NodeKind::Blend { .. }
-            ) || clip == Some(n.id)
-        }) else {
-            return;
-        };
+        let Some(n) = self.layers_object(id) else { return };
         (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = before;
         self.layer_state = Some(state);
     }
@@ -783,20 +768,22 @@ impl<'a> Reader<'a> {
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
             // The layer's instead when the layer's `7 () XW` follows (`layer_state_block`).
-            self.container_undo = in_layer.then_some(before);
+            self.container_undo = in_layer.then_some((n.id, before));
             self.layer_state = None;
         } else if let Some(n) = self.last_object().filter(|n| matches!(n.kind, NodeKind::SymbolInstance { .. }) || clip == Some(n.id)) {
             // A symbol instance's or such text's, as a group's.
             let before = (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape);
             (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) = (gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape);
-            self.container_undo = in_layer.then_some(before);
+            self.container_undo = in_layer.then_some((n.id, before));
             self.layer_state = None;
         } else {
             // After a layer's art and before its `LB`: the layer's own state (#2003). Kept until
             // an operator that isn't part of the state block (or the `LB` that takes it) says the
             // art moves on, so a path's state before its paint isn't read as its layer's. One read
             // before it was the last object's then.
-            self.mesh_undo = None;
+            if in_layer {
+                (self.mesh_undo, self.container_undo) = (None, None);
+            }
             self.layer_state = in_layer.then_some((gs.opacity, gs.blend, gs.isolate, gs.knockout, gs.knockout_shape));
         }
         self.note_state();

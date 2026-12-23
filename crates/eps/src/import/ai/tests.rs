@@ -15189,6 +15189,24 @@ fn a_state_before_a_multi_layer_masks_end_is_the_layers_until_art_follows() {
             assert_eq!((doc.layers[0].opacity, clip.opacity, last.opacity), (of_layer, 1.0, own), "{what}, {before:?}, {end:?}");
         }
     }
+    // The mask can end inside the layer's whole state block too, also after a plain group and where
+    // the block has no `Xy` and takes the current transparency.
+    let plain = format!("0 Ae\nu\n{}U\n", masked(15.0));
+    let current = |object: &str| object.replacen("U\n", "0 0.5 0 0 0 Xy\nU\n", 1);
+    for (what, object, state) in [
+        ("plug-in group", group.clone(), "0 0.5 0 0 0 Xy\nMB\n0 0 Xd\n"),
+        ("plain group", plain.clone(), "0 0.5 0 0 0 Xy\nMB\n0 0 Xd\n"),
+        ("plug-in group, no `Xy`", current(&group), "0 0 Xd\nMB\n"),
+        ("plain group, no `Xy`", current(&plain), "0 0 Xd\nMB\n"),
+    ] {
+        for (end, of_layer, own) in [("7 () XW\n", 0.5, 1.0), ("6 () XW\n", 1.0, 0.5)] {
+            let doc = read7(&format!("{}{}{object}{state}{end}{END7}", begin7("A", 1), mask_start())).doc;
+            assert_eq!(layer_trees(&doc)[0].1, "k[c g[p]]", "{what}, {end:?}");
+            let clip = &doc.layers[0].children().unwrap()[0];
+            let own_opacity = clip.children().unwrap()[1].opacity;
+            assert_eq!((doc.layers[0].opacity, clip.opacity, own_opacity), (of_layer, 1.0, own), "{what}, {end:?}");
+        }
+    }
 }
 
 #[test]

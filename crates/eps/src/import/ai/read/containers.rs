@@ -71,9 +71,12 @@ impl<'a> Reader<'a> {
         }
         match self.frames.last_mut() {
             Some(f) => {
-                // The layer's art goes on: an `Xy` right after its last object was that object's.
-                if matches!(f.kind, Kind::Layer(_)) && self.mesh_undo.take().is_some() {
-                    self.layer_state = None;
+                // The layer's art goes on: an `Xy` or `Xd` right after its last object was that object's.
+                if matches!(f.kind, Kind::Layer(_)) {
+                    self.container_undo = None;
+                    if self.mesh_undo.take().is_some() {
+                        self.layer_state = None;
+                    }
                 }
                 f.children.push(node);
             }
@@ -526,23 +529,28 @@ impl<'a> Reader<'a> {
     }
 
     /// An `Xy` right after the layer's last mesh, blend or plug-in group, then the layer's `7 () XW`
-    /// or `LB`: the layer's, not theirs, so they go back to the state they had. When a multi-layer
-    /// mask ended after the `Xy`, the object is the last one in the mask's clipping group.
+    /// or `LB`: the layer's, not theirs, so they go back to the state they had.
     pub(super) fn last_object_before_layer_state(&mut self) {
         if let (Some(_), Some((id, before))) = (self.layer_state, self.mesh_undo.take())
-            && let Some(Frame { kind: Kind::Layer(_), children, .. }) = self.frames.last_mut()
-            && let Some(last) = children.iter_mut().rev().find_map(|n| {
-                if n.id == id {
-                    return Some(n);
-                }
-                match &mut n.kind {
-                    NodeKind::Group { children, clip: true } => children.last_mut().filter(|c| c.id == id).map(Arc::make_mut),
-                    _ => None,
-                }
-            })
+            && let Some(last) = self.layers_object(id)
         {
             (last.opacity, last.blend, last.isolate, last.knockout, last.knockout_shape) = before;
         }
+    }
+
+    /// The object `id` of the innermost frame, a layer: the last one read there. When a multi-layer
+    /// mask ended after it, it is the last one in the mask's clipping group.
+    pub(super) fn layers_object(&mut self, id: NodeId) -> Option<&mut Node> {
+        let Some(Frame { kind: Kind::Layer(_), children, .. }) = self.frames.last_mut() else { return None };
+        children.iter_mut().rev().find_map(|n| {
+            if n.id == id {
+                return Some(n);
+            }
+            match &mut n.kind {
+                NodeKind::Group { children, clip: true } => children.last_mut().filter(|c| c.id == id).map(Arc::make_mut),
+                _ => None,
+            }
+        })
     }
 
     pub(super) fn end_layer(&mut self) -> Result<(), String> {

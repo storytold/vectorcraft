@@ -720,8 +720,8 @@ struct Reader<'a> {
     mesh_undo: Option<(NodeId, (f32, BlendMode, bool, Knockout, bool))>,
     /// The state a layer's last group, compound path, symbol instance, envelope or blend had before
     /// an `Xy` or `Xd` right after its end, which is the layer's instead when the layer's own
-    /// `7 () XW` follows.
-    container_undo: Option<(f32, BlendMode, bool, Knockout, bool)>,
+    /// `7 () XW` follows, and the object's id.
+    container_undo: Option<(NodeId, (f32, BlendMode, bool, Knockout, bool))>,
     /// The fills of compound clipping paths whose subpaths paint differently, as compound paths of their own (drawn
     /// under what they clip).
     clip_fills: HashSet<NodeId>,
