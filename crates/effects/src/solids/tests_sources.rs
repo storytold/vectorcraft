@@ -103,7 +103,35 @@ fn a_mesh_takes_the_gradient_as_the_art_shows_it_without_the_effect() {
         assert_eq!(three_d_meshes(&n).unwrap()[0].color, [0.5, 0.0, 0.5, 1.0]);
         assert_eq!(mesh_gradient(&n), None);
     }
-    // So does one that turns the tiles of a pattern, and only then.
+    // An effect that leaves the art where it is leaves the gradient there too.
+    let idle =
+        [("distort.transform", json!({"rotate": 90.0, "objects": false})), ("distort.transform", json!({})), ("warp.arch", json!({"bend": 0.0}))];
+    for (id, params) in idle {
+        let n = with(square(red_to_blue(), Paint::None), id, params);
+        assert_eq!(mesh_gradient(&with(n, EXTRUDE, json!({}))), whole, "{id}");
+    }
+    // A freeform gradient, which spreads by the size of the area it paints, takes one color in a clip.
+    let mut freeform = square(red_to_blue(), Paint::None);
+    for item in &mut freeform.appearance.items {
+        if let Paint::Gradient(g) = item.paint_mut() {
+            g.gradient.kind = GradientKind::Freeform;
+        }
+    }
+    assert!(three_d_meshes(&with(freeform.clone(), EXTRUDE, json!({}))).unwrap()[0].paint.is_some());
+    assert!(three_d_meshes(&clipped(freeform)).unwrap()[0].paint.is_none());
+    // Strokes ignore a gradient's dither, also once a clip leaves an area in place of the stroke.
+    let mut dithered = square(Paint::None, red_to_blue());
+    for item in &mut dithered.appearance.items {
+        if let Paint::Gradient(g) = item.paint_mut() {
+            g.gradient.dither = true;
+        }
+    }
+    for n in [with(dithered.clone(), EXTRUDE, json!({})), clipped(dithered)] {
+        let made = three_d_meshes(&n).unwrap();
+        let Some(Paint::Gradient(g)) = made[0].paint.as_ref().map(|p| &p.paint) else { panic!("no gradient") };
+        assert!(!g.gradient.dither);
+    }
+    // A pattern takes one color when a Transform effect turns its tiles, and only then.
     for (patterns, shown) in [(true, false), (false, true)] {
         let tiled = square(Paint::Pattern { pattern: "x".into(), xf: Affine::IDENTITY }, Paint::None);
         let n = with(tiled, "distort.transform", json!({"rotate": 90.0, "patterns": patterns}));

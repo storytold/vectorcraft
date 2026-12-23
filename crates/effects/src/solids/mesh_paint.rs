@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Point, Rect};
+use craft_geom::{Affine, Point, Rect};
 use vectorcraft_doc::color::{Color, GradientKind, Paint};
 use vectorcraft_doc::{AppearanceItem, Effect, Node, NodeKind};
 
@@ -34,14 +34,18 @@ struct Moved {
 }
 
 impl Moved {
-    /// These paints and the ones a visible effect of `effects` moves.
+    /// These paints and the ones a visible effect of `effects` moves. Whether an effect moves
+    /// anything does not depend on the bounds it is given.
     fn by(self, effects: &[Effect]) -> Self {
+        let b = Rect::new(0.0, 0.0, 100.0, 100.0);
         effects.iter().filter(|e| e.visible).fold(self, |m, e| {
-            let transform = e.id == "distort.transform";
-            Self {
-                gradients: m.gradients || transform || crate::Carry::by_bounds(&e.id),
-                patterns: m.patterns || transform && crate::distort::TransformOptions::of(&e.params).patterns,
+            let p = crate::merged_params(&e.id, &e.params);
+            if e.id != "distort.transform" {
+                return Self { gradients: m.gradients || crate::Carry::follows(&e.id, &p, b, 0), ..m };
             }
+            let moves = crate::distort::transform_affine(b, &p, 0) != Affine::IDENTITY;
+            let options = crate::distort::TransformOptions::of(&p);
+            Self { gradients: m.gradients || moves && options.objects, patterns: m.patterns || moves && options.patterns }
         })
     }
 
@@ -110,11 +114,13 @@ fn one_color(item: &mut AppearanceItem) {
 }
 
 /// The paints `items` of a shape whose outline has bounds `bounds`, before a clipping path cuts it:
-/// gradients fitted to the shape are placed on the whole of it, and a gradient along or across a
-/// stroke becomes one color, since the cut leaves an area to fill in place of the stroke.
+/// gradients fitted to the shape are placed on the whole of it. A gradient along or across a stroke
+/// becomes one color, since the cut leaves an area to fill in place of the stroke, and so does a
+/// freeform gradient, whose points spread by the size of the area it paints.
 pub(super) fn before_cut(items: &mut [AppearanceItem], bounds: Rect) {
     for item in items {
-        if matches!(item, AppearanceItem::Stroke(s) if s.path_gradient().is_some()) {
+        let freeform = matches!(item.paint(), Paint::Gradient(g) if g.gradient.kind == GradientKind::Freeform);
+        if freeform || matches!(item, AppearanceItem::Stroke(s) if s.path_gradient().is_some()) {
             one_color(item);
             continue;
         }
@@ -149,7 +155,10 @@ impl MeshPaint {
     /// (a contour gradient, or one along or across a stroke), and art without bounds: those solids
     /// take one color ([`super::SolidMesh::color`]).
     pub(crate) fn of(item: &AppearanceItem, bounds: Option<Rect>, opacity: f32, art: impl FnOnce() -> Vec<Point>) -> Option<Self> {
-        let mut paint = item.paint().clone();
+        let mut paint = match item {
+            AppearanceItem::Fill(f) => f.paint.clone(),
+            AppearanceItem::Stroke(s) => s.paint.stroke_as_fill(),
+        };
         match &mut paint {
             Paint::Pattern { .. } => {}
             Paint::Gradient(g) if !g.gradient.stops.is_empty() && g.gradient.kind != GradientKind::Contour => g.pin(match item {

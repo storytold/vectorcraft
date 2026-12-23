@@ -412,7 +412,7 @@ impl Resolver<'_> {
                 AppearanceItem::Stroke(s) => {
                     let (outline, outline_rule) = region(&path, rule, item);
                     if let Some(area) = cut(&outline, outline_rule)? {
-                        let mut fill = FillLayer::new(s.paint.clone());
+                        let mut fill = FillLayer::new(s.paint.stroke_as_fill());
                         fill.opacity = s.opacity;
                         fill.blend = s.blend;
                         pieces.push(Arc::new(shape(n, area, FillRule::NonZero, vec![AppearanceItem::Fill(fill)])));
