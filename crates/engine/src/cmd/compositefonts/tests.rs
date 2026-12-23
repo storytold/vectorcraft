@@ -1171,8 +1171,38 @@ fn font_lists_leave_out_the_composite_fonts_of_other_sessions() {
     assert!(families.contains(&"Inter") && !families.contains(&OWN) && !families.contains(&OTHER));
 }
 
+/// A part can be set in a font that only another session of the process has as a composite font. One
+/// of the document's own is refused, also when the same command takes it out.
+#[test]
+fn parts_can_name_the_composite_fonts_of_other_sessions() {
+    const OWN: &str = "CF Part Own";
+    const OTHER: &str = "CF Part Elsewhere";
+    let mut other = session();
+    other.execute("type.compositeFonts.set", &json!({"fonts": [font(OTHER)]})).unwrap();
+    let db = vectorcraft_text::FontDb::global();
+    assert!(db.composite_font(OTHER).is_some(), "CONTROL: the database holds it");
+    let mut s = session();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(OWN)]})).unwrap();
+    let with_part = |name: &str, family: &str| {
+        let mut f = font(name);
+        f["parts"]["roman"]["font"] = json!(family);
+        f
+    };
+    let start = steps(&s);
+    let refused = s.execute("type.compositeFonts.set", &json!({"fonts": [with_part("CF Part Holder", OWN)]})).unwrap_err();
+    assert!(refused.to_string().contains("a composite font"), "{refused}");
+    assert_eq!(names(&s), [OWN]);
+    assert_eq!(steps(&s), start);
+    let holder = with_part("CF Part Holder", OTHER);
+    let file = json!({"compositeFonts": [holder]}).to_string();
+    s.execute("type.compositeFonts.import", &json!({"data": file, "apply": false})).unwrap();
+    s.execute("type.compositeFonts.export", &json!({"fonts": [holder]})).unwrap();
+    s.execute("type.compositeFonts.set", &json!({"fonts": [font(OWN), holder]})).unwrap();
+    assert_eq!(names(&s), [OWN, "CF Part Holder"]);
+}
+
 /// A removed composite font comes back with a part in a font that the document has made a composite
-/// font since the copy: the part takes another name, and type pasted in that font draws in the
+/// font since the copy:the part takes another name, and type pasted in that font draws in the
 /// document's composite font.
 #[test]
 fn a_part_of_a_font_brought_back_does_not_rename_pasted_type() {

@@ -541,7 +541,7 @@ fn parse_set(v: &Value, font: &str, kanji: &CompositePart, c: &str) -> Result<Cu
 
 /// Error unless `fonts` can stand together in a document that has the composite fonts `have`: names
 /// unique in any case, none naming an installed font unless a font of `have` has that name (in any
-/// case), no part set in a composite font, and at most [`COMPOSITE_FONTS_MAX`].
+/// case), no part set in a font of `fonts` or `have`, and at most [`COMPOSITE_FONTS_MAX`].
 pub(crate) fn check_set(fonts: &[CompositeFont], have: &[CompositeFont], c: &str) -> Result<()> {
     if fonts.len() > COMPOSITE_FONTS_MAX {
         return Err(bad(c, format!("a document keeps at most {COMPOSITE_FONTS_MAX} composite fonts")));
@@ -559,7 +559,7 @@ pub(crate) fn check_set(fonts: &[CompositeFont], have: &[CompositeFont], c: &str
     for f in fonts {
         let classes = CharClass::ALL.into_iter().map(|class| (class.key(), &f.parts.get(class).font));
         for (part, font) in classes.chain(f.custom.iter().map(|s| (s.name.as_str(), &s.part.font))) {
-            if names.contains(&font.to_lowercase()) || db.composite_font(font).is_some() {
+            if names.contains(&font.to_lowercase()) || CompositeFont::named(have, font).is_some() {
                 return Err(bad(c, format!("`{}`: {} is set in `{font}`, a composite font", f.name, part)));
             }
         }
