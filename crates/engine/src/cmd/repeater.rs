@@ -14,13 +14,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, PathData};
+use craft_geom::{Affine, PathData, Rect, Vec2};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::repeater::{
-    BACKDROP_SIDE, BackdropMode, BackdropSample, BoundaryDistortion, MIN_FIXED_SEGMENT_GAP, RepeaterBackdrop, RepeaterGeometry, RepeaterGrid,
-    RepeaterPath, RepeaterRadial, RepeaterScatter,
+    BACKDROP_SIDE, BackdropMode, BackdropSample, BoundaryDistortion, HexGrid, HexLayout, MIN_FIXED_SEGMENT_GAP, RepeaterBackdrop, RepeaterGeometry,
+    RepeaterGrid, RepeaterPath, RepeaterRadial, RepeaterScatter,
 };
 use vectorcraft_doc::repeater_recursion::RepeaterRecursion;
 use vectorcraft_doc::repeater_shapes::RepeaterShapes;
@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater",
             ["Object", "Repeat"],
             None,
-            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg clockwise (clamped to -360..360; 45)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
+            "{ids?: two or more outermost objects (default: the selection), boundary?: id (the path or compound path the copies fill; default: the outermost path or compound path with the largest geometric bounds area, guides excluded, backmost in a tie), data?: {format, geometry} (start from copied geometry even with repeaterLastSettings off; without data use the preference, or defaults in saved steps and calls from a running filter plug-in; listed defaults assume no starting settings; a hex grid in them is fitted to the shapes; call options apply over any start), geometry?: grid|alongPath|offsetPath|zigZag|waves|concentric|spiral|offsetSpiral|polygonalSpiral|swirlingLines|sunflower|random|dispersed|halton|hammersley|scattered|shapes|template|recursion (grid), pathOptions?: {mode?: distance|nodes|nodesAndSegments, shape?: default|line|ellipse|rectangle, shift?, spacing?, gap?, amplitude?: pt, scaling?: %, frequency?: cycles, rotateByPath?, scaledPath?, proportionalScaling?, fixedSegmentGap?: bool (ZigZag and Waves with fixedSegments 0 then need a gap of at least 0.001 pt; Concentric, Spiral, Offset Spiral and Polygonal Spiral read radialOptions.gap), fixedCount?, fixedStripes?, fixedSegments?: integer (0 means automatic)}, radialOptions?: object (radii, gap, ring or spiral settings), scatterOptions?: {count?, seed?, baseX?, baseY?: integers (count is a target: a crowded boundary or the work limit can leave fewer copies), minimumSeparation?: pt}, randomize?: bool, shapeOptions?: {guide?: circle|rectangle|boundary (a boundary with several contours makes at most one ring), radius?, ringSpacing?: pt, rings?: integer}, recursionOptions?: {minSize?, maxSize?: pt, tolerance?: 0..1, sampleColors?: bool}, templateId?: id of a group whose named areas match source objects, sourceSelection?: together|cycle|random|backdrop (together), sourceSeed?: nonnegative 32-bit integer, extentW?, extentH?: pt (the cell; default: the shapes' size, scaled up with its proportions kept until the larger side is at least 1 pt, then a side under 0.01 pt raised to 0.01 pt; a side with no length gets 1 pt), spaceX?, spaceY?: pt (the gap between cells; default: a quarter of the default cell, even when extentW or extentH is given; extentW + spaceX and extentH + spaceY must each be above 0), shiftX?, shiftY?: % (every other row moves across, every other column down, by this much of a step; -1000..1000 inclusive; 0), hexGrid?: none|auto|hexByRow|hexByColumn (none; the others fit the cell to the shapes, with symbol instances measured by their artwork, keeping their proportions inside extentW and extentH, and set the spaces and shifts for an even gap around each hexagon; auto is by row for a cell at least as tall as it is wide, otherwise by column; an error with a different spaceX, spaceY, shiftX or shiftY, or with fixedTileCount), hexGap?: pt between the tiles of a hex grid (above minus the cell's width by row or height by column; 0; needs hexGrid), content?: % of the cell a copy fills (0..1000; 100), angle?: deg clockwise (0), copyRotation?: deg clockwise (turns every copy about its own center; -360..360 inclusive; 0), fixedTileCount?: bool (a whole number of cells across and down the boundary), verticalFirst?: bool (draw column by column), flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?: bool (flip every other row or column), clipped?: bool (true: clip the copies to the boundary; false: draw whole copies whose centers are inside it), distorted?: bool (false, apply the boundary's shape effects to the repeated content), scaling?, colorizer?: none|backdropContent (default none), scaleMin?, scaleMax?: % (clamped to 0..1000; 20, 100), rotateByTone?: bool (false), toneRotation?: deg clockwise (clamped to -360..360; 45)} make a Repeater that arranges copies of the shapes in the boundary. If the default Grid without a hex grid reaches the 100,000-copy limit or runs out of layout work, VectorCraft tries a minimum of 1 pt per cell side with gaps of a quarter of that side → {id}",
             has_selection,
             make
         ),
@@ -71,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Options",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, shapeOptions?, recursionOptions?, templateId? (null clears the template), sourceSelection?, sourceSeed?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, content?, angle?: deg clockwise, copyRotation?: deg clockwise, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, distorted?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation?: deg clockwise (as object.repeater.make)} set the Repeater options as one undo step; layout option objects accept partial updates; no undo step when nothing changes → {changed: count}",
+            "{ids?: Repeaters (default: the selected ones), geometry?, pathOptions?, radialOptions?, scatterOptions?, randomize?: bool, shapeOptions?, recursionOptions?, templateId? (null clears the template), sourceSelection?, sourceSeed?, extentW?, extentH?, spaceX?, spaceY?, shiftX?, shiftY?, hexGrid?, hexGap?: pt (needs a hex grid that is on or turned on here; without hexGrid, a different space or shift, or fixedTileCount, turns the hex grid off), content?, angle?: deg clockwise, copyRotation?: deg clockwise, fixedTileCount?, verticalFirst?, flipRowsHorizontal?, flipRowsVertical?, flipColumnsHorizontal?, flipColumnsVertical?, clipped?, distorted?, scaling?, colorizer?, scaleMin?, scaleMax?, rotateByTone?, toneRotation?: deg clockwise (as object.repeater.make)} set the Repeater options as one undo step; layout option objects accept partial updates; no undo step when nothing changes → {changed: count}",
             has_doc,
             options
         ),
@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Repeater Info",
             [],
             None,
-            "{ids?: Repeaters (default: the selected ones)} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, shapeOptions, recursionOptions, templateAreas, sourceSelection, sourceSeed, extentW, extentH, spaceX, spaceY, shiftX, shiftY, content, angle, copyRotation, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, distorted, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]}",
+            "{ids?: Repeaters (default: the selected ones)} → {repeaters: [{id, boundary: id, shapes: count, copies: count, geometry, pathOptions, radialOptions, scatterOptions, shapeOptions, recursionOptions, templateAreas, sourceSelection, sourceSeed, extentW, extentH, spaceX, spaceY, shiftX, shiftY, hexGrid, hexGap (only with a hex grid), content, angle, copyRotation, fixedTileCount, verticalFirst, flipRowsHorizontal, flipRowsVertical, flipColumnsHorizontal, flipColumnsVertical, clipped, distorted, scaling, colorizer, scaleMin, scaleMax, rotateByTone, toneRotation}]}",
             has_doc,
             info
         ),
@@ -100,7 +100,7 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// Whether `n` can be a Repeater's boundary: a path that is not a guide, or a compound path.
-fn boundary_kind(n: &Node) -> bool {
+pub(super) fn boundary_kind(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
 }
 
@@ -941,9 +941,93 @@ fn apply_backdrop_numbers(p: &Value, backdrop: &mut RepeaterBackdrop, cmd: &str)
     Ok(())
 }
 
-/// Set the options `p` gives on `g`. An option of the wrong type, or values the layout does not
-/// take, is an error, and `g` is then left as it was.
-fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
+/// Why a hex grid is refused when the cell that fits the shapes has a side that is 0 or not finite.
+const HEX_CELL_SIZE: &str = "the cell that fits the shapes is too large or too small for a hex grid";
+
+/// The bounds of `spec`'s shapes that a layout with the options `grid` fits into its cell, and that a hex grid fits its
+/// cell to. Shapes without any, or that take too much work to measure, are an error.
+fn hex_source(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str) -> Result<Rect> {
+    spec.repeater_source_bounds(grid, doc).ok_or_else(|| bad(cmd, "the shapes have no size to fit a hex grid to, or are too complex to measure"))
+}
+
+/// Fits a hex grid to the source artwork inside its current cell and updates the spacing. A grid without a hex grid
+/// stays as it is.
+fn fit_hex_cell(spec: &RepeatSpec, geometry: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
+    if geometry.hex.is_some() {
+        let source = hex_source(spec, geometry, doc, cmd)?;
+        let scale = geometry.cell_scale(source);
+        if !geometry.fit_cell(source, true, true, scale) {
+            return Err(bad(cmd, HEX_CELL_SIZE));
+        }
+        geometry.follow_hex();
+    }
+    Ok(())
+}
+
+/// The hex grid `p` asks for in `hexGrid`: `Some(None)` turns it off, and None when `p` leaves it out.
+fn hex_choice(p: &Value, cmd: &str) -> Result<Option<Option<HexLayout>>> {
+    match given(p, "hexGrid") {
+        None => Ok(None),
+        Some(v) if v == "none" => Ok(Some(None)),
+        Some(v) => serde_json::from_value(v.clone())
+            .map(|layout| Some(Some(layout)))
+            .map_err(|_| bad(cmd, "hexGrid must be none, auto, hexByRow or hexByColumn")),
+    }
+}
+
+/// Set the hex grid of `n`, which holds the other options `p` gives on `old`, a layout of `spec`.
+/// Turning it on, or changing its gap, the cell or the frame the art is measured in, fits the cell to
+/// the art and works out Space and Shift. A different Space or Shift, or Fixed Tile Count, turns it off.
+fn apply_hex(p: &Value, old: &RepeaterGrid, n: &mut RepeaterGrid, spec: &RepeatSpec, doc: &Document, cmd: &str) -> Result<()> {
+    let chosen = hex_choice(p, cmd)?;
+    let gap = given(p, "hexGap").map(|_| number_or(p, "hexGap", 0.0, cmd)).transpose()?;
+    let (space, shift) = (Vec2::new(n.space_x, n.space_y), Vec2::new(n.shift_x, n.shift_y));
+    let layout = match chosen {
+        Some(layout) => layout,
+        None => old.hex.filter(|_| old.has_spacing(space, shift) && !n.fixed_tile_count).map(|hex| hex.layout),
+    };
+    let Some(layout) = layout else {
+        if gap.is_some() {
+            return Err(bad(
+                cmd,
+                "hexGap needs a hex grid: set hexGrid to auto, hexByRow or hexByColumn, and leave out spaces, shifts and fixedTileCount",
+            ));
+        }
+        n.turn_hex_off();
+        return Ok(());
+    };
+    let sets = |key: &str| given(p, key).is_some();
+    if sets("fixedTileCount") && n.fixed_tile_count {
+        return Err(bad(cmd, "fixedTileCount cannot be on with hexGrid"));
+    }
+    // The options of a geometry can turn the frame the art is measured in.
+    let fits = ["extentW", "extentH", "angle", "geometry"];
+    if chosen.is_none() && gap.is_none() && n.source_frame() == old.source_frame() && !fits.into_iter().any(sets) {
+        return Ok(());
+    }
+    let gap = gap.unwrap_or_else(|| old.hex.map_or(0.0, |hex| hex.gap));
+    n.hex = Some(HexGrid { layout, gap });
+    // The copies keep the size they have in the old cell, measured as the old layout measures the shapes.
+    let scale = old.cell_scale(hex_source(spec, old, doc, cmd)?);
+    if !n.fit_cell(hex_source(spec, n, doc, cmd)?, sets("extentW"), sets("extentH"), scale) {
+        return Err(bad(cmd, HEX_CELL_SIZE));
+    }
+    if n.hex_side().is_some_and(|side| gap <= -side) {
+        return Err(bad(cmd, "hexGap must be above minus the cell's width by row, or minus its height by column"));
+    }
+    n.follow_hex();
+    let asked = |key: &str, asked: f64, hex: f64| if sets(key) { asked } else { hex };
+    let space = Vec2::new(asked("spaceX", space.x, n.space_x), asked("spaceY", space.y, n.space_y));
+    let shift = Vec2::new(asked("shiftX", shift.x, n.shift_x), asked("shiftY", shift.y, n.shift_y));
+    if chosen.is_some() && !n.has_spacing(space, shift) {
+        return Err(bad(cmd, "hexGrid sets spaceX, spaceY, shiftX and shiftY: leave them out, or set hexGrid to none"));
+    }
+    Ok(())
+}
+
+/// Set the options `p` gives on `g`, the grid of `spec`. An option of the wrong type, or values the
+/// layout does not take, is an error, and `g` is then left as it was.
+fn apply(p: &Value, g: &mut RepeaterGrid, spec: &RepeatSpec, doc: &Document, cmd: &str) -> Result<()> {
     check_numbers(p, &NUMBERS, cmd)?;
     check_switches(p, &SWITCHES, cmd)?;
     let mut n = g.clone();
@@ -989,6 +1073,7 @@ fn apply(p: &Value, g: &mut RepeaterGrid, doc: &Document, cmd: &str) -> Result<(
     if !(n.extent_w > 0.0 && n.extent_h > 0.0) {
         return Err(bad(cmd, "extentW and extentH must be above 0"));
     }
+    apply_hex(p, g, &mut n, spec, doc, cmd)?;
     if n.extent_w + n.space_x <= 0.0 || n.extent_h + n.space_y <= 0.0 {
         return Err(bad(cmd, "spaceX and spaceY must be above minus the cell's width and height"));
     }
@@ -1082,12 +1167,17 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
         }
     }
     let supplied = preferred.then(|| grid.clone());
-    apply(p, &mut grid, doc, C)?;
+    let mut proposed = RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid.clone())), source };
+    // The starting settings can hold a hex grid that was fitted to other shapes.
+    if hex_choice(p, C)? != Some(None) {
+        fit_hex_cell(&proposed, &mut grid, doc, C)?;
+    }
+    apply(p, &mut grid, &proposed, doc, C)?;
     grid.boundary_distortion = boundary_distortion(boundary_node);
     if grid.needs_backdrop() {
         grid.backdrop.sample = sample_backdrop(doc, boundary_node).map(Arc::new);
     }
-    let mut proposed = RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid.clone())), source };
+    proposed.kind = RepeatKind::Repeater(Box::new(grid.clone()));
     validate_template_sources(&proposed, doc, C)?;
     if proposed.repeater_frame().is_none() {
         return Err(bad(C, "the boundary must enclose a filled area in a finite grid frame"));
@@ -1097,6 +1187,7 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
     let default_spacing = from_defaults && ["extentW", "extentH", "spaceX", "spaceY"].iter().all(|&key| given(p, key).is_none());
     if grid.geometry == RepeaterGeometry::Grid
         && default_spacing
+        && grid.hex.is_none()
         && (grid.extent_w < 1.0 || grid.extent_h < 1.0)
         && copies.is_none_or(|count| count >= copy_limit)
     {
@@ -1251,19 +1342,18 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
     let mut changes = vec![];
     for r in &reps {
         let Some(old) = grid_of(s, *r) else { continue };
+        let Some(NodeKind::Repeat(spec)) = doc.node(*r).map(|n| &n.kind) else { continue };
         let mut g = old.clone();
-        apply(p, &mut g, doc, C)?;
-        if let Some(NodeKind::Repeat(spec)) = doc.node(*r).map(|n| &n.kind) {
-            if g.needs_backdrop() && g.backdrop.sample.is_none() {
-                g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
-            }
-            if g.boundary_distortion.is_none() {
-                g.boundary_distortion = spec.boundary().and_then(|n| boundary_distortion(n));
-            }
-            let mut proposed = spec.clone();
-            proposed.kind = RepeatKind::Repeater(Box::new(g.clone()));
-            validate_template_sources(&proposed, doc, C)?;
+        apply(p, &mut g, spec, doc, C)?;
+        if g.needs_backdrop() && g.backdrop.sample.is_none() {
+            g.backdrop.sample = spec.boundary().and_then(|n| sample_backdrop(doc, n)).map(Arc::new);
         }
+        if g.boundary_distortion.is_none() {
+            g.boundary_distortion = spec.boundary().and_then(|n| boundary_distortion(n));
+        }
+        let mut proposed = spec.clone();
+        proposed.kind = RepeatKind::Repeater(Box::new(g.clone()));
+        validate_template_sources(&proposed, doc, C)?;
         if g != old {
             if let Some(NodeKind::Repeat(spec)) = staged.node_mut(*r).map(|n| &mut n.kind) {
                 spec.kind = RepeatKind::Repeater(Box::new(g.clone()));
@@ -1294,7 +1384,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The options of `g` as `object.repeater.options` takes them.
 pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
-    json!({
+    let mut options = json!({
         "geometry": g.geometry,
         "pathOptions": g.path_options,
         "radialOptions": g.radial_options,
@@ -1327,7 +1417,13 @@ pub(crate) fn grid_json(g: &RepeaterGrid) -> Value {
         "rotateByTone": g.backdrop.rotate_by_tone,
         "toneRotation": g.backdrop.tone_rotation,
         "colorizer": g.backdrop.colorizer,
-    })
+        "hexGrid": "none",
+    });
+    if let Some(hex) = g.hex {
+        options["hexGrid"] = json!(hex.layout);
+        options["hexGap"] = json!(hex.gap);
+    }
+    options
 }
 
 fn info(s: &mut Session, params: &Value) -> Result<Value> {

@@ -43,7 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Convert To Area Type",
             ["Type"],
             None,
-            "{ids?|id?} point type → area type framed by its current layout bounds → {ids}",
+            "{ids?|id?} point type → area type in a frame around its lines, which stay where they are: the frame's top is as far above the first line as the default first baseline puts it, so letters can reach out of the frame, and the text gets the default text.areaOptions but its fit, wordGap and lineGap → {ids}",
             |s| has_selected_text_kind(s, |kind| matches!(kind, TextKind::Point), "select point type"),
             to_area
         ),
@@ -786,8 +786,16 @@ fn to_area(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Point type `t` turned into area type in a frame around its lines, with a little slack where its
-/// alignment leaves room, so the text stays where it is and does not rewrap.
+/// alignment leaves room, so the text stays where it is and does not rewrap. The frame's top is
+/// where area type measures the first line from, so letters taller than that reach out of it. The
+/// Area Type Options are the defaults but for how the frame and its text fit each other and Dynamic
+/// Text's gaps.
 pub(super) fn point_to_area(t: &mut TextObject) {
+    // Options point type kept from a frame it had before (columns, inset, alignment, first
+    // baseline) do not carry over to the new frame, where they would move the lines or leave some
+    // out. Auto Size and Shrink Text to Fit move no line that fits, and stay.
+    let vectorcraft_doc::AreaOptions { fit, word_gap, line_gap, .. } = t.area;
+    t.area = vectorcraft_doc::AreaOptions { fit, word_gap, line_gap, ..Default::default() };
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
     // The frame is worked out in line space, where the lines are; vertical type turns it
     // into text space with the lines.
@@ -804,11 +812,24 @@ pub(super) fn point_to_area(t: &mut TextObject) {
     let trailing = lay.lines.iter().map(|l| l.trailing).filter(|t| t.is_finite()).fold(0.0, f64::max);
     let size = t.first_style().size;
     // A little slack on the right so the text doesn't rewrap.
-    let top = lay.lines.first().map(|l| l.baseline - l.ascent).unwrap_or(b.y0).min(b.y0);
     let slack = size * 0.5 + trailing;
     let (sl, sr) = slack_sides(t.para_at(0).justify, lay.lines.first().is_some_and(|l| l.rtl), slack);
-    let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0 - sl, top, b.x1 + sr, b.y1.max(top + 1.0)));
-    t.kind = TextKind::Area { frame: shapes::rectangle(frame) };
+    let framed = |top: f64| {
+        let frame = lay.line_xf.transform_rect_bbox(Rect::new(b.x0 - sl, top, b.x1 + sr, b.y1.max(top + 1.0)));
+        TextKind::Area { frame: shapes::rectangle(frame) }
+    };
+    let first = lay.lines.first();
+    let top = first.map_or(b.y0, |l| l.baseline - l.first_baseline);
+    t.kind = framed(top);
+    // Area type moves its first line on to make room for its ruby, which point type does not: the
+    // frame's top moves back by as much.
+    if let Some(first) = first.filter(|_| !t.ruby.is_empty()) {
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &TextObject { wrap: vec![], ..t.clone() });
+        let moved = laid.lines.first().map(|l| (lay.line_xf.inverse() * laid.line_xf * craft_geom::Point::new(l.x0, l.baseline)).y - first.baseline);
+        if let Some(moved) = moved.filter(|m| m.is_finite()) {
+            t.kind = framed(top - moved);
+        }
+    }
     refresh_bounds(t);
 }
 
