@@ -106,9 +106,10 @@ pub(super) enum Backdrop {
 
 /// The backdrop of the lettering of `raster` when that is light at `threshold`: dark when most of the
 /// image, most of its border and nine tenths of the border's opaque pixels are dark (heavy dark
-/// letters cropped to their edges leave more of the border light), and clear when its border is
-/// mostly transparent and no opaque pixel is dark. `None` for any other image: one with no light
-/// pixel has no light lettering, and at threshold 0 no pixel is ink.
+/// letters cropped to their edges leave more of the border light), and clear when no opaque pixel is
+/// dark and at least a tenth of the image is transparent (the rounded corners of a light card are
+/// less). `None` for any other image: one with no light pixel has no light lettering, and at
+/// threshold 0 no pixel is ink.
 pub(super) fn light_ink(raster: &tr::Raster, threshold: u8) -> Result<Option<Backdrop>> {
     const DARK: usize = 0;
     const LIGHT: usize = 1;
@@ -140,7 +141,7 @@ pub(super) fn light_ink(raster: &tr::Raster, threshold: u8) -> Result<Option<Bac
         None
     } else if mostly(&all, DARK) && mostly(&border, DARK) && border[DARK] >= 9 * border[LIGHT] {
         Some(Backdrop::Dark)
-    } else if all[DARK] == 0 && mostly(&border, CLEAR) {
+    } else if all[DARK] == 0 && 10 * all[CLEAR] >= all.iter().sum::<u64>() {
         Some(Backdrop::Clear)
     } else {
         None

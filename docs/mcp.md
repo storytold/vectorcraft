@@ -20072,8 +20072,8 @@ applied) in black and white with Image Trace's own steps: pixels darker than `th
 255, default 128) are ink, specks under 2 pixels are dropped, and the outlines are fitted as curves.
 
 Light lettering is read too. The opaque pixels that are not darker than `threshold` are the ink instead when most of the
-image's pixels, most of its border pixels and nine tenths of the opaque ones among them are darker, or when most of its
-border is transparent and no opaque pixel is darker. The dark pixels stay the ink in these cases:
+image's pixels, most of its border pixels and nine tenths of the opaque ones among them are darker, or when at
+least a tenth of the image is transparent and no opaque pixel is darker. The dark pixels stay the ink in these cases:
 
 - In a dark image, more than half of the light ink lies in parts with three or more holes that are at least half inked,
   as a page of dark text is.

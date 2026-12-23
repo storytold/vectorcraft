@@ -3063,8 +3063,9 @@ fn lettering_is_light_on_a_mostly_dark_or_a_clear_background() {
         (LIGHT, DARK, 1, 128, None),
         (CLEAR, LIGHT, 6, 128, Some(Backdrop::Clear)),
         (CLEAR, DARK, 6, 128, None),
-        // No pixel is light, or none is ink.
+        // No pixel is light, none is anything else, or none is ink.
         (DARK, DARK, 6, 128, None),
+        (LIGHT, LIGHT, 6, 128, None),
         (DARK, LIGHT, 6, 240, None),
         (DARK, LIGHT, 6, 0, None),
         (CLEAR, LIGHT, 6, 0, None),
@@ -3087,9 +3088,16 @@ fn lettering_is_light_on_a_mostly_dark_or_a_clear_background() {
         _ => CLEAR,
     });
     assert_eq!(light_ink(&badge, 128).unwrap(), Some(Backdrop::Dark));
-    // A heavy dark E cropped to its edges: its two gaps leave a sixth of the border light.
-    let e = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| if x >= 6 && ((3..9).contains(&y) || (11..17).contains(&y)) { LIGHT } else { DARK });
-    assert_eq!(light_ink(&e, 128).unwrap(), None);
+    // A heavy dark E cropped to its edges: its two gaps leave a sixth of the border light. A light
+    // one on a clear background covers most of the border.
+    let e = |ink: [u8; 4], gap: [u8; 4]| {
+        vectorcraft_trace::Raster::from_fn(20, 20, |x, y| if x >= 6 && ((3..9).contains(&y) || (11..17).contains(&y)) { gap } else { ink })
+    };
+    assert_eq!(light_ink(&e(DARK, LIGHT), 128).unwrap(), None);
+    assert_eq!(light_ink(&e(LIGHT, CLEAR), 128).unwrap(), Some(Backdrop::Clear));
+    // A light card whose corners are clear is no lettering.
+    let card = vectorcraft_trace::Raster::from_fn(20, 20, |x, y| if (3..17).contains(&x) || (3..17).contains(&y) { LIGHT } else { CLEAR });
+    assert_eq!(light_ink(&card, 128).unwrap(), None);
     let empty = vectorcraft_trace::Raster::from_fn(0, 0, |_, _| DARK);
     assert_eq!(light_ink(&empty, 128).unwrap(), None);
 }
