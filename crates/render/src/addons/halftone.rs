@@ -22,6 +22,7 @@ use vectorcraft_effects::addons::halftone::{
 
 use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback};
 use crate::live::Found;
+use crate::pattern::{nesting_grays, note_nesting_gray, serves_depth, tile_depth};
 use crate::{RenderOptions, Renderer, region_pixels};
 
 /// How many halftone arts are kept, the most recently used first.
@@ -31,7 +32,9 @@ const KEPT: usize = 8;
 /// 3D effects were sampled at Low quality ([`RenderOptions::three_d_draft`]), and the art (`None`:
 /// the object draws as it is), with the trimming key, whether sampling reported a stroke lobe fallback
 /// or left white strokes in the dots, and the local and mounted brush libraries.
-type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, Option<Value>, Option<PlacedBrushIdentity>);
+/// Art sampled around the gray of a pattern nested too deep also has the number of pattern tiles it
+/// was sampled inside ([`crate::pattern::serves_depth`]).
+type Kept = (Node, Found, bool, Option<Node>, u64, bool, bool, Option<Value>, Option<PlacedBrushIdentity>, Option<u32>);
 
 static CACHE: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
 
@@ -230,18 +233,26 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     let trim = trim_key();
     let brushes = doc.unknown.get(vectorcraft_brush::DOC_KEY);
     let mounted = doc.mounted_brush_identity();
-    let same = |(node, was, drafted, _, key, _, _, stored, mounts): &Kept| {
-        was.0 == found.0 && *drafted == draft && *key == trim && node == n && stored.as_ref() == brushes && *mounts == mounted
+    let depth = tile_depth();
+    let same = |(node, was, drafted, _, key, _, _, stored, mounts, nested_at): &Kept| {
+        was.0 == found.0
+            && *drafted == draft
+            && *key == trim
+            && serves_depth(*nested_at, depth)
+            && node == n
+            && stored.as_ref() == brushes
+            && *mounts == mounted
     };
     if let Some(at) = cache.iter().position(same) {
         let kept = cache.remove(at);
-        let (_, _, _, art, _, fallback, uncut, ..) = &kept;
+        let (_, _, _, art, _, fallback, uncut, _, _, nested_at) = &kept;
         if *fallback {
             note_lobe_fallback();
         }
         if *uncut {
             add_uncut_strokes(1);
         }
+        note_nesting_gray(nested_at.is_some());
         let art = art.clone();
         cache.insert(0, kept);
         return art;
@@ -250,6 +261,7 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     drop(cache);
     let stills = crate::pattern::stills_in_draft();
     let uncut_before = uncut_strokes();
+    let grays = nesting_grays();
     let (art, fallback) = with_lobe_fallback(|| make(doc, n, &ht, draft));
     let uncut = uncut_strokes() != uncut_before;
     // Dots sampled around a pattern tile kept at stored quality, or grey, are not what later
@@ -257,8 +269,9 @@ pub(crate) fn drafted_art(doc: &Document, n: &Node, draft: bool) -> Option<Node>
     if crate::pattern::stills_in_draft() != stills {
         return art;
     }
+    let nested_at = (nesting_grays() != grays).then_some(depth);
     let mut cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes.cloned(), mounted));
+    cache.insert(0, (n.clone(), found, draft, art.clone(), trim, fallback, uncut, brushes.cloned(), mounted, nested_at));
     cache.truncate(KEPT);
     art
 }
