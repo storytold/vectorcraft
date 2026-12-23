@@ -15,6 +15,7 @@ use craft_geom::{Affine, BezPath, FillRule, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
 mod backdrop;
+mod hex_layout;
 mod path_layout;
 mod radial_layout;
 mod scatter_layout;
@@ -24,6 +25,7 @@ use crate::repeater_recursion::{RepeaterRecursion, checked_recursion_tiles};
 use crate::repeater_shapes::RepeaterShapes;
 use crate::repeater_template::{NamedTile, RepeaterTemplate};
 pub use backdrop::{BACKDROP_SIDE, BackdropMode, BackdropSample, RepeaterBackdrop};
+pub use hex_layout::{HexGrid, HexLayout};
 pub use path_layout::{GuideShape, MIN_FIXED_SEGMENT_GAP, PathMode, RepeaterPath};
 pub use radial_layout::{RepeaterRadial, SpiralShape, SpiralSide};
 pub use scatter_layout::RepeaterScatter;
@@ -152,6 +154,13 @@ pub struct RepeaterGrid {
     /// How far every other column moves down, in percent of the step from one row to the next.
     #[serde(default)]
     pub shift_y: f64,
+    /// The hex grid that sets the spaces and shifts ([`Self::follow_hex`]). None leaves them as given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hex: Option<HexGrid>,
+    /// The cell keeps fitting the art of symbol instances after the hex grid was turned off
+    /// ([`Self::turn_hex_off`]), so the copies keep their size.
+    #[serde(default, skip_serializing_if = "crate::skip::is_default")]
+    pub symbol_art: bool,
     /// How much of a cell a copy fills, in percent (0 to 1000).
     #[serde(default = "hundred")]
     pub content: f64,
@@ -218,6 +227,8 @@ impl RepeaterGrid {
             space_y: h / 4.0,
             shift_x: 0.0,
             shift_y: 0.0,
+            hex: None,
+            symbol_art: false,
             content: 100.0,
             angle: 0.0,
             copy_rotation: 0.0,
@@ -231,8 +242,8 @@ impl RepeaterGrid {
     }
 
     /// Whether every option is a value the layout takes: finite numbers, cells wider and taller
-    /// than nothing, steps longer than nothing, shifts from -1000 to 1000 percent, a content
-    /// percentage from 0 to 1000 and a copy rotation from -360 to 360 degrees.
+    /// than nothing, steps longer than nothing, shifts from -1000 to 1000 percent, a finite hex
+    /// grid gap, a content percentage from 0 to 1000 and a copy rotation from -360 to 360 degrees.
     pub fn valid(&self) -> bool {
         let finite = [self.extent_w, self.extent_h, self.space_x, self.space_y, self.shift_x, self.shift_y, self.content, self.angle];
         finite.iter().all(|v| v.is_finite())
@@ -242,6 +253,7 @@ impl RepeaterGrid {
             && self.extent_h + self.space_y > 0.0
             && self.step().x.is_finite()
             && self.step().y.is_finite()
+            && self.hex.is_none_or(|hex| hex.gap.is_finite())
             && (-MAX_REPEATER_SHIFT..=MAX_REPEATER_SHIFT).contains(&self.shift_x)
             && (-MAX_REPEATER_SHIFT..=MAX_REPEATER_SHIFT).contains(&self.shift_y)
             && (0.0..=1000.0).contains(&self.content)
@@ -361,6 +373,7 @@ impl RepeaterGrid {
         self.space_x *= sx;
         self.extent_h *= sy;
         self.space_y *= sy;
+        self.transform_hex(across, down);
         let angle = across.y.atan2(across.x).to_degrees();
         let reflected = a.determinant() < 0.0;
         let relative = self.guide_art_angle - self.angle;
@@ -973,8 +986,7 @@ fn inside(path: &BezPath, rule: FillRule, p: Point) -> bool {
 
 /// Whether the cell fit can be represented by a finite transform.
 pub fn fit_scale(grid: &RepeaterGrid, source: Rect) -> Option<f64> {
-    let fit = |extent: f64, length: f64| if length > 0.0 { extent / length } else { f64::INFINITY };
-    let s = grid.content / 100.0 * fit(grid.extent_w, source.width()).min(fit(grid.extent_h, source.height()));
+    let s = grid.content / 100.0 * grid.cell_scale(source);
     (s.is_finite()
         && source.center().x.is_finite()
         && source.center().y.is_finite()
