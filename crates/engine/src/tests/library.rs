@@ -541,18 +541,41 @@ fn a_renamed_pattern_item_comes_in_under_its_new_name() {
     assert_eq!(pattern_names(&s), ["Checks", "Spots"]);
 }
 
-/// A renamed pattern item without a thumbnail, as a library file can hold, is found when its
-/// pattern is added back.
+/// A renamed pattern item without a thumbnail, or with a comment in its thumbnail's PNG, as a
+/// library file can hold, is found when its pattern is added back.
 #[test]
-fn a_renamed_pattern_item_without_a_thumbnail_is_found_when_added_back() {
+fn a_renamed_pattern_item_with_no_thumbnail_or_a_commented_one_is_found_when_added_back() {
     let mut s = session();
     let id = renamed_dots(&mut s, "Spots");
-    let mut lib = s.libraries.get(&id).unwrap().clone();
-    lib.patterns[0].thumbnail.clear();
-    let id = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].clone();
+    let lib = s.libraries.get(&id).unwrap().clone();
+    // A comment after the signature and the header chunk: its length, type, text and checksum.
+    let mut commented = vectorcraft_format::base64_decode(&lib.patterns[0].thumbnail).unwrap();
+    commented.splice(33..33, *b"\0\0\0\x07tEXtTitle\0A\0\0\0\0");
+    for thumbnail in [String::new(), vectorcraft_format::base64_encode(&commented)] {
+        let mut lib = lib.clone();
+        lib.patterns[0].thumbnail = thumbnail.clone();
+        let id = run(&mut s, "library.import", json!({"data": serde_json::to_string(&lib).unwrap()}))["id"].as_str().unwrap().to_string();
+        assert_eq!(s.libraries.get(&id).unwrap().patterns[0].thumbnail, thumbnail, "the import keeps it");
+        run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+        run(&mut s, "library.use", json!({"library": id, "kind": "fillPattern", "item": "Spots"}));
+        let r = run(&mut s, "library.add", json!({"library": id, "kind": "fillPattern", "swatch": "Spots"}));
+        assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Spots"), Some(true)));
+    }
+}
+
+/// A renamed pattern item whose tile is painted with a pattern that came in under a numbered name,
+/// because the document has another one of its name, is found when its pattern is added back.
+#[test]
+fn a_renamed_pattern_item_is_found_when_the_pattern_in_its_tile_got_a_number() {
+    let mut s = session();
+    let lib = renamed_dots(&mut s, "Spots");
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
-    run(&mut s, "library.use", json!({"library": id, "kind": "fillPattern", "item": "Spots"}));
-    let r = run(&mut s, "library.add", json!({"library": id, "kind": "fillPattern", "swatch": "Spots"}));
+    let round = run(&mut s, "shape.ellipse", json!({"x": 0, "y": 0, "width": 8, "height": 8}))["id"].clone();
+    make_pattern(&mut s, &round, "Checks");
+    run(&mut s, "library.use", json!({"library": lib, "kind": "fillPattern", "item": "Spots"}));
+    assert_eq!(pattern_names(&s), ["Checks", "Checks 2", "Spots"]);
+    assert_eq!(tile_pattern(&s, "Spots"), "Checks 2");
+    let r = run(&mut s, "library.add", json!({"library": lib, "kind": "fillPattern", "swatch": "Spots"}));
     assert_eq!((r["name"].as_str(), r["existing"].as_bool()), (Some("Spots"), Some(true)));
 }
 

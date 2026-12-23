@@ -226,11 +226,12 @@ pub(crate) fn reuse_as(d: &Document, lib: &Document, name: &str, held: &str) -> 
 }
 
 /// Whether pattern `held` of `d` is pattern `name` of `lib` but for its name and the ids of its
-/// objects, and for the numbered name a color that isn't a spot color has in `d` (a spot swatch of
-/// another name is another ink): importing it uses that pattern, adds nothing and merges no color.
+/// objects, and for the numbered name that a resource its art uses, such as a color or another
+/// pattern, has in `d`: importing it uses that pattern, adds nothing, merges no color and draws no
+/// graph with another graph design. A spot swatch of another name is another ink.
 pub(crate) fn holds_pattern_as(d: &Document, lib: &Document, name: &str, held: &str) -> bool {
-    let same_color = |r: &serde_json::Value| r["kind"] == "swatch" && r["to"].as_str().and_then(|to| d.swatch(to)).is_some_and(|w| !w.spot);
-    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && i.renamed.iter().all(same_color))
+    let other_ink = |r: &serde_json::Value| r["kind"] == "swatch" && r["to"].as_str().and_then(|to| d.swatch(to)).is_none_or(|w| w.spot);
+    reuse_as(d, lib, name, held).is_some_and(|i| i.added == 0 && i.merged == 0 && i.kept_designs.is_empty() && !i.renamed.iter().any(other_ink))
 }
 
 /// Whether `n` is `name` or a numbered copy of it ("Dots 2").
