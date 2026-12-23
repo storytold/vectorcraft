@@ -255,6 +255,7 @@ fn scan_nested_strokes(n: &Node, is_inline: Option<bool>, stretched: bool, enque
 impl Reuse {
     const NONE: Self = Self { moves: false, turns: false, reflects: false, scales: false };
     const RIGID: Self = Self { moves: true, turns: true, reflects: true, scales: false };
+    const MOVES: Self = Self { moves: true, ..Self::NONE };
 
     /// What a def of symbol art `art` stands for, in `doc`. `find` finds the symbol of each
     /// instance in it by name.
@@ -287,6 +288,10 @@ impl Reuse {
             return;
         }
         let effects = |fx: &[vectorcraft_doc::Effect]| fx.iter().any(|e| e.visible);
+        if inline && brushed(n) {
+            // Its strokes scale with the placement, but the brush follows the placed path.
+            (self.turns, self.scales) = (false, false);
+        }
         for ap in node_appearances(n).filter(|_| !inline) {
             if effects(&ap.effects) || ap.items.iter().any(|i| effects(i.effects())) {
                 (self.turns, self.scales) = (false, false);
@@ -411,6 +416,23 @@ fn contour_art(n: &Node) -> bool {
             || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| contour(&r.style.fill) || contour(&r.style.stroke)));
     });
     used
+}
+
+/// Whether `n` itself paints a stroke with a brush.
+fn brushed(n: &Node) -> bool {
+    node_appearances(n).any(|ap| ap.painted_strokes().any(|s| s.width > 0.0 && s.brush.is_some()))
+}
+
+/// Whether symbol art `art`, which the instances around it place by `xf`, must be placed before it
+/// is written, as the canvas places all symbol art: a brush then follows the placed path at its
+/// own size, and a contour gradient's image keeps its falloff.
+fn placed_first(art: &Node, xf: Affine) -> bool {
+    let holds_brush = || {
+        let mut found = false;
+        vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| found = found || brushed(n));
+        found
+    };
+    (!Reuse::RIGID.allows(xf) && contour_art(art)) || (!Reuse::MOVES.allows(xf) && holds_brush())
 }
 
 /// The editable path marker for the first element that `allowed` lets carry it.
@@ -1792,13 +1814,12 @@ impl Writer<'_> {
                     self.stroke_instance_xf = stroke_xf;
                     self.stroke_space = if inline { StrokeSpace::Inline } else { StrokeSpace::Placed };
                     if moved.determinant().abs() > 1e-12 {
-                        if !Reuse::RIGID.allows(moved) && contour_art(&art) {
-                            // Work in placed coordinates, as on the canvas. Scaling an image
-                            // baked in the definition's coordinates would also scale its falloff.
-                            art.transform(moved, inline);
-                            self.xf *= moved.inverse();
-                            self.instance_xf = Affine::IDENTITY;
-                            self.stroke_instance_xf = stroke_xf * moved.inverse();
+                        // `stroke_xf` and `moved` are the same here: both start again in symbol defs
+                        // and in pattern tiles.
+                        if placed_first(&art, stroke_xf) {
+                            art.transform(stroke_xf, inline);
+                            self.xf = saved.0 * saved.2.inverse();
+                            (self.instance_xf, self.stroke_instance_xf) = (Affine::IDENTITY, Affine::IDENTITY);
                         } else {
                             pin_to_page(&mut art, moved.inverse(), Default::default());
                         }
