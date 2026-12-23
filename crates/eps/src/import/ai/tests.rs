@@ -8905,6 +8905,30 @@ fn a_strokes_arrowhead_symbols_are_its_arrowheads() {
     assert!(matches!(&style.end_arrow, Some(Arrowhead::Custom(h)) if h == head), "{:?}", style.end_arrow);
 }
 
+/// A level stroke with a width profile in an arrowhead symbol's art is part of the head, whatever
+/// its weight: the sample of the line is the plain one.
+#[test]
+fn a_tapered_stroke_in_an_arrowhead_symbol_is_part_of_the_head() {
+    // GUARDS: it was taken for a second sample of the line, or one not 1 pt wide, and no head was read.
+    use craft_geom::PathData;
+    use vectorcraft_doc::{Appearance, StrokeLayer, WidthProfile};
+    let line = |id: u64, end: Point, stroke: StrokeLayer| {
+        let path = kurbo::BezPath::from_vec(vec![kurbo::PathEl::MoveTo(Point::new(-9.0, end.y)), kurbo::PathEl::LineTo(end)]);
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        Arc::new(Node::path(vectorcraft_doc::NodeId(id), PathData::from_bezpath(&path), appearance))
+    };
+    for width in [1.0, 3.0] {
+        let sample = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let mut tapered = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+        tapered.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (1.0, 0.2, 0.2)] });
+        let art = Node::group(vectorcraft_doc::NodeId(3), vec![line(1, Point::new(4.0, 0.0), sample), line(2, Point::new(8.0, 2.0), tapered)]);
+        let head = arrowhead::head("Wedge", &art).unwrap_or_else(|| panic!("{width}: a head"));
+        // 17 long, as the tapered stroke is.
+        let b = head.path.bounds().expect("an outline");
+        assert!((b.width() - 17.0).abs() < 1e-3, "{width}: {b:?}");
+    }
+}
+
 #[test]
 fn a_strokes_start_arrowhead_points_back_and_keeps_its_side() {
     use vectorcraft_doc::Arrowhead;
@@ -9781,7 +9805,25 @@ fn a_variable_width_stroke_comes_in_as_its_drawn_outline() {
     assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
 }
 
-/// Only a Stroke Style filter's widths written as one centered array come in as the drawn look.
+/// A stroke whose widths are one centered array stays its drawn look in a brush's art, an outline
+/// the brush can bend, though the same path on the page comes in live.
+#[test]
+fn centered_widths_in_a_brushs_art_stay_the_drawn_outline() {
+    // GUARDS: a live stroke in an Art brush's art leaves the brush unable to bend it.
+    let line = "0 5 m\n40 5 L\n".replace('\n', "\n%_");
+    let tapered = format!("0 A\nu\n0 0 0 0 0 0 1 Xa\n{}f\nU\n%_{line}S\n1 (Tapered) XW\n", rect_path(0.0, 3.0, 40.0, 7.0));
+    let brush = format!("%AI8_BeginBrushPattern\n(Ribbon art)\n{tapered}%AI8_EndBrushPattern\n{}", plugin_object(ART_BRUSH, "Ribbon", RIBBON));
+    let r = read_ok(&format!("{}{brush}{}", width_profile_style(&[(0.0, 1.0), (1.0, 0.99)]), layer(&tapered)));
+    let a = art(&r.doc);
+    let [object] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(object.appearance.stroke().is_some_and(|s| s.profile.is_some()), "{object:#?}");
+    let lib = vectorcraft_brush::library(&r.doc);
+    let vectorcraft_brush::BrushKind::Art(ribbon) = brush_named(&lib, "Ribbon") else { panic!("art") };
+    assert!(brush::art_bends(&ribbon.art), "{:#?}", ribbon.art);
+}
+
+/// Only a Stroke Style filter's widths written as one centered array are held to the drawn look, and
+/// come in as it where it draws something else.
 /// A Stroke Offset stroke and widths written for each side, as VectorCraft saves them, stay live.
 #[test]
 fn only_centered_widths_on_a_plain_stroke_come_in_as_the_drawn_outline() {

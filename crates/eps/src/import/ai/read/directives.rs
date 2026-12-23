@@ -916,6 +916,7 @@ impl<'a> Reader<'a> {
         sub.names = obj::Names::new(self.names.encoding);
         // In a space of its own (y down), with no head to take.
         sub.pattern = Some(PatternHead { taken: true, ..PatternHead::default() });
+        sub.in_brush_art = true;
         sub.subreader_depth = self.subreader_depth + 1;
         // The gradients, art styles and patterns defined so far, and which patterns are in the
         // version 7 form, lent.
