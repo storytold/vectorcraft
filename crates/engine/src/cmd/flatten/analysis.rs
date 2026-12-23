@@ -414,11 +414,12 @@ impl Scratch {
 
     /// [`effects::draw_mask_art`] for `n` where the art is being converted, which `place` moves from
     /// its file's coordinates to the document's, with the effects around it. An enclosing group at 0%
-    /// opacity hides `n`, so its masks stay as they are, and so do the masks of objects that miss `output`.
+    /// opacity hides `n`, and masks do not change a clipping region, so the masks stay as they are there.
+    /// The masks of objects that miss `output` do too.
     /// The masks in a blend, envelope or repeat stay as they are too, for [`Self::live_art`] to draw in
     /// the copies that reach `output`, unless `live_members` or preparation, which keeps live objects.
     fn draw_mask_art(&self, n: &mut Node, left: &mut u64, live_members: bool, output: Option<OutlineOutput<'_>>, place: &dyn Fn(&mut Node)) -> bool {
-        if self.ancestor_opacity <= 0.0 {
+        if self.ancestor_opacity <= 0.0 || self.clipping {
             return true;
         }
         let live_members = live_members || self.preparing;
@@ -804,6 +805,8 @@ impl Scratch {
             let parent_knockout = std::mem::take(&mut self.parent_knockout);
             let placed_xf = std::mem::replace(&mut self.placed_xf, Affine::IDENTITY);
             let in_placed = std::mem::take(&mut self.in_placed);
+            // Another placement of the file, outside the clipping path, paints with these tiles too.
+            let clipping = std::mem::take(&mut self.clipping);
             let outline_error = self.outline_error.take();
             let live_refused = std::mem::take(&mut self.live_refused);
             let clip_refused = std::mem::take(&mut self.clip_refused);
@@ -824,14 +827,14 @@ impl Scratch {
             self.outline_error = outline_error;
             self.live_refused = live_refused;
             self.clip_refused = clip_refused;
+            self.clipping = clipping;
             self.preserve_strokes = preserve_strokes;
             (self.placed_xf, self.in_placed) = (placed_xf, in_placed);
             (self.ancestor_opacity, self.parent_knockout) = (ancestor_opacity, parent_knockout);
         }
         let masks_fit;
         (g, masks_fit) = self.effects_in_file(g, placed_xf, output);
-        // Opacity masks do not change a clipping region.
-        if !masks_fit && !self.clipping {
+        if !masks_fit {
             self.live_refused |= self.report(n, output, EngineError::Other(TOO_MANY_MASK_OBJECTS.into()));
         }
         if let Some(own) = own
@@ -2092,6 +2095,13 @@ mod tests {
         let id = super::super::NodeId(placed["ids"][0].as_u64().unwrap());
         let d = s.doc().unwrap().doc.with_placed_art().into_owned();
         let n = d.node(id).unwrap().clone();
+        // Placements outside the clipping path reuse the tiles that one in it prepares.
+        let mut sc = Scratch::new(d.clone(), Default::default());
+        sc.clipping = true;
+        sc.plain(&n);
+        let tile = sc.doc.patterns.iter().find(|p| p.name.ends_with("/Tile")).unwrap();
+        assert!(!tile.art.is_empty() && !tile.art.iter().any(|n| holds_instance(n)), "the tile holds the art of its symbol");
+        assert!(sc.clipping);
         let mut sc = Scratch::new(d, Default::default());
         let first = sc.plain(&n);
         assert!(sc.outline_error.is_none(), "an unused tile's stroke error does not belong to the placement");
@@ -2787,6 +2797,31 @@ mod tests {
                     assert!(matches!(&left[..], [name] if name.ends_with("Many")), "only the mask off the page stays as it is in {what}: {left:?}");
                 }
             }
+        }
+    }
+
+    /// Opacity masks do not change a clipping region, so in a clipping path they take nothing from the
+    /// object limit.
+    #[test]
+    fn opacity_masks_in_a_clipping_path_take_nothing_from_the_object_limit() {
+        use vectorcraft_doc::{OpacityMask, Symbol};
+
+        let mut d = Document::new(40.0, 40.0);
+        let rect = Rect::new(0.0, 0.0, 10.0, 10.0);
+        let shown = black_square(&mut d, rect);
+        d.symbols.push(Symbol { name: "Shown".into(), art: Arc::new(shown), dynamic: false });
+        let mut art = black_square(&mut d, rect);
+        art.extras_mut().mask = Some(Box::new(OpacityMask::new(instance(&mut d, "Shown"), true)));
+        let mut sc = Scratch::new(d, Default::default());
+
+        for clipping in [false, true] {
+            sc.clipping = clipping;
+            let (mut n, mut left) = (art.clone(), 100);
+
+            assert!(sc.draw_mask_art(&mut n, &mut left, false, None, &|_| ()));
+
+            assert_eq!(left == 100, clipping, "{left} objects left, in a clipping path: {clipping}");
+            assert_eq!(holds_instance(&n.extras().mask.as_ref().unwrap().art), clipping);
         }
     }
 
