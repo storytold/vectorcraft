@@ -1881,7 +1881,7 @@ impl<'a> Reader<'a> {
             bindings,
             bindings_skipped,
             mixed_inks: self.mixed_inks,
-            unset_black: black_set && (unset > 0 || self.unset_black_dropped),
+            unset_black: self.color_model.is_none() && black_set && (unset > 0 || self.unset_black_dropped),
             warnings,
         })
     }

@@ -292,8 +292,8 @@ pub struct Structure {
     /// ink (their stops are unlinked), or a placed file that shows only its preview, which may lack
     /// mixed inks. Only the notes of the file's own page report them.
     pub mixed_inks: bool,
-    /// Some paint waited for the black of the color mode until everything was read, and the data sets
-    /// that black too ([`with_known_black`]).
+    /// The header gives no color mode, some paint waited for its black until everything was read, and
+    /// the data sets that black too ([`with_known_black`]).
     pub unset_black: bool,
     pub warnings: Vec<String>,
 }
