@@ -72,10 +72,12 @@ mod pdfx;
 mod piece_info;
 mod post;
 mod print;
+mod rgb_spot;
 mod settings;
 mod streams;
 mod surface;
 mod syntax;
+mod tags;
 
 pub use editing::{EDITING_FILE, Editing, LEGACY_EDITING_FILE, editing, editing_with};
 pub use export::{CMYK_DOCUMENT, check_page_sizes, export, export_with_report, page_areas};
@@ -105,6 +107,7 @@ pub use piece_info::{PRIVATE_CHUNK, PrivateData};
 pub use post::{THUMBNAIL_SIZE, Thumbnail};
 pub use print::*;
 pub use settings::*;
+pub use tags::check_tagged;
 
 use vectorcraft_doc::Document;
 
@@ -121,6 +124,10 @@ pub struct PdfOptions {
     pub title: Option<String>,
     /// Ask PDF viewers to display the document title instead of the file name.
     pub display_doc_title: bool,
+    /// Tag the file: a structure tree with a paragraph (`/P`) for each type object that draws
+    /// content in reading order, and everything else marked as an artifact. Refused in PDF 1.3 files
+    /// ([`check_tagged`]).
+    pub tagged: bool,
     /// Creation date as Unix seconds (UTC); `None` = now (native) / omitted (wasm). PDF/A needs a date.
     pub created: Option<i64>,
     /// Modification date as Unix seconds (UTC); `None` = the creation date.

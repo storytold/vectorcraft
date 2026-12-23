@@ -13,7 +13,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::shell::{Frame, Title, TitleBar};
-use craft::ui::style::{SurfaceKind, Variant};
+use craft::ui::style::{GlyphRole, SurfaceKind, Variant};
 use egui::Ui;
 use serde_json::json;
 
@@ -95,11 +95,18 @@ impl Trailing {
     }
 }
 
-/// The start of the bar: the brand mark (the OS draws its own icon in a native frame), Home and the menus.
+/// The start of the bar: the brand mark (the OS draws its own icon in a native frame), the ArtCraft mark, Home and the
+/// menus.
 fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
     if !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native) {
         let image = || (*brand::image()).clone();
         Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, image).show(ui);
+    }
+    // A `Picture` takes no click, so the mark is the icon of a button.
+    let about = tl!("About VectorCraft");
+    let mark = IconButton::new(IconSpec::glyph(&brand::ARTCRAFT_MARK)).label(about).tooltip(about).glyphs(GlyphRole::ToolRail).show(ui);
+    if mark.clicks > 0 {
+        app.run("help.about", json!({})).ok();
     }
     let mut home = menus::home_showing(app);
     let before = home;
@@ -178,7 +185,7 @@ pub(crate) fn title_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option
     ))
 }
 
-/// The application bar, the body of the shell's title bar: brand mark, Home and menus, then Discord,
+/// The application bar, the body of the shell's title bar: brand mark, ArtCraft mark, Home and menus, then Discord,
 /// the search and the workspace switcher at the end. The title bar draws
 /// the caption buttons and drags the window; it shows the title only while the menus are in the macOS
 /// menu bar, where the bar has the room the menus leave.
@@ -277,6 +284,42 @@ mod slot_tests {
         assert_eq!(panel.app().ui.status_bar_show, StatusBarShow::Undos);
         panel.frame();
         assert!(panel.texts().iter().any(|(text, _)| text.starts_with("Undos:")));
+    }
+
+    /// The ArtCraft mark is drawn square, unrotated and untinted inside its button, from a texture with one texel for
+    /// each pixel it covers. A new density and a new theme each give it a new texture: the blue mark on the dark bar,
+    /// the black one on the light gray bar.
+    #[test]
+    fn the_artcraft_mark_follows_the_density_and_the_theme() {
+        let mut panel = Panel::new(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()), draw);
+        panel.room(egui::vec2(1600.0, 500.0));
+        panel.app().session.prefs.ui_brightness = "dark".into();
+        panel.frame();
+        for (brightness, per_point, blue) in [("dark", 2.0_f32, true), ("mediumLight", 2.0, false), ("mediumLight", 1.0, false)] {
+            panel.app().session.prefs.ui_brightness = brightness.into();
+            let (shapes, uploads) = panel.paint_at(per_point);
+            let button = panel.rect("About VectorCraft");
+            let mesh = shapes
+                .iter()
+                .find_map(|shape| match shape {
+                    egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && button.contains_rect(mesh.calc_bounds()) => {
+                        Some(mesh)
+                    }
+                    _ => None,
+                })
+                .expect("the button shows a picture");
+            assert!(!mesh.vertices.is_empty(), "the picture has corners");
+            assert!(mesh.vertices.iter().all(|v| v.color == egui::Color32::WHITE), "the mark is tinted");
+            let place = mesh.calc_bounds();
+            assert!((place.width() - place.height()).abs() < 0.01, "the mark is stretched: {place:?}");
+            let upright = |v: &egui::epaint::Vertex| (v.pos - place.min - v.uv.to_vec2() * place.size()).length() < 0.01;
+            assert!(mesh.vertices.iter().all(upright), "the mark is turned or cropped: {:?}", mesh.vertices);
+            let (_, delta) = uploads.iter().find(|(id, _)| *id == mesh.texture_id).expect("the change uploads a new texture");
+            let egui::ImageData::Color(image) = &delta.image;
+            assert_eq!(image.width(), (place.width() * per_point).round() as usize, "one texel for each pixel");
+            let solid = image.pixels.iter().find(|p| p.a() == 255).expect("the mark has solid pixels");
+            assert_eq!(solid.b() > 128, blue, "the {brightness} bar shows the mark in {solid:?}");
+        }
     }
 
     enum SlotChange {
