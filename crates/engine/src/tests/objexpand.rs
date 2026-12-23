@@ -1553,6 +1553,8 @@ fn a_fill_with_a_random_transform_stays_put_beside_an_expanded_fill() {
                 new_effect("distort.transform", &json!({"scaleH": 300, "scaleV": 200, "rotate": 60, "random": true})).unwrap(),
             ];
             n.appearance.items.insert(0, AppearanceItem::Fill(below));
+            // The canvas ignores Knockout Group on a path.
+            n.knockout = vectorcraft_doc::Knockout::On;
             if turned {
                 n.appearance.effects = vec![new_effect("distort.transform", &json!({"scaleV": 150, "rotate": 30})).unwrap()];
             }
@@ -1565,7 +1567,54 @@ fn a_fill_with_a_random_transform_stays_put_beside_an_expanded_fill() {
         selected(&s).walk(&mut |n| {
             let lists = std::iter::once(&n.appearance.effects).chain(n.appearance.items.iter().map(|i| i.effects()));
             assert!(lists.flatten().all(|e| e.id != "distort.transform"), "{what}: no copy keeps the random effect under another id");
+            assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
         });
+        let diff = mean_diff(&before, &render(&s));
+        assert!(diff < 1.0, "{what}: mean difference {diff}");
+    }
+}
+
+/// A stroke of no weight over an expanded gradient or pattern fill keeps its white Rasterize
+/// background when its Transform effect has Random on, alone or between two fills.
+#[test]
+fn a_weightless_stroke_with_a_random_transform_keeps_its_background_beside_an_expanded_fill() {
+    use vectorcraft_render::effects::new_effect;
+    for (pattern, between) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = session();
+        let r = Rect::new(80.0, 80.0, 120.0, 120.0);
+        let id = if pattern { pattern_rect(&mut s, r, false) } else { gradient_rect(&mut s, r, white_black(), false) };
+        s.edit("Effects", |d, _| {
+            let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+            stroke.effects = vec![
+                new_effect("rasterize", &json!({"background": "white", "addAround": 10})).unwrap(),
+                new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50, "moveH": 8, "random": true})).unwrap(),
+            ];
+            let n = d.node_mut(id).unwrap();
+            n.knockout = vectorcraft_doc::Knockout::On;
+            let items = &mut n.appearance.items;
+            let fill = || AppearanceItem::Fill(vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))));
+            if between {
+                items.push(fill());
+            }
+            items.push(AppearanceItem::Stroke(stroke));
+            if between {
+                let mut above = fill();
+                *above.effects_mut() = vec![new_effect("distort.transform", &json!({"scaleH": 10, "scaleV": 10})).unwrap()];
+                items.push(above);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let what = format!("pattern {pattern}, between fills {between}");
+        let mut kept = vec![];
+        selected(&s).walk(&mut |n| {
+            let strokes = n.appearance.items.iter().filter(|i| matches!(i, AppearanceItem::Stroke(st) if st.width == 0.0));
+            kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+            assert!(!n.knocks_out(false), "{what}: the path's pieces do not knock each other out");
+        });
+        assert_eq!(kept, [["rasterize"]], "{what}: the stroke stays with its Rasterize effect, its Transform effect applied");
         let diff = mean_diff(&before, &render(&s));
         assert!(diff < 1.0, "{what}: mean difference {diff}");
     }

@@ -990,7 +990,8 @@ fn with_path(l: &Node, path: PathData) -> Node {
 /// Fills and strokes `items` of path `l` that stay beside its expanded fills, on a copy of the path
 /// ([`styled_copy`]). When a Transform effect of theirs has Random on, their geometry effects are
 /// applied first: the effect takes its shares from the id of `l`, and the copy gets a new one.
-/// Strokes stay strokes.
+/// Strokes stay strokes, those of no weight too: their effects can still draw. The pieces of a path
+/// do not knock each other out: Knockout Group acts on a group's members.
 fn unexpanded_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> Node {
     let random = items.iter().any(|i| i.effects().iter().any(seeded));
     let copy = styled_copy(d, l, items);
@@ -999,8 +1000,8 @@ fn unexpanded_copy(d: &mut Document, l: &Node, items: Vec<AppearanceItem>) -> No
     }
     let mut own = copy.clone();
     own.id = l.id;
-    match vectorcraft_render::effects::bake_type_appearance(Some(&*d), &own) {
-        Some(baked) => d.reid(&baked),
+    match vectorcraft_render::effects::bake_whole_appearance(Some(&*d), &own) {
+        Some(baked) => d.reid(&Node { knockout: vectorcraft_doc::Knockout::Off, ..baked }),
         None => copy,
     }
 }

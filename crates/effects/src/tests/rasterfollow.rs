@@ -1363,9 +1363,7 @@ fn a_groups_transform_moves_its_members_shadows() {
 /// as they are.
 #[test]
 fn a_groups_copying_transform_leaves_its_members_shadows() {
-    for params in
-        [json!({"scaleH": 200, "scaleV": 200, "copies": 1}), json!({"scaleH": 200, "scaleV": 200, "copies": 1, "random": true})]
-    {
+    for params in [json!({"scaleH": 200, "scaleV": 200, "copies": 1}), json!({"scaleH": 200, "scaleV": 200, "copies": 1, "random": true})] {
         let g = group(25, vec![square(26, vec![shadow(10.0, 10.0, 0.0)]), square(27, vec![])], vec![transform(params.clone())]);
         let art = crate::evaluate_container(None, &g).unwrap();
         let drawn = shadows_in(&art);
