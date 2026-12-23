@@ -417,33 +417,46 @@ pub fn start_queue(app: &mut VectorcraftApp, p: &Value, asks: bool) -> Result<Va
 /// Runs `run`, which embeds the images `p` (the params of `links.embed`) names, with the params to
 /// embed them with. Where placed files are read off the UI thread ([`available`]), the images Color
 /// Settings' policies change are read and converted there first, and `run` then runs in the document
-/// they were embedded in, for the same objects ([`vectorcraft_engine::Session::prepare_embed`]).
-pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut VectorcraftApp, Value) + Send + 'static) {
+/// they were embedded in, for the same objects ([`vectorcraft_engine::Session::prepare_embed`])
+/// → `{background: true, status}` then, and null when it ran at once.
+pub(crate) fn embed(app: &mut VectorcraftApp, p: Value, run: impl FnOnce(&mut VectorcraftApp, Value) + Send + 'static) -> Value {
     if !available(app) {
-        return run(app, p);
+        run(app, p);
+        return Value::Null;
     }
     // The objects selected are those after the edit the tool computes on another thread.
     let r = app.session.finish_tool_edit();
     crate::canvas::apply_requests(app, r);
-    let Some(job) = app.session.prepare_embed(&p) else { return run(app, p) };
+    let Some(job) = app.session.prepare_embed(&p) else {
+        run(app, p);
+        return Value::Null;
+    };
     let (name, ids) = (job.name().to_string(), job.ids());
     let label = format!("Embedding {name}");
     let read = move || {
         let read = job.read().map_err(|e| e.to_string())?;
         // While `p` still names the same objects, a recorded action takes the command as it was given.
+        // Otherwise the objects that are left are embedded; with none left the command reports that.
         let run = move |app: &mut VectorcraftApp| {
-            let same = app.session.embed_targets(&p).as_ref() == Some(&ids);
-            run(app, if same { p } else { json!({ "ids": ids }) });
+            if app.session.embed_targets(&p).as_ref() == Some(&ids) {
+                return run(app, p);
+            }
+            let left = app.session.still_embeddable(&ids);
+            run(app, json!({ "ids": if left.is_empty() { ids } else { left } }));
         };
         Ok(Read::Embed(Box::new(read), Box::new(run)))
     };
     match spawn_labeled(app, name, label, false, None, read) {
-        Ok(_) => {
+        Ok(reply) => {
             if let Some(started) = app.placing.pending.last_mut() {
                 started.embed = true;
             }
+            reply
         }
-        Err(e) => app.status(e),
+        Err(e) => {
+            app.status(e);
+            Value::Null
+        }
     }
 }
 

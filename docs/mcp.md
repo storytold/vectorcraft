@@ -3669,9 +3669,10 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   settings and not through the profile the file embeds. An RGB PSD or PSB file is read without its profile, and a
   JPEG 2000 or HEIC file is converted to sRGB through its own when it is read. The policies leave all of these
   as they are. A bitmap `clipboard.importImage` loaded follows them for the document it is pasted into. A linked image
-  keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy in force, also to the colors its color mask hides. In a CMYK document's normal view,
-  with or without transparency, ink composition uses the active CMYK profile, or the proof profile when proofing
-  preserves numbers, instead of the image's embedded profile.
+  keeps its file's pixels: `file.place` warns when a policy would change it, and `links.embed` applies the policy
+  in force, also to the colors its color mask hides. In a CMYK document's normal view, with or
+  without transparency, ink composition uses the active CMYK profile, or the proof profile when proofing preserves
+  numbers, instead of the image's embedded profile.
   `edit.assignProfile` tags the document only: colors show and convert through the profiles it assigns, and the
   working spaces and the file stay as they are. The profiles in use are those of the document in front, after
   `file.new`, `document.open`, `document.activate`, `file.close`, `file.revert`, `edit.undo`, `edit.redo` and a
@@ -14272,6 +14273,10 @@ other command that these two lists name, such as `object.align` or `object.slice
 bar says that the command needs values. A shortcut still runs `symbol.new`, `assets.export`, `assets.export3D`,
 `assets.settings.set`, `edit.undoGroup.begin`, `edit.undoGroup.end`, `paint.setGradientGeom` and
 `perspective.grid.set` with no params, as a Command Palette pick does. These are VectorCraft's own rules.
+
+`ui.links.embed` embeds the images and placed documents of the rows selected in the Links panel. In the desktop app it
+returns `{background: true, status}` while Color Settings' policies convert an image, and embeds them once that is
+done. `links.embed` embeds before it returns.
 
 `ui.links.unembed` accepts an optional `ids` array to unembed those images in order and uses the current selection when omitted.
 The array must name embedded images, each once. In the desktop app the images link to the files written, and a question

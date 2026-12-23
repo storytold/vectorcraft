@@ -619,6 +619,29 @@ fn images_the_color_policies_change_are_converted_off_the_ui_thread_when_embedde
         assert_eq!(app.session.journal.last(), Some(&("links.embed".to_string(), recorded)));
     }
 
+    // An image deleted meanwhile leaves the others to embed.
+    let (mut app, id) = converting_app(true);
+    let path = saved("embed-policy", "second.png", &wide_gamut_png());
+    let second = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    crate::panels::links::embed_images(&mut app, vec![id, second]);
+    assert_eq!(app.ui.status, "Embedding 2 images…");
+    app.run("select.set", json!({"ids": [second]})).unwrap();
+    app.run("edit.clear", json!({})).unwrap();
+    placed(&mut app);
+    assert!(app.ui.status.starts_with("Embedded 1 image"), "{}", app.ui.status);
+    assert!(!links_keep_times(&app), "the first image is embedded");
+
+    // The Links panel's own command says that the image is embedded later.
+    let (mut app, id) = converting_app(true);
+    app.run("select.set", json!({"ids": [id]})).unwrap();
+    let h = crate::tests::panel_harness::Panel::new(app, crate::panels::links::show);
+    let mut app = h.app();
+    let reply = crate::panels::links::run(&mut app, "ui.links.embed", &json!({}));
+    assert_eq!(reply, Some(Ok(json!({"background": true, "status": "Embedding wide.png…"}))));
+    placed(&mut app);
+    assert!(!links_keep_times(&app), "embedded once it is converted");
+    drop(app);
+
     let (mut app, id) = converting_app(true);
     let before = state(&app);
     crate::panels::links::embed_images(&mut app, vec![id]);

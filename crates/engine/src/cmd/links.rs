@@ -4825,6 +4825,14 @@ impl Session {
         Some(ids_json(&embed_ids(st, &with_brush_art(&st.doc), p).ok()?))
     }
 
+    /// Those of `ids` that are images or placed documents of the active document as it is now.
+    pub fn still_embeddable(&self, ids: &[u64]) -> Vec<u64> {
+        let Some(st) = self.active() else { return vec![] };
+        let doc = with_brush_art(&st.doc);
+        let embeddable = |id: &u64| stored(&doc, NodeId(*id)).is_some_and(|n| matches!(n.kind, NodeKind::Image(_) | NodeKind::PlacedDocument(_)));
+        ids.iter().copied().filter(embeddable).collect()
+    }
+
     /// Give the next `links.embed` the images an [`EmbedJob`] read, which it then neither reads nor
     /// converts again while the color settings are those they were made for. `None` drops what was
     /// given and not used.

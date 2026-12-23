@@ -1238,7 +1238,13 @@ fn break_link_of(app: &mut VectorcraftApp, p: Value) {
 /// none is a placed document, and linked files otherwise. Images Color Settings' policies change are
 /// converted first, off the UI thread ([`crate::placing::embed`]).
 pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
-    crate::placing::embed(app, json!({ "ids": ids }), move |app, p| embed_images_of(app, &ids, p));
+    start_embed(app, ids);
+}
+
+/// [`embed_images`] → `{background: true, status}` while the images are converted off the UI thread,
+/// and null when they were embedded at once.
+fn start_embed(app: &mut VectorcraftApp, ids: Vec<u64>) -> Value {
+    crate::placing::embed(app, json!({ "ids": ids }), move |app, p| embed_images_of(app, &ids, p))
 }
 
 /// Run `links.embed` with `p`, which embeds `ids`, and report it as Embed Image.
@@ -1499,7 +1505,11 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Resul
         "ui.links.relinkToFolder" => acted(app, Act::RelinkToFolder, None),
         "ui.links.goTo" => acted(app, Act::GoTo, p.get("id").and_then(Value::as_u64)),
         "ui.links.update" => acted(app, Act::Update, None),
-        "ui.links.embed" => acted(app, Act::Embed, None),
+        "ui.links.embed" => {
+            let cache = Arc::clone(&app.ui.links.cache);
+            let ids = Facts::of(&cache.list, &selected_links(app)).embeddable();
+            return Some(Ok(start_embed(app, ids)));
+        }
         "ui.links.unembed" => return Some(unembed_requested(app, p)),
         "ui.links.show" => choose(p, "show", SHOW.iter().map(|(k, _)| *k)).map(|k| app.ui.links.options.show = k),
         // Choosing the chosen sort again clears it.
