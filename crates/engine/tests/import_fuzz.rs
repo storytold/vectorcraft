@@ -9543,7 +9543,7 @@ proptest! {
     }
 
     /// A `.ai` pie or scatter graph that reads whole, then cut or damaged, with any numbers for its
-    /// wedge's center, its table's size and its series' column, never panics.
+    /// wedge's center, its table's size and its series' column, never panics and opens as one graph at most.
     #[test]
     fn ai_live_pie_and_scatter_graphs_never_panic(cut in 0usize..800, edits in prop::collection::vec((0usize..800, prop::sample::select(vec!['0', '9', '-', '.', ' ', '\n', '(', ')', '%', '_', 'G', 'C', 'L', 'm', 'o', 's', 'S', 'u', 'U'])), 0..12), numbers in prop::array::uniform4(arb_num())) {
         let [x, y, cols, column] = &numbers;
@@ -9555,7 +9555,13 @@ proptest! {
             scatter.replace("%_2 1 0 0 Go", &format!("%_2 {column} 0 0 Go")),
         ];
         for text in [mutate_text(&pie, cut, &edits), mutate_text(&scatter, cut, &edits)].into_iter().chain(hostile) {
-            survive("pie or scatter .ai graph", || Some(vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0))?;
+            let mut live = 0;
+            survive("pie or scatter .ai graph", || {
+                let doc = vectorcraft_eps::layered_ai(&ai_private(&text), Document::new(100.0, 100.0), vec![], false, true, 1.0).unwrap().0;
+                doc.walk(|n| live += usize::from(n.extras().graph.is_some()));
+                Some(doc)
+            })?;
+            prop_assert!(live <= 1, "{live} live graphs from a file of one");
         }
     }
 }
