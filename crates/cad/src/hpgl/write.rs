@@ -671,7 +671,8 @@ impl<'a> Walk<'a> {
                     // Art over the asked-for region but past the plotter's range is cut off.
                     if let Some((_, whole)) = self.range
                         && !self.warnings.iter().any(|w| w == OUT_OF_RANGE)
-                        && (overlaps(b, whole) || (self.type_reaches(n, b, whole) && self.art_past_range(n)))
+                        && (overlaps(b, whole) || self.type_reaches(n, b, whole))
+                        && self.art_past_range(n)
                     {
                         self.warn(OUT_OF_RANGE);
                     }
@@ -695,11 +696,12 @@ impl<'a> Walk<'a> {
         self.art(n);
     }
 
-    /// Does the art of `n`, which lies off the plotted region, cross the region asked for past the
-    /// plotter's range? [`Walk::type_reaches`] measures an object that holds type by a box that can be
-    /// larger than its glyphs, so the glyphs themselves are walked. The plot draws none of this art:
-    /// the walk keeps no lines and no warnings, and spends limits of its own. Art that a limit keeps
-    /// it from walking counts as crossing.
+    /// Does the art of `n`, which lies off the plotted region, draw a line on the region asked for past
+    /// the plotter's range? The box of `n` can touch that region where nothing is drawn: fills and
+    /// strokes can paint nothing, and [`Walk::type_reaches`] measures an object that holds type by a
+    /// box that can be larger than its glyphs. So the art itself is walked, and [`Walk::add`] warns of
+    /// a line that crosses. The plot draws none of this art: the walk keeps no lines and no warnings,
+    /// and spends limits of its own. Art that a limit keeps it from walking counts as crossing.
     fn art_past_range(&mut self, n: &Node) -> bool {
         if self.range_walking {
             // Inside such a walk, the art gives its warnings to that walk.

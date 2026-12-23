@@ -805,6 +805,44 @@ fn area_type_that_hangs_onto_the_region_past_the_plotter_range_warns() {
     }
 }
 
+/// Type and paths past the plotter's range on the region asked for are cut off with a warning when
+/// they paint, and give none when their fills and strokes paint nothing: type that hangs onto the
+/// region, type whose frame lies on it, and a path on it, each alone, in a group and in a symbol.
+#[test]
+fn art_that_paints_nothing_past_the_plotter_range_gives_no_warning() {
+    let hanging = Rect::new(700_010.0, 10.0, 700_100.0, 60.0);
+    let inside = Rect::new(690_000.0, 10.0, 690_090.0, 60.0);
+    for holder in ["type", "group", "symbol"] {
+        for (what, painted) in [("hanging", true), ("hanging", false), ("inside", true), ("inside", false), ("path", true), ("path", false)] {
+            let (frame, indent) = if what == "hanging" { (hanging, -60.0) } else { (inside, 0.0) };
+            let mut d = type_in(holder, vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) }, indent);
+            let change = |n: &mut Node| {
+                if what == "path" {
+                    let fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                    *n = Node::path(n.id, shapes::rectangle(inside), Appearance::basic(fill, Paint::None, 0.0));
+                } else if let NodeKind::Text(t) = &mut n.kind
+                    && !painted
+                {
+                    t.runs.iter_mut().for_each(|r| (r.style.fill, r.style.stroke) = (Paint::None, Paint::None));
+                }
+            };
+            if holder == "symbol" {
+                change(Arc::make_mut(&mut d.symbols[0].art));
+            } else {
+                let mut n = Arc::make_mut(&mut d.layers[0]).children_mut().and_then(|c| c.last_mut()).map(Arc::make_mut).expect("art");
+                if holder == "group" {
+                    n = n.children_mut().and_then(|c| c.last_mut()).map(Arc::make_mut).expect("a member");
+                }
+                change(n);
+            }
+            let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+            let warnings: &[&str] = if painted { &[OUT_OF_RANGE] } else { &[] };
+            assert_eq!(out.warnings, warnings, "{holder}, {what}, painted: {painted}");
+            assert_eq!(text(&out), "IN;PU;SP0;", "{holder}, {what}, painted: {painted}");
+        }
+    }
+}
+
 /// Walking art that is not plotted, to see whether it crosses the region past the plotter's range,
 /// spends none of the objects that plotted symbol art may hold.
 #[test]
