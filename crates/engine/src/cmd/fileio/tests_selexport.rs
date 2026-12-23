@@ -272,9 +272,9 @@ fn members_of_a_clip_group_are_cropped_to_what_its_outline_shows_of_them() {
     let drawn = doc.without_template_sublayers();
     let crops = ObjectCrops::new(doc, &drawn);
     for id in [shown, hidden, bar] {
-        assert_eq!(crops.get(NodeId(id)), export_crop(doc, &[NodeId(id)]), "{id}");
+        assert_eq!(crops.get(NodeId(id), false).map(|(crop, _)| crop), export_crop(doc, &[NodeId(id)]), "{id}");
     }
-    assert_eq!(crops.get(NodeId(hidden)), None);
+    assert_eq!(crops.get(NodeId(hidden), false), None);
 }
 
 #[test]
