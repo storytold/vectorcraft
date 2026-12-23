@@ -295,9 +295,9 @@ pub(crate) fn keep_layout_text(app: &VectorcraftApp, ctx: &egui::Context, raw: &
 /// The framework interrupts and discards the OS composition once the part reports `composing = false`.
 pub(crate) fn keep_marked_text(app: &mut VectorcraftApp) {
     let Some(m) = app.ime_marked.take() else { return };
-    if app.session.tool_composing() {
-        // Errors are already reported by the engine's interaction.
-        let _ = app.session.tool_typed_text(&m, app.view_info());
+    if app.session.tool_composing() && app.session.tool_typed_text(&m, app.view_info()).is_err() {
+        // The marked text is already in the document, so clearing the mark keeps it.
+        app.session.set_tool_option("unmark", &json!(true));
     }
 }
 
@@ -414,6 +414,8 @@ impl<'a> TypeEditor<'a> {
                 return drop_commit_text;
             }
             EditorInput::ImeCommit => app.ime_marked = None,
+            // The window lost the focus, and no commit follows.
+            EditorInput::EndComposition => keep_marked_text(app),
             EditorInput::DeleteSurrounding { before, after, unit, .. } => {
                 let unit = match unit {
                     ImeUnit::Bytes => SurroundingUnit::Bytes,
@@ -690,6 +692,24 @@ mod tests {
     #[test]
     fn refused_ime_preedit_clears_the_mark() {
         assert_ime_refused(5..6, EditorInput::preedit("b", None), false);
+    }
+
+    /// The window losing the focus ends the composition even where the tool refuses to type the marked text again.
+    #[test]
+    fn refused_end_of_an_ime_composition_clears_the_mark() {
+        let (mut app, _) = ime_dialog_preview();
+        let view = app.view_info();
+        app.session.set_tool_option("select", &json!({"start": 3, "end": 4}));
+        let mut editor = TypeEditor::new(&mut app, Rect::NOTHING, egui::Context::default());
+        editor.apply(EditorInput::preedit("a", None), view, None, || panic!("an accepted preedit interrupts nothing"));
+        // Place the mark over text that flows into the next frame without the preview.
+        editor.app.session.set_tool_option("markedRange", &json!({"start": 5, "end": 6}));
+        assert!(editor.app.session.tool_composing());
+        let shown = editor.app.session.doc().unwrap().doc.clone();
+        editor.apply(EditorInput::EndComposition, view, None, || {});
+        assert!(!editor.app.session.tool_composing());
+        assert!(editor.app.ime_marked.is_none());
+        assert_eq!(editor.app.session.doc().unwrap().doc, shown, "the marked text stays as typed");
     }
 
     #[test]
