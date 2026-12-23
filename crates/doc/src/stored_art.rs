@@ -758,14 +758,32 @@ impl Document {
             return 0;
         }
         let mut next = self.peek_next_id();
+        let mut new_id = || take_id(&mut next);
+        let layers = self.layers.clone();
         for (r, f) in roots.into_iter().zip(fresh).filter(|(_, f)| !f.is_empty()) {
-            if let Some(root) = self.stored_root_mut(r) {
-                renumber(root, &|i| f.contains(&i), &mut || take_id(&mut next));
+            let Some(root) = self.stored_root_mut(r) else { continue };
+            match r {
+                StoredRoot::Layer(_) => renumber_from(root, &|i| f.contains(&i), &mut 0, &mut new_id),
+                _ => renumber(root, &|i| f.contains(&i), &mut new_id),
             }
         }
+        self.follow_layer_links(&layers);
         self.drop_lookup_cache();
         self.raise_next_id(next);
         total
+    }
+
+    /// [`follow_links`] for the layers, which were `old` before their nodes took new ids. They are
+    /// one tree: a link in a layer names the first object of all layers that has the id.
+    fn follow_layer_links(&mut self, old: &[Arc<Node>]) {
+        let linked: Vec<bool> = old.iter().map(|layer| holds_link(layer)).collect();
+        if !linked.contains(&true) || old.iter().zip(&self.layers).all(|(was, is)| Arc::ptr_eq(was, is)) {
+            return;
+        }
+        let ids = new_ids(old.iter().zip(&self.layers).map(|(was, is)| (&**was, &**is)));
+        for ((was, is), _) in old.iter().zip(&mut self.layers).zip(linked).filter(|(_, linked)| *linked) {
+            follow_links_in(was, is, &ids, false);
+        }
     }
 }
 
@@ -1067,6 +1085,32 @@ mod tests {
             });
             assert_eq!(seen, 2);
         }
+    }
+
+    /// A connector and a dimension stay linked to the first object of all layers with the id they
+    /// name, when an object of their own layer or of a later one repeats it, or when it has no id.
+    #[test]
+    fn links_name_the_first_object_of_all_layers() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = |id, children: Vec<Arc<Node>>| {
+            let mut layer = Node::clone(&d.layers[0]);
+            layer.id = NodeId(id);
+            *layer.children_mut().unwrap() = children;
+            Arc::new(layer)
+        };
+        let layers = [
+            layer(1, vec![Arc::new(rect(10)), wire(11, 10, 0), measure(12, 0)]),
+            layer(2, vec![Arc::new(rect(10)), Arc::new(rect(0)), wire(13, 10, 0), measure(14, 10)]),
+        ];
+        d.layers = layers.to_vec();
+        d.fix_next_id();
+        own_ids(&d);
+        let [first, second] = [0, 1].map(|i| d.layers[i].children().unwrap());
+        let given = second[1].id;
+        assert_eq!(first[0].id, NodeId(10));
+        assert_ne!(second[0].id, NodeId(10));
+        assert_eq!((linked(&first[1]), measured(&first[2])), ([NodeId(10), given], vec![given]));
+        assert_eq!((linked(&second[2]), measured(&second[3])), ([NodeId(10), given], vec![NodeId(10)]));
     }
 
     #[test]
