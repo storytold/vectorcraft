@@ -792,16 +792,20 @@ mod tests {
     /// Long chains, long cycles and deeply nested fallbacks are followed without recursion.
     #[test]
     fn long_chains_and_deep_fallbacks_are_followed() {
-        const N: usize = 20_000;
-        let chain: String = (0..N).map(|i| format!("--v{i}:var(--v{});", i + 1)).collect();
-        let fill = r#"<path fill="var(--v0, lime)"/>"#;
-        assert!(resolved(&format!("{chain}--v{N}:red"), fill).svg.contains(r#"fill="red""#));
-        assert!(resolved(&format!("{chain}--v{N}:var(--v0)"), fill).svg.contains(r#"fill="lime""#));
-        // As deep as the length of a value allows. Past it, the value isn't read.
-        let nested = |n: usize| format!("{}red{}", "var(--no,".repeat(n), ")".repeat(n));
-        assert!(!is_valid(&nested(MAX_VALUE / 10 + 1)));
-        let nested = nested(MAX_VALUE / 10 - 1);
-        assert!(resolved("", &format!(r#"<path fill="{nested}"/>"#)).svg.contains(r#"fill="red""#));
+        let follow = || {
+            const N: usize = 20_000;
+            let chain: String = (0..N).map(|i| format!("--v{i}:var(--v{});", i + 1)).collect();
+            let fill = r#"<path fill="var(--v0, lime)"/>"#;
+            assert!(resolved(&format!("{chain}--v{N}:red"), fill).svg.contains(r#"fill="red""#));
+            assert!(resolved(&format!("{chain}--v{N}:var(--v0)"), fill).svg.contains(r#"fill="lime""#));
+            // As deep as the length of a value allows. Past it, the value isn't read.
+            let nested = |n: usize| format!("{}red{}", "var(--no,".repeat(n), ")".repeat(n));
+            assert!(!is_valid(&nested(MAX_VALUE / 10 + 1)));
+            let nested = nested(MAX_VALUE / 10 - 1);
+            assert!(resolved("", &format!(r#"<path fill="{nested}"/>"#)).svg.contains(r#"fill="red""#));
+        };
+        // On a small stack: a level of recursion for each would overflow it.
+        std::thread::Builder::new().stack_size(256 << 10).spawn(follow).unwrap().join().unwrap();
     }
 
     /// A long name around many `<use>`s isn't copied for each, nor named whole.
