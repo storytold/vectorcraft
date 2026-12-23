@@ -665,7 +665,7 @@ impl<'a> Writer<'a> {
         }
         let bytes = cms::icc_bytes(name).ok()?;
         let id = ProfileId(u32::try_from(self.payload.profiles.len()).ok()?);
-        let asset = (name != cms::DISPLAY_P3).then(|| self.payload.add_asset("application/vnd.iccprofile", bytes.to_vec()));
+        let asset = Some(self.payload.add_asset("application/vnd.iccprofile", bytes.to_vec()));
         self.payload.profiles.push(Profile { name: name.to_string(), icc_hash: icc_hash(&bytes), bytes: asset });
         Some(id)
     }

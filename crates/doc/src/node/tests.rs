@@ -472,7 +472,9 @@ const KEEP_CORNERS: Scaling = Scaling {
     symbol_art_strokes: false,
     keep_corners: true,
     patterns: false,
+    pattern_frame: None,
     keep_fit_when_flat: false,
+    repeater_extent: false,
 };
 
 #[test]

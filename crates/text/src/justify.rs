@@ -159,6 +159,8 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
             // The font's word space (with its tracking), set at Desired.
             let base = g.adv - aki;
             g.adv = base * w_des + aki;
+            // The tracking in it scales with it: an aligned line leaves out the last space's.
+            g.tracking *= w_des;
             f.word = (base * (w_max - w_des).max(0.0), base * (w_des - w_min).max(0.0));
             continue;
         }

@@ -294,8 +294,13 @@ impl Renderer {
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
             let blends = f.brush_plate.is_some() && st.overprint && blend == vectorcraft_color::BlendMode::Normal;
-            let editor_marks = f.editor_probe.is_some() && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
-            self.group(ctx, f, crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, ..Default::default() }, &mut draw);
+            let editor_marks =
+                f.editor_probe.is_some() && !f.neutral_editor_marks && pieces.iter().any(|p| crate::proof::raster_can_hold_editor_marks(f, p));
+            // A piece without bounds leaves the group without them.
+            let bounds =
+                if editor_marks { pieces.iter().map(|p| self.frame_bounds_of(f, p)).reduce(|a, b| Some(a?.union(b?))).flatten() } else { None };
+            let comp = crate::group::Composite { blend, editor_marks, opacity: st.opacity, blends, bounds, ..Default::default() };
+            self.group(ctx, f, comp, &mut draw);
         } else {
             draw(self, ctx, f);
         }
