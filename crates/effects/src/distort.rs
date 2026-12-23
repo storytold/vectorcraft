@@ -193,7 +193,7 @@ pub(crate) fn transform_offsets(ps: &[Value], path: &PathData) -> Option<Vec<Vec
 pub(crate) const MAX_SCALE: f64 = 100_000.0;
 pub(crate) const MAX_MOVE: f64 = 1.0e7;
 /// The Transform effect's copies stop before one reaches further than this (pt) from the origin.
-const MAX_REACH: f64 = 1.0e9;
+pub(crate) const MAX_REACH: f64 = 1.0e9;
 /// Most anchors a Transform effect's copies make of a path, the original included: 1000 copies of
 /// a 2000-anchor path. Stacked Transform effects multiply their copies (three of 1000 copies make
 /// a thousand million of one square), so the limit is on the result, not on each effect's count.
@@ -299,8 +299,7 @@ pub(crate) fn transform_affine(b: Rect, p: &Value, seed: u64) -> Affine {
     let m = move_values(p);
     let mut moved = Vec2::new(m.x * share(2), m.y * share(3));
     if let Some(map) = move_map(p) {
-        let to = map * moved.to_point();
-        moved = Vec2::new(to.x.clamp(-MAX_REACH, MAX_REACH), to.y.clamp(-MAX_REACH, MAX_REACH));
+        moved = mapped_move(map, moved);
     }
     let (h, v) = if flag(p, SCALE_SHARES_SWAPPED, false) { (1, 0) } else { (0, 1) };
     // Reflect X flips the x coordinates (left to right), Reflect Y the y coordinates.
@@ -330,6 +329,12 @@ pub(crate) fn move_map(p: &Value) -> Option<Affine> {
     let [a, b, c, d] = p.get(MOVE_MAP)?.as_array()?.as_slice() else { return None };
     let within = |v: &Value| Some(v.as_f64()?.clamp(-LARGEST, LARGEST));
     Some(Affine::new([within(a)?, within(b)?, within(c)?, within(d)?, 0.0, 0.0]))
+}
+
+/// Move `v` through the [`MOVE_MAP`] `map`, at most [`MAX_REACH`] along each axis.
+pub(crate) fn mapped_move(map: Affine, v: Vec2) -> Vec2 {
+    let to = map * v.to_point();
+    Vec2::new(to.x.clamp(-MAX_REACH, MAX_REACH), to.y.clamp(-MAX_REACH, MAX_REACH))
 }
 
 /// Tweak: random displacement of anchors and/or control points.
