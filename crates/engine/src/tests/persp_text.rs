@@ -1642,7 +1642,7 @@ fn an_alt_click_with_the_flare_tool_draws_the_flare_the_click_dialog_draws() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(node(&s, id).geometric_bounds(), Some(drawn));
     s.execute("edit.undo", &json!({})).unwrap();
-    let params = vectorcraft_tools::extra::flare_params(&options, at);
+    let params = vectorcraft_tools::extra::flare_params(&options, at, 0.0);
     let (cmd, p) = crate::perspective_click(&s, "shape.flare", &params, at).unwrap();
     let dialog = NodeId(s.execute(&cmd, &p).unwrap()["id"].as_u64().unwrap());
     assert_eq!(node(&s, dialog).geometric_bounds(), Some(drawn), "the flare the dialog's OK draws");

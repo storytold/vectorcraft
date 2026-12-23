@@ -249,9 +249,9 @@ fn shut_gate() -> Gate {
 
 /// Held by the tests that draw placed documents from bitmaps, which share the bitmaps, their
 /// generation and the jobs being made: one test's bitmaps don't push out another's, and
-/// [`settle`] waits for its own. Registry-mutating tests hold it too, so a profile reload cannot
-/// invalidate a bitmap between the frames that check its reuse.
-pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
+/// [`settle`] waits for its own. Tests that load a color profile, which also makes the bitmaps
+/// again, run in a process of their own ([`super::in_own_process`]).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -2009,6 +2009,9 @@ fn placed_bitmaps_keep_requested_color_settings() {
 /// A reload invalidates a placed bitmap without changing its settings; a failed load preserves reuse.
 #[test]
 fn placed_bitmaps_follow_profile_generation() {
+    if !super::in_own_process("tests::placed_document::placed_bitmaps_follow_profile_generation") {
+        return;
+    }
     use vectorcraft_color::cms;
     let _serial = serial();
     let key = "placed-profile-generation";
