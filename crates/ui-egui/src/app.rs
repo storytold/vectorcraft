@@ -297,6 +297,7 @@ impl VectorcraftApp {
             language_packs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
+            font_library: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             similar_fonts: Default::default(),
             autosave: Default::default(),
@@ -738,6 +739,8 @@ impl VectorcraftApp {
             self.watch_fonts(ctx);
         }
         self.follow_fonts();
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::font_library::poll(self, ctx, now);
         file_asks::poll(self);
         io::save::pump(self, ctx);
         // A Paste the host read before this frame's formats were written must still wait for

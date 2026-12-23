@@ -446,8 +446,8 @@ fn pick_only(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let mut held = hold(app);
     let before = held.settings.clone();
     let out = {
-        let PickerHold { settings, filters, document, recently_added } = &mut held;
-        let sets = family_sets(document.as_deref(), recently_added);
+        let PickerHold { settings, filters, document, recently_added, library } = &mut held;
+        let sets = family_sets(document.as_deref(), recently_added, library);
         family_picker("Font", Bind::given("Inter".to_owned()), Bind::bound(settings), Bind::bound(filters), &sets).show(ui)
     };
     held.store(app, &before);
@@ -483,6 +483,33 @@ fn menus_that_only_pick_a_font_leave_the_document_alone() {
     panel.click("Favorite Source Serif 4");
     assert_eq!(panel.app().ui.favorite_fonts, ["Source Serif 4"], "a star is still toggled");
     assert_eq!(steps(&panel.app()), before);
+}
+
+/// A collection of the font library is chosen from the open list's Font Library dropdown and leaves its fonts, also
+/// after the library changed. One without an installed font can't be chosen, and without a library there is no
+/// dropdown.
+#[test]
+fn the_font_list_is_filtered_by_a_collection_of_the_font_library() {
+    use super::panel_harness::Panel;
+    use crate::font_library::library_of;
+    let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), pick_only);
+    panel.click("Font");
+    assert!(!panel.shows("Font Library"), "no library");
+
+    let library = |headings: &str| library_of(Some(&["Inter"]), &[("Headings", &[headings]), ("Lost", &[])], &[("Client", &["Inter"])]);
+    panel.app().font_library.set_fonts(library("Source Serif 4"));
+    panel.click("Font Library");
+    panel.click("Lost");
+    assert!(panel.app().ui.font_filters.sets.is_empty(), "none of its fonts are installed");
+    panel.click("Headings");
+    assert_eq!(panel.app().ui.font_filters.sets, ["library-collection:0"]);
+    let listed = |panel: &Panel| ["Inter", "Source Serif 4"].map(|family| panel.shows(&format!("Favorite {family}")));
+    assert_eq!(listed(&panel), [false, true]);
+
+    panel.app().font_library.set_fonts(library("Inter"));
+    panel.frame();
+    assert_eq!(listed(&panel), [true, false], "the open list follows the library");
+    assert!(panel.app().ui.favorite_fonts.is_empty(), "the library's favorites are not the app's stars");
 }
 
 /// A document with a story in Source Sans 3 threaded from area type `a` (`width` points wide) into a second
