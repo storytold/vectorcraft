@@ -70,9 +70,7 @@ pub(crate) fn blob_pixmap_with(
                 None => match paint::decode_pixmap_or_why(&blob.bytes) {
                     Ok(pm) => pm,
                     Err(why) => {
-                        if why == paint::Undecoded::Unreadable {
-                            images::store().set_undecodable(key.content.clone());
-                        }
+                        paint::note_undecoded(&key.content, why);
                         return None;
                     }
                 },

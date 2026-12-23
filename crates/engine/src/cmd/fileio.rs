@@ -95,7 +95,7 @@ pub use encode::{
 };
 pub(crate) use encode::{anti_alias, background, with_single_artboard};
 pub(crate) use export::{EXPORT_PARAMS, export_crop, isolated};
-pub use export::{expand_export_presets, export_doc, export_source, selection_doc, unused_option_notes};
+pub use export::{expand_export_presets, export_doc, export_source, for_format, selection_doc, unused_option_notes};
 pub(crate) use export::{include_artboard_fill, rasterize_band_fallback_over};
 pub(crate) use load::decode_native_file;
 use load::err;
@@ -186,6 +186,8 @@ pub use access::{
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_readonly;
+#[cfg(any(unix, windows))]
+pub(crate) use access::naming_refused;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use access::{Placed, copy_new, file_metadata, hash_file_from_metadata, hash_read_allowed};
 pub(crate) use access::{

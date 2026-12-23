@@ -132,7 +132,8 @@ windows-native-keyring-store = "1.1"
 craft-zip = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-craft-zip = { workspace = true }
+# `lenient` reads the plug-in archives of cmd/plugin.rs, with each entry's Unix file type.
+craft-zip = { workspace = true, features = ["lenient"] }
 # The tiles of a HEIC photo decode in parallel on native; wasm stays single-threaded.
 heic-rs = { version = "=0.1.4", default-features = false, features = ["std", "parallel"], optional = true }
 rayon = { version = "1.12", optional = true }
