@@ -2416,6 +2416,36 @@ fn stroke_options_map_to_stroke_set() {
 }
 
 #[test]
+fn a_path_takes_a_gradient_and_reads_it_back() {
+    let (mut s, _, _) = doc();
+    let steps = |s: &Session| s.active().unwrap().history.undo.len();
+    let ramp = json!({"kind": "radial", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    s.execute("swatch.new", &json!({"name": "Dawn", "gradient": ramp})).unwrap();
+    let before = steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, p = d.pathItems[0], c = new GradientColor(); c.gradient = d.gradients.getByName('Dawn');\
+         p.fillColor = c; p.strokeColor = c; vc.log(p.fillColor.typename); vc.log(p.fillColor.gradient.name); vc.log(p.strokeColor.gradient.name);",
+    );
+    assert_eq!(out, vec![json!("GradientColor"), json!("Dawn"), json!("Dawn")]);
+    assert_eq!(steps(&s), before + 1, "a run is one undo step");
+    // Assigning what the path has, here its own color read back, runs no command.
+    log(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor; p.strokeColor = p.strokeColor;");
+    assert_eq!(steps(&s), before + 1);
+    // Renaming the gradient keeps the link of the art painted with it.
+    let out = log(&mut s, "var d = app.activeDocument; d.gradients.getByName('Dawn').name = 'Dusk'; vc.log(d.pathItems[0].fillColor.gradient.name);");
+    assert_eq!(out, vec![json!("Dusk")]);
+    // The default gradient is no swatch of the document.
+    let out = log(
+        &mut s,
+        "var p = app.activeDocument.pathItems[0]; p.fillColor = new GradientColor(); vc.log(p.fillColor.typename); vc.log(p.fillColor.gradient);",
+    );
+    assert_eq!(out, vec![json!("GradientColor"), json!(null)]);
+    let e = failure(&mut s, "var p = app.activeDocument.pathItems[0]; p.fillColor = p.fillColor;");
+    assert!(e.contains("GradientColor.gradient is null"), "{e}");
+}
+
+#[test]
 fn bad_color_components_throw_and_change_nothing() {
     let (mut s, _, _) = doc();
     let before = art(&s);
@@ -2427,7 +2457,9 @@ fn bad_color_components_throw_and_change_nothing() {
         ("var c = new LabColor(); c.a = 200; app.activeDocument.pathItems[0].strokeColor = c;", "LabColor.a"),
         ("app.activeDocument.pathItems[0].fillColor = {typename: 'Foo'};", "color object"),
         ("app.activeDocument.pathItems[0].fillColor = 5;", "color object"),
-        ("app.activeDocument.pathItems[0].fillColor = new GradientColor();", "not available yet"),
+        ("app.activeDocument.pathItems[0].fillColor = new PatternColor();", "not available yet"),
+        ("app.activeDocument.pathItems[0].fillColor = {typename: 'GradientColor', gradient: null};", "GradientColor.gradient is null"),
+        ("app.activeDocument.pathItems[0].strokeColor = {typename: 'GradientColor', gradient: 'Sky'};", "must be a Gradient"),
         ("app.activeDocument.pathItems[0].strokeColor = new SpotColor();", "SpotColor.spot must be a Spot; a color read"),
     ] {
         let e = failure(&mut s, source);

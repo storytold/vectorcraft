@@ -1137,8 +1137,19 @@ pub(crate) fn names_swatch(p: &Value) -> bool {
 /// no gradient, no swatch name and no `none` of true. A color or gradient (its stops and freeform
 /// points) given in RGB takes the document's color model ([`new_color_model`]), converted through
 /// the color settings. A `none` or `keepModel` other than true or false is an error, and so is a
-/// `swatch` that is neither a string nor null ([`swatch_name`]), also next to another paint.
+/// `swatch` that is neither a string nor null ([`swatch_name`]), also next to another paint. A
+/// contour gradient is an error while the preferences do not offer that kind.
 pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
+    let paint = paint_of_any_kind(s, p)?;
+    if let Some(Paint::Gradient(g)) = &paint {
+        super::gradient::check_contour_enabled(s, g.gradient.kind, "paint")?;
+    }
+    Ok(paint)
+}
+
+/// [`paint_from`], also for a contour gradient the preferences do not offer: the paint of an edit to
+/// one the document has.
+pub(super) fn paint_of_any_kind(s: &Session, p: &Value) -> Result<Option<Paint>> {
     check_keep_model(p, "paint")?;
     let swatch = swatch_name(p, "paint")?;
     let model = new_color_model(s, p);
@@ -1158,10 +1169,7 @@ pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
         return match &sw.paint {
             Paint::Solid { .. } => swatch_solid(d, name, tint).map(Some).map_err(|e| bad("paint", e)),
             _ if tint.is_some() => Err(no_tint()),
-            Paint::Gradient(g) => {
-                super::gradient::check_contour_enabled(s, g.gradient.kind, "paint")?;
-                Ok(Some(Paint::Gradient(Box::new(GradientPaint { swatch: Some(name.to_string()), ..(**g).clone() }))))
-            }
+            Paint::Gradient(g) => Ok(Some(Paint::Gradient(Box::new(GradientPaint { swatch: Some(name.to_string()), ..(**g).clone() })))),
             other => Ok(Some(other.clone())),
         };
     }
@@ -1171,7 +1179,6 @@ pub(crate) fn paint_from(s: &Session, p: &Value) -> Result<Option<Paint>> {
         let stored = super::gradient::stop_colors(s, p, g);
         let g = super::gradient::link_stops(&s.doc()?.doc, g).map_err(|e| bad("paint", e))?;
         let mut gp = super::gradient::parse_gradient(&super::gradient::with_stored_stops(&g, &Paint::None, &stored)).map_err(|e| bad("paint", e))?;
-        super::gradient::check_contour_enabled(s, gp.gradient.kind, "paint")?;
         if g.get("stops").is_none() {
             // The default stops, white to black.
             gp.gradient.stops.iter_mut().for_each(|st| st.color = new_color(st.color));

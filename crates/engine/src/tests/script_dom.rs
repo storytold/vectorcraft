@@ -1896,7 +1896,7 @@ fn page_item_members_not_built_yet_throw_on_read_and_assignment() {
     ] {
         assert!(failure(&mut s, source).contains("is not available yet"), "{source}");
     }
-    assert!(failure(&mut s, "app.activeDocument.gradients = 1;").contains("Document.gradients is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.patterns = 1;").contains("Document.patterns is not available yet"));
     // A deleted item or an earlier run's document is stale first.
     let e = failure(&mut s, "var i = app.activeDocument.pageItems[0]; i.remove(); i.isIsolated;");
     assert!(e.contains("Stale page item"), "{e}");
@@ -3285,7 +3285,7 @@ fn select_tool_makes_the_named_tool_current_when_the_run_ends() {
 #[test]
 fn unsupported_members_say_so() {
     let (mut s, _, _) = doc();
-    assert!(failure(&mut s, "app.activeDocument.gradients;").contains("Document.gradients is not available yet"));
+    assert!(failure(&mut s, "app.activeDocument.patterns;").contains("Document.patterns is not available yet"));
 }
 
 fn layer_names(s: &Session) -> Vec<String> {

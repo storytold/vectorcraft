@@ -104,6 +104,7 @@ use crate::{DocState, Document, NodeId, NodeKind, Session, WindowView};
 mod clipboard;
 mod colors;
 mod defaults;
+mod gradients;
 mod images;
 pub(super) mod layers;
 mod matrix;

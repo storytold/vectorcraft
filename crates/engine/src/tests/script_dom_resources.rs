@@ -101,6 +101,290 @@ fn swatches_add_saves_a_gradient_fill_as_a_gradient() {
     assert_eq!(out, vec![json!("GradientColor")]);
 }
 
+/// Adds the gradient swatch `Dawn`: linear, red at 0, green at 50 and blue at 100.
+fn dawn(s: &mut Session) {
+    let stops = json!([{"offset": 0, "color": "#ff0000"}, {"offset": 0.5, "color": "#00ff00"}, {"offset": 1, "color": "#0000ff"}]);
+    s.execute("swatch.new", &json!({"name": "Dawn", "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+}
+
+/// The gradient the swatch `name` holds.
+fn ramp(s: &Session, name: &str) -> vectorcraft_color::Gradient {
+    match &s.active().unwrap().doc.swatch(name).unwrap().paint {
+        vectorcraft_color::Paint::Gradient(g) => g.gradient.clone(),
+        p => panic!("{name} is not a gradient: {p:?}"),
+    }
+}
+
+#[test]
+fn gradients_add_list_rename_and_remove_gradient_swatches() {
+    let (mut s, _) = doc();
+    dawn(&mut s);
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, all = d.gradients, n = all.length, g = all.add(); vc.log(all.length - n); vc.log(all.typename);\
+         vc.log(g.typename); vc.log(g.parent.typename); vc.log(g.type === GradientType.LINEAR); vc.log(g.gradientStops.length);\
+         vc.log(g.gradientStops[0].color.red); vc.log(g.gradientStops[1].color.red);\
+         g.name = 'Mist'; vc.log(all.getByName('Mist').name); vc.log(d.swatches.getByName('Mist').color.gradient.name);\
+         g.type = GradientType.RADIAL; vc.log(g.type); d.gradients.getByName('Dawn').remove(); vc.log(all.length - n);",
+    );
+    let shown = ["Gradients", "Gradient", "Document"].map(|n| json!(n));
+    let mut want = vec![json!(1)];
+    want.extend(shown);
+    want.extend([json!(true), json!(2), json!(255), json!(0), json!("Mist"), json!("Mist"), json!("GradientType.RADIAL"), json!(0)]);
+    assert_eq!(out, want);
+    assert_eq!(ramp(&s, "Mist").kind, vectorcraft_color::GradientKind::Radial);
+    assert_eq!(undo_steps(&s), steps + 1, "a run is one undo step");
+    log(&mut s, "app.activeDocument.gradients.removeAll();");
+    let left = log(&mut s, "vc.log(app.activeDocument.gradients.length); vc.log(app.activeDocument.swatches.length > 2);");
+    assert_eq!(left, vec![json!(0), json!(true)], "the other swatches stay");
+}
+
+#[test]
+fn gradient_stops_read_and_take_new_values() {
+    let (mut s, _) = doc();
+    dawn(&mut s);
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#204080", "spot": true})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, g = d.gradients.getByName('Dawn'), t = g.gradientStops, a = t[0], m = t[1];\
+         vc.log(m.rampPoint); vc.log(m.midPoint); vc.log(m.opacity); vc.log(m.color.green); vc.log(m.parent.name); vc.log(t.parent.name);\
+         a.midPoint = 60; a.opacity = 25; var c = new RGBColor(); c.red = 51; c.green = 102; c.blue = 153; m.color = c;\
+         var ink = new SpotColor(); ink.spot = d.spots.getByName('Ink'); ink.tint = 40; t[2].color = ink;\
+         vc.log(t[2].color.spot.name); vc.log(t[2].color.tint);\
+         a.rampPoint = 80; vc.log(a.rampPoint); vc.log(t[0].color.red); vc.log(t[1].opacity); vc.log(m.color.green);",
+    );
+    let want = [json!(50), json!(50), json!(100), json!(255), json!("Dawn"), json!("Dawn"), json!("Ink"), json!(40)];
+    let moved = [json!(80), json!(51), json!(25), json!(102)];
+    assert_eq!(out, [&want[..], &moved[..]].concat());
+    let stops = ramp(&s, "Dawn").stops;
+    let shown: Vec<_> = stops.iter().map(|w| (w.offset, w.midpoint, w.opacity, w.swatch.as_deref(), w.tint)).collect();
+    assert_eq!(shown, [(0.5, 0.5, 1.0, None, 1.0), (0.8, 0.6, 0.25, None, 1.0), (1.0, 0.5, 1.0, Some("Ink"), 0.4)]);
+}
+
+#[test]
+fn gradient_stops_are_added_and_removed_down_to_two() {
+    let (mut s, _) = doc();
+    dawn(&mut s);
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.gradients.getByName('Dawn').gradientStops, last = t[2], n = t.add();\
+         vc.log(t.length); vc.log(n.rampPoint); vc.log(last.rampPoint); vc.log(t.index(3).color.blue); vc.log(t[4] === undefined);\
+         n.remove(); try { n.rampPoint; } catch (e) { vc.log(e.message); }\
+         t.add(); t.removeAll(); vc.log(t.length); vc.log(t[0].color.red); vc.log(last.rampPoint);\
+         try { t[0].remove(); } catch (e) { vc.log(e.message); } try { t.getByName('x'); } catch (e) { vc.log(e.message); }",
+    );
+    let want = [json!(4), json!(75), json!(100), json!(255), json!(true), json!("Stale GradientStop"), json!(2), json!(255), json!(100)];
+    assert_eq!(out[..want.len()], want);
+    assert_eq!(out[want.len()], json!("a gradient keeps at least two stops"));
+    assert!(out[want.len() + 1].as_str().unwrap().contains("Not found"), "{out:?}");
+    assert_eq!(ramp(&s, "Dawn").stops.len(), 2);
+}
+
+#[test]
+fn a_stop_added_between_two_spots_takes_the_color_shown_there() {
+    let (mut s, _) = doc();
+    for (name, color) in [("Rouge", "#ff0000"), ("Bleu", "#0000ff")] {
+        s.execute("swatch.new", &json!({"name": name, "color": color, "spot": true})).unwrap();
+    }
+    let stops = json!([{"offset": 0, "swatch": "Rouge"}, {"offset": 1, "swatch": "Bleu"}]);
+    s.execute("swatch.new", &json!({"name": "Duo", "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    let plain = ramp(&s, "Duo");
+    let shown = vectorcraft_doc::inks::shown_gradient(&s.active().unwrap().doc, &plain).unwrap().sample(0.5).0.to_rgb();
+    log(&mut s, "app.activeDocument.gradients.getByName('Duo').gradientStops.add();");
+    let added = ramp(&s, "Duo").stops[1].color.to_rgb();
+    let apart = |a: [f32; 3], b: [f32; 3]| a.into_iter().zip(b).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(apart(added, shown) < 0.005, "{added:?} {shown:?}");
+    assert!(apart(added, plain.sample(0.5).0.to_rgb()) > 0.05, "{added:?}");
+}
+
+#[test]
+fn gradient_stops_stay_live_when_a_linked_spot_changes() {
+    let (mut s, _) = doc();
+    dawn(&mut s);
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#204080", "spot": true})).unwrap();
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, t = d.gradients.getByName('Dawn').gradientStops, a = t[0], b = t[1], ink = d.spots.getByName('Ink');\
+         var i = new SpotColor(); i.spot = ink; b.color = i; ink.name = 'Brand'; var c = new RGBColor(); c.red = 255; ink.color = c;\
+         a.rampPoint = 20; vc.log(t[0].rampPoint); vc.log(b.color.spot.name); vc.log(b.rampPoint);",
+    );
+    assert_eq!(out, vec![json!(20), json!("Brand"), json!(50)]);
+}
+
+#[test]
+fn gradient_stops_held_out_of_order_are_listed_by_ramp_point() {
+    let (mut s, _) = doc();
+    dawn(&mut s);
+    s.edit("Shuffle", |d, _| {
+        let Some(vectorcraft_color::Paint::Gradient(g)) = d.swatch_mut("Dawn").map(|w| &mut w.paint) else { panic!("Dawn is a gradient") };
+        g.gradient.stops.rotate_right(1);
+        g.gradient.stops[0].midpoint = 0.05;
+        Ok(())
+    })
+    .unwrap();
+    let steps = undo_steps(&s);
+    let out =
+        log(&mut s, "var t = app.activeDocument.gradients.getByName('Dawn').gradientStops; t[2].midPoint = t[2].midPoint; vc.log(t[2].midPoint);");
+    assert_eq!((out, undo_steps(&s)), (vec![json!(5)], steps), "a midpoint past the range reads back without a change");
+    let out = log(
+        &mut s,
+        "var t = app.activeDocument.gradients.getByName('Dawn').gradientStops, a = t[0]; vc.log(a.rampPoint); a.opacity = 50; vc.log(a.color.red);\
+         vc.log(a.opacity); vc.log(t[2].rampPoint); vc.log(t[2].opacity);",
+    );
+    assert_eq!(out, vec![json!(0), json!(255), json!(50), json!(100), json!(100)]);
+}
+
+#[test]
+fn assigning_a_type_keeps_the_stops_and_their_objects() {
+    let (mut s, _) = doc();
+    dawn(&mut s);
+    let freeform = json!({"kind": "freeform", "freeform": {"points": [{"at": [20, 20], "color": "#ff0000"}, {"at": [80, 80], "color": "#0000ff"}]}});
+    s.execute("swatch.new", &json!({"name": "Cloud", "gradient": freeform})).unwrap();
+    // A file can hold a midpoint past the range, which moves into it with the change of type.
+    s.edit("Midpoint", |d, _| {
+        let Some(vectorcraft_color::Paint::Gradient(g)) = d.swatch_mut("Dawn").map(|w| &mut w.paint) else { panic!("Dawn is a gradient") };
+        g.gradient.stops[0].midpoint = 0.05;
+        Ok(())
+    })
+    .unwrap();
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.gradients.getByName('Dawn'), a = g.gradientStops[0]; vc.log(a.midPoint); g.type = GradientType.RADIAL;\
+         vc.log(a.midPoint); vc.log(a.color.red);",
+    );
+    assert_eq!(out, vec![json!(5), json!(13), json!(255)]);
+    // The stops of a freeform gradient are its points, also when it was given no stops.
+    let out = log(
+        &mut s,
+        "var g = app.activeDocument.gradients.getByName('Cloud'), t = g.gradientStops, a = t[0], b = t[1]; vc.log(g.type === undefined);\
+         vc.log(a.color.red); vc.log(a.color.green); vc.log(b.color.blue); g.type = GradientType.LINEAR;\
+         vc.log(a.color.green); vc.log(b.color.blue); a.opacity = 40; vc.log(t[0].opacity);",
+    );
+    assert_eq!(out, vec![json!(true), json!(255), json!(0), json!(255), json!(0), json!(255), json!(40)]);
+    assert_eq!(ramp(&s, "Cloud").kind, vectorcraft_color::GradientKind::Linear);
+}
+
+#[test]
+fn the_stops_of_a_contour_gradient_change_while_the_preferences_do_not_offer_the_kind() {
+    let (mut s, _) = doc();
+    let contour = json!({"kind": "contour", "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#0000ff"}]});
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": true})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Rim", "gradient": contour})).unwrap();
+    s.execute("prefs.set", &json!({"key": "showContourGradient", "value": false})).unwrap();
+    let out = log(&mut s, "var t = app.activeDocument.gradients.getByName('Rim').gradientStops; t[0].opacity = 50; vc.log(t[0].opacity);");
+    assert_eq!(out, vec![json!(50)]);
+    let g = ramp(&s, "Rim");
+    assert_eq!((g.kind, g.stops[0].opacity), (vectorcraft_color::GradientKind::Contour, 0.5));
+    // A swatch of another kind still takes none.
+    dawn(&mut s);
+    let e = s.execute("swatch.edit", &json!({"name": "Dawn", "paint": {"gradient": contour}})).unwrap_err().to_string();
+    assert!(e.contains("Show Contour Gradient Type"), "{e}");
+}
+
+#[test]
+fn a_gradient_stop_goes_stale_when_other_code_changes_the_stops() {
+    let (mut s, _) = doc();
+    dawn(&mut s);
+    let ramp = json!({"gradient": {"kind": "linear", "stops": [{"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"}]}});
+    let source = format!(
+        "var g = app.activeDocument.gradients.getByName('Dawn'), a = g.gradientStops[0]; vc.run('swatch.edit', {{name: 'Dawn', paint: {ramp}}});\
+         try {{ a.rampPoint; }} catch (e) {{ vc.log(e.message); }} vc.log(g.gradientStops[0].color.blue); g.remove();\
+         try {{ g.gradientStops; }} catch (e) {{ vc.log(e.message); }}"
+    );
+    assert_eq!(log(&mut s, &source), vec![json!("Stale GradientStop"), json!(255), json!("Stale Gradient")]);
+}
+
+#[test]
+fn bad_gradient_values_throw_and_change_nothing() {
+    let (mut s, _) = doc();
+    dawn(&mut s);
+    let freeform = json!({"kind": "freeform", "freeform": {"points": [{"at": [20, 20], "color": "#ff0000"}, {"at": [80, 80], "color": "#0000ff"}]}});
+    s.execute("swatch.new", &json!({"name": "Cloud", "gradient": freeform})).unwrap();
+    let (before, steps) = (resources(&s), undo_steps(&s));
+    for (line, part) in [
+        ("g.type = 'radial';", "GradientType.LINEAR or GradientType.RADIAL"),
+        ("g.type = 1;", "GradientType.LINEAR or GradientType.RADIAL"),
+        ("g.name = '';", "name"),
+        ("t.rampPoint = 101;", "GradientStop.rampPoint must be from 0 to 100"),
+        ("t.rampPoint = NaN;", "rampPoint"),
+        ("t.midPoint = 12;", "GradientStop.midPoint must be from 13 to 87"),
+        ("t.midPoint = '50';", "midPoint"),
+        ("t.opacity = -1;", "GradientStop.opacity must be from 0 to 100"),
+        ("t.color = new NoColor();", "GradientStop.color"),
+        ("t.color = new GradientColor();", "GradientStop.color"),
+        ("t.color = new SpotColor();", "SpotColor.spot must be a Spot"),
+        ("g.gradientStops.index(9);", "Not found"),
+        ("d.gradients.getByName('Black');", "Not found"),
+        ("d.gradients.getByName('Cloud').gradientStops[0].opacity = 10;", "is a freeform gradient"),
+    ] {
+        let source = format!("var d = app.activeDocument, g = d.gradients.getByName('Dawn'), t = g.gradientStops[1]; {line}");
+        let e = failure(&mut s, &source);
+        assert!(e.contains(part), "{line}: {e}");
+    }
+    // Values the gradient has already run no command.
+    log(
+        &mut s,
+        "var g = app.activeDocument.gradients.getByName('Dawn'), t = g.gradientStops[1]; g.type = g.type; g.name = g.name; t.color = t.color;\
+         t.rampPoint = t.rampPoint; t.midPoint = t.midPoint; t.opacity = t.opacity;",
+    );
+    assert_eq!((resources(&s), undo_steps(&s)), (before, steps));
+}
+
+#[test]
+fn a_swatch_takes_gradient_and_spot_colors_and_goes_back() {
+    let (mut s, _) = doc();
+    dawn(&mut s);
+    s.execute("swatch.new", &json!({"name": "Ink", "color": "#204080", "spot": true})).unwrap();
+    s.execute("swatch.new", &json!({"name": "Plain", "color": "#336699"})).unwrap();
+    let steps = undo_steps(&s);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, w = d.swatches.getByName('Plain'), c = new GradientColor(); c.gradient = d.gradients.getByName('Dawn');\
+         w.color = c; vc.log(w.color.typename); vc.log(w.color.gradient.name); vc.log(w.color.gradient.gradientStops.length);\
+         var asRamp = w.color.gradient, i = new SpotColor(); i.spot = d.spots.getByName('Ink'); i.tint = 40;\
+         w.color = i; vc.log(w.color.spot.name); vc.log(w.color.tint); try { asRamp.type; } catch (e) { vc.log(e.message); }",
+    );
+    let want = [json!("GradientColor"), json!("Plain"), json!(3), json!("Ink"), json!(40), json!("Stale Gradient")];
+    assert_eq!(out, want);
+    assert_eq!(undo_steps(&s), steps + 1, "a run is one undo step");
+    // The same colors again run no command.
+    log(
+        &mut s,
+        "var d = app.activeDocument, w = d.swatches.getByName('Plain'), g = d.swatches.getByName('Dawn'), k = d.swatches.getByName('Ink');\
+         w.color = w.color; g.color = g.color; k.color = k.color;",
+    );
+    assert_eq!(undo_steps(&s), steps + 1);
+    let out = log(
+        &mut s,
+        "var d = app.activeDocument, w = d.swatches.getByName('Plain'), c = new RGBColor(); c.red = 51; w.color = c;\
+         vc.log(w.color.typename); vc.log(w.color.red); w.color = new GradientColor(); vc.log(w.color.gradient.gradientStops.length);",
+    );
+    assert_eq!(out, vec![json!("RGBColor"), json!(51), json!(2)]);
+    for (line, part) in [
+        ("var c = new SpotColor(); c.spot = d.spots.getByName('Ink'); c.tint = 40; d.swatches.getByName('Ink').color = c;", "a tint of itself"),
+        ("d.swatches[0].color = new GradientColor();", "is built in"),
+        ("d.spots.getByName('Ink').color = new GradientColor();", "not available yet"),
+        ("d.swatches.getByName('Ink').color = {typename: 'GradientColor', gradient: null};", "GradientColor.gradient is null"),
+    ] {
+        let e = failure(&mut s, &format!("var d = app.activeDocument; {line}"));
+        assert!(e.contains(part), "{line}: {e}");
+    }
+}
+
+#[test]
+fn reading_gradient_stops_is_charged_for_the_stops() {
+    let (mut s, _) = doc();
+    let stops: Vec<Value> = (0..=200).map(|i| json!({"offset": f64::from(i) / 200.0, "color": "#336699"})).collect();
+    s.execute("swatch.new", &json!({"name": "Long", "gradient": {"kind": "linear", "stops": stops}})).unwrap();
+    let source = "var t = app.activeDocument.gradients.getByName('Long').gradientStops; for (var i = 0; i < 100; i++) t.length;";
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(20_000)));
+    let r = run(&mut s, source);
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    let e = r.map(|r| panic!("100 reads of 201 stops ran: {r}")).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
 #[test]
 fn resource_objects_go_stale_after_remove_and_follow_renames() {
     let (mut s, _) = doc();
