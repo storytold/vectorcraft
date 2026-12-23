@@ -423,12 +423,14 @@ impl VectorcraftApp {
         let status_sets = self.ui.status_sets;
         // A tool interaction can change the stops between commands, and this command may change them again.
         panels::tabs::retire_replaced_pick(self);
+        panels::links::drop_stale_picks(self);
         // A command that changes the document the Home screen covers (a panel's or the toolbar's control, an agent)
         // shows the document again.
         let covered = menus::covered_document(self);
         let result = self.run_now(id, params, for_download, saving_draft);
         menus::reveal_changed(self, covered);
         panels::tabs::retire_replaced_pick(self);
+        panels::links::drop_stale_picks(self);
         if saving_draft
             && (id == "document.save" || self.ui.status_sets == status_sets)
             && let Err(e) = &result
@@ -685,6 +687,8 @@ impl VectorcraftApp {
                 // own name), and only when it changed some text.
                 let applied = match id {
                     "text.setStyle" | "text.setRangeStyle" => params.get("font").and_then(Value::as_str).map(str::to_string),
+                    // The command reads its family without the spaces around it.
+                    "text.keepFont" => params.get("font").and_then(Value::as_str).map(|font| font.trim().to_string()),
                     "text.replaceFont" if v["runs"].as_u64().is_some_and(|n| n > 0) => {
                         let to = &params["to"];
                         to["family"].as_str().and_then(|family| {

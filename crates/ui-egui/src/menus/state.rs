@@ -536,6 +536,9 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "view.rotateToSelection" | crate::addons::arrange::ZOOM => {
             document_shown() && app.session.active().is_some_and(|d| !d.selection.objects.is_empty())
         }
+        crate::dialogs::compare_fonts::CMD => {
+            document_shown() && !app.ui.presenting() && vectorcraft_engine::cmd::comparefonts::selected_text(&app.session).is_some()
+        }
         id if id.starts_with("file.openRecent") => recent_slot(app, id).is_some(),
         "file.clearRecent" => !app.ui.recent_files.is_empty(),
         "help.clearRecentCommands" => !app.ui.recent_commands.is_empty() || !app.ui.command_uses.is_empty(),
@@ -605,7 +608,7 @@ fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> b
         "ui.dxfOptionsDialog" => app.session.active().is_some(),
         "links.editOriginal" => document_shown() && crate::place::selection_can_edit_original(app),
         "links.reveal" => selected_image(app, |im| im.link.is_some()) || selected_placed(app),
-        "ui.placementOptionsDialog" => document_shown() && (selected_image(app, |_| true) || selected_placed(app)),
+        "ui.placementOptionsDialog" => document_shown() && !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "links.copyInfo" => !crate::panels::links::selected_rows_of_app(app).is_empty(),
         "ui.relinkDialog" => document_shown() && crate::dialogs::relink::can_ask(app) && (selected_image(app, |_| true) || selected_placed(app)),
         "ui.findLinksInFolder" => document_shown(),

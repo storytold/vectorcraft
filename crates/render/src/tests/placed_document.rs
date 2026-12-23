@@ -831,9 +831,97 @@ fn a_placed_document_with_a_drop_shadow_shows_its_file_once_read() {
     assert!(after == Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels, "as a new renderer draws it");
 }
 
+fn envelope(content: Arc<Node>, options: vectorcraft_doc::live::EnvelopeOptions) -> Node {
+    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+    let envelope = NodeKind::Envelope {
+        content: vec![content],
+        kind: Box::new(kind),
+        fidelity: 50.0,
+        editing: false,
+        options,
+        frame: Box::new(Affine::IDENTITY),
+    };
+    Node::new(NodeId(60), envelope)
+}
+
+/// The options of an envelope with Distort Pattern Fills.
+fn bent_tiles() -> vectorcraft_doc::live::EnvelopeOptions {
+    vectorcraft_doc::live::EnvelopeOptions { distort_appearance: true, distort_pattern_fills: true, ..Default::default() }
+}
+
+/// A rectangle over the box of the placed document of [`doc_with`], filled with one tile of the new
+/// pattern `name`, which holds `art`.
+fn tiled(d: &mut Document, name: &str, art: Arc<Node>) -> Arc<Node> {
+    let area = Rect::new(10.0, 10.0, 90.0, 50.0);
+    let mut def = vectorcraft_doc::pattern::PatternDef::new(name, vec![art]);
+    def.tile = area;
+    d.patterns.push(def);
+    let fill = Paint::Pattern { pattern: name.into(), xf: Affine::translate((10.0, 10.0)) };
+    Arc::new(Node::path(NodeId(61), shapes::rectangle(area), Appearance::basic(fill, Paint::None, 0.0)))
+}
+
+/// Pattern tiles that hold a placed document need its resources only where an envelope with Distort
+/// Pattern Fills makes them part of its art: not in a fill beside the envelope, and in a fill of the
+/// tiles it bends only when another such envelope bends those.
+#[test]
+fn only_the_tiles_an_envelope_bends_need_the_resources_of_placed_files() {
+    let _serial = serial();
+    let mut d = doc_with("bent-tiles", b"bent tiles");
+    d.with_placed_art();
+    let placed = Arc::new(d.node(NodeId(50)).unwrap().clone());
+    let shape = tiled(&mut d, "Placed", placed);
+    let nested = tiled(&mut d, "Nested", shape.clone());
+    let plain = Arc::new(Node::path(NodeId(62), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 50.0)), Appearance::default_art()));
+    let symbols = d.symbol_boxes();
+    let shows = |art: &Node| crate::placed_document::shown_resources(&symbols, art).is_some();
+    assert!(shows(&envelope(shape.clone(), bent_tiles())), "the tiles the envelope bends");
+    for linked in [true, false] {
+        let mut masked = (*plain).clone();
+        let mut mask = vectorcraft_doc::OpacityMask::new((*shape).clone(), true);
+        mask.linked = linked;
+        masked.extras_mut().mask = Some(Box::new(mask));
+        assert_eq!(shows(&envelope(Arc::new(masked), bent_tiles())), linked, "a fill of a mask the envelope bends when it is linked");
+    }
+    let beside = Node::group(NodeId(63), vec![Arc::new(envelope(plain, bent_tiles())), shape]);
+    assert!(!shows(&beside), "a fill beside the envelope");
+    let once = envelope(nested, bent_tiles());
+    assert!(!shows(&once), "a fill of the tiles the envelope bends");
+    assert!(shows(&envelope(Arc::new(once), bent_tiles())), "a fill of the tiles, bent by the envelope around it");
+}
+
+/// Envelopes in a symbol and around its instance bend more tiles in one another than one symbol's
+/// art can nest envelopes.
+#[test]
+fn envelopes_in_and_around_a_symbol_bend_tiles_past_the_depth_of_its_art() {
+    use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
+    let _serial = serial();
+    let mut d = doc_with("bent-chain", b"bent chain");
+    d.with_placed_art();
+    // A chain of patterns, each painted with the one before it, whose first tile holds the file.
+    let patterns = MAX_DEPTH + 1;
+    let placed = Arc::new(d.node(NodeId(50)).unwrap().clone());
+    let shape = (0..patterns).fold(placed, |art, i| tiled(&mut d, &format!("Tile {i}"), art));
+    let bent = |art: Arc<Node>, times: usize| (0..times).fold(art, |art, _| Arc::new(envelope(art, bent_tiles())));
+    let inner = MAX_DEPTH / 2;
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Bent".into(), art: bent(shape, inner), dynamic: false });
+    let instance = Arc::new(Node::new(NodeId(64), NodeKind::SymbolInstance { symbol: "Bent".into(), xf: Affine::IDENTITY }));
+    let art = bent(instance.clone(), patterns - inner);
+    let drawn = DrawnHeights::of(&d).deepest(&art, 2);
+    assert!((2 * patterns..=MAX_DRAWN_DEPTH).contains(&drawn), "a document can hold the art, which draws {drawn} objects deep");
+    let symbols = d.symbol_boxes();
+    let shows = |art: &Node| crate::placed_document::shown_resources(&symbols, art).is_some();
+    assert!(shows(&art), "one envelope for each pattern");
+    assert!(!shows(&bent(instance.clone(), patterns - inner - 1)), "one envelope too few");
+    // The instance alone is walked last, then first.
+    for members in [[instance.clone(), art.clone()], [art, instance]] {
+        assert!(shows(&Node::group(NodeId(65), members.to_vec())), "the instance with fewer envelopes around it does not hide the other");
+    }
+}
+
 /// The images, the pattern fills and the symbols of a placed file show in the art that a geometry
 /// effect on the placed document or on a group around it, a raster effect or an envelope makes of
-/// it, the same in each frame.
+/// it, or an envelope with Distort Pattern Fills of a pattern whose tile holds it, the same in each
+/// frame.
 #[test]
 fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
     let _serial = serial();
@@ -846,7 +934,7 @@ fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
     };
     let own = |d: &mut Document, e| d.node_mut(NodeId(50)).unwrap().appearance.effects.push(e);
     type Make<'a> = &'a dyn Fn(&mut Document);
-    let cases: [(&str, Make); 4] = [
+    let cases: [(&str, Make); 5] = [
         ("own-effect", &|d| own(d, moved())),
         ("group-effect", &|d| {
             around(d, &|placed| {
@@ -856,19 +944,12 @@ fn a_placed_files_images_patterns_and_symbols_show_in_the_art_made_of_it() {
             })
         }),
         ("raster-effect", &|d| own(d, effect("stylize.dropShadow", serde_json::json!({"x": 4, "y": 4, "blur": 1, "opacity": 100})))),
-        ("envelope", &|d| {
-            around(d, &|placed| {
-                let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 10.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
-                let envelope = NodeKind::Envelope {
-                    content: vec![placed],
-                    kind: Box::new(kind),
-                    fidelity: 50.0,
-                    editing: false,
-                    options: Default::default(),
-                    frame: Box::new(Affine::IDENTITY),
-                };
-                Node::new(NodeId(60), envelope)
-            })
+        ("envelope", &|d| around(d, &|placed| envelope(placed, Default::default()))),
+        ("envelope-pattern", &|d| {
+            let placed = d.remove(NodeId(50)).unwrap();
+            let shape = tiled(d, "Placed", placed);
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, envelope(shape, bent_tiles())).unwrap();
         }),
     ];
     let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };

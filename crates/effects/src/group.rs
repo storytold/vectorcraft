@@ -139,6 +139,12 @@ pub fn has_pathfinder(n: &Node) -> bool {
             && n.appearance.effects.iter().any(|e| e.visible && is_pathfinder(&e.id)))
 }
 
+/// Does a Pathfinder operation replace the members of `n`: is it a compound shape, or a group or layer
+/// with a visible Pathfinder effect other than Trap, which only adds traps over its members?
+pub(crate) fn cuts_members(n: &Node) -> bool {
+    n.is_compound_shape() || (has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && op_of(&e.id).is_some()))
+}
+
 /// Converts objects that aren't paths (e.g. text) to outline art, if possible. The paths and
 /// compound paths in that art, at every depth of its groups, take part in the Pathfinder operation
 /// with the object's opacity and blend mode.
@@ -1214,20 +1220,40 @@ pub fn pinned_container_appearance(doc: &Document, n: &Node) -> Option<Appearanc
 /// effect with everything in it. Calls nested in one another, through the
 /// groups and layers it walks and the art it evaluates (symbol art and Pathfinder members
 /// included), stop at [`vectorcraft_doc::depth::MAX_DEPTH`] deep, and together they replace at
-/// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are.
+/// most [`crate::SYMBOL_ART_MAX_NODES`] members: past either limit, members stay as they are. Once
+/// a placement limit ([`vectorcraft_doc::live::reserve_placement_work`]) refuses art, the members
+/// left stay as they are too. One left with an effect this applies ([`is_undrawn`]) in an inline
+/// graphic makes that graphic incomplete ([`crate::reshape::note_inline_art_left`]). A limit on the
+/// work ([`vectorcraft_doc::live::counts_work`]) also takes the objects that each replacement adds
+/// and making it did not reserve.
 pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
-    let Some(_frame) = DrawnFrame::enter() else { return };
+    let refused = || !vectorcraft_doc::live::reserve_placement_work(|| 0);
+    let frame = if refused() { None } else { DrawnFrame::enter() };
+    let Some(_frame) = frame else {
+        crate::reshape::note_inline_art_left(|| holds_undrawn(n));
+        return;
+    };
     let clip = usize::from(n.clips());
     let Some(ch) = n.children_mut() else { return };
+    // The art `make` gives in place of `was`; `None` as well when the placement limit refuses it.
+    let replaced = |was: &Node, make: &dyn Fn() -> Option<Node>| {
+        if !vectorcraft_doc::live::counts_work() {
+            return make();
+        }
+        let added = |art: &Option<Node>| art.as_ref().map_or(0, |a| a.count_with_masks().saturating_sub(was.count_with_masks()));
+        vectorcraft_doc::live::charging_unreserved(make, added).flatten()
+    };
     // The clipping path's own geometry effects shape it before the effects around it do.
     if clip == 1
         && let Some(first) = ch.first_mut()
-        && let Some(applied) = crate::clip::with_clip_effects_applied_while(first, DrawnFrame::take_member)
+        && let Some(applied) = replaced(first, &|| crate::clip::with_clip_effects_applied_while(first, DrawnFrame::take_member))
     {
         *first = Arc::new(applied);
     }
-    for c in ch.iter_mut().skip(clip).filter(|c| c.visible) {
-        if !DrawnFrame::take_member() {
+    let mut members = ch.iter_mut().skip(clip).filter(|c| c.visible);
+    while let Some(c) = members.next() {
+        if refused() || !DrawnFrame::take_member() {
+            crate::reshape::note_inline_art_left(|| is_undrawn(c) || members.any(|c| is_undrawn(c)));
             return;
         }
         // A group or layer with a 3D effect stays whole: the geometry effects listed after its 3D
@@ -1235,19 +1261,38 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
         if is_container(c) && (crate::has_solid(c) || crate::has_revolve(c)) {
             continue;
         }
-        let art = if !is_container(c) {
-            crate::reshape::own_effects_art(doc, c)
-        } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
-            evaluate_container(doc, c)
-        } else {
-            None
-        };
+        let art = replaced(c, &|| {
+            if !is_container(c) {
+                crate::reshape::own_effects_art(doc, c)
+            } else if has_pathfinder(c) || !crate::reshape::geometry_effects(c).is_empty() {
+                evaluate_container(doc, c)
+            } else {
+                None
+            }
+        });
         match art {
             Some(a) => *c = Arc::new(a),
             None if is_container(c) => members_as_drawn(doc, Arc::make_mut(c)),
             None => {}
         }
     }
+}
+
+/// Is `n`, a member of a group or layer, one that [`members_as_drawn`] replaces, or does it hold one?
+fn is_undrawn(n: &Node) -> bool {
+    if !n.visible {
+        return false;
+    }
+    if !is_container(n) {
+        return crate::reshape::has_own_effects_art(n);
+    }
+    !crate::has_solid(n) && !crate::has_revolve(n) && (has_pathfinder(n) || !crate::reshape::geometry_effects(n).is_empty() || holds_undrawn(n))
+}
+
+/// Does `n` have a member that [`members_as_drawn`] replaces, at any depth of its groups and layers?
+fn holds_undrawn(n: &Node) -> bool {
+    let mut members = n.children().into_iter().flatten();
+    members.by_ref().take(usize::from(n.clips())).any(|c| crate::clip::clip_takes_geometry(c, true)) || members.any(|c| is_undrawn(c))
 }
 
 thread_local! {
@@ -1289,6 +1334,15 @@ impl Drop for DrawnFrame {
             d.set((frames.saturating_sub(1), members));
         });
     }
+}
+
+/// Run `f` as if the [`members_as_drawn`] call running had visited all the members it may.
+#[cfg(test)]
+pub(crate) fn with_members_spent<T>(f: impl FnOnce() -> T) -> T {
+    let before = DRAWN.replace((1, crate::SYMBOL_ART_MAX_NODES));
+    let out = f();
+    DRAWN.set(before);
+    out
 }
 
 #[cfg(test)]

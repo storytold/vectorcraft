@@ -374,7 +374,8 @@ fn path_points(n: &vectorcraft_doc::Node) -> Vec<Point> {
 /// The art the canvas draws for `id`, then `command` on it alone: the anchors of both are at the
 /// same places. Returns the group of outlines.
 fn outlined_as_drawn(s: &mut Session, id: NodeId, command: &str) -> vectorcraft_doc::Node {
-    let drawn = path_points(&vectorcraft_render::effects::reshape(None, &node(s, id), None).unwrap());
+    let doc = s.doc().unwrap().doc.clone();
+    let drawn = path_points(&vectorcraft_render::effects::reshape(Some(&doc), &node(s, id), None).unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     s.execute(command, &json!({})).unwrap();
     let selected = s.doc().unwrap().selection.objects.clone();
@@ -470,6 +471,45 @@ fn outlining_type_in_perspective_refuses_geometry_over_budget() {
         assert!(
             matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")),
             "{command} must refuse incomplete geometry"
+        );
+        assert_eq!((node(&s, id), undo_len(&s)), before, "{command}: the document and history are unchanged");
+    }
+}
+
+/// Run outlines are prepared before the perspective effect can reshape them.
+#[test]
+fn outlining_perspective_text_refuses_an_incomplete_character_stroke() {
+    use vectorcraft_color::{Color, Paint};
+
+    for command in ["type.createOutlines", "object.expand"] {
+        let (mut s, _) = persp_session();
+        let id = persp_text(&mut s);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let n = doc.node_mut(id).unwrap();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.xf *= craft_geom::Affine::scale_non_uniform(1.1, 0.9);
+        // Stack identical glyphs so the inside-alignment Boolean hits the overlap budget.
+        // Even if the stroke body cleans successfully, clipping it uses the original contours.
+        let run = &mut t.runs[0];
+        run.text = "H".into();
+        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        let advance = layout.glyphs[0].advance;
+        let run = &mut t.runs[0];
+        run.style.tracking = -1000.0 * advance / run.style.size;
+        run.text = "H".repeat(4096);
+        run.style.stroke = Paint::solid(Color::BLACK);
+        run.style.stroke_width = 2.0;
+        run.style.stroke_align = vectorcraft_doc::StrokeAlign::Inside;
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "warp.arc".into(), params: json!({"bend": 20}), visible: true });
+        let before = (node(&s, id), undo_len(&s));
+        use vectorcraft_render::effects;
+        assert!(effects::try_live_outlines(|| effects::outline_text(&before.0)).is_err(), "fixture must exceed the stroke cleanup budget");
+
+        let error = s.execute(command, &json!({})).unwrap_err();
+        assert!(
+            matches!(error, EngineError::Other(message) if message.starts_with("Create Outlines: Perspective geometry effects")),
+            "{command} must refuse incomplete projected strokes"
         );
         assert_eq!((node(&s, id), undo_len(&s)), before, "{command}: the document and history are unchanged");
     }
@@ -616,7 +656,7 @@ fn outlining_type_in_perspective_puts_its_inline_graphics_on_the_plane() {
 }
 
 /// Letters beside an inline graphic, in one run or two, are copied and roughened as the canvas draws
-/// them, and each copy has the graphic.
+/// them, and each copy has the graphic, roughened with them.
 #[test]
 fn outlining_type_in_perspective_roughens_copied_letters_with_inline_graphics_as_drawn() {
     for at in [0, 2] {
@@ -626,31 +666,210 @@ fn outlining_type_in_perspective_roughens_copied_letters_with_inline_graphics_as
         s.execute("text.insertInline", &json!({"id": id.0, "at": at, "symbol": "Box"})).unwrap();
         s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.transform", "params": {"moveH": 10, "copies": 1}})).unwrap();
         s.execute("effect.apply", &json!({"ids": [id.0], "effect": "distort.roughen", "params": {"size": 5}})).unwrap();
+        let doc = s.doc().unwrap().doc.clone();
+        let drawn = vectorcraft_render::effects::reshape(Some(&doc), &node(&s, id), None).unwrap();
+        assert_eq!(split_inlines(&drawn).1.len(), 2, "the canvas draws both copies of the graphic at {at}");
         let out = outlined_as_drawn(&mut s, id, "type.createOutlines");
         let mut instances = 0;
         out.walk(&mut |c| instances += usize::from(matches!(c.kind, NodeKind::SymbolInstance { .. })));
-        assert_eq!(instances, 2, "graphic at {at}");
+        assert_eq!(instances, 0, "the graphics are roughened paths at {at}");
     }
 }
 
-/// Expand keeps the inline graphic of warped type on the plane beside its reshaped letters.
+/// Create Outlines and Expand bend the inline graphic of warped type in perspective with its
+/// letters, as the canvas draws it, and leave no mark of inline art on the objects they make. A
+/// hidden Warp leaves the graphic a symbol instance on the plane.
 #[test]
-fn expanding_warped_type_in_perspective_keeps_its_inline_graphic() {
+fn outlining_warped_type_in_perspective_bends_its_inline_graphic() {
+    for command in ["type.createOutlines", "object.expand"] {
+        let (mut s, rect) = persp_session();
+        s.execute("paint.setStroke", &json!({"ids": [rect.0], "none": true})).unwrap();
+        s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+        let id = persp_text(&mut s);
+        s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": "Box", "shift": 80})).unwrap();
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+        let doc = s.doc().unwrap().doc.clone();
+        let drawn = vectorcraft_render::effects::reshape(Some(&doc), &node(&s, id), None).unwrap();
+        let (_, graphics) = split_inlines(&drawn);
+        let [graphic] = graphics.as_slice() else { panic!("{command}: the canvas draws one graphic: {graphics:?}") };
+        let bent = path_points(graphic);
+        assert!(!bent.is_empty(), "{command}: the graphic has paths");
+        let out = outlined_as_drawn(&mut s, id, command);
+        let got = path_points(&out);
+        for p in &bent {
+            assert!(got.iter().any(|q| q.distance(*p) < 1e-6), "{command}: {p:?} of the bent graphic in the outlines");
+        }
+        let mut symbol_ids = std::collections::HashSet::new();
+        s.doc().unwrap().doc.symbols.iter().for_each(|sym| sym.art.walk(&mut |c| _ = symbol_ids.insert(c.id)));
+        out.walk(&mut |c| {
+            assert!(!matches!(c.kind, NodeKind::SymbolInstance { .. }), "{command}: no instance of the graphic");
+            assert!(!c.extras().inline_art, "{command}: no mark of inline art");
+            assert!(!symbol_ids.contains(&c.id), "{command}: {:?} has an id of the symbol's art", c.id);
+        });
+    }
     let (mut s, rect) = persp_session();
+    s.execute("paint.setStroke", &json!({"ids": [rect.0], "none": true})).unwrap();
     s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
     let id = persp_text(&mut s);
     s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": "Box", "shift": 80})).unwrap();
     s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().appearance.effects.iter_mut().for_each(|e| e.visible = false);
     let h = node(&s, id).projection().unwrap();
-    let out = outlined_as_drawn(&mut s, id, "object.expand");
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let r = s.execute("type.createOutlines", &json!({})).unwrap();
+    let out = node(&s, NodeId(r["ids"][0].as_u64().unwrap()));
     let mut instances = 0;
     out.walk(&mut |c| {
         if matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "Box") {
-            assert_eq!(c.projection(), Some(h));
+            assert_eq!(c.projection(), Some(h), "the instance is drawn on the plane");
             instances += 1;
         }
     });
-    assert_eq!(instances, 1);
+    assert_eq!(instances, 1, "a hidden Warp keeps the instance");
+}
+
+/// Renumbering a warped inline graphic keeps the random Transform of its unlinked mask in place. A
+/// mask whose group has the random Transform, which cannot be baked, or whose random Transform makes
+/// fewer copies than it asks for leaves the type editable.
+#[test]
+fn outlining_warped_type_in_perspective_keeps_the_inline_masks_random_transform() {
+    let moves = json!({"moveH": 30, "moveV": 40, "random": true});
+    // The copies grow until one would reach past the effect's limit, which stops them early.
+    let grows = json!({"scaleH": 10_000, "scaleV": 10_000, "copies": 1000, "random": true});
+    for command in ["type.createOutlines", "object.expand"] {
+        check_inline_masks_random_transform(false, &moves, true, command);
+        check_inline_masks_random_transform(true, &moves, false, command);
+        check_inline_masks_random_transform(false, &grows, false, command);
+    }
+}
+
+/// [`outlining_warped_type_in_perspective_keeps_the_inline_masks_random_transform`] with the
+/// random Transform `params` on a square or on a group that holds it, for `command`, which
+/// `outlines` the type or refuses.
+fn check_inline_masks_random_transform(grouped: bool, params: &serde_json::Value, outlines: bool, command: &str) {
+    use vectorcraft_doc::{Effect, OpacityMask};
+    use vectorcraft_render::effects;
+
+    let (mut s, id) = type_with_graphic(&[("Box", &|d: &mut vectorcraft_doc::Document| {
+        let mut art = red_square(d);
+        let square = red_square(d);
+        let mut mask_art = if grouped { vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(square)]) } else { square };
+        mask_art.appearance.effects.push(Effect { id: "distort.transform".into(), params: params.clone(), visible: true });
+        let mut mask = OpacityMask::new(mask_art, true);
+        mask.linked = false;
+        art.extras_mut().mask = Some(Box::new(mask));
+        art
+    })]);
+    s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+    let mask_art = |art: &vectorcraft_doc::Node| {
+        let mut mask = None;
+        art.walk(&mut |c| {
+            if let Some(m) = &c.extras().mask {
+                assert!(!m.linked);
+                assert!(mask.replace(m.art.clone()).is_none(), "one mask");
+            }
+        });
+        mask.expect("the inline graphic has a mask")
+    };
+    if !outlines {
+        let undo = undo_len(&s);
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        let err = s.execute(command, &json!({})).unwrap_err();
+        assert!(err.to_string().contains("could not be applied in full"), "{command}: {err}");
+        assert!(matches!(node(&s, id).kind, NodeKind::Text(_)), "{command}: the type stays type");
+        assert_eq!(undo_len(&s), undo, "{command}: no undo step");
+        return;
+    }
+    let doc = s.doc().unwrap().doc.clone();
+    let drawn = effects::reshape(Some(&doc), &node(&s, id), None).unwrap();
+    let before = mask_art(&drawn);
+    let want = path_points(&effects::try_bake_appearance(Some(&doc), &before).unwrap().expect("the mask effect is live"));
+    assert!(!want.is_empty());
+
+    let out = outlined_as_drawn(&mut s, id, command);
+    let after = mask_art(&out);
+    assert_ne!(after.id, before.id, "the mask art gets a new id");
+    assert!(!effects::has_geometry(&after.appearance.effects), "the random effect is baked");
+    let got = path_points(&after);
+    assert_eq!(got.len(), want.len());
+    assert!(got.iter().zip(&want).all(|(a, b)| a.distance(*b) < 1e-6), "the mask keeps the geometry drawn with its original id");
+}
+
+/// Warped type in perspective that clips, alone or in a group, clips by its glyphs alone once it is
+/// outlined. When its characters paint, their art holds the inline graphic bent as the canvas draws
+/// it, and no symbol instance.
+#[test]
+fn outlining_warped_clipping_type_in_perspective_clips_without_its_inline_graphic() {
+    use vectorcraft_render::effects::clip_outline;
+
+    for (nested, painted) in [(false, false), (true, false), (false, true)] {
+        let case = format!("nested {nested}, painted {painted}");
+        let (mut s, rect) = persp_session();
+        s.execute("paint.setStroke", &json!({"ids": [rect.0], "none": true})).unwrap();
+        s.execute("symbol.new", &json!({"ids": [rect.0], "name": "Box"})).unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 400, "y": 250, "width": 300, "height": 250})).unwrap()["id"].as_u64().unwrap();
+        let id = persp_text(&mut s);
+        s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": "Box", "shift": 80})).unwrap();
+        let clip = if nested {
+            s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+            s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()
+        } else {
+            id.0
+        };
+        let mask = NodeId(s.execute("object.clippingMask.make", &json!({"ids": [art, clip]})).unwrap()["id"].as_u64().unwrap());
+        s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+        assert!(vectorcraft_render::effects::has_geometry(&node(&s, id).appearance.effects), "{case}: the Warp is visible");
+        let mut bent = vec![];
+        if painted {
+            let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let NodeKind::Text(t) = &mut doc.node_mut(id).unwrap().kind else { panic!("{case}: type") };
+            for r in &mut t.runs {
+                r.style.fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+            }
+            let fill = node(&s, id).clip_paint().fill.unwrap();
+            let doc = s.doc().unwrap().doc.clone();
+            let (_, graphics) = split_inlines(&vectorcraft_render::effects::reshape(Some(&doc), &fill, None).unwrap());
+            assert_eq!(graphics.len(), 1, "{case}: the canvas draws one graphic");
+            bent = path_points(&graphics[0]);
+            assert!(!bent.is_empty(), "{case}: the graphic has paths");
+        }
+        let want = clip_outline(&node(&s, NodeId(clip))).unwrap().0.bounding_box();
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("type.createOutlines", &json!({})).unwrap();
+        let out = node(&s, mask);
+        out.walk(&mut |c| {
+            assert!(!matches!(c.kind, NodeKind::Text(_)), "{case}: outlined");
+            assert!(!matches!(c.kind, NodeKind::SymbolInstance { .. }), "{case}: no instance of the graphic");
+        });
+        let got = clip_outline(&out.children().unwrap()[0]).unwrap().0.bounding_box();
+        let off = [got.x0 - want.x0, got.y0 - want.y0, got.x1 - want.x1, got.y1 - want.y1];
+        assert!(off.iter().all(|d| d.abs() < 0.01), "{case}: {got:?}, clipped to {want:?}");
+        let drawn = path_points(&out);
+        for p in &bent {
+            assert!(drawn.iter().any(|q| q.distance(*p) < 1e-6), "{case}: {p:?} of the bent graphic in the painted art");
+        }
+    }
+}
+
+/// Create Outlines of warped type in perspective whose inline graphic holds more objects than the
+/// limit on inline art leaves the type editable, as for any reshaping it cannot do in full.
+#[test]
+fn outlining_warped_type_in_perspective_past_the_inline_art_limit_keeps_the_type() {
+    let (mut s, id) = type_with_graphic(&[("Many", &|d: &mut vectorcraft_doc::Document| {
+        let n = vectorcraft_render::effects::SYMBOL_ART_MAX_NODES as usize + 1;
+        let squares = (0..n).map(|_| std::sync::Arc::new(red_square(d))).collect();
+        vectorcraft_doc::Node::group(d.alloc_id(), squares)
+    })]);
+    s.execute("perspective.attach", &json!({"ids": [id.0], "plane": "right"})).unwrap();
+    s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 60}})).unwrap();
+    let undo = undo_len(&s);
+    s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    let err = s.execute("type.createOutlines", &json!({})).unwrap_err();
+    assert!(err.to_string().contains("could not be applied in full"), "{err}");
+    assert!(matches!(node(&s, id).kind, NodeKind::Text(_)), "the type stays type");
+    assert_eq!(undo_len(&s), undo, "no undo step");
 }
 
 /// Type in perspective that holds only an inline graphic turns it with its Transform effect.
@@ -704,7 +923,8 @@ fn outlining_warped_type_in_perspective_keeps_gradients_with_inline_graphics() {
         });
         gradients
     };
-    let drawn = placements(&vectorcraft_render::effects::reshape(None, &node(&s, id), None).unwrap());
+    let doc = s.doc().unwrap().doc.clone();
+    let drawn = placements(&vectorcraft_render::effects::reshape(Some(&doc), &node(&s, id), None).unwrap());
     assert_eq!(drawn.len(), 2);
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
     let r = s.execute("type.createOutlines", &json!({})).unwrap();
@@ -892,7 +1112,8 @@ fn reshaped_type_without_letters_takes_the_box_of_its_inline_graphic() {
 
 /// The art of a reshaped inline graphic is plain art: the instances, the type with its own inline
 /// graphics and the effects in it are drawn, whatever the visibility of the symbol's art. Symbols
-/// that are missing, show themselves or nest too deep draw what the canvas draws of them.
+/// that are missing, show themselves or nest too deep draw what the canvas draws of them. Expand
+/// Appearance refuses when the depth limit leaves a graphic out.
 #[test]
 fn reshaped_inline_graphics_hold_nested_art() {
     use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
@@ -903,13 +1124,13 @@ fn reshaped_inline_graphics_hold_nested_art() {
         Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))
     };
     let red_fill = red_square(&mut Document::new(1.0, 1.0)).appearance.fill_paint();
-    // How many inline graphics the type draws, those inside one another included, and how many red
-    // squares.
+    // Count the inline graphics and red squares the type draws, and check if it can expand.
     let shown = |symbols: &[(&str, &MakeArt<'_>)]| {
         let (mut s, id) = type_with_graphic(symbols);
         s.execute("effect.apply", &json!({"ids": [id.0], "effect": "warp.arc", "params": {"bend": 30}})).unwrap();
         let doc = s.doc().unwrap().doc.clone();
-        let drawn = vectorcraft_render::effects::reshape(Some(&doc), &node(&s, id), None).unwrap();
+        let n = node(&s, id);
+        let drawn = vectorcraft_render::effects::reshape(Some(&doc), &n, None).unwrap();
         let (mut graphics, mut red) = (0, 0);
         drawn.walk(&mut |c| {
             graphics += u32::from(c.extras().inline_art);
@@ -918,7 +1139,8 @@ fn reshaped_inline_graphics_hold_nested_art() {
                 red += if let NodeKind::Compound { children, .. } = &c.kind { children.len() } else { 1 };
             }
         });
-        (graphics, red)
+        let expands = vectorcraft_render::effects::expand_outlined(Some(&doc), &n, None).is_some();
+        (graphics, red, expands)
     };
     let holder = |d: &mut Document| {
         let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Box".into(), xf: craft_geom::Affine::IDENTITY });
@@ -929,7 +1151,7 @@ fn reshaped_inline_graphics_hold_nested_art() {
         g.visible = false;
         g
     };
-    let (graphics, red) = shown(&[("Box", &red_square), ("Holder", &holder)]);
+    let (graphics, red, _) = shown(&[("Box", &red_square), ("Holder", &holder)]);
     assert_eq!(graphics, 2, "the holder and the box in its type");
     assert_eq!(red, 4, "three copies of the instance and the box in its type");
     // A missing symbol and a symbol that shows itself leave their slots empty.
@@ -949,8 +1171,9 @@ fn reshaped_inline_graphics_hold_nested_art() {
         .collect();
     for (symbols, reached) in [(depth as usize, true), (depth as usize + 1, false)] {
         let chain: Vec<(&str, &MakeArt<'_>)> = names.iter().map(String::as_str).zip(arts.iter().map(|a| &**a)).take(symbols).collect();
-        let (graphics, red) = shown(&chain);
+        let (graphics, red, expands) = shown(&chain);
         assert_eq!((graphics, red), (depth, usize::from(reached)), "{symbols} symbols");
+        assert_eq!(expands, reached, "Expand Appearance with {symbols} symbols");
     }
 }
 

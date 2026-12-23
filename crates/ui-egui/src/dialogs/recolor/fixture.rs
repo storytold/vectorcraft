@@ -214,6 +214,16 @@ impl Recolor {
         dialogs.with(|host| host.get_mut::<RecolorDialog>().map(|d| f(&app, d)))
     }
 
+    /// Requests the picker for row `i`.
+    pub(crate) fn request_row_picker(&self, i: usize) {
+        use craft::ui::runtime::requests::ColorRequest;
+
+        self.with_dialog(|_, dialog| {
+            dialog.color_request = Some(ColorRequest::new(i.to_string(), craft::theme::Srgba::rgb(0.0, 0.0, 0.0)));
+        })
+        .expect("Recolor Artwork is open");
+    }
+
     /// Whether Recolor Artwork is open.
     pub(crate) fn is_open(&self) -> bool {
         self.host(|host, _| host.is_open::<RecolorDialog>()).unwrap_or(false)
@@ -351,6 +361,25 @@ impl Recolor {
         for pressed in [true, false, true, false] {
             self.fixture.frame(vec![button(pressed)]);
         }
+        self
+    }
+
+    /// The text field named `label`: a row's hex field, not the row's name.
+    fn text_field(&self, label: &str) -> Target {
+        let tree = self.fixture.tree();
+        let field = self.fixture.by_role(Role::TEXT_INPUT).into_iter().find(|t| tree.name_of(t.node) == Some(label));
+        field.unwrap_or_else(|| panic!("no text field named {label:?}"))
+    }
+
+    /// The text of the text field named `label`.
+    pub(crate) fn text_of(&self, label: &str) -> String {
+        self.fixture.tree().value_of(self.text_field(label).node).unwrap_or_default().to_owned()
+    }
+
+    /// Replaces the text of the text field named `label` with `text` and leaves the field with Tab.
+    pub(crate) fn type_into(&mut self, label: &str, text: &str) -> &mut Self {
+        let field = self.text_field(label);
+        self.fixture.click(&field).key(egui::Key::A, Modifiers::COMMAND).type_text(text).key(egui::Key::Tab, Modifiers::NONE);
         self
     }
 

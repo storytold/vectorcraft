@@ -207,6 +207,7 @@ impl VectorcraftApp {
                 value_reads: Default::default(),
                 value_said: None,
                 contour_edit: None,
+                font_comparison: None,
                 panes: Default::default(),
                 windows: crate::doc_windows::Windows::new(known),
                 images_with_other_art: None,
@@ -293,6 +294,10 @@ impl VectorcraftApp {
             retype_runs: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            font_downloads: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            similar_fonts: Default::default(),
             autosave: Default::default(),
             recovery: Default::default(),
             closing: None,
@@ -491,6 +496,7 @@ impl VectorcraftApp {
         crate::panels::three_d::poll_material_source(self);
         placing::poll(self);
         retype_runs::poll(self);
+        crate::panels::retype::similar::poll(self);
         // The handlers' time counts toward the frame-time sample, as the delivery after the UI
         // pass does.
         let t0 = monotonic_ms();
@@ -744,14 +750,19 @@ impl VectorcraftApp {
         }
         crate::script_runs::poll(self);
         // Apply the work that waited for the script in the frame it ended in.
-        if script_was_running && !self.session.script_running() && self.poll_finished_work() {
-            ctx.request_repaint();
+        if script_was_running && !self.session.script_running() {
+            self.follow_fonts();
+            if self.poll_finished_work() {
+                ctx.request_repaint();
+            }
         }
         // A panel's, a dialog's or the text input's commit journaled in the frame before.
         crate::panels::actions::after_journaled_edit(self);
         // A change to the document the Home screen covers, made by work that finished this frame or outside a command
         // (a synchronous place, a background job), shows the document before the frame is drawn.
         crate::menus::reveal_covered_changes(self);
+        // A selection made on the canvas drops the rows picked in the Links panel, which may be closed.
+        crate::panels::links::drop_stale_picks(self);
         crate::scripts_menu::poll(self, ctx);
         // A palette event whose run starts on the next frame. While a run goes on, the block below
         // asks for its frames, and a run that waits for the person goes on at their next input. An
@@ -793,6 +804,7 @@ impl VectorcraftApp {
             || !self.trace_runs.running.is_empty()
             || self.retype_runs.running.is_some()
             || self.concept_runs.busy()
+            || crate::panels::retype::similar::busy(self)
         {
             // Keep the status bar's progress moving and pick the result up when it arrives.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1047,6 +1059,7 @@ impl VectorcraftApp {
         // storytold/craft-libs#4891 and #5291 (`dialogs::shell_words`).
         let words = dialogs::shell_words(self).map(WordsOverride::Overlay);
         dialogs::three_d::sync_layout(self, &ctx);
+        dialogs::color_picker::follow_owners(self);
         let shown = with_env(ui, |env| env.words = words, |ui| shell.show(ui, self));
         // The status bar's pointer position and timings, in the rooms the status slot left for them, in the env the slot
         // had there.
@@ -1097,6 +1110,7 @@ impl VectorcraftApp {
         // Only a field's commit in the pass of the press is the one it made.
         self.canvas.committed_preview = false;
         panels::properties::drop_unshown_tool_draft(self);
+        panels::path_length::drop_unshown_draft(self);
         self.drop_formats_after_egui_copy(&ctx);
         // A command run by a menu, panel or dialog in this pass may have queued its text copy
         // after the input. Publish it now: an idle web host may have no further frame to run it in.
