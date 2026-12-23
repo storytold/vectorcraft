@@ -1,4 +1,4 @@
-use crate::import_scan::ImageScope;
+use crate::import_scan::{ImageScope, Walked};
 use craft_image_codecs::ChannelLayout;
 
 use super::entry::{INTENT_KEY, INVISIBLE_TEXT_NOTE, MAX_NESTED, OUTLINED_TEXT_NOTE, UNSORTED, WHITE_KEY};
@@ -55,18 +55,24 @@ fn off_page_stroke_outline(page: craft_geom::Rect, path: &BezPath, transform: Af
 }
 
 impl Builder<'_> {
-    /// The area the clips open now leave of what the interpreter draws.
-    fn clip_area(&self) -> craft_geom::Rect {
-        self.clips.last().map_or(self.view, |(area, _)| *area)
+    /// Does `sh` fill `area` with the shading drawn now, which the page's walk counts as `drawn`?
+    /// In a nested reading, which the walk doesn't follow, that isn't known: taken as so.
+    fn fills_by_sh(&self, area: craft_geom::Rect, drawn: Option<Walked>) -> bool {
+        let Some(Walked::Path(i)) = drawn else { return true };
+        if self.scan.shadings_placed {
+            return self.scan.shadings.binary_search(&i).is_ok();
+        }
+        let clip = self.clips.last().map_or(self.view, |(area, _)| *area);
+        !self.scan.shadings.is_empty() && same_rect(area, clip, 0.1)
     }
 
     /// `sh` fills the area the clips leave of what the interpreter draws. On a `.ai` page that is
     /// far wider than the artboard ([`Builder::place_page`]): the area `path` of an `sh`, its sides
-    /// that no clip bounds moved to the artboard's. `None` for the fill of another path, and when
-    /// nothing moves.
-    fn shading_area(&self, path: &BezPath) -> Option<BezPath> {
+    /// that no clip bounds moved to the artboard's. `drawn` is its place in the page's walk. `None`
+    /// for the fill of another path, and when nothing moves.
+    fn shading_area(&self, path: &BezPath, drawn: Option<Walked>) -> Option<BezPath> {
         let (page, view, b) = (self.page, self.view, path.bounding_box());
-        if self.page_boxes.is_empty() || page.area() <= 0.0 || !is_rectangle(path) || !same_rect(b, self.clip_area(), 0.1) {
+        if self.page_boxes.is_empty() || page.area() <= 0.0 || !is_rectangle(path) || !self.fills_by_sh(b, drawn) {
             return None;
         }
         // One axis: the area's sides, the view's and the artboard's. In a clip wholly past the
@@ -84,8 +90,8 @@ impl Builder<'_> {
         let (x0, x1) = sides((b.x0, b.x1), (view.x0, view.x1), (page.x0, page.x1));
         let (y0, y1) = sides((b.y0, b.y1), (view.y0, view.y1), (page.y0, page.y1));
         let mut area = craft_geom::Rect::new(x0, y0, x1, y1);
-        // Each artboard inside one clip draws the gradient again: each takes its own part.
-        if self.shared_pages && area.intersect(page).area() > 0.0 {
+        // Each artboard inside one clip draws the `sh` again: each takes its own part.
+        if self.shared_pages && drawn.is_some() && area.intersect(page).area() > 0.0 {
             area = area.intersect(page);
         }
         (area != b).then(|| area.to_path(0.1))
@@ -160,7 +166,7 @@ impl<'a> Device<'a> for Builder<'_> {
         };
         if shading.is_some()
             && matches!(draw_mode, PathDrawMode::Fill(_))
-            && let Some(area) = self.shading_area(&bp)
+            && let Some(area) = self.shading_area(&bp, walked)
         {
             bp = area;
         }
@@ -273,7 +279,8 @@ impl<'a> Device<'a> for Builder<'_> {
         // where it cuts art (#14127).
         let covers = path.elements().len() <= 6 && self.page.area() > 0.0 && craft_geom::hit::polygon_covers_rect(path, self.page, 0.01);
         let to_box = covers && is_rectangle(path) && self.page_boxes.iter().any(|b| same_rect(*b, path.bounding_box(), 0.01));
-        self.clips.push((self.clip_area().intersect(path.bounding_box()), to_box));
+        let around = self.clips.last().map_or(self.view, |(area, _)| *area);
+        self.clips.push((around.intersect(path.bounding_box()), to_box));
         if to_box {
             return;
         }

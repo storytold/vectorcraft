@@ -455,6 +455,11 @@ pub(crate) struct Scan<'p> {
     /// Each fill and each stroke of a path the interpreter draws (a fill-and-stroke operator is
     /// a fill, then a stroke; `sh` is a fill): whether it overprints.
     pub paints: Vec<bool>,
+    /// The indices in [`Self::paints`] of the fills by `sh`, in order.
+    pub shadings: Vec<usize>,
+    /// The interpreter draws as many paths as the walk counts, so `shadings` tells which of them
+    /// `sh` fills.
+    pub shadings_placed: bool,
     /// How the text shown before each of [`Self::paints`] (since the one before it) overprints,
     /// and last the text after them all: one more entry than `paints`.
     pub texts: Vec<TextOverprint>,
@@ -2425,7 +2430,11 @@ impl<'p> Walker<'_, 'p> {
                         let ink = self.shading_ink(&sh);
                         self.save();
                         self.set_pattern(false, ink);
+                        let at = self.out.paints.len();
                         self.painted(false);
+                        if self.out.paints.len() > at {
+                            self.out.shadings.push(at);
+                        }
                         self.restore();
                     }
                 }

@@ -1,8 +1,8 @@
 use super::actual_text::ActualGlyph;
 use super::cid::{CidText, FontInfo, comparable, font_chars, identify_glyph, matching_face, replacement, unify_radical};
 use super::entry::{
-    AI_VIEW, CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE, TEXT_OUTLINES,
-    TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, max_objects,
+    AI_VIEW, CLIPS_LEFT_OUT, CONFLICTING_GLYPHS_NOTE, MAX_NESTED, OVERPRINT_UNREAD, OVERPRINT_ZERO_MODE, PATTERN_REUSE, RESHAPED_TEXT_NOTE,
+    TEXT_OUTLINES, TOO_MANY_OBJECTS, UNMATCHED_GLYPHS_NOTE, UNNAMED_CHARACTERS_NOTE, max_objects,
 };
 use super::reshaped;
 use super::state::{
@@ -553,8 +553,10 @@ impl<'p> Builder<'p> {
             let mut outline = path.clone();
             if self.shared_pages && self.nested == 0 {
                 // Another artboard's art ([`Self::shared_pages`]): in the group it would stay.
-                run.retain(|n| self.reach(n).is_none_or(|b| touches(b, self.page)));
-                let Some(reach) = run.iter().filter_map(|n| self.reach(n)).reduce(|a, b| a.union(b)) else { continue };
+                // Of type both its ink counts and its bounds, which take in its strokes.
+                let reaches = |n: &Arc<Node>| [self.reach(n), n.visual_bounds()].into_iter().flatten();
+                run.retain(|n| reaches(n).next().is_none() || reaches(n).any(|b| touches(b, self.page)));
+                let Some(reach) = run.iter().flat_map(reaches).reduce(|a, b| a.union(b)) else { continue };
                 // The artboards are laid out by the clip's box: round several of them, it stops
                 // where its art does.
                 if is_rectangle(path) {
@@ -563,7 +565,7 @@ impl<'p> Builder<'p> {
             }
             // Nested clips make groups the file doesn't draw, so they count as objects too.
             let Some(left) = self.objects_left.checked_sub(1) else {
-                self.warn(TOO_MANY_OBJECTS);
+                self.warn(CLIPS_LEFT_OUT);
                 run.into_iter().for_each(|n| self.emit(n, group));
                 continue;
             };

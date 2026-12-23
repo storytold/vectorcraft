@@ -47,6 +47,10 @@ const MAX_OBJECTS: usize = vectorcraft_doc::node::MAX_READ_NODES / 2;
 /// Warning: the import reached [`MAX_OBJECTS`].
 pub(super) const TOO_MANY_OBJECTS: &str = "the file draws more objects than can be imported: the rest were left out";
 
+/// Warning: [`MAX_OBJECTS`] left no room for the clip group of a clip larger than the artboard.
+pub(super) const CLIPS_LEFT_OUT: &str =
+    "the file draws more objects than can be imported: art cut by a clipping path larger than its artboard opened unclipped";
+
 /// [`MAX_OBJECTS`], lowered by tests that need an import past it.
 #[cfg(not(test))]
 pub(super) fn max_objects() -> usize {
@@ -501,7 +505,10 @@ fn read_opened(
         // page keeps them only when it uses such an ink and the interpreter draws as many paths
         // there as the walk counts.
         let tied = scan.inks.iter().any(|n| b.colors.tied(n));
-        if !(tied && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len())) {
+        let placed = ai && b.shared_pages && !scan.shadings.is_empty();
+        let counted = (tied || placed) && drawn_paths(page, Context::new(xf, view, &cache, pdf.xref(), settings.clone())) == Some(scan.paints.len());
+        scan.shadings_placed = counted;
+        if !(tied && counted) {
             scan.inks.clear();
         }
         if route {

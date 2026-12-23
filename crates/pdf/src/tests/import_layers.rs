@@ -946,7 +946,9 @@ fn an_ai_file_keeps_a_clip_larger_than_its_artboard() {
         assert_eq!(d.art_bounds().unwrap().x1.round(), 135.0, "the square past the clip shows: {content}");
 
         let plain = open_trimmed(&[PdfPage { entries: String::new(), ..page }], &[&form], "");
-        assert!(document_clips(&plain).iter().all(|(size, _)| *size == (100.0, 100.0)), "{content}");
+        let mut sizes: Vec<_> = document_clips(&plain).into_iter().map(|(size, _)| size).collect();
+        sizes.dedup();
+        assert_eq!(sizes, [(100.0, 100.0)], "clipped to the page alone: {content}");
     }
 }
 
@@ -1038,14 +1040,30 @@ fn a_clip_round_two_artboards_of_an_ai_file_brings_each_object_in_once() {
 fn a_gradient_filled_shape_past_an_ai_files_artboard_keeps_its_size() {
     let resources = "/Pattern << /P0 << /PatternType 2 /Shading << /ShadingType 2 /ColorSpace /DeviceRGB /Coords [0 0 100 0] \
          /Function << /FunctionType 2 /Domain [0 1] /C0 [1 0 0] /C1 [0 0 1] /N 1 >> >> >> >>";
-    let page = PdfPage { resources: resources.into(), ..ai_page("/Pattern cs /P0 scn 20 20 110 30 re f") };
-    let mut widths = vec![];
-    open_trimmed(&[page.clone(), page], &[], "").walk(|n| {
-        if matches!(n.kind, NodeKind::Path { .. }) {
-            widths.push(n.geometric_bounds().unwrap().width().round());
-        }
-    });
-    assert_eq!(widths, [110.0, 110.0]);
+    // On its own, and in a clip of its own size.
+    for content in ["/Pattern cs /P0 scn 20 20 110 30 re f", "q -5 -5 110 110 re W n /Pattern cs /P0 scn -5 -5 110 110 re f Q"] {
+        let page = PdfPage { resources: resources.into(), ..ai_page(content) };
+        let mut widths = vec![];
+        open_trimmed(&[page.clone(), page], &[], "").walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                widths.push(n.geometric_bounds().unwrap().width().round());
+            }
+        });
+        assert_eq!(widths, [110.0, 110.0], "{content}");
+    }
+}
+
+/// Type whose stroke alone reaches an artboard belongs to it: it stays in the clip group, whose
+/// clip leaves the stroke whole there.
+#[test]
+fn type_with_only_its_stroke_on_an_ai_files_artboard_stays_in_the_clip() {
+    let resources = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+    let art = "q -5 -5 310 110 re W n BT /F1 20 Tf 2 Tr 60 w 1 0 0 RG -20 40 Td (I) Tj ET Q";
+    let page = |content: &str| PdfPage { resources: resources.into(), ..ai_page(content) };
+    let d = open_trimmed(&[page(art), page("20 20 10 10 re f")], &[], "");
+    let clips = document_clips(&d);
+    let [((width, _), _)] = clips.as_slice() else { panic!("one clip group: {clips:?}") };
+    assert!(*width > 5.0, "the clip takes in the stroke on the artboard: {clips:?}");
 }
 
 /// The elements of a knockout group stay its elements when a larger clip cuts them.
@@ -1110,9 +1128,11 @@ fn clip_groups_of_an_ai_files_larger_clip_count_as_objects() {
         let old = crate::import::TEST_MAX_OBJECTS.replace(limit);
         let r = crate::import::read(&bytes, &ImportOptions::default());
         crate::import::TEST_MAX_OBJECTS.set(old);
-        r.unwrap().warnings.iter().any(|w| w.contains("the rest were left out"))
+        let r = r.unwrap();
+        let drawn = r.document.layers[0].children().map_or(0, |c| c.len());
+        (drawn, r.warnings.iter().any(|w| w.contains("opened unclipped")))
     };
-    assert_eq!((left_out(1), left_out(2)), (true, false));
+    assert_eq!((left_out(1), left_out(2)), ((1, true), (1, false)), "past the limit the art stays and its clip goes");
 }
 
 /// A larger clip round two layers and art outside them leaves each on its own layer, in a clip
@@ -1167,15 +1187,18 @@ fn an_ai_files_sh_gradient_fills_its_clip_or_the_artboard() {
     }
 
     // Two artboards inside one clip each draw the gradient again: each takes its own part.
-    let draw = "q -5 -5 310 110 re W n /S0 sh Q";
-    let pages = [draw.to_string(), format!("1 0 0 1 -200 0 cm {draw}")].map(|c| PdfPage { resources: resources.into(), ..ai_page(&c) });
-    let mut widths = vec![];
-    open_trimmed(&pages, &[], "").walk(|n| {
-        if matches!(n.kind, NodeKind::Path { .. }) {
-            widths.push(n.geometric_bounds().unwrap().width().round());
-        }
-    });
-    assert_eq!(widths, [100.0, 100.0]);
+    // Also after a stroke of no path, which draws nothing.
+    for before in ["", "S"] {
+        let draw = format!("q -5 -5 310 110 re W n {before} /S0 sh Q");
+        let pages = [draw.clone(), format!("1 0 0 1 -200 0 cm {draw}")].map(|c| PdfPage { resources: resources.into(), ..ai_page(&c) });
+        let mut widths = vec![];
+        open_trimmed(&pages, &[], "").walk(|n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                widths.push(n.geometric_bounds().unwrap().width().round());
+            }
+        });
+        assert_eq!(widths, [100.0, 100.0], "{before:?}");
+    }
 }
 
 /// The editor's private data of a `.ai` is its `AIPrivateData` streams, joined in order.
