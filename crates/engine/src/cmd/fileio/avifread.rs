@@ -6,7 +6,8 @@
 //!
 //! The decoder reads the primary item as one `av01` picture or a `grid` of them, at 8, 10 or 12
 //! bits, with an alpha auxiliary image, and applies the container's `clap`, `irot` and `imir`. The
-//! tiles grids list are counted against the pixel allowance before they are decoded.
+//! tiles grids list are counted against the pixel allowance before they are decoded. A grid without
+//! color information takes its first tile's ICC profile.
 //! Colors become sRGB. The decoder gives a PQ or HLG image as linear light, which is clipped at SDR
 //! reference white; an ICC profile beside it is not applied. In every other image an embedded RGB
 //! ICC profile is converted by the color engine and wins over an `nclx` box. Without one, the
@@ -121,14 +122,8 @@ mod decoder {
     /// anything is decoded. The decoder doesn't compare it with a tile's picture as it does for a
     /// single picture, so each grid's first tile is then decoded alone, which refuses one that
     /// declares another size than it has.
-    fn check_grids(bytes: &[u8], limits: &Limits) -> Result<(), String> {
-        // Without a `meta` box there are no items; the decoder says what the file is.
-        if !boxes(bytes).any(|(t, _)| t == b"meta") {
-            return Ok(());
-        }
-        let container = Container::read(bytes).ok_or(UNREADABLE)?;
-        let grids = container.grids().ok_or(UNREADABLE)?;
-        for tiles in &grids {
+    fn check_grids(container: &Container, grids: &[Vec<u32>], limits: &Limits) -> Result<(), String> {
+        for tiles in grids {
             let (w, h) = tiles.first().and_then(|tile| container.size(*tile)).ok_or(UNREADABLE)?;
             if (u64::from(w) * u64::from(h)).saturating_mul(tiles.len() as u64) > limits.max_pixels {
                 return Err(TOO_LARGE.into());
@@ -146,8 +141,26 @@ mod decoder {
     }
 
     pub(super) fn decode(bytes: &[u8], max_alloc: u64) -> Result<(image::RgbaImage, Option<(f64, f64)>), String> {
-        let limits = Limits { max_alloc, max_pixels: max_alloc / 4, ..Limits::default() };
-        check_grids(bytes, &limits)?;
+        // A sequence without a still image has a `moov` box and no `meta` box.
+        let has = |kind| boxes(bytes).any(|(t, _)| t == kind);
+        if has(b"moov") && !has(b"meta") {
+            return Err(UNSUPPORTED.into());
+        }
+        let container = Container::read(bytes).ok_or(UNREADABLE)?;
+        let parts = container.parts().ok_or(UNREADABLE)?;
+        if parts.images.iter().chain(parts.grids.iter().flatten()).any(|item| container.layered(*item)) {
+            return Err(UNSUPPORTED.into());
+        }
+        // Several copies of the image are held at once: 16-bit RGBA samples, and for PQ and HLG
+        // images two in 32-bit floating point as well. Without an `nclx` box only the AV1 data says
+        // whether an image is one of them, so it counts as one. The AV1 decoder keeps to a memory
+        // budget of its own, which holds a dozen pictures.
+        let bytes_per_pixel = match container.transfer(container.primary) {
+            Some(transfer) if ![16, 18].contains(&transfer) => 8,
+            _ => 32,
+        };
+        let limits = Limits { max_pixels: max_alloc / bytes_per_pixel, ..Limits::default() };
+        check_grids(&container, &parts.grids, &limits)?;
         let image = picture(bytes, &limits, false).map_err(|e| message(&e))?;
         let (w, h) = (image.width(), image.height());
         let too_large = || format!("an image of {w} × {h} pixels is too large to draw");
@@ -181,8 +194,10 @@ mod decoder {
         // An ICC profile describes the samples as they are stored. PQ and HLG samples, the ones that
         // come as floating point, were already made linear, so a profile would convert them twice.
         let stored = sample != SampleType::F32;
-        let profile =
-            image.icc.as_deref().filter(|_| stored).and_then(|icc| IccProfile::from_bytes(None, icc).ok()).filter(|p| p.kind == ProfileKind::Rgb);
+        // A grid without color information of its own has its tiles'.
+        let tile = parts.tile.filter(|_| container.properties(container.primary, b"colr").next().is_none());
+        let icc = image.icc.as_deref().or_else(|| container.icc(tile?));
+        let profile = icc.filter(|_| stored).and_then(|icc| IccProfile::from_bytes(None, icc).ok()).filter(|p| p.kind == ProfileKind::Rgb);
         let read = |s: &[u8]| -> f32 {
             match sample {
                 SampleType::U8 => f32::from(s.first().copied().unwrap_or(0)) / 255.0,

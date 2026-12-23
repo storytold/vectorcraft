@@ -95,6 +95,17 @@ struct Reference<'a> {
     to: Vec<u32>,
 }
 
+/// The items that make up the primary image.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+pub(super) struct Parts {
+    /// The primary item, then its alpha image.
+    pub(super) images: Vec<u32>,
+    /// The tiles of each image that is a grid, one entry for each time the grid lists a tile.
+    pub(super) grids: Vec<Vec<u32>>,
+    /// The first tile of the primary item, when that is a grid.
+    pub(super) tile: Option<u32>,
+}
+
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 impl<'a> Container<'a> {
     /// The `auxC` types of an alpha image: the AV1 and the older HEVC spelling.
@@ -136,10 +147,8 @@ impl<'a> Container<'a> {
         Some(types)
     }
 
-    /// The tiles listed by the grids that make up the image, one entry for each listing: those of
-    /// the primary item, then those of its alpha image. A single picture is left out. `None` when
-    /// the items can't be read.
-    pub(super) fn grids(&self) -> Option<Vec<Vec<u32>>> {
+    /// What the primary image is made of. `None` when the items can't be read.
+    pub(super) fn parts(&self) -> Option<Parts> {
         let types = self.types()?;
         let is_alpha = |item: u32| {
             let urn = |d: &'a [u8]| d.get(4..).and_then(|d| d.split(|b| *b == 0).next()).unwrap_or_default();
@@ -148,8 +157,34 @@ impl<'a> Container<'a> {
         // The first alpha image counts.
         let alpha = self.references(b"auxl")?.into_iter().find(|r| r.to.contains(&self.primary) && is_alpha(r.from)).map(|r| r.from);
         let lists = self.references(b"dimg")?;
-        let grids = [Some(self.primary), alpha].into_iter().flatten().filter(|item| types.get(item).is_some_and(|t| *t == b"grid"));
-        Some(grids.map(|grid| lists.iter().filter(|r| r.from == grid).flat_map(|r| r.to.iter().copied()).collect()).collect())
+        let tiles = |grid: u32| -> Option<Vec<u32>> {
+            types.get(&grid).filter(|t| **t == b"grid")?;
+            Some(lists.iter().filter(|r| r.from == grid).flat_map(|r| r.to.iter().copied()).collect())
+        };
+        let color = tiles(self.primary);
+        let tile = color.as_ref().and_then(|tiles| tiles.first().copied());
+        Some(Parts {
+            images: std::iter::once(self.primary).chain(alpha).collect(),
+            grids: color.into_iter().chain(alpha.and_then(tiles)).collect(),
+            tile,
+        })
+    }
+
+    /// Whether `item` is one of several layers in its AV1 data: it selects a layer (`lsel`) or an
+    /// operating point (`a1op`), or says where the layers end (`a1lx`).
+    pub(super) fn layered(&self, item: u32) -> bool {
+        [b"lsel", b"a1op", b"a1lx"].into_iter().any(|kind| self.properties(item, kind).next().is_some())
+    }
+
+    /// The transfer characteristics (ITU-T H.273) that `item`'s first `nclx` box names.
+    pub(super) fn transfer(&self, item: u32) -> Option<u32> {
+        let nclx = self.properties(item, b"colr").find_map(|d| d.strip_prefix(b"nclx"))?;
+        Fields(nclx.get(2..)?).take(2)
+    }
+
+    /// The first ICC profile `item` has.
+    pub(super) fn icc(&self, item: u32) -> Option<&'a [u8]> {
+        self.properties(item, b"colr").find_map(|d| d.strip_prefix(b"prof").or_else(|| d.strip_prefix(b"rICC")))
     }
 
     /// The width and height `item` declares (`ispe`).

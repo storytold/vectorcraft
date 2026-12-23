@@ -327,8 +327,8 @@ fn grids(g: &Grids) -> Vec<u8> {
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 #[test]
 fn the_tiles_of_every_grid_count_against_the_allowance() {
-    // 256 tiles of 32 × 32 in the larger grid, at 4 bytes a pixel.
-    let allowance = 256 * 32 * 32 * 4;
+    // 256 tiles of 32 × 32 in the larger grid, at 32 bytes a pixel without an `nclx` box.
+    let allowance = 256 * 32 * 32 * 32;
     for (color, alpha) in [(16, 0), (0, 16), (16, 16), (1, 16)] {
         let file = grids(&Grids { color, alpha, tile: 32, tile_alpha: false });
         let (image, _) = super::avifread::decode(&file, allowance).unwrap_or_else(|e| panic!("{color} and {alpha} rows: {e}"));
@@ -346,6 +346,67 @@ fn a_grid_whose_tile_declares_another_size_than_it_has_is_refused() {
     for (color, alpha) in [(2, 0), (0, 2)] {
         let refused = super::avifread::decode(&grids(&Grids { color, alpha, tile: 1, tile_alpha: false }), MAX_RASTER_ALLOC).unwrap_err();
         assert!(refused.contains("the AVIF file can't be read"), "{color} and {alpha} rows: {refused}");
+    }
+}
+
+/// The allowance is for the copies of the image held at once. It isn't the AV1 decoder's budget,
+/// which has to hold a dozen pictures: the smaller of these allowances holds none.
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn the_allowance_counts_the_copies_of_an_image() {
+    for (nclx, bytes) in [(Some((1, 13)), 8), (Some((9, 16)), 32), (Some((9, 18)), 32), (None, 32)] {
+        let file = tones(&Parts { nclx, ..Parts::default() });
+        let allowance = 32 * 32 * bytes;
+        assert!(super::avifread::decode(&file, allowance).is_ok(), "nclx {nclx:?}");
+        let refused = super::avifread::decode(&file, allowance - 1).unwrap_err();
+        assert!(refused.contains("too large to draw"), "nclx {nclx:?}: {refused}");
+    }
+}
+
+/// A file with a grid of one tile, the picture of `tones.avif`, and an item that is no part of the
+/// image. `property` goes to the grid (item 1), its tile (2) or the other item (3).
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn one_tile(property: Vec<u8>, item: u16) -> Vec<u8> {
+    let properties = [ispe(32, 32), bx(b"av1C", &[&[0x81, 0x20, 0, 0]]), property];
+    let own = |id: u16, props: &'static [u8]| if id == item { props } else { &props[..props.len() - 1] };
+    let items: [Item; 3] = [
+        (1, b"grid", &[0, 0, 0, 0, 0, 32, 0, 32], own(1, &[1, 3])),
+        (2, b"av01", picture(), own(2, &[1, 2, 3])),
+        (3, b"av01", picture(), own(3, &[1, 2, 3])),
+    ];
+    container(&items, &properties, &[(b"dimg", 1, &[2])])
+}
+
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn a_grid_without_color_information_takes_its_tiles_profile() {
+    let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::DISPLAY_P3).unwrap();
+    let plain = decoded(&tones(&Parts::default()));
+    let profiled = decoded(&tones(&Parts { icc: Some(&icc), ..Parts::default() }));
+    assert_ne!(profiled, plain, "the profile is applied");
+    for (item, want) in [(1, &profiled), (2, &profiled), (3, &plain)] {
+        assert_eq!(&decoded(&one_tile(bx(b"colr", &[b"prof", &icc]), item)), want, "item {item}");
+    }
+    // A single picture doesn't take the profile of a tile of its alpha image.
+    let alpha_grid = |tile: &[u8]| {
+        let auxiliary = bx(b"auxC", &[&FULL, b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0"]);
+        let properties = [ispe(32, 32), bx(b"av1C", &[&[0x81, 0x20, 0, 0]]), auxiliary, bx(b"colr", &[b"prof", &icc])];
+        let items: [Item; 3] = [(1, b"av01", picture(), &[1, 2]), (2, b"av01", picture(), tile), (3, b"grid", &[0, 0, 0, 0, 0, 32, 0, 32], &[1, 3])];
+        decoded(&container(&items, &properties, &[(b"dimg", 3, &[2]), (b"auxl", 3, &[1])]))
+    };
+    assert_eq!(alpha_grid(&[1, 2, 4]), alpha_grid(&[1, 2]));
+}
+
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+#[test]
+fn layered_images_are_refused() {
+    for kind in [b"lsel", b"a1op", b"a1lx"] {
+        for (item, refused) in [(1, true), (2, true), (3, false)] {
+            let result = super::avifread::decode(&one_tile(bx(kind, &[&[0; 7]]), item), MAX_RASTER_ALLOC);
+            let e = result.err().unwrap_or_default();
+            assert_eq!(e.contains("holds a kind of image that can't be read"), refused, "{kind:?} of item {item}: {e}");
+            assert_eq!(e.is_empty(), !refused, "{kind:?} of item {item}: {e}");
+        }
     }
 }
 
@@ -510,6 +571,10 @@ fn damaged_and_oversized_files_are_refused() {
     let first = decoded(SEQUENCE);
     assert_eq!(first.dimensions(), (16, 16));
     assert_eq!(first.get_pixel(8, 8).0, [255, 0, 0, 255]);
+    let mut without_still = SEQUENCE.to_vec();
+    let meta = without_still.windows(4).position(|w| w == b"meta").unwrap();
+    without_still[meta..meta + 4].copy_from_slice(b"free");
+    assert!(message(&without_still).contains("holds a kind of image that can't be read"), "{}", message(&without_still));
     for cut in [40, QUADRANTS.len() / 2, QUADRANTS.len() - 8] {
         assert!(message(&QUADRANTS[..cut]).contains("the AVIF file can't be read"), "cut at {cut}: {}", message(&QUADRANTS[..cut]));
     }

@@ -4,7 +4,7 @@ AVIF images open and place from `.avif`, linked or embedded, as the [supported f
 
 VectorCraft's own rules:
 
-- An RGB ICC profile is converted to sRGB. Without one, the `nclx` box's BT.709, linear or sRGB curve and its Display P3 or BT.2020 primaries are converted.
+- An RGB ICC profile is converted to sRGB. A grid without color information takes its first tile's profile. Without a profile, the `nclx` box's BT.709, linear or sRGB curve and its Display P3 or BT.2020 primaries are converted.
 - PQ and HLG images are clipped at SDR reference white, and their ICC profile is not applied.
 - EXIF resolution tags from 1 to 100,000 ppi size the image. Other images take 72 ppi.
 - An image sequence opens as its primary still image.
