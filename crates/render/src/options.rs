@@ -213,6 +213,18 @@ pub struct RenderOptions {
     /// Draw positive object and paint opacity at full strength with Normal blending.
     /// Opacity masks keep their luminance, and transparent Bitmaps keep their live cutoff.
     pub coverage_opacity: bool,
+    /// Draw the art as it is, and plan its Rasterize bands as [`Self::coverage_opacity`] does, so that
+    /// both draws make the same images in bands when they near the allowance of band pixels. A
+    /// pattern tile painted both inside and outside a transparent Bitmap is drawn and charged for each,
+    /// and a transparent Bitmap that uses the drawing's resolution draws and charges its art twice.
+    pub coverage_bands: bool,
+}
+
+impl RenderOptions {
+    /// Whether Rasterize bands are planned as for a coverage draw.
+    pub(crate) fn plans_coverage(&self) -> bool {
+        self.coverage_opacity || self.coverage_bands
+    }
 }
 
 /// The opacity of the art around an isolated group or layer.
@@ -305,6 +317,7 @@ impl Default for RenderOptions {
             shadows_only: false,
             rasterize_bands: false,
             coverage_opacity: false,
+            coverage_bands: false,
         }
     }
 }

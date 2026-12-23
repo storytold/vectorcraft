@@ -447,7 +447,8 @@ impl Session {
     /// through, in place of the working spaces (with no document open, or none assigned: the working
     /// spaces), after a switch, an open, a close, a revert or a restored document brought another
     /// document or another assignment to the front. The open documents redraw when the active color
-    /// settings change. New art is left no paint of a pattern that document lacks
+    /// settings change. New art is left no paint of a pattern that document lacks, and its untouched
+    /// default paints take the color mode of a document that came to the front
     /// ([`Session::settle_new_art_patterns`]).
     pub(crate) fn sync_front_profiles(&mut self) {
         if self.prefs.dimension_options_per_document {
@@ -810,6 +811,8 @@ impl Session {
         } else {
             self.sync_opened_composite_fonts(index);
             self.sync_front_profiles();
+            // The document in front is the same one, so settling new art does not look at its mode.
+            self.paint.follow_color_mode(self.docs[index].doc.color_mode);
         }
         self.evaluate_plugin_art(index);
         true
