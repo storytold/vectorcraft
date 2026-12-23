@@ -1457,6 +1457,51 @@ fn an_image_drawn_with_its_own_effects_adds_no_shape() {
     assert_eq!(leaves.iter().map(|l| l.id).collect::<Vec<_>>(), [NodeId(2)]);
 }
 
+/// The mask of a symbol instance, or of an image without a document, keeps its objects' effects to run
+/// after the group's when the geometry effect of the member is on its fill or stroke, as when it is on
+/// the object. With no geometry effect that paints on the member, and for an image with a document,
+/// whose own effects run first, the 100 pt square in the mask is offset to 120 pt before the group's
+/// effects.
+#[test]
+fn the_mask_of_a_member_with_an_effect_on_its_fill_or_stroke_keeps_its_order() {
+    let instance = || Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "s".into(), xf: craft_geom::Affine::IDENTITY });
+    let fill = |e: Effect| {
+        let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+        fill.effects.push(e);
+        AppearanceItem::Fill(fill)
+    };
+    let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+    stroke.effects.push(offset_10());
+    let with_item = |mut n: Node, item: AppearanceItem| {
+        n.appearance.items = vec![item];
+        n
+    };
+    let hidden = Effect { visible: false, ..offset_10() };
+    let rectangle = effect("convertToShape.rectangle", serde_json::json!({"relative": true, "extraW": 20, "extraH": 20}));
+    let image = with_item(image_node(1), fill(rectangle));
+    let doc = Document::new(800.0, 800.0);
+    for (what, doc, member, keeps) in [
+        ("an instance's own effect", None, with_effect(instance(), offset_10()), true),
+        ("an instance's fill effect", None, with_item(instance(), fill(offset_10())), true),
+        ("an instance's stroke effect", None, with_item(instance(), AppearanceItem::Stroke(stroke)), true),
+        ("an image's fill effect without a document", None, image.clone(), true),
+        ("an image's fill effect", Some(&doc), image, false),
+        ("an instance's hidden fill effect", None, with_item(instance(), fill(hidden)), false),
+        ("an instance without effects", None, instance(), false),
+    ] {
+        let member = masked_by(member, with_effect(square_at_100(), offset_10()), true);
+        let mut group = Node::group(NodeId(10), vec![Arc::new(member)]);
+        members_as_drawn(doc, &mut group);
+        let mask = &group.children().unwrap()[0].extras().mask.as_deref().unwrap().art;
+        let mut left = 0;
+        mask.walk(&mut |c| left += crate::reshape::geometry_effects(c).len());
+        let w = mask.geometric_bounds().unwrap().width();
+        let (effects, width) = if keeps { (1, 100.0) } else { (0, 120.0) };
+        assert_eq!(left, effects, "{what}: the effects left in the mask");
+        assert!((w - width).abs() < 1e-6, "{what}: the mask is {w} pt wide");
+    }
+}
+
 /// The path in a linked mask that a group's Transform effect copies keeps a linked mask of its own on
 /// each copy when it has an Offset Path of its own.
 #[test]

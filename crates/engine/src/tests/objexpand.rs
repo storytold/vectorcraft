@@ -509,23 +509,31 @@ fn a_groups_effects_after_its_images_own_expand_as_the_canvas_draws_them() {
 }
 
 /// A group's Transform effect runs after the own Offset Path of a member with a linked opacity mask
-/// in Expand Appearance as on the canvas.
+/// in Expand Appearance as on the canvas. The mask covers part of the member, so the expanded art
+/// has to keep it.
 #[test]
 fn a_groups_effects_after_its_masked_members_own_expand_as_the_canvas_draws_them() {
-    let mut s = session();
-    let square = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
-    run(&mut s, "paint.setFill", json!({"color": "#000000"}));
-    run(&mut s, "paint.setStroke", json!({"none": true}));
-    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}}));
-    let mask = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 160, "height": 160}))["id"].as_u64().unwrap();
-    run(&mut s, "paint.setFill", json!({"color": "#ffffff"}));
-    run(&mut s, "paint.setStroke", json!({"none": true}));
-    run(&mut s, "transparency.makeOpacityMask", json!({"ids": [square, mask]}));
-    assert!(node(&s, NodeId(square)).extras().mask.as_ref().is_some_and(|m| m.linked));
-    run(&mut s, "select.set", json!({"ids": [square]}));
-    run(&mut s, "object.group", json!({}));
-    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+    let draw = |masked: bool| {
+        let mut s = session();
+        let square = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 100, "height": 100}))["id"].as_u64().unwrap();
+        run(&mut s, "paint.setFill", json!({"color": "#000000"}));
+        run(&mut s, "paint.setStroke", json!({"none": true}));
+        run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 10}}));
+        if masked {
+            let mask = run(&mut s, "shape.rectangle", json!({"x": 60, "y": 60, "width": 60, "height": 60}))["id"].as_u64().unwrap();
+            run(&mut s, "paint.setFill", json!({"color": "#ffffff"}));
+            run(&mut s, "paint.setStroke", json!({"none": true}));
+            run(&mut s, "transparency.makeOpacityMask", json!({"ids": [square, mask]}));
+            assert!(node(&s, NodeId(square)).extras().mask.as_ref().is_some_and(|m| m.linked));
+        }
+        run(&mut s, "select.set", json!({"ids": [square]}));
+        run(&mut s, "object.group", json!({}));
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": {"scaleH": 50, "scaleV": 50}}));
+        s
+    };
+    let mut s = draw(true);
     let before = render(&s);
+    assert_ne!(differing(&before, &render(&draw(false)), 64), 0, "the mask hides part of the square");
     run(&mut s, "effect.expandAppearance", json!({}));
     let after = render(&s);
     let diff = differing(&before, &after, 64);
