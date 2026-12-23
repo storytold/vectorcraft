@@ -11257,7 +11257,7 @@ Object › Repeat › Convert to Symbol Set (`object.repeater.toSymbolSet`, also
 panel) replaces each selected Repeater, or each one in `ids`, by a symbol set that the symbolism tools can change: a group
 named Symbol Set with one symbol instance per copy of each shape, where Expand puts the copy. These rules are
 VectorCraft's own. Each shape becomes a new symbol of the document with the shape's name, or New Symbol for an unnamed
-shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol, and one without bounds, such as an empty group, is left out. A
+shape, with a number after a name that a symbol has already (Tile 2); a shape that is a symbol instance keeps its symbol as it is, with any Repeat in it live, and one without bounds, such as an empty group, is left out. A
 Repeat in a shape, a Repeater included, becomes its copies in the symbol, a blend with a Repeat in a key becomes its steps,
 and an envelope with one in its content becomes the art it draws; these are no longer live. The steps and that art are made from the
 shape's own colors, before a sampled color goes on the instance, and at the shape's own size: a larger or smaller copy of
@@ -11266,7 +11266,7 @@ number of copies. As after Expand, a Transform effect with
 Random on then varies each copy of the Repeat. The shapes themselves are then only in their symbols. A hidden or locked
 shape gives hidden or locked instances. The boundary, which a Repeater does not draw, stays as a hidden object directly
 behind the set, or behind the outermost object the set is in (a group, a blend, another Repeat). In the art of a
-symbol, a pattern or an opacity mask being edited, no boundary is kept, because it would count in the size of that art. A
+symbol, a pattern or an opacity mask being edited, this hidden object is left out, because it would count in the size of that art. A
 blend that has the Repeater as a key makes new steps from the instances, as it does after Expand. In a Template Repeater, which places its shapes by name, the set of a named
 Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the
 boundary, unpainted, and the set.
