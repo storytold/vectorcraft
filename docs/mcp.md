@@ -22271,8 +22271,11 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   paragraph. Type pasted with its formatting keeps its look. Paragraph attributes picked with the Eyedropper bring the
   character attributes of the paragraph's style.
 - A font's version, PostScript name and `fontAxes` belong to the font of the style that sets them, and a character in
-  another font does not take them.
-- A style without character attributes is saved as before; one with them is saved with `char_attrs`.
+  another font does not take them. When [Normal Paragraph Style] is redefined from type in which any of these, the
+  family or the font style differs from what [Normal Character Style] gives, it takes all of them, those that are equal
+  included. A later font change of [Normal Character Style] then does not reach the type.
+- A style without character attributes is saved as before; one with them is saved with `char_attrs`. Paragraph styles
+  read from an `.ai` file without a native document in it have no character attributes; the file's type keeps its look.
 
 `ui.newCharStyle` and `ui.newParaStyle` (Alt-click on New in the Character Styles or Paragraph Styles panel) open
 New Character Style or New Paragraph Style (dialog `newTextStyle`, field `name`) with the name `charStyle.new {}` or
