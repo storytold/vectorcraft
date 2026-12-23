@@ -140,8 +140,9 @@ pub struct Limits {
     pub fuel_per_byte: u64,
     /// Deepest call nesting.
     pub max_recursion_depth: usize,
-    /// Wall-clock budget for one run, in milliseconds. The web build measures it with the page's
-    /// `performance.now()`.
+    /// Wall-clock budget for one run, in milliseconds. The browser uses `performance.now()`.
+    /// On `wasm32-unknown-unknown` without `web-clock`, this deadline does not apply. Cancellation
+    /// and other limits, including fuel, memory, output size and command calls, still apply.
     pub wall_time_ms: u64,
     /// The most a heavy filter ([`crate::Budget::Heavy`]) is given instead of `fuel_base` and
     /// `wall_time_ms`: what the host allows, which the module's manifest can ask for but never

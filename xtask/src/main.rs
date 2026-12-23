@@ -289,18 +289,49 @@ fn wasm_set() -> Result<Vec<(String, String)>, String> {
 /// One `cargo check` over the whole wasm set: the crates share one build, and `--keep-going`
 /// reports every crate that fails rather than only the first. Cargo's `build.warnings` setting
 /// makes a lint warning in a workspace crate fail the check, as `-D warnings` does for clippy.
-/// It leaves the rustflags alone, so `RUSTFLAGS` and the wasm flags in `.cargo/config.toml` still
-/// apply.
+/// The plug-in host is then checked on its own: in the shared build the web crates turn on
+/// its `web-clock` feature, so only this build compiles it without a clock. Both checks run.
+/// The web crates also select getrandom's browser source; the plug-in host alone has none, as an
+/// embedder supplies it, so that build selects getrandom's custom backend (it is only checked,
+/// never linked).
 fn cmd_wasm() -> Result<(), String> {
     let set = wasm_set()?;
-    let mut c = cargo();
-    c.args(WASM_CHECK);
-    for (_, id) in &set {
-        c.args(["-p", id]);
+    let check = |set: &[(String, String)], standalone: bool| {
+        let mut c = cargo();
+        c.args(WASM_CHECK);
+        if standalone {
+            // Keep both --config options after "check". Cargo can drop one if they straddle it.
+            custom_random_backend(&mut c, |key| std::env::var_os(key));
+        }
+        for (_, id) in set {
+            c.args(["-p", id]);
+        }
+        let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
+        let [args @ .., config] = WASM_CHECK;
+        cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
+    };
+    let clockless: Vec<(String, String)> = set.iter().filter(|(name, _)| name == "vectorcraft-plugins").cloned().collect();
+    if clockless.is_empty() {
+        return Err("vectorcraft-plugins is not in the wasm set".to_owned());
     }
-    let names: Vec<&str> = set.iter().map(|(name, _)| name.as_str()).collect();
-    let [args @ .., config] = WASM_CHECK;
-    cache_units::run(c, &format!("cargo {} '{config}' ({} crates: {})", args.join(" "), set.len(), names.join(", ")))
+    let shared = check(&set, false);
+    shared.and(check(&clockless, true))
+}
+
+/// Cargo uses the first flags source it finds. Append to the winning environment variable
+/// (including an explicitly empty one), or let Cargo merge the flag with the target config.
+fn custom_random_backend(cmd: &mut Command, env: impl Fn(&str) -> Option<std::ffi::OsString>) {
+    for (key, separator) in [("CARGO_ENCODED_RUSTFLAGS", "\x1f"), ("RUSTFLAGS", " ")] {
+        if let Some(mut flags) = env(key) {
+            if !flags.is_empty() {
+                flags.push(separator);
+            }
+            flags.push(r#"--cfg=getrandom_backend="custom""#);
+            cmd.env(key, flags);
+            return;
+        }
+    }
+    cmd.args(["--config", r#"target.wasm32-unknown-unknown.rustflags=["--cfg","getrandom_backend=\"custom\""]"#]);
 }
 
 /// The arguments of [`cmd_wasm`]'s `cargo check`, before its `-p` list.
@@ -1036,6 +1067,30 @@ fn i18n_report_archive(file: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use shards::{Group, Split, Targets};
+
+    #[test]
+    fn clockless_check_preserves_the_effective_rustflags() {
+        let encoded = "CARGO_ENCODED_RUSTFLAGS";
+        let plain = "RUSTFLAGS";
+        for (source, value, expected) in [
+            (plain, "-C opt-level=1", "-C opt-level=1 --cfg=getrandom_backend=\"custom\""),
+            (encoded, "--cfg\x1fname=\"two words\"", "--cfg\x1fname=\"two words\"\x1f--cfg=getrandom_backend=\"custom\""),
+            (encoded, "", "--cfg=getrandom_backend=\"custom\""),
+        ] {
+            let mut cmd = cargo();
+            custom_random_backend(&mut cmd, |key| {
+                if key == source {
+                    Some(value.into())
+                } else if key == plain {
+                    Some("ignored".into())
+                } else {
+                    None
+                }
+            });
+            assert_eq!(cmd.get_envs().collect::<Vec<_>>(), [(source.as_ref(), Some(expected.as_ref()))]);
+            assert_eq!(cmd.get_args().count(), 0);
+        }
+    }
 
     /// Check the panels and each browser binary separately so Cargo feature unification
     /// cannot hide a missing random source in one of them.
