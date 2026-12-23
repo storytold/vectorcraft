@@ -1,9 +1,9 @@
 //! Selection state (objects and, for direct selection, anchors and segments; ruler guides).
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::PathData;
+use craft_geom::{Affine, PathData};
 use serde::{Deserialize, Serialize};
 
 use crate::{Document, NodeId, NodeKind};
@@ -12,6 +12,17 @@ use crate::{Document, NodeId, NodeKind};
 pub type AnchorRef = (usize, usize);
 /// (subpath index, segment index) inside a path.
 pub type SegmentRef = (usize, usize);
+
+/// The endpoint the Pen picked automatically while drawing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PenEndpoint(pub Option<(NodeId, AnchorRef)>);
+
+/// Endpoint provenance leaves selection equality based on the picks.
+impl PartialEq for PenEndpoint {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
 
 /// The most objects [`Selection::add_all`] adds by looking for each one in the selected objects.
 const FEW_TO_ADD: usize = 8;
@@ -24,6 +35,9 @@ pub struct Selection {
     /// `objects` with no entry here is fully selected; `segments` distinguishes segment picks.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub anchors: BTreeMap<NodeId, BTreeSet<AnchorRef>>,
+    /// The endpoint selected by the Pen when it appended an anchor.
+    #[serde(skip)]
+    pub pen_endpoint: PenEndpoint,
     /// Explicitly selected segments. Their endpoints in `anchors` move with them (the arrow keys
     /// bend a curved one instead), but are not selected anchor points: Delete cuts connections and
     /// their anchor squares stay hollow.
@@ -35,8 +49,8 @@ pub struct Selection {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<NodeId>,
     /// The object, group or layer targeted through its target circle in the Layers panel, which
-    /// appearance, transparency and opacity-mask commands then act on (a targeted layer has its
-    /// art selected). Any other selection change clears it.
+    /// appearance, transparency and opacity-mask commands then act on. Targeting a layer normally
+    /// selects its art. A restored target can coexist with a separately restored selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<NodeId>,
     /// Slices selected with the Slice Selection tool: user slice ids and the ids of objects whose
@@ -108,16 +122,25 @@ impl Selection {
     pub fn contains(&self, id: NodeId) -> bool {
         self.objects.contains(&id)
     }
-    pub fn clear(&mut self) {
-        self.objects.clear();
+    /// Whether `id` is selected directly in [`Self::objects`] or inside a selected ancestor object.
+    pub fn contains_object(&self, doc: &Document, id: NodeId) -> bool {
+        !self.objects.is_empty() && (self.contains(id) || doc.ancestry(id).is_some_and(|a| a.iter().any(|x| self.contains(*x))))
+    }
+    /// Keep the selected objects and guides while clearing individual point and segment picks.
+    pub fn clear_path_picks(&mut self) {
         self.anchors.clear();
         self.segments.clear();
+        self.key_anchor = None;
+        self.pen_endpoint.0 = None;
+    }
+    pub fn clear(&mut self) {
+        self.objects.clear();
+        self.clear_path_picks();
         self.key = None;
         self.target = None;
         self.slices.clear();
         self.guides.clear();
         self.key_guide = None;
-        self.key_anchor = None;
         self.symbol_part = None;
         self.on_path_member = None;
         self.type_paths.clear();
@@ -193,6 +216,9 @@ impl Selection {
     pub fn select_path_whole(&mut self, id: NodeId) {
         self.anchors.remove(&id);
         self.segments.remove(&id);
+        if self.pen_endpoint.0.is_some_and(|(path, _)| path == id) {
+            self.pen_endpoint.0 = None;
+        }
         self.renumber_key_anchor(id, |_| None);
     }
     /// Point a key anchor on path `id` at `to` of its (subpath, anchor): where the same point is
@@ -296,16 +322,27 @@ impl Selection {
     /// objects around every one of them leave the selection, and the objects inside those take
     /// their place. Returns whether the selection changed.
     pub fn expand_to_each(&mut self, doc: &Document, ids: impl IntoIterator<Item = NodeId>) -> bool {
+        if self.objects.is_empty() {
+            return false;
+        }
         // The objects around each id, outermost first.
+        let ids: Vec<_> = ids.into_iter().collect();
+        // Large part selections can cover much of a document. Look up the paths together
+        // while still following the requested order, rather than looking each id up separately.
+        // On a cold document, ancestry builds the reusable lookup cache on its first lookup.
+        let paths = (ids.len() > 1 && doc.has_lookup_cache()).then(|| doc.index_paths(ids.iter().copied()));
         let chains: Vec<(NodeId, Vec<NodeId>)> = ids
             .into_iter()
             .filter_map(|id| {
-                let mut chain = doc.ancestry(id)?;
+                let mut chain = match &paths {
+                    Some(paths) => doc.ancestry_at(paths.get(&id)?)?,
+                    None => doc.ancestry(id)?,
+                };
                 chain.pop();
                 Some((id, chain))
             })
             .collect();
-        if chains.is_empty() || self.objects.is_empty() {
+        if chains.is_empty() {
             return false;
         }
         let selected: HashSet<NodeId> = self.objects.iter().copied().collect();
@@ -474,11 +511,23 @@ impl Selection {
     }
     /// The box around the anchors selected with Direct Selection. `None` without any.
     pub fn anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
+        self.anchors_box_in(doc, |_| Affine::IDENTITY)
+    }
+
+    /// The box around selected anchors where the canvas draws them.
+    pub fn drawn_anchors_box(&self, doc: &Document) -> Option<craft_geom::Rect> {
+        let frames: HashMap<_, _> = crate::hit::drawn_transforms(doc, self.anchors.keys().copied()).into_iter().collect();
+        self.anchors_box_in(doc, |id| frames.get(&id).copied().unwrap_or(Affine::IDENTITY))
+    }
+
+    fn anchors_box_in(&self, doc: &Document, frame: impl Fn(NodeId) -> Affine) -> Option<craft_geom::Rect> {
         let mut acc = None;
         for (id, set) in &self.anchors {
             let Some(NodeKind::Path { path, .. }) = doc.node(*id).map(|n| &n.kind) else { continue };
+            let frame = frame(*id);
             for a in set.iter().filter_map(|&(si, ai)| path.subpaths.get(si)?.anchors.get(ai)) {
-                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(a.p, a.p)));
+                let p = if frame == Affine::IDENTITY { a.p } else { frame * a.p };
+                acc = craft_geom::union_opt(acc, Some(craft_geom::Rect::from_points(p, p)));
             }
         }
         acc
@@ -500,10 +549,12 @@ impl Selection {
         self.objects.retain(|id| found.contains_key(id));
         // A type path stays selected while its type is and still has a type path outside
         // perspective, and while the selected objects are all type paths.
-        let objects: std::collections::HashSet<NodeId> =
-            if self.type_paths.is_empty() { Default::default() } else { self.objects.iter().copied().collect() };
+        // Share the membership set with segment pruning when several paths have selected
+        // segments, so each path need not look through the whole selection.
+        let objects: Option<std::collections::HashSet<NodeId>> =
+            (!self.type_paths.is_empty() || self.segments.len() > 1).then(|| self.objects.iter().copied().collect());
         self.type_paths.retain(|id| {
-            objects.contains(id)
+            objects.as_ref().is_some_and(|set| set.contains(id))
                 && found.get(id).and_then(|p| doc.node_at(p)).is_some_and(|n| {
                     n.extras().perspective.is_none() && matches!(&n.kind, crate::NodeKind::Text(t) if t.type_path_outline().is_some())
                 })
@@ -512,10 +563,13 @@ impl Selection {
             self.type_paths.clear();
         }
         self.anchors.retain(|id, _| found.contains_key(id));
+        if self.pen_endpoint.0.is_some_and(|(id, anchor)| !self.anchors.get(&id).is_some_and(|refs| refs.contains(&anchor))) {
+            self.pen_endpoint.0 = None;
+        }
         self.segments.retain(|id, refs| {
             let Some(path) = found.get(id).and_then(|p| doc.node_at(p)).and_then(|n| n.path_data()) else { return false };
             refs.retain(|&(si, seg)| path.subpaths.get(si).is_some_and(|sp| seg < sp.segment_count()));
-            !refs.is_empty() && self.objects.contains(id) && self.anchors.contains_key(id)
+            !refs.is_empty() && objects.as_ref().map_or_else(|| self.objects.contains(id), |set| set.contains(id)) && self.anchors.contains_key(id)
         });
         // Guides that are gone, or hidden or locked (themselves or by their layer), can't stay
         // selected.

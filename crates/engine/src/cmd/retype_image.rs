@@ -12,6 +12,7 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, ImageObject, Node, NodeId};
 use vectorcraft_trace as tr;
 
+use super::super::colormgmt::ImageSampleSpace;
 use super::super::{EngineError, Result, bad};
 use super::Piece;
 
@@ -20,7 +21,7 @@ use super::Piece;
 pub(super) const DEFAULT_TOLERANCE: f64 = 0.03;
 
 /// Pixels darker than this are ink when `threshold` is left out (Image Trace's default).
-const DEFAULT_THRESHOLD: u8 = 128;
+pub(super) const DEFAULT_THRESHOLD: u8 = 128;
 
 /// Specks of ink smaller than this many pixels are merged into the paper: noise, not letters.
 const NOISE: u32 = 2;
@@ -74,7 +75,15 @@ pub(super) fn letters(
     let img = d.shown_image(n, img);
     let blob = d.image_blob(&img).ok_or_else(|| EngineError::Other(format!("image data `{}` is missing", img.key)))?;
     // An image over the tracer's size is traced scaled down; the shapes are scaled back.
-    let raster = tr::Raster::decode_to_fit(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+    let (source, profile, layout) = tr::Raster::decode_source_with_profile(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+    let oversized = u64::from(source.width) * u64::from(source.height) > tr::MAX_PIXELS;
+    let raster = if oversized {
+        let fitted = tr::Raster::fitted(&source, tr::MAX_PIXELS);
+        drop(source);
+        fitted
+    } else {
+        source
+    };
     let params = tr::TraceParams {
         mode: tr::Mode::BlackAndWhite,
         threshold,
@@ -94,6 +103,7 @@ pub(super) fn letters(
     })?;
     vectorcraft_doc::cancel::check()?;
     let (parts, cut) = kept_parts(res.paths.iter().filter(|tp| tp.stroke.is_none()).map(|tp| tp.path.to_bezpath()).collect(), MAX_PARTS)?;
+    drop(res);
     *truncated |= cut;
     // Pixel space of the decoded raster → the image's pixel space → the document.
     let sx = f64::from(img.width.max(1)) / f64::from(raster.width.max(1));
@@ -110,7 +120,23 @@ pub(super) fn letters(
     let colorize = n.extras().colorize.as_deref().filter(|paint| paint.color().is_some() && blob.takes_colorize());
     appearance.set_fill(match colorize {
         Some(paint) => paint.clone(),
-        None => Paint::solid(ink_color(&raster, threshold, &letters)?),
+        None => {
+            let profile = vectorcraft_doc::source_icc::SampleProfile::resolve(profile.as_deref(), !layout.is_gray());
+            let mut source = None;
+            if oversized && profile.needs_conversion() && !letters.is_empty() {
+                // Re-decode after tracing, then convert the original allocation in bounded runs.
+                // The raw fitted image still determines which pixels are ink. No second fitted
+                // color image or full-size converted copy is allocated.
+                let (mut decoded, _, _) = tr::Raster::decode_source_with_profile(&blob.bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+                let mut scratch = vectorcraft_doc::source_icc::Scratch::default();
+                for run in decoded.rgba.as_chunks_mut::<4>().0.chunks_mut(4096) {
+                    vectorcraft_doc::cancel::check()?;
+                    profile.convert_rgba(run, &mut scratch);
+                }
+                source = Some(decoded);
+            }
+            Paint::solid(profiled_ink_color(&raster, threshold, &letters, &profile, source.as_ref())?)
+        }
     });
     let parent = d.parent_of(n.id);
     let mut out = vec![];
@@ -138,9 +164,24 @@ pub(super) fn letters(
 /// The mean color of the retained letters' opaque ink, preferring samples darker than half
 /// `threshold` to exclude pale edges. Discarded noise and omitted rows supply no samples.
 /// Black when the retained paths contain no ink sample.
+#[cfg(test)]
 pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath]) -> Result<Color> {
+    profiled_ink_color(raster, threshold, letters, &vectorcraft_doc::source_icc::SampleProfile::resolve(None, true), None)
+}
+
+pub(super) fn profiled_ink_color(
+    raster: &tr::Raster,
+    threshold: u8,
+    letters: &[BezPath],
+    profile: &vectorcraft_doc::source_icc::SampleProfile,
+    fitted_source: Option<&tr::Raster>,
+) -> Result<Color> {
     let mut solid = [0u64; 4];
     let mut all = [0u64; 4];
+    let profiled = profile.needs_conversion() && fitted_source.is_none();
+    const RUN: usize = 4096;
+    let mut pending = if profiled { Vec::with_capacity(RUN) } else { Vec::new() };
+    let mut scratch = vectorcraft_doc::source_icc::Scratch::default();
     for path in letters {
         vectorcraft_doc::cancel::check()?;
         let b = path.bounding_box();
@@ -161,26 +202,79 @@ pub(super) fn ink_color(raster: &tr::Raster, threshold: u8, letters: &[BezPath])
                     if a < 128 || luma >= u32::from(threshold) {
                         continue;
                     }
-                    let add = |s: &mut [u64; 4]| {
-                        s[0] += u64::from(r);
-                        s[1] += u64::from(g);
-                        s[2] += u64::from(b);
-                        s[3] += 1;
-                    };
-                    add(&mut all);
-                    if luma < u32::from(threshold) / 2 {
-                        add(&mut solid);
+                    // The raw threshold still decides which pixels are ink and which are solid.
+                    // The fourth slot now records that solid flag, which ICC conversion preserves.
+                    let [r, g, b] = fitted_source.map_or([r, g, b], |source| fitted_display_sample(source, raster, x, y));
+                    let ink = [r, g, b, u8::from(luma < u32::from(threshold) / 2)];
+                    if profiled {
+                        pending.push(ink);
+                        if pending.len() == RUN {
+                            flush_profiled_ink(profile, &mut scratch, &mut pending, &mut all, &mut solid);
+                        }
+                    } else {
+                        add_ink(ink, &mut all, &mut solid);
                     }
                 }
             }
         }
+    }
+    if !pending.is_empty() {
+        flush_profiled_ink(profile, &mut scratch, &mut pending, &mut all, &mut solid);
     }
     let [r, g, b, count] = if solid[3] > 0 { solid } else { all };
     if count == 0 {
         return Ok(Color::rgb8(0, 0, 0));
     }
     let mean = |s: u64| u8::try_from((s + count / 2) / count).unwrap_or(u8::MAX);
-    Ok(Color::rgb8(mean(r), mean(g), mean(b)))
+    let space = ImageSampleSpace::from_working(profile.uses_working_rgb());
+    Ok(space.color([mean(r), mean(g), mean(b)].map(|v| f32::from(v) / 255.0)))
+}
+
+/// The alpha-weighted box average of already converted source pixels, with exactly the same
+/// source block as the tracer's fitted raster. Called only for retained, nontransparent ink.
+fn fitted_display_sample(source: &tr::Raster, fitted: &tr::Raster, x: u32, y: u32) -> [u8; 3] {
+    let at = |i: u32, n: u32, size: u32| (u64::from(i) * u64::from(size) / u64::from(n)) as u32;
+    let (x0, x1) = (at(x, fitted.width, source.width), at(x + 1, fitted.width, source.width));
+    let (y0, y1) = (at(y, fitted.height, source.height), at(y + 1, fitted.height, source.height));
+    let mut total = [0u64; 4];
+    for sy in y0..y1 {
+        for sx in x0..x1 {
+            let [r, g, b, a] = source.pixel(sx, sy);
+            let a = u64::from(a);
+            total[0] += u64::from(r) * a;
+            total[1] += u64::from(g) * a;
+            total[2] += u64::from(b) * a;
+            total[3] += a;
+        }
+    }
+    let alpha = total[3];
+    if alpha == 0 { [0; 3] } else { [total[0], total[1], total[2]].map(|v| ((v + alpha / 2) / alpha) as u8) }
+}
+
+fn add_ink([r, g, b, is_solid]: [u8; 4], all: &mut [u64; 4], solid: &mut [u64; 4]) {
+    let add = |s: &mut [u64; 4]| {
+        s[0] += u64::from(r);
+        s[1] += u64::from(g);
+        s[2] += u64::from(b);
+        s[3] += 1;
+    };
+    add(all);
+    if is_solid != 0 {
+        add(solid);
+    }
+}
+
+fn flush_profiled_ink(
+    profile: &vectorcraft_doc::source_icc::SampleProfile,
+    scratch: &mut vectorcraft_doc::source_icc::Scratch,
+    pending: &mut Vec<[u8; 4]>,
+    all: &mut [u64; 4],
+    solid: &mut [u64; 4],
+) {
+    profile.convert_rgba(pending, scratch);
+    for ink in pending.drain(..) {
+        add_ink(ink, all, solid);
+    }
 }
 
 /// Edges ordered by their first scan row, with only crossing edges kept active.

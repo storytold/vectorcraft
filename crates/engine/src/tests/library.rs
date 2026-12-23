@@ -3,6 +3,7 @@
 //! in files across sessions.
 
 use serde_json::{Value, json};
+use vectorcraft_doc::{CanvasKind, MAX_COORD_INFINITE};
 
 use crate::*;
 
@@ -91,6 +92,52 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     // A graphic is removed by id.
     run(&mut s, "library.removeItem", json!({"library": lib, "kind": "graphic", "item": item}));
     assert!(s.execute("library.use", &json!({"library": lib, "kind": "graphic", "item": item})).is_err());
+}
+
+#[test]
+fn far_art_and_its_artboard_survive_a_library_round_trip() {
+    let mut s = session();
+    run(&mut s, "document.setup", json!({"canvas": "infinite"}));
+    let far = 3.0 * MAX_COORD;
+    let id = run(&mut s, "shape.ellipse", json!({"x": 10, "y": 10, "width": 40, "height": 30}))["id"].clone();
+    run(&mut s, "object.move", json!({"ids": [id], "dx": far, "dy": 0}));
+    let added = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}));
+    let lib = added["library"].as_str().unwrap();
+    let item = added["id"].as_str().unwrap();
+    let graphic = &s.libraries.get(lib).unwrap().graphics[0];
+    let bytes = vectorcraft_format::base64_decode(&graphic.data).unwrap();
+    let stored = vectorcraft_format::load(&bytes).unwrap();
+    let children = stored.layers[0].children().unwrap();
+    assert_eq!(children.len(), 1);
+    let bounds = children[0].geometric_bounds().unwrap();
+    assert!(bounds.x0 > MAX_COORD);
+    assert_eq!(stored.artboards.len(), 1);
+    let board = stored.artboards[0].rect;
+    assert!(board.x0 < bounds.x0 && board.x1 > bounds.x1 && board.y0 < bounds.y0 && board.y1 > bounds.y1);
+    run(&mut s, "file.new", json!({"canvas": "infinite"}));
+    let placed = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": item, "center": [far, 100]}));
+    assert_eq!(objects(&s), 1);
+    let id = NodeId(placed["ids"][0].as_u64().unwrap());
+    let bounds = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+    assert!(bounds.x0 > MAX_COORD && bounds.width() > 0.0 && bounds.height() > 0.0);
+}
+
+/// Art that ends right at a canvas's edge is added: the 1 pt margin of its artboard stops at the
+/// canvas, and the stored document has the canvas the art needs.
+#[test]
+fn art_at_the_edge_of_the_canvas_goes_into_a_library() {
+    for (kind, limit) in [(CanvasKind::Standard, MAX_COORD), (CanvasKind::Infinite, MAX_COORD_INFINITE)] {
+        let mut s = session();
+        run(&mut s, "document.setup", json!({"canvas": kind.key()}));
+        let id = run(&mut s, "shape.rectangle", json!({"x": limit - 40.0, "y": 10, "width": 40, "height": 30}))["id"].clone();
+        let added = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [id]}));
+        let graphic = &s.libraries.get(added["library"].as_str().unwrap()).unwrap().graphics[0];
+        let stored = vectorcraft_format::load(&vectorcraft_format::base64_decode(&graphic.data).unwrap()).unwrap();
+        assert_eq!(stored.canvas, kind);
+        assert_eq!(stored.layers[0].children().unwrap().len(), 1, "{kind:?}");
+        let board = stored.artboards[0].rect;
+        assert!(board.x1 == limit && board.x0 < limit - 40.0, "{kind:?}: {board:?}");
+    }
 }
 
 /// A color without a swatch is named by its values in its own model (hex only for RGB), and a
@@ -245,16 +292,12 @@ fn a_gradient_goes_into_a_library_and_paints_another_object() {
     run(&mut s, "library.use", json!({"library": lib, "kind": "fillGradient", "item": "Gradient", "to": "stroke"}));
     assert_eq!(gradient(&paint_of(&s, &b, true)).gradient, source.gradient);
     // A gradient swatch adds under its name.
-    run(
-        &mut s,
-        "swatch.new",
-        json!({"name": "Sunset", "gradient": {"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]}}),
-    );
-    assert_eq!(run(&mut s, "library.add", json!({"library": lib, "kind": "fillGradient", "swatch": "Sunset"}))["name"], "Sunset");
+    run(&mut s, "swatch.new", json!({"name": "Dusk", "gradient": {"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]}}));
+    assert_eq!(run(&mut s, "library.add", json!({"library": lib, "kind": "fillGradient", "swatch": "Dusk"}))["name"], "Dusk");
     assert!(s.execute("library.add", &json!({"library": lib, "kind": "fillGradient", "swatch": "White"})).is_err(), "not a gradient swatch");
     let got = run(&mut s, "library.get", json!({"library": lib}));
     let names: Vec<&str> = got["gradients"].as_array().unwrap().iter().map(|g| g["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["Gradient", "Sunset"]);
+    assert_eq!(names, ["Gradient", "Dusk"]);
     assert!(s.execute("library.use", &json!({"library": lib, "kind": "fillGradient", "item": "Nope"})).is_err());
 }
 
@@ -416,7 +459,7 @@ fn a_pattern_item_defines_its_pattern_in_a_new_document() {
     // Another document's own "Dots" stays; the library's comes in under another name.
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
     let sq = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 6, "height": 6}))["id"].clone();
-    // Not the library's pattern, which the default fill and stroke now name.
+    // Painted unlike the library's pattern, so that this document's "Dots" differs from it.
     run(&mut s, "paint.setFill", json!({"color": "#0044aa", "ids": [sq]}));
     run(&mut s, "paint.setStroke", json!({"none": true, "ids": [sq]}));
     make_pattern(&mut s, &sq, "Dots");
@@ -579,17 +622,13 @@ fn library_gradients_and_patterns_round_trip_and_damaged_ones_fail_cleanly() {
     run(&mut s, "library.create", json!({"name": "Brand"}));
     let a = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
     make_pattern(&mut s, &a, "Squares");
-    run(
-        &mut s,
-        "swatch.new",
-        json!({"name": "Sunset", "gradient": {"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]}}),
-    );
+    run(&mut s, "swatch.new", json!({"name": "Dusk", "gradient": {"stops": [{"offset": 0, "color": "#ffcc00"}, {"offset": 1, "color": "#cc3300"}]}}));
     run(&mut s, "library.add", json!({"kind": "fillPattern", "swatch": "Squares"}));
-    run(&mut s, "library.add", json!({"kind": "fillGradient", "swatch": "Sunset"}));
+    run(&mut s, "library.add", json!({"kind": "fillGradient", "swatch": "Dusk"}));
     run(
         &mut s,
         "library.createGroup",
-        json!({"name": "Fills", "items": [{"kind": "gradient", "item": "Sunset"}, {"kind": "pattern", "item": "Squares"}]}),
+        json!({"name": "Fills", "items": [{"kind": "gradient", "item": "Dusk"}, {"kind": "pattern", "item": "Squares"}]}),
     );
     let data = run(&mut s, "library.export", json!({}))["data"].as_str().unwrap().to_string();
     let r = run(&mut s, "library.import", json!({"data": data}));

@@ -21,6 +21,7 @@ use text::TextSlots;
 
 pub use depth::MAX_ELEMENT_DEPTH;
 pub(crate) use depth::xml_too_deep;
+pub(crate) use files::percent_decoded;
 pub use files::{MAX_DATA_URL_BYTES, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, MAX_NESTED_SVG_TEXT};
 pub(crate) use fx::BLEND;
 
@@ -38,6 +39,7 @@ mod importer;
 mod layers;
 mod prepass;
 
+pub(crate) use convert::MADE_UP_ID;
 pub(super) use convert::href;
 use convert::{aff, made_up, mask_flags, midpoint_stops, only_clips};
 pub(super) use importer::PT_PER_IN;
@@ -46,7 +48,7 @@ pub(super) use layers::DEFAULT_FONT_SIZE;
 pub(crate) use layers::SUBLAYER;
 use layers::{RootUnits, apply_settings, inkscape_pages, promote_sublayers, root_layer_name, root_title, saved_settings};
 pub(super) use prepass::Edits;
-use prepass::{Extras, labels, prepass};
+use prepass::{Extras, Label, labels, prepass};
 pub use prepass::{MAX_FOREIGN, MAX_FOREIGN_VALUE};
 
 mod budget;
@@ -267,8 +269,10 @@ pub(crate) fn import_finding(
     // Top-level `<g id>` elements become layers (as in the reference app), named from their
     // labels (`data-name`…) else their ids; otherwise all art goes into "Layer 1". A clip path on
     // one (as on an Inkscape layer, or our clipping layers) makes it a clipping layer. Top-level
-    // text joins the layer below it (the first layer if none is).
-    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && only_clips(g) && im.text_slot(g).is_none());
+    // text joins the layer below it (the first layer if none is). An image our export shares is
+    // drawn by a `<use>`, which usvg makes a group too, but it is an object as an `<image>` is.
+    let shared_images = found.shared_images;
+    let is_layer = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if !g.id().is_empty() && !made_up(g.id()) && !im.links.contains_key(g.id()) && !im.uses.contains_key(g.id()) && !shared_images.contains(g.id()) && only_clips(g) && im.text_slot(g).is_none());
     let is_text = |im: &Importer, c: &usvg::Node| matches!(c, usvg::Node::Group(g) if im.text_slot(g).is_some());
     let layer_mode = |im: &Importer, top: &usvg::Group| {
         top.children().iter().any(|c| is_layer(im, c)) && top.children().iter().all(|c| is_layer(im, c) || is_text(im, c))
@@ -349,6 +353,7 @@ pub(crate) fn import_finding(
             }
             im.add_unclipped(&mut l, 0, std::mem::take(&mut loose));
             l.visible = !im.hidden.contains(g.id());
+            Importer::keep_imported_id(g.id(), im.labels.get(g.id()), &mut l);
             im.keep_data(g.id(), &mut l);
             im.keep_events(g.id(), &mut l);
             im.keep_foreign(g.id(), &mut l);
@@ -369,9 +374,11 @@ pub(crate) fn import_finding(
             if let Some(ch) = l.children_mut() {
                 *ch = children;
             }
+            let id = root_name.as_ref().and(layers::root_layer_id(xml.root_element())).unwrap_or_default();
             if root_name.is_some() {
                 l.name = root_name;
             }
+            Importer::keep_imported_id(id, im.labels.get(id), l);
         }
     }
     if let Some(err) = im.error {
@@ -422,7 +429,7 @@ struct Importer {
     /// Ids of the gradients mixed in linear light (see [`linear_rgb::linear_rgb_ids`]).
     linear_rgb: HashSet<String>,
     /// Object names by element id (see [`labels`]).
-    labels: HashMap<String, String>,
+    labels: HashMap<String, Label>,
     /// Ids of the undisplayed objects shown for usvg ([`prepass`]).
     hidden: HashSet<String>,
     /// The `<symbol>` id each `<use>` of a symbol shows, by the `<use>`'s id ([`prepass`]).

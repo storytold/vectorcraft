@@ -17,6 +17,7 @@ mod defaults;
 pub mod stored_art;
 pub mod track;
 mod warp;
+pub use warp::{art_brush_placeable, closed_pattern_corners, pattern_corner_placeable, pattern_side_placeable, scatter_art_width};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -58,6 +59,10 @@ pub enum BrushKind {
 }
 
 impl BrushKind {
+    pub fn takes_width_profile(&self) -> bool {
+        matches!(self, Self::Art(_) | Self::Pattern(_))
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             BrushKind::Calligraphic(_) => "Calligraphic",
@@ -736,6 +741,22 @@ impl Brush {
         }
     }
 
+    /// Does the brush draw art of its own, which a stroke painted with a gradient or a pattern
+    /// leaves in its own colors? Calligraphic and Bristle brushes draw with the stroke's paint.
+    pub fn has_art(&self) -> bool {
+        !self.art().is_empty()
+    }
+
+    /// What the brush draws of its own art for `stroke`: its pieces along `path`, taken off `left`
+    /// ([`stroke_pieces_within`]), or without a path the art they are made of. `None` for a brush
+    /// without art of its own ([`Self::has_art`]).
+    pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
+        self.has_art().then(|| match path {
+            Some(path) => stroke_pieces_within(doc, self, path, stroke, left),
+            None => self.art().into_iter().cloned().collect(),
+        })
+    }
+
     /// [`Brush::art`], to change (relink the resources it uses).
     pub fn art_mut(&mut self) -> Vec<&mut Node> {
         match &mut self.kind {
@@ -1161,6 +1182,11 @@ impl BrushLookup {
             })
             .clone()
     }
+
+    /// [`Brush::art_along`] for the stroke's brush; `None` without one.
+    pub fn art_along(&self, doc: &Document, path: Option<&BezPath>, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
+        self.stroke(doc, stroke)?.art_along(doc, path, stroke, left)
+    }
 }
 
 /// Give placed brushes the file's resource namespace and mount the links used by those brushes.
@@ -1428,7 +1454,7 @@ pub fn drawing_pieces_with_budget(
     budget: &mut BrushSymbolBudget<'_>,
 ) -> (Vec<Node>, BlendMode) {
     let source = plate.and(stroke.plate_source.as_deref()).map(|paint| StrokeLayer { paint: paint.clone(), ..stroke.clone() });
-    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, budget)
+    stroke_pieces_at(doc, brush, path, source.as_ref().unwrap_or(stroke), plate, geometry, (budget, &mut { usize::MAX }))
 }
 
 /// Filled art for one brushed stroke along `bp`, in `doc`. Pieces are in document space with id
@@ -1441,6 +1467,44 @@ pub fn stroke_pieces(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &Strok
     drawing_pieces(doc, brush, bp, stroke, None).0
 }
 
+/// [`stroke_pieces`] of a brush with art of its own ([`Brush::has_art`]) for a caller that looks at
+/// no more than `left` objects and anchors: the pieces come off it as they are made, and none is
+/// made once it is 0. The last piece can hold more than was left.
+pub fn stroke_pieces_within(doc: &Document, brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Vec<Node> {
+    let mut used = 0;
+    let mut budget = BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);
+    stroke_pieces_at(doc, brush, bp, stroke, None, (craft_geom::Vec2::ZERO, None), (&mut budget, left)).0
+}
+
+/// Whether any track can draw a pattern brush's start or end tile.
+pub fn pattern_has_open_tracks(bp: &BezPath) -> bool {
+    warp::pattern_has_open_tracks(bp)
+}
+
+/// Returns whether any track of `bp` reaches the scatter brush's first copy position, half a step
+/// from the start of the track. For size and spacing, Fixed uses the first value, pen modes
+/// interpolate between the two values using the pen at the start of the track, and Random uses
+/// the smallest value in its range. `art_width` comes from [`scatter_art_width`]. The stroke's
+/// own brush settings apply as in [`stroke_pieces`]. Other brush kinds return true.
+pub fn scatter_places_copy(brush: &Brush, art_width: f64, bp: &BezPath, stroke: &StrokeLayer) -> bool {
+    let brush = with_stroke_settings(brush, stroke);
+    let BrushKind::Scatter(s) = &brush.kind else { return true };
+    warp::scatter_can_place(s, art_width, bp, stroke_weight(stroke), stroke)
+}
+
+/// The brush a stroke draws with: the stroke's own brush settings replace the brush's values,
+/// and settings that do not read leave the brush as it is.
+fn with_stroke_settings<'a>(brush: &'a Brush, stroke: &StrokeLayer) -> std::borrow::Cow<'a, Brush> {
+    if stroke.brush_options.is_empty() {
+        return std::borrow::Cow::Borrowed(brush);
+    }
+    brush.with_stroke_options(&stroke.brush_options).map_or(std::borrow::Cow::Borrowed(brush), std::borrow::Cow::Owned)
+}
+
+fn stroke_weight(stroke: &StrokeLayer) -> f64 {
+    if stroke.width > 0.0 { stroke.width } else { 1.0 }
+}
+
 fn stroke_pieces_at(
     doc: &Document,
     brush: &Brush,
@@ -1448,21 +1512,11 @@ fn stroke_pieces_at(
     stroke: &StrokeLayer,
     plate: Option<&vectorcraft_doc::BrushPlate>,
     (origin, source_path): (craft_geom::Vec2, Option<&BezPath>),
-    budget: &mut BrushSymbolBudget<'_>,
+    (budget, room): (&mut BrushSymbolBudget<'_>, &mut usize),
 ) -> (Vec<Node>, BlendMode) {
-    let edited;
-    let brush = if stroke.brush_options.is_empty() {
-        brush
-    } else {
-        match brush.with_stroke_options(&stroke.brush_options) {
-            Ok(b) => {
-                edited = b;
-                &edited
-            }
-            Err(_) => brush,
-        }
-    };
-    let w = if stroke.width > 0.0 { stroke.width } else { 1.0 };
+    let brush = with_stroke_settings(brush, stroke);
+    let brush = brush.as_ref();
+    let w = stroke_weight(stroke);
     let owner = stroke.brush_placement.as_deref().and_then(|key| doc.placed_brush_owner(key)).unwrap_or(doc);
     let name = brush.name.as_str();
     let seed_name = owner.unknown.get(SEED_NAMES).and_then(|names| names.get(name)).and_then(serde_json::Value::as_str).unwrap_or(name);
@@ -1475,9 +1529,9 @@ fn stroke_pieces_at(
     let mut out = match &brush.kind {
         BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, seed_of(name)),
         BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, seed_of(name)),
-        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin),
-        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed()),
-        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin),
+        BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
+        BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, scatter_seed(), room),
+        BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, room),
     };
     let colorization = brush.kind.colorization();
     // Attribution follows only solid paints that colorization changes. Gradient and pattern
@@ -1727,8 +1781,8 @@ fn darken_brush_paints(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
 /// A symbol (`false`) or pattern (`true`) of a document, by name: what art draws by name.
 type Named<'a> = (bool, &'a str);
 
-/// What [`draws_brushed`] found of each symbol and pattern so far.
-type Known = HashMap<(bool, String), bool>;
+/// What [`draws_brushed`] found of each symbol and pattern of the same document so far.
+pub type Known = HashMap<(bool, String), bool>;
 
 /// The symbol an instance draws and the patterns that paint `n` (not its children).
 fn named(n: &Node) -> impl Iterator<Item = Named<'_>> {
@@ -1743,9 +1797,10 @@ fn named(n: &Node) -> impl Iterator<Item = Named<'_>> {
     symbol.into_iter().chain(patterns)
 }
 
-/// Does drawing the symbol or pattern `def` of `doc` draw a brushed stroke: in its art, or in
-/// the art of the symbols and patterns that uses (and so on)? `known`: the answers so far.
-fn draws_brushed(doc: &Document, def: Named<'_>, known: &mut Known) -> bool {
+/// Whether drawing the named symbol (`false`) or pattern (`true`) of `doc` draws a brushed stroke
+/// in its art or in the art it draws by name. Brush expansion omits such instances and paints.
+/// Reuse `known` for queries of the same document.
+pub fn draws_brushed(doc: &Document, def: (bool, &str), known: &mut Known) -> bool {
     let key = (def.0, def.1.to_string());
     if let Some(&answer) = known.get(&key) {
         return answer;
@@ -1879,12 +1934,9 @@ pub fn has_brush(n: &Node) -> bool {
     n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && s.visible))
 }
 
-/// Does `stroke` draw with a brush of `lib` (the document's [`library`])? [`stroke_pieces`] sizes
-/// brush art from the brush and the stroke weight and does not read the stroke's width profile, so
-/// the profile does not change what such a stroke draws. A stroke without a brush, or one that
-/// names a brush `lib` lacks, draws a plain stroke, which follows the profile.
+/// Whether the stroke draws with a brush that cannot take width profiles.
 pub fn keeps_brush_size(lib: &[Brush], stroke: &StrokeLayer) -> bool {
-    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name))
+    stroke.brush.as_deref().is_some_and(|name| lib.iter().any(|b| b.name == name && !b.kind.takes_width_profile()))
 }
 
 /// How far brush art can paint past the visual box of `n`: `16 × w + 8`, where `w` is the widest
@@ -1899,7 +1951,15 @@ pub fn reach(n: &Node) -> f64 {
     if !items().any(paints) {
         return 0.0;
     }
-    let w = items().filter_map(|i| if let AppearanceItem::Stroke(s) = i { Some(s.width) } else { None }).fold(1.0, f64::max);
+    let w = items()
+        .filter_map(|i| {
+            if let AppearanceItem::Stroke(s) = i {
+                Some(s.width * if s.brush_uses_width_profile { s.profile_max().max(1.0) } else { 1.0 })
+            } else {
+                None
+            }
+        })
+        .fold(1.0, f64::max);
     16.0 * w + 8.0
 }
 
@@ -1959,6 +2019,10 @@ pub fn expand_along<'a>(doc: &Document, n: &Node, drawn: impl IntoIterator<Item 
     g.knockout = n.knockout;
     g.knockout_shape = n.knockout_shape;
     g.extras_mut().mask = n.extras().mask.clone();
+    // The art of a graph's copy of a design is still that copy, so its mask follows the graph.
+    if n.extras().graph_design_art {
+        g.extras_mut().graph_design_art = true;
+    }
     g.name = n.name.clone();
     Some(g)
 }

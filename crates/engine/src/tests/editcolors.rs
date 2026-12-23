@@ -421,6 +421,103 @@ fn blend_moves_a_mesh_to_the_blended_colour() {
     assert_ne!(before, after);
 }
 
+/// `f` with ProPhoto RGB as the working RGB space.
+fn in_prophoto<R>(f: impl FnOnce() -> R) -> R {
+    use vectorcraft_color::cms;
+    let settings = cms::ColorSettings { rgb: cms::PROPHOTO_RGB.into(), ..Default::default() };
+    cms::with_active(std::sync::Arc::new(cms::Cms::new(&settings).unwrap()), f)
+}
+
+/// `c` shows as the display color `want`, to one color level.
+fn shows(c: Color, want: [f32; 3], what: &str) {
+    let got = c.to_rgb();
+    assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0), "{what}: {c:?} shows {got:?}, not {want:?}");
+}
+
+/// Under a working RGB space other than sRGB, Convert to RGB keeps what a color shows, and
+/// Saturate and Adjust Colors show the change they make to the color shown.
+#[test]
+fn edit_colors_change_what_a_color_shows_under_a_wide_working_space() {
+    in_prophoto(|| {
+        let mut s = session();
+        let a = rect(&mut s, json!("#000000"));
+        for c in [Color::cmyk(0.2, 0.5, 0.3, 0.1), Color::gray(0.4), Color::lab(60.0, 30.0, 20.0), Color::rgb(0.5, 0.3, 0.4)] {
+            let shown = c.to_rgb();
+            let [h, sat, v] = c.to_hsb();
+            let [r, g, b] = shown;
+            let mut run = |cmd: &str, p: Value| {
+                s.edit("Fill", |d, _| {
+                    d.node_mut(a).unwrap().appearance.set_fill(Paint::solid(c));
+                    Ok(())
+                })
+                .unwrap();
+                s.execute(cmd, &p).unwrap();
+                fill_of(&s, a)
+            };
+            let rgb = run("edit.colors.toRGB", json!({}));
+            assert!(matches!(rgb, Color::Rgb { .. }));
+            shows(rgb, shown, "Convert to RGB");
+            let warmer = [r + 0.1, g, b - 0.1];
+            shows(run("edit.colors.adjustBalance", json!({"r": 10, "b": -10, "convert": true})), warmer, "Adjust Colors, converting to RGB");
+            // The profile-free CMYK and Gray the other two keep show through their own profiles.
+            if matches!(c, Color::Rgb { .. } | Color::Lab { .. }) {
+                shows(run("edit.colors.adjustBalance", json!({"r": 10, "b": -10})), warmer, "Adjust Colors");
+                shows(run("edit.colors.saturate", json!({"intensity": -50})), vectorcraft_color::hsb_to_rgb([h, sat * 0.5, v]), "Saturate");
+            }
+        }
+    });
+}
+
+/// Under a working RGB space other than sRGB, Blend moves a mesh's shown average to the blended
+/// color, its points' shown colors by the same amount.
+#[test]
+fn blend_moves_a_mesh_by_what_it_shows_under_a_wide_working_space() {
+    in_prophoto(|| {
+        let mut s = session();
+        let left = rect(&mut s, json!("#404040"));
+        let m = mesh(&mut s);
+        s.execute("object.transform", &json!({"ids": [m.0], "matrix": [1, 0, 0, 1, 100, 0]})).unwrap();
+        let right = rect(&mut s, json!("#808080"));
+        s.execute("object.transform", &json!({"ids": [right.0], "matrix": [1, 0, 0, 1, 200, 0]})).unwrap();
+        let points = [Color::rgb(0.5, 0.4, 0.4), Color::rgb(0.4, 0.5, 0.4), Color::rgb(0.4, 0.4, 0.5), Color::rgb(0.45, 0.45, 0.4)];
+        s.edit("Points", |d, _| {
+            let NodeKind::Mesh(mesh) = &mut d.node_mut(m).unwrap().kind else { panic!("not a mesh") };
+            for (p, c) in mesh.points.iter_mut().zip(points) {
+                p.color = c;
+            }
+            Ok(())
+        })
+        .unwrap();
+        s.execute("select.set", &json!({"ids": [left.0, m.0, right.0]})).unwrap();
+        let blended = vectorcraft_doc::live::lerp_color(&fill_of(&s, left), &fill_of(&s, right), 0.5).to_rgb();
+        let before = points.map(|c| c.to_rgb());
+        let mean = [0, 1, 2].map(|i| before.iter().map(|c| c[i]).sum::<f32>() / 4.0);
+        s.execute("edit.colors.blendHorizontally", &json!({})).unwrap();
+        let after = mesh_colors(&s, m);
+        assert_eq!(after.len(), before.len());
+        for (c, was) in after.into_iter().zip(before) {
+            shows(c, [0, 1, 2].map(|i| was[i] + blended[i] - mean[i]), "a point");
+        }
+    });
+}
+
+/// Convert to Grayscale reads an untagged image's pixels as the display colors they are, so the
+/// grays stay the same under a working RGB space other than sRGB.
+#[test]
+fn image_grays_do_not_depend_on_the_working_space() {
+    let grays = || {
+        let mut s = session();
+        let id = image_of(&mut s, [[200, 100, 50, 255], [20, 180, 90, 255], [60, 60, 200, 255], [128, 128, 128, 255]]);
+        s.execute("edit.colors.toGrayscale", &json!({})).unwrap();
+        pixels(&s, id)
+    };
+    let (want, got) = (grays(), in_prophoto(grays));
+    assert_eq!((got.len(), want.len()), (4, 4));
+    for (g, w) in got.iter().zip(&want) {
+        assert!((0..4).all(|i| g[i].abs_diff(w[i]) <= 1), "{got:?}, not {want:?}");
+    }
+}
+
 /// A 2×2 RGBA image as a PNG.
 fn png(px: [[u8; 4]; 4]) -> Vec<u8> {
     let img = image::RgbaImage::from_raw(2, 2, px.concat()).unwrap();

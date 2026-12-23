@@ -56,6 +56,37 @@ fn an_aligned_character_stroke_is_clipped_to_its_side_of_the_glyphs() {
     }
 }
 
+/// Type whose own brushed stroke has no paint is written without its brush art, for each kind of
+/// brush that draws art of its own.
+#[test]
+fn a_brushed_stroke_without_a_paint_writes_no_brush_art_on_type() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter, store};
+    use vectorcraft_doc::{Appearance, ColorMode, NodeId};
+    let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+    let art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), Appearance::basic(cyan, Paint::None, 0.0));
+    let colorization = Colorization::None;
+    for (name, kind) in [
+        ("scatter", BrushKind::Scatter(Scatter { art: art.clone(), colorization, ..Default::default() })),
+        ("art", BrushKind::Art(ArtBrush { art: art.clone(), colorization, ..Default::default() })),
+        ("pattern", BrushKind::Pattern(PatternBrush { side: art.clone(), colorization, ..Default::default() })),
+    ] {
+        for (paint, drawn) in [(Paint::solid(Color::BLACK), true), (Paint::None, false)] {
+            let mut d = Document::new_with_mode(240.0, 100.0, ColorMode::Cmyk);
+            store(&mut d, &[Brush { name: "Brush".into(), kind: kind.clone() }]);
+            let style = CharStyle { size: 48.0, ..Default::default() };
+            let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 70.0), "Wave", style))));
+            let mut own = StrokeLayer::new(paint, 1.0);
+            own.brush = Some("Brush".into());
+            n.appearance.items.push(AppearanceItem::Stroke(own));
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, n).unwrap();
+            let pdf = String::from_utf8_lossy(&export(&d, &PdfOptions::uncompressed()).unwrap()).into_owned();
+            assert_eq!(pdf.contains("1 0 0 0 k"), drawn, "{name} brush, painted: {drawn}");
+        }
+    }
+}
+
 /// The cap, join and miter limit a PDF strokes its type with, whatever the rendering mode that
 /// strokes it (stroke, fill and stroke, and either with a clip), and with replacement text
 /// (`ActualText`) too: not butt caps and miter joins (#7741).
@@ -590,8 +621,9 @@ fn a_long_stroke_pass_does_not_take_the_same_glyphs_filled_by_an_operator_before
 
 /// A page drawing `first`, then `lines` lines of type filled only, each of `glyphs` `A`s, then
 /// `Title` filled and stroked by one `Tj` (mode 2) at 40, 150 in 24-point type, after `between`.
+/// Each line starts right of the one before it, so that they don't make one type object.
 fn dense_then_title(first: &str, lines: usize, glyphs: usize, between: &str) -> String {
-    let line = format!("({}) Tj 0 -1 Td", "A".repeat(glyphs));
+    let line = format!("({}) Tj 0.1 -1 Td", "A".repeat(glyphs));
     let dense = vec![line; lines].join(" ");
     let title = "/F1 24 Tf 1 0 0 1 40 150 Tm (Title) Tj";
     format!("BT 0 Tr {first} /F1 1 Tf 1 0 0 1 10 190 Tm {dense} ET {between} BT 2 Tr {title} 0 Tr ET").replace("{title}", title)

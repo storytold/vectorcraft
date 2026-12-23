@@ -1,7 +1,7 @@
 use std::cell::Cell;
 
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::depth::with_deep_stack;
+use vectorcraft_text::with_deep_stack;
 
 use super::cid::drawn_paths;
 use super::state::Builder;
@@ -269,6 +269,18 @@ pub fn is_outlines_note(note: &str) -> bool {
         || note.starts_with("text in ") && note.ends_with(UNNAMED_CHARACTERS_NOTE)
 }
 
+/// Warning: a color that mixes several inks can't link to one swatch, so it was imported as RGB.
+pub const MIXED_INKS_NOTE: &str = "colours mixing several inks (DeviceN) were imported as RGB";
+
+/// Warning: a gradient's inks change between its stops in a way that no stop holds.
+pub const STOP_INKS_NOTE: &str = "gradients that mix several inks (DeviceN) between their stops were imported with the inks of the stops only";
+
+/// Is `note` one of the warnings that colors mixing several inks lost some of them
+/// ([`MIXED_INKS_NOTE`], [`STOP_INKS_NOTE`])?
+pub fn is_inks_note(note: &str) -> bool {
+    note == MIXED_INKS_NOTE || note == STOP_INKS_NOTE
+}
+
 /// Is `n` glyphs kept as outlines (a path the import names `<Text Outlines>`)?
 pub fn is_glyph_outlines(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { .. }) && n.name.as_deref() == Some(TEXT_OUTLINES)
@@ -347,8 +359,19 @@ pub fn form_content_of(bytes: &[u8]) -> usize {
     WORK.lock().ok().and_then(|w| w.get(&(bytes.as_ptr() as usize)).map(|w| w.1)).unwrap_or(0)
 }
 
+/// The notes on colors that mix several inks, in solid paint or at or between gradient stops.
+fn warn_mixed_inks(b: &mut Builder) {
+    if b.colors.mixed {
+        b.warn(MIXED_INKS_NOTE);
+    }
+    if b.colors.lost_tints {
+        b.warn(STOP_INKS_NOTE);
+    }
+}
+
 /// The notes on the fonts the file draws with that aren't available: type in a font the file
-/// carries keeps its look until it is edited; the rest shows in the fallback font.
+/// carries keeps its look until it is edited; the rest shows in the fallback font, or in the closest
+/// style of its family when only the style isn't available.
 fn warn_missing_fonts(b: &mut Builder, doc: &Document) {
     let mut bound = std::collections::HashSet::new();
     doc.walk(|n| {
@@ -360,16 +383,12 @@ fn warn_missing_fonts(b: &mut Builder, doc: &Document) {
             }
         }
     });
+    // The families are those the pages draw with, type that came in as outlines included. The styles
+    // are those of the document's type.
     let (carried, missing): (Vec<String>, Vec<String>) = std::mem::take(&mut b.missing_fonts).into_iter().partition(|family| bound.contains(family));
-    if !carried.is_empty() {
-        b.warn(&format!(
-            "fonts that aren't available show as the file draws them, in the fonts it carries, until their text is edited (then in the fallback font): {}",
-            carried.join(", ")
-        ));
-    }
-    if !missing.is_empty() {
-        let list = missing.join(", ");
-        b.warn(&format!("fonts that aren't available show in the fallback font until they are: {list}"));
+    let fonts = vectorcraft_text::UnavailableFonts { carried, missing, ..vectorcraft_text::FontDb::global().unavailable_fonts(doc) };
+    for note in fonts.notes() {
+        b.warn(&note);
     }
 }
 
@@ -627,6 +646,11 @@ fn read_opened(
         let (swatches, groups) = vectorcraft_color::default_swatches(ColorMode::Cmyk.model());
         (doc.swatches, doc.swatch_groups) = (swatches.into(), groups.into());
     }
+    // CMYK colours painted in `ICCBased` spaces of one profile: the document takes that profile.
+    let icc_cmyk = b.colors.icc_cmyk;
+    if icc_cmyk {
+        crate::import_profile::adopt_cmyk(original, || true, &mut doc, &mut b.warnings);
+    }
     doc.swatches.extend(b.colors.swatches());
     // Tiling patterns are pattern swatches.
     for p in b.patterns.drain(..) {
@@ -638,14 +662,12 @@ fn read_opened(
         });
         doc.patterns.push(p);
     }
-    if b.colors.mixed {
-        b.warn("colours mixing several inks (DeviceN) were imported as RGB");
-    }
-    warn_missing_fonts(&mut b, &doc);
+    warn_mixed_inks(&mut b);
     // Before anything walks the tree by recursion (`fix_next_id` does): nested clips can be deeper
     // than the stack goes.
     let mut depth_notes = vec![];
     doc.limit_depth_noting(&mut depth_notes);
+    warn_missing_fonts(&mut b, &doc);
     doc.fix_next_id();
     doc.reserve_ids(b.next);
 
@@ -881,6 +903,30 @@ mod tests {
             })
         });
         assert!(matches!(result, Err(PdfError::Cancelled)));
+    }
+
+    /// Type is measured on the import's own thread in the composite fonts lent where the import
+    /// starts, not in the front document's.
+    #[test]
+    fn an_import_reads_type_in_the_composite_fonts_lent_to_it() {
+        const NAME: &str = "PDF Import Front Composite";
+        let bytes = pdf(&[PdfPage::new(200.0, 100.0, "0 0 1 rg 10 10 20 20 re f")], None);
+        let db = vectorcraft_text::FontDb::global();
+        db.set_composite_font(&vectorcraft_doc::CompositeFont::new(NAME, "Inter", "Regular"));
+        let seen = Mutex::new(Vec::new());
+        let import = || {
+            import_on_deep_stack(|| {
+                seen.lock().unwrap().push(db.composite_font(NAME).is_some());
+                read(&bytes, &ImportOptions::default())
+            })
+            .unwrap();
+        };
+        import();
+        let lent = db.lend_document_composite_fonts(&[]);
+        import();
+        drop(lent);
+        db.remove_composite_font(NAME);
+        assert_eq!(*seen.lock().unwrap(), [true, false]);
     }
 
     #[test]

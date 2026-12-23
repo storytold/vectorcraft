@@ -147,15 +147,13 @@ fn type_tool_inserts_at_its_caret_and_deletes_the_graphic_whole() {
     assert_eq!(inline_count(&obj(&s, id)), 1);
 }
 
-/// With Performance › Real-time Drawing and Editing off, the typing waits for its session to end:
-/// a graphic inserted while typing applies it first, as a step of its own, and goes in at the
-/// caret after it.
+/// A graphic inserted while typing keeps the typing first, as a step of its own, and goes in at the
+/// caret after it, with Performance › Real-time Drawing and Editing off too.
 #[test]
-fn inserting_while_deferred_typing_keeps_the_typing() {
+fn inserting_while_typing_keeps_the_typing() {
     let mut s = session();
     s.prefs.real_time_drawing = false;
-    // The new type starts empty: the caret after "Pay " is past the end of the text until the
-    // typing is applied.
+    // The new type starts empty.
     s.prefs.placeholder_text = false;
     circle_symbol(&mut s, "Mana", 10.0);
     s.execute("symbol.setCurrent", &json!({"name": "Mana"})).unwrap();
@@ -170,6 +168,52 @@ fn inserting_while_deferred_typing_keeps_the_typing() {
     assert_eq!(obj(&s, id).plain_text(), format!("Pay {INLINE_CHAR}"));
     let labels: Vec<String> = s.doc().unwrap().history.undo.iter().map(|e| e.label.clone()).collect();
     assert_eq!(labels[labels.len() - 2..], ["Typing", "Insert Inline Symbol"], "{labels:?}");
+}
+
+/// Copied type that holds an inline graphic, pasted over itself, is not an edit. Pasted at a caret
+/// it makes one undo step with what is typed after it. The type is as drawn or scaled.
+#[test]
+fn pasting_type_with_an_inline_graphic_over_itself_is_no_edit() {
+    let v = ViewInfo::default();
+    let graphic = (1, 1 + INLINE_CHAR.len_utf8());
+    for scale in [None, Some((200, 200)), Some((300, 100))] {
+        let mut s = session();
+        circle_symbol(&mut s, "Dot", 10.0);
+        let id = text(&mut s, "ab");
+        s.execute("text.insertInline", &json!({"id": id.0, "at": 1, "symbol": "Dot", "scale": 1.5, "shift": 1})).unwrap();
+        if let Some((sx, sy)) = scale {
+            s.execute("object.scale", &json!({"ids": [id.0], "sx": sx, "sy": sy})).unwrap();
+        }
+        let original = obj(&s, id);
+        assert!(original.runs[1].inline.as_ref().unwrap().bounds.is_some());
+        let len = original.plain_text().len();
+        let undo = s.doc().unwrap().history.undo.len();
+        s.select_tool("type", v).unwrap();
+        // Copies `from` and pastes it over `to`, passing the copy as the Paste command does.
+        let paste = |s: &mut Session, from: (usize, usize), to: (usize, usize)| {
+            let clip = cmd::clipboard::Clipboard::of_type(s.doc().unwrap(), id, Some(from.0..from.1)).unwrap();
+            let copied = clip.type_range.unwrap();
+            s.set_tool_option("textSelection", &json!({"id": id.0, "start": to.0, "end": to.1}));
+            s.set_tool_option("copy", &json!(*copied));
+            s.tool_text(&copied.text(), v).unwrap();
+            s.set_tool_option("copy", &json!([]));
+        };
+        for range in [(0, len), graphic] {
+            paste(&mut s, range, range);
+            assert_eq!(s.tool_options()["typing"], json!(false), "{scale:?} {range:?}");
+            assert_eq!(obj(&s, id), original, "{scale:?} {range:?}");
+            assert_eq!(s.doc().unwrap().history.undo.len(), undo, "{scale:?} {range:?}");
+        }
+        paste(&mut s, graphic, (len, len));
+        s.tool_text("!", v).unwrap();
+        s.keep_typing().unwrap();
+        let t = obj(&s, id);
+        assert_eq!(t.plain_text(), format!("a{INLINE_CHAR}b{INLINE_CHAR}!"));
+        assert_eq!(t.runs[3], original.runs[1], "{scale:?}");
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "{scale:?}");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(obj(&s, id), original, "{scale:?}");
+    }
 }
 
 #[test]

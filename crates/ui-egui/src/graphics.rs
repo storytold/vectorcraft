@@ -115,6 +115,7 @@ impl VectorcraftApp {
         if self.context == tag {
             return;
         }
+        ctx.add_plugin(crate::menus::model::MenuInputPass);
         if self.context != 0 {
             // These questions belong to the adopted context's dialog host. Its replacement
             // cannot deliver their answers: cancel them before file polling can wait on them.
@@ -155,7 +156,8 @@ pub(crate) fn region_image(doc: &vectorcraft_doc::Document, region: craft_geom::
     region_image_overprints(doc, region, px, false)
 }
 
-/// A region thumbnail with character overprints darkened when drawing a separated plate.
+/// A region thumbnail with character overprints darkened when drawing a separated plate or a
+/// simulated composite.
 pub(crate) fn region_image_overprints(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, px: u32, overprints: bool) -> egui::ColorImage {
     let scale = f64::from(px) / region.width().max(region.height()).max(1.0);
     let opts = vectorcraft_render::RenderOptions {
@@ -164,7 +166,7 @@ pub(crate) fn region_image_overprints(doc: &vectorcraft_doc::Document, region: c
         overprint_preview: overprints,
         ..Default::default()
     };
-    render_region(doc, region, scale, &opts)
+    render_region(&doc.without_template_sublayers(), region, scale, &opts)
 }
 
 pub(crate) fn transparent_region(doc: &vectorcraft_doc::Document, region: craft_geom::Rect, scale: f64) -> egui::ColorImage {
@@ -208,6 +210,18 @@ mod tests {
         app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 20})).unwrap();
         app
+    }
+
+    /// The picture of an artboard draws a layer's own fill without the shapes of its template
+    /// sublayers, as an export does.
+    #[test]
+    fn a_region_image_leaves_template_sublayers_out_of_a_layers_fill() {
+        let page = craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0);
+        let picture = |template| region_image(&crate::testing::filled_layer_with_sublayer(template), page, 100);
+        let template = picture(true);
+        assert!(!template.pixels.is_empty(), "the picture has pixels");
+        assert!(template.pixels.iter().all(|p| *p == egui::Color32::WHITE), "nothing is drawn of the template");
+        assert!(picture(false).pixels.iter().any(|p| *p != egui::Color32::WHITE), "an ordinary sublayer is drawn");
     }
 
     #[test]

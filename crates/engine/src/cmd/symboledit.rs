@@ -11,19 +11,23 @@
 //! Symbol editing is not entered while a pattern or an opacity mask is edited, and neither of those
 //! is entered while a symbol is edited.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TypeFragment};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
 use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_param};
 
 /// The name of the undo step that enters symbol editing mode.
 const ENTER: &str = "Edit Symbol";
+
+/// How many symbol editing returns are held at once, the current one included. Entering again after
+/// undoing the entry adds one, and no step limit counts them.
+pub(crate) const MAX_RETURNS: usize = 32;
 
 /// The symbol instances among the selected objects, members of selected groups included.
 fn selected_instances(st: &crate::DocState) -> Vec<NodeId> {
@@ -139,8 +143,20 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         super::distortcmds::finish_edit_text(s.doc_mut()?, i);
     }
     s.end_text_edit();
-    let st = s.doc()?;
-    let back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()) };
+    let st = s.doc_mut()?;
+    // The return of an earlier entry whose step is among the redo steps this entry moves aside: Redo
+    // can still enter through that step, and leaving it again without an edit gives its redo steps back.
+    let saved = &st.history.symbol_edit_return;
+    let outer = st.history.redo.iter().any(|e| saved.entered_by(e)).then(|| Arc::new(saved.clone()));
+    let mut back = Return { redo: Arc::new(st.history.redo.clone()), before: Some(st.doc.clone()), entry: None, outer };
+    // The oldest return kept lets its redo steps go: they hold the entering step of the return that goes.
+    if back.chain().nth(MAX_RETURNS).is_some()
+        && let Some(oldest) = back.link_mut(MAX_RETURNS - 1)
+    {
+        oldest.redo = Arc::default();
+        oldest.outer = None;
+    }
+    let previous = std::mem::replace(&mut st.history.symbol_edit_return, back);
     let (isolation, active_layer) = (st.isolation, st.active_layer);
     let layer = s.edit(ENTER, |d, sel| {
         let layer = begin(d, sel, &name, xf, instance)?;
@@ -149,8 +165,15 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
             e.back_layer = active_layer;
         }
         Ok(layer)
-    })?;
-    s.doc_mut()?.symbol_edit_return = back;
+    });
+    let st = s.doc_mut()?;
+    let layer = match layer {
+        Ok(layer) => layer,
+        Err(err) => {
+            st.history.symbol_edit_return = previous;
+            return Err(err);
+        }
+    };
     show_editing(s, layer)?;
     let mut out = json!({ "name": name, "layer": layer.0 });
     if let Some(i) = instance {
@@ -202,7 +225,6 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     s.end_text_edit();
     let st = s.doc_mut()?;
     let unchanged = !st.doc.symbol_edit.as_ref().is_some_and(|e| e.changed);
-    let Return { redo, before } = std::mem::take(&mut st.symbol_edit_return);
     // Saved while editing: the saved file holds no editing layer, so leaving keeps it saved.
     let saved_here = st.saved_doc.symbol_edit.as_ref().is_some_and(|e| e.layer == se.layer);
     let clean = !st.is_dirty();
@@ -211,30 +233,37 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
     // entering step only when it starts from the document entering started from: a batch step
     // that entered after other edits starts from before them. Palette identity edits joined to
     // that step must stay even when the symbol's art did not change.
+    let mut outer = Return::default();
     if unchanged
         && !saved_here
         && st.history.redo.is_empty()
         && let Some(entry) = st.history.undo.last()
         && entry.swatch_edits.is_empty()
-        && before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
+        && st.history.symbol_edit_return.before.as_ref().is_some_and(|b| Arc::ptr_eq(b, &entry.doc))
         && let Some(entry) = st.history.undo.pop()
     {
         let now = std::mem::replace(&mut st.doc, entry.doc);
+        st.take_freed_svg_source_targets(now.peek_next_id());
         // What changed outside the undo history while editing (the current symbol and brush, the
         // perspective grid's view, export settings, the grid preferences) stays as it is now.
         if st.doc.unknown != now.unknown || st.doc.export_settings != now.export_settings || st.doc.grid != now.grid {
+            let back = Arc::as_ptr(&st.doc);
             let d = Arc::make_mut(&mut st.doc);
             d.unknown = now.unknown.clone();
             d.export_settings = now.export_settings.clone();
             d.grid = now.grid.clone();
+            // A bookmark on the restored state stays on it.
+            st.history.rebind_bookmarks(back, &st.doc);
         }
         st.selection = Arc::unwrap_or_clone(entry.selection);
         st.selection.prune(&st.doc);
-        st.history.redo = Arc::unwrap_or_clone(redo);
+        let back = std::mem::take(&mut st.history.symbol_edit_return);
+        st.history.redo = Arc::unwrap_or_clone(back.redo);
+        outer = back.outer.map(Arc::unwrap_or_clone).unwrap_or_default();
         st.revision += 1;
         st.rollbacks += 1;
     } else {
-        s.edit("Exit Symbol Editing Mode", |d, sel| {
+        edit_out(s, true, "Exit Symbol Editing Mode", |d, sel| {
             finish(d, sel);
             Ok(())
         })?;
@@ -242,10 +271,24 @@ pub(crate) fn leave(s: &mut Session, _: &Value) -> Result<Value> {
             s.doc_mut()?.mark_saved();
         }
     }
-    leave_editing(s, &se)?;
+    leave_editing_to(s, &se, outer)?;
     let st = s.doc_mut()?;
     st.choose_isolation(st.isolation);
     Ok(json!({ "name": se.symbol }))
+}
+
+/// [`Session::edit`] with a step that leaves symbol editing when `leaving`. The redo steps saved on
+/// entry go before the step is counted against the history's memory budget; a failed edit keeps them.
+pub(crate) fn edit_out<T>(s: &mut Session, leaving: bool, label: &str, f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>) -> Result<T> {
+    if !leaving {
+        return s.edit(label, f);
+    }
+    let back = std::mem::take(&mut s.doc_mut()?.history.symbol_edit_return);
+    let r = s.edit(label, f);
+    if r.is_err() {
+        s.doc_mut()?.history.symbol_edit_return = back;
+    }
+    r
 }
 
 /// Leave symbol editing inside an edit (no-op when not editing): drop the editing layer and select
@@ -260,12 +303,73 @@ pub(crate) fn finish(d: &mut Document, sel: &mut Selection) {
 }
 
 /// The redo steps entering symbol editing mode cleared, which leaving without an edit gives back,
-/// and the document entering started from, which tells the entering step apart from any other.
-/// Copies of the document's state share the redo steps.
+/// and the state and step that entered the mode. Copies of the document's state share the redo steps.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Return {
-    redo: Arc<Vec<crate::HistoryEntry>>,
-    before: Option<Arc<Document>>,
+    /// The redo steps displaced by entering symbol editing.
+    pub(crate) redo: Arc<Vec<crate::HistoryEntry>>,
+    /// The state that the entering step started from.
+    pub(crate) before: Option<Arc<Document>>,
+    /// The original serial of the entering step, once recorded.
+    pub(crate) entry: Option<u64>,
+    /// The return of an earlier entry whose step was among the redo steps displaced here. Leaving
+    /// without an edit puts it back, so redoing that entry and leaving it again without an edit
+    /// gives its own redo steps back.
+    pub(crate) outer: Option<Arc<Return>>,
+}
+
+impl Return {
+    /// This return and the returns it holds ([`Return::outer`]), innermost first.
+    pub(crate) fn chain(&self) -> impl Iterator<Item = &Return> {
+        std::iter::successors(Some(self), |r| r.outer.as_deref())
+    }
+
+    /// Lets the redo steps of the outermost return of the chain go, from link `first` on (0 is this
+    /// one) → whether any did. The return keeps the state its entry started from, so leaving that
+    /// entry again without an edit still takes its step back, and drops the returns it holds, whose
+    /// entering steps were among those redo steps.
+    pub(crate) fn drop_outermost_redo(&mut self, first: usize) -> bool {
+        let Some(depth) = self.chain().enumerate().skip(first).filter(|(_, r)| !r.redo.is_empty()).map(|(i, _)| i).last() else { return false };
+        let Some(outer) = self.link_mut(depth) else { return false };
+        outer.redo = Arc::default();
+        outer.outer = None;
+        true
+    }
+
+    /// Lets go of the returns held past the first `keep` of the chain (this return counts as one).
+    pub(crate) fn cut_after(&mut self, keep: usize) {
+        if let Some(last) = keep.checked_sub(1).and_then(|i| self.link_mut(i))
+            && last.outer.is_some()
+        {
+            last.outer = None;
+        }
+    }
+
+    /// The return `depth` links into the chain (0 is this one), unshared so it can change.
+    fn link_mut(&mut self, depth: usize) -> Option<&mut Return> {
+        let mut link = self;
+        for _ in 0..depth {
+            link = Arc::make_mut(link.outer.as_mut()?);
+        }
+        Some(link)
+    }
+
+    /// Moves the state each return of the chain started from from `was` to its replacement `now`.
+    pub(crate) fn rebind(&mut self, was: *const Document, now: &Arc<Document>) {
+        let from = |r: &Return| r.before.as_ref().is_some_and(|b| std::ptr::eq(Arc::as_ptr(b), was));
+        let Some(last) = self.chain().enumerate().filter(|(_, r)| from(r)).map(|(i, _)| i).last() else { return };
+        let mut link = self;
+        for depth in 0..=last {
+            if from(link) {
+                link.before = Some(now.clone());
+            }
+            if depth == last {
+                break;
+            }
+            let Some(outer) = link.outer.as_mut() else { break };
+            link = Arc::make_mut(outer);
+        }
+    }
 }
 
 /// Isolate the editing layer `layer` and draw into it.
@@ -280,8 +384,15 @@ fn show_editing(s: &mut Session, layer: NodeId) -> Result<()> {
 /// Return to the document after leaving the editing session `se`: to the isolation and current
 /// layer from before it, while they are still there.
 pub(crate) fn leave_editing(s: &mut Session, se: &SymbolEdit) -> Result<()> {
+    leave_editing_to(s, se, Return::default())
+}
+
+/// [`leave_editing`] with `back` as the symbol editing return afterwards: the return of an earlier
+/// entry that leaving without an edit gives back, else the default.
+fn leave_editing_to(s: &mut Session, se: &SymbolEdit, back: Return) -> Result<()> {
     let st = s.doc_mut()?;
-    st.symbol_edit_return = Return::default();
+    st.history.symbol_edit_return = back;
+    st.prune_bookmarks();
     go_back(st, se);
     st.revision += 1;
     Ok(())
@@ -491,11 +602,191 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     }
 }
 
+/// Copy dependent text layout and connector routes into the existing symbol tree and resolve wrap against
+/// the shared artwork. The editing layer measures outlines and samples Repeater boundaries in
+/// its own coordinates.
+pub(crate) fn sync_text_layout(
+    before: &Document,
+    previous_art: &Document,
+    d: &mut Document,
+    wrap: &mut super::textwrap::WrapRefreshBudget,
+) -> Result<bool> {
+    fn updated(stored: &Arc<Node>, old: &Arc<Node>, edited: &Arc<Node>, inv: Affine) -> Option<Arc<Node>> {
+        if Arc::ptr_eq(old, edited) {
+            return None;
+        }
+        let mut copy = None;
+        if let (NodeKind::Text(stored_text), NodeKind::Text(old_text), NodeKind::Text(text)) = (&stored.kind, &old.kind, &edited.kind)
+            && old_text != text
+        {
+            let mut text = text.clone();
+            // The editing layer's paint is in editor space. An unchanged paint keeps the definition's;
+            // a changed one maps back by `inv` as [`sync`] maps the layer's art (`Node::transform`).
+            if old_text.type_path_paint == text.type_path_paint {
+                text.type_path_paint.clone_from(&stored_text.type_path_paint);
+            } else {
+                text.transform_type_path_paint(inv, &false.into());
+            }
+            text.xf = stored_text.xf;
+            if text.wrap != stored_text.wrap {
+                text.wrap.clone_from(&stored_text.wrap);
+                super::typecmd::refresh_bounds(&mut text);
+            }
+            if text != *stored_text {
+                let mut node = (**stored).clone();
+                node.kind = NodeKind::Text(text);
+                copy = Some(node);
+            }
+        }
+        if old.extras().connector.is_some()
+            && let (Some(old_path), Some(path)) = (old.path_data(), edited.path_data())
+            && (old_path != path || old.extras().connector != edited.extras().connector)
+        {
+            let node = copy.get_or_insert_with(|| (**stored).clone());
+            if let Some(stored_path) = node.path_data_mut() {
+                *stored_path = path.clone();
+                stored_path.transform(inv);
+                // Editor copies have fresh IDs. Routing can remove a binding,
+                // but a retained binding still uses the definition's target ID.
+                node.extras_mut().connector = node.extras().connector.zip(edited.extras().connector).map(|(mut stored, edited)| {
+                    stored.start = stored.start.filter(|_| edited.start.is_some());
+                    stored.end = stored.end.filter(|_| edited.end.is_some());
+                    stored.keep_copied_route = edited.keep_copied_route;
+                    stored
+                });
+            }
+        }
+        if let (Some(stored_children), Some(old_children), Some(edited_children)) = (stored.children(), old.children(), edited.children()) {
+            for (i, ((child, old), edited)) in stored_children.iter().zip(old_children).zip(edited_children).enumerate() {
+                if let Some(child) = updated(child, old, edited, inv)
+                    && let Some(children) = copy.get_or_insert_with(|| (**stored).clone()).children_mut()
+                {
+                    children[i] = child;
+                }
+            }
+        }
+        if let (Some(stored_mask), Some(old_mask), Some(edited_mask)) = (&stored.extras().mask, &old.extras().mask, &edited.extras().mask)
+            && let Some(art) = updated(&stored_mask.art, &old_mask.art, &edited_mask.art, inv)
+            && let Some(mask) = copy.get_or_insert_with(|| (**stored).clone()).extras_mut().mask.as_mut()
+        {
+            mask.art = art;
+        }
+        copy.map(Arc::new)
+    }
+
+    let Some(edit) = &d.symbol_edit else { return Ok(false) };
+    let Some(index) = d.symbols.iter().position(|s| s.name == edit.symbol) else { return Ok(false) };
+    let (Some(old), Some(edited)) = (before.node(edit.layer).and_then(Node::children), d.node(edit.layer).and_then(Node::children)) else {
+        return Ok(false);
+    };
+    let old = old.iter().filter(|n| !n.is_ruler_guide());
+    let edited = edited.iter().filter(|n| !n.is_ruler_guide());
+    let stored = &d.symbols[index].art;
+    let inv = edit.xf.inverse();
+    let new = if edit.group {
+        let mut new = None;
+        for (i, ((child, old), edited)) in stored.children().into_iter().flatten().zip(old).zip(edited).enumerate() {
+            if let Some(child) = updated(child, old, edited, inv)
+                && let Some(children) = new.get_or_insert_with(|| (**stored).clone()).children_mut()
+            {
+                children[i] = child;
+            }
+        }
+        new.map(Arc::new)
+    } else {
+        old.zip(edited).next().and_then(|(old, edited)| updated(stored, old, edited, inv))
+    };
+    let art_changed = new.is_some() || !previous_art.symbols.iter().any(|symbol| symbol.name == edit.symbol && Arc::ptr_eq(&symbol.art, stored));
+    if !art_changed {
+        return Ok(false);
+    }
+    let candidate = new.as_ref().unwrap_or(stored);
+    // The first symbol sync already resolved this definition. A fresh wrap pass is needed
+    // when the editing-layer layout supplied text changes or a new wrap source outline.
+    let wrapped = match &new {
+        Some(new) => wrap.resolve(new, edit.group)?,
+        None => None,
+    };
+    let reflowed = reflow_definition_threads(d, wrapped.as_ref().unwrap_or(candidate));
+    let Some(new) = reflowed.or(wrapped).or(new) else { return Ok(false) };
+    d.symbols[index].art = new;
+    if let Some(edit) = &mut d.symbol_edit {
+        edit.changed = true;
+    }
+    Ok(true)
+}
+
+/// Use the editing layer's story when distributing text among definition frames. The two
+/// copies can use different wrap outlines, so copying individual slices can leave text overset.
+fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node>> {
+    if doc.text_threads.is_empty() {
+        return None;
+    }
+    let mut stored = HashMap::new();
+    art.walk(&mut |node| {
+        if let NodeKind::Text(t) = &node.kind
+            && !matches!(t.kind, TextKind::Point)
+        {
+            stored.insert(node.id, t.as_ref());
+        }
+    });
+    let mut updates = HashMap::new();
+    // A thread can cross the editing layer. Reflow each uninterrupted run of frames that the
+    // definition owns, using its existing continuation and keeping its text within those frames.
+    let spans = doc.text_threads.iter().flat_map(|ids| ids.split(|id| !stored.contains_key(id)));
+    for ids in spans.filter(|ids| ids.len() >= 2) {
+        let Some(source): Option<Vec<_>> = ids
+            .iter()
+            .map(|id| match &doc.node(*id)?.kind {
+                NodeKind::Text(t) => Some(t.as_ref()),
+                _ => None,
+            })
+            .collect()
+        else {
+            continue;
+        };
+        let targets: Vec<_> = ids.iter().map(|id| stored[id]).collect();
+        let fragment = TypeFragment {
+            runs: vectorcraft_text::thread::story(&source),
+            paras: vectorcraft_text::thread::story_paras(&source, &[]),
+            ruby: vectorcraft_text::thread::story_ruby(&source),
+        };
+        for ((id, frame), (part, lead)) in
+            ids.iter().zip(targets.iter().copied()).zip(super::threads::fitted_slices(&targets, &fragment, source.first().copied()))
+        {
+            if let Some(next) = super::threads::fitted_frame(frame, part, lead, frame.optical_margin, frame.vertical) {
+                updates.insert(*id, next);
+            }
+        }
+    }
+    replace_thread_frames(art, &mut updates)
+}
+
+fn replace_thread_frames(art: &Arc<Node>, updates: &mut HashMap<NodeId, TextObject>) -> Option<Arc<Node>> {
+    if updates.is_empty() {
+        return None;
+    }
+    if let Some(text) = updates.remove(&art.id) {
+        let mut node = (**art).clone();
+        node.kind = NodeKind::Text(Box::new(text));
+        return Some(Arc::new(node));
+    }
+    let mut copy = None;
+    for (i, child) in art.children().into_iter().flatten().enumerate() {
+        if let Some(child) = replace_thread_frames(child, updates)
+            && let Some(children) = copy.get_or_insert_with(|| (**art).clone()).children_mut()
+        {
+            children[i] = child;
+        }
+    }
+    copy.map(Arc::new)
+}
+
 /// Write the editing layer's art back into the symbol (called after every edit, with the document
 /// as it was before); each instance of a dynamic symbol keeps its appearance changes to the objects
 /// the art still has. Leaves the mode when the symbol or the layer is gone. Refuses art that holds
 /// an instance of the symbol itself. Reports whether pixel alignment moved geometry or rounded a painted stroke.
-pub(crate) fn sync(before: &Document, d: &mut Document) -> Result<bool> {
+pub(crate) fn sync(before: &Document, d: &mut Document, wrap: &mut super::textwrap::WrapRefreshBudget) -> Result<bool> {
     let Some(se) = d.symbol_edit.clone() else { return Ok(false) };
     // The layer's art: ruler guides on it are not part of the symbol.
     let art_of = |d: &Document| -> Option<Vec<Arc<Node>>> {
@@ -566,9 +857,129 @@ pub(crate) fn sync(before: &Document, d: &mut Document) -> Result<bool> {
             }
         }
     }
+    let art = &mut d.symbols[index].art;
+    if let Some(wrapped) = wrap.resolve(art, group)? {
+        *art = wrapped;
+    }
     if let Some(e) = d.symbol_edit.as_mut() {
         e.changed = true;
         e.group = group;
     }
     Ok(snapped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Symbol};
+
+    #[test]
+    fn review_symbol_writeback_reflows_the_story_with_definition_wrap() {
+        let mut doc = Document::new(300.0, 200.0);
+        let layer = doc.add_layer(Some("Editing"));
+        let story = "word ".repeat(14);
+        let first = doc.alloc_id();
+        let second = doc.alloc_id();
+        let frame = |id, text, x, height| {
+            let mut t = TextObject::point(Point::new(x, 0.0), text, Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, height)) };
+            Node::new(id, NodeKind::Text(Box::new(t)))
+        };
+        let first_frame = frame(first, "", 0.0, 32.0);
+        let second_frame = frame(second, "", 170.0, 150.0);
+        let mut obstacle = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 105.0, 40.0)), Appearance::default_art());
+        obstacle.extras_mut().wrap = Some(Default::default());
+        let root = Node::group(doc.alloc_id(), vec![Arc::new(first_frame.clone()), Arc::new(second_frame.clone()), Arc::new(obstacle.clone())]);
+        doc.symbols.push(Symbol { name: "Threaded".into(), dynamic: false, art: Arc::new(root) });
+        let xf = Affine::rotate(0.35);
+        obstacle.transform(Affine::translate((0.0, 100.0)), false);
+        for mut part in [first_frame, second_frame, obstacle] {
+            part.transform(xf, false);
+            doc.insert(Some(layer), usize::MAX, part).unwrap();
+        }
+        doc.symbol_edit = Some(SymbolEdit {
+            symbol: "Threaded".into(),
+            layer,
+            instance: None,
+            xf,
+            group: true,
+            changed: false,
+            back_isolation: None,
+            back_layer: None,
+        });
+        doc.text_threads.push(vec![first, second]);
+        let before = doc.clone();
+        let Some(NodeKind::Text(t)) = doc.node_mut(first).map(|n| &mut n.kind) else { panic!("frame") };
+        t.runs = TextObject::point(Point::ZERO, &story, Default::default()).runs;
+        super::super::textwrap::refresh(&before, &mut doc);
+        super::super::threads::reflow(&before, &mut doc);
+        let plain = |node: &Node| match &node.kind {
+            NodeKind::Text(t) => t.plain_text(),
+            _ => panic!("text frame"),
+        };
+        assert!(!plain(doc.node(first).unwrap()).is_empty(), "the first editing frame has space");
+        assert!(sync_text_layout(&before, &before, &mut doc, &mut crate::cmd::textwrap::WrapRefreshBudget::new()).unwrap());
+        let stored = doc.symbols[0].art.children().unwrap();
+        assert!(plain(&stored[0]).is_empty(), "the definition's first frame is fully wrapped");
+        assert_eq!(plain(&stored[1]), story, "the second frame receives the entire story");
+        assert!(!plain(doc.node(first).unwrap()).is_empty(), "the editing layer keeps its own split");
+    }
+
+    #[test]
+    fn symbol_writeback_keeps_type_path_paint_in_symbol_space() {
+        use vectorcraft_color::{Color, Gradient, GradientGeom, GradientPaint, Paint};
+        let ramp = GradientPaint {
+            geom: Some(GradientGeom { start: Point::new(0.0, 0.0), end: Point::new(100.0, 0.0), aspect: 1.0, focal: None }),
+            ..GradientPaint::new(Gradient::default())
+        };
+        let gradient = |ap: &Appearance| match ap.fill().map(|f| &f.paint) {
+            Some(Paint::Gradient(g)) => (**g).clone(),
+            _ => panic!("gradient fill"),
+        };
+        // An area text frame with a placed gradient on its type path, edited in a turned and moved
+        // editor. `recolor` changes the paint on the editing layer as well as the text.
+        let run = |recolor: bool| {
+            let mut doc = Document::new(300.0, 200.0);
+            let layer = doc.add_layer(Some("Editing"));
+            let id = doc.alloc_id();
+            let mut t = TextObject::point(Point::ZERO, "word", Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(Paint::Gradient(Box::new(ramp.clone())), Paint::None, 0.0)));
+            let frame = Node::new(id, NodeKind::Text(Box::new(t)));
+            doc.symbols.push(Symbol { name: "Painted".into(), dynamic: false, art: Arc::new(frame.clone()) });
+            let xf = Affine::translate((40.0, 10.0)) * Affine::rotate(0.35);
+            let mut part = frame;
+            part.transform(xf, false);
+            doc.insert(Some(layer), usize::MAX, part).unwrap();
+            doc.symbol_edit = Some(SymbolEdit {
+                symbol: "Painted".into(),
+                layer,
+                instance: None,
+                xf,
+                group: false,
+                changed: false,
+                back_isolation: None,
+                back_layer: None,
+            });
+            let before = doc.clone();
+            let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { panic!("frame") };
+            t.runs = TextObject::point(Point::ZERO, "word word word", Default::default()).runs;
+            if recolor {
+                let Some(Paint::Gradient(g)) = t.type_path_paint.as_deref_mut().and_then(|ap| ap.fill_mut()).map(|f| &mut f.paint) else {
+                    panic!("editor gradient")
+                };
+                g.gradient.stops[0].color = Color::rgb8(255, 0, 0);
+            }
+            assert!(sync_text_layout(&before, &before, &mut doc, &mut crate::cmd::textwrap::WrapRefreshBudget::new()).unwrap());
+            let NodeKind::Text(stored) = &doc.symbols[0].art.kind else { panic!("definition text") };
+            gradient(stored.type_path_paint.as_deref().expect("definition paint"))
+        };
+        assert_eq!(run(false), ramp, "an unchanged paint keeps the definition's gradient");
+        let recolored = run(true);
+        assert_eq!(recolored.gradient.stops[0].color, Color::rgb8(255, 0, 0), "the edited color reaches the definition");
+        let geom = recolored.geom.expect("placed gradient");
+        let near = |a: Point, b: Point| (a - b).hypot() < 1e-9;
+        assert!(near(geom.start, Point::new(0.0, 0.0)) && near(geom.end, Point::new(100.0, 0.0)), "the gradient stays in symbol space: {geom:?}");
+    }
 }

@@ -19,6 +19,7 @@ use super::preview::LivePreview;
 use super::revolve::{self, BevelChoice, Place};
 use crate::VectorcraftApp;
 use crate::caches::MapSurfacesKey;
+use crate::i18n::{Lang, in_language};
 
 /// The page whose rows are Map Art's.
 const MAP_ART_PAGE: &str = "mapArt";
@@ -96,12 +97,24 @@ pub(crate) fn data(app: &VectorcraftApp, effect: Option<&str>, params: &Map<Stri
     }
 }
 
+/// The labels of the settings `place` shows for 3D effect `effect`, in English and in `lang`, for the effect's default
+/// values ([`revolve::setting_labels`]).
+pub(crate) fn setting_names(app: &VectorcraftApp, lang: Lang, effect: &str, place: Place) -> Vec<(String, String)> {
+    let Some(Value::Object(defaults)) = vectorcraft_effects::default_params(effect) else { return Vec::new() };
+    let labels = |lang| in_language(lang, || revolve::setting_labels(&data(app, Some(effect), &defaults), &defaults, place));
+    labels(Lang::EN).into_iter().zip(labels(lang)).collect()
+}
+
 fn dialog_width_share(ctx: &egui::Context) -> f32 {
     let line = Env::of_root(ctx).tokens.size.dialog.wrap;
     line / layer_room(ctx).width().max(line)
 }
 
 impl Session {
+    pub(crate) fn owner(&self) -> Option<(DialogId, u64)> {
+        self.source.map(|(uid, _)| (self.id, uid))
+    }
+
     fn is_current_drawing(&self, app: &VectorcraftApp) -> bool {
         self.source == active_drawing(app)
     }
@@ -370,14 +383,26 @@ fn surfaces(app: &mut VectorcraftApp, s: &Session, fields: &DialogFields, params
         shaping.remove(key);
     }
     let item = s.item.as_ref().and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
-    let key =
-        MapSurfacesKey { uid: st.uid, revision: st.revision, object, item, index: s.index, effect: s.effect.clone(), params: Value::Object(shaping) };
+    let key = MapSurfacesKey {
+        uid: st.uid,
+        revision: st.revision,
+        trim: vectorcraft_render::effects::stroke::trim_key(),
+        object,
+        item,
+        index: s.index,
+        effect: s.effect.clone(),
+        params: Value::Object(shaping),
+    };
     if let Some((kept_key, kept)) = &app.canvas.map_surfaces
         && *kept_key == key
     {
         return Some(kept.clone());
     }
-    let listed = Arc::new(vectorcraft_effects::map_surfaces_with(Some(&st.doc), st.doc.node(object)?, (item, s.index), &s.effect, &key.params)?);
+    let node = st.doc.node(object)?;
+    let listed = vectorcraft_render::effects::stroke::with_trim_inner_lobes(key.trim & 1 != 0, || {
+        vectorcraft_effects::map_surfaces_with(Some(&st.doc), node, (item, s.index), &s.effect, &key.params)
+    })?;
+    let listed = Arc::new(listed);
     app.canvas.map_surfaces = Some((key, listed.clone()));
     Some(listed)
 }

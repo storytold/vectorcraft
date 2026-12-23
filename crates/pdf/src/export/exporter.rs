@@ -8,9 +8,6 @@ use super::{
 
 pub(super) use crate::surface::xf;
 
-/// How deep inline graphics nest before they are left out.
-pub(super) const MAX_INLINE_DEPTH: u32 = 4;
-
 /// How deep tiling patterns nest: deeper pattern fills are written as their tiles.
 pub(super) const MAX_PATTERN_DEPTH: u32 = 4;
 
@@ -54,6 +51,7 @@ impl<'a> Exporter<'a> {
             warnings: vec![],
             images: HashMap::new(),
             image_left_out: None,
+            shared_masks: HashMap::new(),
             piece_image: None,
             mask_alphas: HashMap::new(),
             warp_size: None,
@@ -62,14 +60,18 @@ impl<'a> Exporter<'a> {
             mounted_origin: craft_geom::Vec2::ZERO,
             knockout: doc.page_knockout,
             lab_spots: vec![],
+            rgb_spots: vec![],
             interpolate: set.standard != Standard::PdfA2b,
+            pdf13: set.pdf13(),
+            translucent_contour: false,
             sweeps: set.standard != Standard::PdfA2b,
             // PDF 1.3 and 1.4 files are written with the PDF 1.4 settings ([`Writer::new`]).
             sixteen_bit: !matches!(set.compatibility, Compatibility::Pdf13 | Compatibility::Pdf14),
             compression: &set.compression,
             non_printing: false,
             intent: vectorcraft_color::cms::active().settings().intent,
-            transparent: None,
+            see_through: HashMap::new(),
+            opaque_images: HashMap::new(),
             out: Arc::default(),
             convert: true,
             rgb_in_cmyk: RgbInCmyk::default(),
@@ -79,26 +81,25 @@ impl<'a> Exporter<'a> {
             layer_index: crate::forms::pdf_layers(doc).iter().enumerate().map(|(i, l)| (address(l.node), i)).collect(),
             in_layer: 0,
             paper: Rect::ZERO,
+            page_unit: 1.0,
+            page_height: 0.0,
             symbol_nodes: 0,
             symbol_limit: vectorcraft_doc::MAX_SYMBOL_NODES,
             mask_symbol_nodes: 0,
             in_knockout_mask: false,
+            mask_objects: 0,
             mask_art_left_out: false,
             overprint: false,
             darken_overprints: false,
             discard_white: None,
             overprinted: false,
             invisible: false,
+            tagging: crate::tags::Tagging::Off,
+            tags: vec![],
             inline_depth: 0,
             pattern_depth: 0,
             left_out: HashSet::new(),
         }
-    }
-
-    /// Whether a layer shows transparency, which CMYK pages put in a group of its own.
-    pub(super) fn shows_transparency(&mut self) -> bool {
-        let doc = self.doc;
-        *self.transparent.get_or_insert_with(|| doc.layers.iter().any(|l| l.shows_transparency()))
     }
 }
 
@@ -222,9 +223,13 @@ pub(super) fn color(c: &Color) -> krilla::color::Color {
 }
 
 /// Fill the page (with a margin) with a grey level (0 = black, 255 = white) at `opacity`: mask
-/// backdrops.
+/// backdrops. The fill stops at [`MAX_COORD`], past which no art is written, and has no margin
+/// when the transform of `s` takes the margin past it.
+#[inline(never)]
 pub(super) fn cover(s: &mut Surface, page: Rect, level: u8, opacity: f32) {
-    let Some(p) = to_path(s, &page.inflate(1.0, 1.0).to_path(0.1)) else { return };
+    let limits = Rect::new(-MAX_COORD, -MAX_COORD, MAX_COORD, MAX_COORD);
+    let filled = |margin: f64| to_path(s, &page.inflate(margin, margin).intersect(limits).to_path(0.1));
+    let Some(p) = filled(1.0).or_else(|| filled(0.0)) else { return };
     s.set_stroke(None);
     s.set_fill(Some(Fill { paint: rgb::Color::new(level, level, level).into(), opacity: norm(opacity), rule: krilla::paint::FillRule::NonZero }));
     s.draw_path(&p);

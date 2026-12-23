@@ -11,7 +11,7 @@ use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Vec2};
 use kurbo::Shape;
 use vectorcraft_color::{BlendMode, Color, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::{
-    AppearanceItem, ColorMode, Document, Effect, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
+    AppearanceItem, ColorMode, Document, ImageBlob, LineCap, LineJoin, Node, NodeKind, StrokeAlign, StrokeLayer, SymbolBoxes, TextObject,
 };
 use vectorcraft_effects::stroke::{self, WrittenShape};
 
@@ -181,6 +181,13 @@ impl Space {
             Space::Cmyk => 4,
         }
     }
+
+    fn paper(self, components: &[f32]) -> bool {
+        match self {
+            Self::Gray | Self::Rgb => components.iter().all(|v| *v >= 1.0),
+            Self::Cmyk => components.iter().all(|v| *v <= 0.0),
+        }
+    }
 }
 
 /// The color space a gradient's stops are written in: a process space, or one defined in the
@@ -203,8 +210,8 @@ impl GradientSpace {
     /// Whether components `c` in this space are paper white: no ink, or full light.
     fn paper(&self, c: &[f32]) -> bool {
         match self {
-            GradientSpace::Process(Space::Gray | Space::Rgb) => c.iter().all(|v| *v >= 1.0),
-            GradientSpace::Process(Space::Cmyk) | GradientSpace::Inks(..) => c.iter().all(|v| *v <= 0.0),
+            GradientSpace::Process(space) => space.paper(c),
+            GradientSpace::Inks(..) => c.iter().all(|v| *v <= 0.0),
         }
     }
 }
@@ -259,6 +266,9 @@ pub(crate) struct Scene<'a> {
     /// ([`SymbolBoxes::with_brush_art`]).
     symbols: SymbolBoxes<'a>,
     o: &'a EpsOptions,
+    /// The region objects off it are left out by, in the space being drawn in: [`EpsOptions::region`],
+    /// or its box in text space while a type object's characters are drawn ([`Self::text`]).
+    region: Rect,
     /// RGB and Lab colours are written as CMYK.
     cmyk: bool,
     cms: Arc<vectorcraft_color::cms::Cms>,
@@ -271,6 +281,8 @@ pub(crate) struct Scene<'a> {
     device_n: Vec<String>,
     warnings: Vec<String>,
     brushes: vectorcraft_brush::BrushLookup,
+    /// Objects left to look at for the raster effects warning.
+    look_left: usize,
     /// Image keys → the index in `codes` of what draws them (`None`: left out).
     images: HashMap<String, Option<usize>>,
     /// The source key and solid paint together identify a colorized encoding.
@@ -296,6 +308,12 @@ pub(crate) struct Scene<'a> {
     max_body: usize,
     /// Symbols and brush art being written inside one another.
     nest: u32,
+    /// How many paths, compound paths, type objects and images the page holds so far, a clipping
+    /// path's region not counted.
+    painted: usize,
+    /// The art being written has the copies of distorted Repeaters in groups
+    /// ([`vectorcraft_effects::UndistortedCopies::Groups`]).
+    undistorted_groups: bool,
     /// The document is a separation's plate: every color is the gray of one ink's coverage
     /// ([`Self::on_plate`]).
     plate: bool,
@@ -320,6 +338,7 @@ impl<'a> Scene<'a> {
             doc,
             symbols: doc.symbol_boxes().quick().with_brush_art(),
             o,
+            region: o.region,
             cmyk: o.cmyk || doc.color_mode == ColorMode::Cmyk,
             cms: vectorcraft_color::cms::active(),
             body: String::new(),
@@ -328,6 +347,7 @@ impl<'a> Scene<'a> {
             device_n: vec![],
             warnings: vec![],
             brushes: Default::default(),
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
             images: HashMap::new(),
             colorized_images: HashMap::new(),
             too_large_images: HashMap::new(),
@@ -340,6 +360,8 @@ impl<'a> Scene<'a> {
             pending: 0,
             max_body: MAX_BODY,
             nest: 0,
+            painted: 0,
+            undistorted_groups: false,
             plate: false,
             keep_below: false,
             overprinting: false,
@@ -606,7 +628,7 @@ impl<'a> Scene<'a> {
         }
         // Off the region, an object is still written when brush art painted along its brushed
         // strokes, or those of the objects in it, can reach the region.
-        let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.o.region);
+        let off = |b: Rect, reach: f64| !overlaps(b.inflate(1.0 + reach, 1.0 + reach), self.region);
         match n.visual_bounds_with(&self.symbols) {
             Some(b) if !force && off(b, 0.0) && off(b, vectorcraft_brush::reach_within(n)) => return,
             None if !n.is_container() => return,
@@ -614,6 +636,7 @@ impl<'a> Scene<'a> {
         }
         self.note_losses(n);
         let (was, placed, codes, glyphs) = (self.body.len(), self.placements.len(), self.codes.len(), self.used_order.len());
+        let (size, painted, warned) = (self.size(), self.painted, self.warned_undistorted());
         match &n.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 children.iter().for_each(|c| self.node(c, false));
@@ -681,21 +704,52 @@ impl<'a> Scene<'a> {
             | NodeKind::PlacedDocument(_)
             | NodeKind::Intertwine { .. }
             | NodeKind::Image(_) => {
-                let g = vectorcraft_effects::expand_live_deep(Some(self.doc), n);
+                let written = vectorcraft_effects::WrittenArt { clear: false, masks: false, ..Default::default() };
+                let (g, copies) = vectorcraft_effects::expand_with_undistorted_copies(self.doc, n, written);
+                let groups = std::mem::replace(&mut self.undistorted_groups, copies == vectorcraft_effects::UndistortedCopies::Groups);
                 for c in g.children().into_iter().flatten() {
                     self.node(c, false);
+                }
+                self.undistorted_groups = groups;
+                if copies == vectorcraft_effects::UndistortedCopies::All {
+                    self.warn_undistorted(painted);
                 }
             }
             // Ruler guides draw on screen only.
             NodeKind::RulerGuide { .. } => {}
         }
+        match n.kind {
+            NodeKind::Group { .. } if self.undistorted_groups && vectorcraft_effects::is_undistorted_group(n) => self.warn_undistorted(painted),
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_) if self.size() > size => {
+                self.painted = painted + 1;
+            }
+            _ => {}
+        }
         if self.size() > self.max_body {
+            self.painted = painted;
             self.body.truncate(was);
             self.unplace(placed);
             self.forget_codes(codes);
             self.forget_glyphs(glyphs);
+            if !warned {
+                self.warnings.retain(|w| w != vectorcraft_effects::REPEATER_UNDISTORTED);
+            }
             self.warn(TOO_LARGE);
         }
+    }
+
+    /// Report a Repeater written without its distortion when the page holds some of its copies, which
+    /// were written after the first `painted` objects ([`Self::painted`]). [`Self::node`] takes the
+    /// report back together with the copies.
+    fn warn_undistorted(&mut self, painted: usize) {
+        if self.painted > painted {
+            self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
+        }
+    }
+
+    /// Whether a Repeater written without its distortion was reported already.
+    fn warned_undistorted(&self) -> bool {
+        self.warnings.iter().any(|w| w == vectorcraft_effects::REPEATER_UNDISTORTED)
     }
 
     /// Take the glyphs `used` gained after its first `n` back out of it.
@@ -754,8 +808,12 @@ impl<'a> Scene<'a> {
         if n.opacity < 1.0 || n.blend != BlendMode::Normal || n.extras().mask.as_ref().is_some_and(|m| !m.disabled) {
             self.warn(TRANSPARENCY);
         }
-        let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && vectorcraft_effects::is_raster(&e.id));
-        if raster(&n.appearance.effects) || n.appearance.items.iter().any(|i| vectorcraft_effects::draws_effects(n, i) && raster(i.effects())) {
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warnings.iter().any(|w| w == RASTER_FX)
+            && vectorcraft_effects::raster_effects_draw(self.doc, n, true, &mut self.look_left, &mut |path, st, left| {
+                self.brushes.art_along(self.doc, path, st, left)
+            })
+        {
             self.warn(RASTER_FX);
         }
     }
@@ -793,6 +851,21 @@ impl<'a> Scene<'a> {
         if p.is_none() {
             return;
         }
+        if let Paint::Gradient(g) = p
+            && g.contour().is_some()
+        {
+            let (body, warnings) = (self.body.len(), self.warnings.len());
+            let (placed, codes) = (self.placements.len(), self.codes.len());
+            let image = self.contour_image(g, bp, rule, overprint);
+            if image.is_none() || self.size() > self.max_body {
+                self.body.truncate(body);
+                self.warnings.truncate(warnings);
+                self.unplace(placed);
+                self.forget_codes(codes);
+                self.contour_fallback(g, bp, rule, overprint);
+            }
+            return;
+        }
         let on = self.overprint_on(overprint);
         match p {
             Paint::None => {}
@@ -811,6 +884,40 @@ impl<'a> Scene<'a> {
             }
         }
         self.overprint_off(on);
+    }
+
+    fn contour_fallback(&mut self, g: &GradientPaint, bp: &BezPath, rule: FillRule, overprint: bool) {
+        let Some(stop) = g.gradient.stops.first().filter(|stop| stop.opacity > 0.0) else {
+            self.warn("a contour gradient could not be rasterized and was left out");
+            return;
+        };
+        if stop.plates.is_some() {
+            self.warn("a contour gradient's first-stop fallback cannot preserve mixed inks");
+        }
+        let (body, setup, spots) = (self.body.len(), self.setup.len(), self.spots.len());
+        let ink = self.solid(&stop.color, stop.swatch.as_deref(), stop.tint);
+        if self.plate && overprint && matches!(ink, Ink::Process(space, values) if space.paper(&values[..space.n()])) {
+            self.warn("a contour gradient could not be rasterized and its first stop puts no ink on the plate");
+            return;
+        }
+        let paint = Paint::Solid { color: stop.color, swatch: stop.swatch.clone(), tint: stop.tint };
+        let on = self.overprint_on(self.overprints(overprint, &paint));
+        self.set_ink(ink);
+        push_path(&mut self.body, bp);
+        self.body.push_str(fill_op(rule));
+        self.overprint_off(on);
+        if self.size() > self.max_body {
+            // Keep the other rows and discard any spot definition introduced by this fallback.
+            self.body.truncate(body);
+            self.setup.truncate(setup);
+            self.spots.truncate(spots);
+            self.warn("a contour gradient was left out because its first-stop fallback exceeds the EPS page size limit");
+            return;
+        }
+        self.warn("a contour gradient could not be rasterized and uses its first color stop");
+        if stop.opacity < 1.0 {
+            self.warn(TRANSPARENCY);
+        }
     }
 
     /// [`Self::paint_area`] for a fill or stroke that overprints when `overprint` is true.
@@ -860,22 +967,36 @@ impl<'a> Scene<'a> {
         if !stroke::is_plain(st) && self.brush_art(bp, st) {
             return;
         }
+        if matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some() && g.has_only_transparent_stops()) {
+            return;
+        }
         self.note_item(st.opacity, st.blend);
         let overprint = self.overprints(st.overprint, &st.paint);
         let paint_bounds = st.paint_bounds(bounds);
         let area_paint = match &st.paint {
             Paint::Pattern { .. } => true,
-            Paint::Gradient(g) => g.gradient.kind == GradientKind::Freeform,
+            Paint::Gradient(g) => matches!(g.gradient.kind, GradientKind::Freeform | GradientKind::Contour),
             _ => false,
         };
         if area_paint {
             // The area the stroke paints, as Outline Stroke makes it, painted with the pattern's
-            // tiles or the freeform's image.
-            let region = stroke::outline_region(&PathData::from_bezpath(bp), rule, st).to_bezpath();
-            self.fill(&region, FillRule::NonZero, &st.paint, paint_bounds, overprint);
+            // tiles or the gradient's image.
+            let path = PathData::from_bezpath(bp);
+            let region = if matches!(&st.paint, Paint::Gradient(g) if g.contour().is_some()) {
+                match stroke::contour_region(&path, rule, st, 0.0) {
+                    Ok(region) => region,
+                    Err(_) => {
+                        self.warn("a contour stroke outline could not be written and was left out");
+                        return;
+                    }
+                }
+            } else {
+                stroke::outline_region(&path, rule, st)
+            };
+            self.fill(&region.to_bezpath(), FillRule::NonZero, &st.paint.stroke_as_fill(), paint_bounds, overprint);
             return;
         }
-        let w = stroke::for_writer(bp, st);
+        let w = stroke::for_writer(bp, rule, st);
         let sided = match w.side {
             Some(StrokeAlign::Inside) => {
                 self.line("q");
@@ -1006,6 +1127,9 @@ impl<'a> Scene<'a> {
             self.shape(&shape, &path.to_bezpath(), *rule);
         }
         let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+        if layout.ruby_omitted {
+            self.warn("Ruby readings were omitted to keep text layout bounded");
+        }
         let tb = t.xf.transform_rect_bbox(layout.bounds);
         let (below, above) = n.appearance.split_contents();
         let all = (!n.appearance.items.is_empty()).then(|| {
@@ -1018,6 +1142,11 @@ impl<'a> Scene<'a> {
         }
         self.line("q");
         let _ = writeln!(self.body, "{} cm", ps::matrix(t.xf));
+        // Color glyphs' art and the tiles of character patterns are placed in text space.
+        let region = self.region;
+        self.region = t.xf.inverse().transform_rect_bbox(region);
+        let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
+        let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);
         for (i, run) in t.runs.iter().enumerate() {
             let mut bp = BezPath::new();
             // With the job's fonts, a run in a solid fill shows its glyphs through them; `art`
@@ -1025,7 +1154,7 @@ impl<'a> Scene<'a> {
             let fonts = if matches!(run.style.fill, Paint::Solid { .. }) { self.fonts } else { None };
             let mut shown = vec![];
             let mut art = BezPath::new();
-            for g in layout.glyphs.iter().filter(|g| g.run == i) {
+            for (_, g) in glyphs.of(i) {
                 bp.extend(g.outline.iter());
                 match fonts.and_then(|f| self.font_of(f, g)) {
                     Some((face, upem)) => shown.push((face, upem, g)),
@@ -1043,7 +1172,7 @@ impl<'a> Scene<'a> {
                 }
             }
             // Ruby (furigana) glyphs in their base text's run's paint, as the canvas draws them.
-            for g in layout.ruby.iter().filter(|g| g.run == i) {
+            for (_, g) in ruby.of(i) {
                 bp.extend(g.outline.iter());
                 if fonts.is_some() {
                     art.extend(g.outline.iter());
@@ -1066,6 +1195,7 @@ impl<'a> Scene<'a> {
                 self.stroke(&bp, FillRule::NonZero, &run.style.stroke_layer(), layout.bounds);
             }
         }
+        self.region = region;
         self.line("Q");
         if let Some(bp) = &all {
             self.text_items(above, bp, tb);
@@ -1748,6 +1878,67 @@ impl<'a> Scene<'a> {
 
     // ---------- images ----------
 
+    fn contour_image(&mut self, g: &GradientPaint, path: &BezPath, rule: FillRule, overprint: bool) -> Option<()> {
+        if g.has_only_transparent_stops() {
+            return Some(());
+        }
+        let scale = self.doc.raster_effects_ppi / 72.0;
+        let Some(mut raster) =
+            vectorcraft_effects::contour::ContourRaster::new(g, path, rule == FillRule::EvenOdd, scale, true, &Color::to_rgb).ok()?
+        else {
+            return Some(());
+        };
+        if self.plate && overprint {
+            for [r, g, b, a] in raster.rgba.as_chunks_mut::<4>().0 {
+                let alpha = u16::from(*a);
+                let clear = |v| (255 - u16::from(v)) * alpha < 128;
+                if clear(*r) && clear(*g) && clear(*b) {
+                    *a = 0;
+                }
+            }
+        }
+        // A fully clear image is a successful render with no placement.
+        if !raster.rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0) {
+            return Some(());
+        }
+        let b = raster.bounds;
+        let place = Affine::translate(b.origin().to_vec2()) * Affine::scale_non_uniform(b.width(), b.height());
+        if !invertible(place) {
+            return None;
+        }
+        let image = self.encode_image(&raster.rgba, raster.width.into(), raster.height.into())?;
+        // Level 2 has no transparent image color. Clip out completely clear cells so a contour's
+        // rectangular image never puts down paper in the corners or through a hole.
+        let mask = if self.o.level == Level::Two {
+            let max_edges = self.max_body.saturating_sub(self.size()).saturating_sub(self.field_cost(&image)) / 12;
+            let Some(mask) = raster.coverage_path(1, max_edges) else {
+                self.warn(TOO_LARGE);
+                return None;
+            };
+            Some(mask)
+        } else {
+            None
+        };
+        let on = self.overprint_on(overprint);
+        if let Some(mask) = &mask {
+            self.line("q");
+            self.clip_path(mask, FillRule::NonZero);
+        }
+        let placed = self.place_field(image, place);
+        if mask.is_some() {
+            self.line("Q");
+        }
+        self.overprint_off(on);
+        if !placed {
+            return None;
+        }
+        self.warn("contour gradients are exported as raster images");
+        if g.gradient.stops.iter().any(|s| s.swatch.as_deref().and_then(|name| self.doc.swatch(name)).is_some_and(|w| w.spot)) {
+            self.warn("contour gradients are exported without their spot inks");
+        }
+        Some(())
+    }
+
     /// Paint all of `area` with an image of freeform gradient `g` placed on `bounds`, sampled at
     /// the document's raster effects resolution (at most [`MAX_FIELD_PX`] a side).
     fn field_image(&mut self, g: &GradientPaint, bounds: Rect, area: Rect) {
@@ -1851,10 +2042,7 @@ impl<'a> Scene<'a> {
         if let Some(bp) = &cells {
             // Each row's run of cells is a rectangle of five path elements, about 60 bytes. The
             // image is a reference when one encoded the same is already drawn.
-            let cost = self
-                .kept_field(&image)
-                .and_then(|i| self.codes.get(i))
-                .map_or(image.inline_len, |c| if c.uses == 0 { c.inline_len } else { c.ref_len });
+            let cost = self.field_cost(&image);
             if self.size().saturating_add(bp.elements().len().saturating_mul(12)).saturating_add(cost) > self.max_body {
                 self.warn(TOO_LARGE);
                 return;
@@ -1868,9 +2056,14 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// Place freeform gradient image `image` on the unit square mapped by `place`, drawn from an
+    /// Bytes needed to emit a field image, using a reference when it is already placed.
+    fn field_cost(&self, image: &ImageCode) -> usize {
+        self.kept_field(image).and_then(|i| self.codes.get(i)).map_or(image.inline_len, |c| if c.uses == 0 { c.inline_len } else { c.ref_len })
+    }
+
+    /// Place gradient image `image` on the unit square mapped by `place`, drawn from an
     /// image already kept when one is encoded the same.
-    fn place_field(&mut self, image: ImageCode, place: Affine) {
+    fn place_field(&mut self, image: ImageCode, place: Affine) -> bool {
         let key = image.content_key();
         let i = match self.kept_field(&image) {
             Some(i) => i,
@@ -1878,17 +2071,17 @@ impl<'a> Scene<'a> {
                 // A field that can't be placed isn't kept.
                 if self.size().saturating_add(image.inline_len).saturating_add(64) > self.max_body {
                     self.warn(TOO_LARGE);
-                    return;
+                    return false;
                 }
                 let i = self.add_code(image);
                 self.fields.entry(key).or_default().push(i);
                 i
             }
         };
-        self.place_image(i, place);
+        self.place_image(i, place)
     }
 
-    /// The index in `codes` of a kept freeform gradient image encoded the same as `image`.
+    /// The index in `codes` of a kept gradient image encoded the same as `image`.
     fn kept_field(&self, image: &ImageCode) -> Option<usize> {
         let bucket = self.fields.get(&image.content_key())?;
         bucket.iter().copied().find(|&i| self.codes.get(i).is_some_and(|c| c.same_image(image)))
@@ -2264,15 +2457,15 @@ impl<'a> Scene<'a> {
 
     /// Draw the image of `codes[i]` on the unit square mapped by `place`. Its operators go in when
     /// the page is finished ([`Self::page`]), once it is known how many placements draw it.
-    fn place_image(&mut self, i: usize, place: Affine) {
+    fn place_image(&mut self, i: usize, place: Affine) -> bool {
         if !invertible(place) {
-            return;
+            return false;
         }
-        let Some(code) = self.codes.get(i) else { return };
+        let Some(code) = self.codes.get(i) else { return false };
         let cost = if code.uses == 0 { code.inline_len } else { code.ref_len };
         if self.size().saturating_add(cost).saturating_add(64) > self.max_body {
             self.warn(TOO_LARGE);
-            return;
+            return false;
         }
         self.line("q");
         let _ = writeln!(self.body, "{} cm", ps::matrix(place));
@@ -2282,6 +2475,7 @@ impl<'a> Scene<'a> {
             code.uses += 1;
         }
         self.line("Q");
+        true
     }
 
     /// Straight RGBA pixels (`w` × `h`, rows from the top) as the operators and data that draw

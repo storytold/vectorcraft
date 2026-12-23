@@ -59,6 +59,7 @@ const DENIED_PREFIXES: &[&str] = &[
     "edit.undo",
     "edit.redo",
     "edit.clearHistory",
+    "history.",
     "edit.copy",
     "edit.cut",
     "edit.paste",
@@ -639,9 +640,14 @@ impl Transaction {
             Ok(v) => {
                 if own
                     && let Some(st) = s.active_mut()
-                    && let Some(it) = st.interaction.take()
+                    && let Some(mut it) = st.interaction.take()
                 {
+                    let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                    let repeater_last = it.repeater_last.take();
                     st.keep_interaction(it);
+                    if changed && repeater_last.is_some() {
+                        s.repeater_last = repeater_last;
+                    }
                 }
                 Ok(v)
             }
@@ -690,6 +696,7 @@ pub(crate) struct Saved {
     fill_active: bool,
     draw_mode: crate::DrawMode,
     draw_inside: Option<vectorcraft_doc::NodeId>,
+    draw_mode_picks: u64,
     clipboard: crate::Clipboard,
     clipboard_copied: bool,
     copies: u64,
@@ -709,6 +716,7 @@ pub(crate) struct Saved {
     global_edit_options: super::globaledit::Options,
     select_similar: &'static str,
     envelope_defaults: Option<(vectorcraft_doc::live::EnvelopeOptions, f64)>,
+    repeater_last: Option<super::repeater::last::LastRepeater>,
 }
 
 impl Saved {
@@ -719,6 +727,7 @@ impl Saved {
             fill_active: s.fill_active,
             draw_mode: s.draw_mode,
             draw_inside: s.draw_inside,
+            draw_mode_picks: s.draw_mode_picks,
             clipboard: s.clipboard.clone(),
             clipboard_copied: s.clipboard_copied,
             copies: s.copies,
@@ -738,6 +747,7 @@ impl Saved {
             global_edit_options: s.global_edit_options.clone(),
             select_similar: s.select_similar,
             envelope_defaults: s.envelope_defaults,
+            repeater_last: s.repeater_last.clone(),
         }
     }
 
@@ -747,11 +757,15 @@ impl Saved {
         s.fill_active = self.fill_active;
         s.draw_mode = self.draw_mode;
         s.draw_inside = self.draw_inside;
+        s.draw_mode_picks = self.draw_mode_picks;
         s.clipboard = self.clipboard;
         s.clipboard_copied = self.clipboard_copied;
         s.copies = self.copies;
         s.untitled_counter = self.untitled_counter;
         s.explicit_undo_group = self.explicit_undo_group;
+        if self.prefs.trim_inner_stroke_lobes != s.prefs.trim_inner_stroke_lobes {
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
+        }
         s.prefs = self.prefs;
         s.menu = self.menu;
         s.gradient_stop = self.gradient_stop;
@@ -766,6 +780,7 @@ impl Saved {
         s.global_edit_options = self.global_edit_options;
         s.select_similar = self.select_similar;
         s.envelope_defaults = self.envelope_defaults;
+        s.repeater_last = self.repeater_last;
         s.pending_paint = None;
     }
 }

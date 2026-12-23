@@ -655,8 +655,11 @@ fn alone(node: &Node, layer: NodeId, shared: &Shared<'_>) -> Document {
 /// black), those whose neighbours all differ too (where one draws something the other doesn't, not
 /// an edge drawn a little apart), and the pixels either inks. `None` when they can't be drawn.
 fn differing(live: &Document, drawn: &Document, region: Rect, scale: f64) -> Option<(usize, usize, usize)> {
-    let x = vectorcraft_render::Renderer::new().render_region(live, region, scale, false);
-    let y = vectorcraft_render::Renderer::new().render_region(drawn, region, scale, false);
+    // Keep the same sampling as the page check: the drawn envelope may represent an
+    // editable mask as an ordinary image with alpha.
+    let opts = vectorcraft_render::RenderOptions { skip_templates: true, hard_image_masks: false, ..Default::default() };
+    let x = vectorcraft_render::Renderer::new().render_region_with(live, region, scale, &opts);
+    let y = vectorcraft_render::Renderer::new().render_region_with(drawn, region, scale, &opts);
     if x.width == 0 || x.height == 0 || x.width != y.width || x.height != y.height {
         return None;
     }
@@ -1297,12 +1300,6 @@ mod tests {
         assert_eq!(stroked_margin(content), envelope_stroke_margin(glyphs.inflate(2.0, 2.0), glyphs));
     }
 
-    /// Is the font type takes by default installed? Type that must draw as itself is tested only
-    /// where it is: the tests below measure its glyphs.
-    fn default_font() -> bool {
-        vectorcraft_text::FontDb::global().has_family(&CharStyle::default().font_family)
-    }
-
     /// The bounds margin of the candidate mapping from what `content` paints, for an envelope of it,
     /// type measured by its glyphs as the import measures it; `None` where there is none.
     fn painted_candidate(content: Vec<Arc<Node>>) -> Option<[f32; 4]> {
@@ -1368,9 +1365,6 @@ mod tests {
     /// for a miter as long as the limit lets one be at every corner.
     #[test]
     fn mitred_type_is_also_tried_mapped_from_what_its_stroke_paints_miter_tips_included() {
-        if !default_font() {
-            return;
-        }
         let mut text = type_node(1, CharStyle::default());
         let mut appearance = (*text.appearance).clone();
         appearance.items.push(AppearanceItem::Stroke(mitred()));
@@ -1388,9 +1382,6 @@ mod tests {
     /// paint, turned and stretched as well as upright.
     #[test]
     fn type_with_a_mitred_character_stroke_is_also_tried_mapped_from_what_it_paints() {
-        if !default_font() {
-            return;
-        }
         let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 4.0, stroke_join: LineJoin::Miter, ..CharStyle::default() };
         for xf in [
             Affine::IDENTITY,
@@ -1414,9 +1405,6 @@ mod tests {
     /// grown by 2 points on the left and right and 12 at the bottom, and not at the top.
     #[test]
     fn a_stroke_moved_by_a_transform_effect_counts_where_it_paints() {
-        if !default_font() {
-            return;
-        }
         let mut text = type_node(1, CharStyle::default());
         let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 4.0);
         (stroke.join, stroke.cap) = (LineJoin::Round, LineCap::Round);
@@ -1436,9 +1424,6 @@ mod tests {
     /// weight, already tried.
     #[test]
     fn round_joined_type_is_not_tried_twice_for_the_same_box() {
-        if !default_font() {
-            return;
-        }
         let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 4.0, stroke_join: LineJoin::Round, ..CharStyle::default() };
         let content = vec![Arc::new(type_node(1, style))];
         vectorcraft_text::register_envelope_ink();

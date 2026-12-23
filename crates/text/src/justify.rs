@@ -61,10 +61,10 @@ pub(crate) fn is_word_space(g: &SGlyph) -> bool {
 /// variation selector, a Mongolian free variation selector or vowel separator, a shorthand or
 /// musical format control, a tag, or the byte order mark. Letter spacing and justification add no
 /// space next to one; the space goes between the visible characters on either side. The
-/// zero-width space stays a line break opportunity ([`SGlyph::is_space`]), and it takes the letter
-/// spacing of the letter before it, which a line that breaks there trims. The Hangul fillers,
-/// which fonts draw with a width, are letters.
-pub(crate) fn is_format_control(ch: char) -> bool {
+/// zero-width space stays a line break opportunity and takes the letter spacing of the letter
+/// before it, which a line that breaks there trims. The Hangul fillers, which fonts draw with a
+/// width, are letters.
+pub fn is_format_control(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
@@ -159,6 +159,8 @@ pub(crate) fn apply_desired(sg: &mut [SGlyph], j: &JustificationOptions, scale_g
             // The font's word space (with its tracking), set at Desired.
             let base = g.adv - aki;
             g.adv = base * w_des + aki;
+            // The tracking in it scales with it: an aligned line leaves out the last space's.
+            g.tracking *= w_des;
             f.word = (base * (w_max - w_des).max(0.0), base * (w_des - w_min).max(0.0));
             continue;
         }

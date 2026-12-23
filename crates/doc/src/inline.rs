@@ -2,7 +2,7 @@
 //! from the document's symbols, which the text layout needs to size and place it.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock, Weak};
 
@@ -10,12 +10,14 @@ use craft_geom::{Affine, Rect};
 
 use crate::dependencies::dependency_order as components;
 use crate::symbols::SymbolNames;
-use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject};
+use crate::{Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes, TextObject, TextRun};
 
 /// The document key under which the app records each symbol's natural size (`{name: [w, h]}`).
 pub const SYMBOL_SIZES: &str = "symbolSizes";
 /// Half the side of the square symbol art is normalised to.
 pub const SYMBOL_HALF: f64 = 10.0;
+/// How many nested inline graphics can draw inside one another.
+pub const MAX_INLINE_DEPTH: u32 = 4;
 
 /// The box symbol art `art` is measured by in [`Document::symbol_art_bounds`]: its visual bounds,
 /// or its geometric bounds when it has no visual bounds.
@@ -70,10 +72,20 @@ impl Document {
         if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, &self.symbol_boxes().with_names(&names)) }
     }
 
+    /// Measure the requested inline graphics with one cycle check and a shared symbol context.
+    /// Bounds are returned in the order of the names, including empty slots.
+    pub fn inline_art_bounds_for<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<Option<Rect>> {
+        let (cyclic, symbol_names) = self.inline_cycles();
+        let boxes = self.symbol_boxes().with_names(&symbol_names);
+        names.into_iter().map(|name| if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, &boxes) }).collect()
+    }
+
     /// The names of the symbols that reach themselves through the inline graphics in symbol art
     /// ([`InlineGraph`]), with each symbol name → the index of the first symbol of that name, found
     /// once while the symbols stay as they are.
     fn inline_cycles(&self) -> (Arc<HashSet<String>>, Arc<SymbolNames>) {
+        #[cfg(test)]
+        tests::CYCLE_CHECKS.with(|count| count.set(count.get() + 1));
         if let Some(found) = self.inline_cycles.get(&self.symbols) {
             return found;
         }
@@ -83,27 +95,31 @@ impl Document {
         found
     }
 
-    /// Does `t` have inline graphics whose resolved bounds differ from the document's symbols?
-    fn inline_stale(&self, t: &TextObject) -> bool {
-        stale_by(t, &|n| self.inline_art_bounds(n))
+    /// Resolve inline bounds repeatedly against this immutable document, sharing symbol validation
+    /// and measurements across text objects.
+    pub fn inline_bounds(&self) -> InlineBounds<'_> {
+        InlineBounds { doc: self, cycles: OnceCell::new(), measured: Measured::default() }
     }
 
     /// `t` with its inline graphics' art bounds resolved from this document's symbols (borrowed
     /// when nothing changes). Renderers and exporters lay text out through this, so they never
     /// depend on the cached bounds being current.
     pub fn inline_resolved<'a>(&self, t: &'a TextObject) -> Cow<'a, TextObject> {
-        if !self.inline_stale(t) {
-            return Cow::Borrowed(t);
-        }
-        let mut t = t.clone();
-        self.resolve_text_inline(&mut t);
-        Cow::Owned(t)
+        self.inline_bounds().resolve(t)
     }
 
     /// Fill in the art bounds of `t`'s inline graphics ([`Self::inline_art_bounds`]); returns
     /// whether any changed (the text's cached layout is then cleared).
     pub fn resolve_text_inline(&self, t: &mut TextObject) -> bool {
-        resolve_runs(t, &|n| self.inline_art_bounds(n))
+        let bounds = self.inline_bounds();
+        resolve_runs(t, &|name| bounds.bounds(name))
+    }
+
+    /// Fill in the art bounds of the inline graphics in `runs` ([`Self::inline_art_bounds`]), such
+    /// as copied type read from JSON, which holds none; returns whether any changed.
+    pub fn resolve_runs_inline(&self, runs: &mut [TextRun]) -> bool {
+        let bounds = self.inline_bounds();
+        fill_bounds(runs, &|name| bounds.bounds(name))
     }
 
     /// Resolve the inline graphics of every text object in the document (after opening a document
@@ -196,6 +212,38 @@ impl Document {
     }
 }
 
+/// Inline symbol bounds for a read-only pass. The document borrow keeps the validated symbol graph
+/// and each name's measurement current for the lifetime of the pass.
+pub struct InlineBounds<'a> {
+    doc: &'a Document,
+    cycles: OnceCell<Cycles>,
+    measured: Measured,
+}
+
+impl InlineBounds<'_> {
+    fn bounds(&self, name: &str) -> Option<Rect> {
+        self.measured.get(name, || {
+            let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
+            if cyclic.contains(name) {
+                return None;
+            }
+            // Give each name the same placement budget as a standalone bounds query.
+            self.doc.symbol_art_bounds_in(name, &self.doc.symbol_boxes().with_names(names))
+        })
+    }
+
+    /// Borrow `t` if its inline bounds are current. Otherwise return a resolved copy.
+    pub fn resolve<'t>(&self, t: &'t TextObject) -> Cow<'t, TextObject> {
+        let bounds = |name: &str| self.bounds(name);
+        if !stale_by(t, &bounds) {
+            return Cow::Borrowed(t);
+        }
+        let mut t = t.clone();
+        resolve_runs(&mut t, &bounds);
+        Cow::Owned(t)
+    }
+}
+
 /// What a pass of [`Document::resolve_inline_art_since`] did.
 #[derive(Debug)]
 pub struct InlinePass {
@@ -221,18 +269,25 @@ fn stale_by(t: &TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
 /// Gives `t`'s inline graphics the bounds `bounds` gives their symbols; returns whether any changed
 /// (the text's cached layout is then cleared).
 fn resolve_runs(t: &mut TextObject, bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
+    let changed = fill_bounds(&mut t.runs, bounds);
+    if changed {
+        t.cached_bounds = None;
+        t.cached_baselines.clear();
+        t.cached_ink = None;
+    }
+    changed
+}
+
+/// Gives the inline graphics in `runs` the bounds `bounds` gives their symbols; returns whether any
+/// changed.
+fn fill_bounds(runs: &mut [TextRun], bounds: &dyn Fn(&str) -> Option<Rect>) -> bool {
     let mut changed = false;
-    for a in t.runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
+    for a in runs.iter_mut().filter_map(|r| r.inline.as_mut()) {
         let b = bounds(&a.symbol);
         if a.bounds != b {
             a.bounds = b;
             changed = true;
         }
-    }
-    if changed {
-        t.cached_bounds = None;
-        t.cached_baselines.clear();
-        t.cached_ink = None;
     }
     changed
 }
@@ -323,9 +378,8 @@ fn resolve_kids(
     out
 }
 
-/// The art bounds of each symbol, measured once in a pass of [`Document::resolve_inline_art_with`].
-/// A symbol is first asked for after its own type is resolved (the pass goes in
-/// [`InlineGraph::order`]), so its measurement stays current for the rest of the pass.
+/// Art bounds measured once per name. A pass that updates the document visits each symbol's
+/// dependencies first ([`InlineGraph::order`]) to keep these measurements current.
 #[derive(Default)]
 struct Measured(RefCell<HashMap<String, Option<Rect>>>);
 
@@ -439,7 +493,11 @@ impl InlineCycles {
         let g = self.0.read().ok()?;
         let (from, found) = &**g.as_ref()?;
         let same = from.len() == symbols.len()
-            && from.iter().zip(symbols).all(|((name, art), s)| *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art)));
+            && from.iter().zip(symbols).all(|((name, art), s)| {
+                #[cfg(any(test, feature = "symbol-read-count"))]
+                crate::symbols::SYMBOLS_READ.with(|c| c.set(c.get() + 1));
+                *name == s.name && std::ptr::eq(art.as_ptr(), Arc::as_ptr(&s.art))
+            });
         same.then(|| found.clone())
     }
 
@@ -477,6 +535,19 @@ mod tests {
     thread_local! {
         /// How many nodes [`resolve_since`] has visited on this thread.
         pub(super) static VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static CYCLE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn batch_inline_bounds_check_cycles_once() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = crate::Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 20.0)), crate::Appearance::default_art());
+        doc.symbols.push(Symbol { name: "Inline".into(), dynamic: false, art: Arc::new(art) });
+        let expected = doc.inline_art_bounds("Inline");
+        assert!(expected.is_some());
+        CYCLE_CHECKS.set(0);
+        assert_eq!(doc.inline_art_bounds_for(["Inline", "Missing", "Inline"]), [expected, None, expected]);
+        assert_eq!(CYCLE_CHECKS.get(), 1);
     }
 
     /// The nodes visited since the last call.

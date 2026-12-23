@@ -173,6 +173,38 @@ fn a_color_panel_recent_chip_reapplies_its_cmyk_inks() {
     assert_eq!(target_now(&panel.app()).color(), Some(rgb));
 }
 
+/// In a CMYK document a recent chip draws an out-of-gamut color as its nearest CMYK color. It stays the selected chip of
+/// the edited color, and a click on it sets the stored color.
+#[test]
+fn a_cmyk_documents_recent_chip_draws_its_printable_color_and_sets_its_own() {
+    use crate::tests::panel_harness::{Panel, previews_of};
+    use craft::ui::contract::Role;
+
+    let vivid = Color::rgb8(3, 7, 250);
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": vivid.to_hex(), "keepModel": true})).unwrap();
+    let printable = indicator_color(&app, vivid);
+    assert_ne!(printable.to_hex(), vivid.to_hex(), "the color is outside the CMYK gamut");
+    let name = srgba(&vivid).to_hex();
+
+    let mut panel = Panel::new(app, show);
+    let chip = panel.rect_role(&name, Role::LIST_BOX_OPTION);
+    let [r, g, b, _] = printable.to_rgba8(1.0);
+    let drawn = panel.clipped_shapes().into_iter().any(|(_, shape)| {
+        matches!(shape, egui::Shape::Rect(rect) if rect.fill == egui::Color32::from_rgb(r, g, b) && chip.expand(0.5).contains_rect(rect.rect))
+    });
+    assert!(drawn, "the chip draws the printable color");
+    assert_eq!(panel.selected_role(&name, Role::LIST_BOX_OPTION), Some(true), "the chip of the edited color is selected");
+
+    panel.app().run("paint.setFill", json!({"color": "#808080"})).unwrap();
+    panel.frame();
+    assert_eq!(previews_of(&mut panel, vivid), 0, "nothing draws the stored color");
+    panel.click_role(&name, Role::LIST_BOX_OPTION);
+    assert_eq!(target_now(&panel.app()).color(), Some(vivid));
+}
+
 /// A Lab recent chip sets its own L*a*b* values, also for a color outside sRGB, on selected art's fill and stroke and on
 /// the next object's paint.
 #[test]
@@ -235,6 +267,40 @@ fn a_recent_chip_shows_its_color_in_its_own_model() {
             assert!(!panel.painted(value).is_empty(), "{name}: the tooltip shows {value}");
         }
     }
+}
+
+/// A printable color is mapped once under the color settings in use, whatever asks for it, and again under others. RGB
+/// and Lab colors with the same components are kept apart, and a document that is not CMYK maps nothing.
+#[test]
+fn printable_colors_are_mapped_once_for_each_color_settings() {
+    // Another test that registers a profile changes the settings key.
+    if !crate::testing::in_own_process("panels::color::tests::printable_colors_are_mapped_once_for_each_color_settings") {
+        return;
+    }
+    let maps = |read: &dyn Fn()| {
+        let before = GAMUT_MAPS.get();
+        read();
+        GAMUT_MAPS.get() - before
+    };
+    let settings = |cmyk: &str| std::sync::Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+    let (rgb, lab) = (Color::rgb(0.0, 0.0, 1.0), Color::lab(0.0, 0.0, 1.0));
+    let (first, second) = (settings(cms::GENERIC_CMYK), settings(cms::FOGRA52_CMYK));
+    let shown = cms::with_active(first.clone(), || {
+        assert_eq!(maps(&|| assert_eq!(printable_color(false, rgb), rgb)), 0);
+        assert_eq!(maps(&|| assert_ne!(printable_color(true, rgb), printable_color(true, lab))), 2);
+        assert_eq!(maps(&|| assert_ne!(printable_color(true, rgb), printable_color(true, lab))), 0, "kept from the last read");
+        printable_color(true, rgb)
+    });
+    cms::with_active(second, || {
+        assert_eq!(maps(&|| assert_ne!(printable_color(true, rgb), shown, "the other profile prints it differently")), 1);
+    });
+    cms::with_active(first, || assert_eq!(printable_color(true, rgb), shown, "the first settings show it as before"));
+}
+
+#[test]
+fn printable_display_preserves_alpha() {
+    let shown = Srgba { a: 0.375, ..Srgba::rgb(0.0, 0.0, 1.0) };
+    assert_eq!(printable_display(true, shown).a, shown.a);
 }
 
 /// A gray recent chip clicked in the RGB sliders sets its sRGB and keeps the RGB sliders (#11407).
@@ -351,6 +417,237 @@ fn a_spectrum_pick_keeps_the_shown_cmyk_sliders() {
     // Grayscale sliders: a coloured pick keeps its colour rather than turning gray.
     app.ui.color_panel.mode = ColorPanelMode::GrayscaleSlider;
     assert_eq!(picked_in(&app, Some(ColorPanelMode::GrayscaleSlider), &spectrum), picked_color(&spectrum), "a Grayscale pick keeps its colour");
+}
+
+/// A CMYK document's RGB and HSB sliders still reach colours outside the CMYK gamut; the document
+/// keeps their RGB values, only the colour indicators show the nearest printable colour.
+#[test]
+fn rgb_and_hsb_sliders_keep_out_of_gamut_values_in_a_cmyk_document() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    for (mode, start, slider, channel) in [("rgb", "#000000", "Red", 0usize), ("hsb", "#ffffff", "Saturation", 0usize)] {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+        app.run("paint.setFill", json!({"color": start, "keepModel": true})).unwrap();
+        app.run("ui.colorPanel", json!({"mode": mode, "rgbPercent": false})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.drag_hold_role(slider, Role::SLIDER, egui::vec2(400.0, 0.0));
+        panel.release();
+        let color = crate::panels::current_paints(&panel.app()).0.color().expect("a solid fill");
+        assert!(matches!(color, Color::Rgb { .. }), "{mode}: the slider keeps the RGB model");
+        assert!(gamut(&panel.app()).nearest(srgba(&color)).is_some(), "{mode}: the slider reaches an out-of-gamut colour");
+        let raw = fill_rgb(&panel.app());
+        assert!(raw[channel] > 0.99, "{mode}: the slider reaches the top of its range: {raw:?}");
+        let shown = if mode == "rgb" { ColorPanelMode::RgbSliders } else { ColorPanelMode::HsbSliders };
+        assert_eq!(shown_mode(&panel.app()), Some(shown), "{mode}: the sliders stay");
+    }
+}
+
+/// A CMYK document's colour indicators show the nearest CMYK reproduction of an out-of-gamut RGB
+/// fill, in the Color panel and the Tools proxy, while the fill itself stays RGB.
+#[test]
+fn color_indicators_show_the_nearest_cmyk_color_in_a_cmyk_document() {
+    use crate::tests::panel_harness::Panel;
+
+    let painted = || {
+        let mut app = app();
+        app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+        app.run("paint.setFill", json!({"color": "#0000ff", "keepModel": true})).unwrap();
+        app
+    };
+    let app = painted();
+    let blue = crate::panels::current_paints(&app).0.color().expect("a solid fill");
+    let shown = indicator_color(&app, blue);
+    assert_ne!(shown, blue, "the indicator shows a different colour from the stored blue");
+    let [r, g, b, _] = shown.to_rgba8(1.0);
+    let want = egui::Color32::from_rgb(r, g, b);
+    assert!(gamut(&app).nearest(srgba(&blue)).is_some(), "the stored blue is outside the CMYK gamut");
+    assert!(gamut(&app).nearest(srgba(&shown)).is_none(), "the indicator's colour is inside the CMYK gamut");
+    for (name, draw) in [("Color panel", show as fn(&mut VectorcraftApp, &mut Ui)), ("Tools proxy", crate::panels::proxy)] {
+        let mut panel = Panel::new(painted(), draw);
+        let (shapes, _) = panel.paint_at(1.0);
+        let filled = shapes.iter().any(|shape| match shape {
+            egui::Shape::Rect(rect) => rect.fill == want,
+            _ => false,
+        });
+        assert!(filled, "{name} paints the fill well in the nearest CMYK colour");
+        assert_eq!(crate::panels::current_paints(&panel.app()).0.color(), Some(blue), "{name}: the fill keeps its RGB value");
+    }
+}
+
+/// A gradient between two spot inks shows them printed over each other in the indicators and on
+/// the Gradient panel's ramp, which follows the stops being edited; the stored gradient is as it was.
+#[test]
+fn gradients_between_spot_inks_show_their_overprint() {
+    use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
+    use vectorcraft_color::{Gradient, GradientKind, GradientStop, Swatch};
+    let mut app = app();
+    let colors = [("Warm", Color::rgb(1.0, 0.3, 0.0)), ("Ink", Color::BLACK)];
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    for (name, color) in colors {
+        doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let stops = colors.into_iter().zip([0.0, 1.0]).map(|((name, c), at)| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, c) });
+    let gradient = Gradient::new(GradientKind::Linear, stops.collect());
+    let stored = Paint::Gradient(Box::new(GradientPaint::new(gradient.clone())));
+    let near = |c: Color, want: [f32; 3]| c.to_rgb().into_iter().zip(want).all(|(a, b)| (a - b).abs() < 0.005);
+
+    let Paint::Gradient(shown) = indicator_paint(&app, &stored) else { panic!("a gradient indicator") };
+    assert!(near(shown.gradient.sample(0.5).0, [0.5, 0.325, 0.25]), "{:?}", shown.gradient.sample(0.5));
+
+    let spots = vectorcraft_doc::inks::SpotInks::of(&app.session.active().unwrap().doc, &gradient);
+    let mut edited = editor_stops(&gradient.stops);
+    // A stop added in the middle takes the color the ramp has there.
+    let mut with = edited.clone();
+    with.color.insert(1, with.color[0]);
+    (with.color[1].tag, with.color[1].location) = (0, 0.5);
+    let added = app_stops(&gradient, &gradient.stops, &with, spots.as_ref())[1].color;
+    assert!(near(added, [0.5, 0.325, 0.25]), "{added:?}");
+    let ramp = ramp_sampler(gradient.clone(), &gradient.stops, gradient.stops.clone(), spots);
+    assert!(near(ramp(&edited, 0.5).0, [0.5, 0.325, 0.25]), "{:?}", ramp(&edited, 0.5));
+    // The midpoint moved to a quarter: the same mix is there.
+    edited.color[0].midpoint = 0.25;
+    assert!(near(ramp(&edited, 0.25).0, [0.5, 0.325, 0.25]), "{:?}", ramp(&edited, 0.25));
+
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.swatches.iter_mut().filter(|w| w.name == "Ink").for_each(|w| w.spot = false);
+    let Paint::Gradient(shown) = indicator_paint(&app, &stored) else { panic!("a gradient indicator") };
+    assert_eq!(shown.gradient, gradient, "with a process color the stops mix evenly");
+}
+
+/// Beside a mix of two spot inks, a span to a process color shows display colors in an RGB document
+/// and inks in a CMYK one, also when every stop is CMYK.
+#[test]
+fn mixed_gradient_process_span_samples_in_document_color_mode() {
+    use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
+    use vectorcraft_color::gradient::Ramp;
+    use vectorcraft_color::{Gradient, GradientKind, GradientStop, Swatch};
+    use vectorcraft_doc::{ColorMode, inks::SpotInks};
+
+    let mut app = app();
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    let a = Color::cmyk(1.0, 0.2, 0.0, 0.0);
+    let b = Color::cmyk(1.0, 0.0, 0.5, 0.0);
+    let process = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    for (name, color) in [("A", a), ("B", b)] {
+        doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let gradient = Gradient::new(
+        GradientKind::Linear,
+        vec![
+            GradientStop { swatch: Some("A".into()), ..GradientStop::new(0.0, a) },
+            GradientStop { swatch: Some("B".into()), ..GradientStop::new(0.5, b) },
+            GradientStop::new(1.0, process),
+        ],
+    );
+    let original = editor_stops(&gradient.stops);
+    let mut edited = original.clone();
+    edited.color.insert(2, edited.color[1]);
+    (edited.color[2].tag, edited.color[2].location) = (0, 0.75);
+    let ink_mix = b.lerp_keep_model(&process, 0.5);
+    let [r, g, b, _] = Ramp::new(&gradient, &Color::to_rgb).at(0.75);
+    let display_mix = Color::from_display_rgb([r, g, b]);
+
+    for (mode, want) in [(ColorMode::Rgb, display_mix), (ColorMode::Cmyk, ink_mix)] {
+        doc.color_mode = mode;
+        let spots = SpotInks::of(doc, &gradient).unwrap();
+        assert!(spots.mixed(&gradient).unwrap().mixes_as_inks(), "the shown stops are all CMYK");
+        let added = app_stops(&gradient, &gradient.stops, &edited, Some(&spots));
+        let matches = |got: Color| {
+            assert_eq!(got.model(), want.model());
+            match mode {
+                ColorMode::Rgb => {
+                    let ([r, g, b], [wr, wg, wb]) = (got.to_rgb(), want.to_rgb());
+                    assert!((r - wr).abs() < 0.005 && (g - wg).abs() < 0.005 && (b - wb).abs() < 0.005, "{got:?} against {want:?}");
+                }
+                ColorMode::Cmyk => assert_eq!(got, want),
+            }
+        };
+        matches(added[2].color);
+        assert!(added[2].swatch.is_none());
+        let ramp = ramp_sampler(gradient.clone(), &gradient.stops, gradient.stops.clone(), Some(spots));
+        matches(ramp(&original, 0.75).0);
+    }
+}
+
+/// In a CMYK document the ramp separates the stored colors of two spot inks, as the canvas does,
+/// also for a stop inserted between them; without two spot inks it shows the colors given to show.
+#[test]
+fn cmyk_spot_ramp_mixes_stored_colors() {
+    use crate::panels::gradient::{app_stops, editor_stops, ramp_sampler};
+    use vectorcraft_color::{Gradient, GradientKind, GradientStop, Swatch};
+    use vectorcraft_doc::ColorMode;
+    use vectorcraft_doc::inks::{SpotInks, shown_gradient};
+
+    let mut app = app();
+    let doc = Arc::make_mut(&mut app.session.active_mut().unwrap().doc);
+    doc.color_mode = ColorMode::Cmyk;
+    let colors = [("Spot Red", Color::rgb(1.0, 0.0, 0.0)), ("Spot Blue", Color::rgb(0.0, 0.0, 1.0))];
+    for (name, color) in colors {
+        doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+    }
+    let stops =
+        colors.into_iter().zip([0.0, 1.0]).map(|((name, color), at)| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, color) });
+    let gradient = Gradient::new(GradientKind::Linear, stops.collect());
+    // Duller colors stand for the printable ones the slider shows, so their inks differ from the stored colors'.
+    let mut shown = gradient.clone();
+    (shown.stops[0].color, shown.stops[1].color) = (Color::rgb(0.7, 0.3, 0.3), Color::rgb(0.3, 0.3, 0.7));
+    let edited = editor_stops(&shown.stops);
+    let want = shown_gradient(doc, &gradient).unwrap().sample_keep_model(0.5);
+    let spots = SpotInks::of(doc, &gradient);
+    let ramp = ramp_sampler(gradient.clone(), &gradient.stops, shown.stops.clone(), spots.clone());
+    assert_eq!(ramp(&edited, 0.5), want);
+
+    let mut with = edited.clone();
+    with.color.insert(1, with.color[0]);
+    (with.color[1].tag, with.color[1].location) = (0, 0.5);
+    let added = app_stops(&gradient, &gradient.stops, &with, spots.as_ref())[1].color;
+    let shown_added = app_stops(&gradient, &shown.stops, &with, spots.as_ref())[1].color;
+    assert_ne!(added, shown_added);
+    assert!(ramp(&with, 0.5).0.to_rgb().into_iter().zip(added.to_rgb()).all(|(a, b)| (a - b).abs() < 0.005));
+
+    doc.swatches.iter_mut().filter(|swatch| swatch.name == "Spot Blue").for_each(|swatch| swatch.spot = false);
+    let spots = SpotInks::of(doc, &gradient);
+    let ramp = ramp_sampler(gradient.clone(), &gradient.stops, shown.stops.clone(), spots);
+    assert_eq!(ramp(&edited, 0.5), shown.sample(0.5));
+}
+
+/// A CMYK document's gradient indicators show the nearest printable colour for each RGB or Lab
+/// stop while the stored gradient keeps its own colours.
+#[test]
+fn gradient_stops_show_the_nearest_cmyk_color_in_a_cmyk_document() {
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    let blue_lab = cms::lab::srgb_to_lab([0.0, 0.0, 1.0]);
+    let stops = json!([{"offset": 0.0, "color": {"c": 0, "m": 0, "y": 0, "k": 0}}, {"offset": 1.0, "color": {"c": 1, "m": 1, "y": 0, "k": 0}}]);
+    app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+    app.select_tool("gradient");
+    app.run("gradient.selectStop", json!({"index": 0})).unwrap();
+    let tgt = target_with(&app, false);
+    apply(&mut app, &tgt, Color::rgb8(0, 0, 255), Live::Released, false);
+    app.run("gradient.selectStop", json!({"index": 1})).unwrap();
+    let tgt = target_with(&app, false);
+    apply(&mut app, &tgt, Color::lab(blue_lab.l, blue_lab.a, blue_lab.b), Live::Released, false);
+    let stored = crate::panels::current_paints(&app).0;
+    let Paint::Gradient(gradient) = &stored else { panic!("a gradient fill") };
+    assert!(matches!(gradient.gradient.stops[0].color, Color::Rgb { .. }), "the first stop keeps its RGB model");
+    assert!(matches!(gradient.gradient.stops[1].color, Color::Lab { .. }), "the second stop keeps its Lab model");
+    for stop in &gradient.gradient.stops {
+        assert!(gamut(&app).nearest(srgba(&stop.color)).is_some(), "the stop colour {:?} is outside the CMYK gamut", stop.color);
+    }
+    let Paint::Gradient(shown) = indicator_paint(&app, &stored) else { panic!("a gradient indicator") };
+    assert_eq!(shown.gradient.stops.len(), gradient.gradient.stops.len(), "every stop stays in the indicator");
+    for (shown_stop, stored_stop) in shown.gradient.stops.iter().zip(&gradient.gradient.stops) {
+        assert_ne!(shown_stop.color, stored_stop.color, "the indicator maps the stop colour");
+        assert!(gamut(&app).nearest(srgba(&shown_stop.color)).is_none(), "the mapped stop is inside the CMYK gamut");
+    }
+    let lab = gradient.gradient.stops[1].color;
+    let shown_lab = indicator_color(&app, lab);
+    assert_ne!(shown_lab, lab, "a Lab color is mapped too");
+    assert!(gamut(&app).nearest(srgba(&shown_lab)).is_none(), "the mapped Lab colour is inside the CMYK gamut");
+    assert_eq!(crate::panels::current_paints(&app).0, stored, "the stored gradient is unchanged");
 }
 
 /// #1675: the mode picked last is kept with the UI state, which the app saves with its
@@ -592,7 +889,7 @@ fn color_panel_events_run_their_commands() {
     assert_eq!(crate::panels::color_guide::base_color(&app).to_hex(), "#ff0000");
     // A recolour click: Invert on the selected stop.
     let tgt = target_now(&app);
-    recolor(&mut app, &tgt, true, false);
+    recolor(&mut app, &tgt, true, false).unwrap();
     assert_eq!(stop_hexes(&app), ["#ffffff", "#00ffff"]);
     // A mode change converts the colour.
     app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
@@ -615,7 +912,7 @@ fn a_global_colour_shows_the_tint_row_and_the_t_row_sets_its_tint() {
     let tgt = target_now(&app);
     assert!(matches!(shown(&app, &tgt), ColorPanelShown::Tint(_)), "a swatch-linked colour shows Tint");
     let tint = tgt.tint().expect("the tint");
-    apply_tint(&mut app, &tgt, tint, 0.4, Live::Released);
+    apply_tint(&mut app, &tgt, tint, 0.4, Live::Released).unwrap();
     let Paint::Solid { swatch, tint, .. } = crate::panels::current_paints(&app).0 else { panic!("still solid") };
     assert_eq!(swatch.as_deref(), Some("Ink"), "the link stays");
     assert!((tint - 0.4).abs() < 1e-3, "{tint}");
@@ -1119,4 +1416,156 @@ fn a_cmyk_percent_typed_with_decimals_keeps_two() {
         let number: String = shown.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect();
         assert_eq!(number, text, "{typed} shows as {text}: {shown}");
     }
+}
+
+/// With no document open the panel has nothing to paint, so its Fill well and its menu's Invert and Complement are
+/// dimmed; a new document turns them on.
+#[test]
+fn with_no_document_the_color_panel_is_dimmed() {
+    use crate::tests::panel_harness::Panel;
+    let recolors = |app: &VectorcraftApp| {
+        let mut states = CommandStates::new();
+        menu_states(app, &mut states);
+        [ColorPanelCommand::Invert, ColorPanelCommand::Complement]
+            .map(|command| states.get(&CommandRef::from(command)).is_some_and(|state| state.is_enabled()))
+    };
+    let mut panel = Panel::new(VectorcraftApp::new(Session::new(), Default::default()), show);
+    panel.frame();
+    let fill = crate::panels::proxy_names(panel.ctx())[0].clone();
+    assert!(!panel.enabled(&fill), "no document: the Fill well is dimmed");
+    assert_eq!(recolors(&panel.app()), [false, false], "no document: Invert and Complement are off");
+    let invert = CommandRef::from(ColorPanelCommand::Invert).id;
+    let refused = panel.app().run(&invert, json!({}));
+    assert!(refused.as_ref().is_err_and(|e| e.ends_with("no document open")), "no document: Invert gives an error, {refused:?}");
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(&fill), "a document: the Fill well takes input");
+    assert_eq!(recolors(&panel.app()), [true, true], "a document: Invert and Complement are on");
+    // A None fill left behind by the last document closed gives the same error.
+    panel.app().run("paint.setFill", json!({"none": true})).unwrap();
+    panel.app().session.execute("file.close", &json!({"index": 0})).unwrap();
+    let refused = panel.app().run(&invert, json!({}));
+    assert!(refused.as_ref().is_err_and(|e| e.ends_with("no document open")), "a None fill: Invert gives an error, {refused:?}");
+}
+
+/// A color the panel can't apply, as with no document open, does not become the Color Guide's base, and its error
+/// shows in the status line; with a document the same pick becomes the base.
+#[test]
+fn a_pick_that_fails_leaves_the_color_guide_base() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let red = Color::rgb8(255, 0, 0);
+    choose(&mut app, &Target::Paint(Some(Color::BLACK), None), red, Live::Released, false);
+    assert_eq!(app.ui.color_guide_base, None, "the failed pick is not the base");
+    assert!(app.ui.status.ends_with("no document open"), "{}", app.ui.status);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    choose(&mut app, &Target::Paint(Some(Color::BLACK), None), red, Live::Released, false);
+    assert_eq!(app.ui.color_guide_base, Some(red), "the applied pick is the base");
+}
+
+/// A tint the panel can't apply, once its document has closed, does not become the Color Guide's base; in a
+/// document the same tint does.
+#[test]
+fn a_tint_that_fails_leaves_the_color_guide_base() {
+    let mut app = app();
+    app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})).unwrap();
+    app.run("paint.setFill", json!({"swatch": "Ink", "tint": 50})).unwrap();
+    let tgt = target_now(&app);
+    let tint = tgt.tint().expect("the tint");
+    app.ui.color_guide_base = None;
+    choose_tint(&mut app, &tgt, tint, 0.4, Live::Released);
+    assert!(app.ui.color_guide_base.is_some(), "the applied tint is the base");
+    app.ui.color_guide_base = None;
+    app.session.execute("file.close", &json!({"index": 0})).unwrap();
+    choose_tint(&mut app, &tgt, tint, 0.3, Live::Released);
+    assert_eq!(app.ui.color_guide_base, None, "the failed tint is not the base");
+}
+
+/// While a plug-in run holds the documents, a color or tint picked in the panel is refused: the refusal shows in the
+/// status line, the fill keeps its paint and the pick does not become the Color Guide's base.
+#[test]
+fn a_pick_refused_while_a_run_holds_the_documents_shows_its_error() {
+    let busy = vectorcraft_engine::EngineError::PluginBusy.to_string();
+    let mut app = crate::tests::plugin_runs::held_by_a_run(|app| {
+        app.run("swatch.new", json!({"name": "Ink", "color": {"c": 0, "m": 1, "y": 0, "k": 0}, "spot": true})).unwrap();
+        app.run("paint.setFill", json!({"swatch": "Ink", "tint": 50})).unwrap();
+    });
+    let tgt = target_now(&app);
+    let fill = app.session.paint.fill.clone();
+    app.ui.color_guide_base = None;
+    for phase in [Live::Dragging, Live::Released] {
+        app.status("");
+        choose(&mut app, &tgt, Color::rgb8(255, 0, 0), phase, false);
+        assert_eq!(app.ui.status, busy, "{phase:?}: the refused pick shows why");
+        app.status("");
+        choose_tint(&mut app, &tgt, tgt.tint().expect("the tint"), 0.3, phase);
+        assert_eq!(app.ui.status, busy, "{phase:?}: the refused tint shows why");
+    }
+    assert_eq!(app.session.paint.fill, fill, "the fill keeps its paint");
+    assert_eq!(app.ui.color_guide_base, None, "a refused pick is not the base");
+}
+
+/// The number the Cyan field of `panel` shows, without its unit.
+fn shown_cyan(panel: &crate::tests::panel_harness::Panel) -> String {
+    let shown = panel.value_role("Cyan", craft::ui::contract::Role::SPIN_BUTTON).unwrap_or_default();
+    shown.chars().filter(|c| c.is_ascii_digit() || *c == '.').collect()
+}
+
+/// #12438: with Show CMYK and Gray Percents as Whole Numbers on, the Cyan field shows 74.61% cyan as "75" without
+/// changing the stored color, and a typed 40.26 goes in as 40. Off, the same fill shows "74.61".
+#[test]
+fn whole_ink_percents_show_and_take_whole_numbers() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.toggleActive", json!({"fill": true})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 74.61, "m": 20, "y": 30, "k": 0}})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert_eq!(shown_mode(&panel.app()), Some(ColorPanelMode::CmykSliders));
+    assert_eq!(shown_cyan(&panel), "74.61", "off: two decimals");
+
+    panel.app().run("prefs.set", json!({"key": "wholeInkPercents", "value": true})).unwrap();
+    panel.frame();
+    assert_eq!(shown_cyan(&panel), "75", "on: the nearest whole percent");
+    let cyan = target_now(&panel.app()).color().expect("a solid fill").to_cmyk()[0];
+    assert!((cyan - 0.7461).abs() < 2e-6, "showing it whole keeps the stored 74.61%, got {cyan}");
+
+    panel.click_role("Cyan", Role::SPIN_BUTTON);
+    panel.key(egui::Key::A, egui::Modifiers::COMMAND);
+    panel.type_text("40.26");
+    panel.key(egui::Key::Enter, egui::Modifiers::NONE);
+    panel.frame();
+    let cyan = target_now(&panel.app()).color().expect("a solid fill").to_cmyk()[0];
+    assert!((cyan - 0.40).abs() < 2e-6, "a typed 40.26 goes in as 40, got {cyan}");
+    assert_eq!(shown_cyan(&panel), "40");
+}
+
+/// #12438: a spectrum pick in the CMYK sliders goes in with whole percents while Show CMYK and Gray Percents as Whole
+/// Numbers is on, and with the converted inks unrounded while it is off. A pick in the RGB sliders stays RGB either way.
+#[test]
+fn a_cmyk_spectrum_pick_takes_whole_percents_with_the_preference_on() {
+    let mut app = app();
+    app.run("file.documentColorMode", json!({"mode": "cmyk"})).unwrap();
+    app.run("paint.setFill", json!({"color": {"c": 0, "m": 100, "y": 0, "k": 0}})).unwrap();
+    app.ui.color_panel.mode = ColorPanelMode::CmykSliders;
+    let spectrum = PickedColor::rgb(Srgba::rgb(0.2, 0.7, 0.3));
+    let is_whole = |inks: [f32; 4]| inks.iter().all(|v| ((v * 100.0) - (v * 100.0).round()).abs() < 1e-4);
+
+    let off = picked_in(&app, shown_mode(&app), &spectrum);
+    assert!(matches!(off, Color::Cmyk { .. }), "the pick goes in as CMYK: {off:?}");
+    assert!(!is_whole(off.to_cmyk()), "off: the converted inks keep their fractions: {:?}", off.to_cmyk());
+
+    app.run("prefs.set", json!({"key": "wholeInkPercents", "value": true})).unwrap();
+    let on = picked_in(&app, shown_mode(&app), &spectrum);
+    assert!(is_whole(on.to_cmyk()), "on: whole percents: {:?}", on.to_cmyk());
+    for (whole, exact) in on.to_cmyk().into_iter().zip(off.to_cmyk()) {
+        assert!((whole - exact).abs() <= 0.005 + 1e-6, "each ink goes to its nearest whole percent: {whole} from {exact}");
+    }
+    let tgt = target_now(&app);
+    choose(&mut app, &tgt, on, Live::Released, false);
+    assert_eq!(crate::panels::current_paints(&app).0.color(), Some(on), "the fill takes the whole percents");
+
+    app.ui.color_panel.mode = ColorPanelMode::RgbSliders;
+    assert_eq!(picked_in(&app, Some(ColorPanelMode::RgbSliders), &spectrum), picked_color(&spectrum), "an RGB pick stays as picked");
 }

@@ -10,6 +10,7 @@ mod assets;
 pub use assets::{collects_art, export_file_names as asset_export_file_names};
 mod attributes;
 pub mod bevels;
+pub mod bookmarks;
 pub mod brushlib;
 mod brushsym;
 mod buildcmds;
@@ -17,6 +18,7 @@ pub mod clipboard;
 mod colorcmds;
 pub mod colormgmt;
 pub mod colortheme;
+pub mod comparefonts;
 pub mod compositefonts;
 mod compoundshape;
 pub mod conceptvector;
@@ -26,13 +28,14 @@ mod css;
 mod cut;
 pub mod cutjob;
 pub(crate) mod dimension;
+pub use dimension::{cmyk_ink as dimension_cmyk_ink, paint as dimension_option_paint};
 pub(crate) mod distortcmds;
 mod docinfo;
 mod docmenu;
 pub(crate) mod docsetup;
 mod draw2;
 mod edit;
-mod effectcmd;
+pub(crate) mod effectcmd;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
@@ -63,17 +66,21 @@ mod live;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
+pub mod mojikumi_sets;
 pub(crate) mod newart;
 pub mod newdoc;
 mod object;
 pub(crate) mod objects_on_path;
+pub(crate) mod oncanvas;
 mod opacitymask;
+pub(crate) mod openfont;
 mod overprint;
 pub mod package;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod packs;
 mod paint;
 mod panelcmds;
+pub(crate) use panelcmds::{FONT_REFLOW_SELECTION_WARNING, font_reflow_selection, restore_font_reflow_selection, story_frames_in};
 pub mod params;
 mod path;
 pub use path::can_join_selection;
@@ -87,6 +94,7 @@ pub mod place;
 pub mod plugin;
 pub(crate) mod plugin_call;
 pub mod plugin_generated;
+mod plugin_tooledit;
 mod preflight;
 pub mod prefscmds;
 pub mod print;
@@ -96,7 +104,7 @@ pub mod printtiling;
 pub mod rasterfx;
 mod recolor;
 pub mod recovery;
-mod repeater;
+pub(crate) mod repeater;
 pub mod scripts;
 pub(crate) mod select;
 pub(crate) mod shaper;
@@ -107,8 +115,10 @@ mod stroke;
 mod style;
 pub use style::styled_node;
 pub mod stylelib;
+mod svg_source;
 mod svgfilter;
 pub use svgfilter::MAX_IMPORT_BYTES as MAX_SVG_FILTER_IMPORT_BYTES;
+pub mod materials;
 mod swatch;
 pub mod swatchlib;
 pub(crate) mod symboledit;
@@ -128,6 +138,7 @@ pub(crate) mod typecmd;
 mod typemenu;
 pub(crate) mod typepath;
 mod variablecmds;
+pub(crate) use variablecmds::csv_escape;
 pub(crate) mod views;
 pub mod wand;
 pub mod webexport;
@@ -138,6 +149,7 @@ use craft_geom::{Affine, Point};
 use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
+pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 
 use crate::{EngineError, Result, Session};
@@ -300,6 +312,11 @@ pub fn has_multi(s: &Session) -> std::result::Result<(), String> {
     let st = s.active().ok_or("no document open")?;
     if st.selection.len() < 2 { Err("select at least two objects".into()) } else { Ok(()) }
 }
+/// The outermost selected objects in paint order, for commands that act on whole objects.
+/// Returns an empty list when there is no document, no selection, or a selected part of a dynamic symbol instance.
+pub fn selected_root_ids(s: &Session) -> Vec<NodeId> {
+    edit::selected_roots(s).unwrap_or_default()
+}
 /// The isolated group, layer or object in isolation mode. Pattern editing mode, opacity mask
 /// editing and symbol editing mode isolate their own layer, which does not count here; an object
 /// isolated inside them counts.
@@ -360,6 +377,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(edit::specs());
+        v.extend(bookmarks::specs());
         v.extend(clipboard::specs());
         v.extend(recolor::specs());
         v.extend(fileio::specs());
@@ -394,6 +412,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(typecmd::specs());
         v.extend(retype::specs());
         v.extend(retype::fonts::specs());
+        v.extend(retype::similar::specs());
         v.extend(menucmds::specs());
         v.extend(live::specs());
         v.extend(colorcmds::specs());
@@ -404,8 +423,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(inline::specs());
         v.extend(textstyles::specs());
         v.extend(fonts::specs());
+        v.extend(comparefonts::specs());
         v.extend(compositefonts::specs());
         v.extend(kinsokusets::specs());
+        v.extend(mojikumi_sets::specs());
         v.extend(fontfiles::specs());
         v.extend(help::specs());
         v.extend(toast::specs());
@@ -435,6 +456,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(paint::proxy_specs());
         v.extend(overprint::specs());
         v.extend(swatchlib::specs());
+        v.extend(materials::specs());
         v.extend(freeform::specs());
         v.extend(flatten::specs());
         v.extend(stylelib::specs());
@@ -450,6 +472,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(packs::specs());
         v.extend(svgfilter::specs());
+        v.extend(svg_source::specs());
         v.extend(newart::specs());
         v.extend(colortheme::specs());
         v.extend(fileio::pdf::specs());
@@ -474,6 +497,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(printtiling::specs());
         v.extend(plugin::specs());
         v.extend(plugin_generated::specs());
+        v.extend(plugin_tooledit::specs());
         v.extend(scripts::specs());
         v.extend(cut::specs());
         v.extend(cutjob::specs());
@@ -506,11 +530,25 @@ pub(crate) fn index_by_id(specs: &[CommandSpec]) -> std::collections::HashMap<&'
     index
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: makes the next run of the command with this id panic.
+    pub(crate) static PANIC_IN: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
 /// Runs command `spec`'s implementation with `p`. A plug-in command's runs the plug-in
 /// ([`plugin::run_command`]), which needs the command's id.
 pub(crate) fn run_spec(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<Value> {
+    #[cfg(test)]
+    if PANIC_IN.get() == Some(spec.id) {
+        PANIC_IN.set(None);
+        panic!("{} panicked", spec.id);
+    }
     if matches!(spec.id, "shape.rectangle" | "shape.ellipse" | "shape.polygon" | "shape.star" | "path.create") {
         return create::on_layer(s, p, spec.id, |s| (spec.run)(s, p));
+    }
+    if crate::DRAWS_NEW_ART.contains(&spec.id) {
+        return create::unselected_if_asked(s, p, spec.id, |s| (spec.run)(s, p));
     }
     if matches!(spec.id, "paint.setFill" | "paint.setStroke" | "stroke.set") {
         return paint::object_only(s, p, spec.id, |s| (spec.run)(s, p));
@@ -896,14 +934,10 @@ pub(crate) fn ok() -> Result<Value> {
     Ok(Value::Null)
 }
 
-/// Does `n` hold the appearance its members are drawn with? A compound path and a compound shape do.
-pub(crate) fn owns_members_appearance(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Compound { .. }) || n.is_compound_shape()
-}
-
-/// A group or layer that a paint command gives to its contents: any but a compound shape.
-fn stands_for_contents(n: &Node) -> bool {
-    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && !n.is_compound_shape()
+/// Does a paint command given `n` change its contents: a group or layer but a compound shape, or a
+/// blend, whose steps follow its key objects (#12843)?
+pub(crate) fn stands_for_contents(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Blend { .. }) && !n.is_compound_shape()
 }
 
 /// Returns the object whose appearance draws selected or given object `n`: the outermost compound
@@ -911,20 +945,20 @@ fn stands_for_contents(n: &Node) -> bool {
 /// The compound draws everything in it, including a Live Paint group, which draws nothing of its own
 /// there. [`leaf_targets`] changes this object's paint, and the proxies and the Stroke panel show it.
 pub(crate) fn appearance_owner<'a>(d: &'a Document, n: &'a Node) -> &'a Node {
-    let Some(up) = d.ancestry(n.id) else { return n };
-    up.iter().filter_map(|id| d.node(*id)).find(|p| p.id != n.id && owns_members_appearance(p)).unwrap_or(n)
+    d.appearance_owner(n)
 }
 
-/// Leaves whose appearance a paint command changes: groups and layers expand to their contents,
-/// and compound paths and compound shapes own their members' appearance, so a member stands for
-/// its compound path or compound shape ([`appearance_owner`]), which is listed once.
+/// Leaves whose appearance a paint command changes: groups, layers and blends expand to their
+/// contents ([`stands_for_contents`]), and compound paths and compound shapes own their members'
+/// appearance, so a member stands for its compound path or compound shape ([`appearance_owner`]),
+/// which is listed once.
 pub(crate) fn leaf_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     leaf_targets_with_contents(s, ids, false)
 }
 
-/// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups and
-/// layers in a compound expand to their contents too, and only a direct member of a compound path or
-/// compound shape stands for it.
+/// [`leaf_targets`] of an edit of the contents of `ids` themselves (`target: "contents"`): groups,
+/// layers and blends in a compound expand to their contents too, and any other selected member of a
+/// compound is edited on its own stack.
 pub(crate) fn contents_targets(s: &Session, ids: &[NodeId]) -> Result<Vec<NodeId>> {
     leaf_targets_with_contents(s, ids, true)
 }
@@ -935,13 +969,7 @@ fn leaf_targets_with_contents(s: &Session, ids: &[NodeId], contents: bool) -> Re
     for id in ids {
         // A ruler guide has no appearance to paint, given or in a layer.
         let Some(n) = d.node(*id).filter(|n| !n.is_ruler_guide()) else { continue };
-        let n = if !contents {
-            appearance_owner(d, n)
-        } else if stands_for_contents(n) {
-            n
-        } else {
-            d.parent_of(n.id).and_then(|p| d.node(p)).filter(|p| owns_members_appearance(p)).unwrap_or(n)
-        };
+        let n = if contents { n } else { appearance_owner(d, n) };
         if stands_for_contents(n) {
             n.walk(&mut |c| {
                 if (!c.is_container() && !c.is_ruler_guide()) || owns_members_appearance(c) {
@@ -995,21 +1023,30 @@ pub(crate) fn unique_name_from(base: &str, next: &mut std::collections::HashMap<
 /// The most presets one presets file imports: each is looked up among the saved ones.
 pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
 
+#[cfg(test)]
+pub(crate) use effectcmd::effect_lists_matched;
+
+/// A centerline traced off the UI thread for the dialog's preview, and what it traced.
+pub use addons::{CenterlineFound, CenterlineRun};
 pub(crate) use addons::{DecodedImages, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
+pub use addons::{selection_has_corner_target, selection_has_edit_points_target, selection_has_releasable_container};
 pub use colorcmds::{Backdrop, contrast_measure, contrast_pick_backdrop, contrast_shown};
 /// Document Info's category titles, the Objects category's count labels, and how its image rows
 /// write a resolution and a number of bytes.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
-pub(crate) use edit::{Unrecorded, artboard_tool_picks, settle_interaction, typing_in_progress};
+pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
-pub use layer::locked_within;
-pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
+pub use layer::{can_toggle_layer_clip, locked_within};
+pub(crate) use object::{bounds_rewrite, can_resize_repeater_extent, repeater_extent_option, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
+#[cfg(test)]
+pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
+pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
 pub(crate) use paint::painting_tool_of;
 pub use plugin_call::{Location, ParamsPlace, key_location, location_in, location_keys};
 pub use select::SIMILAR;
@@ -1062,6 +1099,16 @@ pub use compoundshape::selected_member_modes;
 /// Make Compound Shape's warning when a member is an open path that encloses no area.
 pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
 
+/// The repeats the selection names: each selected node's nearest repeat, itself included.
+pub use patterncmds::selected_repeats;
+
+/// Whether Make Repeater can make a Repeater from the selection when the call gives no options, else the reason it
+/// refuses. Only the command itself checks that the result stays within the canvas range.
+pub use repeater::can_make_repeater;
+
+/// Which settings the next Make Repeater starts from, for a frontend that keeps [`can_make_repeater`]'s result.
+pub use repeater::last::{RepeaterStartKey, repeater_start_key};
+
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
 
@@ -1094,6 +1141,9 @@ pub use buildcmds::{TraceRun, Traced, image_trace_target};
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
 
+/// Retype's search for similar fonts to download, made off the UI thread.
+pub use retype::{SimilarFont, SimilarResult, SimilarSearch};
+
 /// The saved Image Trace presets' revision and latest changes ([`crate::Session`] keeps them).
 pub(crate) use buildcmds::TracePresetChanges;
 
@@ -1106,6 +1156,7 @@ pub use pathops::shape_count;
 
 /// The tile counts Create Object Mosaic would use (the dialog's Use Ratio button sets them).
 pub use menucmds::mosaic_counts;
+pub use menucmds::transform_each_move_limit;
 /// The Shape Mode commands' warning when a selected open path encloses no area.
 pub use pathops::SHAPE_MODE_OPEN_PATH_NO_AREA;
 

@@ -610,6 +610,29 @@ fn deferred_pointer_reply_uses_the_gesture_document_after_file_new() {
     assert_eq!(result["result"]["tool"], "rectangle");
 }
 
+#[test]
+fn preferences_keep_their_draft_when_a_field_is_refused() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    crate::prefs_dialog::open(&mut app, Some("General"));
+    let before = crate::prefs_dialog::fields(&app).unwrap();
+    let tips = before["showToolTips"].as_bool().unwrap();
+    for (field, error) in [("unknownPreference", "unknown preference"), ("invertTextSelection", "cannot invert")] {
+        let reply = input_request(
+            &mut app,
+            "ui.dialog.set",
+            json!({"dialog": "preferences", "fields": [
+                {"field": "showToolTips", "value": !tips},
+                {"field": "__category", "value": "Type"},
+                {"field": "__search", "value": "text"},
+                {"field": field, "value": true}
+            ]}),
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert!(reply["error"].as_str().unwrap().contains(error), "{reply}");
+        assert_eq!(crate::prefs_dialog::fields(&app).unwrap(), before);
+    }
+}
+
 /// `ui.dialog.set {fields, action}` confirms or cancels the dialog it set the fields in, within the
 /// same request. A bad `action` or a refused field sets nothing and leaves the dialog open.
 #[test]
@@ -957,6 +980,206 @@ fn render_takes_the_artboard_asked_for() {
     }
     let r = request("ui.render", json!({"artboard": null, "scale": null}));
     assert_eq!([&r["result"]["width"], &r["result"]["height"]].map(Value::as_u64), [Some(64), Some(64)], "null keeps the default: {r}");
+}
+
+/// `ui.render` warns as a PNG export does when an image couldn't be decoded and when a Rasterize
+/// image was made at the resolution of the drawing around it, also when it writes a file, and says
+/// nothing when neither happened.
+#[test]
+fn render_warns_of_an_undecodable_image_and_a_rasterize_band_fallback() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = written.clone();
+    let services = Services {
+        write: Some(Box::new(move |path: &str, _: &[u8]| {
+            sink.lock().unwrap().push(path.to_string());
+            Ok(())
+        })),
+        ..Services::default()
+    };
+    let mut app = VectorcraftApp::new(Session::new(), services).with_control(rx);
+    let request = |app: &mut VectorcraftApp, method: &str, params: Value| {
+        let (req, reply) = ControlRequest::new(method, params);
+        tx.send(req).unwrap();
+        app.run_control(&crate::testing::ui_context());
+        reply.try_recv().unwrap()
+    };
+    let new = json!({"width": 1100, "height": 80, "units": "Points"});
+    request(&mut app, "engine.execute", json!({"command": "file.new", "params": new}));
+    let r = request(&mut app, "ui.render", json!({}));
+    assert_eq!(r["result"].get("warnings"), None, "{r}");
+
+    // A red PNG whose pixel data is cut short after the first `IDAT` chunk's type, as a document
+    // saved with a damaged image holds it: the renderer can't decode it, so it draws nothing.
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let placed = app.session.execute("file.place", &json!({"name": "cut.png", "dataBase64": vectorcraft_format::base64_encode(&png)})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node(id).map(|n| &n.kind) else { panic!("{id:?} is not an image") };
+    let mut bytes = doc.images[&im.key].bytes.to_vec();
+    let idat = bytes.windows(4).position(|w| w == b"IDAT").unwrap();
+    bytes.truncate(idat + 8);
+    let cut = vectorcraft_doc::ImageBlob::new("image/png", bytes);
+    let key = cut.content_key();
+    doc.images.insert(key.clone(), cut);
+    if let Some(vectorcraft_doc::NodeKind::Image(im)) = doc.node_mut(id).map(|n| &mut n.kind) {
+        im.key = key;
+    }
+    app.session.execute("paint.setStroke", &json!({"none": true})).unwrap();
+    app.session.execute("paint.setFill", &json!({"color": "#000000"})).unwrap();
+    app.session.execute("shape.rectangle", &json!({"x": 30, "y": 30, "width": 1000, "height": 1})).unwrap();
+    // At 2400 ppi the image is wider than the band limit, so it is made at the drawing's resolution.
+    let params = json!({"background": "transparent", "antiAlias": "none", "useDocumentResolution": false, "resolution": 2400});
+    app.session.execute("effect.apply", &json!({"effect": "rasterize", "params": params})).unwrap();
+
+    let warnings = json!([
+        "an image couldn't be decoded and is missing from the picture",
+        "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it",
+    ]);
+    let exported = app.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    assert_eq!(exported["warnings"], warnings, "a PNG export's warnings: {}", exported["warnings"]);
+    let r = request(&mut app, "ui.render", json!({}));
+    assert_eq!(r["result"]["warnings"], warnings, "ui.render warns as a PNG export does: {}", r["result"]["warnings"]);
+    let r = request(&mut app, "ui.render", json!({"path": "shot.png"}));
+    assert_eq!(r["result"]["warnings"], warnings, "ui.render with a path: {}", r["result"]["warnings"]);
+    assert_eq!(*written.lock().unwrap(), ["shot.png"]);
+}
+
+/// `ui.render` draws the artboard's background color behind its art, without the color of another
+/// artboard that overlaps it, and leaves out the temporary layer of symbol editing: every pixel is
+/// a PNG export's.
+#[test]
+fn render_draws_artboard_colors_and_leaves_out_the_editing_layer() {
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    for (command, params) in [
+        ("file.new", json!({"width": 60, "height": 40, "units": "Points", "artboards": 2})),
+        ("artboard.setProps", json!({"index": 0, "color": "#ff0000"})),
+        ("artboard.setProps", json!({"index": 1, "x": 30, "y": 0, "width": 60, "height": 40, "color": "#0000ff"})),
+        ("paint.setFill", json!({"color": "#000000"})),
+        ("paint.setStroke", json!({"none": true})),
+        ("shape.rectangle", json!({"x": 5, "y": 5, "width": 10, "height": 10})),
+        ("symbol.new", json!({"name": "Box"})),
+        // The editing layer holds a copy of the symbol's art around (45, 30), where no instance is.
+        ("symbol.edit", json!({"name": "Box", "x": 45, "y": 30})),
+    ] {
+        app.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
+    let render = |app: &mut VectorcraftApp, board: u32| {
+        let (req, reply) = ControlRequest::new("ui.render", json!({"artboard": board}));
+        tx.send(req).unwrap();
+        app.run_control(&crate::testing::ui_context());
+        pixels(&reply.try_recv().unwrap()["result"]["pngBase64"])
+    };
+    let first = render(&mut app, 0);
+    assert_eq!(first.get_pixel(2, 2).0, RED, "the first artboard's color");
+    assert_eq!(first.get_pixel(10, 10).0, [0, 0, 0], "the instance over it");
+    assert_eq!(first.get_pixel(45, 30).0, RED, "neither the editing layer nor the second artboard's color");
+    let second = render(&mut app, 1);
+    assert_eq!(second.get_pixel(2, 2).0, BLUE, "the second artboard's color");
+    for (board, drawn) in [(0, &first), (1, &second)] {
+        let p = json!({"format": "png", "background": "white", "artboard": board});
+        let exported = pixels(&app.session.execute("document.export", &p).unwrap()["dataBase64"]);
+        assert!(*drawn == exported, "artboard {board}: the pixels of a PNG export");
+    }
+}
+
+/// `ui.render` draws pure CMYK black as Appearance of Black › Printing / Exporting (`blackOutput`)
+/// sets it, whatever the canvas shows (`blackOnScreen`): every pixel is a PNG export's.
+#[test]
+fn render_draws_pure_cmyk_black_as_the_black_output_preference_sets_it() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    for (command, params) in [
+        ("file.new", json!({"width": 20, "height": 20, "units": "Points", "colorMode": "cmyk"})),
+        ("paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}})),
+        ("paint.setStroke", json!({"none": true})),
+        ("shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 20})),
+    ] {
+        app.session.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let pixels = |v: &Value| image::load_from_memory(&vectorcraft_format::base64_decode(v.as_str().unwrap()).unwrap()).unwrap().to_rgb8();
+    for (output, screen) in [("accurate", "rich"), ("rich", "accurate")] {
+        app.session.execute("prefs.set", &json!({"key": "blackOutput", "value": output})).unwrap();
+        app.session.execute("prefs.set", &json!({"key": "blackOnScreen", "value": screen})).unwrap();
+        let (req, reply) = ControlRequest::new("ui.render", json!({}));
+        tx.send(req).unwrap();
+        app.run_control(&crate::testing::ui_context());
+        let drawn = pixels(&reply.try_recv().unwrap()["result"]["pngBase64"]);
+        assert_eq!(drawn.get_pixel(5, 10).0 == [0, 0, 0], output == "rich", "{output}: {:?}", drawn.get_pixel(5, 10));
+        let exported = pixels(&app.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap()["dataBase64"]);
+        assert!(drawn == exported, "{output}: the pixels of a PNG export");
+    }
+}
+
+/// `ui.render` draws a linked image from its file, as a PNG export does, and its preview when the
+/// file can't be read, and gives the export's warnings in its order: type that doesn't fit its
+/// frame, a stroke outline drawn with its inner lobes, type in a missing font, and a linked file
+/// drawn from its preview.
+#[test]
+fn render_draws_linked_files_and_warns_of_type_as_a_png_export_does() {
+    const RED: [u8; 3] = [230, 20, 20];
+    const BLUE: [u8; 3] = [20, 20, 230];
+    // An image this large is saved as a preview, not as its pixels.
+    let one_color_png = |rgb: [u8; 3]| {
+        let mut png = Vec::new();
+        image::RgbImage::from_pixel(600, 300, image::Rgb(rgb)).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        png
+    };
+    let dir = vectorcraft_testkit::TempDir::new("control-render-linked");
+    let pic = dir.join("photo.png").to_string_lossy().into_owned();
+    let saved = dir.join("poster.vectorcraft").to_string_lossy().into_owned();
+    std::fs::write(&pic, one_color_png(RED)).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut app = VectorcraftApp::new(Session::new(), Services::default()).with_control(rx);
+    let centre = |app: &mut VectorcraftApp| {
+        let (req, reply) = ControlRequest::new("ui.render", json!({}));
+        tx.send(req).unwrap();
+        app.run_control(&crate::testing::ui_context());
+        let r = reply.try_recv().unwrap()["result"].clone();
+        let png = vectorcraft_format::base64_decode(r["pngBase64"].as_str().unwrap_or_else(|| panic!("no image in {r}"))).unwrap();
+        let rgb = image::load_from_memory(&png).unwrap().to_rgb8().get_pixel(200, 150).0;
+        (rgb, r)
+    };
+    app.session.execute("file.new", &json!({"width": 400, "height": 300, "units": "Points"})).unwrap();
+    let placed = app.session.execute("file.place", &json!({"path": pic, "at": [200, 150]})).unwrap();
+    assert_eq!(placed["linked"], true, "{placed}");
+    app.session.execute("document.save", &json!({"path": saved})).unwrap();
+    // The file changes after the save: the reopened document holds the red preview saved for it,
+    // and a PNG export reads the blue file.
+    std::fs::write(&pic, one_color_png(BLUE)).unwrap();
+    app.session.execute("document.open", &json!({"path": saved})).unwrap();
+    let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 6);
+    let (rgb, r) = centre(&mut app);
+    assert!(near(rgb, BLUE), "ui.render draws the linked file, not its preview: {rgb:?}");
+    assert_eq!(r.get("warnings"), None, "{}", r["warnings"]);
+
+    std::fs::remove_file(&pic).unwrap();
+    app.session.execute("text.create", &json!({"x": 2, "y": 290, "text": "Ab", "font": "Nonexistent Sans Probe"})).unwrap();
+    let overset =
+        app.session.execute("text.create", &json!({"x": 300, "y": 2, "text": "Ab\nCd\nEf", "size": 6, "area": {"width": 15, "height": 8}})).unwrap();
+    assert_eq!(overset["overflow"], json!([overset["id"]]), "{overset}");
+    // A path whose stroke outline kept its inner lobes when it was baked.
+    let baked = app.session.execute("shape.rectangle", &json!({"x": 150, "y": 100, "width": 20, "height": 20})).unwrap();
+    let id = vectorcraft_doc::NodeId(baked["id"].as_u64().unwrap());
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    doc.node_mut(id).unwrap().extras_mut().baked_stroke_lobes = true;
+    let exported = app.session.execute("document.export", &json!({"format": "png", "background": "white"})).unwrap();
+    let (rgb, r) = centre(&mut app);
+    assert!(near(rgb, RED), "without the file ui.render draws its preview: {rgb:?}");
+    assert_eq!(r["warnings"], exported["warnings"], "ui.render warns as a PNG export does: {}", r["warnings"]);
+    let warnings: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(warnings.len() == 4, "{warnings:?}");
+    assert!(warnings[0].contains("doesn't fit its frame"), "{warnings:?}");
+    assert!(warnings[1].contains("inner lobes may be visible"), "{warnings:?}");
+    assert!(warnings[2].contains("Nonexistent Sans Probe"), "{warnings:?}");
+    assert!(warnings[3].contains("1 linked image output as its preview"), "{warnings:?}");
 }
 
 /// Each method of the control table reaches its handler and refuses a param of the wrong type before
@@ -1464,4 +1687,108 @@ fn render_draws_every_stacks_pixels_after_a_canvas_frame_past_its_budget() {
         .render_options(vectorcraft_render::encode::RasterFormat::Png);
     let want = vectorcraft_render::Renderer::new().render_region_with(&doc, doc.artboards[0].rect, 0.5, &opts).to_png().unwrap();
     assert!(got == want, "ui.render draws as a renderer with no budget does");
+}
+
+/// One host frame of `app` on `ctx` with `raw`: the input the host hands before the frame, then the
+/// UI passes. `pass` runs at the start of each pass.
+fn host_frame(app: &mut VectorcraftApp, ctx: &egui::Context, mut raw: egui::RawInput, mut pass: impl FnMut(&egui::Context)) {
+    app.adopt_context(ctx);
+    app.raw_input(ctx, &mut raw);
+    craft::ui::shell::embed::before_input(ctx, |out| app.frame_input(out));
+    let mut out = ctx.run_ui(raw, |ui| {
+        pass(ui.ctx());
+        app.tick(ui.ctx());
+        app.ui(ui);
+    });
+    out.textures_delta.clear();
+}
+
+/// The input the host hands before the next frame, which publishes the passes of the frame before.
+fn next_input(app: &mut VectorcraftApp, ctx: &egui::Context) {
+    craft::ui::shell::embed::before_input(ctx, |out| app.frame_input(out));
+}
+
+/// A frame with a key records one sample of the work before its UI pass (`perf.inputRuns`), which
+/// `frameMs` leaves out. After a key that runs no command (F13 has no shortcut), the next frame's input
+/// reports a frame of one pass with no discards. After a key whose command runs in its frame (A chooses
+/// the Direct Selection tool), it reports the pass egui ran again to show it, with its reason.
+#[test]
+fn a_frame_with_a_key_records_one_input_span() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    let before = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    let key = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    let raw = egui::RawInput { events: vec![key(egui::Key::F13, true), key(egui::Key::F13, false)], ..Default::default() };
+    host_frame(&mut app, &ctx, raw, |_| {});
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    let runs = |perf: &Value| perf["inputRuns"].as_u64().unwrap_or_else(|| panic!("inputRuns is a count: {perf}"));
+    assert_eq!(runs(&perf), runs(&before) + 1, "{before} then {perf}");
+    next_input(&mut app, &ctx);
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    assert_eq!(perf["passes"], 1, "{perf}");
+    assert_eq!(perf["discardReasons"], json!([]), "{perf}");
+    assert_eq!(perf["accesskit"], true, "the test window has the access tree on: {perf}");
+    for key in ["frameMs", "inputMs", "dockMs", "canvasMs", "passesMs"] {
+        assert!(perf[key].is_number(), "{key}: {perf}");
+    }
+    let before = perf;
+    let raw = egui::RawInput { events: vec![key(egui::Key::A, true), key(egui::Key::A, false)], ..Default::default() };
+    host_frame(&mut app, &ctx, raw, |_| {});
+    assert_eq!(app.session.tool_id(), "directSelection", "A chose the Direct Selection tool in its frame");
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    assert_eq!(runs(&perf), runs(&before) + 1, "one sample for the frame, not one per pass: {before} then {perf}");
+    next_input(&mut app, &ctx);
+    let perf = input_request(&mut app, "ui.inspect", json!({}))["result"]["perf"].clone();
+    assert_eq!(perf["passes"], 2, "{perf}");
+    let reasons = perf["discardReasons"].as_array().unwrap_or_else(|| panic!("discardReasons is a list: {perf}"));
+    assert!(reasons.len() == 1 && reasons[0].as_str().is_some_and(|r| r.ends_with(" app commands ran")), "{perf}");
+}
+
+/// A frame whose first pass egui discards reports both passes and the reason once the next frame's
+/// input has run, and a frame that asks for a rerun in every pass lists the request egui denied.
+#[test]
+fn a_discarded_pass_counts_in_the_frame_and_names_its_reason() {
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    let ctx = app.ui_ctx.clone().unwrap();
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |ctx| {
+        if ctx.current_pass_index() == 0 {
+            ctx.request_discard("perf test discard");
+        }
+    });
+    next_input(&mut app, &ctx);
+    let spans = &app.spans;
+    assert_eq!(spans.passes, 2, "{spans:?}");
+    assert_eq!(spans.discard_reasons.len(), 1, "{spans:?}");
+    assert!(spans.discard_reasons[0].ends_with(" perf test discard"), "{spans:?}");
+    assert!(spans.discard_reasons[0].starts_with("tests.rs:"), "the reason names the file without its folders: {spans:?}");
+    // The next frame without a discard reports one pass and no reasons.
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |_| {});
+    next_input(&mut app, &ctx);
+    assert_eq!((app.spans.passes, app.spans.discard_reasons.len()), (1, 0), "{:?}", app.spans);
+    // A request in every pass: the last one, which egui's pass limit denies, is listed too.
+    host_frame(&mut app, &ctx, egui::RawInput::default(), |ctx| ctx.request_discard("perf test discard"));
+    next_input(&mut app, &ctx);
+    assert!(app.spans.passes > 1, "{:?}", app.spans);
+    assert_eq!(app.spans.discard_reasons.len(), app.spans.passes, "{:?}", app.spans);
+}
+
+/// A window's canvas time adds up within one pass, a later pass of that window (a rerun) replaces
+/// it, and the frame's `canvasMs` adds up each window's last pass.
+#[test]
+fn canvas_time_keeps_each_windows_last_pass() {
+    let mut spans = crate::caches::FrameSpans::default();
+    let (main, floating) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("floating document"));
+    spans.add_canvas(main, 1, 2.0);
+    spans.add_canvas(main, 1, 1.0);
+    spans.add_canvas(floating, 4, 8.0);
+    spans.add_canvas(floating, 5, 0.5);
+    spans.next_passes = 1;
+    spans.publish();
+    assert_eq!(spans.canvas_ms, 3.5, "{spans:?}");
+    // A frame that ran no pass of the main window publishes nothing.
+    spans.add_canvas(main, 2, 9.0);
+    spans.publish();
+    assert_eq!(spans.canvas_ms, 3.5, "{spans:?}");
 }

@@ -11,6 +11,42 @@ use crate::tests::panel_harness::Panel;
 use crate::tests::synthetic::key_frame;
 
 #[test]
+fn remove_background_is_unavailable_for_a_selected_cmyk_image() {
+    let mut app = new_app();
+    let inks = vectorcraft_doc::cmyk::Inks::new(4, 2, [0, 0, 0, 0].repeat(8)).unwrap();
+    let image = vectorcraft_doc::ImageBlob::cmyk_tiff(&inks).unwrap();
+    let data = vectorcraft_format::base64_encode(&image.bytes);
+    let ids = app.run("file.place", json!({"name": "cmyk.tif", "dataBase64": data, "at": [100, 100], "link": false})).unwrap()["ids"].clone();
+    app.run("select.set", json!({"ids": ids})).unwrap();
+
+    let command = crate::addons::image::REMOVE_BACKGROUND;
+    assert!(!quick_actions::shown(&mut app).iter().any(|action| action.id == command));
+    assert!(!crate::menus::enabled(&app, command));
+    let error = app.run(command, json!({})).unwrap_err();
+    assert!(error.contains("a CMYK image has no transparency to set"), "{error}");
+}
+
+#[test]
+fn connect_selected_end_points_follows_join_availability() {
+    let mut app = new_app();
+    let closed = app.run("path.create", json!({"d": "M10 10 L110 10 L110 80 L10 80 Z"})).unwrap()["id"].clone();
+    app.run("tool.select", json!({"tool": "directSelection"})).unwrap();
+    app.run("select.anchors", json!({"id": closed, "anchors": [[0, 0]]})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let button = "Connect Selected End Points";
+    assert!(!panel.enabled(button), "a closed path with one picked anchor cannot join");
+
+    let open = panel.app().run("path.create", json!({"d": "M10 10 L110 10 L110 80"})).unwrap()["id"].clone();
+    panel.app().run("select.anchors", json!({"id": open, "anchors": [[0, 0]]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled(button), "an open path with one picked end can close");
+    panel.click(button);
+    let app = panel.app();
+    let path = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(open.as_u64().unwrap())).unwrap().path_data().unwrap();
+    assert!(path.is_closed());
+}
+
+#[test]
 fn the_properties_panel_shows_geometric_angle_for_a_single_straight_segment() {
     let mut app = new_app();
     let id = app.run("path.create", json!({"d": "M40 150 L140 50"})).unwrap()["id"].clone();
@@ -149,6 +185,29 @@ fn selection_properties_focus_tracks_anchor_and_segment_identity() {
 
 /// Two selected groups offer Ungroup and not Isolate Group. The same holds when a path is
 /// selected ahead of a group, and when a group that holds another group is selected with other art.
+/// Make Clipping Mask accepts a path or a plain group of paths in front of other art.
+#[test]
+fn standalone_quick_actions_follows_document_selection_and_artboard_tool() {
+    assert!(crate::state::all_panels().any(|(id, label)| id == QUICK_ACTIONS_ID && label == "Quick Actions"));
+    let mut app = new_app();
+    app.run("window.panel", json!({"panel": QUICK_ACTIONS_ID, "open": true})).unwrap();
+    let mut panel = Panel::new(app, show_quick_actions);
+    assert!(panel.shows("Document Setup") && panel.shows("Preferences"));
+    let a = rect(&mut panel.app(), 20.0, 20.0, 40.0, 30.0);
+    let b = rect(&mut panel.app(), 90.0, 20.0, 40.0, 30.0);
+    panel.app().run("select.set", json!({"ids": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Group") && !panel.shows("Document Setup"));
+    panel.click("Group");
+    panel.frame();
+    assert!(panel.shows("Ungroup"));
+    panel.app().run("tool.select", json!({"tool": "artboard"})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Rearrange All") && panel.shows("Exit"));
+    panel.click("Exit");
+    assert_eq!(panel.app().session.tool_id(), "selection");
+}
+
 #[test]
 fn two_groups_offer_ungroup_without_isolate_group() {
     let mut app = new_app();
@@ -158,6 +217,7 @@ fn two_groups_offer_ungroup_without_isolate_group() {
 
     let mut panel = Panel::new(app, quick_action_buttons);
     assert!(panel.shows("Ungroup") && !panel.shows("Isolate Group"));
+    assert!(panel.shows("Make Clipping Mask"), "a plain group of paths can clip");
     assert!(!panel.shows("Unite"), "groups are not a vector selection");
     // A path selected ahead of a group that itself holds a group.
     let inner = group_at(&mut panel.app(), 300.0);
@@ -168,8 +228,14 @@ fn two_groups_offer_ungroup_without_isolate_group() {
     panel.app().run("select.set", json!({"ids": [ahead, outer]})).unwrap();
     panel.frame();
     assert!(panel.shows("Ungroup") && !panel.shows("Isolate Group"), "path then nested group");
-    assert!(panel.shows("Group") && panel.shows("Make Clipping Mask"));
+    assert!(panel.shows("Group"));
+    assert!(panel.shows("Make Clipping Mask"), "the front path can clip the nested group");
     assert!(!panel.shows("Unite"), "a group in the selection");
+
+    panel.app().run("object.arrange.bringToFront", json!({"ids": [outer]})).unwrap();
+    panel.app().run("select.set", json!({"ids": [ahead, outer]})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Make Clipping Mask"), "the front group contains a nested group");
 }
 
 /// One selected group offers Ungroup and Isolate Group, including a group that holds another group.
@@ -185,6 +251,26 @@ fn one_group_offers_ungroup_and_isolate_group() {
     let panel = Panel::new(app, quick_action_buttons);
     assert!(panel.shows("Ungroup") && panel.shows("Isolate Group"));
     assert!(!panel.shows("Unite") && !panel.shows("Make Clipping Mask"), "one group");
+}
+
+/// A clip group offers Ungroup while Ungroup Keeps Clipping Masks is off, and not while it is on; a plain group
+/// selected with it still offers Ungroup.
+#[test]
+fn ungroup_keeps_clipping_masks_hides_ungroup_for_a_clip_group() {
+    let mut app = new_app();
+    let (art, mask) = (rect(&mut app, 20.0, 20.0, 80.0, 80.0), rect(&mut app, 30.0, 30.0, 40.0, 40.0));
+    let clip = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    app.run("select.set", json!({"ids": [clip]})).unwrap();
+
+    let mut panel = Panel::new(app, quick_action_buttons);
+    assert!(panel.shows("Ungroup"), "off: a clip group offers Ungroup");
+    panel.app().run("prefs.set", json!({"key": "ungroupKeepsClippingMasks", "value": true})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Ungroup"), "on: a clip group does not offer Ungroup");
+    let plain = group_at(&mut panel.app(), 200.0);
+    panel.app().run("select.set", json!({"ids": [clip, plain]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Ungroup"), "on: a plain group selected with it still offers Ungroup");
 }
 
 /// Several paths, or a compound path with another path, offer Group, Make Clipping Mask and Unite.
@@ -217,6 +303,80 @@ fn several_paths_offer_group_clipping_mask_and_unite() {
     panel.app().run("select.set", json!({"ids": [c, text]})).unwrap();
     panel.frame();
     assert!(panel.shows("Group") && !panel.shows("Unite"), "path and type");
+}
+
+/// #6333: the Unite Quick Action is the Pathfinder panel's Shape Mode. A click unites the paths;
+/// Alt-click makes a compound shape; the Compound Shapes setting swaps the two; selected members of
+/// a compound shape take Add.
+#[test]
+fn the_unite_quick_action_makes_a_compound_shape_on_alt_click() {
+    let two_squares = || {
+        let mut app = new_app();
+        let (a, b) = (rect(&mut app, 20.0, 20.0, 40.0, 40.0), rect(&mut app, 40.0, 40.0, 40.0, 40.0));
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        Panel::new(app, quick_action_buttons)
+    };
+    let top = |panel: &Panel| {
+        let app = panel.app();
+        let top = app.session.active().unwrap().doc.layers[0].children().unwrap();
+        (top.len(), top.iter().filter(|n| n.is_compound_shape()).count())
+    };
+    let mut panel = two_squares();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 0), "a click unites into one path");
+
+    let mut panel = two_squares();
+    panel.click_with("Unite", Modifiers::ALT);
+    assert_eq!(top(&panel), (1, 1), "Alt-click makes a compound shape");
+
+    // Both members selected and set to Minus Front: Unite gives them Add, keeping the shape.
+    let members: Vec<_> = {
+        let app = panel.app();
+        let st = app.session.active().unwrap();
+        st.doc.node(st.selection.objects[0]).unwrap().children().unwrap().iter().map(|n| n.id.0).collect()
+    };
+    panel.app().run("select.set", json!({"ids": members})).unwrap();
+    panel.app().run("object.compoundShape.setMode", json!({"mode": vectorcraft_doc::ShapeMode::Subtract.name()})).unwrap();
+    panel.frame();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 1), "the compound shape is kept");
+    assert_eq!(
+        vectorcraft_engine::cmd::selected_member_modes(&panel.app().session),
+        [vectorcraft_doc::ShapeMode::Add, vectorcraft_doc::ShapeMode::Add],
+        "the members take Add"
+    );
+
+    // With the Compound Shapes setting on, click and Alt-click swap.
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.click("Unite");
+    assert_eq!(top(&panel), (1, 1), "with the setting on, a click makes a compound shape");
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.click_with("Unite", Modifiers::ALT);
+    assert_eq!(top(&panel), (1, 0), "with the setting on, Alt-click is permanent");
+
+    // Removed from the row, Unite in the More Quick Actions menu follows the setting too.
+    let mut panel = two_squares();
+    panel.app().run("window.pathfinder.compoundShapes", json!({})).unwrap();
+    panel.app().run("ui.quickActions.remove", json!({"command": "object.pathfinder.unite"})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Unite"));
+    panel.click("More Quick Actions");
+    panel.click_menu_item("Unite");
+    panel.frame();
+    assert_eq!(top(&panel), (1, 1), "with the setting on, the menu's Unite makes a compound shape");
+
+    // The menu's Unite reads Alt from the click: an Alt released in the same frame, after the click, still counts.
+    let mut panel = two_squares();
+    panel.app().run("ui.quickActions.remove", json!({"command": "object.pathfinder.unite"})).unwrap();
+    panel.frame();
+    panel.click("More Quick Actions");
+    let at = panel.menu_item_center("Unite");
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::ALT };
+    panel.frame_with(vec![Event::PointerMoved(at), button(true), button(false)]);
+    panel.frame();
+    assert_eq!(top(&panel), (1, 1), "Alt-click on the menu's Unite makes a compound shape when Alt is up by the frame's end");
 }
 
 /// One selected clip group has Edit Clipping Path and Edit Contents at the top of the panel,
@@ -724,6 +884,23 @@ fn edit_artboards_fill_sets_every_selected_artboard() {
     let black = vectorcraft_color::Color::BLACK;
     assert_eq!(colors(&panel), [Some(black), None, Some(black)]);
     assert_eq!(undo_depth(&panel.app()), undo + 1, "one undo step");
+}
+
+/// In a CMYK document the artboard's Fill chip draws an out-of-gamut background as its nearest CMYK
+/// reproduction, and the artboard keeps its own color.
+#[test]
+fn a_cmyk_artboards_fill_chip_draws_as_it_prints() {
+    use crate::tests::panel_harness::assert_shown_printable;
+
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100, "colorMode": "cmyk"})).unwrap();
+    app.run("artboard.setProps", json!({"index": 0, "color": "#0307fa"})).unwrap();
+    app.select_tool("artboard");
+    super::super::artboards::select(&mut app, 0);
+    let mut panel = Panel::new(app, show);
+    assert_shown_printable(&mut panel, vectorcraft_color::Color::rgb8(3, 7, 250), 1);
+    let stored = panel.app().session.doc().unwrap().doc.artboards[0].color.map(|c| c.to_hex());
+    assert_eq!(stored.as_deref(), Some("#0307fa"));
 }
 
 fn artboard_deletion_app(count: usize) -> VectorcraftApp {
@@ -1265,6 +1442,19 @@ fn quick_actions_show_their_whole_german_labels() {
     }
 }
 
+#[test]
+fn quick_actions_prioritize_selection_specific_commands_before_generic_ones() {
+    let mut app = new_app();
+    let group = group_at(&mut app, 20.0);
+    app.run("select.set", json!({"ids": [group]})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("object.isolate"));
+
+    app.run("text.create", json!({"x": 50, "y": 200, "text": "Hello"})).unwrap();
+    let actions = quick_actions::shown(&mut app);
+    assert_eq!(actions.first().map(|action| action.id.as_str()), Some("ui.findAndReplace"));
+}
+
 fn undo_depth(app: &VectorcraftApp) -> usize {
     app.session.doc().unwrap().history.undo.len()
 }
@@ -1496,8 +1686,8 @@ fn quick_actions_follow_the_selection() {
 }
 
 /// The panel lists the Quick Actions once per change of what they depend on, not in every frame. It runs in a process
-/// of its own ([`crate::testing::in_own_process`]): what they depend on holds the menus' key, with the installed
-/// plug-ins' revision and the fonts' generation, which are the whole process's.
+/// of its own ([`crate::testing::in_own_process`]): its frames also show the menus and the other panels, which follow
+/// the installed plug-ins' revision and the fonts' generation, and those are the whole process's.
 #[test]
 fn quick_actions_are_listed_again_only_after_a_change() {
     if !crate::testing::in_own_process("panels::properties::tests::quick_actions_are_listed_again_only_after_a_change") {
@@ -1519,8 +1709,8 @@ fn quick_actions_are_listed_again_only_after_a_change() {
         frame(&mut app);
     }
     let lists = || QUICK_ACTION_LISTS.with(|n| n.get());
-    let shown = |app: &VectorcraftApp| app.ui.properties_panel.quick_actions.as_ref().map(|(_, a)| a.iter().map(|a| a.command).collect::<Vec<_>>());
-    assert!(shown(&app).is_some_and(|a| !a.contains(&"object.group")), "one object selected: no Group");
+    let shown = |app: &VectorcraftApp| app.ui.properties_panel.quick_actions.as_ref().map(|(_, a)| a.iter().any(|a| a.id == "object.group"));
+    assert_eq!(shown(&app), Some(false), "one object selected: no Group");
     let before = lists();
     frame(&mut app);
     frame(&mut app);
@@ -1530,7 +1720,7 @@ fn quick_actions_are_listed_again_only_after_a_change() {
     frame(&mut app);
     frame(&mut app);
     assert_eq!(lists() - before, 1, "a new selection lists them once");
-    assert!(shown(&app).is_some_and(|a| a.contains(&"object.group")), "two objects selected: Group");
+    assert_eq!(shown(&app), Some(true), "two objects selected: Group");
 }
 
 /// A brushed stroke with a variable width: the Width Profile list lists only Uniform, which removes
@@ -2464,6 +2654,34 @@ fn selected_guides_show_their_position_in_a_transform_section() {
     assert!(!panel.shows("Guides") && panel.shows("Width"));
 }
 
+/// Ruler guides selected on their own show the Align section, whose buttons line them up as the
+/// Align panel's do: Horizontal Align Left moves two vertical guides to the leftmost one.
+#[test]
+fn selected_guides_show_align_buttons_that_align_them() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    let a = app.run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].as_u64().unwrap();
+    let b = app.run("guide.add", json!({"vertical": true, "pos": 80})).unwrap()["index"].as_u64().unwrap();
+    let pos = |panel: &Panel, i: u64| panel.app().session.doc().unwrap().doc.ruler_guides()[i as usize].pos;
+    let mut panel = Panel::new(app, show);
+    // One guide: the section shows, and Align to the selection leaves it where it is.
+    panel.app().run("guide.select", json!({"indexes": [b]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Guides") && panel.shows("Align"));
+    assert!(panel.enabled("Horizontal Align Left"));
+    panel.app().run("guide.select", json!({"indexes": [a, b]})).unwrap();
+    panel.frame();
+    assert!(panel.enabled("Horizontal Align Left"), "guides alone can be aligned");
+    panel.click("Horizontal Align Left");
+    assert_eq!((pos(&panel, a), pos(&panel, b)), (30.0, 30.0), "both guides at the leftmost one");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(pos(&panel, b), 80.0, "one undo step");
+    // Nothing selected: no Align section.
+    panel.app().run("select.none", json!({})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Horizontal Align Left"));
+}
+
 /// Two 20 pt squares attached to a horizontal line in an Objects on Path group (`rotate` degrees),
 /// with the group selected → the group.
 fn objects_on_path(app: &mut VectorcraftApp, y: f64, rotate: f64) -> Value {
@@ -3314,6 +3532,49 @@ fn type_quick_actions_show_text_commands_and_create_outlines() {
     assert!(crate::panel_docking::visible(&panel.app(), retype), "a second click leaves it shown");
 }
 
+/// Retype can identify outlined paths and placed raster images; opening its panel is no artwork edit.
+/// Two complete app fixtures include image placement and the panel-opening command frames.
+#[test]
+fn retype_quick_action_follows_supported_outline_and_image_selections() {
+    for raster in [false, true] {
+        let mut app = new_app();
+        if raster {
+            let pixels = craft_image_codecs::Image::from_raw(
+                8,
+                8,
+                craft_image_codecs::ChannelLayout::Rgba,
+                craft_image_codecs::SampleType::U8,
+                vec![0; 8 * 8 * 4],
+            )
+            .unwrap();
+            let png = craft_image_codecs::encode(&pixels, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
+            app.run("file.place", json!({"name": "letters.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false})).unwrap();
+        } else {
+            app.run("path.create", json!({"d": "M50 50 L70 50 L70 100 L50 100 Z"})).unwrap();
+        }
+        let mut panel = Panel::new(app, show);
+        assert!(crate::menus::enabled(&panel.app(), "type.retype"), "the registered Retype command accepts this selection");
+        assert!(panel.shows("Retype"), "Properties offers Retype for raster={raster}");
+        let (before, selected, undo) = {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            (st.doc.clone(), st.selection.clone(), undo_depth(&app))
+        };
+        panel.click("Retype");
+        assert!(crate::panel_docking::visible(&panel.app(), crate::panels::retype::ID), "the real Quick Action opens Retype");
+        {
+            let app = panel.app();
+            let st = app.session.doc().unwrap();
+            assert_eq!(st.doc, before, "opening Retype preserves the artwork");
+            assert_eq!(st.selection, selected, "opening Retype preserves the selection");
+            assert_eq!(undo_depth(&app), undo, "opening Retype adds no undo step");
+        }
+        panel.app().run("select.none", json!({})).unwrap();
+        panel.frame();
+        assert!(!panel.shows("Retype"), "clearing the selection removes the contextual action");
+    }
+}
+
 #[test]
 fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     use craft::ui::contract::Role;
@@ -3356,4 +3617,765 @@ fn canceled_property_corner_kind_keeps_the_selected_anchors_and_undo() {
     }
     panel.app().run("edit.undo", json!({})).unwrap();
     assert!(panel.app().session.active().unwrap().doc == original);
+}
+
+#[test]
+fn select_by_path_properties_edits_the_saved_dialog_option() {
+    use vectorcraft_tools::select_by_path::{ID, IGNORE_FILL_AREAS};
+
+    let mut app = new_app();
+    app.select_tool(ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Ignore Fill Areas") && panel.shows("Tool Options…"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(false));
+    panel.click("Ignore Fill Areas");
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+    panel.app().select_tool("selection");
+    panel.frame();
+    assert!(!panel.shows("Ignore Fill Areas"));
+    panel.app().select_tool(ID);
+    panel.frame();
+    assert!(panel.shows("Ignore Fill Areas"));
+    assert_eq!(panel.app().session.tool_options_of(ID)[IGNORE_FILL_AREAS], json!(true));
+}
+
+#[test]
+fn scallop_tool_options_show_in_properties_with_nothing_selected() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Width") && panel.shows("Complexity") && panel.shows("Tool Options…"));
+    let height = panel.app().session.tool_options_of("scallop")["height"].clone();
+    panel.type_into("Width", "80");
+    panel.type_into("Complexity", "7");
+    panel.type_into("Intensity", "30");
+    let opts = panel.app().session.tool_options_of("scallop");
+    assert_eq!(opts["width"].as_f64(), Some(80.0), "{opts}");
+    assert_eq!(opts["complexity"].as_f64(), Some(7.0), "{opts}");
+    assert!((opts["intensity"].as_f64().unwrap() - 0.3).abs() < 1e-9, "the percentage is kept as a fraction: {opts}");
+    assert_eq!(opts["height"], height, "only the field entered changes");
+    panel.type_into("Height", "65");
+    let opts = panel.app().session.tool_options_of("scallop");
+    assert_eq!(opts["height"].as_f64(), Some(65.0), "{opts}");
+    assert_eq!(opts["width"].as_f64(), Some(80.0), "committing Height preserves Width");
+    // The Global Brush Dimensions are shared, so another Liquify tool brushes at the new width.
+    assert_eq!(panel.app().session.tool_options_of("bloat")["width"].as_f64(), Some(80.0));
+    // A value typed and canceled with Escape sets nothing.
+    panel.focus("Width");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("120");
+    panel.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"].as_f64(), Some(80.0), "Escape keeps the width");
+    // Pen pressure sets the intensity of each dab, so the field is dimmed, as in the dialog.
+    assert!(panel.enabled("Intensity"));
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
+    panel.frame();
+    assert!(!panel.enabled("Intensity"), "Use Pressure Pen dims Intensity");
+}
+
+#[test]
+fn liquify_intensity_relative_edits_start_at_the_displayed_percentage() {
+    use craft::ui::contract::Role;
+
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.125})).unwrap();
+    let mut panel = Panel::new(app, show);
+    assert_eq!(panel.value_role("Intensity", Role::SPIN_BUTTON).as_deref(), Some("13%"), "12.5% displays as 13%");
+    panel.type_into("Intensity", "+1");
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.14));
+    panel.app().run("tool.setOption", json!({"key": "intensity", "value": 0.125})).unwrap();
+    panel.type_into("Intensity", "+0");
+    assert_eq!(
+        panel.app().session.tool_options_of("scallop")["intensity"].as_f64(),
+        Some(0.125),
+        "a result equal to the shown value keeps the option"
+    );
+}
+
+#[test]
+fn liquify_width_scrub_changes_the_brush_only_on_commit() {
+    use craft::ui::contract::Role;
+    use craft::ui::runtime::env::{ScrubDrags, with_env};
+
+    fn show_scrub(app: &mut VectorcraftApp, ui: &mut Ui) {
+        with_env(
+            ui,
+            |env| {
+                env.values.set(ScrubDrags::LabelOnly);
+            },
+            |ui| show(app, ui),
+        );
+    }
+
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show_scrub);
+    let width = |app: &VectorcraftApp| app.session.tool_options_of("scallop")["width"].as_f64().unwrap();
+    let before = width(&panel.app());
+    let movement = egui::vec2(30.0, 0.0);
+
+    panel.drag_hold_role("Width", Role::LABEL, movement);
+    assert_eq!(width(&panel.app()), before, "a scrub in progress leaves the brush width alone");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.release();
+    assert_eq!(width(&panel.app()), before, "Escape cancels the scrub");
+
+    panel.drag_hold_role("Width", Role::LABEL, movement);
+    assert_eq!(width(&panel.app()), before);
+    panel.release();
+    assert!(width(&panel.app()) > before, "releasing the scrub commits the new width");
+}
+
+#[test]
+fn a_liquify_value_typed_for_one_tool_is_dropped_when_another_becomes_active() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("crystallize")["complexity"].clone();
+    let scallop_before = panel.app().session.tool_options_of("scallop")["complexity"].clone();
+    panel.focus("Complexity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("9");
+    panel.app().select_tool("crystallize");
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("crystallize")["complexity"], before, "Scallop's draft is not set on Crystallize");
+    assert_eq!(panel.app().session.tool_options_of("scallop")["complexity"], scallop_before, "switching tools does not set the draft on Scallop");
+}
+
+#[test]
+fn a_liquify_width_draft_is_dropped_when_document_units_change() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.session.prefs.numbers_without_units_are_points = false;
+    app.run("document.setUnits", json!({"units": "Inches"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("scallop")["width"].clone();
+    panel.focus("Width");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("2");
+    panel.app().run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    panel.frame();
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "a canvas press uses the saved width after changing units");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "changing units preserves the saved width");
+}
+
+#[test]
+fn a_liquify_width_draft_is_dropped_when_unitless_numbers_preference_changes() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.session.prefs.numbers_without_units_are_points = false;
+    // The preference changes what a bare number means in a picas document.
+    app.run("document.setUnits", json!({"units": "Picas"})).unwrap();
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("scallop")["width"].clone();
+    panel.focus("Width");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("2");
+    panel.app().session.prefs.numbers_without_units_are_points = true;
+    panel.frame();
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "a canvas press uses the saved width after changing the preference");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["width"], before, "changing the preference preserves the saved width");
+}
+
+#[test]
+fn a_liquify_intensity_draft_is_dropped_when_use_pressure_pen_is_enabled() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    let before = panel.app().session.tool_options_of("scallop")["intensity"].clone();
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("73");
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
+    panel.frame();
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"], before, "enabling pressure preserves the saved intensity");
+    assert!(!panel.enabled("Intensity"), "Use Pressure Pen disables Intensity");
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": false})).unwrap();
+    panel.frame();
+    panel.focus("Intensity");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"], before, "the draft does not come back with the field");
+}
+
+/// A canvas press sets the Tool Options value being typed, unless what the field edits has changed or its section is
+/// no longer drawn.
+#[test]
+fn a_canvas_press_sets_a_liquify_draft_only_while_its_field_stands() {
+    let typed = |field: &str| {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let mut panel = Panel::new(app, show);
+        panel.focus(field);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        panel
+    };
+    let option = |panel: &Panel, key: &str| panel.app().session.tool_options_of("scallop")[key].as_f64();
+    let intensity = |panel: &Panel| option(panel, "intensity");
+    let before = Some(0.5);
+
+    let panel = typed("Intensity");
+    assert_eq!(intensity(&panel), before, "typing alone sets nothing");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), Some(0.73));
+
+    let panel = typed("Intensity");
+    panel.app().run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "a press before the panel is redrawn sets nothing in the new document");
+
+    let mut panel = typed("Intensity");
+    panel.app().run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    panel.frame();
+    panel.frame();
+    assert!(panel.enabled("Intensity"), "Intensity is still available in the new document");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "switching documents drops the draft");
+
+    let panel = typed("Width");
+    let width_before = option(&panel, "width");
+    panel.app().select_tool("crystallize");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(option(&panel, "width"), width_before, "a press after a tool switch, before the panel is redrawn, sets nothing");
+
+    let panel = typed("Width");
+    panel.app().run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(option(&panel, "width"), width_before, "a press after a unit change, before the panel is redrawn, sets nothing");
+
+    let panel = typed("Width");
+    let bare_points = panel.app().session.prefs.numbers_without_units_are_points;
+    panel.app().session.prefs.numbers_without_units_are_points = !bare_points;
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(option(&panel, "width"), width_before, "a press after the unitless numbers preference changes sets nothing");
+
+    let panel = typed("Intensity");
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "Use Pressure Pen dims the field, which drops the draft");
+
+    let mut panel = typed("Width");
+    panel.app().run("tool.setOption", json!({"key": "usePressure", "value": true})).unwrap();
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(option(&panel, "width"), Some(73.0), "Use Pressure Pen leaves a Width being typed");
+
+    let mut panel = typed("Intensity");
+    // 30.4% shows as 30%. Clearing the field puts 30 back, which is no edit of the stored value.
+    panel.app().run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("70");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.key(Key::Backspace, Modifiers::NONE);
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), Some(0.304), "a cleared field leaves the stored value");
+
+    let mut panel = typed("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("abc");
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "text the field refuses leaves the stored value");
+
+    let panel = typed("Intensity");
+    // The pass that drew the section ends, then one that did not.
+    drop_unshown_tool_draft(&mut panel.app());
+    drop_unshown_tool_draft(&mut panel.app());
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(intensity(&panel), before, "a section no longer drawn leaves no draft");
+}
+
+#[test]
+fn liquify_length_drafts_accept_pixels_and_split_picas() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    for (label, key, text, points) in [("Width", "width", "12px", 12.0), ("Height", "height", "2p6", 30.0)] {
+        panel.focus(label);
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text(text);
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")[key].as_f64(), Some(points), "{text}");
+    }
+}
+
+#[test]
+fn localized_liquify_multiplication_waits_for_commit() {
+    use craft::host::{AppInfo, Host};
+    use craft::i18n::{Format, I18n};
+    use std::sync::Arc;
+
+    let format = Format::from_tag("ar-EG");
+    assert_eq!(format.separators().0, '٫');
+    let (i18n, problems) = I18n::from_owned([("ar".into(), String::new(), "@id\ttest.label\tاختبار\n".into())], &["ar"]);
+    assert!(problems.is_empty(), "{problems:?}");
+    i18n.set_format(format);
+    let mut app = new_app();
+    app.session.prefs.interface_language = "en".into();
+    app.host = Arc::new(Host::builder(AppInfo { id: "test", name: "Test", version: "0" }).i18n(Arc::new(i18n)).build());
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+    let mut panel = Panel::new(app, |app, ui| {
+        assert_eq!(craft::ui::runtime::env::Env::of(ui).format().separators().0, '٫');
+        show(app, ui);
+    });
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("60");
+    panel.type_text("x٫5");
+    panel.frame();
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.304));
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.30));
+
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("٩٠٫٦%");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.91), "a localized literal applies before the press");
+}
+
+#[test]
+fn a_pending_liquify_draft_does_not_overwrite_a_newer_option() {
+    for redraw in [false, true] {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let mut panel = Panel::new(app, show);
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        panel.app().run("tool.setOption", json!({"key": "intensity", "value": 0.2})).unwrap();
+        if redraw {
+            panel.frame();
+        }
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.2), "redraw: {redraw}");
+
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        assert!(panel.app().run("tool.setOption", json!({"key": "intensity", "value": "bad"})).is_err());
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.73), "a failed update leaves the edit current");
+    }
+}
+
+#[test]
+fn typed_liquify_intensity_is_dropped_when_the_saved_fraction_changes_under_the_same_percentage() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("73");
+    panel.app().run("tool.setOption", json!({"key": "intensity", "value": 0.301})).unwrap();
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.301), "the newer saved value stays");
+}
+
+#[test]
+fn a_liquify_draft_uses_only_the_current_plain_number_before_canvas_press() {
+    for (tool, label, key, expected) in [
+        ("scallop", "Width", "width", 12.0),
+        ("scallop", "Height", "height", 12.0),
+        ("scallop", "Intensity", "intensity", 0.12),
+        ("twirl", "Twirl Rate", "rate", 12.0),
+        ("scallop", "Complexity", "complexity", 12.0),
+    ] {
+        for (suffix, restore) in [("+1", false), ("x", false), ("", false), ("+1", true)] {
+            let mut app = new_app();
+            app.select_tool(tool);
+            let before = app.session.tool_options_of(tool)[key].as_f64();
+            let mut panel = Panel::new(app, show);
+            panel.focus(label);
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.type_text("12");
+            if !suffix.is_empty() {
+                panel.type_text(suffix);
+            }
+            if restore {
+                // Re-enter the last reported value. It can be coalesced with the original numeric update.
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text("12");
+            }
+            panel.frame();
+            commit_tool_draft(&mut panel.app());
+            let wanted = if suffix.is_empty() || restore { Some(expected) } else { before };
+            assert_eq!(panel.app().session.tool_options_of(tool)[key].as_f64(), wanted, "{label} with suffix {suffix:?}, restored: {restore}");
+            if suffix == "+1" && !restore {
+                panel.key(Key::Enter, Modifiers::NONE);
+                let expression = if key == "intensity" { 0.13 } else { 13.0 };
+                assert_eq!(panel.app().session.tool_options_of(tool)[key].as_f64(), Some(expression), "{label} commits the expression");
+            }
+        }
+    }
+}
+
+/// A focused field retains its press-ready number while clipped, including when the caret moves. Input that may
+/// edit the clipped text clears the value that a canvas press can use.
+#[test]
+fn a_liquify_draft_scrolled_out_of_view_keeps_its_plain_number() {
+    enum Input {
+        Text(&'static str),
+        Key(Key),
+        Undo,
+        SelectAllAndType(&'static str),
+        Paste,
+        Cut,
+        ImeCommit,
+    }
+    let cases = [
+        (None, Some(0.73)),
+        (Some(Input::Key(Key::ArrowLeft)), Some(0.73)),
+        (Some(Input::Key(Key::F13)), Some(0.73)),
+        (Some(Input::Undo), None),
+        (Some(Input::Text("+1")), None),
+        (Some(Input::Text("x")), None),
+        (Some(Input::Text("0")), None),
+        (Some(Input::Key(Key::Backspace)), None),
+        (Some(Input::SelectAllAndType("1+1")), None),
+        (Some(Input::Paste), None),
+        (Some(Input::Cut), None),
+        (Some(Input::ImeCommit), None),
+    ];
+    for (more, expected) in cases {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        let before = app.session.tool_options_of("scallop")["intensity"].as_f64();
+        let clipped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let clip = std::rc::Rc::clone(&clipped);
+        let mut panel = Panel::showing(app, move |app, ui| {
+            if clip.get() {
+                ui.set_clip_rect(egui::Rect::NOTHING);
+            }
+            show(app, ui);
+        });
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        clipped.set(true);
+        panel.frame();
+        let expression = matches!(more, Some(Input::Paste | Input::ImeCommit));
+        let what = match more {
+            None => "nothing".to_owned(),
+            Some(Input::Text(text)) => {
+                panel.type_text(text);
+                format!("{text:?} typed")
+            }
+            Some(Input::Key(key)) => {
+                panel.key(key, Modifiers::NONE);
+                format!("{key:?} pressed")
+            }
+            Some(Input::Undo) => {
+                panel.key(Key::Z, Modifiers::COMMAND);
+                "undo".to_owned()
+            }
+            Some(Input::SelectAllAndType(text)) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.type_text(text);
+                format!("{text:?} typed over the text")
+            }
+            Some(Input::Paste) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Paste("40+2".into())]);
+                "paste".to_owned()
+            }
+            Some(Input::Cut) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Cut]);
+                "cut".to_owned()
+            }
+            Some(Input::ImeCommit) => {
+                panel.key(Key::A, Modifiers::COMMAND);
+                panel.frame_with(vec![Event::Ime(egui::ImeEvent::Commit("40+2".into()))]);
+                "IME commit".to_owned()
+            }
+        };
+        panel.frame();
+        commit_tool_draft(&mut panel.app());
+        let wanted = expected.or(before);
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), wanted, "out of view: {what}");
+        if expression {
+            panel.key(Key::Enter, Modifiers::NONE);
+            assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.42), "committed after {what}");
+        }
+    }
+}
+
+#[test]
+fn canvas_press_uses_explicit_intensity_even_when_the_display_is_unchanged() {
+    for (clear, expected) in [(false, 0.3), (true, 0.304)] {
+        let mut app = new_app();
+        app.select_tool("scallop");
+        app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+        let mut panel = Panel::new(app, show);
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("30");
+        if clear {
+            panel.key(Key::A, Modifiers::COMMAND);
+            panel.key(Key::Backspace, Modifiers::NONE);
+        }
+        panel.frame();
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(expected), "cleared: {clear}");
+    }
+}
+
+#[test]
+fn a_pending_liquify_draft_requires_a_visible_tool_options_section() {
+    for change in ["close", "tab", "minimize", "presentation", "art", "guide", "slice", "failed close"] {
+        let mut app = new_app();
+        let id = rect(&mut app, 20.0, 20.0, 40.0, 40.0);
+        let guide = app.run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].clone();
+        let slice = app.run("object.slice.create", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+        app.run("select.none", json!({})).unwrap();
+        app.run("window.panel.activate", json!({"panel": "properties"})).unwrap();
+        app.select_tool("scallop");
+        let mut panel = Panel::new(app, show);
+        panel.focus("Intensity");
+        panel.key(Key::A, Modifiers::COMMAND);
+        panel.type_text("73");
+        drop_unshown_tool_draft(&mut panel.app());
+
+        let (command, params) = match change {
+            "close" => ("window.panel.close", json!({"panel": "properties"})),
+            "tab" => ("window.panel.activate", json!({"panel": "layers"})),
+            "minimize" => ("window.panel.collapse", json!({"panel": "properties", "collapsed": true})),
+            "presentation" => ("view.presentation", json!({})),
+            "art" => ("select.set", json!({"ids": [id]})),
+            "guide" => ("guide.select", json!({"indexes": [guide]})),
+            "slice" => ("object.slice.select", json!({"slices": [slice]})),
+            "failed close" => ("window.panel.close", json!({"panel": "missing"})),
+            _ => panic!("unknown visibility change {change}"),
+        };
+        assert_eq!(panel.app().run(command, params).is_ok(), change != "failed close", "{change}");
+        // The canvas handles the press before another Properties pass can clear the draft.
+        commit_tool_draft(&mut panel.app());
+        let expected = if change == "failed close" { 0.73 } else { 0.5 };
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(expected), "{change}");
+    }
+}
+
+#[test]
+fn liquify_intensity_entered_is_compared_with_the_stored_fraction() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    // 30.4% shows as 30%; entering 30 still sets 30%.
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.304})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.type_into("Intensity", "30");
+    let intensity = panel.app().session.tool_options_of("scallop")["intensity"].as_f64().unwrap();
+    assert!((intensity - 0.3).abs() < 1e-9, "{intensity}");
+}
+
+#[test]
+fn liquify_intensity_entered_rounds_to_a_whole_percentage() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    for (typed, stored) in [("31.4", 0.31), ("31.6", 0.32)] {
+        panel.type_into("Intensity", &crate::tests::regional_text(typed));
+        let intensity = panel.app().session.tool_options_of("scallop")["intensity"].as_f64().unwrap();
+        assert!((intensity - stored).abs() < 1e-9, "{typed}: {intensity}");
+    }
+}
+
+#[test]
+fn liquify_intensity_alt_wheel_steps_by_one_whole_percentage_point() {
+    use craft::ui::contract::Role;
+
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "intensity", "value": 0.5})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click_role("Intensity", Role::SPIN_BUTTON);
+    assert!(panel.focused_role("Intensity", Role::SPIN_BUTTON));
+    let at = panel.rect_role("Intensity", Role::SPIN_BUTTON).center();
+    let mut notch = craft::ui::testing::pointer::wheel_lines(1.0);
+    if let Event::MouseWheel { modifiers, .. } = &mut notch {
+        *modifiers = Modifiers::ALT;
+    }
+    panel.frame_with(vec![Event::PointerMoved(at), notch]);
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.5), "nothing is set until the wheel ends");
+    panel.end_wheel();
+    assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(0.51));
+}
+
+#[test]
+fn liquify_intensity_set_by_a_screen_reader_is_a_whole_percentage() {
+    use craft::ui::contract::Role;
+    use craft::ui::testing::focus::AccessActionKind;
+
+    let mut app = new_app();
+    app.select_tool("scallop");
+    let mut panel = Panel::new(app, show);
+    for (asked, stored) in [(33.4, 0.33), (33.6, 0.34)] {
+        panel.access_role("Intensity", Role::SPIN_BUTTON, AccessActionKind::SetValue(asked));
+        assert_eq!(panel.app().session.tool_options_of("scallop")["intensity"].as_f64(), Some(stored), "the stored value is the one shown");
+    }
+}
+
+#[test]
+fn eyedropper_tool_options_expose_the_sample_size_and_independent_attribute_trees() {
+    let mut app = new_app();
+    app.select_tool("eyedropper");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Raster Sample Size") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("Transparency, Focal Fill, Eyedropper Picks Up"));
+    panel.click("Raster Sample Size");
+    panel.click("3 x 3 Average");
+    assert_eq!(panel.app().session.prefs.eyedropper.sample_size, 3);
+    let before = panel.app().session.prefs.eyedropper;
+    panel.click("Appearance Options, Eyedropper Picks Up");
+    panel.frame();
+    assert!(panel.shows("Transparency, Focal Fill, Eyedropper Picks Up"));
+    assert!(!panel.shows("Transparency, Focal Fill, Eyedropper Applies"));
+    assert_eq!(panel.app().session.prefs.eyedropper, before);
+    panel.click("Color, Focal Fill, Eyedropper Picks Up");
+    let current = panel.app().session.prefs.eyedropper;
+    assert_ne!(current.pick_up.appearance.fill.color, before.pick_up.appearance.fill.color);
+    assert_eq!(current.apply, before.apply);
+
+    panel.app().run("eyedropper.setOptions", json!({"sampleSize": 5})).unwrap();
+    panel.frame();
+    assert_eq!(panel.value("Raster Sample Size").as_deref(), Some("5 x 5 Average"));
+    panel.app().select_tool("pen");
+    panel.frame();
+    assert!(!panel.shows("Raster Sample Size") && !panel.shows("Tool Options…"));
+}
+
+#[test]
+fn twirl_tool_options_show_its_twirl_rate_and_no_complexity() {
+    let mut app = new_app();
+    app.select_tool("twirl");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Twirl Rate") && !panel.shows("Complexity"));
+    panel.type_into("Twirl Rate", "-90");
+    assert_eq!(panel.app().session.tool_options_of("twirl")["rate"].as_f64(), Some(-90.0));
+}
+
+#[test]
+fn symbolism_tool_options_follow_the_active_tool_and_share_brush_values() {
+    let mut app = new_app();
+    app.select_tool("symbolSprayer");
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("Diameter") && panel.shows("Symbol Set Density") && panel.shows("Symbol Sprayer Options"));
+    assert!(!panel.enabled("Intensity"));
+    assert!(panel.shows("Tool Options…") && !panel.shows("Symbol Sizer Options"));
+    panel.type_into("Diameter", "120");
+    assert_eq!(panel.app().session.tool_options_of("symbolSprayer")["diameter"].as_f64(), Some(120.0));
+
+    panel.app().select_tool("symbolSizer");
+    panel.frame();
+    assert!(panel.shows("Symbol Sizer Options") && !panel.shows("Symbol Sprayer Options"));
+    assert!(panel.enabled("Intensity"));
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["diameter"].as_f64(), Some(120.0));
+    let proportional = panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool().unwrap();
+    panel.click("Proportional Resizing");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["proportional"].as_bool(), Some(!proportional));
+
+    let before = panel.app().session.tool_options_of("symbolSizer")["intensity"].clone();
+    panel.focus("Intensity");
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("7");
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"], before);
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(panel.app().session.tool_options_of("symbolSizer")["intensity"].as_f64(), Some(7.0));
+}
+
+#[test]
+fn circle_and_trim_tool_options_show_and_edit_existing_settings() {
+    let mut app = new_app();
+    app.select_tool(vectorcraft_tools::circle::ID);
+    let mut panel = Panel::new(app, show);
+    assert!(panel.shows("From Center") && panel.shows("Round Sizes") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("Size:"));
+    panel.click("From Center");
+    panel.frame();
+    assert_eq!(panel.app().session.tool_options()["fromCenter"], json!(true));
+    assert!(panel.shows("Size:"));
+    panel.click("Size:");
+    panel.frame();
+    panel.click("Diameter");
+    assert_eq!(panel.app().session.tool_options()["centerSize"], json!("diameter"));
+    panel.click("Round Sizes");
+    assert_eq!(panel.app().session.tool_options()["roundSizes"], json!(true));
+
+    panel.app().select_tool(vectorcraft_tools::addons::trim::ID);
+    panel.frame();
+    assert!(panel.shows("Join") && panel.shows("Tool Options…"));
+    assert!(!panel.shows("From Center") && !panel.shows("Round Sizes"));
+    let join = panel.app().session.tool_options()["join"].as_bool().unwrap();
+    panel.click("Join");
+    assert_eq!(panel.app().session.tool_options()["join"], json!(!join));
+}
+
+#[test]
+fn tool_options_section_follows_the_active_tool_and_the_selection() {
+    let mut app = new_app();
+    app.select_tool("paintbrush");
+    let mut panel = Panel::new(app, show);
+    // A tool whose options are a dialog: the button alone.
+    assert!(panel.shows("Tool Options…") && !panel.shows("Intensity"));
+    panel.app().select_tool("pen");
+    panel.frame();
+    assert!(!panel.shows("Tool Options…"), "the Pen tool has no Tool Options");
+    panel.app().select_tool("scallop");
+    panel.frame();
+    assert!(panel.shows("Complexity"));
+    let id = rect(&mut panel.app(), 20.0, 20.0, 40.0, 40.0);
+    panel.app().run("select.set", json!({"ids": [id]})).unwrap();
+    panel.frame();
+    assert!(!panel.shows("Tool Options…") && !panel.shows("Complexity"), "a selection shows its own sections");
+    panel.app().run("select.set", json!({"ids": []})).unwrap();
+    let guide = panel.app().run("guide.add", json!({"vertical": true, "pos": 30})).unwrap()["index"].clone();
+    panel.app().run("guide.select", json!({"indexes": [guide]})).unwrap();
+    panel.frame();
+    assert!(panel.shows("Guides") && !panel.shows("Tool Options…"), "a selected ruler guide shows its own sections");
+}
+
+#[test]
+fn a_selected_slice_hides_tool_options_but_keeps_document_sections() {
+    let mut app = new_app();
+    let id = app.run("object.slice.create", json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    app.run("object.slice.select", json!({"slices": [id]})).unwrap();
+    app.select_tool("scallop");
+    assert_eq!(app.session.tool_id(), "scallop");
+    let selection = &app.session.active().unwrap().selection;
+    assert!(!selection.slices.is_empty() && selection.objects.is_empty());
+
+    let panel = Panel::new(app, show);
+    assert!(!panel.shows("Tool Options…"));
+    assert!(panel.shows("Document"));
+}
+
+#[test]
+fn tool_options_button_opens_the_active_tools_dialog() {
+    let mut app = new_app();
+    app.select_tool("scallop");
+    app.run("tool.setOption", json!({"key": "complexity", "value": 9})).unwrap();
+    let mut panel = Panel::new(app, show);
+    panel.click("Tool Options…");
+    panel.frame();
+    let open = panel.app().dialogs().and_then(|d| d.with(|h| h.open_dialogs().pop())).expect("the button opens a dialog");
+    assert_eq!(open.key.as_deref(), Some(crate::dialogs::liquify::KIND));
+    assert_eq!(open.fields.unwrap()["complexity"].as_f64(), Some(9.0), "the dialog opens with Scallop's complexity");
 }

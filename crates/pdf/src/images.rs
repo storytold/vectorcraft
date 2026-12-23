@@ -38,6 +38,7 @@ use krilla::image::{BitsPerComponent, CustomImage, Image, ImageColorspace};
 use vectorcraft_color::cms::{IccProfile, Intent};
 use vectorcraft_doc::ImageBlob;
 use vectorcraft_doc::cmyk::{Inks, jpeg_components};
+pub(crate) use vectorcraft_doc::cmyk::{MAX_ICC, valid_icc};
 use vectorcraft_doc::resample::{Resample, premultiply, resized, unpremultiply};
 
 use crate::output::{CmykPixels, Pixels};
@@ -195,10 +196,9 @@ pub(crate) fn decoded_image_or_refusal(
     let header = recode_header(bytes).ok_or(None)?;
     let refused = Some(header.dims);
     let budget = ImageBudget::new();
-    let decoded_bytes = raster_bytes(header.dims, u64::from(header.color.bytes_per_pixel())).ok_or(refused)?;
-    let codec_bytes = header.codec_bytes(bytes).ok_or(refused)?;
-    let _raster = budget.reserve(decoded_bytes).ok_or(refused)?;
-    let _codec = budget.reserve(codec_bytes).ok_or(refused)?;
+    let (raster, codec) = header.reserve_decode(bytes, &budget).ok_or(refused)?;
+    let decoded_bytes = raster.bytes;
+    let codec_bytes = codec.bytes;
     let input = Raster {
         dims: header.dims,
         bpp: u64::from(header.color.bytes_per_pixel()),
@@ -220,7 +220,7 @@ pub(crate) fn decoded_image_or_refusal(
     let _profile = budget.reserve(icc.as_ref().map_or(0, |p| p.capacity() as u64 + p.len() as u64 * 2)).ok_or(refused)?;
     let output = native_peak(input, deep).ok_or(refused)?.saturating_sub(decoded_bytes + codec_bytes);
     let _output = budget.reserve(output).ok_or(refused)?;
-    let codec_alloc = budget.remaining.get() + _output.bytes + _codec.bytes;
+    let codec_alloc = budget.remaining.get() + _output.bytes + codec.bytes;
     let img = reread_recode(bytes, decoded_bytes, codec_bytes, codec_alloc)
         .map_err(|e| matches!(e, image::ImageError::Limits(_)).then_some(header.dims))?;
     from_decoded(img, icc, interpolate, sixteen_bit).ok_or(None)
@@ -403,9 +403,6 @@ fn fitted(img: DynamicImage, (w, h): (u32, u32), gray: bool) -> DynamicImage {
     }
 }
 
-/// The most bytes an ICC profile carried by an image is written or read with (16 MiB).
-pub(crate) const MAX_ICC: usize = 16 << 20;
-
 /// The CMYK ICC profile image `blob` carries ([`ImageBlob::cmyk_icc_profile`]), when it is one a
 /// CMYK image can be tagged with ([`valid_icc`]). `None` for other images and other profiles.
 pub(crate) fn cmyk_icc(blob: &ImageBlob) -> Option<Vec<u8>> {
@@ -415,33 +412,6 @@ pub(crate) fn cmyk_icc(blob: &ImageBlob) -> Option<Vec<u8>> {
 /// Whether the image declares an ICC profile, even if its bytes cannot tag the CMYK samples.
 pub(crate) fn declares_icc(blob: &ImageBlob) -> bool {
     if blob.bytes.starts_with(&[0xff, 0xd8]) { jpeg_has_icc(&blob.bytes) } else { vectorcraft_doc::cmyk::tiff_has_icc_tag(&blob.bytes) }
-}
-
-/// Is `icc` a profile an image of colour space `space` (`GRAY`, `RGB ` or `CMYK`) can be tagged
-/// with: at most [`MAX_ICC`] bytes, the size its header declares, the `acsp` signature, an input,
-/// display, output or colour space profile of `space` colours, and a tag table whose tags lie
-/// within it?
-pub(crate) fn valid_icc(icc: &[u8], space: [u8; 4]) -> bool {
-    let be = |at: usize| icc.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-    let fits = |at: u32, len: u32| u64::from(at) + u64::from(len) <= icc.len() as u64;
-    if icc.len() > MAX_ICC || be(0).and_then(|n| usize::try_from(n).ok()) != Some(icc.len()) {
-        return false;
-    }
-    let class = icc.get(12..16);
-    if icc.get(36..40) != Some(b"acsp".as_slice())
-        || icc.get(16..20) != Some(space.as_slice())
-        || ![b"scnr", b"mntr", b"prtr", b"spac"].iter().any(|c| class == Some(c.as_slice()))
-    {
-        return false;
-    }
-    let Some(count) = be(128) else { return false };
-    if !fits(132, count.saturating_mul(12)) {
-        return false;
-    }
-    (0..count as usize).all(|i| {
-        let at = 132 + i * 12;
-        matches!((be(at + 4), be(at + 8)), (Some(offset), Some(len)) if fits(offset, len))
-    })
 }
 
 /// [`from_rgba`] of pixels converted by `pixels` (when given).
@@ -785,6 +755,48 @@ pub(crate) fn is_grey(bytes: &[u8]) -> bool {
     recode_header(bytes).is_some_and(|h| !h.color.has_color())
 }
 
+/// Does the image in `bytes` hold samples without alpha, as every JPEG does? Reads only its header;
+/// `false` for one that can't be read.
+pub(crate) fn is_alpha_free(bytes: &[u8]) -> bool {
+    recode_header(bytes).is_some_and(|h| !h.color.has_alpha())
+}
+
+/// Does image `blob` hold see-through pixels, at the depth [`from_decoded`] writes its alpha in?
+/// For recognized headers with alpha, decode within the PDF image budget and release the raster.
+pub(crate) fn is_see_through(blob: &ImageBlob, sixteen_bit: bool) -> bool {
+    if let Some(header) = recode_header(&blob.bytes) {
+        let color = header.color;
+        if !color.has_alpha() {
+            return false;
+        }
+        let budget = ImageBudget::new();
+        let Some((raster, codec)) = header.reserve_decode(&blob.bytes, &budget) else { return false };
+        let codec_alloc = budget.remaining.get() + codec.bytes;
+        let Ok(img) = reread_recode(&blob.bytes, raster.bytes, codec.bytes, codec_alloc) else { return false };
+        drop(codec);
+        return match img {
+            DynamicImage::ImageLumaA8(pixels) => pixels.pixels().any(|p| p.0[1] < u8::MAX),
+            DynamicImage::ImageRgba8(pixels) => pixels.pixels().any(|p| p.0[3] < u8::MAX),
+            DynamicImage::ImageLumaA16(pixels) if sixteen_bit => pixels.pixels().any(|p| p.0[1] < u16::MAX),
+            DynamicImage::ImageRgba16(pixels) if sixteen_bit => pixels.pixels().any(|p| p.0[3] < u16::MAX),
+            other if !other.color().has_alpha() => false,
+            other => {
+                let color = other.color().has_color();
+                let bpp = (if color { 4 } else { 2 }) * (if sixteen_bit { 2 } else { 1 });
+                let Some(copy) = raster_bytes((other.width(), other.height()), bpp) else { return false };
+                let Some(_copy) = budget.reserve(copy) else { return false };
+                match (sixteen_bit, color) {
+                    (true, true) => other.into_rgba16().pixels().any(|p| p.0[3] < u16::MAX),
+                    (true, false) => other.into_luma_alpha16().pixels().any(|p| p.0[1] < u16::MAX),
+                    (false, true) => other.into_rgba8().pixels().any(|p| p.0[3] < u8::MAX),
+                    (false, false) => other.into_luma_alpha8().pixels().any(|p| p.0[1] < u8::MAX),
+                }
+            }
+        };
+    }
+    blob.has_transparency()
+}
+
 /// The size and decoded sample layout used to plan recoding before any pixels are read.
 #[derive(Clone, Copy)]
 struct Raster {
@@ -929,6 +941,13 @@ struct RecodeHeader {
 }
 
 impl RecodeHeader {
+    /// Reserve the decoded raster and the decoder's own storage before reading the pixels.
+    fn reserve_decode<'a>(&self, bytes: &[u8], budget: &'a ImageBudget) -> Option<(Reservation<'a>, Reservation<'a>)> {
+        let decoded_bytes = raster_bytes(self.dims, u64::from(self.color.bytes_per_pixel()))?;
+        let codec_bytes = self.codec_bytes(bytes)?;
+        Some((budget.reserve(decoded_bytes)?, budget.reserve(codec_bytes)?))
+    }
+
     /// Decoder storage in addition to the destination raster. PNG filtering retains rows and
     /// a growing inflate window; allow old and new capacities plus fixed inflate scratch. A PNG
     /// decoder also buffers and copies its text, EXIF and compressed profile chunks, and a GIF
@@ -1569,17 +1588,11 @@ pub(crate) fn recode(
     Recoded { image, warning: rule.instead, note, unconverted, ..keep }
 }
 
-/// Whether coverage `cover` (one byte a pixel) only covers or doesn't, as a 1-bit image mask's
-/// does: what the Monochrome settings resample, and kept so.
-pub(crate) fn bilevel_coverage(cover: &[u8]) -> bool {
-    cover.iter().all(|v| *v == 0 || *v == 255)
-}
-
 /// A colorized image's coverage (one sample a pixel, `w` × `h`, see
 /// [`ImageBlob::coverage`]) placed `size` points wide and high, resampled as the Compression
 /// settings `c` ask for monochrome images (when every sample is 0 or 255) or grayscale ones.
 pub(crate) fn coverage_sized(w: u32, h: u32, cover: Vec<u8>, size: (f64, f64), c: &CompressionSettings) -> Option<(u32, u32, Vec<u8>)> {
-    let mono = bilevel_coverage(&cover);
+    let mono = vectorcraft_doc::bilevel_coverage(cover.iter().copied());
     let rule = rule(c, if mono { Kind::Mono } else { Kind::Gray });
     let to = sized(&rule, (w, h), size);
     if to == (w, h) {
@@ -1613,7 +1626,7 @@ pub(crate) fn darkness_sized(
     let Some(alpha) = alpha else {
         return coverage_sized(w, h, dark, size, c).map(|(w, h, dark)| (w, h, dark, None));
     };
-    let mono = bilevel_coverage(&dark);
+    let mono = vectorcraft_doc::bilevel_coverage(dark.iter().copied());
     let rule = rule(c, if mono { Kind::Mono } else { Kind::Gray });
     let to = sized(&rule, (w, h), size);
     if to == (w, h) {

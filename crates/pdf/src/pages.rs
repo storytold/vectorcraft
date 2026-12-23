@@ -257,6 +257,14 @@ pub fn open_pdf(bytes: &[u8], password: Option<&str>) -> Result<Opened, PdfError
 }
 
 impl Opened {
+    /// Tag `doc` with the CMYK profile the file's `ICCBased` CMYK spaces hold, when its pages paint
+    /// in them and they all hold the same one, as an import of its pages does ([`crate::import_profile`]); for a document read
+    /// another way (an editor's own copy of the art) that has no CMYK profile of its own.
+    pub fn adopt_cmyk_profile(&self, doc: &mut vectorcraft_doc::Document, warnings: &mut Vec<String>) {
+        let painted = || vectorcraft_doc::depth::with_deep_stack(|| crate::import_profile::paints_in_icc_cmyk(&self.pdf));
+        crate::import_profile::adopt_cmyk(&self.pdf, painted, doc, warnings);
+    }
+
     /// The pages and their boxes, as [`info`] lists them.
     pub fn info(&self) -> PdfInfo {
         info_in(&self.pdf)
@@ -297,6 +305,11 @@ impl Opened {
         has_private_data_keys(&self.pdf)
     }
 
+    /// Does the first page carry the `.ai` form of the editing data (`AIPrivateData` keys)?
+    pub fn has_ai_private_data(&self) -> bool {
+        self.pdf.pages().first().is_some_and(has_private_data)
+    }
+
     /// The File Info, as [`crate::file_info`] reads it.
     pub fn file_info(&self) -> crate::FileInfo {
         crate::file_info::file_info_in(&self.pdf)
@@ -307,6 +320,13 @@ impl Opened {
     pub fn page_widths(&self) -> crate::PageWidths {
         let pages = self.pdf.pages();
         crate::page_widths::page_widths(pages.iter().map(|p| p.resources()))
+    }
+
+    /// Does any page state where its art is, by an art, trim or bleed box? The notice that an `.ai`
+    /// saved without its PDF part shows in place of its art states none, and its fonts aren't the
+    /// art's.
+    pub fn states_art(&self) -> bool {
+        self.pdf.pages().iter().any(|p| states_art(p))
     }
 
     /// How many pages the PDF has, as [`info`] lists them.
