@@ -589,7 +589,7 @@ depth = Σ weight × score / Σ weight. "Done" follows the counting rule in
 | Image Trace, graphs, image tools | 3 | 83.5% | [Main gaps](#parity-area-image-trace-graphs-image-tools) | 6–13 | [Estimated](#parity-area-image-trace-graphs-image-tools-basis) |
 | Live vector effects | 5 | 93% | [Main gaps](#parity-area-live-vector-effects) | 2–5 | [Measured count, estimated depth](#parity-area-live-vector-effects-basis) |
 | 3D and Materials (and Turntable) | 4 | 67.5% | [Main gaps](#parity-area-3d-and-materials-and-turntable) | 20–37 | [Estimated](#parity-area-3d-and-materials-and-turntable-basis) |
-| Raster effects (Effect Gallery) | 4 | 67% | [Main gaps](#parity-area-raster-effects-effect-gallery) | 4–10 | [Estimated](#parity-area-raster-effects-effect-gallery-basis) |
+| Raster effects (Effect Gallery) | 4 | 40% | [Main gaps](#parity-area-raster-effects-effect-gallery) | 25–30 | [Estimated](#parity-area-raster-effects-effect-gallery-basis) |
 | Layers, artboards, document setup | 5 | 89.5% | [Main gaps](#parity-area-layers-artboards-document-setup) | 3–6 | [Estimated](#parity-area-layers-artboards-document-setup-basis) |
 | View & navigation | 3 | 87% | [Main gaps](#parity-area-view-navigation) | 5–9 | [Estimated](#parity-area-view-navigation-basis) |
 | File formats | 6 | 87% | [Main gaps](#parity-area-file-formats) | 10–19 | [Estimated](#parity-area-file-formats-basis) |
@@ -1055,7 +1055,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 **Main gaps**
 
-- the filters are original approximations, and their look has not been compared with the documented effects;
+- the look of 40 of the 57 filters is being reworked;
 
 - the Texture controls have number fields where the documentation describes Scaling and Relief sliders
 
@@ -1069,7 +1069,7 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
 
 - texture redraw distances optimized (#1257), pixels verified;
 
-- the score stays under 100% because the filters are original approximations;
+- the score is 40% while the look of 40 of the 57 filters is being reworked;
 
 - depth estimated
 

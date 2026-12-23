@@ -89,7 +89,7 @@ The dimension hours overlap (feature rows hold some UI, format and AI work), so 
 | Strokes, brushes, width profiles | 95.5% | 4–9 |
 | Appearance, transparency, graphic styles, masks | 99% | 1.5–3.5 |
 | Live vector effects | 93% | 2–5 |
-| Raster effects (Effect Gallery) — [effects-parity.md](docs/effects-parity.md) | 67% | 4–10 |
+| Raster effects (Effect Gallery) — [effects-parity.md](docs/effects-parity.md) | 40% | 25–30 |
 | 3D and Materials | 67.5% | 20–37 |
 | Type core — [type-parity.md](docs/type-parity.md) | 91% | 9–15 |
 | Type advanced (CJK, spelling, Touch Type) | 76.5% | 11–20 |
