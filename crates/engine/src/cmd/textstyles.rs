@@ -95,7 +95,7 @@ const FONT: [&str; 2] = ["font_family", "font_style"];
 
 /// The keys of the attributes that go with one font, each with its value for none: the version, the
 /// PostScript name and the Variable Font settings.
-fn font_selectors() -> [(&'static str, Value); 3] {
+pub(crate) fn font_selectors() -> [(&'static str, Value); 3] {
     [("font_version", Value::Null), (FONT_POSTSCRIPT, Value::Null), ("fontAxes", json!({}))]
 }
 

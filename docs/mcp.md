@@ -5845,7 +5845,7 @@ through `$`:
   `removeAll()` (`charStyle.delete` or `paraStyle.delete` of every style but the Normal style). A `CharacterStyle`
   (https://ai-scripting.docsforadobe.dev/jsobjref/CharacterStyle/) has `name` (`charStyle.rename`), `parent`,
   `characterAttributes`, `applyTo(text, clearingOverrides?)` (`charStyle.apply`) and `remove()` (`charStyle.delete`);
-  a `ParagraphStyle` (https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyle/) has the same members with
+  a `ParagraphStyle` (https://ai-scripting.docsforadobe.dev/jsobjref/ParagraphStyle/) has the same members,
   `paragraphAttributes` and the `paraStyle` commands. A style's attributes are those of a text range's
   `characterAttributes` and `paragraphAttributes`, with the same ranges, and setting one runs `charStyle.setAttrs` or
   `paraStyle.setAttrs`. `TextRange.characterStyles` and `TextRange.paragraphStyles`
@@ -5864,8 +5864,13 @@ through `$`:
   styles. The Normal styles cannot be renamed or removed. A style object keeps naming its style after a rename made
   through `name`; after the style is removed, renamed another way or its document closed or reverted, it throws
   `Stale style`.
-  One run names at most 4,096 styles. `ParagraphStyle.characterAttributes` throws an error that says it is not
-  available yet.
+  One run names at most 4,096 styles. A paragraph style's `characterAttributes` have the members a character style's
+  have, and setting one runs `paraStyle.setAttrs` with `charAttrs`: the characters of the style's paragraphs take the
+  value where neither their own character style nor a change made to the text sets it. Setting `autoLeading` to false
+  keeps the leading auto leading gives the style's type, by the style's own auto leading percentage. On a style of
+  either kind that sets a font family and no font style, `textFont` gives the font style its type has from the styles
+  under it, and setting `textFont` to another font drops the font version, PostScript name and Variable Font settings
+  the style had for its old font.
 - Threaded type (https://ai-scripting.docsforadobe.dev/jsobjref/TextFrameItem/,
   https://ai-scripting.docsforadobe.dev/jsobjref/Story/, https://ai-scripting.docsforadobe.dev/jsobjref/Stories/): a
   `TextFrame` has `nextFrame` and `previousFrame`, the frames after and before it in its story (`null` at either end),
