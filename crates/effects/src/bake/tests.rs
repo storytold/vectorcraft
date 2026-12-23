@@ -1801,11 +1801,12 @@ fn an_instance_in_a_clipping_path_adds_nothing_to_the_exported_region() {
 }
 
 /// A placed document whose read file is a 40 by 20 pt artboard showing only a 10 by 5 pt box, with
-/// its frame's top left corner at (`x`, 0).
-fn placed_with_small_art(id: u64, x: f64) -> Node {
+/// its frame's top left corner at (`x`, 0). The read file is cached under `key`, which each test
+/// chooses for itself.
+fn placed_with_small_art(key: &str, id: u64, x: f64) -> Node {
     let p = vectorcraft_doc::PlacedDocument {
         link: vectorcraft_doc::LinkInfo::new("/art/small.vectorcraft"),
-        key: "clip-frame-small-art".into(),
+        key: key.into(),
         bounding: false,
         page_box: Default::default(),
         width: 40.0,
@@ -1835,11 +1836,11 @@ fn a_placed_document_in_a_clipping_path_exports_the_region_of_its_frame() {
         ("blend in a group with an effect", Rect::new(100.0, 0.0, 290.0, 20.0)),
         ("Pathfinder", Rect::new(0.0, 0.0, 90.0, 20.0)),
     ] {
-        let mut member = placed_with_small_art(701, 50.0);
+        let mut member = placed_with_small_art("clip-frame-export", 701, 50.0);
         if case == "own effect" {
             member.appearance.effects.push(transform());
         } else if case.starts_with("blend") {
-            let children = vec![Arc::new(member), Arc::new(placed_with_small_art(702, 150.0))];
+            let children = vec![Arc::new(member), Arc::new(placed_with_small_art("clip-frame-export", 702, 150.0))];
             member = Node::new(NodeId(706), NodeKind::Blend { children, spec: Default::default() });
         }
         let square = Node::path(NodeId(700), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
@@ -1873,9 +1874,9 @@ fn a_placed_document_in_a_clipping_path_exports_the_region_of_its_frame() {
 fn a_compound_shape_that_clips_subtracts_the_frames_of_placed_documents() {
     let region_box = |clip: &Node| crate::clip_outline(clip).unwrap().0.bounding_box();
     for blend in [false, true] {
-        let mut member = placed_with_small_art(701, 50.0);
+        let mut member = placed_with_small_art("clip-frame-subtract", 701, 50.0);
         if blend {
-            let children = vec![Arc::new(member), Arc::new(placed_with_small_art(702, 150.0))];
+            let children = vec![Arc::new(member), Arc::new(placed_with_small_art("clip-frame-subtract", 702, 150.0))];
             member = Node::new(NodeId(706), NodeKind::Blend { children, spec: Default::default() });
         }
         member.extras_mut().shape_mode = vectorcraft_doc::ShapeMode::Subtract;
@@ -1903,7 +1904,8 @@ fn painted_area_type_beside_a_clipping_placed_document_clips_by_its_glyphs() {
     let mut area = TextObject::point(Point::new(0.0, 40.0), "II", style);
     area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 30.0, 300.0, 200.0)) };
     area.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
-    let content = vec![Arc::new(placed_with_small_art(701, 0.0)), Arc::new(Node::new(NodeId(702), NodeKind::Text(Box::new(area))))];
+    let placed = placed_with_small_art("clip-frame-beside-type", 701, 0.0);
+    let content = vec![Arc::new(placed), Arc::new(Node::new(NodeId(702), NodeKind::Text(Box::new(area))))];
     let mut envelope = Node::new(
         NodeId(703),
         NodeKind::Envelope {
@@ -1945,7 +1947,7 @@ fn the_effects_of_a_placed_document_in_a_clipping_repeat_reach_its_frame() {
     };
     for own in [false, true] {
         let frame = Node::path(NodeId(701), shapes::rectangle(Rect::new(50.0, 0.0, 90.0, 20.0)), Appearance::default());
-        let (got, want) = (region(placed_with_small_art(701, 50.0), own), region(frame, own));
+        let (got, want) = (region(placed_with_small_art("clip-frame-repeat", 701, 50.0), own), region(frame, own));
         assert!(near_rect(got, want), "own effect {own}: {got:?}, a path of the frame gives {want:?}");
     }
 }
@@ -2124,7 +2126,7 @@ fn distorted_repeaters_of_clipping_placed_documents_share_the_allowance() {
     let repeater = |id: u64| {
         let mut n = distorted_repeater(id);
         let NodeKind::Repeat(spec) = &mut n.kind else { panic!("a Repeater") };
-        spec.source[0] = Arc::new(placed_with_small_art(id + 1, 0.0));
+        spec.source[0] = Arc::new(placed_with_small_art("clip-frame-allowance", id + 1, 0.0));
         n
     };
     let d = doc_with(clipping_to(Node::group(NodeId(703), vec![Arc::new(repeater(900)), Arc::new(repeater(910))])));
