@@ -1784,6 +1784,14 @@ impl Families {
     /// and slant `italic` when the name has no style; whether the family is available.
     pub fn resolve(&self, name: &str, weight: Option<u32>, italic: bool) -> (String, String, bool) {
         let name = crate::import_scan::without_subset_tag(name);
+        // LibHaru can repeat the style (DejaVuSans-Bold,Bold). Look up the face without
+        // the repetition, but keep the comma style if the face itself names a family.
+        let (name, family_style) = match name.rsplit_once(',') {
+            Some((face, style)) if face.rsplit_once('-').is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(style)) && is_style(style) => {
+                (face, style)
+            }
+            _ => (name, ""),
+        };
         // An installed face of that exact PostScript name: its own family and style.
         if let Some((family, style)) = vectorcraft_text::FontDb::global().by_postscript_name(name) {
             return (family, style, true);
@@ -1794,7 +1802,7 @@ impl Families {
         // enough for any family, and each costs a pass over the name.
         let cuts = std::iter::once(name.len()).chain(name.rmatch_indices(['-', ',']).map(|(i, _)| i).take(16));
         for cut in cuts {
-            let (fam, style) = (name.get(..cut).unwrap_or(name), name.get(cut + 1..).unwrap_or(""));
+            let (fam, style) = (name.get(..cut).unwrap_or(name), name.get(cut + 1..).unwrap_or(family_style));
             if let Some(f) = [fam, strip_ps(fam)].iter().find_map(|f| self.0.get(&norm(f)).cloned()) {
                 return (f, style_of(style, weight, italic), true);
             }
@@ -1802,10 +1810,9 @@ impl Families {
         // Not available: split at a comma, or before the first part that is a style
         // (`Helvetica-BoldOblique`, `Noto-Sans-Bold`, `AGaramondPro-Bold-SC700`); otherwise the
         // whole name is the family (`Noto-Sans`, `MS-PGothic`).
-        let style_at = |i: usize| name.get(i + 1..).and_then(|rest| rest.split('-').next()).is_some_and(|part| is_style(strip_ps(part)));
         let (fam, style) = match name.split_once(',') {
             Some(split) => split,
-            None => match name.match_indices('-').map(|(i, _)| i).find(|&i| style_at(i)) {
+            None => match style_split(name) {
                 Some(i) => (name.get(..i).unwrap_or(name), name.get(i + 1..).unwrap_or("")),
                 None => (name, ""),
             },
@@ -1827,6 +1834,15 @@ fn style_of(style: &str, weight: Option<u32>, italic: bool) -> String {
         },
         s => s.to_string(),
     }
+}
+
+/// Where a PostScript font name splits into family and style: the offset of the hyphen before its
+/// first part that names a style ([`is_style`]; a trailing `PSMT`, `MT` or `PS` ignored), as a
+/// family can hold hyphens. `28-Days-Later-Regular` splits at 13, before `Regular`;
+/// `Black-Ops-One` has no such hyphen.
+pub fn style_split(name: &str) -> Option<usize> {
+    let style_at = |i: usize| name.get(i + 1..).and_then(|rest| rest.split('-').next()).is_some_and(|part| is_style(strip_ps(part)));
+    name.match_indices('-').map(|(i, _)| i).find(|&i| style_at(i))
 }
 
 /// Whether `s` is made of style words and their usual abbreviations (`BoldOblique`, `SemiboldIt`,

@@ -1302,6 +1302,23 @@ fn placing_symbols_bakes_their_art_where_each_instance_places_it() {
     assert_eq!(out.symbols[0].art.appearance.effects.len(), 1, "the symbol's art keeps its effect");
 }
 
+/// The art placed for an export of a symbol whose art's root is hidden is visible, as the canvas
+/// draws it, and the symbol keeps its own art as it is.
+#[test]
+fn placing_symbols_shows_art_whose_root_is_hidden() {
+    use craft_geom::Affine;
+    let mut d = doc_with(instance(900, "S", Affine::IDENTITY));
+    let mut art = moved_square(800);
+    art.visible = false;
+    add_symbol(&mut d, "S", art);
+    let out = bake_document_placing_symbols(&d, true, ALL).unwrap();
+    let mut hidden = 0;
+    out.node(NodeId(900)).unwrap().walk(&mut |n| hidden += usize::from(!n.visible));
+    assert!(!is_instance(&out, 900));
+    assert_eq!(hidden, 0, "every object of the placed art shows");
+    assert!(!out.symbols[0].art.visible, "the symbol's art keeps its root hidden");
+}
+
 /// An instance of a symbol whose art holds an instance of another symbol with effects draws that
 /// art with its effects too.
 #[test]
@@ -1997,7 +2014,17 @@ fn a_writer_finds_distorted_repeaters_in_the_tiles_and_masks_that_an_envelope_be
         assert!(!found(&symbols, &grid(masked.clone())), "in an opacity mask of the copies, {what}");
         assert_eq!(found(&symbols, &envelope(masked.clone(), false)), linked && !disabled, "in an opacity mask that bends, {what}");
         let unmasked = WrittenArt { masks: false, ..Default::default() };
-        assert!(!holds_distorted_repeater(&symbols, &envelope(masked, false), unmasked), "in a mask that is left out, {what}");
+        assert!(!holds_distorted_repeater(&symbols, &envelope(masked.clone(), false), unmasked), "in a mask that is left out, {what}");
+        // An envelope around a graph bends the unlinked masks of its copies of designs too.
+        for design in [false, true] {
+            masked.extras_mut().graph_design_art = design;
+            let mut graph = Node::group(NodeId(870), vec![Arc::new(masked.clone())]);
+            assert_eq!(found(&symbols, &envelope(graph.clone(), false)), linked && !disabled, "in a plain group, {what}");
+            graph.extras_mut().graph = Some(Default::default());
+            let bends = (linked || design) && !disabled;
+            assert_eq!(found(&symbols, &envelope(graph.clone(), false)), bends, "in a graph, design: {design}, {what}");
+            assert!(!found(&symbols, &grid(graph)), "in the copies of a graph, design: {design}, {what}");
+        }
     }
 }
 

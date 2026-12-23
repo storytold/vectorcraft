@@ -47,7 +47,7 @@ use crate::caches::{FontsKey, MissingFontsCache};
 use crate::file_asks::{self, Owner};
 
 #[cfg(not(target_arch = "wasm32"))]
-mod download;
+pub(crate) mod download;
 #[cfg(target_arch = "wasm32")]
 #[path = "missing_fonts/no_download.rs"]
 mod download;

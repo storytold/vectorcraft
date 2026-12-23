@@ -25,12 +25,15 @@ use craft_svg::write::SvgWriter;
 
 use crate::css::{self, Props, blend_css, css_string, font_descriptor};
 
+mod images;
 mod nodes;
 mod output;
 mod paint;
 mod text;
 mod variables;
 
+pub(crate) use images::SHARED_IMAGE;
+use images::{ImageLog, ImageTag};
 pub(crate) use nodes::{MASK_FLAGS, Reuse};
 use nodes::{MaskLog, SharedMasks, SymbolDef, SymbolKey};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
@@ -206,10 +209,8 @@ fn write(
         symbol_nodes: 0,
         inline_graphic: false,
         fonts: Vec::new(),
-        shared_images: HashMap::new(),
-        colorized_counts: HashMap::new(),
-        colorized_hrefs: HashMap::new(),
-        shared_colorized: HashMap::new(),
+        images: ImageLog::default(),
+        colorized: HashMap::new(),
         layer_nest: 0,
         non_latin1_names: false,
         foreign_ns: BTreeMap::new(),
@@ -220,9 +221,6 @@ fn write(
     };
     w.assign_name_ids();
     w.assign_bound_ids();
-    for layer in &doc.layers {
-        w.count_colorized_images(layer);
-    }
     // Page Isolated Blending / Page Knockout Group: the page content is one isolated group.
     let page_group = doc.page_isolate || doc.page_knockout;
     if page_group {
@@ -235,6 +233,7 @@ fn write(
         w.depth -= 1;
         w.line("</g>");
     }
+    w.place_images();
 
     // Include Variable Data, once the body has written the bound objects' ids.
     let variables = w.variable_sets();
@@ -372,10 +371,6 @@ fn write(
 /// component bits, since its midtones are tints in that model.
 type ColorizedKey = (String, u32, u32, Option<[u8; 3]>, bool, Option<[u32; 5]>);
 
-// Shared external images must carry the same saved source identity to the observer.
-type SharedImageLink = (String, Option<String>, BTreeMap<String, String>);
-type SharedImageKey = (String, u32, u32, Option<SharedImageLink>);
-
 pub(crate) const GENERATED_CLASSES: &str = "data-vc-generated-classes";
 const CLASS_PREFIX_SLOT: &str = "\0vc-css-class\0";
 
@@ -482,13 +477,11 @@ struct Writer<'a> {
     inline_graphic: bool,
     /// The characters type uses from each face ([`ExportOptions::embed_fonts`]).
     fonts: Vec<FontUse>,
-    /// Image definitions shared by pixel key, dimensions, and the exported link, if any.
-    shared_images: HashMap<SharedImageKey, String>,
-    /// Counts and generated PNG hrefs for gray images, keyed by source, size and baked RGB, each
-    /// href with whether its coverage is black and white ([`vectorcraft_doc::bilevel_coverage`]).
-    colorized_counts: HashMap<ColorizedKey, usize>,
-    colorized_hrefs: HashMap<ColorizedKey, (String, bool)>,
-    shared_colorized: HashMap<ColorizedKey, String>,
+    /// The images written, which the ones drawn more than once share.
+    images: ImageLog,
+    /// The generated PNGs of gray images, keyed by source, size and baked RGB, each with whether
+    /// its coverage is black and white ([`vectorcraft_doc::bilevel_coverage`]).
+    colorized: HashMap<ColorizedKey, (ImageTag, bool)>,
     /// Layers being written inside one another (more than one: a sublayer).
     layer_nest: usize,
     /// An emitted attribute name requires an encoding wider than Latin-1.

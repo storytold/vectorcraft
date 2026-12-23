@@ -1,14 +1,14 @@
 //! Colour management: working spaces, RGB ↔ CMYK ↔ Lab conversions with rendering intents,
 //! gamut checks and soft-proof transforms.
 //!
-//! * **RGB working spaces** are ICC matrix/shaper profiles via [`moxcms`] (sRGB, Wide Gamut RGB
+//! * **RGB working spaces** are ICC matrix/shaper profiles via [`craft_cms`] (sRGB, Wide Gamut RGB
 //!   (1998 primaries), Display P3, ProPhoto RGB) or user `.icc` files. Display output is sRGB;
 //!   the desktop canvas converts it into the display's own profile last, in the app.
 //! * **CMYK spaces:** [`GENERIC_CMYK`] is our own documented parametric press model
 //!   ([`generic`]); [`FOGRA51_CMYK`] and [`FOGRA52_CMYK`] are the same model computed from
 //!   Fogra's published characterization data ([`measured`]); [`DEVICE_CMYK`] is the old
 //!   profile-free formula (kept for exact legacy numbers);
-//!   any CMYK `.icc` the user loads goes through `moxcms` (LUT-based profiles).
+//!   any CMYK `.icc` the user loads goes through `craft-cms` (LUT-based profiles).
 //! * **Installed profiles:** the RGB and CMYK profiles in the operating system's color profile
 //!   folders are listed with the others once the app names the folders ([`installed`]).
 //! * The **active settings** are process-wide: the working settings (Edit → Color Settings), with
@@ -313,14 +313,16 @@ impl ProfileOwnerState {
 
 /// Runtime ownership of the carried profiles a document version or clipboard needs.
 /// Each clone has its own handles, and adopts newly available data before making a snapshot.
+/// Boxed, as every document holds one and few carry a profile: documents opened within each other
+/// each have theirs on the stack.
 #[derive(Default)]
-pub struct ProfileOwners(Mutex<ProfileOwnerState>);
+pub struct ProfileOwners(Box<Mutex<ProfileOwnerState>>);
 
 impl Clone for ProfileOwners {
     fn clone(&self) -> Self {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.refresh();
-        Self(Mutex::new(ProfileOwnerState { names: state.names.clone(), owners: state.owners.clone() }))
+        Self(Box::new(Mutex::new(ProfileOwnerState { names: state.names.clone(), owners: state.owners.clone() })))
     }
 }
 
@@ -342,8 +344,12 @@ impl Extend<DocumentProfile> for ProfileOwners {
     fn extend<T: IntoIterator<Item = DocumentProfile>>(&mut self, profiles: T) {
         let state = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
         for profile in profiles {
-            state.names.push(profile.0.name.clone());
-            state.owners.push(profile);
+            if !state.names.contains(&profile.0.name) {
+                state.names.push(profile.0.name.clone());
+            }
+            if !state.owners.iter().any(|o| o.0.name == profile.0.name) {
+                state.owners.push(profile);
+            }
         }
     }
 }
@@ -676,6 +682,13 @@ pub fn profiles_generation() -> u64 {
     PROFILES_GENERATION.load(Ordering::Relaxed)
 }
 
+/// Whether ICC files `a` and `b` are one CMYK profile: the same bytes, or both the profile of one
+/// built-in press, which versions of the app pack differently. Inks need no conversion between them.
+pub fn same_cmyk_profile(a: &[u8], b: &[u8]) -> bool {
+    let press = |bytes| IccProfile::from_bytes(None, bytes).ok()?.builtin_cmyk();
+    a == b || press(a).is_some_and(|name| press(b) == Some(name))
+}
+
 /// Profile `name` as an ICC file to embed in an export: any RGB or CMYK profile of [`profiles`]
 /// (by its current or legacy name), or [`GRAY`]. Built-in profiles are written in code from the
 /// CMS: the RGB spaces from their primaries, the CMYK spaces as lookup tables sampled from their
@@ -698,7 +711,7 @@ fn builtin_icc_bytes(name: &str) -> Result<Arc<[u8]>, CmsError> {
         return Ok(b.clone());
     }
     let bytes: Arc<[u8]> = if name == GRAY {
-        icc::encode(&icc::gray_profile(name))?
+        icc::encode(&icc::gray_profile(name))
     } else if BUILTIN_CMYK.contains(&name) {
         // The perceptual and saturation tables map the shadows with black-point compensation; the
         // colorimetric table is the inverse of the CMYK → Lab table, without it.
@@ -714,7 +727,7 @@ fn builtin_icc_bytes(name: &str) -> Result<Arc<[u8]>, CmsError> {
         };
         let to_lab = |c| cms.cmyk_to_lab(c);
         let shadows = |l| mapped.lab_to_cmyk(l, Intent::RelativeColorimetric);
-        icc::encode(&icc::cmyk_profile(name, paper, &copyright, to_lab, shadows, |l| cms.lab_to_cmyk(l, Intent::RelativeColorimetric)))?
+        icc::encode(&icc::cmyk_profile(name, paper, &copyright, to_lab, shadows, |l| cms.lab_to_cmyk(l, Intent::RelativeColorimetric))?)
     } else {
         icc::builtin_rgb_bytes(name)?
     }
@@ -779,7 +792,7 @@ impl Cms {
         })
     }
 
-    /// Whether two contexts retain the same source bytes for one color model.
+    /// Whether two contexts retain the same source profile for one color model.
     pub fn same_source_profile(&self, other: &Self, kind: ProfileKind) -> bool {
         let same = |a: &Arc<IccProfile>, b: &Arc<IccProfile>| Arc::ptr_eq(a, b) || a.identity() == b.identity();
         match kind {
@@ -913,7 +926,11 @@ impl Cms {
     /// transform for the rendering intent.
     pub fn tagged_cmyk(&self, profile: &Arc<IccProfile>, values: [f32; 4]) -> Option<Color> {
         let matches_destination = match &self.cmyk {
-            CmykSpace::Icc(own) => Arc::ptr_eq(own, profile) || own.identity() == profile.identity(),
+            CmykSpace::Icc(own) => {
+                Arc::ptr_eq(own, profile)
+                    || own.identity() == profile.identity()
+                    || own.builtin_cmyk().is_some_and(|name| profile.is_builtin_cmyk(name))
+            }
             CmykSpace::Device | CmykSpace::Generic(_) => profile.is_builtin_cmyk(&self.settings.cmyk),
         };
         if matches_destination {
