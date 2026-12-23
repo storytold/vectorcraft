@@ -1,4 +1,6 @@
-use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, is_plain, made_up, rule, uncut, unique_name, without_ids};
+use super::convert::{
+    aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, is_plain, made_up, only_clips, rule, uncut, unique_name, without_ids,
+};
 use super::layers::filter_names;
 use super::prepass::{Label, link};
 use super::{
@@ -150,6 +152,38 @@ impl Importer {
         }
     }
 
+    /// Does SVG isolate group `g` for another reason than its `isolation` property
+    /// (<https://www.w3.org/TR/compositing-1/#isolation>)? A transform doesn't, nor does the clip path
+    /// usvg makes for the viewport of an `<svg>`, `<symbol>` or `<marker>`: its id, `clipPath` and a
+    /// number, isn't the file's. usvg gives such an id to a clip path in units of the object's box
+    /// used again, too, but that one has a transform.
+    fn isolates(&self, g: &usvg::Group) -> bool {
+        let is_own = |cp: &usvg::ClipPath| {
+            let made = cp.id().strip_prefix("clipPath").is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+            !made || self.clip_paths.contains(cp.id()) || !cp.transform().is_identity()
+        };
+        !self.mixing.contains(g.id()) && (!only_clips(g) || g.clip_path().is_some_and(is_own))
+    }
+
+    /// Does something in `g` blend with the art below `g`, unless `g` is isolated?
+    fn blends(&mut self, g: &usvg::Group) -> bool {
+        let at = g as *const usvg::Group as usize;
+        if let Some(found) = self.blending.get(&at) {
+            return *found;
+        }
+        let found = g.children().iter().any(|c| match c {
+            usvg::Node::Group(c) => c.blend_mode() != usvg::BlendMode::Normal || !c.isolate() && !self.isolates(c) && self.blends(c),
+            _ => false,
+        });
+        self.blending.insert(at, found);
+        found
+    }
+
+    /// Is `g` what keeps something in it from blending with the art below `g`?
+    pub(super) fn limits_blending(&mut self, g: &usvg::Group) -> bool {
+        (g.isolate() || self.isolates(g)) && self.blends(g)
+    }
+
     /// A marked group exposed by folding unnamed single-child wrappers. Track the resulting
     /// blend mode so two non-normal blends still keep their intervening group.
     fn exposed_sublayer<'g>(&self, g: &'g usvg::Group, names: &HashSet<&str>) -> Option<(&'g usvg::Group, usvg::BlendMode)> {
@@ -176,7 +210,7 @@ impl Importer {
             return None;
         }
         let (layer, child_blend) = self.exposed_sublayer(child, names)?;
-        if g.blend_mode() != usvg::BlendMode::Normal && child_blend != usvg::BlendMode::Normal
+        if child_blend != usvg::BlendMode::Normal && (g.blend_mode() != usvg::BlendMode::Normal || g.isolate() || self.isolates(g))
             || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || layer.mask().is_some())
         {
             return None;
@@ -304,7 +338,7 @@ impl Importer {
         let mut n = match self.instance(g, acc) {
             Some(n) => n,
             None => {
-                let n = self.group_node(g, acc)?;
+                let n = self.group_node(g, acc, false)?;
                 self.filter_regions(g, acc * aff(g.transform()), n)?
             }
         };
@@ -330,6 +364,7 @@ impl Importer {
             && s.id().is_empty()
             && is_plain(s)
             && self.text_slot(s).is_none()
+            && !self.limits_blending(s)
         {
             xf *= aff(s.transform());
             inner = s;
@@ -442,7 +477,9 @@ impl Importer {
         Some(vec![Arc::new(self.named(&name, NodeKind::Group { children: nodes, clip: false })?)])
     }
 
-    fn group_node(&mut self, g: &usvg::Group, acc: Affine) -> Option<Node> {
+    /// The object of group `g`; `image`: it is all an SVG image shows, which is isolated.
+    fn group_node(&mut self, g: &usvg::Group, acc: Affine, image: bool) -> Option<Node> {
+        let limits = if image { self.blends(g) } else { self.limits_blending(g) };
         let ts = acc * aff(g.transform());
         // A text placeholder becomes its text, named after the element (the group stays unnamed).
         let text = self.text(g, ts);
@@ -498,12 +535,12 @@ impl Importer {
             }
             // An id-less wrapper around a single object (usvg adds these for opacity/transform on
             // shapes): fold its opacity, blend and effects into the object (unless the object
-            // blends or masks before the effects). A text takes its own mask too. A group with
+            // blends or masks before the effects, or the wrapper limits what it blends with). A text takes its own mask too. A group with
             // `data-*` or event attributes of its own stays a group, and keeps them.
             let own = self.data.contains_key(g.id()) || self.events.contains_key(g.id());
             if (is_text || id.is_empty() && mask.is_none() && !own)
                 && children.len() == 1
-                && (g.blend_mode() == usvg::BlendMode::Normal || children[0].blend == BlendMode::Normal)
+                && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
                 && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
                 && let Some(only) = children.pop()
             {
@@ -512,7 +549,7 @@ impl Importer {
                 if g.blend_mode() != usvg::BlendMode::Normal {
                     c.blend = blend(g.blend_mode());
                 }
-                c.isolate |= g.isolate();
+                c.isolate |= g.isolate() || limits;
                 if mask.is_some() {
                     c.extras_mut().mask = mask;
                 }
@@ -525,7 +562,7 @@ impl Importer {
         };
         n.opacity = g.opacity().get();
         n.blend = blend(g.blend_mode());
-        n.isolate = g.isolate();
+        n.isolate = g.isolate() || limits;
         n.extras_mut().mask = mask;
         if !is_text && self.sublayers.contains(g.id()) {
             self.sublayer_groups.insert(n.id);
@@ -661,17 +698,22 @@ impl Importer {
     }
 
     /// Put `art` in layer `l` at `index` (at most its end) unclipped: a clipping mask on the layer
-    /// becomes a clip group in it, holding the art it clipped. The layer's ruler guides stay last,
+    /// becomes a clip group in it, holding the art it clipped, and takes the layer's isolation. The layer's ruler guides stay last,
     /// outside the clip group.
     pub(super) fn add_unclipped(&mut self, l: &mut Node, index: usize, art: Vec<Arc<Node>>) {
         if art.is_empty() {
             return;
         }
-        if let NodeKind::Layer { children, clip: clip @ true, .. } = &mut l.kind {
-            *clip = false;
+        let isolate = l.isolate;
+        if let NodeKind::Layer { children, clip, .. } = &mut l.kind
+            && (*clip || isolate)
+        {
+            let clip = std::mem::take(clip);
+            l.isolate = false;
             let mut clipped = std::mem::take(children);
             let guides = clipped.split_off(Node::guide_run_start(&clipped));
-            if let Some(group) = self.named("", NodeKind::Group { children: clipped, clip: true }) {
+            if let Some(mut group) = self.named("", NodeKind::Group { children: clipped, clip }) {
+                group.isolate = isolate;
                 children.push(Arc::new(group));
             }
             children.extend(guides);
@@ -1002,10 +1044,24 @@ impl Importer {
             std::mem::take(&mut self.data),
             std::mem::take(&mut self.events),
             std::mem::take(&mut self.ellipses),
+            std::mem::take(&mut self.mixing),
+            std::mem::take(&mut self.clip_paths),
             std::mem::take(&mut self.filter_sources),
         );
-        let art = self.group_node(tree.root(), acc);
-        (self.links, self.hidden, self.uses, self.labels, self.non_scaling, self.data, self.events, self.ellipses, self.filter_sources) = outer;
+        let art = self.group_node(tree.root(), acc, true);
+        (
+            self.links,
+            self.hidden,
+            self.uses,
+            self.labels,
+            self.non_scaling,
+            self.data,
+            self.events,
+            self.ellipses,
+            self.mixing,
+            self.clip_paths,
+            self.filter_sources,
+        ) = outer;
         art
     }
 }
@@ -1049,6 +1105,9 @@ mod tests {
             guide_layers: HashSet::new(),
             filter_clips: HashSet::new(),
             ellipses: HashSet::new(),
+            mixing: HashSet::new(),
+            clip_paths: HashSet::new(),
+            blending: HashMap::new(),
             screen: 1.0,
             converted_nodes: 0,
             max_nodes: 1000,

@@ -256,6 +256,7 @@ impl Writer<'_> {
         if !out.is_empty() && n.is_layer() && self.layer_nest > 1 {
             out.push_str(&format!(" {}=\"sublayer\"", crate::import::SUBLAYER));
         }
+        out.push_str(self.mixes(n));
         let classes: Vec<&str> = n
             .extras()
             .attrs

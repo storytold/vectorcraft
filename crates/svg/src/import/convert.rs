@@ -1,7 +1,9 @@
-use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, Node, PathData, Point, XNode, roxmltree};
+use super::{Affine, Arc, BezPath, BlendMode, Color, FillRule, GradientStop, HashMap, HashSet, Node, PathData, Point, XNode, roxmltree};
 use craft_geom::path::{Anchor, AnchorKind, SubPath};
 use craft_geom::shapes::KAPPA;
 use craft_svg::tree::usvg;
+
+use super::budget::svg_name;
 
 /// `n` with every object id (its descendants' and its mask art's too) zeroed, to compare art.
 pub(super) fn without_ids(n: &Node) -> Node {
@@ -80,6 +82,24 @@ pub(super) fn mask_flags(xml: &roxmltree::Document) -> HashMap<String, (bool, bo
         Some((n.attribute("id")?.to_string(), (!has("noclip"), has("invert"))))
     };
     xml.descendants().filter(|n| n.tag_name().name() == "mask" && n.has_attribute(attr)).filter_map(flags).collect()
+}
+
+/// The ids of the `<clipPath>` elements usvg reads: it may give the id of another one to a clip path it
+/// makes.
+pub(super) fn clip_path_ids(xml: &roxmltree::Document) -> HashSet<String> {
+    let mut ids = HashSet::new();
+    // The elements left in one usvg doesn't read.
+    let mut unread = 0;
+    for n in xml.descendants().filter(XNode::is_element) {
+        if unread > 0 {
+            unread -= 1;
+        } else if svg_name(n).is_none() {
+            unread = n.descendants().skip(1).filter(XNode::is_element).count();
+        } else if svg_name(n) == Some("clipPath") {
+            ids.extend(n.attribute("id").map(str::to_string));
+        }
+    }
+    ids
 }
 
 /// Prefix of the ids [`prepass`] gives the elements it has to find again that have none.

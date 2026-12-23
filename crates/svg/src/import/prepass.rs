@@ -37,6 +37,8 @@ pub(super) struct Found {
     /// Ids of the `<circle>` and `<ellipse>` elements, which come back as the ellipse VectorCraft
     /// draws ([`drawn_ellipse`](super::convert::drawn_ellipse)).
     pub(super) ellipses: HashSet<String>,
+    /// Ids of the groups our export marked as not isolated ([`MIXES`](crate::export::MIXES)).
+    pub(super) mixing: HashSet<String>,
     /// The text importer reads styles from this SVG before tracking IDs are added.
     pub(super) text_source: Option<String>,
     pub(super) warnings: Vec<String>,
@@ -241,6 +243,9 @@ pub(super) fn prepass<'s>(
                 found.data.insert(edits.id(svg, e), (data, classes));
             }
         }
+    }
+    if markers.contains(crate::export::MIXES) {
+        found.mixing = elements().filter(|g| g.has_attribute(crate::export::MIXES)).map(|g| edits.id(svg, g)).collect();
     }
     if foreign_attrs {
         for e in elements().filter(|e| OBJECT_ELEMENTS.contains(&e.tag_name().name())) {
