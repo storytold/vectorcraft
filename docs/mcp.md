@@ -1791,6 +1791,8 @@ shows "this system has no screen color sampler" in the status bar, a portal that
 within 25 seconds (VectorCraft's own limit) or leaves the bus before it answers shows "the screen color sampler
 did not answer", and a portal that ends the request in another way shows "the screen color sampler failed"; each
 ends the wait, so the sampler can be shown again. The BSDs and headless sessions have no screen color sampler.
+An Eyedropper press that the person at the computer lets go outside the window samples the screen there too; one that
+`ui.drag` or `ui.release` lets go there captures nothing and says so in the status bar.
 
 | Tool | Arguments | Notes |
 |---|---|---|

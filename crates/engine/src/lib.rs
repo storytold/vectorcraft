@@ -64,7 +64,7 @@ pub use cmd::{CommandInfo, CommandSpec, command_specs, find_command};
 pub use cmd::{EyedropperOptions, PathfinderOptions};
 pub use craft_pathops::{SIMPLIFY_LEVEL, SMOOTH_AUTO_LEVEL, simplify_level_tolerance};
 pub use journal::Journal;
-pub use tooling::{TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
+pub use tooling::{ScreenSample, TEXT_EDIT_OUTSIDE_ONE_FRAME, UiRequest, ViewInfo};
 /// DWG drawings are converted in a child process: a program calls `dwg::serve_if_asked` first in
 /// `main` and `dwg::use_own_worker` at startup.
 pub use vectorcraft_cad::dwg;

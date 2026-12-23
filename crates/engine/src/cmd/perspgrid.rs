@@ -588,20 +588,25 @@ pub(crate) fn plane_positioning_used(s: &mut Session, plane: Plane) -> Result<()
 }
 
 impl Session {
+    /// The control of the shown Plane Switching Widget at `p`.
+    pub(crate) fn plane_widget_hit(&self, p: Point, view: crate::ViewInfo) -> Option<WidgetHit> {
+        let w = self.prefs.perspective_widget;
+        let st = self.active().filter(|_| w.show)?;
+        let g = PerspectiveGrid::current(&st.doc);
+        if !g.visible {
+            return None;
+        }
+        let place = WidgetPlace { screen: view.screen.as_ref(), corner: w.position };
+        g.widget_hit_at(&st.doc, 1.0 / view.zoom.max(1e-9), place, p)
+    }
+
     /// The Plane Switching Widget's part of a pointer event: a press on it picks the plane, and a
     /// press on its Hide Grid button hides the grid (the drag and release go nowhere); None when
     /// the event isn't the widget's.
     pub(crate) fn plane_widget_pointer(&mut self, ev: &PointerEvent, view: crate::ViewInfo) -> Option<Result<Vec<crate::UiRequest>>> {
         match ev.kind {
             PointerKind::Down => {
-                let w = self.prefs.perspective_widget;
-                let st = self.active().filter(|_| w.show)?;
-                let g = PerspectiveGrid::current(&st.doc);
-                if !g.visible {
-                    return None;
-                }
-                let place = WidgetPlace { screen: view.screen.as_ref(), corner: w.position };
-                let hit = g.widget_hit_at(&st.doc, 1.0 / view.zoom.max(1e-9), place, ev.pos)?;
+                let hit = self.plane_widget_hit(ev.pos, view)?;
                 self.plane_widget_press = true;
                 let r = match hit {
                     WidgetHit::Plane(plane) => self.execute("perspective.plane.set", &json!({ "plane": plane.id() })),

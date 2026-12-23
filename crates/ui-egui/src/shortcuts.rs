@@ -122,7 +122,7 @@ pub(crate) fn run_fired(app: &mut VectorcraftApp, ctx: &egui::Context, fired: &F
         && !matches!(command.id.as_str(), "view.zoomIn" | "view.zoomOut")
     {
         let active = app.session.tool_id().to_owned();
-        if command.id.strip_prefix("tool:") == Some(active.as_str()) && !app.session.pointer_held() {
+        if command.id.strip_prefix("tool:") == Some(active.as_str()) && !crate::canvas::press_held(app) {
             app.select_tool(&active);
         }
         return;

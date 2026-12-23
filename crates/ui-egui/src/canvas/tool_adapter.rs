@@ -341,7 +341,7 @@ impl<'a> SessionTool<'a> {
                 _ => false,
             }
         });
-        if own && !app.session.pointer_held() {
+        if own && !press_held(&app) {
             let tool = app.session.tool_id().to_owned();
             app.select_tool(&tool);
         }
@@ -349,10 +349,75 @@ impl<'a> SessionTool<'a> {
     }
 }
 
+/// A press of a tool that samples the screen when the press is let go outside the window
+/// ([`vectorcraft_engine::Session::press_samples_screen`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScreenPress {
+    /// The uid of the document the press was made in.
+    doc: Option<u64>,
+    tool: &'static str,
+    /// The press, which the tool gets once it is let go in the window. `None` where the screen cannot be captured:
+    /// the tool then got the press at once.
+    held: Option<PointerEvent>,
+}
+
+impl ScreenPress {
+    /// The press `ev`, made by `pointer`, when the active tool samples the screen with it. A finger does not leave the
+    /// window with a press, and a press during another screen pick goes to the tool at once.
+    fn of(app: &mut VectorcraftApp, pointer: &ToolPointer, ev: PointerEvent, view: ViewInfo) -> Option<Self> {
+        if pointer.button != craft::behavior::PointerButton::Primary
+            || pointer.kind == Device::Touch
+            || app.screen_pick.busy()
+            || !app.session.press_samples_screen(&ev, view)
+        {
+            return None;
+        }
+        let held = crate::screen_color::available(app).then_some(ev);
+        Some(ScreenPress { doc: app.session.active().map(|d| d.uid), tool: app.session.tool_id(), held })
+    }
+
+    /// Whether the press's tool and document are the active ones.
+    fn is_for(&self, app: &VectorcraftApp) -> bool {
+        app.session.tool_id() == self.tool && app.session.active().map(|d| d.uid) == self.doc
+    }
+
+    /// The press was let go at `at`: outside the window the screen is sampled there, and inside it the tool gets the
+    /// press it waited for. A press whose tool or document is no longer the active one does nothing.
+    fn let_go(self, app: &mut VectorcraftApp, ctx: &egui::Context, at: egui::Pos2, view: ViewInfo) {
+        if !self.is_for(app) {
+            return;
+        }
+        if crate::screen_color::outside_window(ctx, at) {
+            crate::screen_color::released_outside(app, ctx, at, self.held.is_some());
+        } else if let Some(press) = self.held {
+            dispatch(app, &press, view);
+        }
+    }
+}
+
 /// Whether the active tool's gesture runs (a press, an open pick or loop), outside text editing: production gave the
-/// keys to the tool then and ran no shortcut.
+/// keys to the tool then and ran no shortcut. A press that waits for its release ([`ScreenPress`]) counts.
 pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
-    app.session.tool_busy() && !app.session.tool_wants_text()
+    app.session.tool_busy() && !app.session.tool_wants_text() || press_waits(app)
+}
+
+/// Whether a press waits for its release before the tool gets it ([`ScreenPress`]). The Home screen shows no canvas to
+/// let it go in.
+fn press_waits(app: &VectorcraftApp) -> bool {
+    app.canvas.screen_press.is_some_and(|press| press.held.is_some() && press.is_for(app)) && !crate::menus::home_showing(app)
+}
+
+/// Whether an edit on the canvas is under way: an open interaction, a tool that drags with the button down, or a press
+/// that waits for its release ([`ScreenPress`]). Background work that changes the document or activates another waits
+/// for its end.
+pub(crate) fn edit_in_progress(app: &VectorcraftApp) -> bool {
+    let session = &app.session;
+    session.in_interaction() || (session.tool_busy() && session.pointer_held()) || press_waits(app)
+}
+
+/// Whether the button is down in a press of the active tool, one that waits for its release included.
+pub(crate) fn press_held(app: &VectorcraftApp) -> bool {
+    app.session.pointer_held() || press_waits(app)
 }
 
 /// The engine's key for the letter or digit key `key`, from its physical name (`KeyA`, `Digit5`).
@@ -442,7 +507,11 @@ impl CanvasTool for SessionTool<'_> {
             app.canvas.grab = Some(ev.pos);
             app.canvas.last_drag = None;
         }
-        if sampler || !intercepted {
+        app.canvas.screen_press = if intercepted { None } else { ScreenPress::of(&mut app, pointer, ev, self.view) };
+        if app.canvas.screen_press.as_ref().is_some_and(|press| press.held.is_some()) {
+            // The tool gets the press when it is let go in the window. It uses the tool of a held key already.
+            crate::shortcuts::note_tool_use(&mut app);
+        } else if sampler || !intercepted {
             dispatch(&mut app, &ev, self.view);
         }
         if let Some(pick) = tabs_pick {
@@ -502,6 +571,10 @@ impl CanvasTool for SessionTool<'_> {
         // The press ends where it went up, with the keys held at its release.
         let up = self.at_release(pointer, pointer_event(PointerKind::Up, pointer, cx));
         let covered = self.covered(pointer);
+        let screen_press = self.app().canvas.screen_press.take();
+        if let Some(press) = screen_press {
+            press.let_go(&mut self.app(), &self.ctx, pointer.pos, self.view);
+        }
         // Carried art released off the canvas goes to the target the drag session resolves in this pass, a pane drawn
         // later in the pass included: the session delivers the drop in the next pass.
         let carried = super::drops::carried(&self.app(), cx, pointer, covered).is_some();
@@ -579,6 +652,7 @@ impl CanvasTool for SessionTool<'_> {
             return;
         }
         app.canvas.grab = None;
+        app.canvas.screen_press = None;
         let view = self.view;
         let mods = tool_mods(cx.mods, cx.held(Key::Space));
         let r = if reason == CancelReason::Escape {
@@ -779,7 +853,12 @@ impl CanvasTool for SessionTool<'_> {
     fn autoscrolls(&self) -> bool {
         // Sampled freehand tools trace the pointer on the artwork. Scrolling
         // under a held pen would extend the stroke without another sample.
-        !self.carrying.get() && !self.view_only() && !self.app().session.tool_wants_samples()
+        // A press that can end on the desktop leaves the view where it is.
+        if self.carrying.get() || self.view_only() {
+            return false;
+        }
+        let app = self.app();
+        !app.session.tool_wants_samples() && app.canvas.screen_press.is_none()
     }
 
     fn view_only(&self) -> bool {
@@ -1147,6 +1226,7 @@ fn drop_lost_press(app: &mut VectorcraftApp, ui: &Ui, pass: &ToolPass) {
         return;
     }
     app.canvas.grab = None;
+    app.canvas.screen_press = None;
     let view = app.view_info();
     let r = app.session.drop_tool_press(view).map(|()| vec![]);
     apply_requests(app, r);

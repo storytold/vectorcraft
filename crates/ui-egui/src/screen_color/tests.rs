@@ -5,6 +5,9 @@ use vectorcraft_engine::Session;
 
 use super::*;
 
+#[path = "tests_canvas.rs"]
+mod canvas;
+
 /// An app with a document and a selected rectangle, and the window the pick runs in.
 fn app() -> (VectorcraftApp, egui::Context) {
     let ctx = crate::testing::ui_context();
