@@ -30,41 +30,49 @@ pub fn floor_char(s: &str, b: usize) -> usize {
 /// Style of the character at `byte` (the character before it when `byte` is at a run end or the
 /// text end), used for inserted text.
 pub fn style_at(runs: &[TextRun], byte: usize) -> CharStyle {
+    run_at(runs, byte).and_then(|i| runs.get(i)).map(|r| r.style.clone()).unwrap_or_default()
+}
+
+/// The index of the run that [`style_at`] takes the style of. None: there are no runs.
+fn run_at(runs: &[TextRun], byte: usize) -> Option<usize> {
     let mut off = 0;
     let mut last = None;
-    for r in runs {
+    for (i, r) in runs.iter().enumerate() {
         let end = off + r.text.len();
         if byte < end || (byte == end && byte == off) {
-            return r.style.clone();
+            return Some(i);
         }
         if !r.text.is_empty() {
-            last = Some(&r.style);
+            last = Some(i);
             if byte == end {
-                return r.style.clone();
+                return last;
             }
         }
         off = end;
     }
-    last.or(runs.first().map(|r| &r.style)).cloned().unwrap_or_default()
+    last.or((!runs.is_empty()).then_some(0))
 }
 
 /// Style for text typed over `start..end` (Illustrator: the first replaced character's style, or
 /// the character before the caret), without a glyph choice ([`CharStyle::glyph_alternate`]):
-/// typed characters take their default glyphs.
+/// typed characters take their default glyphs. In place of the leading of an inline graphic, which
+/// can make room for its art, it has that of the nearest text before the graphic, else after it,
+/// and Auto when there is none.
 pub fn insertion_style(runs: &[TextRun], start: usize, end: usize) -> CharStyle {
-    let mut style = 'found: {
-        if end > start {
-            // The character at `start` (not the one before it).
-            let mut off = 0;
-            for r in runs {
-                if start < off + r.text.len() {
-                    break 'found r.style.clone();
-                }
-                off += r.text.len();
-            }
-        }
-        style_at(runs, start)
-    };
+    let mut off = 0;
+    // The character at `start` (not the one before it).
+    let replaced = runs.iter().position(|r| {
+        off += r.text.len();
+        start < off
+    });
+    let at = replaced.filter(|_| end > start).or_else(|| run_at(runs, start));
+    let Some((at, run)) = at.and_then(|i| Some((i, runs.get(i)?))) else { return CharStyle::default() };
+    let mut style = run.style.clone();
+    if run.inline.is_some() {
+        let (before, after) = runs.split_at(at);
+        let text = |r: &&TextRun| r.inline.is_none() && !r.text.is_empty();
+        style.leading = before.iter().rev().find(text).or_else(|| after.iter().find(text)).and_then(|r| r.style.leading);
+    }
     style.glyph_alternate = None;
     style
 }

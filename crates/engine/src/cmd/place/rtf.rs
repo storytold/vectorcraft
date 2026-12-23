@@ -664,7 +664,7 @@ impl Reader {
                 ..ParaStyle::default()
             })
             .collect();
-        Ok(Story { runs, paras, right_markers: vec![] })
+        Ok(Story { runs, paras, right_markers: vec![], pictures: Default::default() })
     }
 }
 

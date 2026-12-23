@@ -598,7 +598,7 @@ fn selection_attrs(s: &Session, p: &Value, kind: Kind, verb: &str) -> Result<Opt
         Kind::Char => {
             let style = match p.get("end").and_then(Value::as_u64).map(index) {
                 Some(end) => vectorcraft_text::edit::insertion_style(&t.runs, at.min(end), at.max(end)),
-                None => vectorcraft_text::edit::style_at(&t.runs, at),
+                None => vectorcraft_text::edit::insertion_style(&t.runs, at, at),
             };
             char_attrs(&style)
         }
