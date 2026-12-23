@@ -305,9 +305,7 @@ fn reach_within(symbols: &SymbolBoxes, n: &Node, how: Measure) -> f64 {
         NodeKind::Text(_) => return reach_past(symbols, n, how),
         NodeKind::SymbolInstance { .. } => return placed(),
         _ if live::is_live(n) => return placed(),
-        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if how.clips => {
-            children.get(..1).unwrap_or_default()
-        }
+        NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } if how.clips => children.get(..1).unwrap_or_default(),
         _ => n.children().map_or(&[][..], |c| &c[..]),
     };
     members.iter().map(|c| reach_within(symbols, c, how)).fold(0.0, f64::max)
