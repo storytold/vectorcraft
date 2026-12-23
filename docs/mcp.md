@@ -9320,6 +9320,8 @@ already walks Image Trace. Short agent entry points:
   Enter or OK runs `imageTrace.presets.save` (with the panel's settings for a new preset, with `newName` for a rename),
   and Escape or Cancel saves nothing. A built-in preset's name, `Custom` or another saved preset's name shows a message
   under the field and keeps it open. Its Delete (a saved preset) runs `imageTrace.presets.delete`.
+  In the open preset list, the row menu of a saved preset renames or deletes it with the same commands; a refused name
+  shows in the status bar, and both items are disabled for a built-in preset.
   `ui.tracingPresetsDialog {selected?}` opens Edit › Tracing Presets…: the built-in presets in brackets (read-only)
   and the saved ones, with the selected preset's settings. Its New… (from the selected preset) and Edit… (a saved
   preset) open an editor with the Image Trace panel's settings; OK saves with `imageTrace.presets.save` and Cancel saves
@@ -21022,7 +21024,8 @@ Asian comma and full stop as hanging punctuation and the Bunri-Kinshi pairs; Non
 Type › Kinsoku Shori Settings… opens a dialog on the document's sets: Kinsoku Set picks one, New adds a set based on
 the choice in Based on (Hard, Soft, None or a set of the dialog), Delete takes the one picked out, the four fields edit
 its categories (inseparable sequences separated by spaces), and Unicode with Add puts the character of a code point
-(`U+3001` or `3001`) into Cannot Start Line, Cannot End Line or Hanging Punctuation. Nothing changes until OK, which
+(`U+3001` or `3001`) into Cannot Start Line, Cannot End Line or Hanging Punctuation. In the open Kinsoku Set list, the
+row menu of a set renames or deletes it; the set picked stays picked when another one is deleted. Nothing changes until OK, which
 runs `type.kinsokuSets.set`; a refused set keeps the dialog open. The Paragraph panel's Kinsoku Set lists the custom
 sets after None, Hard and Soft, and its last entry opens the dialog. Importing and exporting sets is not available.
 The help page:
@@ -21364,7 +21367,10 @@ per 100%. Switching the display unit preserves the stored percentages, and Q edi
 and retain their validated ranges. `ui.dialog.set` accepts `units` as `percent` or `q`; this affects the dialog only. New adds a
 font based on the one picked, Delete takes it out, Load… adds the fonts of a file, Replace… takes the fonts of a file in
 place of the dialog's and Save… writes the one picked. Custom shows the font's custom character sets: Character Set picks
-one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. Character › Direct Entry adds the characters typed, and Character ›
+one, New adds a set based on the one picked, Delete takes it out, and Rename renames it. In the open Composite Font and
+Character Set lists, the row menu of a font or set renames or deletes it; the one picked stays picked when another one is deleted. New
+and Rename refuse the name of an installed font (in any case) for a composite font, and a notice names that font; a name
+that one of the document's composite fonts had when the dialog opened stays allowed. Character › Direct Entry adds the characters typed, and Character ›
 Unicode adds the characters of hexadecimal codes (`3042`, `U+3042`, several separated by spaces or commas); Add skips
 characters the set already lists. Delete takes the character picked out of the set. Show Sample (Hide Sample when it
 shows) draws the font picked in a line of sample text, with the first character of each custom set added, and a button
