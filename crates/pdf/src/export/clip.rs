@@ -314,10 +314,12 @@ fn split(paths: Vec<Contours>, area: Rect, limits: Limits, out: &mut Vec<Part>) 
 
 /// `contour` with every run of segments that `cut` takes replaced by a straight line, which stays on
 /// the side cut off: what the contour covers on the other side is unchanged. Segments across the
-/// line are divided until they are shorter than `step`. `None` when `cut` takes all of it.
+/// line are divided until they are shorter than `step`. A contour that starts on the side cut off ends
+/// there too: the runs at both ends of it are one. `None` when `cut` takes all of it.
 fn trimmed(contour: &[PathSeg], cut: Cut, step: f64) -> Option<Vec<PathSeg>> {
     let mut out: Vec<PathSeg> = vec![];
-    let mut kept = false;
+    // The run that `contour` starts with.
+    let mut first: Option<(Point, Point)> = None;
     // Where the run of segments cut off starts and ends.
     let mut run: Option<(Point, Point)> = None;
     let mut pending: Vec<PathSeg> = vec![];
@@ -335,17 +337,25 @@ fn trimmed(contour: &[PathSeg], cut: Cut, step: f64) -> Option<Vec<PathSeg>> {
                 pending.extend([b, a]);
                 continue;
             }
-            if let Some((from, to)) = run.take() {
+            if out.is_empty() {
+                first = run.take();
+            } else if let Some((from, to)) = run.take() {
                 out.push(PathSeg::Line(kurbo::Line::new(from, to)));
             }
             out.push(seg);
-            kept = true;
         }
     }
-    if let Some((from, to)) = run {
+    if out.is_empty() {
+        return None;
+    }
+    let ends = match (run, first) {
+        (Some((from, _)), Some((_, to))) => Some((from, to)),
+        (run, first) => run.or(first),
+    };
+    if let Some((from, to)) = ends {
         out.push(PathSeg::Line(kurbo::Line::new(from, to)));
     }
-    kept.then_some(out)
+    Some(out)
 }
 
 #[cfg(test)]
