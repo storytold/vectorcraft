@@ -2530,6 +2530,9 @@ fn proxy_recolor(s: &mut Session, p: &Value, cmd: &str, label: &str, f: &dyn Fn(
         let def = if stroke { &mut s.paint.stroke } else { &mut s.paint.fill };
         let changed = super::colorcmds::map_paint(def, f);
         let shown = def.clone();
+        if changed {
+            s.paint.choose(!stroke, shown.clone());
+        }
         s.remember_paint(&shown);
         return Ok(json!({ "changed": changed as usize }));
     }

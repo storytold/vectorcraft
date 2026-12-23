@@ -986,6 +986,13 @@ fn a_chosen_paint_keeps_its_color_mode_when_the_document_changes() {
         s.set_active(0);
         assert_eq!(drawn(&mut s), (chosen, shipped(ColorMode::Rgb).1), "{color}");
     }
+    // Inverting the default with nothing selected chooses a color, also when a second Invert gives white again.
+    let mut s = rgb_and_cmyk();
+    run(&mut s, "paint.invert", json!({}));
+    assert_eq!(s.paint.fill, shipped(ColorMode::Rgb).1);
+    run(&mut s, "paint.invert", json!({}));
+    s.set_active(1);
+    assert_eq!(drawn(&mut s), (shipped(ColorMode::Rgb).0, black));
     // A fill taken from the selection is a choice as well.
     let mut s = rgb_and_cmyk();
     let id = painted(&mut s, 20.0, "#ff0000", "#0000ff", 2.0);

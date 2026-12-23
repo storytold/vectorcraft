@@ -10488,7 +10488,9 @@ category `patterns`, hold pattern swatches drawn in code; adding one also adds i
 New art takes no pattern that the document in front lacks. After an `edit.undo` that removes the pattern, or a switch to
 a document without it, the fill or stroke for new art is the last one before it that the document can draw (no paint
 when there was none). VectorCraft looks back over up to 30 patterns, then takes the paint from before them. `edit.redo` of that step, or a switch back, restores the pattern unless another fill or stroke was
-chosen, or taken from a selected object, in the meantime.
+chosen, or taken from a selected object, in the meantime. When the earlier paint is the default white fill or black
+stroke, it comes in the document's color mode ([New art](#new-art)). In a document changed from RGB to CMYK with
+`convert: false`, undoing a fill pattern gives CMYK white, and the stroke stays RGB black.
 `swatch.resetDefaults {replace?}` brings back the missing default swatches.
 
 ```json
