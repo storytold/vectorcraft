@@ -76,9 +76,9 @@ pub use adjust::{
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;
 pub use bake::{
-    REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document,
+    GROUP_EFFECTS_LEFT_OUT, REPEATER_UNDISTORTED, StrokeArt, UndistortedCopies, WrittenArt, WrittenLayers, bake_appearance, bake_art, bake_document,
     bake_document_placing_symbols, bake_type_appearance, expand_art, expand_leaf, expand_with_undistorted_copies, fresh_ids, fresh_ids_with,
-    holds_distorted_repeater, is_undistorted_group, needs_bake, try_bake_appearance,
+    group_effects_left_out, holds_distorted_repeater, is_undistorted_group, needs_bake, try_bake_appearance,
 };
 pub use clip::{
     PieceAlpha, WarpSeams, clip_has_effects, clip_members, clip_outline, clip_outline_for_output, clip_paints, expand_clipping, expanded_clip,
@@ -157,8 +157,8 @@ pub use distort::transform_translation;
 pub(crate) use geometry::{Budget, apply_one, note_incomplete_effect, requires_whole_effects, trial_effects};
 pub use geometry::{
     Carry, GeomContext, IncompleteEffect, Steps, apply_geometry, apply_geometry_bez, apply_geometry_bez_carrying, apply_geometry_bez_showing,
-    apply_geometry_carrying, apply_geometry_with, live_outlines_failed, measuring_effects, requires_complete_outlines, try_live_outlines,
-    try_whole_effects,
+    apply_geometry_carrying, apply_geometry_with, is_id_seeded, live_outlines_failed, measuring_effects, requires_complete_outlines,
+    try_live_outlines, try_whole_effects,
 };
 #[cfg(test)]
 pub(crate) use geometry::{MAX_EFFECT_LINES, apply_geometry_within};

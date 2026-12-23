@@ -6,7 +6,9 @@ use vectorcraft_doc::overprint::{DiscardWhite, image_overprints_whole};
 use super::super::pathops::with_trim_param;
 use super::super::rasterfx;
 use super::analysis::{draws_image, reach};
-use super::apply::{apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources};
+use super::apply::{
+    Plan, apply, apply_with_repeat_placement, needs_selected_repeat_placement, place_selected_repeat_sources, plan, plan_placed_sources,
+};
 use super::presets::{FlattenerPreset, saved_preset};
 use super::report::target_roots;
 use super::{
@@ -330,21 +332,40 @@ pub(super) fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Whether `n` can hold a group or layer with an effect of its own, or a compound shape: one of its
+/// objects is such a group, or draws art from elsewhere, such as a symbol or a placed document.
+fn can_hold_group_effects(n: &Node) -> bool {
+    let mut any = false;
+    n.walk(&mut |c| {
+        any |= match c.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) => false,
+            NodeKind::Group { .. } | NodeKind::Layer { .. } => c.is_compound_shape() || !c.appearance.effects.is_empty(),
+            _ => true,
+        };
+    });
+    any
+}
+
 /// Plan and apply the flattening using the current trimming setting.
 fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Result<Value> {
     let src = s.doc()?.doc.clone();
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
+    let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let place_sources = needs_selected_repeat_placement(&src, &roots, &o);
     let planned = if place_sources { None } else { Some(plan(&src, &roots, &o, true, None)?) };
-    let planning_warnings = || {
-        [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks)]
-            .into_iter()
-            .flatten()
-            .map(str::to_owned)
-            .collect::<Vec<_>>()
+    let planning_warnings = |d: &Document, planned: &Plan| {
+        let drawn =
+            [rasterfx::undecoded_warning(failed), rasterfx::rasterize_band_warning(band_fallbacks), rasterfx::uncut_strokes_warning(uncut_before)];
+        let mut warnings = drawn.into_iter().flatten().map(str::to_owned).collect::<Vec<_>>();
+        // The objects that are not flattened keep their effects.
+        if planned.flat.iter().flat_map(|f| &f.roots).any(|id| d.node(*id).is_some_and(can_hold_group_effects)) {
+            rasterfx::note_group_effects(effects_left_out, &mut warnings);
+        }
+        warnings
     };
-    let mut warnings = if place_sources { vec![] } else { planning_warnings() };
+    let mut warnings = planned.as_ref().map_or_else(Vec::new, |planned| planning_warnings(&src, planned));
     let options = serde_json::to_value(&o).unwrap_or_default();
     if planned.as_ref().is_some_and(|p| p.flat.is_empty() && !p.work.iter().any(|k| k.changes)) {
         return Ok(json!({ "ids": roots.iter().map(|i| i.0).collect::<Vec<_>>(), "rasterized": 0, "vector": 0, "options": options }));
@@ -359,7 +380,7 @@ fn flatten_roots(s: &mut Session, roots: Vec<NodeId>, o: FlattenOptions) -> Resu
             let mut expansion = crate::cmd::patterncmds::RepeatExpansion::new(placed);
             let roots = place_selected_repeat_sources(d, roots, &o, &mut expansion)?;
             let planned = plan_placed_sources(d, &roots, &o, true)?;
-            warnings = planning_warnings();
+            warnings = planning_warnings(d, &planned);
             let (ids, vector, rasterized) = apply_with_repeat_placement(d, sel, planned, &o, &mut expansion)?;
             let mut linked = expansion.into_linked();
             if !linked.is_empty() {

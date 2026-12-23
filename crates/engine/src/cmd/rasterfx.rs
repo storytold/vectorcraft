@@ -28,6 +28,7 @@ use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel, StrokeLayer,
 };
+use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
 use vectorcraft_render::effects::{self, RasterFx};
 use vectorcraft_render::{AntiAlias, RenderOptions};
 
@@ -198,6 +199,11 @@ pub(crate) fn undecoded_warning(failed: u64) -> Option<&'static str> {
     (vectorcraft_render::decode_failures() > failed).then_some(UNDECODED)
 }
 
+/// Reports white strokes left in halftone dots since the count was `before`.
+pub(crate) fn uncut_strokes_warning(before: u64) -> Option<&'static str> {
+    (uncut_strokes() != before).then_some(UNCUT_STROKES_WARNING)
+}
+
 /// The note for an eligible Rasterize image drawn at the surrounding drawing's resolution.
 pub(crate) const RASTERIZE_BAND_FALLBACK: &str =
     "a Rasterize image could not be drawn on its own grid and was made at the resolution of the drawing around it";
@@ -208,14 +214,31 @@ pub(crate) fn rasterize_band_warning(before: u64) -> Option<&'static str> {
     (vectorcraft_render::rasterize_band_fallbacks() != before).then_some(RASTERIZE_BAND_FALLBACK)
 }
 
+/// [`effects::GROUP_EFFECTS_LEFT_OUT`] when baking has left out the effects of a group or layer since
+/// [`effects::group_effects_left_out`] stood at `before`, unless one of the warnings `given` says that
+/// they can be missing.
+pub(crate) fn group_effects_warning<'a>(before: u64, mut given: impl Iterator<Item = &'a str>) -> Option<&'static str> {
+    let left_out = effects::group_effects_left_out() != before;
+    let told = given.any(|w| w == effects::REPEATER_UNDISTORTED || w == effects::GROUP_EFFECTS_LEFT_OUT);
+    (left_out && !told).then_some(effects::GROUP_EFFECTS_LEFT_OUT)
+}
+
+/// Add [`group_effects_warning`] to `warnings`.
+pub(crate) fn note_group_effects(before: u64, warnings: &mut Vec<String>) {
+    let warning = group_effects_warning(before, warnings.iter().map(String::as_str));
+    warnings.extend(warning.map(str::to_owned));
+}
+
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
-/// Rasterize image made at the resolution of the drawing around it ([`rasterize_band_warning`]).
+/// Rasterize image made at the surrounding drawing's resolution, then white strokes left in halftone dots.
 pub fn with_render_warnings<R>(draw: impl FnOnce() -> R) -> (R, Vec<&'static str>) {
     let failed = vectorcraft_render::decode_failures();
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let uncut_before = uncut_strokes();
     let drawn = draw();
-    (drawn, undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).collect())
+    let warnings = undecoded_warning(failed).into_iter().chain(rasterize_band_warning(band_fallbacks)).chain(uncut_strokes_warning(uncut_before));
+    (drawn, warnings.collect())
 }
 
 /// What a PNG export of `s`'s document on `background` renders with when it is given no other

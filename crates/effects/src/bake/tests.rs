@@ -1945,6 +1945,50 @@ fn a_refused_repeater_leaves_the_fill_of_the_group_around_it() {
     }
 }
 
+/// Baking counts a group, layer or compound shape that loses its own effects to its fill, because the
+/// distorted Repeater in it does not fit. One without a fill keeps them and is not counted, and
+/// neither is one in a hidden group. One in a hidden key of a blend is, since the steps can show it.
+#[test]
+fn baking_counts_the_groups_that_lose_their_effects() {
+    let [group, layer, pathfinder, _] = holders().map(|(what, wrap)| (what, wrap(900)));
+    let shape = compound_shape(Node::group(NodeId(900), vec![Arc::new(distorted_repeater(901))]));
+    for (what, n) in [group, layer, pathfinder, ("a compound shape", shape)] {
+        for filled in [false, true] {
+            let mut n = n.clone();
+            if filled {
+                n.appearance.set_fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+            }
+            let around = Node { visible: false, ..Node::group(NodeId(980), vec![Arc::new(n.clone())]) };
+            let blend = NodeKind::Blend { children: vec![Arc::new(around.clone())], spec: Default::default() };
+            let (hidden, key) = (doc_with(around), doc_with(Node::new(NodeId(990), blend)));
+            let d = doc_with(n);
+            let lost = |run: &dyn Fn()| {
+                let before = group_effects_left_out();
+                run();
+                group_effects_left_out() - before
+            };
+            assert_eq!(lost(&|| drop(bake(&d, None))), 0, "{what}, filled {filled}: the Repeater fits");
+            let refused = |d: &Document| lost(&|| with_repeater_allowance(0, || drop(bake(d, None))));
+            assert_eq!(refused(&d), u64::from(filled), "{what}, filled {filled}: the Repeater does not fit");
+            assert_eq!(refused(&hidden), 0, "{what}, filled {filled}: hidden");
+            assert_eq!(refused(&key), u64::from(filled), "{what}, filled {filled}: a hidden key of a blend");
+        }
+    }
+}
+
+/// An evaluation that requires whole effects fails when a distorted Repeater does not fit, by itself
+/// or in an object whose own effect takes it in, and not when it does fit.
+#[test]
+fn a_refused_repeater_is_an_incomplete_effect() {
+    let shape = compound_shape(Node::group(NodeId(900), vec![Arc::new(distorted_repeater(901))]));
+    let held = holders().map(|(what, wrap)| (what, wrap(900)));
+    for (what, n) in held.into_iter().chain([("a compound shape", shape), ("a Repeater", distorted_repeater(900))]) {
+        let whole = || crate::try_whole_effects(|| bake_art(&mut doc_with(n.clone()), &n).is_some());
+        assert_eq!(whole(), Ok(true), "{what}: the Repeater fits");
+        assert_eq!(with_repeater_allowance(0, whole), Err(crate::IncompleteEffect), "{what}: the Repeater does not fit");
+    }
+}
+
 /// The effects of the objects beside a distorted Repeater that does not fit are still baked, in a
 /// group and in a live object with an effect of their own, and those two keep their effect.
 #[test]
