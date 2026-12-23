@@ -590,7 +590,8 @@ fn holding(mut d: Document, n: Node) -> Document {
 }
 
 /// The bounds an export crops to hold the brush art of a path, of a path in a group and in a symbol
-/// instance, and brush art that a Transform effect moves; [`art_bounds`] measures the 1 pt stroke.
+/// instance, and brush art that a Transform effect moves. [`art_bounds`] leaves the brush art out: it
+/// measures the 1 pt stroke, with up to 5 pt a side for its miter limit on a path with a geometry effect.
 #[test]
 fn output_bounds_hold_brush_art() {
     let black = || Paint::solid(Color::BLACK);
@@ -621,7 +622,8 @@ fn output_bounds_hold_brush_art() {
         let off = [b.x0 - x, b.y0 - 30.0, b.x1 - (x + 20.0), b.y1 - 70.0];
         assert!(off.iter().all(|o| o.abs() < 0.5), "{what}: {b:?}");
         let stroke = art_bounds(&d).unwrap();
-        assert!(stroke.x0 > x + 8.0 && stroke.x1 < x + 12.0, "{what}: the stroke's width, {stroke:?}");
+        // The brush art starts at `x` and ends at `x + 20`.
+        assert!(stroke.x0 > x + 4.0 && stroke.x1 < x + 16.0, "{what}: the stroke without its brush art, {stroke:?}");
     }
 }
 
