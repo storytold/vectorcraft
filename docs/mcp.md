@@ -10268,6 +10268,10 @@ and edited color groups to the document's model. A row's own `model` (the same v
 place of the command's for that row's colors. Invalid values fail before editing. The Recolor
 Artwork dialog gives a row `model: "new"` when its color sliders edit the row's new color in a color
 mode. A returned `note` reports a model conversion in `keep` mode.
+Color keys round, so `recolor.apply` compares a color with its new color as keys. A color whose key stays the same
+keeps the value, tint and swatch link stored in the art, unless its row links it to another swatch or `group` rewrites
+its swatch with another color. A map that gives each color itself changes nothing and records no undo step. In a
+rewritten `group`, a swatch given the key of its own color keeps that color unrounded.
 
 `method` says how a row's colours take its new colour: `exact`, `preserveTints` (tints of the row's darkest colour
 stay tints), `scaleTints` (every colour becomes a tint as light, relative to the darkest), `tintsShades` (lighter and

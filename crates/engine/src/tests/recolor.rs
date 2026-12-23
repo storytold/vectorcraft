@@ -952,6 +952,182 @@ fn a_rows_swatch_with_a_finer_color_than_its_key_still_links() {
     assert!(close(fill(&s, id), ink), "the swatch's own color: {:?}", fill(&s, id));
 }
 
+/// The color, swatch link and tint of `id`'s solid fill.
+fn solid(s: &Session, id: NodeId) -> (Color, Option<String>, f32) {
+    match s.doc().unwrap().doc.node(id).unwrap().appearance.fill_paint() {
+        vectorcraft_color::Paint::Solid { color, swatch, tint } => (color, swatch, tint),
+        p => panic!("{p:?}"),
+    }
+}
+
+/// Swatch "Ink" of `color` (`kind`: `spot` or `global`), and squares filled with it at 100% and at
+/// `tint` percent.
+fn inked(s: &mut Session, color: Color, kind: &str, tint: f64) -> [NodeId; 2] {
+    run(s, "swatch.new", json!({"name": "Ink", "color": color, kind: true}));
+    assert_eq!(s.doc().unwrap().doc.swatch("Ink").unwrap().paint.color(), Some(color), "stored as given");
+    [100.0, tint].map(|t| {
+        let id = rect(s, json!("#000000"));
+        run(s, "paint.setFill", json!({"ids": [id.0], "swatch": "Ink", "tint": t}));
+        id
+    })
+}
+
+fn undo_steps(s: &Session) -> usize {
+    s.doc().unwrap().history.undo.len()
+}
+
+/// Recoloring one color leaves the ink of the row not touched as it is: the spot swatch's art keeps
+/// its color, link and tint, at 100% and at a tint finer than its color key.
+#[test]
+fn an_untouched_row_keeps_its_spot_swatch_and_tint() {
+    let mut s = session();
+    let ink = inked(&mut s, Color::cmyk(0.27, 0.59, 0.9, 0.14), "spot", 43.0);
+    let yellow = rect(&mut s, json!("cmyk 0 0 100 0"));
+    let before = ink.map(|id| solid(&s, id));
+    assert_eq!(before[1].1.as_deref(), Some("Ink"));
+    select_all(&mut s);
+    let mut map = run(&mut s, "recolor.reduce", json!({}))["map"].clone();
+    let row = map.as_array_mut().unwrap().iter_mut().find(|r| r["from"] == json!(["cmyk 0 0 100 0"])).unwrap();
+    row["to"] = json!("cmyk 100 0 0 0");
+    let r = run(&mut s, "recolor.apply", json!({"map": map, "method": "scaleTints"}));
+    assert_eq!(r["changed"], 1, "only the yellow: {r}");
+    assert_eq!(ink.map(|id| solid(&s, id)), before);
+    assert_eq!(solid(&s, yellow), (Color::cmyk(1.0, 0.0, 0.0, 0.0), None, 1.0));
+}
+
+/// Each color mapped to itself, by every method and in every color model: nothing changes and no
+/// undo step is recorded, with components finer than a color key's steps.
+#[test]
+fn colors_mapped_to_themselves_change_nothing() {
+    let inks = [
+        (Color::cmyk(0.270_04, 0.59, 0.999_999_9, 0.140_03), "spot"),
+        (Color::rgb(0.123_456, 0.654_321, 0.9), "global"),
+        (Color::gray(0.612_34), "global"),
+        (Color::lab(55.123, 60.456, -40.789), "global"),
+    ];
+    for (color, kind) in inks {
+        let mut s = session();
+        // 12.5% puts components half way between two steps of a key.
+        let art = [inked(&mut s, color, kind, 12.5).to_vec(), vec![rect(&mut s, json!(color))]].concat();
+        let paints = |s: &Session| art.iter().map(|id| solid(s, *id)).collect::<Vec<_>>();
+        let before = paints(&s);
+        select_all(&mut s);
+        let listed = run(&mut s, "recolor.colors", json!({}))["colors"].clone();
+        let map: Vec<Value> = listed.as_array().unwrap().iter().map(|c| json!({"from": [c["key"]], "to": c["key"]})).collect();
+        assert_eq!(map.len(), 2, "the ink and its tint: {listed}");
+        let undo = undo_steps(&s);
+        for method in ["exact", "preserveTints", "scaleTints", "tintsShades", "hueShift"] {
+            let r = run(&mut s, "recolor.apply", json!({"map": map, "method": method}));
+            assert_eq!(r["changed"], 0, "{method} {color:?}: {r}");
+            assert_eq!(paints(&s), before, "{method} {color:?}");
+            assert_eq!(undo_steps(&s), undo, "{method} {color:?}: no undo step");
+        }
+    }
+}
+
+/// A gradient stop linked to a spot swatch keeps its link, tint and process inks while its row
+/// leaves its color as it is, also when the swatch's color group is rewritten with its own colors.
+#[test]
+fn an_untouched_gradient_stop_keeps_its_swatch() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    let mut s = session();
+    let ink = Color::cmyk(0.0, 0.700_04, 0.200_03, 0.0);
+    run(&mut s, "swatch.new", json!({"name": "Ink", "color": ink, "spot": true}));
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]}));
+    let shape = rect(&mut s, json!("#000000"));
+    let stop = |color, plates| GradientStop { swatch: Some("Ink".into()), tint: 0.43, plates, ..GradientStop::new(0.0, color) };
+    let mut end = stop(ink.tinted(0.43), None);
+    end.offset = 1.0;
+    let mixed = Color::cmyk(0.300_04, 0.305_02, 0.086_01, 0.0);
+    let g = Gradient::new(GradientKind::Linear, vec![stop(mixed, Some([0.300_04, 0.0, 0.0, 0.0])), end]);
+    let st = s.doc_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).node_mut(shape).unwrap().appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(g))));
+    let paint = |s: &Session| s.doc().unwrap().doc.node(shape).unwrap().appearance.fill_paint().clone();
+    let before = paint(&s);
+    select_all(&mut s);
+    let listed = run(&mut s, "recolor.colors", json!({}))["colors"].clone();
+    let map: Vec<Value> = listed.as_array().unwrap().iter().map(|c| json!({"from": [c["key"]], "to": c["key"]})).collect();
+    let key = vectorcraft_color::recolor::ColorKey::of(&ink).to_string();
+    let undo = undo_steps(&s);
+    for params in [json!({"map": map}), json!({"map": map, "group": "Inks", "groupColors": [key]})] {
+        let r = run(&mut s, "recolor.apply", params);
+        assert_eq!(r["changed"], 0, "{r}");
+        assert_eq!(paint(&s), before);
+        assert_eq!(s.doc().unwrap().doc.swatch("Ink").unwrap().paint.color(), Some(ink), "the swatch is not rounded");
+        assert_eq!(undo_steps(&s), undo);
+    }
+}
+
+/// Art linked to the swatch its row names or Limit to Library finds keeps its stored color and tint
+/// when that is the color it has. Unlinked art of that color still takes the link.
+#[test]
+fn art_linked_to_its_rows_swatch_already_changes_nothing() {
+    let mut s = session();
+    let color = Color::cmyk(0.270_04, 0.590_03, 0.9, 0.14);
+    let ink = inked(&mut s, color, "spot", 43.0);
+    let before = ink.map(|id| solid(&s, id));
+    select_all(&mut s);
+    let from: Vec<String> = ink.map(|id| vectorcraft_color::recolor::ColorKey::of(&fill(&s, id)).to_string()).to_vec();
+    let row = json!([{"from": from, "to": from[0], "swatch": {"name": "Ink"}}]);
+    let undo = undo_steps(&s);
+    for params in [json!({"map": row, "method": "scaleTints"}), json!({"map": row, "method": "scaleTints", "limitTo": "document"})] {
+        let r = run(&mut s, "recolor.apply", params);
+        assert_eq!(r["changed"], 0, "{r}");
+        assert_eq!(ink.map(|id| solid(&s, id)), before);
+        assert_eq!(undo_steps(&s), undo);
+    }
+    // Exact makes the tint the full ink, and a row tint makes the full ink a tint.
+    run(&mut s, "recolor.apply", json!({"map": row}));
+    assert_eq!(solid(&s, ink[1]), (color, Some("Ink".into()), 1.0));
+    run(&mut s, "edit.undo", json!({}));
+    select_all(&mut s);
+    let mut half = row.clone();
+    half[0]["tint"] = json!(50);
+    run(&mut s, "recolor.apply", json!({"map": half, "method": "scaleTints"}));
+    assert_eq!(solid(&s, ink[0]).2, 0.5);
+    run(&mut s, "edit.undo", json!({}));
+    let plain = rect(&mut s, json!(color));
+    select_all(&mut s);
+    let r = run(&mut s, "recolor.apply", json!({"map": row, "method": "scaleTints"}));
+    assert_eq!(r["changed"], 1, "{r}");
+    assert_eq!(solid(&s, plain), (color, Some("Ink".into()), 1.0));
+}
+
+/// A row that leaves its color as it is still loses the link to a swatch that the color group's
+/// rewrite gives another color, and the art keeps its stored color.
+#[test]
+fn an_untouched_color_finer_than_its_key_is_unlinked_by_a_group_rewrite() {
+    let mut s = session();
+    let color = Color::cmyk(0.270_04, 0.590_03, 0.9, 0.14);
+    let [full, _] = inked(&mut s, color, "global", 43.0);
+    run(&mut s, "swatch.newGroup", json!({"name": "Inks", "swatches": ["Ink"]}));
+    run(&mut s, "select.set", json!({"ids": [full.0]}));
+    let key = vectorcraft_color::recolor::ColorKey::of(&color).to_string();
+    run(&mut s, "recolor.apply", json!({"map": [{"from": [key], "to": key}], "group": "Inks", "groupColors": ["cmyk 100 0 0 0"]}));
+    assert_eq!(solid(&s, full), (color, None, 1.0));
+    assert_eq!(s.doc().unwrap().doc.swatch("Ink").unwrap().paint.color(), Some(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+}
+
+/// A Global Adjust and a color model still change a color whose row gives it its own color.
+#[test]
+fn a_global_adjust_or_a_model_still_changes_a_color_mapped_to_itself() {
+    let mut s = session();
+    let color = Color::rgb(0.123_456, 0.654_321, 0.9);
+    let [full, _] = inked(&mut s, color, "global", 43.0);
+    run(&mut s, "select.set", json!({"ids": [full.0]}));
+    let key = vectorcraft_color::recolor::ColorKey::of(&color).to_string();
+    let darker = json!({"brightness": -50});
+    run(&mut s, "recolor.apply", json!({"map": [{"from": [key], "to": key}], "globalAdjust": darker}));
+    let (c, link, _) = solid(&s, full);
+    assert!(c.to_lab().l < color.to_lab().l && link.is_none(), "{c:?} {link:?}");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "select.set", json!({"ids": [full.0]}));
+    let cmyk = color.in_model(vectorcraft_color::cms::Model::Cmyk);
+    run(&mut s, "recolor.apply", json!({"map": [{"from": [key], "to": cmyk}], "model": "new"}));
+    let (c, link, _) = solid(&s, full);
+    assert!(matches!(c, Color::Cmyk { .. }) && link.is_none(), "{c:?} {link:?}");
+}
+
 /// A row's `swatch` that is a global swatch of the group being rewritten with another color links
 /// nothing: the row's art takes the row's new color as with no swatch, in its own model and without
 /// the row's tint of the swatch. A swatch of the group that keeps its color still links the art.
