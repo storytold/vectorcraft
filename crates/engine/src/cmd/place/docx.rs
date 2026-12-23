@@ -38,13 +38,14 @@
 //! out. A package with more than [`MAX_FILES`] files, a part that unpacks to more than [`MAX_PART`]
 //! bytes or nests elements more than [`MAX_NESTING`] deep, and a document with more than
 //! [`MAX_PARAGRAPHS`] paragraphs, [`MAX_RUNS`] runs of one formatting or [`text::MAX_TEXT`] bytes of
-//! text (list markers placed as text included) are refused. Tables, content controls and other
-//! containers nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
+//! text (list markers placed as text included) are refused; a document whose numbering part can't be
+//! read is placed without its lists, with a warning. Tables, content controls and other containers
+//! nested more than [`MAX_DEPTH`] deep are skipped, and so are fields nested deeper.
 
 use std::collections::HashMap;
 
 use craft_xml::{Canonical, Doctype, El, Limits, Names, Options};
-use vectorcraft_doc::text::{Kashida, LIST_HANGING_INDENT, ListCounts, ParaList};
+use vectorcraft_doc::text::{Kashida, ListCounts, ParaList};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TabAlign, TabStop, TextRun};
 
 use super::text::{self, Story};
@@ -121,10 +122,17 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     if let Some(xml) = part(&zip, &theme, cmd)? {
         r.theme_fonts(&parse(&xml, &theme, cmd)?);
     }
-    // Read before the styles, which name its lists.
+    // Read before the styles, which name its lists. A document whose numbering part can't be read
+    // is placed without its lists.
     let numbering = relationship(&zip, &main, "numbering", cmd)?.unwrap_or_else(|| format!("{folder}numbering.xml"));
-    if let Some(xml) = part(&zip, &numbering, cmd)? {
-        r.numbering(&parse(&xml, &numbering, cmd)?);
+    let mut unread = None;
+    match part(&zip, &numbering, cmd).and_then(|xml| xml.map(|xml| parse(&xml, &numbering, cmd)).transpose()) {
+        Ok(Some(doc)) => r.numbering(&doc),
+        Ok(None) => {}
+        Err(e) => {
+            let why = if let EngineError::BadParams { msg, .. } = e { msg } else { e.to_string() };
+            unread = Some(format!("the Word document's list numbers, bullets and list indents were left out: {why}"));
+        }
     }
     let styles = relationship(&zip, &main, "styles", cmd)?.unwrap_or_else(|| format!("{folder}styles.xml"));
     if let Some(xml) = part(&zip, &styles, cmd)? {
@@ -133,7 +141,7 @@ pub(super) fn import(bytes: &[u8], cmd: &str) -> Result<(Story, Vec<String>)> {
     if let Some(body) = child(&doc, "body") {
         r.block(body, 0);
     }
-    let warnings = r.lists.warnings();
+    let warnings = unread.into_iter().chain(r.lists.warnings()).collect();
     Ok((r.finish(cmd)?, warnings))
 }
 
@@ -390,13 +398,16 @@ struct Para {
     list: Option<ParaList>,
     /// The paragraph starts with a marker placed as text and a tab, which goes to its start indent.
     marker_tab: bool,
+    /// The paragraph's marker ends where the first line starts and a tab goes after it, so
+    /// [`text::area_text`] starts the line further out by the marker's width.
+    right_marker: bool,
 }
 
 impl Para {
     /// This formatting for the text after a line break in a paragraph with a list marker: without
     /// the marker, and starting at the start indent like the paragraph's other lines.
     fn after_break(self) -> Self {
-        Self { first: 0.0, list: None, marker_tab: false, ..self }
+        Self { first: 0.0, list: None, marker_tab: false, right_marker: false, ..self }
     }
 
     fn apply(&mut self, p: &ParaProps) {
@@ -677,13 +688,16 @@ impl Reader {
         }
         levels.extend(ppr.map(|n| self.para_props(n, None)));
         // The list's level formats the paragraph before the level of the hierarchy that puts the
-        // paragraph in the list does.
+        // paragraph in the list does. `w:numId` and `w:ilvl` are inherited apart (§17.7.2): a
+        // paragraph that names only another list keeps its style's level, or is at that list's first
+        // level when the list doesn't have the style's.
         let (mut num, mut list_level, mut set_by) = (None, 0, None);
         for (i, props) in levels.iter().enumerate() {
             let NumProps { num: n, level } = props.numbering;
             if n.is_some() || level.is_some() {
                 num = n.unwrap_or(num);
-                list_level = level.unwrap_or(if n.is_some() { 0 } else { list_level });
+                let missing = num.is_some_and(|n| self.lists.para(n, list_level).is_none());
+                list_level = level.unwrap_or(if missing { 0 } else { list_level });
                 set_by = Some(i);
             }
         }
@@ -712,7 +726,7 @@ impl Reader {
         if self.marked && joined {
             let line = self.para;
             (para.list, para.marker_tab, para.rtl) = (line.list, line.marker_tab, line.rtl.or(para.rtl));
-            (para.start, para.end, para.first) = (line.start, line.end, line.first);
+            (para.start, para.end, para.first, para.right_marker) = (line.start, line.end, line.first, line.right_marker);
             self.numbered = None;
         } else {
             self.numbered = num.map(|n| (n, list_level));
@@ -755,13 +769,9 @@ impl Reader {
             // A paragraph with a marker is left to right unless it says otherwise, whatever
             // script its text starts in, so that its marker is on that side.
             self.para.rtl = self.para.rtl.or(Some(false));
-            // The marker starts at the first line's start: one that ends there has room before the
-            // text to start further out.
-            if m.right && m.suffix == "\t" {
-                self.para.first = self.para.first.min(-20.0 * LIST_HANGING_INDENT);
-            }
             if m.list.is_some() {
                 self.para.list = m.list;
+                self.para.right_marker = m.right;
                 return;
             }
         }
@@ -774,6 +784,7 @@ impl Reader {
         let spaced = in_table || rtl || matches!(self.para.align, Align::Right | Align::End);
         if !in_table {
             self.para.marker_tab = m.suffix == "\t" && !spaced;
+            self.para.right_marker = m.right && self.para.marker_tab;
             // Only a list's first line hangs at the right of a right-to-left paragraph.
             if rtl {
                 self.para.first = self.para.first.max(0.0);
@@ -982,10 +993,21 @@ impl Reader {
             all.truncate(at);
             self.paras.pop();
         }
+        // Each right-aligned marker's paragraph, characters and formatting: its first character's.
+        let mut right: Vec<(usize, String, Chars)> = vec![];
+        let mut spans = self
+            .spans
+            .iter()
+            .scan(0, |end, (s, chars)| {
+                *end += s.len();
+                Some((*end, *chars))
+            })
+            .peekable();
         // A numbered paragraph is given its number only where the list counts to another one.
-        let (mut counts, mut lines) = (ListCounts::default(), all.split('\n'));
-        for para in &mut self.paras {
-            let empty = lines.next().is_none_or(str::is_empty);
+        let (mut counts, mut lines, mut at) = (ListCounts::default(), all.split('\n'), 0);
+        for (i, para) in self.paras.iter_mut().enumerate() {
+            let line = lines.next().unwrap_or_default();
+            let empty = line.is_empty();
             if let Some(list) = &mut para.list {
                 let mut next = counts;
                 ParaList::next_marker(Some(list.starting_at(None)), empty, &mut next);
@@ -993,7 +1015,20 @@ impl Reader {
                     list.start = None;
                 }
             }
-            ParaList::next_marker(para.list, empty, &mut counts);
+            let marker = ParaList::next_marker(para.list, empty, &mut counts);
+            if para.right_marker {
+                while spans.next_if(|&(end, _)| end <= at).is_some() {}
+                // A marker placed as text ends at the paragraph's first tab.
+                let text = marker.or_else(|| line.split('\t').next().filter(|_| para.marker_tab).map(str::to_string));
+                right.push((i, text.unwrap_or_default(), spans.peek().map(|&(_, chars)| chars).unwrap_or_default()));
+            }
+            at += line.len() + 1;
+        }
+        let mut right_markers = vec![];
+        for (i, text, chars) in right {
+            let style = self.style(&chars);
+            let list = self.paras.get(i).is_some_and(|p| p.list.is_some());
+            right_markers.push((i, TextRun::new(text, if list { ParaList::marker_style(&style) } else { style })));
         }
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
@@ -1019,8 +1054,9 @@ impl Reader {
                 let (left, right) = if rtl && p.list.is_none() { (p.end, p.start) } else { (p.start, p.end) };
                 // The layout adds the indent of the paragraph's list level to its left indent.
                 let left = left - p.list.map_or(0.0, |l| 20.0 * l.level_indent());
-                let marker_stop = (p.marker_tab && p.first < 0.0 && left > 0.0).then(|| TabStop {
-                    position: points(left),
+                // No tab stop is before the frame's edge, where a negative start indent is.
+                let marker_stop = (p.marker_tab && (p.first < 0.0 || p.right_marker)).then(|| TabStop {
+                    position: points(left.max(0.0)),
                     align: TabAlign::Left,
                     leader: String::new(),
                     align_on: '.',
@@ -1050,7 +1086,7 @@ impl Reader {
                 }
             })
             .collect();
-        Ok(Story { runs, paras })
+        Ok(Story { runs, paras, right_markers })
     }
 }
 

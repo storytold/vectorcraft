@@ -182,8 +182,7 @@ impl Lists {
         let name = |font: Option<usize>| font.and_then(|i| fonts.get(i)).map_or("", String::as_str);
         let (list, text) = if level.format == Format::Bullet {
             match bullet(&level.text, name(run.font.or(mark))) {
-                // Spaces, also as a symbol font's code.
-                _ if level.text.chars().all(|c| matches!(c, ' ' | '\u{F020}')) => (None, String::new()),
+                _ if blank(&level.text) => (None, String::new()),
                 Some((b, alike)) => {
                     // The bullet's own character is in the text's font.
                     run.font = None;
@@ -201,7 +200,7 @@ impl Lists {
             };
             let list = ParaList::numbered(style).starting_at(Some(number));
             let drawn = (1..=MAX_LIST_START).contains(&number) && list.marker(number) == text;
-            (drawn.then_some(list), text)
+            (drawn.then_some(list), if blank(&text) { String::new() } else { text })
         };
         let list = list.filter(|_| level.suffix == "\t").map(|l| l.at_level(list_level));
         // A symbol font has only the characters at its own codes.
@@ -258,6 +257,12 @@ pub(super) fn symbol_font(font: &str) -> Option<&'static str> {
         "webdings" => "Webdings",
         _ => return None,
     })
+}
+
+/// Does the marker `text` hold only spaces (no-break spaces and a symbol font's code for one
+/// included), or nothing?
+fn blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || c == '\u{F020}')
 }
 
 /// The bullet of VectorCraft's lists that stands for the bullet character `text` in font `font`,
@@ -327,16 +332,20 @@ fn format(lvl: &El) -> Format {
     })
 }
 
-/// The text of level `lvl` without control characters, cut at the last character that ends within
-/// [`MAX_MARKER`] bytes.
+/// The text of level `lvl` without control characters, cut at the last character, or `%` and its
+/// digit, that ends within [`MAX_MARKER`] bytes.
 fn level_text(lvl: &El) -> String {
     let mut out = String::new();
     for c in child(lvl, "lvlText").and_then(|t| attr(t, "val")).unwrap_or_default().chars().filter(|c| !c.is_control()) {
         if out.len() + c.len_utf8() > MAX_MARKER {
+            if matches!(c, '1'..='9') && out.ends_with('%') {
+                out.pop();
+            }
             break;
         }
         out.push(c);
     }
+    out.shrink_to_fit();
     out
 }
 
@@ -383,6 +392,7 @@ impl Reader {
                     }
                 }
             }
+            num.levels.shrink_to_fit();
             self.lists.num_ids.insert(num_id, self.lists.nums.len());
             self.lists.nums.push(num);
         }
@@ -415,6 +425,8 @@ impl Reader {
                 run: child(lvl, "rPr").map(|r| self.run_props(r)).unwrap_or_default(),
             });
         }
+        // Only the levels counted by [`Lists::keep`] take memory.
+        levels.shrink_to_fit();
         levels
     }
 
@@ -453,6 +465,8 @@ mod tests {
         let r = reader(&(0..many).map(definition).collect::<String>());
         assert!(r.lists.kept <= MAX_LISTS, "{} bytes kept", r.lists.kept);
         assert!(!r.lists.definitions.is_empty() && r.lists.definitions.len() < many, "{} of {many} definitions", r.lists.definitions.len());
+        let spare = |levels: &Vec<Level>| levels.capacity() - levels.len();
+        assert_eq!(r.lists.definitions.iter().map(|d| spare(&d.levels)).sum::<usize>(), 0, "room for levels that aren't counted");
         // The levels that list instances replace count toward the same total.
         let num = |i: usize| {
             format!(r#"<w:num w:numId="{i}"><w:abstractNumId w:val="0"/><w:lvlOverride w:ilvl="0"><w:lvl w:ilvl="0"/></w:lvlOverride></w:num>"#)
@@ -460,6 +474,7 @@ mod tests {
         let r = reader(&format!("{}{}", definition(0), (1..=many).map(num).collect::<String>()));
         assert!(r.lists.kept <= MAX_LISTS, "{} bytes kept", r.lists.kept);
         assert!(!r.lists.nums.is_empty() && r.lists.nums.len() < many, "{} of {many} instances", r.lists.nums.len());
+        assert_eq!(r.lists.nums.iter().map(|n| spare(&n.levels)).sum::<usize>(), 0, "room for levels that aren't counted");
     }
 
     #[test]
@@ -480,6 +495,16 @@ mod tests {
         let letters = NumberStyle::UpperLetters.format(3999);
         assert_eq!(r.lists.marker(0, 1, None, &[]).unwrap().text, letters.repeat(MAX_MARKER / letters.len()), "only whole numbers that fit");
         assert!(r.lists.marker(0, 9, None, &[]).is_none());
+        // The last byte that fits is the `%` of a number.
+        let filler = "x".repeat(MAX_MARKER - 1);
+        let mut r = reader(&format!(
+            concat!(
+                r#"<w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:lvlText w:val="{}%1"/></w:lvl></w:abstractNum>"#,
+                r#"<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>"#
+            ),
+            filler
+        ));
+        assert_eq!(r.lists.marker(0, 0, None, &[]).unwrap().text, filler, "a number is cut with its `%`");
     }
 
     #[test]

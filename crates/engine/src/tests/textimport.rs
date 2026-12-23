@@ -785,12 +785,13 @@ fn docx_symbol_bullets_are_read_in_the_font_of_their_level_or_paragraph_mark() {
 
     // A check mark isn't at a symbol font's codes, also when the font is the paragraph style's or
     // the level's, and a space draws nothing in one.
-    let levels = [lvl(0, "bullet", "\u{2713}", ""), lvl(1, "bullet", "\u{2713}", symbol), lvl(2, "bullet", " ", "")].concat();
+    let levels =
+        [lvl(0, "bullet", "\u{2713}", ""), lvl(1, "bullet", "\u{2713}", symbol), lvl(2, "bullet", " ", ""), lvl(3, "bullet", "\u{A0}", "")].concat();
     let style = format!(r#"<w:style w:type="paragraph" w:styleId="W">{wingdings}</w:style>"#);
     let calibri = r#"<w:r><w:rPr><w:rFonts w:ascii="Calibri"/></w:rPr><w:t>text</w:t></w:r>"#;
-    let body: String = (0..3).map(|level| list_para(1, level, r#"<w:pStyle w:val="W"/>"#, calibri)).collect();
+    let body: String = (0..4).map(|level| list_para(1, level, r#"<w:pStyle w:val="W"/>"#, calibri)).collect();
     let (t, warnings) = placed_lists(&body, &style, &list_definition(1, &levels));
-    assert_eq!(t.plain_text(), "\u{2713}\ttext\n\u{2713}\ttext\ntext");
+    assert_eq!(t.plain_text(), "\u{2713}\ttext\n\u{2713}\ttext\ntext\ntext");
     let marked: Vec<_> = t.runs.iter().filter(|r| r.text.contains('\u{2713}')).map(|r| r.style.font_family.as_str()).collect();
     assert!(!marked.is_empty() && !marked.contains(&"Wingdings") && !marked.contains(&"Symbol"), "{marked:?}");
     assert!(!warnings.to_string().contains("dots"), "{warnings}");
@@ -887,6 +888,68 @@ fn docx_list_markers_stay_beside_their_text() {
     let paras = t.paragraph_styles();
     assert_eq!(paras[0].direction, Some(vectorcraft_doc::text::ParaDirection::LeftToRight), "the marker is at the left whatever the text's script");
     assert_eq!((paras[1].left_indent, paras[1].first_line_indent), (36.0, 0.0), "the first line after a blank marker starts at the indent");
+}
+
+/// Where the layout sets the first character of `word` in `t`, from the frame's left edge.
+fn word_starts(t: &vectorcraft_doc::TextObject, word: &str) -> f64 {
+    let at = t.plain_text().find(word).unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
+    layout.glyphs.iter().find(|g| g.len > 0 && g.byte == at).unwrap().origin.x
+}
+
+#[test]
+fn docx_text_after_a_wide_right_aligned_marker_starts_at_the_left_indent() {
+    let level = |index: usize, format: &str, text: &str| {
+        let start = r#"<w:start w:val="88"/>"#;
+        let rest = r#"<w:lvlJc w:val="right"/><w:pPr><w:ind w:left="2160" w:hanging="180"/></w:pPr>"#;
+        format!(r#"<w:lvl w:ilvl="{index}">{start}<w:numFmt w:val="{format}"/><w:lvlText w:val="{text}"/>{rest}</w:lvl>"#)
+    };
+    let numbering = list_definition(1, &[level(0, "lowerRoman", "%1."), level(1, "decimal", "(%1.%2.%2.%2)")].concat());
+    let runs = |first: &str, second: &str| format!("<w:r><w:t>{first}</w:t><w:br/><w:t>{second}</w:t></w:r>");
+    let body = [list_para(1, 0, "", &runs("listed", "below")), list_para(1, 1, "", &runs("typed", "under"))].concat();
+    let (t, _) = placed_lists(&body, "", &numbering);
+    assert_eq!(t.plain_text(), "listed\nbelow\n(lxxxviii.88.88.88)\ttyped\nunder");
+    assert_eq!(list_markers(&t).first().cloned().flatten().as_deref(), Some("lxxxviii."));
+    let paras = t.paragraph_styles();
+    assert!(paras[0].first_line_indent < -18.0 && paras[2].first_line_indent < -18.0, "both markers are wider than 18 pt");
+    for word in ["listed", "below", "typed", "under"] {
+        let x = word_starts(&t, word);
+        assert!((x - 108.0).abs() < 1e-6, "{word} starts at {x}");
+    }
+}
+
+#[test]
+fn docx_text_after_a_marker_placed_as_text_goes_to_a_left_indent_of_0() {
+    let numbering = list_definition(1, &lvl(0, "decimal", "%1)", r#"<w:pPr><w:ind w:left="0" w:hanging="720"/></w:pPr>"#));
+    let (t, _) = placed_lists(&list_para(1, 0, "", &word_run("word")), "", &numbering);
+    assert_eq!(t.plain_text(), "1)\tword");
+    let x = word_starts(&t, "word");
+    assert!(x.abs() < 1e-6, "the text starts at {x}");
+}
+
+#[test]
+fn docx_whose_numbering_part_cannot_be_read_places_without_its_lists() {
+    // Cut short, and nested more than 256 deep.
+    for (numbering, why) in [("<w:num>".to_string(), "well-formed"), (format!("{}{}", "<w:num>".repeat(300), "</w:num>".repeat(300)), "deep")] {
+        let (t, warnings) = placed_lists(&list_para(1, 0, "", &word_run("kept")), "", &numbering);
+        assert_eq!(t.plain_text(), "kept");
+        assert_eq!(list_markers(&t), [None]);
+        let warnings = warnings.to_string();
+        assert!(warnings.contains("were left out") && warnings.contains(why), "{warnings}");
+    }
+}
+
+#[test]
+fn docx_paragraph_that_names_only_its_list_keeps_its_styles_level() {
+    let two = [lvl(0, "decimal", "%1.", ""), lvl(1, "lowerLetter", "%2.", "")].concat();
+    let numbering = [list_definition(1, &two), list_definition(2, &two), list_definition(3, &lvl(0, "upperRoman", "%1.", ""))].concat();
+    let styles = r#"<w:style w:type="paragraph" w:styleId="S"><w:pPr><w:numPr><w:ilvl w:val="1"/><w:numId w:val="1"/></w:numPr></w:pPr></w:style>"#;
+    let para =
+        |num: usize| format!(r#"<w:p><w:pPr><w:pStyle w:val="S"/><w:numPr><w:numId w:val="{num}"/></w:numPr></w:pPr>{}</w:p>"#, word_run("item"));
+    let (t, _) = placed_lists(&[para(2), para(3)].concat(), styles, &numbering);
+    assert_eq!(list_markers(&t), [Some("a.".to_string()), Some("I.".to_string())], "a list without the style's level takes its first");
+    let levels: Vec<_> = t.paragraph_styles().iter().map(|p| p.list.map_or(0, |l| l.level)).collect();
+    assert_eq!(levels, [2, 1]);
 }
 
 /// Run containers and table rows nested more than 64 deep are left out; ones nested 60 deep are placed.
