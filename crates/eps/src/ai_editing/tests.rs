@@ -3090,6 +3090,37 @@ fn objects_after_a_group_keep_their_transparency() {
     same_lines(&all_looks(&read_back(&doc)), &all_looks(&doc));
 }
 
+/// The transparency set inside a clipping group stays in force after its `Q`, so a path at half
+/// opacity after an opaque clipping group sets its own again, whatever was set before the group: the
+/// clipping group of clipped art, and the one written around an image cut to a clipping object that
+/// isn't a path.
+#[test]
+fn objects_after_a_clipping_group_keep_their_transparency() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let faint = |doc: &mut Document, x: f64| see_through(square(doc, Rect::new(x, 0.0, x + 10.0, 10.0), red), 0.5, BlendMode::Normal);
+    for what in ["art", "image"] {
+        let mut doc = Document::new(200.0, 100.0);
+        let layer = doc.layers[0].id;
+        let before = faint(&mut doc, 0.0);
+        let shape = clipping(&mut doc, shapes::rectangle(Rect::new(20.0, 0.0, 40.0, 20.0)));
+        let members = if what == "art" {
+            vec![shape, square(&mut doc, Rect::new(15.0, 0.0, 45.0, 30.0), red)]
+        } else {
+            let im = image_node(&mut doc, ImageBlob::png(rgb_png()), (3, 2), Affine::translate((15.0, 0.0)) * Affine::scale(10.0), None);
+            vec![group(&mut doc, vec![shape], false), im]
+        };
+        let clipped = group(&mut doc, members, true);
+        let after = faint(&mut doc, 60.0);
+        for n in [before, clipped, after] {
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        assert!(program_shown(&doc).contains("\nq\n"), "{what}");
+        let back = read_back(&doc);
+        let opacities: Vec<f32> = back.layers[0].children().unwrap().iter().map(|n| n.opacity).collect();
+        assert_eq!(opacities, [0.5, 1.0, 0.5], "{what}");
+    }
+}
+
 #[test]
 fn transparency_of_single_fills_and_layer_masks_is_reported_left_out() {
     let mut doc = Document::new(200.0, 100.0);
@@ -17328,6 +17359,88 @@ fn blends_of_compound_paths_groups_and_62_keys_are_read_back_live() {
     assert_blends_read_back_live(&doc);
 }
 
+/// A clipping group whose 20 pt square clipping path at (x, y), painted with `look`, clips a 30 pt
+/// square of `c` around it.
+fn window(doc: &mut Document, x: f64, y: f64, look: Appearance, c: Color) -> Arc<Node> {
+    let mut clip = clipping(doc, shapes::rectangle(Rect::new(x, y, x + 20.0, y + 20.0)));
+    clip.appearance = look.into();
+    let inside = square(doc, Rect::new(x - 5.0, y - 5.0, x + 25.0, y + 25.0), c);
+    Arc::new(group(doc, vec![clip, inside], true))
+}
+
+/// A clipping group ([`window`]) and a square, 100 pt apart.
+fn window_and_square(doc: &mut Document) -> [Arc<Node>; 2] {
+    let empty = Appearance::basic(Paint::None, Paint::None, 0.0);
+    [window(doc, 20.0, 20.0, empty, Color::rgb(1.0, 0.0, 0.0)), key_square(doc, 120.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 1.0))]
+}
+
+/// Blends of clipping groups come back live, each key a clipping group again and the steps laid out
+/// the same: `Plain`, clipping paths with a fill and a stroke of no paint; `Painted`, clipping paths
+/// with a fill and a stroke; `Ring`, unpainted compound clipping paths; and `Nested`, groups of a
+/// square and a clipping group that holds another clipping group. A blend like `Plain` with one of
+/// its clipping paths hidden is written as its steps with a warning.
+#[test]
+fn blends_of_clipping_groups_are_read_back_live() {
+    let mut doc = Document::new(400.0, 300.0);
+    let layer = doc.layers[0].id;
+    let (red, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+    let add = |doc: &mut Document, name: &str, keys: Vec<Arc<Node>>, steps: u32| {
+        let n = blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Steps(steps), ..BlendSpec::default() });
+        doc.insert(Some(layer), usize::MAX, named(n, name)).unwrap();
+    };
+    let empty = || Appearance::basic(Paint::None, Paint::None, 0.0);
+    let keys = vec![window(&mut doc, 20.0, 20.0, empty(), red), window(&mut doc, 120.0, 20.0, empty(), blue)];
+    add(&mut doc, "Plain", keys, 3);
+    let edged = |c: Color| Appearance::basic(solid(Color::rgb(1.0, 1.0, 0.0)), solid(c), 2.0);
+    let keys = vec![window(&mut doc, 20.0, 80.0, edged(blue), red), window(&mut doc, 120.0, 80.0, edged(red), blue)];
+    add(&mut doc, "Painted", keys, 2);
+    let ring = |doc: &mut Document, x: f64, c: Color| {
+        let outer = clipping(doc, shapes::rectangle(Rect::new(x, 140.0, x + 20.0, 160.0)));
+        let inner = clipping(doc, shapes::rectangle(Rect::new(x + 5.0, 145.0, x + 15.0, 155.0)));
+        let clip = Node::new(doc.alloc_id(), NodeKind::Compound { children: vec![Arc::new(outer), Arc::new(inner)], rule: FillRule::EvenOdd });
+        let inside = square(doc, Rect::new(x - 5.0, 135.0, x + 25.0, 165.0), c);
+        Arc::new(group(doc, vec![clip, inside], true))
+    };
+    let keys = vec![ring(&mut doc, 20.0, red), ring(&mut doc, 120.0, blue)];
+    add(&mut doc, "Ring", keys, 2);
+    let nest = |doc: &mut Document, x: f64, c: Color| {
+        let inner = (*window(doc, x + 5.0, 205.0, empty(), c)).clone();
+        let clip = clipping(doc, shapes::rectangle(Rect::new(x, 200.0, x + 20.0, 220.0)));
+        let outer = group(doc, vec![clip, inner], true);
+        let beside = square(doc, Rect::new(x + 30.0, 200.0, x + 40.0, 210.0), c);
+        Arc::new(group(doc, vec![beside, outer], false))
+    };
+    let keys = vec![nest(&mut doc, 20.0, red), nest(&mut doc, 120.0, blue)];
+    add(&mut doc, "Nested", keys, 2);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
+    assert_blends_read_back_live(&doc);
+    let back = read_back(&doc);
+    let clip_groups = |doc: &Document| -> Vec<usize> {
+        let mut out = vec![];
+        for b in blends_in(doc) {
+            for k in b.children().unwrap() {
+                let mut found = 0;
+                k.walk(&mut |n| found += usize::from(matches!(n.kind, NodeKind::Group { clip: true, .. })));
+                out.push(found);
+            }
+        }
+        out
+    };
+    assert_eq!(clip_groups(&back), [1, 1, 1, 1, 1, 1, 2, 2]);
+
+    let mut doc = Document::new(400.0, 100.0);
+    let layer = doc.layers[0].id;
+    let mut keys = vec![window(&mut doc, 20.0, 20.0, empty(), red), window(&mut doc, 120.0, 20.0, empty(), blue)];
+    let NodeKind::Group { children, .. } = &mut Arc::make_mut(&mut keys[0]).kind else { panic!("a clipping group") };
+    Arc::make_mut(&mut children[0]).visible = false;
+    let n = blend_of(&mut doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() });
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.iter().any(|w| w == writer::BLENDS), "{:?}", out.warnings);
+    assert!(!program(&doc).contains("ShapeBlendPathType"));
+}
+
 /// After a path at half opacity, a blend's steps set their own transparency and lock and hidden
 /// state on plain lines: readers of the printed form skip the blend's keys on `%_` lines.
 #[test]
@@ -17433,10 +17546,12 @@ fn blends_write_the_same_bytes_again() {
 /// the editing copy writes otherwise); a key with Offset Path or Roughen, a group key with a fill of its own, or a
 /// compound shape key (which baking changes); a group key holding an empty path, path keys of two
 /// subpaths, a compound path key with a member of two subpaths (which the editing copy writes
-/// otherwise); a clipping group
-/// key; a hidden key; a key holding a
-/// blend; keys with gradient fills (whose steps the reader can't compare); more than 62 keys; a
-/// spine of two parts; and step counts on the edge of rounding (Smooth Color of one color with
+/// otherwise); a clipping group key that clips by a group; clipping group keys of which one
+/// clipping path is filled and the other has a fill of no paint; a clipping group and a path,
+/// each alone or in a group, with a step that has the clipping group with the path's fill (with no
+/// such step, they come back live); a hidden key; a key holding a blend; keys with gradient fills
+/// (whose steps the reader can't compare); more than 62 keys; a spine of two parts; and step counts
+/// on the edge of rounding (Smooth Color of one color with
 /// edges four and a half key widths apart, Specified Distance of two and a half steps, and 0.03 pt
 /// past them on a spine of 200 segments). Smooth Color of one color with edges five key widths
 /// apart comes back live, and so does that Specified Distance blend on a spine of two segments.
@@ -17738,13 +17853,42 @@ fn blends_the_reader_cant_read_are_written_as_their_steps() {
             })),
         ),
         (
-            "clipping group key",
+            "clipping group key that clips by a group",
             Box::new(with_keys(|doc| {
-                let clip = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default());
+                let shape = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), Appearance::default());
+                let clip = group(doc, vec![shape], false);
                 let inside = key_square(doc, 15.0, 15.0, 30.0, Color::rgb(1.0, 0.0, 0.0));
                 let g = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), inside], clip: true });
                 vec![Arc::new(g), key_square(doc, 120.0, 20.0, 20.0, Color::rgb(0.0, 0.0, 1.0))]
             })),
+        ),
+        (
+            "clipping group keys, one clipping path filled and the other with a fill of no paint",
+            Box::new(with_keys(|doc| {
+                let empty = Appearance::basic(Paint::None, Paint::None, 0.0);
+                let filled = Appearance::basic(solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0);
+                vec![window(doc, 20.0, 20.0, empty, Color::rgb(1.0, 0.0, 0.0)), window(doc, 120.0, 20.0, filled, Color::rgb(0.0, 0.0, 1.0))]
+            })),
+        ),
+        // The one step is a copy of the second key: the path, then the clipping group.
+        ("live", Box::new(with_keys(|doc| window_and_square(doc).into()))),
+        (
+            "a path, then a clipping group, whose step is the clipping group with the path's fill",
+            Box::new(with_keys(|doc| window_and_square(doc).into_iter().rev().collect())),
+        ),
+        (
+            "a clipping group, then a path, whose first of three steps is the clipping group with the path's fill",
+            Box::new(|doc: &mut Document| {
+                let keys = window_and_square(doc).into();
+                blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() })
+            }),
+        ),
+        (
+            "a group holding a clipping group and a group holding a path, whose first step holds the clipping group with the path's fill",
+            Box::new(|doc: &mut Document| {
+                let keys = window_and_square(doc).map(|n| Arc::new(Node::group(doc.alloc_id(), vec![n]))).into();
+                blend_of(doc, keys, BlendSpec { spacing: BlendSpacing::Steps(3), ..BlendSpec::default() })
+            }),
         ),
         (
             "a spine of two parts",
