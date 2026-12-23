@@ -79,6 +79,60 @@ fn soft_mask_groups_keep_screen_luminance() {
     assert!(t.contains("/CS/DeviceCMYK") && t.contains("/S/Luminosity") && t.contains("/CS/DeviceRGB"), "{t}");
 }
 
+/// The soft mask below a partly transparent element of a knockout group divides gray levels with a
+/// Color Dodge ([`crate::export`]). The group the Color Dodge is in and those it draws blend in the
+/// RGB space of the mask's own group, whatever space the page blends in.
+#[test]
+fn groups_inside_a_knockout_mask_keep_the_rgb_of_the_mask() {
+    for profiles in [ProfileInclusion::None, ProfileInclusion::All] {
+        let mut d = magenta(ColorMode::Cmyk);
+        let mut children = vec![square(|_| ()), square(|n| n.appearance.fill_mut().unwrap().opacity = 0.5)];
+        children[1].opacity = 0.5;
+        for n in &mut children {
+            n.id = d.alloc_id();
+        }
+        let mut group = Node::group(NodeId(0), children.into_iter().map(Arc::new).collect());
+        group.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, group);
+        let mut options = PdfOptions::uncompressed();
+        options.settings.output.profiles = Some(profiles);
+        let bytes = export(&d, &options).unwrap();
+        let file = String::from_utf8_lossy(&bytes);
+        // Each object's number and what it holds.
+        let objects: Vec<(u32, &str)> = file
+            .split("endobj\n")
+            .filter_map(|o| {
+                let (head, body) = o.split_once(" 0 obj\n")?;
+                Some((head.lines().last()?.parse().ok()?, body))
+            })
+            .collect();
+        let number = |text: &str| objects.iter().find(|(_, body)| body.contains(text)).unwrap_or_else(|| panic!("{profiles:?}: no {text}")).0;
+        let body = |n: u32| objects.iter().find(|(m, _)| *m == n).unwrap().1;
+        // What a form's group blends in: `/DeviceRGB` or a reference to a color space.
+        let space = |form: &str| form.split("/CS").nth(1).unwrap().split(['>', '/']).find(|s| !s.is_empty()).unwrap().trim().to_string();
+        let mask = body(number("/S/Luminosity")).split("/G ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        let rgb = space(body(mask));
+
+        let dodge = number("/BM/ColorDodge");
+        let resources = number(&format!(" {dodge} 0 R"));
+        let form = body(number(&format!("/Resources {resources} 0 R")));
+        assert_eq!(space(form), rgb, "{profiles:?}: the group with the Color Dodge");
+        // The groups a resource dictionary names.
+        let drawn = |resources: u32| -> Vec<&str> {
+            let named = body(resources).split("/XObject<<").nth(1).unwrap().split(">>").next().unwrap();
+            named.split('/').skip(1).map(|x| body(x.split(' ').nth(1).unwrap().parse().unwrap())).collect()
+        };
+        for group in drawn(resources) {
+            assert_eq!(space(group), rgb, "{profiles:?}: a group in the mask");
+        }
+        // The group that holds the page's art blends in CMYK.
+        let page = body(number("/Type/Page/")).split("/Resources ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+        for group in drawn(page) {
+            assert_ne!(space(group), rgb, "{profiles:?}: the page's group");
+        }
+    }
+}
+
 #[test]
 fn constant_alpha_masks_are_white() {
     // #1286: a black cover hides the whole page in readers that take the mask's luminosity.
