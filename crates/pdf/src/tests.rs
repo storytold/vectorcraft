@@ -51,6 +51,7 @@ mod settings;
 mod spread;
 pub(super) mod stroke;
 mod strokeout;
+mod tagged;
 mod text_placement;
 mod textstroke;
 mod webview;

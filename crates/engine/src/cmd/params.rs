@@ -1079,6 +1079,9 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
         }
         // Export Assets exports with, and stores, Export for Screens' format rows and settings.
         ("assets.export" | "assets.settings.set", _) => return check_screen_rows(id, "", given),
+        ("pdf.preset.save", _) if given.contains_key("tagged") => {
+            return Err(bad(id, "a PDF preset doesn't keep `tagged`: give it to the export (document.exportPdf)"));
+        }
         _ => {}
     }
     let mut keys: Vec<&str> = vec!["path", "format", "acknowledgeLoss"];

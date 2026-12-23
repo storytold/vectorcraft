@@ -5,6 +5,8 @@ use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::{MaskId, OpacityMask};
 
+use crate::tags::Tagging;
+
 use super::exporter::{UNDECODED, address, blend, color, constant_mask, cover, in_range, norm, rects_overlap, rule, to_path, writable, xf};
 use super::{
     Affine, AppearanceItem, BezPath, BlendMode, Document, Exporter, Fill, FillRule, GradientKind, LineCap, LineJoin, Mark, Node, NodeKind,
@@ -60,6 +62,10 @@ struct MaskedImage {
 /// The opacity masks that the painted parts of a clipping path share, each with its drawing once
 /// one of the parts has drawn it.
 pub(super) type SharedMasks = HashMap<MaskId, Option<DrawnMask>>;
+
+/// The strokes that a clipping path paints over the artwork, the opacity masks they share with what
+/// it painted before them, and their optional tagging override.
+type ClipStrokes = (Option<Arc<Node>>, SharedMasks, Option<Tagging>);
 
 /// The drawing of an opacity mask.
 pub(super) struct DrawnMask {
@@ -142,7 +148,9 @@ impl Exporter<'_> {
             cover(&mut ms, page, if m.clip { 0 } else { 255 }, 1.0);
         }
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
-        // and has no inks to overprint (its characters do not darken either).
+        // and has no inks to overprint (its characters do not darken either). A reader doesn't read
+        // its characters.
+        let tagging = std::mem::take(&mut self.tagging);
         let knockout = std::mem::take(&mut self.knockout);
         let overprint = std::mem::take(&mut self.overprint);
         let darken = std::mem::take(&mut self.darken_overprints);
@@ -150,6 +158,7 @@ impl Exporter<'_> {
         let brush_plate = self.brush_plate.take();
         let shared_masks = std::mem::take(&mut self.shared_masks);
         self.node(&mut ms, &m.art, page, true);
+        self.tagging = tagging;
         self.shared_masks = shared_masks;
         self.brush_plate = brush_plate;
         let incomplete = self.image_left_out.unwrap_or(false);
@@ -380,9 +389,11 @@ impl Exporter<'_> {
             let mut als = Surface::stream(ab.surface());
             als.push_transform(&transform);
             let overprint = std::mem::take(&mut self.overprint);
+            let tagging = std::mem::take(&mut self.tagging);
             for (shape, measured) in shapes {
                 self.measured_node(&mut als, shape, page, false, *measured);
             }
+            self.tagging = tagging;
             self.overprint = overprint;
             als.pop();
             als.finish();
@@ -442,7 +453,9 @@ impl Exporter<'_> {
                 let mut als = Surface::stream(ab.surface());
                 als.push_transform(&transform);
                 let overprint = std::mem::take(&mut self.overprint);
+                let tagging = std::mem::take(&mut self.tagging);
                 self.measured_node(&mut als, &shape, page, false, Some(measured));
+                self.tagging = tagging;
                 self.overprint = overprint;
                 als.pop();
                 als.finish();
@@ -482,13 +495,19 @@ impl Exporter<'_> {
     /// Paint the frame outside the glyph clip, then character fills, clipped artwork and strokes.
     fn clip_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect) {
         let Some((clip, rest)) = children.split_first() else { return };
-        let Some((open, stroke, mut shared)) = self.open_clip(s, clip, rest, page) else { return };
+        let Some((open, (stroke, mut shared, stroke_tagging))) = self.open_clip(s, clip, rest, page) else { return };
         if open {
             self.children(s, rest, page);
             s.pop();
         }
         if let Some(stroke) = stroke {
-            self.clip_part(s, &stroke, page, &mut shared);
+            if let Some(stroke_tagging) = stroke_tagging {
+                let tagging = std::mem::replace(&mut self.tagging, stroke_tagging);
+                self.clip_part(s, &stroke, page, &mut shared);
+                self.tagging = tagging;
+            } else {
+                self.clip_part(s, &stroke, page, &mut shared);
+            }
         }
     }
 
@@ -500,12 +519,11 @@ impl Exporter<'_> {
     }
 
     /// Paint what clipping object `clip` paints behind the artwork and clip what is drawn next to
-    /// it. Returns whether that clip is open, the strokes to paint over the artwork and the opacity
-    /// masks they share with what is painted here. The clip is not open when the artwork `rest` was
-    /// drawn here, in the parts of a long clipping path ([`Self::clipped_in_parts`]). `None`, with
-    /// nothing clipped, when the object has no outline.
+    /// it. Returns whether that clip is open, and the strokes to paint over the artwork. The clip is
+    /// not open when the artwork `rest` was drawn here, in the parts of a long clipping path
+    /// ([`Self::clipped_in_parts`]). `None`, with nothing clipped, when the object has no outline.
     #[inline(never)]
-    fn open_clip(&mut self, s: &mut Surface, clip: &Node, rest: &[Arc<Node>], page: Rect) -> Option<(bool, Option<Arc<Node>>, SharedMasks)> {
+    fn open_clip(&mut self, s: &mut Surface, clip: &Node, rest: &[Arc<Node>], page: Rect) -> Option<(bool, ClipStrokes)> {
         let paint = clip.clip_paint();
         let (background, fill, stroke) = (paint.background.map(Arc::new), paint.fill.map(Arc::new), paint.stroke.map(Arc::new));
         let parts = [&background, &fill, &stroke].into_iter().flatten();
@@ -516,13 +534,23 @@ impl Exporter<'_> {
         let outline = vectorcraft_effects::clip_outline(clip)?;
         let p = to_path(s, &outline.0)?;
         if fill.is_none() && self.clipped_in_parts(s, &outline, rest, page) {
-            return Some((false, stroke, shared));
+            return Some((false, (stroke, shared, None)));
         }
         self.push_clip(s, (&outline.0, &p), rule(outline.1), page);
+        let mut stroke_tagging = None;
         if let Some(fill) = &fill {
+            let nested = |tagging: &Tagging| if let Tagging::Inside(shown) = tagging { shown.nested.len() } else { 0 };
+            let before = (self.tags.len(), nested(&self.tagging));
             self.clip_part(s, fill, page, &mut shared);
+            if matches!(clip.kind, NodeKind::Text(_)) {
+                if nested(&self.tagging) > before.1 {
+                    stroke_tagging = Some(Tagging::Off);
+                } else if self.tags.len() > before.0 {
+                    stroke_tagging = u32::try_from(before.0).ok().map(Tagging::Again);
+                }
+            }
         }
-        Some((true, stroke, shared))
+        Some((true, (stroke, shared, stroke_tagging)))
     }
 
     /// [`Self::node`] with the box of `n` in `measured`, when its parent measured it.
@@ -1105,9 +1133,12 @@ impl Exporter<'_> {
         let doc = self.doc;
         if let Some(def) = doc.pattern(name) {
             self.warn("pattern fills nested more than 4 patterns deep, or with tiles too large for PDF, are written as their tiles");
+            let tagging = std::mem::take(&mut self.tagging);
             for inst in def.instances_in(at, area) {
                 self.node(s, &inst, area, true);
             }
+            self.tagging = tagging;
+            self.tagging.spell_out();
         }
         for _ in 0..pushes {
             s.pop();
@@ -1387,9 +1418,12 @@ impl Exporter<'_> {
                 }
                 pushes += 1;
             }
+            let tagging = std::mem::take(&mut ex.tagging);
             for piece in &art {
                 ex.node(s, piece, page, false);
             }
+            ex.tagging = tagging;
+            ex.tagging.spell_out();
             for _ in 0..pushes {
                 s.pop();
             }
