@@ -792,16 +792,20 @@ fn type_on_a_path_off_the_artboard_is_plotted_where_its_glyphs_reach_it() {
 }
 
 /// Area type past the plotter's range whose frame is right of the region asked for, and whose
-/// characters hang onto that region, is cut off with a warning.
+/// characters hang onto that region, is cut off with a warning. Type that stays in its frame, and
+/// type below the region that hangs past its frame beside it, gives no warning. No case warns that
+/// type is drawn as outlines, as none is drawn.
 #[test]
 fn area_type_that_hangs_onto_the_region_past_the_plotter_range_warns() {
     for holder in ["type", "group", "symbol"] {
-        for (indent, warned) in [(-60.0, true), (0.0, false)] {
-            let frame = shapes::rectangle(Rect::new(700_010.0, 10.0, 700_100.0, 60.0));
+        for (top, indent, warned) in [(10.0, -60.0, true), (10.0, 0.0, false), (120.0, -60.0, false)] {
+            let frame = shapes::rectangle(Rect::new(700_010.0, top, 700_100.0, top + 50.0));
             let d = type_in(holder, vectorcraft_doc::TextKind::Area { frame }, indent);
             let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
-            assert_eq!(out.warnings.iter().any(|w| w == OUT_OF_RANGE), warned, "{holder}, indent {indent}: {:?}", out.warnings);
-            assert_eq!(text(&out), "IN;PU;SP0;", "{holder}, indent {indent}");
+            let case = format!("{holder}, top {top}, indent {indent}: {:?}", out.warnings);
+            assert_eq!(out.warnings.iter().any(|w| w == OUT_OF_RANGE), warned, "{case}");
+            assert!(!out.warnings.iter().any(|w| w == TEXT_OUTLINES), "{case}");
+            assert_eq!(text(&out), "IN;PU;SP0;", "{case}");
         }
     }
 }
@@ -1103,7 +1107,7 @@ fn measuring_a_shadow_off_the_artboard_takes_nothing_from_what_the_plot_may_look
     let mut walk = Walk::new(&d, d.artboards[0].rect, 0.1);
     walk.node(&d.layers[0], false);
     assert_eq!(walk.look_left, vectorcraft_effects::MAX_LOOKED_AT);
-    assert!(walk.measured.3 < vectorcraft_effects::MAX_LOOKED_AT, "the brushed stroke was looked at");
+    assert!(walk.range_walks.look_left < vectorcraft_effects::MAX_LOOKED_AT, "the brushed stroke was looked at");
     assert!(walk.warnings.is_empty(), "{:?}", walk.warnings);
 }
 
@@ -1227,16 +1231,74 @@ fn measuring_type_past_the_plotter_range_takes_nothing_from_the_plot() {
         let region = Rect::new(0.0, 0.0, 700_000.0, 100.0);
         let mut walk = Walk::new(&d, Rect::new(0.0, 0.0, 590_000.0, 100.0), 0.1);
         walk.range = Some((Rect::new(-590_000.0, -590_000.0, 590_000.0, 590_000.0), region));
+        walk.asked = Region::new(vec![corners(region)], FillRule::NonZero);
         let spent = |w: &Walk| (w.symbol_nodes, w.generated, w.clip_tests, w.look_left, w.points);
         let before = spent(&walk);
         walk.node(&object, false);
         assert_eq!(spent(&walk), before, "{context}");
-        assert!(walk.runs.is_empty() && !walk.measuring, "{context}");
-        let measured = if holder == "symbol" { walk.measured.0 } else { walk.measured.1 };
+        assert!(walk.runs.is_empty() && !walk.range_walking, "{context}");
+        let measured = if holder == "symbol" { walk.range_walks.symbol_nodes } else { walk.range_walks.generated };
         assert!(measured > 0, "{context}: its art was made to be measured");
         let expected: &[&str] = if reaches { &[OUT_OF_RANGE] } else { &[] };
         assert_eq!(walk.warnings, expected, "{context}");
     }
+}
+
+/// Type and paths past the plotter's range on the region asked for are cut off with a warning when
+/// they paint, and give none when their fills and strokes paint nothing: type that hangs onto the
+/// region, type whose frame lies on it, and a path on it, each alone, in a group and in a symbol.
+#[test]
+fn art_that_paints_nothing_past_the_plotter_range_gives_no_warning() {
+    let hanging = Rect::new(700_010.0, 10.0, 700_100.0, 60.0);
+    let inside = Rect::new(690_000.0, 10.0, 690_090.0, 60.0);
+    for holder in ["type", "group", "symbol"] {
+        for (what, painted) in [("hanging", true), ("hanging", false), ("inside", true), ("inside", false), ("path", true), ("path", false)] {
+            let (frame, indent) = if what == "hanging" { (hanging, -60.0) } else { (inside, 0.0) };
+            let mut d = type_in(holder, vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(frame) }, indent);
+            let change = |n: &mut Node| {
+                if what == "path" {
+                    let fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                    *n = Node::path(n.id, shapes::rectangle(inside), Appearance::basic(fill, Paint::None, 0.0));
+                } else if let NodeKind::Text(t) = &mut n.kind
+                    && !painted
+                {
+                    t.runs.iter_mut().for_each(|r| (r.style.fill, r.style.stroke) = (Paint::None, Paint::None));
+                }
+            };
+            if holder == "symbol" {
+                change(Arc::make_mut(&mut d.symbols[0].art));
+            } else {
+                let mut n = Arc::make_mut(&mut d.layers[0]).children_mut().and_then(|c| c.last_mut()).map(Arc::make_mut).expect("art");
+                if holder == "group" {
+                    n = n.children_mut().and_then(|c| c.last_mut()).map(Arc::make_mut).expect("a member");
+                }
+                change(n);
+            }
+            let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+            let warnings: &[&str] = if painted { &[OUT_OF_RANGE] } else { &[] };
+            assert_eq!(out.warnings, warnings, "{holder}, {what}, painted: {painted}");
+            assert_eq!(text(&out), "IN;PU;SP0;", "{holder}, {what}, painted: {painted}");
+        }
+    }
+}
+
+/// Walking art that is not plotted, to see whether it crosses the region past the plotter's range,
+/// spends none of the objects that plotted symbol art may hold.
+#[test]
+fn art_walked_for_the_range_warning_leaves_the_plots_limits_alone() {
+    let frame = shapes::rectangle(Rect::new(700_010.0, 120.0, 700_100.0, 170.0));
+    let mut d = type_in("symbol", vectorcraft_doc::TextKind::Area { frame }, -60.0);
+    let art = stroked(&mut d, rect(10.0, 10.0, 60.0, 40.0), Color::BLACK);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "plotted".into(), art: Arc::new(art) });
+    let layer = d.layers[0].id;
+    let id = d.alloc_id();
+    d.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::SymbolInstance { symbol: "plotted".into(), xf: Affine::IDENTITY })).unwrap();
+    // Room for the one object of the plotted symbol.
+    crate::expansion_test::with_used(vectorcraft_doc::MAX_SYMBOL_NODES - 1, || {
+        let out = plot(&d, &HpglOptions { region: Rect::new(0.0, 0.0, 700_000.0, 100.0), ..HpglOptions::default() });
+        assert!(text(&out).contains("PD"), "{}", text(&out));
+        assert!(!out.warnings.iter().any(|w| w == SYMBOLS_LEFT_OUT || w == OUT_OF_RANGE), "{:?}", out.warnings);
+    });
 }
 
 #[test]
