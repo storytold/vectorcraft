@@ -837,7 +837,9 @@ pub(super) fn build_weighing(
         let scale = crate::import::ate::art_scale(to_doc);
         let in_symbols = symbol_text_objects(&doc);
         let in_symbols = symbol_made.iter().filter_map(|(story, frame, id)| Some((read.own_scale(*story, *frame)? / scale, *in_symbols.get(id)?)));
-        let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols));
+        let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(in_symbols.clone()), true);
+        let own_scales = crate::import::ate::linked_own_scales(kept.chain(in_symbols), false);
+        doc.char_styles = texts.character_style_defs(scale, &character_scales).into();
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales).into();
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the

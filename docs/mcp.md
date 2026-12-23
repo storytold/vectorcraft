@@ -21489,6 +21489,16 @@ clears the settings, and Missing Glyph Protection keeps them on the characters t
 `fontAxes` only when set, and a character style captured from type (`charStyle.new`, `charStyle.redefine`) sets them
 explicitly, `{}` for none. Each command is one undo step.
 
+A character style's `attrs` can hold `font_postscript`, the PostScript name an opened file gave the font (`null`: none).
+`charStyle.new` does not capture it from type, and `charStyle.redefine` does only when the style already has the key.
+With `charStyle.edit` and `charStyle.setAttrs`, `null` or a name goes to the linked text that already has the style's font
+when the text has no name of its own: its name is the one the old definition gave or, when that left the key out, the one
+the text had under it. Leaving the key out removes the name the style gave. Linked text that changes to the style's font
+with the edit takes the version, PostScript name and Variable Font settings the new definition gives, also in place of
+values set on the text for the font it had. When that font is the Normal style's, it takes from Normal those the new
+definition leaves out; a value the definition gives, `null` included, replaces Normal's. Text in another font does not
+take Normal's.
+
 ```json
 {"name":"run_command","arguments":{"command":"text.fontList","params":{"family":"Bahnschrift","style":"Regular"}}}
 {"name":"run_command","arguments":{"command":"text.setFormat","params":{"fontAxes":{"wght":650,"wdth":87.5}}}}
