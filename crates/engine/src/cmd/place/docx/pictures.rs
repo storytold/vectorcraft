@@ -87,6 +87,8 @@ pub(super) struct Drawings<'a> {
     count: usize,
     /// The bytes taken of [`Limits::bytes`].
     spent: u64,
+    /// The bytes given back for the pixels of damaged images.
+    given_back: u64,
     /// No more metafiles are read: the art of one was past the limit.
     no_metafiles: bool,
     /// How many pictures are left out for each reason, in the order of [`LeftOut::ALL`].
@@ -294,6 +296,17 @@ impl<'a> Drawings<'a> {
         Ok(())
     }
 
+    /// Gives back `bytes` taken for the pixels of an image that proved damaged, so that it doesn't
+    /// keep out the pictures after it. No more than the limit is given back in all, which bounds the
+    /// pixels decoded to twice the limit.
+    fn give_back(&mut self, bytes: u64) {
+        let given_back = self.given_back.saturating_add(bytes);
+        if given_back <= self.limits.bytes {
+            self.given_back = given_back;
+            self.spent = self.spent.saturating_sub(bytes);
+        }
+    }
+
     /// The picture in the part `name`.
     fn load(&mut self, name: &str) -> std::result::Result<Source, LeftOut> {
         // The document isn't placed once Cancel is pressed.
@@ -316,9 +329,16 @@ impl<'a> Drawings<'a> {
         let kind = craft_image_codecs::detect(&bytes).filter(|_| format.raster).ok_or(LeftOut::Format)?;
         let (w, h, px) = vectorcraft_doc::decode::decoded_layout(&bytes, kind).ok_or(LeftOut::Unreadable)?;
         // The renderers draw every image as RGBA.
-        self.spend(u64::from(w).saturating_mul(u64::from(h)).saturating_mul(px.max(4)))?;
-        let mut img = fileio::raster_image(&bytes).map_err(|_| LeftOut::Unreadable)?;
-        img.blob = links::readable(img.blob, links::kept_unread(&bytes), false).map_err(|_| LeftOut::Unreadable)?;
+        let pixels = u64::from(w).saturating_mul(u64::from(h)).saturating_mul(px.max(4));
+        self.spend(pixels)?;
+        let read = fileio::raster_image(&bytes).and_then(|mut img| {
+            img.blob = links::readable(img.blob, links::kept_unread(&bytes), false)?;
+            Ok(img)
+        });
+        let Ok(img) = read else {
+            self.give_back(pixels);
+            return Err(LeftOut::Unreadable);
+        };
         let (sx, sy) = pt_per_px(img.ppi);
         let natural = Rect::new(0.0, 0.0, f64::from(img.width) * sx, f64::from(img.height) * sy);
         let clip = img.clip.clone().map(|(path, _)| path);
@@ -584,6 +604,31 @@ mod tests {
         let (read, shown, warnings) = placed(&package, Limits { bytes, ..Limits::default() });
         assert_eq!((read, shown), (1, vec![0]), "the other picture is within the limit");
         assert_eq!(warnings, ["1 picture in the Word document was left out: missing from the document or damaged"]);
+    }
+
+    /// An image whose pixels can't be read takes only its file's size, until what is given back for
+    /// such images reaches the limit.
+    #[test]
+    fn a_damaged_image_gives_its_pixels_back() {
+        let good = png(100, 50, [200, 0, 0]);
+        let mut bad = good.clone();
+        // The header of the compressed pixels.
+        let at = bad.windows(4).position(|w| w == b"IDAT").unwrap() + 4;
+        bad[at..at + 2].copy_from_slice(&[0xFF, 0xFF]);
+        let pixels = 100 * 50 * 4;
+        let media = [("a.png", bad.as_slice()), ("b.png", bad.as_slice()), ("c.png", good.as_slice())];
+        let bytes = bad.len() as u64 + good.len() as u64 + pixels;
+        let (read, shown, warnings) = within(Limits { bytes, ..Limits::default() }, &media, &["a.png", "c.png"]);
+        assert_eq!((read, shown), (1, vec![0]), "the picture after it is within the limit");
+        assert_eq!(warnings, ["1 picture in the Word document was left out: missing from the document or damaged"]);
+        // Two damaged images hold more pixels than the limit, so those of the second are not given back.
+        let bytes = 2 * bad.len() as u64 + good.len() as u64 + pixels;
+        assert!(bytes < 2 * pixels);
+        let (read, _, warnings) = within(Limits { bytes, ..Limits::default() }, &media, &["a.png", "b.png", "c.png"]);
+        assert_eq!(read, 0);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[0], "2 pictures in the Word document were left out: missing from the document or damaged");
+        assert!(warnings[1].contains("past the limits"), "{}", warnings[1]);
     }
 
     #[test]
