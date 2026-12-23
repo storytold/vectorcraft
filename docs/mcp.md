@@ -15794,14 +15794,34 @@ lands on:
   this off: whichever of the two is nearer happens, measured to where the art meets the other art before it slides
   along it or goes to a crossing or a midpoint there, and it lines up when both are as near. Lined up on one axis alone,
   it also slides along the other onto the other art. With Shift it slides along the drag's own line until they meet,
-  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its art
-  does not land. A selection grabbed by an anchor or by its edge lands that point, with this on or off. The contents of
-  an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the selection. A guide
-  object that Lock Guides deselects during the drag stays behind and does not count either. The
-  search is limited, so in very dense art the selection may land on the nearest contact found by then, not the nearest
-  of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
+  unless it lines up sooner. An Alt copy also lands on the original. With `false` it lines up as described and its
+  anchors and edges do not land; its outline still lands tangent with `snapMovedTangent` on. A selection grabbed by an
+  anchor or by its edge lands that point, with this on or off, unless `snapMovedTangent` lands the outline instead. The
+  contents of an envelope and, while the guides are hidden, guide objects do not count as anchors or edges of the
+  selection. A guide object that Lock Guides deselects during the drag stays behind and does not count either until
+  the guides are unlocked, nor do the selected guide objects once one of them is deleted, hidden or locked. The search is limited, so in very dense art the selection may land on the nearest contact
+  found by then, not the nearest of all. With View › Snap to Grid on (unless Prioritize Snap Targets Over Grid is on), or with Snap to Pixel on and its
   `moving` option on, its art does not land and the move snaps to the grid (with `forceSnapToGrid` off, only near a
-  grid line) or to whole pixels instead. A value other than `true` or `false` (a boolean or that string) is refused.
+  grid line) or to whole pixels instead, with Shift on one axis alone, as it stays on its line. A value other than
+  `true` or `false` (a boolean or that string) is refused.
+- `snapMovedTangent` (Snap Moved Objects Tangent to Paths, on by default; also in the Snapping menu): with Smart Guides
+  and `snapTangent` on, a selection moved by dragging (as for `snapMovedNearest`) lands where its outline is tangent to
+  another path within `snappingTolerance`: a curve against a curve, from outside or inside, or a curve against a
+  straight segment. It may be grabbed inside, by an anchor or by its edge, however far from where the outlines touch.
+  Where it can touch in two places at once within `snappingTolerance`, it does, even when touching in one is nearer. Each
+  touch shows a line along the tangent (with `alignmentGuides` on) and the label "tangent" (with `anchorPathLabels` on). Going back with `snapToLastLocation` comes first. A
+  grabbed point that comes near an anchor, corner or center, or that lands where paths or ruler guides cross or in the
+  middle of a segment, stays there. When the bounds or a ruler guide line up as near or nearer, the selection lines up;
+  in line on one axis alone, it also slides along the other until it touches. Where lining up on both axes also makes it
+  touch, as with two circles side by side, it goes there even when another touch is nearer or the point of the edge it
+  is held by is near a path. A grabbed anchor that lands elsewhere on a path stays there when that is as near or
+  nearer; a point of the edge does not. With `snapMovedNearest` on, an anchor of the selection landing on an anchor nearer than lining up comes before touching, and its other landings
+  come after. With Shift the selection slides along the drag's own line until it touches in one place. No slide goes along
+  a straight side to the end of a rounded corner or of the side: it only lines up there. An Alt copy also lands tangent to
+  the original. Straight edges against straight segments, images, type and the contents of an envelope do not count. The
+  search is limited, as for `snapMovedNearest`. With `false` the outline does not land tangent. With View › Snap to Grid
+  or Snap to Pixel the move snaps as described for `snapMovedNearest`. A value other than `true` or `false` (a boolean or
+  that string) is refused.
 - `snapActiveArtboardOnly` (Snap Only to the Active Artboard, off by default): moved, resized and drawn points
   snap only to art whose bounds touch the view's active artboard (`ViewInfo.artboard`; on its edge counts), and of
   the artboards only to that one, with Smart Guides and with View › Snap to Point alike. Ruler guides, the grid and pixels still snap, the path
