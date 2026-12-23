@@ -3997,8 +3997,9 @@ another format takes is accepted and not used, and the reply's `warnings` name i
 export. A key in a format's settings gets a warning only when no row of that format, as the export writes it, reads it.
 A row's own keys (`format`, `scale`, `ppi`, `width`, `height`, `suffix` and `folder`) are used only in a row of
 `formats`. In a format's settings they are accepted and not used, and `warnings` name them
-("`settings.png.ppi` was not used: only a row of `formats` sets it"). To export at 300 ppi, give the row
-`"scale": "300ppi"` or `"ppi": 300`. `includeArtboardFill`, `richBlack`, `params` and an artboard choice get no
+("`settings.png.ppi` was not used: only a row of `formats` sets it"). In a row, `width` wins over
+`height`, `height` over `ppi`, and `ppi` over `scale`, so to export at 300 ppi, give the row `"scale": "300ppi"` or
+`"ppi": 300` and none of the keys that win over it. `includeArtboardFill`, `richBlack`, `params` and an artboard choice get no
 warning, and neither do the options of an `exportPreset` or, for `assets.export`, the settings the document keeps.
 `document.exportPresets.save` checks its `settings`, with the rows and settings in it, the same way, and `assets.export`
 and `assets.settings.set` check the rows and settings they are given.
