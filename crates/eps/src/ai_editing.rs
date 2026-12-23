@@ -536,7 +536,7 @@ fn with_outer_template_sublayers(copy: &Document, doc: &Document) -> Option<Docu
         if Arc::ptr_eq(copy, whole) {
             return None;
         }
-        if Templates::emptied(copy) {
+        if Templates::emptied(copy) && !Templates::keeps_art(copy, whole) {
             let mut layer = whole.clone();
             if !placed {
                 Document::empty_template_sublayers(std::slice::from_mut(&mut layer));
@@ -589,6 +589,16 @@ impl Templates<'_> {
                 [only] => only.is_guide() && !only.is_ruler_guide(),
                 _ => false,
             }
+    }
+
+    /// Does `copy` still hold the art of `whole`, the layer it is a copy of, but for the opacity masks
+    /// in it? A layer that was hidden and empty, or held one guide path, passes for an emptied one
+    /// ([`Self::emptied`]). The guide path of an emptied layer has the id of an object of `whole` that
+    /// is not the only guide path there.
+    fn keeps_art(copy: &Node, whole: &Node) -> bool {
+        let (held, art) = (copy.children().map_or(&[][..], Vec::as_slice), whole.children().map_or(&[][..], Vec::as_slice));
+        let same = |(a, b): (&Arc<Node>, &Arc<Node>)| a.id == b.id && a.is_guide() == b.is_guide();
+        copy.visible == whole.visible && held.len() == art.len() && held.iter().zip(art).all(same)
     }
 
     /// Keep the template layers in `n`, also inside others, that have an id under `end`: baking

@@ -415,7 +415,7 @@ fn a_slice_on_template_art_is_in_the_image() {
     assert_eq!(f.len(), 1);
     let image = pixels(&f[0].1);
     assert_eq!(image.dimensions(), (30, 20));
-    assert!(image.pixels().all(|p| p.0[3] == 0), "the slice shows no template art");
+    assert_eq!(image.pixels().filter(|p| p.0[3] != 0).count(), 0, "the slice shows no template art");
 }
 
 /// Save for Web writes the image of a slice named after a Windows device (`aux`, `NUL`, `COM1`…)

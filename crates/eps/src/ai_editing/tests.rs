@@ -2105,6 +2105,38 @@ fn a_template_sublayer_of_a_9_slice_symbol_keeps_its_art() {
     assert_eq!(held(&baked(&doc).unwrap()), [(false, square)], "the editing data");
 }
 
+/// A template layer whose only art is a guide path of its own, or that is hidden and empty, is not an
+/// emptied one when only the template sublayer in its opacity mask, or in that of the guide path, is
+/// emptied. The export would make copies of the document for it without end.
+#[test]
+fn a_template_layer_that_keeps_its_art_is_not_put_back() {
+    for (with_guide, on_guide) in [(true, false), (true, true), (false, false)] {
+        let mut doc = Document::new(100.0, 80.0);
+        let art = dressed(&mut doc, None, true);
+        let mask = Some(Box::new(OpacityMask::new(art, true)));
+        let mut notes = Node::layer(doc.alloc_id(), "Notes", LayerColor::Preset(2));
+        notes.visible = with_guide;
+        let mut own = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        if let NodeKind::Path { guide, .. } = &mut own.kind {
+            *guide = true;
+        }
+        if on_guide {
+            own.extras_mut().mask = mask;
+        } else {
+            notes.extras_mut().mask = mask;
+        }
+        if let NodeKind::Layer { children, template, .. } = &mut notes.kind {
+            *template = true;
+            children.extend(with_guide.then(|| Arc::new(own)));
+        }
+        doc.layers = vec![Arc::new(notes)];
+        let printed = doc.without_template_sublayers();
+        let case = format!("guide {with_guide}, mask on it {on_guide}");
+        assert!(matches!(printed, Cow::Owned(_)), "{case}: the template sublayer in the mask is emptied");
+        assert!(with_outer_template_sublayers(&printed, &doc).is_none(), "{case}: no layer is put back");
+    }
+}
+
 /// The objects of a template sublayer that is put back have ids that no other object has, and the
 /// layers of a template layer beside it, a hidden one without art included, stay.
 #[test]

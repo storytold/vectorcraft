@@ -669,7 +669,8 @@ fn with_template_members_emptied(n: &Arc<Node>, read: bool, all: bool, sliced: O
     let read = read || paint || effect;
     let mut changed: Option<Vec<Arc<Node>>> = None;
     for (i, c) in children.iter().enumerate() {
-        let new = if members.contains(&i) { with_template_sublayers_emptied(c, read, all, sliced) } else { with_mask_templates_emptied(c, None, all) };
+        let new =
+            if members.contains(&i) { with_template_sublayers_emptied(c, read, all, sliced) } else { with_mask_templates_emptied(c, None, all) };
         if let Some(new) = new
             && let Some(slot) = changed.get_or_insert_with(|| children.clone()).get_mut(i)
         {
