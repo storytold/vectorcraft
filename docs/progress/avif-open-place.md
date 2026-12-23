@@ -9,4 +9,4 @@ VectorCraft's own rules:
 - EXIF resolution tags from 1 to 100,000 ppi size the image. Other images take 72 ppi.
 - An image sequence opens as its primary still image.
 
-Layered images, and sequences without a still image, are refused with a message. The web build and builds without the feature refuse every AVIF file with a message. The decoder checks the image size before allocating (`crates/engine/src/cmd/fileio/tests_avifread.rs`).
+Layered images, and sequences without a still image, are refused with a message. The web build and builds without the feature do not list `.avif`, leave the files to an installed importer plug-in that reads them, and otherwise refuse them with a message. The decoder checks the image size before allocating (`crates/engine/src/cmd/fileio/tests_avifread.rs`).

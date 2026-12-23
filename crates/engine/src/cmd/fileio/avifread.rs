@@ -23,6 +23,9 @@
 /// File Format v1.1.0 §8.
 const BRANDS: [&[u8; 4]; 2] = [b"avif", b"avis"];
 
+/// Whether this build has the AVIF decoder; without it [`decode`] refuses every file.
+pub(super) const DECODES: bool = cfg!(all(feature = "avif", not(target_arch = "wasm32")));
+
 /// The message for a file that isn't a readable AVIF image.
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 const UNREADABLE: &str = "the AVIF file can't be read";
