@@ -650,96 +650,120 @@ pub(super) fn used_symbols(src: &Document, nodes: &mut [Node]) -> BTreeSet<Strin
 }
 
 struct RasterInks<'a> {
-    aliases: BTreeMap<String, String>,
+    swatches: Renames,
     images: BTreeMap<&'a str, vectorcraft_doc::ImageBlob>,
 }
 
-fn matching_alias_swatch(source: &Swatch, candidate: &Swatch) -> bool {
-    *candidate == Swatch { name: candidate.name.clone(), ..source.clone() }
+/// The inks of the embedded rasters coming in, and the names those that can't keep theirs take.
+#[derive(Default)]
+struct PlateAliases {
+    inks: BTreeSet<String>,
+    /// Every swatch and plate name coming in.
+    incoming: BTreeSet<String>,
+    /// The plate names of the document's images.
+    destination: BTreeSet<String>,
+    /// The names no new alias can have.
+    taken: BTreeSet<String>,
+    names: BTreeMap<String, String>,
 }
 
-/// Share the swatches of `dst` that differ from those of `src` only in the links that a copy
-/// drops or renames: a tint or gradient whose base swatch `dst` defines differently.
-fn share_relinked_swatches(dst: &Document, src: &Document, used: &Used, swatches: &mut Renames) {
-    let same = |a: &Swatch, b: &Swatch| (a.global, a.spot) == (b.global, b.spot);
-    let mut waiting: Vec<_> = used
-        .swatches
-        .iter()
-        .rev()
-        .filter(|name| matches!(swatches.get(*name), Some((None, _))))
-        .filter_map(|name| Some((name, src.swatch(name)?, dst.swatch(name)?)))
-        .filter(|(_, a, b)| same(a, b))
-        .collect();
-    // A swatch is compared after those it links to; swatches that link to each other stay dropped.
-    // A gradient swatch's paint can name the swatch itself.
-    let mut undecided: BTreeSet<&String> = waiting.iter().map(|(name, ..)| *name).collect();
-    loop {
-        let before = waiting.len();
-        waiting.retain(|(name, incoming, held)| {
-            let (mut paint, mut early) = (incoming.paint.clone(), false);
-            paint_refs(&mut paint, &mut |r| {
-                let Ref::Swatch(link) = r else { return };
-                let Some(base) = link.as_ref().filter(|base| *base != *name) else { return };
-                early |= undecided.contains(base);
-                if let Some((new, _)) = swatches.get(base) {
-                    *link = new.clone();
-                }
-            });
-            if early {
-                return true;
-            }
-            undecided.remove(*name);
-            if paint == held.paint {
-                swatches.insert((*name).clone(), (Some((*name).clone()), false));
-            }
-            false
+impl PlateAliases {
+    /// Name ink `name` after the numbered swatch of `dst` that `fits`, else a free number.
+    fn add(&mut self, dst: &Document, name: &str, fits: impl Fn(&Swatch) -> bool, cmd: &str) -> Result<String> {
+        let existing = dst.swatches_iter().find(|candidate| {
+            numbered_swatch_copy(name, &candidate.name)
+                && !self.incoming.contains(&candidate.name)
+                && !self.names.values().any(|name| *name == candidate.name)
+                && fits(candidate)
         });
-        if waiting.len() == before {
-            break;
-        }
-    }
-}
-
-fn placed_plate_aliases(
-    dst: &Document,
-    src: &Document,
-    raster_inks: &BTreeSet<String>,
-    incoming_names: &BTreeSet<String>,
-    destination_inks: &BTreeSet<String>,
-    cmd: &str,
-) -> Result<BTreeMap<String, String>> {
-    let mut aliases = BTreeMap::new();
-    let mut taken: BTreeSet<_> = incoming_names
-        .iter()
-        .chain(destination_inks)
-        .chain(dst.swatches_iter().map(|swatch| &swatch.name))
-        .chain(dst.swatch_groups.iter().map(|group| &group.name))
-        .cloned()
-        .collect();
-    for name in raster_inks {
-        let source = src.swatch(name);
-        let occupied = dst.swatch_name_taken(name) || (source.is_some() && destination_inks.contains(name));
-        if !occupied || source.is_some_and(|swatch| dst.swatch(name) == Some(swatch)) {
-            continue;
-        }
-        let existing = source.and_then(|source| {
-            dst.swatches_iter().find(|candidate| {
-                numbered_swatch_copy(name, &candidate.name)
-                    && !incoming_names.contains(&candidate.name)
-                    && !aliases.values().any(|name| *name == candidate.name)
-                    && matching_alias_swatch(source, candidate)
-            })
-        });
+        let taken = &self.taken;
         let alias = existing
             .map(|swatch| swatch.name.clone())
             .or_else(|| {
                 (2..=taken.len().saturating_add(2)).map(|index| numbered_swatch_name(name, index, true)).find(|candidate| !taken.contains(candidate))
             })
             .ok_or_else(|| super::super::bad(cmd, "could not choose a free name for a placed image plate"))?;
-        taken.insert(alias.clone());
-        aliases.insert(name.clone(), alias);
+        self.taken.insert(alias.clone());
+        self.names.insert(name.to_owned(), alias.clone());
+        Ok(alias)
     }
-    Ok(aliases)
+}
+
+/// The paint a copy of swatch `source` called `name` has in the document, its links renamed or
+/// dropped as `swatches` says. A gradient swatch's paint can name the swatch itself.
+fn relinked_paint(source: &Swatch, name: &str, swatches: &Renames) -> Paint {
+    let mut paint = source.paint.clone();
+    paint_refs(&mut paint, &mut |r| {
+        let Ref::Swatch(link) = r else { return };
+        if link.as_ref() == Some(&source.name) {
+            *link = Some(name.to_owned());
+        } else if let Some((new, _)) = link.as_deref().and_then(|base| swatches.get(base)) {
+            *link = new.clone();
+        }
+    });
+    paint
+}
+
+/// Names in `dst` for the swatches the art uses. One that differs from the document's of that name
+/// only in the links that a copy drops or renames (a tint or gradient whose base swatch `dst`
+/// defines differently) is shared. Another one that a raster prints goes by an alias, and the links
+/// to any other are dropped.
+fn swatch_names(dst: &Document, src: &Document, used: &Used, plates: &mut PlateAliases, cmd: &str) -> Result<Renames> {
+    let same = |a: &Swatch, b: &Swatch| (a.global, a.spot) == (b.global, b.spot);
+    let mut swatches = Renames::new();
+    let mut waiting = vec![];
+    for name in used.swatches.iter().rev() {
+        let Some(source) = src.swatch(name) else { continue };
+        let held = dst.swatch(name);
+        let ink = plates.inks.contains(name);
+        let occupied = held.is_some() || (ink && (dst.swatch_name_taken(name) || plates.destination.contains(name)));
+        let entry = if held == Some(source) {
+            (Some(name.clone()), false)
+        } else if !occupied {
+            (Some(name.clone()), true)
+        } else {
+            if ink || held.is_some_and(|held| same(source, held)) {
+                waiting.push((name, source, held, ink));
+            }
+            (None, false)
+        };
+        swatches.insert(name.clone(), entry);
+    }
+    // A swatch is compared after those it links to. Of swatches that link to each other, the inks
+    // take aliases and the others stay dropped.
+    let mut undecided: BTreeSet<&String> = waiting.iter().map(|(name, ..)| *name).collect();
+    let mut stuck = false;
+    while !waiting.is_empty() {
+        let before = waiting.len();
+        for (name, source, held, ink) in std::mem::take(&mut waiting) {
+            let mut early = false;
+            paint_refs(&mut source.paint.clone(), &mut |r| {
+                let Ref::Swatch(link) = r else { return };
+                early |= link.as_ref().is_some_and(|base| base != name && undecided.contains(base));
+            });
+            if early && !(stuck && ink) {
+                waiting.push((name, source, held, ink));
+                continue;
+            }
+            undecided.remove(name);
+            let fits = |candidate: &Swatch| same(source, candidate) && relinked_paint(source, &candidate.name, &swatches) == candidate.paint;
+            let entry = if held.is_some_and(fits) {
+                (Some(name.clone()), false)
+            } else if ink {
+                let alias = plates.add(dst, name, fits, cmd)?;
+                let copy = dst.swatch(&alias).is_none();
+                (Some(alias), copy)
+            } else {
+                continue;
+            };
+            swatches.insert(name.clone(), entry);
+        }
+        if stuck && waiting.len() == before {
+            break;
+        }
+        stuck = waiting.len() == before;
+    }
+    Ok(swatches)
 }
 
 /// Group by plate count and ordered equivalents. Treat both representations of zero alike.
@@ -893,19 +917,33 @@ fn reuse_verified_plate_aliases<'a>(
 fn placed_raster_inks<'a>(dst: &Document, src: &Document, used: &'a Used, cmd: &str) -> Result<RasterInks<'a>> {
     let plate_names = |key: &'a String| Some((key.as_str(), src.images.get(key)?.spot_plates()));
     let embedded: BTreeMap<_, _> = used.embedded_rasters.iter().filter_map(plate_names).filter(|(_, plates)| !plates.is_empty()).collect();
-    let raster_inks: BTreeSet<_> = embedded.values().flatten().map(|(name, _)| name.clone()).collect();
-    if raster_inks.is_empty() {
-        return Ok(RasterInks { aliases: BTreeMap::new(), images: BTreeMap::new() });
+    let inks: BTreeSet<_> = embedded.values().flatten().map(|(name, _)| name.clone()).collect();
+    if inks.is_empty() {
+        let swatches = swatch_names(dst, src, used, &mut PlateAliases::default(), cmd)?;
+        return Ok(RasterInks { swatches, images: BTreeMap::new() });
     }
-    let mut incoming = raster_inks.clone();
+    let mut incoming = inks.clone();
     incoming.extend(used.swatches.iter().cloned());
     incoming.extend(used.linked_plates.iter().cloned());
     incoming.extend(used.original_images.iter().filter_map(plate_names).flat_map(|(_, plates)| plates.into_iter().map(|(name, _)| name)));
     let (destination, linked) = document_plate_usage(dst);
-    let destination_inks = destination.iter().flatten().map(|(name, _)| name.clone()).chain(linked.iter().cloned()).collect();
-    let mut aliases = placed_plate_aliases(dst, src, &raster_inks, &incoming, &destination_inks, cmd)?;
+    let destination_inks: BTreeSet<_> = destination.iter().flatten().map(|(name, _)| name.clone()).chain(linked.iter().cloned()).collect();
+    let taken = incoming
+        .iter()
+        .chain(&destination_inks)
+        .chain(dst.swatches_iter().map(|swatch| &swatch.name))
+        .chain(dst.swatch_groups.iter().map(|group| &group.name))
+        .cloned()
+        .collect();
+    let unbound: Vec<_> = inks.iter().filter(|name| src.swatch(name).is_none() && dst.swatch_name_taken(name)).cloned().collect();
+    let mut plates = PlateAliases { inks, incoming, destination: destination_inks, taken, names: BTreeMap::new() };
+    let swatches = swatch_names(dst, src, used, &mut plates, cmd)?;
+    for name in unbound {
+        plates.add(dst, &name, |_| false, cmd)?;
+    }
+    let PlateAliases { mut incoming, names: mut aliases, .. } = plates;
     if aliases.is_empty() {
-        return Ok(RasterInks { aliases, images: BTreeMap::new() });
+        return Ok(RasterInks { swatches, images: BTreeMap::new() });
     }
     incoming.extend(linked);
     let mut renamed_images = reuse_verified_plate_aliases(dst, src, &embedded, &destination, &incoming, &mut aliases);
@@ -916,7 +954,7 @@ fn placed_raster_inks<'a>(dst: &Document, src: &Document, used: &'a Used, cmd: &
             entry.insert(renamed);
         }
     }
-    Ok(RasterInks { aliases, images: renamed_images })
+    Ok(RasterInks { swatches, images: renamed_images })
 }
 
 /// Store edited rasters independently of the source file's content key.
@@ -960,7 +998,9 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         families.iter().any(|family| CompositeFont::named(&fonts, family).is_none() && CompositeFont::named(&dst.composite_fonts, family).is_some());
     // All representability/validation errors precede incoming or destination mutation.
     let plan = if fonts.is_empty() && !undefined_clash { None } else { Some(plan_import(fonts, families, dimension_families, dst, cmd)?) };
-    let RasterInks { aliases, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
+    // An incoming raster plate can carry a swatch under an alias. Other conflicting swatches
+    // leave their linked colors as unlinked colors.
+    let RasterInks { swatches, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
     let mut images = names(&used.images, |key| src.images.get(key), |key| dst.images.get(key), |a, b| a == b, |key| dst.images.contains_key(key));
     images.retain(|key, _| used.original_images.contains(key) || !renamed_images.contains_key(key.as_str()));
     let rasters = map_renamed_raster_keys(dst, src, &renamed_images, &images, cmd)?;
@@ -984,23 +1024,6 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         |c| dst.symbols.iter().any(|s| s.name == c),
     );
     let mut patterns = names(&used.patterns, |n| src.pattern(n), |n| dst.pattern(n), |a, b| same_pattern(dst, a, b), |c| dst.pattern(c).is_some());
-    // An incoming raster plate can carry a swatch under an alias. Other conflicting swatches
-    // leave their linked colors as unlinked colors.
-    let mut swatches: Renames = used
-        .swatches
-        .iter()
-        .filter_map(|n| {
-            let w = src.swatch(n)?;
-            let entry = match (aliases.get(n), dst.swatch(n)) {
-                (Some(alias), _) => (Some(alias.clone()), dst.swatch(alias).is_none()),
-                (None, None) => (Some(n.clone()), true),
-                (None, Some(e)) if e == w => (Some(n.clone()), false),
-                (None, Some(_)) => (None, false),
-            };
-            Some((n.clone(), entry))
-        })
-        .collect();
-    share_relinked_swatches(dst, src, &used, &mut swatches);
     // A brush whose art uses a resource that moves to another name isn't the document's brush of
     // that name, whatever it looks like.
     let moved = |map: &Renames, k: &str| map.get(k).is_some_and(|(new, _)| new.as_deref() != Some(k));
@@ -1223,6 +1246,22 @@ mod linked_swatch_tests {
         }
     }
 
+    /// A swatch of the color a tint has without its base is another swatch when it isn't global, or
+    /// is a spot color: art placed with the tint keeps its color without a link.
+    #[test]
+    fn a_swatch_of_another_kind_is_not_shared() {
+        for (global, spot, shared) in [(true, false, true), (false, false, false), (true, true, false)] {
+            let mut target = holding(&[("Ink", Paint::solid(Color::BLACK))]);
+            target.swatches.push(Swatch { name: "Tint".into(), paint: Paint::solid(RED), global, spot });
+            let before = target.swatches.clone();
+            let mut placed = [filled(1, linked("Tint"))];
+            adopt(&mut target, &file(), &mut placed, "file.place").unwrap();
+            let want = if shared { linked("Tint") } else { Paint::solid(RED) };
+            assert_eq!(fill(&placed[0]), &want, "global {global}, spot {spot}");
+            assert_eq!(target.swatches, before, "global {global}, spot {spot}");
+        }
+    }
+
     /// A swatch is compared with the links it gets once the swatches it links to are settled,
     /// whatever order the art names them in: a `Blend` without a link to the shared `Tint` is
     /// another swatch.
@@ -1376,6 +1415,78 @@ mod separated_image_tests {
         source.patterns[0] = tile;
         adopt(&mut target, &source, &mut [node], "file.place").unwrap();
         assert_eq!(target.patterns.len(), 2, "a different tile keeps its own definition");
+    }
+
+    /// Spot swatch `name`, a tint of `base` when it has one.
+    fn spot(name: &str, color: Color, base: Option<&str>) -> Swatch {
+        Swatch { name: name.into(), paint: Paint::Solid { color, swatch: base.map(Into::into), tint: 1.0 }, global: true, spot: true }
+    }
+
+    /// A document with swatches of `tints` (name, base) and an image that prints `inks`.
+    fn raster_with_tints(tints: &[(&str, Option<&str>)], inks: &[&str]) -> (Document, Node) {
+        let (_, mut node) = raster_with_spot();
+        let mut source = Document::new(10.0, 10.0);
+        source.swatches.extend(tints.iter().map(|(name, base)| spot(name, Color::cmyk(0.0, 1.0, 1.0, 0.0), *base)));
+        let plates = inks.iter().map(|name| InkPlate { name: (*name).into(), cmyk: [0.0, 1.0, 1.0, 0.0], data: vec![128] }).collect();
+        let blob = ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap();
+        let NodeKind::Image(image) = &mut node.kind else { panic!("embedded image") };
+        image.key = blob.content_key();
+        source.images.insert(image.key.clone(), blob);
+        (source, node)
+    }
+
+    /// Place `node` in `target` and return the plate names of its image.
+    fn place_raster(target: &mut Document, source: &Document, node: &Node) -> Vec<String> {
+        let mut placed = node.clone();
+        adopt(target, source, std::slice::from_mut(&mut placed), "file.place").unwrap();
+        let NodeKind::Image(image) = &placed.kind else { panic!("placed image") };
+        let names = target.images[&image.key].spot_plates().into_iter().map(|(name, _)| name).collect();
+        placed.id = target.alloc_id();
+        target.insert(target.default_layer(), 0, placed).unwrap();
+        names
+    }
+
+    /// A tint swatch that an image prints joins once, with the link to its base renamed or dropped:
+    /// placing the file again uses that swatch and that image.
+    #[test]
+    fn placing_again_reuses_a_raster_ink_that_is_a_tint_of_another_swatch() {
+        type Tints = &'static [(&'static str, Option<&'static str>)];
+        type Names = &'static [&'static str];
+        let direct: Tints = &[("Zinc", None), ("Tint", Some("Zinc"))];
+        let nested: Tints = &[("Zinc", None), ("Middle", Some("Zinc")), ("Tint", Some("Middle"))];
+        let cases: [(Tints, Names, Names, Names, Option<&str>); 6] = [
+            (direct, &["Tint"], &["Zinc"], &["Tint"], None),
+            (direct, &["Tint"], &["Zinc", "Tint"], &["Tint 2"], None),
+            (direct, &["Tint", "Zinc"], &["Zinc"], &["Tint", "Zinc 2"], Some("Zinc 2")),
+            (direct, &["Tint", "Zinc"], &["Zinc", "Tint"], &["Tint 2", "Zinc 2"], Some("Zinc 2")),
+            (nested, &["Tint"], &["Zinc", "Tint"], &["Tint 2"], Some("Middle")),
+            (nested, &["Tint"], &["Zinc", "Middle", "Tint"], &["Tint 2"], None),
+        ];
+        for (tints, inks, held, want, link) in cases {
+            let (source, node) = raster_with_tints(tints, inks);
+            let mut target = Document::new(10.0, 10.0);
+            target.swatches.extend(held.iter().map(|name| spot(name, Color::BLACK, None)));
+            let mut first = None;
+            for time in 1..=3 {
+                assert_eq!(place_raster(&mut target, &source, &node), want, "{inks:?} on {held:?}, time {time}");
+                let Paint::Solid { swatch, .. } = &target.swatch(want[0]).unwrap().paint else { panic!("a solid color") };
+                assert_eq!(swatch.as_deref(), link, "{inks:?} on {held:?}, time {time}");
+                assert_eq!(target.images.len(), 1, "{inks:?} on {held:?}, time {time}");
+                let now = target.swatches.clone();
+                assert_eq!(first.get_or_insert_with(|| now.clone()), &now, "{inks:?} on {held:?}, time {time}");
+            }
+        }
+    }
+
+    /// Inks that are tints of each other still get names of their own.
+    #[test]
+    fn raster_inks_that_are_tints_of_each_other_take_aliases() {
+        for (inks, want) in [(&["Aa", "Bb"][..], &["Aa 2", "Bb 2"][..]), (&["Aa"], &["Aa 2"])] {
+            let (source, node) = raster_with_tints(&[("Aa", Some("Bb")), ("Bb", Some("Aa"))], inks);
+            let mut target = Document::new(10.0, 10.0);
+            target.swatches.extend(["Aa", "Bb"].map(|name| spot(name, Color::BLACK, None)));
+            assert_eq!(place_raster(&mut target, &source, &node), want);
+        }
     }
 
     #[test]

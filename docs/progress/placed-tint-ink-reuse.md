@@ -1,0 +1,1 @@
+Placing the same document again without Link, and Break Link and Object › Expand on another placed copy of it, use the image and the ink swatch that the first one brought when an ink of the image is a tint of a swatch that the document defines differently.
