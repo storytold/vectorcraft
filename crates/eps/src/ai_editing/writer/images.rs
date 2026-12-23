@@ -376,7 +376,8 @@ impl Writer<'_> {
             self.warn(IMAGE_DEPTH);
         }
         let cut = self.clip.take();
-        let at_q = (self.state, self.gs);
+        // `Q` sets the locked and hidden state back, not the transparency.
+        let at_q = self.state;
         if cut.is_some() {
             self.line("q");
         }
@@ -453,7 +454,7 @@ impl Writer<'_> {
             if several {
                 self.line("*U");
             }
-            (self.state, self.gs) = at_q;
+            self.state = at_q;
             self.end_group("Q", Xy::PLAIN);
         }
         self.clip = cut;
