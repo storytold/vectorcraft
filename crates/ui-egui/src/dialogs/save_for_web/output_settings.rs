@@ -43,6 +43,10 @@ pub(super) fn open(app: &mut VectorcraftApp, parent: DialogId) {
                 // The page refers to an image given by path: there is no file to copy.
                 settings.insert("copyBackground".into(), json!(false));
             }
+            // A background that is still the remembered one is not given again: the request may not see it.
+            if settings.get("backgroundImage") == json!(app.session.last_web_settings().output_settings).get("backgroundImage") {
+                settings.remove("backgroundImage");
+            }
             app.run("webExport.settings", json!({ "outputSettings": settings })).map(|_: Value| ())
         },
         host::HeldOptions { parent: Some(parent), cancel: None },

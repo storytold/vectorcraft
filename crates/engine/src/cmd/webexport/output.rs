@@ -228,9 +228,18 @@ impl OutputSettings {
         Some(self.background_image.trim()).filter(|b| !b.is_empty() && self.page_view == PageView::Image)
     }
 
-    /// The background file an export copies beside the page.
+    /// The background file an export copies beside the page. The web build reads no files: its page refers to the image.
     fn copied_background(&self) -> Option<&str> {
-        self.background().filter(|b| self.copy_background && !is_url(b))
+        self.background().filter(|b| self.copy_background && cfg!(not(target_arch = "wasm32")) && !is_url(b))
+    }
+
+    /// Refuse to keep a background file that the request being served may not see, when its settings `keys` give one: a
+    /// later export by the person at the keyboard would read it.
+    pub(super) fn check_kept(&self, keys: &Value) -> Result<(), String> {
+        if keys.pointer("/outputSettings/backgroundImage").is_some() && background_hidden(&self.background_image) {
+            return Err(format!("outputSettings.backgroundImage `{}`: outside the read roots", shown_name(&self.background_image, None)));
+        }
+        Ok(())
     }
 
     /// The background file an export copies, read: its file name and its bytes.
@@ -287,31 +296,37 @@ impl OutputSettings {
         if self.encoding == PageEncoding::Utf8 {
             return Ok(());
         }
+        let refuse = |name: &str, text: &str| match text.chars().find(|c| latin1(*c).is_none()) {
+            Some(c) => Err(format!("a slice's {name} has `{c}`, which ISO 8859-1 cannot hold: set outputSettings.encoding to utf8")),
+            None => Ok(()),
+        };
         let html = html.to_ascii_lowercase();
-        let mut rest = html.as_str();
-        while let Some((_, after)) = rest.split_once('<') {
-            rest = after;
-            if let Some(comment) = after.strip_prefix("!--") {
-                rest = after_comment(comment);
-                continue;
+        // How many of each element may be open. Where a tag stands (a comment, an attribute, a text field) is not looked
+        // at: one that is none is taken for one, so that none is missed.
+        let mut open = [0usize; RAW_ELEMENTS.len()];
+        // A `<!--` in a script, after which `<script` and `</script` come in pairs.
+        let mut escaped = false;
+        for piece in html.split('<').skip(1) {
+            let (end, tag) = piece.strip_prefix('/').map_or((false, piece), |tag| (true, tag));
+            let name = tag.split(|c: char| c.is_ascii_whitespace() || matches!(c, '/' | '>')).next().unwrap_or(tag);
+            let raw = RAW_ELEMENTS.iter().position(|element| *element == name);
+            if end && let Some(i) = raw {
+                open[i] = open[i].saturating_sub(1);
             }
-            if !after.trim_start_matches('/').starts_with(|c: char| c.is_ascii_alphabetic()) {
-                continue;
+            if let Some(i) = open.iter().position(|count| *count > 0) {
+                refuse(RAW_ELEMENTS[i], piece)?;
             }
-            let name = after.split(ends_tag_name).next().unwrap_or(after);
-            let Some(inside) = after_attributes(&after[name.len()..]) else { break };
-            rest = inside;
-            let as_written = RAW_ELEMENTS.contains(&name);
-            if !as_written && !["textarea", "title"].contains(&name) {
-                continue;
+            if !end && let Some(i) = raw {
+                // References in the attributes stand for their characters, when the tag's end is sure.
+                refuse(name, after_attributes(&tag[name.len()..]).unwrap_or(tag))?;
+                if open[i] == 0 || (escaped && name == "script") {
+                    open[i] += 1;
+                }
             }
-            let (text, next) = split_tag(inside, &format!("</{name}")).unwrap_or((inside, ""));
-            if let Some(c) = text.chars().find(|c| as_written && latin1(*c).is_none()) {
-                return Err(format!("a slice's {name} has `{c}`, which ISO 8859-1 cannot hold: set outputSettings.encoding to utf8"));
-            }
-            rest = next;
+            escaped = open[0] > 0 && (escaped || piece.starts_with("!--"));
         }
-        Ok(())
+        // As it is written in SVG and MathML.
+        html.split("<![cdata[").skip(1).try_for_each(|text| refuse("CDATA section", text.split("]]>").next().unwrap_or(text)))
     }
 
     fn quotes(&self) -> bool {
@@ -319,42 +334,37 @@ impl OutputSettings {
     }
 }
 
-/// The elements whose text a browser takes as it is written: a numeric reference in them stands for no character.
+/// The elements whose text a browser takes as it is written: a numeric reference in them stands for no character. Scripts
+/// come first ([`OutputSettings::check_html`]).
 const RAW_ELEMENTS: [&str; 6] = ["script", "style", "xmp", "iframe", "noembed", "noframes"];
 
-/// Whether `c` ends the name of a tag.
-fn ends_tag_name(c: char) -> bool {
-    c.is_ascii_whitespace() || matches!(c, '/' | '>')
-}
-
-/// `html` before and after its first `tag` (`</script`) whose name ends there: `</scripture>` ends no script.
-fn split_tag<'a>(html: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
-    html.match_indices(tag).map(|(at, _)| (&html[..at], &html[at + tag.len()..])).find(|(_, rest)| rest.starts_with(ends_tag_name))
-}
-
-/// What follows the comment whose text `html` starts with. Without its end it takes all of `html`.
-fn after_comment(html: &str) -> &str {
-    if let Some(after) = html.strip_prefix('>').or_else(|| html.strip_prefix("->")) {
-        return after;
-    }
-    let ends = ["-->", "--!>"].into_iter().filter_map(|end| html.find(end).map(|at| at + end.len()));
-    ends.min().map_or("", |at| &html[at..])
-}
-
-/// What follows the tag whose attributes `html` starts with. A `>` in a quoted value does not end the tag.
+/// What follows the tag whose attributes `html` starts with, when it ends in `html`. A `>` in a quoted value does not end
+/// the tag.
 fn after_attributes(html: &str) -> Option<&str> {
-    let (mut quote, mut before) = (None, ' ');
+    enum At {
+        /// Between attributes. A `=` here starts a name.
+        Between,
+        /// In a name or after it.
+        Name,
+        /// After the `=` of a name.
+        Value,
+        Unquoted,
+        Quoted(char),
+    }
+    let mut state = At::Between;
     for (at, c) in html.char_indices() {
-        match quote {
-            Some(open) if c == open => quote = None,
-            Some(_) => {}
-            None if c == '>' => return Some(&html[at + 1..]),
-            None if matches!(c, '"' | '\'') && before == '=' => quote = Some(c),
-            None => {}
-        }
-        if !c.is_ascii_whitespace() {
-            before = c;
-        }
+        state = match (state, c) {
+            (At::Quoted(quote), c) if c == quote => At::Between,
+            (At::Quoted(quote), _) => At::Quoted(quote),
+            (_, '>') => return Some(&html[at + 1..]),
+            (At::Value, '"' | '\'') => At::Quoted(c),
+            (At::Unquoted, c) if c.is_ascii_whitespace() => At::Between,
+            (At::Between | At::Name, '/') => At::Between,
+            (At::Name, '=') => At::Value,
+            (state, c) if c.is_ascii_whitespace() => state,
+            (At::Value | At::Unquoted, _) => At::Unquoted,
+            (At::Between | At::Name, _) => At::Name,
+        };
     }
     None
 }

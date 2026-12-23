@@ -413,7 +413,21 @@ fn one_rule_decides_which_background_files_a_confined_request_sees() {
         ("../../clients/tile.gif".into(), page("in/new"), false, false),
     ] {
         let o = json!({"backgroundImage": image, "copyBackground": false});
-        let shown = confine(roots.as_ref(), || run(&mut s, "webExport.settings", json!({ "outputSettings": o })));
+        // A request keeps only a file it may see, for the person at the keyboard to export with later.
+        run(&mut s, "webExport.settings", json!({"reset": true}));
+        for command in ["webExport.settings", "webExport.presets.save"] {
+            let p = json!({"name": "Kept", "outputSettings": o});
+            let refusal = confine(roots.as_ref(), || s.execute(command, &p)).err().map(|e| e.to_string());
+            assert_eq!(refusal.is_none(), settings, "{command} of {image}: {refusal:?}");
+            assert!(refusal.is_none_or(|e| e.contains("outside the read roots") && !e.contains("clients")), "{command} of {image}");
+        }
+        assert_eq!(
+            s.last_web_settings().to_json()["outputSettings"]["backgroundImage"],
+            json!(if settings { image.as_str() } else { "" }),
+            "{image}"
+        );
+        run(&mut s, "webExport.settings", json!({ "outputSettings": o }));
+        let shown = confine(roots.as_ref(), || run(&mut s, "webExport.settings", json!({})));
         assert_eq!(shown["settings"]["outputSettings"]["backgroundImage"], json!(if settings { image.as_str() } else { "" }), "{image}");
         let mut p = json!({"output": "html", "outputSettings": o});
         if let Some(path) = &path {
@@ -534,19 +548,38 @@ fn a_western_page_refuses_other_characters_in_a_slices_script_or_style_sheet() {
         ("<!--<script x='--><script>\"→\"</script>", "script"),
         ("<p title=\"<style x='\"></p><style>/* → */</style>", "style"),
         ("<textarea><script x='</textarea><script>\"→\"</script>", "script"),
+        ("<!foo <textarea>><script>\"→\"</script>", "script"),
+        ("<svg><title><script>\"→\"</script></title></svg>", "script"),
+        ("<script ='>\"→'\"</script>", "script"),
+        // The first `</script>` ends the inner pair.
+        ("<script><!--<script></script>\"→\"</script>", "script"),
+        ("<svg><text><![CDATA[a < b →]]></text></svg>", "CDATA section"),
     ] {
         let mut s = sliced(json!({"kind": "noImage", "text": text}));
         let e = refused(&mut s, json!({"encoding": "latin1"}));
         assert!(e.contains(&format!("a slice's {element} has `→`")), "{e}");
         assert!(page(&mut s, json!({})).contains(text));
     }
-    let mut s = sliced(json!({"kind": "noImage", "text": "<style>p { color: red }</style><b>→</b>"}));
+    let mut s = sliced(json!({"kind": "noImage", "text": "<script>a</script><style>p { color: red }</style><b>→</b>"}));
     let files = page_files(&mut s, json!({"encoding": "latin1"}));
     assert!(String::from_utf8_lossy(&files[0].1).contains("<b>&#8594;</b>"));
     // An attribute's reference stands for its character.
     let mut s = sliced(json!({"kind": "noImage", "text": "<script src=\"a>→.js\"></script>"}));
     let files = page_files(&mut s, json!({"encoding": "latin1"}));
     assert!(String::from_utf8_lossy(&files[0].1).contains("<script src=\"a>&#8594;.js\"></script>"));
+}
+
+/// A page without images is the one file of its export: it is written at the path given, whatever its extension.
+#[test]
+fn a_page_without_images_is_written_at_its_path() {
+    let mut s = two_colours();
+    run(&mut s, "object.slice.create", json!({"x": 0, "y": 0, "width": 40, "height": 30}));
+    run(&mut s, "object.slice.options", json!({"kind": "noImage", "text": "Hi"}));
+    let dir = vectorcraft_testkit::TempDir::new("web-output-page-only");
+    let path = dir.join("index.htm").to_string_lossy().into_owned();
+    let r = run(&mut s, "document.exportForWeb", json!({"path": path, "output": "html"}));
+    assert_eq!(r["files"], json!([path]));
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Hi"));
 }
 
 /// A page and its images folder cannot share a name, in any case.

@@ -179,6 +179,9 @@ fn inspect_leaves_out_a_background_outside_the_read_roots() {
         assert_eq!((reply["ok"].clone(), reply.to_string().contains("backdrop.png")), (json!(true), shown > 0), "{reply}");
         let kept = fields(&app).expect("the dialog is open")["backgroundImage"].clone();
         assert_eq!(kept, o["backgroundImage"], "the dialog keeps the file");
+        // OK of such a request keeps it as well.
+        confine(roots.as_ref(), || confirm(&mut app));
+        assert_eq!((remembered(&app, "comments"), remembered(&app, "backgroundImage")), (json!(true), o["backgroundImage"].clone()));
     }
 }
 
