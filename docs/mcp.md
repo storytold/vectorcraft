@@ -11056,9 +11056,10 @@ the remaining rows and the kept object retains its original rows. If outlining s
 without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
 The command also fails without changes when a blend, envelope or repeat makes too many objects to flatten and either
 shows or clips visible art that the command flattens. A hidden clipping path still clips, so a hidden one that clips such
-art makes the command fail too. Any other hidden one that makes too many objects stays live, with its type, when the
-command keeps the object that holds it. With `strokesToOutlines` off, the same goes for one in the clipping path of a
-group or layer that the next rule leaves out for its 0% opacity. Flattening a group leaves out the hidden art in it.
+art makes the command fail too. Any other hidden one that makes too many objects stays live when the command keeps the
+object that holds it. One that clips also keeps its type then, while `textToOutlines` outlines the type in one that does
+not clip. With `strokesToOutlines` off, a visible one in the clipping path of a group or layer that the next rule leaves
+out for its 0% opacity also stays live with its type. Flattening a group leaves out the hidden art in it.
 With `strokesToOutlines` off, compositing ignores an outline failure when the object has 0% opacity and its
 parent is not a knockout group, or when an enclosing group or layer has 0% opacity and its own parent is not
 a knockout group. Failures inside a group or layer at 0% opacity directly inside a knockout group are
@@ -11072,12 +11073,13 @@ first that no longer fits. The live clipping paths of the clip groups and clippi
 after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
 paths in it and those only around it: art at 0% opacity that knocks nothing out and, in EPS, PDF and print output, an
 object or a clip group in it that lies outside the exported area. Art that only a clipping path around it hides takes
-from the first limit. A visible live clipping path of a group or layer that shows no other art takes from the second
-limit, and a hidden one there takes nothing. The symbol art in the opacity masks of a placed file counts too, and so do
-the art of the blends, envelopes and repeats there that hold symbols or geometry effects and the objects that effects
-such as Transform add to the masks. The mask of an object at 0% opacity does not count, unless that object is
-in a blend, envelope or repeat or in a group with effects (for the clipping path of a clip group, an effect
-that changes shapes). In EPS, PDF and print output that flattens transparency, only the masks of objects in the
+from the first limit. The live clipping path of a group or layer that shows no other art takes from the second limit and
+does not make the command fail; one that does not fit keeps its type when the command keeps the object that holds it. A
+hidden one takes nothing when all the other art there is hidden too. The symbol art in the opacity masks of a placed
+file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry effects and
+the objects that effects such as Transform add to the masks. The mask of an object at 0% opacity does not count, unless
+that object is in a blend, envelope or repeat or in a group with effects (for the clipping path of a clip group, an
+effect that changes shapes). In EPS, PDF and print output that flattens transparency, only the masks of objects in the
 exported area count. Where the placed file or a group around it has an effect that does more than change colors or
 move the art, such as a Drop Shadow or a Transform with copies, and the file reaches that area, the masks of all its
 objects count. The same goes for the objects under such an effect inside the file. In a blend, envelope or
