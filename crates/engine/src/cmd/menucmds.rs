@@ -1453,8 +1453,17 @@ impl Cut {
 /// Whether `shown`, a cut of an image's masked pixels, hides any pixel of `own`, the same cut of the image's own
 /// pixels, wholly or in part.
 fn hides_any(own: &image::DynamicImage, shown: &image::DynamicImage) -> bool {
+    alphas(own).zip(alphas(shown)).any(|(own, shown)| shown < own)
+}
+
+/// The alpha of each pixel of `img` in 16 bits, as exact as its samples.
+fn alphas(img: &image::DynamicImage) -> Box<dyn Iterator<Item = u16> + '_> {
     use image::GenericImageView as _;
-    own.pixels().zip(shown.pixels()).any(|((.., own), (.., shown))| shown.0[3] < own.0[3])
+    match img {
+        image::DynamicImage::ImageLumaA16(img) => Box::new(img.pixels().map(|p| p.0[1])),
+        image::DynamicImage::ImageRgba16(img) => Box::new(img.pixels().map(|p| p.0[3])),
+        img => Box::new(img.pixels().map(|(.., p)| u16::from(p.0[3]) * 257)),
+    }
 }
 
 /// The masked pixels `mask` of an image cut by `cut` as `own` was from the image's own pixels. `None` when there are

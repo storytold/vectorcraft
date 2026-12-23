@@ -492,6 +492,26 @@ fn trimming_keeps_the_hidden_pixels_hidden() {
     assert_eq!([(0, 0), (1, 2), (2, 2), (7, 5), (8, 5)].map(|(x, y): (usize, usize)| shown[y * w + x][3]), [0, 0, 255, 255, 0]);
 }
 
+/// A hidden pixel of a 16-bit image stays hidden through a crop and a trim however faint it is, also
+/// when its alpha is less than one of 255 levels.
+#[test]
+fn a_crop_keeps_a_faint_16_bit_pixel_hidden() {
+    let row = [[0, 0, 0, 0], [65535, 65535, 65535, 1], [51400, 0, 0, 65535], [51400, 0, 0, 65535]];
+    let img = png(DynamicImage::ImageRgba16(image::ImageBuffer::from_fn(4, 1, |x, _| image::Rgba(row[x as usize]))));
+    for params in [json!({"rect": [1, 0, 3, 1]}), json!({"trim": true})] {
+        let (mut s, id) = open(&img);
+        s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#ffffff", "contiguous": false, "tolerance": 5, "softness": 0})).unwrap();
+        s.execute("object.cropImage", &params).unwrap();
+        let d = doc(&s);
+        let alphas = |key: &str| {
+            let img = image::load_from_memory(&d.images[key].bytes).unwrap().into_rgba16();
+            img.pixels().map(|p| p.0[3]).collect::<Vec<_>>()
+        };
+        assert_eq!(alphas(&image_of(d, id).key), [1, 65535, 65535], "{params}: the image's own pixels");
+        assert_eq!(alphas(&mask_of(d, id).unwrap().key), [0, 65535, 65535], "{params}: what the mask shows");
+    }
+}
+
 /// A crop to pixels that are all hidden shows none of them, also after another recolor. A crop to
 /// pixels that all show leaves a mask that hides nothing.
 #[test]
