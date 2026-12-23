@@ -47,6 +47,7 @@ mod reader_compat;
 mod reader_streaming;
 mod realtext;
 mod reshaped;
+mod rgb_spot;
 mod settings;
 mod spread;
 pub(super) mod stroke;
