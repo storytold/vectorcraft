@@ -1377,9 +1377,14 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
             let mut enc = Encoded::default();
             let mut renderer = vectorcraft_render::Renderer::new();
             let total = chosen.len() as u64;
-            // Every size is checked before the first artboard is drawn. An image drawn in tiles
-            // counts a byte a pixel against the memory for those after it, as do the files the
-            // caller holds.
+            // `ppi`, else `scale`, asking for more than the limit (`width` and `height` win over both).
+            let over_limit = match (size, o.ppi, o.scale) {
+                (None, Some(ppi), _) if ppi / 72.0 > 64.0 => Some(("ppi", ppi)),
+                (None, None, Some(scale)) if scale > 64.0 => Some(("scale", scale)),
+                _ => None,
+            };
+            // Every size is checked before the first artboard is drawn. The files before an image, and
+            // those the caller holds, take from the memory it may use.
             let mut images = Vec::with_capacity(chosen.len());
             let mut held = p.get(HELD_BYTES).and_then(Value::as_u64).unwrap_or(0);
             for b in chosen {
@@ -1392,9 +1397,8 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 let scale = settings.scale();
                 check_format_size(f, region.width() * scale, region.height() * scale)?;
                 let (width, height) = settings.pixel_size(region, format, held).map_err(|e| bad(C, e))?;
-                if settings.tiled(format, width, height) {
-                    held += u64::from(width) * u64::from(height);
-                }
+                // Only grayscale TIFFs are checked against `held`: a byte a pixel.
+                held += u64::from(width) * u64::from(height);
                 images.push((b, region, requested_scale, settings.ppi, (width, height)));
             }
             for (done, (b, region, requested_scale, ppi, (width, height))) in images.into_iter().enumerate() {
@@ -1417,6 +1421,12 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                             b + 1
                         )]);
                     }
+                }
+                if let Some((key, requested)) = over_limit {
+                    enc.add_setting_notes([format!(
+                        "{key} {requested} needs more than 64 pixels per point: artboard {} was written {width} × {height} px",
+                        b + 1
+                    )]);
                 }
                 enc.maps.extend(imagemap::build(doc, region, scale, map, enc.files.len()));
                 let bytes = renderer.export_region(doc, region, format, &settings);

@@ -355,15 +355,21 @@ impl<'a> GrayWriter<'a> {
         let rows_per_strip = (STRIP_BYTES / w).clamp(1, h);
         let mut out = vec![];
         if layout.compression == Compression::None {
-            // The pixels, and for each strip its padding, offset and byte count.
-            let strips = h.div_ceil(rows_per_strip) as u64;
-            let end = u64::from(width) * u64::from(height) + strips * 9 + layout.icc.map_or(0, <[u8]>::len) as u64 + 1024;
-            let end = u32::try_from(end).map_err(|_| too_large())?;
-            out.try_reserve_exact(end as usize).map_err(no_memory)?;
+            out.try_reserve_exact(Self::stored_size(width, height, layout.icc)? as usize).map_err(no_memory)?;
         }
         // The directory's offset is written by [`Self::finish`].
         out.extend(header(layout.byte_order, 0));
         Ok(Self { width, height, layout, rows_per_strip, rows_left: h, offsets: vec![], counts: vec![], out })
+    }
+
+    /// The most bytes a file of `width` × `height` pixels stored as they are takes, with the profile
+    /// `icc`. An error when that is past what TIFF holds.
+    fn stored_size(width: u32, height: u32, icc: Option<&[u8]>) -> Result<u32, String> {
+        let rows_per_strip = (STRIP_BYTES / width.max(1) as usize).max(1) as u64;
+        // The pixels, and for each strip its padding, offset and byte count.
+        let strips = u64::from(height).div_ceil(rows_per_strip);
+        let end = u64::from(width) * u64::from(height) + strips * 9 + icc.map_or(0, <[u8]>::len) as u64 + 1024;
+        u32::try_from(end).map_err(|_| too_large())
     }
 
     /// Rows to a strip: every [`Self::add`] but the last takes a multiple of it.
@@ -407,6 +413,15 @@ impl<'a> GrayWriter<'a> {
         }
         Ok(out)
     }
+}
+
+/// An error when a grey file of `width` × `height` pixels is sure to pass what TIFF holds: its pixels
+/// are stored as they are. A compressed file's size is known once it is written.
+pub(crate) fn check_gray_size(width: u32, height: u32, o: &TiffOptions) -> Result<(), String> {
+    if !o.lzw {
+        GrayWriter::stored_size(width, height, profile(o)?.as_deref())?;
+    }
+    Ok(())
 }
 
 /// Side of the tiles a large grey TIFF is drawn in. A tile and what blurs and filters read around

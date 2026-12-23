@@ -148,7 +148,8 @@ fn a_tiled_image_is_limited_by_the_memory_its_file_takes() {
     assert!(check(page, 0, Some(4)).unwrap_err().contains("megapixels"));
     assert!(check(page, 0, None).is_err(), "unknown memory");
     assert_eq!(check((MAX_RASTER_SIDE * 2, 100), 0, None), Ok(()), "a side alone is no limit");
-    assert_eq!(check((16_384, 16_384), 64, Some(2)), Ok(()), "what every computer could export still passes");
+    assert_eq!(check((16_384, 16_384), 0, Some(1)), Ok(()), "what every computer could export still passes");
+    assert!(check((16_384, 16_384), 6, Some(8)).unwrap_err().contains("fewer artboards"), "the other files took all of the room");
     assert!(check((70_000, 70_000), 0, Some(1024)).is_err(), "more than a TIFF holds");
 }
 

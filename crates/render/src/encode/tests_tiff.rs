@@ -236,6 +236,10 @@ fn a_file_written_in_rows_refuses_what_it_cannot_store() {
     let e = writer(65_536, 65_536, Compression::None).err().expect("refused");
     assert!(e.contains("too large for TIFF"), "{e}");
     assert!(writer(65_536, 65_536, Compression::Lzw).is_ok(), "the compressed size is known once it is written");
+    // The pixels alone fit in 4 GiB; with the list of the strips they don't. Known before drawing.
+    let check = |lzw| t::check_gray_size(65_535, 65_536, &TiffOptions { lzw, ..opts(ColorModel::Gray) });
+    assert!(check(false).unwrap_err().contains("too large for TIFF"));
+    assert_eq!(check(true), Ok(()));
 }
 
 #[test]

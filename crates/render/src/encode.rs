@@ -109,6 +109,7 @@ impl RasterExportOptions {
         let (w, h) = crate::region_pixels(region, scale);
         if scale.is_finite() && self.tiled(format, w, h) {
             crate::options::check_tiled_size(w, h, held)?;
+            tiff::check_gray_size(w, h, &self.tiff)?;
             return Ok((w, h));
         }
         crate::raster_size(region, scale)

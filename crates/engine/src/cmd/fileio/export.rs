@@ -12,7 +12,7 @@ use crate::DocState;
 
 use super::super::{Result, Session, bad, check_switches, edit, number_or, switch_or, text_param};
 use super::encode::single_artboard;
-use super::export_names::check_reply;
+use super::export_names::{check_encoded_reply, check_reply};
 use super::{
     ARTBOARD_PARAMS, Format, check_images_in, check_linked_scripts, default_name, encode_with_warnings, merge, with_black_output, writable,
     write_encoded, write_or_return,
@@ -70,7 +70,7 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
     let mut enc = super::encode::encode_all_with_base(doc, f.id, &q, crate::cmd::links::LinkBase::of(s.doc()?))?;
     enc.add_setting_notes(unused);
     if f.raster {
-        check_reply(enc.files.iter().map(|(_, bytes)| bytes))?;
+        check_encoded_reply(&enc)?;
     }
     let files = enc.named(doc, &default_name(doc, f.extensions[0]));
     let (main, linked) = files.split_at(enc.files.len());
@@ -125,7 +125,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         super::check_files_not_lossy_overwrite(source, files.iter().map(|(name, _)| name.as_str()), "document.export")?;
     }
     if path.is_none() && f.raster {
-        check_reply(enc.files.iter().map(|(_, bytes)| bytes))?;
+        check_encoded_reply(&enc)?;
     }
     write_encoded(path, &default_name(doc, f.extensions[0]), doc, &enc, json!({ "format": f.id, "warnings": enc.notes() }))
 }
@@ -851,7 +851,7 @@ pub(super) fn export_selection(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if path.is_none() && f.raster {
-        check_reply([&bytes])?;
+        check_reply(bytes.len() as u64, 0)?;
     }
     write_or_return(path, &bytes, json!({ "format": f.id, "warnings": warnings, "bounds": [bounds.x0, bounds.y0, bounds.width(), bounds.height()] }))
 }

@@ -85,11 +85,12 @@ pub(crate) fn check_tiled_size(w: u32, h: u32, held: u64) -> Result<(), String> 
 }
 
 /// [`check_tiled_size`] on a computer with `memory` bytes: as [`raster_pixel_limit`], three quarters
-/// of it may be used, [`BASE_RASTER_PIXELS`] are always allowed, and no more than those where the
-/// memory isn't known. An image that would fit without the other files says so.
+/// of it may be used, [`BASE_RASTER_PIXELS`] are always allowed for an image on its own, and no more
+/// than those where the memory isn't known. An image that would fit without the other files says so.
 pub(crate) fn check_tiled_memory(w: u32, h: u32, held: u64, memory: Option<u64>) -> Result<(), String> {
     let limit = |held: u64| {
-        memory.map_or(BASE_RASTER_PIXELS, |m| ((m / 4 * 3).saturating_sub(held) / TILED_PEAK_BYTES).clamp(BASE_RASTER_PIXELS, MAX_TILED_PIXELS))
+        let least = if held == 0 { BASE_RASTER_PIXELS } else { 0 };
+        memory.map_or(BASE_RASTER_PIXELS, |m| ((m / 4 * 3).saturating_sub(held) / TILED_PEAK_BYTES).clamp(least, MAX_TILED_PIXELS))
     };
     let pixels = u64::from(w) * u64::from(h);
     if pixels <= limit(held) {

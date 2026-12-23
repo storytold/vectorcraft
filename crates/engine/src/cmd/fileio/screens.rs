@@ -757,7 +757,13 @@ impl Output {
         None
     }
 
-    /// Write `bytes` as `name` (relative) under `folder` with `writer`, or keep them.
+    /// The bytes of the files kept.
+    fn kept_bytes(&self) -> u64 {
+        self.kept.iter().map(|(_, bytes)| bytes.len() as u64).sum()
+    }
+
+    /// Write `bytes` as `name` (relative) under `folder` with `writer`, or keep them. An error when
+    /// the files kept don't fit in the memory beside the ZIP or the reply made of them.
     fn put(
         &mut self,
         folder: Option<&str>,
@@ -781,12 +787,10 @@ impl Output {
             }
             _ => {
                 self.kept.push((name, bytes));
-                // The memory holds the files beside the ZIP or the reply made of them.
-                let files = self.kept.iter().map(|(_, bytes)| bytes);
                 if keep {
-                    check_zip(files.map(|bytes| bytes.len() as u64).sum())?;
+                    check_zip(self.kept_bytes(), self.kept.iter().map(|(_, bytes)| bytes.len() as u64).max().unwrap_or(0))?;
                 } else {
-                    check_reply(files)?;
+                    check_reply(self.kept_bytes(), 0)?;
                 }
             }
         }
@@ -1668,7 +1672,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 let doc = if r.format.id == "pdf" { pdf_doc.unwrap_or(&item.doc) } else { &item.doc };
                 let mut options = r.options_for(item.region, item.artboard)?;
                 if r.format.raster {
-                    options[HELD_BYTES] = json!(out.kept.iter().map(|(_, bytes)| bytes.len() as u64).sum::<u64>());
+                    options[HELD_BYTES] = json!(out.kept_bytes());
                 }
                 write(doc, r.format.id, &options)?
             };
@@ -1697,7 +1701,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
         let zip = zip.map_err(|e| bad(C, e))?;
         if folder.is_none() {
             out.kept.clear();
-            check_reply([&zip])?;
+            check_reply(zip.len() as u64, 0)?;
         }
         let zip_name = zip_name(&naming);
         return match folder {

@@ -557,6 +557,21 @@ fn nested_groups_blend_alike_in_a_tile_and_in_the_whole_picture() {
     let (tiled, drawn) = (part.pixel(10, 10), whole.pixel(50, 50));
     let furthest = tiled.iter().zip(drawn).map(|(a, b)| a.abs_diff(b)).max().unwrap();
     assert!(furthest <= 1, "{tiled:?} in the tile, {drawn:?} in the whole picture");
+
+    // One group more than a tile keeps offscreen: a narrow tile at the picture's edge, which its
+    // groups cover with fewer pixels, draws the last one as the others do.
+    let deep = doc(|d| {
+        let mut n = multiply(d);
+        for _ in 0..11 {
+            n = group(d, vec![n], 0.9, Blend::Normal, false);
+        }
+        n
+    });
+    let narrow = crate::renderer::PixelRect { x: 60, y: 40, width: 4, height: 20 };
+    let mut r = Renderer::new();
+    let full = r.render_region_part(&deep, page, 1.0, &opts, tile, 20).pixel(10, 10);
+    let edge = r.render_region_part(&deep, page, 1.0, &opts, narrow, 20).pixel(2, 10);
+    assert_eq!(full, edge, "a full tile and a narrow one");
 }
 
 /// An isolated type frame composites its stroke blend within the text object before the backdrop.

@@ -170,7 +170,15 @@ impl Renderer {
     /// what the frame `ctx` allows (the frame's own context when none is alive).
     fn offscreen_fits(&self, ctx: &RenderContext, r: Region, isolated: bool) -> bool {
         let budget = if self.offscreen_live == 0 { self.offscreen_allowance(ctx) } else { self.offscreen_budget };
-        self.offscreen_live.saturating_add(offscreen_cost(r, isolated)) <= budget
+        self.offscreen_live.saturating_add(self.offscreen_cost(r, isolated)) <= budget
+    }
+
+    /// The pixels a group drawn offscreen over `r` keeps alive: its content, and when it isn't
+    /// isolated the backdrop copy and the content drawn alone. In a picture drawn in tiles every
+    /// group counts as a whole tile, however little of it the tile shows.
+    fn offscreen_cost(&self, r: Region, isolated: bool) -> u64 {
+        let area = self.tile_side.map_or(u64::from(r.w) * u64::from(r.h), |side| u64::from(side) * u64::from(side));
+        area * if isolated { 1 } else { 3 }
     }
 
     /// The offscreen pixels groups may keep alive in the frame `ctx`: [`OFFSCREEN_FRAMES`] times
@@ -188,7 +196,7 @@ impl Renderer {
         if self.offscreen_live == 0 {
             self.offscreen_budget = self.offscreen_allowance(ctx);
         }
-        let cost = offscreen_cost(r, isolated);
+        let cost = self.offscreen_cost(r, isolated);
         self.offscreen_live = self.offscreen_live.saturating_add(cost);
         cost
     }
@@ -642,12 +650,6 @@ const OFFSCREEN_FRAMES: u64 = 4;
 /// [`OFFSCREEN_FRAMES`] in tiles, for a picture drawn in tiles. A group that is a small part of
 /// the picture can fill a tile, so more of them fit: ten nested ones that aren't isolated.
 const OFFSCREEN_TILES: u64 = 32;
-
-/// The pixels a group drawn offscreen over `r` keeps alive: its content, and when it isn't
-/// isolated the backdrop copy and the content drawn alone.
-fn offscreen_cost(r: Region, isolated: bool) -> u64 {
-    u64::from(r.w) * u64::from(r.h) * if isolated { 1 } else { 3 }
-}
 
 /// The pixel region of `ctx` that `bounds` (document space) covers, with a margin for
 /// antialiasing; `None` when it is off the context.
