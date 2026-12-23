@@ -46,11 +46,11 @@ pub struct ActionStudioUi {
     pub doc: Option<(u64, u64)>,
     /// The selected entry or group.
     pub selection: Selection<u64>,
-    /// Whether the user picked the selection themselves for this document: while set,
-    /// newly recorded entries do not steal the selection.
+    /// Whether the user picked the selection themselves for this document: cleared when a
+    /// new entry is recorded or when the selection leaves the list.
     pub manual: bool,
-    /// The greatest entry or group id the default selection has seen: a larger one means
-    /// the list grew since.
+    /// The greatest entry id the panel has seen: a larger one means a new entry was
+    /// recorded since the last frame.
     pub seen: u64,
     /// A group playback stepping through its entries, one at a time.
     pub playing: Option<LivePlaying>,
@@ -581,16 +581,21 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut selection = std::mem::take(&mut app.ui.action_studio_ui.selection);
     let mut manual = app.ui.action_studio_ui.manual;
     let mut seen = app.ui.action_studio_ui.seen;
-    // The default selection is the last recorded of the shown rows (recording order),
-    // while the user has not picked one themselves. A selection whose focus left the
-    // list (its entries deleted or reverted away) falls back to it too.
+    // Whenever a new entry is recorded, select it and scroll it into view. A selection
+    // whose focus left the list (its entries deleted or reverted away) falls back to the
+    // latest shown row.
     let max_id = rows.iter().map(|r| r.key).max().unwrap_or(0);
+    let max_entry_id = rows.iter().filter(|r| r.entry()).map(|r| r.key).max().unwrap_or(0);
     let stale = selection.lead.is_some_and(|lead| !rows.iter().any(|r| r.key == lead));
-    if stale || (!manual && !rows.is_empty() && max_id > seen) {
-        selection = rows.iter().map(|r| r.key).max().map_or_else(Selection::default, Selection::single);
+    let reveal = (max_entry_id > seen).then_some(max_entry_id);
+    if let Some(id) = reveal {
+        selection = Selection::single(id);
+        manual = false;
+    } else if stale {
+        selection = (max_id > 0).then_some(max_id).map_or_else(Selection::default, Selection::single);
         manual = false;
     }
-    seen = max_id;
+    seen = seen.max(max_entry_id);
     // What the pass below starts from: anything different after it is the user's doing.
     let before_ids = ordered_selection(&rows, &selection);
     let before_lead = selection.lead;
@@ -652,7 +657,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             let swatch_rects: Rc<RefCell<Vec<(u64, Rect, bool)>>> = Rc::new(RefCell::new(Vec::new()));
             let gear_acts: Rc<RefCell<Vec<Act>>> = Rc::new(RefCell::new(Vec::new()));
             let swatch_border = ui.visuals().text_color().gamma_multiply(0.4);
-            let list = List::<u64>::new(tl!("Action Studio"))
+            let mut list = List::<u64>::new(tl!("Action Studio"))
                 .id(ui.scope_id().with(("action-studio-rows", document)))
                 .tree(true)
                 .columns(columns)
@@ -665,6 +670,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 .reorder(ReorderRule::new().into_groups())
                 .selection(Bind::bound(&mut selection))
                 .sizing(Sizing::Fill);
+            if let Some(id) = reveal {
+                list = list.reveal(id);
+            }
             let out = list.show_items(ui, &Rows { rows: &rows }, &mut |key, icx| {
                 let row = &rows[icx.at];
                 let mut item = ListRow::new(row.name.clone()).depth(row.depth).cells(icx.cells()).state(icx.row.clone()).striped(icx.at % 2 == 1);
@@ -1748,7 +1756,7 @@ mod tests {
     }
 
     #[test]
-    fn a_picked_selection_survives_new_entries() {
+    fn recording_a_new_entry_selects_it_even_after_a_manual_pick() {
         let mut app = VectorcraftApp::new(Session::new(), Default::default());
         run(&mut app, "file.new", json!({ "width": 200, "height": 200 }));
         run(&mut app, "actionStudio.setRecording", json!({ "paused": false }));
@@ -1761,13 +1769,19 @@ mod tests {
         let first = entry_ids(&panel.app(), "shape.rectangle")[0];
         assert_eq!(panel.app().ui.action_studio_ui.selection.lead, Some(first), "the click picks the first row");
         assert!(panel.app().ui.action_studio_ui.manual, "picking is manual");
+        // Without a new entry, the manual pick stays selected.
+        panel.frame();
+        assert_eq!(panel.app().ui.action_studio_ui.selection.lead, Some(first), "a manual pick holds with no new entry");
         {
             let mut app = panel.app();
             run(&mut app, "shape.rectangle", json!({ "x": 160, "y": 20, "width": 60, "height": 60 }));
         }
         panel.frame();
         let app = panel.app();
-        assert_eq!(app.ui.action_studio_ui.selection.lead, Some(first), "a manual pick survives new entries");
+        let last = entry_ids(&app, "shape.rectangle").into_iter().max().unwrap();
+        assert_eq!(app.ui.action_studio_ui.selection.lead, Some(last), "a newly recorded entry is selected");
+        assert!(!app.ui.action_studio_ui.manual, "following a new entry clears manual selection");
+        assert_eq!(app.ui.action_studio_ui.seen, last);
     }
 
     #[test]
