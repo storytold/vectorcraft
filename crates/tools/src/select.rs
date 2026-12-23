@@ -393,9 +393,9 @@ impl MoveSnap {
         Self {
             bounds: selection_bounds(cx),
             edges: guides.then(|| bounds_of_with(&shown_selection(cx.doc, cx.selection), &cx.selection.objects, Measure::default())).flatten(),
-            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects))),
+            targets: guides.then(|| ShownTargets::new(for_move(cx, &cx.selection.objects).with_slices(cx, None))),
             points: points(&cx.selection.objects),
-            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]))),
+            copy_targets: guides.then(|| ShownTargets::new(for_move(cx, &[]).with_slices(cx, None))),
             copy_points: points(&[]),
             rulers: (guides && cx.snap_to_point).then(|| Targets::rulers(cx)),
             by_edge: false,
@@ -439,8 +439,8 @@ impl MoveSnap {
         // it off.
         let mut on_path = false;
         if let (Some(t), Some(b)) = (targets, self.edges) {
-            // The point the selection was grabbed by, near another object's anchor or centre,
-            // lands on it, rather than the bounds lining up a little beside it (#955).
+            // The point the selection was grabbed by, near another object's anchor, box corner or
+            // centre, lands on it, rather than the bounds lining up a little beside it (#955).
             if t.has_point_near(start + d, cx.snap_tol()) {
                 let (q, ov) = t.snap_point(start + d, cx.snap_tol());
                 d = q - start;
@@ -451,8 +451,8 @@ impl MoveSnap {
             } else {
                 t.snap_onto_path(start + d, cx.snap_tol(), rulers)
             } {
-                // Grabbed by an anchor ([`Self::by_anchor`]), it lands on a path near it, or where
-                // the path crosses another or a ruler guide, instead of lining the bounds up. Held
+                // Grabbed by an anchor ([`Self::by_anchor`]), it lands on a path near it, the middle
+                // of a segment, or where the path crosses another or a ruler guide, instead of lining the bounds up. Held
                 // by its edge ([`Self::by_edge`]), along a straight path the bounds still line up.
                 d = q - start;
                 guides = ov;

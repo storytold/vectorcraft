@@ -428,6 +428,10 @@ impl Reader<'_> {
     }
 }
 
+/// The ID of the Display P3 profile that versions up to 0.27 wrote, which they put on the clipboard
+/// without its bytes.
+const EARLIER_DISPLAY_P3: &str = "debc00887d205cb9b3e6824a60bb4dd1";
+
 fn read_profile(payload: &Payload, id: co::ProfileId) -> Option<Arc<IccProfile>> {
     let profile = payload.profiles.get(id.0 as usize)?;
     let parsed = if let Some(asset) = profile.bytes {
@@ -438,10 +442,11 @@ fn read_profile(payload: &Payload, id: co::ProfileId) -> Option<Arc<IccProfile>>
         }
         IccProfile::from_bytes(None, bytes).ok()?
     } else {
-        let bytes = [cms::SRGB, cms::DISPLAY_P3]
-            .into_iter()
-            .filter_map(|name| cms::icc_bytes(name).ok())
-            .find(|bytes| super::write::icc_hash(bytes) == profile.icc_hash)?;
+        let known = |name: &&'static str| {
+            let earlier = *name == cms::DISPLAY_P3 && profile.icc_hash == EARLIER_DISPLAY_P3;
+            earlier || cms::icc_bytes(name).is_ok_and(|bytes| super::write::icc_hash(&bytes) == profile.icc_hash)
+        };
+        let bytes = cms::icc_bytes([cms::SRGB, cms::DISPLAY_P3].into_iter().find(known)?).ok()?;
         IccProfile::from_bytes(None, &bytes).ok()?
     };
     parsed.device_or_color_space().then(|| Arc::new(parsed))
