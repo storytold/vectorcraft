@@ -18213,13 +18213,25 @@ another format's signature, such as a PDF header, that format's reader reads the
   two-color pattern with the average of its colors.
 - Text becomes point type in the font the picture names, at its size and style, read as Mac Roman.
 - Bitmaps and pixel maps (1 to 8 bits with their color table, 16 and 32 bits, packed or not) become images, clipped to
-  their mask region. In the OR transfer mode, a bitmap's clear bits are left transparent. A QuickTime JPEG image
-  (opcode `0x8200`) becomes an image placed by its matrix.
+  their mask region.
+- QuickTime images in JPEG, PNG, GIF, TIFF, uncompressed RGB (`raw `), Animation (`rle `), Video (`rpza`) and Graphics
+  (`smc `) format (opcode `0x8200`), and the pixel map of an uncompressed image (`0x8201`), become images placed by their
+  matrix.
 - The clip region clips what follows it.
+- Shapes, text and images are drawn in their transfer mode, as Apple describes the
+  [pen modes](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-75.html) and the
+  [color modes](https://dev.os9.ca/techpubs/mac/QuickDraw/QuickDraw-199.html). What a mode leaves alone is
+  transparent. An inverted shape, or one in an XOR mode, is white in the Difference blending mode; a highlighted one is
+  the highlight color in Multiply; and the add, subtract, maximum and minimum modes use Screen, Multiply, Lighten and
+  Darken. A white copy of a shape in Difference, Lighten or Screen goes under all of the art, as the paper it is drawn
+  on. These blending modes give the picture's colors in an RGB document. A picture opens in one; placed in a CMYK
+  document, they blend the inks, and black ink apart from the others, so the colors there can differ.
 
-`file.place` places the picture as one group clipped to its frame. What isn't read comes back in `warnings`, once each:
-inverted shapes, transfer modes other than a copy (drawn as a copy), QuickTime images in formats other than JPEG, and
-regions or images past the reader's limits. A picture cut short keeps what came before it with a warning, and one that
+`file.place` places the picture as one group clipped to its frame. What isn't read or is only close comes back in
+`warnings`, once each: drawings in a transfer mode that blending can only approximate (the adding modes that wrap
+around, a highlight over a background that isn't white, and text whose mode also changes the cells behind the letters,
+among others), QuickTime images in other formats, and regions or images past the reader's limits. The images of one
+picture hold at most 40,000,000 pixels together. A picture cut short keeps what came before it with a warning, and one that
 draws nothing VectorCraft reads opens empty with a warning. A file that holds no picture is refused with
 "not a PICT file".
 
