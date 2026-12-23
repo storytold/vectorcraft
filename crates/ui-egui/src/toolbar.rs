@@ -24,7 +24,7 @@ use craft::ui::layout_components::Row;
 use craft::ui::pickers::{Anchor9, ReferencePointLook, Select};
 use craft::ui::rails::{LastUsed, RailDensity, RailFooter, RailTool, SlotId, ToolRail, ToolSlot};
 use craft::ui::runtime::commands::{self, CommandRef};
-use craft::ui::runtime::env::{Env, with_env};
+use craft::ui::runtime::env::{Env, with_env, with_values};
 use craft::ui::style::StyleCx;
 use craft::ui::text::NumberField;
 use craft_geom::Point;
@@ -435,7 +435,9 @@ fn with_standard_place<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
 }
 
 /// Runs `body`, icon buttons among the controls under a rail's tools, with the buttons and their glyphs as much larger
-/// as the rail's tools are ([`rail_density`]). At the regular size they keep the standard look.
+/// as the rail's tools are ([`rail_density`]). At the regular size they keep the standard look. The buttons show in `ui`
+/// itself at every size: the id of a child `Ui` would depend on whether the memoized controls above it ran or replayed
+/// in the pass, so a replayed rail would not match a fresh run.
 pub(crate) fn with_rail_size<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) -> R {
     let env = Env::of(ui);
     let density = env.get::<RailDensity>();
@@ -447,11 +449,11 @@ pub(crate) fn with_rail_size<R>(ui: &mut Ui, body: impl FnOnce(&mut Ui) -> R) ->
     // A rail's footer draws its glyphs at the rail's own side, `size.icon.lg`.
     let glyph = sized_glyph(env.tokens.size.icon.lg, density, height);
     let row = height.clamp(1.0, f32::from(u8::MAX)) as u8;
-    with_env(
+    with_values(
         ui,
-        |env| {
-            env.values.set(ControlPlace::Ribbon);
-            env.values.set(RibbonLook::new(0, glyph).row(row));
+        |values| {
+            values.set(ControlPlace::Ribbon);
+            values.set(RibbonLook::new(0, glyph).row(row));
         },
         body,
     )

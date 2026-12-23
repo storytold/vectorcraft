@@ -183,6 +183,26 @@ fn each_change_of_what_the_rail_shows_runs_it() {
     assert_eq!(wrong, Vec::<String>::new());
 }
 
+/// At each Tool Icon Size, in one and two columns, a rail that ran for new colors replays as a fresh run shows it. The
+/// run lays the wells and the color chips out anew and the fresh run replays them, and the enlarged buttons under them
+/// keep their ids in both.
+#[test]
+fn a_replayed_rail_of_enlarged_tools_shows_what_a_fresh_run_shows() {
+    let mut h = settled();
+    for double in [false, true] {
+        run(&mut h, "window.toolbarColumns", json!({"double": double}));
+        for (size, color) in [("large", "#20c040"), ("extraLarge", "#c02080"), ("regular", "#3050f0")] {
+            pref(&mut h, "toolIconSize", json!(size));
+            h.frames(12);
+            run(&mut h, "paint.setFill", json!({"color": color}));
+            assert!(rail_runs_in(&mut h, |h| h.frames(1)) > 0, "{size}, double {double}: the new fill runs the rail");
+            h.frames(12);
+            assert_eq!(rail_runs_in(&mut h, |h| h.frames(3)), 0, "{size}, double {double}: the rail replays");
+            compare_with_a_fresh_run(&mut h);
+        }
+    }
+}
+
 /// Holding Space or Cmd/Ctrl over the canvas borrows a tool for the canvas only: the rail goes on marking the active
 /// tool, as a fresh run does.
 #[test]

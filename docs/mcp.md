@@ -7717,8 +7717,8 @@ with them, rounded to whole points. The sizes are VectorCraft's own. The setting
 columns, docked or floating, torn-off tool groups and the toolbars made with New Toolbar. The icons in the tool flyouts
 and the drawing mode, screen mode and other buttons under the tools grow as well, and the Fill and Stroke wells take the
 width of the panel. Default Fill and Stroke, Swap Fill and Stroke, and a custom toolbar's command buttons that show a
-text label or a slot number keep their size. The panels and the rest of the window keep theirs. When the enlarged tools
-are taller than the window, the toolbar scrolls.
+text label or a slot number keep their size. The panels and the rest of the window keep theirs. When the docked Tools
+panel is taller than the window, its tools and the buttons under them scroll.
 
 Compact Tools (`window.toolbarCompact`) is a separate choice and stays as it was set. With both, the Tools panel's cells
 grow with the icons and stay smaller than the regular cells of the same size, and an icon can be up to two points smaller
