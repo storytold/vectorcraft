@@ -1,11 +1,11 @@
 //! Gradient meshes: a mesh as the `.ai` reader reads one ([`crate::import`]'s `.ai` reader,
 //! `mesh.rs` and `read/art.rs`' `end_mesh`).
 //!
-//! `/Mesh X!`, then on `%_` lines `value /key X#` entries: `2 /Version` (corners with an opacity),
-//! `/Cartesian /Type`, `[rows cols] /Size`, `/Data` (the patches follow), and for each patch, row by
-//! row, its place `[row col] /P`, the color space (`/DeviceGray`,
-//! `/DeviceRGB` or `/DeviceCMYK`) with `/CS` where it changes, its four corners with `/N` and `/E`;
-//! then `/End X!`. A corner is `[color… opacity x y nx ny 1 px py 1]` in art space (in a symbol's
+//! `/Mesh X!`, then on `%_` lines `value /key X#` entries: `2 /Version` (corners with an opacity; in
+//! version 14 data `1 /Version`, corners without one), `/Cartesian /Type`, `[rows cols] /Size`,
+//! `/Data` (the patches follow), and for each patch, row by row, its place `[row col] /P`, the color
+//! space (`/DeviceGray`, `/DeviceRGB` or `/DeviceCMYK`) with `/CS` where it changes, its four
+//! corners with `/N` and `/E`; then `/End X!`. A corner is `[color… opacity x y nx ny 1 px py 1]` in art space (in a symbol's
 //! art, in the canvas's space turned y up about art space's origin there, as an image's matrix in
 //! it is): its color (gray as lightness), its opacity, the point, the
 //! handle towards the next corner and the handle towards the one before it, each with a weight of 1.
@@ -35,6 +35,13 @@ use crate::ps;
 
 pub(in crate::ai_editing) const MESHES: &str = "gradient meshes with a point in a Lab color, with more than 128 rows or columns, folded meshes, meshes that would not open as they are drawn, meshes in pattern tiles and in art cut to a clipping object, and every gradient mesh on a large canvas are written as their drawn look in the editing data for other apps";
 
+const MESH_OPACITY_14: &str = "gradient meshes with a see-through point are written as their drawn look in the editing data for other apps: version 14 files hold no opacity for the points of a mesh";
+
+/// Does `m` have a point that isn't opaque?
+fn see_through(m: &GradientMesh) -> bool {
+    m.points.iter().any(|p| unit(p.opacity) < 1.0)
+}
+
 /// How far (in the document's units, at a scale of 1) a written point or handle's end may move:
 /// coordinates are written to 4 decimals, which moves a point at most 0.00005 along each axis.
 const SETTLE_POINT: f64 = 1e-4;
@@ -60,6 +67,11 @@ impl Space {
 }
 
 impl Writer<'_> {
+    /// The warning for mesh `m`, written as its drawn look.
+    pub(super) fn mesh_drawn_why(&self, m: &GradientMesh) -> &'static str {
+        if self.v14 && see_through(m) { MESH_OPACITY_14 } else { MESHES }
+    }
+
     /// Mesh `m`'s record as the reader reads it, or `None` when it would read it otherwise (the
     /// mesh is then written as its drawn look).
     pub(super) fn mesh_record(&self, m: &GradientMesh) -> Option<String> {
@@ -73,6 +85,7 @@ impl Writer<'_> {
             || !m.is_valid()
             || m.rows as usize > MAX_MESH_SIDE
             || m.cols as usize > MAX_MESH_SIDE
+            || (self.v14 && see_through(m))
         {
             return None;
         }
@@ -93,9 +106,10 @@ impl Writer<'_> {
         };
         let (rows, cols) = (m.rows as usize, m.cols as usize);
         let at = |r: usize, c: usize| m.points.get(r * (cols + 1) + c);
-        // Version 2: each corner has an opacity.
-        let mut s = String::from("/Mesh X!\n%_2 /Version X#\n%_/Cartesian /Type X#\n");
-        let _ = writeln!(s, "%_[{rows} {cols}] /Size X#\n%_/Data X#");
+        // Version 2: each corner has an opacity. Version 14 data has version 1, without them.
+        let version = if self.v14 { 1 } else { 2 };
+        let mut s = String::from("/Mesh X!\n");
+        let _ = writeln!(s, "%_{version} /Version X#\n%_/Cartesian /Type X#\n%_[{rows} {cols}] /Size X#\n%_/Data X#");
         let mut space = None;
         for r in 0..rows {
             for c in 0..cols {
@@ -105,7 +119,7 @@ impl Writer<'_> {
                 for (p, next, prev) in
                     [(at(r, c)?, H_DOWN, H_RIGHT), (at(r + 1, c)?, H_RIGHT, H_UP), (at(r + 1, c + 1)?, H_UP, H_LEFT), (at(r, c + 1)?, H_LEFT, H_DOWN)]
                 {
-                    corner(&mut s, &mut space, to_art, p, next, prev)?;
+                    corner(&mut s, &mut space, to_art, p, (next, prev), !self.v14)?;
                 }
                 s.push_str("%_/E X#\n");
             }
@@ -187,9 +201,9 @@ fn columns_reversed(m: &GradientMesh) -> GradientMesh {
 }
 
 /// A corner `p` of a patch: its color space when it changes (in `space`), then `[color… opacity x y
-/// nx ny 1 px py 1] /N X#` with its handles `next` and `prev`, `to_art` taking the document to the
-/// space the corners are written in.
-fn corner(s: &mut String, space: &mut Option<Space>, to_art: Affine, p: &MeshPoint, next: usize, prev: usize) -> Option<()> {
+/// nx ny 1 px py 1] /N X#` (the opacity only `with_opacity`) with its handles `next` and `prev`,
+/// `to_art` taking the document to the space the corners are written in.
+fn corner(s: &mut String, space: &mut Option<Space>, to_art: Affine, p: &MeshPoint, (next, prev): (usize, usize), with_opacity: bool) -> Option<()> {
     let (sp, values): (Space, Vec<f32>) = match p.color {
         // The format's gray is lightness.
         Color::Gray { k } => (Space::Gray, vec![1.0 - unit(k)]),
@@ -209,12 +223,15 @@ fn corner(s: &mut String, space: &mut Option<Space>, to_art: Affine, p: &MeshPoi
         ps::push_num(s, f64::from(v));
         s.push(' ');
     }
-    ps::push_num(s, f64::from(unit(p.opacity)));
-    for v in [at.x, at.y, n.x, n.y] {
+    if with_opacity {
+        ps::push_num(s, f64::from(unit(p.opacity)));
         s.push(' ');
-        ps::push_num(s, v);
     }
-    s.push_str(" 1");
+    for v in [at.x, at.y, n.x, n.y] {
+        ps::push_num(s, v);
+        s.push(' ');
+    }
+    s.push('1');
     for v in [b.x, b.y] {
         s.push(' ');
         ps::push_num(s, v);

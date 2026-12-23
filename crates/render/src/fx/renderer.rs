@@ -10,8 +10,8 @@ use super::pixels::FilterReach;
 use super::predicates::{evaluates_live, is_container, rasterize_bounds, reads_outside, shifted};
 use super::raster::{
     BandRasterRequest, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, ViewCrop, add_rasterize_band_fallbacks, band_work_fallbacks, content_changing,
-    doc_raster_ppi, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin, rasterize_band_fallbacks, shade_filter,
-    shadow_filter, silhouette, transparent_bitmap,
+    doc_raster_ppi, draws_from_whole_color, effect_paint, effect_rgb, image_size, linear_key, note_band_work_fallback, pan_margin,
+    rasterize_band_fallbacks, reads_whole_color, shade_filter, shadow_filter, silhouette, transparent_bitmap,
 };
 use super::work::ShortShadow;
 use super::{
@@ -787,11 +787,14 @@ impl Renderer {
         let separations = f.opts.proof.as_ref().filter(|proof| proof.separations.is_some());
         let key = Arc::as_ptr(a) as usize;
         let previous = (cache && separations.is_some()).then(|| self.fx_arts.get(&key, self.stamp).map(|entry| entry.1.clone())).flatten();
-        let bitmap = separations.is_some() && super::raster::draws_transparent_bitmap(effects::outer_effects(a));
-        let symbols = if bitmap { f.bitmap_source.unwrap_or(f.symbols) } else { f.symbols };
+        let whole_color = separations.is_some() && draws_from_whole_color(effects::outer_effects(a));
+        let symbols = if whole_color { f.bitmap_source.unwrap_or(f.symbols) } else { f.symbols };
         let mut art = self.fx_art(symbols, a, cache);
+        // The dots of Vector Halftone and the marks of Crop Marks are drawn as they are, in the
+        // object's own inks, so the visible plates map them here.
+        let drafted = effects::has_crop_marks(a) || effects::addons::halftone::has_halftone(a);
         if let Some(proof) = separations
-            && !bitmap
+            && (!whole_color || drafted)
             && previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, &art))
         {
             // Symbol effects outline their type before drawing, so live foreground
@@ -804,7 +807,7 @@ impl Renderer {
                     let original = self.make_fx_art(symbols, &Arc::new(source.clone()));
                     crate::proof::generated_colors(symbols.document(), f.opts, &original)
                 }
-                None if super::raster::draws_transparent_bitmap(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
+                None if draws_from_whole_color(&a.appearance.effects) => crate::proof::generated_colors(f.doc, f.opts, &art),
                 None => crate::proof::generated_black(f.doc, proof, &art),
             });
             if !Arc::ptr_eq(&made, &art) {
@@ -1306,10 +1309,36 @@ impl Renderer {
                     split: kept.as_ref(),
                 };
                 let bitmap = split > at && matches!(&rfx[at], RasterFx::Rasterize(r) if transparent_bitmap(r));
+                // The image holds the colors of the draw that made it. A shadow with Darkness draws the
+                // content darkened, and an effect that reads whole colors draws it in both ink planes,
+                // or in its own colors instead of the visible plates': the draws in each other color
+                // share an image of their own.
+                let colors = |r: &Self, fr: &Frame| (fr.ink, fr.plates.is_some(), r.bitmap_ink_pass);
+                let own = colors(self, &Frame { ink: if bitmap { f.ink.base() } else { f.ink }, ..*f });
+                // Within a shadow's own darkened draw, the shadows of the content draw its image with
+                // that Darkness and add none: stacked shadows would double the images each time.
+                let shade = f.ink.darkness().filter(|_| inner.kept.is_some());
+                let mut recolored: Vec<(_, std::rc::Rc<Kept>)> = Vec::new();
                 self.raster_fx(ctx, f, &outer, after, false, &mut |r, c, fr| {
+                    let ink = match shade {
+                        Some(amount) if fr.ink.darkness() != shade => fr.ink.base().darkened(amount),
+                        _ => fr.ink,
+                    };
                     // Darkness shades the finished Bitmap (black and transparent), never the colors deciding its cutoff.
-                    let frame = Frame { ink: if bitmap { fr.ink.base() } else { fr.ink }, ..*fr };
-                    r.raster_fx(c, &frame, &inner, before, false, paint);
+                    let frame = Frame { ink: if bitmap { ink.base() } else { ink }, ..*fr };
+                    let drawn = colors(r, &frame);
+                    if inner.kept.is_none() || drawn == own {
+                        return r.raster_fx(c, &frame, &inner, before, false, paint);
+                    }
+                    let image = match recolored.iter().find(|(k, _)| *k == drawn) {
+                        Some((_, image)) => image.clone(),
+                        None => {
+                            let image = std::rc::Rc::new(Kept::for_split(window, last_over.then_some((f.view, f.px))));
+                            recolored.push((drawn, image.clone()));
+                            image
+                        }
+                    };
+                    r.raster_fx(c, &frame, &Content { kept: Some(&*image), ..inner }, before, false, paint);
                 });
                 // The image made on its own grid is the one the other placements draw.
                 if let (Some(shared), Some(kept)) = (placements, &kept) {
@@ -1340,6 +1369,19 @@ impl Renderer {
             RasterFx::OuterGlow { blur, .. } => blur.max(0.0) * 1.5,
             _ => 0.0,
         };
+        // In Separations Preview, content under an effect that reads whole colors is painted in its
+        // own colors. The filter shows its finished pixels on the visible plates; a shadow with
+        // Darkness, which takes the content's colors, needs the content shown on them too.
+        let plates = f.plates.filter(|p| {
+            p.separation_proof().is_some()
+                && rfx.iter().any(reads_whole_color)
+                && rfx.iter().any(|fx| matches!(fx, RasterFx::DropShadow { darkness: Some(_), .. }))
+        });
+        let mut cast = |r: &mut Self, c: &mut RenderContext, fr: &Frame| match plates {
+            Some(plates) => r.paint_on_plates(c, fr, plates, paint),
+            None => paint(r, c, fr),
+        };
+        let cast: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame) = &mut cast;
         for (i, fx) in rfx.iter().enumerate().filter(|(_, x)| x.is_below()) {
             // A raster cropped to the view covers what the shadows and glows stacked over it read.
             let around: f64 = rfx.iter().skip(i + 1).filter(|x| x.is_below()).map(looks).sum();
@@ -1356,10 +1398,10 @@ impl Renderer {
                                 r.stats.moved += usize::from(s.moved);
                                 r.draw_shadow(c, s, to);
                             }
-                            None => r.draw_shadow_filter(c, fr, fx, reach, false, paint),
+                            None => r.draw_shadow_filter(c, fr, fx, reach, false, cast),
                         }
                     }
-                    paint(r, c, fr);
+                    cast(r, c, fr);
                 };
                 let view = (screen, around, over);
                 let short = made.iter().enumerate().filter_map(|(at, (_, s))| Some((at, s.as_ref()?.left_out_at?))).collect();
@@ -1377,7 +1419,7 @@ impl Renderer {
         for (fx, s) in made.iter().rev() {
             match s {
                 Some(s) => self.draw_shadow(ctx, s, Affine::IDENTITY),
-                None => self.draw_shadow_filter(ctx, f, fx, reach, only_effect, paint),
+                None => self.draw_shadow_filter(ctx, f, fx, reach, only_effect, cast),
             }
         }
         if let Some(f) = shadows_only {

@@ -2,10 +2,10 @@ use super::bounds::{apply_carrying, item_effects, item_raster};
 use super::entries::{Content, DocInputs, Drawn, FX_RASTER_BUDGET, Inputs, ItemGeom, KeptImage, Made, Reads, feather_outline, raster_bytes};
 use super::raster::{
     BandPixels, BandRasterRequest, BitmapPasses, DRAG_PIXEL_BUDGET, MAX_RASTERIZE, PIXEL_BUDGET, PixelEntry, SharedCharges, ViewCrop,
-    add_rasterize_band_fallbacks, band_work_fallbacks, bitmap_plane, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled,
-    draws_in_bands, filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback,
-    pan_margin, rasterize_band_fallbacks, rasterize_budget, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_bitmap,
-    transparent_bitmap,
+    add_rasterize_band_fallbacks, band_work_fallbacks, content_changing, doc_raster_ppi, drag_scale, draw_placed, draw_scaled, draws_in_bands,
+    filter_region, filter_region_within, hard_edged, image_bands, image_size, linear_key, looks_around, note_band_work_fallback, pan_margin,
+    rasterize_band_fallbacks, rasterize_budget, reads_whole_color, restore_band_work_fallbacks, restore_rasterize_band_fallbacks, separate_pixels,
+    separated_plane, transparent_bitmap,
 };
 #[cfg(test)]
 use super::raster::{RASTERIZED, RASTERIZED_FROM_FRAME};
@@ -16,6 +16,37 @@ use super::{
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use std::collections::VecDeque;
 use vello_cpu::Pixmap;
+
+/// The options that draw the art of Separations Preview's frame `f` in its own colors.
+fn plate_source_options(f: &Frame) -> crate::RenderOptions {
+    crate::RenderOptions { proof: None, overprint_preview: true, ..f.opts.clone() }
+}
+
+/// Separations Preview's frame `f` drawing art in its own colors, with `opts` from
+/// [`plate_source_options`].
+fn plate_source<'a>(f: &Frame<'a>, opts: &'a crate::RenderOptions) -> Frame<'a> {
+    Frame {
+        ink: f.ink.screen(),
+        opts,
+        doc: f.bitmap_source.map_or(f.doc, crate::SymbolBoxes::document),
+        brush_plate: match f.bitmap_source {
+            Some(symbols) => symbols.document().brush_plate.as_ref().filter(|plate| !plate.is_postscript()),
+            None => f.brush_plate,
+        },
+        symbols: f.bitmap_source.unwrap_or(f.symbols),
+        plates: None,
+        unseparated: None,
+        bitmap_source: None,
+        unseparated_art: None,
+        ..*f
+    }
+}
+
+/// The ink whose planes the source art of a frame from [`plate_source`] is blended in, with the
+/// frame's darkness: that of a CMYK document.
+fn plate_source_ink(source: &Frame) -> Option<Ink> {
+    (source.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).then(|| source.ink.planes()[0])
+}
 
 /// The content to filter. An inner glow's output has an enclosing clip, while a shadow can spread beyond its content.
 pub(super) enum FilterReach {
@@ -273,38 +304,22 @@ impl Renderer {
             }
             None => (f, Rect::new(0.0, 0.0, ctx.width() as f64, ctx.height() as f64)),
         };
-        // A Bitmap image on a transparent background is clear where the art's color is light, which
-        // one ink plane alone does not show: its content and effects draw in screen colors, and the
+        // A Bitmap image on a transparent background is clear where the art's color is light, and
+        // the filters that draw the art again from its tones choose their colors by it, which one
+        // ink plane alone does not show: the content and effects draw in screen colors, and the
         // result is separated into the plane.
         let ink = f.ink;
-        let separated = bitmap_plane(ink, &chain);
-        // Separations Preview prepares vector paints in the visible plates. A Bitmap must draw its
-        // original source instead, and show the finished image through the same tables as Rasterize.
-        let plate = f.plates.filter(|p| {
-            separated.is_none()
-                && p.separation_proof().is_some()
-                && chain.iter().any(|fx| matches!(fx, RasterFx::Rasterize(r) if transparent_bitmap(r)))
-        });
-        let source_opts = plate.map(|_| crate::RenderOptions { proof: None, overprint_preview: true, ..f.opts.clone() });
-        let source_symbols = plate.and(f.bitmap_source);
-        let screen_colors = Frame {
-            ink: if plate.is_some() { ink.screen() } else { separated.map_or(ink, Ink::screen) },
-            opts: source_opts.as_ref().unwrap_or(f.opts),
-            doc: source_symbols.map(crate::SymbolBoxes::document).unwrap_or(f.doc),
-            brush_plate: if let Some(symbols) = source_symbols {
-                symbols.document().brush_plate.as_ref().filter(|plate| !plate.is_postscript())
-            } else {
-                f.brush_plate
-            },
-            symbols: source_symbols.unwrap_or(f.symbols),
-            plates: if plate.is_some() { None } else { f.plates },
-            unseparated: if plate.is_some() { None } else { f.unseparated },
-            bitmap_source: if plate.is_some() { None } else { f.bitmap_source },
-            unseparated_art: if plate.is_some() { None } else { f.unseparated_art },
-            ..*f
+        let separated = separated_plane(ink, &chain);
+        // Separations Preview prepares vector paints in the visible plates. These effects must draw
+        // their original source instead, and show the finished image through the same tables as Rasterize.
+        let plate = f.plates.filter(|p| separated.is_none() && p.separation_proof().is_some() && chain.iter().any(|fx| reads_whole_color(fx)));
+        let source_opts = plate.map(|_| plate_source_options(f));
+        let screen_colors = match &source_opts {
+            Some(opts) => plate_source(f, opts),
+            None => Frame { ink: separated.map_or(ink, Ink::screen), ..*f },
         };
         let f = &screen_colors;
-        let source_ink = if plate.is_some() && f.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk { Some(Ink::Cmy) } else { separated };
+        let source_ink = if plate.is_some() { plate_source_ink(f) } else { separated };
         let mut paint = |r: &mut Self, ctx: &mut RenderContext, frame: &Frame| r.paint_content(ctx, frame, source_ink, &mut *paint);
         let paint = &mut paint;
         // Where the result can paint: each effect spreads what the ones before it painted.
@@ -525,7 +540,7 @@ impl Renderer {
             outline: feather_outline(&chain, content, content.reach.origin()),
         });
         self.apply_pixel_chain(&frame, content, &chain, &space, &mut pm, (grid, ChainCoverage::Draw));
-        separate_bitmap(separated, pm.data_as_u8_slice_mut());
+        separate_pixels(separated, pm.data_as_u8_slice_mut());
         if let Some(plate) = plate {
             plate.show_rgb_pixels(&mut pm);
         }
@@ -653,10 +668,41 @@ impl Renderer {
         true
     }
 
-    /// Paint content into `ctx` with `paint`. For a transparent Bitmap being separated in a CMYK
-    /// document, blend in both ink planes unless another Bitmap effect is painting its planes
-    /// ([`Self::paint_in_inks`]). Otherwise paint once in `frame`, which holds screen colors when
-    /// separating a transparent Bitmap.
+    /// Paint content that Separations Preview keeps in its own colors
+    /// ([`super::raster::draws_from_whole_color`]) into `ctx` with `paint`, shown on the visible `plates`.
+    pub(super) fn paint_on_plates(
+        &mut self,
+        ctx: &mut RenderContext,
+        f: &Frame,
+        plates: &crate::proof::PlateLut,
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) {
+        let opts = plate_source_options(f);
+        let source = Frame { mt: false, ..plate_source(f, &opts) };
+        let mut off = f.offscreen_context(ctx.width(), ctx.height());
+        let pm = match plate_source_ink(&source).filter(|_| !self.bitmap_ink_pass) {
+            // The planes keep the art's own inks: black ink prints on the black plate alone.
+            Some(ink) => {
+                let [mut cmy, k] = self.inside_layer(|r| r.ink_planes(&mut off, &source, ink, paint));
+                plates.show_ink_planes(&mut cmy, &k);
+                cmy
+            }
+            None => {
+                self.inside_layer(|r| paint(r, &mut off, &source));
+                off.flush();
+                let mut pm = Pixmap::new(ctx.width(), ctx.height());
+                off.render(&mut pm, &mut self.resources);
+                plates.show_rgb_pixels(&mut pm);
+                pm
+            }
+        };
+        draw_placed(ctx, Arc::new(pm), Affine::IDENTITY);
+    }
+
+    /// Paint content into `ctx` with `paint`. For an effect that reads whole colors
+    /// ([`reads_whole_color`]) being separated in a CMYK document, blend in both ink planes unless
+    /// another such effect is painting its planes ([`Self::paint_in_inks`]). Otherwise paint once in
+    /// `frame`, which holds screen colors when separating such an effect.
     fn paint_content(
         &mut self,
         ctx: &mut RenderContext,
@@ -673,14 +719,31 @@ impl Renderer {
     }
 
     /// Paint content into `ctx` in both planes of `ink` and draw the two composed into screen
-    /// colors, without a soft proof, so a transparent Bitmap cutoff reads the content blended in
-    /// inks. Both passes start with the same symbol, image-stack, offscreen, and band pixel allowances.
-    /// A pattern tile charged earlier is free in a pass only when an earlier Bitmap charged it in both
-    /// planes. Both passes charge the band pixels they plan to the frame. In a banded frame, both charge
-    /// their stack work to it too. Within a band, the CMY pass charges extra band work and the K
-    /// pass charges the band. Nested transparent Bitmap effects, including earlier ones in the same
-    /// appearance stack, paint once in screen colors.
+    /// colors, without a soft proof, so an effect that reads whole colors ([`reads_whole_color`])
+    /// reads the content blended in inks ([`Self::ink_planes`]).
     fn paint_in_inks(&mut self, ctx: &mut RenderContext, frame: &Frame, ink: Ink, paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame)) {
+        let [mut cmy, k] = self.ink_planes(ctx, frame, ink, paint);
+        // These are offscreen artwork planes, with no display background painted beneath them.
+        let opts = crate::RenderOptions { proof: None, background: None, ..frame.opts.clone() };
+        let (pixels, _) = crate::ink::compose(cmy.data_as_u8_slice(), k.data_as_u8_slice(), &[], &opts, self.threads);
+        cmy.data_as_u8_slice_mut().copy_from_slice(&pixels);
+        draw_placed(ctx, Arc::new(cmy), Affine::IDENTITY);
+    }
+
+    /// Content painted with `paint` in the CMY and K planes of `ink`, drawn through `ctx`, which is
+    /// left empty. Both passes start with the same symbol, image-stack, offscreen, and band pixel
+    /// allowances. A pattern tile charged earlier is free in a pass only when an earlier such effect
+    /// charged it in both planes. Both passes charge the band pixels they plan to the frame. In a
+    /// banded frame, both charge their stack work to it too. Within a band, the CMY pass charges
+    /// extra band work and the K pass charges the band. Nested effects that read whole colors,
+    /// including earlier ones in the same appearance stack, paint once in screen colors.
+    fn ink_planes(
+        &mut self,
+        ctx: &mut RenderContext,
+        frame: &Frame,
+        ink: Ink,
+        paint: &mut dyn FnMut(&mut Self, &mut RenderContext, &Frame),
+    ) -> [Pixmap; 2] {
         let bitmap_ink_pass = std::mem::replace(&mut self.bitmap_ink_pass, true);
         let [cmy_ink, k_ink] = ink.planes();
         let (w, h) = (ctx.width(), ctx.height());
@@ -714,11 +777,7 @@ impl Renderer {
         ctx.render(&mut k, &mut self.resources);
         ctx.reset();
         self.bitmap_ink_pass = bitmap_ink_pass;
-        // These are offscreen artwork planes, with no display background painted beneath them.
-        let opts = crate::RenderOptions { proof: None, background: None, ..frame.opts.clone() };
-        let (pixels, _) = crate::ink::compose(cmy.data_as_u8_slice(), k.data_as_u8_slice(), &[], &opts, self.threads);
-        cmy.data_as_u8_slice_mut().copy_from_slice(&pixels);
-        draw_placed(ctx, Arc::new(cmy), Affine::IDENTITY);
+        [cmy, k]
     }
 
     /// Draw or reuse the Rasterize image on its own grid for this draw's placements.
