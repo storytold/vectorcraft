@@ -1398,7 +1398,7 @@ fn encode_files(doc: &Document, f: &Format, p: &Value, base: LinkBase<'_>) -> Re
                 check_format_size(f, region.width() * scale, region.height() * scale)?;
                 let (width, height) = settings.pixel_size(region, format, held).map_err(|e| bad(C, e))?;
                 // Only grayscale TIFFs are checked against `held`: a byte a pixel.
-                held += u64::from(width) * u64::from(height);
+                held = held.saturating_add(u64::from(width) * u64::from(height));
                 images.push((b, region, requested_scale, settings.ppi, (width, height)));
             }
             for (done, (b, region, requested_scale, ppi, (width, height))) in images.into_iter().enumerate() {
