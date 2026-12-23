@@ -3961,6 +3961,32 @@ fn a_dragged_segment_on_whole_pixels_shows_the_guide_of_what_it_lines_up_with() 
     }
 }
 
+/// With Snap to Pixel, Smart Guides and Snap to Point on, a dragged segment whose end comes to a ruler
+/// guide on a whole pixel shows that it lines up with it: B's top edge ends at x = 420.
+#[test]
+fn a_dragged_segment_on_whole_pixels_shows_the_ruler_guide_it_lines_up_with() {
+    let (mut d, _, b) = two_squares();
+    d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 420.0));
+    let p = paint();
+    let mut s = anchors_of(b, &[(0, 0), (0, 1)]);
+    s.segments.insert(b, [(0, 0)].into_iter().collect());
+    for (smart_guides, snap_to_point) in [(true, true), (true, false), (false, true)] {
+        let c = ToolContext { snap_to_pixel: true, smart_guides, snap_to_point, ..cx(&d, &s, &p) };
+        for (shift, down, dy) in [(false, 30.2, 30.0), (true, 0.0, 0.0)] {
+            let mut t = DirectSelectionTool::new(false);
+            t.pointer(&c, &PointerEvent::new(PointerKind::Down, 350.0, 300.0));
+            let mods = Mods { shift, ..Mods::default() };
+            let a = t.pointer(&c, &PointerEvent::new(PointerKind::Drag, 370.2, 300.0 + down).with_mods(mods));
+            let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
+            let moved = Vec2::new(v["dx"].as_f64().unwrap(), v["dy"].as_f64().unwrap());
+            assert!((moved - Vec2::new(20.0, dy)).hypot() < 1e-9, "shift={shift}: {v}");
+            let on_guide = |p: &Point| (p.x - 420.0).abs() < 1e-9;
+            let shown = t.guides.iter().any(|o| matches!(o, Overlay::Line { a, b, .. } if on_guide(a) && on_guide(b)));
+            assert_eq!(shown, smart_guides && snap_to_point, "shift={shift} snap_to_point={snap_to_point}: {:?}", t.guides);
+        }
+    }
+}
+
 /// With Use Preview Bounds on, a drag that moves a 1 pt stroked square selected whole and an anchor
 /// of another path inside it puts the square's drawn edge on a whole pixel. Smart Guides show the
 /// geometric edge half a point beside it lining up, and nothing for the drawn edge.

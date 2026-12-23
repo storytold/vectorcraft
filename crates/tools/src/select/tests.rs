@@ -2808,6 +2808,49 @@ fn a_move_to_whole_pixels_shows_the_guides_of_what_it_lines_up_with() {
     }
 }
 
+/// With Snap to Pixel on, a square grabbed by its center and moved freely, with Shift or as a copy
+/// shows the label of another path's anchor that the center lies on, on a whole pixel, but not of one
+/// between pixels.
+#[test]
+fn a_grabbed_point_moved_to_a_whole_pixel_shows_the_anchor_it_lies_on() {
+    let p = paint();
+    let start = Point::new(150.0, 150.0);
+    for (shift, alt) in [(false, false), (true, false), (false, true)] {
+        for fraction in [0.0, 0.4] {
+            let (to, anchor_y) = if shift { (Vec2::new(110.0, 0.0), 150.0) } else { (Vec2::new(110.0, 120.0), 270.0) };
+            let corners = [Point::new(230.0, 410.0), Point::new(260.0 + fraction, anchor_y), Point::new(400.0, 240.0)];
+            let (mut d, id) = doc_with_rect();
+            let (l, other) = (d.layers[0].id, d.alloc_id());
+            let triangle = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));
+            d.insert(Some(l), 1, vectorcraft_doc::Node::path(other, triangle, vectorcraft_doc::Appearance::default_art())).unwrap();
+            let mut s = Selection::default();
+            s.add(id);
+            for smart_guides in [true, false] {
+                let c = ToolContext { snap_to_pixel: true, smart_guides, ..cx(&d, &s, &p) };
+                let case = format!("shift={shift} alt={alt} fraction={fraction} smart_guides={smart_guides}");
+                let mut snap = MoveSnap::new(&c);
+                let (moved, guides) = match shift {
+                    true => snap.snap_along(&c, start, Vec2::new(109.8, 0.0), alt),
+                    false => snap.snap(&c, start, Vec2::new(109.8, 119.8), alt),
+                };
+                assert!(moved_by(moved, (to.x, to.y)), "{case}: {moved:?}");
+                let labels: Vec<(Point, &str)> =
+                    guides.iter().filter_map(|o| if let Overlay::Label { p, text, .. } = o { Some((*p, text.as_str())) } else { None }).collect();
+                let on_anchor = smart_guides && fraction == 0.0;
+                assert_eq!(labels, if on_anchor { vec![(start + to, "anchor")] } else { vec![] }, "{case}");
+            }
+            // The level move also puts the square's center in line with the top of the triangle, which
+            // shows with the labels off.
+            if shift {
+                let c = ToolContext { snap_to_pixel: true, anchor_path_labels: false, ..cx(&d, &s, &p) };
+                let (_, guides) = MoveSnap::new(&c).snap_along(&c, start, Vec2::new(109.8, 0.0), alt);
+                let level = |o: &Overlay| matches!(o, Overlay::Line { a, b, .. } if a.y == 150.0 && b.y == 150.0);
+                assert!(!guides.is_empty() && guides.iter().all(level), "fraction={fraction}: {guides:?}");
+            }
+        }
+    }
+}
+
 /// With Use Preview Bounds on, Snap to Pixel puts the drawn edge of a 1 pt stroke on a whole pixel,
 /// and Smart Guides show the geometric edges half a point beside it that line up, for a move and for
 /// a resize. With it off, the geometric edge goes to a whole pixel, and the other one lies between.

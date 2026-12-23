@@ -423,12 +423,15 @@ impl MoveSnap {
     }
 
     /// A [`Self::grid_only`] move by `d` held at `start`, snapped (with `shift` along its line), and
-    /// its guides: on whole pixels, those of the targets `points` gathered that its geometric box
-    /// lines up with ([`pixel_guides`]).
+    /// its guides: on whole pixels, those of the targets and ruler guides `points` gathered
+    /// ([`pixel_guides`]).
     pub(crate) fn snap_grid_only(&mut self, cx: &ToolContext, points: &PointSnap, start: Point, d: Vec2, shift: bool) -> (Vec2, Vec<Overlay>) {
         let (d, guides) = if shift { self.snap_along(cx, start, d, false) } else { self.snap(cx, start, d, false) };
         match self.bounds.filter(|_| cx.snaps_to_pixel(PixelOp::Moving)) {
-            Some(b) => (d, pixel_guides(points.pixel_targets(cx).zip(self.edges.map(|e| e + d)), None, b + d, start + d)),
+            Some(b) => {
+                let targets = points.pixel_targets(cx);
+                (d, pixel_guides(targets.zip(self.edges.map(|e| e + d)), targets, b + d, start + d))
+            }
             None => (d, guides),
         }
     }
@@ -703,17 +706,25 @@ impl MoveSnap {
     }
 }
 
-/// The Smart Guides of a selection that Snap to Pixel has put on whole pixels: the lines on whole pixels
-/// that its geometric bounds line up with among `targets`, and those its `bounds`, or the point `at`
-/// it was grabbed by, line up with among the ruler guides. A geometric edge between pixels lines up
-/// as well where the edge of `bounds` beside it (Use Preview Bounds) is on one. They move nothing.
+/// The Smart Guides of a selection that Snap to Pixel has put on whole pixels: the label of the anchor,
+/// corner or center among `targets` that the point `at` it was grabbed by lies on. Without one, or
+/// with those labels off, the lines on whole pixels that its geometric bounds line up with among
+/// `targets`, and those its `bounds`, or `at`, line up with among the ruler guides. A geometric edge
+/// between pixels lines up as well where the edge of `bounds` beside it (Use Preview Bounds) is on
+/// one. They move nothing.
 fn pixel_guides(targets: Option<(&Targets, Rect)>, rulers: Option<&Targets>, bounds: Rect, at: Point) -> Vec<Overlay> {
-    let (mut guides, taken) = targets.map_or_else(Default::default, |(t, g)| {
+    let (mut guides, mut taken) = (vec![], [false; 2]);
+    if let Some((t, g)) = targets {
         let beside = |v: f64, sides: [(f64, f64); 2]| sides.iter().any(|(g, b)| (g - v).abs() <= PIXEL_ALIGNED && is_whole(*b));
         let t = t.on_pixels_or(|v| beside(v, [(g.x0, bounds.x0), (g.x1, bounds.x1)]), |v| beside(v, [(g.y0, bounds.y0), (g.y1, bounds.y1)]));
-        let (_, guides, taken) = t.snap_rects_axes(&[g], PIXEL_ALIGNED);
-        (guides, taken)
-    });
+        if t.has_point_near(at, PIXEL_ALIGNED) {
+            let label = t.snap_point(at, PIXEL_ALIGNED).1;
+            if !label.is_empty() {
+                return label;
+            }
+        }
+        (_, guides, taken) = t.snap_rects_axes(&[g], PIXEL_ALIGNED);
+    }
     if let Some(t) = rulers {
         guides.extend(t.on_pixels().snap_moved_to_rulers(at, Some(bounds), PIXEL_ALIGNED, taken).1);
     }
