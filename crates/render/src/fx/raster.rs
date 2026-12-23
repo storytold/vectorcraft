@@ -5,6 +5,7 @@ use super::{
     peniko,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -266,7 +267,7 @@ pub(super) enum BitmapPasses {
 
 /// What a pattern tile or a Rasterize image shows, and whether its bands are planned as for a coverage
 /// draw ([`crate::RenderOptions::plans_coverage`]). The live and coverage tiles of one pattern have
-/// the same `art`, as do the live and coverage images of one object.
+/// the same `art`, as do the live and coverage images of one object in the same colors.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TileId {
     pub(crate) art: u64,
@@ -274,6 +275,16 @@ pub(crate) struct TileId {
 }
 
 impl TileId {
+    /// The Rasterize image of the object with id `node`, drawn in `colors`: the frame's ink, whether
+    /// it shows the visible plates, and whether an effect that reads whole colors paints its ink
+    /// passes. An object under a shadow with Darkness, or drawn in both ink planes, has an image in
+    /// each of its colors.
+    pub(super) fn image(node: u64, colors: (super::Ink, bool, bool), coverage: bool) -> Self {
+        let mut h = DefaultHasher::new();
+        (node, colors).hash(&mut h);
+        Self { art: h.finish(), coverage }
+    }
+
     /// The same art in the other opacity mode.
     fn in_other_mode(self) -> Self {
         Self { coverage: !self.coverage, ..self }

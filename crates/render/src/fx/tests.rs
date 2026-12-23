@@ -3972,6 +3972,43 @@ fn a_rasterize_image_shared_by_two_pattern_tiles_is_charged_once() {
     assert_eq!(mixed, [100, 80], "the coverage image has the room that the live one had, and is free after it");
 }
 
+/// The images that one object has in two colors, as under a shadow with Darkness, are two draws in
+/// the live pass. A nested transparent Bitmap that reuses both in the coverage pass charges neither again.
+#[test]
+fn a_nested_bitmap_reuses_the_images_of_one_object_in_two_colors_free() {
+    use super::raster::{BandPixels, BitmapPasses, FRAME_BANDED_PIXEL_BUDGET, TileId};
+    use crate::ink::Ink;
+
+    let budget = FRAME_BANDED_PIXEL_BUDGET.replace(100);
+    let mut pixels = BandPixels::default();
+    pixels.reserve(20);
+    let [live, coverage] = [false, true].map(|coverage| {
+        [Ink::Display, Ink::Display.darkened(0.5)]
+            .map(|ink| Renderer::new().share_recorded_draw(pixels.clone(), TileId::image(9, (ink, false, false), coverage), None).0)
+    });
+    let draw = |r: &mut Renderer, images: &[BandPixels; 2]| {
+        images.iter().for_each(|image| r.replay_band_pixels(image));
+        r.band_pixels.left()
+    };
+
+    let mut r = Renderer::new();
+    let start = r.band_pixels.clone();
+    let (live_left, charged) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| draw(r, &live));
+    let (lefts, _) = r.bitmap_coverage_pass(&start, |r| {
+        r.band_pixels.set_live_draws(&charged);
+        let before = draw(r, &coverage);
+        let start = r.band_pixels.clone();
+        let (_, first) = r.bitmap_band_pass(&start, BitmapPasses::Coverage, |r| draw(r, &live));
+        let (_, second) = r.bitmap_coverage_pass(&start, |r| draw(r, &coverage));
+        r.charge_bitmap_passes(&start, BitmapPasses::Coverage, [first, second]);
+        [before, r.band_pixels.left()]
+    });
+    FRAME_BANDED_PIXEL_BUDGET.set(budget);
+
+    assert_eq!(live_left, 60, "the live pass charges the image in each color");
+    assert_eq!(lefts, [60, 60], "the coverage pass charges both images once, before and after the nested Bitmap");
+}
+
 /// A kept coverage tile counts in a coverage pass for each draw of the live pass that it stands for.
 /// A record that names a live tile that the live pass did not draw does not count again.
 #[test]

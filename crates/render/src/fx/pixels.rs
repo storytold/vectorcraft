@@ -309,6 +309,8 @@ impl Renderer {
         // ink plane alone does not show: the content and effects draw in screen colors, and the
         // result is separated into the plane.
         let ink = f.ink;
+        // The colors that tell apart the images kept for one object ([`TileId::image`]).
+        let colors = (ink, f.plates.is_some(), self.bitmap_ink_pass);
         let separated = separated_plane(ink, &chain);
         // Separations Preview prepares vector paints in the visible plates. These effects must draw
         // their original source instead, and show the finished image through the same tables as Rasterize.
@@ -517,7 +519,7 @@ impl Renderer {
         let space = effects::PixelSpace { to_doc, px, center, size, channels, line, extent };
         let draw = PixelDraw { plan: f, output: &frame, size: (wu, hu), space: &space };
         // The node can be a copy made by each renderer ([`Renderer::draw_staged`]), with the same id.
-        let image = TileId { art: content.node.id.0, coverage: f.opts.plans_coverage() };
+        let image = TileId::image(content.node.id.0, colors, f.opts.plans_coverage());
         let ((mut pm, grid), lobe_fallback) =
             with_lobe_fallback(|| self.charge_image_once(content.kept, image, |r| r.pixel_source(&draw, content, &chain, paint)));
         let charge = self.end_raster_work(content, work);
