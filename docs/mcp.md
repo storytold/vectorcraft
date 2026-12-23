@@ -16905,8 +16905,8 @@ lay out every artboard at once.
 
 `artboard.rearrange {layout: "column"}` takes two more values of `order`: `topToBottom` puts the first artboard at the
 top, as `leftToRight` and `rightToLeft` do with one column, and `bottomToTop` puts it at the bottom. With `at`, the last
-artboard is then at the grid's top-left; without `at`, the first artboard stays where it is and the column goes up from
-it. Both values are refused with any other layout. In the dialog, Layout Order offers Top to Bottom and Bottom to
+artboard's cell is then at the grid's top-left; without `at`, the first artboard stays where it is and the column goes up
+from it. A locked artboard stays where it is and keeps its cell. Both values are refused with any other layout. In the dialog, Layout Order offers Top to Bottom and Bottom to
 Top while Layout is Arrange by Column (field `order`), and the other layouts keep their own Left-to-Right or
 Right-to-Left choice. The vertical order is VectorCraft's own.
 
