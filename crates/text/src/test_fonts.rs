@@ -2317,6 +2317,14 @@ pub fn spacing_comma_font() -> Option<Vec<u8>> {
     remapped_source_sans(SPACING_COMMA_FAMILY, "SpacingcommaSans-Regular", &[('\u{2BB}', '\u{326}')])
 }
 
+/// The bundled Source Sans 3 Regular as the Regular of `family` with PostScript name `postscript`,
+/// with glyphs for the characters of `characters` only, for tests of type with a character its font
+/// lacks. `None` when it can't be built.
+pub fn limited_font(family: &str, postscript: &str, characters: &str) -> Option<Vec<u8>> {
+    let mappings: Vec<(char, char)> = characters.chars().map(|c| (c, c)).collect();
+    remapped_source_sans(family, postscript, &mappings)
+}
+
 /// The family of [`large_cmap_font`].
 pub const LARGE_CMAP_FAMILY: &str = "Largecmap Sans";
 

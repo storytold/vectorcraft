@@ -1403,7 +1403,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The em a laid-out glyph's kerning and tracking are measured in, in text space: the size it
 /// was shaped at (superscript, small caps and Shrink Text to Fit included), in horizontal type
-/// as its Horizontal Scale draws it ([`vectorcraft_text::spacing_scale`]).
+/// as its Horizontal Scale draws it ([`vectorcraft_text::spacing_scale`]), and standing upright in
+/// vertical type as its Vertical Scale does ([`vectorcraft_text::upright_spacing_scale`]).
 fn glyph_em(db: &vectorcraft_text::FontDb, t: &TextObject, g: &vectorcraft_text::PositionedGlyph) -> Option<f64> {
     let face = db.face_by_id(g.font_id)?;
     let runs = edit::slice_runs(&t.runs, g.byte, g.byte + g.len);
@@ -1411,7 +1412,8 @@ fn glyph_em(db: &vectorcraft_text::FontDb, t: &TextObject, g: &vectorcraft_text:
     // The glyph's own scale takes in the Horizontal Scale.
     let h_scale = style.h_scale / 100.0;
     let [a, b, ..] = g.xf.as_coeffs();
-    Some(a.hypot(b) * face.units_per_em() / h_scale * vectorcraft_text::spacing_scale(style, t.vertical)).filter(|em| em.is_finite() && *em > 0.0)
+    let spacing = if g.upright { vectorcraft_text::upright_spacing_scale(style) } else { vectorcraft_text::spacing_scale(style, t.vertical) };
+    Some(a.hypot(b) * face.units_per_em() / h_scale * spacing).filter(|em| em.is_finite() && *em > 0.0)
 }
 
 /// The current pair correction in thousandths of an em, including an automatic correction.
@@ -1736,7 +1738,7 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     let points = t.style_scale().ok_or_else(|| bad(C, "text transform is collapsed or unrepresentable"))?.points;
     let lay = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
     let holds = |g: &&vectorcraft_text::PositionedGlyph| g.byte <= start && start < g.byte + g.len;
-    lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
+    let first = lay.glyphs.iter().find(holds).ok_or_else(|| bad(C, format!("no character at byte {start}")))?;
     // A character before an open path's start is not drawn; one whose glyphs straddle the start
     // is changed by its first drawn glyph.
     let g = lay
@@ -1761,7 +1763,8 @@ fn touch_type(s: &mut Session, p: &Value) -> Result<Value> {
     let prev = lay.glyphs.iter().find(|h| h.line == g.line && h.len > 0 && h.byte + h.len == a && h.rtl == g.rtl);
     let pr = prev.map(|h| (h.byte, h.byte + h.len));
     let db = vectorcraft_text::FontDb::global();
-    let em = glyph_em(db, &t, g).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
+    // A combining mark has no cell of its own in vertical type: the letter it is set on has the em.
+    let em = glyph_em(db, &t, first).ok_or_else(|| bad(C, "the character's size can't be measured"))?;
     let em_prev = match prev {
         Some(h) => Some(glyph_em(db, &t, h).ok_or_else(|| bad(C, "the character's size can't be measured"))?),
         None if dx != 0.0 => return Err(bad(C, "the first character of a line has no character before it to kern: it moves only up and down (dy)")),
