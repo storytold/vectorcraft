@@ -1560,8 +1560,8 @@ fn image_warps(object: &Node, st: &crate::import::ai::style::ArtStyle) -> bool {
 /// none on the pieces a brush draws, [`crate::import::ai::brush::as_drawn`]) draw as `look`, its
 /// drawn look, compared over all that it draws, effects included
 /// ([`crate::import::ai::envelope::warped_alike`]), on `layer`, a layer id no other node has? Both
-/// are drawn shown, opaque and in the Normal mode; a hidden look is drawn with every object in it
-/// shown, as the hidden object's look holds them. Unless the look is on `%_` lines itself
+/// are drawn shown, opaque and in the Normal mode; with a hidden look, both are drawn with every object
+/// in them shown, as the hidden object's look holds them. Unless the look is on `%_` lines itself
 /// (`hidden`), the copies in it that are on `%_` lines (`hidden_ids`) are left out, but not the
 /// text slots of `kept_type` ([`strip`]).
 #[allow(clippy::too_many_arguments)]
@@ -1583,6 +1583,8 @@ fn look_alike(
         strip(&mut plain, hidden_ids, kept_type);
     }
     if !plain.visible {
+        // The hidden objects in a brush's art are shown in the look, so they are in its pieces too.
+        show_members(&mut live);
         show_members(&mut plain);
     }
     for n in [&mut live, &mut plain] {

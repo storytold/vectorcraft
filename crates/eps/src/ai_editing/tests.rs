@@ -13370,6 +13370,33 @@ fn a_path_with_its_own_settings_of_a_brush_with_compound_art_comes_back_with_the
     assert_eq!(serde_json::Value::Object(stroke.brush_options.clone()), own);
 }
 
+/// A path with settings of its own for a brush whose art has a hidden object comes back with them, the
+/// path hidden or shown: everything in a hidden path's drawn look counts as shown.
+#[test]
+fn a_hidden_path_with_its_own_settings_of_a_brush_with_a_hidden_object_comes_back_with_them() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let part = |id: u64, r: Rect, visible: bool| {
+        let black = Appearance::basic(solid(Color::BLACK), Paint::None, 0.0);
+        let mut n = Node::path(vectorcraft_doc::NodeId(id), shapes::rectangle(r), black);
+        n.visible = visible;
+        Arc::new(n)
+    };
+    let block = part(2, Rect::new(0.0, 0.0, 40.0, 20.0), false);
+    let bars = [part(3, Rect::new(0.0, 0.0, 40.0, 4.0), true), part(4, Rect::new(0.0, 16.0, 40.0, 20.0), true)];
+    let group = Node::group(vectorcraft_doc::NodeId(1), [vec![block], bars.to_vec()].concat());
+    let art = ArtBrush { art: group, colorization: Colorization::None, ..ArtBrush::default() };
+    let rails = Brush { name: "Rails".into(), kind: BrushKind::Art(art) };
+    let own = serde_json::json!({"width": 200.0});
+    for visible in [true, false] {
+        let (n, warned) = own_settings_line(Rect::new(0.0, 0.0, 300.0, 200.0), &rails, &own, &|_, line| line.visible = visible);
+        assert!(!warned && matches!(n.kind, NodeKind::Path { .. }), "{visible}: {n:#?}");
+        assert_eq!(n.visible, visible);
+        let stroke = n.appearance.stroke().unwrap();
+        assert_eq!(stroke.brush.as_deref(), Some("Rails"), "{visible}");
+        assert_eq!(serde_json::Value::Object(stroke.brush_options.clone()), own, "{visible}");
+    }
+}
+
 /// A save writes no more paths with brush settings of their own than an import checks against their
 /// looks ([`crate::import::MAX_BRUSH_CHECKS`]): the next is written as its brush's art, with a warning.
 /// Settings that say what the brush's own do take no check.
