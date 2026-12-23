@@ -407,6 +407,19 @@ impl RepeaterGrid {
             self.backdrop.sample = None;
         }
     }
+
+    /// Follow a transform `a` of the boundary alone: the saved distorted outline and the backdrop
+    /// sample move with it, and the cells, their spacing and the angle stay as they are.
+    pub fn transform_boundary_data(&mut self, a: Affine) {
+        if let Some((outline, _)) = self.boundary_distortion.as_deref_mut().and_then(|distortion| distortion.outline.as_mut()) {
+            outline.transform(a);
+        }
+        if let Some(sample) = &mut self.backdrop.sample
+            && !Arc::make_mut(sample).transform(a)
+        {
+            self.backdrop.sample = None;
+        }
+    }
 }
 
 /// A boundary's outline after its live shape effects, and the effects of the containing object.

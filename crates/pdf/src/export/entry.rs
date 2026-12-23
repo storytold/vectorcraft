@@ -247,7 +247,7 @@ const MIN_PAGE_SIDE: f64 = 3.0;
 
 /// The largest real number the writer puts in a PDF 1.3 or 1.4 file: past it, krilla fails the
 /// file with `Limit(TooLargeFloat)`.
-const MAX_PDF14_REAL: f64 = 32_767.0;
+pub(super) const MAX_PDF14_REAL: f64 = 32_767.0;
 
 /// Pages with a side longer than [`MAX_PAGE_SIDE`] are written with a `UserUnit`: in PDF 1.6 and
 /// later files that aren't PDF/X files, unless `long_pages_in_points` applies. Other files have
