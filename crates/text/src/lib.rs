@@ -810,12 +810,13 @@ pub fn hit_byte(layout: &TextLayout, p: Point) -> usize {
         } else {
             0.0
         };
-        // Vertical distance first (to 1/100 pt), then the nearest column.
-        ((dy * 100.0).round(), dx)
+        // Vertical distance first (to 1/100 pt), then the nearest column, then, where the bands of
+        // lines overlap, a line with type at `p` before one that ends short of it.
+        ((dy * 100.0).round(), dx, !(l.x0..=l.x1).contains(&p.x))
     };
     let Some(li) = (0..layout.lines.len()).min_by(|&a, &b| {
         let (da, db) = (dist(&layout.lines[a]), dist(&layout.lines[b]));
-        da.0.total_cmp(&db.0).then(da.1.total_cmp(&db.1))
+        da.0.total_cmp(&db.0).then(da.1.total_cmp(&db.1)).then(da.2.cmp(&db.2))
     }) else {
         return 0;
     };

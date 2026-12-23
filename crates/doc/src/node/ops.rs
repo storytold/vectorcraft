@@ -353,22 +353,29 @@ pub(crate) fn presized_bezpath<'a>(paths: impl Iterator<Item = &'a PathData> + C
     bp
 }
 
-/// How far the letters of the area type and type on a path in `n`, at any depth, can stand from
-/// their frames and paths ([`crate::TextObject::letters_past_bounds`]). Type in perspective is left
-/// out, as [`Node::reach_bounds`] measures it by its frame or path.
-fn letters_past_bounds(n: &Node) -> f64 {
-    let mut past = 0.0f64;
-    n.walk_art(&mut |c| {
-        if let NodeKind::Text(t) = &c.kind
-            && c.projection().is_none()
-        {
-            past = past.max(t.letters_past_bounds());
-        }
-    });
-    past
-}
-
 impl Node {
+    /// How far the letters of the area type and type on a path in this object, at any depth, can
+    /// stand from their frames and paths ([`crate::TextObject::letters_past_bounds`]), stretched as
+    /// the cells of the Repeaters in it place them. Type in perspective is left out, as
+    /// [`Self::reach_bounds`] measures it by its frame or path.
+    pub(crate) fn letters_past_bounds(&self, symbols: Option<&SymbolBoxes>) -> f64 {
+        match &self.kind {
+            NodeKind::Text(t) if self.projection().is_none() => t.letters_past_bounds(),
+            NodeKind::Repeat(r) => {
+                let past: Vec<f64> = r.repeated().iter().map(|n| n.letters_past_bounds(symbols)).collect();
+                let most = past.iter().copied().fold(0.0, f64::max);
+                match symbols {
+                    Some(s) => r.reach_of_copies(s, &past),
+                    None if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) => {
+                        r.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
+                    }
+                    None => most,
+                }
+            }
+            _ => self.children().into_iter().flatten().map(|n| n.letters_past_bounds(symbols)).fold(0.0, f64::max),
+        }
+    }
+
     /// A quick box round everything the object can paint, for culling clicks: paths and compound
     /// paths grow their geometric bounds by the farthest their strokes can reach from any path
     /// ([`Appearance::outset`]) instead of measuring along their shape. A clip group's or a
@@ -423,21 +430,13 @@ impl Node {
             // Keys and steps placed on a spine, turned to it with Align to Path, can reach past the
             // keys and the spine.
             NodeKind::Blend { children, spec } => {
-                let o = children.iter().map(|c| letters_past_bounds(c)).fold(0.0, f64::max);
+                let o = self.letters_past_bounds(symbols);
                 craft_geom::union_opt(self.visual(symbols), crate::blend::rail_reach(children, spec, symbols)).map(|b| b.inflate(o, o))
             }
             // The copies are measured by the frames and paths of the type in them. A Repeater can
             // scale its copies, their letters with them.
-            NodeKind::Repeat(r) => {
-                let past: Vec<f64> = r.repeated().iter().map(|n| letters_past_bounds(n)).collect();
-                let most = past.iter().copied().fold(0.0, f64::max);
-                let o = match symbols {
-                    Some(s) => r.reach_of_copies(s, &past),
-                    None if most > 0.0 && matches!(r.kind, crate::RepeatKind::Repeater(_)) => {
-                        r.transforms(None).into_iter().map(|t| most * crate::image_quad::max_stretch(t)).fold(most, f64::max)
-                    }
-                    None => most,
-                };
+            NodeKind::Repeat(_) => {
+                let o = self.letters_past_bounds(symbols);
                 self.visual(symbols).map(|b| b.inflate(o, o))
             }
             // The live geometry effects of a clipping path can move or grow the region it clips to

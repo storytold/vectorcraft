@@ -595,6 +595,11 @@ fn letters_above_the_frame_are_picked_as_far_as_their_line_goes() {
         assert_eq!(picked(d, Point::new(first.center().x, first.y0 + 1.0)), Some(id), "leading {leading}: on the first line");
         let past = Point::new(last.center().x, frame_top - 5.0);
         assert_eq!(picked(d, past), next_line_reaches_up.then_some(id), "leading {leading}: past its end");
+        if next_line_reaches_up {
+            // The caret goes to the letter clicked, not to the end of the line above it.
+            let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            assert!(vectorcraft_text::hit_byte(&layout, t.xf.inverse() * past) >= 7, "in the second line");
+        }
     }
 }
 

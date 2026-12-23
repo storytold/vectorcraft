@@ -300,8 +300,10 @@ pub fn letter_boxes(t: &vectorcraft_doc::TextObject) -> Vec<Rect> {
     let layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(db, t)));
     let mut boxes = layout.ink_boxes();
     boxes.extend(vectorcraft_text::decorations(&layout, db, t).into_iter().map(|(_, bar)| bar.bounding_box()));
-    // Laying the type out can load a font, which changes the inputs.
-    LAST.set(Some((vectorcraft_text::layout_inputs(), t.clone(), boxes.clone())));
+    // Boxes measured while the fonts changed, as when the layout loads one, are not kept.
+    if vectorcraft_text::layout_inputs() == inputs {
+        LAST.set(Some((inputs, t.clone(), boxes.clone())));
+    }
     boxes
 }
 

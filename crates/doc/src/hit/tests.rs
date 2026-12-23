@@ -3246,9 +3246,10 @@ fn ink_past_the_laid_out_lines_is_picked_inside_the_box_of_a_turned_frame() {
     assert_eq!(touched_by_path(&d, &drag, PathTouchOptions::default()), [id]);
 }
 
-/// Letters above the frames of area type take clicks in a blend's key and in a Repeat's copies.
+/// Letters above the frames of area type take clicks, marquees and drags along a path in a blend's
+/// key and in a Repeat's copies.
 #[test]
-fn letters_outside_the_frame_are_clicked_in_blends_and_repeats() {
+fn letters_outside_the_frame_are_picked_in_blends_and_repeats() {
     let place = craft_geom::Affine::translate((100.0, 100.0));
     let letters = place * Point::new(30.0, -14.0);
     let text = |id| Arc::new(Node::new(NodeId(id), NodeKind::Text(Box::new(type_with_letters_outside(false, place)))));
@@ -3263,12 +3264,20 @@ fn letters_outside_the_frame_are_clicked_in_blends_and_repeats() {
         d.insert(Some(d.layers[0].id), 0, Node::new(id, kind)).unwrap();
         let hit = |p| hit_test(&d, p, HitOptions::default());
         assert!(hit(letters).is_some(), "{what}: on the letters");
-        assert!(hit(letters - craft_geom::Vec2::new(0.0, 16.0)).is_none(), "{what}: above them");
+        let above = letters - craft_geom::Vec2::new(0.0, 16.0);
+        assert!(hit(above).is_none(), "{what}: above them");
+        for outline in [false, true] {
+            let touched = |p| marquee_in_view(&d, Rect::from_center_size(p, (4.0, 4.0)), None, true, outline, false);
+            assert!(!touched(letters).is_empty(), "{what}: marquee on the letters, outline {outline}");
+            assert!(touched(above).is_empty(), "{what}: marquee above them, outline {outline}");
+        }
+        let drag = [letters, letters + craft_geom::Vec2::new(8.0, 0.0)];
+        assert!(!touched_by_path(&d, &drag, PathTouchOptions::default()).is_empty(), "{what}: drag over the letters");
     }
 }
 
 /// A Repeater that draws its copies larger than the source draws their letters farther above the
-/// frames, where they take clicks.
+/// frames, where they take clicks, also when the Repeater is a blend's key.
 #[test]
 fn letters_outside_the_frame_are_clicked_in_the_scaled_copies_of_a_repeater() {
     let mut d = Document::new(1000.0, 1000.0);
@@ -3290,10 +3299,18 @@ fn letters_outside_the_frame_are_clicked_in_the_scaled_copies_of_a_repeater() {
     }
     let [copy] = placed[..] else { panic!("one copy: {placed:?}") };
     assert!(copy.as_coeffs()[0] > 2.0, "setup: the copy is larger than the source");
-    let id = d.alloc_id();
-    d.insert(Some(d.layers[0].id), 0, Node::new(id, NodeKind::Repeat(spec))).unwrap();
-    assert!(hit_test(&d, copy * Point::new(30.0, -18.0), HitOptions::default()).is_some(), "on the letters");
-    assert!(hit_test(&d, copy * Point::new(30.0, -30.0), HitOptions::default()).is_none(), "above them");
+    let repeater = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+    let mut far = repeater.clone();
+    far.id = d.alloc_id();
+    far.transform(craft_geom::Affine::translate((0.0, 900.0)), false);
+    let keys = NodeKind::Blend { children: vec![Arc::new(repeater.clone()), Arc::new(far)], spec: Default::default() };
+    let blend = Node::new(d.alloc_id(), keys);
+    for (node, what) in [(repeater, "repeater"), (blend, "blend of repeaters")] {
+        let mut d = d.clone();
+        d.insert(Some(d.layers[0].id), 0, node).unwrap();
+        assert!(hit_test(&d, copy * Point::new(30.0, -18.0), HitOptions::default()).is_some(), "{what}: on the letters");
+        assert!(hit_test(&d, copy * Point::new(30.0, -30.0), HitOptions::default()).is_none(), "{what}: above them");
+    }
 }
 
 /// In Outline view the box of the letters above a frame in a symbol's art selects the instance
@@ -3366,7 +3383,13 @@ fn letters_outside_the_frame_follow_their_strokes_and_the_measured_ink() {
     stroked.runs[0].style.stroke_width = 20.0;
     let on_stroke = Point::new(30.0, -28.0);
     assert!(!picked(plain.clone(), on_stroke), "no stroke");
-    assert!(picked(stroked, on_stroke), "on the stroke above the letters");
+    assert!(picked(stroked.clone(), on_stroke), "on the stroke above the letters");
+
+    // Type three times as tall: its strokes are 30 pt high above the letters and 10 pt wide beside them.
+    let stretch = craft_geom::Affine::scale_non_uniform(1.0, 3.0);
+    stroked.xf = place * stretch;
+    assert!(picked(stroked.clone(), stretch * on_stroke), "on the stroke of tall type");
+    assert!(!picked(stroked, stretch * Point::new(76.0, -14.0)), "past the stroke beside tall type");
 
     let (letters, blank) = (Point::new(30.0, -14.0), Point::new(70.0, -14.0));
     let unmeasured = crate::TextObject { cached_ink: None, ..plain.clone() };

@@ -3654,21 +3654,29 @@ fn on_letters(n: &Node, t: &crate::TextObject, p: Point, tol: f64) -> bool {
         && letter_boxes(t).into_iter().any(|b| in_type_box(t, b, p, tol))
 }
 
-/// Is `p` inside `b`, a box in the text space of `t`, where the document places it, or within `tol`
-/// and the characters' strokes of its edge?
-fn in_type_box(t: &crate::TextObject, b: Rect, p: Point, tol: f64) -> bool {
+/// Box `b` in the text space of `t`, grown by the characters' strokes with round corners, where the
+/// document places it. An uneven scale or a shear stretches the strokes with the type.
+fn placed_type_box(t: &crate::TextObject, b: Rect) -> BezPath {
     use craft_geom::kurbo::Shape;
-    let mut placed = b.to_path(0.1);
+    let o = t.char_stroke_outset_local();
+    let mut placed = if o > 0.0 { b.inflate(o, o).to_rounded_rect(o).to_path(0.01) } else { b.to_path(0.1) };
     placed.apply_affine(t.xf);
-    fill_contains(&placed, FillRule::NonZero, p) || stroke_contains(&placed, 0.0, tol + t.char_stroke_outset(), p)
+    placed
+}
+
+/// Is `p` inside `b`, a box in the text space of `t`, with the characters' strokes, where the
+/// document places it ([`placed_type_box`]), or within `tol` of its edge?
+fn in_type_box(t: &crate::TextObject, b: Rect, p: Point, tol: f64) -> bool {
+    let placed = placed_type_box(t, b);
+    fill_contains(&placed, FillRule::NonZero, p) || stroke_contains(&placed, 0.0, tol, p)
 }
 
 /// Does `probe` touch the letters of area type or type on a path `t` (in `n`), which can stand out
 /// of the frame or away from the path, where [`on_letters`] finds them?
 fn letters_touch(n: &Node, t: &crate::TextObject, probe: &Probe) -> bool {
-    let o = t.char_stroke_outset();
+    let o = t.char_stroke_outset_local();
     n.projection().is_none()
-        && t.letters_box().is_some_and(|b| probe.meets_box(t.xf.transform_rect_bbox(b).inflate(o, o)))
+        && t.letters_box().is_some_and(|b| probe.meets_box(t.xf.transform_rect_bbox(b.inflate(o, o))))
         && letter_boxes(t).into_iter().any(|b| type_box_touches(t, b, probe))
 }
 
@@ -3678,20 +3686,10 @@ fn painted_letters(n: &Node, symbols: &SymbolBoxes) -> Option<Node> {
     TEXT_OUTLINE.get()?(symbols, n, &|count| ArtWalk::take(count as u64), &|_, _| None)
 }
 
-/// Does `probe` touch `b`, a box in the text space of `t`, where the document places it, with the
-/// characters' strokes?
+/// Does `probe` touch `b`, a box in the text space of `t`, with the characters' strokes, where the
+/// document places it ([`placed_type_box`])?
 fn type_box_touches(t: &crate::TextObject, b: Rect, probe: &Probe) -> bool {
-    use craft_geom::kurbo::Shape;
-    let mut placed = b.to_path(0.1);
-    placed.apply_affine(t.xf);
-    let reach = t.char_stroke_outset();
-    if reach <= 0.0 {
-        return shape_touches(&placed, Some(FillRule::NonZero), StrokeTest::None, probe);
-    }
-    let mut st = StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 2.0 * reach);
-    st.join = crate::LineJoin::Round;
-    st.cap = crate::LineCap::Round;
-    shape_touches(&placed, Some(FillRule::NonZero), StrokeTest::Layer(&st, FillRule::NonZero), probe)
+    shape_touches(&placed_type_box(t, b), Some(FillRule::NonZero), StrokeTest::None, probe)
 }
 
 /// Hit anywhere in an evaluated subtree (groups recurse; leaves use [`hit_leaf`]). In symbol art
@@ -5643,9 +5641,18 @@ fn marquee_with(doc: &Document, probe: Probe, scope: Option<NodeId>, leaves: boo
             },
             // A blend or an envelope is touched by its box, and in outline also where its evaluated
             // art draws past the clipping paths in its sources. In Preview only the layers of
-            // symbols in that art whose Preview is off draw so.
+            // symbols in that art whose Preview is off draw so. A blend with letters that stand out
+            // of its type is touched by its keys and steps, as clicks hit them.
             NodeKind::Blend { .. } | NodeKind::Envelope { editing: false, .. } => {
                 box_touches(n, s, probe)
+                    || matches!(n.kind, NodeKind::Blend { .. })
+                        && n.letters_past_bounds(Some(s)) > 0.0
+                        && n.reach_bounds_with(s).is_some_and(|b| probe.meets_reach(b))
+                        && {
+                            let art = live_art(s.document(), n, outline);
+                            let _ids = outline.then(|| OutlineTypeIds::enter(n, s));
+                            art.iter().any(|a| a.visible && touches(a, s, probe, None, rules, outline))
+                        }
                     || !mask_outline(outline) && outlined_touches(n, s, probe, rules)
                     || mask_outline(outline) && holds_mask(n, s) && {
                         let art = live_art(s.document(), n, true);

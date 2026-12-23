@@ -484,10 +484,14 @@ impl TextObject {
             .map(|r| r.style.stroke_weight_outset() * k + self.transformed_outset(r.style.stroke.contour_outset()))
             .fold(0.0, f64::max)
     }
+    /// How far the characters' strokes paint past their glyphs in text space.
+    pub fn char_stroke_outset_local(&self) -> f64 {
+        self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max)
+    }
     /// The horizontal and vertical visual margins of the character strokes. The transform maps
     /// a circular outset in text space to an ellipse, whose extrema follow its two rows.
     pub fn char_stroke_outsets(&self) -> Vec2 {
-        let margin = self.runs.iter().map(|r| r.style.stroke_outset()).fold(0.0, f64::max);
+        let margin = self.char_stroke_outset_local();
         let [a, b, c, d, ..] = self.xf.as_coeffs();
         Vec2::new(a.hypot(c) * margin, b.hypot(d) * margin)
     }
