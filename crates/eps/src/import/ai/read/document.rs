@@ -707,8 +707,8 @@ impl Reader<'_> {
 }
 
 /// A reader of all of `data` for what doesn't depend on how its art draws (its artboards, its
-/// variable library): it checks no envelope and no stroke with aligned dashes against its drawn
-/// look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
+/// variable library): it checks no envelope and no stroke with aligned dashes or a centered width
+/// array against its drawn look, so it spends none of the import's checks ([`super::MAX_CHECKED`],
 /// [`super::MAX_DASH_CHECKS`]), which are the layers' reader's.
 fn reader_aside(data: &[u8]) -> Reader<'_> {
     let mut r = Reader::new(data);
@@ -1508,6 +1508,7 @@ impl<'a> Reader<'a> {
         self.order_symbols();
         drop_commented_copies(&mut self.doc.layers, &self.hidden_ids);
         self.paint_slot_frames();
+        self.name_ungrouped_type();
         super::on_path::apply(&mut self.doc, &self.on_path);
         let mut held = std::collections::HashSet::new();
         fn hold(n: &Node, held: &mut std::collections::HashSet<NodeId>) {
