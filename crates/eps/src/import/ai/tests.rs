@@ -7559,6 +7559,42 @@ fn an_opacity_mask_on_many_linked_areas_stops_at_the_limit_of_objects() {
     }
 }
 
+/// The opacity mask of linked type used as a mask in text that was never updated is that of the group of its frames, and
+/// counts once. Where the group is too deep for the document, the mask goes on every frame and counts for each: many frames
+/// pass the limit of objects there.
+#[test]
+fn an_opacity_mask_counts_for_each_frame_of_linked_type_taken_out_of_its_group() {
+    // The path before the type adds a level around it: in `most` groups, the frames don't fit in a group of their own.
+    let most = vectorcraft_doc::MAX_DEPTH - 4;
+    let body = |groups: usize, areas: usize, dict: &str| {
+        let text = never_updated(&linked_areas(areas, "").replace("0 Tr\n", "7 Tr\n"));
+        let path = format!("{}h\nW\nn\n", rect_path(0.0, 0.0, 30.0, 30.0));
+        let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+        layer(&format!("{}q\n{path}{text}{dict}{square}Q\n{}", "u\n".repeat(groups), "U\n".repeat(groups)))
+    };
+    let mask = on_hidden_lines(&mask_dictionary(&format!("1 g\n{}f\n", rect_path(0.0, 0.0, 5.0, 5.0))));
+    // The mask's art is one path, which counts with its points.
+    let mut held = Vec::new();
+    read_ok(&body(0, 3, &mask)).doc.walk(|n| {
+        let Some(m) = n.extras().mask.as_ref() else { return };
+        assert!(matches!(&n.kind, NodeKind::Group { children, .. } if children.len() == 3), "the group of the frames: {n:?}");
+        let NodeKind::Path { path, .. } = &m.art.kind else { panic!("a path: {:?}", m.art.kind) };
+        held.push(1 + path.anchor_count());
+    });
+    let [held] = held.as_slice() else { panic!("one masked object: {held:?}") };
+    // What reading the mask adds to the objects counted.
+    let count = |groups: usize, dict: &str| objects_read(stream(&body(groups, 3, dict)).as_bytes()).unwrap();
+    let added = |groups: usize| count(groups, &mask) - count(groups, "");
+    assert_eq!(added(most) - added(0), 2 * held);
+
+    let outline: String = std::iter::once("0 0 m\n".to_string()).chain((1..20_000).map(|i| format!("{} {} L\n", i % 50, i % 40))).collect();
+    let large = on_hidden_lines(&mask_dictionary(&format!("1 g\n{outline}f\n")));
+    read_ok(&body(0, 250, &large));
+    read_ok(&body(most, 3, &large));
+    let refused = read(stream(&body(most, 250, &large)).as_bytes()).err();
+    assert_eq!(refused, Some(format!("it has more than {} objects", crate::import::MAX_EDITING_OBJECTS)));
+}
+
 /// The frames of linked area type in a symbol's art each have opacity mask art with ids of its own.
 #[test]
 fn the_frames_of_linked_area_type_in_a_symbol_have_mask_art_of_their_own() {
