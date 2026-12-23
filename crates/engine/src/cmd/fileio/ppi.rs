@@ -6,13 +6,14 @@
 //! as a `pHYs` chunk. The formats the image decoder reads are read by [`vectorcraft_doc::ppi`].
 
 pub(super) use vectorcraft_doc::ppi::png_chunks;
-use vectorcraft_doc::ppi::tiff;
 pub use vectorcraft_doc::ppi::with_png_resolution;
+use vectorcraft_doc::ppi::{in_range, tiff};
 
 const INCH_M: f64 = 0.0254;
 
 /// The resolution a file declares as (horizontal, vertical) ppi; `None` when it declares none (or
-/// only an aspect ratio).
+/// only an aspect ratio), and for an AVIF file, whose resolution [`super::avifread::decode`] gives
+/// with its pixels.
 pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     if vectorcraft_doc::ppi::reads(bytes) {
         return vectorcraft_doc::ppi::resolution(bytes);
@@ -30,7 +31,7 @@ pub fn resolution(bytes: &[u8]) -> Option<(f64, f64)> {
     } else {
         None
     };
-    r.filter(|(x, y)| [*x, *y].iter().all(|v| v.is_finite() && (1.0..=100_000.0).contains(v)))
+    r.filter(in_range)
 }
 
 fn jp2_axis(n: u16, d: u16, e: i8) -> Option<f64> {

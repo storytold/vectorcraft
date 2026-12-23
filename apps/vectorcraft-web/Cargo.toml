@@ -14,7 +14,7 @@ name = "vectorcraft-web"
 path = "src/main.rs"
 
 [dependencies]
-vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif", "material-archives"] }
+vectorcraft-engine = { workspace = true, features = ["bundled-fonts", "heif", "avif", "material-archives"] }
 vectorcraft-ui-egui = { workspace = true }
 vectorcraft-format = { workspace = true }
 vectorcraft-text = { workspace = true }

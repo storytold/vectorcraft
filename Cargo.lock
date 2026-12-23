@@ -1859,6 +1859,7 @@ dependencies = [
  "craft-jpeg",
  "craft-metadata",
  "craft-tiff",
+ "craft-video",
  "crc32fast",
  "exr",
  "flate2",
@@ -2754,6 +2755,15 @@ dependencies = [
  "flate2",
  "serde",
  "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "craft-video"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=8c495b624d70a1b83269732a2c961e2eee97a558#8c495b624d70a1b83269732a2c961e2eee97a558"
+dependencies = [
+ "craft-media",
  "thiserror 2.0.21",
 ]
 
