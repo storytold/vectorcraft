@@ -207,22 +207,15 @@ fn template_from_group(doc: &Document, id: NodeId, cmd: &str) -> Result<Repeater
     RepeaterTemplate::new(areas).ok_or_else(|| bad(cmd, "the template group needs named areas with positive width and height"))
 }
 
-/// Whether one of `sources` has positive width and height and a name that matches an area of
-/// `template`.
-fn fits_template(sources: &[Arc<Node>], template: &RepeaterTemplate, doc: &Document) -> bool {
-    let names: std::collections::HashSet<_> = template.areas().iter().map(|area| area.name.as_str()).collect();
-    let symbols = doc.symbol_boxes();
-    sources.iter().any(|node| {
-        template_name(node).is_some_and(|name| names.contains(name))
-            && node.geometric_bounds_with(&symbols).is_some_and(|bounds| bounds.width() > 0.0 && bounds.height() > 0.0)
-    })
+/// Whether `spec` is a Template Repeater with a template but no source to place in its areas
+/// ([`RepeatSpec::has_template_source`]).
+fn lacks_template_source(spec: &RepeatSpec, doc: &Document) -> bool {
+    matches!(&spec.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template && grid.template.is_some())
+        && !spec.has_template_source(&doc.symbol_boxes())
 }
 
-fn validate_template_sources(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Document, cmd: &str) -> Result<()> {
-    if grid.geometry == RepeaterGeometry::Template
-        && let Some(template) = &grid.template
-        && !fits_template(spec.repeated(), template, doc)
-    {
+fn validate_template_sources(spec: &RepeatSpec, doc: &Document, cmd: &str) -> Result<()> {
+    if lacks_template_source(spec, doc) {
         return Err(bad(cmd, "name at least one source object with positive width and height to match a template area"));
     }
     Ok(())
@@ -231,18 +224,16 @@ fn validate_template_sources(spec: &RepeatSpec, grid: &RepeaterGrid, doc: &Docum
 /// Check the Template Repeaters that hold the `edited` ones in `staged`, the document `doc` after
 /// the edit: each one that had a source to place in `doc` still has one. [`layouts_valid`] checks
 /// that every Repeater around the edited ones lays out.
-fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd: &str) -> Result<()> {
+pub(crate) fn validate_containing(doc: &Document, staged: &Document, edited: &[NodeId], cmd: &str) -> Result<()> {
     let mut seen = HashSet::new();
     for id in edited.iter().flat_map(|id| staged.ancestry(*id).unwrap_or_default()) {
         if !seen.insert(id) {
             continue;
         }
         let Some(NodeKind::Repeat(spec)) = staged.node(id).map(|n| &n.kind) else { continue };
-        let RepeatKind::Repeater(grid) = &spec.kind else { continue };
-        if validate_template_sources(spec, grid, staged, cmd).is_err()
+        if validate_template_sources(spec, staged, cmd).is_err()
             && let Some(NodeKind::Repeat(was)) = doc.node(id).map(|n| &n.kind)
-            && let RepeatKind::Repeater(old) = &was.kind
-            && validate_template_sources(was, old, doc, cmd).is_ok()
+            && validate_template_sources(was, doc, cmd).is_ok()
         {
             return Err(bad(cmd, "the Template Repeater around this one needs a named source with positive width and height"));
         }
@@ -1078,29 +1069,26 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
     let from_defaults = start.is_none();
     let preferred = start.is_some() && given(p, "data").is_none();
     let mut grid = start.unwrap_or_else(|| RepeaterGrid::for_source(source_bounds));
+    let boundary_node = doc.node(boundary).ok_or_else(|| bad(C, "missing boundary"))?;
+    let source: Vec<Arc<Node>> = shapes.iter().cloned().chain(std::iter::once(Arc::new(boundary_node.clone()))).collect();
     // When the settings come from the preference and none of the shapes matches an area of their
-    // template, the make uses the Grid geometry with the other settings.
-    if preferred
-        && given(p, "geometry").is_none()
-        && p.get("templateId").is_none()
-        && grid.geometry == RepeaterGeometry::Template
-        && grid.template.as_ref().is_some_and(|template| !fits_template(&shapes, template, doc))
-    {
-        grid.geometry = RepeaterGeometry::Grid;
-        grid.template = None;
+    // template, measured at the angle the call gives, the make uses the Grid geometry with the
+    // other settings.
+    if preferred && given(p, "geometry").is_none() && p.get("templateId").is_none() && grid.geometry == RepeaterGeometry::Template {
+        let turned = RepeaterGrid { angle: number_or(p, "angle", grid.angle, C)?, ..grid.clone() };
+        if lacks_template_source(&RepeatSpec { kind: RepeatKind::Repeater(Box::new(turned)), source: source.clone() }, doc) {
+            grid.geometry = RepeaterGeometry::Grid;
+            grid.template = None;
+        }
     }
     let supplied = preferred.then(|| grid.clone());
     apply(p, &mut grid, doc, C)?;
-    let boundary_node = doc.node(boundary).ok_or_else(|| bad(C, "missing boundary"))?;
     grid.boundary_distortion = boundary_distortion(boundary_node);
     if grid.needs_backdrop() {
         grid.backdrop.sample = sample_backdrop(doc, boundary_node).map(Arc::new);
     }
-    let mut proposed = RepeatSpec {
-        kind: RepeatKind::Repeater(Box::new(grid.clone())),
-        source: shapes.iter().cloned().chain(std::iter::once(Arc::new(boundary_node.clone()))).collect(),
-    };
-    validate_template_sources(&proposed, &grid, doc, C)?;
+    let mut proposed = RepeatSpec { kind: RepeatKind::Repeater(Box::new(grid.clone())), source };
+    validate_template_sources(&proposed, doc, C)?;
     if proposed.repeater_frame().is_none() {
         return Err(bad(C, "the boundary must enclose a filled area in a finite grid frame"));
     }
@@ -1132,7 +1120,9 @@ fn make_plan(s: &Session, p: &Value) -> Result<(Vec<NodeId>, NodeId, RepeaterGri
 /// else the reason it refuses. The settings are the defaults, or the ones [`crate::Prefs::repeater_last_settings`]
 /// supplies ([`crate::cmd::repeater_start_key`]). It runs the command's checks (`make_plan`), then wraps the selection
 /// and writes back any symbol or opacity mask being edited before checking the nesting limit ([`crate::TOO_DEEP`]).
-/// These edits run on a copy of the document. Only the command itself checks that the result stays within the canvas range.
+/// These edits run on a copy of the document. Only the command itself checks that the result stays within the canvas range,
+/// and that a Template Repeater around the objects keeps a source once live art has been made again
+/// ([`Document::recheck_template_sources`]).
 pub fn can_make_repeater(s: &Session) -> std::result::Result<(), String> {
     let (roots, boundary, grid, _) = make_plan(s, &json!({})).map_err(|err| match err {
         crate::EngineError::BadParams { msg, .. } => msg,
@@ -1209,6 +1199,15 @@ fn grid_of(s: &Session, id: NodeId) -> Option<RepeaterGrid> {
     }
 }
 
+/// Save the outline that the effects of the boundary of `spec` give it now, as
+/// [`refresh_backdrops`] does after an edit. A transform moves the saved outline with the boundary.
+pub(crate) fn rebuild_boundary_outline(spec: &mut RepeatSpec) {
+    let outline = spec.boundary().and_then(|boundary| boundary_distortion(boundary));
+    if let RepeatKind::Repeater(grid) = &mut spec.kind {
+        grid.boundary_distortion = outline;
+    }
+}
+
 /// Whether the Repeaters `changed` in `staged`, and each Repeater that holds one of them, produce
 /// finite copy transforms within the layout work limit.
 fn layouts_valid(staged: &Document, changed: &[NodeId]) -> bool {
@@ -1263,7 +1262,7 @@ fn options(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let mut proposed = spec.clone();
             proposed.kind = RepeatKind::Repeater(Box::new(g.clone()));
-            validate_template_sources(&proposed, &g, doc, C)?;
+            validate_template_sources(&proposed, doc, C)?;
         }
         if g != old {
             if let Some(NodeKind::Repeat(spec)) = staged.node_mut(*r).map(|n| &mut n.kind) {

@@ -98,7 +98,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n, reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes → {ids}",
             has_selection,
             transform_each
         ),
@@ -659,7 +659,7 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let random = switch_or(p, "random", false, "object.transformEach")?;
     let refi = whole_or(p, "reference", 4, "object.transformEach")?.min(8) as usize;
     let copy = switch_or(p, "copy", false, "object.transformEach")?;
-    check_switches(p, &["strokes", "corners", "objects", "patterns", "symbolArtStrokes"], "object.transformEach")?;
+    check_switches(p, &["strokes", "corners", "objects", "patterns", "symbolArtStrokes", "repeaterExtent"], "object.transformEach")?;
     let objects = super::object::transforms_objects(p);
     if sh == Some(0.0) || sv == Some(0.0) {
         return Err(bad("object.transformEach", "scale must be non-zero"));
@@ -667,6 +667,10 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     let mut rng = Rng(whole_or(p, "seed", 0x9E37_79B9_7F4A_7C15, "object.transformEach")?.max(1));
     let mut sc = if !relative || sh != Some(100.0) || sv != Some(100.0) { super::object::scaling(s, p) } else { Default::default() };
     sc.patterns = super::object::transform_patterns(s, p, &roots)?;
+    sc.repeater_extent = super::object::repeater_extent(s, p);
+    if sc.repeater_extent {
+        s.note_journal("repeaterExtent", json!(true));
+    }
     // With no object to transform, or without a copy when nothing would change (both scales 100%
     // or, with Absolute, the size each object already has, and no move, rotation or reflection,
     // with or without Random), the document and its undo history stay as they are.
@@ -683,12 +687,16 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     if roots.is_empty() || (!copy && !scales_change && mh == 0.0 && mv == 0.0 && rot == 0.0 && !rx && !ry) {
         return Ok(ids_json(&roots));
     }
-    let ids = s.edit_with_mesh_transforms(label, |d, sel, record| {
+    let extent_check = super::object::RepeaterExtentCheck::default();
+    let edit = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection, record: &mut dyn FnMut(NodeId, Affine, Scaling)| {
         let targets = if copy { duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots.clone() };
+        // The document before the transform, copies included, for the Repeater layout check below.
+        let before_extent = (objects && sc.repeater_extent && scales_change).then(|| vectorcraft_doc::Document::clone(d));
         // Measure each object's geometric bounds first, with symbol instances measured by their art.
         let symbols = d.symbol_boxes();
         let boxes: Vec<Option<Rect>> = targets.iter().map(|id| d.node(*id).and_then(|n| n.geometric_bounds_with(&symbols))).collect();
         let own: Vec<Option<Rect>> = targets.iter().map(|id| own_box(d, *id, &symbols)).collect();
+        let mut extent_targets = Vec::new();
         // Where blends draw the objects whose pattern tiles alone move, found before any paint changes.
         let tiles_only = !objects && sc.patterns;
         let drawn: HashMap<NodeId, Affine> =
@@ -738,8 +746,12 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 }
                 moves.push((*id, m));
             }
+            let sc = Scaling { repeater_extent: sc.repeater_extent && super::object::can_resize_repeater_extent(m), ..sc };
             if let Some(n) = d.node_mut(*id) {
                 super::object::transform_node(n, m, sc, objects);
+                if before_extent.is_some() && sc.repeater_extent {
+                    extent_targets.push(*id);
+                }
                 if objects && !copy {
                     record(*id, m, sc);
                 }
@@ -748,15 +760,20 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
                 super::object::keep_compound_aligned(d, *id, sc);
             }
         }
+        if let Some(before) = before_extent {
+            extent_check.record(before, extent_targets);
+        }
         super::object::transform_character_tiles(d, &moves);
         Ok(targets)
-    })?;
+    };
+    let ids = s.edit_with_mesh_transforms_validated(label, edit, |stage| extent_check.validate(stage, label))?;
     let st = s.doc_mut()?;
     if st.interaction.is_none() {
         let mut params = p.clone();
         if sc.strokes {
             params["symbolArtStrokes"] = json!(sc.symbol_art_strokes);
         }
+        params["repeaterExtent"] = json!(sc.repeater_extent);
         crate::history::TransformAgain::record(st, true, Some(crate::LastTransform::Each(params)), None);
     }
     Ok(ids_json(&ids))
@@ -1782,9 +1799,11 @@ fn mask_image(s: &mut Session, _: &Value) -> Result<Value> {
         let pid = clip.id;
         let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
         let gid = d.alloc_id();
-        d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
-        d.insert(Some(gid), 0, clip)?;
-        d.move_node(id, Some(gid), usize::MAX)?;
+        d.keep_template_sources(&[id], |d| {
+            d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+            d.insert(Some(gid), 0, clip)?;
+            d.move_node(id, Some(gid), usize::MAX)
+        })?;
         sel.set([pid]);
         Ok((gid, pid))
     })?;

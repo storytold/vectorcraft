@@ -764,11 +764,30 @@ fn copying_symbol_art_charges_for_ruler_guides() {
         art: Arc::new(Node::new(NodeId(12), NodeKind::SymbolInstance { symbol: "Guides".into(), xf: Affine::IDENTITY })),
     };
 
-    // The walk visits the instance and the hidden root. The copy count also visits the root
-    // and its guide, even though the drawing walk skips the hidden root's children.
-    assert!(pieces_of(&d, &instance, &mut (MAX_WORK - 4)).unwrap().is_empty());
-    let Err(e) = pieces_of(&d, &instance, &mut (MAX_WORK - 3)) else { panic!("the guide was not charged") };
+    // The walk visits the instance, the art's root, which draws though it is hidden, and its
+    // guide. The copy count also visits the root and the guide.
+    assert!(pieces_of(&d, &instance, &mut (MAX_WORK - 5)).unwrap().is_empty());
+    let Err(e) = pieces_of(&d, &instance, &mut (MAX_WORK - 4)) else { panic!("the guide was not charged") };
     assert!(e.contains("too many objects"), "{e}");
+}
+
+/// A mapped symbol whose art's root is hidden draws, directly and through an instance in another
+/// symbol, and the hidden objects inside its art stay out.
+#[test]
+fn a_mapped_symbol_whose_root_is_hidden_draws() {
+    let mut d = document();
+    let mut inside = square(11, Rect::new(20.0, 0.0, 30.0, 10.0), Paint::solid(red()));
+    inside.visible = false;
+    let shown = square(12, Rect::new(0.0, 0.0, 10.0, 10.0), Paint::solid(red()));
+    let mut root = Node::group(NodeId(13), vec![Arc::new(inside), Arc::new(shown)]);
+    root.visible = false;
+    let hidden = Symbol { dynamic: false, name: "Hidden".into(), art: Arc::new(root) };
+    d.symbols.push(hidden.clone());
+    let instance = Node::new(NodeId(14), NodeKind::SymbolInstance { symbol: "Hidden".into(), xf: Affine::IDENTITY });
+    let holder = Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(Node::group(NodeId(15), vec![Arc::new(instance)])) };
+    for symbol in [&hidden, &holder] {
+        assert_eq!(pieces_of(&d, symbol, &mut 0).map(|p| p.len()), Ok(1), "{}", symbol.name);
+    }
 }
 
 #[test]
