@@ -538,7 +538,7 @@ pub fn export_art_bounds(doc: &Document, format: &str) -> Option<Rect> {
 /// ([`placed_instances`]), with the objects `left_out` picks hidden after placing: the guides cut
 /// the box of the whole art. Where an instance stays one, the art of a symbol with 9-slice guides,
 /// and of the symbols whose instances are in that art at any depth ([`sliced_art`]), is measured
-/// whole. With `objects`, `left_out` can pick more than layers: an instance whose own effect uses
+/// whole, and so is the art that a Repeater places by its box ([`boxed_art`]). With `objects`, `left_out` can pick more than layers: an instance whose own effect uses
 /// its art, or whose art a compound shape or an effect around it is made from, is then measured on
 /// a copy of its symbol ([`with_used_symbols`]) with only picked layers taken out, and stays an
 /// instance when its symbol has 9-slice guides.
@@ -642,10 +642,11 @@ fn bounds_without(doc: &Document, objects: bool, left_out: &dyn Fn(&Node) -> boo
     };
     // An effect around an instance of an `empty` symbol can keep the instance shown.
     let picked_layer = |n: &Node| matches!(n.kind, NodeKind::Layer { .. }) && left_out(n);
+    let boxed = boxed_art(src);
     let symbols: Vec<(usize, Arc<Node>)> = entries
         .iter()
         .filter_map(|(i, c)| {
-            let s = src.symbols.get(*i).filter(|s| !whole.contains(s.name.as_str()))?;
+            let s = src.symbols.get(*i).filter(|s| !whole.contains(s.name.as_str()) && !boxed.contains(s.name.as_str()))?;
             let layers_only = is_used(&s.name) || empty.contains(s.name.as_str());
             let picked: &dyn Fn(&Node) -> bool = if layers_only { &picked_layer } else { left_out };
             without_nodes(src, &brushes, &s.art, picked, *c, &mut Vec::new()).map(|art| (*i, art))
@@ -689,6 +690,30 @@ fn copy_placement(d: &mut Document, from: &str, to: &str) {
 /// the art of those at any depth.
 fn sliced_art(doc: &Document) -> HashSet<&str> {
     nested_symbol_art(doc, doc.symbols.iter().map(|s| s.name.as_str()).filter(|name| doc.symbol_nine_slice(name).is_some()).collect())
+}
+
+/// The names of the symbols of `doc` whose instances are in the sources of a Repeater that places
+/// each source by its own box ([`vectorcraft_doc::RepeatSpec::places_sources_by_box`]), and of the
+/// symbols whose instances are in the art of those at any depth. Taking objects out of that art
+/// would move the copies.
+fn boxed_art(doc: &Document) -> HashSet<&str> {
+    let mut names = Vec::new();
+    for n in doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)) {
+        n.walk(&mut |n| {
+            let NodeKind::Repeat(spec) = &n.kind else { return };
+            if !spec.places_sources_by_box() {
+                return;
+            }
+            for source in spec.repeated() {
+                source.walk(&mut |n| {
+                    if let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                        names.push(symbol.as_str());
+                    }
+                });
+            }
+        });
+    }
+    nested_symbol_art(doc, names)
 }
 
 /// What the layers and groups around an object draw with besides what the object draws itself, each

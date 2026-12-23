@@ -2068,6 +2068,13 @@ impl RepeatSpec {
         matches!(&self.kind, RepeatKind::Repeater(grid) if grid.geometry == RepeaterGeometry::Template)
     }
 
+    /// Whether this is a Repeater that places each of its sources by that source's own box, in which
+    /// a symbol instance has the box of its symbol's art: a Template, or a Repeater that draws one of
+    /// several sources in each cell.
+    pub fn places_sources_by_box(&self) -> bool {
+        self.template_layout() || self.individual_grid().is_some()
+    }
+
     /// Whether this is a Template Repeater with a source that one of its areas can place: art with
     /// the area's name and finite, positive width and height along the Repeater's own axes, as the
     /// layout measures it. Also true when the measurement is interrupted, so the sources are not

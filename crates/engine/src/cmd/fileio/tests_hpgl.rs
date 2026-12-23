@@ -959,6 +959,64 @@ fn a_plot_of_the_arts_bounds_keeps_unnamed_template_sources_with_symbol_override
     }
 }
 
+/// A Template Repeater, and a Repeater that draws one of its sources in each cell, places an instance
+/// by the box of its symbol's whole art, so the bounds hold the plotted copies when the art also has
+/// objects that the plot leaves out. One whose sources plot nothing is left out.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_the_places_of_copies_that_a_repeater_fits_by_their_box() {
+    use craft_geom::{Affine, Rect};
+    use std::sync::Arc;
+    use vectorcraft_doc::repeater::RepeaterGeometry;
+    use vectorcraft_doc::repeater_sources::SourceSelection;
+    use vectorcraft_doc::repeater_template::{RepeaterTemplate, TemplateArea};
+    use vectorcraft_doc::{Document, Node, RepeatKind, RepeatSpec};
+
+    for template in [true, false] {
+        for left_out in ["image", "repeat", "instance"] {
+            for plotted in [true, false] {
+                let mut d = Document::new(400.0, 400.0);
+                let far = match left_out {
+                    "image" => plot_image(&mut d, 80.0, 0.0),
+                    "repeat" => {
+                        let spec = RepeatSpec::grid(vec![plot_image(&mut d, 80.0, 0.0)], 5.0, 5.0);
+                        Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(spec)))
+                    }
+                    _ => {
+                        let image = plot_image(&mut d, 80.0, 0.0);
+                        plot_symbol(&mut d, "Image", vec![image], false);
+                        let mut n = plot_instance(&mut d, "Image", Affine::IDENTITY);
+                        n.appearance = plot_rect(&mut d, Rect::ZERO, true).appearance.clone();
+                        Arc::new(n)
+                    }
+                };
+                let square = plot_rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0), plotted);
+                plot_symbol(&mut d, "Tile", vec![square, far], false);
+                let sources = (0..if template { 1 } else { 2 }).map(|_| Arc::new(plot_instance(&mut d, "Tile", Affine::IDENTITY))).collect();
+                let boundary = plot_rect(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), false);
+                let mut spec = RepeatSpec::repeater(sources, boundary);
+                let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+                grid.clipped = false;
+                if template {
+                    let area = TemplateArea { name: "Tile".into(), bounds: Rect::new(0.0, 0.0, 200.0, 200.0) };
+                    grid.geometry = RepeaterGeometry::Template;
+                    grid.template = RepeaterTemplate::new(vec![area]).map(Box::new);
+                } else {
+                    grid.source_selection = SourceSelection::Cycle;
+                }
+                let n = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+                plot_on_layer(&mut d, n);
+                let context = format!("template: {template}, {left_out}, plotted: {plotted}");
+                let page = super::export_art_bounds(&d, "hpgl");
+                assert_eq!(page.is_some(), plotted, "{context}");
+                if plotted {
+                    // An SVG page leaves out nothing.
+                    assert_eq!(page, super::export_art_bounds(&d, "svg"), "{context}");
+                }
+            }
+        }
+    }
+}
+
 /// A group in symbol art keeps the paths its own stroke paints when the plot measures the art.
 #[test]
 fn a_plot_of_the_arts_bounds_keeps_what_a_group_strokes_in_symbol_art() {
