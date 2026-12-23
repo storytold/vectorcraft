@@ -20153,6 +20153,11 @@ longer a thread. Area type with Dynamic Text (Block) on becomes point type with 
 set its lines to, as `type.dynamicText {on: false}` leaves them; converting it back to area type does not turn Block
 on again.
 
+The frame `type.convertToAreaType` makes has the default Area Type Options but for its `fit` (Auto Size, Shrink Text to
+Fit) and Dynamic Text's gaps (`wordGap` and `lineGap`), which the type keeps from an earlier frame: the others (columns,
+inset, vertical alignment, first baseline) do not carry over. The frame's top is as far above the first line as area type sets that line below it (its ascent, or its em
+box top with em box leading, and the room its ruby takes), so letters that reach higher stand out of the frame.
+
 ```json
 {"name":"run_command","arguments":{"command":"type.convertToAreaType","params":{"ids":[42]}}}
 ```
