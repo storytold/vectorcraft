@@ -650,6 +650,50 @@ fn text_column(story: u32) -> Vec<u8> {
     w.0
 }
 
+/// One text on a path and, stored after its letter placement, one triangle, in the layout of
+/// FreeHand `version` (8, 9, 10 or 11). The placement record is 46 bytes in every version here,
+/// so a version 8 file is only for checking that the reader refuses it.
+pub fn text_on_path(text: &str, version: u8) -> Vec<u8> {
+    let version = version.clamp(8, 11);
+    let mut records: Vec<(String, Vec<u8>)> = Vec::new();
+    records.push(("MName".into(), mname("pages")));
+    records.push(("MName".into(), mname("Ink")));
+    let block = push(&mut records, "TextBlok", text_blok(text));
+    let para = push(&mut records, "Paragraph", paragraph(block));
+    let story = push(&mut records, "TString", tstring(&[para]));
+    // No byte is zero, so a reader that takes a different size misreads the next record.
+    let placement = push(&mut records, "PathTextLineInfo", vec![0x5A; 46]);
+    let line = push(&mut records, "TFOnPath", text_in_path(story, placement));
+    let triangle = push(&mut records, "Path", path(0, 1, &[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]]));
+    let layer_list = push(&mut records, "MList", list(&[line, triangle]));
+    let layer = push(&mut records, "Layer", layer(layer_list, 2));
+    let layers = push(&mut records, "MList", list(&[layer]));
+    let page_id = push(&mut records, "VMpObj", page(0.0, 0.0, 200.0, 200.0));
+    let pages = push(&mut records, "MList", list(&[page_id]));
+    let props = push(&mut records, "PropLst", prop_list(1, pages));
+    let block_id = push(&mut records, "Block", block_at(layers, version));
+    pack_at(&records, block_id, props, version)
+}
+
+/// A path text object with the id of its letter placement and no frame.
+fn text_in_path(story: u32, placement: u32) -> Vec<u8> {
+    let mut w = Buf(Vec::new());
+    w.zeros(4);
+    w.u16(1);
+    w.u16(0);
+    w.id(0);
+    w.id(0);
+    w.zeros(8);
+    w.id(0);
+    w.id(story);
+    w.id(0);
+    // Kind 2 is a record id.
+    w.u16(2);
+    w.u16(0x1399);
+    w.id(placement);
+    w.0
+}
+
 /// `levels` groups. Group `A_k` names the list `[A_{k-1}, A_{k-1}]`, and the bottom list names
 /// one path twice. The file stays small. Walking the sharing builds about `2^levels` objects.
 pub fn shared_groups(levels: u32) -> Vec<u8> {
@@ -813,6 +857,7 @@ pub fn fuzz_seeds() -> Vec<(String, Vec<u8>)> {
         ("shared-63.fh".into(), shared_groups(63)),
         ("many-paths.fh".into(), many_paths(32, 4)),
         ("compound-children.fh".into(), compound_children(32, 4)),
+        ("text-on-path.fh".into(), text_on_path("Curved", 9)),
     ]);
     seeds
 }

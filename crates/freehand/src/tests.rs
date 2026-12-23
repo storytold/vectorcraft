@@ -655,6 +655,26 @@ fn text_of(doc: &crate::Document) -> String {
     out
 }
 
+/// The triangle is stored after the letter placement, so it only comes back right when the
+/// reader took the whole placement record.
+#[test]
+fn text_on_a_path_opens_with_the_art_stored_after_it() {
+    for version in 9..=11u8 {
+        let doc = read(&synth::text_on_path("Curved", version), Limits::default()).unwrap_or_else(|e| panic!("v{version}: {e}"));
+        assert_eq!(text_of(&doc), "Curved", "v{version}");
+        let paths: Vec<_> = doc.layers.iter().flat_map(|layer| &layer.items).filter(|item| matches!(item, Item::Path(_))).collect();
+        let [Item::Path(triangle)] = paths.as_slice() else { panic!("v{version}: {paths:?}") };
+        let start = triangle.subpaths[0].start;
+        assert!(near(start[0], 0.0) && near(start[1], 200.0), "v{version}: {start:?}");
+        assert!(doc.warnings.iter().any(|w| w.starts_with("placement of text on a path was left out")), "v{version}: {:?}", doc.warnings);
+    }
+}
+
+#[test]
+fn text_on_a_path_in_freehand_8_is_refused_by_name() {
+    assert_eq!(message(&synth::text_on_path("Curved", 8)), "the FreeHand file has text on a path, which cannot be read from this FreeHand version");
+}
+
 /// FreeHand 8 stores the record stream raw. Its length is the data block after the 12-byte header.
 fn raw_stream_len(bytes: &[u8]) -> usize {
     let Some(head) = bytes.get(8..12) else { return 0 };
@@ -665,7 +685,7 @@ fn raw_stream_len(bytes: &[u8]) -> usize {
 #[test]
 fn fuzz_seeds_have_complete_drawing_containers() {
     let seeds = synth::fuzz_seeds();
-    assert_eq!(seeds.len(), 11);
+    assert_eq!(seeds.len(), 12);
     for (name, bytes) in seeds {
         assert!(has_drawing_structure(&bytes), "{name}");
     }
