@@ -11698,18 +11698,25 @@ fn every_effect_a_graphic_style_holds_is_read_back() {
     assert_eq!(warp.params["version"], json!(vectorcraft_doc::live::WARP_NET));
     // A slanting Free Distort that bends the outline splits it into pieces, which a Pucker & Bloat,
     // Round Corners or a Free Distort of each point after it changes one by one; one that moves each
-    // point, or comes last, warns of nothing.
+    // point, or comes last, warns of nothing, and so does one before a Pucker & Bloat or Round Corners
+    // at 0. Zig Zag at 0 draws a curve through its ridges, and a hidden effect can be shown again.
     let slant = |version: u32| fx("distort.freeDistort", json!({"corners": [[0.2, 0.0], [1.2, 0.0], [1.0, 1.0], [0.0, 1.0]], "version": version}));
-    let bloat = || fx("distort.puckerBloat", json!({"amount": 50.0}));
-    let round = || fx("stylize.roundCorners", json!({"radius": 10.0}));
+    let bloat = |amount: f64| fx("distort.puckerBloat", json!({"amount": amount}));
+    let round = |radius: f64| fx("stylize.roundCorners", json!({"radius": radius}));
     let corner = || fx("distort.freeDistort", json!({"corners": [[0.0, 0.0], [1.0, 0.3], [1.0, 1.0], [0.0, 1.0]], "version": 1}));
     for (effects, apart) in [
-        (vec![slant(0), bloat()], true),
-        (vec![slant(0), round()], true),
+        (vec![slant(0), bloat(50.0)], true),
+        (vec![slant(0), bloat(-50.0)], true),
+        (vec![slant(0), bloat(0.0)], false),
+        (vec![slant(0), round(10.0)], true),
+        (vec![slant(0), round(0.0)], false),
+        (vec![slant(0), fx("distort.zigZag", json!({"size": 0.0}))], true),
+        (vec![slant(0), vectorcraft_doc::Effect { visible: false, ..bloat(50.0) }], true),
         (vec![slant(0), corner()], true),
-        (vec![slant(1), bloat()], false),
+        (vec![slant(0), bloat(0.0), corner()], true),
+        (vec![slant(1), bloat(50.0)], false),
         (vec![slant(1), corner()], false),
-        (vec![bloat(), slant(0)], false),
+        (vec![bloat(50.0), slant(0)], false),
     ] {
         let what = format!("{effects:?}");
         let mut doc = Document::new(200.0, 100.0);

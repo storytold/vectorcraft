@@ -1183,18 +1183,25 @@ fn object_reads(n: &Node, text: &str, parsed: &mut Parsed) -> bool {
 /// Does `ap` hold a Free Distort that bends the whole outline (map `version` 0 or none) and draws
 /// another outline with `version` 1, which the reader gives every Free Distort: one onto corners
 /// that make no parallelogram, or any with a later effect that works from each anchor or segment,
-/// as only `version` 0 splits the outline into pieces? The effects of a fill or stroke that paints
-/// nothing don't count: its style text leaves it out ([`Writer::style_text`]).
+/// as only `version` 0 splits the outline into pieces? Pucker & Bloat at 0 and Round Corners at 0
+/// leave the outline as it is; Zig Zag at 0 still draws a curve through its ridges. A hidden effect
+/// counts, as it can be shown again. The effects of a fill or stroke that paints nothing don't
+/// count: its style text leaves it out ([`Writer::style_text`]).
 fn distorts_apart(ap: &Appearance) -> bool {
     let apart = |own: &[Effect]| {
         let mut split = false;
-        own.iter().chain(&ap.effects).any(|e| match e.id.as_str() {
-            "distort.freeDistort" => {
-                split |= vectorcraft_effects::map_version(&e.params) == 0;
-                split && !crate::import::affine_corners(&vectorcraft_effects::merged_params(&e.id, &e.params))
+        own.iter().chain(&ap.effects).any(|e| {
+            let params = || vectorcraft_effects::merged_params(&e.id, &e.params);
+            match e.id.as_str() {
+                "distort.freeDistort" => {
+                    split |= vectorcraft_effects::map_version(&e.params) == 0;
+                    split && !crate::import::affine_corners(&params())
+                }
+                "distort.puckerBloat" => split && num(&params(), "amount") != Some(0.0),
+                "stylize.roundCorners" => split && num(&params(), "radius").is_none_or(|r| r > 0.0),
+                "distort.roughen" | "distort.tweak" | "distort.zigZag" => split,
+                _ => false,
             }
-            "distort.puckerBloat" | "distort.roughen" | "distort.tweak" | "distort.zigZag" | "stylize.roundCorners" => split,
-            _ => false,
         })
     };
     apart(&[]) || ap.items.iter().any(|i| !i.paint().is_none() && apart(i.effects()))
