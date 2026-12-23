@@ -528,11 +528,67 @@ pub(crate) fn read_file_head(path: &str, max: usize) -> Result<Vec<u8>> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
+    write_file_leaving(path, bytes).map_err(|failed| failed.error)
+}
+
+/// What a write that failed left at its path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Left {
+    /// The file as it was, or none where there was none.
+    Unchanged,
+    /// The new content, whole: only the folder could not be flushed afterwards.
+    Written,
+    /// A part of the new content. The error names where the whole content is kept, and the file as
+    /// it was.
+    Damaged,
+}
+
+/// A failed [`write_file_leaving`].
+pub(crate) struct WriteFailed {
+    pub(crate) left: Left,
+    pub(crate) error: EngineError,
+}
+
+impl From<EngineError> for WriteFailed {
+    fn from(error: EngineError) -> Self {
+        WriteFailed { left: Left::Unchanged, error }
+    }
+}
+
+/// [`write_file`], with what a failed write left at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_file_leaving(path: &str, bytes: &[u8]) -> std::result::Result<(), WriteFailed> {
     // Work that stops early for a cancel can leave a truncated result: none of it is written.
-    vectorcraft_doc::cancel::check()?;
+    vectorcraft_doc::cancel::check().map_err(EngineError::from)?;
     may_write(path)?;
+    #[cfg(test)]
+    if let Some(Some(left)) = WRITES_LEAVE.with(|w| w.borrow_mut().pop_front()) {
+        let there = match left {
+            Left::Unchanged => None,
+            Left::Written => Some(bytes),
+            Left::Damaged => bytes.get(..bytes.len() / 2),
+        };
+        if let Some(there) = there {
+            std::fs::write(path, there).map_err(|e| write_error(path, e))?;
+        }
+        return Err(WriteFailed { left, error: EngineError::Other(format!("{path}: the write left {left:?}")) });
+    }
     // Never a half-written file: see [`vectorcraft_format::write_atomic`].
-    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| write_error(path, e))
+    write_checked(path, |f| std::io::Write::write_all(f, bytes)).map_err(|e| {
+        let left = match &e {
+            e if vectorcraft_format::put_in_place(e) => Left::Written,
+            e if vectorcraft_format::left_damaged(e) => Left::Damaged,
+            _ => Left::Unchanged,
+        };
+        WriteFailed { left, error: write_error(path, e) }
+    })
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// What the next writes of [`write_file_leaving`] on this thread fail with, one entry a write.
+    /// `None` writes as usual.
+    pub(crate) static WRITES_LEAVE: std::cell::RefCell<std::collections::VecDeque<Option<Left>>> = const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 /// Commit an engine export with replacement checks. A name taken during encoding is returned
@@ -1021,6 +1077,11 @@ pub(crate) fn read_file_head(path: &str, _: usize) -> Result<Vec<u8>> {
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn write_file(path: &str, _: &[u8]) -> Result<()> {
     Err(no_fs(path))
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn write_file_leaving(path: &str, _: &[u8]) -> std::result::Result<(), WriteFailed> {
+    Err(no_fs(path).into())
 }
 
 #[cfg(target_arch = "wasm32")]

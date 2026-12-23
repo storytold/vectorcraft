@@ -10897,14 +10897,19 @@ items in the order the panel shows them.
 
 `library.copyItems {library?, items: [{kind, item}], to}` copies items to the library `to` (an id or a name), and
 `library.moveItems` with the same params moves them there: they leave the library they were in, and its groups. In `to`
-they follow its items of their kinds, in no group. An item `to` has already, of the same kind, name and contents, is
-not added again (`existing: true`). A name another item of its kind has there gets a number (`Blue 2`), and a graphic
+the added items follow its items of their kinds, in no group. An item `to` has already, of the same kind, name and
+contents, is not added again (`existing: true`) and keeps its place and group. A name another item of its kind has there gets a number (`Blue 2`), and a graphic
 whose id is taken there gets another. When `to` has an item under such a numbered name with the same contents, that one
 is reused too (`existing: true`), unless another of `items` is that one: two of `items` never become one item. Both
 return `{library, to, items: [{kind, item, name, existing}]}` with each item's key and name in `to`. An unknown item or library, and `to` being the library the items are in, are errors that
-change neither library; so is a library file that can't be written, except that when the file of the library the items
-leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Like the other library edits, they are not document undo
-steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
+change neither library; so is a library file that can't be written, with two exceptions for a move. When the file of the
+library the items leave can't be written and taking the new items out of `to` fails too, both libraries keep them. Where
+a folder refuses the replacement file, the library file is overwritten in place, and an overwrite that is cut short
+leaves that file damaged: the error names the copies of the new content and, unless the file was new or empty, of the
+file as it was, the session keeps the library as it was, and its next change writes the file whole again. A move whose
+first library's file is damaged this way leaves the items in both libraries. A library file that is written whole but
+whose folder can't be flushed counts as saved, except that a move doesn't take the items out of their library before the
+file of `to` is flushed. Like the other library edits, they are not document undo steps. `library.removeItem` and `library.moveItem` take several items too, as `items: [{kind, item}]` in place of `kind`
 and `item`; with `before` or `after` those are of one kind and land next to each other in the order given. In the
 panel, Shift-click and Ctrl/Cmd-click select several items without using them, and a right-click on one of them offers
 Copy To and Move To (submenus of the other libraries), Move to Group and Delete for the whole selection; the first two

@@ -37,6 +37,12 @@ pub fn put_in_place(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|e| e.is::<WrittenError>())
 }
 
+/// Reports whether a write that failed with `error` left the file itself damaged: the copy into it
+/// was cut short (see the module docs). The error names where the whole content is kept.
+pub fn left_damaged(error: &io::Error) -> bool {
+    error.get_ref().and_then(|e| e.downcast_ref::<RecoveryError>()).is_some_and(|e| e.damaged)
+}
+
 #[derive(Debug)]
 struct WrittenError {
     path: PathBuf,
@@ -57,11 +63,15 @@ impl std::error::Error for WrittenError {
 
 /// Marks the existing recovery message without changing its text or the returned error kind.
 #[derive(Debug)]
-struct RecoveryError(String);
+struct RecoveryError {
+    message: String,
+    /// The copy into the file was cut short. When false, the file is as it was.
+    damaged: bool,
+}
 
 impl std::fmt::Display for RecoveryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -653,11 +663,11 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
             (over.remove_tmp)();
             return Err(e);
         }
-        let why = format!(
+        let message = format!(
             "{refused}, and the file can't be copied aside before it is overwritten ({e}); the new content is kept in {}",
             (over.tmp)().display()
         );
-        return Err(io::Error::new(refused.kind(), RecoveryError(why)));
+        return Err(io::Error::new(refused.kind(), RecoveryError { message, damaged: false }));
     }
     if let Err(e) = (over.still_allowed)() {
         // Nothing was overwritten: neither copy is needed.
@@ -694,11 +704,15 @@ fn write_over_in(over: &Over<'_>, refused: io::Error) -> io::Result<()> {
             }
             (over.synced)()
         }
-        (Err(e), true) => Err(io::Error::new(
-            e.kind(),
-            RecoveryError(format!("{e} (the new content is kept in {}, the file as it was in {})", (over.tmp)().display(), (over.old)().display())),
-        )),
-        (Err(e), false) => Err(io::Error::new(e.kind(), RecoveryError(format!("{e} (the new content is kept in {})", (over.tmp)().display())))),
+        (Err(e), kept) => {
+            let tmp = (over.tmp)();
+            let message = if kept {
+                format!("{e} (the new content is kept in {}, the file as it was in {})", tmp.display(), (over.old)().display())
+            } else {
+                format!("{e} (the new content is kept in {})", tmp.display())
+            };
+            Err(io::Error::new(e.kind(), RecoveryError { message, damaged: true }))
+        }
     }
 }
 
@@ -993,7 +1007,7 @@ mod tests {
             (io::ErrorKind::Other, false),
         ] {
             assert_eq!(read_only_location(&io::Error::new(kind, "injected")), expected, "{kind:?}");
-            let recovery = io::Error::new(kind, RecoveryError("the new content is kept in a.tmp".into()));
+            let recovery = io::Error::new(kind, RecoveryError { message: "the new content is kept in a.tmp".into(), damaged: true });
             assert!(!read_only_location(&recovery), "recovery: {kind:?}");
             assert_eq!(recovery.kind(), kind);
             assert_eq!(recovery.to_string(), "the new content is kept in a.tmp");
@@ -2005,6 +2019,7 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
         assert!(error.to_string().contains("The file was written to"), "{error}");
         assert!(!read_only_location(&error), "the file was already replaced: {error}");
+        assert!(put_in_place(&error) && !left_damaged(&error), "{error:?}");
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert!(leftovers(&directory, "doc.vectorcraft").is_empty());
         write_atomic(&path, b"retried").unwrap();
@@ -2149,7 +2164,9 @@ mod tests {
             },
         );
         FLUSHES_LEFT.with(|c| c.set(None));
-        let message = r.unwrap_err().to_string();
+        let error = r.unwrap_err();
+        assert!(left_damaged(&error) && !put_in_place(&error), "{error:?}");
+        let message = error.to_string();
         let mut left = leftovers(&d, "doc.vectorcraft");
         left.sort();
         let [old, tmp] = left.as_slice() else { panic!("the old content and the new: {left:?}") };
@@ -2215,7 +2232,9 @@ mod tests {
         );
         REFUSE_FULL_SYNC.with(|c| c.set(false));
         PLAIN_FSYNC_FAILS.with(|c| c.set(None));
-        let message = r.unwrap_err().to_string();
+        let error = r.unwrap_err();
+        assert!(!left_damaged(&error) && !put_in_place(&error), "{error:?}");
+        let message = error.to_string();
         let left = leftovers(&d, "doc.vectorcraft");
         let [tmp] = left.as_slice() else { panic!("one temporary file: {left:?}") };
         assert!(message.contains(tmp.as_str()), "{message}");

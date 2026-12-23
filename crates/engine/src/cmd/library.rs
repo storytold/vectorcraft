@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::{Appearance, CanvasKind, Node, NodeId, TextStyleDef};
 
+use super::fileio::{Left, WriteFailed};
 use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, color_value, has_doc, ids_param, index_opt, ok, point_param, str_param};
 use crate::Clipboard;
 
@@ -176,6 +177,10 @@ pub struct LibraryPattern {
     pub thumbnail: String,
 }
 
+/// Why the folder of a library file that was written whole could not be flushed: a power cut can
+/// still bring back the file as it was. `None`: it was flushed, or there is no file.
+type Unflushed = Option<EngineError>;
+
 /// The libraries of a session ([`Session::libraries`]).
 #[derive(Clone, Debug, Default)]
 pub struct Libraries {
@@ -249,7 +254,7 @@ impl Libraries {
         self.libs.push((id.clone(), lib));
         if let Err(e) = self.save(&id) {
             self.libs.retain(|(i, _)| i != &id);
-            return Err(e);
+            return Err(e.error);
         }
         self.sort();
         self.current = Some(id.clone());
@@ -273,31 +278,44 @@ impl Libraries {
 
     /// Write library `id` to its file (nothing to do without a folder). The folder is the app's
     /// own and ids are safe file names: automation roots don't apply ([`crate::file_access`]). A
-    /// library over [`MAX_FILE`] is an error: [`Libraries::set_dir`] skips a larger file.
-    fn save(&self, id: &str) -> Result<()> {
-        let (Some(path), Some(lib)) = (self.path(id), self.get(id)) else { return Ok(()) };
+    /// library over [`MAX_FILE`] is an error: [`Libraries::set_dir`] skips a larger file. A file
+    /// that is written whole is saved, also when flushing its folder fails afterwards: that error
+    /// comes back as [`Unflushed`].
+    fn save(&self, id: &str) -> std::result::Result<Unflushed, WriteFailed> {
+        let (Some(path), Some(lib)) = (self.path(id), self.get(id)) else { return Ok(None) };
         let bytes = serde_json::to_vec(lib).map_err(|e| EngineError::Other(e.to_string()))?;
         if bytes.len() as u64 > MAX_FILE {
-            return Err(EngineError::Other(format!("the library `{}` would be larger than {} MB", lib.name, MAX_FILE >> 20)));
+            return Err(EngineError::Other(format!("the library `{}` would be larger than {} MB", lib.name, MAX_FILE >> 20)).into());
         }
-        crate::file_access::unconfined(|| {
+        let written = crate::file_access::unconfined(|| {
             if let Some(dir) = self.dir.as_deref() {
                 super::fileio::create_dir(dir)?;
             }
-            super::fileio::write_file(&path, &bytes)
-        })
+            super::fileio::write_file_leaving(&path, &bytes)
+        });
+        match written {
+            Ok(()) => Ok(None),
+            Err(e) if e.left == Left::Written => Ok(Some(e.error)),
+            Err(e) => Err(e),
+        }
     }
 
     /// Change library `id` with `f` and save it; when `f` fails, or the save does, the change is
     /// undone.
     fn change<T>(&mut self, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> Result<T> {
+        self.change_noting(id, f).map(|(r, _)| r).map_err(|e| e.error)
+    }
+
+    /// [`Libraries::change`], with how the save went: [`Unflushed`], or what a failed one left of
+    /// the file.
+    fn change_noting<T>(&mut self, id: &str, f: impl FnOnce(&mut Library) -> Result<T>) -> std::result::Result<(T, Unflushed), WriteFailed> {
         let i = self.libs.iter().position(|(i, _)| i == id).ok_or_else(|| EngineError::Other(format!("no library `{id}`")))?;
         let before = self.libs.get(i).map(|(_, l)| l.clone()).unwrap_or_default();
         let r = match self.libs.get_mut(i) {
             Some((_, lib)) => f(lib),
-            None => return Err(EngineError::Other(format!("no library `{id}`"))),
+            None => return Err(EngineError::Other(format!("no library `{id}`")).into()),
         };
-        let r = r.and_then(|r| self.save(id).map(|()| r));
+        let r = r.map_err(WriteFailed::from).and_then(|r| self.save(id).map(|unflushed| (r, unflushed)));
         if let Err(e) = r {
             if let Some((_, lib)) = self.libs.get_mut(i) {
                 *lib = before;
@@ -926,7 +944,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} move items to another library: they are added there as library.copyItems adds them, then removed from the library they were in and from its groups; all are moved or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} move items to another library: they are added there as library.copyItems adds them, then removed from the library they were in and from its groups; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),
@@ -1636,7 +1654,8 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Copy the `items` of the library `p` names to its library `to`, and take them out of the first
-/// one when `leave`. All of them go, or on an error none do.
+/// one when `leave`. All of them go, or on an error none do, except that `to` keeps them when the
+/// file they were in was left damaged or the file of `to` can't be written again.
 fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Value> {
     let from = library_id(s, p, cmd)?;
     let key = str_param(p, "to").ok_or_else(|| bad(cmd, "missing `to` (a library's id or name)"))?;
@@ -1651,20 +1670,33 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
     let refs = lib.item_refs(&wanted, cmd)?;
     let items = lib.picked(&refs);
-    let got = s.libraries.change(&to, |lib| lib.receive(items, cmd))?;
-    if leave
-        && let Err(e) = s.libraries.change(&from, |lib| {
-            lib.remove_items(&refs);
-            Ok(())
-        })
-    {
-        // They stay where they were: what `to` got goes again. When that fails too, both keep them.
-        let added: Vec<ItemRef> = got.into_iter().filter(|x| !x.existing).map(|x| x.r).collect();
-        let _ = s.libraries.change(&to, |lib| {
-            lib.remove_items(&added);
-            Ok(())
-        });
-        return Err(e);
+    let (got, unflushed) = s.libraries.change_noting(&to, |lib| lib.receive(items, cmd)).map_err(|e| e.error)?;
+    if leave {
+        let left = match unflushed {
+            // A power cut could still lose the items in `to`: they don't leave the other library.
+            Some(error) => Err(error.into()),
+            None => s.libraries.change_noting(&from, |lib| {
+                lib.remove_items(&refs);
+                Ok(())
+            }),
+        };
+        if let Err(WriteFailed { left, error }) = left {
+            // The file they were in is damaged: the file of `to` is the one that holds them.
+            if left == Left::Damaged {
+                return Err(error);
+            }
+            // They stay where they were: what `to` got goes again. When that fails too, both keep them.
+            let added: Vec<ItemRef> = got.into_iter().filter(|x| !x.existing).map(|x| x.r).collect();
+            let taken_back = s.libraries.change_noting(&to, |lib| {
+                lib.remove_items(&added);
+                Ok(())
+            });
+            return Err(match taken_back {
+                // The second error names the copies of the file of `to`.
+                Err(WriteFailed { left: Left::Damaged, error: damage }) => EngineError::Other(format!("{error}; {damage}")),
+                _ => error,
+            });
+        }
     }
     let items: Vec<Value> = got.iter().map(|x| json!({ "kind": x.r.kind, "item": x.r.item, "name": x.name, "existing": x.existing })).collect();
     Ok(json!({ "library": from, "to": to, "items": items }))
