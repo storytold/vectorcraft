@@ -422,7 +422,7 @@ impl MoveSnap {
     /// The moved art while its nearest anchor or edge lands on other art: Snap Moved Objects by Nearest
     /// Point is on and Snap to Pixel, which puts moves on whole pixels instead, is not.
     fn landing_art(&self, cx: &ToolContext) -> Option<&MovedArt> {
-        self.moved.as_ref().filter(|_| cx.snap_moved_nearest && !cx.snaps_to_pixel(PixelOp::Moving))
+        self.moved.as_ref().filter(|_| cx.snap_moved_nearest && !cx.snaps_to_pixel(PixelOp::Moving)).map(|art| art.shown(cx))
     }
 
     /// The move by `d` of the selection grabbed at `start`, put in line by the point it is held by, its
