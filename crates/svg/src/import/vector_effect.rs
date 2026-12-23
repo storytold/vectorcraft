@@ -11,6 +11,7 @@ use craft_svg::tree::usvg::roxmltree;
 use vectorcraft_doc::TextObject;
 
 use super::css::{Styles, XNode};
+use super::prepass::Found;
 use super::{Edits, href};
 
 /// The property value this module reads.
@@ -25,8 +26,8 @@ pub(super) fn is_non_scaling(css: &Styles, n: XNode) -> bool {
 }
 
 /// Record the ids of the shapes with a non-scaling stroke (made up for those without one) in
-/// `ids`, and warn about those shown where usvg drops ids: their strokes scale like others.
-pub(super) fn find(svg: &str, xml: &roxmltree::Document, css: &Styles, edits: &mut Edits, ids: &mut HashSet<String>, warnings: &mut Vec<String>) {
+/// `found`, and warn about those shown where usvg drops ids: their strokes scale like others.
+pub(super) fn find(svg: &str, xml: &roxmltree::Document, css: &Styles, edits: &mut Edits, found: &mut Found) {
     let reused: HashSet<&str> =
         xml.descendants().filter(|n| n.tag_name().name() == "use").filter_map(href).filter_map(|h| h.trim().strip_prefix('#')).collect();
     for n in xml.descendants().filter(|n| n.is_element() && SHAPES.contains(&n.tag_name().name()) && is_non_scaling(css, *n)) {
@@ -35,12 +36,13 @@ pub(super) fn find(svg: &str, xml: &roxmltree::Document, css: &Styles, edits: &m
         if placed || n.ancestors().any(|a| a.attribute("id").is_some_and(|id| reused.contains(id))) {
             let label = n.attribute("id").map_or_else(|| format!("a {}", n.tag_name().name()), |id| format!("'{id}'"));
             let w = format!("non-scaling stroke on {label} in a pattern, marker or reused element: it scales with the transform there");
-            if !warnings.contains(&w) {
-                warnings.push(w);
+            if !found.warnings.contains(&w) {
+                found.warnings.push(w);
             }
+            found.non_scaling_lost.extend([String::new(), n.attribute("id").unwrap_or_default().to_string()]);
         }
         if !placed {
-            ids.insert(edits.id(svg, n));
+            found.non_scaling.insert(edits.id(svg, n));
         }
     }
 }

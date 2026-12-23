@@ -4,7 +4,7 @@ use super::prepass::{Label, link};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BlendMode, Color, Dash, FillLayer, FillRule, Gradient, GradientGeom, GradientKind, GradientPaint,
     GradientStop, ImageBlob, ImageObject, Importer, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
-    StrokeLayer, Vec2, fnv1a, fx, shapes, text, vector_effect,
+    StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
 };
 use crate::SvgError;
 use craft_svg::tree::usvg;
@@ -395,6 +395,7 @@ impl Importer {
         // A text split into several objects becomes a group of them, named after the element.
         let whole = rest.is_empty();
         let mut skewed = false;
+        let mut off = 0.0f64;
         let mut nodes = Vec::with_capacity(rest.len() + 1);
         for (mut obj, servers) in std::iter::once((obj, servers)).chain(rest) {
             // The scale the type draws at becomes its size (last, below): text space grows by `grow`.
@@ -421,6 +422,10 @@ impl Importer {
                     sl.paint = slot_paint(self, k, ts);
                 }
                 let mut ap = Appearance { items: vec![AppearanceItem::Stroke(sl)], ..Default::default() };
+                if !non_scaling && let Some(st) = ap.stroke() {
+                    let dash = st.dash.iter().flat_map(|d| &d.pattern).fold(0.0, |longest, d| d.max(longest));
+                    off = off.max(uneven_stroke::off_by(obj.xf, st.width, dash));
+                }
                 ap.scale_strokes(if non_scaling { self.screen } else { obj.xf.determinant().abs().sqrt() });
                 ap.set_contents_at(1);
                 ap
@@ -432,6 +437,7 @@ impl Importer {
             }
             nodes.push(Arc::new(n));
         }
+        self.note_uneven(off, std::ptr::from_ref(g) as usize, &name);
         if skewed {
             let label = if name.is_empty() || made_up(&name) { "a text".to_string() } else { format!("text '{name}'") };
             self.warn(format!("non-scaling stroke on {label} approximated: the text is stretched or skewed"));
@@ -839,6 +845,14 @@ impl Importer {
         Paint::Pattern { pattern: name, xf }
     }
 
+    /// Count a stroke that its mean width puts `off` from where SVG draws it ([`uneven_stroke`]): that
+    /// of the object at address `at` in the usvg tree, with element id `id`.
+    fn note_uneven(&mut self, off: f64, at: usize, id: &str) {
+        let size = self.doc.artboards.first().map_or(f64::INFINITY, |board| board.rect.width().max(board.rect.height()));
+        let name = Some(id).filter(|id| !id.is_empty() && !made_up(id)).map(|id| self.name_of(id).to_string());
+        self.uneven.note(off, size, at, name.as_deref());
+    }
+
     /// The fill and stroke of `p` mapped by `m`.
     fn appearance(&mut self, p: &usvg::Path, m: Affine) -> (Appearance, FillRule) {
         let mut fill = None;
@@ -854,7 +868,16 @@ impl Importer {
         if let Some(s) = p.stroke() {
             // A non-scaling stroke is as wide on screen whatever `m` does: the path takes `m`, so a
             // stroke of that width in the document is exact.
-            let scale = if self.non_scaling.contains(p.id()) { self.screen } else { m.determinant().abs().sqrt() };
+            let scale = if self.non_scaling.contains(p.id()) {
+                self.screen
+            } else {
+                // One that asked not to scale has a warning of its own ([`vector_effect::find`]).
+                let lost = self.non_scaling_lost.contains(p.id());
+                let dash = s.dasharray().into_iter().flatten().fold(0.0f32, |longest, d| longest.max(*d));
+                let off = if lost { 0.0 } else { uneven_stroke::off_by(m, s.width().get().into(), dash.into()) };
+                self.note_uneven(off, std::ptr::from_ref(p) as usize, p.id());
+                m.determinant().abs().sqrt()
+            };
             let paint = self.paint(s.paint(), m);
             let mut sl = StrokeLayer::new(paint, s.width().get() as f64 * scale);
             sl.opacity = s.opacity().get();
@@ -1004,7 +1027,9 @@ impl Importer {
             std::mem::take(&mut self.ellipses),
             std::mem::take(&mut self.filter_sources),
         );
+        let lost = std::mem::take(&mut self.non_scaling_lost);
         let art = self.group_node(tree.root(), acc);
+        self.non_scaling_lost = lost;
         (self.links, self.hidden, self.uses, self.labels, self.non_scaling, self.data, self.events, self.ellipses, self.filter_sources) = outer;
         art
     }
@@ -1041,6 +1066,8 @@ mod tests {
             files: Files::default(),
             image_keys: HashMap::new(),
             non_scaling: HashSet::new(),
+            non_scaling_lost: HashSet::new(),
+            uneven: super::uneven_stroke::Uneven::default(),
             data: HashMap::new(),
             events: HashMap::new(),
             foreign: HashMap::new(),
