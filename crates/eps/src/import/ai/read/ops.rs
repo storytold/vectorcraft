@@ -10,7 +10,7 @@ use super::{
     HashMap, HashSet, Instance, Knockout, LayerColor, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, Reader, Rect, ShownNames, StrokeLayer, V,
     obj, paint,
 };
-use crate::import::ai::envelope::VariedStroke;
+use crate::import::ai::envelope::{VariedStroke, show_members};
 use craft_geom::PathData;
 use vectorcraft_doc::{ArrowAlign, Arrowhead};
 
@@ -951,7 +951,6 @@ impl<'a> Reader<'a> {
         // whose Transform makes copies is checked the same way, within
         // [`crate::import::ai::CopyChecks`]; with such a stroke, it takes a check of each kind for its
         // one comparison.
-        let copied = |ap: &Appearance| slot_of(object.name.as_deref()).is_none() && crate::import::ai::transform_copies(ap) > 0;
         let appearance = match appearance {
             Some(ap) if aligns_dashes(&ap) && slot_of(object.name.as_deref()).is_some() => None,
             Some(ap) if matches!(object.kind, NodeKind::Image(_)) && ap.effects.iter().any(|e| e.id.starts_with("warp.")) => {
@@ -965,16 +964,11 @@ impl<'a> Reader<'a> {
                 };
                 alike.then_some(ap)
             }
-            Some(ap) if copied(&ap) || centered || aligns_dashes(&ap) => {
+            Some(ap) if centered || aligns_dashes(&ap) || makes_copies(object, &ap) => {
                 let varied = if centered { varied_stroke(object, &ap) } else { None };
-                let stroked = centered || aligns_dashes(&ap);
-                let left = (!stroked || self.dash_checks > 0) && varied.is_some() == centered && (!copied(&ap) || self.copy_checks.take(object, &ap));
-                if left && stroked {
-                    self.dash_checks -= 1;
-                    #[cfg(test)]
-                    crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
-                }
-                let alike = left && {
+                let checked = varied.is_some() == centered
+                    && take_checks(object, &ap, centered || aligns_dashes(&ap), &mut self.dash_checks, &mut self.copy_checks);
+                let alike = checked && {
                     let layer = self.doc.alloc_id();
                     let shared = crate::import::ai::envelope::Shared { patterns: &self.doc.patterns, images: &self.doc.images };
                     let mut spent = crate::import::ai::envelope::Spent::default();
@@ -1481,6 +1475,33 @@ fn look_alike(
     }
 }
 
+/// Is `object` with `appearance` an object other than type whose Transform makes copies?
+fn makes_copies(object: &Node, appearance: &Appearance) -> bool {
+    slot_of(object.name.as_deref()).is_none() && crate::import::ai::transform_copies(appearance) > 0
+}
+
+/// Take the checks that comparing `object` with `appearance` with its drawn look needs: one of
+/// `dash_checks` when `stroked` (it has a stroke with aligned dashes or one centered width array),
+/// and one of `copy_checks` when its Transform makes copies. Returns whether they were left; when
+/// they weren't, none is taken.
+fn take_checks(
+    object: &Node,
+    appearance: &Appearance,
+    stroked: bool,
+    dash_checks: &mut usize,
+    copy_checks: &mut crate::import::ai::CopyChecks,
+) -> bool {
+    if stroked && *dash_checks == 0 || makes_copies(object, appearance) && !copy_checks.take(object, appearance) {
+        return false;
+    }
+    if stroked {
+        *dash_checks -= 1;
+        #[cfg(test)]
+        crate::import::ai::DASH_CHECKS_MADE.set(crate::import::ai::DASH_CHECKS_MADE.get() + 1);
+    }
+    true
+}
+
 /// Does `appearance` stroke with dashes aligned to corners and path ends?
 fn aligns_dashes(appearance: &Appearance) -> bool {
     appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed())))
@@ -1534,15 +1555,6 @@ fn varied_stroke(object: &Node, appearance: &Appearance) -> Option<VariedStroke>
     };
     let scale = crate::import::native::compare::compare_scale(stroke.with.visual_bounds()?);
     stroke.shows_at(scale).then_some(stroke)
-}
-
-/// Show every object in container `n`, at any depth.
-pub(super) fn show_members(n: &mut Node) {
-    for c in n.children_mut().into_iter().flatten() {
-        let c = Arc::make_mut(c);
-        c.visible = true;
-        show_members(c);
-    }
 }
 
 /// What [`placed_paints`] keys a pattern's name with, apart from the gradients' names.

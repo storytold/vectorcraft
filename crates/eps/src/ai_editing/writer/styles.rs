@@ -915,13 +915,17 @@ impl Writer<'_> {
 
     /// What is left of the reader's checks of Transform's copies ([`crate::import::CopyChecks`]) once
     /// `orig`, which has a style the reader reads, is written with it. `None` when its copies don't
-    /// fit: it is written as its drawn look, and its link to a graphic style counts as left out
-    /// ([`STYLE_LINKS`]).
-    pub(super) fn copies_after(&self, orig: &Node) -> Option<crate::import::CopyChecks> {
+    /// fit, or the reader would keep its drawn look because its last copy doesn't show
+    /// ([`crate::import::last_copy_shows`]; so too once drawing objects to see that has taken
+    /// [`Self::copy_draws`]): it is written as its drawn look, and its link to a graphic style counts
+    /// as left out ([`STYLE_LINKS`]).
+    pub(super) fn copies_after(&mut self, orig: &Node) -> Option<crate::import::CopyChecks> {
         if crate::import::transform_copies(&orig.appearance) == 0 {
             return Some(self.copies_left);
         }
-        self.copies_left.after_written(orig)
+        let left = self.copies_left.after_written(orig)?;
+        self.copy_draws = self.copy_draws.after_written(orig)?;
+        crate::import::last_copy_shows(orig, self.doc).then_some(left)
     }
 
     /// Object `n` (as baking left it; `orig` before baking) with the style `name`: its lock and

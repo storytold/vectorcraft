@@ -382,6 +382,9 @@ pub(super) struct Writer<'a> {
     /// How many more objects with a Transform that makes copies may be written live, and how much
     /// those may hold: as much as the reader checks in one file.
     copies_left: crate::import::CopyChecks,
+    /// How many more such objects may be drawn to see whether their last copy shows, and how much
+    /// they may hold: twice what the reader checks in one file, written or not.
+    copy_draws: crate::import::CopyChecks,
     /// The images read so far and their pixels: an image placed again, and each piece of a warped
     /// image, is read once.
     read_samples: images::SampleCache,
@@ -501,6 +504,7 @@ impl<'a> Writer<'a> {
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
             copies_left: crate::import::CopyChecks::ALL,
+            copy_draws: crate::import::CopyChecks::ALL.plus(crate::import::CopyChecks::ALL),
             objects: 0,
             painted: 0,
             undistorted: 0,

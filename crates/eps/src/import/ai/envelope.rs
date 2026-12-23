@@ -31,6 +31,7 @@ use std::sync::Arc;
 
 use craft_geom::PathData;
 use kurbo::{Affine, BezPath, Point, Rect, Vec2};
+use vectorcraft_color::BlendMode;
 use vectorcraft_doc::live::{
     EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
@@ -1256,24 +1257,15 @@ fn effects_reach(live: &Node, layer: NodeId, shared: &Shared<'_>) -> Option<Rect
 /// or under the others), a look without it can't be told apart, so they don't draw alike. An object
 /// that paints nothing draws as a look that paints nothing.
 pub(super) fn copied_alike(live: &Node, drawn: &Node, copies: usize, varied: Option<&VariedStroke>, layer: NodeId, shared: &Shared<'_>) -> bool {
-    let transform = |e: &Effect| e.visible && e.id == "distort.transform";
-    let mut original = live.clone();
-    original.appearance.effects.retain(|e| !transform(e));
+    let original = without_transforms(live);
     if !paints(&original, 0) && !paints(drawn, 0) {
         return true;
     }
     if !warped_alike(live, drawn, varied, layer, shared, &[], &mut Spent::default()) {
         return false;
     }
-    let mut fewer = live.clone();
-    let last = fewer.appearance.effects.iter_mut().rev().filter(|e| transform(e)).find_map(|e| {
-        let n = e.params["copies"].as_f64().filter(|n| *n >= 1.0)? as u64;
-        // Without copies, a Transform moves the object itself.
-        e.visible = n > 1;
-        e.params["copies"] = (n - 1).into();
-        Some(())
-    });
-    let Some(region) = last.and_then(|()| compared_region(effects_reach(live, layer, shared), drawn)) else { return false };
+    let Some(fewer) = with_one_copy_fewer(live) else { return false };
+    let Some(region) = compared_region(effects_reach(live, layer, shared), drawn) else { return false };
     let [live, drawn, fewer, original] = [live, drawn, &fewer, &original].map(|n| alone(n, layer, shared));
     let differing = |a: &Document, b: &Document| differing(a, b, region, compare_scale(region));
     let (Some((any, _, inked)), Some((added, ..)), Some((_, _, first))) =
@@ -1282,6 +1274,61 @@ pub(super) fn copied_alike(live: &Node, drawn: &Node, copies: usize, varied: Opt
         return false;
     };
     added > 0 && any.saturating_mul(2) <= first.min(added) && any.saturating_mul(2).saturating_mul(copies.saturating_add(1)) <= inked
+}
+
+/// Does the last copy that the Transform of `object`, an object of `doc`, makes show where an import
+/// compares the object with its drawn look ([`copied_alike`], which else keeps the look)? An object
+/// that paints nothing has no copy that must.
+pub(crate) fn last_copy_shows(object: &Node, doc: &Document) -> bool {
+    let mut live = object.clone();
+    if !live.visible {
+        show_members(&mut live);
+    }
+    (live.visible, live.opacity, live.blend) = (true, 1.0, BlendMode::Normal);
+    if !paints(&without_transforms(&live), 0) {
+        return true;
+    }
+    let shared = Shared { patterns: &doc.patterns, images: &doc.images };
+    // No object has this id: it only holds the object on a layer.
+    let layer = NodeId(u64::MAX);
+    let Some(fewer) = with_one_copy_fewer(&live) else { return false };
+    let Some(region) = compared_region(effects_reach(&live, layer, &shared), &live) else { return false };
+    let [live, fewer] = [&live, &fewer].map(|n| alone(n, layer, &shared));
+    differing(&live, &fewer, region, compare_scale(region)).is_some_and(|(added, ..)| added > 0)
+}
+
+/// Is `e` a visible Transform?
+fn transforms(e: &Effect) -> bool {
+    e.visible && e.id == "distort.transform"
+}
+
+/// `live` without the visible Transforms on the whole object.
+fn without_transforms(live: &Node) -> Node {
+    let mut original = live.clone();
+    original.appearance.effects.retain(|e| !transforms(e));
+    original
+}
+
+/// `live` without the last copy of its last visible Transform that makes any. `None` when none does.
+fn with_one_copy_fewer(live: &Node) -> Option<Node> {
+    let mut fewer = live.clone();
+    fewer.appearance.effects.iter_mut().rev().filter(|e| transforms(e)).find_map(|e| {
+        let n = e.params["copies"].as_f64().filter(|n| *n >= 1.0)? as u64;
+        // Without copies, a Transform moves the object itself.
+        e.visible = n > 1;
+        e.params["copies"] = (n - 1).into();
+        Some(())
+    })?;
+    Some(fewer)
+}
+
+/// Show every object in container `n`, at any depth.
+pub(super) fn show_members(n: &mut Node) {
+    for c in n.children_mut().into_iter().flatten() {
+        let c = Arc::make_mut(c);
+        c.visible = true;
+        show_members(c);
+    }
 }
 
 /// Where an object that draws within `reach` is compared with `drawn`: all that both draw. `None`
