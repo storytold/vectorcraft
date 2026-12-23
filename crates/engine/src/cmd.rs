@@ -411,6 +411,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(typecmd::specs());
         v.extend(retype::specs());
         v.extend(retype::fonts::specs());
+        v.extend(retype::similar::specs());
         v.extend(menucmds::specs());
         v.extend(live::specs());
         v.extend(colorcmds::specs());
@@ -1137,6 +1138,9 @@ pub use buildcmds::{TraceRun, Traced, image_trace_target};
 
 /// Retype's search of the installed fonts, made off the UI thread.
 pub use retype::{RetypeFound, RetypeRun, RetypeSearch};
+
+/// Retype's search for similar fonts to download, made off the UI thread.
+pub use retype::{SimilarFont, SimilarResult, SimilarSearch};
 
 /// The saved Image Trace presets' revision and latest changes ([`crate::Session`] keeps them).
 pub(crate) use buildcmds::TracePresetChanges;

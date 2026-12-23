@@ -1,0 +1,1 @@
+The interface is available in Norwegian Bokmål (`nb`, #6170). `crates/ui-egui/src/i18n/nb.tsv` holds 6,557 rows: menus, tools, panels, the most common dialogs, 1,446 status and error messages, and the one/other plurals. Text and messages without a row show in English, and `nb` is not in `COMPLETE_MESSAGES`. Tests: `crates/ui-egui/src/i18n/tests.rs`. Headline numbers unchanged.

@@ -17,6 +17,10 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("usePreciseCursors", "Drawing tools show a crosshair pointer instead of their icon; Caps Lock does the same while it is on."),
     ("showToolTips", "Shows a tip when the pointer rests on a button or field that has one."),
     ("showToolCards", "Shows a card with what a toolbar tool does and what its keys do instead of its tip; it needs Show Tool Tips."),
+    (
+        "searchFindsSettings",
+        "Search Commands also lists the settings of panels, dialogs and Preferences pages; choosing one opens the window that has it.",
+    ),
     ("showExternalScriptWarning", "Shows a warning before a script you choose runs."),
     (
         "runStartupScripts",
@@ -389,6 +393,7 @@ pub(crate) const DESCRIPTIONS: &[(&str, &str)] = &[
     ("preferSnapTargetsOverGrid", "Prefer nearby Snap to Point and Smart Guide targets. Use the grid when no target is within reach."),
     ("allowSnapping", "Enables the snapping modes selected in the View and Snapping menus."),
     ("snapToSizeReference", "Snaps a selection resize to the width or height marked in the Snapping menu."),
+    ("snapToSlices", "With Smart Guides on, snaps to the edges and centers of the slices drawn with the Slice tool while they are shown."),
     ("forceSnapToGrid", "When Snap to Grid is on, always use the nearest grid line. Turn this off to snap only within two pixels on screen."),
     (
         "snappingTolerance",
