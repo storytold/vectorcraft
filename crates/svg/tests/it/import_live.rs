@@ -434,6 +434,80 @@ fn a_mask_counts_only_inside_its_region() {
     assert!(matches!(mask.art.kind, NodeKind::Path { .. }), "{:?}", mask.art.kind);
 }
 
+/// Art drawn through 20 masks of `mask` in a group filtered by a color matrix of `values`, as cairo
+/// writes a group's opacity.
+fn cairo_masks(values: &str, mask: &str) -> String {
+    let body: String = (0..20)
+        .map(|i| {
+            let (x, y) = (i % 5 * 40, i / 5 * 30);
+            format!(
+                r##"<mask id="m{i}" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="120"><g filter="url(#f)">{mask}</g></mask><g mask="url(#m{i})"><rect x="{x}" y="{y}" width="36" height="26" fill="#06c"/></g>"##
+            )
+        })
+        .collect();
+    format!(
+        r#"<filter id="f" x="0%" y="0%" width="100%" height="100%"><feColorMatrix in="SourceGraphic" type="matrix" values="{values}"/></filter>{body}"#
+    )
+}
+
+/// The SVG filters that drawing the opacity masks of `d` runs.
+fn filters_in_masks(d: &Document) -> usize {
+    let mut n = 0;
+    for m in art(d).iter().filter_map(|n| n.extras().mask.as_ref()) {
+        m.art.walk(&mut |a| n += a.appearance.effects.len());
+    }
+    n
+}
+
+/// The matrix cairo's masks have: white, with the alpha of the art.
+const WHITE: &str = "0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 1 0";
+
+/// #14052: a mask whose filter only makes its art white has white art and no filter to run each
+/// time it is drawn, and draws the same.
+#[test]
+fn masks_that_only_make_their_art_white_run_no_filter() {
+    const DEFS: &str = r##"<linearGradient id="g"><stop stop-color="#000"/><stop offset="1" stop-color="#f00" stop-opacity="0"/></linearGradient><clipPath id="c"><path d="M10 10H190V100H60Z"/></clipPath>"##;
+    for mask in [
+        r#"<rect width="200" height="120" fill-opacity="0.2"/>"#,
+        // Art that overlaps, with a gradient, a stroke cut at the filter's region and a clip.
+        r##"<rect x="5" y="5" width="150" height="80" fill="red" fill-opacity="0.5" stroke="#00f" stroke-width="10"/><g opacity="0.6"><circle cx="100" cy="60" r="50" fill="#0a0"/></g>"##,
+        r##"<path d="M0 0H200V120H0Z" fill="url(#g)" clip-path="url(#c)"/>"##,
+    ] {
+        let body = format!("{DEFS}{}", cairo_masks(WHITE, mask));
+        let (d, w) = open(&body);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(art(&d).iter().filter(|n| n.extras().mask.is_some()).count(), 20, "{mask}");
+        assert_eq!(filters_in_masks(&d), 0, "{mask}");
+        assert_similar(&render_artboard(&d), &resvg_render(&svg(&body), 200, 120), 6.0, 0.003);
+    }
+}
+
+/// White paints would not draw what the filter does here, so it stays: a matrix that reads the
+/// art's colors, one with a region of its own, and art whose colors aren't in its paints.
+#[test]
+fn other_filters_in_masks_stay() {
+    let rect = r##"<rect width="200" height="120" fill="#888" fill-opacity="0.5"/>"##;
+    let own_region = cairo_masks(WHITE, rect).replace("<feColorMatrix", r#"<feColorMatrix x="0" y="0" width="100" height="120" "#);
+    let difference = r##"<rect width="200" height="120" fill="#888"/><rect width="90" height="120" fill="#888" style="mix-blend-mode:difference"/>"##;
+    let pattern = r##"<pattern id="p" width="20" height="20" patternUnits="userSpaceOnUse"><rect width="12" height="20" fill="#333"/></pattern><rect width="200" height="120" fill="url(#p)"/>"##;
+    let pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNoAAIABQUCAaxTIjoAAAAASUVORK5CYII=";
+    let image = format!(r#"<image width="200" height="120" href="data:image/png;base64,{pixel}"/>"#);
+    for body in [
+        cairo_masks("0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0.2126 0.7152 0.0722 0 0", rect),
+        cairo_masks("0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0.5 0", rect),
+        own_region,
+        cairo_masks(WHITE, difference),
+        cairo_masks(WHITE, pattern),
+        cairo_masks(WHITE, &image),
+    ] {
+        let (d, _) = open(&body);
+        assert_eq!(filters_in_masks(&d), 20, "{body}");
+    }
+    // Outside a mask the art's colors are the user's to edit under the filter.
+    let (d, _) = open(&format!(r##"<filter id="f"><feColorMatrix values="{WHITE}"/></filter><g filter="url(#f)">{rect}</g>"##));
+    assert_eq!(effects(&d).len(), 1);
+}
+
 /// The one drop shadow of the only object: (dx, dy, blur, colour, opacity %).
 fn shadow(d: &Document) -> (f64, f64, f64, Color, f32) {
     let fx = vectorcraft_effects::raster_effects(&effects(d));

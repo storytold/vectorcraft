@@ -36,6 +36,20 @@ fn linked_key(bytes: &[u8], path: &str) -> String {
     format!("img-{:016x}-{}", fnv1a(bytes), vectorcraft_doc::links::hash_bytes(path.as_bytes()))
 }
 
+/// Does making the paints of `n` white ([`vectorcraft_doc::node::whiten`]) make all it draws white?
+/// Images, patterns, symbols, type (it may have color glyphs) and effects keep their colors, and
+/// some blend modes make white art dark.
+fn can_whiten(n: &Node) -> bool {
+    let kind = match &n.kind {
+        NodeKind::Group { children, .. } => children.iter().all(|c| can_whiten(c)),
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => true,
+        _ => false,
+    };
+    kind && n.blend == BlendMode::Normal
+        && n.appearance.effects.is_empty()
+        && n.appearance.items.iter().all(|i| !matches!(i.paint(), Paint::Pattern { .. }))
+}
+
 impl Importer {
     pub(super) fn warn(&mut self, s: String) {
         if !self.warnings.contains(&s) {
@@ -458,10 +472,29 @@ impl Importer {
             (None, id) => format!("'{id}'"),
         };
         let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
+        let mut children = match text {
+            Some(t) => t,
+            None => self.children(g, ts),
+        };
+        // In a mask, a filter that only makes its art white is left out, the art white instead: the
+        // filter would run each time the mask is drawn (#14052).
+        let white = match g.filters() {
+            [f] if self.in_mask && !children.is_empty() && fx::whitens(f) && children.iter().all(|c| can_whiten(c)) => Some(f),
+            _ => None,
+        };
+        if let Some(f) = white {
+            children.iter_mut().for_each(|c| vectorcraft_doc::node::whiten(Arc::make_mut(c)));
+            let art = match children.len() {
+                1 => Arc::unwrap_or_clone(children.pop()?),
+                _ => self.named("", NodeKind::Group { children, clip: false })?,
+            };
+            children = vec![Arc::new(self.region_clipped(art, f.rect(), ts)?)];
+        }
         // Blurs, shadows and glows become live effects (see [`fx`]); other filters, and blurs that
         // differ by direction in the document, become Effect › SVG Filters effects that keep their XML.
         let effects = match g.filters() {
             [] => vec![],
+            _ if white.is_some() => vec![],
             filters => fx::imported(filters, ts, &self.blends, &self.filter_sources).map(|(fx, _)| fx).unwrap_or_else(|| {
                 // usvg wraps a filtered element in a group of its own: name the element then.
                 let on = match g.children() {
@@ -478,10 +511,6 @@ impl Importer {
                 self.warn(format!("filter {} on {on} isn't supported; drawn without it", filter_names(filters)));
                 vec![]
             }),
-        };
-        let mut children = match text {
-            Some(t) => t,
-            None => self.children(g, ts),
         };
         let mut n = if let Some(cp) = g.clip_path() {
             // SVG filters before it clips: the effects go on the art inside the clip.
@@ -611,7 +640,9 @@ impl Importer {
         {
             nodes = rest;
         }
+        let outer = std::mem::replace(&mut self.in_mask, true);
         let mut children: Vec<Arc<Node>> = nodes.iter().filter_map(|c| self.node(c, ts)).map(Arc::new).collect();
+        self.in_mask = outer;
         if m.kind() == usvg::MaskType::Alpha {
             children.iter_mut().for_each(|c| vectorcraft_doc::node::whiten(Arc::make_mut(c)));
             let mut image = false;
@@ -1054,6 +1085,7 @@ mod tests {
             max_nodes: 1000,
             error: None,
             nested_svg_images: crate::MAX_NESTED_SVG_IMAGES,
+            in_mask: false,
             wanted: HashSet::new(),
             found: HashMap::new(),
         };
