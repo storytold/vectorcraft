@@ -1937,19 +1937,12 @@ fn export_3d_object_opens_asset_export_with_its_settings_in_view() {
     h.frames(3);
     let window = floating_window(&h.layout(), "assetExport").expect("the panel floats").rect;
     assert!(h.screen.contains_rect(window), "the panel opens at {window:?}, inside {:?}", h.screen);
-    let bounds = |label: &str| -> Vec<Rect> {
-        h.nodes
-            .iter()
-            .filter(|(_, node)| node.label() == Some(label))
-            .filter_map(|(_, node)| node.bounds())
-            .map(|b| Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32)))
-            .collect()
-    };
-    let export = *bounds("Export").first().expect("the Export button is drawn");
+    let export = h.nodes.iter().find(|(_, node)| node.label() == Some("Export")).and_then(|(_, node)| node.bounds()).expect("Export is drawn");
+    // What is painted, against its clip: the accessibility bounds are clipped to the scroll area, so a cut off row passes.
     for label in ["+ Add Scale", "3D Format:"] {
-        let found = bounds(label);
-        assert!(!found.is_empty(), "{label} is drawn");
-        assert!(found.iter().all(|r| r.bottom() <= export.top() + 0.5), "{label} at {found:?} is in view above Export at {export:?}");
+        let (text, clip) = painted_text(&h, |text| text == label).unwrap_or_else(|| panic!("{label} is painted"));
+        assert!(clip.expand(0.5).contains_rect(text), "{label} at {text:?} is cut off at {clip:?}");
+        assert!(text.bottom() <= export.y0 as f32 + 0.5, "{label} at {text:?} is above Export at {export:?}");
     }
 }
 
