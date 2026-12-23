@@ -16127,8 +16127,10 @@ which opens `ui.relinkDialog` for one image, linked or embedded, or one placed d
 `convertToSmooth`, `group`, `makeClippingMask`, `unite`, `expand`, `editClippingPath`, `releaseClippingMask`,
 `ungroup`, `isolate`, `editPath`, `releaseCompoundPath`, `createOutlines`, `convertToPointType`, `convertToAreaType`,
 `typeOnPathOptions`, `centerOnTop`, `centerOnBottom`, `dynamicText`, `offsetPath`, `simplify`, `smooth`, `duplicate`,
-`drawPencil`, `placeImage`, `fidelity` and `smoothToolOptions` (the Smooth tool's), and `resizeArtboard`,
-`duplicateArtboards`, `rearrangeArtboards` and `exportArtboards` (the Artboard tool's); the chips are `fill`, `stroke`,
+`drawPencil`, `placeImage`, `fidelity` and `smoothToolOptions` (the Smooth tool's), `constrain` and `transformMode` (the
+Free Transform tool's), `dimensionType` and `dimensionToolOptions` (the Dimension tool's), `objectsOnPathToolOptions`,
+`detachFromPath` and `expandObjectsOnPath` (the Objects on Path tool's), and `resizeArtboard`, `duplicateArtboards`,
+`rearrangeArtboards` and `exportArtboards` (the Artboard tool's); the chips are `fill`, `stroke`,
 `recolor` (Recolor Artwork), `lock` and `shapeProperties` (a basic shape's Shape Properties, in Lock's place). The bar's
 More Options menu has Bar Actions, which lists the actions and chips the bar offers for the current selection or tool,
 each checked while it is on and named without a final colon or ellipsis, and runs the command for the one clicked. An
