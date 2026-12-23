@@ -23077,9 +23077,10 @@ their outlines as they are drawn. `object.envelope.makeWithMesh`, `object.envelo
 laid-out box, and so does type inside any other object, such as a blend, a repeat or a symbol instance. This is
 VectorCraft's own rule, and envelopes of type in saved files redraw by it.
 Everything inside bends with the envelope: images as a raster mesh warp (cut into pieces by Fidelity, each a clipped
-image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art,
-and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with it, Distort
-Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
+image under its own affine map; SVG shares the pixels between the pieces), symbol instances as their symbol's art
+(an instance in a clipping path stays an instance and adds nothing to the region, and one among the clipped art bends
+as its art), and with Distort Appearance the strokes of paths (as their filled outlines) and geometry effects; with
+it, Distort Linear Gradients bends linear gradients and Distort Pattern Fills the pattern tiles. The strokes and pattern
 fills of a clipping path bend the same way: the path clips to its bent shape, its fill paints behind the clipped art
 and its strokes paint over it. With Distort Appearance, Expand gives a stroked clipping path as a group of the clip
 group and the outlined strokes. A clipping path whose only stroke has a brush stays one path with that stroke, unless

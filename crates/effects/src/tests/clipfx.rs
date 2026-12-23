@@ -100,10 +100,10 @@ fn an_instance_in_a_masks_clipping_path_adds_nothing_to_the_region() {
         let clip = Node::group(NodeId(1), vec![Arc::new(clipping_path(2, vec![])), member]);
         let mut art = clip_group(6, clip);
         art.children_mut().unwrap().push(instance(7));
-        let mut n = clipping_path(8, vec![]);
+        let mut n = Node::path(NodeId(8), shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0)), Appearance::default_art());
         n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(art, true)));
         let mut left = 1_000;
-        crate::draw_mask_art(&doc, &mut n, &mut left);
+        assert!(crate::draw_mask_art(&doc, &mut n, &mut left, false, &|_| true), "{what}");
         let members = n.extras().mask.as_ref().unwrap().art.children().unwrap().clone();
         assert_eq!(bounds(&members[0]), Rect::new(50.0, 50.0, 150.0, 150.0), "{what}");
         assert!(matches!(members[2].kind, NodeKind::Group { .. }), "{what}: the clipped instance becomes art: {:?}", members[2]);
@@ -1358,6 +1358,31 @@ fn type_takes_part_in_a_clipping_groups_pathfinder_effect_by_the_glyphs_it_clips
         assert_extent(extent(&clip), want, &format!("on the canvas, {case}"));
         assert_extent(extent(&exported_clip(&clip).1), want, &format!("exported, {case}"));
     }
+}
+
+/// Type with a geometry effect clips to the region of its glyph outlines, as it does without the
+/// effect: the art of its color glyphs is no part of it.
+#[test]
+fn color_glyph_art_adds_nothing_to_the_region_of_type_with_a_geometry_effect() {
+    use vectorcraft_text::test_fonts::{COLOUR_CHAR, colr_family, colr_font};
+    vectorcraft_text::FontDb::global().add_font(colr_font(false).expect("the test font builds"));
+    let mut plain = painted_type(4, true, false);
+    if let NodeKind::Text(t) = &mut plain.kind {
+        for r in &mut t.runs {
+            r.text = format!("{COLOUR_CHAR}I");
+            (r.style.font_family, r.style.font_style) = (colr_family(false).into(), "Regular".into());
+        }
+    }
+    let mut moved = plain.clone();
+    moved.appearance.effects.push(fx("distort.transform", json!({"moveH": 30.0})));
+    let paths = |n: &Node| n.children().unwrap().iter().filter(|c| matches!(c.kind, NodeKind::Path { .. })).count();
+    let runs = crate::clipping_text_runs(&moved).unwrap();
+    assert_eq!((paths(&runs), runs.children().unwrap().len()), (1, 1), "the outlines of the run alone");
+    let doc = Document::new(400.0, 400.0);
+    let art = crate::clipping_type_art(&moved, &doc.inline_bounds(), |_| Ok::<_, ()>(())).unwrap().unwrap();
+    assert_eq!((paths(&art), art.children().unwrap().len()), (1, 1), "the outlines of the run alone");
+    let (region, area) = extent(&plain);
+    assert_extent(extent(&moved), (region + craft_geom::Vec2::new(30.0, 0.0), area), "with the effect");
 }
 
 /// A Pathfinder effect past its evaluation limit leaves a clipping group as it is: the group still

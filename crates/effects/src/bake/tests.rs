@@ -1813,6 +1813,32 @@ fn placing_symbols_reaches_instances_in_the_masks_of_a_clipping_path() {
     assert!(!still && b.is_some_and(|b| near_rect(b, Rect::new(110.0, 40.0, 120.0, 50.0))), "{b:?}");
 }
 
+/// An envelope baked in a clipping path keeps an instance among its contents as it is, while the
+/// linked opacity mask that bends with them holds the instance's art, as it does anywhere else.
+#[test]
+fn an_envelope_in_a_clipping_path_bends_the_instances_in_a_linked_mask() {
+    let masked = masked_square(700, instance(702, "Plain", craft_geom::Affine::IDENTITY), false);
+    let envelope = Node::new(
+        NodeId(703),
+        NodeKind::Envelope {
+            content: vec![Arc::new(masked), Arc::new(instance(701, "Plain", craft_geom::Affine::IDENTITY))],
+            kind: Box::new(vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 1 }),
+            frame: Box::new(craft_geom::Affine::IDENTITY),
+            options: Default::default(),
+            fidelity: 50.0,
+            editing: false,
+        },
+    );
+    let mut d = Document::new(400.0, 400.0);
+    add_symbol(&mut d, "Plain", Node::path(NodeId(801), shapes::rectangle(Rect::new(2.0, 2.0, 8.0, 8.0)), Appearance::default_art()));
+    let art = with_clipping_path(true, || crate::expanded_live_group(Some(&d), &envelope));
+    let [square, member] = art.children().unwrap().as_slice() else { panic!("the square and the instance: {art:?}") };
+    assert!(matches!(member.kind, NodeKind::SymbolInstance { .. }), "{member:?}");
+    let mut instances = 0;
+    square.extras().mask.as_ref().unwrap().art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+    assert_eq!(instances, 0, "the mask holds the instance's art");
+}
+
 /// An instance baked inside another instance's art counts the art it bakes to, the copies its
 /// symbol's effects make included: art that fits exactly takes the last of the budget, and art
 /// whose symbol fits but whose baked art does not leaves the instance as it is and still counts.

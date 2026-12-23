@@ -1062,10 +1062,11 @@ pub fn outline_text(n: &Node) -> Option<Node> {
     outline_text_with_frame(n, true)
 }
 
-/// Glyph artwork for clipping excludes the frame, even when the type has geometry effects.
-pub(crate) fn outline_text_with_frame(n: &Node, include_frame: bool) -> Option<Node> {
+/// [`outline_text`], or without `drawn` the glyph outlines to clip by, which exclude the frame and
+/// the art of colour glyphs, even when the type has geometry effects.
+pub(crate) fn outline_text_with_frame(n: &Node, drawn: bool) -> Option<Node> {
     let NodeKind::Text(t) = &n.kind else { return None };
-    outline_text_art(None, n, t, (include_frame, false), &InstanceRowEffects::default(), |_| Ok::<_, Infallible>(()), |_, _| Ok(None)).ok().flatten()
+    outline_text_art(None, n, t, (drawn, false), &InstanceRowEffects::default(), |_| Ok::<_, Infallible>(()), |_, _| Ok(None)).ok().flatten()
 }
 
 /// [`outline_text`] with the art of the type's inline graphics ([`placed_inline`]) where the canvas
@@ -1404,18 +1405,21 @@ fn eager_symbol_depth<'a>(
 }
 
 /// Does `art` contain a visible instance of a symbol outside `inside`, with no hidden ancestor in `art`?
+/// Instances in a clipping path draw nothing and do not count.
 fn has_visible_non_cycle_instance(art: &Node, inside: &[String]) -> bool {
     art.visible
         && (matches!(&art.kind, NodeKind::SymbolInstance { symbol, .. } if !inside.contains(symbol))
-            || art.children().into_iter().flatten().any(|c| has_visible_non_cycle_instance(c, inside)))
+            || art.children().into_iter().flatten().skip(usize::from(art.clips())).any(|c| has_visible_non_cycle_instance(c, inside)))
 }
 
 /// Remove instances of symbols in `inside` under `art`. The canvas also leaves out these cycle
 /// edges. If `remove_all` is true, remove other unresolved instances too and record visible ones
-/// as dropped artwork ([`INLINES_DROPPED`]). Preserve instances used as clipping paths, including
-/// the first child of a clipping group or layer and any child marked as a clipping path.
-/// `visible` starts with the instance's visibility and tracks visibility through enclosing members.
+/// as dropped artwork ([`INLINES_DROPPED`]). Preserve the clipping path of a clipping group or layer
+/// with everything in it, where instances add nothing to the region, and any child marked as a
+/// clipping path. `visible` starts with the instance's visibility and tracks visibility through
+/// enclosing members.
 fn remove_unresolved_instances(art: &mut Node, inside: &[String], remove_all: bool, visible: bool) {
+    let clipping_path = usize::from(art.clips());
     let mut first_clips = art.clips();
     let Some(children) = art.children_mut() else { return };
     children.retain(|c| {
@@ -1431,7 +1435,7 @@ fn remove_unresolved_instances(art: &mut Node, inside: &[String], remove_all: bo
         }
         !remove_all
     });
-    for c in children.iter_mut().filter(|c| c.children().is_some()) {
+    for c in children.iter_mut().skip(clipping_path).filter(|c| c.children().is_some()) {
         let visible = visible && c.visible;
         remove_unresolved_instances(Arc::make_mut(c), inside, remove_all, visible);
     }
@@ -1449,10 +1453,11 @@ fn visible_live_geometry_effects(n: &Node) -> bool {
 /// Check `n` itself and recurse through visible members of groups and layers. Use [`as_art_opts`]
 /// to replace live objects that have visible geometry effects of their own with their reshaped
 /// art. Give symbol instances and type as their art through `outline` and charge symbol art to
-/// `nodes`. The result keeps the live object's knockout setting, except
-/// that a blend's Knockout On becomes Off if its steps show no knockout. Before building another
-/// replacement, charge `frame` for the replacement's node count, including masks. If
-/// `source_charged` is true, count only growth over the source subtree for a replacement.
+/// `nodes`. Symbol instances in a clipping path, which add nothing to its region, stay.
+/// The result keeps the live object's knockout setting, except that a blend's Knockout On becomes
+/// Off if its steps show no knockout. Before building another replacement, charge `frame` for the
+/// replacement's node count, including masks. If `source_charged` is true, count only growth over
+/// the source subtree for a replacement.
 /// A bending Warp on a live object whose expanded art contains a masked image records incomplete
 /// inline artwork ([`INLINES_DROPPED`]).
 /// Keep live objects with visible 3D effects intact and record incomplete artwork when they also
@@ -1530,11 +1535,13 @@ fn live_effects_as_drawn(
         }
         return true;
     }
+    let clipping_path = usize::from(n.clips());
     let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &mut n.kind else { return true };
-    children.iter_mut().filter(|c| c.visible).all(|c| {
+    children.iter_mut().enumerate().filter(|(_, c)| c.visible).all(|(i, c)| {
         let mut holds = false;
         c.walk(&mut |m| holds |= has_live_geometry_effects(m));
-        !holds || live_effects_as_drawn(doc, Arc::make_mut(c), outline, nodes, frame, source_charged)
+        let region = nodes.1.get() || i < clipping_path;
+        !holds || nodes.in_region(region, || live_effects_as_drawn(doc, Arc::make_mut(c), outline, nodes, frame, source_charged))
     })
 }
 
@@ -1644,14 +1651,14 @@ pub fn outline_text_with_inlines<E>(
 }
 
 /// The outlines of type `n`, laid out as `t`, with its inline graphics from `place_inline` when
-/// their symbols are looked up in `symbols`. `include_frame` adds its painted frame, and `print`
-/// marks the character strokes that became filled paths
-/// ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]).
+/// their symbols are looked up in `symbols`. `drawn` adds what type draws beside its glyph outlines
+/// and does not clip by, its painted frame and the art of its colour glyphs. `print` marks the
+/// character strokes that became filled paths ([`vectorcraft_doc::NodeExtras::outlined_text_stroke`]).
 fn outline_text_art<E>(
     symbols: Option<&SymbolBoxes>,
     n: &Node,
     t: &TextObject,
-    (include_frame, print): (bool, bool),
+    (drawn, print): (bool, bool),
     rows: &InstanceRowEffects,
     reserve: impl Fn(usize) -> Result<(), E>,
     mut place_inline: impl FnMut(&vectorcraft_doc::Symbol, Affine) -> Result<Option<Arc<Node>>, E>,
@@ -1662,7 +1669,7 @@ fn outline_text_art<E>(
     let layout = vectorcraft_text::layout(db, t);
     let (runs, all) = collect_glyph_outlines(t, db, &layout, &reserve)?;
     let bounds = layout.bounds;
-    let mut colours = outline_colour_glyphs(&layout, t.xf, &reserve)?;
+    let mut colours = if drawn { outline_colour_glyphs(&layout, t.xf, &reserve)? } else { Default::default() };
     let path = |bp: &kurbo::BezPath| PathData::from_bezpath(bp).transformed(t.xf);
     let mut children: Vec<Arc<Node>> = vec![];
     for (i, (bp, run)) in runs.iter().zip(&t.runs).enumerate() {
@@ -1721,7 +1728,7 @@ fn outline_text_art<E>(
         children.push(glyphs(above));
     }
     // Shared outline consumers include 3D profiles: nondrawing frames supply no geometry.
-    if include_frame && n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(|ap| ap.items.iter().any(crate::paints)) {
+    if drawn && n.extras().perspective.is_none() && t.type_path_appearance().is_some_and(|ap| ap.items.iter().any(crate::paints)) {
         reserve(1)?;
         if let Some(mut frame) = n.type_path_shape() {
             if let Some(doc) = doc {
@@ -1858,10 +1865,23 @@ pub const SYMBOL_ART_MAX_NODES: u64 = 4 * crate::group::PATHFINDER_MAX_SEGMENTS 
 
 /// The budget for expanded art, counted against [`SYMBOL_ART_MAX_NODES`]. Instances of symbols
 /// that hold several instances of others multiply at each level, which the depth limit does not stop.
+/// The flag is set while the art being expanded is part of a clipping path, where symbol instances
+/// stay ([`Self::in_region`]).
 #[derive(Debug, Default)]
-pub(crate) struct SymbolNodes(std::cell::Cell<u64>);
+pub(crate) struct SymbolNodes(std::cell::Cell<u64>, std::cell::Cell<bool>);
 
 impl SymbolNodes {
+    /// `f` run for art that is part of a clipping path (`region`) or not. The symbol instances in a
+    /// clipping path add nothing to its region, so [`resolved`] keeps them, and it gives type there as
+    /// its glyph outlines alone. The linked opacity masks that bend with that art are evaluated as
+    /// other masks are.
+    fn in_region<T>(&self, region: bool, f: impl FnOnce() -> T) -> T {
+        let around = self.1.replace(region);
+        let out = f();
+        self.1.set(around);
+        out
+    }
+
     /// Start the count again with room for at most `left` more objects, up to [`SYMBOL_ART_MAX_NODES`].
     pub(crate) fn restart_with(&self, left: u64) {
         self.0.set(SYMBOL_ART_MAX_NODES.saturating_sub(left));
@@ -1966,9 +1986,12 @@ fn resolved(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symb
         symbols: doc,
         placed_art: Some(&placed),
         ..Default::default()
-    };
+    }
+    .in_clipping_path(nodes.1.get());
     let mut art = vectorcraft_doc::live::expand_deep_hooks(n, hooks);
-    instances_as_art(doc, &mut art, outline, nodes, shown);
+    if !nodes.1.get() {
+        instances_as_art(doc, &mut art, outline, nodes, shown);
+    }
     art
 }
 
@@ -1998,7 +2021,7 @@ fn art_of(doc: Option<&Document>, n: &Node, outline: OutlineHook, nodes: &Symbol
         // An instance the limit left in `art` is nearer the top here than where it was refused.
         inside.resize(vectorcraft_doc::depth::MAX_DEPTH, symbol.clone());
     }
-    Some(resolved(doc, &art, outline, nodes, &inside))
+    Some(nodes.in_region(false, || resolved(doc, &art, outline, nodes, &inside)))
 }
 
 /// Replace every symbol instance under `n` for which [`art_of`] gives art by that art. An instance
@@ -6683,10 +6706,12 @@ mod inline_frame_tests {
     }
 
     /// A symbol instance in a clipping path in an inline graphic does not widen the region, in an
-    /// envelope and without one, while one among the clipped art becomes its symbol's art.
+    /// envelope and without one, while one among the clipped art becomes its symbol's art. So it is
+    /// with one in an envelope with a Transform effect of its own (`moved`) in the clipping path, where
+    /// one in the linked opacity mask of a square beside it becomes art.
     #[test]
     fn an_instance_in_an_inline_clipping_path_adds_nothing_to_the_region() {
-        for enveloped in [true, false] {
+        for (enveloped, moved) in [(true, false), (false, false), (true, true), (false, true)] {
             let (mut doc, n) = type_with_envelope(|doc| {
                 let square = |doc: &mut Document| {
                     let path = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
@@ -6696,7 +6721,25 @@ mod inline_frame_tests {
                     let xf = Affine::IDENTITY;
                     Arc::new(Node::new(doc.alloc_id(), NodeKind::SymbolInstance { symbol: "Wide".into(), xf }))
                 };
-                let clip = vec![square(doc), wide(doc)];
+                let mut member = wide(doc);
+                if moved {
+                    let mut masked = Arc::unwrap_or_clone(square(doc));
+                    masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Arc::unwrap_or_clone(wide(doc)), false)));
+                    let kind = vectorcraft_doc::EnvelopeKind::Warp { style: "arc".into(), bend: 5.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+                    let envelope = NodeKind::Envelope {
+                        content: vec![member, Arc::new(masked)],
+                        kind: Box::new(kind),
+                        fidelity: 50.0,
+                        editing: false,
+                        options: Default::default(),
+                        frame: Box::new(Affine::IDENTITY),
+                    };
+                    let mut envelope = Node::new(doc.alloc_id(), envelope);
+                    let params = serde_json::json!({"moveH": 5.0});
+                    envelope.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+                    member = Arc::new(envelope);
+                }
+                let clip = vec![square(doc), member];
                 let clip = Arc::new(Node::group(doc.alloc_id(), clip));
                 let members = vec![clip, square(doc), wide(doc)];
                 let mut group = Node::group(doc.alloc_id(), members);
@@ -6721,10 +6764,38 @@ mod inline_frame_tests {
                 found
             };
             let [clip, square, wide] = group.children().unwrap().as_slice() else { panic!("three members: {group:?}") };
-            assert_eq!([paths(clip), paths(square), paths(wide)], [1, 1, 1], "enveloped: {enveloped}");
+            assert!(moved || paths(clip) == 1, "enveloped: {enveloped}");
+            assert_eq!([paths(square), paths(wide)], [1, 1], "enveloped: {enveloped}, moved: {moved}");
+            clip.walk(&mut |c| {
+                if let Some(m) = c.extras().mask.as_ref() {
+                    m.art.walk(&mut |m| assert!(!matches!(m.kind, NodeKind::SymbolInstance { .. }), "the mask holds the instance's art"));
+                }
+            });
             let region = crate::clip_outline(clip).unwrap().0;
             let width = craft_geom::Shape::bounding_box(&region).width();
-            assert!(width < 0.5 * wide.geometric_bounds().unwrap().width(), "enveloped: {enveloped}, {width} pt wide");
+            assert!(width < 0.5 * wide.geometric_bounds().unwrap().width(), "enveloped: {enveloped}, moved: {moved}, {width} pt wide");
+        }
+    }
+
+    /// Instances in a group that is a clipping path stay when the unresolved instances around them
+    /// go, and leave nothing out of the drawing, unlike one among the clipped art.
+    #[test]
+    fn unresolved_instances_in_a_clipping_path_stay_and_drop_nothing() {
+        for clipped_instance in [false, true] {
+            let instance = |id: u64| Arc::new(Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Wide".into(), xf: Affine::IDENTITY }));
+            let square = |id: u64| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art()));
+            let region = Node::group(NodeId(1), vec![square(2), instance(3)]);
+            let mut group = Node::group(NodeId(4), vec![Arc::new(region), if clipped_instance { instance(5) } else { square(5) }]);
+            group.set_clips(true);
+            let mut art = Node::group(NodeId(6), vec![Arc::new(group)]);
+            assert_eq!(has_visible_non_cycle_instance(&art, &[]), clipped_instance);
+
+            INLINES_DROPPED.set(false);
+            remove_unresolved_instances(&mut art, &[], true, true);
+            let mut left = vec![];
+            art.walk(&mut |n| left.extend(matches!(n.kind, NodeKind::SymbolInstance { .. }).then_some(n.id)));
+            assert_eq!(left, [NodeId(3)], "clipped instance: {clipped_instance}");
+            assert_eq!(INLINES_DROPPED.replace(false), clipped_instance);
         }
     }
 

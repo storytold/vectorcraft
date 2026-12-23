@@ -42,6 +42,9 @@ pub struct Hooks<'a> {
     pub outline_at_depth: Option<DepthOutliner<'a>>,
     /// The art being evaluated supplies clipping geometry, where symbol instances add nothing.
     pub clipping: bool,
+    /// The art being evaluated is part of a clipping path whose container is evaluated apart from
+    /// it: symbol instances stay as they are, except in the linked opacity masks that bend with it.
+    pub keep_instances: bool,
     /// Distort Appearance: a path's strokes and geometry effects baked into filled art (`None`
     /// when it has none to bake).
     pub appearance: Outliner<'a>,
@@ -90,6 +93,12 @@ impl Hooks<'_> {
         Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { level: o.level + 1, ..o }), ..self }
     }
 
+    /// The hooks for art that is part of a clipping path evaluated apart from its container: type
+    /// gives only its glyph outlines, clip groups only their region, and symbol instances stay.
+    pub fn in_clipping_path(self, clipping: bool) -> Self {
+        self.with_clipping(|around| around || clipping)
+    }
+
     fn with_clipping(self, clipping: impl FnOnce(bool) -> bool) -> Self {
         let clipping = clipping(self.clipping);
         Self { outline_at_depth: self.outline_at_depth.map(|o| DepthOutliner { clipping, ..o }), clipping, ..self }
@@ -113,7 +122,7 @@ impl Hooks<'_> {
 
     /// The hooks for the art of a linked opacity mask, which is painted art also in a clipping path.
     fn mask_art(self) -> Self {
-        let hooks = self.child().with_clipping(|_| false);
+        let hooks = Self { keep_instances: false, ..self.child().with_clipping(|_| false) };
         if let Some((appearance, pattern)) = hooks.painted_hooks { Self { appearance, pattern, painted_hooks: None, ..hooks } } else { hooks }
     }
 
@@ -345,7 +354,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
                 return d.map_generated(&expanded_group_hooks(n, w.hooks), before);
             }
         }
-        NodeKind::Text(_) | NodeKind::SymbolInstance { .. } if !w.hooks.clipping || matches!(n.kind, NodeKind::Text(_)) => {
+        NodeKind::Text(_) | NodeKind::SymbolInstance { .. }
+            if !(w.hooks.clipping || w.hooks.keep_instances) || matches!(n.kind, NodeKind::Text(_)) =>
+        {
             if let Some(d) = deeper
                 && let Some(o) = w.hooks.outline_node(n)
             {

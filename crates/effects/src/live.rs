@@ -25,11 +25,9 @@ pub fn text_outliner() -> Outliner<'static> {
 /// through the symbol's 9-slice guides when it has them ([`Document::place_symbol_art`], `None`
 /// past its object limit). As an [`OutlineHook`](crate::OutlineHook), it gives compound shapes and
 /// Pathfinder operations the symbol instances among their members. The group around the art takes
-/// the instance's box angle, and the art's boxes turn with it, as Break Link turns them. `None` for
-/// an instance while an export bakes a clipping path, whose region instances add nothing to.
+/// the instance's box angle, and the art's boxes turn with it, as Break Link turns them.
 pub fn outline_object(doc: Option<&Document>, n: &Node) -> Option<Node> {
     match &n.kind {
-        NodeKind::SymbolInstance { .. } if crate::bake::baking_clipping_path() => None,
         NodeKind::SymbolInstance { symbol, xf } => {
             let doc = doc?;
             let sym = doc.symbols.iter().find(|s| s.name == *symbol)?;
@@ -75,7 +73,8 @@ pub(crate) fn separate_type_paint(n: &Node) -> Option<Node> {
 }
 
 /// Run `f` with the hooks live evaluation needs; symbols and patterns come from `doc` (without a
-/// document, symbol instances and pattern tiles stay as they are).
+/// document, symbol instances and pattern tiles stay as they are). While an export bakes a clipping
+/// path, whose region instances add nothing to, they stay as well.
 fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> R) -> R {
     // Envelopes map type from its glyphs here too, without an engine session.
     vectorcraft_text::register_envelope_ink();
@@ -92,6 +91,7 @@ fn with_hooks<R>(doc: Option<&Document>, origin: Vec2, f: impl FnOnce(Hooks) -> 
     f(Hooks {
         outline: Some(&outline),
         outline_clip: Some(&clipping_text_runs),
+        keep_instances: crate::bake::baking_clipping_path(),
         appearance: Some(&appearance),
         type_appearance: Some(&type_appearance),
         clip_appearance: Some(&bake_clip_appearance),
