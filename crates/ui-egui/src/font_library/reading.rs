@@ -62,7 +62,7 @@ impl Reader {
             return changed.then(LibraryFonts::default);
         }
         changed |= self.index.update(catalog);
-        changed.then(|| shown(data, &self.index))
+        changed.then(|| shown(data, &self.index, &catalog.listed_families()))
     }
 
     /// How often the library's file was read.
@@ -72,9 +72,14 @@ impl Reader {
     }
 }
 
-/// What the font menu shows of `data`, with the members `index` finds installed.
-fn shown(data: &LibraryData, index: &FaceIndex) -> LibraryFonts {
-    let families = |members: &[FaceId]| index.resolve(members).families().into_iter().map(str::to_owned).collect::<Vec<_>>();
+/// What the font menu shows of `data`, with the members `index` finds installed. A family that is not among the
+/// `listed` ones, such as one the user turned off in the system, is left out: the font list does not show it.
+fn shown(data: &LibraryData, index: &FaceIndex, listed: &[String]) -> LibraryFonts {
+    let listed: HashSet<String> = listed.iter().map(|family| family.to_ascii_lowercase()).collect();
+    let families = |members: &[FaceId]| {
+        let found = index.resolve(members);
+        found.families().into_iter().filter(|family| listed.contains(&family.to_ascii_lowercase())).map(str::to_owned).collect::<Vec<_>>()
+    };
     let mark = |kind: &str, id: MarkId, name: &str, color: u8, members: &[FaceId]| Mark {
         key: format!("library-{kind}:{id}"),
         // One line, whatever the file holds.
@@ -111,12 +116,14 @@ pub(super) struct Reading {
     asked: bool,
     /// The app's clock at the last look.
     looked_at: Option<f64>,
+    /// Whether the window was the active one in the last frame.
+    focused: bool,
 }
 
 impl Default for Reading {
     fn default() -> Self {
         let state = if USE_FONT_LIBRARY.load(Ordering::Relaxed) { State::Idle(Box::new(Reader::new(Place::User))) } else { State::Off };
-        Reading { state, asked: false, looked_at: None }
+        Reading { state, asked: false, looked_at: None, focused: false }
     }
 }
 
@@ -145,13 +152,13 @@ pub(crate) fn poll(app: &mut VectorcraftApp, ctx: &egui::Context, now: f64) {
     if !app.font_library.reading.active() {
         return;
     }
-    let activated = ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))));
-    app.font_library.advance(ctx, now, activated, FontDb::global().catalog());
+    let focused = ctx.input(|i| i.focused);
+    app.font_library.advance(ctx, now, focused, FontDb::global().catalog());
 }
 
 impl Runtime {
-    /// [`poll`] over the fonts of `catalog`.
-    pub(super) fn advance(&mut self, ctx: &egui::Context, now: f64, activated: bool, catalog: &Arc<Catalog>) {
+    /// [`poll`] over the fonts of `catalog`, in a window that is the active one when `focused`.
+    pub(super) fn advance(&mut self, ctx: &egui::Context, now: f64, focused: bool, catalog: &Arc<Catalog>) {
         if let State::Looking(done) = &self.reading.state {
             match done.try_recv() {
                 Ok(looked) => self.take(looked),
@@ -160,13 +167,15 @@ impl Runtime {
                 Err(TryRecvError::Disconnected) => self.reading.state = State::Off,
             }
         }
+        // The change of focus, not its event: a frame that draws nothing still has the last drawn frame's events.
+        let activated = focused && !self.reading.focused;
+        self.reading.focused = focused;
         if activated || self.reading.wait(now).is_none() {
             self.look(ctx, now, catalog);
         }
-        if !overlay::open_popups(ctx).is_empty()
-            && let Some(wait) = self.reading.wait(now)
-        {
-            ctx.request_repaint_after(wait);
+        if self.reading.active() && !overlay::open_popups(ctx).is_empty() {
+            // A look that takes longer than the time between two is waited for once more.
+            ctx.request_repaint_after(self.reading.wait(now).unwrap_or(Duration::from_secs_f64(CHECK_EVERY)));
         }
     }
 
@@ -206,7 +215,7 @@ impl Runtime {
     /// Reads the library in `folder`.
     #[cfg(test)]
     pub(super) fn read_folder(&mut self, folder: &std::path::Path) {
-        self.reading = Reading { state: State::Idle(Box::new(Reader::new(Place::Folder(folder.to_owned())))), asked: false, looked_at: None };
+        self.reading = Reading { state: State::Idle(Box::new(Reader::new(Place::Folder(folder.to_owned())))), ..Reading::default() };
     }
 
     /// Waits for the look under way and takes it in; how often the file was read so far.

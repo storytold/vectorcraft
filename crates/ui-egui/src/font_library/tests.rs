@@ -66,10 +66,10 @@ impl Rig {
         std::fs::write(self.folder.path().join("config.toml"), text).unwrap();
     }
 
-    /// A frame `seconds` later, in which the window becomes the active one when `activated`; a look it starts ends.
-    fn frame(&mut self, seconds: f64, activated: bool) {
+    /// A frame `seconds` later, in which the window is the active one when `focused`; a look it starts ends.
+    fn frame(&mut self, seconds: f64, focused: bool) {
         self.now += seconds;
-        self.runtime.advance(&self.ctx, self.now, activated, &self.catalog);
+        self.runtime.advance(&self.ctx, self.now, focused, &self.catalog);
         self.runtime.finish();
     }
 
@@ -111,6 +111,25 @@ fn the_filters_hold_the_installed_families_of_the_librarys_marks() {
     assert_eq!(fonts.family_sets().count(), 4, "the favorites, two collections and a tag");
 }
 
+/// The font list leaves out private families, whose names begin with a period, so a mark does not count them either.
+#[test]
+fn a_family_the_font_list_leaves_out_is_no_member() {
+    let mut rig = Rig::new();
+    let utf16 = |text: &str| text.encode_utf16().flat_map(u16::to_be_bytes).collect::<Vec<u8>>();
+    let (name, private) = (utf16("JetBrains"), utf16(".etBrains"));
+    let mut font = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/JetBrainsMono-Regular.ttf")).unwrap();
+    while let Some(at) = font.windows(name.len()).position(|bytes| bytes == name) {
+        font[at..at + name.len()].copy_from_slice(&private);
+    }
+    rig.catalog.add_bytes(font, Source::Bundled, &Limits::default()).unwrap();
+    let hidden = face(&rig.catalog, ".etBrains Mono");
+    rig.write(&library(&[hidden], &[("collections", 1, "Private", 0, &[hidden])]));
+    rig.frame(0.0, false);
+    let fonts = rig.runtime.current();
+    assert_eq!(fonts.favorites, Some(Vec::new()));
+    assert_eq!(fonts.collections[0].families, Vec::<String>::new());
+}
+
 /// Without a library, with an empty one and with one that can't be read, the menu has no filters of it.
 #[test]
 fn a_missing_empty_or_damaged_library_gives_no_filters() {
@@ -147,6 +166,10 @@ fn a_change_to_the_library_shows_without_a_restart() {
     rig.write(&library(&[], &[("collections", 1, "Renamed again", 0, &[])]));
     rig.frame(CHECK_EVERY / 4.0, true);
     assert_eq!(rig.collections(), ["Renamed again"], "the window became the active one");
+
+    rig.write(&library(&[], &[("collections", 1, "Last", 0, &[])]));
+    rig.frame(CHECK_EVERY / 4.0, true);
+    assert_eq!(rig.collections(), ["Renamed again"], "the window was the active one already");
 }
 
 /// An unchanged library of hundreds of collections is read once and stays the same one, so what follows it does not

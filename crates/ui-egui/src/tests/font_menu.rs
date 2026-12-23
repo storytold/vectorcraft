@@ -512,6 +512,35 @@ fn the_font_list_is_filtered_by_a_collection_of_the_font_library() {
     assert!(panel.app().ui.favorite_fonts.is_empty(), "the library's favorites are not the app's stars");
 }
 
+/// The font lists of Compare Fonts and of the Dimension Tool Options offer the library's filters too, also those of a
+/// library that was read after the dialog opened.
+#[test]
+fn the_font_lists_of_the_dialogs_offer_the_font_library() {
+    use super::panel_harness::Panel;
+    use craft::ui::contract::Role;
+    let dialogs = [("Font 1", "type.compareFonts", json!({})), ("Font Family", "tool.options", json!({"tool": "dimension"}))];
+    for (field, command, params) in dialogs {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", json!({"width": 600, "height": 400})).unwrap();
+        let text = json!({"x": 20, "y": 60, "text": "Compare", "font": "Source Sans 3"});
+        let id = app.run("text.create", text).unwrap()["id"].clone();
+        app.run("select.set", json!({"ids": [id]})).unwrap();
+        let mut panel = Panel::new(app, super::picks::dialogs);
+        panel.room(egui::vec2(1280.0, 1600.0));
+        panel.app().run(command, params).unwrap();
+        panel.frame();
+        panel.click_role(field, Role::COMBO_BOX);
+        assert!(!panel.shows("Font Library"), "{command}: no library");
+        let library = crate::font_library::library_of(None, &[("Headings", &["Source Serif 4"])], &[]);
+        panel.app().font_library.set_fonts(library);
+        panel.frame();
+        panel.click("Font Library");
+        panel.click("Headings");
+        let listed = ["Inter", "Source Serif 4"].map(|family| panel.shows(&format!("Favorite {family}")));
+        assert_eq!(listed, [false, true], "{command}");
+    }
+}
+
 /// A document with a story in Source Sans 3 threaded from area type `a` (`width` points wide) into a second
 /// frame, the Type tool editing `a`; the two frames' ids.
 fn threaded_story(app: &mut VectorcraftApp, width: u32) -> (u64, u64) {
