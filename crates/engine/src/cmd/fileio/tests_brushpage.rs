@@ -302,7 +302,7 @@ fn assets_measured_together_are_measured_as_they_are_alone() {
     let key = p.key.clone();
     crate::cmd::place::document::OUTPUT_LOADS.take();
     s.execute("assets.list", &json!({})).unwrap();
-    assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key.clone()], "the hidden group's file is opened, once for both assets");
+    assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key.as_str()], "the hidden group's file is opened, once for both assets");
     let around = NodeId(around.as_u64().unwrap());
     export::isolated(&s.doc().unwrap().doc, &[around], "Around").unwrap();
     assert_eq!(crate::cmd::place::document::OUTPUT_LOADS.take(), [key], "a crop counts the hidden objects in the art");
