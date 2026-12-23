@@ -3078,7 +3078,10 @@ fn a_hidden_effect_does_not_change_which_fills_a_fill_hides() {
     let (once, outer) = ((0.5, BlendMode::Multiply), (1.0, BlendMode::Normal));
     let two = |on: &[usize], visible: bool| {
         let mut n = (*sq(1, 0.0, Color::BLACK)).clone();
+        // `sq` has a stroke without paint above its fill, which would be the second item.
+        n.appearance.items.retain(AppearanceItem::is_fill);
         n.appearance.items.extend(with_green_fill(Node::group(NodeId(11), vec![])).appearance.items.clone());
+        assert!(n.appearance.items.len() == 2 && n.appearance.items.iter().all(paints), "two painted fills");
         on.iter().for_each(|&i| n.appearance.items[i].effects_mut().push(shadow(visible)));
         n
     };
