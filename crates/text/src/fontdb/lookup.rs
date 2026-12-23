@@ -2,8 +2,6 @@ use craft::font_catalog::{FaceInfo, Match, Source};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::MetadataProvider;
-#[cfg(not(target_arch = "wasm32"))]
-use super::PathBuf;
 use super::build::{StyleAsked, answers_style, instanced, rank_order, style_distance};
 #[cfg(not(target_arch = "wasm32"))]
 use super::face::file_stamp;
@@ -13,7 +11,7 @@ use super::glyph_pen::{FlipPen, svg_drawn};
 use super::names::SYSTEM_FALLBACKS;
 use super::names::{norm, norm_chars, script_families};
 #[cfg(not(target_arch = "wasm32"))]
-use super::scan::{enumerate_faces, file_face_names, font_files};
+use super::scan::{cataloged_face_names, cataloged_fonts, enumerate_faces, faces_by_file};
 use super::traits::{Alias, FontMatch, FontTraits, regular_rank};
 use super::{Arc, BezPath, CANONICAL_CACHE_MAX, Color, ColourContent, FontDb, GlyphImage, NEXT_ID, OUTLINE_CACHE_MAX, Ordering};
 
@@ -81,7 +79,8 @@ impl FontDb {
                 let ((ai, aw), (bi, bw)) = (off(a), off(b));
                 ai.cmp(&bi).then(aw.total_cmp(&bw))
             })?;
-            let read = file_face_names(nearest.path.as_deref()?);
+            nearest.path.as_ref()?;
+            let read = cataloged_face_names(self.catalog(), nearest);
             let mut traits =
                 read.iter().filter(|s| s.family.eq_ignore_ascii_case(&nearest.family)).map(|s| s.traits).min_by_key(|t| regular_rank(&t.likeness))?;
             traits.variable = faces.iter().any(|f| f.variable);
@@ -338,18 +337,17 @@ impl FontDb {
         let unread_ref = &unread;
         let catalog = self.catalog();
         let faces = catalog.styles(family);
-        let mut paths: Vec<PathBuf> = faces.iter().flat_map(|f| catalog.versions(f)).filter_map(|f| f.path).collect();
-        paths.sort();
-        paths.dedup();
+        let files = faces_by_file(faces.iter().flat_map(|f| catalog.versions(f)));
         // Each file's size and time are read before its bytes, so a file written meanwhile is seen
         // as changed by the next rescan ([`FontDb::load_system_fonts`]). A file that gives no bytes
-        // (removed or no longer readable since the stamp) still has its stamp checked, with no bytes:
-        // when it changed, none of the family's faces join and the next lookup reads the files again.
-        let files = paths.into_iter().flat_map(|p| {
+        // (removed, no longer readable since the stamp, or outside the confined folder it was found
+        // in) still has its stamp checked, with no bytes: when it changed, none of the family's faces
+        // join and the next lookup reads the files again.
+        let files = files.into_iter().flat_map(|(p, faces)| {
             let stamp = file_stamp(&p);
             #[cfg(test)]
             super::traits::file_stamped(&p);
-            let mut read = font_files(&p);
+            let mut read = cataloged_fonts(catalog, &faces, u64::MAX).fonts;
             if read.is_empty() {
                 unread_ref.set(true);
                 read.push(Vec::new());
@@ -815,15 +813,20 @@ impl FontDb {
             }
             sys.file_searches += 1;
         }
-        let mut paths: Vec<PathBuf> = self.catalog().faces().iter().filter_map(|f| f.path.clone()).collect();
-        paths.sort();
-        paths.dedup();
-        for p in paths {
-            if std::fs::metadata(&p).map(|m| m.len() > 40 << 20).unwrap_or(true) {
+        /// The longest file searched.
+        const MAX_SEARCHED: u64 = 40 << 20;
+        let catalog = self.catalog();
+        // The files of the listed faces, each with all its faces: a suitcase font is read by them.
+        let listed: std::collections::HashSet<_> = catalog.faces().iter().filter_map(|f| f.path.clone()).collect();
+        let faces = catalog.faces_with_versions().into_iter().filter(|f| f.path.as_ref().is_some_and(|p| listed.contains(p)));
+        for (p, faces) in faces_by_file(faces) {
+            if std::fs::metadata(&p).map(|m| m.len() > MAX_SEARCHED).unwrap_or(true) {
                 continue;
             }
             let stamp = file_stamp(&p);
-            for data in font_files(&p) {
+            // A suitcase font's fork is read as far as the catalog reads one.
+            let max = if crate::suitcase::is_suitcase(&p) { u64::MAX } else { MAX_SEARCHED };
+            for data in cataloged_fonts(catalog, &faces, max).fonts {
                 let hit =
                     enumerate_faces(&data).iter().any(|(i, _)| skrifa::FontRef::from_index(&data, *i).is_ok_and(|f| f.charmap().map(c).is_some()));
                 if hit && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
