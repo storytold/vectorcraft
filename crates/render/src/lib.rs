@@ -419,6 +419,9 @@ pub struct Renderer {
     /// ([`vectorcraft_doc::Node::warp_piece_image`]): a copy of the whole image, which is not crossed
     /// ([`Self::cross_linked_image`]).
     in_warp_piece: bool,
+    /// Drawing the pieces of a mesh-warped image that run past its outer edge, inside a layer their
+    /// outline clips ([`Self::draw_warp_pieces`]): each one's image is painted past its frame too.
+    in_warp_run: bool,
     /// Inline graphics being drawn inside inline graphics (a symbol whose art holds text showing
     /// it): drawing stops at [`MAX_INLINE_DEPTH`].
     inline_depth: u32,

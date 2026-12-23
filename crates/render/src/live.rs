@@ -26,6 +26,8 @@ use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
 
+use crate::blobs::{plain_image, shape_masked_image, white_shape_mask};
+use crate::effects::Sides;
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback};
 use crate::fx::DocInputs;
 use crate::lru::{self, FrameCache};
@@ -43,6 +45,56 @@ type MeshEntry = (Arc<Node>, Quads, Arc<DocInputs>);
 /// what the walk of [`resources_key`] found in it, and the frame's [`DocInputs`] the walk read
 /// the symbols and patterns of.
 type Walk = (Weak<Node>, Walked, Arc<DocInputs>);
+/// A piece of a mesh-warped image, a scale step, and the sides it stops at
+/// ([`Renderer::widened_piece`]).
+type WidenedKey = (usize, usize, Option<Sides>);
+
+/// The pieces of mesh-warped images in a knockout group ([`Renderer::warp_images`]).
+pub(crate) struct WarpImages {
+    pieces: Vec<Arc<Node>>,
+    /// The area they show together ([`crate::effects::warp_pieces_outline`]).
+    pub(crate) outline: BezPath,
+    /// The sides of its image that each piece must not be drawn past
+    /// ([`crate::effects::warp_pieces_edge_over`]).
+    pub(crate) edge_over: Vec<Sides>,
+}
+
+impl WarpImages {
+    pub(crate) fn new(pieces: Vec<Arc<Node>>) -> Self {
+        let outline = crate::effects::warp_pieces_outline(pieces.iter().map(|c| (&**c, fills_triangle(c))));
+        let edge_over = crate::effects::warp_pieces_edge_over(&pieces);
+        Self { pieces, outline, edge_over }
+    }
+
+    fn bytes(&self) -> usize {
+        lru::path_bytes(&self.outline) + self.pieces.iter().map(|c| lru::node_bytes(c)).sum::<usize>()
+    }
+}
+
+/// Is piece `c` of a mesh-warped image nothing but its image painted into its triangle, by a clip
+/// group or by a white opacity mask, at full opacity in Normal mode?
+pub(crate) fn painted_straight(c: &Node) -> bool {
+    let Some(image) = c.warp_piece_image() else { return false };
+    let NodeKind::Image(im) = &image.kind else { return false };
+    match (c.extras().mask.as_deref(), c.children().map(Vec::as_slice)) {
+        (Some(m), None) => white_shape_mask(m) && shape_masked_image(c, im, None),
+        (None, Some([_, _])) => {
+            let plain = c.visible && c.has_default_transparency() && c.appearance.items.is_empty() && c.appearance.effects.is_empty();
+            plain && plain_image(image, im, None)
+        }
+        _ => false,
+    }
+}
+
+/// Is the image of piece `c` of a mesh-warped image ([`painted_straight`]) painted into its whole
+/// triangle where that reaches past the image's frame? It is drawn alone as [`plain_image`] and
+/// [`shape_masked_image`] say: otherwise the frame cuts it.
+fn fills_triangle(c: &Node) -> bool {
+    let (Some(image), Some(triangle)) = (c.warp_piece_image(), c.knockout_outline().and_then(|o| o.path_data())) else { return false };
+    let NodeKind::Image(im) = &image.kind else { return false };
+    let triangle = triangle.to_bezpath();
+    if c.extras().mask.is_some() { shape_masked_image(c, im, Some(&triangle)) } else { plain_image(image, im, Some(&triangle)) }
+}
 
 /// Per-renderer cache of evaluated live objects: (live node, its evaluation, [`Found`], whether a
 /// trimmed stroke fell back to keeping its lobes), a
@@ -55,9 +107,12 @@ pub(crate) struct LiveCache {
     walks: FrameCache<usize, Walk>,
     /// A distorted image's art by node and scale step ([`Renderer::distorted_art`]).
     distorted: FrameCache<(usize, usize), (Arc<Node>, Arc<Node>)>,
-    /// A piece of a mesh-warped image as it is drawn, by node and scale step
-    /// ([`Renderer::widened_piece`]).
-    pub(crate) widened: FrameCache<(usize, usize), (Arc<Node>, Arc<Node>)>,
+    /// The wider piece drawn for each piece of a mesh-warped image, by node, scale step and the
+    /// sides it stops at ([`Renderer::widened_piece`]).
+    pub(crate) widened: FrameCache<WidenedKey, (Arc<Node>, Arc<Node>)>,
+    /// The mesh-warped images of knockout groups, by the first piece in each group
+    /// ([`Renderer::warp_images`]).
+    warp_images: FrameCache<usize, Arc<WarpImages>>,
     /// How many live objects [`Renderer::live_expanded`] evaluated and how many meshes
     /// [`Renderer::mesh_quads`] tessellated.
     #[cfg(test)]
@@ -75,6 +130,7 @@ impl Default for LiveCache {
             walks: FrameCache::new(lru::WALK_BUDGET, 256),
             distorted: FrameCache::new(lru::LIVE_BUDGET, 256),
             widened: FrameCache::new(lru::LIVE_BUDGET, 256),
+            warp_images: FrameCache::new(lru::LIVE_BUDGET, 8),
             #[cfg(test)]
             evaluated: 0,
             #[cfg(test)]
@@ -91,6 +147,7 @@ impl LiveCache {
         self.walks.clear();
         self.distorted.clear();
         self.widened.clear();
+        self.warp_images.clear();
     }
 
     /// End of frame `stamp` (see [`FrameCache::sweep`]).
@@ -100,6 +157,7 @@ impl LiveCache {
         self.walks.sweep(stamp);
         self.distorted.sweep(stamp);
         self.widened.sweep(stamp);
+        self.warp_images.sweep(stamp);
     }
 
     /// A cache whose evaluations take at most `budget` bytes.
@@ -588,11 +646,16 @@ impl Renderer {
         Some(art)
     }
 
-    /// Piece `c` of a mesh-warped image as it is drawn in frame `f`
-    /// ([`crate::effects::widened_warp_piece`] by at least a device pixel: the view's smallest
-    /// stretch is rounded down to a quarter of an octave), kept while the node stays the same.
-    /// `None` for an object drawn as it is.
-    pub(crate) fn widened_piece(&mut self, f: &Frame, c: &Arc<Node>) -> Option<Arc<Node>> {
+    /// Piece `c` of a mesh-warped image as it is drawn in frame `f`, kept while the node stays the
+    /// same. `None` for an object drawn as it is. The view's smallest stretch is rounded down to a
+    /// quarter of an octave.
+    ///
+    /// The piece reaches at least a device pixel past its triangle, inside the image's own frame
+    /// ([`crate::effects::widened_warp_piece`]). With `within`, for [`Self::draw_warp_pieces`], it
+    /// reaches at least a device pixel's diagonal and past the sides of the frame that `within` does
+    /// not name ([`crate::effects::spread_warp_piece`]), so a piece that touches a pixel fills it
+    /// however the view is turned.
+    pub(crate) fn widened_piece(&mut self, f: &Frame, c: &Arc<Node>, within: Option<Sides>) -> Option<Arc<Node>> {
         if f.opts.outline || !c.extras().warp_piece {
             return None;
         }
@@ -601,15 +664,35 @@ impl Renderer {
             return None;
         }
         let step = (scale.log2() * 4.0).floor().clamp(-256.0, 256.0);
-        let key = (Arc::as_ptr(c) as usize, (step + 256.0) as usize);
+        let key = (Arc::as_ptr(c) as usize, (step + 256.0) as usize, within);
         if let Some(e) = self.live.widened.get(&key, self.stamp)
             && Arc::ptr_eq(&e.0, c)
         {
             return Some(e.1.clone());
         }
-        let piece = Arc::new(crate::effects::widened_warp_piece(c, (-step / 4.0).exp2())?);
+        let pixel = (-step / 4.0).exp2();
+        let piece = match within {
+            Some(sides) => crate::effects::spread_warp_piece(c, std::f64::consts::SQRT_2 * pixel, sides)?,
+            None => crate::effects::widened_warp_piece(c, pixel)?,
+        };
+        let piece = Arc::new(piece);
         self.live.widened.insert(key, (c.clone(), piece.clone()), lru::node_bytes(&piece), self.stamp);
         Some(piece)
+    }
+
+    /// What `pieces`, the warp pieces of a knockout group in paint order, show together, kept while
+    /// they stay the same. `None` without a piece.
+    pub(crate) fn warp_images(&mut self, pieces: Vec<Arc<Node>>) -> Option<Arc<WarpImages>> {
+        let key = Arc::as_ptr(pieces.first()?) as usize;
+        if let Some(kept) = self.live.warp_images.get(&key, self.stamp)
+            && kept.pieces.len() == pieces.len()
+            && kept.pieces.iter().zip(&pieces).all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return Some(kept.clone());
+        }
+        let images = Arc::new(WarpImages::new(pieces));
+        self.live.warp_images.insert(key, images.clone(), images.bytes(), self.stamp);
+        Some(images)
     }
 
     /// The quads of mesh `a` (`m`) at subdivision `level`, kept while the node and the color
