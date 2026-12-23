@@ -147,7 +147,8 @@ fn import_adds_the_files_filters_it_does_not_have() {
     assert!(err(&mut s, "svgFilter.import", json!({"svg": "<svg"})).contains("isn't valid SVG"));
     // Read with SVG import's limits: elements nested past them are refused before parsing.
     let deep = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{}{BLUR}{}</svg>", "<g>".repeat(5000), "</g>".repeat(5000));
-    assert!(err(&mut s, "svgFilter.import", json!({"svg": deep})).contains("isn't valid SVG"));
+    let e = vectorcraft_testkit::with_stack(1 << 20, || err(&mut session(), "svgFilter.import", json!({"svg": deep})));
+    assert!(e.contains("isn't valid SVG"), "{e}");
     assert!(err(&mut s, "svgFilter.import", json!({})).contains("give `path`"));
     let svg_text = format!("<svg xmlns=\"http://www.w3.org/2000/svg\">{BLUR}</svg>");
     assert!(err(&mut s, "svgFilter.import", json!({"path": 3, "svg": svg_text})).contains("`path` must be a string"));
