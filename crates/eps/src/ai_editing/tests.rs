@@ -1298,17 +1298,13 @@ fn unsupported() -> Document {
     };
     let im = Node::new(doc.alloc_id(), NodeKind::Image(Box::new(im)));
     doc.insert(Some(layer), usize::MAX, im).unwrap();
-    // Type the text document can't hold (a gradient fill).
-    let shade = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))]);
-    let t = vectorcraft_doc::TextObject::point(
-        craft_geom::Point::new(10.0, 70.0),
+    // Type the text document can't hold (mirrored).
+    let mut t = vectorcraft_doc::TextObject::point(
+        craft_geom::Point::ZERO,
         "Type",
-        vectorcraft_doc::CharStyle {
-            size: 18.0,
-            fill: Paint::Gradient(Box::new(GradientPaint::new(shade))),
-            ..vectorcraft_doc::CharStyle::default()
-        },
+        vectorcraft_doc::CharStyle { size: 18.0, fill: solid(Color::rgb(0.0, 0.0, 1.0)), ..vectorcraft_doc::CharStyle::default() },
     );
+    t.xf = Affine::new([-1.0, 0.0, 0.0, 1.0, 60.0, 70.0]);
     let t = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
     doc.insert(Some(layer), usize::MAX, t).unwrap();
     let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), fill(solid(Color::rgb(0.0, 1.0, 0.0))));
@@ -6819,6 +6815,276 @@ fn patterned_type_in_a_symbols_art_is_outlined_in_its_definition() {
     assert_same_patterns(&back, &shown);
 }
 
+/// A letter of type with its fill's and stroke's gradient placed in the document, `None` for other
+/// paint.
+type GradedLetter = (char, [Option<GradientPaint>; 2]);
+
+/// The letters of `doc`'s type, in order, their gradients placed in the document: one without a
+/// place on the box of its type's layout, or for a stroke on the box the stroke paints.
+fn graded_letters(doc: &Document) -> Vec<GradedLetter> {
+    let mut all = vec![];
+    paths(&doc.layers, &mut all);
+    let mut out = vec![];
+    for n in &all {
+        let NodeKind::Text(t) = &n.kind else { continue };
+        let bounds = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds;
+        let placed = |p: &Paint, on: Rect| match p {
+            Paint::Gradient(g) => {
+                let mut g = GradientPaint { geom: Some(g.resolve(on)), ..(**g).clone() };
+                g.transform(t.xf);
+                Some(g)
+            }
+            _ => None,
+        };
+        for r in &t.runs {
+            let paints = [placed(&r.style.fill, bounds), placed(&r.style.stroke, r.style.stroke_layer().paint_bounds(bounds))];
+            out.extend(r.text.chars().filter(|c| c.is_alphabetic()).map(|c| (c, paints.clone())));
+        }
+    }
+    out
+}
+
+/// `got`'s type has the letters `want`'s has, each with gradients of the same kind, stops and swatch
+/// that have the same colors at the start, middle and end of `want`'s and on both sides of its start,
+/// within a hundredth of the gradient's length.
+fn assert_same_gradients(got: &Document, want: &Document) {
+    let (got_letters, want_letters) = (graded_letters(got), graded_letters(want));
+    let letters = |l: &[GradedLetter]| l.iter().map(|(c, _)| *c).collect::<String>();
+    assert_eq!(letters(&got_letters), letters(&want_letters));
+    // The kind, stops and swatch, without the place.
+    let look =
+        |doc: &Document, g: &GradientPaint| drawn(doc, &Paint::Gradient(Box::new(g.clone())), Rect::ZERO).split(" at ").next().map(String::from);
+    for ((c, gots), (_, wants)) in got_letters.iter().zip(&want_letters) {
+        for (g, w) in gots.iter().zip(wants) {
+            match (g, w) {
+                (None, None) => {}
+                (Some(g), Some(w)) => {
+                    assert_eq!(look(got, g), look(want, w), "{c}");
+                    let (at, to) = (g.geom.unwrap(), w.geom.unwrap());
+                    let along = to.end - to.start;
+                    let across = craft_geom::Vec2::new(-along.y, along.x) * to.aspect;
+                    for p in [to.start, to.start + along * 0.5, to.end, to.start + across, to.start - across] {
+                        let (a, b) = (at.param_at(g.gradient.kind, p), to.param_at(w.gradient.kind, p));
+                        assert!((a - b).abs() < 0.01, "{c} at {p:?}: {a} for {b}, {at:?} for {to:?}");
+                    }
+                }
+                _ => panic!("{c}: {g:?} for {w:?}"),
+            }
+        }
+    }
+}
+
+/// The two-stop radial gradient of [`graded_type`], white to blue.
+fn glow() -> Gradient {
+    ramp(GradientKind::Radial, &[(0.0, Color::rgb(1.0, 1.0, 1.0), 1.0, 0.5), (1.0, Color::rgb(0.1, 0.2, 0.8), 1.0, 0.5)])
+}
+
+/// Point type with a run filled with the swatch `Sunset`'s linear gradient fitted to the type, a run
+/// filled with a radial gradient placed in it, half as high as wide with its focal point off its
+/// center, and stroked with `Sunset`, and a run in black; and point type turned and scaled, area type
+/// moved and scaled, and type on a path, filled and stroked with the two gradients.
+fn graded_type() -> Document {
+    use craft_geom::Point;
+    use vectorcraft_color::gradient::GradientGeom;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject, TextRun};
+    let mut doc = Document::new(300.0, 200.0);
+    let mut swatches: Vec<Swatch> = doc.swatches.iter().filter(|s| matches!(s.paint, Paint::None)).cloned().collect();
+    swatches.push(Swatch { name: "Sunset".into(), paint: gradient_paint(sunset(), None, None), global: false, spot: false });
+    doc.swatches = swatches.into();
+    doc.swatch_groups = Default::default();
+    let fitted = || gradient_paint(sunset(), None, Some("Sunset"));
+    let mut oval = GradientGeom { start: (60.0, -10.0).into(), end: (100.0, -10.0).into(), aspect: 0.5, focal: None };
+    oval.set_focal(Some((70.0, -14.0).into()));
+    let radial = || gradient_paint(glow(), Some(oval), None);
+    let filled = CharStyle { fill: fitted(), ..style(24.0, Color::BLACK) };
+    let mut t = TextObject::point(Point::new(20.0, 80.0), "", style(24.0, Color::BLACK));
+    t.runs = vec![
+        TextRun::new("LINE ", filled.clone()),
+        TextRun::new("OVAL ", CharStyle { fill: radial(), stroke: fitted(), stroke_width: 2.0, ..filled.clone() }),
+        TextRun::new("PLAIN", style(24.0, Color::BLACK)),
+    ];
+    let mut moved = TextObject::point(Point::ZERO, "Moved", filled.clone());
+    moved.xf = Affine::translate((150.0, 150.0)) * Affine::rotate(-std::f64::consts::FRAC_PI_6) * Affine::scale(2.0);
+    let mut area = TextObject::point(Point::ZERO, "Area", CharStyle { fill: radial(), ..filled.clone() });
+    area.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 30.0)) };
+    area.xf = Affine::translate((13.0, 107.0)) * Affine::scale(2.0);
+    let mut on_path = TextObject::point(Point::ZERO, "Path", CharStyle { stroke: radial(), stroke_width: 1.0, ..filled });
+    on_path.kind = TextKind::OnPath { path: shapes::line(Point::new(0.0, 0.0), Point::new(80.0, 10.0)), start: 0.0, end: None };
+    on_path.xf = Affine::translate((160.0, 60.0));
+    for t in [t, moved, area, on_path] {
+        let n = text_node(&mut doc, t);
+        put(&mut doc, n);
+    }
+    doc
+}
+
+/// Type filled and stroked with linear and radial gradients is written as type and reads back with
+/// each gradient where the type drew it, fitted and placed ones, turned and scaled type too, with no
+/// warning: key 5 of a run's paint names an art style of one paint that holds the gradient, one style
+/// for each place.
+#[test]
+fn type_painted_with_a_gradient_reads_back_with_the_gradient_in_place() {
+    let doc = graded_type();
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+    let text = program(&doc);
+    assert_eq!(text.matches("/AI11Text :").count(), 4);
+    // The first object's two fills and its stroke, the fills of the next two, the last one's both.
+    assert_eq!(text.matches("/SimpleStyle").count(), 7, "{text}");
+    let letters = graded_letters(&doc);
+    assert_eq!(letters.iter().filter(|(_, [fill, _])| fill.is_some()).count(), "LINEOVALMovedAreaPath".len());
+    assert_eq!(letters.iter().filter(|(_, [_, stroke])| stroke.is_some()).count(), "OVALPath".len());
+    assert_same_gradients(&read_back(&doc), &doc);
+}
+
+/// On a large canvas, whose art is written at a tenth of its size, type keeps its gradients where
+/// they were.
+#[test]
+fn type_painted_with_a_gradient_on_a_large_canvas_keeps_the_gradient_in_place() {
+    let doc = on_large_canvas(graded_type());
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert_same_gradients(&read_back(&doc), &doc);
+}
+
+/// `first` and `second` as the texts of two threaded frames of area type, side by side, filled with
+/// `fills`.
+fn graded_thread(first: &str, second: &str, fills: [Paint; 2]) -> Document {
+    use craft_geom::Point;
+    use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+    let mut doc = Document::new(300.0, 200.0);
+    let [a, b] = fills;
+    let mut frame = |text: &str, fill: Paint, at: (f64, f64)| {
+        let mut t = TextObject::point(Point::ZERO, text, CharStyle { fill, ..style(12.0, Color::BLACK) });
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)) };
+        t.xf = Affine::translate(at);
+        text_node(&mut doc, t)
+    };
+    let (first, second) = (frame(first, a, (20.0, 60.0)), frame(second, b, (163.0, 67.0)));
+    doc.text_threads.push(vec![first.id, second.id]);
+    put(&mut doc, first);
+    put(&mut doc, second);
+    doc
+}
+
+/// Threaded area type filled with a gradient that fits its type keeps it fitted to each frame's own
+/// type: two places in the document, so two styles.
+#[test]
+fn threaded_type_painted_with_a_gradient_keeps_each_frames_gradient() {
+    let doc = graded_thread("First\n", "Second one", [gradient_paint(sunset(), None, None), gradient_paint(sunset(), None, None)]);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+    assert_eq!(program(&doc).matches("/SimpleStyle").count(), 2);
+    assert_same_gradients(&read_back(&doc), &doc);
+}
+
+/// Area type that draws nothing, filled with a gradient that fits its type, stays type: a frame of a
+/// thread that holds only a paragraph break, and a frame too short for its first line.
+#[test]
+fn gradient_type_that_draws_nothing_stays_type() {
+    let fitted = || gradient_paint(sunset(), None, None);
+    let blank = graded_thread("First\n", "\n", [fitted(), fitted()]);
+    let mut short = Document::new(300.0, 200.0);
+    let mut t = vectorcraft_doc::TextObject::point(
+        craft_geom::Point::ZERO,
+        "Hidden",
+        vectorcraft_doc::CharStyle { fill: fitted(), ..style(24.0, Color::BLACK) },
+    );
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 25.0)) };
+    t.xf = Affine::IDENTITY;
+    let n = text_node(&mut short, t);
+    put(&mut short, n);
+    for (doc, objects) in [(blank, 2), (short, 1)] {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+        assert_eq!(program(&doc).matches("/AI11Text :").count(), objects);
+    }
+}
+
+/// Threaded type with a gradient that can't be written as a gradient in one frame (a freeform one, or
+/// one without extent) is written as the outlines of all its frames.
+#[test]
+fn threaded_type_with_a_gradient_the_data_cant_hold_in_one_frame_is_all_outlines() {
+    let point = vectorcraft_color::gradient::GradientGeom { start: (5.0, 5.0).into(), end: (5.0, 5.0).into(), aspect: 1.0, focal: None };
+    let free = Gradient { kind: GradientKind::Freeform, ..sunset() };
+    for held_not in [gradient_paint(free, None, None), gradient_paint(sunset(), Some(point), None)] {
+        let doc = graded_thread("First\n", "Second", [gradient_paint(sunset(), None, None), held_not]);
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == writer::TYPE), "{:?}", out.warnings);
+        let text = program(&doc);
+        assert!(!text.contains("/AI11Text :"), "{text}");
+        assert!(!text.contains("/SimpleStyle"), "{text}");
+    }
+}
+
+/// Type painted with a freeform gradient, and type painted with a gradient in an envelope's contents
+/// or in a symbol's definition, is written as its outlines and leaves no style for its gradient
+/// behind.
+#[test]
+fn gradient_type_the_data_cant_hold_is_written_as_its_outlines() {
+    let label = |doc: &mut Document, g: Gradient| {
+        let filled = vectorcraft_doc::CharStyle { fill: gradient_paint(g, None, None), ..style(24.0, Color::BLACK) };
+        text_node(doc, vectorcraft_doc::TextObject::point(craft_geom::Point::new(20.0, 80.0), "Shade", filled))
+    };
+    let mut free = Document::new(300.0, 200.0);
+    let n = label(&mut free, Gradient { kind: GradientKind::Freeform, ..sunset() });
+    put(&mut free, n);
+
+    let mut in_envelope = Document::new(300.0, 200.0);
+    let (_, kind) = live_envelope_kinds().remove(0);
+    let mut envelope = envelope_node(&mut in_envelope, kind, 50.0, false, vectorcraft_doc::live::EnvelopeOptions::NEW);
+    let t = label(&mut in_envelope, sunset());
+    let NodeKind::Envelope { content, .. } = &mut envelope.kind else { unreachable_envelope() };
+    content.push(Arc::new(t));
+    put(&mut in_envelope, envelope);
+
+    let mut in_symbol = Document::new(300.0, 200.0);
+    let art = label(&mut in_symbol, sunset());
+    in_symbol.symbols.push(Symbol { dynamic: false, name: "Tag".into(), art: Arc::new(art) });
+    let one = instance(&mut in_symbol, "Tag", Affine::translate((23.0, 27.0)));
+    put(&mut in_symbol, one);
+
+    for (what, doc, warning) in
+        [("a freeform gradient", free, writer::TYPE), ("an envelope", in_envelope, writer::ENVELOPES), ("a symbol", in_symbol, writer::TYPE)]
+    {
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(out.warnings.iter().any(|w| w == warning), "{what}: {:?}", out.warnings);
+        let text = program(&doc);
+        assert!(!text.contains("/AI11Text :"), "{what}: {text}");
+        assert!(!text.contains("/SimpleStyle"), "{what}: {text}");
+    }
+}
+
+/// Type filled with a gradient that reflects stays type: its stops are repeated over the glyphs, with
+/// the warning a path's gradient has, and the type opens with the colors it had across its box.
+#[test]
+fn type_painted_with_a_reflected_gradient_stays_type_with_its_stops_repeated() {
+    use craft_geom::Point;
+    let geom = vectorcraft_color::gradient::GradientGeom { start: (10.0, 0.0).into(), end: (25.0, 0.0).into(), aspect: 1.0, focal: None };
+    let two = ramp(GradientKind::Linear, &[(0.0, Color::rgb(1.0, 1.0, 0.0), 1.0, 0.5), (1.0, Color::rgb(0.0, 0.0, 1.0), 1.0, 0.5)]);
+    let g = Gradient { spread: vectorcraft_color::GradientSpread::Reflect, ..two };
+    let mut doc = Document::new(300.0, 200.0);
+    let filled = vectorcraft_doc::CharStyle { fill: gradient_paint(g, Some(geom), None), ..style(24.0, Color::BLACK) };
+    let t = vectorcraft_doc::TextObject::point(Point::new(20.0, 80.0), "Mirrors", filled);
+    let bounds = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds;
+    let n = text_node(&mut doc, t);
+    put(&mut doc, n);
+    let warnings = export_ai_editing(&doc, &opts()).unwrap().warnings;
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("gradients that repeat or reflect")), "{warnings:?}");
+    let points: Vec<Point> = (0..=20).map(|i| Point::new(20.0 + bounds.x0 + bounds.width() * f64::from(i) / 20.0, 75.0)).collect();
+    let colors = |doc: &Document| {
+        let letters = graded_letters(doc);
+        assert_eq!(letters.len(), "Mirrors".len());
+        letters[0].1[0].as_ref().and_then(|g| g.colors_at(Rect::ZERO, &points)).unwrap()
+    };
+    let (got, want) = (colors(&read_back(&doc)), colors(&doc));
+    assert_eq!(got.len(), want.len());
+    for ((g, _), (w, _)) in got.iter().zip(&want) {
+        let (Color::Rgb { r, g, b }, Color::Rgb { r: r0, g: g0, b: b0 }) = (*g, *w) else { panic!("{g:?} for {w:?}") };
+        assert!([r - r0, g - g0, b - b0].iter().all(|d| d.abs() < 0.02), "{:?} for {w:?}", (r, g, b));
+    }
+}
+
 /// The text document holds no type path paint: area type whose type path has a fill is written
 /// as type with the warning that some of its attributes are left out; without one, nothing is
 /// reported.
@@ -7431,13 +7697,10 @@ fn a_thread_with_a_frame_in_cut_art_and_type_past_the_readers_sizes_are_outlines
 fn type_the_data_cant_hold_is_written_as_its_outlines() {
     let mut doc = Document::new(200.0, 100.0);
     let layer = doc.layers[0].id;
-    let g = Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))]);
-    let fill = Paint::Gradient(Box::new(GradientPaint::new(g)));
-    let t = vectorcraft_doc::TextObject::point(
-        craft_geom::Point::new(10.0, 70.0),
-        "Shaded",
-        vectorcraft_doc::CharStyle { size: 18.0, fill, ..vectorcraft_doc::CharStyle::default() },
-    );
+    // Area type that is turned.
+    let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Turned", style(18.0, Color::BLACK));
+    t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 30.0)) };
+    t.xf = Affine::translate((10.0, 40.0)) * Affine::rotate(0.2);
     let mirrored = vectorcraft_doc::TextObject {
         xf: Affine::new([-1.0, 0.0, 0.0, 1.0, 150.0, 70.0]),
         ..vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Mirror", style(18.0, Color::BLACK))

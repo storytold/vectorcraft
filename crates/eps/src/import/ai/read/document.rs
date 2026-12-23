@@ -1689,9 +1689,21 @@ impl<'a> Reader<'a> {
             doc.limit_depth_noting(&mut warnings);
         }
         warnings.extend(self.names.notes());
+        // The gradients of the styles that are one paint, which the text document's characters name
+        // for their fills and strokes: those the file defines that place in the document, their
+        // stops linked as the objects' gradients are.
+        let type_gradients = self.styles.iter().filter_map(|(style, st)| {
+            let mut paint = st.simple_gradient.as_ref()?.paint(&self.gradients, &self.global_names, to_doc)?;
+            paint.map_links(&mut |_, link, _| {
+                let Some(new) = link.as_ref().and_then(|l| renamed.get(l)) else { return false };
+                *link = Some(new.clone());
+                true
+            });
+            Some((style.clone(), paint))
+        });
         // The patterns of the styles that are one paint, which the text document's characters
         // name for their fills and strokes: those that place in the document. With them, those
-        // styles' swatch colors.
+        // styles' swatch colors and gradients.
         let text_paints = self
             .styles
             .iter()
@@ -1701,6 +1713,7 @@ impl<'a> Reader<'a> {
                 Some((style.clone(), paint))
             })
             .chain(type_colors)
+            .chain(type_gradients)
             .collect();
         name_legacy_slots(&mut self.xml_ids, &self.legacy_slot_ids);
         Ok(Structure {

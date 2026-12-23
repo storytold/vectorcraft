@@ -405,7 +405,7 @@ impl ShownNames {
 }
 
 /// A gradient instance on an object, between `Bb` and `BB`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Instance {
     pub stroke: bool,
     pub name: Option<String>,

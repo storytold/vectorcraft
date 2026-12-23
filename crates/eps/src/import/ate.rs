@@ -28,7 +28,7 @@ use std::sync::Arc;
 use craft_geom::path::measured_arclen;
 use craft_geom::{Affine, PathData, Point, Rect};
 use kurbo::{BezPath, CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurveDeriv, PathEl, PathSeg, QuadBez};
-use vectorcraft_color::{Color, Paint};
+use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
     Burasagari, CharPosition, CharStyle, DocSetup, HyphenationOptions, JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin,
@@ -632,7 +632,7 @@ const MAX_STORY_TABS: usize = 1 << 20;
 pub(crate) const TABS_LEFT_OUT: &str = "tab stops past VectorCraft's limits were left out";
 
 /// The text of one story, in the units of the text document.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Story {
     /// The characters, with `\r` ending paragraphs and `\x03` ending lines.
     text: String,
@@ -691,8 +691,8 @@ struct Style {
     fill: Option<Color>,
     stroke: Option<Color>,
     /// The paint of the fill or the stroke in place of its colour: the one the art style named by
-    /// key 5 of its paint gives ([`Texts::with_paints`]), a pattern placed in the document or a
-    /// colour linked to its swatch. `None` for any other paint, which keeps its colour.
+    /// key 5 of its paint gives ([`Texts::with_paints`]), a pattern or gradient placed in the
+    /// document or a colour linked to its swatch. `None` for any other paint, which keeps its colour.
     fill_paint: Option<Paint>,
     stroke_paint: Option<Paint>,
     stroke_width: f64,
@@ -939,10 +939,10 @@ impl Texts {
     }
 
     /// The text document with its characters painted by `paints`: the paints of the editing data's
-    /// art styles that are one paint, a pattern placed in the document or a colour linked to its
-    /// swatch, by the style's name. A run's fill or stroke (key 53 or 54) is a paint whose key 0
-    /// is a colour (grey, RGB or CMYK) and whose key 5 names the art style that paints it. In
-    /// users' files (used locally, never committed), such a style is one paint, always its fill's,
+    /// art styles that are one paint, a pattern or gradient placed in the document or a colour
+    /// linked to its swatch, by the style's name. A run's fill or stroke (key 53 or 54) is a paint
+    /// whose key 0 is a colour (grey, RGB or CMYK) and whose key 5 names the art style that paints
+    /// it. In users' files (used locally, never committed), such a style is one paint, always its fill's,
     /// for a run's stroke too:
     /// - a process colour, which key 0 already has;
     /// - a spot ink or a global process colour at a tint (`c m y k (name) tint x`, `Xx`, `Xk`),
@@ -951,6 +951,9 @@ impl Texts {
     /// - a pattern, whose key 0 is black (`/0 0 /1 [ 1 0 ]`). Its matrix is in art space, as a
     ///   path's pattern fill has it: the files' own pages tile the type with the matrix a path's
     ///   fill would get there.
+    ///
+    /// A gradient whose instance in the style has a matrix of its own (`Xm`, `Bm`) is placed by it
+    /// in art space the same way, as a path's gradient fill is.
     pub(super) fn with_paints(self, paints: HashMap<String, Paint>) -> Texts {
         Texts { paints, ..self }
     }
@@ -2237,6 +2240,25 @@ impl Story {
         self.is_blank().then(|| self.made_node(id, frame, template, to_doc, true)).flatten()
     }
 
+    /// The story with its gradients' characters in the colours key 0 of their paints keeps, when it has
+    /// gradients. They are placed in the document ([`Texts::with_paints`]), which type in a symbol's
+    /// space isn't drawn in.
+    pub(super) fn without_gradients(&self) -> Option<Story> {
+        let graded = |p: &Option<Paint>| matches!(p, Some(Paint::Gradient(_)));
+        if !self.runs.iter().any(|(_, s)| graded(&s.fill_paint) || graded(&s.stroke_paint)) {
+            return None;
+        }
+        let mut story = self.clone();
+        for (_, s) in &mut story.runs {
+            for p in [&mut s.fill_paint, &mut s.stroke_paint] {
+                if graded(p) {
+                    *p = None;
+                }
+            }
+        }
+        Some(story)
+    }
+
     /// Is the story's text nothing but spaces and line ends (`\r`, and `\x03`, a line break)?
     pub(super) fn is_blank(&self) -> bool {
         self.text.chars().all(|c| c.is_whitespace() || c == '\x03')
@@ -2305,9 +2327,9 @@ impl Story {
         // The text document measures in the art's units too: the document's scale carries its
         // sizes and spacings onto the page (a Large Canvas copy is written at 1:10; #2031).
         let scale = scale * art_scale(to_doc);
-        // Patterns stay where the document has them, wherever the type's text space is (`xf`'s
-        // determinant is 1, or -1 when it mirrors, so it can be inverted; a pattern that still doesn't map to finite
-        // numbers keeps its colour, see `char_style`).
+        // Patterns and gradients stay where the document has them, wherever the type's text space is
+        // (`xf`'s determinant is 1, or -1 when it mirrors, so it can be inverted; one that still
+        // doesn't map to finite numbers keeps its colour, see `char_style`).
         let to_text = xf.inverse();
         let chars: Vec<char> = text.chars().collect();
         let mut runs = vec![];
@@ -2616,18 +2638,26 @@ fn para_style(p: &Para, scale: f64) -> ParaStyle {
 
 /// The character style of character attributes `s`: its font from the fonts the app has (the
 /// installed copy its font record names, [`DocFont::font`]), its lengths (size, leading, baseline
-/// shift, stroke width) scaled by `scale`, its patterns placed in the type's text space by
-/// `to_text` (the document → its text space), where they stay as the document has them, and its
-/// swatch colours linked to their swatches.
+/// shift, stroke width) scaled by `scale`, its patterns and gradients placed in the type's text
+/// space by `to_text` (the document → its text space), where they stay as the document has them,
+/// and its swatch colours linked to their swatches.
 fn char_style(s: &Style, scale: f64, to_text: Affine) -> CharStyle {
     let (family, style, version, postscript) =
         s.font.clone().unwrap_or_else(|| (CharStyle::default().font_family, "Regular".to_string(), None, None));
     // A fill or stroke that is on takes its style's paint in place of its colour.
+    let in_text = |g: &GradientPaint| {
+        let mut g = g.clone();
+        g.transform(to_text);
+        let placed =
+            g.geom.is_some_and(|p| p.start.is_finite() && p.end.is_finite() && p.aspect.is_finite() && p.focal.is_none_or(|f| f.is_finite()));
+        placed.then(|| Paint::Gradient(Box::new(g)))
+    };
     let paint = |color: Option<Color>, styled: &Option<Paint>| match (color, styled) {
-        // A pattern that can't be placed (the type's text space out of range) keeps the colour.
+        // A pattern or gradient that can't be placed (the type's text space out of range) keeps the colour.
         (Some(_), Some(Paint::Pattern { pattern, xf })) if (to_text * *xf).is_finite() => {
             Paint::Pattern { pattern: pattern.clone(), xf: to_text * *xf }
         }
+        (Some(color), Some(Paint::Gradient(g))) => in_text(g).unwrap_or_else(|| Paint::solid(color)),
         (Some(_), Some(linked @ Paint::Solid { swatch: Some(_), .. })) => linked.clone(),
         (color, _) => color.map_or(Paint::None, Paint::solid),
     };
@@ -3553,6 +3583,46 @@ mod tests {
                 assert!((corner - at).hypot() < 1e-9, "{frame:?}: {corner:?}");
             }
         }
+    }
+
+    /// A run's gradient, named by key 5 of its paint, stays where the document has it whatever the
+    /// type's own text space, as [`a_runs_pattern_stays_where_the_document_has_it`] checks for a
+    /// pattern; a text space it can't be placed in keeps the colour of key 0.
+    #[test]
+    fn a_runs_gradient_stays_where_the_document_has_it() {
+        use vectorcraft_color::{Gradient, GradientGeom, GradientKind, GradientStop};
+        let (from, to) = (Point::new(10.0, 20.0), Point::new(40.0, 60.0));
+        let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
+        let geom = GradientGeom { start: from, end: to, aspect: 1.0, focal: None };
+        let graded = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient::new(GradientKind::Linear, stops)) }));
+        let texts = patterned_texts().with_paints(HashMap::from([("Anon 1".to_string(), graded)]));
+        let run = read(b"/6 << /53 << /99 /CAITextPaint /0 << /0 0 /1 [ 1.0 0.0 ] >> /5 (Anon 1) >> >>").unwrap();
+        let to_doc = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 100.0]);
+        for frame in [
+            FrameKind::Point([0.0, 1.0, -1.0, 0.0, 30.0, 40.0]),
+            FrameKind::Point([2.0, 0.0, 0.0, 2.0, -7.0, 3.0]),
+            FrameKind::Area(area_segments(), AreaFrame::default(), NO_MATRIX),
+        ] {
+            let mut st = story("type", &[0.0], &Para::default());
+            st.frames = vec![frame.clone()];
+            st.runs[0].1 = texts.style(Some(&run));
+            let node = st.node(NodeId(1), 0, (0.0, 0.0), to_doc).unwrap();
+            let NodeKind::Text(t) = node.kind else { panic!("not type") };
+            let Paint::Gradient(g) = &t.runs[0].style.fill else { panic!("{:?}", t.runs[0].style.fill) };
+            let placed = g.geom.unwrap();
+            for (at, want) in [(placed.start, from), (placed.end, to)] {
+                assert!((t.xf * at - want).hypot() < 1e-9, "{frame:?}: {at:?}");
+            }
+        }
+        // Type in a symbol's space takes the colour of key 0, and its other paints as they are.
+        let mut st = story("type", &[0.0], &Para::default());
+        st.runs[0].1 = Style { stroke: Some(Color::BLACK), stroke_paint: Some(dots_at((1.0, 2.0))), ..texts.style(Some(&run)) };
+        let own = st.without_gradients().unwrap();
+        assert_eq!((&own.runs[0].1.fill, &own.runs[0].1.fill_paint), (&Some(Color::gray(1.0)), &None));
+        assert_eq!(own.runs[0].1.stroke_paint, Some(dots_at((1.0, 2.0))));
+        assert!(own.without_gradients().is_none());
+        let unplaceable = Affine::new([f64::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(char_style(&texts.style(Some(&run)), 1.0, unplaceable).fill, Paint::solid(Color::gray(1.0)));
     }
 
     /// Key 8 of a story's text is its manual kerning: runs of characters (key 1), each with its

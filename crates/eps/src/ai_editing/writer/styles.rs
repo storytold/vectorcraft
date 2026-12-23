@@ -15,9 +15,13 @@ use std::sync::Arc;
 use craft_geom::bez::subpaths;
 use craft_geom::{BezPath, FillRule, Rect, Shape};
 use serde_json::Value;
-use vectorcraft_color::{BlendMode, Paint};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer};
+use vectorcraft_color::{BlendMode, Gradient, GradientKind, GradientPaint, Paint};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, Document, Effect, FillLayer, GraphicStyle, Knockout, Node, NodeId, NodeKind, StrokeLayer, TextKind, TextObject,
+    TextRun,
+};
 
+use super::paints::written_radial;
 use super::{Writer, Xy, blend_code, compound_path, hide};
 use crate::ai_ops;
 use crate::ps;
@@ -194,8 +198,8 @@ pub(in crate::ai_editing) struct Styles {
     next_anon: u64,
     /// How many objects were written with the graphic style they are linked to.
     pub(super) links_written: usize,
-    /// The styles that only hold type's paints, its colors' swatch links and its patterns
-    /// ([`Writer::type_paint_style`]): written only when the text document names them.
+    /// The styles that only hold type's paints, its colors' swatch links, its patterns and its
+    /// gradients ([`Writer::type_paint_style`]): written only when the text document names them.
     type_paints: HashSet<String>,
     /// The style texts checked so far, as the reader parses them.
     pub(super) parsed: Parsed,
@@ -360,29 +364,70 @@ impl Writer<'_> {
         std::mem::replace(&mut self.body, saved)
     }
 
-    /// Look at the swatch links of the colors of type `texts` and at its patterns
-    /// ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its color
-    /// with its swatch at its tint or its pattern as placed in the document, which key 5 of a run's
-    /// paint names ([`Self::type_paint_style`]), or by none.
-    pub(super) fn link_type_paints(&mut self, texts: &[&vectorcraft_doc::TextObject]) {
+    /// Look at the swatch links of the colors of type `texts` and at its patterns and placed
+    /// gradients ([`super::texts::TextDoc::set_link`]): each is held by an art style of one paint, its
+    /// color with its swatch at its tint or its pattern or gradient as placed in the document, which
+    /// key 5 of a run's paint names ([`Self::type_paint_style`]), or by none.
+    pub(super) fn link_type_paints(&mut self, texts: &[&TextObject]) {
         for p in self.texts.unlooked_links(texts) {
             let style = self.type_paint_style(&p);
             self.texts.set_link(&p, style);
         }
     }
 
-    /// The name of the art style that holds the swatch link of type colored `p`, or the pattern `p`
-    /// placed in the document: a style of one paint, its fill alone on (`0 1 Xd`), whose paint is `p`
-    /// as a path's fill writes it (a spot or global process color by its name and tint, Registration,
-    /// a pattern by its name and matrix). The reader gives type whose paint names that style the
-    /// style's color at its tint, linked to its swatch ([`crate::import::parsed_type_color`]), or its
-    /// pattern ([`crate::import::parsed_type_pattern`]); `None`, and no style, when it wouldn't give
-    /// the same swatch and tint (a swatch that is neither spot nor global, for one) or the same
-    /// pattern (one that can't be defined, [`Self::pattern_writable`]).
+    /// Type `t` with each gradient its characters are painted with placed in the type's own space as
+    /// it is drawn there: one without a place is fitted to the box of the type's layout, a stroke's
+    /// to that box with its weight around it, and the stops of one that repeats or reflects are
+    /// repeated over what it paints ([`Self::placed_over`]). `None` when one can't be written as a
+    /// gradient, with the warning.
+    pub(super) fn type_with_placed_gradients<'t>(&mut self, t: &'t TextObject) -> Option<Cow<'t, TextObject>> {
+        let graded = |r: &TextRun| !r.text.is_empty() && [&r.style.fill, &r.style.stroke].into_iter().any(|p| matches!(p, Paint::Gradient(_)));
+        if !t.runs.iter().any(graded) {
+            return Some(Cow::Borrowed(t));
+        }
+        let (layout, ink) = vectorcraft_text::layout_and_ink(vectorcraft_text::FontDb::global(), t);
+        // Type that draws nothing (only a paragraph break in a thread's frame, or no room for its first
+        // line) can have a box without extent: its gradients fit its frame or path.
+        let shape = match &t.kind {
+            TextKind::Area { frame } => frame.bounds(),
+            TextKind::OnPath { path, .. } => path.bounds(),
+            TextKind::Point => None,
+        };
+        let bounds = if ink.is_none() { shape.unwrap_or(layout.bounds) } else { layout.bounds };
+        let area = ink.map_or(bounds, |i| i.union(bounds));
+        let mut placed = t.clone();
+        for r in placed.runs.iter_mut().filter(|r| graded(r)) {
+            let st = &mut r.style;
+            // How far the stroke can reach past the glyphs, its miter spikes included.
+            let reach = st.stroke_width * st.stroke_miter_limit.max(1.0);
+            let stroke_box = st.stroke_layer().paint_bounds(bounds);
+            for (p, bounds, area) in [(&mut st.fill, bounds, area), (&mut st.stroke, stroke_box, area.inflate(reach, reach))] {
+                if matches!(p, Paint::Gradient(_)) {
+                    *p = self.placed_over(p, bounds, area);
+                    if !matches!(p, Paint::Gradient(_)) {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(Cow::Owned(placed))
+    }
+
+    /// The name of the art style that holds the swatch link of type colored `p`, or the pattern or
+    /// gradient `p` placed in the document: a style of one paint, its fill alone on (`0 1 Xd`), whose
+    /// paint is `p` as a path's fill writes it (a spot or global process color by its name and tint,
+    /// Registration, a pattern by its name and matrix, a gradient as its instance,
+    /// [`Self::instance`]). The reader gives type whose paint names that style the style's color at
+    /// its tint, linked to its swatch ([`crate::import::parsed_type_color`]), its pattern
+    /// ([`crate::import::parsed_type_pattern`]) or its gradient
+    /// ([`crate::import::parsed_type_gradient`]); `None`, and no style, when it wouldn't give the same
+    /// swatch and tint (a swatch that is neither spot nor global, for one), the same pattern (one that
+    /// can't be defined, [`Self::pattern_writable`]) or a gradient.
     fn type_paint_style(&mut self, p: &Paint) -> Option<String> {
         match p {
             Paint::Solid { swatch: Some(_), .. } => {}
             Paint::Pattern { pattern, .. } if self.pattern_writable(pattern) => {}
+            Paint::Gradient(g) => return self.type_gradient_style(g),
             _ => return None,
         }
         let ops = self.color_ops(p, false);
@@ -400,6 +445,33 @@ impl Writer<'_> {
             _ => false,
         };
         let name = same.then(|| self.styles.object_style(text))?;
+        self.styles.type_paints.insert(name.clone());
+        Some(name)
+    }
+
+    /// [`Self::type_paint_style`] for gradient `g` placed in the document: its instance after the
+    /// style's `0 1 Xd`, as in a fill's basic filter ([`Self::fill_filter`]), with the matrices that
+    /// place it in art space. Its `Bg` numbers are its place in its own square.
+    fn type_gradient_style(&mut self, g: &GradientPaint) -> Option<String> {
+        let geom = g.geom?;
+        let mark = self.gradient_mark();
+        let r = geom.length();
+        let square = Rect::from_center_size(geom.start, (2.0 * r, 2.0 * r)).to_path(0.1);
+        let saved = std::mem::take(&mut self.body);
+        self.instance(g, false, false, &square);
+        let instance = std::mem::replace(&mut self.body, saved);
+        let text = format!("/SimpleStyle :\n0 O\n0 1 0 0 0 Xy\n{NO_LINE}0 XR\n0 1 Xd\n{instance}0 BB\n/Paint ;\n /Def ;\n");
+        // The gradient as the reader reads its definition: linear or radial.
+        let defined = self.define_gradient(&g.gradient, g.swatch.as_deref());
+        let kind = if written_radial(g.gradient.kind) { GradientKind::Radial } else { GradientKind::Linear };
+        let defs = HashMap::from([(defined, Gradient { kind, ..g.gradient.clone() })]);
+        let to_doc = self.grad_space.inverse();
+        let read = self.styles.parsed.get(&text).and_then(|st| crate::import::parsed_type_gradient(st, &defs, to_doc));
+        if read.is_none() {
+            self.gradient_rollback(mark);
+            return None;
+        }
+        let name = self.styles.object_style(text);
         self.styles.type_paints.insert(name.clone());
         Some(name)
     }
