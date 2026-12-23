@@ -651,6 +651,8 @@ impl<'a> Reader<'a> {
         self.pending_unread_stroke = f.pending_unread_stroke;
         self.after_object = f.after;
         self.mesh_ended = f.mesh_ended;
+        // The last group that ended is the block's own.
+        self.group_ended = false;
         let Some(Frame { kind: Kind::Obj(o), .. }) = self.frames.last_mut() else {
             return Err("mask art ends outside a mask dictionary".into());
         };
@@ -710,10 +712,9 @@ impl<'a> Reader<'a> {
         self.legacy_apart = legacy_apart;
         self.legacy_clip = legacy_clip;
         self.mesh_ended = mesh_ended;
-        // Other dictionaries (a text object's) are objects of their own, after the group.
-        if o.ty == "ArtDictionary" {
-            self.group_ended = group_ended;
-        }
+        // Another dictionary with operators or art in it (a text object's, one the reader leaves out) is
+        // an object of its own, after the group: an `Xd` that follows isn't the group's.
+        self.group_ended = group_ended && (o.ty == "ArtDictionary" || (self.group_ended && children.is_empty()));
         // An object's dictionary in an envelope's `AIDeformArtKey` block is about the art before it
         // there, as it is in a container: an envelope there is one of the outer envelope's contents.
         // So is the art of text that was never updated.

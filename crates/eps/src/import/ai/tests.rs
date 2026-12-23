@@ -11998,6 +11998,27 @@ fn an_envelopes_source_state_leaves_the_preceding_group_unchanged() {
     assert_eq!(a[0].opacity, 0.8);
 }
 
+/// The state block after a dictionary whose art is left out isn't the group's before it. A dictionary
+/// with no art doesn't end what follows the group.
+#[test]
+fn a_left_out_dictionarys_state_leaves_the_preceding_group_unchanged() {
+    let group = |own: &str, after: &str| format!("u\n{RED}{}f\n{own}U\n{after}", rect_path(10.0, 10.0, 30.0, 30.0));
+    let (whole, ended, current) = (group("", "0 0.8 0 0 0 Xy\n0 0 Xd\n6 () XW\n"), group("", ""), group("0 0.6 0 0 0 Xy\n", ""));
+    let own_art = format!("0 0.2 0 0 0 Xy\nu\n{RED}{}f\nU\n", rect_path(40.0, 20.0, 160.0, 80.0));
+    let (art_in, block) = (format!("/ArtFrob :\n{own_art};\n"), format!("/ArtFrob :\nX=\n{own_art}X+\n;\n"));
+    for (what, group, dictionary, opacity) in [
+        ("art after the group's state", &whole, art_in.as_str(), 0.8),
+        ("art after the group's end", &ended, art_in.as_str(), 1.0),
+        ("an art block after the group's end", &ended, block.as_str(), 1.0),
+        ("no art", &current, "/ArtFrob :\n1 /Int (Kept) ,\n;\n", 0.6),
+    ] {
+        let a = art(&read_ok(&layer(&format!("{group}{dictionary}0 0 Xd\n6 () XW\n"))).doc);
+        assert_eq!(a.len(), 1, "{what}: {a:#?}");
+        assert!(matches!(a[0].kind, NodeKind::Group { .. }), "{what}: {a:#?}");
+        assert_eq!(a[0].opacity, opacity, "{what}");
+    }
+}
+
 /// A layer's state block after its last object, a plug-in group, is the layer's, also with the
 /// stroke style in it or cut short after its `Xy`.
 #[test]
