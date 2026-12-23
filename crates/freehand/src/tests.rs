@@ -510,7 +510,9 @@ fn an_empty_group_is_kept_and_a_content_fill_is_only_noted_when_present() {
 
 #[test]
 fn deep_groups_a_cycle_and_a_symbol_cycle_stop() {
-    let deep = read(&synth::nested_groups(200), Limits::default()).expect("deep");
+    // A 1 MB stack, whatever stack the runner gives this test.
+    let thread = std::thread::Builder::new().stack_size(1 << 20).spawn(|| read(&synth::nested_groups(200), Limits::default()));
+    let deep = thread.expect("thread").join().expect("no panic").expect("deep");
     let deep_items = &deep.layers.first().expect("layer").items;
     assert!(group_depth(deep_items) <= Limits::default().max_depth);
     assert!(deep.warnings.iter().any(|w| w.contains("deeply nested")), "{:?}", deep.warnings);
