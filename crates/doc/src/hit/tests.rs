@@ -2964,8 +2964,14 @@ fn hit_covering_art_tests_painted_instance_shapes_past_the_walked_art() {
     Arc::make_mut(&mut d.symbols[0].art).opacity = 0.0;
     assert_eq!(cover(&d), None, "a transparent object in a nested symbol");
     Arc::make_mut(&mut d.symbols[0].art).opacity = 1.0;
-    Arc::make_mut(&mut d.symbols[1].art).visible = false;
+    let hide_square = |d: &mut Document, hide: bool| {
+        Arc::make_mut(&mut Arc::make_mut(&mut d.symbols[1].art).children_mut().unwrap()[0]).visible = !hide;
+    };
+    hide_square(&mut d, true);
     assert_eq!(cover(&d), None, "a hidden object in the art");
+    hide_square(&mut d, false);
+    Arc::make_mut(&mut d.symbols[1].art).visible = false;
+    assert_eq!(cover(&d), Some(id), "an instance draws its symbol's art whatever the root's visibility");
     Arc::make_mut(&mut d.symbols[1].art).visible = true;
 
     // A second instance of the same symbol is looked into with its own overrides.
@@ -4812,6 +4818,28 @@ fn hovers_past_plain_paths_read_each_paths_effects_once() {
     let read = reads() - before;
     assert_eq!(read, paths + 1, "each path's effects and the layer's are read once");
     assert!(hit_at(&d, 25.0, 25.0, HitOptions::default()).is_some(), "a square is still hit");
+}
+
+/// A compound shape in a clipping path needs its area measured though nothing has an effect; one
+/// that is hidden, or that a clip group clips, does not.
+#[test]
+fn a_compound_shape_in_a_clipping_path_needs_its_region_measured() {
+    let mut d = Document::new(300.0, 300.0);
+    let members = vec![Arc::new(square(&mut d, 0.0, 0.0)), Arc::new(square(&mut d, 20.0, 0.0))];
+    let mut shape = Node::group(d.alloc_id(), members);
+    assert!(!needs_region(&shape), "a plain group");
+    shape.extras_mut().compound_shape = true;
+    assert!(needs_region(&shape));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(shape.clone())]);
+    assert!(needs_region(&group), "a member of a group");
+    if let Some(ch) = group.children_mut() {
+        Arc::make_mut(&mut ch[0]).visible = false;
+    }
+    assert!(!needs_region(&group), "a hidden member");
+    let mask = Arc::new(square(&mut d, 0.0, 0.0));
+    let mut nested = Node::group(d.alloc_id(), vec![mask, Arc::new(shape)]);
+    nested.set_clips(true);
+    assert!(!needs_region(&nested), "art that a clip group clips");
 }
 
 /// Whether a compound clipping path, or a compound path, has a live effect is settled by the first

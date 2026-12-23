@@ -522,6 +522,31 @@ fn plot_on_layer(d: &mut vectorcraft_doc::Document, n: vectorcraft_doc::Node) {
     std::sync::Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(n));
 }
 
+/// An instance of a symbol whose art's root is hidden is measured as it is plotted, static or
+/// dynamic, without the art the plot leaves out, and in the art of another symbol too.
+#[test]
+fn a_plot_of_the_arts_bounds_measures_symbol_art_whose_root_is_hidden() {
+    use craft_geom::{Affine, Rect};
+    for dynamic in [false, true] {
+        for nested in [false, true] {
+            let mut d = vectorcraft_doc::Document::new(400.0, 400.0);
+            let bare = plot_rect(&mut d, Rect::new(0.0, -500.0, 10.0, -480.0), false);
+            let square = plot_rect(&mut d, Rect::new(40.0, 40.0, 60.0, 60.0), true);
+            plot_symbol(&mut d, "Dot", vec![bare, square], dynamic);
+            std::sync::Arc::make_mut(&mut d.symbols[0].art).visible = false;
+            let mut inst = plot_instance(&mut d, "Dot", Affine::translate((100.0, 0.0)));
+            if nested {
+                plot_symbol(&mut d, "Holder", vec![std::sync::Arc::new(inst)], dynamic);
+                inst = plot_instance(&mut d, "Holder", Affine::IDENTITY);
+            }
+            plot_on_layer(&mut d, inst);
+            let b = super::export_art_bounds(&d, "hpgl").expect("the instance is plotted");
+            let exact = [(b.x0, 140.0), (b.y0, 40.0), (b.x1, 160.0), (b.y1, 60.0)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
+            assert!(exact, "dynamic: {dynamic}, nested: {nested}, {b:?}");
+        }
+    }
+}
+
 /// The art of a symbol with 9-slice guides, static or dynamic, is placed whole and measured
 /// without what the plot leaves out: a frame that paints nothing sets where the guides place the
 /// painted art inside it, and is not measured itself.
@@ -762,6 +787,37 @@ fn automatic_pens_list_the_plotted_art_s_colors_in_pen_order() {
     let doc = &off.doc().unwrap().doc;
     assert_eq!(hpgl::automatic_pens(doc, &json!({})), Ok(vec![]));
     assert_eq!(hpgl::automatic_pens(doc, &json!({"useArtboards": false})), Ok(vec!["#0000ff".to_string()]));
+}
+
+/// The pens and the check leave the template sublayers of a layer out of the layer's own fill, as
+/// the plot does.
+#[test]
+fn automatic_pens_leave_template_sublayers_out_of_a_layers_fill() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node};
+
+    // A red-filled layer whose only art is a black square in a sublayer.
+    let doc = |template: bool| {
+        let mut d = Document::new(100.0, 100.0);
+        let rect = craft_geom::shapes::rectangle(craft_geom::Rect::new(20.0, 20.0, 80.0, 80.0));
+        let square = Node::path(d.alloc_id(), rect, Appearance::basic(Paint::solid(Color::rgb8(0, 0, 0)), Paint::None, 0.0));
+        let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+        if let NodeKind::Layer { children, template: is_template, .. } = &mut notes.kind {
+            *is_template = template;
+            children.push(std::sync::Arc::new(square));
+        }
+        let mut art = Node::layer(d.alloc_id(), "Art", LayerColor::Preset(0));
+        art.appearance.set_fill(Paint::solid(Color::rgb8(255, 0, 0)));
+        art.children_mut().unwrap().push(std::sync::Arc::new(notes));
+        d.layers = vec![std::sync::Arc::new(art)];
+        d
+    };
+    let red = "#ff0000".to_string();
+    assert!(hpgl::automatic_pens(&doc(false), &json!({})).unwrap().contains(&red), "an ordinary sublayer takes the fill");
+    assert_eq!(hpgl::automatic_pens(&doc(true), &json!({})), Ok(vec![]));
+    let whole = json!({"useArtboards": false});
+    assert!(hpgl::automatic_pens(&doc(false), &whole).unwrap().contains(&red));
+    assert!(hpgl::check(&doc(true), &whole).is_err(), "the plot has no art, and the export refuses it");
 }
 
 /// A placed document opened with only its preview is plotted with its file's art (the plot reads

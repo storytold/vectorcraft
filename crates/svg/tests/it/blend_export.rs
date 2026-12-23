@@ -203,6 +203,77 @@ fn a_mask_region_keeps_the_shadows_of_the_masked_art() {
     }
 }
 
+/// An opacity mask applies to an object with its effects, as on the canvas: it cuts off the drop
+/// shadow that falls outside it, and a feather softens the object's edges, not the mask's. The file
+/// reopens looking the same.
+#[test]
+fn an_opacity_mask_cuts_the_effects_of_its_object() {
+    let white = [255; 3];
+    let red = [255, 0, 0];
+    let fx = |id: &str, params: serde_json::Value| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
+    let shadow = fx("stylize.dropShadow", serde_json::json!({"x": 15, "y": 15, "blur": 2, "opacity": 100}));
+    let feather = fx("stylize.feather", serde_json::json!({"radius": 8}));
+    // The object, the right edge of its clipping mask, and the color at some points (`None`: the
+    // shadow's). Without the mask the shadow covers 25 to 45 both ways.
+    for (effect, bounds, mask_right, points) in [
+        (shadow, Rect::new(10.0, 10.0, 30.0, 30.0), 35.0, [((15, 15), Some(red)), ((31, 40), None), ((38, 40), Some(white))]),
+        (feather, Rect::new(5.0, 5.0, 55.0, 55.0), 30.0, [((28, 30), Some(red)), ((29, 30), Some(red)), ((32, 30), Some(white))]),
+    ] {
+        let mut d = Document::new(60.0, 60.0);
+        let mut square = rect(&mut d, bounds, red);
+        square.appearance.effects.push(effect.clone());
+        let art = rect(&mut d, Rect::new(0.0, 0.0, mask_right, 60.0), white);
+        square.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+        add(&mut d, square);
+        let svg = export(&d, &ExportOptions::default());
+        assert_eq!(imported_paths(&svg), 1, "{}:\n{svg}", effect.id);
+        let back = vectorcraft_svg::import(&svg).unwrap();
+        let (canvas, written, reopened) = (render_artboard(&d), resvg_render(&svg, 60, 60), render_artboard(&back));
+        for ((x, y), want) in points {
+            let c = canvas.over_white(x, y);
+            match want {
+                Some(want) => assert!(within(c, want, 3), "{} at {x},{y}: canvas {c:?}", effect.id),
+                None => assert!(c[0] < 100, "{} at {x},{y}: the shadow shows inside the mask: {c:?}", effect.id),
+            }
+            for (what, image) in [("svg", &written), ("reopened", &reopened)] {
+                let p = image.over_white(x, y);
+                assert!(within(c, p, 3), "{} at {x},{y}: canvas {c:?}, {what} {p:?}\n{svg}", effect.id);
+            }
+        }
+    }
+}
+
+/// The blend mode of an object with an opacity mask applies to the art below it, with and without
+/// effects: it is on the mask's group, which isolates the art in it.
+#[test]
+fn a_masked_object_blends_with_the_art_below() {
+    let yellow = [255, 255, 0];
+    for shadowed in [false, true] {
+        for opacity in [1.0, 0.5] {
+            let mut d = Document::new(40.0, 20.0);
+            let below = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), yellow);
+            let mut blue = rect(&mut d, Rect::new(0.0, 0.0, 40.0, 20.0), [0, 0, 255]);
+            (blue.blend, blue.opacity) = (BlendMode::Multiply, opacity);
+            if shadowed {
+                blue.appearance.effects.push(drop_shadow());
+            }
+            let art = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [255; 3]);
+            blue.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+            add(&mut d, below);
+            add(&mut d, blue);
+            let svg = export(&d, &ExportOptions::default());
+            let back = vectorcraft_svg::import(&svg).unwrap();
+            // Blue multiplied by yellow is black, over the yellow at the object's opacity.
+            let half = (255.0 * (1.0 - opacity)).round() as u8;
+            for (what, image) in [("canvas", render_artboard(&d)), ("svg", resvg_render(&svg, 40, 20)), ("reopened", render_artboard(&back))] {
+                let (inside, outside) = (image.over_white(10, 10), image.over_white(30, 10));
+                assert!(within(inside, [half, half, 0], 3), "shadowed {shadowed}, opacity {opacity}, {what}: {inside:?}\n{svg}");
+                assert!(within(outside, yellow, 3), "shadowed {shadowed}, opacity {opacity}, {what}: {outside:?}\n{svg}");
+            }
+        }
+    }
+}
+
 fn drop_shadow() -> vectorcraft_doc::Effect {
     vectorcraft_doc::Effect {
         id: "stylize.dropShadow".into(),
@@ -295,8 +366,7 @@ fn a_masked_group_spans_effects_of_differently_painted_nested_symbols() {
 /// A masked group whose content holds a raster effect (a drop shadow, blur, glow or feather, which
 /// paint past the shapes) starts with a hidden, unpainted rectangle over the mask's region, so that
 /// a reader that draws a masked group only inside the box of its shapes still draws it. Art without
-/// one gets none, brushed strokes (written as shapes) included, nor does an object whose own shadow
-/// is drawn outside the mask. Import leaves the rectangle out.
+/// one gets none, brushed strokes (written as shapes) included. Import leaves the rectangle out.
 #[test]
 fn a_masked_group_spans_its_region_when_its_art_paints_past_its_shapes() {
     // How the red square sits under the mask.
@@ -318,7 +388,7 @@ fn a_masked_group_spans_its_region_when_its_art_paints_past_its_shapes() {
     for (case, shadowed, want) in [
         (InGroup, true, true),
         (InGroup, false, false),
-        (Alone, true, false),
+        (Alone, true, true),
         (Alone, false, false),
         (InNestedGroup, true, true),
         (FillEffect, true, true),
@@ -633,4 +703,189 @@ fn knockout_masks_hold_only_the_elements_that_overlap() {
     add(&mut d, group);
     let svg = export(&d, &ExportOptions::default());
     assert!(!svg.contains("<mask"), "{svg}");
+}
+
+/// The square around the middle of [`nested_knockout`]'s art that is `half` to each side.
+fn middle(half: f64) -> Rect {
+    Rect::new(60.0 - half, 60.0 - half, 60.0 + half, 60.0 + half)
+}
+
+const LEVEL_COLORS: [[u8; 3]; 3] = [[200, 0, 0], [0, 160, 0], [0, 0, 200]];
+
+/// `levels` knockout groups inside each other. The group of level k holds an opaque square, 10·k
+/// to each side of (60, 60) in the color k of [`LEVEL_COLORS`], and over it the group of the level
+/// inside as `element` makes it (it is given that group and k). The innermost group's upper element
+/// is a square at 50% opacity.
+fn nested_knockout(levels: usize, mut element: impl FnMut(&mut Document, Node, usize) -> Node) -> Document {
+    let mut d = Document::new(120.0, 120.0);
+    let mut upper = rect(&mut d, middle(5.0), [250, 250, 0]);
+    upper.opacity = 0.5;
+    for level in 1..=levels {
+        if level > 1 {
+            upper = element(&mut d, upper, level);
+        }
+        let lower = rect(&mut d, middle(10.0 * level as f64), LEVEL_COLORS[level % 3]);
+        upper = Node::group(d.alloc_id(), vec![lower.into(), upper.into()]);
+        upper.knockout = vectorcraft_doc::Knockout::On;
+    }
+    add(&mut d, upper);
+    d
+}
+
+/// Each id in `svg` is unique, and each link and mask reference finds its element.
+fn assert_sound_ids(svg: &str) {
+    let xml = roxmltree::Document::parse_with_options(svg, roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() }).unwrap();
+    let mut ids = std::collections::HashSet::new();
+    for id in xml.descendants().filter_map(|n| n.attribute("id")) {
+        assert!(ids.insert(id), "{id} is there twice in {svg}");
+    }
+    for n in xml.descendants().filter(|n| n.is_element()) {
+        let link = n.attribute(("http://www.w3.org/1999/xlink", "href")).and_then(|h| h.strip_prefix('#'));
+        let mask = n.attribute("mask").and_then(|m| m.strip_prefix("url(#")).and_then(|m| m.strip_suffix(')'));
+        for id in link.into_iter().chain(mask) {
+            assert!(ids.contains(id), "nothing has the id {id} in {svg}");
+        }
+    }
+}
+
+/// Knockout groups nested in each other have one mask and one knockout shape per group, however
+/// deep they are and whatever each group is inside of: a knockout shape shows the art in it through
+/// the masks its element has. Each opacity mask on the way is defined once too.
+#[test]
+fn nested_knockout_groups_define_each_mask_once() {
+    #[derive(Debug, Clone, Copy)]
+    enum Case {
+        Plain,
+        Translucent,
+        KnockoutShape,
+        Masked,
+        MaskedKnockoutShape,
+        InMaskArt,
+        InClipGroup,
+        InSymbol,
+        InPinnedSymbol,
+    }
+    use Case::*;
+    for case in [Plain, Translucent, KnockoutShape, Masked, MaskedKnockoutShape, InMaskArt, InClipGroup, InSymbol, InPinnedSymbol] {
+        // Symbols nest at most eight deep.
+        for levels in [1, 2, 3, 6] {
+            let mut d = nested_knockout(levels, |d, mut group, level| match case {
+                Plain => group,
+                Translucent | KnockoutShape => {
+                    (group.opacity, group.knockout_shape) = (0.5, matches!(case, KnockoutShape));
+                    group
+                }
+                Masked | MaskedKnockoutShape => {
+                    let art = rect(d, middle(80.0), [255; 3]);
+                    group.extras_mut().mask = Some(Box::new(OpacityMask::new(art, true)));
+                    group.knockout_shape = matches!(case, MaskedKnockoutShape);
+                    group
+                }
+                InMaskArt => {
+                    let mut object = rect(d, middle(10.0 * level as f64 - 5.0), [90, 90, 90]);
+                    object.extras_mut().mask = Some(Box::new(OpacityMask::new(group, true)));
+                    object.knockout_shape = true;
+                    object
+                }
+                InClipGroup => {
+                    let mut clip = rect(d, middle(80.0), [0; 3]);
+                    if let NodeKind::Path { clipping, .. } = &mut clip.kind {
+                        *clipping = true;
+                    }
+                    Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip.into(), group.into()], clip: true })
+                }
+                InSymbol | InPinnedSymbol => {
+                    let mut children = vec![group.into()];
+                    if matches!(case, InPinnedSymbol) {
+                        // A pattern fill stays on the page, so each instance is written as its own art.
+                        let mut tiled = rect(d, middle(2.0), [0; 3]);
+                        tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Dots"));
+                        children.push(std::sync::Arc::new(tiled));
+                    }
+                    let art = Node::group(d.alloc_id(), children);
+                    let symbol = format!("Level {level}");
+                    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: symbol.clone(), art: art.into() });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::translate((1.0, 0.0)) })
+                }
+            });
+            let dot = rect(&mut d, Rect::new(0.0, 0.0, 1.0, 1.0), [0; 3]);
+            let mut dots = vectorcraft_doc::PatternDef::new("Dots", vec![dot.into()]);
+            dots.tile = Rect::new(0.0, 0.0, 2.0, 2.0);
+            d.patterns.push(dots);
+            let svg = export(&d, &ExportOptions::default());
+            assert_sound_ids(&svg);
+            let opacity_masks = if matches!(case, Masked | MaskedKnockoutShape | InMaskArt) { levels - 1 } else { 0 };
+            assert_eq!(svg.matches("<mask ").count(), levels + opacity_masks, "{case:?}, {levels} levels:\n{svg}");
+            assert_eq!(svg.matches("<g id=\"knockout-art-").count(), levels, "{case:?}, {levels} levels:\n{svg}");
+        }
+    }
+}
+
+/// The masks inside a symbol definition or a pattern tile belong to that definition: a knockout
+/// group beside an instance of the symbol, or beside an object with the pattern, keeps one mask
+/// and one knockout shape. The knockout shape around them draws the definition again without
+/// writing it, so it comes to the masks of the group first.
+#[test]
+fn masks_in_a_shared_definition_are_not_those_of_the_art_beside_it() {
+    fn knockout_group(d: &mut Document, lower: Node, upper: Rect) -> Node {
+        let mut top = rect(d, upper, [250, 250, 0]);
+        top.opacity = 0.5;
+        let mut group = Node::group(d.alloc_id(), vec![lower.into(), top.into()]);
+        group.knockout = vectorcraft_doc::Knockout::On;
+        group
+    }
+    for definition in ["<symbol ", "<pattern "] {
+        let mut d = Document::new(120.0, 120.0);
+        let lower = rect(&mut d, Rect::new(2.0, 2.0, 18.0, 18.0), [200, 0, 0]);
+        let shared = knockout_group(&mut d, lower, Rect::new(6.0, 6.0, 14.0, 14.0));
+        let first = if definition == "<symbol " {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Badge".into(), art: shared.into() });
+            Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: craft_geom::Affine::translate((30.0, 30.0)) })
+        } else {
+            // One copy of the art covers the tile.
+            let mut tiles = vectorcraft_doc::PatternDef::new("Tiles", vec![shared.into()]);
+            tiles.tile = Rect::new(0.0, 0.0, 20.0, 20.0);
+            d.patterns.push(tiles);
+            let mut tiled = rect(&mut d, middle(30.0), [0; 3]);
+            tiled.appearance.set_fill(vectorcraft_doc::pattern::pattern_paint("Tiles"));
+            tiled
+        };
+        let lower = rect(&mut d, middle(10.0), [0, 160, 0]);
+        let beside = knockout_group(&mut d, lower, middle(5.0));
+        let mut upper = Node::group(d.alloc_id(), vec![first.into(), beside.into()]);
+        upper.knockout = vectorcraft_doc::Knockout::Off;
+        let square = rect(&mut d, middle(40.0), [0, 0, 200]);
+        let mut outer = Node::group(d.alloc_id(), vec![square.into(), upper.into()]);
+        outer.knockout = vectorcraft_doc::Knockout::On;
+        add(&mut d, outer);
+        let svg = export(&d, &ExportOptions::default());
+        assert_sound_ids(&svg);
+        assert_eq!(svg.matches(definition).count(), 1, "{svg}");
+        // One each for the definition's group, the group beside it and the outer group.
+        assert_eq!(svg.matches("<mask ").count(), 3, "{definition}:\n{svg}");
+        assert_eq!(svg.matches("<g id=\"knockout-art-").count(), 3, "{definition}:\n{svg}");
+    }
+}
+
+/// The knockout shape of a nested knockout group covers what the group paints: where the outer
+/// squares pass under it, only the group itself shows, at its own opacity, as on the canvas.
+#[test]
+fn nested_knockout_groups_draw_as_on_the_canvas() {
+    for levels in [3, 4] {
+        let d = nested_knockout(levels, |_, mut group, _| {
+            group.opacity = 0.5;
+            group
+        });
+        let svg = export(&d, &ExportOptions::default());
+        let (file, canvas) = (resvg_render(&svg, 120, 120), render_artboard(&d));
+        let outer = LEVEL_COLORS[levels % 3];
+        let inner = LEVEL_COLORS[(levels - 1) % 3].map(|c| ((u16::from(c) + 255) / 2) as u8);
+        let edge = 60 + 10 * levels as u32;
+        for (x, want) in [(edge - 5, outer), (edge - 15, inner), (edge + 5, [255; 3])] {
+            for (what, image) in [("file", &file), ("canvas", &canvas)] {
+                let got = image.over_white(x, 60);
+                assert!(within(got, want, 3), "{levels} levels, {what} at {x}: {got:?}, want {want:?}\n{svg}");
+            }
+        }
+    }
 }
