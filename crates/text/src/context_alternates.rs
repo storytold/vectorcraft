@@ -12,7 +12,7 @@ use kurbo::Point;
 use unicode_segmentation::UnicodeSegmentation;
 use vectorcraft_doc::{CharStyle, TextObject};
 
-use crate::{FontDb, FontFace, GlyphAlternate, OtFeatures, edit, layout};
+use crate::{FontDb, FontFace, GlyphAlternate, MAX_STYLE_FEATURES, OtFeatures, edit, layout};
 
 /// The most characters on each side of the selected one that are shaped with it: the word it is in.
 const MAX_WORD: usize = 256;
@@ -62,6 +62,17 @@ pub fn alternate_changes(features: &[String], tag: Option<&str>) -> Vec<String> 
     changes
 }
 
+/// The entries of a style's `features` that shaping uses: of the first [`MAX_STYLE_FEATURES`], which
+/// are the ones it reads, those with a tag it knows, and only the last of each feature. A list that a
+/// change would take past that many entries is cut to these first, so that the change is read.
+pub fn shaped_features(features: &[String]) -> Vec<String> {
+    let read = features.get(..MAX_STYLE_FEATURES).unwrap_or(features);
+    let name = |t: &String| OtFeatures::tag_name(t).to_string();
+    let shaped = |t: &String| OtFeatures::known_tag(t) || name(t) == "clig";
+    let last = |i: usize, t: &String| !read.iter().skip(i + 1).any(|l| name(l) == name(t));
+    read.iter().enumerate().filter(|(i, t)| shaped(t) && last(*i, t)).map(|(_, t)| t.clone()).collect()
+}
+
 /// The most values of one feature tried against the text for a contextual lookup that takes an
 /// alternate's number.
 const MAX_CONTEXT_VALUES: u16 = 16;
@@ -109,7 +120,8 @@ pub struct ContextAlternates {
     /// The glyph it is drawn with now.
     pub current: u32,
     /// The change that draws [`Self::default`] again when an alternate feature draws another glyph:
-    /// those features off on every character that glyph stands for.
+    /// those features off on every character that glyph stands for. It turns no feature off when
+    /// taking the character's glyph choice away draws that glyph with its alternate features on.
     pub reset: Option<FeatureChange>,
     /// The alternates of [`Self::default`] in the font's order (`aalt`, `salt`, `ss01`… as
     /// [`crate::FontFace::alternates`]), without it unless `aalt` lists it, then the glyphs that
@@ -164,10 +176,14 @@ fn drawn_with(db: &FontDb, text: &TextObject, bytes: Range<usize>, tags: &[&str]
     let mut trial = text.clone();
     edit::style_range(&mut trial.runs, bytes.start, bytes.end, |st| {
         st.glyph_alternate = None;
-        st.features.retain(|t| match others {
+        let keep = |t: &String| match others {
             Others::Keep => !tags.iter().any(|tag| OtFeatures::tag_name(tag) == OtFeatures::tag_name(t)),
             Others::Off => !is_alternate_feature(t),
-        });
+        };
+        if st.features.iter().filter(|t| keep(t)).count() + changes.len() > MAX_STYLE_FEATURES {
+            st.features = shaped_features(&st.features);
+        }
+        st.features.retain(keep);
         st.features.extend(changes.iter().cloned());
     });
     Some((glyph_at(db, &trial, at)?, FeatureChange { bytes, changes }))
@@ -391,24 +407,22 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
             None => alternates.push(found),
         }
     }
-    // On all of a ligature's characters, those of the selected character's features that keep the
-    // default glyph from being drawn when turning them off is enough, else all the features there,
-    // else on the character.
+    // On all the characters the glyph drawn now stands for, those of the selected character's features
+    // that keep the default glyph from being drawn when turning them off is enough (none of them when
+    // a glyph choice alone does), else all the features there, else on the character.
     let all = now.byte..now.byte + now.len;
     let resets = |bytes: Range<usize>, offs: &[String], others: Others| {
         let tags: Vec<&str> = offs.iter().map(String::as_str).collect();
         let (glyph, change) = drawn_with(db, &probe, bytes, &tags, others, a)?;
-        (glyph.gid == default && !change.changes.is_empty()).then_some(change)
+        (glyph.gid == default).then_some(change)
     };
+    let turns_off = |change: &FeatureChange| !change.changes.is_empty();
     let reset = if now.gid == default {
         None
     } else {
-        let mut offs = vec![];
-        if all != (a..b) {
-            let features: Vec<String> = edit::slice_runs(&probe.runs, a, b).into_iter().flat_map(|r| r.style.features).collect();
-            offs = alternate_changes(&features, None);
-        }
-        let mut least = resets(all.clone(), &offs, Others::Keep);
+        let features: Vec<String> = edit::slice_runs(&probe.runs, a, b).into_iter().flat_map(|r| r.style.features).collect();
+        let mut offs = alternate_changes(&features, None);
+        let mut least = resets(all.clone(), &offs, Others::Keep).filter(turns_off);
         for off in offs.clone() {
             if least.is_none() {
                 break;
@@ -418,7 +432,8 @@ pub fn alternates_in_context(db: &FontDb, text: &TextObject, byte: usize) -> Opt
                 (least, offs) = (Some(change), fewer);
             }
         }
-        least.or_else(|| resets(all, &[], Others::Off)).or_else(|| resets(a..b, &[], Others::Off))
+        let every = |bytes| resets(bytes, &[], Others::Off).filter(turns_off);
+        least.or_else(|| every(all)).or_else(|| every(a..b))
     };
     let reset = reset.map(|change| moved(change, start));
     Some(ContextAlternates { font_id: default_font, default, current: now.gid, reset, alternates })

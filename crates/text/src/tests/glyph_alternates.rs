@@ -520,6 +520,36 @@ fn a_stylistic_sets_ligature_is_reset_on_all_its_characters() {
     }
 }
 
+/// One character drawn with an alternate is changed back by turning off the set that draws it alone:
+/// another set on it stays on.
+#[test]
+fn a_single_characters_reset_keeps_its_other_sets() {
+    let db = in_text_db();
+    let d = alternates_in_context(&db, &in_text("ydi", (1, 2), &["ss03", "ss05"]), 1).expect("the d");
+    let reset = Some(FeatureChange { bytes: 1..2, changes: vec!["-ss05".to_string()] });
+    assert_eq!((d.default, d.current, d.reset), (g('d'), g('G'), reset));
+    // Where only a glyph choice hides the default glyph, every set stays on.
+    let face = db.face(crate::test_fonts::SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    for sets in [&["ss03"][..], &["ss03", "ss04"]] {
+        let mut chosen = in_text("xd", (1, 2), sets);
+        edit::style_range(&mut chosen.runs, 1, 2, |st| st.glyph_alternate = Some(face.choice('d', g('G'))));
+        let d = alternates_in_context(&db, &chosen, 1).expect("the d");
+        let reset = Some(FeatureChange { bytes: 1..2, changes: vec![] });
+        assert_eq!((d.default, d.current, d.reset), (g('d'), g('G'), reset), "{sets:?}");
+    }
+}
+
+/// A style that lists as many features as shaping reads is offered a ligature all the same: the
+/// change is tried on the entries that shaping uses, as it is applied.
+#[test]
+fn a_full_list_of_features_is_offered_a_ligature() {
+    let db = in_text_db();
+    let full = in_text("fi", (0, 2), &["tnum"; crate::MAX_STYLE_FEATURES]);
+    assert_eq!(offered_in_text(&db, &full, 0), (g('f'), vec![(g('W'), "dlig".to_string(), 2, vec!["dlig".to_string()])]));
+    let listed = |tags: &[&str]| crate::shaped_features(&tags.iter().map(|t| t.to_string()).collect::<Vec<_>>());
+    assert_eq!(listed(&["ss01", "tnum", "zzzz", "-ss01", "clig"]), ["tnum", "-ss01", "clig"]);
+}
+
 /// The glyphs of contextual lookups are offered where the context matches: each value of a
 /// stylistic set that draws another glyph (its first can give the default one, or several a glyph
 /// that is offered already), and for contextual alternates the form without them and back.

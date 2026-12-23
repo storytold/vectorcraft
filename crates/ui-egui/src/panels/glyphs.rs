@@ -612,9 +612,9 @@ pub(crate) fn pick_alternate(app: &mut VectorcraftApp, cell: GlyphCell, glyph: G
 fn put_on_selection(app: &mut VectorcraftApp, face: &FontFace, gid: u32) {
     let fit = Fit::of(app, face);
     let drawn = fit.target.as_ref().and_then(|t| t.found.as_ref()).is_some_and(|f| f.current == gid);
+    let has_choice = fit.target.as_ref().is_some_and(|t| t.has_choice);
     match fit.pick(face, gid) {
-        // A ligature or contextual form that is drawn already is left as it is.
-        Some(Pick::Change(_)) if drawn => {}
+        Some(pick) if pick.stays(drawn, has_choice) => {}
         Some(pick) => fit.apply(app, pick),
         None => app.status(fit.why(face, gid)),
     }
@@ -711,6 +711,18 @@ impl Pick {
     fn alternate(a: &ContextAlternate) -> Self {
         Self::of(a.gid, a.apply.as_deref(), a.change.as_ref())
     }
+
+    /// Whether a character `drawn` with the picked glyph already is left as it is: a ligature or
+    /// contextual form, and the default glyph of a character without a glyph choice. Its alternate
+    /// features, which do not draw another glyph there, stay on.
+    fn stays(&self, drawn: bool, has_choice: bool) -> bool {
+        drawn
+            && match self {
+                Self::Change(_) => true,
+                Self::Default => !has_choice,
+                Self::Feature(_) | Self::Glyph(_) => false,
+            }
+    }
 }
 
 /// The cells of Show › Alternates for Selection: the alternate glyphs of the Type tool's selected
@@ -745,11 +757,12 @@ impl Listing {
         revision.finish() | (1 << 63)
     }
 
-    /// Draw the character with glyph `gid` of the listing, as one undo step. A ligature or
-    /// contextual form that is drawn already is left as it is.
+    /// Draw the character with glyph `gid` of the listing, as one undo step. A glyph that is drawn
+    /// already can stay as it is ([`Pick::stays`]).
     fn apply(&self, app: &mut VectorcraftApp, gid: u32) {
-        if let Some(variant) = self.variants.iter().find(|v| v.gid == gid && (v.change.is_none() || gid != self.drawn)) {
-            replace_glyph(app, self.id, self.bytes, &self.features, self.has_choice, variant.pick());
+        let pick = self.variants.iter().find(|v| v.gid == gid).map(Variant::pick);
+        if let Some(pick) = pick.filter(|p| !p.stays(gid == self.drawn, self.has_choice)) {
+            replace_glyph(app, self.id, self.bytes, &self.features, self.has_choice, pick);
         }
     }
 }
@@ -1300,8 +1313,8 @@ fn draw_selected_with(app: &mut VectorcraftApp, face: &FontFace, c: char, picked
 }
 
 /// How glyph `picked` of `face` goes on the character at `byte` of `text`: the OpenType feature
-/// that draws it there in its word, the default glyph, else a glyph choice. `None` for a ligature
-/// or contextual form that is drawn already.
+/// that draws it there in its word, the default glyph, else a glyph choice. `None` for a glyph
+/// that is drawn already and stays as it is ([`Pick::stays`]).
 fn pick_for(text: &vectorcraft_text::TextObject, byte: usize, face: &FontFace, picked: u32) -> Option<Pick> {
     let Some(found) = vectorcraft_text::alternates_in_context(FontDb::global(), text, byte).filter(|f| f.font_id == face.id()) else {
         return Some(Pick::Glyph(picked));
@@ -1311,7 +1324,8 @@ fn pick_for(text: &vectorcraft_text::TextObject, byte: usize, face: &FontFace, p
     } else {
         found.alternates.iter().find(|x| x.gid == picked).map_or(Pick::Glyph(picked), Pick::alternate)
     };
-    (!matches!(pick, Pick::Change(_)) || found.current != picked).then_some(pick)
+    let has_choice = style_at(text, byte).is_some_and(|st| st.glyph_alternate.is_some());
+    (!pick.stays(found.current == picked, has_choice)).then_some(pick)
 }
 
 /// The style of the character at `byte` of `text`.

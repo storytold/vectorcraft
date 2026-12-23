@@ -412,6 +412,7 @@ fn a_ligature_that_is_drawn_already_is_left_as_it_is() {
     let both = [("di".to_string(), vec!["ss03".to_string(), "ss04".to_string()])];
     assert_eq!(features(&app), both);
     assert_eq!(glyph_ids(&app, &id), [joined]);
+    show_category(&mut app, "Alternates for Selection");
     select(&mut app, 0, 1);
     assert_eq!(listed(&mut app, "Alternates for Selection"), [GlyphCell::Glyph(d), GlyphCell::Glyph(joined)]);
     let Ok(Pick::Change(change)) = verdict(&mut app, &face, joined) else { panic!("the ligature is drawn by a feature change") };
@@ -427,6 +428,39 @@ fn a_ligature_that_is_drawn_already_is_left_as_it_is() {
         }
         assert_eq!(undo_len(&app), undo, "{category}, pop-up {popup}: no undo step; status: {}", app.ui.status);
         assert_eq!(features(&app), both, "{category}, pop-up {popup}");
+    }
+}
+
+/// The default glyph that is drawn already stays as it is as well, a ligature (`cb` in `liga`, which is on by default)
+/// too: the stylistic set of the character, which draws no other glyph there, stays on.
+#[test]
+fn a_default_glyph_that_is_drawn_already_is_left_as_it_is() {
+    use vectorcraft_text::test_fonts::{SUBSTITUTIONS_IN_TEXT_FAMILY, substitutions_in_text_font};
+    FontDb::global().add_font(substitutions_in_text_font().expect("the test font builds"));
+    let face = FontDb::global().face(SUBSTITUTIONS_IN_TEXT_FAMILY, "Regular").expect("the test face");
+    let joined = face.glyph_for('V');
+    let (mut app, id) = editing("cb");
+    app.run("text.setRangeStyle", json!({"id": id, "font": SUBSTITUTIONS_IN_TEXT_FAMILY, "features": ["ss03"]})).unwrap();
+    let features = |app: &VectorcraftApp| {
+        let NodeKind::Text(text) = &app.session.active().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("text") };
+        text.runs.iter().map(|r| (r.text.clone(), r.style.features.clone())).collect::<Vec<_>>()
+    };
+    let set = [("cb".to_string(), vec!["ss03".to_string()])];
+    assert_eq!((glyph_ids(&app, &id), features(&app)), (vec![joined], set.to_vec()));
+    show_category(&mut app, "Alternates for Selection");
+    select(&mut app, 0, 1);
+    assert_eq!(listed(&mut app, "Alternates for Selection"), [GlyphCell::Glyph(joined), GlyphCell::Glyph(face.glyph_for('c'))]);
+
+    let undo = undo_len(&app);
+    for (category, popup) in [("Alternates for Selection", false), ("Entire Font", false), ("Entire Font", true)] {
+        show_category(&mut app, category);
+        if popup {
+            pick(&mut app, GlyphCell::Char('c'), GlyphCell::Glyph(joined));
+        } else {
+            activate(&mut app, GlyphCell::Glyph(joined));
+        }
+        assert_eq!(undo_len(&app), undo, "{category}, pop-up {popup}: no undo step; status: {}", app.ui.status);
+        assert_eq!(features(&app), set, "{category}, pop-up {popup}");
     }
 }
 

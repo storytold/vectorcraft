@@ -21740,10 +21740,12 @@ ligature leaves the ligature: use the `inContext` entry for both.
 
 `inContext` of `text.glyphAlternates` gives each with the `text.setRangeStyle` parameters that draw it as one undo step:
 `start` and `end` (every character of a ligature it makes) and `featureChanges`. When an alternate feature draws the
-character with another glyph, its first entry is the default glyph, with the features that draw it off on every character
-that glyph stands for, and `feature` is the first of them. Add `glyphAlternate: null` to each so that a glyph choice does
-not keep its own glyph. The glyph ids are those of the character's own font, so a character drawn in a fallback font has
-none there.
+character with another glyph, the first entry changes it back: its `gid` is the glyph the character has in its word
+without its own alternate features, which can differ from the character's `default` glyph (a medial letter). It turns
+those features off on every character that the glyph drawn now stands for, and `feature` is the first of them. When the
+character has alternate features and only its glyph choice draws the other glyph, `featureChanges` is empty and `feature`
+is `""`. Add `glyphAlternate: null` to each so that a glyph choice does not keep its own glyph. The glyph ids are those
+of the character's own font, so a character drawn in a fallback font has none there.
 
 ```json
 {"name":"run_command","arguments":{"command":"text.setRangeStyle","params":{"id":7,"start":0,"end":2,"featureChanges":["dlig"],"glyphAlternate":null}}}

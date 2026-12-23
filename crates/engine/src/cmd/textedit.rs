@@ -768,8 +768,7 @@ pub(crate) fn feature_changes_param(p: &Value, cmd: &str) -> Result<Option<Vec<S
 /// every other tag stays as it was. Standard ligatures turned on are written as `liga`, which keeps
 /// them on in tracked type. The new tags go after the others. When the list would run past the
 /// [`vectorcraft_text::MAX_STYLE_FEATURES`] entries that shaping reads, the other tags are first cut
-/// to the ones shaping uses: the entries it reads, without tags it does not know and with only the
-/// last tag of each feature.
+/// to the ones shaping uses ([`vectorcraft_text::shaped_features`]).
 pub(crate) fn change_features(features: &[String], changes: &[String]) -> Vec<String> {
     let named = |t: &String| changes.iter().any(|c| feature_name(c) == feature_name(t));
     let mut made = vectorcraft_text::OtFeatures::from_tags(changes.iter().map(String::as_str)).to_tags();
@@ -781,14 +780,8 @@ pub(crate) fn change_features(features: &[String], changes: &[String]) -> Vec<St
     }
     let mut kept: Vec<String> = features.iter().filter(|t| !named(t)).cloned().collect();
     if kept.len() + made.len() > vectorcraft_text::MAX_STYLE_FEATURES {
-        let read = features.get(..vectorcraft_text::MAX_STYLE_FEATURES).unwrap_or(features);
-        let shaped = |t: &String| vectorcraft_text::OtFeatures::known_tag(t) || feature_name(t) == "clig";
-        kept = read
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| !named(t) && shaped(t) && !read.iter().skip(i + 1).any(|l| feature_name(l) == feature_name(t)))
-            .map(|(_, t)| t.clone())
-            .collect();
+        kept = vectorcraft_text::shaped_features(features);
+        kept.retain(|t| !named(t));
     }
     kept.extend(made);
     kept
