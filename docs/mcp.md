@@ -5089,8 +5089,9 @@ through `$`:
   VectorCraft's own rules: `uuid` is the object's `id` as decimal text, and `getPageItemFromUuid` throws `Not found`
   for any other text, a layer's id included. `isIsolated` changes the selection as those two
   commands do, and adds an undo step only when it leaves a Live Paint group with paths drawn in it, which join the
-  group. While a pattern or an opacity mask is edited, `false` isolates the editing layer again and the editing goes
-  on. A Shaper Group is the isolated object while its source group is isolated. A path inside a compound
+  group. While a pattern is edited, `false` isolates the editing layer again and the editing goes on. While an
+  opacity mask is edited, `true` throws, as `object.isolate` is refused then. A Shaper Group is the isolated object
+  while its source group is isolated. A path inside a compound
   path reads the compound path's `pixelAligned`, and assigning it another value throws. An object that is not a wrap
   object reads 6 and `false` as its `wrapOffset` and `wrapInside`; assigning another value makes it a wrap object with
   that value. `bringInPerspective` moves the object so that the top-left corner of its geometric bounds is at the

@@ -12,8 +12,8 @@
 //! - `isIsolated` is true for the object that isolation mode is on. Assigning `true` isolates the
 //!   object as `object.isolate` does, and `false` leaves isolation mode as `object.exitIsolation`
 //!   does. Neither is an edit of the object, and both change the selection as those commands do.
-//!   While a pattern or an opacity mask is edited, `false` isolates the editing layer again, so the
-//!   editing goes on.
+//!   While a pattern is edited, `false` isolates the editing layer again, so the editing goes on.
+//!   While an opacity mask is edited, `true` throws, as `object.isolate` is refused then.
 //!   Leaving a Live Paint group adds the paths drawn in it to the group, as those commands do, in
 //!   the run's undo step. An object that cannot be isolated throws the command's error.
 //! - `pixelAligned` is Align to Pixel Grid, which a path and a compound path have. A path inside a
@@ -91,15 +91,13 @@ fn is_isolated(h: &Host, a: &[Data]) -> Answer {
 fn set_isolated(h: &Host, a: &[Data]) -> Answer {
     let item = this_item(h, a)?;
     let on = boolean(arg(a, 1), "isIsolated")?;
-    let (now, editing) = with_doc(h, item.doc, |_, st| {
-        let layer = st.doc.mask_edit.map(|e| e.layer).or_else(|| st.doc.pattern_edit.as_ref().map(|e| e.layer));
-        (st.doc.node(item.id).is_some_and(|n| isolated(st, n)), layer)
-    });
+    let (now, editing) =
+        with_doc(h, item.doc, |_, st| (st.doc.node(item.id).is_some_and(|n| isolated(st, n)), st.doc.pattern_edit.as_ref().map(|e| e.layer)));
     if now == on {
         return Ok(Data::Undefined);
     }
-    // `object.exitIsolation` ends pattern and opacity mask editing, so isolation goes back to the
-    // editing layer there.
+    // `object.exitIsolation` ends pattern editing, so isolation goes back to the editing layer
+    // there. While an opacity mask is edited, isolation stays on its layer, which is no page item.
     let next = if on { Some(item.id) } else { editing };
     on_doc(h, item.doc.uid, false, |h| match next {
         Some(id) => command(h, "object.isolate", &json!({"id": id.0})),

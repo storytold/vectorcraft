@@ -310,7 +310,8 @@ fn bring_in_perspective_refuses_a_bad_call_and_leaves_the_object() {
         ("(0, 0, 'left')".into(), "perspectiveGridPlane must be a PerspectiveGridPlaneType value"),
         ("(0, 0, PerspectiveGridPlaneType.INVALIDGRIDPLANETYPE)".into(), "is not a plane to bring an object into"),
         (format!("('0', 0, {left})"), "posX must be a finite number"),
-        (format!("(0, NaN, {left})"), "posY must be a finite number"),
+        (format!("(0, '0', {left})"), "posY must be a finite number"),
+        (format!("(0, NaN, {left})"), "is not a finite number"),
         (format!("(1e12, 0, {left})"), "posX is outside the canvas"),
         (format!("({}, {}, PerspectiveGridPlaneType.GRIDFLOORPLANETYPE)", above[0], above[1]), "horizon"),
     ];

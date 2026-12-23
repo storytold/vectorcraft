@@ -129,35 +129,45 @@ fn is_isolated_enters_and_leaves_isolation_mode() {
     assert_eq!(isolation(&s), None);
 }
 
-/// `isIsolated = false` on an object isolated inside pattern or opacity mask editing goes back to the
-/// editing layer, and the editing goes on.
+/// `isIsolated = false` on an object isolated inside pattern editing goes back to the editing layer,
+/// and the editing goes on.
 #[test]
-fn leaving_isolation_keeps_a_pattern_or_mask_being_edited() {
+fn leaving_isolation_keeps_a_pattern_being_edited() {
     let (mut s, a, _) = doc();
     s.execute("select.set", &json!({"ids": [a.0]})).unwrap();
     s.execute("object.pattern.make", &json!({"name": "P"})).unwrap();
-    let pattern = s.active().unwrap().doc.pattern_edit.as_ref().unwrap().layer;
-    leave_isolation_in(&mut s, pattern);
-    assert_eq!(s.active().unwrap().doc.pattern_edit.as_ref().map(|e| e.layer), Some(pattern));
+    let layer = s.active().unwrap().doc.pattern_edit.as_ref().unwrap().layer;
+    let (art, item) = first_item_in(&s, layer);
+    log(&mut s, &format!("{item} i.isIsolated = true;"));
+    assert_eq!(isolation(&s), Some(art));
+    let steps = undo_steps(&s);
+    assert_eq!(log(&mut s, &format!("{item} i.isIsolated = false; vc.log(i.isIsolated);")), vec![json!(false)]);
+    assert_eq!((isolation(&s), undo_steps(&s)), (Some(layer), steps));
+    assert_eq!(s.active().unwrap().doc.pattern_edit.as_ref().map(|e| e.layer), Some(layer));
+}
 
+/// Isolation mode is not entered while an opacity mask is edited: `isIsolated = true` throws, `false`
+/// changes nothing, and the editing goes on.
+#[test]
+fn is_isolated_is_refused_while_an_opacity_mask_is_edited() {
     let (mut s, a, b) = doc();
     s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
     s.execute("transparency.makeOpacityMask", &json!({})).unwrap();
     s.execute("transparency.editOpacityMask", &json!({})).unwrap();
-    let mask = s.active().unwrap().doc.mask_edit.unwrap().layer;
-    leave_isolation_in(&mut s, mask);
-    assert_eq!(s.active().unwrap().doc.mask_edit.map(|e| e.layer), Some(mask));
+    let layer = s.active().unwrap().doc.mask_edit.unwrap().layer;
+    let (_, item) = first_item_in(&s, layer);
+    let steps = undo_steps(&s);
+    let e = failure(&mut s, &format!("{item} i.isIsolated = true;"));
+    assert!(e.contains("stop editing the opacity mask first"), "{e}");
+    assert_eq!(log(&mut s, &format!("{item} i.isIsolated = false; vc.log(i.isIsolated);")), vec![json!(false)]);
+    assert_eq!((isolation(&s), undo_steps(&s)), (Some(layer), steps));
+    assert_eq!(s.active().unwrap().doc.mask_edit.map(|e| e.layer), Some(layer));
 }
 
-/// Isolates the first object of the editing layer `layer` and leaves it with `isIsolated`.
-fn leave_isolation_in(s: &mut Session, layer: NodeId) {
+/// The first object of the editing layer `layer`, and the script that holds it as `i`.
+fn first_item_in(s: &Session, layer: NodeId) -> (NodeId, String) {
     let art = node(s, layer).children().unwrap()[0].id;
-    let item = format!("var i = app.activeDocument.getPageItemFromUuid('{}');", art.0);
-    log(s, &format!("{item} i.isIsolated = true;"));
-    assert_eq!(isolation(s), Some(art));
-    let steps = undo_steps(s);
-    assert_eq!(log(s, &format!("{item} i.isIsolated = false; vc.log(i.isIsolated);")), vec![json!(false)]);
-    assert_eq!((isolation(s), undo_steps(s)), (Some(layer), steps));
+    (art, format!("var i = app.activeDocument.getPageItemFromUuid('{}');", art.0))
 }
 
 /// A file can hold an offset outside the range and a URL that the commands do not take. The object
@@ -331,7 +341,7 @@ fn a_wrap_option_makes_an_object_a_wrap_object_only_when_it_changes() {
     }
     for (member, value, part) in [
         ("wrapOffset", "'5'", "wrapOffset must be a finite number"),
-        ("wrapOffset", "NaN", "wrapOffset must be a finite number"),
+        ("wrapOffset", "NaN", "is not a finite number"),
         ("wrapInside", "0", "wrapInside must be true or false"),
         ("wrapped", "undefined", "wrapped must be true or false"),
     ] {
