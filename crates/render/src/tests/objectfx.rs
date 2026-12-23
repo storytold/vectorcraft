@@ -574,9 +574,9 @@ fn type_in_an_envelope_moves_and_scales_its_gradients_with_its_own_transform_eff
     assert!(changed.iter().all(|&n| n < 10), "pixels changed: {changed:?}");
 }
 
-/// A black square at 20 to 40 points in both directions, as the only thing a blend, an envelope and
-/// a repeat draw, for the content of another envelope.
-fn live_squares() -> [(&'static str, Node); 3] {
+/// A black square at 20 to 40 points in both directions, as the only thing a blend, an envelope, a
+/// repeat and an Intertwine group draw, for the content of another envelope.
+fn live_squares() -> [(&'static str, Node); 4] {
     let square = |id| {
         let black = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), black))
@@ -586,12 +586,14 @@ fn live_squares() -> [(&'static str, Node); 3] {
     let mut grid = vectorcraft_doc::RepeatSpec::grid(vec![square(501)], 5.0, 5.0);
     let vectorcraft_doc::RepeatKind::Grid { rows, cols, .. } = &mut grid.kind else { panic!("a grid repeat") };
     (*rows, *cols) = (1, 1);
-    [("blend", blend), ("envelope", envelope), ("repeat", NodeKind::Repeat(grid))].map(|(name, kind)| (name, Node::new(NodeId(500), kind)))
+    let woven = NodeKind::Intertwine { children: vec![square(501), square(502)] };
+    [("blend", blend), ("envelope", envelope), ("repeat", NodeKind::Repeat(grid)), ("intertwine", woven)]
+        .map(|(name, kind)| (name, Node::new(NodeId(500), kind)))
 }
 
-/// The effects of a blend, envelope or repeat in an envelope draw, with Distort Appearance off and
-/// on: a drop shadow 40 points to the right shows, also in a view that holds only the shadow, where
-/// a group's shadow shows as well.
+/// The effects of a blend, envelope, repeat or Intertwine group in an envelope draw, with Distort
+/// Appearance off and on: a drop shadow 40 points to the right shows, also in a view that holds only
+/// the shadow, where a group's shadow shows as well.
 #[test]
 fn an_envelope_draws_the_shadow_of_a_live_object_in_it() {
     let shadow = fx("stylize.dropShadow", json!({"x": 40, "y": 0, "blur": 0, "opacity": 100, "mode": "normal"}));
@@ -614,8 +616,74 @@ fn an_envelope_draws_the_shadow_of_a_live_object_in_it() {
     }
 }
 
-/// A Transform effect that moves a blend, envelope or repeat in an envelope 40 points right moves
-/// it once, on the canvas and in the baked document an export writes.
+/// The shadow of an Intertwine group deeper in an envelope draws in a view that holds only the
+/// shadow: in a group, in a repeat and in a symbol's art. With a second shadow 40 points down on the
+/// object around the Intertwine group, the shadow's own shadow draws there too.
+#[test]
+fn an_envelope_draws_the_shadow_of_an_intertwine_group_deeper_in_it() {
+    let shadow = |x: i32, y: i32| fx("stylize.dropShadow", json!({"x": x, "y": y, "blur": 0, "opacity": 100, "mode": "normal"}));
+    let [_, _, (_, repeat), (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(shadow(40, 0));
+    let mut in_repeat = repeat;
+    *Arc::make_mut(&mut in_repeat.children_mut().unwrap()[0]) = woven.clone();
+    let instance = NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY };
+    let contents = [
+        ("group", Node::group(NodeId(600), vec![Arc::new(woven.clone())])),
+        ("repeat", in_repeat),
+        ("symbol instance", Node::new(NodeId(600), instance)),
+    ];
+    for (name, content) in contents {
+        // The view is 10 points wide and high, around `at`, with `own` on the outer object.
+        for (own, at) in [(None, (70.0, 30.0)), (Some(shadow(0, 40)), (70.0, 70.0))] {
+            let mut content = content.clone();
+            content.appearance.effects.extend(own);
+            let mut d = envelope_doc(content, false);
+            d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(woven.clone()) });
+            assert!(lum(render(&d).pixel(at.0 as u32, at.1 as u32)) < 100, "{name}: the shadow at {at:?} is drawn");
+            let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+            let part = Renderer::new().render(&d, 10, 10, Affine::translate((5.0 - at.0, 5.0 - at.1)), &opts);
+            assert!(lum(part.pixel(5, 5)) < 100, "{name}: the shadow at {at:?} is drawn in a view of it alone");
+        }
+    }
+}
+
+/// The area of a compound shape in an envelope follows the Transform effect of an Intertwine group
+/// in it, so a view that holds only where the effect moves the group draws the area there.
+#[test]
+fn an_envelope_draws_a_compound_shape_where_its_moved_intertwine_group_is() {
+    let [_, _, _, (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(fx("distort.transform", json!({"moveH": 40})));
+    let mut shape = Node::group(NodeId(600), vec![Arc::new(woven)]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let d = envelope_doc(shape, false);
+    assert!(lum(render(&d).pixel(70, 30)) < 100, "the area is drawn 40 points right");
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let part = Renderer::new().render(&d, 10, 10, Affine::translate((-65.0, -25.0)), &opts);
+    assert!(lum(part.pixel(5, 5)) < 100, "the area is drawn in a view of it alone");
+}
+
+/// The effects around an Intertwine group in an envelope reshape what its own effects draw: with a
+/// group scaled to 300% around a repeat of one that a Transform effect moves 20 points right, a view
+/// of the right end of the scaled art draws it.
+#[test]
+fn an_envelope_scales_a_moved_intertwine_group_with_the_group_around_it() {
+    let [_, _, (_, mut repeat), (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(fx("distort.transform", json!({"moveH": 20})));
+    *Arc::make_mut(&mut repeat.children_mut().unwrap()[0]) = woven;
+    let mut content = Node::group(NodeId(600), vec![Arc::new(repeat)]);
+    content.appearance.effects.push(fx("distort.transform", json!({"scaleH": 300})));
+    let d = envelope_doc(content, false);
+    let img = render(&d);
+    let end = (0..100).rev().find(|&x| lum(img.pixel(x, 30)) < 100).unwrap();
+    assert!(end > 65, "the scaled art ends at {end}");
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    let part = Renderer::new().render(&d, 4, 4, Affine::translate((3.0 - f64::from(end), -28.0)), &opts);
+    assert!(lum(part.pixel(3, 2)) < 100, "drawn in a view of its right end alone");
+}
+
+/// A Transform effect that moves a blend, envelope, repeat or Intertwine group in an envelope 40
+/// points right moves it once, on the canvas and in the baked document an export writes.
 #[test]
 fn an_envelope_moves_a_live_object_in_it_once_by_its_transform_effect() {
     for (name, mut content) in live_squares() {
@@ -687,6 +755,21 @@ fn an_outline_thumbnail_fits_an_envelopes_source_moved_by_its_effects_where_it_i
     let img = Renderer::new().render_node_thumbnail_with(&d, &envelope, 40, None, &opts).unwrap();
     let drawn = (0..img.width).filter(|&x| (0..img.height).any(|y| img.pixel(x, y)[3] > 0)).count();
     assert!(drawn >= 30, "the source fills the thumbnail's width: {drawn} columns drawn");
+}
+
+/// So is the thumbnail of an envelope that holds an instance of a symbol whose art is an Intertwine
+/// group with that effect.
+#[test]
+fn an_outline_thumbnail_fits_an_envelopes_symbol_art_without_its_intertwine_effects() {
+    let [_, _, _, (_, mut woven)] = live_squares();
+    woven.appearance.effects.push(fx("distort.transform", json!({"moveH": 1000})));
+    let mut d = envelope_doc(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Woven".into(), xf: Affine::IDENTITY }), false);
+    d.symbols.push(Symbol { dynamic: false, name: "Woven".into(), art: Arc::new(woven) });
+    let envelope = d.layers[0].children().unwrap()[0].clone();
+    let opts = RenderOptions { outline: true, ..Default::default() };
+    let img = Renderer::new().render_node_thumbnail_with(&d, &envelope, 40, None, &opts).unwrap();
+    let drawn = (0..img.width).filter(|&x| (0..img.height).any(|y| img.pixel(x, y)[3] > 0)).count();
+    assert!(drawn >= 30, "the art fills the thumbnail's width: {drawn} columns drawn");
 }
 
 #[test]
