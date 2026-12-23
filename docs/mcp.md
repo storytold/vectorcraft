@@ -11015,8 +11015,8 @@ as it is, except when it paints a fill, stroke or type frame with transparency a
 layer are targets (the layer's id, or all of its objects). The layer then flattens as a clip group does and stops being
 a clipping layer. Art below it stays out of the layer, and is flattened on its own, when it is in a layer that prints,
 shows or is a template where this one differs, or when this layer or one around it has opacity, a blend mode,
-isolation or an opacity mask. Its hidden objects and paths made into guides stay, those in its sublayers and groups too: they move
-to a clip group with an unpainted copy of the path and the layer's effects, above the flat art, so a hidden object
+isolation or an opacity mask. Its art stays out of a layer above in the same cases. Its hidden objects and paths made
+into guides stay, those in its sublayers and groups too: they move to a clip group with an unpainted copy of the path and the layer's effects, above the flat art, so a hidden object
 that is shown again covers that art. Hidden parts of a live object, such as the source image of an Image Trace object,
 are not kept. Ruler guides stay in the layer. A locked object in the layer, or a visible sublayer that is a template or
 prints differently from the layer, leaves the clipping path as it is. A hidden sublayer is kept whole, with its settings.

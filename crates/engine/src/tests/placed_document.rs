@@ -5817,6 +5817,42 @@ fn flattening_a_clipping_layer_leaves_the_art_below_in_its_layer() {
     }
 }
 
+/// The art of a flattened clipping layer that does not print stays in its layer when see-through art
+/// in a printing layer above it is flattened too.
+#[test]
+fn flattening_a_clipping_layer_keeps_its_art_out_of_the_layer_above() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let red = Paint::solid(Color::rgb8(RED[0], RED[1], RED[2]));
+    let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 100.0, 300.0, 200.0)), Appearance::basic(Paint::None, red, 20.0));
+    clip.appearance.stroke_mut().unwrap().opacity = 0.5;
+    clip.set_clipping_path(true);
+    let page = Rect::new(0.0, 0.0, 400.0, 300.0);
+    let art = Node::path(d.alloc_id(), shapes::rectangle(page), look(BLUE));
+    let mut above = Node::path(d.alloc_id(), shapes::rectangle(page), look(RED));
+    above.opacity = 0.5;
+    let above_id = above.id;
+    let mut upper = Node::layer(d.alloc_id(), "Upper", vectorcraft_doc::LayerColor::Preset(1));
+    *upper.children_mut().unwrap() = vec![Arc::new(above)];
+    let upper_id = upper.id;
+    let l = Arc::make_mut(&mut d.layers[0]);
+    let lower = l.id;
+    *l.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+    l.set_clips(true);
+    let NodeKind::Layer { printable, .. } = &mut l.kind else { panic!("layer fixture") };
+    *printable = false;
+    d.layers.push(Arc::new(upper));
+
+    s.execute("object.flattenTransparency", &json!({"ids": [lower.0, upper_id.0]})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    assert!(!d.node(lower).unwrap().clips(), "the clipping layer was flattened");
+    assert!(d.node(above_id).is_none(), "the art above was flattened");
+    for id in [lower, upper_id] {
+        assert_eq!(d.node(id).unwrap().children().unwrap().len(), 1, "each layer keeps flat art of its own");
+    }
+}
+
 /// Hidden sublayers, template and non-printing ones too, do not keep a clipping layer from being
 /// flattened with the paint of its clipping path. They stay hidden, clipped and whole, with their
 /// own settings.

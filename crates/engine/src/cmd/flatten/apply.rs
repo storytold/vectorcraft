@@ -968,17 +968,20 @@ fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Ve
     (!under.is_empty()).then_some((inside, under))
 }
 
-/// For group `g` (indices of `roots` of `src`, in paint order) whose topmost object is one of
-/// `groups`, the clip groups that hold the art of clipping layers: the objects from the topmost one
-/// down that can be drawn in its layer, and those under them. The latter start at the first object
-/// in a layer that prints, shows or is a template where that layer differs, or outside a layer or
-/// group around the topmost object with opacity, a blend mode, isolation, an opacity mask or
-/// effects. `None` when there is no such object.
+/// For group `g` (indices of `roots` of `src`, in paint order) that holds one of `groups`, the clip
+/// groups that hold the art of clipping layers: the objects from the topmost one down that can be
+/// drawn in its layer, and those under them. The latter start at the first object in a layer that
+/// prints, shows or is a template where that layer differs, or outside a layer or group around the
+/// topmost object with opacity, a blend mode, isolation, an opacity mask or effects. Only a clip
+/// group of `groups` and the objects under one keep apart. `None` when there is no such object.
 fn in_layer_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[NodeId]) -> Option<(Vec<usize>, Vec<usize>)> {
-    let top = g.last().map(|&i| roots[i]).filter(|top| groups.contains(top))?;
+    let top = g.last().map(|&i| roots[i]).filter(|_| g.iter().any(|&i| groups.contains(&roots[i])))?;
     let state = layer_state(src, top);
     let changes = |a: &&Node| !draws_as_is(a) || masked(a) || has_effects(a);
-    let apart = |id: NodeId| layer_state(src, id) != state || own_layers(src, top, Some(id)).iter().any(changes);
+    let apart = |id: NodeId| {
+        (groups.contains(&top) || groups.contains(&id))
+            && (layer_state(src, id) != state || own_layers(src, top, Some(id)).iter().any(changes))
+    };
     let (under, inside) = g.split_at(g.iter().rposition(|&i| apart(roots[i]))? + 1);
     Some((inside.to_vec(), under.to_vec()))
 }
