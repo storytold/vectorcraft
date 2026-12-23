@@ -220,6 +220,8 @@ impl Session {
         let history_font_poll = self.poll_fonts_before_command(id, params);
         // So are Repeaters evaluated before a plug-in was installed or removed.
         self.poll_plugin_art();
+        // The Repeater new Repeaters start from keeps the settings it has before the command.
+        cmd::repeater::last::refresh(self);
         let font_warning_revision = self.active().map(|st| (st.uid, st.revision));
         // A saved step reads an explicit null as an omitted value, as it did when it was recorded;
         // anything else that gives null where a value is optional is refused.
@@ -730,7 +732,8 @@ impl Session {
     /// version or an older one. Keys a command's params description doesn't name (a key it no longer
     /// reads, an effect parameter it no longer takes) are taken, by the commands it runs too, so what
     /// was recorded still plays (#1442). An explicit null for an optional value that the shared
-    /// param readers read (a switch, a number, a string, an index, a color or the objects) reads as
+    /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
+    /// `data` in `object.repeater.make`, reads as
     /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
     /// checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -917,10 +920,12 @@ impl Session {
         let active = self.active().map(|d| d.uid);
         let drawing = (self.draw_mode, self.draw_inside, self.draw_mode_picks);
         let swatch_renames = self.swatch_renames.clone();
+        let repeater_last = self.repeater_last.clone();
         let r = match guard::catch_panic(|| self.run_nested(f)) {
             Ok(r) => r,
             Err(msg) => {
                 self.swatch_renames = swatch_renames;
+                self.repeater_last = repeater_last;
                 self.depth = 0;
                 self.journal_note.clear();
                 self.batch_step_prefix = None;

@@ -18,6 +18,7 @@ pub mod clipboard;
 mod colorcmds;
 pub mod colormgmt;
 pub mod colortheme;
+pub mod comparefonts;
 pub mod compositefonts;
 mod compoundshape;
 pub mod conceptvector;
@@ -65,12 +66,14 @@ mod live;
 pub(crate) use live::MeshCreate;
 pub(crate) mod maskedit;
 pub(crate) mod menucmds;
+pub mod mojikumi_sets;
 pub(crate) mod newart;
 pub mod newdoc;
 mod object;
 pub(crate) mod objects_on_path;
 pub(crate) mod oncanvas;
 mod opacitymask;
+pub(crate) mod openfont;
 mod overprint;
 pub mod package;
 #[cfg(not(target_arch = "wasm32"))]
@@ -418,8 +421,10 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(inline::specs());
         v.extend(textstyles::specs());
         v.extend(fonts::specs());
+        v.extend(comparefonts::specs());
         v.extend(compositefonts::specs());
         v.extend(kinsokusets::specs());
+        v.extend(mojikumi_sets::specs());
         v.extend(fontfiles::specs());
         v.extend(help::specs());
         v.extend(toast::specs());
@@ -1018,6 +1023,8 @@ pub(crate) const MAX_IMPORTED_PRESETS: usize = 1000;
 #[cfg(test)]
 pub(crate) use effectcmd::effect_lists_matched;
 
+/// A centerline traced off the UI thread for the dialog's preview, and what it traced.
+pub use addons::{CenterlineFound, CenterlineRun};
 pub(crate) use addons::{DecodedImages, refresh_color_masks};
 /// Packaging Tools' blanks and the objects their print leaves out, for the Fold Preview window.
 pub use addons::{FoldAngles, fold_source, print_hidden, selection_fold_angles, selection_fold_lines};
@@ -1030,10 +1037,10 @@ pub use docmenu::guide_indexes;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses: into a locked layer or group.
 pub use layer::{can_toggle_layer_clip, locked_within};
-#[cfg(test)]
-pub(crate) use object::lengths_measured;
 pub(crate) use object::{bounds_rewrite, transform_with_snap_warning};
 pub(crate) use object::{keep_aligned_in, refresh_pixel_aligned, refresh_positional_masks};
+#[cfg(test)]
+pub(crate) use object::{lengths_measured, transform_character_tiles};
 /// The rules `object.scale`, `object.reflect` and `object.shear` check their params with.
 pub use object::{reflect_axis, scale_factors, shear_tangent};
 pub use object::{selection_has_clipping_release_target, selection_has_ungroup_target};
@@ -1092,9 +1099,12 @@ pub use compoundshape::OPEN_PATHS_ADD_NO_AREA;
 /// The repeats the selection names: each selected node's nearest repeat, itself included.
 pub use patterncmds::selected_repeats;
 
-/// Whether Make Repeater can make a Repeater from the selection with its default options, else the reason it refuses.
-/// Only the command itself checks that the result stays within the canvas range.
+/// Whether Make Repeater can make a Repeater from the selection when the call gives no options, else the reason it
+/// refuses. Only the command itself checks that the result stays within the canvas range.
 pub use repeater::can_make_repeater;
+
+/// Which settings the next Make Repeater starts from, for a frontend that keeps [`can_make_repeater`]'s result.
+pub use repeater::last::{RepeaterStartKey, repeater_start_key};
 
 /// Pathfinder Options (`Prefs::pathfinder`).
 pub use pathops::{PATHFINDER_PRECISION_RANGE, PathfinderOptions};
