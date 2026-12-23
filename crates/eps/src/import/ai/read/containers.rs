@@ -1377,6 +1377,23 @@ impl Reader<'_> {
         }
     }
 
+    /// The drawn art that may take a live envelope's place again ([`super::Structure::envelopes_drawn`])
+    /// shows as the envelope does: one in a hidden object's look shows in the look.
+    pub(super) fn show_drawn_art_as_envelopes(&mut self) {
+        if self.envelopes_drawn.is_empty() {
+            return;
+        }
+        let mut shown = HashMap::new();
+        self.doc.walk(|n| {
+            if matches!(n.kind, NodeKind::Envelope { .. }) {
+                shown.insert(n.id, n.visible);
+            }
+        });
+        for (id, drawn) in &mut self.envelopes_drawn {
+            drawn.visible = shown.get(id).copied().unwrap_or(drawn.visible);
+        }
+    }
+
     /// An envelope of type `p` whose drawn art was just read (the object at `at` in this container):
     /// it waits for its type to be laid out ([`crate::import::ai::envelope::TypedEnvelope`]), unless
     /// objects the reader couldn't read are in it, or too many already wait. Then it keeps its

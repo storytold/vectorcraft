@@ -14860,6 +14860,9 @@ fn a_hidden_envelope_is_checked_against_its_drawn_art_and_shows_when_it_is_shown
             let [e] = look.children().unwrap().as_slice() else { panic!("{what}: {look:#?}") };
             assert_eq!((is_live(e), e.visible), (live, true), "{what}: {e:#?}");
             assert_eq!(fills_when_shown(look), [expected], "{what}: {look:#?}");
+            // The drawn art that may take the live envelope's place again shows in the look too.
+            let art: Vec<_> = r.envelopes_drawn.iter().map(|(id, n)| (*id, n.visible, fills_when_shown(n))).collect();
+            assert_eq!(art, if live { vec![(e.id, true, vec![expected])] } else { vec![] }, "{what}");
         }
     }
 }
