@@ -1,5 +1,8 @@
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::hash::{DefaultHasher, Hash, Hasher};
+
+use vectorcraft_color::{BlendMode as Blend, Paint};
 
 use super::options::{AntiAlias, RenderOptions};
 use super::threads::single_threaded_context;
@@ -75,12 +78,14 @@ pub(crate) struct StrokeEntry {
 pub(crate) type Slices = Arc<Vec<(BezPath, vectorcraft_color::Paint, Rect)>>;
 
 /// The key of cached [`Slices`]: ([`Renderer::stroke_owner`] of the stroke's object, stroke layer
-/// address, tolerance level).
-pub(crate) type SliceKey = (usize, usize, i32);
+/// address, tolerance level, hash of the stops with two spot inks printed over each other
+/// ([`Frame::spot_mixes`]) and of whether they are cut as inks, or 0 without them).
+pub(crate) type SliceKey = (usize, usize, i32, u64);
 
 /// What the [`SliceKey`] of the latest slices of an object's stroke is found under once the object
-/// has changed: (the object's id, the stroke's place in its appearance items, tolerance level).
-pub(crate) type MovedSliceKey = (u64, usize, i32);
+/// has changed: (the object's id, the stroke's place in its appearance items, tolerance level, the
+/// key's hash).
+pub(crate) type MovedSliceKey = (u64, usize, i32, u64);
 
 /// [`Slices`] cached for a stroke: (owning node, the node whose path and stroke the slices were
 /// made from, either the owning node or an earlier copy of it that the owning node is moved from,
@@ -136,10 +141,25 @@ pub(crate) struct PlacedEntry {
     /// The layout inputs ([`vectorcraft_text::layout_inputs`]) the art was placed with, when it
     /// holds type: the art is placed again when the fonts or the hyphenation exceptions change.
     pub(crate) fonts: Option<u64>,
-    /// The 9-slice map the art was placed through ([`Renderer::sliced_art`]), or `None` for art
+    /// How the art was placed through 9-slice guides ([`Renderer::sliced_art`]), or `None` for art
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
-    /// function that made it, with the same map.
-    pub(crate) slice: Option<vectorcraft_doc::NineSliceMap>,
+    /// function that made it.
+    pub(crate) slice: Option<PlacedSlice>,
+}
+
+/// What symbol art kept by [`Renderer::sliced_art`] was placed with.
+#[derive(Clone)]
+pub(crate) struct PlacedSlice {
+    /// The 9-slice map: the art is placed again through any other.
+    pub(crate) map: vectorcraft_doc::NineSliceMap,
+    /// The most objects placing the art could make ([`vectorcraft_doc::NineSliceMap::most_placed`]).
+    pub(crate) most: u64,
+    /// The document's inputs when the art shows pattern, symbol or brush art
+    /// ([`fx::Reads::shows_definitions`]). An object that crosses a guide is placed as one piece
+    /// when the tile of a pattern it is painted with draws a symbol, and otherwise in clip groups
+    /// for the cells, so the art is placed again when the patterns change
+    /// ([`fx::DocInputs::same_patterns`]).
+    pub(crate) patterns: Option<Arc<fx::DocInputs>>,
 }
 
 /// Type drawn with an anti-aliasing method other than Sharp, as [`Renderer::draw_type_edges`] drew
@@ -163,6 +183,10 @@ pub(crate) struct TypeEdgeEntry {
     pub(crate) lobe_fallback: bool,
     pub(crate) image: Arc<Pixmap>,
     pub(crate) contour_fallbacks: usize,
+    /// How many Rasterize band fallbacks each reuse of these pixels reports.
+    pub(crate) rasterize_band_fallbacks: u64,
+    /// Source pixels planned for the Rasterize bands of the pattern tiles in these pixels.
+    pub(crate) band_pixels: fx::BandPixels,
 }
 
 pub(crate) use vectorcraft_doc::MAX_INLINE_DEPTH;
@@ -360,7 +384,8 @@ pub(crate) struct Frame<'a> {
     pub(crate) output: Affine,
     /// With Separations Preview, the tables placed images show the visible plates through.
     pub(crate) plates: Option<&'a crate::proof::PlateLut>,
-    /// Editor marks use blend-neutral coverage samples in the reference.
+    /// Editor marks use blend-neutral coverage samples in the reference. With `editor_probe` set,
+    /// the art pass omits only the marks restored by the probes.
     pub(crate) neutral_editor_marks: bool,
     /// Reference paint, retaining an outer no-op boundary through nested groups.
     pub(crate) editor_reference: u8,
@@ -371,7 +396,8 @@ pub(crate) struct Frame<'a> {
     /// Track marks whose contribution depends on group blending.
     pub(crate) blended_editor_marks: Option<&'a std::cell::Cell<bool>>,
     pub(crate) blending_editor_marks: bool,
-    /// Paint complex editor marks white or black in a visibility probe.
+    /// Paint complex editor marks white or black in a visibility probe. With `neutral_editor_marks`
+    /// set, draw the art pass with those marks omitted and other marks in their own colors.
     pub(crate) editor_probe: Option<u8>,
 }
 
@@ -418,11 +444,53 @@ impl Frame<'_> {
         }
         let probe = self.editor_probe.filter(|_| self.blending_editor_marks && rgba[..3] != [255; 3]);
         let probe = probe.filter(|_| self.editor_reference != 0 || rgba[..3] != [0; 3]);
+        if self.neutral_editor_marks && self.editor_probe.is_some() {
+            return self.ink.fixed(if probe.is_some() { [rgba[0], rgba[1], rgba[2], 0] } else { rgba });
+        }
         let neutral = if self.neutral_editor_marks { Some(self.editor_reference) } else { probe };
         // Black is neutral for these blends only where a backdrop exists. Omitting the mark
         // also avoids inventing ink coverage where the backdrop is transparent.
         let alpha = if self.neutral_editor_marks && neutral == Some(0) { 0 } else { rgba[3] };
         self.ink.fixed(neutral.map_or(rgba, |value| [value, value, value, alpha]))
+    }
+
+    /// This frame inside a layer composited with `blend`: editor marks take the paint that is
+    /// neutral in that mode in the reference, and are followed in the visibility probes.
+    pub(crate) fn blended(&self, blend: Blend) -> Self {
+        // An outer no-op boundary must continue omitting the mark through nested blends.
+        // Other boundaries keep the inner blend's reference for artwork inside that layer.
+        let editor_reference = if self.blending_editor_marks && self.editor_reference == 0 {
+            self.editor_reference
+        } else {
+            match blend {
+                Blend::Normal => self.editor_reference,
+                Blend::Screen | Blend::Lighten | Blend::ColorDodge | Blend::Difference | Blend::Exclusion => 0,
+                Blend::Overlay | Blend::SoftLight | Blend::HardLight => 128,
+                _ => 255,
+            }
+        };
+        Self { editor_reference, blending_editor_marks: self.blending_editor_marks || blend != Blend::Normal, ..*self }
+    }
+
+    /// The frame that sets `paint` of a fill or stroke composited with `blend`. Only pattern paints
+    /// draw editor marks (those in their tiles, or the placeholder of a missing pattern).
+    pub(crate) fn paint_frame(&self, paint: &Paint, blend: Blend) -> Cow<'_, Self> {
+        let follows_marks = self.blended_editor_marks.is_some() || self.neutral_editor_marks || self.editor_probe.is_some();
+        if blend == Blend::Normal || !follows_marks || !matches!(paint, Paint::Pattern { .. }) {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(self.blended(blend))
+    }
+
+    /// Whether a fill or stroke of `paint` composited with `blend` is drawn as a group that can
+    /// hold editor marks ([`Renderer::paint_probe`](crate::Renderer::paint_probe)) in this frame.
+    /// The art pass of such a group keeps the paint's own blend.
+    pub(crate) fn probes_paint(&self, paint: &Paint, blend: Blend) -> bool {
+        self.editor_probe.is_some()
+            && !self.neutral_editor_marks
+            && blend != Blend::Normal
+            && matches!(paint, Paint::Pattern { .. })
+            && crate::proof::paint_can_hold_editor_marks(self, paint)
     }
 
     pub(crate) fn track_blended_editor_mark(&self, drawn: bool) {

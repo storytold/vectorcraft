@@ -4,10 +4,9 @@
 use craft::ui::patterns::form_dialogs::{DialogFields, Param, ParamKind};
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
 use serde_json::{Map, Value};
-use std::sync::{Arc, RwLock};
 use vectorcraft_color::Color;
-use vectorcraft_color::cms::Cms;
 
+use super::color_context::OwnerProfiles;
 use super::{duotone, effect_adjust, effect_rows, form, free_distort, halftone, raster_effects, warp_effect};
 use crate::VectorcraftApp;
 use crate::canvas::general_lengths;
@@ -28,7 +27,8 @@ pub(crate) struct EffectCx {
     pub aspect: f64,
     /// The global swatches a Duotone tone can be: (name, color, whether it is a spot ink).
     pub swatches: Vec<(String, Color, bool)>,
-    profiles: Arc<RwLock<Option<Arc<Cms>>>>,
+    /// The profiles the rows show the document's colors through.
+    pub profiles: OwnerProfiles,
 }
 
 impl EffectCx {
@@ -46,17 +46,7 @@ impl EffectCx {
             editing,
             aspect: f64::from(free_distort::aspect(app)),
             swatches,
-            profiles: Arc::new(RwLock::new(app.session.active().map(|state| vectorcraft_engine::cmd::colormgmt::doc_cms(&state.doc)))),
-        }
-    }
-
-    pub(super) fn profiles(&self) -> Option<Arc<Cms>> {
-        self.profiles.read().ok()?.clone()
-    }
-
-    pub(super) fn refresh_profiles(&self, doc: &vectorcraft_doc::Document) {
-        if let Ok(mut profiles) = self.profiles.write() {
-            *profiles = Some(vectorcraft_engine::cmd::colormgmt::doc_cms(doc));
+            profiles: OwnerProfiles::of_active(app),
         }
     }
 }
@@ -121,6 +111,59 @@ pub(crate) fn effect_params(cx: &EffectCx, fields: &DialogFields) -> Vec<Param> 
         vectorcraft_effects::RASTERIZE => raster_effects::params(cx, true),
         _ if vectorcraft_effects::takes_pathfinder_options(id) => effect_rows::pathfinder(cx, fields),
         _ => generic(cx, fields),
+    }
+}
+
+/// Search labels from the rows [`effect_params`] builds from each effect's default values, outside any document.
+pub(crate) struct RowNames(EffectCx);
+
+impl RowNames {
+    pub(crate) fn new(app: &VectorcraftApp) -> RowNames {
+        RowNames(EffectCx {
+            id: String::new(),
+            lengths: general_lengths(app),
+            cmyk: false,
+            editing: false,
+            aspect: 1.0,
+            swatches: Vec::new(),
+            profiles: OwnerProfiles::default(),
+        })
+    }
+
+    /// The labels of effect `id`'s dialog in English and in `lang`, including those inside a row that holds several
+    /// settings and those of rows shown only for some values, which the dialog may open on.
+    /// A row without a label has an empty one. [`super::three_d::setting_names`] supplies the labels of 3D effects. SVG filters and effects with no default
+    /// values return an empty list here.
+    pub(crate) fn of(&mut self, lang: crate::i18n::Lang, id: &str) -> Vec<(String, String)> {
+        if vectorcraft_effects::is_three_d(id) || id == vectorcraft_effects::SVG_FILTER {
+            return Vec::new();
+        }
+        let Some(Value::Object(defaults)) = vectorcraft_effects::default_params(id) else { return Vec::new() };
+        self.0.id = id.to_string();
+        let plugin = vectorcraft_plugins::effect::installed(id).is_some();
+        let fields = form::fields_of(&effect_params(&self.0, &DialogFields::new()), &defaults);
+        let labels = |lang| -> Vec<String> {
+            crate::i18n::in_language(lang, || {
+                let mut labels = Vec::new();
+                for row in effect_params(&self.0, &fields) {
+                    // A row with no label is kept, so the two languages' lists pair up.
+                    if !row.shown || matches!(row.kind, ParamKind::Section) {
+                        continue;
+                    }
+                    // A plug-in's parameter may have the key of one of the app's own rows.
+                    let custom = !plugin && matches!(row.kind, ParamKind::Custom(_));
+                    if custom && row.key == effect_adjust::SLIDERS_ROW {
+                        labels.extend(effect_adjust::slider_labels(id).map(str::to_owned));
+                    } else if custom && let Some(inside) = effect_rows::labels_inside(&row.key) {
+                        labels.extend(inside);
+                    } else {
+                        labels.push(row.label.as_str().to_string());
+                    }
+                }
+                labels
+            })
+        };
+        labels(crate::i18n::Lang::EN).into_iter().zip(labels(lang)).collect()
     }
 }
 

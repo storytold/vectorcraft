@@ -155,6 +155,8 @@ pub struct DocState {
     /// The saved selection last recalled (`select.recall`), which Select → Update Selection
     /// changes. It is not saved with the file, and a recall is not an undo step.
     pub recalled_selection: RecalledSelection,
+    /// Marked dimensions for resize snapping in this open document.
+    pub(crate) snap_size_reference: Option<[f64; 2]>,
     /// Process-unique id of this open document (tab indices shift when tabs close).
     pub uid: u64,
     /// When the document last became the current one: a larger value is more recent
@@ -677,6 +679,7 @@ impl DocState {
             cached_transform_again: TransformAgain::default(),
             last_selection_cmd: None,
             recalled_selection: RecalledSelection::default(),
+            snap_size_reference: None,
             uid: NEXT_DOC_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             activated: 0,
             reverts: 0,
@@ -850,8 +853,7 @@ impl DocState {
         // Measuring runs renderer and plug-in code; should it ever ask again while measuring, it
         // is measured without being kept rather than borrowed twice.
         let Ok(mut last) = self.art_to_fit.try_borrow_mut() else {
-            let mut r = vectorcraft_render::Renderer::new();
-            return indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
+            return self.measure_art_to_fit(indices);
         };
         if let Some(k) = last.as_ref()
             && std::ptr::eq(k.doc.as_ptr(), Arc::as_ptr(&self.doc))
@@ -863,11 +865,16 @@ impl DocState {
         }
         #[cfg(test)]
         ART_TO_FIT_MEASURES.with(|c| c.set(c.get() + 1));
-        // One renderer measures every artboard: each object once.
-        let mut r = vectorcraft_render::Renderer::new();
-        let any = indices.iter().filter_map(|i| self.doc.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&self.doc, a.rect).is_some());
+        let any = self.measure_art_to_fit(indices);
         *last = Some(ArtToFit { doc: Arc::downgrade(&self.doc), indices: indices.to_vec(), outside, trim, any });
         any
+    }
+    /// [`Self::any_art_to_fit`], measured now, without template sublayers as the fit measures it.
+    fn measure_art_to_fit(&self, indices: &[usize]) -> bool {
+        // One renderer measures every artboard: each object once.
+        let mut r = vectorcraft_render::Renderer::new();
+        let art = self.doc.without_template_sublayers();
+        indices.iter().filter_map(|i| art.artboards.get(*i)).any(|a| !a.locked && r.art_bounds_on(&art, a.rect).is_some())
     }
     /// Unsaved changes: the document differs from the saved one (selection changes and changes that
     /// are not edits to save don't count, [`DocState::same_content`]).

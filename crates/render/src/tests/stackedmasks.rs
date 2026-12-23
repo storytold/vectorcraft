@@ -310,6 +310,82 @@ fn stacks_past_the_frames_budget_are_made_in_the_next_frame() {
     assert!(close(got, [127.5, 252.5, 127.5], 4.0), "yellow and cyan share each pixel in one frame: {got:?}");
 }
 
+/// A frame that draws only the stacks made ([`Renderer::set_made_stacks_only`]) spends nothing and
+/// leaves out the images of a stack whose pixels are not made, enlarged or shrunk. With them made,
+/// it draws what any other frame draws.
+#[test]
+fn a_frame_of_made_stacks_only_makes_none() {
+    let opts = RenderOptions::default();
+    for (px, blue) in [(1.0, 0.71), (16.0, 0.73)] {
+        let d = stacked(64, &[(Color::rgb(0.9, 0.12, blue), 0), (Color::rgb(0.1, 0.22, blue), 1)]);
+        let mut r = Renderer::new();
+        r.set_made_stacks_only(true);
+        r.set_stack_spent(7);
+        let left_out = mean_by(&mut r, &d, px, &opts);
+        assert_eq!((r.stats.stacks_deferred, r.stack_work()), (2, 7), "{px} px/pt");
+        assert!(close(left_out, GRAY.map(f64::from), 1.0), "{px} px/pt: neither image is drawn: {left_out:?}");
+
+        r.set_made_stacks_only(false);
+        let made = mean_by(&mut r, &d, px, &opts);
+        assert!(r.stack_work() > 7, "{px} px/pt: the stack is made");
+        r.set_made_stacks_only(true);
+        let again = mean_by(&mut r, &d, px, &opts);
+        assert_eq!((r.stats.stacks_deferred, r.stack_work()), (0, 7), "{px} px/pt");
+        assert_eq!(again, made, "{px} px/pt");
+    }
+}
+
+/// A frame that draws only the stacks made goes through the images of a large stack once, not once
+/// for each of them, when only the last is still to be decoded.
+#[test]
+fn a_frame_of_made_stacks_only_looks_for_a_stack_once() {
+    const N: usize = 48;
+    let colors: Vec<Color> = (0..N).map(|i| Color::rgb(0.15 + 0.5 * (i as f32 / N as f32), 0.55, 0.85 - 0.5 * (i as f32 / N as f32))).collect();
+    // Pixels of their own for each image, so each is decoded on its own.
+    let d = stacked_by(68, &colors, |i, x, y| (x * 5 + y * 3) % N as u32 == i as u32);
+    let mut others = d.clone();
+    let last = d.layers[0].children().and_then(|c| c.last()).map(|n| n.id).unwrap();
+    others.remove(last).unwrap();
+    let opts = RenderOptions::default();
+    let mut r = Renderer::new();
+    let _ = mean_by(&mut r, &others, 1.0, &opts);
+    r.stack_member_keys = 0;
+    r.set_made_stacks_only(true);
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    assert_eq!(r.stats.stacks_deferred, N, "every image is left out");
+    assert_eq!(r.stack_member_keys, N, "each image is looked up once, the last one not decoded");
+}
+
+/// With one plate shown in its ink's color, a guide in a blended group is drawn again by renderers
+/// of their own to find where it shows. They make no stack that a frame of made stacks only left
+/// out.
+#[test]
+fn a_frame_of_made_stacks_only_makes_none_for_the_guides_on_a_plate() {
+    let mut d = stacked(64, &[(Color::cmyk(0.77, 0.0, 0.0, 0.0), 0), (Color::cmyk(0.33, 0.0, 0.0, 0.0), 1)]);
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    let mut guide = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(2.5, 2.5, 13.5, 13.5)), Appearance::default());
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(guide)]);
+    group.blend = vectorcraft_color::BlendMode::Multiply;
+    let layer = Some(d.layers[0].id);
+    d.insert(layer, 3, group).unwrap();
+    let proof = proof::ProofSetup { separations: Some(vec!["Cyan".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), overprint_preview: true, color_single_plate: true, guide: ([0; 3], false), ..Default::default() };
+    let mut r = Renderer::new();
+    r.set_made_stacks_only(true);
+    for frame in 1..=2 {
+        let _ = mean_by(&mut r, &d, 1.0, &opts);
+        assert_eq!(r.stats.stacks_deferred, 2, "frame {frame}: the stack is not made");
+    }
+    r.set_made_stacks_only(false);
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    r.set_made_stacks_only(true);
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    assert_eq!(r.stats.stacks_deferred, 0, "the stack is made");
+}
+
 /// On the ink planes, the K plane's stacks past the frame's budget are counted too, and a renderer
 /// with no budget (a CMYK export) makes them on both planes.
 #[test]

@@ -33,6 +33,9 @@ pub(crate) const PREVIEW_OUTPUT_RECORDED: &str = "previewOutputRecorded";
 /// left.
 pub(crate) const PREVIEW_KEPT_ART: &str = "previewKeptArt";
 
+/// Journal metadata for a kept transform preview followed by commands run directly inside it.
+pub(crate) const REPEAT_COMMITTED_TRANSFORM: &str = "repeatCommittedTransform";
+
 /// The selection commands emitted when recording a restored selection.
 pub(crate) fn restores_selection(id: &str) -> bool {
     matches!(
@@ -209,6 +212,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
     let repeater_presets = s.prefs.repeater_presets.clone();
+    let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
     let appearance_item = s.active_appearance_item.clone();
@@ -280,6 +284,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
             s.prefs.repeater_presets = repeater_presets;
+            s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             s.active_appearance_item = appearance_item;
@@ -292,6 +297,11 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             return Err(e);
         }
     };
+    let committed_transform = (s.replaying && p[REPEAT_COMMITTED_TRANSFORM] == true && p[DISCARDED_PREVIEW] != true)
+        .then(|| cmds.first().filter(|step| step["command"] == "object.transform"))
+        .flatten()
+        .and_then(|step| crate::session::committed_matrix_transform(&step["params"]));
+    let committed_doc = active.and_then(|index| start.get(index)).map(|st| st.uid);
     // Each document the steps edited keeps them as one undo step.
     if !s.previewing {
         let discarded = s.replaying && p.get(DISCARDED_PREVIEW) == Some(&Value::Bool(true));
@@ -311,7 +321,15 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
                     after.clone_from(&s.paint);
                     s.batch_paint_docs.push(st.uid);
                 }
+                let changed = !Arc::ptr_eq(&it.doc, &st.doc);
+                let perspective_again = it.perspective_again.take();
                 st.keep_interaction(it);
+                if Some(st.uid) == committed_doc
+                    && changed
+                    && let Some(transform) = &committed_transform
+                {
+                    crate::history::TransformAgain::record(st, true, Some(transform.clone()), perspective_again);
+                }
             }
         }
         // A discarded preview puts its selection back below, and the live preview never told the tool of a deselection.
@@ -320,6 +338,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         if discarded {
             s.batch_steps = None;
+            s.repeater_last = repeater_last;
             // The live preview's swatch edits were taken back without reaching the frontends.
             s.swatch_renames = swatch_renames;
             s.paint.clone_from(&saved.0);
@@ -456,6 +475,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
+    let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
     let refreshes_fonts = parsed.iter().any(|(id, _)| matches!(*id, "text.rescanFonts" | "text.addFontFiles"))
@@ -528,6 +548,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
+            s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
             (s.caps_lock, s.caps_lock_set) = caps_lock;

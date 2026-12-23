@@ -1,6 +1,7 @@
 //! Brushes panel: the document's brush library with rendered stroke previews. Clicking a brush
 //! applies it to the selected paths (and makes it the Paintbrush's current brush); double-clicking
-//! one opens its Brush Options. Shift-click selects a range of brushes, Cmd/Ctrl-click adds or
+//! one opens its Brush Options. F2 renames a brush in its row in List View, and opens its Brush
+//! Options in Thumbnail View. Shift-click selects a range of brushes, Cmd/Ctrl-click adds or
 //! removes one, and the panel menu's Select All Unused selects the brushes no stroke paints with,
 //! for Delete Brush and Duplicate Brush. A scatter, art or pattern brush dragged onto an empty part
 //! of the canvas places a copy of its art there, and art from the canvas Alt-dragged (Option-dragged
@@ -42,6 +43,7 @@ use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 
 use super::library_panel::{self, LibraryKey, LibraryKind, LibraryRef, Row};
 use super::memo::Memo;
+use super::rename_key::renamed_preset;
 use crate::VectorcraftApp;
 use crate::dialogs::brush_options;
 use crate::graphics::doc_image;
@@ -64,6 +66,7 @@ pub fn brushes(app: &VectorcraftApp) -> (Vec<(String, String)>, Option<String>) 
 pub(crate) struct Shown {
     pub(crate) name: String,
     pub(crate) ty: &'static str,
+    pub(crate) takes_width_profile: bool,
     pub(crate) def: Value,
     key: u64,
     /// Keeps the art and images `key` counts by address from being reused.
@@ -74,7 +77,7 @@ impl Shown {
     fn of(doc: &Document, b: &Brush) -> Self {
         let def = serde_json::to_value(b).unwrap_or_default();
         let (key, deps) = preview_key(doc, &def, b.art());
-        Self { name: b.name.clone(), ty: b.kind.type_id(), def, key, _deps: deps }
+        Self { name: b.name.clone(), ty: b.kind.type_id(), takes_width_profile: b.kind.takes_width_profile(), def, key, _deps: deps }
     }
 }
 
@@ -313,8 +316,9 @@ fn click_key(app: &VectorcraftApp, current: Option<&str>) -> Option<ClickKey> {
 /// left, and once another document, other objects or another current brush is active than the click was made with;
 /// `Some` of an empty selection after Cmd/Ctrl-clicks deselected every brush or Select All Unused found none.
 fn picked(app: &VectorcraftApp, list: &[(String, String)], current: Option<&str>) -> Option<Selection<String>> {
-    let (key, sel) = app.ui.brush_selection.as_ref()?;
-    if click_key(app, current).as_ref() != Some(key) {
+    let ((uid, objects, brush), sel) = app.ui.brush_selection.as_ref()?;
+    let st = app.session.active()?;
+    if st.uid != *uid || !st.selection.objects.iter().map(|id| id.0).eq(objects.iter().copied()) || current != brush.as_deref() {
         return None;
     }
     if sel.items.is_empty() {
@@ -433,8 +437,9 @@ struct BrushSource<'a> {
     hidden: Vec<String>,
 }
 
-/// The panel's presets: [`rows`]; a brush moves only among those of its type, and paints its stroke preview.
-fn brush_source(inputs: BrushSource<'_>) -> PresetSource<'_, BrushKey> {
+/// The panel's presets: [`rows`]; a brush moves only among those of its type, and paints its stroke preview. `in_place`
+/// says whether a brush is renamed in its row.
+fn brush_source(inputs: BrushSource<'_>, in_place: bool) -> PresetSource<'_, BrushKey> {
     let fns = PresetFns::<BrushSource<'_>, BrushKey>::new(|s, _| rows((s.uid, s.reverts), s.shown, s.first, &s.hidden))
         .accepts(|s, drag, over, _| {
             if (drag.grabbed.doc, drag.grabbed.reverts) != (s.uid, s.reverts) {
@@ -448,6 +453,7 @@ fn brush_source(inputs: BrushSource<'_>) -> PresetSource<'_, BrushKey> {
                 paint_brush(cx, rect, doc, b);
             }
         });
+    let fns = if in_place { fns.can_rename(|_, key| !key.group) } else { fns.can_rename(|_, _| false) };
     PresetSource::new(inputs, fns)
 }
 
@@ -618,11 +624,46 @@ fn keys_of(sel: &Selection<String>, doc: (u64, u64)) -> Selection<BrushKey> {
     Selection::new(sel.items.iter().map(key).collect(), sel.lead.as_ref().map(key), sel.anchor.as_ref().map(key))
 }
 
+/// Opens the Brush Options of the brush `name`.
+fn open_options(app: &mut VectorcraftApp, name: &str) {
+    if let Err(e) = app.run("ui.brushOptions", json!({ "name": name })) {
+        app.status(e);
+    }
+}
+
+/// Renames the brush `from` to `to` and gives the name it has then; a brush of the panel's multi-selection stays in it.
+fn rename(app: &mut VectorcraftApp, from: &str, to: &str) -> Option<String> {
+    let name = match app.run("brush.options", json!({ "name": from, "newName": to })) {
+        Ok(out) => out["name"].as_str()?.to_string(),
+        Err(e) => {
+            app.status(e);
+            return None;
+        }
+    };
+    renamed(app, from, &name);
+    Some(name)
+}
+
+/// Keeps the brush `from` in the panel's multi-selection by its new name `to`, once it has been renamed. A selection
+/// made with another document, other objects or another current brush ends, as [`picked`] ends it.
+pub(crate) fn renamed(app: &mut VectorcraftApp, from: &str, to: &str) {
+    let current = brushes(app).1.map(|name| if name == to { from.to_string() } else { name });
+    let made_with = click_key(app, current.as_deref());
+    if let Some((key, mut sel)) = app.ui.brush_selection.take()
+        && made_with.as_ref() == Some(&key)
+    {
+        for held in sel.items.iter_mut().chain(&mut sel.lead).chain(&mut sel.anchor).filter(|held| *held == from) {
+            *held = to.to_string();
+        }
+        store_selection(app, sel);
+    }
+}
+
 /// The Brushes panel: the document's brushes, by type between rules, over the footer's actions. A plain click applies
 /// a brush or makes it current, a double click opens its Brush Options, Shift and Cmd/Ctrl clicks select several for
 /// Delete and Duplicate, a drag moves a brush among those of its type, art dropped on the list opens New Brush for it
 /// (with Alt on a scatter, art or pattern brush it replaces that brush's art), and a library brush dropped on it is
-/// added.
+/// added. F2 renames the brush with the keyboard cursor.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let (list, current) = brushes(app);
     let doc = app.session.active().map(|st| st.doc.clone());
@@ -643,7 +684,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         None => highlighted.as_deref().map(|name| Selection::single(BrushKey::brush((uid, reverts), name))).unwrap_or_default(),
     };
     let hidden = app.ui.brushes_view.hidden.clone();
-    let view = if app.ui.brushes_view.list { PresetView::List } else { PresetView::Grid };
+    // A tile shows no name, so only List View renames in place. Each view keeps its own browser state, so a rename open
+    // in a row does not move into a tile.
+    let in_place = app.ui.brushes_view.list;
+    let view = if in_place { PresetView::List } else { PresetView::Grid };
+    let browser_id = ui.make_persistent_id(("brushes-browser", in_place));
     // The footer acts on the same selection the panel started this pass with.
     let targets = match &multi {
         Some(sel) => sel.items.as_slice(),
@@ -659,7 +704,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let ctx = ui.ctx().clone();
     let (doc, first, multi_ref, list_ref) = (doc.as_deref(), &first, multi.as_ref(), list.as_slice());
-    let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, first, hidden: hidden.clone() });
+    let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, first, hidden: hidden.clone() }, in_place);
     let browser = |ui: &mut Ui| {
         let mut state = PresetState::new();
         let ctx = ctx.clone();
@@ -675,6 +720,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         });
         let empty = format!("{}\n{}", tl!("No brushes"), tl!("Select art and use New Brush to make one."));
         PresetBrowser::new(tl!("Brushes"), Bind::bound(&mut state), &source)
+            .browser_id(browser_id)
             .group_heads(GroupHeads::Rule)
             .cell_shape(CellShape::ratio(64, 28))
             .view_lock(view)
@@ -699,9 +745,11 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         (library.output.dropped, library.inner.unwrap_or_default())
     });
     let (library_drop, (art_drop, events)) = shown.inner.unwrap_or_default();
+    let renamed = if in_place { None } else { renamed_preset(ui, browser_id, &source) };
 
     let picked_now = events.iter().any(|event| matches!(event, PresetEvent::Select { .. }));
     let mut sel = given;
+    let mut targets = targets.to_vec();
     for event in events {
         match event {
             PresetEvent::Select { key, .. } if !key.group => pick(app, &key.name),
@@ -720,9 +768,17 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                 }
                 store_selection(app, names_of(&sel, uid));
             }
-            PresetEvent::Activate { key, .. } => {
-                if let Err(e) = app.run("ui.brushOptions", json!({ "name": key.name })) {
-                    app.status(e);
+            PresetEvent::Activate { key, .. } => open_options(app, &key.name),
+            // A rename begun in another document, or before File › Revert, is not one of this list's brushes.
+            PresetEvent::Rename { key, text, .. } if !key.group && (key.doc, key.reverts) == (uid, reverts) => {
+                if let Some(name) = rename(app, &key.name, &text) {
+                    // The click elsewhere that ended the rename may press a footer button or change the selection.
+                    for target in targets.iter_mut().filter(|target| **target == key.name) {
+                        target.clone_from(&name);
+                    }
+                    for held in sel.items.iter_mut().chain(&mut sel.lead).chain(&mut sel.anchor).filter(|held| **held == key) {
+                        held.name.clone_from(&name);
+                    }
                 }
             }
             PresetEvent::Menu { target, command, .. } => item_command(app, &target, &command, multi.as_ref()),
@@ -735,6 +791,9 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             _ => {}
         }
     }
+    if let Some(key) = renamed {
+        open_options(app, &key.name);
+    }
     // Art dropped on the list opens New Brush for that art, as the New Brush button opens it for the selection.
     if let Some(ids) = art_drop.as_ref().and_then(|p| art_of(p, uid, reverts))
         && let Err(e) = app.run("ui.newBrush", json!({ "ids": ids }))
@@ -745,7 +804,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         add(app, json!({"library": library, "name": name}));
     }
     if let Some(out) = footed {
-        run_footer(app, &out, targets);
+        run_footer(app, &out, &targets);
     }
 }
 

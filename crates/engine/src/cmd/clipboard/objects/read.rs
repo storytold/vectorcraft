@@ -21,8 +21,17 @@ use super::write::ARROWHEAD_WIDTHS;
 pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     let Decoded { mut payload, mut report } = decoded;
     let lifted = payload.lift_inline_tables(&mut report);
-    let mut r =
-        Reader { doc: Document::new(100.0, 100.0), payload, report, next_id: 0, texts: HashMap::new(), destination, profiles: HashMap::new() };
+    let mut r = Reader {
+        doc: Document::new(100.0, 100.0),
+        payload,
+        report,
+        next_id: 0,
+        texts: HashMap::new(),
+        frame_ids: HashMap::new(),
+        threads: Vec::new(),
+        destination,
+        profiles: HashMap::new(),
+    };
     r.doc.swatches = Default::default();
     r.doc.images = Default::default();
     r.swatches();
@@ -38,6 +47,13 @@ pub(super) fn read(decoded: Decoded, destination: &Cms) -> (Clipboard, Report) {
     let roots = std::mem::take(&mut r.payload.nodes);
     text::prepare(&mut r, &roots);
     let nodes: Vec<Arc<Node>> = roots.into_iter().filter_map(|n| r.node(n)).map(Arc::new).collect();
+    for thread in &r.threads {
+        if let Some(frames) = thread.iter().map(|id| r.frame_ids.get(id).copied()).collect::<Option<Vec<_>>>() {
+            r.doc.text_threads.push(frames);
+        } else {
+            r.report.drop_feature(Feature::ThreadedText);
+        }
+    }
     let mut layer = Node::layer(r.id(), "Pasted", vectorcraft_doc::LayerColor::Preset(0));
     if let Some(children) = layer.children_mut() {
         *children = nodes;
@@ -79,6 +95,8 @@ pub(super) struct Reader<'a> {
     next_id: u64,
     /// The type each text node pastes as, in its own space ([`text::prepare`]).
     pub(super) texts: HashMap<co::NodeId, TextObject>,
+    pub(super) frame_ids: HashMap<co::NodeId, NodeId>,
+    pub(super) threads: Vec<Vec<co::NodeId>>,
     destination: &'a Cms,
     profiles: HashMap<co::ProfileId, Option<Arc<IccProfile>>>,
 }
@@ -366,7 +384,7 @@ impl Reader<'_> {
         match (c.space, profile.kind) {
             (ColourSpace::Rgb, ProfileKind::Rgb) => {
                 let rgb = [component(0), component(1), component(2)];
-                let [r, g, b] = if self.destination.uses_rgb_icc(profile) { rgb } else { self.destination.tagged_to_rgb(profile, &rgb)? };
+                let [r, g, b] = self.destination.tagged_to_rgb(profile, &rgb)?;
                 Some(Color::rgb(r, g, b))
             }
             (ColourSpace::Cmyk, ProfileKind::Cmyk) => {
@@ -410,6 +428,10 @@ impl Reader<'_> {
     }
 }
 
+/// The ID of the Display P3 profile that versions up to 0.27 wrote, which they put on the clipboard
+/// without its bytes.
+const EARLIER_DISPLAY_P3: &str = "debc00887d205cb9b3e6824a60bb4dd1";
+
 fn read_profile(payload: &Payload, id: co::ProfileId) -> Option<Arc<IccProfile>> {
     let profile = payload.profiles.get(id.0 as usize)?;
     let parsed = if let Some(asset) = profile.bytes {
@@ -420,10 +442,11 @@ fn read_profile(payload: &Payload, id: co::ProfileId) -> Option<Arc<IccProfile>>
         }
         IccProfile::from_bytes(None, bytes).ok()?
     } else {
-        let bytes = [cms::SRGB, cms::DISPLAY_P3]
-            .into_iter()
-            .filter_map(|name| cms::icc_bytes(name).ok())
-            .find(|bytes| super::write::icc_hash(bytes) == profile.icc_hash)?;
+        let known = |name: &&'static str| {
+            let earlier = *name == cms::DISPLAY_P3 && profile.icc_hash == EARLIER_DISPLAY_P3;
+            earlier || cms::icc_bytes(name).is_ok_and(|bytes| super::write::icc_hash(&bytes) == profile.icc_hash)
+        };
+        let bytes = cms::icc_bytes([cms::SRGB, cms::DISPLAY_P3].into_iter().find(known)?).ok()?;
         IccProfile::from_bytes(None, &bytes).ok()?
     };
     parsed.device_or_color_space().then(|| Arc::new(parsed))
@@ -465,98 +488,96 @@ fn blend_mode(b: co::BlendMode) -> BlendMode {
     }
 }
 
-/// The path a `file:` URI names, read as the document links read a stored `file:` URL
-/// ([`craft_docpath::resolve`]): the scheme in any letter case, an empty or `localhost` host,
-/// escapes decoded and the query and fragment left out. A Windows drive or network path is kept on
-/// every platform, and a path rooted without a drive is kept for the document link to anchor; the
-/// document link checks the share when it is followed. `None` for another scheme, an escape that
-/// is not UTF-8, a control character or a relative path.
+/// Decode a file URL into a link path without accessing the file. Keep the clipboard's
+/// existing path policy, including mapping a verbatim path only when its plain form
+/// refers to the same file. Following the link still checks the destination document's share.
 pub(super) fn file_path(uri: &str) -> Option<String> {
-    let rest = uri.get(..5).filter(|scheme| scheme.eq_ignore_ascii_case("file:")).and(uri.get(5..))?;
-    decoded(rest.split(['?', '#']).next().unwrap_or_default())?;
-    let path = match craft_docpath::resolve(uri, None) {
-        Ok(path) => path,
-        Err(refused @ (craft_docpath::Refused::Network | craft_docpath::Refused::Device)) => network_path(rest, refused)?,
-        Err(_) => return None,
-    };
+    if uri.chars().any(char::is_control) {
+        return None;
+    }
+    let path = craft_docpath::read_file_url(uri).ok().or_else(|| read_escaped_windows_tail(uri))?;
+    // Require an absolute spelling before passing the decoded text to resolve(), which
+    // also accepts stored URLs. An encoded second file: scheme must never re-enter it.
     if !rooted(&path) {
         return None;
     }
-    path.into_os_string().into_string().ok()
+    let resolved = if let Some(unc) = path.strip_prefix(r"\\") {
+        // An authority of localhost is local, including when percent-escaped. Preserve
+        // the existing refusal of a nested network path under that local authority.
+        let url_path = uri.get(5..)?.split(['?', '#']).next()?;
+        if !(url_path.strip_prefix("////").is_some_and(|tail| !tail.starts_with(['/', '\\']))
+            || url_path.strip_prefix("//").is_some_and(|tail| {
+                let authority = tail.split(['/', '\\']).next().unwrap_or_default();
+                !authority.is_empty() && craft_docpath::read_file_url(&format!("file://{authority}/share")).is_ok_and(|host| host.starts_with(r"\\"))
+            }))
+        {
+            return None;
+        }
+        resolve_network_or_verbatim(unc)?
+    } else {
+        craft_docpath::resolve(&path, None).ok()?
+    };
+    let path = resolved.into_os_string().into_string().ok()?;
+    rooted(&path).then_some(path)
 }
 
-/// Whether `path` is absolute here, starts with a separator, or is a Windows drive path (`C:\`).
-fn rooted(path: &std::path::Path) -> bool {
-    path.is_absolute()
-        || path
-            .to_str()
-            .is_some_and(|path| path.starts_with(['/', '\\']) || matches!(path.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()))
+/// Some producers escape path separators after a literal boundary. Keep the original
+/// server component intact, and also accept an escaped separator after a verbatim drive.
+fn read_escaped_windows_tail(uri: &str) -> Option<String> {
+    let (scheme, rest) = uri.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let rest = rest.split(['?', '#']).next()?;
+    let host_and_path = rest.strip_prefix("////").or_else(|| rest.strip_prefix("//"))?;
+    let boundary = host_and_path.find(['/', '\\'])?;
+    let (host, tail) = host_and_path.split_at(boundary);
+    let expanded = tail.replace("%5C", "/").replace("%5c", "/").replace("%2F", "/").replace("%2f", "/");
+    if expanded == tail {
+        return None;
+    }
+    if rest.starts_with("////") && host.eq_ignore_ascii_case("%3F") {
+        let path = craft_docpath::read_file_url(&format!("file:////{host}{expanded}")).ok()?;
+        let drive = path.strip_prefix(r"\\?\")?;
+        return matches!(drive.as_bytes(), [letter, b':', b'\\', ..] if letter.is_ascii_alphabetic()).then_some(path);
+    }
+    if host.is_empty() || !craft_docpath::read_file_url(&format!("file://{host}/share")).is_ok_and(|path| path.starts_with(r"\\")) {
+        return None;
+    }
+    craft_docpath::read_file_url(&format!("file://{host}{expanded}")).ok()
 }
 
-/// The path of `file:` followed by `rest` when the shared reader refused it, `refused`, as another
-/// computer's file or a device path: `//server/share/f`, `////server/share/f`, or a Windows verbatim
-/// path in a URI with an empty authority (`////%3F/UNC/server/share/f`, `////%3F/C:/f`). The server
-/// is the segment before the first separator, decoded on its own; the rest is decoded and split at either
-/// separator. A network path resolves as a link in a document on its share, and a verbatim path in
-/// its plain form. `None` when a path refused as a device is not verbatim, when the server or share
-/// is empty or only dots and spaces, or holds a character Windows allows in neither name (a
-/// separator or one of `: * ? " < > |`), when the server is `localhost`, and for a verbatim path whose
-/// plain form would name another file: a name that ends in a dot or a space, or an empty name before
-/// the last, or a drive prefix with no following separator.
-fn network_path(rest: &str, refused: craft_docpath::Refused) -> Option<std::path::PathBuf> {
-    let tail = rest.strip_prefix("////").or_else(|| rest.strip_prefix("//"))?;
-    let raw = tail.split(['?', '#']).next()?;
-    let (raw_first, raw_remainder) = raw.split_once(['/', '\\']).unwrap_or((raw, ""));
-    let first = decoded(raw_first)?;
-    let remainder = decoded(raw_remainder)?;
-    let mut segments = remainder.split(['/', '\\']);
-    let server = if first == "?" && rest.starts_with("////") {
+fn rooted(path: &str) -> bool {
+    path.starts_with(['/', '\\']) || matches!(path.as_bytes(), [letter, b':', b'/' | b'\\', ..] if letter.is_ascii_alphabetic())
+}
+
+fn resolve_network_or_verbatim(path: &str) -> Option<std::path::PathBuf> {
+    let mut segments = path.split('\\');
+    let first = segments.next()?;
+    let server = if first == "?" {
         let prefix = segments.next()?;
-        if segments.clone().any(|segment| segment.ends_with(['.', ' '])) || segments.clone().rev().skip(1).any(str::is_empty) {
+        // Removing the prefix must not change what any component names.
+        if segments.clone().any(|part| part.ends_with(['.', ' '])) || segments.clone().rev().skip(1).any(str::is_empty) {
             return None;
         }
         if matches!(prefix.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic()) {
             segments.clone().next()?;
-            let path = segments.collect::<Vec<_>>().join(r"\");
-            return craft_docpath::resolve(&format!(r"{prefix}\{path}"), None).ok();
+            return craft_docpath::resolve(&format!(r"{prefix}\{}", segments.collect::<Vec<_>>().join(r"\")), None).ok();
         }
         if !prefix.eq_ignore_ascii_case("UNC") {
             return None;
         }
         segments.next()?
     } else {
-        if refused != craft_docpath::Refused::Network {
-            return None;
-        }
-        &first
+        first
     };
     let share = segments.next()?;
     let plain = |part: &str| !part.trim_matches(['.', ' ']).is_empty() && !part.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']);
     if !plain(server) || !plain(share) || server.eq_ignore_ascii_case("localhost") {
         return None;
     }
-    let document = format!(r"\\{server}\{share}\document");
+    let root = format!(r"\\{server}\{share}");
+    let document = format!(r"{root}\document");
     let path = segments.collect::<Vec<_>>().join(r"\");
-    craft_docpath::resolve(&format!(r"\\{server}\{share}\{path}"), Some(std::path::Path::new(&document))).ok()
-}
-
-/// `path` with its percent escapes decoded once; `None` when the result is not UTF-8.
-fn decoded(path: &str) -> Option<String> {
-    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
-    let bytes = path.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while let Some(&b) = bytes.get(i) {
-        match (b, hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) {
-            (b'%', Some(h), Some(l)) => {
-                decoded.extend(u8::try_from(h * 16 + l));
-                i += 3;
-            }
-            _ => {
-                decoded.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8(decoded).ok()
+    craft_docpath::resolve(&format!(r"{root}\{path}"), Some(std::path::Path::new(&document))).ok()
 }
