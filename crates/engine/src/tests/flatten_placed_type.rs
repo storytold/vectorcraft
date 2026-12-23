@@ -432,6 +432,52 @@ fn flattening_places_repeats_of_linked_files_and_leaves_those_that_clip() {
     let start = steps(&s);
     let r = s.execute(FLATTEN, &json!({"ids": [group.0], "textToOutlines": true})).unwrap();
     assert_eq!((tally(doc(&s)).placed, steps(&s), &r["warning"]), (1, start, &Value::Null), "{r}");
+
+    // The preview doesn't list the link that clips either, also when transparent art covers it.
+    let over = see_through(&mut s);
+    let preview = s.execute("flattener.preview", &json!({"ids": [group.0, over], "textToOutlines": true})).unwrap();
+    assert!(preview["counts"]["transparentObjects"].as_u64() > Some(0), "{preview}");
+    assert_eq!(preview["counts"]["outlinedText"], 0, "{preview}");
+}
+
+/// A half-transparent rectangle over the page → its id.
+fn see_through(s: &mut Session) -> u64 {
+    s.edit("Cover the page", |d, _| {
+        let mut n = filled(d, Rect::new(0.0, 0.0, 400.0, 300.0), solid(BLUE));
+        n.opacity = 0.5;
+        let (id, layer) = (n.id, d.layers[0].id);
+        d.insert(Some(layer), usize::MAX, n)?;
+        Ok(id.0)
+    })
+    .unwrap()
+}
+
+/// Flattened art is outlined throughout: the preview lists a linked file under transparent art for
+/// strokes that only a Repeat in it holds.
+#[test]
+fn the_preview_lists_a_flattened_file_for_the_strokes_of_its_repeats() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-preview-repeat");
+    let src = dir.file("tiles.vectorcraft");
+    let mut file = session();
+    let tile = file
+        .edit("Add a stroked tile", |d, _| {
+            let (n, layer) = (frame(d), d.layers[0].id);
+            let id = n.id;
+            d.insert(Some(layer), usize::MAX, n)?;
+            Ok(id.0)
+        })
+        .unwrap();
+    file.execute("object.repeat.grid", &json!({"ids": [tile], "rows": 2, "cols": 2})).unwrap();
+    save(&mut file, &src);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let counts = |s: &mut Session, ids: Value| {
+        s.execute("flattener.preview", &json!({"ids": ids, "strokesToOutlines": true})).unwrap()["counts"]["outlinedStrokes"].clone()
+    };
+    assert_eq!(counts(&mut s, json!([id.0])), 0, "alone, the Repeat keeps its strokes");
+    let over = see_through(&mut s);
+    assert_eq!(counts(&mut s, json!([id.0, over])), 1);
 }
 
 /// What a PDF 1.3 file of `s` holds on its page, with the flattener options `flattener`.

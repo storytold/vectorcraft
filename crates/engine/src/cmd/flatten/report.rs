@@ -314,9 +314,12 @@ fn report_with_plan(doc: &Document, make_plan: impl FnOnce() -> Result<Plan>) ->
             visit(root, &mut |n| {
                 // Flattened art is outlined throughout and its patterns become part of the image.
                 if let NodeKind::PlacedDocument(p) = &n.kind {
-                    let holds = files.placed(doc, p);
-                    r.text.extend(holds.text.then_some(n.id));
-                    r.strokes.extend(holds.strokes.then_some(n.id));
+                    // As a clipping path it only clips, by its box.
+                    if !super::in_clipping_path(doc, n.id) {
+                        let holds = files.placed(doc, p);
+                        r.text.extend(holds.text.then_some(n.id));
+                        r.strokes.extend(holds.any_strokes.then_some(n.id));
+                    }
                 } else if matches!(n.kind, NodeKind::Text(_)) {
                     r.text.push(n.id);
                 } else if stroked(n) {

@@ -21,14 +21,18 @@ pub(super) struct Holds {
     pub(super) text: bool,
     /// Stroked shapes that only groups and layers hold, which the stroke option outlines.
     pub(super) strokes: bool,
+    /// Stroked shapes anywhere in the art, those in live objects included: what flattening the art
+    /// itself outlines.
+    pub(super) any_strokes: bool,
     /// Art of a file that can't be read, or changed since it was read: only its preview shows.
     pub(super) unread: bool,
 }
 
 /// The placed documents one flattening looks at and replaces by their art.
 pub(super) struct Files {
-    /// What each file read holds, by its key.
-    placed: HashMap<String, Holds>,
+    /// What each file read holds, by its key and by how many files it was looked at inside: at
+    /// [`MAX_DEPTH`], the files in it are not looked at.
+    placed: HashMap<(String, usize), Holds>,
     /// What each of the document's symbols that a file's art shows holds, by name.
     symbols: HashMap<String, Holds>,
     /// How many files are being looked at inside one another.
@@ -78,14 +82,13 @@ impl Files {
 
     /// What the file `p` of `d` shows holds.
     pub(super) fn placed(&mut self, d: &Document, p: &PlacedDocument) -> Holds {
-        if let Some(h) = self.placed.get(&p.key) {
-            return *h;
-        }
         if self.depth >= MAX_DEPTH {
             return Holds::default();
         }
-        // A file that places itself adds nothing to what it holds.
-        self.placed.insert(p.key.clone(), Holds::default());
+        let at = (p.key.clone(), self.depth);
+        if let Some(h) = self.placed.get(&at) {
+            return *h;
+        }
         let mut h = Holds::default();
         match d.read_placed_file(p) {
             Some(read) => {
@@ -95,7 +98,7 @@ impl Files {
             }
             None => h.unread = true,
         }
-        self.placed.insert(p.key.clone(), h);
+        self.placed.insert(at, h);
         h
     }
 
@@ -137,6 +140,7 @@ impl Files {
                 return;
             }
             NodeKind::Path { guide: false, clipping: false, .. } | NodeKind::Compound { .. } => {
+                h.any_strokes |= stroked(n);
                 h.strokes |= leaf && stroked(n);
                 return;
             }
@@ -146,6 +150,7 @@ impl Files {
             _ => Holds::default(),
         };
         h.text |= inner.text;
+        h.any_strokes |= inner.any_strokes;
         h.strokes |= leaf && inner.strokes;
         h.unread |= inner.unread;
         let leaf = leaf && matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
@@ -248,6 +253,33 @@ mod tests {
             assert!(files.left < 100, "the art counts: {id:?}");
             d = before.clone();
         }
+    }
+
+    /// A file looked at as the deepest one read is looked into again when it is placed directly.
+    #[test]
+    fn a_file_at_the_depth_limit_is_looked_into_again_nearer_the_top() {
+        let dir = Folder::new("flatten-files-depth");
+        let mut deepest = session();
+        let p = json!({"x": 20, "y": 80, "text": "HH", "size": 60, "font": vectorcraft_text::FALLBACK_FAMILY});
+        deepest.execute("text.create", &p).unwrap();
+        let mut inner = dir.file("deepest.vectorcraft");
+        deepest.execute("document.save", &json!({"path": inner})).unwrap();
+        let mut chain = vec![];
+        for i in 0..=MAX_DEPTH {
+            let mut s = session();
+            let id = s.execute("file.place", &json!({"path": inner, "at": [200, 150]})).unwrap()["ids"][0].as_u64().unwrap();
+            inner = dir.file(&format!("around-{i}.vectorcraft"));
+            s.execute("document.save", &json!({"path": inner})).unwrap();
+            let d = Document::clone(&s.doc().unwrap().doc);
+            let Some(NodeKind::PlacedDocument(p)) = d.node(NodeId(id)).map(|n| n.kind.clone()) else { panic!("a placed document") };
+            chain.push((d, p));
+        }
+        let mut files = Files::new();
+        // `chain[i]` places a file that `i` files surround the type in.
+        let (d, p) = &chain[MAX_DEPTH];
+        assert!(!files.placed(d, p).text, "too deep to be read");
+        let (d, p) = &chain[1];
+        assert!(files.placed(d, p).text);
     }
 
     #[test]
