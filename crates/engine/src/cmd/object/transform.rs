@@ -355,8 +355,20 @@ pub(crate) fn transforms_objects(p: &Value) -> bool {
 /// The on/off params of the transform commands that [`apply_transform`], [`scaling`],
 /// [`transform_patterns`], [`transforms_objects`] and [`is_drawn`] read. The transform commands in
 /// this file check them with [`check_switches`] before they change anything.
-pub(super) const TRANSFORM_SWITCHES: [&str; 11] =
-    ["copy", "strokes", "symbolArtStrokes", "corners", "patterns", "objects", "typeAreas", "guideBox", "guideLines", "repeaterExtent", "drawn"];
+pub(super) const TRANSFORM_SWITCHES: [&str; 12] = [
+    "copy",
+    "strokes",
+    "symbolArtStrokes",
+    "corners",
+    "patterns",
+    "objects",
+    "typeAreas",
+    "guideBox",
+    "guideLines",
+    "repeaterExtent",
+    "drawn",
+    "keepBoxAngle",
+];
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
@@ -1211,10 +1223,14 @@ pub(super) fn shear(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("object.shear", format!("axis must be \"horizontal\", \"vertical\" or an angle in degrees {range}, not `{given}`")));
         }
     };
-    // A shear slants the axes instead of turning them: the boxes keep their angles, here and on
-    // replay (the flag is recorded with the repeat options below).
+    // A shear slants the axes instead of turning them: the boxes keep their angles. The flag is
+    // recorded in the journal, and a saved step without it (recorded before shears kept the
+    // angles) replays with the old tracking, so a later absolute rotation turns as far as when
+    // it was recorded.
+    let keep = p.get("keepBoxAngle").and_then(Value::as_bool).unwrap_or(!s.replaying());
+    s.note_journal("keepBoxAngle", json!(keep));
     let mut p = p.clone();
-    p["keepBoxAngle"] = json!(true);
+    p["keepBoxAngle"] = json!(keep);
     apply_transform(s, "Shear", ids, about(o, m), &p, true)
 }
 
