@@ -985,6 +985,34 @@ fn artboard_bounds_refresh_a_transformed_pathfinder_layer_once_its_placed_file_i
     assert_eq!(renderer.art_bounds_on(&d, board), fresh, "the same renderer measures the newly read art");
 }
 
+/// A renderer that measured a line whose scatter brush shows a placed document measures its brush
+/// art again once the file is read: the file's art reaches below the box.
+#[test]
+fn artboard_bounds_refresh_brush_art_once_its_placed_file_is_read() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let _serial = serial();
+    let (key, bytes) = ("artboard-read-later-brush", b"tall artboard brush");
+    let read = doc_with(key, bytes);
+    let mut d = Document::new(100.0, 100.0);
+    d.images.insert(key.into(), ImageBlob::new("application/json", bytes.to_vec()));
+    let art = placed_node(d.alloc_id().0, key, 40.0, 20.0, Affine::translate((-20.0, -10.0)));
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Cards".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+    look.stroke_mut().unwrap().brush = Some("Cards".into());
+    let line = Node::path(d.alloc_id(), shapes::line((20.0, 50.0).into(), (80.0, 50.0).into()), look);
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, line).unwrap();
+    let board = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let mut renderer = Renderer::new();
+    let unread = renderer.art_bounds_on(&d, board).unwrap();
+    // Another document that places the same file reads it.
+    read.with_placed_art();
+    let fresh = crate::encode::art_bounds_on(&d, board).unwrap();
+    assert!(fresh.y1 > unread.y1 + 10.0, "the file's art reaches below the box: {unread:?}, {fresh:?}");
+    assert_eq!(renderer.art_bounds_on(&d, board), Some(fresh), "the same renderer measures the newly read brush art");
+}
+
 /// A renderer that measured a group whose Add effect unites a placed document measures it again
 /// when a plug-in used in the file is installed: the plug-in turns the file's square into a
 /// triangle that reaches below the box (10, 10)–(90, 50), and a view 60 points lower, which shows

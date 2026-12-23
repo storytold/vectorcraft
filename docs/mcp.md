@@ -2770,8 +2770,9 @@ Export As goes through `options` too: for PNG, JPEG and WebP `useArtboards: true
 or `range`), named `<file>-<artboard>.<ext>`, and returns `{path, files}` (a PDF keeps them as pages of one file; an
 SVG writes one file per artboard of a `range`); `useArtboards: false` exports the bounds of the visible art with what
 its effects and the brush art of its brushed strokes paint, the effects of groups, type and images included. An SVG
-of a document without artboards and `clipboard.exportSvg` are sized the same way. An SVG that keeps hidden art
-(`hiddenLayers: true`) is large enough for that art too.
+of a document without artboards and `clipboard.exportSvg` are sized the same way. Of these, an SVG that keeps
+hidden art (`hiddenLayers: true`) is large enough for that art too. An SVG of an artboard is the artboard's size, so
+hidden art outside it is outside the SVG's viewport.
 `artboard.fitToArt` measures each object the same way, brush art included.
 `document.exportPdf {useArtboards: false}` writes that one page as well, and ignores `artboard`, `artboards` and
 `range`. A PDF or `.ai` page of the art's bounds is measured without the non-printing layers that the file leaves out
