@@ -5,6 +5,8 @@ use super::para_style::{JustificationOptions, ParaStyle};
 use super::runs::{RubySpan, TextKind, TextRun, TypeAntiAlias, move_anchors, reverse_from_end};
 use super::tabs_lists::{ListCounts, ParaList};
 use super::{Affine, Paint, PathData, Point, Rect, TextObject, TextStyleScale, Vec2};
+use crate::appearance::stroke_paint_bounds;
+use vectorcraft_color::GradientKind;
 
 impl TextObject {
     /// None for collapsed or unrepresentable transforms, whose type dimensions cannot
@@ -73,7 +75,21 @@ impl TextObject {
 
     /// Bake the scale, reporting when a visible character contour cannot retain its appearance.
     /// An error leaves the object untouched.
+    ///
+    /// Under an uneven scale a gradient fitted to the type is placed where it is drawn when fitting
+    /// it to the scaled type would reshape it. It is measured on [`Self::local_bounds`]. Type that
+    /// draws nothing keeps its gradients fitted, so they fit the characters typed into it later.
     pub fn try_scale_text_attributes(&mut self) -> Result<bool, &'static str> {
+        self.bake_scale(true)
+    }
+
+    /// [`Self::try_scale_text_attributes`] for type that is joined to other type: every fitted
+    /// gradient stays fitted, so it fits the joined type.
+    pub fn try_scale_text_attributes_to_join(&mut self) -> Result<bool, &'static str> {
+        self.bake_scale(false)
+    }
+
+    fn bake_scale(&mut self, keep_fitted: bool) -> Result<bool, &'static str> {
         let Some(mut scale) = self.style_scale() else { return Ok(false) };
         let [a, b, c, d, _, _] = self.xf.as_coeffs();
         let (mut sx, sy) = (a.hypot(b), c.hypot(d));
@@ -94,6 +110,8 @@ impl TextObject {
         // One weight can't follow an uneven scale: it takes the mean, `Scaling::factor` of `grow`,
         // written so that an even scale stays exact and `sx * sy` can't overflow.
         let stroke_scale = sy * (sx / sy).sqrt();
+        // Unplaced run gradients fit the layout bounds.
+        let fitted_to = (keep_fitted && !crate::node::keeps_gradient_fit(grow) && self.draws_characters()).then(|| self.local_bounds());
         let mut baked = Vec::with_capacity(self.runs.len());
         for run in &self.runs {
             let Some(mut style) = Self::scaled_char_style(&run.style, scale) else { return Ok(false) };
@@ -101,8 +119,16 @@ impl TextObject {
             if style.has_stroke() {
                 scale_contour(&mut style.stroke, sx, sy)?;
             }
-            transform_placed_paint(&mut style.fill, grow);
-            transform_placed_paint(&mut style.stroke, grow);
+            if let Some(bounds) = fitted_to {
+                let scaled = grow.transform_rect_bbox(bounds);
+                pin_fitted_gradient(&mut style.fill, bounds, scaled, grow);
+                if style.has_stroke() {
+                    let from = stroke_paint_bounds(bounds, style.stroke_width);
+                    let to = stroke_paint_bounds(scaled, style.stroke_width * stroke_scale);
+                    pin_fitted_gradient(&mut style.stroke, from, to, grow);
+                }
+            }
+            style.transform_placed_paints(grow);
             style.stroke_width *= stroke_scale;
             if let Some(dash) = &mut style.stroke_dash {
                 dash.scale(stroke_scale);
@@ -423,6 +449,11 @@ impl TextObject {
     pub fn ink(&self) -> Option<Option<Rect>> {
         let (bounds, ink) = self.cached_ink?;
         (self.cached_bounds == Some(bounds)).then_some(ink)
+    }
+    /// Does it hold text that draws, as far as its ink was measured ([`Self::ink`])? Not empty type,
+    /// type of blanks alone, or type none of whose lines fit its frame.
+    fn draws_characters(&self) -> bool {
+        self.runs.iter().any(|run| !run.text.is_empty()) && self.ink() != Some(None)
     }
     /// How far the characters' strokes paint past their glyphs, in document space: they scale
     /// with the type.
@@ -835,15 +866,30 @@ impl crate::Document {
     }
 }
 
-/// Map a pattern's tiles or a placed gradient through `a`. A gradient fitted to the type stays
-/// fitted, and a contour gradient's distance stays as it is ([`scale_contour`]). Under an uneven
-/// `a` a conic, diamond or freeform gradient takes the nearest placement, as an object's own paints
-/// do ([`crate::Appearance::transform_gradients`]).
-fn transform_placed_paint(paint: &mut Paint, a: Affine) {
-    match paint {
-        Paint::Gradient(g) => g.transform(a),
-        Paint::Pattern { xf, .. } => *xf = a * *xf,
-        Paint::None | Paint::Solid { .. } => {}
+/// Place a gradient fitted to `from` where it is on that box, when fitting it to `to`, the box after
+/// the art is mapped through `a`, would not give the placement mapped through `a`. A horizontal or
+/// vertical linear fill fits again to the same placement, and stays fitted.
+fn pin_fitted_gradient(paint: &mut Paint, from: Rect, to: Rect, a: Affine) {
+    let Paint::Gradient(g) = paint else { return };
+    let kind = g.gradient.kind;
+    if g.is_positioned() || kind == GradientKind::Contour {
+        return;
+    }
+    let tol = 1e-9 * to.width().max(to.height());
+    if !tol.is_finite() || tol <= 0.0 {
+        return;
+    }
+    let near = |p: Point, q: Point| p.distance(q) <= tol;
+    let refits = if kind == GradientKind::Freeform {
+        let (was, now) = (g.freeform_on(from), g.freeform_on(to));
+        was.points.len() == now.points.len() && was.points.iter().zip(&now.points).all(|(p, q)| near(a * p.at, q.at))
+    } else {
+        let (mut mapped, fitted) = (g.resolve(from), g.resolve(to));
+        mapped.transform(a, kind);
+        near(mapped.start, fitted.start) && near(mapped.end, fitted.end) && (mapped.aspect - fitted.aspect).abs() <= 1e-9
+    };
+    if !refits {
+        g.pin(from);
     }
 }
 

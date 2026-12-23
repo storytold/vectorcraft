@@ -60,8 +60,6 @@ impl FontDb {
     }
 
     fn new(catalog: Catalog) -> Self {
-        #[cfg(not(target_arch = "wasm32"))]
-        catalog.set_confined_dirs(confined_font_dirs());
         Self {
             faces: RwLock::new(Vec::new()),
             bundled: std::sync::OnceLock::new(),
@@ -627,12 +625,14 @@ fn composites_first(composites: Vec<String>, installed: impl Iterator<Item = Str
 
 /// [`FontDb::with_font_dirs`]'s catalog: it reads `font_dirs` (folders with their subfolders, and
 /// font files) and no platform folders, font store or font service.
-fn font_dirs_catalog(font_dirs: Vec<PathBuf>) -> Catalog {
+pub(super) fn font_dirs_catalog(font_dirs: Vec<PathBuf>) -> Catalog {
     let catalog = Catalog::new(FontEnv { os: Os::None, ..FontEnv::default() }).with_font_service(false);
     // A path that isn't a folder is a font file named by itself, read whatever its name (font
     // services keep fonts in files without an extension); one that becomes a folder is read as one.
     let (folders, files): (Vec<PathBuf>, Vec<PathBuf>) = font_dirs.into_iter().partition(|p| p.is_dir());
     let catalog = catalog.with_lister(Arc::new(move || files.clone()));
+    #[cfg(not(target_arch = "wasm32"))]
+    catalog.set_confined_dirs(confined_font_dirs());
     catalog.set_app_dirs(folders);
     catalog
 }
