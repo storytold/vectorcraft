@@ -11263,7 +11263,9 @@ and an envelope with one in its content becomes the art it draws; these are no l
 shape's own colors, before a sampled color goes on the instance. As after Expand, a Transform effect with
 Random on then varies each copy of the Repeat. The shapes themselves are then only in their symbols. A hidden or locked
 shape gives hidden or locked instances. The boundary, which a Repeater does not draw, stays as a hidden object directly
-behind the set, or behind the outermost object the set is in (a group, a blend, another Repeat). In a Template Repeater, which places its shapes by name, the set of a named
+behind the set, or behind the outermost object the set is in (a group, a blend, another Repeat). In the art of a
+symbol, a pattern or an opacity mask being edited, no boundary is kept, because it would count in the size of that art. A
+blend that has the Repeater as a key makes new steps from the instances, as it does after Expand. In a Template Repeater, which places its shapes by name, the set of a named
 Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the
 boundary, unpainted, and the set.
 The effects of a Distorted Repeater stay live on the set, or on that clip group. A color sampled from the boundary becomes
@@ -11274,8 +11276,9 @@ Undo brings the Repeater back in one step. The command returns `ids`, the sets, 
 the names of the new symbols. A target that is not a Repeater, that is locked or hidden, that contains another target,
 that draws no copies, or that is in a clipping path is refused. So is one that samples colors and holds another Repeater
 that samples colors in the shapes it draws, because the color of an instance would replace the colors of the inner copies.
-So is one that turns or flips copies of a shape with a Grid Repeat in it: a Grid Repeat keeps its rows level when it is
-turned, and the copies in a symbol turn with the instance. Expand the Grid Repeat first to convert it. So is a call that places more
+So is one that turns or flips copies of a shape with a Grid or Radial Repeat in it: a Grid Repeat keeps its rows level
+when it is turned, a Radial Repeat keeps its start angle and direction, and the copies in a symbol turn with the instance.
+Expand that Repeat first to convert the Repeater. So is a call that places more
 objects than one Expand may place: the limit counts the instances, the group around each copy and the copies of the
 Repeats in the shapes, over all the targets together.
 With the Selection tool and the edges and bounding box shown, a single editable Repeater selected whole shows spacing and

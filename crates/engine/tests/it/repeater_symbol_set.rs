@@ -467,17 +467,38 @@ fn turned_repeats_in_envelopes_and_painted_groups_draw_as_before() {
     }
 }
 
-/// A Grid Repeat keeps its rows level in a turned copy, which one symbol can't draw, so turned copies of it are refused
-/// without an undo step. Copies that only move convert.
+/// In a symbol being edited, the boundary is not kept, because it would count in the size of the symbol's art.
 #[test]
-fn a_grid_repeat_in_turned_copies_is_refused() {
-    for rotation in [0, 90] {
+fn no_boundary_is_kept_in_an_edited_symbol() {
+    let mut s = session();
+    let dot = rect(&mut s, 40.0, 40.0, 6.0, 6.0);
+    s.execute("symbol.new", &json!({"name": "Art", "ids": [dot.0]})).unwrap();
+    s.execute("symbol.edit", &json!({"name": "Art"})).unwrap();
+    let (id, boundary, _) = repeater(&mut s, &json!({"clipped": false}));
+    let layer = s.doc().unwrap().doc.parent_of(id);
+    assert_eq!(layer, s.doc().unwrap().doc.symbol_edit.as_ref().map(|edit| edit.layer));
+    let objects = node(&s, layer.unwrap()).children().unwrap().len();
+    let set = convert(&mut s);
+    let doc = &s.doc().unwrap().doc;
+    assert_eq!(doc.parent_of(set), layer);
+    assert!(doc.node(boundary).is_none());
+    assert_eq!(node(&s, layer.unwrap()).children().unwrap().len(), objects);
+}
+
+/// A Grid Repeat keeps its rows level in a turned copy, and a Radial Repeat its start angle, which one symbol can't draw.
+/// So turned copies of them are refused without an undo step. Copies that only move convert.
+#[test]
+fn grid_and_radial_repeats_in_turned_copies_are_refused() {
+    let grid = ("object.repeat.grid", json!({"rows": 1, "cols": 3, "hSpacing": 2, "vSpacing": 2}));
+    let radial = ("object.repeat.radial", json!({"instances": 3, "radius": 10}));
+    for (command, options, rotation) in [(grid.0, &grid.1, 0), (grid.0, &grid.1, 90), (radial.0, &radial.1, 0), (radial.0, &radial.1, 90)] {
         let mut s = session();
         let tile = rect(&mut s, 0.0, 0.0, 6.0, 3.0);
         s.execute("paint.setFill", &json!({"ids": [tile.0], "color": "#000000"})).unwrap();
-        let grid = json!({"ids": [tile.0], "rows": 1, "cols": 3, "hSpacing": 2, "vSpacing": 2});
-        let grid = id_of(&s.execute("object.repeat.grid", &grid).unwrap());
-        let outer = repeater_of(&mut s, &[grid], (100.0, 100.0));
+        let mut params = options.clone();
+        params["ids"] = json!([tile.0]);
+        let shape = id_of(&s.execute(command, &params).unwrap());
+        let outer = repeater_of(&mut s, &[shape], (100.0, 100.0));
         s.execute("object.repeater.options", &json!({"ids": [outer.0], "copyRotation": rotation})).unwrap();
         s.execute("select.set", &json!({"ids": [outer.0]})).unwrap();
         let drawn = pixels(&s);
@@ -486,10 +507,10 @@ fn a_grid_repeat_in_turned_copies_is_refused() {
             convert(&mut s);
         } else {
             let error = s.execute(CONVERT, &json!({})).unwrap_err().to_string();
-            assert!(error.contains("Grid Repeat"), "{error}");
+            assert!(error.contains("Grid or Radial Repeat"), "{error}");
             assert_eq!(undo_steps(&s), steps);
         }
-        assert!(draw_alike(&pixels(&s), &drawn), "copies turned by {rotation}");
+        assert!(draw_alike(&pixels(&s), &drawn), "{command}, copies turned by {rotation}");
     }
 }
 
