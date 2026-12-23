@@ -696,8 +696,8 @@ impl<'s, 'a> Search<'s, 'a> {
         // The writer leaves out COLR and SVG art of type that its transform flattens.
         let draws_layers = xf.determinant().abs() > 0.0;
         let meets = |to_doc: Affine, bounds: Rect| page.is_none_or(|page| super::exporter::rects_overlap(to_doc.transform_rect_bbox(bounds), page));
-        // Whether each art may show what is sought, and its painted box in font units.
-        let mut arts: HashMap<*const Node, (bool, Option<Rect>)> = HashMap::new();
+        // Whether each art may show what is sought.
+        let mut arts: HashMap<*const Node, bool> = HashMap::new();
         text.layout.glyphs.iter().any(|g| {
             if let Some((image, to_text)) = g.placed_image()
                 && meets(xf * to_text, image.rect())
@@ -706,16 +706,18 @@ impl<'s, 'a> Search<'s, 'a> {
                 return true;
             }
             let Some(art) = g.colour.as_ref().filter(|_| draws_layers) else { return false };
-            let (shows, bounds) = *arts.entry(Arc::as_ptr(art)).or_insert_with(|| {
+            let shows = *arts.entry(Arc::as_ptr(art)).or_insert_with(|| {
                 let source = |search: &mut Self| !search.charge(art) || search.root(art, None, at);
                 // Without a page, the images in the art are kept for the search it is part of.
-                let shows = if page.is_some() { self.may_show(source) } else { source(self) };
-                (shows, self.ex.painted_box(art))
+                if page.is_some() { self.may_show(source) } else { source(self) }
             });
             let Some(page) = page.filter(|_| shows) else { return shows };
-            // The writer draws the art in text space, so an uneven transform stretches its strokes.
-            bounds.is_none_or(|bounds| meets(xf * g.xf, bounds))
-                && g.placed_colour(Affine::IDENTITY).is_some_and(|art| !self.charge(&art) || self.root(&art, Some(source_page(page, xf)), at))
+            // The writer places the art in text space, which scales its strokes evenly, and draws it
+            // from there, where an uneven transform stretches them.
+            g.placed_colour(Affine::IDENTITY).is_some_and(|art| {
+                self.ex.painted_box(&art).is_none_or(|bounds| meets(xf, bounds))
+                    && (!self.charge(&art) || self.root(&art, Some(source_page(page, xf)), at))
+            })
         })
     }
 
@@ -1084,27 +1086,35 @@ mod tests {
         }
     }
 
-    /// Type stretched 4 times across and squeezed as much down stretches the stroke of its glyph's
-    /// art, which then covers x = 74 to 106. At the even scale of 1 it would end at x = 94.
+    /// A stroke in a color glyph's art is scaled evenly into text space and stretched by the type's
+    /// transform from there. Stretched type paints it up to x = 106, where the even scale would end
+    /// it at 94. A squeezed glyph paints it up to x = 59, where the squeeze would end it at 57.
     #[test]
-    fn a_color_glyphs_stroke_counts_where_uneven_type_stretches_it() {
+    fn a_color_glyphs_stroke_counts_where_uneven_scales_paint_it() {
         let mut line = Node::path(
             NodeId(0),
             shapes::line((500.0, 0.0).into(), (500.0, -500.0).into()),
             Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 400.0),
         );
         line.opacity = 0.5;
-        let mut t = TextObject::point(craft_geom::Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
-        t.xf = Affine::translate((50.0, 50.0)) * Affine::scale_non_uniform(4.0, 0.25);
+        let line = Arc::new(line);
         let d = Document::new(300.0, 100.0);
-        let mut text = TextArt::new(&d, &t);
-        let glyph = &mut text.layout.glyphs[0];
-        (glyph.colour, glyph.xf) = (Some(Arc::new(line)), Affine::scale(0.02));
         let set = crate::PdfSettings::default();
         let ex = Exporter::new(&d, &set);
-        for (x, shows) in [(0.0, true), (100.0, true), (110.0, false)] {
-            let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);
-            assert_eq!(search.color_glyphs(&text, Some(Rect::new(x, 0.0, x + 40.0, 100.0)), At::default()), shows, "page at {x}");
+        for (name, type_scale, glyph_xf, pages) in [
+            ("stretched type", Affine::scale_non_uniform(4.0, 0.25), Affine::scale(0.02), [(0.0, true), (100.0, true), (110.0, false)]),
+            ("a squeezed glyph", Affine::IDENTITY, Affine::scale_non_uniform(0.01, 0.04), [(0.0, false), (58.0, true), (60.0, false)]),
+        ] {
+            let mut t = TextObject::point(craft_geom::Point::ZERO, "A", vectorcraft_doc::CharStyle::default());
+            t.xf = Affine::translate((50.0, 50.0)) * type_scale;
+            let mut text = TextArt::new(&d, &t);
+            let glyph = &mut text.layout.glyphs[0];
+            (glyph.colour, glyph.xf) = (Some(line.clone()), glyph_xf);
+            for (x, shows) in pages {
+                let mut search = Search::new(&ex, Sought::Transparency, vectorcraft_doc::MAX_SYMBOL_NODES);
+                let page = Rect::new(x, 0.0, x + 40.0, 100.0);
+                assert_eq!(search.color_glyphs(&text, Some(page), At::default()), shows, "{name}, page at {x}");
+            }
         }
     }
 
