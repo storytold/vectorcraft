@@ -11032,15 +11032,22 @@ fn open_symbol_type(styles: &str, body: &str) -> (Option<(Vec<(String, usize)>, 
     open_symbol_type_in(&bang_and_side(), styles, body)
 }
 
-/// [`open_symbol_type`] with the text document `doc`.
-#[allow(clippy::type_complexity)]
-fn open_symbol_type_in(doc: &str, styles: &str, body: &str) -> (Option<(Vec<(String, usize)>, usize)>, bool, Vec<String>) {
+/// The art of the symbol Tag, read from `body` with `styles` and the text document `doc`, or `None`
+/// when the symbol was left out, and the notes.
+fn tag_art(doc: &str, styles: &str, body: &str) -> (Option<Arc<Node>>, Vec<String>) {
     let defs = format!("%AI5_Begin_NonPrinting\n{}%AI5_End_NonPrinting--\n", symbol_def("Tag", body, 5));
     let art = native_with_text(&format!("{styles}{defs}{}", layer("Art", true, &square(10, 10))), doc);
     let (d, notes) = crate::ai_alone(&private(&art)).unwrap();
-    let tag = d.symbols.iter().find(|s| s.name == "Tag").map(|s| {
+    (d.symbols.iter().find(|s| s.name == "Tag").map(|s| s.art.clone()), notes)
+}
+
+/// [`open_symbol_type`] with the text document `doc`.
+#[allow(clippy::type_complexity)]
+fn open_symbol_type_in(doc: &str, styles: &str, body: &str) -> (Option<(Vec<(String, usize)>, usize)>, bool, Vec<String>) {
+    let (art, notes) = tag_art(doc, styles, body);
+    let tag = art.map(|art| {
         let (mut found, mut paths) = (vec![], 0);
-        s.art.walk(&mut |n| match &n.kind {
+        art.walk(&mut |n| match &n.kind {
             NodeKind::Text(t) => found.push((t.plain_text(), n.appearance.items.len())),
             NodeKind::Path { .. } => paths += 1,
             _ => {}
@@ -11055,12 +11062,9 @@ fn open_symbol_type_in(doc: &str, styles: &str, body: &str) -> (Option<(Vec<(Str
 fn a_symbol_whose_styled_type_has_copies_in_its_look_is_kept() {
     // GUARDS: a copy of the type in its look left the whole symbol out, also when the copy was then
     // taken out of the look or went with it, and also when the art style was read.
-    let read = |effect: &str, look: &str| {
-        open_symbol_type(
-            &rim_style(effect),
-            &format!("{}{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", symbol_square(-2.0, -2.0, 2.0, 2.0), on_comment_lines(&text_object(0))),
-        )
-    };
+    let body =
+        |look: &str| format!("{}{look}0 0 Xd\n6 () XW\n{}1 (Rim) XW\n", symbol_square(-2.0, -2.0, 2.0, 2.0), on_comment_lines(&text_object(0)));
+    let read = |effect: &str, look: &str| open_symbol_type(&rim_style(effect), &body(look));
     // The style read: the type has its fill and stroke, and nothing is noted.
     let (tag, noted, notes) = read("", &copies_look());
     let (styled, _) = tag.unwrap_or_else(|| panic!("the symbol was left out: {notes:?}"));
@@ -11072,6 +11076,15 @@ fn a_symbol_whose_styled_type_has_copies_in_its_look_is_kept() {
     let (plain, _) = tag.unwrap_or_else(|| panic!("the symbol was left out: {notes:?}"));
     assert!(matches!(plain.as_slice(), [(t, n)] if t == "Bang" && *n < styled[0].1), "{plain:?} {notes:?}");
     assert!(noted && crate::is_loss(crate::import::ai::TYPE_STYLE_UNREAD), "{notes:?}");
+    // Its characters keep their own fill, which isn't one of the object's items.
+    let (art, _) = tag_art(&bang_and_side(), &rim_style("Made Up Effect"), &body(&copies_look()));
+    let mut painted = vec![];
+    art.unwrap().walk(&mut |n| {
+        if let NodeKind::Text(t) = &n.kind {
+            painted.extend(t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| !r.style.fill.is_none()));
+        }
+    });
+    assert!(!painted.is_empty() && painted.iter().all(|p| *p), "{painted:?}");
     let drawn = drawn_look();
     // If the rectangle is fully transparent, the type's lost style is noted.
     let transparent = drawn.replace("0 0 1 0 k\n", "0 0 0 0 0 Xy\n0 0 1 0 k\n") + "0 1 0 0 0 Xy\n";

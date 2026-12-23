@@ -15,7 +15,7 @@ use super::{
     Affine, Arc, BTreeSet, Document, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
-use vectorcraft_doc::{ImageBlob, PlacedDocument, Symbol, TextObject};
+use vectorcraft_doc::{Appearance, ImageBlob, PlacedDocument, Symbol};
 
 /// Which box of the editing copy is the page.
 #[derive(Clone, Copy)]
@@ -886,35 +886,40 @@ fn plain_type_note(
     }
     let in_symbols = symbol_text_objects(doc);
     let filled = |slot: &NodeId| layers.get(slot).or_else(|| symbols.get(slot));
-    let type_of = |id: &NodeId| {
-        in_symbols.get(id).copied().or_else(|| {
-            let n = doc.node(*id)?;
-            let NodeKind::Text(t) = &n.kind else { return None };
-            Some((n, &**t))
-        })
-    };
-    let types = |f: &Filled| -> Vec<_> { f.text.iter().filter_map(|id| type_of(id).or_else(|| retyped.get(id).and_then(type_of))).collect() };
+    let type_of = |id: &NodeId| in_symbols.get(id).map(|(n, _)| *n).or_else(|| doc.node(*id).filter(|n| matches!(n.kind, NodeKind::Text(_))));
+    let types = |f: &Filled| -> Vec<&Node> { f.text.iter().filter_map(|id| type_of(id).or_else(|| retyped.get(id).and_then(type_of))).collect() };
     let came_in = |slot: &NodeId| filled(slot).is_some_and(|f| !types(f).is_empty());
     // Anything left of the type beside a copy draws there, as other art in the look does: warped type
     // as its drawn look (under its own id), the page's type as outlines, or its painted frame alone.
-    // Type left as type draws there unless its paints are all hidden or fully transparent.
+    // The type and its frame, which may be a path beside it, are taken together: they draw there
+    // unless all their paints are hidden or fully transparent.
     let drawn = |slot: &NodeId| {
         filled(slot).is_some_and(|f| {
-            types(f).into_iter().any(|(n, t)| !paints_unseen(n, t)) || f.objects.iter().any(|id| type_of(id).is_none() && doc.node(*id).is_some())
+            let objects = f.objects.iter().filter_map(|id| doc.node(*id));
+            objects.chain(types(f)).map(paint_shows).max().is_some_and(|shows| shows != Some(false))
         })
     };
     left.iter().any(|t| came_in(&t.slot) && !t.beside.iter().any(drawn)).then(|| ai::TYPE_STYLE_UNREAD.to_string())
 }
 
-/// Does type `t` of node `n` have fills or strokes of its own, all of them hidden or fully
-/// transparent, as its frame's are, and characters with no paint? The characters' own paints draw
-/// beside the object's. Type with no paint at all isn't such type.
-fn paints_unseen(n: &Node, t: &TextObject) -> bool {
-    let frame = t.type_path_paint.as_deref().into_iter().flat_map(|a| &a.items);
-    let mut painted = n.appearance.items.iter().chain(frame).filter(|i| !i.paint().is_none()).peekable();
-    painted.peek().is_some()
-        && painted.all(|i| !i.visible() || i.opacity() <= 0.0)
-        && t.runs.iter().all(|r| r.text.is_empty() || (r.style.fill.is_none() && !r.style.has_stroke()))
+/// Does a paint of `n` or of an object in it show? `None` when there is no paint at all, and
+/// `Some(false)` when every fill and stroke is hidden or fully transparent, or in an object that is.
+/// The paints of type are its object's, its frame's and its characters'. An object other than type, a
+/// path, a compound path or a group shows. `n`'s own visibility and opacity don't count.
+fn paint_shows(n: &Node) -> Option<bool> {
+    let shows = |a: &Appearance| a.items.iter().filter(|i| !i.paint().is_none()).map(|i| i.visible() && i.opacity() > 0.0).max();
+    let inside = match (&n.kind, n.children()) {
+        (NodeKind::Text(t), _) => {
+            let characters = t.runs.iter().any(|r| !r.text.is_empty() && (!r.style.fill.is_none() || r.style.has_stroke()));
+            characters.then_some(true).max(t.type_path_paint.as_deref().and_then(shows))
+        }
+        (NodeKind::Path { .. } | NodeKind::Compound { .. }, _) => None,
+        (NodeKind::Group { .. }, Some(children)) => {
+            children.iter().map(|c| if c.visible && c.opacity > 0.0 { paint_shows(c) } else { Some(false) }).max().flatten()
+        }
+        _ => Some(true),
+    };
+    shows(&n.appearance).max(inside)
 }
 
 /// The Asset Export assets holding a text object's slot hold what the slot became (`filled`): its
@@ -4894,29 +4899,80 @@ mod candidate_tests {
         assert!(texts.iter().enumerate().all(|(i, t)| *t == format!("Story {i}")), "{texts:?}");
     }
 
+    /// An appearance of one black fill.
+    fn one_fill(visible: bool, opacity: f32) -> Appearance {
+        let layer = vectorcraft_doc::FillLayer {
+            visible,
+            opacity,
+            ..vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK))
+        };
+        Appearance { items: vec![vectorcraft_doc::AppearanceItem::Fill(layer)], ..Default::default() }
+    }
+
+    /// Point type "Side" with the paint `characters`.
+    fn side_type(id: NodeId, characters: vectorcraft_color::Paint) -> Node {
+        let style = vectorcraft_doc::CharStyle { fill: characters, ..Default::default() };
+        Node::new(id, NodeKind::Text(Box::new(vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Side", style))))
+    }
+
     #[test]
     fn type_with_a_paint_that_shows_on_its_object_frame_or_characters_is_seen() {
         use vectorcraft_color::{Color, Paint};
-        use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer};
-        let fill = |visible: bool, opacity: f32| {
-            let layer = FillLayer { visible, opacity, ..FillLayer::new(Paint::solid(Color::BLACK)) };
-            Appearance { items: vec![AppearanceItem::Fill(layer)], ..Default::default() }
-        };
-        let (clear, hidden, shown) = (|| fill(true, 0.0), || fill(false, 1.0), || fill(true, 0.5));
-        for (what, object, frame, characters, unseen) in [
-            ("a transparent fill", clear(), None, Paint::None, true),
-            ("a hidden fill", hidden(), None, Paint::None, true),
-            ("a fill that shows", shown(), None, Paint::None, false),
-            ("a transparent frame", clear(), Some(clear()), Paint::None, true),
-            ("a frame that shows", clear(), Some(shown()), Paint::None, false),
-            ("characters that show", clear(), None, Paint::solid(Color::BLACK), false),
-            ("no paint at all", Appearance::default(), None, Paint::None, false),
+        let (clear, hidden, shown) = (|| one_fill(true, 0.0), || one_fill(false, 1.0), || one_fill(true, 0.5));
+        for (what, object, frame, characters, expected) in [
+            ("a transparent fill", clear(), None, Paint::None, Some(false)),
+            ("a hidden fill", hidden(), None, Paint::None, Some(false)),
+            ("a fill that shows", shown(), None, Paint::None, Some(true)),
+            ("a transparent frame", clear(), Some(clear()), Paint::None, Some(false)),
+            ("a frame that shows", clear(), Some(shown()), Paint::None, Some(true)),
+            ("characters that show", clear(), None, Paint::solid(Color::BLACK), Some(true)),
+            ("no paint at all", Appearance::default(), None, Paint::None, None),
         ] {
-            let mut text = TextObject::point(craft_geom::Point::ZERO, "Side", vectorcraft_doc::CharStyle { fill: characters, ..Default::default() });
-            text.type_path_paint = frame.map(Box::new);
-            let mut node = Node::new(NodeId(1), NodeKind::Text(Box::new(text.clone())));
+            let mut node = side_type(NodeId(1), characters);
+            if let NodeKind::Text(text) = &mut node.kind {
+                text.type_path_paint = frame.map(Box::new);
+            }
             node.appearance = object.into();
-            assert_eq!(paints_unseen(&node, &text), unseen, "{what}");
+            assert_eq!(paint_shows(&node), expected, "{what}");
+        }
+    }
+
+    /// Type beside type that lost its look may have its frame as a path, in a group with it or
+    /// before it ([`frames_join_slots`]): it draws there when a paint of the frame or the type shows.
+    #[test]
+    fn type_whose_frame_is_a_path_beside_it_draws_when_a_paint_of_either_shows() {
+        use vectorcraft_color::{Color, Paint};
+        // GUARDS: the group of a frame and its type counted as art that draws whatever its paints.
+        for (what, frame, characters, noted) in [
+            ("a transparent frame", one_fill(true, 0.0), Paint::None, true),
+            ("a hidden fill on the frame", one_fill(false, 1.0), Paint::None, true),
+            ("a frame that shows", one_fill(true, 0.5), Paint::None, false),
+            ("characters that show", one_fill(true, 0.0), Paint::solid(Color::BLACK), false),
+            ("no paint at all", Appearance::default(), Paint::None, false),
+        ] {
+            for grouped in [true, false] {
+                let mut doc = Document::new(100.0, 100.0);
+                let [plain, side, path, group] = [(); 4].map(|()| doc.alloc_id());
+                let frame = Node::path(path, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), frame.clone());
+                let framed = vec![Arc::new(frame), Arc::new(side_type(side, characters.clone()))];
+                let layer = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap();
+                layer.push(Arc::new(side_type(plain, Paint::solid(Color::BLACK))));
+                let objects = if grouped {
+                    layer.push(Arc::new(Node::group(group, framed)));
+                    vec![group]
+                } else {
+                    layer.extend(framed);
+                    vec![path, side]
+                };
+                let (plain_slot, side_slot) = (NodeId(1001), NodeId(1002));
+                let filled = std::collections::HashMap::from([
+                    (plain_slot, Filled { text: vec![plain], objects: vec![plain] }),
+                    (side_slot, Filled { text: vec![side], objects }),
+                ]);
+                let left = [ai::TypeLeftPlain { slot: plain_slot, beside: vec![side_slot] }];
+                let note = plain_type_note(&doc, &left, [&filled, &Default::default()], &Default::default());
+                assert_eq!(note.is_some(), noted, "{what}, grouped: {grouped}");
+            }
         }
     }
 
