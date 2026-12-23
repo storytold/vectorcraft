@@ -627,12 +627,13 @@ pub(super) fn export_text_warnings(d: &Document, layers: &[Arc<Node>], areas: &[
 }
 
 /// The output-area text warning walk, with `None` meaning the entire document and `Some([])`
-/// meaning a selected output with no regions. The type in the symbols and patterns that the art of
-/// placed documents draws counts for the omitted Ruby readings.
+/// meaning a selected output with no regions. The type in the symbols, patterns and scatter brushes
+/// that the art of placed documents draws counts for the omitted Ruby readings.
 pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
     let _reads = d.nest_placed_reads();
-    // Without this, only the documents placed outside the art of the stored brushes are mounted.
-    let scoped = d.unknown.contains_key(vectorcraft_brush::DOC_KEY).then(|| {
+    // Strokes in placed art draw with the brushes of their own file, and the documents placed in
+    // the art of stored brushes are mounted too.
+    let scoped = (d.has_placed() || d.unknown.contains_key(vectorcraft_brush::DOC_KEY)).then(|| {
         let mut scoped = d.clone();
         vectorcraft_brush::scope_placed_brushes(&mut scoped);
         scoped
@@ -1112,7 +1113,7 @@ impl<'a> Printed<'a> {
                 let shifted = translated_areas(areas, offset);
                 let areas = offset.and(shifted.as_ref().or(areas));
                 let own = std::mem::replace(&mut self.own, false);
-                for art in p.art(n) {
+                for art in p.art_in(n, Some(self.d)) {
                     self.node(&art, areas);
                 }
                 self.own = own;

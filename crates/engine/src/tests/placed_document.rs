@@ -2683,10 +2683,12 @@ fn what_cant_be_placed_linked_is_an_error() {
 }
 
 /// A document at `path` with type whose ruby is too much to lay out, in the art of its symbol (or,
-/// for `pattern`, its pattern) `Label`. It shows that art, except for `unused`; for `hidden` the
-/// type in the art is hidden.
+/// for `pattern`, its pattern, and for `brush` and `symbol line`, its scatter brush) `Label`. It
+/// shows that art, except for `unused`; for `hidden` the type in the art is hidden, and for `symbol
+/// line` the line with the brush is in a symbol.
 fn ruby_source(path: &str, holder: &str) {
     use std::sync::Arc;
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
     use vectorcraft_doc::{CharStyle, PatternDef, RubySpan, Symbol, TextObject, pattern::pattern_paint};
 
     // More pieces of readings over four lines than a layout sets.
@@ -2700,18 +2702,32 @@ fn ruby_source(path: &str, holder: &str) {
     label.visible = holder != "hidden";
     let back = Node::path(vectorcraft_doc::NodeId(901), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), look(BLUE));
     let art = Arc::new(Node::group(vectorcraft_doc::NodeId(902), vec![Arc::new(back), Arc::new(label)]));
+    // A line along the middle, with room for one copy of the art.
+    let mut brushed = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    brushed.stroke_mut().unwrap().brush = Some("Label".into());
+    let ends = [craft_geom::Point::new(0.0, 30.0), craft_geom::Point::new(100.0, 30.0)];
+    let line = |id| Node::path(id, shapes::line(ends[0], ends[1]), brushed.clone());
     let id = d.alloc_id();
+    let instance = |symbol: &str| Node::new(id, NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
     let shown = match holder {
-        "symbol" | "hidden" => Node::new(id, NodeKind::SymbolInstance { symbol: "Label".into(), xf: craft_geom::Affine::IDENTITY }),
+        "symbol" | "hidden" => instance("Label"),
+        "brush" => line(id),
+        "symbol line" => {
+            d.symbols.push(Symbol { dynamic: false, name: "Line".into(), art: Arc::new(line(vectorcraft_doc::NodeId(903))) });
+            instance("Line")
+        }
         _ => {
             let paint = if holder == "pattern" { pattern_paint("Label") } else { Paint::solid(Color::WHITE) };
             Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 60.0)), Appearance::basic(paint, Paint::None, 0.0))
         }
     };
-    if holder == "pattern" {
-        d.patterns.push(PatternDef::new("Label", vec![art]));
-    } else {
-        d.symbols.push(Symbol { dynamic: false, name: "Label".into(), art });
+    match holder {
+        "pattern" => d.patterns.push(PatternDef::new("Label", vec![art])),
+        "brush" | "symbol line" => {
+            let kind = BrushKind::Scatter(Scatter { art: (*art).clone(), ..Default::default() });
+            vectorcraft_brush::store(&mut d, &[Brush { name: "Label".into(), kind }]);
+        }
+        _ => d.symbols.push(Symbol { dynamic: false, name: "Label".into(), art }),
     }
     d.insert(Some(d.layers[0].id), 0, shown).unwrap();
     write(path, &vectorcraft_format::save_file(&d));
@@ -2748,6 +2764,23 @@ fn exports_report_ruby_left_out_in_a_placed_documents_symbols_and_patterns() {
         assert_ruby_reported(&mut s, reported, holder);
         radial_blur(&mut s, id);
         assert_ruby_reported(&mut s, reported, &format!("{holder} as an image"));
+    }
+}
+
+/// The same for a scatter brush of the placed file, on a line of its layers or of its symbol, when
+/// an effect turns the placed document into an image and the document that shows it stores no
+/// brushes.
+#[test]
+fn exports_report_ruby_left_out_in_a_placed_documents_own_brush() {
+    let dir = Folder::new("placed-own-brush-ruby");
+    for holder in ["brush", "symbol line"] {
+        let src = dir.file(&format!("{holder}.vectorcraft"));
+        ruby_source(&src, holder);
+        let mut s = session();
+        let id = place(&mut s, &src);
+        assert!(!s.doc().unwrap().doc.unknown.contains_key(vectorcraft_brush::DOC_KEY), "{holder}");
+        radial_blur(&mut s, id);
+        assert_ruby_reported(&mut s, 1, holder);
     }
 }
 
