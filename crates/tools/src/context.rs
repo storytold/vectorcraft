@@ -463,6 +463,10 @@ pub struct ToolContext<'a> {
     /// lands its nearest anchor or edge on the other art's paths
     /// ([`guides::Targets::snap_moved_art`]).
     pub snap_moved_nearest: bool,
+    /// Smart Guides → Snap Moved Objects Tangent to Paths: with [`Self::snap_tangent`], the outline of
+    /// a dragged selection lands tangent to the other art's paths, wherever it was grabbed
+    /// ([`guides::Targets::snap_moved_art`]).
+    pub snap_moved_tangent: bool,
     /// Smart Guides → Snapping Scope: the art whose anchors, edges, centres, gaps and glyphs give
     /// snap targets ([`Self::snap_art`]); the whole document by default.
     pub snap_scope: guides::SnapScope,
