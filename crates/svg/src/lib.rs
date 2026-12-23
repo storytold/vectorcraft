@@ -83,6 +83,8 @@
 //!   running once along the vector.
 //! * `<image>` files are read through [`ImportOptions`]: rasters stay linked, SVG files (and SVG
 //!   `data:` URLs) become art (without their text), missing ones a placeholder keeping the link.
+//! * `<foreignObject>` content (HTML) is left out, with a warning when a browser would show it and
+//!   the file has no other art for it.
 //! * Text lines after the first start at the first line's x; absolute positions inside type on a
 //!   path are ignored; vertical text sets every glyph sideways.
 //! * A `<text>` in a `<clipPath>`, or a `<use>` there that shows one, clips by its glyph outlines.

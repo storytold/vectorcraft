@@ -1073,3 +1073,76 @@ fn entities_repeated_in_element_content_are_refused_and_namespace_entities_impor
     let (d, _) = import_with(ns, &ImportOptions::default()).unwrap();
     assert_eq!(art(&d).len(), 1, "the rectangle");
 }
+
+/// The warnings about `<foreignObject>`s that importing `body` gives.
+fn foreign_notes(body: &str) -> Vec<String> {
+    let (_, w) = import_with(&svg(body), &ImportOptions::default()).unwrap();
+    w.into_iter().filter(|w| w.contains("foreignObject")).collect()
+}
+
+/// A `<foreignObject>` with attributes `attributes` that holds `html`.
+fn foreign(attributes: &str, html: &str) -> String {
+    format!(r#"<foreignObject x="20" y="30" width="160" height="40" {attributes}>{html}</foreignObject>"#)
+}
+
+const LABEL: &str = r#"<div xmlns="http://www.w3.org/1999/xhtml">Label</div>"#;
+
+/// #14054: HTML content that a browser shows and import leaves out is counted in a warning.
+#[test]
+fn html_content_left_out_is_reported() {
+    let div = |style: &str| foreign("", &format!(r#"<div xmlns="http://www.w3.org/1999/xhtml" style="{style}"/>"#));
+    let label = foreign("", LABEL);
+    let cases = [
+        (label.clone(), 1),
+        (format!("<g>{label}</g>{label}"), 2),
+        // What Figma writes for the gradients SVG doesn't have.
+        (div("background:conic-gradient(red, blue)"), 1),
+        (foreign("", r#"<img xmlns="http://www.w3.org/1999/xhtml" src="a.png"/>"#), 1),
+        // In a used symbol, once.
+        (format!(r##"<symbol id="s">{label}</symbol><use href="#s"/><use href="#s" y="50"/>"##), 1),
+        // A `<switch>` with nothing else, or nothing else that shows.
+        (format!("<switch>{label}</switch>"), 1),
+        (format!("<switch>{}<g/></switch>", foreign(r#"requiredExtensions="http://www.w3.org/1999/xhtml""#, LABEL)), 1),
+        (format!(r#"<switch>{label}<text x="20" y="50" visibility="hidden">Label</text></switch>"#), 1),
+        (format!(r#"<switch>{label}<g display="none"><text x="20" y="50">Label</text></g></switch>"#), 1),
+        // The other art leads back to the switch.
+        (format!(r##"<switch id="loop">{label}<use href="#loop"/></switch>"##), 1),
+        // Import draws the group, not the text a browser without `<foreignObject>` never gets to.
+        (format!(r#"<switch><g>{label}</g><text x="20" y="50">Label</text></switch>"#), 1),
+    ];
+    for (body, count) in cases {
+        let w = foreign_notes(&body);
+        assert!(matches!(w.as_slice(), [w] if w.starts_with(&count.to_string())), "{body}: {w:?}");
+    }
+}
+
+#[test]
+fn html_content_with_other_art_or_nothing_to_show_is_not_reported() {
+    let label = foreign("", LABEL);
+    let text = r#"<text x="20" y="50">Label</text>"#;
+    let html = |html: &str| foreign("", &format!(r#"<div xmlns="http://www.w3.org/1999/xhtml">{html}</div>"#));
+    for body in [
+        // Other art in its place, as diagram tools write it.
+        format!("<switch>{}{text}</switch>", foreign(r#"requiredFeatures="http://www.w3.org/TR/SVG11/feature#Extensibility""#, LABEL)),
+        format!(r##"<defs><g id="t">{text}</g></defs><switch>{label}<g><use href="#t"/></g></switch>"##),
+        format!("<switch>{text}{label}</switch>"),
+        format!("<switch>{label}<g><switch>{label}{text}</switch></g></switch>"),
+        // For an application only: Illustrator's own data.
+        foreign(r#"requiredExtensions="http://ns.adobe.com/AdobeIllustrator/10.0/""#, LABEL),
+        // Empty.
+        foreign("", ""),
+        html(" \n <span> </span><!-- none --><style>p { color: red }</style>"),
+        html(r#"<p style="background: none; border: 0">&#160;</p>"#),
+        // Hidden.
+        format!(r#"<g display="none">{label}</g>"#),
+        format!("<style>.off {{ display: none }}</style>{}", foreign(r#"class="off""#, LABEL)),
+        format!(r#"<g visibility="hidden">{label}</g>"#),
+        foreign(r#"opacity="0""#, LABEL),
+        html(r#"<p style="display: none">Label</p><p style="visibility: hidden">Label</p>"#),
+        format!(r#"<foreignObject width="0" height="40">{LABEL}</foreignObject><foreignObject>{LABEL}</foreignObject>"#),
+        // Not drawn.
+        format!(r#"<defs>{label}</defs><symbol id="s">{label}</symbol>"#),
+    ] {
+        assert_eq!(foreign_notes(&body), Vec::<String>::new(), "{body}");
+    }
+}

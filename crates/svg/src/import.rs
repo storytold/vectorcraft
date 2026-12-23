@@ -56,6 +56,7 @@ mod css;
 mod css_transform;
 mod depth;
 mod files;
+mod foreign_object;
 mod fx;
 mod linear_rgb;
 mod symbol_units;
@@ -160,6 +161,8 @@ pub(crate) fn import_finding(
         return Err(too_deep());
     };
     let (svg, found) = prepass(svg, &scan.markers, &xml, opts)?;
+    // In the XML as written: the prepass's edits show the undisplayed objects.
+    let foreign = foreign_object::note(&xml);
     let rewritten = matches!(svg, Cow::Owned(_));
     // The prepass's edits are in the text: the XML is read again only when it made any.
     let xml = match &svg {
@@ -173,6 +176,7 @@ pub(crate) fn import_finding(
     let units = RootUnits::of(xml.root_element(), sizing);
     let root_name = root_layer_name(xml.root_element());
     let mut warnings = found.warnings;
+    warnings.extend(foreign);
     let text_xml = found.text_source.as_deref().map(parse).transpose()?;
     let (src, slots) = text::prepare(svg, &xml, text_xml.as_ref(), units.dpi, &mut warnings);
     // Before usvg copies what `<use>`s show and the style values of each copy: the text usvg reads.
