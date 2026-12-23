@@ -2781,7 +2781,7 @@ Such objects in the art of a symbol are left out of its instances too, and an in
 else is left out unless the instance has an effect of its own, or a fill or stroke with a live-effect plug-in that
 paints its pieces. The instance's own fill only stains solid colors in the art and its stroke draws nothing. A repeat whose
 source holds nothing else is left out too, unless the repeat has an effect or paint of its own, is distorted by its
-boundary's effects, or colors its copies so that they draw. A group in the art of a
+boundary's effects, colors its copies so that they draw, or is in a layer or group whose own fill or stroke paints. A group in the art of a
 symbol whose own fill or stroke paints, or that has an effect, is measured with all it holds. In the art of a dynamic
 symbol, an object that an instance's fill, stroke or opacity makes the plot draw is measured. The art of an instance
 that goes through 9-slice guides is placed through them first, and

@@ -843,6 +843,44 @@ fn a_plot_of_the_arts_bounds_keeps_a_repeater_that_colors_clear_art() {
     }
 }
 
+/// A Repeater of a clear gradient is measured when its boundary's effects distort its copies, when
+/// it has an effect or a fill of its own, and in a group with a stroke, which draws along the
+/// region the Repeater clips to. Without any of these it is not.
+#[test]
+fn a_plot_of_the_arts_bounds_keeps_repeaters_of_clear_art_with_effects_or_paint() {
+    use craft_geom::Rect;
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, RepeatKind, RepeatSpec};
+
+    let shift = || vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true }];
+    let black = Paint::solid(Color::BLACK);
+    for (case, measured) in [("plain", false), ("distorted", true), ("own effect", true), ("own fill", true), ("stroked group", true)] {
+        let mut d = Document::new(400.0, 400.0);
+        let square = plot_clear_rect(&mut d, Rect::new(0.0, 0.0, 10.0, 10.0));
+        let boundary = plot_rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), true);
+        let mut spec = RepeatSpec::repeater(vec![square], boundary);
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        if case == "distorted" {
+            grid.distorted = true;
+            grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: shift() }));
+        }
+        let mut n = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        match case {
+            "own effect" => n.appearance.effects = shift(),
+            "own fill" => n.appearance = Appearance::basic(black.clone(), Paint::None, 0.0).into(),
+            "stroked group" => {
+                n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+                n.appearance = Appearance::basic(Paint::None, black.clone(), 2.0).into();
+            }
+            _ => {}
+        }
+        plot_on_layer(&mut d, n);
+        assert_eq!(super::export_art_bounds(&d, "hpgl").is_some(), measured, "{case}");
+    }
+}
+
 /// An instance's own fill stains only solid colors in its symbol's art and its stroke draws nothing,
 /// so an instance of art that a plot draws nothing of stays out of the bounds with either, on a
 /// layer and in the art of another symbol. An instance of painted art is measured.
