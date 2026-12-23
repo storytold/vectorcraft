@@ -236,4 +236,29 @@ fn fonts_only_named_list_the_glyphs_they_have() {
         "{roman} /SourceSans3-Regular findfont dup length dict begin {{ 1 index /FID ne {{ def }} {{ pop pop }} ifelse }} forall currentdict end \
          /Copy exch definefont pop /Copy isroman"
     ));
+    // A program that changes one font's list changes no other font's.
+    check(&format!(
+        "{roman} /SourceSans3-Regular findfont /CharStrings get /Agrave undef /SourceSans3-Regular isroman not /ABCDEF+SourceSans3-Regular isroman and"
+    ));
+}
+
+/// `glyphshow` sets the character a glyph's name says, in a font the file only names and, by the
+/// font's own glyph of that name, in one it carries.
+#[test]
+fn glyphshow_sets_the_character_its_name_says() {
+    let shown = |program: &str| {
+        let r = super::tests::read(program);
+        let mut shown = vec![];
+        r.document.walk(|n| {
+            if let NodeKind::Text(t) = &n.kind {
+                shown.push(t.plain_text());
+            }
+        });
+        shown
+    };
+    let set = "findfont 12 scalefont setfont 10 60 moveto";
+    assert_eq!(shown(&format!("/SourceSans3-Regular {set} /Agrave glyphshow /A glyphshow /hyphen glyphshow")), ["À", "A", "-"]);
+    let (h, _) = super::tests_composite::glyph('H');
+    let carried = super::tests_type42::font(&[h]);
+    assert_eq!(shown(&format!("{carried} /Plain42 {set} /g1 glyphshow")), ["H"]);
 }

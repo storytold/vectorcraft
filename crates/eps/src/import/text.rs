@@ -482,14 +482,14 @@ impl Interp<'_> {
                         self.group_glyphs(start, &name);
                     }
                     None => {
-                        let ch = glyph_char(&name);
+                        let ch = named_char(0, &name).unwrap_or('\u{2022}');
                         // In a CIDFont only named, the character is set as it is, not read through
                         // the CMap.
                         if let Some(mut named) = self.named_cid_font()? {
                             named.codes.push(0, Some(ch).filter(|c| !c.is_control()));
                             self.show_named_cid(&named, &Spacing::Plain, Draw::Fill)?;
                         } else {
-                            self.show(ch.encode_utf8(&mut [0; 4]).as_bytes())?;
+                            self.show_glyph(&name, ch)?;
                         }
                     }
                 }
@@ -712,6 +712,8 @@ impl Interp<'_> {
         d.insert(Key::name("FontBBox"), Obj::array(vec![Obj::Int(0), Obj::Int(-250), Obj::Int(1000), Obj::Int(1000)]));
         d.insert(Key::name("Encoding"), Obj::array(vec![Obj::name(".notdef"); 256]));
         d.insert(Key::name("CharStrings"), Obj::Dict(self.char_strings(&text)?));
+        // The encoding's entries.
+        self.alloc(256 * std::mem::size_of::<Obj>())?;
         let font = DictRef::new(d);
         self.fonts.borrow_mut().insert(key, Obj::Dict(font.clone()));
         Ok(font)
@@ -720,8 +722,8 @@ impl Interp<'_> {
     /// `CharStrings` for a font of name `name` whose program isn't in the file: programs look a glyph
     /// up there to learn whether the font has it (`/CharStrings get /Agrave known`). It lists
     /// `.notdef` and the names of [`GlyphNames`] whose character the face type in the font is set in
-    /// has a glyph for, each with an empty string. Fonts set in one face share it: in
-    /// PostScript a program can't write to it.
+    /// has a glyph for, each with an empty string. Each font has a dictionary of its own, as a
+    /// program can change it.
     fn char_strings(&mut self, name: &str) -> Res<DictRef> {
         // Finding the font costs about what it does when type is laid out in it (`set_text_in`).
         self.spend(300)?;
@@ -729,16 +731,14 @@ impl Interp<'_> {
         let face = vectorcraft_text::FontDb::global().face_version(&family, &style, version.as_deref());
         let names = GlyphNames::of(name);
         let key = (face.as_ref().map(|f| f.id()), names);
-        if let Some(d) = self.char_strings.get(&key) {
-            return Ok(d.clone());
-        }
-        let listed = READ_NAMES.iter().filter(|(n, c)| names.has(n) && face.as_ref().is_some_and(|f| f.covers(*c)));
-        let none = Obj::string(vec![]);
-        let d: Dict = std::iter::once(".notdef").chain(listed.map(|(n, _)| *n)).map(|n| (Key::name(n), none.clone())).collect();
-        self.alloc(d.len() * 64)?;
-        let d = DictRef::new(d);
-        self.char_strings.insert(key, d.clone());
-        Ok(d)
+        let d = self.char_strings.entry(key).or_insert_with(|| {
+            let listed = READ_NAMES.iter().filter(|(n, c)| names.has(n) && face.as_ref().is_some_and(|f| f.covers(*c)));
+            let none = Obj::string(vec![]);
+            std::iter::once(".notdef").chain(listed.map(|(n, _)| *n)).map(|n| (Key::name(n), none.clone())).collect()
+        });
+        let d = d.clone();
+        self.alloc(d.capacity() * std::mem::size_of::<(Key, Obj)>())?;
+        Ok(DictRef::new(d))
     }
 
     /// Font name `name` as a CIDFont's name and the name of a predefined CMap other than a Unicode
@@ -893,9 +893,39 @@ impl Interp<'_> {
     fn show_plain(&mut self, s: &[u8], spacing: &Spacing) -> Res {
         // Every code gets a move, also the control codes left out of the type.
         self.spend(s.len() as u64)?;
+        let plain = self.type42_plain(s)?;
+        // Each code's character, if it has one that shows (control codes don't).
+        let chars = match &plain {
+            Some((_, glyphs)) => glyphs.iter().map(|g| g.ch).collect::<Vec<_>>(),
+            None => self.named_chars(s).into_iter().map(Some).collect(),
+        };
+        self.show_chars(plain, chars, s, spacing)
+    }
+
+    /// `glyphshow` of glyph `name`, which says character `ch`, in a font that isn't a Type 3 font:
+    /// the glyph of that name in the font program the file carries, else `ch` as it is.
+    fn show_glyph(&mut self, name: &str, ch: char) -> Res {
+        let carried = match self.g.font.clone() {
+            Some(font) => self.embedded(&font)?.map(|data| (font, data)),
+            None => None,
+        };
+        let Some((font, data)) = carried else { return self.show_chars(None, vec![Some(ch)], &[0], &Spacing::Plain) };
+        let said = named_char(0, name);
+        let gid = {
+            let f = font.borrow();
+            char_string(&f, name).or_else(|| said.and_then(|c| data.gid_of(c))).or_else(|| char_string(&f, ".notdef")).unwrap_or(0)
+        };
+        let glyph = Plain { ch: said.or_else(|| data.char_of(gid)), gid, width: data.advance(gid) };
+        self.spend(data.take_work())?;
+        let ch = glyph.ch;
+        self.show_chars(Some((data, vec![glyph])), vec![ch], &[0], &Spacing::Plain)
+    }
+
+    /// [`Self::show_plain`] for codes `s` that stand for `chars`, with the glyphs of the font
+    /// program the font carries, if it carries one.
+    fn show_chars(&mut self, plain: Option<(Embedded, Vec<Plain>)>, chars: Vec<Option<char>>, s: &[u8], spacing: &Spacing) -> Res {
         let at = self.user_point()?;
         let (_, f1) = self.font()?;
-        let plain = self.type42_plain(s)?;
         if let Some((data, glyphs)) = &plain
             && glyphs.iter().any(|g| g.ch.is_none() && g.gid != 0)
         {
@@ -911,11 +941,6 @@ impl Interp<'_> {
                 None => false,
             },
             None => false,
-        };
-        // Each code's character, if it has one that shows (control codes don't).
-        let chars = match &plain {
-            Some((_, glyphs)) => glyphs.iter().map(|g| g.ch).collect::<Vec<_>>(),
-            None => self.named_chars(s).into_iter().map(Some).collect(),
         };
         let mut codes = Decoded::default();
         for (c, &code) in chars.into_iter().zip(s) {

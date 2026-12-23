@@ -118,9 +118,9 @@ pub(crate) struct Interp<'a> {
     /// The Type 1 fonts read from the encrypted part of their programs, by the `CharStrings`
     /// dictionary given to their font dictionaries (see `type1`).
     pub type1: Vec<(DictRef, Rc<super::type1::Font>)>,
-    /// The `CharStrings` dictionaries of the fonts the file only names, by the installed font they are
+    /// What the `CharStrings` dictionaries of the fonts the file only names are copied from, by the installed font they are
     /// set in and the names they can have (see `text`).
-    pub char_strings: HashMap<(Option<u32>, super::text::GlyphNames), DictRef>,
+    pub char_strings: HashMap<(Option<u32>, super::text::GlyphNames), Dict>,
     /// The CIDFonts a FontSet's Compact Font Format data defined, by their dictionaries: the
     /// data and the font's index in it (see `cid`).
     pub cff: Vec<(DictRef, Rc<super::cid::Cff>)>,

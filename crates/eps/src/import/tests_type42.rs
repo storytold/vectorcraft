@@ -14,7 +14,7 @@ use super::tests_composite::{FONT, glyph, sfnts};
 
 /// A program defining Type 42 font `/Plain42` whose `Encoding` gives codes 1 to `names.len()`
 /// glyph names `/g1`, `/g2`… mapped through `CharStrings` to the glyph of each of `glyphs`.
-fn font(glyphs: &[u32]) -> String {
+pub(super) fn font(glyphs: &[u32]) -> String {
     let mut enc = String::new();
     let mut strings = String::new();
     for (i, g) in glyphs.iter().enumerate() {
