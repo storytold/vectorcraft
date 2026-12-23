@@ -143,12 +143,32 @@
 //!   cover those imports and every line of the function that rewrites the file.
 //! - `clock-step`: test code that moves a `SystemTime` by a duration that is not a whole number of
 //!   100 ns steps, which Windows rounds down ([`clock_step`]).
+//! - `deep-stack`: a test that nests its input 200 levels deep or more on the stack its thread
+//!   happens to have ([`deep_stack`]).
+//! - `link-time`: a comparison of two whole documents that each link a file the test has just
+//!   written: a link read within 2 s of the write keeps no file time ([`link_time`]).
+//! - `path-word`: an assertion that looks for a word in a status or an error, when the path of the
+//!   test's temporary folder can hold that word ([`path_word`]).
 //! - `shared-folder`: two tests of a file that use one folder under the system temporary folder,
 //!   when one of them removes it ([`shared_process`]).
 //! - `shared-color`: a unit test that assigns a document color profile or changes Color Settings in
 //!   the process it shares with the crate's other tests ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
+//! - `value-skip`: a return with only a comment to explain it, when a value the test computed does
+//!   not fit ([`value_skip`]).
+//! - `fitted-bounds`: an exact comparison of the bounds of art that a projection or a curve fit made
+//!   with a rectangle of numbers ([`fitted_bounds`]).
+//! - `cache-key`: two tests of a file that put a placed file in the process's cache under one key
+//!   ([`cache_key`]).
+//! - `session-fonts`: a test about composite fonts that lays out type of two sessions without
+//!   lending the fonts of each document ([`session_fonts`]).
+//! - `set-compare`: an `assert_eq!` of a list collected into a set with another set the test builds,
+//!   which passes when an item is there twice ([`set_compare`]).
+//! - `silent-font-skip`: a test that returns when a font is missing without printing or asserting
+//!   anything ([`font_skip`]).
+//! - `dialog-before-panel`: a dialog opened on an app before the app goes into the panel fixture,
+//!   whose window does not hold it ([`panel_dialog`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
 //! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
@@ -177,11 +197,23 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+mod cache_key;
 mod clock_step;
+mod deep_stack;
 mod default_swatch;
 mod document_date;
+mod fitted_bounds;
+mod flow;
+mod font_skip;
+mod link_time;
 mod os_paths;
+mod panel_dialog;
+mod path_word;
+mod reach;
+mod session_fonts;
+mod set_compare;
 mod shared_process;
+mod value_skip;
 
 /// Test files that read Rust source on purpose: they audit the source tree.
 pub const SOURCE_AUDITS: &[&str] = &[
@@ -252,13 +284,23 @@ pub enum Rule {
     VerbatimPath,
     StampRace,
     ClockStep,
+    DeepStack,
+    LinkTime,
+    PathWord,
     SharedFolder,
     SharedColor,
     DocumentDate,
+    ValueSkip,
+    FittedBounds,
+    CacheKey,
+    SessionFonts,
+    SetCompare,
+    SilentFontSkip,
+    DialogBeforePanel,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 26] = [
+    pub const ALL: [Rule; 36] = [
         Rule::AllUnguarded,
         Rule::OnlyWeak,
         Rule::SelfCompare,
@@ -282,9 +324,19 @@ impl Rule {
         Rule::VerbatimPath,
         Rule::StampRace,
         Rule::ClockStep,
+        Rule::DeepStack,
+        Rule::LinkTime,
+        Rule::PathWord,
         Rule::SharedFolder,
         Rule::SharedColor,
         Rule::DocumentDate,
+        Rule::ValueSkip,
+        Rule::FittedBounds,
+        Rule::CacheKey,
+        Rule::SessionFonts,
+        Rule::SetCompare,
+        Rule::SilentFontSkip,
+        Rule::DialogBeforePanel,
     ];
 
     pub fn id(self) -> &'static str {
@@ -312,9 +364,19 @@ impl Rule {
             Rule::VerbatimPath => "verbatim-path",
             Rule::StampRace => "stamp-race",
             Rule::ClockStep => "clock-step",
+            Rule::DeepStack => "deep-stack",
+            Rule::LinkTime => "link-time",
+            Rule::PathWord => "path-word",
             Rule::SharedFolder => "shared-folder",
             Rule::SharedColor => "shared-color",
             Rule::DocumentDate => "document-date",
+            Rule::ValueSkip => "value-skip",
+            Rule::FittedBounds => "fitted-bounds",
+            Rule::CacheKey => "cache-key",
+            Rule::SessionFonts => "session-fonts",
+            Rule::SetCompare => "set-compare",
+            Rule::SilentFontSkip => "silent-font-skip",
+            Rule::DialogBeforePanel => "dialog-before-panel",
         }
     }
 
@@ -353,6 +415,13 @@ impl Rule {
             Rule::ClockStep => {
                 "step a `SystemTime` by a whole multiple of 100 ns (`Duration::from_nanos(100)`): Windows counts it in 100 ns steps and drops the rest"
             }
+            Rule::DeepStack => {
+                "run the walk on a thread with an explicit `stack_size`: the runner sets a test thread's stack, and frames are larger on Windows"
+            }
+            Rule::LinkTime => {
+                "give each file an old modification time (`set_modified`) before the test links it: a link read within 2 s of the write keeps no time"
+            }
+            Rule::PathWord => "compare the whole text, or look for a phrase of the message that the folder's path does not hold",
             Rule::SharedFolder => {
                 "give each test a folder of its own (`vectorcraft_testkit::TempDir`, or another name): `cargo test` runs the tests of a crate side by side"
             }
@@ -361,6 +430,25 @@ impl Rule {
             }
             Rule::DocumentDate => {
                 "pass `\"created\": null` (or one number for both) to `file.new` where the test makes the documents: without it each document takes the current second"
+            }
+            Rule::ValueSkip => {
+                "build the input so that the value is always there and `expect` it, or print `SKIPPED: …` before the return, which `cargo test -- --nocapture` shows: a comment is in no log"
+            }
+            Rule::FittedBounds => {
+                "assert that each edge is within a small distance (1e-9) of its number: a projection and a curve fit round in the last bits"
+            }
+            Rule::CacheKey => {
+                "give each test a key of its own: the cache of placed files is the whole process's, and `cargo test` runs the tests of a crate in one"
+            }
+            Rule::SessionFonts => {
+                "hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out: the font database keeps those of the session before"
+            }
+            Rule::SetCompare => "compare a sorted `Vec` on each side, or assert the length of the list too",
+            Rule::SilentFontSkip => {
+                "use a bundled font and require it, or print `SKIPPED: …` before the return, after an assertion that `CRAFT_FONTS_REQUIRED` is not 1 when craft-fonts supplies the font"
+            }
+            Rule::DialogBeforePanel => {
+                "make the panel first, open the dialog through `&mut panel.app()`, then draw a frame: the panel gives the app a window of its own"
             }
         }
     }
@@ -2636,7 +2724,17 @@ struct File<'a> {
     cfgs: Vec<CfgSpan>,
 }
 
-impl File<'_> {
+impl<'a> File<'a> {
+    fn new(path: &'a str, src: &'a str) -> File<'a> {
+        let m = mask(src);
+        let depths = brace_depths(&m);
+        let tests = tests_in(&m);
+        let regions = test_regions(path, &m, &tests);
+        let exec = executed(&m, &tests);
+        let cfgs = cfg_spans(&m, src.as_bytes());
+        File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
+    }
+
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
         let line = self.lines.of(at);
         Hit { path: self.path.to_owned(), line, rule, test: test.to_owned(), note, first: line, last: line, gates: vec![], report_only: false }
@@ -2668,13 +2766,7 @@ impl File<'_> {
 
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
-    let m = mask(src);
-    let depths = brace_depths(&m);
-    let tests = tests_in(&m);
-    let regions = test_regions(path, &m, &tests);
-    let exec = executed(&m, &tests);
-    let cfgs = cfg_spans(&m, src.as_bytes());
-    let file = File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs };
+    let file = File::new(path, src);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
     hits.extend(sleep_hits(&file));
@@ -2684,9 +2776,19 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(stamp_race_hits(&file, inherited_cfgs));
     hits.extend(os_paths::hits(&file, inherited_cfgs));
     hits.extend(clock_step::hits(&file, inherited_cfgs));
+    hits.extend(deep_stack::hits(&file));
+    hits.extend(link_time::hits(&file));
+    hits.extend(path_word::hits(&file));
     hits.extend(default_swatch::hits(&file));
     hits.extend(shared_process::hits(&file, inherited_cfgs));
     hits.extend(document_date::hits(&file));
+    hits.extend(value_skip::hits(&file));
+    hits.extend(fitted_bounds::hits(&file));
+    hits.extend(cache_key::hits(&file));
+    hits.extend(session_fonts::hits(&file));
+    hits.extend(set_compare::hits(&file));
+    hits.extend(font_skip::hits(&file));
+    hits.extend(panel_dialog::hits(&file));
     let allows = allows(src, &file.m);
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -2708,62 +2810,67 @@ fn executed(m: &[u8], tests: &[TestFn]) -> Vec<u8> {
                 blank(&mut out, at, close + 1);
             }
         }
-        // Only a `let` statement, not the pattern of an `if let` or `while let`. Statements are
-        // judged last first, and mentions are looked up in the code kept so far, so a call made
-        // only inside a closure that never runs (`let _ = || run();`) does not keep `run`.
-        let statements: Vec<usize> = words(m, b"let", t.open, t.close)
-            .into_iter()
-            .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')))
-            .collect();
-        for at in statements.into_iter().rev() {
-            // Non-ASCII letters (`_vérifier`) are part of the name, and Unicode whitespace is not.
-            let (name, name_end) = name_at(m, at + 3);
-            let name_end = name_end.min(t.close);
-            let eq = skip_ws(m, name_end);
-            if name_end == name || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
-                continue;
-            }
-            let wild = &m[name..name_end] == b"_";
-            let mut value = skip_ws(m, eq + 1);
-            let end = statement_end(m, at);
-            // Parentheses around the whole value (`(|| { … })`) do not call it; `(|| { … })()` does.
-            let mut limit = end;
-            // A tuple (`(|| (), { … })`) evaluates each element, so only one grouped expression is
-            // unwrapped.
-            while m.get(value) == Some(&b'(') {
-                match matching(m, value) {
-                    Some(close) if skip_ws(m, close + 1) == limit && !tuple_parts(&m[value + 1..close]) => {
-                        limit = close;
-                        value = skip_ws(m, value + 1);
-                    }
-                    _ => break,
-                }
-            }
-            let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
-            if is_async {
-                value = skip_ws(m, value + 5);
-            }
-            if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
-                value = skip_ws(m, value + 4);
-            }
-            // A closure (`|…| …`, `async |…| …`, `async move |…| …`) runs only when called. An async
-            // block is dropped when it is the whole value; `async { … }.await` runs it.
-            let closure = m.get(value) == Some(&b'|');
-            let unrun =
-                closure || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == limit));
-            // A value bound to `_` is dropped; one bound to a name the rest of the test never
-            // mentions is never called or awaited.
-            // Calling an async closure only makes a future, so one whose futures are all dropped
-            // never runs either.
-            let dropped = wild
-                || words(&out, &m[name..name_end], end, t.close).is_empty()
-                || (is_async && closure && futures_dropped(&out, &m[name..name_end], end, t.close));
-            if unrun && dropped && end < t.close {
-                blank(&mut out, at, end + 1);
-            }
-        }
+        blank_unrun(m, &mut out, (t.open, t.close));
     }
     out
+}
+
+/// Replaces the statements of the function body `m[open..close]` that bind a closure or an async
+/// block nothing runs by spaces in `out`, a copy of `m` in which more can be blank already.
+fn blank_unrun(m: &[u8], out: &mut [u8], (open, body_close): (usize, usize)) {
+    // Only a `let` statement, not the pattern of an `if let` or `while let`. Statements are
+    // judged last first, and mentions are looked up in the code kept so far, so a call made
+    // only inside a closure that never runs (`let _ = || run();`) does not keep `run`.
+    let statements: Vec<usize> = words(m, b"let", open, body_close)
+        .into_iter()
+        .filter(|&at| m[..at].trim_ascii_end().last().is_some_and(|c| matches!(c, b'{' | b';' | b'}')))
+        .collect();
+    for at in statements.into_iter().rev() {
+        // Non-ASCII letters (`_vérifier`) are part of the name, and Unicode whitespace is not.
+        let (name, name_end) = name_at(m, at + 3);
+        let name_end = name_end.min(body_close);
+        let eq = skip_ws(m, name_end);
+        if name_end == name || m.get(eq) != Some(&b'=') || m.get(eq + 1) == Some(&b'=') {
+            continue;
+        }
+        let wild = &m[name..name_end] == b"_";
+        let mut value = skip_ws(m, eq + 1);
+        let end = statement_end(m, at);
+        // Parentheses around the whole value (`(|| { … })`) do not call it; `(|| { … })()` does.
+        let mut limit = end;
+        // A tuple (`(|| (), { … })`) evaluates each element, so only one grouped expression is
+        // unwrapped.
+        while m.get(value) == Some(&b'(') {
+            match matching(m, value) {
+                Some(close) if skip_ws(m, close + 1) == limit && !tuple_parts(&m[value + 1..close]) => {
+                    limit = close;
+                    value = skip_ws(m, value + 1);
+                }
+                _ => break,
+            }
+        }
+        let is_async = m[value..].starts_with(b"async") && !m.get(value + 5).copied().is_some_and(is_ident);
+        if is_async {
+            value = skip_ws(m, value + 5);
+        }
+        if m[value..].starts_with(b"move") && !m.get(value + 4).copied().is_some_and(is_ident) {
+            value = skip_ws(m, value + 4);
+        }
+        // A closure (`|…| …`, `async |…| …`, `async move |…| …`) runs only when called. An async
+        // block is dropped when it is the whole value; `async { … }.await` runs it.
+        let closure = m.get(value) == Some(&b'|');
+        let unrun = closure || (is_async && m.get(value) == Some(&b'{') && matching(m, value).is_some_and(|close| skip_ws(m, close + 1) == limit));
+        // A value bound to `_` is dropped; one bound to a name the rest of the body never
+        // mentions is never called or awaited.
+        // Calling an async closure only makes a future, so one whose futures are all dropped
+        // never runs either.
+        let dropped = wild
+            || words(out, &m[name..name_end], end, body_close).is_empty()
+            || (is_async && closure && futures_dropped(out, &m[name..name_end], end, body_close));
+        if unrun && dropped && end < body_close {
+            blank(out, at, end + 1);
+        }
+    }
 }
 
 /// Whether every mention of the async closure `name` in `m[from..to]` calls it and drops the
@@ -5917,13 +6024,14 @@ fn top_level_contains(s: &str, pat: &str) -> bool {
     !top_level_at(s, pat).is_empty()
 }
 
-/// The byte offsets where `pat` starts in `s` outside every bracket.
+/// The byte offsets where `pat` starts in `s` outside every bracket, without overlaps (`a &&&b` holds
+/// one `&&`).
 fn top_level_at(s: &str, pat: &str) -> Vec<usize> {
     let (s, pat) = (s.as_bytes(), pat.as_bytes());
     let mut depth = 0i32;
-    let mut found = vec![];
+    let mut found: Vec<usize> = vec![];
     for (i, c) in s.iter().enumerate() {
-        if depth == 0 && s[i..].starts_with(pat) {
+        if depth == 0 && s[i..].starts_with(pat) && found.last().is_none_or(|last| last + pat.len() <= i) {
             found.push(i);
         }
         depth += match c {
@@ -7901,23 +8009,42 @@ fn opens_closure_or_fn(m: &[u8], open: usize, brace: usize) -> bool {
 /// why it returns; or its guard skips for a resource, a platform or a child process.
 fn skip_guard(file: &File, open: usize, at: usize, end: usize) -> bool {
     let m = &file.m;
-    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
-    let stmt = m[open..block].iter().rposition(|&c| c == b';' || c == b'}').map_or(open, |p| p + open);
+    let stmt = guard_statement(m, open, at);
     let line_end = find(m, b"\n", end).unwrap_or(m.len());
+    let commented = (stmt..line_end).any(|i| file.src[i..].starts_with(b"//") && m[i] == b' ');
+    commented || uncommented_skip(file, file.src, open, at, end)
+}
+
+/// Where the statement whose block ends with the return at `at` starts.
+fn guard_statement(m: &[u8], open: usize, at: usize) -> usize {
+    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
+    m[open..block].iter().rposition(|&c| c == b';' || c == b'}').map_or(open, |p| p + open)
+}
+
+/// [`skip_guard`] without its comments: the block asserts or prints first, or the guard skips for a
+/// resource, a platform or a child process. The names of those are read in `src`: the source, or the
+/// source without its comments.
+fn uncommented_skip(file: &File, src: &[u8], open: usize, at: usize, end: usize) -> bool {
+    let m = &file.m;
+    let block = m[open..at].iter().rposition(|&c| c == b'{').map_or(open, |p| p + open);
+    let stmt = guard_statement(m, open, at);
     let asserted = macro_calls(m, block, at).iter().any(|c| is_assert_macro(&c.name));
     let printed = macro_calls(m, stmt, at).iter().any(|c| c.name.ends_with("print") || c.name.ends_with("println"));
-    let commented = (stmt..line_end).any(|i| file.src[i..].starts_with(b"//") && m[i] == b' ');
-    if asserted || printed || commented {
-        return true;
-    }
-    let guard = norm(&file.src[stmt..end]);
+    let wide = &src[stmt.saturating_sub(250).max(open)..end];
+    asserted
+        || printed
+        || names_resource(&src[stmt..end])
+        || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
+        || !words(wide, b"CHILD", 0, wide.len()).is_empty()
+}
+
+/// Whether the code asks for a resource that can be missing, the platform or a child process.
+fn names_resource(code: &[u8]) -> bool {
+    let guard = norm(code);
     let lower = guard.to_ascii_lowercase();
-    let wide = &file.src[stmt.saturating_sub(250).max(open)..end];
     SKIP_GUARDS.iter().any(|g| guard.contains(g))
         || SKIP_GUARDS_ANY_CASE.iter().any(|g| lower.contains(g))
         || (lower.contains("fs::write(") && lower.contains(".is_err()"))
-        || ["in_own_process", "OWN_PROCESS", "_TEST_CHILD", "current_exe()"].iter().any(|g| contains(wide, g.as_bytes()))
-        || !words(wide, b"CHILD", 0, wide.len()).is_empty()
 }
 
 fn env_gates(v: &View, ctx: &Ctx) -> Vec<Hit> {

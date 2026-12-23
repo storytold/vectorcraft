@@ -664,6 +664,23 @@ impl TextObject {
                 true
             })
     }
+    /// Scale both direction handles of anchor `ai` of subpath `si` of type on a path's path by one
+    /// factor, the one that takes the out (`out`) or in handle to the point of its line nearest
+    /// `pos` in document space ([`crate::handles::handle_factor`]). False, changing nothing, as
+    /// [`Self::set_path_handle`], and for a handle with no length.
+    pub fn scale_path_handles(&mut self, (si, ai): (usize, usize), out: bool, pos: Point) -> bool {
+        let xf = self.xf;
+        matches!(self.kind, TextKind::OnPath { .. })
+            && self.reshape_local(|path, _| {
+                let Some(a) = path.anchor_mut(si, ai) else { return false };
+                // The factor is the page's. Scaling along a line is the same in text space, so the
+                // stored handles take it as they are and the stored anchor keeps its exact place.
+                let factor = crate::handles::handle_factor(a.transform(xf), out, pos);
+                let Some(scaled) = factor.and_then(|f| crate::handles::scaled_by(*a, f)) else { return false };
+                *a = scaled;
+                true
+            })
+    }
     /// Replace type on a path's path with `path`, given in document space; the brackets keep their
     /// fractions of the path. False, changing nothing, for other type, a degenerate `xf` or a path
     /// that would not be finite.
@@ -736,19 +753,40 @@ impl TextObject {
     }
 }
 
-impl crate::Document {
-    /// Keeps the character dimensions, indents, paragraph spacing and tab stops in range
-    /// ([`TextObject::keep_type_values_in_range`]) in the type of the layers, symbols, graph
-    /// designs, pattern swatches and the pattern definition that pattern editing's Cancel puts
-    /// back (opacity-mask art included), and the same attributes of the character and paragraph
-    /// styles. It recurses through the art: call it on a document no deeper than
-    /// [`crate::depth::MAX_DEPTH`].
-    pub fn keep_type_values_in_range(&mut self) {
-        let mut fix = |n: &mut crate::Node| {
+impl crate::Node {
+    /// Keeps the values a file or a client sets in this object and all it holds (opacity-mask art
+    /// included) within their ranges: the type's character dimensions, indents, paragraph spacing
+    /// and tab stops ([`TextObject::keep_type_values_in_range`]), its ruby spans
+    /// ([`TextObject::normalize_ruby`]: a range past the text, an inverted one or an empty reading
+    /// would lay out nothing), and the superscript, subscript and small caps proportions of the
+    /// type and of graphs' label styles ([`CharStyle::keep_scripts_in_range`]). It recurses through
+    /// the art: call it on art no deeper than [`crate::depth::MAX_DEPTH`].
+    pub fn keep_values_in_range(&mut self) {
+        crate::placed_document::each_mut(self, &mut |n| {
             if let crate::NodeKind::Text(t) = &mut n.kind {
                 t.keep_type_values_in_range();
+                t.normalize_ruby();
+                for r in &mut t.runs {
+                    r.style.keep_scripts_in_range();
+                }
             }
-        };
+            if let Some(g) = n.extras_if_any().and_then(|e| e.graph.as_deref_mut()) {
+                let l = &mut g.label_styles;
+                for st in [&mut l.values, &mut l.categories, &mut l.legend].into_iter().flatten() {
+                    st.keep_scripts_in_range();
+                }
+            }
+        });
+    }
+}
+
+impl crate::Document {
+    /// Keeps the values of the art of the layers, symbols, graph designs, pattern swatches and the
+    /// pattern definition that pattern editing's Cancel puts back within their ranges
+    /// ([`crate::Node::keep_values_in_range`]), and the same attributes of the character and
+    /// paragraph styles. It recurses through the art: call it on a document no deeper than
+    /// [`crate::depth::MAX_DEPTH`].
+    pub fn keep_values_in_range(&mut self) {
         let roots = self
             .layers
             .iter_mut()
@@ -757,8 +795,15 @@ impl crate::Document {
             .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
             .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
         for root in roots {
-            crate::placed_document::each_mut(std::sync::Arc::make_mut(root), &mut fix);
+            std::sync::Arc::make_mut(root).keep_values_in_range();
         }
+        self.keep_style_dimensions_in_range();
+        self.keep_style_scripts_in_range();
+    }
+
+    /// The character dimensions, indents, paragraph spacing and tab stops of the character and
+    /// paragraph styles, kept as [`TextObject::keep_type_values_in_range`] keeps the type's.
+    fn keep_style_dimensions_in_range(&mut self) {
         // Styles store the attributes they set by their serialized names (a number, or null for
         // Auto leading); a number is rewritten only when it changes.
         for def in self.char_styles.iter_mut() {
@@ -838,30 +883,6 @@ impl crate::Document {
                     *v = x.clamp(0.0, 100_000.0).into();
                 }
             }
-        }
-    }
-
-    /// Clamps the ruby spans of the type in the layers, symbols, graph designs, pattern swatches
-    /// and the pattern definition that pattern editing's Cancel puts back (opacity-mask art
-    /// included) to their text ([`TextObject::normalize_ruby`]). Loaded files and edits carry
-    /// ranges from outside: a range past the text, an inverted one or an empty reading would lay
-    /// out nothing. It recurses through the art: call it on a document no deeper than
-    /// [`crate::depth::MAX_DEPTH`].
-    pub fn fix_ruby(&mut self) {
-        let mut fix = |n: &mut crate::Node| {
-            if let crate::NodeKind::Text(t) = &mut n.kind {
-                t.normalize_ruby();
-            }
-        };
-        let roots = self
-            .layers
-            .iter_mut()
-            .chain(self.symbols.iter_mut().map(|s| &mut s.art))
-            .chain(self.graph_designs.iter_mut().map(|g| &mut g.art))
-            .chain(self.patterns.iter_mut().flat_map(|p| p.art.iter_mut()))
-            .chain(self.pattern_edit.iter_mut().filter_map(|pe| pe.original.as_mut()).flat_map(|p| p.art.iter_mut()));
-        for root in roots {
-            crate::placed_document::each_mut(std::sync::Arc::make_mut(root), &mut fix);
         }
     }
 }

@@ -2598,9 +2598,7 @@ fn missing_glyph_protection_keeps_the_variable_font_settings_of_the_font_kept() 
     let (to, c) = ("JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     db.add_font(two_axis_font().unwrap());
-    if !db.face(FROM, "Regular").is_some_and(|f| f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // An installed font of that name covers the character.
-    }
+    assert!(db.face(FROM, "Regular").unwrap().covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": FROM})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -2623,10 +2621,9 @@ fn missing_glyph_protection_keeps_the_version_of_the_font_kept() {
     let (to, c) = ("JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     db.add_font(twin_font(false).unwrap());
-    let older = db.face_version(FROM, "Regular", Some(TWIN_VERSIONS[0]));
-    if !older.is_some_and(|f| f.version == TWIN_VERSIONS[0] && f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // An installed font of that name covers the character.
-    }
+    let older = db.face_version(FROM, "Regular", Some(TWIN_VERSIONS[0])).unwrap();
+    assert_eq!(older.version, TWIN_VERSIONS[0]);
+    assert!(older.covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": FROM})).unwrap()["id"].as_u64().unwrap());
     if let Some(NodeKind::Text(t)) = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).map(|n| &mut n.kind) {
@@ -2646,10 +2643,8 @@ fn missing_glyph_protection_leaves_the_font_kept_out_of_the_warning() {
     let (from, to, c) = ("No Such Font Family", "JetBrains Mono", '\u{180}');
     let db = vectorcraft_text::FontDb::global();
     // The unavailable family is drawn in the fallback font, which has the character; the new font is installed and lacks it.
-    let installed = db.resolve(to, "Regular").is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact);
-    if !installed || !db.face(from, "Regular").is_some_and(|f| f.covers(c)) || db.face(to, "Regular").is_some_and(|f| f.covers(c)) {
-        return; // The fonts installed here cover other characters.
-    }
+    assert!(db.resolve(to, "Regular").is_some_and(|(_, m)| m == vectorcraft_text::FontMatch::Exact), "{to} is bundled");
+    assert!(db.face(from, "Regular").unwrap().covers(c) && !db.face(to, "Regular").unwrap().covers(c), "only the font kept has the character");
     let mut s = new_doc();
     let id = NodeId(s.execute("text.create", &json!({"x": 10, "y": 50, "text": "a\u{180}c", "font": from})).unwrap()["id"].as_u64().unwrap());
     s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -3829,6 +3824,33 @@ fn tool_icons_default_to_classic_and_current_survives_a_restart() {
     assert_eq!(restarted.execute("prefs.get", &json!({"key": "uiToolIcons"})).unwrap(), json!("current"));
     restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
     assert_eq!(restarted.prefs.ui_tool_icons, "classic");
+}
+
+/// User Interface › Tool Icon Size is Regular by default and in preferences saved before it existed. A larger size, once
+/// set, is saved and read back by a new session. The English name shown in Preferences sets a size too, in any letter
+/// case; a value that is no size is refused and changes nothing.
+#[test]
+fn tool_icon_size_defaults_to_regular_and_a_larger_one_survives_a_restart() {
+    let older: Prefs = serde_json::from_value(json!({"keyboardIncrement": 4})).unwrap();
+    assert_eq!(older.tool_icon_size, "regular");
+
+    let mut first = Session::new();
+    for (size, shown) in [("large", "LARGE"), ("extraLarge", "extra large")] {
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": "regular"})).unwrap();
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": shown})).unwrap();
+        assert_eq!(first.prefs.tool_icon_size, size, "the shown name in another letter case is accepted");
+        first.execute("prefs.set", &json!({"key": "toolIconSize", "value": size})).unwrap();
+        assert_eq!(first.prefs.tool_icon_size, size);
+        for bad in [json!("huge"), json!("extra"), json!(""), json!(true), json!(150)] {
+            assert!(first.execute("prefs.set", &json!({"key": "toolIconSize", "value": bad})).is_err(), "{bad}");
+            assert_eq!(first.prefs.tool_icon_size, size, "{bad} left the preference as it was");
+        }
+        let mut restarted = Session::new();
+        restarted.apply_prefs(serde_json::from_value(first.prefs.to_json()).unwrap());
+        assert_eq!(restarted.execute("prefs.get", &json!({"key": "toolIconSize"})).unwrap(), json!(size));
+        restarted.execute("prefs.reset", &json!({"category": "User Interface"})).unwrap();
+        assert_eq!(restarted.prefs.tool_icon_size, "regular");
+    }
 }
 
 /// Preferences saved with `addToolMenuBeside`, a setting there no longer is, load with their other settings, and the key
