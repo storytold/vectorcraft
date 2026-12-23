@@ -259,28 +259,83 @@ fn image_names<'a>(key: &str, embedded: bool, images: &'a Renames, rasters: &'a 
     if embedded && rasters.contains_key(key) { rasters } else { images }
 }
 
-/// Names in `dst` for the `used` definitions of `src` (`def`): the same name when `dst` has none
-/// (copied) or one that is the `same` (shared), else a free variant (`taken`, copied).
-fn names<T>(
-    used: &[String],
-    def: impl Fn(&str) -> Option<T>,
-    existing: impl Fn(&str) -> Option<T>,
+/// Names in `dst` for the `used` definitions of `src`: the same name when `dst` has none
+/// (copied) or one that is the `same` (shared), else a free variant (copied).
+fn names<'a, T>(
+    used: impl Iterator<Item = &'a String> + Clone,
+    src: &Definitions<'_, T>,
+    dst: &Definitions<'_, T>,
     same: impl Fn(&T, &T) -> bool,
-    taken: impl Fn(&str) -> bool,
 ) -> Renames {
     let mut out = Renames::new();
+    let mut claimed: BTreeSet<String> = used.clone().cloned().collect();
     for name in used {
-        let Some(d) = def(name) else { continue };
-        let entry = match existing(name) {
+        let Some(d) = src.get(name) else { continue };
+        let entry = match dst.get(name) {
             None => (Some(name.clone()), true),
-            Some(e) if same(&e, &d) => (Some(name.clone()), false),
-            Some(_) => {
-                (Some(unique_name(name, |c| taken(c) || used.iter().any(|u| u == c) || out.values().any(|(n, _)| n.as_deref() == Some(c)))), true)
-            }
+            Some(e) if same(e, d) => (Some(name.clone()), false),
+            Some(_) => (Some(free_name(name, &mut claimed, dst)), true),
         };
         out.insert(name.clone(), entry);
     }
     out
+}
+
+/// The first variant of `name` that neither `dst` holds nor `claimed` has, which it joins.
+fn free_name<T>(name: &str, claimed: &mut BTreeSet<String>, dst: &Definitions<'_, T>) -> String {
+    let free = unique_name(name, |c| dst.get(c).is_some() || claimed.contains(c));
+    claimed.insert(free.clone());
+    free
+}
+
+/// The first definition with each name in a document, as the document name lookups find it.
+struct Definitions<'a, T>(BTreeMap<&'a str, &'a T>);
+
+impl<'a, T> Definitions<'a, T> {
+    fn new(definitions: impl IntoIterator<Item = (&'a str, &'a T)>) -> Self {
+        let mut first = BTreeMap::new();
+        for (name, definition) in definitions {
+            count_name();
+            first.entry(name).or_insert(definition);
+        }
+        Self(first)
+    }
+
+    fn get(&self, name: &str) -> Option<&'a T> {
+        count_name();
+        self.0.get(name).copied()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&'a str, &'a T)> {
+        self.0.iter().map(|(&name, &definition)| {
+            count_name();
+            (name, definition)
+        })
+    }
+}
+
+/// The [`Definitions`] of the resources whose copies are matched by what they draw.
+struct DocumentDefinitions<'a> {
+    symbols: &'a Definitions<'a, Symbol>,
+    patterns: &'a Definitions<'a, PatternDef>,
+    brushes: &'a Definitions<'a, Brush>,
+    designs: &'a Definitions<'a, GraphDesign>,
+}
+
+/// The names in a list of [`Used`], each counted when it is read.
+fn listed(names: &[String]) -> impl Iterator<Item = &String> + Clone {
+    names.iter().inspect(|_| count_name())
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The names that [`Definitions`] and [`listed`] read on this thread, for tests that count work.
+    static NAMES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn count_name() {
+    #[cfg(test)]
+    NAMES_READ.with(|n| n.set(n.get() + 1));
 }
 
 /// `n` as `dst` would copy it in ([`Document::reid`]), with the ids a document of its own gives it:
@@ -362,10 +417,23 @@ fn uses_moved(a: &Node, m: ResourceNames<'_>) -> bool {
 }
 
 /// Copy each of `shared` in `map` under a free name, as [`names`] does for a definition `dst`
-/// holds differently.
-fn unshare(map: &mut Renames, shared: &[String], used: &[String], taken: impl Fn(&str) -> bool) {
+/// holds differently: a numbered variant of what `stem` gives for its name.
+fn unshare<'a, T>(
+    map: &mut Renames,
+    shared: &[String],
+    used: impl Iterator<Item = &'a String>,
+    dst: &Definitions<'_, T>,
+    stem: impl Fn(&str) -> &str,
+) {
+    if shared.is_empty() {
+        return;
+    }
+    let mut claimed: BTreeSet<String> = used.cloned().chain(map.values().filter_map(|(n, _)| n.clone())).collect();
     for name in shared {
-        let free = unique_name(name, |c| taken(c) || used.iter().any(|u| u == c) || map.values().any(|(n, _)| n.as_deref() == Some(c)));
+        let stem = stem(name);
+        // A cut stem can be free itself, but the copy is found again only by its number.
+        claimed.insert(stem.to_string());
+        let free = free_name(stem, &mut claimed, dst);
         map.insert(name.clone(), (Some(free), true));
     }
 }
@@ -464,52 +532,75 @@ fn pending_dependencies(key: &ResourceKey, src: &Document, brushes: &[Brush], pe
     dependencies
 }
 
+/// The base name and the number of a canonical numbered variant from `unique_name`.
+fn numbered_variant(name: &str) -> Option<(&str, u64)> {
+    let (base, suffix) = name.rsplit_once(' ')?;
+    if suffix.starts_with('0') || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let number = suffix.parse::<u64>().ok()?;
+    (number >= 2).then_some((base, number))
+}
+
+/// The definitions that a document holds, for [`matching_name`].
+struct Held<'a, T> {
+    definitions: &'a Definitions<'a, T>,
+    /// By base name, the canonical numbered variants from `unique_name` that no incoming resource
+    /// uses as its name.
+    numbered: BTreeMap<&'a str, BTreeMap<u64, (&'a str, &'a T)>>,
+}
+
+impl<'a, T> Held<'a, T> {
+    fn new<'u>(definitions: &'a Definitions<'a, T>, used: impl Iterator<Item = &'u String>) -> Self {
+        let used: BTreeSet<&str> = used.map(String::as_str).collect();
+        let mut numbered: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+        for (candidate, definition) in definitions.iter() {
+            if let Some((base, number)) = numbered_variant(candidate)
+                && !used.contains(candidate)
+            {
+                numbered.entry(base).or_default().insert(number, (candidate, definition));
+            }
+        }
+        Self { definitions, numbered }
+    }
+
+    /// Keep the variant `name` for the incoming resource that uses it now.
+    fn take(&mut self, name: &str) {
+        if let Some((base, number)) = numbered_variant(name)
+            && let Some(variants) = self.numbered.get_mut(base)
+        {
+            variants.remove(&number);
+        }
+    }
+}
+
 /// Prefer the original name, then only canonical numbered variants from `unique_name`, which
 /// start with `stem`.
 /// A free original name keeps its planned copy; another incoming name is never stolen.
-fn matching_name<T>(
-    base: &str,
-    stem: &str,
-    definitions: &[T],
-    used: &[String],
-    name: impl Fn(&T) -> &str,
-    same: impl Fn(&T) -> bool,
-) -> Option<String> {
-    let original = definitions.iter().find(|definition| name(definition) == base)?;
+fn matching_name<T>(base: &str, stem: &str, held: &Held<'_, T>, same: impl Fn(&T) -> bool) -> Option<String> {
+    let original = held.definitions.get(base)?;
     if same(original) {
         return Some(base.to_string());
     }
-    let prefix = format!("{stem} ");
-    let mut seen = BTreeSet::new();
-    let mut aliases: Vec<_> = definitions
-        .iter()
-        .filter_map(|definition| {
-            let candidate = name(definition);
-            // Match the first definition, as the document name lookups do.
-            if !seen.insert(candidate.to_string()) {
-                return None;
-            }
-            let suffix = candidate.strip_prefix(&prefix)?;
-            if suffix.starts_with('0') || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            let number = suffix.parse::<u64>().ok()?;
-            (number >= 2 && !used.iter().any(|used| used == candidate)).then_some((number, definition))
-        })
-        .collect();
-    aliases.sort_unstable_by_key(|(number, _)| *number);
-    aliases.into_iter().find_map(|(_, definition)| same(definition).then(|| name(definition).to_string()))
+    held.numbered.get(stem)?.values().find(|(_, definition)| same(definition)).map(|(name, _)| name.to_string())
 }
 
-/// Share the images that an earlier placement brought into `dst` under a free name (`photo 2`)
-/// instead of copying them again. The art that uses them can then match its earlier copy too.
-fn reuse_image_copies(dst: &Document, src: &Document, used: &[String], images: &mut Renames) {
+/// The symbols, patterns, brushes and graph designs that a document holds.
+struct HeldResources<'a> {
+    symbols: Held<'a, Symbol>,
+    patterns: Held<'a, PatternDef>,
+    brushes: Held<'a, Brush>,
+    designs: Held<'a, GraphDesign>,
+}
+
+/// Share the images that an earlier placement brought into the document, which holds `dst`, under
+/// a free name (`photo 2`) instead of copying them again. The art that uses them can then match its
+/// earlier copy too.
+fn reuse_image_copies(src: &Definitions<'_, ImageBlob>, dst: &Definitions<'_, ImageBlob>, used: &[String], images: &mut Renames) {
+    let held = Held::new(dst, listed(used));
     for (key, entry) in images.iter_mut().filter(|(_, (_, copy))| *copy) {
-        let (Some(blob), Some(other)) = (src.images.get(key), dst.images.get_key_value(key)) else { continue };
-        let start = format!("{key} ");
-        let numbered = dst.images.range(start.clone()..).take_while(|(name, _)| name.starts_with(&start));
-        let held: Vec<_> = std::iter::once(other).chain(numbered).collect();
-        if let Some(name) = matching_name(key, key, &held, used, |(name, _)| name.as_str(), |(_, held)| *held == blob) {
+        let Some(blob) = src.get(key) else { continue };
+        if let Some(name) = matching_name(key, key, &held, |other| other == blob) {
             *entry = (Some(name), false);
         }
     }
@@ -521,8 +612,7 @@ fn reusable_name(
     dst: &Document,
     src: &Document,
     src_brushes: &[Brush],
-    dst_brushes: &[Brush],
-    used: &Used,
+    held: &HeldResources<'_>,
     maps: ResourceNames<'_>,
 ) -> Option<String> {
     match key.0 {
@@ -530,36 +620,22 @@ fn reusable_name(
             let source = src.symbols.iter().find(|symbol| symbol.name == key.1)?;
             let mut incoming = source.clone();
             refs(Arc::make_mut(&mut incoming.art), &mut |r| rename_ref(r, maps));
-            matching_name(
-                &key.1,
-                &key.1,
-                &dst.symbols,
-                &used.symbols,
-                |symbol| &symbol.name,
-                |candidate| {
-                    let mut normalized = candidate.clone();
-                    normalized.name = incoming.name.clone();
-                    same_symbol(dst, &normalized, &incoming) && SymbolOptions::of(dst, &candidate.name) == SymbolOptions::of(src, &source.name)
-                },
-            )
+            matching_name(&key.1, &key.1, &held.symbols, |candidate| {
+                let mut normalized = candidate.clone();
+                normalized.name = incoming.name.clone();
+                same_symbol(dst, &normalized, &incoming) && SymbolOptions::of(dst, &candidate.name) == SymbolOptions::of(src, &source.name)
+            })
         }
         ResourceKind::Pattern => {
             let mut incoming = src.pattern(&key.1)?.clone();
             for art in &mut incoming.art {
                 refs(Arc::make_mut(art), &mut |r| rename_ref(r, maps));
             }
-            matching_name(
-                &key.1,
-                &key.1,
-                &dst.patterns,
-                &used.patterns,
-                |pattern| &pattern.name,
-                |candidate| {
-                    let mut normalized = candidate.clone();
-                    normalized.name = incoming.name.clone();
-                    same_pattern(dst, &normalized, &incoming)
-                },
-            )
+            matching_name(&key.1, &key.1, &held.patterns, |candidate| {
+                let mut normalized = candidate.clone();
+                normalized.name = incoming.name.clone();
+                same_pattern(dst, &normalized, &incoming)
+            })
         }
         ResourceKind::Brush => {
             let mut incoming = src_brushes.iter().find(|brush| brush.name == key.1)?.clone();
@@ -567,36 +643,19 @@ fn reusable_name(
                 refs(art, &mut |r| rename_ref(r, maps));
                 *art = canon(dst, art);
             }
-            matching_name(
-                &key.1,
-                &key.1,
-                dst_brushes,
-                &used.brushes,
-                |brush| &brush.name,
-                |candidate| {
-                    let mut normalized = candidate.clone();
-                    normalized.name = incoming.name.clone();
-                    for art in brush_art(&mut normalized) {
-                        *art = canon(dst, art);
-                    }
-                    normalized == incoming
-                },
-            )
+            matching_name(&key.1, &key.1, &held.brushes, |candidate| {
+                let mut normalized = candidate.clone();
+                normalized.name = incoming.name.clone();
+                for art in brush_art(&mut normalized) {
+                    *art = canon(dst, art);
+                }
+                normalized == incoming
+            })
         }
         ResourceKind::GraphDesign => {
             let mut incoming = src.graph_designs.iter().find(|design| design.name == key.1)?.clone();
             refs(Arc::make_mut(&mut incoming.art), &mut |r| rename_ref(r, maps));
-            // Long names can share a stem: a copy that another incoming design reuses is not free.
-            let mut taken = used.graph_designs.clone();
-            taken.extend(maps[6].iter().filter(|(name, _)| **name != key.1).filter_map(|(_, (new, _))| new.clone()));
-            matching_name(
-                &key.1,
-                design_stem(&key.1),
-                &dst.graph_designs,
-                &taken,
-                |design| &design.name,
-                |candidate| same_design(dst, candidate, &incoming),
-            )
+            matching_name(&key.1, design_stem(&key.1), &held.designs, |candidate| same_design(dst, candidate, &incoming))
         }
     }
 }
@@ -607,7 +666,7 @@ fn reuse_remapped_resources(
     dst: &Document,
     src: &Document,
     src_brushes: &[Brush],
-    dst_brushes: &[Brush],
+    dst_definitions: &DocumentDefinitions<'_>,
     used: &Used,
     fixed: [&Renames; 3],
     changing: [&mut Renames; 4],
@@ -635,14 +694,24 @@ fn reuse_remapped_resources(
             parents.entry(dependency).or_default().push(key.clone());
         }
     }
+    let mut held = HeldResources {
+        symbols: Held::new(dst_definitions.symbols, listed(&used.symbols)),
+        patterns: Held::new(dst_definitions.patterns, listed(&used.patterns)),
+        brushes: Held::new(dst_definitions.brushes, listed(&used.brushes)),
+        designs: Held::new(dst_definitions.designs, listed(&used.graph_designs)),
+    };
     while let Some(key) = ready.pop_first() {
         let maps = [fixed[0], &*symbols, &*patterns, &*brushes, fixed[1], fixed[2], &*designs];
-        if let Some(name) = reusable_name(&key, dst, src, src_brushes, dst_brushes, used, maps) {
+        if let Some(name) = reusable_name(&key, dst, src, src_brushes, &held, maps) {
             let map = match key.0 {
                 ResourceKind::Symbol => &mut *symbols,
                 ResourceKind::Pattern => &mut *patterns,
                 ResourceKind::Brush => &mut *brushes,
-                ResourceKind::GraphDesign => &mut *designs,
+                ResourceKind::GraphDesign => {
+                    // Long names can share a stem: a copy that one design reuses is not free.
+                    held.designs.take(&name);
+                    &mut *designs
+                }
             };
             map.insert(key.1.clone(), (Some(name), false));
         }
@@ -773,6 +842,48 @@ struct RasterInks<'a> {
 
 fn matching_alias_swatch(source: &Swatch, candidate: &Swatch) -> bool {
     *candidate == Swatch { name: candidate.name.clone(), ..source.clone() }
+}
+
+/// Share the swatches of `dst` that differ from those of `src` only in the links that a copy
+/// drops or renames: a tint or gradient whose base swatch `dst` defines differently.
+fn share_relinked_swatches(dst: &Document, src: &Document, used: &Used, swatches: &mut Renames) {
+    let same = |a: &Swatch, b: &Swatch| (a.global, a.spot) == (b.global, b.spot);
+    let mut waiting: Vec<_> = used
+        .swatches
+        .iter()
+        .rev()
+        .filter(|name| matches!(swatches.get(*name), Some((None, _))))
+        .filter_map(|name| Some((name, src.swatch(name)?, dst.swatch(name)?)))
+        .filter(|(_, a, b)| same(a, b))
+        .collect();
+    // A swatch is compared after those it links to; swatches that link to each other stay dropped.
+    // A gradient swatch's paint can name the swatch itself.
+    let mut undecided: BTreeSet<&String> = waiting.iter().map(|(name, ..)| *name).collect();
+    loop {
+        let before = waiting.len();
+        waiting.retain(|(name, incoming, held)| {
+            let (mut paint, mut early) = (incoming.paint.clone(), false);
+            paint_refs(&mut paint, &mut |r| {
+                let Ref::Swatch(link) = r else { return };
+                let Some(base) = link.as_ref().filter(|base| *base != *name) else { return };
+                early |= undecided.contains(base);
+                if let Some((new, _)) = swatches.get(base) {
+                    *link = new.clone();
+                }
+            });
+            if early {
+                return true;
+            }
+            undecided.remove(*name);
+            if paint == held.paint {
+                swatches.insert((*name).clone(), (Some((*name).clone()), false));
+            }
+            false
+        });
+        if waiting.len() == before {
+            break;
+        }
+    }
 }
 
 fn placed_plate_aliases(
@@ -1134,8 +1245,9 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
     // All representability/validation errors precede incoming or destination mutation.
     let plan = if fonts.is_empty() && !undefined_clash { None } else { Some(plan_import(fonts, families, dimension_families, dst, cmd)?) };
     let RasterInks { aliases, images: renamed_images } = placed_raster_inks(dst, src, &used, cmd)?;
-    let mut images = names(&used.images, |key| src.images.get(key), |key| dst.images.get(key), |a, b| a == b, |key| dst.images.contains_key(key));
-    reuse_image_copies(dst, src, &used.images, &mut images);
+    let [src_images, dst_images] = [src, &*dst].map(|d| Definitions::new(d.images.iter().map(|(key, blob)| (key.as_str(), blob))));
+    let mut images = names(listed(&used.images), &src_images, &dst_images, |a, b| a == b);
+    reuse_image_copies(&src_images, &dst_images, &used.images, &mut images);
     images.retain(|key, _| used.original_images.contains(key) || !renamed_images.contains_key(key.as_str()));
     let rasters = map_renamed_raster_keys(dst, src, &renamed_images, &images, cmd)?;
 
@@ -1150,17 +1262,15 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
 
     // Symbol and pattern art copied in takes ids of `dst`, so their art is compared by what it
     // draws: placing the same file again shares what the first placement brought.
-    let mut symbols = names(
-        &used.symbols,
-        |n| src.symbols.iter().find(|s| s.name == n),
-        |n| dst.symbols.iter().find(|s| s.name == n),
-        |a, b| same_symbol(dst, a, b) && SymbolOptions::of(dst, &a.name) == SymbolOptions::of(src, &b.name),
-        |c| dst.symbols.iter().any(|s| s.name == c),
-    );
-    let mut patterns = names(&used.patterns, |n| src.pattern(n), |n| dst.pattern(n), |a, b| same_pattern(dst, a, b), |c| dst.pattern(c).is_some());
+    let [src_symbols, dst_symbols] = [src, &*dst].map(|d| Definitions::new(d.symbols.iter().map(|s| (s.name.as_str(), s))));
+    let mut symbols = names(listed(&used.symbols), &src_symbols, &dst_symbols, |a, b| {
+        same_symbol(dst, a, b) && SymbolOptions::of(dst, &a.name) == SymbolOptions::of(src, &b.name)
+    });
+    let [src_patterns, dst_patterns] = [src, &*dst].map(|d| Definitions::new(d.patterns.iter().map(|p| (p.name.as_str(), p))));
+    let mut patterns = names(listed(&used.patterns), &src_patterns, &dst_patterns, |a, b| same_pattern(dst, a, b));
     // An incoming raster plate can carry a swatch under an alias. Other conflicting swatches
     // leave their linked colors as unlinked colors.
-    let swatches: Renames = used
+    let mut swatches: Renames = used
         .swatches
         .iter()
         .filter_map(|n| {
@@ -1174,6 +1284,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             Some((n.clone(), entry))
         })
         .collect();
+    share_relinked_swatches(dst, src, &used, &mut swatches);
     // A brush whose art uses a resource that moves to another name isn't the document's brush of
     // that name, whatever it looks like.
     let moved = |map: &Renames, k: &str| map.get(k).is_some_and(|(new, _)| new.as_deref() != Some(k));
@@ -1194,30 +1305,25 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         any
     };
     let mut dst_brushes = vectorcraft_brush::library(dst);
-    let mut brushes = names(
-        &used.brushes,
-        |n| src_brushes.iter().find(|b| b.name == n).map(|b| (b, moves_art(b))),
-        |n| dst_brushes.iter().find(|b| b.name == n).map(|b| (b, false)),
-        |a, b| a == b,
-        |c| dst_brushes.iter().any(|b| b.name == c),
-    );
+    let [src_named_brushes, dst_named_brushes] = [&src_brushes, &dst_brushes].map(|list| Definitions::new(list.iter().map(|b| (b.name.as_str(), b))));
+    let mut brushes = names(listed(&used.brushes), &src_named_brushes, &dst_named_brushes, |a, b| a == b && !moves_art(b));
     // The document's graph designs are shared here, and the loop below copies those that draw
     // otherwise. A graph that names a design its file lacks draws without one: it lets go of the
     // name when the document has a design under it.
-    let src_design = |n: &str| src.graph_designs.iter().find(|g| g.name == n);
-    let dst_design = |n: &str| dst.graph_designs.iter().find(|g| g.name == n);
-    let mut designs = names(&used.graph_designs, src_design, dst_design, |_, _| true, |_| false);
-    designs.extend(
-        used.graph_designs
-            .iter()
-            .filter(|n| src_design(n.as_str()).is_none() && dst_design(n.as_str()).is_some())
-            .map(|n| (n.clone(), (None, false))),
-    );
-    let differing: BTreeSet<&String> = used
-        .graph_designs
-        .iter()
-        .filter(|n| matches!((dst_design(n.as_str()), src_design(n.as_str())), (Some(a), Some(b)) if !same_design(dst, a, b)))
-        .collect();
+    let [src_designs, dst_designs] = [src, &*dst].map(|d| Definitions::new(d.graph_designs.iter().map(|g| (g.name.as_str(), g))));
+    let mut designs = names(listed(&used.graph_designs), &src_designs, &dst_designs, |_, _| true);
+    let mut differing: BTreeSet<&String> = BTreeSet::new();
+    for name in listed(&used.graph_designs) {
+        match (src_designs.get(name), dst_designs.get(name)) {
+            (None, Some(_)) => {
+                designs.insert(name.clone(), (None, false));
+            }
+            (Some(a), Some(b)) if !same_design(dst, a, b) => {
+                differing.insert(name);
+            }
+            _ => {}
+        }
+    }
     // Likewise a symbol, pattern, brush or graph design whose art uses a resource that moves isn't
     // the document's of that name: it is copied under a free name, which can move what uses it in
     // turn.
@@ -1234,24 +1340,15 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             .collect();
         let des: Vec<String> = shared(&designs)
             .into_iter()
-            .filter(|n| src_design(n).is_some_and(|design| differing.contains(n) || uses_moved(&design.art, maps)))
+            .filter(|n| src_designs.get(n).is_some_and(|design| differing.contains(n) || uses_moved(&design.art, maps)))
             .collect();
         if sym.is_empty() && pat.is_empty() && bru.is_empty() && des.is_empty() {
             break;
         }
-        unshare(&mut symbols, &sym, &used.symbols, |c| dst.symbols.iter().any(|s| s.name == c));
-        unshare(&mut patterns, &pat, &used.patterns, |c| dst.pattern(c).is_some());
-        unshare(&mut brushes, &bru, &used.brushes, |c| dst_brushes.iter().any(|b| b.name == c));
-        for name in des {
-            let stem = design_stem(&name);
-            let free = unique_name(stem, |c| {
-                c == stem
-                    || dst_design(c).is_some()
-                    || used.graph_designs.iter().any(|u| u == c)
-                    || designs.values().any(|(new, _)| new.as_deref() == Some(c))
-            });
-            designs.insert(name, (Some(free), true));
-        }
+        unshare(&mut symbols, &sym, listed(&used.symbols), &dst_symbols, |name| name);
+        unshare(&mut patterns, &pat, listed(&used.patterns), &dst_patterns, |name| name);
+        unshare(&mut brushes, &bru, listed(&used.brushes), &dst_named_brushes, |name| name);
+        unshare(&mut designs, &des, listed(&used.graph_designs), &dst_designs, design_stem);
     }
 
     if aliased || !rasters.is_empty() || [&symbols, &patterns, &brushes, &designs].into_iter().flat_map(|map| map.values()).any(|(_, copy)| *copy) {
@@ -1259,7 +1356,7 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
             dst,
             src,
             &src_brushes,
-            &dst_brushes,
+            &DocumentDefinitions { symbols: &dst_symbols, patterns: &dst_patterns, brushes: &dst_named_brushes, designs: &dst_designs },
             &used,
             [&images, &swatches, &rasters],
             [&mut symbols, &mut patterns, &mut brushes, &mut designs],
@@ -1341,6 +1438,128 @@ pub(crate) fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd:
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod linked_swatch_tests {
+    use super::*;
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_color::{Color, Gradient, GradientPaint};
+    use vectorcraft_doc::{Appearance, NodeId, pattern::pattern_paint};
+
+    const RED: Color = Color::Rgb { r: 1.0, g: 0.0, b: 0.0 };
+
+    fn linked(name: &str) -> Paint {
+        Paint::Solid { color: RED, swatch: Some(name.into()), tint: 1.0 }
+    }
+
+    /// Gradient swatch `name`, whose first stop links to `base`.
+    fn gradient(name: &str, base: &str) -> Paint {
+        let mut paint = GradientPaint::new(Gradient::default());
+        paint.gradient.stops[0].set_color(RED, Some((base.into(), 1.0)));
+        paint.swatch = Some(name.into());
+        Paint::Gradient(Box::new(paint))
+    }
+
+    fn filled(id: u64, fill: Paint) -> Node {
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(fill, Paint::None, 0.0))
+    }
+
+    fn fill(n: &Node) -> &Paint {
+        &n.appearance.fill().unwrap().paint
+    }
+
+    /// A document with global swatches of `paints`.
+    fn holding(paints: &[(&str, Paint)]) -> Document {
+        let mut d = Document::new(10.0, 10.0);
+        d.swatches.extend(paints.iter().map(|(name, paint)| Swatch { name: (*name).into(), paint: paint.clone(), global: true, spot: false }));
+        d
+    }
+
+    /// A file with a tint and a gradient linked to its red `Ink`, and a gradient linked to the tint.
+    fn file() -> Document {
+        holding(&[("Ink", Paint::solid(RED)), ("Tint", linked("Ink")), ("Fade", gradient("Fade", "Ink")), ("Blend", gradient("Blend", "Tint"))])
+    }
+
+    /// A pattern and a brush whose art links to a swatch that the document defines differently, or
+    /// to one that comes in without its base, join once: placing the file again uses them, also
+    /// when the document has others of their names.
+    #[test]
+    fn placing_again_adds_no_copy_of_a_pattern_or_brush_whose_art_lost_a_link() {
+        let resources = |d: &mut Document, art: Node| {
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art.clone())]));
+            let kind = BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() });
+            vectorcraft_brush::store(d, &[Brush { name: "Nib".into(), kind }]);
+        };
+        for (case, paint) in [("solid", linked("Ink")), ("tint", linked("Tint")), ("gradient", gradient("Fade", "Ink"))] {
+            let mut source = file();
+            resources(&mut source, filled(900, paint));
+            for (held, tile, nib) in [(false, "Tile", "Nib"), (true, "Tile 2", "Nib 2")] {
+                let mut target = holding(&[("Ink", Paint::solid(Color::BLACK))]);
+                vectorcraft_brush::store(&mut target, &[]);
+                if held {
+                    resources(&mut target, filled(900, Paint::solid(Color::BLACK)));
+                }
+                for time in 1..=3 {
+                    // Each is placed on its own, so that neither makes the other share its copy.
+                    let mut tiled = [filled(1, pattern_paint("Tile"))];
+                    adopt(&mut target, &source, &mut tiled, "file.place").unwrap();
+                    assert_eq!(fill(&tiled[0]), &pattern_paint(tile), "{case}, time {time}");
+                    let mut brushed = [filled(2, Paint::None)];
+                    brushed[0].appearance.set_stroke(Paint::solid(RED));
+                    brushed[0].appearance.stroke_mut().unwrap().brush = Some("Nib".into());
+                    adopt(&mut target, &source, &mut brushed, "file.place").unwrap();
+                    assert_eq!(brushed[0].appearance.stroke().unwrap().brush.as_deref(), Some(nib), "{case}, time {time}");
+                    let want = if held { 2 } else { 1 };
+                    assert_eq!((target.patterns.len(), vectorcraft_brush::library(&target).len()), (want, want), "{case}, time {time}");
+                }
+            }
+        }
+    }
+
+    /// A swatch that links to one the document defines differently comes in without that link. Art
+    /// placed again keeps its link to the swatch.
+    #[test]
+    fn placing_again_shares_swatches_that_came_in_without_their_base() {
+        let source = file();
+        let mut target = holding(&[("Ink", Paint::solid(Color::BLACK))]);
+        let mut first = None;
+        for time in 1..=3 {
+            let paints = [linked("Tint"), gradient("Fade", "Ink"), gradient("Blend", "Tint")];
+            let mut placed = paints.map(|paint| filled(1, paint));
+            adopt(&mut target, &source, &mut placed, "file.place").unwrap();
+            assert_eq!(fill(&placed[0]), &linked("Tint"), "time {time}");
+            let Paint::Gradient(fade) = fill(&placed[1]) else { panic!("a gradient") };
+            assert_eq!((fade.swatch.as_deref(), fade.gradient.stops[0].swatch.as_deref()), (Some("Fade"), None), "time {time}");
+            assert_eq!(fill(&placed[2]), &gradient("Blend", "Tint"), "time {time}");
+            assert_eq!(target.swatch("Ink").map(|w| &w.paint), Some(&Paint::solid(Color::BLACK)), "time {time}");
+            let now = target.swatches.clone();
+            assert_eq!(first.get_or_insert_with(|| now.clone()), &now, "time {time}");
+        }
+    }
+
+    /// A swatch is compared with the links it gets once the swatches it links to are settled,
+    /// whatever order the art names them in: a `Blend` without a link to the shared `Tint` is
+    /// another swatch.
+    #[test]
+    fn a_swatch_is_compared_after_the_swatches_it_links_to() {
+        let mut unlinked = gradient("Blend", "Tint");
+        unlinked.map_links(&mut |_, link, _| link.take().is_some());
+        let held = [("Ink", Paint::solid(Color::BLACK)), ("Tint", Paint::solid(RED)), ("Blend", unlinked)];
+        let art = [filled(1, linked("Tint")), filled(2, gradient("Blend", "Tint"))];
+        for [tint, blend] in [[0, 1], [1, 0]] {
+            let mut target = holding(&held);
+            let mut placed = art.clone();
+            if tint == 1 {
+                placed.reverse();
+            }
+            adopt(&mut target, &file(), &mut placed, "file.place").unwrap();
+            assert_eq!(fill(&placed[tint]), &linked("Tint"), "tint at {tint}");
+            let Paint::Gradient(g) = fill(&placed[blend]) else { panic!("a gradient") };
+            assert_eq!(g.swatch, None, "tint at {tint}");
+            assert_eq!(target.swatches, holding(&held).swatches, "tint at {tint}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2167,6 +2386,147 @@ mod reference_tests {
             let graph = art[1].extras().graph.as_deref().unwrap();
             assert_eq!(graph.label_styles.legend.as_ref().unwrap().fill, Paint::solid(Color::BLACK));
             assert_eq!(graph.picks_legend_fill(), picks, "after placement");
+        }
+    }
+}
+
+#[cfg(test)]
+mod naming_tests {
+    use super::*;
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::{Appearance, NodeId};
+
+    const COUNT: usize = 300;
+
+    fn numbered(base: &str, number: usize) -> String {
+        if number == 1 { base.to_string() } else { format!("{base} {number}") }
+    }
+
+    fn instance(symbol: &str) -> Node {
+        Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+    }
+
+    /// A file with symbols `Star`, `Star 2`… of a square in `color`, or, `nested`, of an instance of
+    /// symbol `Base` with that square; and an instance of each.
+    fn file(color: Color, nested: bool) -> (Document, Vec<Node>) {
+        let mut d = Document::new(10.0, 10.0);
+        let square =
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let mut add = |name: String, art: Node| d.symbols.push(Symbol { name, art: Arc::new(art), dynamic: false });
+        if nested {
+            add("Base".into(), square.clone());
+        }
+        let mut art = vec![];
+        for i in 1..=COUNT {
+            let name = numbered("Star", i);
+            art.push(instance(&name));
+            add(name, if nested { instance("Base") } else { square.clone() });
+        }
+        (d, art)
+    }
+
+    /// Placing files whose symbol names all clash reads each name a few times, not once for each
+    /// symbol, both when the symbols differ and when they show a symbol that differs. Placing one
+    /// again uses the symbols it brought.
+    #[test]
+    fn naming_clashing_symbols_reads_each_name_a_few_times() {
+        let (red, blue, green) = (Color::rgb8(255, 0, 0), Color::rgb8(0, 0, 255), Color::rgb8(0, 255, 0));
+        for nested in [false, true] {
+            let mut target = Document::new(10.0, 10.0);
+            let per_file = COUNT + usize::from(nested);
+            // The number that a clashing `Star`, and any other clashing name, gets.
+            for (time, (color, files, star, other)) in
+                [(red, 1, 1, 1), (blue, 2, COUNT + 1, 2), (blue, 2, COUNT + 1, 2), (green, 3, COUNT + 2, 3)].into_iter().enumerate()
+            {
+                let (source, mut art) = file(color, nested);
+                NAMES_READ.set(0);
+                adopt(&mut target, &source, &mut art, "file.place").unwrap();
+                let (read, held) = (NAMES_READ.get(), target.symbols.len());
+                assert_eq!(held, files * per_file, "nested {nested}, time {time}");
+                assert!(read < 10 * (held + per_file), "nested {nested}, time {time}: read {read} names for {held} symbols");
+                assert_eq!(art.len(), COUNT);
+                for (i, n) in art.iter().enumerate() {
+                    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { panic!("an instance") };
+                    let want = if i == 0 { numbered("Star", star) } else { numbered(&numbered("Star", i + 1), other) };
+                    assert_eq!(*symbol, want, "nested {nested}, time {time}");
+                }
+            }
+        }
+    }
+
+    /// The same for the designs that a graph names and for images, whose copies are found again too.
+    #[test]
+    fn naming_clashing_designs_and_images_reads_each_name_a_few_times() {
+        let designs = |i: u8| {
+            let mut d = Document::new(10.0, 10.0);
+            let look = Appearance::basic(Paint::solid(Color::rgb8(i, 0, 0)), Paint::None, 0.0);
+            let art = Arc::new(Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), look));
+            d.graph_designs = (1..=COUNT).map(|i| GraphDesign { name: numbered("Star", i), art: art.clone() }).collect();
+            let mut graph = Node::group(NodeId(2), vec![]);
+            let series_markers = d.graph_designs.iter().map(|g| Some(g.name.clone())).collect();
+            graph.extras_mut().graph = Some(Box::new(GraphSpec { series_markers, ..Default::default() }));
+            (d, vec![graph])
+        };
+        let images = |i: u8| {
+            let mut d = Document::new(10.0, 10.0);
+            let mut art = vec![];
+            for n in 1..=COUNT {
+                let key = numbered("Star", n);
+                d.images.insert(key.clone(), ImageBlob::new("image/png", vec![i]));
+                let image = vectorcraft_doc::ImageObject {
+                    key,
+                    width: 1,
+                    height: 1,
+                    xf: Affine::IDENTITY,
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                art.push(Node::new(NodeId(1), NodeKind::Image(Box::new(image))));
+            }
+            (d, art)
+        };
+        let files: [(&str, &dyn Fn(u8) -> (Document, Vec<Node>)); 2] = [("designs", &designs), ("images", &images)];
+        for (kind, file) in files {
+            let mut target = Document::new(10.0, 10.0);
+            // The number that a clashing `Star`, and any other clashing name, gets.
+            for (time, (look, files, star, other)) in [(1, 1, 1, 1), (2, 2, COUNT + 1, 2), (2, 2, COUNT + 1, 2), (3, 3, COUNT + 2, 3)].into_iter().enumerate()
+            {
+                let (source, mut art) = file(look);
+                NAMES_READ.set(0);
+                adopt(&mut target, &source, &mut art, "file.place").unwrap();
+                let (read, held) = (NAMES_READ.get(), target.graph_designs.len() + target.images.len());
+                assert_eq!(held, files * COUNT, "{kind}, time {time}");
+                assert!(read < 10 * (held + COUNT), "{kind}, time {time}: read {read} names for {held} {kind}");
+                let names: Vec<String> = match &art[0].extras().graph {
+                    Some(graph) => graph.series_markers.iter().flatten().cloned().collect(),
+                    None => art.iter().filter_map(|n| if let NodeKind::Image(image) = &n.kind { Some(image.key.clone()) } else { None }).collect(),
+                };
+                let want = (1..=COUNT).map(|i| if i == 1 { numbered("Star", star) } else { numbered(&numbered("Star", i), other) });
+                assert_eq!(names, want.collect::<Vec<_>>(), "{kind}, time {time}");
+            }
+        }
+    }
+
+    /// The first definition with a name counts, the original goes before its variants, and those
+    /// go by number. A variant that is an incoming name, or that `unique_name` does not write, is
+    /// not used.
+    #[test]
+    fn a_match_is_the_original_or_its_lowest_free_numbered_variant() {
+        let definitions =
+            [("Star", 0), ("Star 10", 1), ("Star 3", 1), ("Star 3", 2), ("Star 2", 3), ("Star 04", 4), ("Star x", 4), ("Star 1", 4), ("Star 3 2", 5)];
+        let used = ["Star".to_string(), "Star 2".to_string(), "Star 3".to_string()];
+        let find = |used: &[String], base: &str, look: i32| {
+            let definitions = Definitions::new(definitions.iter().map(|(name, other)| (*name, other)));
+            matching_name(base, base, &Held::new(&definitions, used.iter()), |other| *other == look)
+        };
+        assert_eq!(find(&used, "Star", 0).as_deref(), Some("Star"));
+        assert_eq!(find(&used, "Star", 1).as_deref(), Some("Star 10"));
+        assert_eq!(find(&used[..1], "Star", 1).as_deref(), Some("Star 3"));
+        assert_eq!(find(&used, "Star 3", 5).as_deref(), Some("Star 3 2"));
+        for (base, look) in [("Star", 2), ("Star", 3), ("Star", 4), ("Star", 5), ("Nova", 0)] {
+            assert_eq!(find(&used, base, look), None, "{base}, {look}");
         }
     }
 }
