@@ -659,7 +659,7 @@ Free Transform, Perspective Distort and Free Distort. The buttons set the tool's
 options, as `tool.setOption {key: "mode", value: "free"|"perspective"|"distort"}` and `{key: "constrain", value}` do:
 Constrain acts as Shift held (proportional scaling, moves and rotations by 45°) and does nothing in the distort modes,
 where it is greyed. The modifier keys still work while dragging (Cmd on a corner distorts it freely, Cmd+Alt+Shift in
-perspective, Cmd on a side shears).
+perspective, Cmd on a side shears). With something selected, the Contextual Task Bar shows the same buttons.
 
 Ruler guides are layer objects: `guide.add` puts a guide on the current layer (or `layer`), where it shows, hides,
 locks and is deleted with its layer and is listed in the Layers panel (a click on its row selects it, a drag onto
@@ -686,7 +686,8 @@ Flatten Transparency: `ui.flattenTransparencyDialog` opens the `flattenTranspare
 `object.flattenTransparency`: `balance` 0–100, `lineArtPpi` and `gradientPpi` 1–2400, `textToOutlines`,
 `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`; `preview`, off at first).
 With `preview` on it flattens on the canvas while open; `ui.dialog.confirm` keeps the result as one undo step and
-`ui.dialog.cancel` rolls it back. Out-of-range values answer with an error and the dialog stays open.
+`ui.dialog.cancel` rolls it back. Out-of-range values answer with an error and the dialog stays open. In a document
+with more than 30 bristle brush strokes a line under the options shows the warning that the command returns.
 
 Flattener presets: `ui.flattenerPresetsDialog {selected?}` opens Edit → Transparency Flattener Presets (dialog
 `flattenerPresets`). Fields: `selected` (a preset name), then the selected preset's `name` and option keys. On a saved
@@ -1110,7 +1111,7 @@ Native save options: File → Save As to a native or `.ai` file opens the `saveO
 (heading "VectorCraft Options" or "PDF-compatible .ai Options"). Fields: `separateArtboards`, `all` (true: every
 artboard; false: `range`, such as "1-3, 5"), `includeLinked`, `embedProfiles`, `pdfCompatible`, `compress`, and for
 native files `version` and `preview`. A bad range keeps the dialog open; `ui.dialog.confirm` writes the file and the
-artboards' files. A `.ai` file's `aiVersion` comes first: `"pdf"` (the default) or `"7"` (legacy, heading "Legacy .ai
+artboards' files. A `.ai` file's `aiVersion` comes first: `"pdf"` (the default), `"14"` (the same options; its editing copy is in the older form of version 14) or `"7"` (legacy, heading "Legacy .ai
 Options"), which takes only `transparentImages` (`"flatten"` or `"omit"`), `hiddenObjects` (`"layer"`, `"omit"` or
 `"visible"`, the Hidden Objects menu), `outlineText` (the Text menu: false Editable, true Outlines) and, with several artboards, the artboard
 picker: `boards`, one bool per artboard (default: those last saved, else all), saved as `range`, one file per checked

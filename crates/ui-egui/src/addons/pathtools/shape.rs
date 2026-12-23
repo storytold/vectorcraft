@@ -20,6 +20,7 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_tools::addons::parametric_shape::{self as tool, MAX_COUNT, MAX_SIZE, MIN_COUNT, MIN_SIZE, ParametricShape, ShapeKind, apply, read};
 
 use super::{row, run};
+use crate::addons::options_focus;
 use crate::canvas::rulers::general_lengths;
 use crate::edits::{EditPath, apply_event};
 use crate::panels::empty_state;
@@ -126,7 +127,15 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             Entry::new(k, tl!(label))
         })
         .collect();
-    let kind = |ui: &mut Ui| Some(Select::new(tl!("Shape"), Bind::given(s.kind), &entries).show(ui).events.map(|k| Some(json!({ "kind": k.id() }))));
+    let focus = options_focus::take(app, ui, tool::ID);
+    let kind = |ui: &mut Ui| {
+        let select = Select::new(tl!("Shape"), Bind::given(s.kind), &entries);
+        let select = match focus {
+            Some(focus) => select.request_focus(focus),
+            None => select,
+        };
+        Some(select.show(ui).events.map(|k| Some(json!({ "kind": k.id() }))))
+    };
     let shape = row(ui, "Shape", "parametric-shape-kind", kind).unwrap_or_default();
     if s.kind.counted() {
         let count = |ui: &mut Ui| {
