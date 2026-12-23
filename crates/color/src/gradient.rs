@@ -360,7 +360,7 @@ fn perceptual_mixes(method: GradientMethod, a: &GradientStop, b: &GradientStop) 
 /// The offset of mix position `v` between stops `a` and `b`, placed through `a`'s midpoint
 /// (`v` = ½ at the midpoint) as [`Gradient::sample`] maps it.
 fn curve_offset(a: &GradientStop, b: &GradientStop, v: f32) -> f32 {
-    let m = a.midpoint.clamp(0.01, 0.99);
+    let m = a.half_mix();
     let u = if v < 0.5 { 2.0 * v * m } else { m + (v - 0.5) * 2.0 * (1.0 - m) };
     a.offset + (b.offset - a.offset) * u
 }
@@ -385,7 +385,7 @@ fn curve_stops(a: &GradientStop, b: &GradientStop, mixes: Vec<f32>) -> Vec<(f32,
     if a.offset >= b.offset {
         return mixes.into_iter().map(|v| (curve_offset(a, b, v), v, v == 0.5)).collect();
     }
-    let one = mixes.len() == 1 && (a.midpoint == 0.5 || (a.color == b.color && a.opacity == b.opacity));
+    let one = mixes.len() == 1 && (a.half_mix() == 0.5 || (a.color == b.color && a.opacity == b.opacity));
     let mut stops: Vec<(f32, f32, bool)> = Vec::with_capacity(mixes.len());
     let mut add = |t: f32, v: f32, mid: bool| {
         if !apart_from_ends(a, b, t) {
@@ -453,6 +453,17 @@ impl GradientStop {
             None => (None, 1.0),
         };
     }
+    /// How far to the next stop (as a fraction of the way) the two stops mix half and half: the
+    /// [`Self::midpoint`], held to 0.01..=0.99 so that a value outside it, which a file can store,
+    /// still leaves room for the mix on both sides. A midpoint that is not a number is centered.
+    pub fn half_mix(&self) -> f32 {
+        if self.midpoint.is_nan() { 0.5 } else { self.midpoint.clamp(0.01, 0.99) }
+    }
+    /// The offset at which this stop and `next`, the stop after it, mix half and half
+    /// ([`Self::half_mix`]).
+    pub fn half_mix_offset(&self, next: &GradientStop) -> f32 {
+        self.offset + (next.offset - self.offset) * self.half_mix()
+    }
 }
 
 /// The mix position (`v`, 0..1) at `t` between stops `a` and `b`, through `a`'s midpoint (`u` =
@@ -461,7 +472,7 @@ fn mix_position(a: &GradientStop, b: &GradientStop, t: f32) -> f32 {
     let span = b.offset - a.offset;
     let span = if span > 0.0 { span } else { 1e-6 };
     let u = (t - a.offset) / span;
-    let m = a.midpoint.clamp(0.01, 0.99);
+    let m = a.half_mix();
     if u < m { 0.5 * u / m } else { 0.5 + 0.5 * (u - m) / (1.0 - m) }
 }
 
@@ -770,7 +781,7 @@ impl Gradient {
             let off_centre = (s.midpoint - 0.5).abs() > 1e-3;
             // Classic: a stop at the midpoint, when it is off-centre.
             let classic = next.filter(|_| off_centre && self.method.is_classic()).map(|n| {
-                let t = s.offset + (n.offset - s.offset) * s.midpoint;
+                let t = s.half_mix_offset(n);
                 // Mixed from the two stops it lies between, as `sample` would: searching all the
                 // stops again for each midpoint made many stops cost their square.
                 let (c, o) = match &reach {
@@ -930,7 +941,7 @@ impl Gradient {
             if let Some(n) = self.stops.get(i + 1)
                 && (s.midpoint - 0.5).abs() > 1e-3
             {
-                stops.push((s.offset + (n.offset - s.offset) * s.midpoint, entry(i, 0.5, (s.opacity + n.opacity) / 2.0)));
+                stops.push((s.half_mix_offset(n), entry(i, 0.5, (s.opacity + n.opacity) / 2.0)));
             }
         }
         Some(Ramp::from_stops(stops))
@@ -1096,7 +1107,7 @@ pub fn set_midpoint(stops: &[GradientStop], i: usize, m: f32) -> Vec<GradientSto
 /// Absolute position (0..1) of the midpoint diamond after stop `i`.
 pub fn midpoint_pos(stops: &[GradientStop], i: usize) -> Option<f32> {
     let (a, b) = (stops.get(i)?, stops.get(i + 1)?);
-    Some(a.offset + (b.offset - a.offset) * a.midpoint)
+    Some(a.half_mix_offset(b))
 }
 
 /// Inverse of [`midpoint_pos`]: the relative midpoint for an absolute position.

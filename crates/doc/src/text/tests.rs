@@ -794,6 +794,8 @@ fn overlapping_objects_in_a_clip_groups_clipping_path_wrap_as_members() {
     let nested = clip(106, Arc::new(clip(104, mask(true))));
     let grouped = Node::group(NodeId(106), vec![Arc::new(clip(104, mask(true)))]);
     for (case, mut source) in [("group", clip(104, mask(true))), ("layer", clip(104, mask(false))), ("nested", nested), ("grouped", grouped)] {
+        let members: Vec<_> = wrap_members(&source).into_iter().map(|m| m.subpaths).collect();
+        assert_eq!(members, [60.0, 70.0].map(|x| craft_geom::shapes::rectangle(Rect::new(x, 40.0, x + 20.0, 60.0)).subpaths), "{case}");
         source.extras_mut().wrap = Some(TextWrap::default());
         let mut d = Document::new(300.0, 300.0);
         let layer = d.default_layer();
