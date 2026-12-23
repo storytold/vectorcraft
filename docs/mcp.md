@@ -17199,17 +17199,19 @@ the formatting its list level gives the number; a list draws its marker in the f
 character. A tab after a marker placed as text is a space in a table and in a right-aligned or right-to-left paragraph.
 The marker of a paragraph that starts with a line break is on the first line with text. A right-aligned marker followed
 by a tab, as a third level's often is, ends where the document starts the first line. With a hanging indent it starts at
-least 18 pt before the text, which is at the start indent however wide the marker is; without one the text is at the
-next tab stop. A marker of spaces only is left out. A paragraph with a marker and no `w:bidi` is left to right. A
-paragraph that names a list without a level keeps the level of its style, or takes the first level of a list that
-doesn't have that one. Two changes are named in `warnings`: a number in any other format is written in Arabic digits,
-and a symbol font's bullet with no list bullet like it is a dot. A paragraph whose mark is hidden or deleted goes on in
-the next one; the next one's marker is left out when it would be text in the middle of that line. Hidden and deleted
-text, field instructions, pictures, text boxes, headers, footers and notes are left out. A package with more than 10,000
-files, a part that unpacks to more than 16 MiB or nests elements more than 256 deep, and a document with more than 4 MiB
-of text or 100,000 paragraphs or runs are refused, except that a document whose numbering part is too large, nested too
-deep or damaged is placed without its lists, with a warning. List definitions past 16 MiB of them are ignored, and a
-marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
+least 18 pt before the text, which is at the start indent; without one the text is at the next tab stop. A marker too
+wide for a first-line indent of -1296 pt ends further on. A right-aligned marker's width is measured for the first 1 MiB
+of such markers in the document, and is an em for each character of the ones after that. The text after a marker placed
+as text is at the frame's edge when the start indent is before it. A marker of spaces only is left out. A paragraph with
+a marker and no `w:bidi` is left to right. A paragraph that names a list without a level keeps the level of its style,
+or takes the first level of a list that doesn't have that one. Two changes are named in `warnings`: a number in any
+other format is written in Arabic digits, and a symbol font's bullet with no list bullet like it is a dot. A paragraph
+whose mark is hidden or deleted goes on in the next one; the next one's marker is left out when it would be text in the
+middle of that line. Hidden and deleted text, field instructions, pictures, text boxes, headers, footers and notes are
+left out. A package with more than 10,000 files, a part that unpacks to more than 16 MiB or nests elements more than 256
+deep, and a document with more than 4 MiB of text or 100,000 paragraphs or runs are refused, except that a document
+whose numbering part is too large, nested too deep or damaged is placed without its lists, with a warning. List
+definitions past 16 MiB of them are ignored, and a marker is cut to 256 bytes. `file.place` answers `format: "docx"`.
 
 A Word 97-2003 document (a compound file named `.doc`, or one that holds a `WordDocument` stream; an RTF file named
 `.doc` is placed as RTF) is placed the same way and keeps the same formatting, taken from the style sheet's default

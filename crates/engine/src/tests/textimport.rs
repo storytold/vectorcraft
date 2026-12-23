@@ -902,11 +902,24 @@ fn docx_list_markers_stay_beside_their_text() {
     assert_eq!((paras[1].left_indent, paras[1].first_line_indent), (36.0, 0.0), "the first line after a blank marker starts at the indent");
 }
 
+/// Where the layout sets the first character of `word` in `t` and the glyph before it, from the
+/// frame's left edge.
+fn word_and_glyph_before(t: &vectorcraft_doc::TextObject, word: &str) -> (f64, Option<f64>) {
+    let at = t.plain_text().find(word).unwrap();
+    let glyphs = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).glyphs;
+    let i = glyphs.iter().position(|g| g.len > 0 && g.byte == at).unwrap();
+    (glyphs[i].origin.x, i.checked_sub(1).map(|before| glyphs[before].origin.x))
+}
+
 /// Where the layout sets the first character of `word` in `t`, from the frame's left edge.
 fn word_starts(t: &vectorcraft_doc::TextObject, word: &str) -> f64 {
-    let at = t.plain_text().find(word).unwrap();
-    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-    layout.glyphs.iter().find(|g| g.len > 0 && g.byte == at).unwrap().origin.x
+    word_and_glyph_before(t, word).0
+}
+
+/// Where the list marker before `word` ends in `t`, from the frame's left edge: where the tab
+/// between them starts.
+fn marker_ends(t: &vectorcraft_doc::TextObject, word: &str) -> f64 {
+    word_and_glyph_before(t, word).1.unwrap()
 }
 
 #[test]
@@ -941,7 +954,9 @@ fn docx_right_aligned_marker_without_a_hanging_indent_ends_where_the_first_line_
     let body: String = ["one", "two", "three", "four"].iter().enumerate().map(|(i, word)| list_para(1, i, "", &word_run(word))).collect();
     let (t, _) = placed_lists(&body, "", &list_definition(1, &levels));
     assert_eq!(t.plain_text(), "one\n1)\ttwo\nthree\n1)\tfour");
-    for (word, stop) in [("one", 72.0), ("two", 72.0), ("three", 108.0), ("four", 108.0)] {
+    for (word, first, stop) in [("one", 36.0, 72.0), ("two", 36.0, 72.0), ("three", 72.0, 108.0), ("four", 72.0, 108.0)] {
+        let end = marker_ends(&t, word);
+        assert!((end - first).abs() < 0.01, "the marker before {word} ends at {end}");
         let x = word_starts(&t, word);
         assert!((x - stop).abs() < 1e-6, "{word} starts at {x}");
     }
@@ -957,15 +972,29 @@ fn docx_text_after_a_marker_placed_as_text_goes_to_a_left_indent_of_0() {
 }
 
 #[test]
+fn docx_text_after_a_marker_placed_as_text_starts_at_the_frames_edge_when_the_left_indent_is_before_it() {
+    let numbering = list_definition(1, &lvl(0, "decimal", "%1)", r#"<w:pPr><w:ind w:left="-360" w:hanging="720"/></w:pPr>"#));
+    let (t, _) = placed_lists(&list_para(1, 0, "", &word_run("word")), "", &numbering);
+    assert_eq!(t.plain_text(), "1)\tword");
+    let paras = t.paragraph_styles();
+    assert_eq!((paras[0].left_indent, paras[0].first_line_indent), (-18.0, -36.0));
+    let x = word_starts(&t, "word");
+    assert!(x.abs() < 1e-6, "the text starts at {x}");
+}
+
+#[test]
 fn docx_whose_numbering_part_cannot_be_read_places_without_its_lists() {
     // Cut short, and nested more than 256 deep.
-    for (numbering, why) in [("<w:num>".to_string(), "well-formed"), (format!("{}{}", "<w:num>".repeat(300), "</w:num>".repeat(300)), "deep")] {
-        let (t, warnings) = placed_lists(&list_para(1, 0, "", &word_run("kept")), "", &numbering);
-        assert_eq!(t.plain_text(), "kept");
-        assert_eq!(list_markers(&t), [None]);
-        let warnings = warnings.to_string();
-        assert!(warnings.contains("were left out") && warnings.contains(why), "{warnings}");
-    }
+    let parts = [("<w:num>".to_string(), "well-formed"), (format!("{}{}", "<w:num>".repeat(300), "</w:num>".repeat(300)), "deep")];
+    vectorcraft_testkit::with_stack(1 << 20, || {
+        for (numbering, why) in &parts {
+            let (t, warnings) = placed_lists(&list_para(1, 0, "", &word_run("kept")), "", numbering);
+            assert_eq!(t.plain_text(), "kept");
+            assert_eq!(list_markers(&t), [None]);
+            let warnings = warnings.to_string();
+            assert!(warnings.contains("were left out") && warnings.contains(why), "{warnings}");
+        }
+    });
 }
 
 #[test]
